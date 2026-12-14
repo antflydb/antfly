@@ -30,6 +30,7 @@ const return_image = @import("../replication/return_image.zig");
 pub const CheckpointedApply = struct {
     pub const Observer = results_mod.Observer;
     pub const Observation = results_mod.Observation;
+    pub const TagCodec = results_mod.TagCodec;
     pub const SnapshotImages = Snapshot.Images;
     pub const SnapshotInstaller = struct {
         ptr: *anyopaque,
@@ -105,8 +106,9 @@ pub const CheckpointedApply = struct {
                     existing.close(io);
                     return error.PathAlreadyExists;
                 } else |err| if (err != error.FileNotFound) return err;
-                const file = try dir.createFile(io, results_mod.Results.filename, .{ .read = true, .truncate = false });
-                self.results = .{ .io = io, .file = file, .observer = obs, .group = self.group, .application = self.application, .base_index = base_index };
+                const format: results_mod.JournalFormat = if (obs.compact_tags == null) .legacy else .compact;
+                const file = try dir.createFile(io, results_mod.Results.filenameFor(format), .{ .read = true, .truncate = false });
+                self.results = .{ .io = io, .file = file, .observer = obs, .group = self.group, .application = self.application, .base_index = base_index, .format = format };
                 if (try file.length(io) != 0) return error.ExistingApplicationResults;
                 try file.sync(io);
                 try fs.syncDirectoryHandlePortable(io, dir);
@@ -129,25 +131,33 @@ pub const CheckpointedApply = struct {
             if (std.mem.readInt(u64, bytes[4..12], .little) != self.group or std.mem.readInt(u64, bytes[12..20], .little) != self.application) return error.WrongApplicationCheckpoint;
             self.index = std.mem.readInt(u64, bytes[20..28], .little);
             self.hash = bytes[28..60].*;
+            const magic = bytes[0..4];
+            const pending = std.mem.eql(u8, magic, "QPR1") or std.mem.eql(u8, magic, "QPR2");
+            const restored = std.mem.eql(u8, magic, "QPC3") or std.mem.eql(u8, magic, "QPC5");
+            const format: results_mod.JournalFormat = if (std.mem.eql(u8, magic, "QPC4") or std.mem.eql(u8, magic, "QPC5") or std.mem.eql(u8, magic, "QPR2"))
+                .compact
+            else
+                .legacy;
             if (bytes.len == snapshot_size) {
                 if (observer == null) return error.InvalidApplicationCheckpoint;
                 const claim = try SnapshotClaim.decode(bytes[60..][0..SnapshotClaim.encoded_size]);
                 if (restoring) |incoming| if (!std.meta.eql(claim, incoming)) return error.ConflictingApplicationSnapshot;
-                if (std.mem.eql(u8, bytes[0..4], "QPR1")) {
+                if (pending) {
                     if (self.index != self.base_index) return error.InvalidApplicationCheckpoint;
                     if (restoring == null) return error.ApplicationSnapshotRecoveryRequired;
                     self.snapshot_state = .{ .pending = claim };
-                } else if (std.mem.eql(u8, bytes[0..4], "QPC3")) {
+                } else if (restored) {
                     if (self.index < claim.index) return error.InvalidApplicationCheckpoint;
                     self.snapshot_state = .{ .restored = claim };
                 } else {
                     return error.InvalidApplicationCheckpoint;
                 }
-            } else if (!std.mem.eql(u8, bytes[0..4], if (observer != null) "QPC2" else "QPC1")) return error.InvalidApplicationCheckpoint;
+            } else if (!std.mem.eql(u8, magic, if (observer == null) "QPC1" else if (format == .compact) "QPC4" else "QPC2")) return error.InvalidApplicationCheckpoint;
             if (!std.meta.eql(self.hash, try log.prefixHash(self.index))) return error.WrongApplicationHistory;
             if (observer) |obs| {
-                const file = try dir.openFile(io, results_mod.Results.filename, .{ .mode = .read_write, .follow_symlinks = false });
-                self.results = .{ .io = io, .file = file, .observer = obs, .group = self.group, .application = self.application, .base_index = base_index };
+                if (format == .compact and obs.compact_tags == null) return error.UnsupportedApplicationResult;
+                const file = try dir.openFile(io, results_mod.Results.filenameFor(format), .{ .mode = .read_write, .follow_symlinks = false });
+                self.results = .{ .io = io, .file = file, .observer = obs, .group = self.group, .application = self.application, .base_index = base_index, .format = format };
                 if (self.snapshot_state != .pending) self.resume_result = try self.results.?.recover(log, self.index, self.hash);
             }
             // A previous process may have stopped after rename and before
@@ -180,12 +190,10 @@ pub const CheckpointedApply = struct {
 
     fn readSnapshotResults(self: *const CheckpointedApply, alloc: std.mem.Allocator, log: anytype, cut: Snapshot.Cut, image_bytes: usize, limit: usize) ![]u8 {
         const results = self.results orelse return error.ApplicationResultsUnavailable;
-        const count = try results.prefixBytes(cut.index);
-        if (count == 0) return error.InvalidApplicationSnapshot;
-        if (try Snapshot.encodedSize(image_bytes, 0, count) > limit) return error.SnapshotTooLarge;
-        const bytes = try alloc.alloc(u8, count);
+        const overhead = try Snapshot.encodedSize(image_bytes, 0, 0);
+        if (overhead > limit) return error.SnapshotTooLarge;
+        const bytes = try results.readLegacyPrefix(alloc, cut.index, limit - overhead);
         errdefer alloc.free(bytes);
-        if (try results.file.readPositionalAll(self.io, bytes, 0) != count) return error.InvalidApplicationResultsLength;
         try results.validatePrefix(log, cut.index, bytes);
         return bytes;
     }
@@ -490,7 +498,8 @@ pub const CheckpointedApply = struct {
         const length = try results.prefixBytes(try std.math.add(u64, index, @intFromBool(self.resume_result)));
         if (try results.file.length(self.io) == length) reuse: {
             try results.file.sync(self.io);
-            std.Io.Dir.hardLink(self.dir, results_mod.Results.filename, target, results_mod.Results.filename, self.io, .{}) catch |err| switch (err) {
+            const name = results_mod.Results.filenameFor(results.format);
+            std.Io.Dir.hardLink(self.dir, name, target, name, self.io, .{}) catch |err| switch (err) {
                 error.AccessDenied, error.PermissionDenied, error.OperationUnsupported, error.CrossDevice, error.LinkQuotaExceeded => break :reuse,
                 else => return err,
             };
@@ -504,7 +513,7 @@ pub const CheckpointedApply = struct {
     fn copyCursor(self: *const CheckpointedApply, target: std.Io.Dir, index: u64, context: @import("antfly_local_sources").api_operation.RequestContext) !void {
         const results = self.results orelse return error.ApplicationResultsUnavailable;
         const length = try results.prefixBytes(try std.math.add(u64, index, @intFromBool(self.resume_result)));
-        var file = try target.createFileAtomic(self.io, results_mod.Results.filename, .{ .replace = true });
+        var file = try target.createFileAtomic(self.io, results_mod.Results.filenameFor(results.format), .{ .replace = true });
         defer file.deinit(self.io);
         var buffer: [16 * 1024]u8 = undefined;
         var offset: usize = 0;
@@ -652,10 +661,11 @@ pub const CheckpointedApply = struct {
     fn publish(self: *CheckpointedApply, index: u64, hash: [32]u8, replace: bool) !void {
         var buffer: [snapshot_size]u8 = undefined;
         const bytes = buffer[0..if (self.snapshot_state == .none) size else snapshot_size];
+        const compact = if (self.results) |results| results.format == .compact else false;
         bytes[0..4].* = switch (self.snapshot_state) {
-            .none => if (self.results != null) "QPC2".* else "QPC1".*,
-            .pending => "QPR1".*,
-            .restored => "QPC3".*,
+            .none => if (self.results == null) "QPC1".* else if (compact) "QPC4".* else "QPC2".*,
+            .pending => if (compact) "QPR2".* else "QPR1".*,
+            .restored => if (compact) "QPC5".* else "QPC3".*,
         };
         std.mem.writeInt(u64, bytes[4..12], self.group, .little);
         std.mem.writeInt(u64, bytes[12..20], self.application, .little);

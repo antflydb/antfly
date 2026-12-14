@@ -135,10 +135,15 @@ def json_response(uri, method, body=None, *, headers=None, timeout=8):
 
 def quepaxa_applied_index(checkpoint, *, allow_pending=False):
     encoded = checkpoint.read_bytes()
-    if allow_pending and (len(encoded), encoded[:4]) == (132, b"QPR1"):
+    if allow_pending and len(encoded) == 132 and encoded[:4] in (b"QPR1", b"QPR2"):
         # The snapshot intent is durable, but the application is still being installed.
         return 0
-    assert (len(encoded), encoded[:4]) in ((92, b"QPC2"), (132, b"QPC3")), checkpoint
+    assert (len(encoded), encoded[:4]) in (
+        (92, b"QPC2"),
+        (92, b"QPC4"),
+        (132, b"QPC3"),
+        (132, b"QPC5"),
+    ), checkpoint
     return int.from_bytes(encoded[20:28], "little")
 
 
@@ -4182,12 +4187,18 @@ def assert_initial_placement(
             receipt_bytes, original_bytes = snapshot_receipt_bytes(
                 snapshot_dir / "quepaxa-compaction-snapshot.v1"
             )
+            journal_dir = selector.parent if generation[:4] == b"QWG1" else snapshot_dir
+            cursor_path = journal_dir / "quepaxa-applied.v1"
+            assert cursor_path.read_bytes()[:4] in (b"QPC4", b"QPC5"), cursor_path
+            journal_bytes = (journal_dir / "quepaxa-results.v2").stat().st_size
+            assert journal_bytes == quepaxa_applied_index(cursor_path) * 128
             print(
                 json.dumps(
                     {
                         "phase": "receipt_prefix",
                         "receipt_bytes": receipt_bytes,
-                        "unpacked_receipt_bytes": original_bytes,
+                        "legacy_receipt_bytes": original_bytes,
+                        "local_journal_bytes": journal_bytes,
                     }
                 ),
                 flush=True,
@@ -4282,13 +4293,13 @@ def assert_initial_placement(
             if f"group-{group}" in path.parts
         )
         cursor = checkpoint.read_bytes()
-        assert len(cursor) == 92 and cursor[:4] == b"QPC2", checkpoint
+        assert len(cursor) == 92 and cursor[:4] in (b"QPC2", b"QPC4"), checkpoint
         assert int.from_bytes(cursor[4:12], "little") == group, checkpoint
         application = int.from_bytes(cursor[12:20], "little")
         assert application != 0 and int.from_bytes(cursor[20:28], "little") > 0
         batch_path = "/db/v1/tables/placed/batch"
         streamed_counter = "streamed-receipts"
-        streamed_count = 264  # More than 64 KiB of 256-byte result records.
+        streamed_count = 264  # More than 64 KiB in the legacy 256-byte layout.
         streamed_receipts = []
 
         def catalog_snapshot():
@@ -4303,7 +4314,7 @@ def assert_initial_placement(
                 if f"group-{group}" in path.parts
                 and path.parent.name.endswith("-quepaxa-epoch-2")
             )
-            assert checkpoint.read_bytes()[:4] == b"QPC3", checkpoint
+            assert checkpoint.read_bytes()[:4] in (b"QPC3", b"QPC5"), checkpoint
             resident = checkpoint.parent / "quepaxa-compaction-snapshot.v1"
             assert resident.is_file(), resident
             wal_root = checkpoint.parent / "wal"

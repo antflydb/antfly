@@ -912,7 +912,7 @@ pub fn Replica(comptime voters: usize) type {
                     return error.WrongTableProjection;
                 try prior.checkpoint.seedSuccessor(self.genesis.dir, &self.log, input.context);
             };
-            self.results = .{ .table = options.apply, .native_first = if (binding.native_first) .{
+            self.results = .{ .table = options.apply, .compact_receipts = true, .native_first = if (binding.native_first) .{
                 .application = config.application,
                 .table_name = binding.table,
             } else null };

@@ -1110,8 +1110,8 @@ Use `--scheduled-mounted-compaction` to exercise automatic scheduling with
 an eight-slot threshold. The data voter defers while one peer is offline.
 It compacts under identified writes and strong reads after the peer returns,
 then builds a second generation after more applied writes. The scenario seeds
-264 separate commands so the local receipt journal spans multiple 64 KiB
-chunks. A cold majority checks that the selected snapshot packs that
+264 separate commands before compaction. A cold majority measures the
+selected snapshot's packed receipts against the equivalent full-frame
 prefix and verifies final counters, exact retry outcomes, and seeded
 documents.
 

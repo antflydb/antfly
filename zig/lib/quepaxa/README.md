@@ -223,8 +223,12 @@ the package. Later appends are outside the pinned cut. Native snapshots write on
 successful outcome and preserve each rejection tag and its effect flag.
 On recovery, the authenticated package and the retained committed log
 reconstruct the local result journal. Readers also accept earlier native
-snapshots containing full receipt frames. The local journal still retains
-one frame per outcome. The application snapshot package is capped at 1 GiB.
+snapshots containing full receipt frames. New hosted voters write 128-byte
+local frames with stable rejection IDs, full decision and prefix digests,
+and a checksum. A cursor records the journal format, and existing voter
+roots keep reading and writing their original 256-byte frames. Both
+formats retain one frame per outcome. The application snapshot package is
+capped at 1 GiB.
 For a subsequent WAL compaction on the same voter root, the selected
 generation can reuse the drained voter's result journal through a hard
 link. The new cursor is durable before the selector changes, and only the

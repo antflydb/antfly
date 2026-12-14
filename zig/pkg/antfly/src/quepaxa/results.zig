@@ -26,17 +26,71 @@ pub const Observation = struct {
 
 pub const SnapshotEncoding = enum { frames, outcomes };
 
+pub const JournalFormat = enum {
+    legacy,
+    compact,
+
+    fn size(self: JournalFormat) usize {
+        return switch (self) {
+            .legacy => @sizeOf(Results.Frame),
+            .compact => @sizeOf(Results.CompactFrame),
+        };
+    }
+};
+
+pub const TagCodec = struct {
+    encode: *const fn ([]const u8) ?u31,
+    decode: *const fn (u31) ?[]const u8,
+
+    /// IDs are independent of enum order and additions. Refuse collisions
+    /// during compilation rather than giving an existing ID a new meaning.
+    pub fn fromEnum(comptime Tags: type) TagCodec {
+        const Codec = struct {
+            fn id(name: []const u8) u31 {
+                return @truncate(std.hash.Crc32.hash(name));
+            }
+
+            fn encode(name: []const u8) ?u31 {
+                const tag = std.meta.stringToEnum(Tags, name) orelse return null;
+                return id(@tagName(tag));
+            }
+
+            fn decode(code: u31) ?[]const u8 {
+                inline for (@typeInfo(Tags).@"enum".field_names) |name| {
+                    if (id(name) == code) return name;
+                }
+                return null;
+            }
+        };
+        comptime {
+            @setEvalBranchQuota(200_000);
+            const names = @typeInfo(Tags).@"enum".field_names;
+            var ids: [names.len]u31 = undefined;
+            for (names, 0..) |name, i| {
+                const code = Codec.id(name);
+                if (code == 0) @compileError("QuePaxa rejection tag uses the success ID");
+                for (ids[0..i]) |previous| if (code == previous) @compileError("QuePaxa rejection tag ID collision");
+                ids[i] = code;
+            }
+        }
+        return .{ .encode = Codec.encode, .decode = Codec.decode };
+    }
+};
+
 pub const Observer = struct {
     ptr: *anyopaque,
     native_first_application: ?u64 = null,
     // Apply the composite state machine once. Infrastructure errors propagate.
     apply: *const fn (*anyopaque, raft.runtime.storage_iface.StateMachine, u64, raft.core.Entry) anyerror!Observation,
     rejection: *const fn ([]const u8) anyerror,
+    compact_tags: ?TagCodec = null,
 };
 
 pub const Results = struct {
     pub const filename = "quepaxa-results.v1";
+    const compact_filename = "quepaxa-results.v2";
     const Frame = [256]u8;
+    const CompactFrame = [128]u8;
     const tag_max = 224 - 93;
     // Old QOR1 writers zero this padding. Old readers validate its checksum
     // and recover the original rejection tag regardless of this evidence.
@@ -47,21 +101,26 @@ pub const Results = struct {
     group: u64,
     application: u64,
     base_index: u64 = 0,
+    format: JournalFormat = .legacy,
+
+    pub fn filenameFor(format: JournalFormat) []const u8 {
+        return if (format == .compact) compact_filename else filename;
+    }
 
     fn offset(self: Results, index: u64) !u64 {
         if (index <= self.base_index) return error.InvalidApplicationResult;
-        return std.math.mul(u64, index - self.base_index - 1, @sizeOf(Frame));
+        return std.math.mul(u64, index - self.base_index - 1, self.format.size());
     }
 
     fn endOffset(self: Results, index: u64) !u64 {
         if (index < self.base_index) return error.InvalidApplicationResult;
-        return std.math.mul(u64, index - self.base_index, @sizeOf(Frame));
+        return std.math.mul(u64, index - self.base_index, self.format.size());
     }
 
     pub fn recover(self: Results, log: anytype, index: u64, hash: [32]u8) !bool {
         const end = try self.endOffset(index);
         const length = try self.file.length(self.io);
-        if (length < end or length - end > @sizeOf(Frame)) return error.InvalidApplicationResultsLength;
+        if (length < end or length - end > self.format.size()) return error.InvalidApplicationResultsLength;
         if (index > self.base_index) {
             var frame: Frame = undefined;
             try self.read(index, &frame);
@@ -73,10 +132,9 @@ pub const Results = struct {
         // survived. A complete suffix must also match that exact history.
         const next = try std.math.add(u64, index, 1);
         const next_hash = try log.prefixHash(next);
-        if (length - end != @sizeOf(Frame)) return false;
+        if (length - end != self.format.size()) return false;
         var pending: Frame = undefined;
-        if (try self.file.readPositionalAll(self.io, &pending, end) != pending.len) return error.InvalidApplicationResultsLength;
-        if (!valid(&pending)) return false;
+        if (!try self.readAt(end, &pending)) return false;
         if (!self.matches(next, &pending) or !std.mem.eql(u8, pending[60..92], &next_hash)) return error.WrongApplicationHistory;
         return true;
     }
@@ -98,12 +156,42 @@ pub const Results = struct {
     }
 
     fn read(self: Results, index: u64, frame: *Frame) !void {
-        if (try self.file.readPositionalAll(self.io, frame, try self.offset(index)) != frame.len or
-            !valid(frame) or !self.matches(index, frame)) return error.InvalidApplicationResult;
+        if (!try self.readAt(try self.offset(index), frame) or !self.matches(index, frame)) return error.InvalidApplicationResult;
+    }
+
+    fn readAt(self: Results, position: u64, frame: *Frame) !bool {
+        switch (self.format) {
+            .legacy => return try self.file.readPositionalAll(self.io, frame, position) == frame.len and valid(frame),
+            .compact => {
+                var compact: CompactFrame = undefined;
+                if (try self.file.readPositionalAll(self.io, &compact, position) != compact.len) return false;
+                frame.* = decodeCompact(&compact, self.observer.compact_tags) catch |err| switch (err) {
+                    error.InvalidApplicationResult => return false,
+                    else => return err,
+                };
+                return true;
+            },
+        }
     }
 
     pub fn prefixBytes(self: Results, index: u64) !usize {
         return std.math.cast(usize, try self.endOffset(index)) orelse error.SnapshotTooLarge;
+    }
+
+    pub fn readLegacyPrefix(self: Results, a: std.mem.Allocator, index: u64, limit: usize) ![]u8 {
+        if (index <= self.base_index) return error.InvalidApplicationSnapshot;
+        const count = std.math.cast(usize, index - self.base_index) orelse return error.SnapshotTooLarge;
+        if (count > limit / @sizeOf(Frame)) return error.SnapshotTooLarge;
+        const bytes = try a.alloc(u8, count * @sizeOf(Frame));
+        errdefer a.free(bytes);
+        var buffer: [64 * 1024]u8 = undefined;
+        var file_reader = self.file.reader(self.io, &buffer);
+        var reader: JournalReader = .{ .reader = &file_reader.interface, .format = self.format, .tags = self.observer.compact_tags };
+        var remaining = bytes;
+        while (remaining.len != 0) : (remaining = remaining[@sizeOf(Frame)..]) {
+            remaining[0..@sizeOf(Frame)].* = reader.take() catch |err| return journalReadError(file_reader, err);
+        }
+        return bytes;
     }
 
     fn requireScope(self: Results, log: anytype) !void {
@@ -123,24 +211,19 @@ pub const Results = struct {
         len: usize,
         packed_len: usize,
         digest: [32]u8,
+        format: JournalFormat = .legacy,
+        tags: ?TagCodec = null,
 
         pub fn writePackedTo(self: SnapshotPrefix, writer: *std.Io.Writer) !void {
             var buffer: [64 * 1024]u8 = undefined;
             var hash = std.crypto.hash.Blake3.init(.{});
-            var position: usize = 0;
-            while (position < self.len) {
-                const chunk = buffer[0..@min(buffer.len, self.len - position)];
-                if (try self.file.readPositionalAll(self.io, chunk, position) != chunk.len)
-                    return error.InvalidApplicationResultsLength;
-                hash.update(chunk);
-                var frame_start: usize = 0;
-                while (frame_start < chunk.len) : (frame_start += @sizeOf(Frame)) {
-                    const frame = chunk[frame_start..][0..@sizeOf(Frame)];
-                    const len = frame[92];
-                    if (len > tag_max) return error.InvalidApplicationResult;
-                    try writePackedOutcome(writer, frame, len);
-                }
-                position += chunk.len;
+            var file_reader = self.file.reader(self.io, &buffer);
+            var reader: JournalReader = .{ .reader = &file_reader.interface, .format = self.format, .tags = self.tags };
+            var remaining = self.len / self.format.size();
+            while (remaining != 0) : (remaining -= 1) {
+                const frame = reader.take() catch |err| return journalReadError(file_reader, err);
+                hash.update(&frame);
+                try writePackedOutcome(writer, &frame, frame[92]);
             }
             var digest: [32]u8 = undefined;
             hash.final(&digest);
@@ -164,6 +247,8 @@ pub const Results = struct {
         application: u64,
         proof: PrefixProof,
         rejection: *const fn ([]const u8) anyerror,
+        format: JournalFormat = .legacy,
+        tags: ?TagCodec = null,
 
         pub fn deinit(self: PinnedPrefix) void {
             self.proof.deinit(self.alloc);
@@ -175,28 +260,26 @@ pub const Results = struct {
         /// verified terminal anchor binds every frame to the chosen history.
         pub fn validate(self: PinnedPrefix) !SnapshotPrefix {
             var buffer: [64 * 1024]u8 = undefined;
-            var reader = self.file.reader(self.io, &buffer);
+            var file_reader = self.file.reader(self.io, &buffer);
+            var reader: JournalReader = .{ .reader = &file_reader.interface, .format = self.format, .tags = self.tags };
             var digest = std.crypto.hash.Blake3.init(.{});
             var packed_len: usize = 0;
             var hash = self.proof.base.hash;
             var slot = self.proof.base.index;
             while (slot < self.proof.end.index) {
                 slot += 1;
-                const frame = reader.interface.takeArray(@sizeOf(Frame)) catch |err| switch (err) {
-                    error.EndOfStream => return error.InvalidApplicationResultsLength,
-                    error.ReadFailed => return reader.err orelse err,
-                };
-                if (!valid(frame) or !matchesScope(self.group, self.application, slot, frame)) return error.InvalidApplicationResult;
+                const frame = reader.take() catch |err| return journalReadError(file_reader, err);
+                if (!matchesScope(self.group, self.application, slot, &frame)) return error.InvalidApplicationResult;
                 hash = self.proof.extendAt(slot, hash, std.mem.readInt(u256, frame[28..60], .big));
                 if (!std.mem.eql(u8, &hash, frame[60..92])) return error.WrongApplicationHistory;
-                try requireKnownRejection(frame, self.rejection);
+                try requireKnownRejection(&frame, self.rejection);
                 packed_len += if (frame[92] == 0) 1 else @as(usize, frame[92]) + 2;
-                digest.update(frame);
+                digest.update(&frame);
             }
             if (!std.mem.eql(u8, &hash, &self.proof.end.hash)) return error.WrongApplicationHistory;
             var validated: [32]u8 = undefined;
             digest.final(&validated);
-            return .{ .io = self.io, .file = self.file, .len = self.len, .packed_len = packed_len, .digest = validated };
+            return .{ .io = self.io, .file = self.file, .len = self.len, .packed_len = packed_len, .digest = validated, .format = self.format, .tags = self.tags };
         }
     };
 
@@ -205,7 +288,7 @@ pub const Results = struct {
     pub fn pinSnapshotPrefix(self: Results, a: std.mem.Allocator, dir: std.Io.Dir, log: anytype, index: u64) !PinnedPrefix {
         try self.requireScope(log);
         const len = try self.prefixBytes(index);
-        const file = try dir.openFile(self.io, filename, .{ .follow_symlinks = false });
+        const file = try dir.openFile(self.io, filenameFor(self.format), .{ .follow_symlinks = false });
         errdefer file.close(self.io);
         return .{
             .alloc = a,
@@ -216,6 +299,33 @@ pub const Results = struct {
             .application = self.application,
             .proof = try log.pinPrefixProof(a, index),
             .rejection = self.observer.rejection,
+            .format = self.format,
+            .tags = self.observer.compact_tags,
+        };
+    }
+
+    const JournalReader = struct {
+        reader: *std.Io.Reader,
+        format: JournalFormat,
+        tags: ?TagCodec,
+
+        fn take(self: *JournalReader) !Frame {
+            return switch (self.format) {
+                .legacy => blk: {
+                    const frame = try self.reader.takeArray(@sizeOf(Frame));
+                    if (!valid(frame)) return error.InvalidApplicationResult;
+                    break :blk frame.*;
+                },
+                .compact => decodeCompact(try self.reader.takeArray(@sizeOf(CompactFrame)), self.tags),
+            };
+        }
+    };
+
+    fn journalReadError(reader: std.Io.File.Reader, err: anyerror) anyerror {
+        return switch (err) {
+            error.EndOfStream => error.InvalidApplicationResultsLength,
+            error.ReadFailed => reader.err orelse err,
+            else => err,
         };
     }
 
@@ -251,21 +361,44 @@ pub const Results = struct {
     /// The pending snapshot claim fences concurrent access to this journal.
     /// Rebuild the original frames from the independently verified log.
     pub fn installSnapshotPrefix(self: Results, log: anytype, index: u64, bytes: []const u8, encoding: SnapshotEncoding) !void {
-        switch (encoding) {
-            .frames => try self.file.writePositionalAll(self.io, bytes, 0),
-            .outcomes => {
-                var reader = std.Io.Reader.fixed(bytes);
-                var buffer: [64 * 1024]u8 = undefined;
-                var writer = self.file.writer(self.io, &buffer);
-                unpackSnapshot(log, index, bytes.len, &reader, self.observer.rejection, &writer.interface) catch |err| return writer.err orelse err;
-                writer.interface.flush() catch |err| return writer.err orelse err;
-            },
+        if (encoding == .frames and self.format == .legacy) {
+            try self.file.writePositionalAll(self.io, bytes, 0);
+        } else {
+            var reader = std.Io.Reader.fixed(bytes);
+            var buffer: [64 * 1024]u8 = undefined;
+            var writer = self.file.writer(self.io, &buffer);
+            const target: JournalWriter = .{ .writer = &writer.interface, .format = self.format, .tags = self.observer.compact_tags };
+            switch (encoding) {
+                .frames => {
+                    var source: JournalReader = .{ .reader = &reader, .format = .legacy, .tags = null };
+                    var slot = self.base_index;
+                    while (slot < index) : (slot += 1) {
+                        const frame = try source.take();
+                        target.write(&frame) catch |err| return writer.err orelse err;
+                    }
+                },
+                .outcomes => unpackSnapshot(log, index, bytes.len, &reader, self.observer.rejection, target) catch |err| return writer.err orelse err,
+            }
+            writer.interface.flush() catch |err| return writer.err orelse err;
         }
         try self.file.setLength(self.io, try self.endOffset(index));
         try self.file.sync(self.io);
     }
 
-    fn unpackSnapshot(log: anytype, index: u64, len: usize, reader: *std.Io.Reader, rejection: *const fn ([]const u8) anyerror, writer: ?*std.Io.Writer) !void {
+    const JournalWriter = struct {
+        writer: *std.Io.Writer,
+        format: JournalFormat,
+        tags: ?TagCodec,
+
+        fn write(self: JournalWriter, frame: *const Frame) !void {
+            switch (self.format) {
+                .legacy => try self.writer.writeAll(frame),
+                .compact => try self.writer.writeAll(&try encodeCompact(frame, self.tags)),
+            }
+        }
+    };
+
+    fn unpackSnapshot(log: anytype, index: u64, len: usize, reader: *std.Io.Reader, rejection: *const fn ([]const u8) anyerror, writer: ?JournalWriter) !void {
         const base = if (log.config.snapshot_base) |anchor| anchor.index else 0;
         if (index < base or index - base > len) return error.InvalidApplicationResultsLength;
         var hash = try log.prefixHash(base);
@@ -294,7 +427,7 @@ pub const Results = struct {
             const committed = try log.extendCommittedPrefix(slot, hash);
             if (writer) |out| {
                 const frame = try encodeFrame(log.config.group, log.config.application, slot, committed.value, committed.hash, observation);
-                try out.writeAll(&frame);
+                try out.write(&frame);
             }
             hash = committed.hash;
         }
@@ -350,8 +483,7 @@ pub const Results = struct {
     // case the previous writer stopped between its write and file fsync.
     pub fn recoverRecord(self: Results, index: u64, value: u256, hash: [32]u8) !bool {
         var frame: Frame = undefined;
-        const n = try self.file.readPositionalAll(self.io, &frame, try self.offset(index));
-        if (n != frame.len or !valid(&frame)) return false;
+        if (!try self.readAt(try self.offset(index), &frame)) return false;
         if (!self.matches(index, &frame) or std.mem.readInt(u256, frame[28..60], .big) != value or
             !std.mem.eql(u8, frame[60..92], &hash)) return error.WrongApplicationHistory;
         try self.file.sync(self.io);
@@ -359,6 +491,12 @@ pub const Results = struct {
     }
 
     fn encodeFrame(group: u64, application: u64, index: u64, value: u256, hash: [32]u8, result: Observation) !Frame {
+        var frame = try buildFrame(group, application, index, value, hash, result);
+        std.crypto.hash.Blake3.hash(frame[0..224], frame[224..], .{});
+        return frame;
+    }
+
+    fn buildFrame(group: u64, application: u64, index: u64, value: u256, hash: [32]u8, result: Observation) !Frame {
         var frame: Frame = @splat(0);
         frame[0..4].* = "QOR1".*;
         std.mem.writeInt(u64, frame[4..12], group, .little);
@@ -372,13 +510,59 @@ pub const Results = struct {
             @memcpy(frame[93..][0..tag.len], tag);
             if (result.primary_effect_absent and tag.len < tag_max) frame[primary_effect_absent_offset] = 1;
         }
-        std.crypto.hash.Blake3.hash(frame[0..224], frame[224..], .{});
         return frame;
     }
 
+    // Preserve the original scope, decision, prefix, and full checksum.
+    // A stable tag ID and effect flag replace the legacy padded tag area.
+    fn encodeCompact(frame: *const Frame, tags: ?TagCodec) !CompactFrame {
+        var compact: CompactFrame = undefined;
+        compact[0..4].* = "QOR2".*;
+        compact[4..92].* = frame[4..92].*;
+        const n = frame[92];
+        const id: u31 = if (n == 0) 0 else blk: {
+            const codec = tags orelse return error.UnsupportedApplicationResult;
+            break :blk codec.encode(frame[93..][0..n]) orelse return error.UnsupportedApplicationResult;
+        };
+        const absent = n != 0 and n < tag_max and frame[primary_effect_absent_offset] == 1;
+        std.mem.writeInt(u32, compact[92..96], @as(u32, id) | (@as(u32, @intFromBool(absent)) << 31), .little);
+        std.crypto.hash.Blake3.hash(compact[0..96], compact[96..128], .{});
+        return compact;
+    }
+
+    fn decodeCompact(compact: *const CompactFrame, tags: ?TagCodec) !Frame {
+        var sum: [32]u8 = undefined;
+        std.crypto.hash.Blake3.hash(compact[0..96], &sum, .{});
+        if (!std.mem.eql(u8, &sum, compact[96..]) or !std.mem.eql(u8, compact[0..4], "QOR2")) return error.InvalidApplicationResult;
+        const code = std.mem.readInt(u32, compact[92..96], .little);
+        const id: u31 = @truncate(code);
+        const observation: Observation = if (code == 0) .{} else blk: {
+            if (id == 0) return error.InvalidApplicationResult;
+            const codec = tags orelse return error.UnsupportedApplicationResult;
+            break :blk .{ .rejection = codec.decode(id) orelse return error.UnsupportedApplicationResult, .primary_effect_absent = code >> 31 == 1 };
+        };
+        return encodeFrame(
+            std.mem.readInt(u64, compact[4..12], .little),
+            std.mem.readInt(u64, compact[12..20], .little),
+            std.mem.readInt(u64, compact[20..28], .little),
+            std.mem.readInt(u256, compact[28..60], .big),
+            compact[60..92].*,
+            observation,
+        );
+    }
+
     pub fn append(self: Results, index: u64, value: u256, hash: [32]u8, result: Observation) !void {
-        const frame = try encodeFrame(self.group, self.application, index, value, hash, result);
-        try self.file.writePositionalAll(self.io, &frame, try self.offset(index));
+        const position = try self.offset(index);
+        switch (self.format) {
+            .legacy => {
+                const frame = try encodeFrame(self.group, self.application, index, value, hash, result);
+                try self.file.writePositionalAll(self.io, &frame, position);
+            },
+            .compact => {
+                const frame = try buildFrame(self.group, self.application, index, value, hash, result);
+                try self.file.writePositionalAll(self.io, &try encodeCompact(&frame, self.observer.compact_tags), position);
+            },
+        }
         try self.file.sync(self.io);
     }
 };
@@ -446,7 +630,7 @@ test "packed receipt snapshots reconstruct original success and rejection outcom
     var packed_reader = std.Io.Reader.fixed(encoded);
     var restored: [original.len]u8 = undefined;
     var writer = std.Io.Writer.fixed(&restored);
-    try Results.unpackSnapshot(log, 7, encoded.len, &packed_reader, Log.rejection, &writer);
+    try Results.unpackSnapshot(log, 7, encoded.len, &packed_reader, Log.rejection, .{ .writer = &writer, .format = .legacy, .tags = null });
     try std.testing.expectEqualSlices(u8, &original, writer.buffered());
 
     var short = std.Io.Reader.fixed(encoded[0 .. encoded.len - 1]);
@@ -459,4 +643,38 @@ test "packed receipt snapshots reconstruct original success and rejection outcom
     try file.writePositionalAll(io, &changed, 0);
     var changed_writer: std.Io.Writer.Discarding = .init(&.{});
     try std.testing.expectError(error.InvalidApplicationResult, prefix.writePackedTo(&changed_writer.writer));
+
+    const tags = TagCodec.fromEnum(enum { Conflict });
+    const compact_file = try dir.dir.createFile(io, "compact", .{ .read = true });
+    defer compact_file.close(io);
+    var compact_buffer: [128]u8 = undefined;
+    var compact_file_writer = compact_file.writer(io, &compact_buffer);
+    const compact_writer: Results.JournalWriter = .{ .writer = &compact_file_writer.interface, .format = .compact, .tags = tags };
+    for (0..3) |i| try compact_writer.write(original[i * 256 ..][0..256]);
+    try compact_file_writer.interface.flush();
+    try std.testing.expectEqual(384, try compact_file.length(io));
+    const ObserverStub = struct {
+        fn apply(_: *anyopaque, _: raft.runtime.storage_iface.StateMachine, _: u64, _: raft.core.Entry) anyerror!Observation {
+            unreachable;
+        }
+    };
+    var context: u8 = 0;
+    const compact_results: Results = .{
+        .io = io,
+        .file = compact_file,
+        .observer = .{ .ptr = &context, .apply = ObserverStub.apply, .rejection = Log.rejection, .compact_tags = tags },
+        .group = 7,
+        .application = 8,
+        .base_index = 4,
+        .format = .compact,
+    };
+    try std.testing.expect((try compact_results.outcome(7, 14, try log.prefixHash(7))).primary_effect_absent);
+    try std.testing.expectError(error.WrongApplicationResult, compact_results.outcome(7, 13, try log.prefixHash(7)));
+    try std.testing.expectError(error.WrongApplicationHistory, compact_results.outcome(7, 14, try log.prefixHash(6)));
+    try std.testing.expect(try compact_results.recover(log, 6, try log.prefixHash(6)));
+    try std.testing.expect(try compact_results.recoverRecord(7, 14, try log.prefixHash(7)));
+    try std.testing.expect(!(try compact_results.recover(log, 7, try log.prefixHash(7))));
+    const allocator_bytes = try compact_results.readLegacyPrefix(std.testing.allocator, 7, original.len);
+    defer std.testing.allocator.free(allocator_bytes);
+    try std.testing.expectEqualSlices(u8, &original, allocator_bytes);
 }

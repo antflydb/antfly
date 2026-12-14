@@ -2087,6 +2087,11 @@ test "QuePaxa HTTP application checkpoint verifies the recovered history and fen
 }
 
 test "QuePaxa HTTP typed outcome recovers an unpublished result and refuses damaged published receipts" {
+    try exerciseTypedOutcome(false);
+    try exerciseTypedOutcome(true);
+}
+
+fn exerciseTypedOutcome(compact: bool) !void {
     const raft = @import("raft_engine");
     const Cursor = antfly.quepaxa.CheckpointedApply;
     const Watch = struct {
@@ -2107,7 +2112,8 @@ test "QuePaxa HTTP typed outcome recovers an unpublished result and refuses dama
         }
     };
     var watch: Watch = .{};
-    const observer: Cursor.Observer = .{ .ptr = &watch, .apply = Watch.apply, .rejection = Watch.rejection };
+    const tags = Cursor.TagCodec.fromEnum(enum { conflict });
+    var observer: Cursor.Observer = .{ .ptr = &watch, .apply = Watch.apply, .rejection = Watch.rejection, .compact_tags = if (compact) tags else null };
     var cluster: Cluster = undefined;
     try cluster.initWithApplication(group_id, 48);
     defer cluster.deinit();
@@ -2118,7 +2124,7 @@ test "QuePaxa HTTP typed outcome recovers an unpublished result and refuses dama
     const io = std.testing.io;
     const dir = cluster.dir.dir;
     const cp = "quepaxa-applied.v1";
-    const journal = "quepaxa-results.v1";
+    const journal = if (compact) "quepaxa-results.v2" else "quepaxa-results.v1";
     {
         var sink = try Cursor.openWithResults(io, dir, p.log, dst, .create, observer);
         defer sink.deinit();
@@ -2131,6 +2137,9 @@ test "QuePaxa HTTP typed outcome recovers an unpublished result and refuses dama
         try dir.deleteDir(io, cp);
         try dir.rename("previous", dir, cp, io);
     }
+    // The replacement binary can write compact receipts on fresh roots and
+    // still reopen voters whose checkpoints select the original journal.
+    observer.compact_tags = tags;
     try std.testing.expectError(error.InvalidApplicationCheckpoint, Cursor.open(io, dir, p.log, dst, .recover));
     {
         var sink = try Cursor.openWithResults(io, dir, p.log, dst, .recover, observer);
@@ -2161,6 +2170,7 @@ test "QuePaxa HTTP typed outcome recovers an unpublished result and refuses dama
     const file = try dir.openFile(io, journal, .{ .mode = .read_write });
     defer file.close(io);
     const end = try file.length(io);
+    try std.testing.expectEqual(@as(u64, if (compact) 256 else 512), end);
     try file.writePositionalAll(io, "torn unpublished tail", end);
     try std.testing.expectError(error.AppliedIndexAheadOfLog, Cursor.openWithResults(io, dir, p.log, dst, .recover, observer));
     try std.testing.expectEqual(@as(u64, 3), try p.submit(3, "later", rng.random(), 32));

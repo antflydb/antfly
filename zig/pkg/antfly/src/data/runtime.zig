@@ -2675,6 +2675,7 @@ pub const RaftTableApplyStateMachine = struct {
     /// drains, then deinitialize it before closing the table delegate.
     pub const QuePaxaResults = struct {
         table: *RaftTableApplyStateMachine,
+        compact_receipts: bool = false,
         native_first: ?NativeFirst = null,
         pending: ?ApplyOutcomeToken = null,
         term: u64 = 0,
@@ -2700,6 +2701,7 @@ pub const RaftTableApplyStateMachine = struct {
                 .native_first_application = if (self.native_first) |profile| profile.application else null,
                 .apply = observe,
                 .rejection = rejection,
+                .compact_tags = if (self.compact_receipts) @import("../quepaxa/results.zig").TagCodec.fromEnum(ExpectedApplyFailure) else null,
             };
         }
 

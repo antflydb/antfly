@@ -2850,7 +2850,11 @@ const QuePaxaWorkHandoff = struct {
         donor.host.publish(group, .{ .three = donor.replica }, null);
         const stage = prepared.?;
         prepared = null;
-        const old_receipts = try lagging.replica.checkpoint.results.?.file.stat(io);
+        const results = lagging.replica.checkpoint.results.?;
+        try std.testing.expectEqual(.compact, results.format);
+        const old_receipts = try results.file.stat(io);
+        try std.testing.expectEqual(recompaction_cut * 128, old_receipts.size);
+        const receipt_name = @import("quepaxa/results.zig").Results.filenameFor(results.format);
         try lagging.host.publishMountedCompaction(stage, reopened_options.authority);
         const compacted = (try voter_wal.Generation.read(io, replica_dir)) orelse return error.MissingVoterWalGeneration;
         try std.testing.expect(compacted.checkpoint == .copied);
@@ -2858,7 +2862,7 @@ const QuePaxaWorkHandoff = struct {
         try std.testing.expectEqual(staged_cut, compacted.cut.index);
         const compacted_dir = try compacted.openDir(io, replica_dir);
         defer compacted_dir.close(io);
-        const new_receipts = try compacted_dir.statFile(io, @import("quepaxa/results.zig").Results.filename, .{});
+        const new_receipts = try compacted_dir.statFile(io, receipt_name, .{});
         try std.testing.expectEqual(old_receipts.inode, new_receipts.inode);
         {
             // Reopen must authenticate the full file even though local
