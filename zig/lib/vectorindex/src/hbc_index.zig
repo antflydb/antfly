@@ -9733,6 +9733,60 @@ fn saveReusedSplitChild(self: anytype, txn: anytype, node: *types.Node, parent: 
     try saveNodeSplitRange(self, txn, node, isNotFoundGeneric);
 }
 
+// Diagnostic only. Matching quantized rows are proxy locations for
+// partitioning. Never use them to infer exact payload identity or visibility.
+fn splitRouteExperiment(self: anytype, txn: anytype, options: hbc_runtime.BatchInsertOptions, ids: []const u64, matrix: []f32, codes: *const proto.RaBitQuantizedVectorSet, mode: anytype) !void {
+    var arena = std.heap.ArenaAllocator.init(self.alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const batch = options.batch_vectors orelse return error.InvalidSplitDiagnostic;
+    const dims = self.config.dims;
+    const representatives = try a.alloc(usize, ids.len);
+    const sources = try a.alloc(usize, ids.len);
+    var groups: std.StringHashMapUnmanaged(usize) = .empty;
+    var n: usize = 0;
+    var prefix: usize = 0;
+    for (ids, 0..) |id, i| {
+        const key = codes.exCode(i);
+        const entry = try groups.getOrPut(a, key);
+        if (!entry.found_existing) {
+            entry.value_ptr.* = n;
+            sources[n] = i;
+            n += 1;
+        }
+        const group = entry.value_ptr.*;
+        representatives[i] = group;
+        if (batch.get(id) != null) {
+            sources[group] = i;
+        } else prefix += 1;
+    }
+    var reads: usize = 0;
+    if (mode == .batch_route) {
+        for (representatives, 0..) |g, i| {
+            const j = sources[g];
+            if (i != j and batch.get(ids[j]) != null and batch.get(ids[i]) == null)
+                @memcpy(matrix[i * dims ..][0..dims], matrix[j * dims ..][0..dims]);
+        }
+    } else if (mode == .all_groups or (ids.len - n) * 4 >= ids.len) {
+        if (mode == .guard_route) {
+            try loadTransformedVectorIdsIntoMatrix(self, txn, ids, matrix, options);
+            reads = prefix;
+        } else {
+            const selected = try a.alloc(u64, n);
+            for (selected, sources[0..n]) |*id, j| {
+                id.* = ids[j];
+                if (batch.get(id.*) == null) reads += 1;
+            }
+            const rows = try a.alloc(f32, n * dims);
+            try loadTransformedVectorIdsIntoMatrix(self, txn, selected, rows, options);
+            for (representatives, 0..) |g, i| {
+                if (batch.get(ids[i]) == null) @memcpy(matrix[i * dims ..][0..dims], rows[g * dims ..][0..dims]);
+            }
+        }
+    }
+    std.debug.print("split_route_budget members={} groups={} prefix={} requested={}\nsplit_diagnostic {s}\n", .{ ids.len, n, prefix, reads, @tagName(mode) });
+}
+
 pub fn splitLeafWithOptions(
     self: anytype,
     txn: anytype,
@@ -9779,6 +9833,10 @@ pub fn splitLeafWithOptions(
     // Test-only controls isolate the matrix used to choose members from
     // the payload and radius published for each child. Both pay exact I/O.
     const diagnostic = if (builtin.is_test and can_reuse) try self.splitDiagnosticMode() else .normal;
+    if (builtin.is_test and can_reuse and reused != null) switch (diagnostic) {
+        .batch_route, .guard_route, .representative_route, .all_groups => try splitRouteExperiment(self, txn, options, leaf.members, vec_data, &reused.?.rabit, diagnostic),
+        else => {},
+    };
     if (builtin.is_test and can_reuse and reused != null and diagnostic == .exact_route) {
         try loadTransformedVectorIdsIntoMatrix(self, txn, leaf.members, vec_data, options);
         std.debug.print("split_diagnostic exact_route\n", .{});
