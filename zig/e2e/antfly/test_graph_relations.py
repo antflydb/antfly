@@ -18,7 +18,6 @@
 import time
 
 import pytest
-
 from conftest import ready_index_status
 from helpers import wait_until
 
@@ -119,6 +118,13 @@ def test_incoming_direct_edges_keep_target_table(stateful_api, num_shards):
         retry_not_found=True,
     )
     key = "person/ada"
+    invalid = {"target": key, "target_tabl": people}
+    rejected = stateful_api._request(
+        "POST",
+        f"/tables/{tasks}/batch",
+        {"inserts": {"bad": {"_edges": {"links": {"assigned": [invalid]}}}}},
+    )
+    assert rejected.status_code == 400, rejected.text
     stateful_api.batch_write(people, inserts={key: {"name": "Ada"}})
     edges = {
         "local": {"target": key},

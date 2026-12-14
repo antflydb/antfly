@@ -4307,6 +4307,8 @@ pub const DocumentArtifactManifest = struct {
     /// Human-readable last extraction or materialization error summary, when available.
     last_error_message: OpenApiOptionalNullable([]const u8) = .absent,
     reprocess: ?DocumentArtifactReprocessStatus = null,
+    /// Document-scoped resolver output when fetched by the configured resolution_artifact name. Reprocessing this alias refreshes its source artifact.
+    resolution: ?std.json.Value = null,
     /// Opaque JSON manifest for the artifact units and provenance. Present only for raw detail responses. Newly produced document-extraction generations include the declared execution policy under execution, including on failed generations; it is not a measured provider budget. Older manifests may omit it.
     manifest_json: ?[]const u8 = null,
     /// Optional opaque JSON state for incremental processing. Present only for raw detail responses.
@@ -4342,6 +4344,7 @@ pub const DocumentArtifactManifest = struct {
         .{ "last_error_code", "last_error_code", false },
         .{ "last_error_message", "last_error_message", false },
         .{ "reprocess", "reprocess", true },
+        .{ "resolution", "resolution", true },
         .{ "manifest_json", "manifest_json", true },
         .{ "state_json", "state_json", false },
     };
@@ -4451,6 +4454,10 @@ pub const DocumentArtifactManifest = struct {
         }
         if (self.reprocess) |value| {
             try jw.objectField("reprocess");
+            try jw.write(value);
+        }
+        if (self.resolution) |value| {
+            try jw.objectField("resolution");
             try jw.write(value);
         }
         if (self.manifest_json) |value| {

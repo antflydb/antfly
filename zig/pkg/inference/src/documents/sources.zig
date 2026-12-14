@@ -160,6 +160,10 @@ pub const Source = struct {
     max_regions: usize = (c.Limits{}).max_regions,
     parsed: union(enum) { html: void, pdf: pdf.reader.Reader, image: void, audio: void, slides: struct { archive: ooxml.Archive, slides: []const Slide, size: ?drawingml.Size, inheritance: slide_parts.Cache } },
     pub fn init(a: A, input: Input, bytes: []const u8, limits: c.Limits, control: c.Control) !Source {
+        return initReporting(a, input, bytes, limits, control, null);
+    }
+
+    pub fn initReporting(a: A, input: Input, bytes: []const u8, limits: c.Limits, control: c.Control, total: ?*?usize) !Source {
         try control.check();
         if (input.id.len == 0 or input.id.len > 256 or bytes.len > limits.max_source_bytes) return error.InvalidDocumentSource;
         const essence = @import("antfly_readers").mediaTypeEssence(input.media_type) catch return error.InvalidDocumentSource;
@@ -281,6 +285,7 @@ pub const Source = struct {
         result.page_selection = selection;
         result.max_regions = limits.max_regions;
         const count = try result.pageCount();
+        if (total) |out| out.* = count;
         if (count > max_source_pages) return error.DocumentPageLimitExceeded;
         if (selection) |pages| {
             if (pages[pages.len - 1] > count) return error.InvalidDocumentSelection;

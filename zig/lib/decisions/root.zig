@@ -352,7 +352,8 @@ pub fn parseValue(a: A, value: V) !Request {
         _ = try scoring.Options.parse(options);
     }
     const questions = root.get("questions") orelse return error.InvalidDecideRequest;
-    if (questions != .array or questions.array.items.len == 0 or questions.array.items.len > 64) return error.DecideRequestLimitExceeded;
+    if (questions != .array or questions.array.items.len == 0) return error.InvalidDecideRequest;
+    if (questions.array.items.len > 64) return error.DecideRequestLimitExceeded;
     const policies = try a.alloc(Policy, questions.array.items.len);
     var lowered = std.json.ObjectMap{};
     for (questions.array.items, policies) |raw, *policy| {
@@ -376,7 +377,8 @@ pub fn parseValue(a: A, value: V) !Request {
             .choice, .multi_choice => {
                 if (fields.contains("levels")) return error.InvalidDecideRequest;
                 const choices = fields.get("choices") orelse return error.InvalidDecideRequest;
-                if (choices != .array or choices.array.items.len < 2 or choices.array.items.len > 64) return error.DecideRequestLimitExceeded;
+                if (choices != .array or choices.array.items.len < 2) return error.InvalidDecideRequest;
+                if (choices.array.items.len > 64) return error.DecideRequestLimitExceeded;
                 var criteria = std.json.ObjectMap{};
                 for (choices.array.items) |choice| {
                     const option = try object(choice);
@@ -407,7 +409,8 @@ pub fn parseValue(a: A, value: V) !Request {
             .score => {
                 if (fields.contains("choices") or fields.contains("similarity_thresholds") or policy.embedding_configured) return error.InvalidDecideRequest;
                 const levels = fields.get("levels") orelse return error.InvalidDecideRequest;
-                if (levels != .array or levels.array.items.len < 2 or levels.array.items.len > 64) return error.DecideRequestLimitExceeded;
+                if (levels != .array or levels.array.items.len < 2) return error.InvalidDecideRequest;
+                if (levels.array.items.len > 64) return error.DecideRequestLimitExceeded;
                 var descriptions: std.array_list.Managed(V) = .init(a);
                 const labels = try a.alloc([]const u8, levels.array.items.len);
                 for (levels.array.items, labels, 0..) |level, *label, i| {

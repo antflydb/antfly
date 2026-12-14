@@ -16046,6 +16046,14 @@ pub const DB = struct {
         if (comptime storage_engine.enabled) try output.merge(storage_engine.pipelineMetricsSnapshot());
     }
 
+    fn resolutionSourceAlloc(self: *DB, alloc: Allocator, name: []const u8) !?[]u8 {
+        self.core.index_manager.catalog_mutex.lockShared();
+        defer self.core.index_manager.catalog_mutex.unlockShared();
+        if (self.core.index_manager.getEnrichment(.asset, name) != null) return null;
+        const cfg = resolution_runtime_mod.resolverForResolutionArtifact(self.core.index_manager.resolvers.items, name) orelse return null;
+        return try alloc.dupe(u8, cfg.source_artifact);
+    }
+
     pub fn getDocumentArtifactManifest(
         self: *DB,
         alloc: Allocator,
@@ -16071,6 +16079,35 @@ pub const DB = struct {
             defer self.core.index_manager.catalog_mutex.unlockShared();
             break :blk self.core.index_manager.getEnrichment(.asset, artifact_name) != null;
         };
+        if (stored_manifest == null and !configured_asset) {
+            if (try self.resolutionSourceAlloc(alloc, artifact_name)) |source| {
+                defer alloc.free(source);
+                const key = try internal_keys.resolutionArtifactKeyAlloc(alloc, doc_key, artifact_name);
+                defer alloc.free(key);
+                const raw = (try self.core.getStoreValue(alloc, key)) orelse return null;
+                defer alloc.free(raw);
+                // Only project public mention fields. The aggregate may also
+                // contain private work caches and physical storage references.
+                const Record = struct {
+                    config_generation: u64,
+                    skipped_mentions: usize = 0,
+                    entities: []const struct {
+                        local_id: []const u8,
+                        decision: []const u8,
+                        confidence: f64,
+                        doc_ref: struct { table: []const u8, key: []const u8 },
+                    },
+                };
+                const record = try std.json.parseFromSlice(Record, alloc, raw, .{ .ignore_unknown_fields = true });
+                defer record.deinit();
+                var value = try producedAssetManifestAlloc(alloc, doc_key, artifact_name, try std.json.Stringify.valueAlloc(alloc, record.value, .{}), null, "");
+                errdefer value.deinit(alloc);
+                value.generation = record.value.config_generation;
+                value.content_type = try alloc.dupe(u8, "application/vnd.antfly.resolution+json");
+                try row_policy_lease.checkAt(@intCast(@divFloor(platform_time.realtimeNs(), std.time.ns_per_s)));
+                return value;
+            }
+        }
         if (stored_manifest == null and !configured_asset and self.core.index_manager.denseIndex(artifact_name) != null) {
             // Mutation admission precedes apply ownership throughout native
             // publication. Never wait for capture while retaining apply.
@@ -16454,11 +16491,14 @@ pub const DB = struct {
         self: *DB,
         alloc: Allocator,
         doc_key: []const u8,
-        artifact_name: []const u8,
+        requested_name: []const u8,
         wait_for_completion: bool,
         only_incomplete: bool,
         sequence_out: ?*u64,
     ) !bool {
+        const source_alias = try self.resolutionSourceAlloc(alloc, requested_name);
+        defer if (source_alias) |source| alloc.free(source);
+        const artifact_name = source_alias orelse requested_name;
         var cfg = (try self.getEnrichment(alloc, .asset, artifact_name)) orelse {
             if (only_incomplete) return error.InvalidArgument;
             return self.reprocessEmbeddingArtifactIssue(alloc, .{
@@ -25586,11 +25626,11 @@ pub const DB = struct {
     pub fn reprocessDocumentArtifactRange(
         self: *DB,
         alloc: Allocator,
-        artifact_name: []const u8,
+        requested_name: []const u8,
         req: types.DocumentArtifactTableReprocessRequest,
     ) !types.DocumentArtifactTableReprocessResult {
-        if (comptime storage_engine.enabled) return storage_engine.call("reprocessDocumentArtifactRange", .{ self, alloc, artifact_name, req });
-        if (@import("../../privacy/document.zig").isArtifactName(artifact_name) and try self.maintenanceRequiresOrderedApply()) {
+        if (comptime storage_engine.enabled) return storage_engine.call("reprocessDocumentArtifactRange", .{ self, alloc, requested_name, req });
+        if (@import("../../privacy/document.zig").isArtifactName(requested_name) and try self.maintenanceRequiresOrderedApply()) {
             var catalog = try self.artifactInventoryCommand(alloc);
             defer catalog.catalogs.deinit(alloc);
             const active = blk: {
@@ -25611,6 +25651,9 @@ pub const DB = struct {
                 return error.ArtifactPublicationPending;
             }
         }
+        const source_alias = try self.resolutionSourceAlloc(alloc, requested_name);
+        defer if (source_alias) |source| alloc.free(source);
+        const artifact_name = source_alias orelse requested_name;
         var cfg = (try self.getEnrichment(alloc, .asset, artifact_name)) orelse
             (try self.getEnrichment(alloc, .embedding, artifact_name)) orelse return error.NotFound;
         defer cfg.deinit(alloc);

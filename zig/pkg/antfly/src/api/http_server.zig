@@ -29065,9 +29065,11 @@ pub const ApiHttpServer = struct {
             break :blk try a.dupe(u8, &std.fmt.bytesToHex(mac, .lower));
         } else "";
         var publication: MemoryPublicationAuthority = .{ .server = self, .alloc = a, .executor = executor, .signature = signature, .payload = grant_payload, .logical = logical, .table = table, .identity = &identity, .request = &request, .required = required };
+        var assertion_index: ?usize = null;
         var rejection: ?module.memory.Rejection = null;
         const context: module.memory.Context = .{
             .rejection = &rejection,
+            .assertion_index = &assertion_index,
             .branch = input.branch,
             .table_id = table_id orelse 0,
             .grant_ptr = &publication,
@@ -29149,6 +29151,10 @@ pub const ApiHttpServer = struct {
         }
         try self.checkMemoryTableAccess(a, request, table, module.memory.mutates(input.action));
         const result = service.execute(self.alloc, input.action, input.id, try @import("antfly-json").stringifyValueAlloc(a, input.body), input.idempotency_key) catch |err| {
+            if (input.action == .assertions or input.action == .observe) {
+                if (try module.assertionFailure(a, input.body, err, assertion_index)) |detail|
+                    return contextual_operations.jsonWithStatus(module.status(err), try std.json.Stringify.valueAlloc(self.alloc, detail, .{ .emit_null_optional_fields = false }), false);
+            }
             if (err == error.MemorySecretDetected) if (rejection) |detail| {
                 return contextual_operations.jsonWithStatus(400, try std.json.Stringify.valueAlloc(self.alloc, .{
                     .code = @errorName(err),

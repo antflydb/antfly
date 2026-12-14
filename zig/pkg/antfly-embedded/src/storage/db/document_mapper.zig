@@ -2628,6 +2628,11 @@ fn extractWriteFromParsedPrepared(
                 for (edges_value.array.items) |edge_item| {
                     if (edge_item != .object) return error.InvalidGraphEdges;
 
+                    for (edge_item.object.keys()) |field| {
+                        for ([_][]const u8{ "target", "target_table", "edge_id", "weight", "metadata" }) |allowed| {
+                            if (std.mem.eql(u8, field, allowed)) break;
+                        } else return error.InvalidGraphEdges;
+                    }
                     const target_value = edge_item.object.get("target") orelse return error.InvalidGraphEdges;
                     var target_table = edge_item.object.get("target_table");
                     const target = switch (target_value) {
