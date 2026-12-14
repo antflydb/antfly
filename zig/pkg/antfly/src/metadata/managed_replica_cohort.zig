@@ -326,12 +326,14 @@ pub fn durableDigest(bytes: []const u8) [32]u8 {
     return result;
 }
 
+pub const all_groups_prefix = "\x00\x00__metadata__:managed_replica_cohort:v1:";
+
 pub fn prefix(buf: []u8, group: u64) ![]const u8 {
-    return std.fmt.bufPrint(buf, "\x00\x00__metadata__:managed_replica_cohort:v1:{d}:", .{group});
+    return std.fmt.bufPrint(buf, all_groups_prefix ++ "{d}:", .{group});
 }
 
 pub fn key(buf: []u8, group: u64, data: u64) ![]const u8 {
-    return std.fmt.bufPrint(buf, "\x00\x00__metadata__:managed_replica_cohort:v1:{d}:{x:0>16}", .{ group, data });
+    return std.fmt.bufPrint(buf, all_groups_prefix ++ "{d}:{x:0>16}", .{ group, data });
 }
 
 pub fn checked(a: A, bytes: []const u8) !std.json.Parsed(Cohort) {

@@ -172,8 +172,11 @@ pub const Plan = struct {
     }
 };
 
+pub const all_groups_prefix = "metadata:";
+const record_kind = ":managed-table-file:";
+
 pub fn keyFor(buffer: []u8, group: u64, table: u64, range: u64, store: u64) ![]const u8 {
-    return std.fmt.bufPrint(buffer, "metadata:{x:0>16}:managed-table-file:{x:0>16}:{x:0>16}:{x:0>16}", .{ group, table, range, store });
+    return std.fmt.bufPrint(buffer, all_groups_prefix ++ "{x:0>16}" ++ record_kind ++ "{x:0>16}:{x:0>16}:{x:0>16}", .{ group, table, range, store });
 }
 
 // Budget the legacy JSON envelope, canonical ML-DSA-87 signature and
@@ -654,13 +657,13 @@ pub const BootstrapTicket = struct {
 };
 
 pub fn prefix(buffer: []u8, group: u64) ![]const u8 {
-    return std.fmt.bufPrint(buffer, "metadata:{x:0>16}:managed-table-file:", .{group});
+    return std.fmt.bufPrint(buffer, all_groups_prefix ++ "{x:0>16}" ++ record_kind, .{group});
 }
 
 /// Match only canonical file-journal addresses in the metadata command log.
 pub fn isRecordKey(key: []const u8) bool {
-    const start = "metadata:";
-    const kind = ":managed-table-file:";
+    const start = all_groups_prefix;
+    const kind = record_kind;
     if (!std.mem.startsWith(u8, key, start) or key.len != start.len + 16 + kind.len + 16 * 3 + 2)
         return false;
     const group_end = start.len + 16;
@@ -669,6 +672,15 @@ pub fn isRecordKey(key: []const u8) bool {
     var segments = std.mem.splitScalar(u8, key[group_end + kind.len ..], ':');
     while (segments.next()) |id| if (!validKeyId(id)) return false;
     return true;
+}
+
+/// Checkpoint scans include non-SQL groups without a relation writer marker.
+pub fn recordGroup(key: []const u8) !?u64 {
+    const end = all_groups_prefix.len + 16;
+    if (key.len < end or !std.mem.startsWith(u8, key[end..], record_kind) or
+        !std.mem.startsWith(u8, key, all_groups_prefix)) return null;
+    if (!isRecordKey(key)) return error.InvalidCatalogRecord;
+    return try std.fmt.parseInt(u64, key[all_groups_prefix.len..end], 16);
 }
 
 fn validKeyId(id: []const u8) bool {

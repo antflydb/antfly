@@ -71820,13 +71820,6 @@ fn verifyRelationGroupTxn(alloc: std.mem.Allocator, txn: *docstore.DocStore.Txn,
         received_range_claims += 1;
     }
     if (received_range_claims != expected_managed_ranges) return error.InvalidCatalogRecord;
-    const cohorts = try managed_cohort.prefix(&buf, group_id);
-    entry = try cursor.seekAtOrAfter(cohorts);
-    while (entry) |row| : (entry = try cursor.next()) {
-        if (!std.mem.startsWith(u8, row.key, cohorts)) break;
-        const required = try ApplyStore.verifyManagedCohortRecord(alloc, txn, group_id, row.key, row.value);
-        _ = try ApplyStore.requireTopologyActivationWithAllocatorTxn(alloc, txn, group_id, required);
-    }
     const publications = try managed_birth.Publication.prefix(&buf, group_id);
     entry = try cursor.seekAtOrAfter(publications);
     while (entry) |row| : (entry = try cursor.next()) {
@@ -71868,7 +71861,40 @@ fn verifyRelationGroupTxn(alloc: std.mem.Allocator, txn: *docstore.DocStore.Txn,
     if (expected != received) return error.InvalidCatalogRecord;
 }
 
+/// Seed imports see a sorted set of rows, not the mutation journal used by
+/// standby replay. Check each installation and retained rotation against its
+/// historical enrollment after all dependencies are visible.
+fn verifyManagedFileCheckpointTxn(alloc: std.mem.Allocator, txn: *docstore.DocStore.Txn) !void {
+    var cursor = try txn.openCursor();
+    defer cursor.close();
+    // Scan cohorts directly, once per range instead of once per file.
+    // The relation writer marker is not the authority for these proofs.
+    const cohorts = managed_cohort.all_groups_prefix;
+    var entry = try cursor.seekAtOrAfter(cohorts);
+    while (entry) |row| : (entry = try cursor.next()) {
+        if (!std.mem.startsWith(u8, row.key, cohorts)) break;
+        const suffix = row.key[cohorts.len..];
+        const separator = std.mem.indexOfScalar(u8, suffix, ':') orelse return error.InvalidCatalogRecord;
+        const group = try std.fmt.parseInt(u64, suffix[0..separator], 10);
+        const required = try ApplyStore.verifyManagedCohortRecord(alloc, txn, group, row.key, row.value);
+        _ = try ApplyStore.requireTopologyActivationWithAllocatorTxn(alloc, txn, group, required);
+    }
+    entry = try cursor.seekAtOrAfter(managed_file.all_groups_prefix);
+    while (entry) |row| : (entry = try cursor.next()) {
+        if (!std.mem.startsWith(u8, row.key, managed_file.all_groups_prefix)) break;
+        const group = (try managed_file.recordGroup(row.key)) orelse continue;
+        var scratch = std.heap.ArenaAllocator.init(alloc);
+        defer scratch.deinit();
+        const summary = try ApplyStore.verifyManagedFileRecord(scratch.allocator(), txn, group, row.key, row.value);
+        _ = try ApplyStore.requireTopologyActivationWithAllocatorTxn(scratch.allocator(), txn, group, summary.version);
+    }
+}
+
 fn verifyRelationCheckpointTxn(alloc: std.mem.Allocator, txn: *docstore.DocStore.Txn) !void {
+    verifyManagedFileCheckpointTxn(alloc, txn) catch |err| switch (err) {
+        error.OutOfMemory, error.Canceled, error.SnapshotBuildCancelled => return err,
+        else => return error.InvalidMetadataHACheckpoint,
+    };
     verifySqlExtensionControlsCheckpointTxn(alloc, txn) catch |err| switch (err) {
         error.OutOfMemory, error.Canceled, error.SnapshotBuildCancelled => return err,
         else => return error.InvalidMetadataHACheckpoint,
@@ -77748,6 +77774,12 @@ test "managed table file journal fences metadata voters, encrypted placements, s
     try restored.applyStandaloneCommand(group, .{ .apply_store_root_enrollment = try std.json.Stringify.valueAlloc(scratch, try enrollment.toDomain(), .{}) });
     _ = try restored.managedTableFileControlJson(scratch, group, .{ .observe = confirm });
     try std.testing.expectError(error.Forbidden, restored.managedTableFileControlJson(a, group, .{ .preflight = confirm }));
+    // Enrollment does not invalidate the previously installed classical receipt.
+    {
+        var txn = try restored.store.beginReadTxn();
+        defer txn.abort();
+        try verifyRelationCheckpointTxn(a, &txn);
+    }
     _ = try restored.managedTableFileControlJson(scratch, group, .{ .preflight = hybrid });
     try restored.applyStandaloneCommand(group, .{ .apply_managed_table_file = try std.json.Stringify.valueAlloc(scratch, hybrid, .{}) });
     // The apply lane must also ignore a stale proposal that raced enrollment.
@@ -77755,6 +77787,47 @@ test "managed table file journal fences metadata voters, encrypted placements, s
     _ = try restored.managedTableFileControlJson(scratch, group, .{ .observe = hybrid });
     try std.testing.expectError(error.MetadataMutationOutcomeUnknown, restored.managedTableFileControlJson(a, group, .{ .observe = confirm }));
 
+    // Standalone journals can have no SQL relation marker. A seed must
+    // still authenticate the second signature against this physical root.
+    const checkpoint_path = try std.fmt.allocPrint(scratch, "{s}-checkpoint", .{path});
+    const valid = try restored.exportHotStandbyCheckpoint(std.testing.io, checkpoint_path);
+    var seeded = try ApplyStore.init(a, .{ .root_dir = try std.fmt.allocPrint(scratch, "{s}-seeded", .{path}) });
+    defer seeded.deinit();
+    try seeded.importHotStandbyCheckpoint(std.testing.io, checkpoint_path, valid.size_bytes);
+    _ = try seeded.managedTableFileControlJson(scratch, group, .{ .observe = hybrid });
+    const wrong_seed: [32]u8 = @splat(212);
+    const wrong_public = (try StoreRootSigning.MLDSA87.KeyPair.generateDeterministic(wrong_seed)).public_key.toBytes();
+    var wrong = ack;
+    try wrong.countersign(&.{ .seed = wrong_seed, .root_incarnation = identity.root_incarnation, .key_id = StoreRootSigning.pqKeyId(&wrong_public) });
+    const wrong_bytes = try std.json.Stringify.valueAlloc(scratch, managed_file.Entry{ .plan = plan, .installed = wrong }, .{});
+    _ = try managed_file.validateStored(a, group, addrs[3], wrong_bytes);
+    const invalid_path = try std.fmt.allocPrint(scratch, "{s}-invalid-checkpoint", .{path});
+    const invalid = invalid: {
+        var txn = try seeded.store.beginWriteTxn();
+        defer txn.abort();
+        try txn.put(addrs[3], wrong_bytes);
+        try std.testing.expectError(error.InvalidMetadataHACheckpoint, verifyRelationCheckpointTxn(a, &txn));
+        // Bypass export validation to exercise import independently.
+        break :invalid try seeded.writeHotStandbyCheckpointTxn(std.testing.io, invalid_path, &txn);
+    };
+    var rejected = try ApplyStore.init(a, .{ .root_dir = try std.fmt.allocPrint(scratch, "{s}-rejected", .{path}) });
+    defer rejected.deinit();
+    try std.testing.expectError(error.InvalidMetadataHACheckpoint, rejected.importHotStandbyCheckpoint(std.testing.io, invalid_path, invalid.size_bytes));
+    {
+        var txn = try seeded.store.beginWriteTxn();
+        defer txn.abort();
+        var buf: [256]u8 = undefined;
+        try txn.delete(try store_root_enrollment.pqKey(&buf, group, identity.store_id, identity.root_incarnation));
+        try std.testing.expectError(error.InvalidMetadataHACheckpoint, verifyRelationCheckpointTxn(a, &txn));
+    }
+
+    {
+        var txn = try seeded.store.beginWriteTxn();
+        defer txn.abort();
+        var buf: [128]u8 = undefined;
+        try txn.put(try managed_cohort.key(&buf, group, data), "{}");
+        try std.testing.expectError(error.InvalidMetadataHACheckpoint, verifyRelationCheckpointTxn(a, &txn));
+    }
     try restored.ensureDerivedCatalogIndexes(group);
     var work = try (managed_file.WorkRequest{ .identity = identity, .metadata_group = group, .reporter = 13 }).sign(root);
     try std.testing.expectError(error.Forbidden, restored.managedFileWorkPageJson(a, group, work));
@@ -98377,6 +98450,21 @@ fn verifyManagedRangeStreamForTest(
 }
 
 test "managed hidden table staging rolls back with live occupancy and rebuilds from its source" {
+    // The three-voter Debug fixture retains over 8 MiB of locals and
+    // temporaries before it enters the replay and rotation call chains.
+    if (builtin.mode != .debug) return runManagedHiddenTableRecovery();
+    const Worker = struct {
+        fn run(result: *anyerror!void) void {
+            result.* = runManagedHiddenTableRecovery();
+        }
+    };
+    var result: anyerror!void = undefined;
+    const worker = try std.Thread.spawn(.{ .stack_size = 32 * 1024 * 1024 }, Worker.run, .{&result});
+    worker.join();
+    return result;
+}
+
+fn runManagedHiddenTableRecovery() !void {
     const a = std.testing.allocator;
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
@@ -98686,6 +98774,11 @@ test "managed hidden table staging rolls back with live occupancy and rebuilds f
     try store.applyStandaloneCommand(group, decoded_cohort);
     try store.applyStandaloneCommand(group, cohort_command);
     try store.managedReplicaCohortControl(group, cohort_bytes, true);
+    {
+        var txn = try store.store.beginReadTxn();
+        defer txn.abort();
+        try verifyManagedFileCheckpointTxn(a, &txn);
+    }
 
     // Provision a physical Lite child with independent file and field key
     // providers while the catalog relation remains hidden.

@@ -1927,6 +1927,15 @@ including replay with a downgraded tag and a recomputed digest, and
 recovery from a seed checkpoint.
 [Standby metadata format](pkg/antfly/src/storage/hot_standby/metadata_effects.zig)
 
+Hot-standby seed export and import verify each managed table-file
+installation, its retained rotation evidence and each replica cohort
+against the historical enrollment records. These scans include groups
+without a SQL relation writer marker. A valid classical receipt remains
+readable after later enrollment. A hybrid receipt requires the enrolled
+verifier for that root incarnation. Stripped Debug recovery tests rejected
+a missing verifier, a valid Ed25519 receipt countersigned by a different
+ML-DSA key, and an orphaned malformed cohort record.
+
 At decoder 338, new managed cohorts record each enrolled voter's
 verifier fingerprint. Each pinned voter countersigns its initial
 attestation. Term activation binds the request and each approval to the
