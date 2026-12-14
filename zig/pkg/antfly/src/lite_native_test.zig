@@ -22,6 +22,8 @@ test {
     _ = @import("antfly_local_sources").storage_lite_backup_preflight;
     _ = @import("standalone/backup_inspection.zig");
     _ = @import("standalone/data_sync.zig");
+    // lite-native-test also builds the portable WAL suite from this root.
+    _ = @import("antfly_local_sources").storage_portable_wal;
     _ = @import("antfly_local_sources").storage_lite_backend;
     _ = @import("antfly_local_sources").storage_lite_conformance_test;
     _ = @import("antfly_local_sources").storage_lite_docstore;

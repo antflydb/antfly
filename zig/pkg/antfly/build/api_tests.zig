@@ -1608,6 +1608,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "distributed graph edge reader finds fact owners outside the source endpoint shard",
             "distributed min-hop paths stream bounded pages and admit each vertex once",
             "distributed min-hop pages preserve",
+            "distributed traversal qualifies incoming direct edges",
             "distributed min-hop page ownership",
             "api http graph operator limits",
             "distributed graph edges response round trips owned edges",

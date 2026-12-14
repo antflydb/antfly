@@ -5467,7 +5467,7 @@ pub const Store = struct {
         };
         defer reader.close();
         const cancel: maintenance.CancelToken = .{ .parent = token };
-        return reader.copyStableSnapshotControlled(dest_path, replace, limit, &cancel);
+        return reader.copyQuerySnapshot(dest_path, replace, limit, &cancel);
     }
 
     pub fn reclamationStatusAssumeLocked(self: *Store) !reclamation.Status {
