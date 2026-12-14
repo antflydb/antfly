@@ -436,7 +436,12 @@ pub const Node = struct {
         try context.ensureActive();
         var root = try local.storage_db_root_signing_identity.load(a, io, self.replica_root_dir);
         defer std.crypto.secureZero(u8, &root.seed);
-        return parsed.value.offer(a, secret, root);
+        if (parsed.value.pq_key_id != null) {
+            var pq = (try local.storage_db_root_signing_identity.loadPqIdentity(a, io, self.replica_root_dir, root.root_incarnation)) orelse return error.StoreRootEnrollmentChanged;
+            defer std.crypto.secureZero(u8, &pq.seed);
+            return parsed.value.offer(a, secret, root, &pq);
+        }
+        return parsed.value.offer(a, secret, root, null);
     }
 
     const RotationTicketLookup = struct { sequence: u64, recovery: bool = false };

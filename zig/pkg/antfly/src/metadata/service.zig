@@ -5383,17 +5383,17 @@ pub fn reserveManagedCohortFiles(service: anytype, a: std.mem.Allocator, input: 
     const context = try coordinator.setupDeadline(input);
     try service.ensureLinearizableReadWithContext(context);
     const store = service.projectedStore() orelse return error.MissingMetadataStore;
+    try ensureDurableDecoderActivation(service, context, metadata_topology_protocol.managed_file_installation_pq_version);
     const bytes = try store.managedCohortFileWorkJson(a, service.metadata_group_id, request);
     defer a.free(bytes);
     if (bytes.len > files.ReservationWork.max_bytes) return error.InvalidCatalogRecord;
     const work = try std.json.parseFromSlice(files.ReservationWork, a, bytes, .{});
     defer work.deinit();
     if (work.value.missing.len == 0) return std.json.Stringify.valueAlloc(a, files.ReservationProgress{ .reserved = 0, .pending = 0 }, .{});
-    try ensureDurableDecoderActivation(service, context, metadata_topology_protocol.managed_file_installation_pq_version);
     const Writer = struct {
-        fn reserve(ptr: *anyopaque, alloc: std.mem.Allocator, active: api_operation.RequestContext, plan: files.Plan) !void {
+        fn reserve(ptr: *anyopaque, alloc: std.mem.Allocator, active: api_operation.RequestContext, offer: files.ReservationOffer) !void {
             const svc: @TypeOf(service) = @ptrCast(@alignCast(ptr));
-            const response = try mutateManagedTableFile(svc, alloc, active, .{ .reserve = plan });
+            const response = try mutateManagedTableFile(svc, alloc, active, offer.command());
             alloc.free(response);
         }
     };

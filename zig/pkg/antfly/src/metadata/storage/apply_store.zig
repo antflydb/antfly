@@ -29125,6 +29125,21 @@ pub const ApplyStore = struct {
             const activated = try requireTopologyActivationWithAllocatorTxn(a, txn, group_id, topology_protocol.managed_cohort_file_version);
             const authority = (try self.managedRangeAuthorityTxn(a, txn, group_id, range_group)) orelse return error.StoreRootEnrollmentChanged;
             const cohort_bytes = try self.requireCohortManagedFilePlacementTxn(a, txn, group_id, authority, plan, store, activated.version >= topology_protocol.managed_file_provision_ticket_version);
+            if (command == .reserve_offer or (command == .reserve and !observe and activated.version >= topology_protocol.managed_file_installation_pq_version)) {
+                // Re-read the registration in the committing transaction. An
+                // offer collected before enrollment cannot reserve a new slot
+                // after the store's verifier has been pinned.
+                const pin = try self.resolveStoreRootPqPinTxn(txn, group_id, activated.incarnation, plan.identity);
+                if (command == .reserve_offer) {
+                    const enrolled = pin orelse return error.StoreRootEnrollmentChanged;
+                    try command.reserve_offer.verify(a, .{
+                        .slot = .{ .identity = plan.identity, .replica_id = plan.replica_id },
+                        .scope = try managed_cohort.Scope.fromAuthority(a, authority),
+                        .cohort_digest = managed_cohort.durableDigest(cohort_bytes),
+                        .pq_key_id = enrolled.key_id,
+                    }, &enrolled.public_key);
+                } else if (pin != null) return error.StoreRootEnrollmentChanged;
+            }
             if (command == .authorize_rotation and activated.version >= topology_protocol.managed_file_live_rotation_version)
                 try requireManagedRotationSlot(a, txn, plan, cohort_bytes, command.authorize_rotation.rotation.live);
             if (command == .authorize_rotation or command == .commit_rotation or command == .confirm_rotation_selection or
@@ -29135,7 +29150,10 @@ pub const ApplyStore = struct {
                 const enrollment = (try stagingGet(txn, try authority.pending.key(&buf))) orelse return error.StoreRootEnrollmentChanged;
                 if ((try managed_birth.decode(a, enrollment)).serving_installation == null) return error.StoreRootEnrollmentChanged;
             }
-        } else try self.requireStandardManagedFilePlacementTxn(a, txn, group_id, plan, store);
+        } else {
+            if (command == .reserve_offer) return error.StoreRootEnrollmentChanged;
+            try self.requireStandardManagedFilePlacementTxn(a, txn, group_id, plan, store);
+        }
         var current: managed_file.Placement = .{ .identity = plan.identity, .group = plan.group, .replica_id = plan.replica_id, .reporter_incarnation = store.reporter_incarnation, .root_generation = 0 };
         if (command == .acknowledge or command.requiresLiveInstallation()) {
             const runtime = try managedFileReportTxn(a, txn, plan, store);
@@ -29268,7 +29286,8 @@ pub const ApplyStore = struct {
         defer arena.deinit();
         const a = arena.allocator();
         const activation = try requireTopologyActivationWithAllocatorTxn(a, &txn, group, topology_protocol.managed_file_work_page_version);
-        try input.verifyPq(.offer_file, try self.managedReadVerifierTxn(&txn, group, input.identity, activation));
+        const verifier = try self.managedReadVerifierTxn(&txn, group, input.identity, activation);
+        try input.verifyPq(.offer_file, verifier);
         const authority = (try self.managedRangeAuthorityTxn(a, &txn, group, input.range_group)) orelse return error.StoreRootEnrollmentChanged;
         try self.requireManagedCohortCandidateTxn(&txn, group, authority.pending.placement.?.role, input.identity, input.reporter);
         var key: [128]u8 = undefined;
@@ -29281,6 +29300,7 @@ pub const ApplyStore = struct {
                 .scope = parsed.value.scope,
                 .cohort_digest = managed_cohort.durableDigest(raw),
                 .slot = .{ .identity = input.identity, .replica_id = slot },
+                .pq_key_id = if (verifier) |key_bytes| StoreRootSigning.pqKeyId(key_bytes) else null,
             };
         }
         return error.StoreRootEnrollmentChanged;
@@ -29302,6 +29322,7 @@ pub const ApplyStore = struct {
         defer parsed.deinit();
         try parsed.value.requireAuthority(a, authority);
         const digest = managed_cohort.durableDigest(raw);
+        const activation = try requireTopologyActivationWithAllocatorTxn(a, &txn, group, topology_protocol.managed_cohort_file_version);
         const missing = try a.alloc(managed_file.ReservationWork.Destination, parsed.value.replicas.len);
         var count: usize = 0;
         for (parsed.value.replicas, 1..) |replica, slot| {
@@ -29313,9 +29334,15 @@ pub const ApplyStore = struct {
                     return error.InvalidCatalogRecord;
                 continue;
             }
+            const url = try self.managedDataUrlTxn(a, &txn, group, replica.identity);
+            const pin = if (url != null and activation.version >= topology_protocol.managed_file_installation_pq_version)
+                try self.resolveStoreRootPqPinTxn(&txn, group, activation.incarnation, replica.identity)
+            else
+                null;
             missing[count] = .{
                 .slot = .{ .identity = replica.identity, .replica_id = slot },
-                .api_url = try self.managedDataUrlTxn(a, &txn, group, replica.identity),
+                .api_url = url,
+                .verifier = if (pin) |enrolled| enrolled.public_key else null,
             };
             count += 1;
         }
@@ -29725,13 +29752,13 @@ pub const ApplyStore = struct {
         defer txn.abort();
         const plan = command.plan();
         if (plan.group.metadata_group_id != group_id) return error.StoreRootEnrollmentChanged;
-        if (control == .observe and command == .reserve) {
+        if (control == .observe and (command == .reserve or command == .reserve_offer)) {
             const entry = (try managed_file.read(a, &txn, plan)) orelse return error.MetadataMutationOutcomeUnknown;
             defer entry.deinit();
         }
         _ = try self.checkManagedTableFileTxn(&txn, group_id, bytes, control == .observe);
         return std.json.Stringify.valueAlloc(a, managed_file.Status{ .file_id = plan.expected.file_id, .phase = switch (command) {
-            .reserve => .reserved,
+            .reserve, .reserve_offer => .reserved,
             .acknowledge => .installed,
             .authorize_rotation => .rotation_authorized,
             .cancel_rotation, .request_rotation_cancel_recovery => .rotation_cancelled,
@@ -77631,6 +77658,18 @@ test "managed table file journal fences metadata voters, encrypted placements, s
     try restored.applyStandaloneCommand(group, .{ .apply_managed_table_file = acknowledgment });
     _ = try restored.managedTableFileControlJson(scratch, group, .{ .observe = hybrid });
     try std.testing.expectError(error.MetadataMutationOutcomeUnknown, restored.managedTableFileControlJson(a, group, .{ .observe = confirm }));
+
+    try restored.ensureDerivedCatalogIndexes(group);
+    var work = try (managed_file.WorkRequest{ .identity = identity, .metadata_group = group, .reporter = 13 }).sign(root);
+    try std.testing.expectError(error.Forbidden, restored.managedFileWorkPageJson(a, group, work));
+    try work.countersign(&pq);
+    _ = try restored.managedFileWorkPageJson(scratch, group, work);
+    work.mldsa87.?[0] ^= 1;
+    try std.testing.expectError(error.Forbidden, restored.managedFileWorkPageJson(a, group, work));
+    const read: managed_file.TicketRequest = .{ .identity = identity, .metadata_group = group, .range_group = data, .reporter = 13 };
+    try std.testing.expectError(error.Forbidden, restored.managedFileOfferAssignment(group, try read.sign(root, .offer_file)));
+    try std.testing.expectError(error.Forbidden, restored.managedFileProvisionTicketJson(a, group, try read.sign(root, .provision)));
+    try std.testing.expectError(error.Forbidden, restored.managedRaftBootstrapTicketJson(a, group, try read.sign(root, .bootstrap)));
 }
 
 test "schema validation publication command codec and snapshot registry require durable activation" {
@@ -98483,10 +98522,10 @@ test "managed hidden table staging rolls back with live occupancy and rebuilds f
             return error.MetadataMutationOutcomeUnknown;
         }
 
-        fn reserve(raw: *anyopaque, alloc: std.mem.Allocator, _: local.api_operation.RequestContext, plan: managed_file.Plan) !void {
+        fn reserve(raw: *anyopaque, alloc: std.mem.Allocator, _: local.api_operation.RequestContext, response: managed_file.ReservationOffer) !void {
             const self: *@This() = @ptrCast(@alignCast(raw));
             const group_id = self.authority.metadata_group_id;
-            const reservation_cmd: managed_file.Command = .{ .reserve = plan };
+            const reservation_cmd = response.command();
             const reservation_json = try std.json.Stringify.valueAlloc(alloc, reservation_cmd, .{});
             defer alloc.free(reservation_json);
             try self.store.applyStandaloneCommand(group_id, .{ .apply_managed_table_file = reservation_json });
@@ -98568,12 +98607,12 @@ test "managed hidden table staging rolls back with live occupancy and rebuilds f
     };
     const node = candidate_nodes[0];
     const offer = try node.offerManagedFile(a, io, catalog_authority, first.reporter_incarnation, offered_slot, secret, scope_source, .{});
-    try offer.verify(a, offered_slot);
+    try offer.verify(a, offered_slot, null);
     const retry_offer = try node.offerManagedFile(a, io, catalog_authority, first.reporter_incarnation, offered_slot, secret, scope_source, .{});
     try std.testing.expectEqualDeep(offer, retry_offer);
     var forged_offer = offer;
     forged_offer.plan.expected.installed_digest[0] ^= 1;
-    try std.testing.expectError(error.Forbidden, forged_offer.verify(a, offered_slot));
+    try std.testing.expectError(error.Forbidden, forged_offer.verify(a, offered_slot, null));
     var changed_slot = offered_slot;
     changed_slot.slot.replica_id = 2;
     try std.testing.expectError(error.StoreRootEnrollmentChanged, node.offerManagedFile(a, io, catalog_authority, first.reporter_incarnation, changed_slot, secret, scope_source, .{}));

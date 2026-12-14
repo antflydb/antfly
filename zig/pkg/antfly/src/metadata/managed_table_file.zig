@@ -187,7 +187,13 @@ pub fn keyFor(buffer: []u8, group: u64, table: u64, range: u64, store: u64) ![]c
     return std.fmt.bufPrint(buffer, "metadata:{x:0>16}:managed-table-file:{x:0>16}:{x:0>16}:{x:0>16}", .{ group, table, range, store });
 }
 
-pub const max_offer_bytes = 4096;
+// Budget the legacy JSON envelope, canonical ML-DSA-87 signature and
+// the surrounding command fields within the same bounded catalog message.
+pub const max_offer_bytes = max_command_bytes;
+comptime {
+    if (max_offer_bytes < 4096 + @sizeOf(EncodedSignature) + 128)
+        @compileError("managed file offer exceeds the catalog wire budget");
+}
 
 pub const FileSlot = struct {
     identity: enrollment.Identity,
@@ -200,6 +206,15 @@ pub const OfferRequest = struct {
     scope: replica_cohort.Scope,
     cohort_digest: [32]u8,
     slot: FileSlot,
+    pq_key_id: ?[32]u8 = null,
+
+    pub fn nativeJsonSkipField(self: *const OfferRequest, comptime name: []const u8) bool {
+        return std.mem.eql(u8, name, "pq_key_id") and self.pq_key_id == null;
+    }
+
+    pub fn jsonStringify(self: OfferRequest, writer: anytype) @TypeOf(writer.*).Error!void {
+        try enrollment.writeFields(self, writer);
+    }
 
     fn expectedId(self: OfferRequest) ![16]u8 {
         const replica: keys.ManagedTableReplica = .{ .group = self.scope.range, .store_enrollment = try self.slot.identity.digest() };
@@ -213,8 +228,13 @@ pub const OfferRequest = struct {
         return result;
     }
 
-    pub fn offer(self: OfferRequest, a: std.mem.Allocator, secret: []const u8, root: local.storage_db_root_signing_identity.State) !ReservationOffer {
+    pub fn offer(self: OfferRequest, a: std.mem.Allocator, secret: []const u8, root: signing.State, pq: ?*const signing.PqIdentity) !ReservationOffer {
         const identity = self.slot.identity;
+        if (self.pq_key_id) |id| {
+            const signer = pq orelse return error.StoreRootEnrollmentChanged;
+            if (signer.root_incarnation != identity.root_incarnation or !std.crypto.timing_safe.eql([32]u8, signer.key_id, id))
+                return error.StoreRootEnrollmentChanged;
+        } else if (pq != null) return error.StoreRootEnrollmentChanged;
         if (root.root_incarnation != identity.root_incarnation or !std.mem.eql(u8, &root.public_key, &identity.public_key))
             return error.StoreRootEnrollmentChanged;
         const replica: keys.ManagedTableReplica = .{ .group = self.scope.range, .store_enrollment = try identity.digest() };
@@ -230,13 +250,45 @@ pub const OfferRequest = struct {
             .cohort_digest = self.cohort_digest,
         };
         try plan.validate();
-        return .{ .plan = plan, .signature = try root.sign(&try ReservationOffer.digest(a, plan)) };
+        const digest = try ReservationOffer.digest(a, plan);
+        var result: ReservationOffer = .{ .plan = plan, .signature = try root.sign(&digest) };
+        if (pq) |signer| {
+            const message = countersignatureMessage(digest, result.signature, signer.key_id);
+            result.mldsa87 = encodeSignature(&try signer.sign(&message, ReservationOffer.context));
+        }
+        return result;
     }
 };
 
 pub const ReservationOffer = struct {
     plan: Plan,
     signature: [64]u8,
+    mldsa87: ?EncodedSignature = null,
+
+    const context = "antfly/managed-table/file-reservation-offer/mldsa87/v1";
+
+    pub fn nativeJsonSkipField(self: *const ReservationOffer, comptime name: []const u8) bool {
+        return std.mem.eql(u8, name, "mldsa87") and self.mldsa87 == null;
+    }
+
+    pub fn jsonStringify(self: ReservationOffer, writer: anytype) @TypeOf(writer.*).Error!void {
+        try enrollment.writeFields(self, writer);
+    }
+
+    pub fn command(self: ReservationOffer) Command {
+        return if (self.mldsa87 != null) .{ .reserve_offer = self } else .{ .reserve = self.plan };
+    }
+
+    pub fn verifyEnrollment(self: *const ReservationOffer, a: std.mem.Allocator, public: ?*const signing.PqPublicKey) !void {
+        const hash = try digest(a, self.plan);
+        signing.verify(self.plan.identity.public_key, &hash, self.signature) catch return error.Forbidden;
+        const key = public orelse {
+            if (self.mldsa87 != null) return error.Forbidden;
+            return;
+        };
+        const message = countersignatureMessage(hash, self.signature, signing.pqKeyId(key));
+        try verifySignature(&(self.mldsa87 orelse return error.Forbidden), key, &message, context);
+    }
 
     fn digest(a: std.mem.Allocator, plan: Plan) ![32]u8 {
         const encoded = try std.json.Stringify.valueAlloc(a, plan, .{});
@@ -249,15 +301,17 @@ pub const ReservationOffer = struct {
         return result;
     }
 
-    pub fn verify(self: ReservationOffer, a: std.mem.Allocator, expected: OfferRequest) !void {
+    pub fn verify(self: ReservationOffer, a: std.mem.Allocator, expected: OfferRequest, public: ?*const signing.PqPublicKey) !void {
         const plan = self.plan;
+        const expected_key: ?[32]u8 = if (public) |key| signing.pqKeyId(key) else null;
+        if (!std.meta.eql(expected.pq_key_id, expected_key)) return error.StoreRootEnrollmentChanged;
         try plan.validate();
         if (!std.meta.eql(plan.group, expected.scope.range) or !std.meta.eql(plan.identity, expected.slot.identity) or
             plan.replica_id != expected.slot.replica_id or !std.mem.eql(u8, &plan.primary_policy, &expected.scope.primary_policy) or
             !std.mem.eql(u8, &plan.policy_id, &expected.scope.field_policy) or !std.mem.eql(u8, &plan.policy_digest, &expected.scope.definition_digest) or
             !std.mem.eql(u8, &(plan.cohort_digest orelse return error.StoreRootEnrollmentChanged), &expected.cohort_digest) or
             !std.mem.eql(u8, &plan.expected.file_id, &try expected.expectedId())) return error.StoreRootEnrollmentChanged;
-        local.storage_db_root_signing_identity.verify(plan.identity.public_key, &try digest(a, plan), self.signature) catch return error.Forbidden;
+        try self.verifyEnrollment(a, public);
     }
 };
 
@@ -271,6 +325,7 @@ pub const ReservationWork = struct {
     pub const Destination = struct {
         slot: FileSlot,
         api_url: ?[]const u8,
+        verifier: ?signing.PqPublicKey = null,
     };
 };
 
@@ -285,14 +340,14 @@ pub const OfferPort = struct {
 // the endpoint, enrolled identity, reporter and all pagination/rotation fields.
 const read_context = "antfly/managed-table/catalog-read/mldsa87/v1";
 
-fn readMessage(digest: [32]u8, signature: [64]u8, key: [32]u8) [128]u8 {
+fn countersignatureMessage(digest: [32]u8, signature: [64]u8, key: [32]u8) [128]u8 {
     return digest ++ signature ++ key;
 }
 
 fn countersignRead(request: anytype, digest: [32]u8, root: *const signing.PqIdentity) !void {
     if (request.identity.root_incarnation != root.root_incarnation) return error.StoreRootEnrollmentChanged;
     signing.verify(request.identity.public_key, &digest, request.signature) catch return error.Forbidden;
-    const signature = try root.sign(&readMessage(digest, request.signature, root.key_id), read_context);
+    const signature = try root.sign(&countersignatureMessage(digest, request.signature, root.key_id), read_context);
     request.mldsa87 = encodeSignature(&signature);
 }
 
@@ -302,7 +357,7 @@ fn verifyRead(request: anytype, digest: [32]u8, public: ?*const signing.PqPublic
         return;
     };
     const encoded = &(request.mldsa87 orelse return error.Forbidden);
-    try verifySignature(encoded, key, &readMessage(digest, request.signature, signing.pqKeyId(key)), read_context);
+    try verifySignature(encoded, key, &countersignatureMessage(digest, request.signature, signing.pqKeyId(key)), read_context);
 }
 
 pub const TicketPurpose = enum { provision, bootstrap, attest_cohort, offer_file };
@@ -393,7 +448,6 @@ pub const WorkRequest = struct {
     after_group: ?u64 = null,
     limit: u16 = max_work_page_items,
     signature: [64]u8 = @splat(0),
-
     mldsa87: ?EncodedSignature = null,
 
     pub fn nativeJsonSkipField(self: *const WorkRequest, comptime name: []const u8) bool {
@@ -896,6 +950,7 @@ pub const RotationState = struct {
 
 pub const Command = union(enum) {
     reserve: Plan,
+    reserve_offer: ReservationOffer,
     acknowledge: struct { plan: Plan, installed: Acknowledgment },
     authorize_rotation: RotationCommand,
     cancel_rotation: RotationCommand,
@@ -905,7 +960,7 @@ pub const Command = union(enum) {
     confirm_rotation_selection: struct { intent: RotationCommand, proof: RotationSelection },
 
     pub fn proofProtocolVersion(self: Command) ?u16 {
-        if (self == .acknowledge and self.acknowledge.installed.mldsa87 != null)
+        if (self == .reserve_offer or (self == .acknowledge and self.acknowledge.installed.mldsa87 != null))
             return @import("topology_protocol.zig").managed_file_installation_pq_version;
         return self.rotationProtocolVersion();
     }
@@ -958,6 +1013,7 @@ pub const Command = union(enum) {
     pub fn plan(self: Command) Plan {
         return switch (self) {
             .reserve => |value| value,
+            .reserve_offer => |offer| offer.plan,
             .acknowledge => |ack| ack.plan,
             .authorize_rotation, .cancel_rotation, .request_rotation_cancel_recovery => |rotation| rotation.plan,
             .confirm_rotation_cancel_recovery => |ack| ack.intent.plan,
@@ -1362,7 +1418,7 @@ pub fn apply(a: std.mem.Allocator, txn: anytype, command: Command, current: Plac
     defer if (previous) |*entry| entry.deinit();
     var next: Entry = if (previous) |entry| entry.value else .{ .plan = plan, .installed = null };
     switch (command) {
-        .reserve => if (previous != null) return,
+        .reserve, .reserve_offer => if (previous != null) return,
         .acknowledge => |ack| {
             if (previous == null) return error.StoreRootEnrollmentChanged;
             _ = try ack.installed.verify(a, current, observed_registration, plan.policy_id, plan.policy_digest, plan.expected);
@@ -1471,6 +1527,39 @@ test "managed table file acknowledgment authenticates the physical owner and cur
         try std.testing.expectError(error.Forbidden, hybrid.verifyEnrollment(null, .retained));
         const other = (try signing.MLDSA87.KeyPair.generateDeterministic(@splat(20))).public_key.toBytes();
         try std.testing.expectError(error.Forbidden, hybrid.verifyEnrollment(&other, .retained));
+
+        const assignment: OfferRequest = .{
+            .scope = .{
+                .range = plan.group,
+                .primary_policy = plan.primary_policy,
+                .field_policy = plan.policy_id,
+                .definition_digest = plan.policy_digest,
+                .transition_generation = 1,
+            },
+            .cohort_digest = @splat(8),
+            .slot = .{ .identity = identity, .replica_id = plan.replica_id },
+            .pq_key_id = pq.key_id,
+        };
+        const response = try assignment.offer(a, secret, owner_root, &pq);
+        const wire = try std.json.Stringify.valueAlloc(scratch, response, .{});
+        try std.testing.expect(wire.len <= max_offer_bytes);
+        const decoded = try std.json.parseFromSliceLeaky(ReservationOffer, scratch, wire, .{});
+        try decoded.verify(a, assignment, &public);
+        try validateCommand(a, try std.json.Stringify.valueAlloc(scratch, decoded.command(), .{}));
+        try std.testing.expectError(error.StoreRootEnrollmentChanged, assignment.offer(a, secret, owner_root, null));
+        try std.testing.expectError(error.StoreRootEnrollmentChanged, decoded.verify(a, assignment, &other));
+        var changed_registration = assignment;
+        changed_registration.slot.identity.root_incarnation += 1;
+        try std.testing.expectError(error.StoreRootEnrollmentChanged, decoded.verify(a, changed_registration, &public));
+        var unsigned = decoded;
+        unsigned.mldsa87 = null;
+        try std.testing.expectError(error.Forbidden, unsigned.verify(a, assignment, &public));
+        changed_registration = assignment;
+        changed_registration.pq_key_id = null;
+        const old_response = try changed_registration.offer(a, secret, owner_root, null);
+        try std.testing.expectEqualDeep(old_response.plan, decoded.plan);
+        try std.testing.expectError(error.Forbidden, old_response.verify(a, assignment, &public));
+
         const command: Command = .{ .acknowledge = .{ .plan = plan, .installed = hybrid } };
         try std.testing.expectEqual(@import("topology_protocol.zig").managed_file_installation_pq_version, command.proofProtocolVersion().?);
         try validateCommand(a, try std.json.Stringify.valueAlloc(scratch, command, .{}));
