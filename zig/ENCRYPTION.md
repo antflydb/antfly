@@ -5550,9 +5550,42 @@ block-and-WAL protection, median batch and checkpoint time was 321 and
 block-protected batch took 3.82 s. Larger release-build workloads remain
 to be measured.
 
-**Upgrades from released plaintext stores.** Released plaintext directories
-and their portable backups can move to a fresh encrypted owner. Keyring
-mounts for embedded databases and managed QuePaxa table directories require
+**Upgrades from released plaintext stores.** Quiesce the source and
+retain a rollback copy before opening it with a new writer. For a v0.3.10
+directory, use the read-only export below before any new writes. Mixing
+old and current document revision records in one image prevents migration.
+The importer preserves the old revision counters without inventing content
+proofs. It checks the original schema digest before comparing the decoded
+schema with the current SQL plan.
+
+For a v0.3.10 Lite file (format 7), use that release’s embedded SDK and
+native library to open the file and call `db.backup_to_file(path)` with a
+fresh `.afb` path on an encrypted volume. This export contains plaintext.
+Use a separate process with the current CLI to seal the embedded image.
+Keep the exported file isolated from server manifest sidecars.
+
+```sh
+antfly backup encrypt --input /secure/source.afb --out /secure/transfer.afe \
+  --keyring /keys/transfer.json --cipher aes256-gcm
+```
+
+Use the current embedded SDK to stream the archive into a fresh owner.
+For example, with independently provisioned transfer and destination keys,
+
+```python
+import antfly_embedded as af
+
+with af.create("/secure/new.aflite", file_keyring="/keys/destination.json") as db:
+    db.import_encrypted_file("/secure/transfer.afe", keyring="/keys/transfer.json")
+```
+
+Cold-open the destination with only its own keyring. Verify row contents,
+constraints and index lookups before cutover. Retire the plaintext export
+according to the volume retention policy. This route does not require
+the current Lite reader to open a format 7 file.
+[Released writer and recovery cases](../py/packages/embedded/tests/test_released_plaintext_upgrade.py)
+
+Keyring mounts for embedded databases and managed QuePaxa table directories require
 the current index protection profile. Support for migrating intermediate
 encrypted directory formats from PR builds is outside this release.
 

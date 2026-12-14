@@ -95,6 +95,9 @@ pub const Loaded = struct {
     head: Head,
     schema_digest: Digest,
     parsed: std.json.Parsed([]Entry),
+    // Compare a live plan in today's canonical encoding, but keep the
+    // original digest for CAS, history and recovery of the stored frame.
+    canonical_schema_digest: ?Digest = null,
 
     pub fn deinit(self: *Loaded) void {
         self.parsed.deinit();
@@ -368,6 +371,15 @@ pub fn load(alloc: Allocator, txn: anytype) !?Loaded {
     };
     if (!std.mem.eql(u8, &digest(schema_bytes), &loaded.schema_digest))
         return error.RelationalIndexCatalogSchemaMismatch;
+    if (schema_bytes.len >= 8 and std.mem.readInt(u32, schema_bytes[4..8], .little) < schema.storage_format_version) {
+        // Only after matching the exact persisted schema to its immutable
+        // definitions can we normalize the older ASCH frame for comparison.
+        const stored = try schema.deserializeSchema(alloc, schema_bytes);
+        defer schema.freeSchema(alloc, stored);
+        const canonical = try schema.serializeSchema(alloc, stored);
+        defer alloc.free(canonical);
+        loaded.canonical_schema_digest = digest(canonical);
+    }
     return loaded;
 }
 
@@ -404,7 +416,8 @@ fn comparisonFingerprint(alloc: Allocator, view: registry.SchemaView, definition
 pub fn bindWritePlan(alloc: Allocator, view: registry.SchemaView, loaded: *const Loaded) !plans.View {
     const schema_bytes = try schema.serializeSchema(alloc, view.tableSchema().*);
     defer alloc.free(schema_bytes);
-    if (view.version() != loaded.head.schema_version or !std.mem.eql(u8, &digest(schema_bytes), &loaded.schema_digest))
+    const expected = loaded.canonical_schema_digest orelse loaded.schema_digest;
+    if (view.version() != loaded.head.schema_version or !std.mem.eql(u8, &digest(schema_bytes), &expected))
         return error.RelationalIndexCatalogSchemaMismatch;
     const definitions = try alloc.alloc(plans.Definition, loaded.entries().len);
     defer alloc.free(definitions);

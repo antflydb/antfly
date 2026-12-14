@@ -28,6 +28,7 @@ const magic = archive_codec.embedded_magic;
 const managed_magic = archive_codec.managed_embedded_magic;
 const catalog_mod = @import("../storage/lite/embedded_catalog.zig");
 const protected = @import("protected_tables.zig");
+const mutation_revision = @import("../storage/document_mutation_revision.zig");
 const relational_index_jobs = @import("../storage/db/relational/indexes/jobs.zig");
 const max_tables = 4096;
 const max_policy_bytes = 512 * 1024;
@@ -43,7 +44,8 @@ fn imageKey(key: []const u8) bool {
         std.mem.startsWith(u8, key, "\x00\x00__metadata__:relational_integrity") or
         std.mem.eql(u8, key, "\x00\x00__metadata__:relational_check_progress") or
         std.mem.startsWith(u8, key, relational_index_jobs.progress_prefix) or
-        std.mem.startsWith(u8, key, "\x00\x00__metadata__:document_revision_v2:") or
+        std.mem.startsWith(u8, key, mutation_revision.prefix) or
+        std.mem.startsWith(u8, key, mutation_revision.released_prefix) or
         std.mem.startsWith(u8, key, "\x00\x00__columnar__:");
 }
 
@@ -147,6 +149,7 @@ fn exportTablesToWriter(handle: *h.Handle, sink: *std.Io.Writer, selected: ?[]co
         defer read.abort();
         var cursor = try read.openCursor();
         defer cursor.close();
+        var revisions: mutation_revision.ArchiveRevisions = .{};
         var entry = try cursor.seekAtOrAfter("");
         while (entry) |kv| : (entry = try cursor.next()) {
             if (!imageKey(kv.key) or std.mem.startsWith(u8, kv.key, relational_index_jobs.progress_prefix)) continue;
@@ -159,6 +162,7 @@ fn exportTablesToWriter(handle: *h.Handle, sink: *std.Io.Writer, selected: ?[]co
                     keys.matchesGraphGlobalEdgeContenderIndexName(kv.key, job.name)) break true;
             } else false;
             if (unpublished) continue;
+            try revisions.check(kv.key, kv.value);
             try out.writeInt(u32, @intCast(kv.key.len), .little);
             try out.writeInt(u64, @intCast(kv.value.len), .little);
             try out.writeAll(kv.key);
@@ -309,13 +313,15 @@ pub fn parse(alloc: std.mem.Allocator, bytes: []const u8) !Archive {
         const range_id = try reader.int(u64);
         try validateImageHeader(images[0..ordinal], next_id, name, id, shard_id, range_id);
         const start = reader.offset;
+        var revisions: mutation_revision.ArchiveRevisions = .{};
         var previous: []const u8 = "";
         while (true) {
             const key_len = try reader.int(u32);
             if (key_len == 0) break;
             const value_len = std.math.cast(usize, try reader.int(u64)) orelse return error.InvalidBackupRequest;
             const key = try reader.take(key_len);
-            _ = try reader.take(value_len);
+            const value = try reader.take(value_len);
+            try revisions.check(key, value);
             if (!imageKey(key) or std.mem.order(u8, previous, key) != .lt) return error.InvalidBackupRequest;
             previous = key;
         }

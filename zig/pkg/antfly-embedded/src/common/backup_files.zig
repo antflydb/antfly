@@ -605,7 +605,14 @@ fn writeArchive(alloc: Allocator, io: std.Io, input: []const u8, output: []const
     var read_buf: [8192]u8 = undefined;
     var reader = source.reader(io, &read_buf);
     if (operation == .encrypt) {
-        if (!backup_codec.isAfbFormat(try reader.interface.peek(8))) return error.InvalidMagic;
+        if (!backup_codec.isAfbFormat(try reader.interface.peek(8))) {
+            // Released embedded writers exported a database image without a
+            // server companion manifest. Seal it directly for streamed import.
+            if (operation.encrypt.expected != null or operation.encrypt.manifest.len != 0 or
+                stat.size < codec.embedded_magic.len or
+                !std.mem.eql(u8, try reader.interface.peek(codec.embedded_magic.len), codec.embedded_magic))
+                return error.InvalidMagic;
+        }
         if (operation.encrypt.expected) |identity| if (identity.size != stat.size) return error.BackupArtifactIntegrityMismatch;
     }
     var staged = try StagedOutput.create(alloc, io, output);

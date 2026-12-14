@@ -52410,11 +52410,13 @@ pub const DB = struct {
         var scratch = std.heap.ArenaAllocator.init(alloc);
         defer scratch.deinit();
         var bytes: usize = 0;
+        var revisions: @import("../document_mutation_revision.zig").ArchiveRevisions = .{};
         while (try reader.next()) |raw| {
             // Older archives included build progress without the corresponding
             // index records. Rebuild from the restored primary rows.
             if (!std.mem.startsWith(u8, raw.key, relational_index_jobs.progress_prefix)) {
                 var entry = raw;
+                try revisions.upgrade(scratch.allocator(), &entry);
                 if (std.mem.startsWith(u8, entry.key, &context_dependency_store.publication_audience_prefix)) {
                     // Embedded namespace IDs carry constraint ownership, but
                     // the archive has no server metadata admission proof.
@@ -52437,6 +52439,7 @@ pub const DB = struct {
             if (@hasDecl(@TypeOf(reader.*), "releaseBatch")) reader.releaseBatch();
         }
         try portable_backup.validateCompleteEmbeddedDatabaseImageAlloc(alloc, store);
+        try @import("relational/integrity/catalog.zig").normalizeEmbeddedSchema(alloc, store, target_identity.table_id);
         // The active owner opens only after the archive authenticates.
         // Reject protected catalog epochs before that open can inspect them.
         if (try table_catalog_mod.load(alloc, store)) |catalog| {
