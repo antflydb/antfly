@@ -810,7 +810,11 @@ fn loadQuantizedOwned(
     is_root: bool,
     expected_count: usize,
     is_not_found: fn (anyerror) bool,
+    now_fn: fn () i128,
+    elapsed_fn: fn (i128) u64,
 ) !?hbc_runtime.QuantizedSet {
+    const started = now_fn();
+    defer self.write_profile.quantized_append_load_ns += elapsed_fn(started);
     if (try self.getCachedQuantizedClone(node_id)) |cached_value| {
         var cached = cached_value;
         validateQuantizedSet(self, &cached, expected_count) catch {
@@ -1729,11 +1733,12 @@ pub fn updateQuantizedWithAddedVector(
             return true;
         }
     }
-    var cached = (loadQuantizedOwned(self, txn, node.id, usesNonQuantizedPayload(node), previous_count, isNotFoundGeneric) catch |err| switch (err) {
+    var cached = (loadQuantizedOwned(self, txn, node.id, usesNonQuantizedPayload(node), previous_count, isNotFoundGeneric, now_fn, elapsed_fn) catch |err| switch (err) {
         error.OutOfMemory => return err,
         else => return false,
     }) orelse return false;
     defer cached.deinit(self.alloc);
+    const mutation_start = now_fn();
 
     switch (cached) {
         .nonquant => |*set| {
@@ -1752,7 +1757,7 @@ pub fn updateQuantizedWithAddedVector(
         },
     }
     noteMutatedCachedQuantized(self, node.id);
-    self.write_profile.quantized_compute_ns += elapsed_fn(compute_start);
+    self.write_profile.quantized_compute_ns += elapsed_fn(mutation_start);
 
     const store_start = now_fn();
     try self.putQuantizedCached(txn, node.id, &cached);
@@ -1771,7 +1776,6 @@ fn primeDeferredLeafNonQuantCacheWithAddedVector(
     elapsed_fn: fn (i128) u64,
     compute_start: i128,
 ) !bool {
-    _ = now_fn;
     if (!self.config.use_quantization) return false;
     if (!node.is_leaf) return false;
     if (!usesNonQuantizedPayload(node)) return false;
@@ -1792,8 +1796,9 @@ fn primeDeferredLeafNonQuantCacheWithAddedVector(
         return true;
     }
 
-    var cached = (try loadQuantizedOwned(self, txn, node.id, true, previous_count, isNotFoundGeneric)) orelse return false;
+    var cached = (try loadQuantizedOwned(self, txn, node.id, true, previous_count, isNotFoundGeneric, now_fn, elapsed_fn)) orelse return false;
     defer cached.deinit(self.alloc);
+    const mutation_start = now_fn();
     switch (cached) {
         .nonquant => |*set| {
             const old_len = set.vectors.data.len;
@@ -1807,7 +1812,7 @@ fn primeDeferredLeafNonQuantCacheWithAddedVector(
             }
             noteMutatedCachedQuantized(self, node.id);
             try self.cacheQuantized(node.id, &cached);
-            self.write_profile.quantized_compute_ns += elapsed_fn(compute_start);
+            self.write_profile.quantized_compute_ns += elapsed_fn(mutation_start);
             return true;
         },
         .rabit => return false,
@@ -1837,11 +1842,12 @@ pub fn updateQuantizedWithAddedVectors(
             return true;
         }
     }
-    var cached = (loadQuantizedOwned(self, txn, node.id, usesNonQuantizedPayload(node), previous_count, isNotFoundGeneric) catch |err| switch (err) {
+    var cached = (loadQuantizedOwned(self, txn, node.id, usesNonQuantizedPayload(node), previous_count, isNotFoundGeneric, now_fn, elapsed_fn) catch |err| switch (err) {
         error.OutOfMemory => return err,
         else => return false,
     }) orelse return false;
     defer cached.deinit(self.alloc);
+    const mutation_start = now_fn();
 
     switch (cached) {
         .nonquant => |*set| {
@@ -1860,7 +1866,7 @@ pub fn updateQuantizedWithAddedVectors(
         },
     }
     noteMutatedCachedQuantized(self, node.id);
-    self.write_profile.quantized_compute_ns += elapsed_fn(compute_start);
+    self.write_profile.quantized_compute_ns += elapsed_fn(mutation_start);
 
     const store_start = now_fn();
     try self.putQuantizedCached(txn, node.id, &cached);
@@ -1880,7 +1886,6 @@ fn primeDeferredLeafNonQuantCacheWithAddedVectors(
     elapsed_fn: fn (i128) u64,
     compute_start: i128,
 ) !bool {
-    _ = now_fn;
     if (!self.config.use_quantization) return false;
     if (!node.is_leaf) return false;
     if (!usesNonQuantizedPayload(node)) return false;
@@ -1902,8 +1907,9 @@ fn primeDeferredLeafNonQuantCacheWithAddedVectors(
         return true;
     }
 
-    var cached = (try loadQuantizedOwned(self, txn, node.id, true, previous_count, isNotFoundGeneric)) orelse return false;
+    var cached = (try loadQuantizedOwned(self, txn, node.id, true, previous_count, isNotFoundGeneric, now_fn, elapsed_fn)) orelse return false;
     defer cached.deinit(self.alloc);
+    const mutation_start = now_fn();
     switch (cached) {
         .nonquant => |*set| {
             const old_len = set.vectors.data.len;
@@ -1917,7 +1923,7 @@ fn primeDeferredLeafNonQuantCacheWithAddedVectors(
             }
             noteMutatedCachedQuantized(self, node.id);
             try self.cacheQuantized(node.id, &cached);
-            self.write_profile.quantized_compute_ns += elapsed_fn(compute_start);
+            self.write_profile.quantized_compute_ns += elapsed_fn(mutation_start);
             return true;
         },
         .rabit => return false,

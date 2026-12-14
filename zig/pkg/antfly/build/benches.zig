@@ -773,15 +773,8 @@ pub fn addBenchmarks(b: *std.Build, options: AddBenchmarksOptions) AddBenchmarks
         .optimize = optimize,
     });
     dense_stack_bench_mod.addImport("antfly-zig", antfly_mod);
-    const capi_bench_mod = b.createModule(.{
-        .root_source_file = b.path("pkg/antfly/src/capi/root.zig"),
-        .target = target,
-        .optimize = optimize,
-    });
-    capi_bench_mod.addImport("antfly_storage_root", antfly_mod);
-    capi_bench_mod.addImport("antfly_vector", vector_mod);
-    capi_bench_mod.addImport("structlog", structlog_mod);
-    dense_stack_bench_mod.addImport("antfly_capi", capi_bench_mod);
+    dense_stack_bench_mod.addImport("local", antfly_mod.import_table.get("antfly_local_sources").?);
+    options.antfly_imports.build_info.link(dense_stack_bench_mod);
 
     const dense_stack_bench = b.addExecutable(.{
         .name = "dense_stack_bench",

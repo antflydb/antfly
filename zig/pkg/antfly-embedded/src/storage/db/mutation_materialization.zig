@@ -999,6 +999,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             total.hbc_split_internal_ns += profileDelta(after.split_internal_ns, before.split_internal_ns);
             total.hbc_refresh_quantized_ns += profileDelta(after.refresh_quantized_ns, before.refresh_quantized_ns);
             total.hbc_quantized_vector_load_ns += profileDelta(after.quantized_vector_load_ns, before.quantized_vector_load_ns);
+            total.hbc_quantized_append_load_ns += profileDelta(after.quantized_append_load_ns, before.quantized_append_load_ns);
             total.hbc_quantized_compute_ns += profileDelta(after.quantized_compute_ns, before.quantized_compute_ns);
             total.hbc_quantized_store_ns += profileDelta(after.quantized_store_ns, before.quantized_store_ns);
             total.hbc_quantized_encode_ns += profileDelta(after.quantized_encode_ns, before.quantized_encode_ns);

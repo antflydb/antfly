@@ -1472,6 +1472,7 @@ fn addBatchProfile(total: *BatchProfile, delta: BatchProfile) void {
     total.hbc_split_internal_ns += delta.hbc_split_internal_ns;
     total.hbc_refresh_quantized_ns += delta.hbc_refresh_quantized_ns;
     total.hbc_quantized_vector_load_ns += delta.hbc_quantized_vector_load_ns;
+    total.hbc_quantized_append_load_ns += delta.hbc_quantized_append_load_ns;
     total.hbc_quantized_compute_ns += delta.hbc_quantized_compute_ns;
     total.hbc_quantized_store_ns += delta.hbc_quantized_store_ns;
     total.hbc_quantized_encode_ns += delta.hbc_quantized_encode_ns;
@@ -1713,7 +1714,7 @@ fn logBatchProfile(req: types.BatchRequest, profile: BatchProfile) void {
         },
     );
     std.log.info(
-        "antfly_bench_batch_hbc_timing writes={d} insert_transform_ms={d} insert_store_vector_ms={d} insert_find_leaf_ms={d} insert_mutate_leaf_ms={d} insert_flush_metadata_ms={d} insert_commit_ms={d} save_node_ms={d} save_split_range_ms={d} update_parent_ms={d} split_leaf_ms={d} split_leaf_vector_load_ms={d} split_leaf_partition_ms={d} split_leaf_finalize_ms={d} split_internal_ms={d} refresh_quantized_ms={d} quantized_vector_load_ms={d} quantized_compute_ms={d} quantized_store_ms={d} quantized_encode_ms={d} quantized_put_ms={d} bulk_build_store_ms={d} bulk_build_tree_ms={d}",
+        "antfly_bench_batch_hbc_timing writes={d} insert_transform_ms={d} insert_store_vector_ms={d} insert_find_leaf_ms={d} insert_mutate_leaf_ms={d} insert_flush_metadata_ms={d} insert_commit_ms={d} save_node_ms={d} save_split_range_ms={d} update_parent_ms={d} split_leaf_ms={d} split_leaf_vector_load_ms={d} split_leaf_partition_ms={d} split_leaf_finalize_ms={d} split_internal_ms={d} refresh_quantized_ms={d} quantized_vector_load_ms={d} quantized_append_load_ms={d} quantized_compute_ms={d} quantized_store_ms={d} quantized_encode_ms={d} quantized_put_ms={d} bulk_build_store_ms={d} bulk_build_tree_ms={d}",
         .{
             req.writes.len,
             nsToMs(profile.hbc_insert_transform_ns),
@@ -1732,6 +1733,7 @@ fn logBatchProfile(req: types.BatchRequest, profile: BatchProfile) void {
             nsToMs(profile.hbc_split_internal_ns),
             nsToMs(profile.hbc_refresh_quantized_ns),
             nsToMs(profile.hbc_quantized_vector_load_ns),
+            nsToMs(profile.hbc_quantized_append_load_ns),
             nsToMs(profile.hbc_quantized_compute_ns),
             nsToMs(profile.hbc_quantized_store_ns),
             nsToMs(profile.hbc_quantized_encode_ns),
@@ -1844,7 +1846,7 @@ fn logDerivedWorkerProfile(index_ref: index_manager_mod.ManagedIndexRef, batch: 
         },
     );
     std.log.info(
-        "antfly_bench_derived_worker_hbc_timing index={s} sequence={d} insert_transform_ms={d} insert_store_vector_ms={d} insert_find_leaf_ms={d} insert_mutate_leaf_ms={d} insert_flush_metadata_ms={d} insert_commit_ms={d} save_node_ms={d} save_split_range_ms={d} update_parent_ms={d} split_leaf_ms={d} split_leaf_vector_load_ms={d} split_leaf_partition_ms={d} split_leaf_finalize_ms={d} split_internal_ms={d} refresh_quantized_ms={d} quantized_vector_load_ms={d} quantized_compute_ms={d} quantized_store_ms={d} quantized_encode_ms={d} quantized_put_ms={d} bulk_build_store_ms={d} bulk_build_tree_ms={d}",
+        "antfly_bench_derived_worker_hbc_timing index={s} sequence={d} insert_transform_ms={d} insert_store_vector_ms={d} insert_find_leaf_ms={d} insert_mutate_leaf_ms={d} insert_flush_metadata_ms={d} insert_commit_ms={d} save_node_ms={d} save_split_range_ms={d} update_parent_ms={d} split_leaf_ms={d} split_leaf_vector_load_ms={d} split_leaf_partition_ms={d} split_leaf_finalize_ms={d} split_internal_ms={d} refresh_quantized_ms={d} quantized_vector_load_ms={d} quantized_append_load_ms={d} quantized_compute_ms={d} quantized_store_ms={d} quantized_encode_ms={d} quantized_put_ms={d} bulk_build_store_ms={d} bulk_build_tree_ms={d}",
         .{
             index_ref.name,
             batch.sequence,
@@ -1864,6 +1866,7 @@ fn logDerivedWorkerProfile(index_ref: index_manager_mod.ManagedIndexRef, batch: 
             nsToMs(profile.hbc_split_internal_ns),
             nsToMs(profile.hbc_refresh_quantized_ns),
             nsToMs(profile.hbc_quantized_vector_load_ns),
+            nsToMs(profile.hbc_quantized_append_load_ns),
             nsToMs(profile.hbc_quantized_compute_ns),
             nsToMs(profile.hbc_quantized_store_ns),
             nsToMs(profile.hbc_quantized_encode_ns),
