@@ -194,7 +194,7 @@ pub const CheckpointedApply = struct {
         alloc: std.mem.Allocator,
         cut: Snapshot.Cut,
         incarnation: ?[32]u8,
-        results: results_mod.Results.SnapshotPrefix,
+        results: results_mod.Results.PinnedPrefix,
         source: checkpoint_storage.Pin,
 
         pub fn deinit(self: NativeSnapshotPin) void {
@@ -203,35 +203,45 @@ pub const CheckpointedApply = struct {
         }
 
         pub fn writeFile(self: NativeSnapshotPin, io: std.Io, file: std.Io.File, key: [32]u8, limit: usize) !void {
+            const receipts = try self.validateReceipts(limit);
             var image = try self.source.materialize(self.alloc);
             defer image.deinit(self.alloc);
             switch (image) {
                 .bytes => return error.ApplicationSnapshotUnavailable,
-                .artifact => |artifact| try Snapshot.writeNativeFile(io, file, self.cut, artifact, self.results, key, self.incarnation, limit),
+                .artifact => |artifact| try Snapshot.writeNativeFile(io, file, self.cut, artifact, receipts, key, self.incarnation, limit),
             }
         }
 
         pub fn materialize(self: NativeSnapshotPin, key: [32]u8, limit: usize) ![]u8 {
+            const receipts = try self.validateReceipts(limit);
             var image = try self.source.materialize(self.alloc);
             defer image.deinit(self.alloc);
             return switch (image) {
                 .bytes => error.ApplicationSnapshotUnavailable,
-                .artifact => |artifact| Snapshot.sealNative(self.alloc, self.cut, artifact, self.results, key, self.incarnation, limit),
+                .artifact => |artifact| Snapshot.sealNative(self.alloc, self.cut, artifact, receipts, key, self.incarnation, limit),
             };
+        }
+
+        fn validateReceipts(self: NativeSnapshotPin, limit: usize) !results_mod.Results.SnapshotPrefix {
+            const receipts = try self.results.validate();
+            if (try Snapshot.encodedSize(0, 0, receipts.packed_len) > limit) return error.SnapshotTooLarge;
+            return receipts;
         }
     };
 
     /// The peer serializes this pin with application and WAL mutation.
     pub fn pinNativeSnapshot(self: *const CheckpointedApply, alloc: std.mem.Allocator, log: anytype, index: u64, limit: usize) !NativeSnapshotPin {
         if (index != try self.appliedIndex(log.config.group)) return error.InvalidApplicationSnapshot;
-        const cut = try self.snapshotCut(log, index);
+        if (self.application != log.config.application or !std.meta.eql(self.incarnation, log.config.incarnation))
+            return error.WrongApplicationHistory;
         const journal = self.results orelse return error.ApplicationResultsUnavailable;
         if (index <= journal.base_index) return error.InvalidApplicationSnapshot;
         const slots = std.math.cast(usize, index - journal.base_index) orelse return error.SnapshotTooLarge;
         if (try Snapshot.encodedSize(0, 0, slots) > limit) return error.SnapshotTooLarge;
-        const receipts = try journal.pinSnapshotPrefix(self.dir, log, index);
+        const receipts = try journal.pinSnapshotPrefix(alloc, self.dir, log, index);
         errdefer receipts.deinit();
-        if (try Snapshot.encodedSize(0, 0, receipts.packed_len) > limit) return error.SnapshotTooLarge;
+        if (!std.mem.eql(u8, &self.hash, &receipts.proof.end.hash)) return error.WrongApplicationHistory;
+        const cut: Snapshot.Cut = .{ .group = self.group, .application = self.application, .index = index, .prefix = self.hash };
         const source = (try self.machine.prepareSnapshot(cut.group, index)) orelse return error.ApplicationSnapshotUnavailable;
         return .{ .alloc = alloc, .cut = cut, .incarnation = self.incarnation, .results = receipts, .source = source };
     }

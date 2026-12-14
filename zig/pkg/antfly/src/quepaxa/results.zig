@@ -17,6 +17,7 @@
 //! separately synced application checkpoint determines the published prefix.
 const std = @import("std");
 const raft = @import("raft_engine");
+const PrefixProof = @import("quepaxa").membership.PrefixProof;
 
 pub const Observation = struct {
     rejection: ?[]const u8 = null,
@@ -123,10 +124,6 @@ pub const Results = struct {
         packed_len: usize,
         digest: [32]u8,
 
-        pub fn deinit(self: SnapshotPrefix) void {
-            self.file.close(self.io);
-        }
-
         pub fn writePackedTo(self: SnapshotPrefix, writer: *std.Io.Writer) !void {
             var buffer: [64 * 1024]u8 = undefined;
             var hash = std.crypto.hash.Blake3.init(.{});
@@ -158,29 +155,74 @@ pub const Results = struct {
         }
     };
 
-    /// Call with the checkpoint pinned. Later appends can extend this inode,
-    /// but neither those bytes nor a change to this prefix can be signed.
-    pub fn pinSnapshotPrefix(self: Results, dir: std.Io.Dir, log: anytype, index: u64) !SnapshotPrefix {
+    pub const PinnedPrefix = struct {
+        alloc: std.mem.Allocator,
+        io: std.Io,
+        file: std.Io.File,
+        len: usize,
+        group: u64,
+        application: u64,
+        proof: PrefixProof,
+        rejection: *const fn ([]const u8) anyerror,
+
+        pub fn deinit(self: PinnedPrefix) void {
+            self.proof.deinit(self.alloc);
+            self.file.close(self.io);
+        }
+
+        /// Validate the fixed prefix off the peer lock. Reconstruct the
+        /// history commitment from the frame digests and pinned epochs. The
+        /// verified terminal anchor binds every frame to the chosen history.
+        pub fn validate(self: PinnedPrefix) !SnapshotPrefix {
+            var buffer: [64 * 1024]u8 = undefined;
+            var reader = self.file.reader(self.io, &buffer);
+            var digest = std.crypto.hash.Blake3.init(.{});
+            var packed_len: usize = 0;
+            var hash = self.proof.base.hash;
+            var slot = self.proof.base.index;
+            while (slot < self.proof.end.index) {
+                slot += 1;
+                const frame = reader.interface.takeArray(@sizeOf(Frame)) catch |err| switch (err) {
+                    error.EndOfStream => return error.InvalidApplicationResultsLength,
+                    error.ReadFailed => return reader.err orelse err,
+                };
+                if (!valid(frame) or !matchesScope(self.group, self.application, slot, frame)) return error.InvalidApplicationResult;
+                hash = self.proof.extendAt(slot, hash, std.mem.readInt(u256, frame[28..60], .big));
+                if (!std.mem.eql(u8, &hash, frame[60..92])) return error.WrongApplicationHistory;
+                try requireKnownRejection(frame, self.rejection);
+                packed_len += if (frame[92] == 0) 1 else @as(usize, frame[92]) + 2;
+                digest.update(frame);
+            }
+            if (!std.mem.eql(u8, &hash, &self.proof.end.hash)) return error.WrongApplicationHistory;
+            var validated: [32]u8 = undefined;
+            digest.final(&validated);
+            return .{ .io = self.io, .file = self.file, .len = self.len, .packed_len = packed_len, .digest = validated };
+        }
+    };
+
+    /// Pin the receipt inode and history proof while application is locked.
+    /// Later appends are outside the pinned length.
+    pub fn pinSnapshotPrefix(self: Results, a: std.mem.Allocator, dir: std.Io.Dir, log: anytype, index: u64) !PinnedPrefix {
         try self.requireScope(log);
         const len = try self.prefixBytes(index);
         const file = try dir.openFile(self.io, filename, .{ .follow_symlinks = false });
         errdefer file.close(self.io);
-        var buffer: [64 * 1024]u8 = undefined;
-        var reader = file.reader(self.io, &buffer);
-        var digest = std.crypto.hash.Blake3.init(.{});
-        const packed_len = verifySnapshotReader(log, index, len, &reader.interface, self.observer.rejection, &digest) catch |err| switch (err) {
-            error.ReadFailed => return reader.err orelse err,
-            else => return err,
+        return .{
+            .alloc = a,
+            .io = self.io,
+            .file = file,
+            .len = len,
+            .group = self.group,
+            .application = self.application,
+            .proof = try log.pinPrefixProof(a, index),
+            .rejection = self.observer.rejection,
         };
-        var validated: [32]u8 = undefined;
-        digest.final(&validated);
-        return .{ .io = self.io, .file = file, .len = len, .packed_len = packed_len, .digest = validated };
     }
 
     /// Verify a stored package without opening or mutating a result journal.
     pub fn verifySnapshot(log: anytype, index: u64, bytes: []const u8, rejection: *const fn ([]const u8) anyerror) !void {
         var reader = std.Io.Reader.fixed(bytes);
-        _ = try verifySnapshotReader(log, index, bytes.len, &reader, rejection, null);
+        try verifySnapshotReader(log, index, bytes.len, &reader, rejection);
     }
 
     pub fn verifySnapshotFile(log: anytype, index: u64, io: std.Io, file: std.Io.File, position: usize, len: usize, encoding: SnapshotEncoding, rejection: *const fn ([]const u8) anyerror) !void {
@@ -195,7 +237,7 @@ pub const Results = struct {
 
     fn verifyEncodedReader(log: anytype, index: u64, len: usize, reader: *std.Io.Reader, encoding: SnapshotEncoding, rejection: *const fn ([]const u8) anyerror) !void {
         switch (encoding) {
-            .frames => _ = try verifySnapshotReader(log, index, len, reader, rejection, null),
+            .frames => try verifySnapshotReader(log, index, len, reader, rejection),
             .outcomes => try unpackSnapshot(log, index, len, reader, rejection, null),
         }
     }
@@ -260,12 +302,16 @@ pub const Results = struct {
         if (!std.mem.eql(u8, &hash, &try log.prefixHash(index))) return error.WrongApplicationHistory;
     }
 
-    fn verifySnapshotReader(log: anytype, index: u64, len: usize, reader: *std.Io.Reader, rejection: *const fn ([]const u8) anyerror, digest: ?*std.crypto.hash.Blake3) !usize {
+    fn requireKnownRejection(frame: *const Frame, rejection: *const fn ([]const u8) anyerror) !void {
+        if (frame[92] != 0 and rejection(frame[93..][0..frame[92]]) == error.UnsupportedApplicationResult)
+            return error.UnsupportedApplicationResult;
+    }
+
+    fn verifySnapshotReader(log: anytype, index: u64, len: usize, reader: *std.Io.Reader, rejection: *const fn ([]const u8) anyerror) !void {
         const base = if (log.config.snapshot_base) |anchor| anchor.index else 0;
         if (index < base or len != try std.math.mul(u64, index - base, @sizeOf(Frame)))
             return error.InvalidApplicationResultsLength;
         var hash = try log.prefixHash(base);
-        var packed_len: usize = 0;
         var slot = base;
         while (slot < index) {
             slot += 1;
@@ -278,14 +324,10 @@ pub const Results = struct {
             const committed = try log.extendCommittedPrefix(slot, hash);
             if (std.mem.readInt(u256, frame[28..60], .big) != committed.value or
                 !std.mem.eql(u8, frame[60..92], &committed.hash)) return error.WrongApplicationHistory;
-            if (frame[92] != 0 and rejection(frame[93..][0..frame[92]]) == error.UnsupportedApplicationResult)
-                return error.UnsupportedApplicationResult;
-            packed_len += if (frame[92] == 0) 1 else @as(usize, frame[92]) + 2;
-            if (digest) |state| state.update(frame);
+            try requireKnownRejection(frame, rejection);
             hash = committed.hash;
         }
         if (!std.mem.eql(u8, &hash, &try log.prefixHash(index))) return error.WrongApplicationHistory;
-        return packed_len;
     }
 
     pub fn outcome(self: Results, index: u64, value: u256, hash: [32]u8) !@import("../common/replicated_write.zig").CommandResult {
@@ -345,13 +387,18 @@ test "packed receipt snapshots reconstruct original success and rejection outcom
     const Log = struct {
         config: struct { group: u64 = 7, application: u64 = 8, snapshot_base: ?struct { index: u64 } = .{ .index = 4 } } = .{},
 
-        fn prefixHash(_: @This(), index: u64) ![32]u8 {
-            return @splat(@intCast(index));
+        fn prefixHash(self: @This(), index: u64) ![32]u8 {
+            var hash: [32]u8 = @splat(4);
+            var slot: u64 = 4;
+            while (slot < index) {
+                slot += 1;
+                hash = (try self.extendCommittedPrefix(slot, hash)).hash;
+            }
+            return hash;
         }
 
-        fn extendCommittedPrefix(self: @This(), index: u64, prior: [32]u8) !struct { value: u256, hash: [32]u8 } {
-            if (!std.meta.eql(prior, try self.prefixHash(index - 1))) return error.WrongApplicationHistory;
-            return .{ .value = index * 2, .hash = try self.prefixHash(index) };
+        fn extendCommittedPrefix(_: @This(), index: u64, prior: [32]u8) !struct { value: u256, hash: [32]u8 } {
+            return .{ .value = index * 2, .hash = @import("quepaxa").membership.extend(prior, if (index <= 5) 1 else 2, index * 2) };
         }
 
         fn rejection(tag: []const u8) anyerror {
@@ -359,11 +406,10 @@ test "packed receipt snapshots reconstruct original success and rejection outcom
         }
     };
     const log: Log = .{};
-    const original = (try Results.encodeFrame(7, 8, 5, 10, @splat(5), .{})) ++
-        (try Results.encodeFrame(7, 8, 6, 12, @splat(6), .{ .rejection = "Conflict" })) ++
-        (try Results.encodeFrame(7, 8, 7, 14, @splat(7), .{ .rejection = "Conflict", .primary_effect_absent = true }));
-    var raw = std.Io.Reader.fixed(&original);
-    const len = try Results.verifySnapshotReader(log, 7, original.len, &raw, Log.rejection, null);
+    const original = (try Results.encodeFrame(7, 8, 5, 10, try log.prefixHash(5), .{})) ++
+        (try Results.encodeFrame(7, 8, 6, 12, try log.prefixHash(6), .{ .rejection = "Conflict" })) ++
+        (try Results.encodeFrame(7, 8, 7, 14, try log.prefixHash(7), .{ .rejection = "Conflict", .primary_effect_absent = true }));
+    try Results.verifySnapshot(log, 7, &original, Log.rejection);
 
     const io = std.testing.io;
     var dir = std.testing.tmpDir(.{});
@@ -371,13 +417,31 @@ test "packed receipt snapshots reconstruct original success and rejection outcom
     const file = try dir.dir.createFile(io, "results", .{ .read = true });
     defer file.close(io);
     try file.writePositionalAll(io, &original, 0);
-    var digest: [32]u8 = undefined;
-    std.crypto.hash.Blake3.hash(&original, &digest, .{});
-    const prefix: Results.SnapshotPrefix = .{ .io = io, .file = file, .len = original.len, .packed_len = len, .digest = digest };
+    const pin: Results.PinnedPrefix = .{
+        .alloc = std.testing.allocator,
+        .io = io,
+        .file = file,
+        .len = original.len,
+        .group = 7,
+        .application = 8,
+        .proof = .{
+            .base = .{ .index = 4, .hash = try log.prefixHash(4) },
+            .end = .{ .index = 7, .hash = try log.prefixHash(7) },
+            .current_epoch = 2,
+            .parent_index = 5,
+            .inherited_cuts = &.{5},
+        },
+        .rejection = Log.rejection,
+    };
+    try file.writePositionalAll(io, "later append", original.len);
+    const prefix = try pin.validate();
+    var wrong = pin;
+    wrong.proof.end.hash = @splat(0);
+    try std.testing.expectError(error.WrongApplicationHistory, wrong.validate());
     var packed_buffer: [21]u8 = undefined;
     var packed_writer = std.Io.Writer.fixed(&packed_buffer);
     try prefix.writePackedTo(&packed_writer);
-    try std.testing.expectEqual(len, packed_writer.buffered().len);
+    try std.testing.expectEqual(prefix.packed_len, packed_writer.buffered().len);
     const encoded = packed_writer.buffered();
     var packed_reader = std.Io.Reader.fixed(encoded);
     var restored: [original.len]u8 = undefined;
@@ -390,4 +454,9 @@ test "packed receipt snapshots reconstruct original success and rejection outcom
     packed_buffer[0] = 3;
     var invalid = std.Io.Reader.fixed(&packed_buffer);
     try std.testing.expectError(error.InvalidApplicationResult, Results.unpackSnapshot(log, 7, packed_buffer.len, &invalid, Log.rejection, null));
+
+    const changed = try Results.encodeFrame(7, 8, 5, 10, try log.prefixHash(5), .{ .rejection = "Conflict" });
+    try file.writePositionalAll(io, &changed, 0);
+    var changed_writer: std.Io.Writer.Discarding = .init(&.{});
+    try std.testing.expectError(error.InvalidApplicationResult, prefix.writePackedTo(&changed_writer.writer));
 }

@@ -1448,15 +1448,29 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
             return .{ .value = position.value, .hash = qp.membership.extend(prior, position.epoch, position.value) };
         }
 
+        /// Capture only the authenticated endpoints and epoch boundaries.
+        /// The caller serializes capture with log mutation. The proof owns
+        /// its boundaries so it remains valid across log replacement.
+        pub fn pinPrefixProof(self: *const Self, a: std.mem.Allocator, index: u64) !qp.membership.PrefixProof {
+            const base = self.baseIndex();
+            const base_hash = try self.prefixHash(base);
+            const end_hash = try self.prefixHash(index);
+            return .{
+                .base = .{ .index = base, .hash = base_hash },
+                .end = .{ .index = index, .hash = end_hash },
+                .current_epoch = self.config.epoch,
+                .parent_index = if (self.config.parent) |parent| parent.index else null,
+                .inherited_cuts = try a.dupe(u64, self.inherited_cuts.items),
+            };
+        }
+
         fn originalEpoch(self: *const Self, index: u64) u64 {
-            // Each cut ends one old epoch, starting with genesis epoch one.
-            const parent = self.config.parent orelse return self.config.epoch;
-            if (index > parent.index) return self.config.epoch;
-            return 1 + std.sort.lowerBound(u64, self.inherited_cuts.items, index, struct {
-                fn order(lhs: u64, rhs: u64) std.math.Order {
-                    return std.math.order(lhs, rhs);
-                }
-            }.order);
+            return qp.membership.originalEpoch(
+                self.config.epoch,
+                if (self.config.parent) |parent| parent.index else null,
+                self.inherited_cuts.items,
+                index,
+            );
         }
 
         pub fn handoffInfo(self: *const Self, _: std.mem.Allocator) !History {

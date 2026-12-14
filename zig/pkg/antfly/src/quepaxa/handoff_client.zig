@@ -433,16 +433,35 @@ test "QuePaxa streams and authenticates a native package above the inline limit"
     defer spool.close(io);
     const results = try tmp.dir.createFile(io, "results", .{ .read = true });
     defer results.close(io);
-    try results.writePositionalAll(io, "results", 0);
-    var digest: [32]u8 = undefined;
-    std.crypto.hash.Blake3.hash("results", &digest, .{});
     var native: u8 = 0;
     const cut: Snapshot.Cut = .{ .group = 4, .application = 7, .index = 11, .prefix = @splat(3) };
+    const ResultJournal = @import("results.zig").Results;
+    const UnusedObserver = struct {
+        fn apply(_: *anyopaque, _: @import("raft_engine").runtime.storage_iface.StateMachine, _: u64, _: @import("raft_engine").core.Entry) anyerror!@import("results.zig").Observation {
+            unreachable;
+        }
+        fn rejection(_: []const u8) anyerror {
+            unreachable;
+        }
+    };
+    const journal: ResultJournal = .{
+        .io = io,
+        .file = results,
+        .observer = .{ .ptr = &native, .apply = UnusedObserver.apply, .rejection = UnusedObserver.rejection },
+        .group = cut.group,
+        .application = cut.application,
+    };
+    for (1..cut.index + 1) |index| try journal.append(index, index, cut.prefix, .{});
+    var result_bytes: [11 * 256]u8 = undefined;
+    const result_len = try journal.prefixBytes(cut.index);
+    try std.testing.expectEqual(result_len, try results.readPositionalAll(io, &result_bytes, 0));
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.Blake3.hash(result_bytes[0..result_len], &digest, .{});
     const key: [32]u8 = @splat(4);
     try Snapshot.writeNativeFile(io, archive, cut, .{
         .ptr = &native,
         .vtable = &.{ .len = Native.len, .write_to = Native.stream, .read_all = Native.noInline, .deinit = Native.deinit },
-    }, .{ .file = results, .io = io, .len = "results".len, .digest = digest }, key, null, Wire.max_handoff_snapshot_bytes);
+    }, .{ .file = results, .io = io, .len = result_len, .packed_len = cut.index, .digest = digest }, key, null, Wire.max_handoff_snapshot_bytes);
 
     var donor: Donor = .{
         .io = io,

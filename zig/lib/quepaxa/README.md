@@ -214,10 +214,12 @@ staging slot and retries after a per-shard backoff. An explicit request can
 retain its staged WAL. Live compaction writes the pinned native image
 directly to the staging file. Stage verification and local reopen
 authenticate the complete file in 64 KiB chunks and check its cut against
-the WAL. A native snapshot owns a read handle to the validated receipt
-prefix. It streams only the outcomes through the pinned cut and checks
-the original journal digest before signing the package, even if later
-writes have advanced the journal. Native snapshots write one byte per
+the WAL. Under the peer lock, a native snapshot pins a receipt file
+handle, the committed endpoints, and the inherited epoch boundaries.
+Outside the lock, it reconstructs the committed prefix from the receipt
+frames and compares it with the pinned endpoint. It then packs the
+verified outcomes and checks the original journal digest before signing
+the package. Later appends are outside the pinned cut. Native snapshots write one byte per
 successful outcome and preserve each rejection tag and its effect flag.
 On recovery, the authenticated package and the retained committed log
 reconstruct the local result journal. Readers also accept earlier native

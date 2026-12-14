@@ -144,6 +144,35 @@ pub fn validate(bytes: []const u8, epoch: u64) !void {
     }
 }
 
+/// Immutable inputs for reconstructing a certified prefix off the log lock.
+/// A streaming caller supplies candidate decision digests and compares the
+/// resulting chain with the certified endpoint before using its output.
+pub const PrefixProof = struct {
+    base: Anchor,
+    end: Anchor,
+    current_epoch: u64,
+    parent_index: ?u64,
+    inherited_cuts: []const u64,
+
+    pub fn deinit(self: PrefixProof, a: std.mem.Allocator) void {
+        a.free(self.inherited_cuts);
+    }
+
+    pub fn extendAt(self: PrefixProof, index: u64, prior: [32]u8, value: u256) [32]u8 {
+        return extend(prior, originalEpoch(self.current_epoch, self.parent_index, self.inherited_cuts, index), value);
+    }
+};
+
+pub fn originalEpoch(current: u64, parent_index: ?u64, inherited_cuts: []const u64, index: u64) u64 {
+    // Each cut ends one old epoch, starting with genesis epoch one.
+    if (index > (parent_index orelse return current)) return current;
+    return 1 + std.sort.lowerBound(u64, inherited_cuts, index, struct {
+        fn order(lhs: u64, rhs: u64) std.math.Order {
+            return std.math.order(lhs, rhs);
+        }
+    }.order);
+}
+
 /// Commits to the order, original epoch and exact contents of inherited slots.
 pub fn extend(prior: [32]u8, epoch: u64, value: u256) [32]u8 {
     var data: [72]u8 = undefined;
