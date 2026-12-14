@@ -122410,7 +122410,125 @@ test "passage replacement distinguishes a prior primary acknowledgement from a s
     try scoped.expectHit(&db, "foreign", false);
 }
 
+// Quality-only companion to the timed backlog. Use the same four-bit
+// external DB path, with independent per-query eligibility and exact
+// cosine labels supplied by passage_split_quality.py.
+fn runScopedSplitQuality(path: []const u8) !void {
+    const Row = struct { tenant: u8, scopes: u8, vector: [768]f32 };
+    const Probe = struct { tenant: u8, scope: u3, held_out: bool, vector: [768]f32, oracle: [100]usize };
+    const Plan = struct { rows: []Row, probes: []Probe };
+    const a = std.heap.smp_allocator;
+    const raw = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, path, a, .limited(128 << 20));
+    defer a.free(raw);
+    const parsed = try std.json.parseFromSlice(Plan, a, raw, .{});
+    defer parsed.deinit();
+    const plan = parsed.value;
+    if (plan.rows.len < 1024 or plan.rows.len % 128 != 0 or plan.probes.len < 8) return error.InvalidFixture;
+    const seed = readEnvUsize("ANTFLY_BENCH_SPLIT_ORDER", 1);
+    var rng = std.Random.DefaultPrng.init(seed);
+    var tmp = try TestDirectory.init("split-quality");
+    defer tmp.cleanup();
+    const options: OpenOptions = .{
+        .table_storage = .{ .dense_embeddings = .vector_store },
+        .ttl_cleanup = .{ .enabled = false },
+    };
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const keys = try alloc.alloc([]const u8, plan.rows.len);
+    const order = try alloc.alloc(usize, plan.rows.len);
+    for (keys, order, 0..) |*key, *id, i| {
+        key.* = try std.fmt.allocPrint(alloc, "q-{d:0>8}", .{i});
+        id.* = i;
+    }
+    rng.random().shuffle(usize, order);
+    const rankings = try alloc.alloc([100]usize, plan.probes.len);
+    const tenants = [_][]const u8{ "archive", "other" };
+    const original = db_query_search.passage_verify_hbc;
+    db_query_search.passage_verify_hbc = true;
+    defer db_query_search.passage_verify_hbc = original;
+    for (0..2) |pass| {
+        var db = try DB.open(a, tmp.path(), options);
+        defer db.close();
+        if (pass == 0) {
+            try db.setSchemaJson(a,
+                \\{"version":1,"default_type":"doc","document_schemas":{"doc":{"schema":{"type":"object","additionalProperties":true,"x-antfly-dynamic-indexing":{"mode":"infer_types"}}}}}
+            );
+            try db.addIndex(.{ .name = "text", .kind = .full_text, .config_json = "{}" });
+            try db.addIndex(.{ .name = "vec", .kind = .dense_vector, .config_json =
+                \\{"field":"embedding","dims":768,"metric":"cosine","external":true}
+            });
+            var writes: [128]types.BatchWrite = undefined;
+            var off: usize = 0;
+            while (off < order.len) : (off += writes.len) {
+                var batch = std.heap.ArenaAllocator.init(a);
+                defer batch.deinit();
+                for (&writes, order[off..][0..writes.len]) |*write, i| {
+                    const row = &plan.rows[i];
+                    if (row.tenant >= tenants.len) return error.InvalidFixture;
+                    write.* = .{ .key = keys[i], .value = try std.json.Stringify.valueAlloc(batch.allocator(), .{
+                        .page = keys[i],
+                        .tenant = tenants[row.tenant],
+                        ._embeddings = .{ .vec = &row.vector },
+                    }, .{}) };
+                }
+                try db.batch(.{ .writes = &writes, .sync_level = .full_index });
+            }
+        }
+        const entry = db.core.denseIndex("vec") orelse return error.IndexNotFound;
+        if (entry.index.config.quantization_bits != 4) return error.UnexpectedQuantizationBits;
+        for (plan.probes, rankings, 0..) |*probe, *ranking, ordinal| {
+            if (probe.tenant >= tenants.len) return error.InvalidFixture;
+            const mask = @as(u8, 1) << probe.scope;
+            const tenant = tenants[probe.tenant];
+            // Include every foreign row in the ID restriction. The DB
+            // must still enforce tenant scope independently.
+            var ids: std.ArrayList([]const u8) = .empty;
+            defer ids.deinit(a);
+            for (plan.rows, keys) |*row, key| {
+                if (row.tenant != probe.tenant or row.scopes & mask != 0) try ids.append(a, key);
+            }
+            const filter = try std.json.Stringify.valueAlloc(a, .{ .term = .{ .tenant = tenant } }, .{});
+            defer a.free(filter);
+            var result = try db.search(a, .{
+                .index_name = "vec",
+                .primary_text_index_name = "text",
+                .filter_query_json = filter,
+                .filter_doc_ids = ids.items,
+                .limit = 100,
+                .dense = .{ .vector = &probe.vector, .k = 100 },
+                .fields = &.{ "page", "tenant" },
+                .include_all_fields = false,
+            });
+            defer result.deinit();
+            if (result.hits.len != 100) return error.IncompleteScopedResult;
+            var hits10: usize = 0;
+            var hits100: usize = 0;
+            for (result.hits, 0..) |hit, rank| {
+                if (!std.mem.startsWith(u8, hit.id, "q-")) return error.ForeignOracleKey;
+                const i = try std.fmt.parseInt(usize, hit.id[2..], 10);
+                if (i >= keys.len or !std.mem.eql(u8, keys[i], hit.id) or plan.rows[i].tenant != probe.tenant or plan.rows[i].scopes & mask == 0) return error.ForeignOracleKey;
+                if (std.mem.indexOfScalar(usize, ranking[0..rank], i) != null) return error.DuplicateOracleHit;
+                if (pass != 0 and ranking[rank] != i) return error.ChangedReopenedHbcRanking;
+                ranking[rank] = i;
+                const doc = try std.json.parseFromSlice(std.json.Value, a, hit.stored_data orelse return error.MissingPageProjection, .{});
+                defer doc.deinit();
+                if (doc.value != .object) return error.MissingPageProjection;
+                const page = doc.value.object.get("page") orelse return error.MissingPageProjection;
+                const owner = doc.value.object.get("tenant") orelse return error.MissingPageProjection;
+                if (page != .string or owner != .string or !std.mem.eql(u8, page.string, hit.id) or !std.mem.eql(u8, owner.string, tenant)) return error.PrimaryProjectionMismatch;
+                if (std.mem.indexOfScalar(usize, &probe.oracle, i)) |pos| {
+                    hits100 += 1;
+                    hits10 += @intFromBool(rank < 10 and pos < 10);
+                }
+            }
+            std.debug.print("split_quality order={} pass={} ordinal={} scope={} tenant={} held_out={} hits10={} hits100={}\n", .{ seed, pass, ordinal, probe.scope, probe.tenant, probe.held_out, hits10, hits100 });
+        }
+    }
+}
+
 test "passage replacement times final acknowledgement through autonomous dense catch-up" {
+    if (platform.env.getenv("ANTFLY_BENCH_SPLIT_QUALITY")) |path| return runScopedSplitQuality(path);
     const previous_level = std.testing.log_level;
     if (types.write_stall_trace.enabled()) std.testing.log_level = .info;
     defer std.testing.log_level = previous_level;
