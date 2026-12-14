@@ -6283,6 +6283,67 @@ child codes also changes the input to later reconstructions. These
 checks implicate approximate partitioning on this synthetic fixture,
 without isolating a single split or proving a general recall effect.
 
+### Selective routing experiments
+
+The test-only split modes below group rows by identical extended
+code bytes inside a single posting with one scoring origin. Such
+a group is a routing approximation. It is never proof of float32
+identity. Neither the stored scoring rows nor exact vector identity,
+tenant scope or independent document placement changes to match a
+representative. Use `route_budget(log, mode)` for requested prefix
+rows, separately from physical reads. These counters exclude wholly
+ineligible splits. They cannot measure cache hits or device traffic.
+
+* `batch_route` replaces a reconstructed row for routing only if
+  its group includes a new vector from the batch.
+* `guard_route` loads every prefix row if the number of rows beyond
+  the first in each group adds up to at least 25% of the leaf.
+* `representative_route` uses the same threshold but loads one row
+  per group, preferring a vector already in the incoming batch.
+* `all_groups` uses one representative per group on every eligible
+  split. A group with only one old member and no new member requires
+  a lookup. Nearly unique data can therefore lose most of the
+  savings from routing on reconstructed vectors.
+
+The original seven-copy stress fixture, v0.3.x Debug, three orders
+
+| Mode | Prefix rows requested / available | Hits@10 | Hits@100 |
+| --- | ---: | ---: | ---: |
+| Default reuse | 0 / 16,114 | 146 | 1,423 |
+| Batch only | 0 / 15,408 | 153 | 1,514 |
+| Exact above threshold | 14,800 / 15,155 | 157 | 1,546 |
+| Representative above threshold | 4,157 / 15,155 | 157 | 1,546 |
+| Representative on every split | 4,509 / 15,821 | 161 | 1,560 |
+| Exact routing | 15,821 / 15,821 | 161 | 1,560 |
+
+Every-split representatives matched both hit counts for all 24
+query/order pairs. The threshold skipped one eligible split in each
+order. Different routes can change subsequent split populations.
+In a separate lower-duplication check on order 83, only every eighth
+document within a scope copied its predecessor. Every-split
+representatives then requested 4,512 of 4,850 rows. Exact routing
+and every-split representatives both returned 57/80 and 489/800
+hits compared with 40/80 and 458/800 for the default. No threshold
+guard activated in the corresponding main control.
+
+For an independent, public synthetic stress fixture run the following
+from `zig/`. This seed generates new vectors. It does not reproduce
+the earlier fixture byte for byte.
+
+```sh
+python3 ../scripts/bench/passage_split_quality.py --synthetic-copies 7 /tmp/duplicate-splits.json
+zig build install-passage-replacement-bench
+ANTFLY_BENCH_SPLIT_QUALITY=/tmp/duplicate-splits.json \
+ANTFLY_BENCH_SPLIT_ORDER=17 \
+ANTFLY_BENCH_SPLIT_DIAGNOSTIC=all_groups \
+zig-out/bin/passage-replacement-bench --suite-filter 'passage replacement times final acknowledgement' --require-no-skips
+```
+
+Repeat with orders 31 and 83. Unset the diagnostic to run the
+default, then set `ANTFLY_HBC_SPLIT_REUSE=0` to run the exact control.
+Use the generated fixture's `probes` in `receipts` and pass the
+diagnostic name only for that mode.
+
 ### Admission limits on the four-bit cold wave
 
 On the matched 4-vCPU, 8-GiB VM use the same frozen eight arrivals

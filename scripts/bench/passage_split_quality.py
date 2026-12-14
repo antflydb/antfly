@@ -95,6 +95,32 @@ def prepare(plan, payload, *, duplicate_sample=False):
         dict(vector=v, tenant=membership[i][0], scopes=membership[i][1])
         for i, v in sample
     ]
+    return label_sample(rows, questions, tenants, held, duplicate_sample)
+
+
+def synthetic(copies):
+    """Deterministic duplicate stress fixture independent of private source files."""
+    if not 1 <= copies <= 512:
+        raise ValueError("copies must be in [1, 512]")
+    rng = random.Random(8135)
+
+    def unit():
+        raw = [rng.uniform(-1, 1) for _ in range(768)]
+        length = math.hypot(*raw)
+        return ROW.unpack(ROW.pack(*(x / length for x in raw)))
+
+    questions = [dict(tenant=s % 2, vector=unit()) for s in range(8)]
+    rows = []
+    for scope in range(8):
+        for i in range(512):
+            if i % copies == 0:
+                vector = unit()
+            rows.append(dict(tenant=scope % 2, scopes=1 << scope, vector=vector))
+    rng.shuffle(rows)
+    return label_sample(rows, questions, [0, 1], [[] for _ in questions], True)
+
+
+def label_sample(rows, questions, tenants, held, duplicate_sample):
     norms = [math.hypot(*row["vector"]) for row in rows]
     probes = []
     for scope, q in enumerate(questions):
@@ -207,6 +233,50 @@ def expand_questions(fixture, scoped, queries):
     return dict(rows=rows, probes=probes)
 
 
+ROUTE_MODES = ("batch_route", "guard_route", "representative_route", "all_groups")
+
+
+def route_budget(text, diagnostic):
+    """Count requested prefix vectors. Device reads may be shared or cached."""
+    records = re.findall(
+        r"split_route_budget members=(\d+) groups=(\d+) prefix=(\d+) requested=(\d+)",
+        text,
+    )
+    activations = re.findall(
+        r"split_reuse members=(\d+) decoded=(\d+) exact_suffix=(\d+)", text
+    )
+    if (
+        diagnostic not in ROUTE_MODES
+        or not activations
+        or len(records) != len(activations)
+    ):
+        raise ValueError("missing routing budget")
+    total = requested = triggered = 0
+    for record, activation in zip(records, activations, strict=True):
+        members, groups, prefix, reads = map(int, record)
+        n, decoded, suffix = map(int, activation)
+        if not (
+            0 < groups <= members == n == prefix + suffix and 0 < prefix == decoded < n
+        ):
+            raise ValueError("invalid routing population")
+        active = diagnostic == "all_groups" or (
+            diagnostic != "batch_route" and 4 * (members - groups) >= members
+        )
+        if not active and reads:
+            raise ValueError("unexpected routing load")
+        if active:
+            triggered += 1
+            if diagnostic == "guard_route" and reads != prefix:
+                raise ValueError("partial exact routing")
+            if diagnostic in ("representative_route", "all_groups") and not (
+                max(0, groups - suffix) <= reads <= min(prefix, groups - 1)
+            ):
+                raise ValueError("invalid representative count")
+        total += prefix
+        requested += reads
+    return dict(activated=triggered, prefix=total, requested=requested)
+
+
 def receipts(text, order, reuse, *, mutations=False, probes=None, diagnostic=None):
     """Accept one complete fresh build plus its reopen, never a partial run."""
     count = 72 if probes is None else len(probes)
@@ -219,9 +289,14 @@ def receipts(text, order, reuse, *, mutations=False, probes=None, diagnostic=Non
         raise ValueError("split activation mismatch")
     if diagnostic is not None and (
         not reuse
-        or diagnostic not in ("exact_route", "fresh_children", "uniform_route")
+        or diagnostic
+        not in ("exact_route", "fresh_children", "uniform_route", *ROUTE_MODES)
     ):
         raise ValueError("invalid split diagnostic")
+    if diagnostic in ROUTE_MODES:
+        route_budget(text, diagnostic)
+    elif "split_route_budget " in text:
+        raise ValueError("unexpected routing experiment")
     markers = re.findall(r"split_diagnostic ([^\n]*)", text)
     if markers != ([] if diagnostic is None else [diagnostic] * activations):
         raise ValueError("wrong or incomplete split diagnostic")
@@ -349,8 +424,13 @@ def clustered_recall(pairs, probes, *, mutations=False, draws=20000):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("scoped", type=Path)
-    parser.add_argument("payload", type=Path)
+    parser.add_argument("scoped", type=Path, nargs="?")
+    parser.add_argument("payload", type=Path, nargs="?")
+    parser.add_argument(
+        "--synthetic-copies",
+        type=int,
+        help="generate 4,096 synthetic rows with this many copies per payload",
+    )
     parser.add_argument("out", type=Path)
     parser.add_argument("--questions", type=Path, help="full archive queries.json")
     parser.add_argument(
@@ -361,16 +441,23 @@ if __name__ == "__main__":
     args = parser.parse_args()
     if args.duplicate_sample and not args.questions:
         parser.error("--duplicate-sample requires --questions")
-    with (
-        args.payload.open("rb") as stream,
-        mmap.mmap(stream.fileno(), 0, access=mmap.ACCESS_READ) as data,
-    ):
-        scoped = json.loads(args.scoped.read_bytes())
-        fixture = prepare(scoped, data, duplicate_sample=args.duplicate_sample)
-        if args.questions:
-            fixture = expand_questions(
-                fixture, scoped, json.loads(args.questions.read_bytes())
-            )
+    if args.synthetic_copies is not None:
+        if args.scoped or args.payload or args.questions:
+            parser.error("synthetic mode accepts only the output path")
+        fixture = synthetic(args.synthetic_copies)
+    else:
+        if not args.scoped or not args.payload:
+            parser.error("supply scoped and payload files or --synthetic-copies")
+        with (
+            args.payload.open("rb") as stream,
+            mmap.mmap(stream.fileno(), 0, access=mmap.ACCESS_READ) as data,
+        ):
+            scoped = json.loads(args.scoped.read_bytes())
+            fixture = prepare(scoped, data, duplicate_sample=args.duplicate_sample)
+            if args.questions:
+                fixture = expand_questions(
+                    fixture, scoped, json.loads(args.questions.read_bytes())
+                )
     with os.fdopen(
         os.open(args.out, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), "w"
     ) as output:

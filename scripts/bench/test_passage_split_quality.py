@@ -20,6 +20,7 @@ from passage_split_quality import (
     compare,
     expand_questions,
     receipts,
+    synthetic,
 )
 
 
@@ -36,6 +37,66 @@ def make_log(seed, reuse):
 
 
 class SplitQuality(unittest.TestCase):
+    def test_synthetic_scopes_and_cutoffs(self):
+        sample = synthetic(512)
+        self.assertEqual(len(sample["rows"]), 4096)
+        self.assertEqual(len(sample["probes"]), 8)
+        for p in sample["probes"]:
+            expected = [
+                i
+                for i, r in enumerate(sample["rows"])
+                if r["scopes"] == 1 << p["scope"]
+            ]
+            self.assertEqual(len(expected), 512)
+            self.assertEqual(expected, p["ties10"])
+            self.assertEqual(expected, p["ties100"])
+            self.assertEqual(expected[:100], p["oracle"])
+            self.assertTrue(
+                all(sample["rows"][i]["tenant"] == p["tenant"] for i in expected)
+            )
+        for invalid in (0, 513):
+            with self.assertRaises(ValueError):
+                synthetic(invalid)
+
+    def test_routing_requests_must_match_the_declared_mode(self):
+        log = make_log(17, True)
+        for mode, reads in [
+            ("batch_route", 0),
+            ("guard_route", 8),
+            ("representative_route", 5),
+            ("all_groups", 5),
+        ]:
+            diagnostic = (
+                f"split_route_budget members=10 groups=7 prefix=8 requested={reads}\n"
+                f"split_diagnostic {mode}\n"
+            )
+            self.assertEqual(
+                receipts(log + diagnostic, 17, True, diagnostic=mode)[0], 1
+            )
+            for bad in (
+                diagnostic.replace("prefix=8", "prefix=9"),
+                diagnostic.replace(f"requested={reads}", "requested=9"),
+                diagnostic.splitlines(keepends=True)[1],
+            ):
+                with self.assertRaises(ValueError):
+                    receipts(log + bad, 17, True, diagnostic=mode)
+
+    def test_low_duplication_keeps_threshold_control_inactive(self):
+        log = make_log(17, True)
+        for mode, reads in [("representative_route", 0), ("all_groups", 7)]:
+            row = (
+                f"split_route_budget members=10 groups=9 prefix=8 requested={reads}\n"
+                f"split_diagnostic {mode}\n"
+            )
+            receipts(log + row, 17, True, diagnostic=mode)
+            with self.assertRaises(ValueError):
+                receipts(
+                    log + row.replace(f"requested={reads}", f"requested={7 - reads}"),
+                    17,
+                    True,
+                    diagnostic=mode,
+                )
+
     def test_diagnostic_is_separate_from_default(self):
         normal = make_log(17, True)
         marker = "split_diagnostic exact_route\n"
