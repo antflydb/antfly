@@ -5972,3 +5972,82 @@ identify the host-side cause. In separate uninstrumented runs on
 `70766d6562`, one cold caller took 4.41–4.95 s (1,138–1,141 reads).
 The width-capped sparse control took 11.59 s for eight queries,
 2,458 reads and 64.89 MB, with 26.79 ms sequential warm p95.
+
+### Default split review on the matched VM
+
+The retained pair ran the v0.3.x standalone binary at `da0974e4ca`
+(SHA-256 `408bcaf6589ea10872ebe593c74e8b0d9fdefe0acf4a1959707c7ffc8a1a72c9`).
+Use the same-shard setup above without resident digests. Leave
+`ANTFLY_BENCH_SPLIT_REUSE` unset. Run defaults first and then
+`ANTFLY_HBC_SPLIT_REUSE=0` from the same original snapshot. Both
+acknowledged 16,384 writes and served a previously indexed row from
+the replacement shard while ingest and catch-up proceeded.
+
+| Metric | Exact | Default |
+| --- | ---: | ---: |
+| Reused splits | 0 | 91 |
+| Writes s | 11.85 | 11.34 |
+| Write p95 / p99 / max ms | 224 / 335 / 757 | 272 / 340 / 485 |
+| Overlapping reads during writes | 146 | 127 |
+| Reader successes / errors | 9,631 / 0 | 4,699 / 0 |
+| Slowest continuing read ms | 673 | 1,050 |
+| Replay reads / MB | 29,053 / 342.87 | 14,007 / 295.59 |
+| Longest observed plateau s | 86.40 | 35.86 |
+| Targeted / caught up / broad rank one s | 101.67 / 102.21 / 104.32 | 37.58 / 39.08 / 50.37 |
+| Final applied / target | 8,844 / 8,844 | 8,843 / 8,843 |
+| Synthetic recall@100 hits out of 3,200 | 1,154 | 1,152 |
+| Evicted child DB open s | 50.14 | 56.44 |
+
+The exact arm failed the 90 s deadline and continued under late
+observation. Both verified projections and tenant scope and reproduced
+100 ordered hits across process restart. The serial reader loops cover
+different durations. This single pair shows faster catch-up with
+higher write p95 and a slower worst read. The pair does not establish
+a sustained latency bound or HTTP readiness.
+
+### Scoped quality check on frozen page vectors
+
+Use `passage_split_quality.py scoped.json unique.f32 quality.json`
+on the private host with the precision inputs above. Treat the output
+as private. In the replacement test binary, `ANTFLY_BENCH_SPLIT_QUALITY`
+selects a separate quality-only run in place of the timed backlog.
+Point it at that output. Set `ANTFLY_BENCH_SPLIT_ORDER` to 17, 31 and
+83, with one fresh exact and default DB per order. Run only the
+`passage replacement times final acknowledgement` suite filter.
+Pass the logs as `{order: (exact_text, default_text)}` to
+`passage_split_quality.compare`. It rejects missing activations,
+unpaired scopes, partial runs and inconsistent reopens.
+
+Use Python seed 812 to reserve eight held-out pages per scope, excluding
+the query vectors. Sample 4,096 distinct byte vectors from the remaining
+union of eligible members. Preserve the two tenant labels by mapping
+them to local aliases. Restrict by the original scope membership within
+the sampled tenant, adding every foreign row to the ID restriction so
+the DB must still apply the tenant filter. This isolates routing from
+predicate compilation. Each probe has 584–847 eligible rows. Compare
+forced HBC against exhaustive cosine with double-precision accumulation.
+All six builds used 128-row full-index batches, checked unique IDs and
+projected page and tenant fields, and verified each ordered top 100 after
+closing and reopening the DB. These reopens are in-process.
+
+The Linux arm64 ReleaseFast fixture SHA-256 was
+`4ae8af230e0c0d50d114458a7116b1b99c0fb0fe1e97c4e34f4680e828f1b969`. Default reused
+34, 34 and 33 splits. Controls reused zero. Reopened results do not
+count as new observations. The eight question assignments contain
+only two distinct query vectors. The 64 held-out page probes measure
+page-to-page retrieval separately from question retrieval.
+
+| Group across three insertion orders | Recall@10 hits exact / default | Recall@100 hits exact / default |
+| --- | ---: | ---: |
+| Questions | 226 / 231 of 240 | 1,813 / 1,888 of 2,400 |
+| Held-out pages | 1,911 / 1,911 of 1,920 | 18,426 / 18,535 of 19,200 |
+| Tenant 0 | 1,063 / 1,065 of 1,080 | 9,998 / 10,133 of 10,800 |
+| Tenant 1 | 1,074 / 1,077 of 1,080 | 10,241 / 10,290 of 10,800 |
+
+Across scopes 0–7 the changes in recall@100 hit counts were +41,
++27, +38, +2, +54, +25, +6 and −9 out of 2,700 each. At 10 the
+changes were −1, 0, +3, −1, +1, +2, +1 and 0 out of 270 each.
+Averaged over orders, 15 of 64 page probes lost recall@100, 32
+improved and 17 tied. On order 17 the default lost 30 page hits
+out of 6,400. These are descriptive comparisons. Broader question
+coverage and update and deletion validation remain merge gates.
