@@ -417,6 +417,20 @@ fn AdapterFor(comptime Group: type) type {
                 Adapter.freeAdminSnapshot(self.group, owned);
             }
 
+            const relations = @import("antfly_local_sources").system_catalog_domain;
+
+            pub fn replaceRelationTableDefinitionStampedWithContext(self: *@This(), request: operation.RequestContext, expected: manager.TableRecord, replacement: manager.TableRecord, guard: relations.RelationMutationGuard) !api.CatalogMutationStamp {
+                return service.replaceBoundTableDefinition(self, request, expected, replacement, guard);
+            }
+
+            pub fn commentObjectWithContext(self: *@This(), request: operation.RequestContext, annotation: relations.ObjectAnnotationRead, description: ?[]const u8) !api.CatalogMutationStamp {
+                return service.commentObjectWithContextReceipt(self, request, annotation, description);
+            }
+
+            pub fn commentColumnWithContext(self: *@This(), request: operation.RequestContext, guard: relations.RelationMutationGuard, column: @import("antfly_local_sources").system_catalog_column_identities.Description) !api.CatalogMutationStamp {
+                return service.commentColumnWithContextReceipt(self, request, guard, column);
+            }
+
             pub fn replaceTableDefinitionStamped(self: *@This(), expected: manager.TableRecord, replacement: manager.TableRecord) !api.CatalogMutationStamp {
                 return service.replaceTableDefinitionGuardedWithContextReceipt(self, expected, replacement, null, self.request);
             }
@@ -1093,6 +1107,7 @@ fn AdapterFor(comptime Group: type) type {
                     if (!supportsOrdinaryCatalogMutation(mutation.mutation)) return error.UnsupportedOperation;
                     return retryUnapplied(&session, request, mutateOrdinaryCatalog, .{ a, request, mutation });
                 },
+                .relation_schema_mutate, .relation_description_mutate, .relation_replace => return retryUnapplied(&session, request, operations.callRelationMutation, .{ a, request, input }),
                 .sql_catalog_prepare => |prepare| {
                     if (!supportsPreparedCatalogMutation(prepare.request.mutation, if (prepare.view) |view| view.mutation else null, if (prepare.relation) |relation| relation.action() else null)) return error.UnsupportedOperation;
                     return operations.prepareSqlCatalog(&session, a, request, prepare);

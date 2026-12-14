@@ -3177,6 +3177,62 @@ pub fn callSqlTypeCatalog(svc: anytype, alloc: std.mem.Allocator, context: opera
     };
 }
 
+pub fn callRelationMutation(svc: anytype, alloc: std.mem.Allocator, context: operation.RequestContext, input: @import("server_call.zig").Call) ![]u8 {
+    return switch (input) {
+        .relation_schema_mutate => |request| blk: {
+            if (!context.setting_admin) return error.Forbidden;
+            try context.ensureActive();
+            try request.validate();
+            try @import("../metadata/service.zig").ensureCatalogMutationRead(svc, context);
+            const store = svc.projectedStore() orelse return error.MissingMetadataStore;
+            const before = (try store.getTable(alloc, svc.metadata_group_id, request.guard.owner.table_id)) orelse return error.CatalogGenerationChanged;
+            defer table_manager.freeTable(alloc, before);
+            if (try tables_api.schemaVersion(before.schema_json) != request.guard.owner.schema_version) return error.CatalogGenerationChanged;
+            const after = try tables_api.applySchemaMutationRecord(alloc, &before, .replace, request.schema_json);
+            defer table_manager.freeTable(alloc, after);
+            break :blk replaceRelation(svc, alloc, context, .{ .guard = request.guard, .expected = before, .replacement = after });
+        },
+        .relation_description_mutate => |request| blk: {
+            if (!context.setting_admin) return error.Forbidden;
+            try context.ensureActive();
+            try request.validate();
+            try @import("../metadata/service.zig").ensureCatalogMutationRead(svc, context);
+            const store = svc.projectedStore() orelse return error.MissingMetadataStore;
+            if (request.object) |key| {
+                const stamp = try svc.commentObjectWithContext(context, .{ .guard = request.guard, .key = key }, request.description);
+                break :blk std.json.Stringify.valueAlloc(alloc, @import("server_call.zig").RelationReplacementResult{ .schema_version = request.guard.owner.schema_version, .stamp = stamp }, .{}) catch return error.MetadataMutationOutcomeUnknown;
+            }
+            if (request.column) |column| {
+                const stamp = try svc.commentColumnWithContext(context, request.guard, .{ .name = column, .value = request.description });
+                break :blk std.json.Stringify.valueAlloc(alloc, @import("server_call.zig").RelationReplacementResult{ .schema_version = request.guard.owner.schema_version, .stamp = stamp }, .{}) catch return error.MetadataMutationOutcomeUnknown;
+            }
+            const before = (try store.getTable(alloc, svc.metadata_group_id, request.guard.owner.table_id)) orelse return error.CatalogGenerationChanged;
+            defer table_manager.freeTable(alloc, before);
+            var after = try table_manager.cloneTable(alloc, before);
+            defer table_manager.freeTable(alloc, after);
+            const description = try alloc.dupe(u8, request.description);
+            alloc.free(after.description);
+            after.description = description;
+            break :blk replaceRelation(svc, alloc, context, .{ .guard = request.guard, .expected = before, .replacement = after });
+        },
+        .relation_replace => |request| replaceRelation(svc, alloc, context, request),
+        else => unreachable,
+    };
+}
+
+fn replaceRelation(svc: anytype, alloc: std.mem.Allocator, context: operation.RequestContext, request: @import("server_call.zig").RelationReplacement) ![]u8 {
+    if (!context.setting_admin) return error.Forbidden;
+    try context.ensureActive();
+    try request.validate();
+    try indexes_api.validateArtifactEnrichmentsForTableIndexesJson(alloc, request.replacement.indexes_json);
+    try managed_embedder.validateEmbeddingProducerOwnershipJson(alloc, request.replacement.indexes_json);
+    const version = try tables_api.schemaVersion(request.replacement.schema_json);
+    const stamp = try svc.replaceRelationTableDefinitionStampedWithContext(context, request.expected, request.replacement, request.guard);
+    // A response allocation failure after the durable receipt cannot
+    // become a replayable pre-admission error on the forwarding hop.
+    return std.json.Stringify.valueAlloc(alloc, @import("server_call.zig").RelationReplacementResult{ .schema_version = version, .stamp = stamp }, .{}) catch return error.MetadataMutationOutcomeUnknown;
+}
+
 pub fn call(svc: anytype, alloc: std.mem.Allocator, context: operation.RequestContext, unbound: @import("server_call.zig").Call) anyerror![]u8 {
     const input = try unbound.requireCommandFence(context.sql_command_fence);
     return switch (input) {
@@ -3366,54 +3422,7 @@ pub fn call(svc: anytype, alloc: std.mem.Allocator, context: operation.RequestCo
             break :blk std.json.Stringify.valueAlloc(alloc, try store.graphAuthority(alloc, svc.metadata_group_id, request), .{});
         },
         .snapshot => snapshotJson(svc, alloc, context),
-        .relation_schema_mutate => |request| blk: {
-            if (!context.setting_admin) return error.Forbidden;
-            try context.ensureActive();
-            try request.validate();
-            try svc.ensureLinearizableReadWithContext(context);
-            const store = svc.projectedStore() orelse return error.MissingMetadataStore;
-            const before = (try store.getTable(alloc, svc.metadata_group_id, request.guard.owner.table_id)) orelse return error.CatalogGenerationChanged;
-            defer table_manager.freeTable(alloc, before);
-            if (try tables_api.schemaVersion(before.schema_json) != request.guard.owner.schema_version) return error.CatalogGenerationChanged;
-            const after = try tables_api.applySchemaMutationRecord(alloc, &before, .replace, request.schema_json);
-            defer table_manager.freeTable(alloc, after);
-            break :blk call(svc, alloc, context, .{ .relation_replace = .{ .guard = request.guard, .expected = before, .replacement = after } });
-        },
-        .relation_description_mutate => |request| blk: {
-            if (!context.setting_admin) return error.Forbidden;
-            try context.ensureActive();
-            try request.validate();
-            try svc.ensureLinearizableReadWithContext(context);
-            const store = svc.projectedStore() orelse return error.MissingMetadataStore;
-            if (request.object) |key| {
-                const stamp = try svc.commentObjectWithContext(context, .{ .guard = request.guard, .key = key }, request.description);
-                break :blk std.json.Stringify.valueAlloc(alloc, @import("server_call.zig").RelationReplacementResult{ .schema_version = request.guard.owner.schema_version, .stamp = stamp }, .{}) catch return error.MetadataMutationOutcomeUnknown;
-            }
-            if (request.column) |column| {
-                const stamp = try svc.commentColumnWithContext(context, request.guard, .{ .name = column, .value = request.description });
-                break :blk std.json.Stringify.valueAlloc(alloc, @import("server_call.zig").RelationReplacementResult{ .schema_version = request.guard.owner.schema_version, .stamp = stamp }, .{}) catch return error.MetadataMutationOutcomeUnknown;
-            }
-            const before = (try store.getTable(alloc, svc.metadata_group_id, request.guard.owner.table_id)) orelse return error.CatalogGenerationChanged;
-            defer table_manager.freeTable(alloc, before);
-            var after = try table_manager.cloneTable(alloc, before);
-            defer table_manager.freeTable(alloc, after);
-            const description = try alloc.dupe(u8, request.description);
-            alloc.free(after.description);
-            after.description = description;
-            break :blk call(svc, alloc, context, .{ .relation_replace = .{ .guard = request.guard, .expected = before, .replacement = after } });
-        },
-        .relation_replace => |request| blk: {
-            if (!context.setting_admin) return error.Forbidden;
-            try context.ensureActive();
-            try request.validate();
-            try indexes_api.validateArtifactEnrichmentsForTableIndexesJson(alloc, request.replacement.indexes_json);
-            try managed_embedder.validateEmbeddingProducerOwnershipJson(alloc, request.replacement.indexes_json);
-            const version = try tables_api.schemaVersion(request.replacement.schema_json);
-            const stamp = try svc.replaceRelationTableDefinitionStampedWithContext(context, request.expected, request.replacement, request.guard);
-            // A response allocation failure after the durable receipt cannot
-            // become a replayable pre-admission error on the forwarding hop.
-            break :blk std.json.Stringify.valueAlloc(alloc, @import("server_call.zig").RelationReplacementResult{ .schema_version = version, .stamp = stamp }, .{}) catch return error.MetadataMutationOutcomeUnknown;
-        },
+        .relation_schema_mutate, .relation_description_mutate, .relation_replace => callRelationMutation(svc, alloc, context, input),
         .sql_view_mutate => |request| mutateSqlView(svc, alloc, context, request),
         .sql_lock_mutate, .sql_lock_read, .sql_lock_outcome => callSqlLockAuthority(svc, alloc, context, input),
         .sql_prepared_mutate, .sql_prepared_read, .sql_prepared_outcome => callSqlPrepared(svc, alloc, context, input),

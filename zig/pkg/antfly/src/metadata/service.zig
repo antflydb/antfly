@@ -602,7 +602,7 @@ fn requireRelationMutationOwnerWithContext(service: anytype, expected: metadata_
     try context.ensureActive();
     try guard.validate();
     if (guard.owner.table_id != expected.table_id) return error.InvalidCatalogMutation;
-    try service.ensureLinearizableReadWithContext(context);
+    try ensureCatalogMutationRead(service, context);
     const store = service.projectedStore() orelse return error.MissingMetadataStore;
     if (guard.qualified_table) {
         const scope: relation_catalog.Target = .{ .database = guard.target.database, .namespace = guard.target.namespace, .table = guard.target.name };
@@ -633,7 +633,7 @@ fn replaceTableDefinitionGuardedWithReceipt(
     return replaceTableDefinitionGuardedWithContextReceipt(service, expected, replacement, relation_guard, .{});
 }
 
-fn commentObjectWithContextReceipt(service: anytype, context: api_operation.RequestContext, request: relation_catalog.ObjectAnnotationRead, description: ?[]const u8) !metadata_api.CatalogMutationStamp {
+pub fn commentObjectWithContextReceipt(service: anytype, context: api_operation.RequestContext, request: relation_catalog.ObjectAnnotationRead, description: ?[]const u8) !metadata_api.CatalogMutationStamp {
     const annotations = relation_catalog.object_annotations;
     const annotation_store = relation_catalog.object_annotation_store;
     try context.ensureActive();
@@ -673,10 +673,11 @@ fn commentObjectWithContextReceipt(service: anytype, context: api_operation.Requ
     const note = applied.value.annotation orelse return error.MetadataMutationOutcomeUnknown;
     if (!std.meta.eql(note.description == null, annotations.normalized(description) == null)) return error.MetadataMutationOutcomeUnknown;
     if (annotations.normalized(description)) |text| if (!std.mem.eql(u8, note.description.?, text)) return error.MetadataMutationOutcomeUnknown;
-    return .{ .metadata_group_id = service.metadata_group_id, .metadata_incarnation = incarnation, .term = receipt.term, .index = receipt.index };
+    const position = if (comptime @hasDecl(@TypeOf(service.*), "tableDefinitionApplyPosition")) service.tableDefinitionApplyPosition(receipt) else receipt;
+    return .{ .metadata_group_id = service.metadata_group_id, .metadata_incarnation = incarnation, .term = position.term, .index = position.index };
 }
 
-fn commentColumnWithContextReceipt(service: anytype, context: api_operation.RequestContext, guard: relation_catalog.RelationMutationGuard, column: @import("antfly_local_sources").system_catalog_column_identities.Description) !metadata_api.CatalogMutationStamp {
+pub fn commentColumnWithContextReceipt(service: anytype, context: api_operation.RequestContext, guard: relation_catalog.RelationMutationGuard, column: @import("antfly_local_sources").system_catalog_column_identities.Description) !metadata_api.CatalogMutationStamp {
     try context.ensureActive();
     column.validate() catch |err| return if (err == error.CatalogCommandTooLarge) error.ProgramLimitExceeded else err;
     const store = service.projectedStore() orelse return error.MissingMetadataStore;
@@ -705,7 +706,14 @@ fn commentColumnWithContextReceipt(service: anytype, context: api_operation.Requ
     const expected = if (column.value) |text| if (text.len != 0) text else null else null;
     if ((actual.description == null) != (expected == null)) return error.MetadataMutationOutcomeUnknown;
     if (expected) |text| if (!std.mem.eql(u8, actual.description.?, text)) return error.MetadataMutationOutcomeUnknown;
-    return .{ .metadata_group_id = service.metadata_group_id, .metadata_incarnation = incarnation, .term = receipt.term, .index = receipt.index };
+    const position = if (comptime @hasDecl(@TypeOf(service.*), "tableDefinitionApplyPosition")) service.tableDefinitionApplyPosition(receipt) else receipt;
+    return .{ .metadata_group_id = service.metadata_group_id, .metadata_incarnation = incarnation, .term = position.term, .index = position.index };
+}
+
+pub fn replaceBoundTableDefinition(service: anytype, context: api_operation.RequestContext, expected: metadata_table_manager.TableRecord, replacement: metadata_table_manager.TableRecord, guard: relation_catalog.RelationMutationGuard) !metadata_api.CatalogMutationStamp {
+    try requireRelationMutationOwnerWithContext(service, expected, guard, context);
+    try ensureDurableDecoderActivation(service, context, if (guard.object_renames.len != 0) metadata_topology_protocol.sql_object_annotations_version else if (guard.constraint_name_admission != null) metadata_topology_protocol.constraint_occupancy_version else metadata_topology_protocol.relation_mutation_version);
+    return replaceTableDefinitionGuardedWithContextReceipt(service, expected, replacement, guard, context);
 }
 
 pub fn ensureCatalogMutationRead(service: anytype, context: api_operation.RequestContext) !void {
@@ -8578,9 +8586,7 @@ pub const MetadataService = struct {
     }
 
     pub fn replaceRelationTableDefinitionStampedWithContext(self: *MetadataService, context: api_operation.RequestContext, expected: metadata_table_manager.TableRecord, replacement: metadata_table_manager.TableRecord, guard: relation_catalog.RelationMutationGuard) !metadata_api.CatalogMutationStamp {
-        try requireRelationMutationOwnerWithContext(self, expected, guard, context);
-        try ensureDurableDecoderActivation(self, context, if (guard.object_renames.len != 0) metadata_topology_protocol.sql_object_annotations_version else if (guard.constraint_name_admission != null) metadata_topology_protocol.constraint_occupancy_version else metadata_topology_protocol.relation_mutation_version);
-        return replaceTableDefinitionGuardedWithContextReceipt(self, expected, replacement, guard, context);
+        return replaceBoundTableDefinition(self, context, expected, replacement, guard);
     }
 
     pub fn removeTable(self: *MetadataService, table_id: u64) !void {
@@ -11945,9 +11951,7 @@ pub const MetadataHttpService = struct {
     }
 
     pub fn replaceRelationTableDefinitionStampedWithContext(self: *MetadataHttpService, context: api_operation.RequestContext, expected: metadata_table_manager.TableRecord, replacement: metadata_table_manager.TableRecord, guard: relation_catalog.RelationMutationGuard) !metadata_api.CatalogMutationStamp {
-        try requireRelationMutationOwnerWithContext(self, expected, guard, context);
-        try ensureDurableDecoderActivation(self, context, if (guard.object_renames.len != 0) metadata_topology_protocol.sql_object_annotations_version else if (guard.constraint_name_admission != null) metadata_topology_protocol.constraint_occupancy_version else metadata_topology_protocol.relation_mutation_version);
-        return replaceTableDefinitionGuardedWithContextReceipt(self, expected, replacement, guard, context);
+        return replaceBoundTableDefinition(self, context, expected, replacement, guard);
     }
 
     pub fn removeTable(self: *MetadataHttpService, table_id: u64) !void {

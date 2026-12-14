@@ -54,6 +54,77 @@ test "QuePaxa HTTP catalog retries only proven non-application with the original
     }
 }
 
+test "QuePaxa HTTP catalog applies bound relation mutations and rejects a stale schema guard" {
+    const fixture = @import("http_cluster.zig");
+    const catalog = antfly.metadata.quepaxa_catalog;
+    const Catalog = catalog.Group(fixture.Group);
+    const adapter = antfly.metadata.quepaxa_catalog_http;
+    const Call = adapter.TestDriver.catalogCall;
+    const group = 41;
+    const table: antfly.metadata.TableRecord = .{ .table_id = 7, .name = "docs", .schema_json = "{}" };
+    var cluster: Cluster = undefined;
+    try cluster.initScoped(group, catalog.application_id, true, fixture.members, null, null, "11111111111111111111111111111111".*);
+    defer cluster.deinit();
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const tmp = arena.allocator();
+    const first_path = try std.fmt.allocPrint(tmp, ".zig-cache/tmp/{s}/first", .{cluster.dir.sub_path});
+    const second_path = try std.fmt.allocPrint(tmp, ".zig-cache/tmp/{s}/second", .{cluster.dir.sub_path});
+    var first_store = try MetadataStore.init(a, .{ .root_dir = first_path });
+    defer first_store.deinit();
+    var second_store = try MetadataStore.init(a, .{ .root_dir = second_path });
+    defer second_store.deinit();
+    var first = try Catalog.open(&cluster.peers[0], &first_store, .enroll);
+    var second = try Catalog.open(&cluster.peers[1], &second_store, .enroll);
+    try first.activate();
+    const cut = try first.readCut();
+    const created = try first.proposeAfter(cut, 1, .{ .apply_table_topology = .{ .create = .{
+        .expected_transition_generation = 0,
+        .table = table,
+        .ranges = &.{.{ .group_id = 301, .range_id = 301, .table_id = table.table_id, .start_key = "" }},
+    } } });
+    _ = try first.waitForApplied(created);
+    var schema_digest: [32]u8 = undefined;
+    std.crypto.hash.Blake3.hash(table.schema_json, &schema_digest, .{});
+    const describe: Call = .{ .relation_description_mutate = .{
+        .guard = .{
+            .target = .{ .name = table.name },
+            .logical_table = table.name,
+            .owner = .{ .table_id = table.table_id, .schema_version = 0, .schema_digest = schema_digest, .kind = .table },
+            .incarnation = @splat(0),
+            .qualified_table = true,
+        },
+        .description = "Committed table comment",
+    } };
+    const source = adapter.adminSource(&first);
+    const call = source.vtable.system_catalog.?;
+    try std.testing.expectError(error.Forbidden, call(source.ptr, tmp, .{}, describe));
+
+    const context: antfly.public_api.operation.RequestContext = .{ .setting_admin = true };
+    const Result = struct { schema_version: u32, stamp: ?antfly.metadata.api.CatalogMutationStamp };
+    const description_json = try call(source.ptr, tmp, context, describe);
+    const described = try std.json.parseFromSliceLeaky(Result, tmp, description_json, .{});
+    try std.testing.expectEqual(@as(u32, 0), described.schema_version);
+    try std.testing.expectEqual((try first_store.latestCheckpoint(group)).?.commit_index, described.stamp.?.index);
+
+    const change: Call = .{ .relation_schema_mutate = .{
+        .guard = describe.relation_description_mutate.guard,
+        .schema_json = "{\"document_schemas\":{\"doc\":{\"schema\":{\"type\":\"object\"}}}}",
+    } };
+    const changed_json = try call(source.ptr, tmp, context, change);
+    const changed = try std.json.parseFromSliceLeaky(Result, tmp, changed_json, .{});
+    try std.testing.expectEqual(@as(u32, 1), changed.schema_version);
+    try std.testing.expect(changed.stamp.?.index > described.stamp.?.index);
+    try std.testing.expectError(error.CatalogGenerationChanged, call(source.ptr, tmp, context, change));
+
+    cluster.stop(0);
+    const recovered = try second.readCut();
+    try std.testing.expectEqual(changed.stamp.?.index, recovered.index);
+    const stored = (try second_store.getTable(tmp, group, table.table_id)).?;
+    try std.testing.expectEqualStrings(describe.relation_description_mutate.description, stored.description);
+    try std.testing.expect(std.mem.indexOf(u8, stored.schema_json, "\"document_schemas\"") != null);
+}
+
 test "QuePaxa HTTP catalog fences SQL notification reclamation after an owner handoff" {
     const fixture = @import("http_cluster.zig");
     const catalog = antfly.metadata.quepaxa_catalog;
