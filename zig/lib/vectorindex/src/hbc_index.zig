@@ -13687,11 +13687,48 @@ fn splitLeafVectorSetEmeans(self: anytype, vectors: *const vec.Set, ids: []const
     return .{ .c1 = c1, .g1 = left, .c2 = c2, .g2 = right };
 }
 
+// A collision can lose a reuse opportunity, never merge two different rows.
+// Compare the actual partition inputs (including reconstructed prefixes).
+// This map must never be used as evidence of equal authoritative payloads.
+fn splitRepresentatives(alloc: Allocator, vectors: *const vec.Set, slots: []u64, scratch: []f32) ?[]u32 {
+    const count = slots.len;
+    if (count < 64 or count > std.math.maxInt(u32) or vectors.dims < 64) return null;
+    @memset(slots, 0);
+    const reps = std.mem.bytesAsSlice(u32, std.mem.sliceAsBytes(scratch));
+    var saved: usize = 0;
+    var collisions: usize = 0;
+    for (reps, 0..) |*rep, i| {
+        const v = vectors.atConst(i);
+        const fingerprint = [4]f32{ v[0], v[v.len / 3], v[v.len / 2], v[v.len - 1] };
+        const slot = &slots[std.hash.Wyhash.hash(0, std.mem.asBytes(&fingerprint)) % count];
+        rep.* = @intCast(i);
+        if (slot.* != 0) {
+            const j: usize = @intCast(slot.* - 1);
+            if (std.mem.eql(u8, std.mem.sliceAsBytes(v), std.mem.sliceAsBytes(vectors.atConst(j)))) {
+                rep.* = @intCast(j);
+                saved += 1;
+                continue;
+            }
+            // Sparse rows can all share the same sampled coordinates.
+            // Stop comparing full rows if the fingerprint has no selectivity.
+            collisions += 1;
+            if (saved == 0 and collisions >= 16 and collisions * 2 > i) return null;
+        }
+        slot.* = i + 1;
+    }
+    if (saved < count / 8) return null;
+    return alloc.dupe(u32, reps) catch null;
+}
+
 fn splitVectorSetKmeans(
     self: anytype,
     vectors: *const vec.Set,
     ids: []const u64,
 ) !SplitResult {
+    return splitVectorSetKmeansImpl(self, vectors, ids, true);
+}
+
+fn splitVectorSetKmeansImpl(self: anytype, vectors: *const vec.Set, ids: []const u64, reuse_distances: bool) !SplitResult {
     const dims = self.config.dims;
     const count = ids.len;
 
@@ -13708,12 +13745,25 @@ fn splitVectorSetKmeans(
     const temp_dists = try self.alloc.alloc(f32, count);
     defer self.alloc.free(temp_dists);
 
+    const reps = if (reuse_distances) splitRepresentatives(self.alloc, vectors, assignments, temp_dists) else null;
+    if (reps) |r| addApplyWorkspaceBytes(self, r.len * @sizeOf(u32));
+    defer if (reps) |r| {
+        releaseApplyWorkspaceBytes(self, r.len * @sizeOf(u32));
+        self.alloc.free(r);
+    };
     const left_idx = self.rng.intN(count);
     @memcpy(left_centroid, vectors.atConst(left_idx));
 
     var dist_sum: f32 = 0;
     var min_dist: f32 = std.math.inf(f32);
     for (0..count) |i| {
+        if (reps) |r| if (r[i] != i) {
+            const d = temp_dists[r[i]];
+            temp_dists[i] = d;
+            dist_sum += d;
+            min_dist = @min(min_dist, d);
+            continue;
+        };
         var d = vec.distance(vectors.atConst(i), left_centroid, self.config.metric);
         if (self.config.metric == .inner_product) {
             const norm = vec.norm(vectors.atConst(i));
@@ -13745,7 +13795,9 @@ fn splitVectorSetKmeans(
     const tolerance = calcTolerance(self, vectors, count);
     const max_iter = self.config.kmeans_max_iter;
     for (0..max_iter) |_| {
-        assignPartitions(self, vectors, count, left_centroid, right_centroid, assignments, temp_dists);
+        try assignPartitions(self, vectors, count, left_centroid, right_centroid, assignments, temp_dists, reps);
+        // Accumulate every member in original order for bit-identical
+        // multiplicity weighting, including ties assigned to both children.
         calcPartitionCentroids(vectors, count, assignments, new_left, new_right);
         const left_shift = vec.l2SquaredDistance(left_centroid, new_left);
         const right_shift = vec.l2SquaredDistance(right_centroid, new_right);
@@ -13754,7 +13806,7 @@ fn splitVectorSetKmeans(
         if (left_shift + right_shift <= tolerance) break;
     }
 
-    assignPartitions(self, vectors, count, left_centroid, right_centroid, assignments, temp_dists);
+    try assignPartitions(self, vectors, count, left_centroid, right_centroid, assignments, temp_dists, reps);
 
     if (self.config.metric == .cosine) {
         _ = vec.normalize(left_centroid);
@@ -13873,7 +13925,8 @@ fn assignPartitions(
     right_centroid: []const f32,
     assignments: []u64,
     temp_dists: []f32,
-) void {
+    reps: ?[]const u32,
+) !void {
     const spherical = self.config.metric == .cosine;
 
     var inv_left_norm: f32 = 1;
@@ -13887,6 +13940,11 @@ fn assignPartitions(
 
     var left_count: usize = 0;
     for (0..count) |i| {
+        if (reps) |r| if (r[i] != i) {
+            temp_dists[i] = temp_dists[r[i]];
+            if (temp_dists[i] < 0) left_count += 1;
+            continue;
+        };
         const v = vectors.atConst(i);
         var left_dist: f32 = undefined;
         var right_dist: f32 = undefined;
@@ -13912,7 +13970,7 @@ fn assignPartitions(
         return;
     }
 
-    const offsets = self.alloc.alloc(usize, count) catch return;
+    const offsets = try self.alloc.alloc(usize, count);
     defer self.alloc.free(offsets);
     for (0..count) |i| offsets[i] = i;
 
@@ -14310,6 +14368,80 @@ test "four bit split reuse preserves scoring origin and rejects non-append membe
     try std.testing.expect(try prepareSplitReuse(&idx, &node, opts, &matrix) == null);
     ids = .{ 1, 2, 4 };
     try std.testing.expect(try prepareSplitReuse(&idx, &node, opts, &matrix) == null);
+}
+
+test "duplicate partition distances preserve weighted splits and collision safety" {
+    const a = std.testing.allocator;
+    const d = 768;
+    const n = 512;
+    const data = try a.alloc(f32, n * d);
+    defer a.free(data);
+    const set = vec.Set{ .count = n, .dims = d, .data = data };
+    var ids: [n]u64 = undefined;
+    var slots: [n]u64 = undefined;
+    var scratch: [n]f32 = undefined;
+    var rng = std.Random.DefaultPrng.init(17);
+    const rand = rng.random();
+    for ([_]usize{ n, 73, 1, 0, 73 }, 0..) |unique, case| {
+        const reconstructed = case == 4;
+        if (unique == 73) rng = std.Random.DefaultPrng.init(17);
+        for (&ids, 0..) |*id, i| {
+            id.* = 1000 + i;
+            const row = data[i * d ..][0..d];
+            if (unique == 0) {
+                @memset(row, 0);
+                row[1 + i] = 1; // all fingerprints collide
+            } else if (i < unique) {
+                for (row) |*x| x.* = rand.floatNorm(f32);
+                _ = vec.normalize(row);
+            } else @memcpy(row, set.atConst(i % unique));
+        }
+        if (reconstructed) {
+            // Same 73 source vectors, but the last 64 are fresh appends.
+            const codec = try @import("antfly_vector").rabitq_ex.Codec.init(d, 4, .cosine);
+            const code = try a.alloc(u8, codec.rowBytes());
+            defer a.free(code);
+            var center: [d]f32 = undefined;
+            for (&center) |*x| x.* = rand.floatNorm(f32);
+            _ = vec.normalize(&center);
+            for (0..n - 64) |i| {
+                const row = data[i * d ..][0..d];
+                try codec.encodeAlloc(a, &center, row, code);
+                codec.decode(&center, code, row);
+                _ = vec.normalize(row);
+            }
+        }
+        const reps = splitRepresentatives(a, &set, &slots, &scratch);
+        defer if (reps) |r| a.free(r);
+        try std.testing.expectEqual(unique == 1 or unique == 73, reps != null);
+        var ns = [_]u64{ 0, 0 };
+        const runs = if (builtin.mode == .fast) 40 else 2;
+        for (0..runs) |seed| {
+            var splits: [2]SplitResult = undefined;
+            var completed: usize = 0;
+            defer for (splits[0..completed]) |s| {
+                a.free(s.c1);
+                a.free(s.c2);
+                a.free(s.g1);
+                a.free(s.g2);
+            };
+            for (0..2) |j| {
+                const mode = (seed + j) % 2;
+                var index = .{ .alloc = a, .config = types.HBCConfig{ .metric = .cosine, .dims = d }, .rng = @import("antfly_vector").go_rand.GoPcg.init(seed, 42) };
+                const start = kmeans.monotonicNs();
+                splits[j] = try splitVectorSetKmeansImpl(&index, &set, &ids, mode == 1);
+                ns[mode] += kmeans.monotonicNs() -| start;
+                completed += 1;
+            }
+            try std.testing.expect(splits[0].g1.len > 0 and splits[0].g2.len > 0);
+            try std.testing.expectEqual(n, splits[0].g1.len + splits[0].g2.len);
+            try std.testing.expectEqualSlices(u64, splits[0].g1, splits[1].g1);
+            try std.testing.expectEqualSlices(u64, splits[0].g2, splits[1].g2);
+            try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(splits[0].c1), std.mem.sliceAsBytes(splits[1].c1));
+            try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(splits[0].c2), std.mem.sliceAsBytes(splits[1].c2));
+        }
+        if (builtin.mode == .fast) std.debug.print("split_distances unique={} reconstructed={} runs={} control_ns={} adaptive_ns={}\n", .{ unique, reconstructed, runs, ns[0], ns[1] });
+    }
 }
 
 test "four bit split routing against exhaustive cosine" {
