@@ -243,8 +243,15 @@ const Packet = struct {
     /// bodies for larger values. Bound the assembled body to the caller's
     /// value limit and reject a partial sequence without a final length.
     fn read(alloc: Allocator, input: *[]const u8, tag: u6, max_bytes: usize) !Packet {
-        if ((try consume(input, 1))[0] != 0xc0 | @as(u8, tag)) return error.InvalidPgpMessage;
-        var len = try Length.read(input);
+        const header = (try consume(input, 1))[0];
+        if (packetTag(header) != tag) return error.InvalidPgpMessage;
+        // Old-format indeterminate lengths are meaningful only inside
+        // the verified MDC boundary. These terminal inner packets consume
+        // the remaining authenticated bytes, never an outer packet stream.
+        var len: Length = if ((tag == 8 or tag == 11) and header & 0x43 == 3)
+            .{ .n = input.len }
+        else
+            try packetLength(input, header);
         if (len.n > max_bytes) return error.PgpValueTooLarge;
         if (!len.partial) return .{ .bytes = try consume(input, len.n) };
         if (len.n < 512) return error.InvalidPgpMessage;
@@ -275,9 +282,28 @@ const Packet = struct {
     }
 };
 
-// pgp_key_id is an envelope inspection function. Stop at encrypted data:
-// the caller need not supply a password and no payload is authenticated.
-fn recipientLength(input: *[]const u8, header: u8) !Length {
+fn packetTag(header: u8) ?u6 {
+    if (header & 0x80 == 0) return null;
+    return @intCast(if (header & 0x40 != 0) header & 63 else (header >> 2) & 15);
+}
+
+// PostgreSQL ignores marker packets between complete envelope packets.
+// Walk their framing in place. Never interpret markers as part of a key,
+// an encrypted body or the authenticated literal.
+fn skipMarkers(input: *[]const u8, work: *Context) !void {
+    while (input.len != 0 and packetTag(input.*[0]) == 10) {
+        const header = (try consume(input, 1))[0];
+        var length = try packetLength(input, header);
+        while (true) {
+            try work.charge(1 + length.n / 64);
+            _ = try consume(input, length.n);
+            if (!length.partial) break;
+            length = try Length.read(input);
+        }
+    }
+}
+
+fn packetLength(input: *[]const u8, header: u8) !Length {
     if (header & 0x40 != 0) return Length.read(input);
     const length: usize = switch (@as(u2, @truncate(header))) {
         0 => (try consume(input, 1))[0],
@@ -316,6 +342,7 @@ fn encryptionSubkey(body: []const u8, work: *Context) !?[8]u8 {
     return fingerprint[12..20].*;
 }
 
+// Envelope inspection stops at encrypted data without authenticating it.
 pub fn keyId(data: []const u8, out: *[16]u8, work: *Context) ![]const u8 {
     var input = data;
     var main_key = false;
@@ -332,9 +359,8 @@ pub fn keyId(data: []const u8, out: *[16]u8, work: *Context) ![]const u8 {
     while (input.len != 0) {
         try work.charge(1);
         const header = (try consume(&input, 1))[0];
-        if (header & 0x80 == 0) return error.InvalidPgpMessage;
-        const tag = if (header & 0x40 != 0) header & 63 else (header >> 2) & 15;
-        var length = try recipientLength(&input, header);
+        const tag = packetTag(header) orelse return error.InvalidPgpMessage;
+        var length = try packetLength(&input, header);
         if (tag == 9 or tag == 18) break;
 
         // A fragmented subkey contains at most four public MPIs, each
@@ -809,6 +835,7 @@ pub fn decryptWithOptions(alloc: Allocator, decode_options: Options, requested: 
     if (password.len == 0) return error.PgpEmptyPassphrase;
     if (ciphertext.len > max_bytes or password.len > max_bytes) return error.PgpValueTooLarge;
     var input = ciphertext;
+    try skipMarkers(&input, work);
     const session = try Packet.read(alloc, &input, 3, s2k_packet_len + 33);
     defer session.deinit(alloc);
     if (session.bytes.len < 4 or session.bytes[0] != 4) return error.UnsupportedPgpProfile;
@@ -825,8 +852,10 @@ pub fn decryptWithOptions(alloc: Allocator, decode_options: Options, requested: 
         .cipher = std.enums.fromInt(Cipher, session.bytes[1]) orelse return error.UnsupportedPgpProfile,
         .s2k_hash = std.enums.fromInt(S2kHash, session.bytes[3]) orelse return error.UnsupportedPgpProfile,
     };
+    try skipMarkers(&input, work);
     const packet = try Packet.read(alloc, &input, 18, max_bytes);
     defer packet.deinit(alloc);
+    try skipMarkers(&input, work);
     if (input.len != 0 or packet.bytes.len < 1 + 18 + 22 or packet.bytes[0] != 1) return error.InvalidPgpMessage;
     // Partial packets already own a contiguous private copy. Its deinit
     // clears the decrypted bytes on both success and authentication failure.
@@ -859,7 +888,7 @@ pub fn decryptWithOptions(alloc: Allocator, decode_options: Options, requested: 
     const literal_stream_limit = literal_body_limit +| (max_bytes / 512 * 5 +| 6);
     var inflated: SecretWriter = .{ .alloc = alloc, .limit = literal_stream_limit };
     defer inflated.deinit();
-    if (input.len != 0 and input[0] == 0xc8) {
+    if (input.len != 0 and packetTag(input[0]) == 8) {
         const compressed = try Packet.read(alloc, &input, 8, max_bytes);
         defer compressed.deinit(alloc);
         if (input.len != 0) return error.InvalidPgpMessage;
@@ -1135,6 +1164,49 @@ test "pgcrypto rejects an empty passphrase before processing a value" {
     for ([_]Kind{ .text, .binary }) |kind| {
         try std.testing.expectError(error.PgpEmptyPassphrase, encrypt(std.testing.failing_allocator, .{}, kind, "", "", &entropy, 1024, &work));
         try std.testing.expectError(error.PgpEmptyPassphrase, decrypt(std.testing.failing_allocator, kind, "", "", 1024, &work));
+    }
+}
+
+test "pgcrypto reads GnuPG streaming literals and compressed messages accepted by PostgreSQL" {
+    const a = std.testing.allocator;
+    var work: Context = .{ .alloc = a };
+    // GnuPG 2.5.24, AES256/SHA256, stdin with none, ZIP and ZLIB.
+    for ([_][]const u8{
+        "8c0d04090308956dcf77e90f037860d23d01b6662cf0cdeaa6f25681d456d3272053546adfa68fc1b2f681eb3f4a1a420586aa240ad546868135eadb9656a7642e09949a48fca94e7919012e59b9",
+        "8c0d040903081fe0ca158e20cbfe60d2410131507f4881668506e61376555fadbac4c295000d572f01a25bea5171fa1c40bd524a7f2eec38daeb92fb2de8e0e7c4d71222cf9ca2c9a7a73d68e5b07481faea",
+        "8c0d04090308e6789dc6711a471f60d24701ada4e30c80337e02da703d150bcf3168c2042292e1b10e0fb01d0a2cf7751ca6fe08da311591bee8316bd9fe66232ac715c57f8b10beb6bda749ade6982e989d9a90a56b19b8",
+    }) |hex| {
+        var buf: [128]u8 = undefined;
+        const message = try std.fmt.hexToBytes(&buf, hex);
+        const recovered = try decrypt(a, .binary, message, "fixture", 1024, &work);
+        defer a.free(recovered);
+        try std.testing.expectEqualStrings("test message", recovered);
+        message[message.len - 1] ^= 1;
+        try std.testing.expectError(error.InvalidPgpMessage, decrypt(a, .binary, message, "fixture", 1024, &work));
+    }
+}
+
+test "pgcrypto legacy framing and envelope markers preserve authentication" {
+    const a = std.testing.allocator;
+    var work: Context = .{ .alloc = a };
+    const entropy: [entropy_size]u8 = @splat(9);
+    const message = try encrypt(a, try parseOptions("s2k-count=1024"), .text, "original", "secret", &entropy, 1024, &work);
+    defer a.free(message);
+    const marker = "\xa8\x03PGP";
+    const split = 2 + s2k_packet_len;
+    for ([_][]const u8{ "\x8c\x0d", "\x8d\x00\x0d", "\x8e\x00\x00\x00\x0d" }) |header| {
+        const framed = try std.mem.concat(a, u8, &.{ marker, header, message[2..split], "\xca\x03PGP", message[split..], marker });
+        defer a.free(framed);
+        const value = try decrypt(a, .text, framed, "secret", 1024, &work);
+        defer a.free(value);
+        try std.testing.expectEqualStrings("original", value);
+        try std.testing.expectError(error.InvalidPgpMessage, decrypt(a, .text, framed[0 .. framed.len - 1], "secret", 1024, &work));
+        framed[framed.len - marker.len - 1] ^= 1;
+        try std.testing.expectError(error.InvalidPgpMessage, decrypt(a, .text, framed, "secret", 1024, &work));
+    }
+    for ([_]u8{ 0x0c, 0x8f, 0x84 }) |invalid| {
+        message[0] = invalid;
+        try std.testing.expectError(error.InvalidPgpMessage, decrypt(a, .text, message, "secret", 1024, &work));
     }
 }
 

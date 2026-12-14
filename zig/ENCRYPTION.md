@@ -5430,6 +5430,22 @@ Clients can state these PostgreSQL defaults explicitly with
 and `disable-mdc=1`. Decryption accepts explicit `s2k-mode=0` and
 `s2k-mode=1` options for historical values. The message packet determines
 the actual derivation mode. Integrity protection remains mandatory.
+
+Symmetric decryption accepts legacy OpenPGP session headers with one,
+two or four length bytes and skips optional outer marker packets under
+the SQL work budget. A terminal literal or compressed packet can extend
+to the end of its enclosing authenticated data. The decoder verifies
+the integrity check before interpreting these inner lengths or inflating
+compressed bytes. The session packet still requires an explicit length.
+
+Stripped Debug CLI `ac6659a51c14` and PostgreSQL 18.7 read the same
+GnuPG 2.5.24 binary streams with no compression, ZIP and ZLIB over
+prepared Pgwire statements. They exchanged text and binary messages
+with all three legacy session length encodings and markers before,
+between and after packets. Both rejected damaged encrypted bodies.
+The focused codec suite also rejected truncated markers and an
+indeterminate session length.
+
 For text transport, `armor(bytea)` emits PostgreSQL-compatible OpenPGP
 ASCII armor. The three-argument `armor(bytea, text[], text[])` overload
 accepts paired one-dimensional ASCII header arrays. `dearmor(text)`

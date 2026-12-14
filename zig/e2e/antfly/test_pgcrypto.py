@@ -168,6 +168,51 @@ def assert_key_id_interoperability(antfly, reference, psycopg, text, password):
             assert failure.value.sqlstate == "39000"
 
 
+def assert_envelope_interoperability(antfly, reference, psycopg, text, password):
+    # GnuPG 2.5.24 streaming binary input, AES256/SHA256, no compression,
+    # ZIP and ZLIB. Both servers read the same external messages.
+    for fixture in (
+        "8c0d04090308956dcf77e90f037860d23d01b6662cf0cdeaa6f25681d456d3272053546adfa68fc1b2f681eb3f4a1a420586aa240ad546868135eadb9656a7642e09949a48fca94e7919012e59b9",
+        "8c0d040903081fe0ca158e20cbfe60d2410131507f4881668506e61376555fadbac4c295000d572f01a25bea5171fa1c40bd524a7f2eec38daeb92fb2de8e0e7c4d71222cf9ca2c9a7a73d68e5b07481faea",
+        "8c0d04090308e6789dc6711a471f60d24701ada4e30c80337e02da703d150bcf3168c2042292e1b10e0fb01d0a2cf7751ca6fe08da311591bee8316bd9fe66232ac715c57f8b10beb6bda749ade6982e989d9a90a56b19b8",
+    ):
+        for db in (reference, antfly):
+            assert db.execute(
+                "SELECT pgp_sym_decrypt_bytea(%s, %s)",
+                (bytes.fromhex(fixture), "fixture"),
+                prepare=True,
+            ).fetchone() == (b"test message",)
+
+    marker = b"\xca\x03PGP"
+    for producer in (reference, antfly):
+        for suffix, value in (("", text), ("_bytea", b"\x00\xff" * 4096)):
+            encrypted = producer.execute(
+                f"SELECT pgp_sym_encrypt{suffix}(%s, %s, %s)",
+                (value, password, "s2k-count=1024,sess-key=1,cipher-algo=aes256"),
+                prepare=True,
+            ).fetchone()[0]
+            assert encrypted[0] == 0xC3 and encrypted[1] < 192
+            size = encrypted[1]
+            session, body = encrypted[2 : 2 + size], encrypted[2 + size :]
+            statement = f"SELECT pgp_sym_decrypt{suffix}(%s, %s)"
+            # Preserve the entire integrity-protected body. Only rewrite the
+            # session packet header and add optional outer marker packets.
+            for tag, width in ((0x8C, 1), (0x8D, 2), (0x8E, 4)):
+                header = bytes([tag]) + size.to_bytes(width, "big")
+                prefix = b"\xa8\x03PGP" + header + session + marker
+                framed = prefix + body + marker
+                for db in (reference, antfly):
+                    assert db.execute(
+                        statement, (framed, password), prepare=True
+                    ).fetchone() == (value,)
+            damaged = bytearray(framed)
+            damaged[-len(marker) - 1] ^= 1
+            for db in (reference, antfly):
+                with pytest.raises(psycopg.Error) as failure:
+                    db.execute(statement, (bytes(damaged), password), prepare=True)
+                assert failure.value.sqlstate == "39000"
+
+
 def assert_raw_aes_interoperability(antfly, reference, psycopg):
     # Include short, exact and oversized keys and IVs. The default IV is
     # all-zero in PostgreSQL, and ECB ignores an explicitly supplied IV.
@@ -424,6 +469,7 @@ def test_pgcrypto_symmetric_values_through_pgwire(monkeypatch):
             text = "雪-" + secrets.token_hex(20)
             assert_armor_interoperability(antfly, reference, psycopg, text, password)
             assert_key_id_interoperability(antfly, reference, psycopg, text, password)
+            assert_envelope_interoperability(antfly, reference, psycopg, text, password)
             assert_raw_aes_interoperability(antfly, reference, psycopg)
             assert_bcrypt_interoperability(antfly, reference, psycopg)
             assert_hash_and_random_interoperability(
