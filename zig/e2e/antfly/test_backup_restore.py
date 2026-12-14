@@ -4004,7 +4004,8 @@ def _audit_cold_index_transition(cluster, groups, rows):
     for process in cluster.data_procs:
         process.wait(timeout=10)
     markers = []
-    for key in rows if len(rows) <= 4 else (min(rows), max(rows)):
+    sampled_keys = rows if len(rows) <= 4 else (min(rows), max(rows))
+    for key in sampled_keys:
         for value in rows[key].values():
             prefix = value.encode()[:48]
             markers.extend((prefix, base64.b64encode(prefix)))
