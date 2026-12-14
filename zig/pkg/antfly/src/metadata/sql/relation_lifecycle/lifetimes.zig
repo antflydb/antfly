@@ -118,7 +118,9 @@ pub fn stageInitialized(a: A, txn: anytype, group: u64, proof: @import("attestat
 pub fn requireAdoption(before: @import("attestation.zig").SignedBinding, after: @import("attestation.zig").SignedBinding) !void {
     try before.verify();
     try after.verify();
-    if (after.kind != .adopted or !before.binding.descriptor.eql(after.binding.descriptor) or
+    // The signed predecessor supplies a local policy floor even when this
+    // chain is checked independently of live store enrollment.
+    if (after.version < before.version or after.kind != .adopted or !before.binding.descriptor.eql(after.binding.descriptor) or
         after.metadata_group_id != before.metadata_group_id or !std.meta.eql(before.creation_scope, after.creation_scope) or
         !std.mem.eql(u8, &try before.identity.digest(), &try after.identity.digest()) or
         after.boot_generation <= before.boot_generation or
@@ -360,6 +362,29 @@ test "SQL relation lifetime clean adoption binds exact prior receipt and immutab
     const adopted = try attestation.SignedBinding.sign(request, root);
     try requireAdoption(before, adopted);
     try std.testing.expect(adopted.binding.descriptor.eql(before.binding.descriptor));
+    // An older signed image can be adopted under the new policy. A fresh
+    // classical signature over the exact hybrid predecessor cannot undo it.
+    const signing = @import("antfly_local_sources").storage_db_root_signing_identity;
+    const pq_seed: [32]u8 = @splat(42);
+    var pq_pair = try signing.MLDSA87.KeyPair.generateDeterministic(pq_seed);
+    defer std.crypto.secureZero(u8, std.mem.asBytes(&pq_pair.secret_key));
+    const public = pq_pair.public_key.toBytes();
+    const pq: signing.PqIdentity = .{ .root_incarnation = root.root_incarnation, .seed = pq_seed, .key_id = signing.pqKeyId(&public) };
+    var hybrid = adopted;
+    const signature = try hybrid.signHybrid(root, &pq);
+    try hybrid.verifyPq(&public, &signature);
+    try requireAdoption(before, hybrid);
+    var successor = adopted;
+    successor.boot_generation += 1;
+    successor.reporter_incarnation += 1;
+    successor.binding.native_instance = @splat(3);
+    successor.previous_binding_digest = try hybrid.digest();
+    successor = try attestation.SignedBinding.sign(successor, root);
+    try std.testing.expectError(error.SqlRelationOwnerChanged, requireAdoption(hybrid, successor));
+    const next_signature = try successor.signHybrid(root, &pq);
+    try successor.verifyPq(&public, &next_signature);
+    try requireAdoption(hybrid, successor);
+
     var wrong = request;
     wrong.binding.physical_root_incarnation -= 1;
     try std.testing.expectError(error.SqlRelationOwnerChanged, requireAdoption(before, try attestation.SignedBinding.sign(wrong, root)));

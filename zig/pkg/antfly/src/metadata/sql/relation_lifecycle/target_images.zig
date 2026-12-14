@@ -73,7 +73,7 @@ pub const Attempt = struct {
             try self.requireInitialized(image);
             const current = self.initialized orelse return error.InvalidSqlRelationPersistence;
             try current.verify();
-            if (!std.meta.eql(current.creation_scope, image.creation_scope) or current.metadata_group_id != image.metadata_group_id or
+            if (current.version < image.version or !std.meta.eql(current.creation_scope, image.creation_scope) or current.metadata_group_id != image.metadata_group_id or
                 !current.binding.descriptor.eql(image.binding.descriptor) or !(try p.PhysicalPin.fromBinding(current.binding)).eql(try p.PhysicalPin.fromBinding(image.binding)) or
                 !std.mem.eql(u8, &try current.identity.digest(), &try image.identity.digest()) or current.boot_generation < image.boot_generation)
                 return error.InvalidSqlRelationPersistence;
@@ -93,7 +93,7 @@ pub const Attempt = struct {
     pub fn requireInitialized(self: Attempt, proof: attestation.SignedBinding) !void {
         try proof.verify();
         const before = self.previous_initialized;
-        if (proof.kind != .initialized or proof.metadata_group_id != before.metadata_group_id or
+        if (proof.version < before.version or proof.kind != .initialized or proof.metadata_group_id != before.metadata_group_id or
             !std.meta.eql(proof.creation_scope, @as(?attestation.CreationScope, self.scope)) or
             !proof.binding.descriptor.eql(before.binding.descriptor) or proof.binding.table_id != before.binding.table_id or
             proof.binding.shard_id != before.binding.shard_id or proof.binding.range_id != before.binding.range_id or
@@ -523,6 +523,24 @@ test "SQL native image attempts durably supersede an uninitialized reservation a
     successor.binding.native_instance = boot.instance;
     successor.binding.physical_root_incarnation = 123;
     successor = try attestation.SignedBinding.sign(successor, root);
+    // Attempt validation checks the version chain before detached proof
+    // verification. Both replacement and subsequent adoption are monotonic.
+    {
+        var upgraded = third;
+        var image = successor;
+        image.version = 2;
+        image = try attestation.SignedBinding.sign(image, root);
+        upgraded.image = image;
+        upgraded.initialized = image;
+        try upgraded.validate();
+        upgraded.initialized = successor;
+        try std.testing.expectError(error.InvalidSqlRelationPersistence, upgraded.validate());
+        upgraded.previous_initialized.version = 2;
+        upgraded.previous_initialized = try attestation.SignedBinding.sign(upgraded.previous_initialized, root);
+        try std.testing.expectError(error.SqlRelationOwnerChanged, upgraded.requireInitialized(successor));
+        upgraded.initialized = image;
+        try upgraded.validate();
+    }
     {
         var txn = try store.beginWriteTxn();
         errdefer txn.abort();
