@@ -874,6 +874,23 @@ writers each. Synchronous commits completed 2,447 writes and pipelined
 commits completed 2,299. Both passed the same cold verification. These
 measurements used the Docker VM's local filesystem.
 
+### Temporary Lite query snapshots
+
+A query can clone the pinned file descriptor when the filesystem supports
+it and the entire file fits the query budget. Otherwise it copies the
+selected checkpoint. Both paths preserve encryption. Rotation uses a
+separate export path so a clone cannot carry an old envelope into the
+rotated output. Cancellation removes the randomly named staging file.
+
+After merging `be3229a482`, seven focused Lite tests passed, including
+cancellation during staging, a writer advancing past the pinned cut,
+plaintext conversion and encrypted rotation. The encrypted query snapshot
+test checked both allocator modes, searched the staged result for private
+markers, required a key to reopen it and compared the recovered document
+and index contents. These checks exercise snapshot semantics on macOS.
+They do not establish which filesystems will support a clone.
+[Native Lite snapshots](pkg/antfly-embedded/src/storage/lite/native.zig)
+
 ### Cost of rotating a native Lite file
 
 On macOS arm64, the debug CLI copied two encrypted databases. Each command ran
@@ -1950,7 +1967,7 @@ can migrate with PR #2007.
 | Initial foreign-key retirement discovery and acknowledgments | At metadata decoder 339, a worker with an enrolled ML-DSA-87 key checks the staged signer before unlinking and countersigns each new acknowledgment. Metadata rechecks the enrollment at apply. Exact observations of committed classical acknowledgments remain valid. Reissue a preexisting enrollment after decoder rollout to request activation. The same activation gate requires hybrid discovery requests. The page signature binds the metadata group, root, reporter, cursor, page limit and enrolled verifier. The worker pins the successful verifier and checks it against the acknowledgment key before acting. [Verifier](pkg/antfly/src/metadata/fk_initial_retirement_ack.zig) · [Worker](pkg/antfly/src/data/fk_retirement_worker.zig) |
 | Schema validation and logical capture evidence | The enrolled storage owner signs evidence that metadata accepts. Restore a catalog that still references the old root generation. [Store-root attestation](pkg/antfly/src/metadata/store_root_attestation.zig) · [Schema validation](pkg/antfly/src/metadata/schema_validation/attestation.zig) · [Logical capture](pkg/antfly/src/api/logical_replication_publisher_attestation.zig) |
 | Replication initialization and child-root receipts | Subscription bootstrap and routed snapshot-page proofs support ML-DSA-87 with metadata decoder 289. Decoder 304 supports hybrid initial foreign-key child-root receipts for hosted provision and release. Each proof family sets its own durable group minimum on acceptance of the first hybrid receipt. [Replication initialization](pkg/antfly/src/metadata/replication_initialization_attestation.zig) · [Child-root receipts](pkg/antfly/src/metadata/initial_child_root_attestation.zig) |
-| SQL relation lifecycle and restore authorization | Storage owners sign relation bindings and boot requests. For an unpublished SQL target, repeat cancellation staging and cold retirement lookup verify the detached ML-DSA-87 signature on hybrid images. The cold test rejects missing and damaged signatures and permits historical version 1 images after later enrollment. Before superseding an empty-target restore receipt, reservation and cold verification check its plan, origin, previous image, attempt and original enrollment. Invalid evidence leaves the previous attempt intact. [Target images](pkg/antfly/src/metadata/sql/relation_lifecycle/target_images.zig) [Cancellation proof](pkg/antfly/src/metadata/sql/relation_lifecycle/unpublished_retirement.zig) Recover a pending boot and a retained terminal restore proof across physical-root rotation. Check that a historical binding cannot authorize a fresh boot or publish a replacement root. [Relation bindings](pkg/antfly/src/metadata/sql/relation_lifecycle/attestation.zig) · [Boot requests](pkg/antfly/src/metadata/sql/relation_lifecycle/boot_wire.zig) · [Terminal restore proof](pkg/antfly/src/metadata/sql/relation_lifecycle/restore_terminal.zig) |
+| SQL relation lifecycle and restore authorization | Storage owners sign relation bindings and boot requests. Once the metadata protocol gate and root enrollment are active, claims, drains and group reports require an ML-DSA-87 boot countersignature. Focused metadata tests reject stripped and spliced signatures and allow a correctly signed claim after a drain. Stripped Debug CLI `ab30f0c7315a` retained enrollment across clean and forced standalone restarts with both legacy and hybrid relation images. A different physical replica root failed to start under that pin. [Standalone enrollment](e2e/antfly/test_sql_boot_enrollment.py) For an unpublished SQL target, repeat cancellation staging and cold retirement lookup verify the detached ML-DSA-87 signature on hybrid images. The cold test rejects missing and damaged signatures and permits historical version 1 images after later enrollment. Before superseding an empty-target restore receipt, reservation and cold verification check its plan, origin, previous image, attempt and original enrollment. Invalid evidence leaves the previous attempt intact. [Target images](pkg/antfly/src/metadata/sql/relation_lifecycle/target_images.zig) [Cancellation proof](pkg/antfly/src/metadata/sql/relation_lifecycle/unpublished_retirement.zig) Recover a pending boot and a retained terminal restore proof across physical-root rotation. Check that a historical binding cannot authorize a fresh boot or publish a replacement root. [Relation bindings](pkg/antfly/src/metadata/sql/relation_lifecycle/attestation.zig) · [Boot requests](pkg/antfly/src/metadata/sql/relation_lifecycle/boot_wire.zig) · [Terminal restore proof](pkg/antfly/src/metadata/sql/relation_lifecycle/restore_terminal.zig) |
 | Native empty-target restore acceptance | Metadata decoder 288 and owner capability 4 require a countersignature for a root with an enrolled ML-DSA-87 verifier. The first verified hybrid receipt makes the requirement durable for that store. Any replacement physical root for the same store must enroll its own verifier before it can acknowledge a restore. Previously admitted receipts retain their format, and hybrid receipts can be reverified against the historical root after rotation. [Restore acceptance](pkg/antfly/src/metadata/native_restore_acceptance.zig) |
 | Managed relational index and foreign-key generation | Owners sign index receipts and foreign-key generation publication evidence. Resume a retained build across verifier rotation and require the new proof algorithm for fresh publication and claim delivery. [Index proof](pkg/antfly/src/metadata/relational_index/root_attestation.zig) · [Foreign-key generation](pkg/antfly/src/api/relational_fk_generation_publication.zig) |
 | Replication source-apply and acknowledgement | The source signs evidence used during logical replication and prepared-transaction reconciliation. Replay an in-flight decision with a retained verifier and check that a newly submitted classical acknowledgement cannot advance it. [Source proofs](pkg/antfly/src/api/replication_source_apply_attestation.zig) · [Prepared transactions](pkg/antfly/src/system_catalog/prepared_transactions.zig) |
@@ -2871,6 +2888,19 @@ cold majorities and the full roster recovered the new label without the
 old or deleted labels, including after replay of the original receipt.
 Local reads checked deletion on every successor. Each drill checked all
 25 successor envelopes.
+
+Stripped Debug CLI `6e8f7e9a0ef9` passed all four five-voter drills on
+encrypted APFS with a second retirement audit. Each run rewrapped all
+nine retained envelopes with writers stopped. The drill checked that
+store IDs stayed fixed, retries left envelope bytes unchanged, and the
+old keyrings failed. It replayed each sealed archive with
+[`storage verify-quepaxa-history`](../docs/reference/backup-preflight.md)
+before and after rewrap, checking the pinned manifest and the catalog
+ready cut. It rejected altered manifest pins, successor plans, cuts and
+damaged copies of journal records. The successors cold-started and
+served the updated indexes. Reconciliation of 25 live stores and nine
+retained copies found zero remaining dependencies in those six data
+directories. Separate backup, snapshot and cloud inventories still apply.
 
 Stripped Debug CLI `446138dab685` passed six packaged graph and vector
 search cases in directories and on encrypted APFS. Tests covered explicit
@@ -3984,9 +4014,24 @@ with `AND` can compare columns and literals, combine Boolean conditions
 and check for nulls. Every branch requires grants for all its protected
 inputs. An explicit `USING` list can match one or more same-named columns. The outermost
 join can return a merged key by its unqualified name. Both inputs still
-require authorization. `NATURAL JOIN` is outside this path. Every
+require authorization. Every
 protected operand needs its own decrypt grant, even when the query
 returns only public IDs.
+For a direct `NATURAL JOIN` between two tables, the coordinator discovers
+shared names before excluding protected columns. The lookup uses the
+query's catalog revision and search path. The planner checks that the
+resolved peer table ID matches the lookup. A protected column shared by
+both sides requires permission even for `COUNT(*)` or when only public
+columns appear in the output. An unused protected column unique to one
+side does not require decryption. Nested natural joins and wildcard
+projections outside the direct managed path fail closed.
+
+Stripped Debug package `1a06615d2220` passed the clustered range and
+separate-role column tests with prepared natural joins. Cases included
+a self-join, two managed inputs, mixed native and managed inputs, a
+left join, a hidden protected key in a count, and role revocation.
+[Clustered SQL tests](e2e/antfly/test_managed_enrollment.py)
+
 Matching rows can reveal equality. The coordinator therefore retains
 the grants for hidden join keys and rechecks them during delivery.
 For example, the following query needs both tables’ read grants and
@@ -5214,7 +5259,17 @@ That fixture had no ordinary snapshots.
 [Snapshot retirement evidence](../docs/reference/backup-preflight.md#check-a-retention-inventory-before-retiring-a-wrapping-key)
 [Packaged rotation drill](e2e/antfly/test_managed_enrollment.py)
 
-The same stripped package passed the six-process strict post-quantum TLS
+Stripped Debug package `0cffd8028834` passed the interrupted rotation
+drill on encrypted APFS with 257 and 4,097 additional protected documents.
+Set `ANTFLY_MANAGED_ROTATION_ROWS=4097` to run 33 batches. The drill
+interrupted the target before selection, resumed it and reopened it again after selection,
+committed a new write, then took the former leader offline. The rotated
+voter became leader. Four readers checked every decrypted document and
+sampled public projections at batch boundaries. This exercises wrapping-key
+rotation and replay with an existing field policy. It does not replace the
+underlying data keys or convert an unprotected field.
+
+Stripped package `bc184f3f6b8d` passed the six-process strict post-quantum TLS
 compaction drill in 447.33 seconds with HAProxy 3.2.28 and OpenSSL 3.5.9.
 The audit copied the stopped ordinary replica's Raft log, managed apply
 and snapshot subtrees, then matched an independent digest of those bytes.
@@ -5554,9 +5609,11 @@ a fresh AES session key. Only the session key is wrapped with RSA.
 The encrypted message uses the same integrity protection, literal
 encoding and compression options as the symmetric functions.
 
-This compatibility profile accepts version 4 RSA primary keys and one
-encryption-capable RSA subkey. Each must have a 3,072-bit or 4,096-bit
-modulus and public exponent 65,537. The application must authenticate
+This compatibility profile requires one encryption-capable RSA subkey
+under a version 4 RSA or DSA signing primary. RSA keys must have a
+3,072-bit or 4,096-bit modulus and public exponent 65,537. Antfly checks
+the packet structure of DSA-3072 signing keys with a 256-bit subgroup
+and skips them during recipient selection. The application must authenticate
 the certificate and check its binding, usage, expiration and revocation
 before passing it to SQL. Antfly parses the supplied key material without
 validating certificate signatures. It rejects secret key packets and
@@ -6008,6 +6065,13 @@ voter held compacted history from its own admission. The drill authenticated
 the retired voter's archive WAL under an independent directory key, verified
 that a corrupted snapshot was rejected on restart, and then recovered the
 original receipt and committed a fresh write on the newest cold quorum.
+
+Stripped Debug CLI `6e8f7e9a0ef9` also passed both repeated compacted
+handoff cases. The offline verifier replayed the compacted archive with
+the historical peer key, rejected a different peer key and refused the
+damaged snapshot. Cold archive recovery independently rejected the same
+damage. These checks cover sealed history and snapshot authentication.
+Restoring an entire cluster from archived predecessors remains separate.
 
 The stripped macOS arm64 CLI `6e77ef0b5d1e` passed three consecutive compacted
 replacements from plaintext data voters on encrypted APFS for document and

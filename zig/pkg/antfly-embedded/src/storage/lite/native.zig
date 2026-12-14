@@ -30256,8 +30256,6 @@ test "lite query snapshot cancels staged output and bounds a newer writer tail" 
     defer a.free(source);
     const dest = try testPath(a, tmp, "query.aflite");
     defer a.free(dest);
-    const staging = try std.fmt.allocPrint(a, "{s}.tmp-aflite-snapshot", .{dest});
-    defer a.free(staging);
     var writer = try NativeFile.createWithIo(a, io, source, .{});
     defer writer.close();
     try writer.putDocument("key", "pinned");
@@ -30265,20 +30263,21 @@ test "lite query snapshot cancels staged output and bounds a newer writer tail" 
     defer reader.close();
     const size = (try reader.file.stat(io)).size;
     const Probe = struct {
-        path: []const u8,
+        dir: std.Io.Dir,
         fn check(raw: *const anyopaque) !void {
             const probe: *const @This() = @ptrCast(@alignCast(raw));
-            std.Io.Dir.cwd().access(std.testing.io, probe.path, .{}) catch |err| switch (err) {
-                error.FileNotFound => return,
-                else => return err,
-            };
-            return error.DeadlineExceeded;
+            const dir = try probe.dir.openDir(std.testing.io, ".", .{ .iterate = true });
+            defer dir.close(std.testing.io);
+            var entries = dir.iterate();
+            while (try entries.next(std.testing.io)) |entry| {
+                if (std.mem.startsWith(u8, entry.name, "query.aflite.tmp-aflite-snapshot-")) return error.DeadlineExceeded;
+            }
         }
     };
-    const probe: Probe = .{ .path = staging };
+    const probe: Probe = .{ .dir = tmp.dir };
     const token: maintenance.CancelToken = .{ .parent = .{ .ptr = &probe, .check_fn = Probe.check } };
     try std.testing.expectError(error.DeadlineExceeded, reader.copyQuerySnapshot(dest, false, size, &token));
-    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, staging, .{}));
+    try Probe.check(&probe);
     try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, dest, .{}));
 
     try writer.putDocument("key", &@as([16384]u8, @splat('x')));
@@ -47044,6 +47043,23 @@ fn testEncryptedCheckpointLifecycle(indexed: bool) !void {
     const value = (try reader.getDocumentAlloc(a, id)).?;
     defer a.free(value);
     try std.testing.expectEqualStrings(contents, value);
+    {
+        const query = try testPath(a, tmp, "query.aflite");
+        defer a.free(query);
+        _ = try reader.copyQuerySnapshot(query, false, std.math.maxInt(u64), &.{});
+        try std.testing.expectError(error.LiteFileKeyRequired, NativeFile.openWithIo(a, io, query, .{ .read_only = true }));
+        const bytes = try tmp.dir.readFileAlloc(io, "query.aflite", a, .limited(1 << 22));
+        defer a.free(bytes);
+        for ([_][]const u8{ id, marker, segment, "late private metadata" }) |secret| try std.testing.expect(std.mem.indexOf(u8, bytes, secret) == null);
+        var reopened = try NativeFile.openWithIo(a, io, query, .{ .read_only = true, .file_key_provider = ring.provider() });
+        defer reopened.close();
+        const document = (try reopened.getDocumentAlloc(a, id)).?;
+        defer a.free(document);
+        try std.testing.expectEqualStrings(contents, document);
+        const index = (try reopened.getIndexCatalogRecordAlloc(a, "private index id")).?;
+        defer a.free(index);
+        try std.testing.expectEqualStrings(artifact, index);
+    }
     const snapshot = try testPath(a, tmp, "snapshot.aflite");
     defer a.free(snapshot);
     _ = try reader.copyStableSnapshotToPath(snapshot, false);
