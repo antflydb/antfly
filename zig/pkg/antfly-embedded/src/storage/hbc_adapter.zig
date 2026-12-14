@@ -5571,6 +5571,13 @@ pub const HBCIndex = struct {
         split_audit = .empty;
     }
 
+    pub fn recordSplitExperiment(_: *HBCIndex, options: BatchInsertOptions, count: usize, reused: bool) void {
+        if (!builtin.is_test or !platform.env.getenvBool("ANTFLY_BENCH_SPLIT_REUSE")) return;
+        std.debug.print("split_experiment rows={} reused={} new={} batch={} bulk={} deferred={} suppress={} external={}\n", .{
+            count, reused, options.assume_absent_ids, options.batch_vectors != null, options.bulk_ingest, options.defer_quantized_rebuild, options.suppress_quantized_payload_persist, options.skip_vector_store,
+        });
+    }
+
     pub fn endSplitAudit(self: *HBCIndex) void {
         if (split_audit) |*audit| audit.deinit(self.alloc);
         split_audit = null;
@@ -18216,6 +18223,15 @@ pub const HBCIndex = struct {
         try self.captureNativeRowValue(identity.serial, .row_chunk, chunk.bytes);
         try self.stagePostingRows(leaf.id, next);
         return true;
+    }
+
+    /// Test-only append experiment. Only use a clean checkpoint from the
+    /// pinned mutation base. A staged overlay alone proves no row freshness.
+    pub fn splitExperimentPrefix(self: *HBCIndex, arena: Allocator, leaf: *const Node) !?vectorindex_hbc_runtime.NativeLeafScanView {
+        if (!builtin.is_test or !platform.env.getenvBool("ANTFLY_BENCH_SPLIT_REUSE")) return null;
+        if (platform.env.getenvBool("ANTFLY_BENCH_SPLIT_CODES")) return error.InvalidBenchmarkCombination;
+        const generation = self.experimental_posting_mutation_base_generation orelse return null;
+        return traceResolvedSplitView(arena, generation, leaf.id);
     }
 
     // Diagnostic only. Resolve the paired membership and code plane from

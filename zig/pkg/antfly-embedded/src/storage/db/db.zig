@@ -122535,6 +122535,102 @@ test "passage replacement times final acknowledgement through autonomous dense c
             vector: []const f32,
         };
 
+        // Separate quality run. Compare the HBC route with a full f64 cosine
+        // scan of the synthetic writes, never with another ANN configuration.
+        fn splitRecall(db: *DB, text_index: []const u8, writes: []const types.BatchWrite, count: usize) !void {
+            const Candidate = struct {
+                id: usize,
+                score: f64,
+                fn better(_: void, x: @This(), y: @This()) bool {
+                    return if (x.score == y.score) x.id < y.id else x.score > y.score;
+                }
+            };
+            const recall_alloc = db.alloc;
+            // A retained DB can contain additional rows for this tenant.
+            // Define the same corpus as the oracle, including BOTH tenants.
+            // The DB still has to enforce the independent tenant filter.
+            const corpus = try recall_alloc.alloc([]const u8, writes.len);
+            defer recall_alloc.free(corpus);
+            for (corpus, writes) |*key, write| key.* = write.key;
+            std.mem.sort([]const u8, corpus, {}, struct {
+                fn less(_: void, lhs: []const u8, rhs: []const u8) bool {
+                    return std.mem.lessThan(u8, lhs, rhs);
+                }
+            }.less);
+            const rows = try recall_alloc.alloc([dimensions]f32, writes.len);
+            defer recall_alloc.free(rows);
+            for (rows, 1..) |*row, id| row.* = vectorFor(id, id == rows.len);
+            const order = try recall_alloc.alloc(Candidate, rows.len);
+            defer recall_alloc.free(order);
+            const seen = try recall_alloc.alloc(bool, rows.len);
+            defer recall_alloc.free(seen);
+            const previous = db_query_search.passage_verify_hbc;
+            db_query_search.passage_verify_hbc = true;
+            defer db_query_search.passage_verify_hbc = previous;
+            var total10: usize = 0;
+            var total100: usize = 0;
+            for (0..count) |ordinal| {
+                const q = vectorFor(1_000_000 + ordinal, false);
+                const archive = rows.len <= 1024 or ordinal % 2 == 0;
+                const tenant: []const u8 = if (archive) "archive" else "other";
+                var eligible: usize = 0;
+                for (rows, 1..) |*row, id| {
+                    if ((id <= 1024 or id % 2 == 0) != archive) continue;
+                    var dot: f64 = 0;
+                    var squared: f64 = 0;
+                    for (row, q) |x, y| {
+                        dot += @as(f64, x) * y;
+                        squared += @as(f64, x) * x;
+                    }
+                    // Query norm is constant across this ordering.
+                    order[eligible] = .{ .id = id, .score = dot / @sqrt(squared) };
+                    eligible += 1;
+                }
+                if (eligible < 100) return error.InsufficientOracleRows;
+                std.mem.sort(Candidate, order[0..eligible], {}, Candidate.better);
+                const filter = try std.json.Stringify.valueAlloc(recall_alloc, .{ .term = .{ .tenant = tenant } }, .{});
+                defer recall_alloc.free(filter);
+                const started = monotonicTimeNs();
+                var result = try db.search(recall_alloc, .{
+                    .index_name = "vec",
+                    .primary_text_index_name = text_index,
+                    .filter_query_json = filter,
+                    .filter_doc_ids = corpus,
+                    .limit = 100,
+                    .dense = .{ .vector = &q, .k = 100 },
+                    .fields = &.{ "page", "tenant" },
+                    .include_all_fields = false,
+                });
+                defer result.deinit();
+                const elapsed = monotonicTimeNs() - started;
+                @memset(seen, false);
+                var hits10: usize = 0;
+                var hits100: usize = 0;
+                for (result.hits, 0..) |hit, rank| {
+                    if (!std.mem.startsWith(u8, hit.id, "row-")) return error.ForeignOracleKey;
+                    const id = try std.fmt.parseInt(usize, hit.id[4..], 10);
+                    if (id == 0) return error.UnexpectedOracleSeed;
+                    if (id > rows.len or !std.mem.eql(u8, hit.id, writes[id - 1].key)) return error.UnexpectedOracleRow;
+                    if ((id <= 1024 or id % 2 == 0) != archive) return error.PrimaryTenantMismatch;
+                    if (seen[id - 1]) return error.DuplicateOracleHit;
+                    seen[id - 1] = true;
+                    const doc = try std.json.parseFromSlice(std.json.Value, recall_alloc, hit.stored_data orelse return error.MissingPageProjection, .{});
+                    defer doc.deinit();
+                    try std.testing.expectEqualStrings(tenant, try projectedString(doc.value, "tenant"));
+                    try std.testing.expectEqualStrings(hit.id, try projectedString(doc.value, "page"));
+                    for (order[0..100], 0..) |expected, j| if (expected.id == id) {
+                        hits100 += 1;
+                        hits10 += @intFromBool(rank < 10 and j < 10);
+                        break;
+                    };
+                }
+                total10 += hits10;
+                total100 += hits100;
+                std.debug.print("split_recall ordinal={} eligible={} returned={} hits10={} hits100={} search_ns={}\n", .{ ordinal, eligible, result.hits.len, hits10, hits100, elapsed });
+            }
+            std.debug.print("split_recall_total queries={} hits10={} hits100={}\n", .{ count, total10, total100 });
+        }
+
         fn verifyActiveTenantScopes(db: *DB, vector: []const f32) !void {
             // Equal coordinates force isolation to come from the scope.
             const Scope = struct { tenant: []const u8, filter: []const u8, key: []const u8 };
@@ -123095,6 +123191,11 @@ test "passage replacement times final acknowledgement through autonomous dense c
         if (timing) std.debug.print("passage_replacement_verified projected_hits={d} projection_verify_ns={d} tenant_verify_ns={d}\n", .{
             projection.hits.len, projection_end - verify_start, monotonicTimeNs() - projection_end,
         });
+        const recall_count = readEnvUsize("ANTFLY_BENCH_SPLIT_RECALL", 0);
+        if (recall_count > 0) {
+            if (plan_path != null or seed_rows != 0 or recall_count > 256) return error.InvalidBenchmarkCombination;
+            try Fixture.splitRecall(&replacement, replacement_text_index, writes, recall_count);
+        }
         const restart = platform.env.getenvBool("ANTFLY_BENCH_REPLACEMENT_PROCESS_RESTART");
         if (restart and (plan_path != null or expected_bits != 4)) return error.UnsupportedRestartFixture;
         if (restart or platform.env.getenvBool("ANTFLY_BENCH_REPLACEMENT_VERIFY_REOPEN")) {

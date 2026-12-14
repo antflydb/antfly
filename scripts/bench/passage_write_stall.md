@@ -5821,3 +5821,76 @@ on the separate active reader through the last advance. Catch-up at
 100.60 s and rank one at 101.93 s exceeded the 90 s deadline. Tenant
 and projection checks passed. The child recovered the same sequence
 and 100 ordered HBC hits.
+
+### Reusing four-bit rows during append-only splits
+
+This experiment exists only in a test build. Use the standalone
+replacement benchmark with `ANTFLY_BENCH_SPLIT_REUSE=1`, leaving
+`ANTFLY_BENCH_SPLIT_CODES` unset. Require nonzero `split_reuse` counts.
+The exact control sets the reuse flag to zero. Keep resident digest
+rows on in both arms. The standalone Zig test above also exercises
+the append and fallback cases when filtered by `four bit split`.
+
+The candidate accepts a version-matched four-bit cosine posting from
+the pinned mutation base only for known-new external writes, an
+unchanged ordered prefix with no current-batch IDs, and a complete
+batch suffix. The routing matrix uses normalized reconstructions for
+the prefix and original transformed values for the suffix. Children
+retain their original scoring origin, codes and factors for old rows.
+New rows are encoded at that same origin. The child covering radius
+uses the whole unit sphere, which can weaken pruning. This is a
+measurement of potential savings before implementing tighter bounds.
+
+On the same v0.3.x Linux standalone binary (SHA-256
+`ec71d39f3bc4696ad501d9f185bd12f6e405353eb1dbf14fc3fd26c99b4a9f3c`),
+the four runs used the resident digest setup above. The candidate
+decoded 14,385 rows in 91 of 95 splits each time.
+
+| Arm | Replay reads | Replay MB | Longest plateau s | Catch-up s | Rank one s | Write p95 ms | Child open s |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Reuse | 7,822 | 202.22 | 31.21 | 36.73 | 41.46 | 201.1 | 87.06 |
+| Exact | 19,035 | 293.80 | 86.71 | 104.89 | 107.27 | 235.5 | 100.92 |
+| Exact | 19,918 | 301.90 | 91.15 | 107.55 | 110.10 | 274.3 | 101.29 |
+| Reuse | 7,718 | 198.42 | 31.96 | 36.16 | 40.81 | 227.5 | 92.05 |
+
+All trials acknowledged 16,384 writes. The separate active reader
+reported zero errors. Each trial verified 100 projections and tenant
+scope and recovered its own ordered HBC results in a fresh process.
+Both controls exceeded the 90 s observation deadline. The split
+experiment changes ANN routing, so cross-arm recall needs a separate
+exhaustive comparison.
+
+For a separate quality run set `ANTFLY_BENCH_SPLIT_RECALL=32`.
+After timing ends, alternate the archive and other tenant filters
+on 32 deterministic held-out query vectors, forcing the HBC route.
+Supply the full set of 16,384 inserted IDs, including both tenants,
+as the corpus restriction. Do not supply the expected ranking or a
+tenant-specific ID set. The first unrestricted control encountered
+an ID outside the oracle universe and stopped before recording recall.
+Recompute cosine order in float64 over eligible synthetic writes.
+The checker rejects duplicate, out-of-scope, unknown and misprojected
+hits. Missing hits contribute zero. This assesses synthetic writes
+on the retained tree. It does not measure OfficeQA answer quality.
+
+The scoped comparison used one run per arm on Linux binary SHA-256
+`c9d6ef6cdf62b2fe77db6d4cdd4da98cd4f58707ae0300b34306fd10137ce330`.
+Each arm returned 100 unique projected hits per query. The two tenant
+populations had 8,704 and 7,680 eligible rows. The candidate reused
+codes in 91 splits. Both recovered their own 100 ordered marker hits.
+
+| Measure | Exact splits | Reuse | Reuse minus exact, pp (95% interval) |
+| --- | ---: | ---: | ---: |
+| Recall@10 | 123/320 (38.44%) | 122/320 (38.13%) | −0.31 (−1.56 to +0.94) |
+| Recall@100 | 1,154/3,200 (36.06%) | 1,149/3,200 (35.91%) | −0.16 (−0.59 to +0.31) |
+
+For each cutoff, pair scores by query ordinal and sample 32 differences
+with replacement 20,000 times (Python `random.Random(8135).choices`,
+reset for each cutoff). Report sorted mean differences at zero-based
+positions 499 and 19,499. This captures variation across these queries
+only. It excludes build variability. At 100, five queries improved,
+15 tied and 12 declined, with differences ranging from −3 to +5 pp.
+These data do not establish equivalent recall. This diagnostic includes
+a 16,384-ID restriction and mixes cold and warm queries (median 400
+and 257 ms). It cannot evaluate the separate warm latency gate.
+Use repeated serving waves and independent relevance judgments before
+changing production behavior.
