@@ -6187,9 +6187,18 @@ node, the test verified pre-drain and post-drain rows on each successor.
 It then killed all three and restarted only the incoming voter and one
 survivor. Both served a new write and the previous rows. The drill verified
 12 distinct primary, journal and apply store IDs across the successor
-roster and checked for sampled plaintext and Base64 values. This covers
-a planned drain of a single document group. Replacement of an already
-unavailable voter and multi-group movement require separate checks.
+roster and checked for sampled plaintext and Base64 values.
+
+Stripped Debug CLIs `700c6af07cb0` and `cc4c2f26818b` passed both the
+planned drain and outage variants. In the outage case the outgoing voter
+was killed before an extra write and stayed offline through reconfiguration
+and the cold majority write. The incoming voter served the missed write.
+The three metadata voters agreed on the new roster while the outgoing
+node still reported stale voter and runtime state. Shutdown remained
+incomplete until that node returned to reconcile its state. The test
+then finalized shutdown and rechecked the roster and local rows.
+Finalization after permanent node loss and multi-group movement remain
+unqualified.
 [Encrypted replacement test](e2e/antfly/test_backup_restore.py)
 
 #### Replacing an encrypted QuePaxa data voter

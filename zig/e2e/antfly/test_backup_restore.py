@@ -4380,7 +4380,8 @@ def _verify_cold_index_transition(cluster, session, table, version, topology, ro
 
 
 @e2e_resource("antfly_process")
-def test_encrypted_raft_replacement_voter(monkeypatch):
+@pytest.mark.parametrize("outage", [False, True], ids=["drain", "outage"])
+def test_encrypted_raft_replacement_voter(monkeypatch, outage):
     from encrypted_volumes import encrypted_image
     from test_scaling import (
         MultiNodeScalingCluster,
@@ -4446,23 +4447,6 @@ def test_encrypted_raft_replacement_voter(monkeypatch):
             nodes = {node["id"]: node for node in cluster.data_nodes}
             after = nodes.keys() - {outgoing}
             (incoming,) = after - before
-            cluster.request_node_shutdown(outgoing)
-            complete, status = _wait_node_shutdown_phase(
-                cluster, outgoing, "complete", timeout_s=90
-            )
-            assert complete and complete["safe_to_terminate"], (
-                status,
-                cluster.debug_logs(),
-            )
-            cluster.stop_data_node(outgoing)
-            cluster.finalize_node_shutdown(outgoing)
-            assert wait_until(lambda: roster() == after, timeout_s=60), (
-                cluster.debug_logs()
-            )
-            _insert_docs(cluster, table, fresh)
-            _assert_docs_readable(
-                cluster, table, initial | fresh, consistency="read_index"
-            )
             snapshot = cluster.metadata_snapshot()
             (table_id,) = [
                 r["table_id"] for r in snapshot["ranges"] if r["group_id"] == group
@@ -4477,6 +4461,38 @@ def test_encrypted_raft_replacement_voter(monkeypatch):
                     docs,
                 )
 
+            check_local(before, initial)
+            if outage:
+                # Establish a committed cut the lost voter cannot supply.
+                proc = cluster.data_proc_by_node_id[outgoing]
+                proc.kill()
+                proc.wait(timeout=10)
+                missed = {"missed": {"body": secrets.token_hex(32)}}
+                _insert_docs(cluster, table, missed)
+                initial.update(missed)
+                check_local(before & after, initial)
+            cluster.request_node_shutdown(outgoing)
+
+            def finalize_shutdown():
+                complete, status = _wait_node_shutdown_phase(
+                    cluster, outgoing, "complete", timeout_s=90
+                )
+                assert complete and complete["safe_to_terminate"], (
+                    status,
+                    cluster.debug_logs(),
+                )
+                cluster.stop_data_node(outgoing)
+                cluster.finalize_node_shutdown(outgoing)
+
+            if not outage:
+                finalize_shutdown()
+            assert wait_until(lambda: roster() == after, timeout_s=60), (
+                cluster.debug_logs()
+            )
+            _insert_docs(cluster, table, fresh)
+            _assert_docs_readable(
+                cluster, table, initial | fresh, consistency="read_index"
+            )
             check_local(after, initial | fresh)
             # Force the replacement to participate in quorum. One survivor
             # alone cannot recover the new roster or admit a fresh append.
@@ -4493,7 +4509,19 @@ def test_encrypted_raft_replacement_voter(monkeypatch):
             _assert_docs_readable(
                 cluster, table, initial | fresh | tail, consistency="read_index"
             )
-            for node in majority:
+            if outage:
+                # Reconcile old local voter status only after the incoming
+                # majority has committed independently of the failed process.
+                for node in after - set(majority):
+                    cluster._start_data_node(nodes[node])
+                check_local(after, initial | fresh | tail)
+                cluster._start_data_node(nodes[outgoing])
+                finalize_shutdown()
+                assert wait_until(lambda: roster() == after, timeout_s=60), (
+                    cluster.debug_logs()
+                )
+                check_local(after, initial | fresh | tail)
+            for node in after:
                 cluster.stop_data_node(node)
             markers = [v["body"].encode() for v in (initial | fresh | tail).values()]
             markers += [base64.b64encode(marker) for marker in markers]
