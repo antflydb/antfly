@@ -2503,17 +2503,15 @@ pub const Store = struct {
     pub fn pinSnapshotReader(self: *Store, token: @import("antfly_cancellation").CancellationToken) !native.NativeFile {
         // Pin the committed checkpoint under writer admission.
         // The potentially large export runs on its own reader after admission releases.
-        return blk: {
-            while (!self.mutex.tryLock()) {
-                try token.check();
-                @import("antfly_platform").time.sleepNs(std.time.ns_per_ms);
-            }
-            defer self.mutex.unlock();
+        while (!self.mutex.tryLock()) {
             try token.check();
-            if (self.secret_store_uncertain or self.file.checkpoint_publication_uncertain) return error.OutcomeUnknown;
-            if (!self.read_only and self.file.durable_header != null) try self.file.sync();
-            break :blk try self.file.captureFullReadSnapshot();
-        };
+            @import("antfly_platform").time.sleepNs(std.time.ns_per_ms);
+        }
+        defer self.mutex.unlock();
+        try token.check();
+        if (self.secret_store_uncertain or self.file.checkpoint_publication_uncertain) return error.OutcomeUnknown;
+        if (!self.read_only and self.file.durable_header != null) try self.file.sync();
+        return self.file.captureFullReadSnapshot();
     }
 
     pub fn reclamationStatusAssumeLocked(self: *Store) !reclamation.Status {

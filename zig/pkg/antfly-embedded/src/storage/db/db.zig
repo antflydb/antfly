@@ -568,10 +568,10 @@ pub const ArtifactPublicationDispatcher = @import("artifact_publication.zig").Di
 /// Standalone Lite checkpoints are single-file storage images. The storage
 /// owner supplies namespace-aware open and release operations across the DB ABI.
 pub const LiteQuerySnapshot = struct {
-    pub const Generation = struct { inode: u64, sequence: u64, checkpoint: u64 };
-    pub const Result = struct { generation: Generation, sequence: u64 };
-    pub const Candidate = struct { path: []const u8, result: Result };
-    const Hint = struct { id: [64]u8, result: Result, file: @import("native_backup_seal.zig").File };
+    const File = @import("native_backup_seal.zig").File;
+    pub const Result = struct { inode: u64, header: [32]u8, sequence: u64 };
+    pub const Candidate = struct { path: []const u8, result: Result, file: File };
+    const Hint = struct { id: [64]u8, result: Result, file: File };
 
     const Callbacks = struct {
         copy_fn: *const fn (*anyopaque, []const u8, u64, ?Candidate, types.CancellationToken) anyerror!Result,
@@ -22537,15 +22537,11 @@ pub const DB = struct {
             errdefer std.Io.Dir.cwd().deleteTree(io, stage) catch {};
             const image = try std.fs.path.join(a, &.{ stage, "snapshot.aflite" });
             // The parent lock excludes GC until the new link is published.
-            const candidate: ?LiteQuerySnapshot.Candidate = blk: {
-                const hint = self.lite_query_hint orelse break :blk null;
-                const prior = try cut.pathAlloc(a, self.core.path, &hint.id);
-                const source = try std.fs.path.join(a, &.{ prior, "snapshot.aflite" });
-                const previous = @import("native_backup.zig").statRegularFile(io, source) catch break :blk null;
-                if (previous.inode != hint.file.inode or previous.size != hint.file.size or
-                    previous.mtime.toNanoseconds() != hint.file.mtime_ns) break :blk null;
-                break :blk .{ .path = source, .result = hint.result };
-            };
+            const candidate: ?LiteQuerySnapshot.Candidate = if (self.lite_query_hint) |hint| .{
+                .path = try std.fs.path.join(a, &.{ try cut.pathAlloc(a, self.core.path, &hint.id), hint.file.path }),
+                .result = hint.result,
+                .file = hint.file,
+            } else null;
             const result = try lite.copy(image, available, candidate, token);
             const sequence = result.sequence;
             try token.check();
