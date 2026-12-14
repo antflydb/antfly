@@ -1329,29 +1329,29 @@ def test_artifact_vector_search_requires_source_access(
             "chunker": {
                 "provider": "antfly",
                 "model": "fixed-bert-tokenizer",
-                "store_chunks": False,
+                "store_chunks": True,
                 "text": {"target_tokens": 64, "overlap_tokens": 8},
             },
         },
     )
-    api.put(
-        f"{artifacts}/dense/enrichment",
-        {
-            "kind": "embedding",
-            "field": "text",
-            "source_artifact_name": "chunks",
-            "expected_dims": 3,
-            "producer": {
-                "provider": "openai",
-                "model": "text-embedding-3-small",
-                "url": openai_embedder,
-            },
+    embedding_config = {
+        "kind": "embedding",
+        "expected_dims": 3,
+        "producer": {
+            "provider": "openai",
+            "model": "text-embedding-3-small",
+            "url": openai_embedder,
         },
-    )
-    api.post(
-        "/tables/vector_outputs/indexes/semantic",
-        {"type": "embeddings", "sources": [{"artifact": "dense"}]},
-    )
+    }
+    for name, index, source in (
+        ("dense", "semantic", {"field": "text", "source_artifact_name": "chunks"}),
+        ("public_dense", "public_vectors", {"field": "body"}),
+    ):
+        api.put(f"{artifacts}/{name}/enrichment", {**embedding_config, **source})
+        api.post(
+            f"/tables/vector_outputs/indexes/{index}",
+            {"type": "embeddings", "sources": [{"artifact": name}]},
+        )
     for reader in ("vector_reader", "vector_filtered"):
         _create_user(
             api, reader, [("vector_inputs", "read"), ("vector_outputs", "read")]
@@ -1395,9 +1395,41 @@ def test_artifact_vector_search_requires_source_access(
             return hits
         return None
 
+    def assert_projections(*, allowed):
+        # The bound brief has row evidence. Its chunks and vectors have no
+        # independent source row commitment, so they require unfiltered reads.
+        path = "/tables/vector_outputs/documents/generated?fields=body,"
+        combined = api.get(path + "_chunks,_artifacts,_embeddings")
+        assert combined["body"] == "public owner", combined
+        assert combined["_embeddings"]["public_dense"], combined
+        assert "public_dense" in combined["_artifacts"], combined
+        assert api.get(path + "_embeddings.public_dense") == {
+            "body": "public owner",
+            "_embeddings": {"public_dense": combined["_embeddings"]["public_dense"]},
+        }
+        # Seed export includes the actual per-chunk vectors.
+        seed = api.get(path + "_chunks.chunks,_artifacts.dense&artifact_view=seed")
+        if allowed:
+            assert "Protected vector input" in json.dumps(seed["_chunks"]), seed
+            assert seed["_artifacts"]["dense"]["value"][0]["vector"], seed
+        else:
+            assert seed == {"body": "public owner"}, seed
+        for field, name in (
+            ("_chunks", "chunks"),
+            ("_artifacts", "chunks"),
+            ("_artifacts", "dense"),
+        ):
+            named = api.get(f"{path}{field}.{name}")
+            for result in (combined, named):
+                assert result["body"] == "public owner", result
+                assert (name in result.get(field, {})) == allowed, result
+                if field == "_chunks" and allowed:
+                    assert "Protected vector input" in json.dumps(result[field]), result
+            if not allowed:
+                assert named == {"body": "public owner"}, named
+
     def assert_search_denied():
-        public = api.get("/tables/vector_outputs/documents/generated?fields=body")
-        assert public["body"] == "public owner", public
+        assert_projections(allowed=False)
         for query in (search, semantic, count):
             response = api.request_raw("POST", query_path, json=query)
             assert response.status_code == 403, (query, response.text)
@@ -1415,6 +1447,7 @@ def test_artifact_vector_search_requires_source_access(
         assert "Protected vector input" in (
             _statement(api, "vector_outputs", "generated", "brief") or ""
         )
+        assert_projections(allowed=True)
         assert vector_ready(semantic), api.post(query_path, semantic)
         counted = api.post(query_path, count)
         count_hits = counted["responses"][0]["hits"]

@@ -23517,19 +23517,29 @@ pub const ApiHttpServer = struct {
     ) !?[]u8 {
         const local = @import("antfly_local_sources");
         if (!self.cfg.auth_enabled and request.principal == null) return null;
-        if (!local.storage_db_query_projection.buildLookupFieldSelectionPlan(opts).special.all_artifacts) return null;
+        const selected = local.storage_db_query_projection.buildLookupFieldSelectionPlan(opts).special;
+        if (!selected.all_artifacts and !selected.all_chunks and !selected.all_embeddings) return null;
         var arena = std.heap.ArenaAllocator.init(alloc);
         defer arena.deinit();
         const a = arena.allocator();
         var doc = try std.json.parseFromSliceLeaky(std.json.Value, a, json, .{ .parse_numbers = false });
         if (doc != .object) return null;
-        const artifacts = doc.object.getPtr("_artifacts") orelse return null;
+        var empty: std.json.Value = .{ .object = .empty };
+        const artifacts = if (selected.all_artifacts) doc.object.getPtr("_artifacts") orelse &empty else &empty;
         if (artifacts.* != .object) return error.InvalidDependencyState;
         const names = try a.dupe([]const u8, artifacts.object.keys());
-        if (names.len == 0) return null;
+        var derived: std.StringArrayHashMapUnmanaged(void) = .empty;
+        for ([_][]const u8{ "_chunks", "_embeddings" }, [_]bool{ selected.all_chunks, selected.all_embeddings }) |field, include| {
+            if (!include) continue;
+            const values = doc.object.get(field) orelse continue;
+            if (values != .object) return error.InvalidDependencyState;
+            for (values.object.keys()) |name| try derived.put(a, name, {});
+        }
+        if (names.len == 0 and derived.count() == 0) return null;
         const reads = self.table_reads orelse return error.StorageReadTemporarilyUnavailable;
-        const bounded = try request.platformDeadline();
+        var bounded = try request.platformDeadline();
         const deadline = @min(bounded.deadline_ns orelse std.math.maxInt(u64), platform_time.monotonicNs() +| 5 * std.time.ns_per_s);
+        bounded.deadline_ns = deadline;
         const route = try table_catalog.routedGroupSnapshotUntil(a, self.catalogSource(), table, key, deadline);
         const group = (route.route orelse return error.TopologyChanged).group_id;
         const wire = local.storage_db_context_host_wire;
@@ -23570,7 +23580,12 @@ pub const ApiHttpServer = struct {
                 const value = artifacts.object.get(name).?;
                 switch (item) {
                     .ordinary => |digest| {
-                        if (std.crypto.timing_safe.eql([32]u8, digest, try wire.artifactProjectionDigest(a, value))) continue;
+                        if (std.crypto.timing_safe.eql([32]u8, digest, try wire.artifactProjectionDigest(a, value))) {
+                            // Chunks and embedding descriptors can consume a
+                            // bound asset without having their own manifest.
+                            try derived.put(a, name, {});
+                            continue;
+                        }
                     },
                     .unavailable => {},
                     .bound => |bound| {
@@ -23584,9 +23599,76 @@ pub const ApiHttpServer = struct {
                 removed = true;
             }
         }
+        if (derived.count() != 0) {
+            if (tables == null) tables = try self.contextTablesAlloc(a);
+            const owner = @import("context_host.zig").findByName(tables.?, table) orelse return error.CatalogGenerationChanged;
+            if (owner.table_id != route.route.?.identity_namespace.table_id) return error.CatalogGenerationChanged;
+            // Check common audiences once. If only some producers are
+            // withheld, split the batch to preserve unrelated public values.
+            removed = try self.filterDerivedProjections(alloc, bounded, reads, tables.?, owner, derived.keys(), &doc.object) or removed;
+        }
         if (!removed) return null;
-        if (artifacts.object.count() == 0) _ = doc.object.orderedRemove("_artifacts");
+        for ([_][]const u8{ "_artifacts", "_chunks", "_embeddings" }) |field| {
+            const values = doc.object.get(field) orelse continue;
+            if (values == .object and values.object.count() == 0) _ = doc.object.orderedRemove(field);
+        }
         return try std.json.Stringify.valueAlloc(alloc, doc, .{});
+    }
+
+    fn filterDerivedProjections(
+        self: *ApiHttpServer,
+        alloc: std.mem.Allocator,
+        request: api_operation.RequestContext,
+        reads: table_reads.TableReadSource,
+        tables: []const @import("context_host.zig").TableInfo,
+        owner: @import("context_host.zig").TableInfo,
+        names: []const []const u8,
+        document: *std.json.ObjectMap,
+    ) anyerror!bool {
+        try request.ensureActive();
+        if (self.requireDerivedProjectionReads(alloc, request, reads, tables, owner, names)) |_| {
+            return false;
+        } else |err| switch (err) {
+            error.Forbidden, error.NotFound, error.ContextSourceTableUnavailable => if (names.len > 1) {
+                const mid = names.len / 2;
+                const left = try self.filterDerivedProjections(alloc, request, reads, tables, owner, names[0..mid], document);
+                const right = try self.filterDerivedProjections(alloc, request, reads, tables, owner, names[mid..], document);
+                return left or right;
+            },
+            error.StorageReadTemporarilyUnavailable, error.CatalogGenerationChanged, error.TopologyChanged => {},
+            else => return err,
+        }
+        for ([_][]const u8{ "_artifacts", "_chunks", "_embeddings" }) |field| {
+            const values = document.getPtr(field) orelse continue;
+            if (values.* != .object) return error.InvalidDependencyState;
+            for (names) |name| _ = values.object.orderedRemove(name);
+        }
+        return true;
+    }
+
+    fn requireDerivedProjectionReads(
+        self: *ApiHttpServer,
+        alloc: std.mem.Allocator,
+        request: api_operation.RequestContext,
+        reads: table_reads.TableReadSource,
+        tables: []const @import("context_host.zig").TableInfo,
+        owner: @import("context_host.zig").TableInfo,
+        names: []const []const u8,
+    ) !void {
+        var arena = std.heap.ArenaAllocator.init(alloc);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const producers = try @import("context_index_access.zig").producerScopeAlloc(a, tables, owner, names);
+        var lineage = try ArtifactLineage.init(a, tables, &.{});
+        // These representations have no row-image commitment of their own.
+        // A filtered source grant cannot authorize the whole derived value.
+        for (producers.source_tables) |source| try lineage.addUnscoped(a, source);
+        var checked: std.StringArrayHashMapUnmanaged(void) = .empty;
+        try self.collectRecordedContextAudience(a, request, reads, owner, producers.owner_artifacts, &lineage, &checked);
+        for (producers.upstream) |upstream| {
+            try self.collectRecordedContextAudience(a, request, reads, upstream.table, upstream.artifacts, &lineage, &checked);
+        }
+        try self.requireLineageSourceReads(a, request, &lineage);
     }
 
     fn canReadProjectedArtifact(
