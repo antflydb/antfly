@@ -57,6 +57,42 @@ pub const Algorithm = enum {
         .{ "2.16.840.1.101.3.4.2.10", .@"sha3-512" },
     });
 
+    // PostgreSQL's OpenSSL digest lookup recognizes these signature names
+    // as aliases for the underlying hash. They never request an RSA operation.
+    // Match exact spellings apart from case, including the asymmetric slash
+    // and hyphen conventions for truncated SHA-512. Signature OIDs stay out.
+    const signature_aliases = std.StaticStringMapWithEql(Algorithm, std.ascii.eqlIgnoreCase).initComptime(.{
+        .{ "RSA-MD5", .md5 },
+        .{ "md5WithRSAEncryption", .md5 },
+        .{ "RSA-SM3", .sm3 },
+        .{ "sm3WithRSAEncryption", .sm3 },
+        .{ "RSA-RIPEMD160", .ripemd160 },
+        .{ "ripemd160WithRSA", .ripemd160 },
+        .{ "RSA-SHA1", .sha1 },
+        .{ "RSA-SHA1-2", .sha1 },
+        .{ "sha1WithRSAEncryption", .sha1 },
+        .{ "RSA-SHA224", .sha224 },
+        .{ "sha224WithRSAEncryption", .sha224 },
+        .{ "RSA-SHA256", .sha256 },
+        .{ "sha256WithRSAEncryption", .sha256 },
+        .{ "RSA-SHA384", .sha384 },
+        .{ "sha384WithRSAEncryption", .sha384 },
+        .{ "RSA-SHA512", .sha512 },
+        .{ "sha512WithRSAEncryption", .sha512 },
+        .{ "RSA-SHA512/224", .@"sha512-224" },
+        .{ "sha512-224WithRSAEncryption", .@"sha512-224" },
+        .{ "RSA-SHA512/256", .@"sha512-256" },
+        .{ "sha512-256WithRSAEncryption", .@"sha512-256" },
+        .{ "RSA-SHA3-224", .@"sha3-224" },
+        .{ "id-rsassa-pkcs1-v1_5-with-sha3-224", .@"sha3-224" },
+        .{ "RSA-SHA3-256", .@"sha3-256" },
+        .{ "id-rsassa-pkcs1-v1_5-with-sha3-256", .@"sha3-256" },
+        .{ "RSA-SHA3-384", .@"sha3-384" },
+        .{ "id-rsassa-pkcs1-v1_5-with-sha3-384", .@"sha3-384" },
+        .{ "RSA-SHA3-512", .@"sha3-512" },
+        .{ "id-rsassa-pkcs1-v1_5-with-sha3-512", .@"sha3-512" },
+    });
+
     pub fn parse(name: []const u8) !Algorithm {
         if (name.len != 0 and std.ascii.isDigit(name[0]))
             return digest_oids.get(name) orelse error.InvalidPgcryptoHash;
@@ -81,7 +117,7 @@ pub const Algorithm = enum {
                 }
             }
         }
-        return error.InvalidPgcryptoHash;
+        return signature_aliases.get(name) orelse error.InvalidPgcryptoHash;
     }
 
     fn hashType(comptime algorithm: Algorithm) type {
@@ -252,5 +288,20 @@ test "pgcrypto digest object identifiers select exact PostgreSQL 18.7 algorithms
     // The digest identifier also selects the hash used by HMAC. Its
     // distinct HMAC algorithm identifier is not a digest identifier.
     for ([_][]const u8{ "1.2.840.113549.2.9", "OID." ++ nist ++ "1", nist ++ "01", nist ++ "1 ", nist ++ "1.1", nist ++ "15" }) |invalid|
+        try std.testing.expectError(error.InvalidPgcryptoHash, Algorithm.parse(invalid));
+}
+
+test "pgcrypto PostgreSQL 18.7 signature names select hashes for digest and HMAC" {
+    var work: Context = .{ .alloc = std.testing.failing_allocator };
+    var digest: [64]u8 = undefined;
+    var mac: [64]u8 = undefined;
+    const algo = try Algorithm.parse("sHa256withrsaENCRYPTION");
+    try algo.compute(&digest, "abc", null, &work);
+    try (try Algorithm.parse("rsa-sha256")).compute(&mac, "abc", "key", &work);
+    try std.testing.expectEqualStrings("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad", &std.fmt.bytesToHex(digest[0..32].*, .lower));
+    try std.testing.expectEqualStrings("9c196e32dc0175f86f4b1cb89289d6619de6bee699e4c378e68309ed97a1a6ab", &std.fmt.bytesToHex(mac[0..32].*, .lower));
+    try std.testing.expectEqual(Algorithm.@"sha512-224", try Algorithm.parse("RSA-SHA512/224"));
+    try std.testing.expectEqual(Algorithm.@"sha3-512", try Algorithm.parse("id-rsassa-pkcs1-v1_5-with-sha3-512"));
+    for ([_][]const u8{ "RSA-SHA-256", "RSA-SHA512-224", "sha512/224WithRSAEncryption", "sha3-256WithRSAEncryption", "RSA-MD5-SHA1", "1.2.840.113549.1.1.11" }) |invalid|
         try std.testing.expectError(error.InvalidPgcryptoHash, Algorithm.parse(invalid));
 }

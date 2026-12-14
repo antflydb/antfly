@@ -304,6 +304,24 @@ def assert_hash_and_random_interoperability(antfly, reference, psycopg, text, ke
             "sha3-512",
             "blake2s256",
             "BLAKE2b-512",
+            # PostgreSQL also resolves OpenSSL signature names as digest
+            # aliases. The matching numeric signature OIDs remain invalid.
+            "RSA-MD5",
+            "md5WithRSAEncryption",
+            "RSA-SM3",
+            "sm3WithRSAEncryption",
+            "RSA-RIPEMD160",
+            "ripemd160WithRSA",
+            "RSA-SHA1-2",
+            *(f"RSA-SHA{size}" for size in (1, 224, 256, 384, 512)),
+            *(f"sha{size}WithRSAEncryption" for size in (1, 224, 256, 384, 512)),
+            *(f"RSA-SHA512/{size}" for size in (224, 256)),
+            *(f"sha512-{size}WithRSAEncryption" for size in (224, 256)),
+            *(f"RSA-SHA3-{size}" for size in (224, 256, 384, 512)),
+            *(
+                f"id-rsassa-pkcs1-v1_5-with-sha3-{size}"
+                for size in (224, 256, 384, 512)
+            ),
             # Canonical ASN.1 digest identifiers accepted by PostgreSQL's
             # OpenSSL provider for both digest and HMAC.
             "1.2.840.113549.2.5",
@@ -345,6 +363,8 @@ def assert_hash_and_random_interoperability(antfly, reference, psycopg, text, ke
         assert first != second
         for query, state in (
             ("SELECT digest('value', 'unsupported')", "22023"),
+            ("SELECT digest('abc', 'RSA-SHA512-224')", "22023"),
+            ("SELECT hmac('abc', 'key', '1.2.840.113549.1.1.11')", "22023"),
             ("SELECT digest('abc', '2.16.840.1.101.3.4.2.01')", "22023"),
             ("SELECT hmac('abc', 'key', '1.2.840.113549.2.9')", "22023"),
             ("SELECT hmac('value'::text, 'key'::bytea, 'sha256')", "42883"),
