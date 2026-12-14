@@ -33954,6 +33954,7 @@ pub const IndexManager = struct {
         // metadata, or artifact work so HBC retains its progressive exact
         // batching and early-stop behavior.
         var release_vector_block_generation = false;
+        var sequence_mismatch = false;
         const vector_block_generation = if (scratch.source_sequence) |source_sequence| blk: {
             const session_generation = if (load_session) |session|
                 if (session.native_vector_source_sequence == source_sequence)
@@ -33967,7 +33968,8 @@ pub const IndexManager = struct {
                 break :blk null;
             };
             release_vector_block_generation = session_generation == null;
-            if (generation.opened.store.covered_source_sequence != source_sequence or
+            sequence_mismatch = generation.opened.store.covered_source_sequence != source_sequence;
+            if (sequence_mismatch or
                 (if (error_bounds != null)
                     generation.opened.scorePrecision() != .bounded_float16 and
                         generation.opened.scorePrecision() != .authoritative_float32_with_bounded_float16
@@ -34344,8 +34346,13 @@ pub const IndexManager = struct {
             // Do not copy mmap vectors into the HBC heap cache. The native
             // generation is already immutable residency and remains leased for
             // the duration of this scoring call.
+            if (profile) |p| {
+                const elapsed = platform_time.monotonicNs() - block_read_start;
+                p.rerank_native_attempts +|= key_count;
+                p.rerank_native_ns +|= elapsed;
+                p.rerank_artifact_read_ns += elapsed;
+            }
             key_count = remaining_count;
-            if (profile) |p| p.rerank_artifact_read_ns += platform_time.monotonicNs() - block_read_start;
             if (key_count == 0) return;
         }
 
@@ -34360,6 +34367,11 @@ pub const IndexManager = struct {
         const raw_values = scratch.raw_values[0..key_count];
         const cache_positions = try key_alloc.alloc(usize, key_count);
         const cache_vectors = scratch.vector_views[0..key_count];
+        if (profile) |p| {
+            p.rerank_primary_keys +|= key_count;
+            if (sequence_mismatch) p.rerank_primary_sequence_mismatch +|= key_count;
+            if (scratch.source_sequence == null) p.rerank_primary_no_sequence +|= key_count;
+        }
         const cache_before = if (manager.lsm_cache) |cache| cache.snapshotStats() else null;
         const read_start = platform_time.monotonicNs();
         if (load_session) |session| {
@@ -34375,7 +34387,9 @@ pub const IndexManager = struct {
             defer txn.abort();
             try txn.getManySorted(artifact_keys, raw_values);
             if (profile) |p| {
-                p.rerank_artifact_read_ns += platform_time.monotonicNs() - read_start;
+                const elapsed = platform_time.monotonicNs() - read_start;
+                p.rerank_primary_ns +|= elapsed;
+                p.rerank_artifact_read_ns += elapsed;
                 if (manager.lsm_cache) |cache| {
                     if (cache_before) |before| {
                         const after = cache.snapshotStats();
@@ -34446,7 +34460,9 @@ pub const IndexManager = struct {
             return;
         }
         if (profile) |p| {
-            p.rerank_artifact_read_ns += platform_time.monotonicNs() - read_start;
+            const elapsed = platform_time.monotonicNs() - read_start;
+            p.rerank_primary_ns +|= elapsed;
+            p.rerank_artifact_read_ns += elapsed;
             if (manager.lsm_cache) |cache| {
                 if (cache_before) |before| {
                     const after = cache.snapshotStats();
@@ -48961,6 +48977,9 @@ test "production external scorers use bounded cache-first artifact batches" {
         try std.testing.expectEqual(@as(u64, 1), rerank_profile.rerank_artifact_cache_hits);
         try std.testing.expectEqual(@as(u64, 1), rerank_profile.rerank_metadata_vectors_loaded);
         try std.testing.expectEqual(@as(u64, 1), rerank_profile.rerank_artifact_vectors_loaded);
+        try std.testing.expectEqual(@as(u64, 1), rerank_profile.rerank_primary_keys);
+        try std.testing.expectEqual(@as(u64, 0), rerank_profile.rerank_native_attempts);
+        try std.testing.expectEqual(rerank_profile.rerank_artifact_read_ns, rerank_profile.rerank_primary_ns);
     }
     // Rerank metadata is a transaction-owned one-shot view. Retaining a copy
     // cannot serve this path and only adds allocation/cache-lock churn.
