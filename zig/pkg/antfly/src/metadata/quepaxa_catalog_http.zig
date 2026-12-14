@@ -1900,6 +1900,18 @@ fn catalogWorkerSource(group: anytype, owner: WorkToken, request: operation.Requ
     return .{ .session = session };
 }
 
+/// Establish the FK decoder floor while the whole catalog membership can
+/// attest it. A later first FK ALTER can use that durable activation with
+/// only a serving quorum.
+pub fn activateFencedFkGeneration(group: anytype, owner: WorkToken, request: operation.RequestContext) !void {
+    const version = topology_protocol.fenced_fk_generation_version;
+    const group_id = group.peer.log.config.group;
+    const activation = try group.store.topologyActivation(group_id);
+    if (activation) |current| if (current.satisfies(group.topologyActivation(version))) return;
+    var source = catalogWorkerSource(group, owner, request);
+    try source.session.ensureSubmissionDecoder(request, version);
+}
+
 pub fn reclaimSqlNotifications(group: anytype, owner: WorkToken, cursor: *notification_maintenance.Cursor, request: operation.RequestContext) !void {
     const id = group.peer.log.config.group;
     const activation = (try group.store.topologyActivation(id)) orelse return;

@@ -608,6 +608,48 @@ test "QuePaxa HTTP private placement requires every catalog voter to decode it" 
     try std.testing.expectEqual(@as(usize, 0), intents.len);
 }
 
+test "QuePaxa HTTP fenced FK decoder activation uses all voters and survives a voter outage" {
+    const fixture = @import("http_cluster.zig");
+    const catalog = antfly.metadata.quepaxa_catalog;
+    const Catalog = catalog.Group(fixture.Group);
+    const adapter = antfly.metadata.quepaxa_catalog_http;
+    const version = antfly.metadata.topology_protocol.fenced_fk_generation_version;
+    const group = 55;
+    var cluster: Cluster = undefined;
+    try cluster.initScoped(group, catalog.application_id, true, fixture.members, null, null, @splat('4'));
+    defer cluster.deinit();
+    const path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/catalog", .{cluster.dir.sub_path});
+    defer a.free(path);
+    var store = try MetadataStore.init(a, .{ .root_dir = path });
+    defer store.deinit();
+    var mounted = try Catalog.open(&cluster.peers[0], &store, .enroll);
+    try mounted.activate();
+    const owner = try mounted.claimWork(0);
+    const Set = struct {
+        fn decoder(peer: *fixture.Group, value: u16) void {
+            peer.mutex.lockUncancelable(peer.io);
+            defer peer.mutex.unlock(peer.io);
+            peer.config.decoder_version = value;
+        }
+    };
+    for (cluster.peers[0..2]) |*peer| Set.decoder(peer, version);
+    Set.decoder(&cluster.peers[2], version - 1);
+
+    const before = try mounted.readCut();
+    try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, adapter.activateFencedFkGeneration(&mounted, owner, .{}));
+    try std.testing.expectEqualDeep(before, try mounted.readCut());
+    try std.testing.expectEqual(null, try store.topologyActivation(group));
+
+    Set.decoder(&cluster.peers[2], version);
+    try adapter.activateFencedFkGeneration(&mounted, owner, .{});
+    const activation = (try store.topologyActivation(group)).?;
+    try std.testing.expectEqualDeep(mounted.topologyActivation(version), activation);
+    const committed = try mounted.readCut();
+    cluster.stop(2);
+    try adapter.activateFencedFkGeneration(&mounted, owner, .{});
+    try std.testing.expectEqualDeep(committed, try mounted.readCut());
+}
+
 test "QuePaxa HTTP catalog cancellation retires reserved Raft placements after snapshot restore" {
     const group = (@as(u64, 1) << 63) | 1;
     const shard = 701;

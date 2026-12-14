@@ -1923,7 +1923,10 @@ def assert_public_sql_recovery(
     assert all(copy == original for copy in other_copies)
     if sql_drop:
         cluster.stop(1)
-    restart_metadata()
+    # The FK workload restarts both quorums after enforcing the first FK.
+    # Wait for the initial placements before disrupting metadata.
+    if not sql_fk or sql_fk_partition:
+        restart_metadata()
     assert all(resolve_tables(voter) == original for voter in catalog_readers())
 
     deadline = time.monotonic() + 40
@@ -2407,9 +2410,15 @@ def assert_public_sql_recovery(
     if sql_fk:
 
         def submit_fk(endpoint, statement):
+            connection = None if sql_fk_partition else open_connection(endpoint)
             deadline = time.monotonic() + 30
             while True:
-                status, reply = mutate(endpoint, statement)
+                if connection is None:
+                    status, reply = mutate(endpoint, statement)
+                else:
+                    status, reply = execute_sql(
+                        endpoint, statement, 25, logical_database, connection=connection
+                    )
                 if not ddl_not_admitted(status, reply) or time.monotonic() >= deadline:
                     break
                 time.sleep(0.4)
