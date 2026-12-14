@@ -1419,6 +1419,65 @@ pub fn fkPublicationCompletionJson(svc: anytype, alloc: std.mem.Allocator, conte
     return store.fkPublicationCompletionJson(alloc, svc.metadata_group_id, request);
 }
 
+pub fn sqlPublicationCompletionDecoder(input: @import("server_call.zig").Call) u16 {
+    return switch (input) {
+        .sql_completion_ready => protocol.sql_completion_admission_version,
+        .sql_completion_reference_mutate => |command| switch (command.action) {
+            .prepare, .abandon, .forget => protocol.sql_completion_admission_version,
+            else => if (command.managed) protocol.sql_completion_owner_version else protocol.sql_completion_reference_version,
+        },
+        else => 0,
+    };
+}
+
+pub fn callSqlPublicationCompletion(svc: anytype, alloc: std.mem.Allocator, context: operation.RequestContext, input: @import("server_call.zig").Call) ![]u8 {
+    return switch (input) {
+        .sql_completion_ready => blk: {
+            if (!context.fk_generation_publication_authority) return error.Forbidden;
+            _ = try svc.ensureTableTopologyProtocolReadyWithContext(context, protocol.sql_completion_admission_version);
+            break :blk alloc.dupe(u8, "true");
+        },
+        .sql_completion_reference => |reference| blk: {
+            if (!context.fk_generation_publication_authority) return error.Forbidden;
+            try svc.ensureLinearizableReadWithContext(context);
+            const store = svc.projectedStore() orelse return error.MissingMetadataStore;
+            break :blk store.sqlCompletionReferenceJson(alloc, svc.metadata_group_id, reference);
+        },
+        .sql_completion_reference_mutate => |command| blk: {
+            if (!context.fk_generation_publication_authority) return error.Forbidden;
+            // Preserve the protocol-69 body for legacy references. Managed
+            // retirement/checkpoint commands require every apply peer at v71.
+            const bytes = if (command.managed)
+                try std.json.Stringify.valueAlloc(alloc, command, .{})
+            else
+                try std.json.Stringify.valueAlloc(alloc, .{ .reference_id = command.reference_id, .owner = command.owner, .action = command.action }, .{});
+            defer alloc.free(bytes);
+            const readiness = try svc.ensureTableTopologyProtocolReadyWithContext(context, sqlPublicationCompletionDecoder(input));
+            try svc.ensureLinearizableReadWithContext(context);
+            svc.lockCatalogMutation();
+            var held = true;
+            defer if (held) svc.unlockCatalogMutation();
+            try svc.validateTableTopologyProtocolReadinessWithContext(context, readiness);
+            const store = svc.projectedStore() orelse return error.MissingMetadataStore;
+            try store.preflightSqlCompletionReference(svc.metadata_group_id, bytes);
+            context.markSQLSubmission();
+            const receipt = try svc.proposeTransitionCommandWithReceipt(.{ .apply_sql_completion_reference = bytes });
+            svc.unlockCatalogMutation();
+            held = false;
+            svc.waitForTransitionAppliedWithContext(receipt, context) catch return error.MetadataMutationOutcomeUnknown;
+            const observed = try store.sqlCompletionReferenceJson(alloc, svc.metadata_group_id, command.reference_id);
+            defer alloc.free(observed);
+            const refs = @import("../metadata/sql/completion_references.zig");
+            var status = try std.json.parseFromSlice(refs.Status, alloc, observed, .{});
+            defer status.deinit();
+            try refs.validateApplied(command, status.value);
+            break :blk alloc.dupe(u8, "true");
+        },
+        .fk_publication_completion => |request| fkPublicationCompletionJson(svc, alloc, context, request),
+        else => error.UnsupportedOperation,
+    };
+}
+
 pub fn fkGenerationPublicationStatusJson(svc: anytype, alloc: std.mem.Allocator, context: operation.RequestContext, child_table_id: u64) ![]u8 {
     if (!context.fk_generation_publication_authority) return error.Forbidden;
     try context.ensureActive();
@@ -3344,48 +3403,7 @@ pub fn call(svc: anytype, alloc: std.mem.Allocator, context: operation.RequestCo
         => callSqlRelationLifecycle(svc, alloc, context, input),
         .fk_generation_publication_begin => |plan| mutateFkGenerationPublication(svc, alloc, context, .{ .plan_id = plan.id, .child_table_id = plan.child_before.table_id, .expected_revision = 0, .action = .begin, .plan = plan, .catalog_coverage = plan.catalog_coverage }),
         .fk_generation_publication_mutate => |command| mutateFkGenerationPublication(svc, alloc, context, command),
-        .sql_completion_ready => blk: {
-            if (!context.fk_generation_publication_authority) return error.Forbidden;
-            _ = try svc.ensureTableTopologyProtocolReadyWithContext(context, protocol.sql_completion_admission_version);
-            break :blk alloc.dupe(u8, "true");
-        },
-        .sql_completion_reference => |reference| blk: {
-            if (!context.fk_generation_publication_authority) return error.Forbidden;
-            try svc.ensureLinearizableReadWithContext(context);
-            const store = svc.projectedStore() orelse return error.MissingMetadataStore;
-            break :blk store.sqlCompletionReferenceJson(alloc, svc.metadata_group_id, reference);
-        },
-        .sql_completion_reference_mutate => |command| blk: {
-            if (!context.fk_generation_publication_authority) return error.Forbidden;
-            // Preserve the protocol-69 body for legacy references. Managed
-            // retirement/checkpoint commands require every apply peer at v71.
-            const bytes = if (command.managed)
-                try std.json.Stringify.valueAlloc(alloc, command, .{})
-            else
-                try std.json.Stringify.valueAlloc(alloc, .{ .reference_id = command.reference_id, .owner = command.owner, .action = command.action }, .{});
-            defer alloc.free(bytes);
-            const readiness = try svc.ensureTableTopologyProtocolReadyWithContext(context, if (command.action == .prepare or command.action == .abandon or command.action == .forget) protocol.sql_completion_admission_version else if (command.managed) protocol.sql_completion_owner_version else protocol.sql_completion_reference_version);
-            try svc.ensureLinearizableReadWithContext(context);
-            svc.lockCatalogMutation();
-            var held = true;
-            defer if (held) svc.unlockCatalogMutation();
-            try svc.validateTableTopologyProtocolReadinessWithContext(context, readiness);
-            const store = svc.projectedStore() orelse return error.MissingMetadataStore;
-            try store.preflightSqlCompletionReference(svc.metadata_group_id, bytes);
-            context.markSQLSubmission();
-            const receipt = try svc.proposeTransitionCommandWithReceipt(.{ .apply_sql_completion_reference = bytes });
-            svc.unlockCatalogMutation();
-            held = false;
-            svc.waitForTransitionAppliedWithContext(receipt, context) catch return error.MetadataMutationOutcomeUnknown;
-            const observed = try store.sqlCompletionReferenceJson(alloc, svc.metadata_group_id, command.reference_id);
-            defer alloc.free(observed);
-            const refs = @import("../metadata/sql/completion_references.zig");
-            var status = try std.json.parseFromSlice(refs.Status, alloc, observed, .{});
-            defer status.deinit();
-            try refs.validateApplied(command, status.value);
-            break :blk alloc.dupe(u8, "true");
-        },
-        .fk_publication_completion => |request| fkPublicationCompletionJson(svc, alloc, context, request),
+        .sql_completion_ready, .sql_completion_reference, .sql_completion_reference_mutate, .fk_publication_completion => callSqlPublicationCompletion(svc, alloc, context, input),
         .fk_generation_publication_status => |child_table_id| fkGenerationPublicationStatusJson(svc, alloc, context, child_table_id),
         .fk_generation_publication_work => |after_child_table_id| fkGenerationPublicationWorkJson(svc, alloc, context, after_child_table_id),
         .fk_generation_publication_decision => |request| fkGenerationPublicationDecisionJson(svc, alloc, context, request),

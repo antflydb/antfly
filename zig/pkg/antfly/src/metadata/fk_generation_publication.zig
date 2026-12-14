@@ -358,6 +358,11 @@ pub const Plan = struct {
     /// identities, but an old producer must not admit a new CHECK-blind job.
     /// New producers take the zero-allocation fast path.
     pub fn requireAdmissionCoverage(self: Plan) !void {
+        // Keep native changes that need historical coverage out of the log
+        // until the publication worker can advance that coverage on the
+        // current physical owner using its own authority.
+        if (self.command_fence != null and self.historical_reference_coverage and self.child_before.sql_persistence != null)
+            return error.TableTopologyProtocolUpgradeRequired;
         if (self.catalog_coverage == .checks_v1) return;
         const Shape = struct { checks: ?[]const struct {} = null };
         for ([_][]const u8{ self.child_before.schema_json, self.child_after.schema_json }) |bytes| {
@@ -2228,6 +2233,36 @@ test "FK generation publication catalog rejects new CHECK blind admission withou
     try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, plan.requireAdmissionCoverage());
     plan.catalog_coverage = .checks_v1;
     try plan.requireAdmissionCoverage();
+}
+
+test "FK generation publication catalog keeps fenced native historical coverage gated" {
+    var plan: Plan = .{
+        .id = @splat(1),
+        .child_before = .{ .table_id = 101, .name = "child" },
+        .child_after = .{ .table_id = 101, .name = "child" },
+        .child_catalog_before_b64 = "",
+        .child_ranges = &.{},
+        .child_fences = &.{},
+        .parents = &.{},
+        .catalog_coverage = .checks_v1,
+        .historical_reference_coverage = true,
+        .command_fence = .{
+            .backend = .{ .incarnation = @splat(1), .id = @splat(2), .fence = 1 },
+            .command = .{ .sequence = 1, .nonce = @splat(3), .executor = @splat(4) },
+            .principal = @splat(5),
+            .database = 1,
+            .standalone = false,
+        },
+    };
+    try plan.requireAdmissionCoverage();
+    plan.child_before.sql_persistence = .{
+        .kind = .unlogged,
+        .owner_node_id = 7,
+        .owner_store_id = 7,
+        .generation_instance = @splat(6),
+        .data_generation = 1,
+    };
+    try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, plan.requireAdmissionCoverage());
 }
 
 test "self-FK generation plan binds both roles to one exact dual owner fence" {

@@ -480,6 +480,7 @@ fn AdapterFor(comptime Group: type) type {
                     required_version != topology_protocol.index_delivery_version and
                     required_version != topology_protocol.quepaxa_index_receipt_version and
                     required_version != topology_protocol.quepaxa_index_delivery_version and
+                    required_version != topology_protocol.fenced_initial_create_version and
                     required_version != topology_protocol.fenced_fk_generation_version and
                     required_version != topology_protocol.sql_partition_membership_version and
                     required_version != topology_protocol.quepaxa_schema_prefix_version and
@@ -523,8 +524,9 @@ fn AdapterFor(comptime Group: type) type {
                 const index_delivery = Catalog.isRelationalIndexDelivery(command) and
                     (required == topology_protocol.index_delivery_version or required == topology_protocol.quepaxa_index_delivery_version);
                 const index_receipt = command == .ack_relational_index_publication and required == topology_protocol.quepaxa_index_receipt_version;
-                const fenced_fk_generation = command == .apply_fk_generation_publication and required == topology_protocol.fenced_fk_generation_version;
-                if ((required > limit and !graph_receipt_admission and !graph_definition and !partition_membership and !schema_prefix and !index_delivery and !index_receipt and !fenced_fk_generation) or
+                const fenced_fk_publication = (command == .apply_fk_generation_publication and required == topology_protocol.fenced_fk_generation_version) or
+                    (command == .apply_fk_initial_create and required == topology_protocol.fenced_initial_create_version);
+                if ((required > limit and !graph_receipt_admission and !graph_definition and !partition_membership and !schema_prefix and !index_delivery and !index_receipt and !fenced_fk_publication) or
                     (activation != null and Catalog.topologyActivationDecoder(activation.?.version) == null)) return error.TableTopologyProtocolUpgradeRequired;
                 const entropy: std.Random.IoSource = .{ .io = self.group.peer.io };
                 const id = entropy.interface().int(u128) | 1;
@@ -932,6 +934,13 @@ fn AdapterFor(comptime Group: type) type {
             return @import("../system_catalog/operations.zig").callSqlLockAuthority(session, a, request, input);
         }
 
+        fn callSqlPublicationCompletion(session: *CatalogMutation, a: std.mem.Allocator, request: operation.RequestContext, input: @import("../system_catalog/server_call.zig").Call) ![]u8 {
+            if (!request.fk_generation_publication_authority) return error.Forbidden;
+            const required = @import("../system_catalog/operations.zig").sqlPublicationCompletionDecoder(input);
+            if (required != 0) try session.ensureSubmissionDecoder(request, required);
+            return @import("../system_catalog/operations.zig").callSqlPublicationCompletion(session, a, request, input);
+        }
+
         fn callSqlRelationLifecycle(session: *CatalogMutation, a: std.mem.Allocator, request: operation.RequestContext, input: @import("../system_catalog/server_call.zig").Call) ![]u8 {
             if (!request.setting_admin) return error.Forbidden;
             if (input == .sql_relation_boot_submit and request.sql_command_fence != null) return error.Forbidden;
@@ -1032,6 +1041,7 @@ fn AdapterFor(comptime Group: type) type {
             if (!request.fk_generation_publication_authority) return error.Forbidden;
             if (command.action == .begin) {
                 const plan = command.plan orelse return error.InvalidGenerationPublication;
+                try plan.requireAdmissionCoverage();
                 const bytes = try std.json.Stringify.valueAlloc(a, command, .{});
                 defer a.free(bytes);
                 if (bytes.len > @import("fk_generation_publication.zig").max_bytes) return error.CatalogCommandTooLarge;
@@ -1191,6 +1201,7 @@ fn AdapterFor(comptime Group: type) type {
                 .restore_worker_apply => |command| return retryUnapplied(&session, request, submitRestoreWorker, .{ a, request, command }),
                 .sql_lock_read, .sql_lock_mutate => return retryUnapplied(&session, request, callSqlLockAuthority, .{ a, request, input }),
                 .sql_lock_outcome => return operations.callSqlLockAuthority(&session, a, request, input),
+                .sql_completion_ready, .sql_completion_reference, .sql_completion_reference_mutate, .fk_publication_completion => return retryUnapplied(&session, request, callSqlPublicationCompletion, .{ a, request, input }),
                 .sql_relation_boot_read, .sql_relation_lifetime_page, .sql_relation_boot_submit => return retryUnapplied(&session, request, callSqlRelationLifecycle, .{ a, request, input }),
                 .sql_prepared_mutate => return retryUnapplied(&session, request, operations.callSqlPrepared, .{ a, request, input }),
                 .sql_prepared_read, .sql_prepared_outcome => return operations.callSqlPrepared(&session, a, request, input),

@@ -103,6 +103,38 @@ test "QuePaxa HTTP catalog recovers guarded relation changes and index publicati
     const call = source.vtable.system_catalog.?;
     try std.testing.expectError(error.Forbidden, call(source.ptr, tmp, .{}, describe));
 
+    {
+        const completion_authority: antfly.public_api.operation.RequestContext = .{ .fk_generation_publication_authority = true };
+        const completion: Call = .{ .sql_completion_reference_mutate = .{
+            .managed = true,
+            .reference_id = @splat(8),
+            .owner = .{ .table_id = table.table_id, .schema_version = 1, .kind = .fk_generation, .publication_id = @splat(9) },
+            .action = .prepare,
+        } };
+        const read_reference: Call = .{ .sql_completion_reference = completion.sql_completion_reference_mutate.reference_id };
+        try std.testing.expectError(error.Forbidden, call(source.ptr, tmp, .{}, completion));
+        try std.testing.expectEqualStrings("true", try call(source.ptr, tmp, completion_authority, .sql_completion_ready));
+        try std.testing.expectEqualStrings("true", try call(source.ptr, tmp, completion_authority, completion));
+
+        const follower = adapter.adminSource(&second);
+        const read_on_follower = follower.vtable.system_catalog.?;
+        const prepared = try read_on_follower(follower.ptr, tmp, completion_authority, read_reference);
+        const Completion = struct { record: ?struct { complete: bool } };
+        const prepared_state = try std.json.parseFromSliceLeaky(Completion, tmp, prepared, .{ .ignore_unknown_fields = true });
+        try std.testing.expect(!prepared_state.record.?.complete);
+
+        var terminal = completion;
+        terminal.sql_completion_reference_mutate.action = .complete;
+        _ = try call(source.ptr, tmp, completion_authority, terminal);
+        const completed = try read_on_follower(follower.ptr, tmp, completion_authority, read_reference);
+        const completed_state = try std.json.parseFromSliceLeaky(Completion, tmp, completed, .{ .ignore_unknown_fields = true });
+        try std.testing.expect(completed_state.record.?.complete);
+
+        terminal.sql_completion_reference_mutate.action = .acknowledge;
+        _ = try call(source.ptr, tmp, completion_authority, terminal);
+        try std.testing.expectEqualStrings("{\"record\":null,\"physical_name\":null}", try read_on_follower(follower.ptr, tmp, completion_authority, read_reference));
+    }
+
     const context: antfly.public_api.operation.RequestContext = .{ .setting_admin = true };
     const Result = struct { schema_version: u32, stamp: ?antfly.metadata.api.CatalogMutationStamp };
     const description_json = try call(source.ptr, tmp, context, describe);
