@@ -532,7 +532,9 @@ pub const quepaxa_five_voter_successor_version: u16 = 335;
 /// QuePaxa metadata can place a reserved restore shard on Raft voters.
 pub const quepaxa_raft_restore_placement_version: u16 = 336;
 pub const quepaxa_graph_registry_version: u16 = 337;
-pub const current_version: u16 = quepaxa_graph_registry_version;
+/// Store installation acknowledgments can carry the enrolled ML-DSA-87 countersignature.
+pub const managed_file_installation_pq_version: u16 = 338;
+pub const current_version: u16 = managed_file_installation_pq_version;
 
 pub fn activationKey(buf: []u8, group_id: u64) ![]const u8 {
     return std.fmt.bufPrint(buf, "\x00\x00__metadata__:topology_activation_v1:{d}", .{group_id});

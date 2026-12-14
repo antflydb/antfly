@@ -29104,12 +29104,12 @@ pub const ApplyStore = struct {
     }
 
     fn checkManagedTableFileTxn(self: *ApplyStore, txn: *docstore.DocStore.Txn, group_id: u64, bytes: []const u8, observe: bool) !managed_file.Plan {
-        _ = try self.requireTopologyActivationTxn(txn, group_id, topology_protocol.managed_table_file_version);
+        const activation = try self.requireTopologyActivationTxn(txn, group_id, topology_protocol.managed_table_file_version);
         var arena = std.heap.ArenaAllocator.init(self.alloc);
         defer arena.deinit();
         const a = arena.allocator();
         const command = try std.json.parseFromSliceLeaky(managed_file.Command, a, bytes, .{});
-        if (command.rotationProtocolVersion()) |version|
+        if (command.proofProtocolVersion()) |version|
             _ = try self.requireTopologyActivationTxn(txn, group_id, version);
         const plan = command.plan();
         if (plan.group.metadata_group_id != group_id) return error.StoreRootEnrollmentChanged;
@@ -29139,6 +29139,12 @@ pub const ApplyStore = struct {
         if (command == .acknowledge or command.requiresLiveInstallation()) {
             const runtime = try managedFileReportTxn(a, txn, plan, store);
             current.root_generation = @import("antfly_local_sources").storage_db_root_signing_identity.attestedRootGeneration(runtime.lsm_root_generation) catch return error.StoreRootEnrollmentChanged;
+        }
+        if (command == .acknowledge and activation.version >= topology_protocol.managed_file_installation_pq_version) {
+            const enrolled = (try self.storeRootEnrollmentTxn(txn, group_id, plan.identity)) orelse return error.StoreRootEnrollmentChanged;
+            const verifier = try self.storeRootPqKeyTxn(txn, group_id, enrolled);
+            // Observation below also requires exact equality with durable evidence.
+            try command.acknowledge.installed.verifyEnrollment(verifier, if (observe) .retained else .fresh);
         }
         if (command == .commit_rotation) {
             const commit = command.commit_rotation;
@@ -29336,7 +29342,7 @@ pub const ApplyStore = struct {
 
     fn managedFileTicketTxn(self: *ApplyStore, a: std.mem.Allocator, txn: *docstore.DocStore.Txn, group: u64, request: managed_file.TicketRequest, purpose: managed_file.TicketPurpose) !managed_file.BootstrapTicket {
         if (request.metadata_group != group) return error.StoreRootEnrollmentChanged;
-        _ = try requireTopologyActivationWithAllocatorTxn(a, txn, group, topology_protocol.managed_file_provision_ticket_version);
+        const activation = try requireTopologyActivationWithAllocatorTxn(a, txn, group, topology_protocol.managed_file_provision_ticket_version);
         const store = try self.requireManagedFileStoreTxn(txn, group, request.identity);
         defer metadata_table_manager.freeStore(self.alloc, store);
         if (store.reporter_incarnation != request.reporter) return error.StoreRootEnrollmentChanged;
@@ -29390,13 +29396,21 @@ pub const ApplyStore = struct {
                 }
             }
         }
-        if (ticket_entry.rotation != null and entry.hasHybridRotationProofs()) {
+        var installation_pq_key_id: ?[32]u8 = null;
+        if (entry.hasHybridInstallation() and activation.version < topology_protocol.managed_file_installation_pq_version)
+            return error.InvalidCatalogRecord;
+        if (activation.version >= topology_protocol.managed_file_installation_pq_version or (ticket_entry.rotation != null and entry.hasHybridRotationProofs())) {
             const enrolled = (try self.storeRootEnrollmentTxn(txn, group, request.identity)) orelse return error.StoreRootEnrollmentChanged;
-            const verifier = (try self.storeRootPqKeyTxn(txn, group, enrolled)) orelse return error.StoreRootEnrollmentChanged;
-            try entry.verifyHybridRotationProofs(a, verifier);
+            const verifier = try self.storeRootPqKeyTxn(txn, group, enrolled);
+            if (activation.version >= topology_protocol.managed_file_installation_pq_version) {
+                installation_pq_key_id = enrolled.pq_key_id;
+                if (entry.hasHybridInstallation()) try entry.installed.?.verifyEnrollment(verifier, .retained);
+            }
+            if (ticket_entry.rotation != null and entry.hasHybridRotationProofs())
+                try entry.verifyHybridRotationProofs(a, verifier orelse return error.StoreRootEnrollmentChanged);
         }
         return .{
-            .file = .{ .authority = authority, .entry = ticket_entry, .reporter = request.reporter, .rotation_pq_key_id = rotation_pq_key_id },
+            .file = .{ .authority = authority, .entry = ticket_entry, .reporter = request.reporter, .rotation_pq_key_id = rotation_pq_key_id, .installation_pq_key_id = installation_pq_key_id },
             .cohort_json = cohort_bytes,
         };
     }
@@ -29642,12 +29656,13 @@ pub const ApplyStore = struct {
         if (!std.mem.eql(u8, &identity.metadata_incarnation, &cluster.incarnation)) return error.InvalidCatalogRecord;
         const enrollment = (try relationOptional(reader, try store_root_enrollment.key(&key, group, identity.store_id, identity.root_incarnation))) orelse return error.InvalidCatalogRecord;
         try identity.requireEnrolled(a, enrollment);
-        if (entry.hasHybridRotationProofs()) {
+        if (entry.hasHybridInstallation() or entry.hasHybridRotationProofs()) {
             const enrolled = try std.json.parseFromSlice(store_root_enrollment.Identity, a, enrollment, .{});
             defer enrolled.deinit();
             const id = enrolled.value.pq_key_id orelse return error.InvalidCatalogRecord;
             const raw = try relationOptional(reader, try store_root_enrollment.pqKey(&key, group, identity.store_id, identity.root_incarnation));
             const verifier = try storeRootPqVerifier(id, raw);
+            if (entry.hasHybridInstallation()) try entry.installed.?.verifyEnrollment(verifier, .retained);
             try entry.verifyHybridRotationProofs(a, verifier);
         }
         if (plan.cohort_digest != null) {
@@ -29658,13 +29673,13 @@ pub const ApplyStore = struct {
                     try requireManagedRotationSlot(a, reader, plan, cohort.bytes, true);
             }
             const resumed = if (entry.installed) |ack| ack.root.reporter_incarnation != selected.reporter_incarnation else false;
-            return .{ .entry = entry, .version = entry.rotationProtocolVersion() orelse if (resumed)
+            return .{ .entry = entry, .version = if (entry.hasHybridInstallation()) topology_protocol.managed_file_installation_pq_version else entry.rotationProtocolVersion() orelse if (resumed)
                 topology_protocol.managed_file_provision_ticket_version
             else
                 topology_protocol.managed_cohort_file_version };
         }
         if (try relationOptional(reader, try managed_birth.rangeKey(&key, group, plan.group.group_id)) != null) return error.InvalidCatalogRecord;
-        return .{ .entry = entry, .version = topology_protocol.managed_table_file_version };
+        return .{ .entry = entry, .version = if (entry.hasHybridInstallation()) topology_protocol.managed_file_installation_pq_version else topology_protocol.managed_table_file_version };
     }
 
     fn requireStandardManagedFilePlacementTxn(self: *ApplyStore, a: std.mem.Allocator, txn: *docstore.DocStore.Txn, group: u64, plan: managed_file.Plan, store: metadata.StoreRecord) !void {
@@ -68821,7 +68836,7 @@ fn requireSnapshotRetainsPqEnrollments(alloc: std.mem.Allocator, group: u64, exi
         if (std.mem.startsWith(u8, row.key, file_prefix)) {
             const parsed = try std.json.parseFromSlice(managed_file.Entry, alloc, row.value, .{});
             defer parsed.deinit();
-            if (parsed.value.hasLiveRotation() or parsed.value.hasRotationCutover()) try pins.put(alloc, row.key, row.value);
+            if (parsed.value.hasHybridInstallation() or parsed.value.hasLiveRotation() or parsed.value.hasRotationCutover()) try pins.put(alloc, row.key, row.value);
             continue;
         }
         if (for (required_keys) |key| {
@@ -77559,11 +77574,13 @@ test "managed table file journal fences metadata voters, encrypted placements, s
     const addrs = [_][]const u8{ try metadataIncarnationKeyForGroup(&keys_buf[0], group), try ApplyStore.topologyActivationKeyForGroup(&keys_buf[1], group), try store_root_enrollment.key(&keys_buf[2], group, identity.store_id, identity.root_incarnation), try plan.key(&keys_buf[3]) };
     var rows: [4]docstore.OwnedKVPair = undefined;
     var values: std.StringHashMapUnmanaged([]const u8) = .empty;
-    var txn = try restored.store.beginReadTxn();
-    defer txn.abort();
-    for (addrs, &rows) |address, *row| {
-        row.* = .{ .key = @constCast(address), .value = try scratch.dupe(u8, try txn.get(address)) };
-        try values.put(scratch, address, row.value);
+    {
+        var txn = try restored.store.beginReadTxn();
+        defer txn.abort();
+        for (addrs, &rows) |address, *row| {
+            row.* = .{ .key = @constCast(address), .value = try scratch.dupe(u8, try txn.get(address)) };
+            try values.put(scratch, address, row.value);
+        }
     }
     try validateSchemaReaderSnapshotCut(a, group, &rows, &values, null);
     var pending_buf: [128]u8 = undefined;
@@ -77582,6 +77599,35 @@ test "managed table file journal fences metadata voters, encrypted placements, s
     rows[3].value = try std.json.Stringify.valueAlloc(scratch, managed_file.Entry{ .plan = plan, .installed = forged }, .{});
     try values.put(scratch, addrs[3], rows[3].value);
     try std.testing.expectError(error.InvalidMetadataSnapshot, validateSchemaReaderSnapshotCut(a, group, &rows, &values, null));
+
+    // Activate the new decoder over the cold classical journal. An exact
+    // observation remains legal, while fresh proposals use the enrolled key.
+    const pq_seed: [32]u8 = @splat(211);
+    const public = (try StoreRootSigning.MLDSA87.KeyPair.generateDeterministic(pq_seed)).public_key.toBytes();
+    const pq: StoreRootSigning.PqIdentity = .{ .seed = pq_seed, .root_incarnation = identity.root_incarnation, .key_id = StoreRootSigning.pqKeyId(&public) };
+    var hybrid = confirm;
+    try hybrid.acknowledge.installed.countersign(&pq);
+    try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, restored.managedTableFileControlJson(a, group, .{ .preflight = hybrid }));
+    const pq_activation = try std.json.Stringify.valueAlloc(scratch, topology_protocol.Activation{
+        .version = topology_protocol.managed_file_installation_pq_version,
+        .incarnation = identity.metadata_incarnation,
+        .member_count = 1,
+        .membership_fingerprint = @splat(7),
+    }, .{});
+    try restored.applyStandaloneCommand(group, .{ .activate_topology_protocol = pq_activation });
+    try std.testing.expectError(error.Forbidden, restored.managedTableFileControlJson(a, group, .{ .preflight = hybrid }));
+    const enrollment_http = @import("../../api/store_root_enrollment_http.zig");
+    const wire = try enrollment_http.encodePqEnrollmentAlloc(scratch, identity, root, pq);
+    const enrollment = try std.json.parseFromSliceLeaky(enrollment_http.Request, scratch, wire, .{});
+    try restored.applyStandaloneCommand(group, .{ .apply_store_root_enrollment = try std.json.Stringify.valueAlloc(scratch, try enrollment.toDomain(), .{}) });
+    _ = try restored.managedTableFileControlJson(scratch, group, .{ .observe = confirm });
+    try std.testing.expectError(error.Forbidden, restored.managedTableFileControlJson(a, group, .{ .preflight = confirm }));
+    _ = try restored.managedTableFileControlJson(scratch, group, .{ .preflight = hybrid });
+    try restored.applyStandaloneCommand(group, .{ .apply_managed_table_file = try std.json.Stringify.valueAlloc(scratch, hybrid, .{}) });
+    // The apply lane must also ignore a stale proposal that raced enrollment.
+    try restored.applyStandaloneCommand(group, .{ .apply_managed_table_file = acknowledgment });
+    _ = try restored.managedTableFileControlJson(scratch, group, .{ .observe = hybrid });
+    try std.testing.expectError(error.MetadataMutationOutcomeUnknown, restored.managedTableFileControlJson(a, group, .{ .observe = confirm }));
 }
 
 test "schema validation publication command codec and snapshot registry require durable activation" {

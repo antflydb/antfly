@@ -582,7 +582,14 @@ pub const Node = struct {
             .reporter_incarnation = ticket.reporter,
             .root_generation = generation,
         };
-        return try managed_file.Acknowledgment.fromOwner(a, owner, secret, current, registration, plan.policy_id, plan.policy_digest, plan.expected, root);
+        var ack = try managed_file.Acknowledgment.fromOwner(a, owner, secret, current, registration, plan.policy_id, plan.policy_digest, plan.expected, root);
+        if (ticket.installation_pq_key_id) |id| {
+            var pq = (try local.storage_db_root_signing_identity.loadPqIdentity(a, io, self.replica_root_dir, root.root_incarnation)) orelse return error.StoreRootEnrollmentChanged;
+            defer std.crypto.secureZero(u8, &pq.seed);
+            if (!std.crypto.timing_safe.eql([32]u8, pq.key_id, id)) return error.StoreRootEnrollmentChanged;
+            try ack.countersign(&pq);
+        }
+        return ack;
     }
 };
 

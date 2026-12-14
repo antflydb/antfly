@@ -4664,7 +4664,7 @@ fn baseRequiredCoordinatedDecoderVersion(a: std.mem.Allocator, command: metadata
                 else => return metadata_topology_protocol.managed_file_provision_ticket_version,
             };
             defer parsed.deinit();
-            if (parsed.value.rotationProtocolVersion()) |version| return version;
+            if (parsed.value.proofProtocolVersion()) |version| return version;
             return if (parsed.value.plan().cohort_digest != null)
                 metadata_topology_protocol.managed_file_provision_ticket_version
             else
@@ -5389,7 +5389,7 @@ pub fn reserveManagedCohortFiles(service: anytype, a: std.mem.Allocator, input: 
     const work = try std.json.parseFromSlice(files.ReservationWork, a, bytes, .{});
     defer work.deinit();
     if (work.value.missing.len == 0) return std.json.Stringify.valueAlloc(a, files.ReservationProgress{ .reserved = 0, .pending = 0 }, .{});
-    try ensureDurableDecoderActivation(service, context, metadata_topology_protocol.managed_file_work_page_version);
+    try ensureDurableDecoderActivation(service, context, metadata_topology_protocol.managed_file_installation_pq_version);
     const Writer = struct {
         fn reserve(ptr: *anyopaque, alloc: std.mem.Allocator, active: api_operation.RequestContext, plan: files.Plan) !void {
             const svc: @TypeOf(service) = @ptrCast(@alignCast(ptr));
@@ -6114,13 +6114,10 @@ pub fn mutateManagedTableFile(service: anytype, a: std.mem.Allocator, context: a
     if (command.plan().group.metadata_group_id != service.metadata_group_id) return error.StoreRootEnrollmentChanged;
     // An administrative request may advance the voter floor. Store-issued
     // acknowledgments and cutover decisions require an active decoder.
-    if (command.rotationProtocolVersion()) |version| {
+    if (command.proofProtocolVersion()) |version| {
         if (context.setting_admin) try ensureDurableDecoderActivation(service, context, version);
     }
-    if (command == .reserve) try ensureDurableDecoderActivation(service, context, if (command.plan().cohort_digest != null)
-        metadata_topology_protocol.managed_file_work_page_version
-    else
-        metadata_topology_protocol.managed_table_file_version);
+    if (command == .reserve) try ensureDurableDecoderActivation(service, context, metadata_topology_protocol.managed_file_installation_pq_version);
     try service.ensureLinearizableReadWithContext(context);
     const store = service.projectedStore() orelse return error.MissingMetadataStore;
     service.lockCatalogMutation();

@@ -48,6 +48,46 @@ pub const Placement = struct {
 pub const Acknowledgment = struct {
     file: keys.ManagedFileProof,
     root: RootProof,
+    mldsa87: ?EncodedSignature = null,
+
+    const EncodedSignature = [base64.Encoder.calcSize(@sizeOf(signing.PqSignature))]u8;
+
+    const base64 = std.base64.standard_no_pad;
+    const context = "antfly/managed-table/accepted-install/mldsa87/v1";
+
+    pub fn nativeJsonSkipField(self: *const Acknowledgment, comptime field: []const u8) bool {
+        return std.mem.eql(u8, field, "mldsa87") and self.mldsa87 == null;
+    }
+
+    pub fn jsonStringify(self: Acknowledgment, writer: anytype) @TypeOf(writer.*).Error!void {
+        try enrollment.writeFields(self, writer);
+    }
+
+    // Bind the exact classical signature, physical placement and authenticated
+    // file receipt. The verifier comes from metadata, never from the receipt.
+    pub fn countersign(self: *Acknowledgment, pq: *const signing.PqIdentity) !void {
+        if (pq.root_incarnation != self.root.identity.root_incarnation) return error.StoreRootEnrollmentChanged;
+        const digest = self.file.installedDigest();
+        try self.root.verify(digest);
+        const signature = try pq.sign(&try self.root.commitment(digest), context);
+        var encoded: EncodedSignature = undefined;
+        _ = base64.Encoder.encode(&encoded, &signature);
+        self.mldsa87 = encoded;
+    }
+
+    pub fn verifyEnrollment(self: *const Acknowledgment, public: ?*const signing.PqPublicKey, mode: enum { fresh, retained }) !void {
+        const digest = self.file.installedDigest();
+        try self.root.verify(digest);
+        const encoded = &(self.mldsa87 orelse {
+            if (mode == .fresh and public != null) return error.Forbidden;
+            return;
+        });
+        var signature: signing.PqSignature = undefined;
+        base64.Decoder.decode(&signature, encoded) catch return error.Forbidden;
+        var canonical: EncodedSignature = undefined;
+        if (!std.mem.eql(u8, encoded, base64.Encoder.encode(&canonical, &signature))) return error.Forbidden;
+        signing.verifyPq(public orelse return error.Forbidden, &try self.root.commitment(digest), context, &signature) catch return error.Forbidden;
+    }
 
     /// Read the selected native file and field wrappers through their mounted
     /// providers before using the enrolled local store's private signer.
@@ -70,6 +110,7 @@ pub const Acknowledgment = struct {
         hash.update("antfly/managed-table/rotation-predecessor/v1\x00");
         hash.update(&self.file.installedDigest());
         hash.update(&self.root.signature);
+        if (self.mldsa87) |*signature| hash.update(signature);
         return hash.finalResult();
     }
 
@@ -445,10 +486,15 @@ pub const Ticket = struct {
     entry: Entry,
     reporter: u64,
     rotation_pq_key_id: ?[32]u8 = null,
+    installation_pq_key_id: ?[32]u8 = null,
+
+    pub fn nativeJsonSkipField(self: *const Ticket, comptime field: []const u8) bool {
+        return (std.mem.eql(u8, field, "rotation_pq_key_id") and self.rotation_pq_key_id == null) or
+            (std.mem.eql(u8, field, "installation_pq_key_id") and self.installation_pq_key_id == null);
+    }
 
     pub fn jsonStringify(self: Ticket, stream: anytype) @TypeOf(stream.*).Error!void {
-        if (self.rotation_pq_key_id) |id| return stream.write(.{ .authority = self.authority, .entry = self.entry, .reporter = self.reporter, .rotation_pq_key_id = id });
-        return stream.write(.{ .authority = self.authority, .entry = self.entry, .reporter = self.reporter });
+        try enrollment.writeFields(self, stream);
     }
 
     pub fn validate(self: Ticket, a: std.mem.Allocator) !void {
@@ -801,6 +847,12 @@ pub const Command = union(enum) {
     commit_rotation: struct { intent: RotationCommand, proof: RotationCutover },
     confirm_rotation_selection: struct { intent: RotationCommand, proof: RotationSelection },
 
+    pub fn proofProtocolVersion(self: Command) ?u16 {
+        if (self == .acknowledge and self.acknowledge.installed.mldsa87 != null)
+            return @import("topology_protocol.zig").managed_file_installation_pq_version;
+        return self.rotationProtocolVersion();
+    }
+
     pub fn rotationProtocolVersion(self: Command) ?u16 {
         const protocol = @import("topology_protocol.zig");
         if (self == .request_rotation_cancel_recovery or self == .confirm_rotation_cancel_recovery)
@@ -874,7 +926,7 @@ pub const Control = union(enum) { preflight: Command, observe: Command };
 pub const Status = struct { file_id: [16]u8, phase: enum { reserved, installed, rotation_authorized, rotation_cancelled, rotation_cancel_recovered, rotation_committed, rotation_selected } };
 
 pub const max_command_bytes = 16 * 1024;
-const max_record_bytes = 48 * 1024;
+const max_record_bytes = 56 * 1024;
 
 pub fn validateCommand(a: std.mem.Allocator, bytes: []const u8) !void {
     if (bytes.len == 0 or bytes.len > max_command_bytes) return error.CatalogCommandTooLarge;
@@ -1075,6 +1127,10 @@ pub const Entry = struct {
         return protocol.managed_file_rotation_version;
     }
 
+    pub fn hasHybridInstallation(self: *const Entry) bool {
+        return self.installed != null and self.installed.?.mldsa87 != null;
+    }
+
     pub fn hasHybridRotationProofs(self: Entry) bool {
         if (self.hasHybridRotationCutover() or self.hasHybridRotationSelection()) return true;
         if (self.rotation) |state| {
@@ -1092,6 +1148,8 @@ pub const Entry = struct {
     /// Snapshots may advance past retained proof history. They must preserve
     /// the exact current commitment or prove an authenticated forward floor.
     pub fn requireSnapshotRetainsRotation(self: Entry, prior: Entry) !void {
+        if (prior.hasHybridInstallation() and (!self.hasHybridInstallation() or !std.meta.eql(self.plan, prior.plan)))
+            return error.InvalidMetadataSnapshot;
         const old_head = prior.rotation orelse return;
         const old_committed = prior.committedState();
         if (!old_head.request.live and old_committed == null) return;
@@ -1341,6 +1399,33 @@ test "managed table file acknowledgment authenticates the physical owner and cur
     changed.root_incarnation += 1;
     try std.testing.expectError(error.InvalidGenerationPublication, Acknowledgment.fromOwner(a, .{ .document = table }, secret, placement, observed, policy.id, digest, expected, changed));
     const plan: Plan = .{ .identity = identity, .group = placement.group, .replica_id = placement.replica_id, .primary_policy = @splat(17), .policy_id = policy.id, .policy_digest = digest, .expected = expected };
+    {
+        const pq_seed: [32]u8 = @splat(19);
+        const public = (try signing.MLDSA87.KeyPair.generateDeterministic(pq_seed)).public_key.toBytes();
+        const pq: signing.PqIdentity = .{ .root_incarnation = identity.root_incarnation, .seed = pq_seed, .key_id = signing.pqKeyId(&public) };
+        try ack.verifyEnrollment(null, .fresh);
+        try ack.verifyEnrollment(&public, .retained);
+        try std.testing.expectError(error.Forbidden, ack.verifyEnrollment(&public, .fresh));
+        const legacy = try std.json.Stringify.valueAlloc(scratch, ack, .{});
+        try std.testing.expect(std.mem.indexOf(u8, legacy, "mldsa87") == null);
+        var hybrid = ack;
+        try hybrid.countersign(&pq);
+        try hybrid.verifyEnrollment(&public, .fresh);
+        try std.testing.expectError(error.Forbidden, hybrid.verifyEnrollment(null, .retained));
+        const other = (try signing.MLDSA87.KeyPair.generateDeterministic(@splat(20))).public_key.toBytes();
+        try std.testing.expectError(error.Forbidden, hybrid.verifyEnrollment(&other, .retained));
+        const command: Command = .{ .acknowledge = .{ .plan = plan, .installed = hybrid } };
+        try std.testing.expectEqual(@import("topology_protocol.zig").managed_file_installation_pq_version, command.proofProtocolVersion().?);
+        try validateCommand(a, try std.json.Stringify.valueAlloc(scratch, command, .{}));
+        const retained: Entry = .{ .plan = plan, .installed = hybrid };
+        var key_buf: [192]u8 = undefined;
+        const parsed = try validateStored(a, plan.group.metadata_group_id, try plan.key(&key_buf), try std.json.Stringify.valueAlloc(scratch, retained, .{}));
+        try parsed.installed.?.verifyEnrollment(&public, .retained);
+        const downgraded: Entry = .{ .plan = plan, .installed = ack };
+        try std.testing.expectError(error.InvalidMetadataSnapshot, downgraded.requireSnapshotRetainsRotation(parsed));
+        hybrid.mldsa87.?[0] ^= 1;
+        try std.testing.expectError(error.Forbidden, hybrid.verifyEnrollment(&public, .retained));
+    }
     const journal_path = try std.fs.path.joinZ(scratch, &.{ std.fs.path.dirname(disk.path).?, "metadata" });
     {
         var journal = try local.storage_docstore.DocStore.open(a, journal_path, .{});

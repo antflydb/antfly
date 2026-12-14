@@ -4050,6 +4050,8 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "retained ordinary Raft state audits all three owners",
             "retained cohort selection binds the actual wrapper and validated fence",
             "managed cohort checkpoint offers bind the enrolled sender channel and message type",
+            "managed table file acknowledgment",
+            "managed table file journal",
             "managed checkpoint proof",
             "managed checkpoint route digest",
             "managed checkpoint activation",
