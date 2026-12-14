@@ -3021,7 +3021,7 @@ primary LSM storage. Ordered publication needs its own recovery test.
 The separate vector store currently requires a fresh local single-shard
 table without replication and cannot participate in this standby flow.
 
-On stripped Debug CLI `578d9e6c6b56`, both promotion tests also passed
+On stripped Debug CLI `3d808d196d4e`, both promotion tests also passed
 with an ordinary reader granted access to both source and output tables.
 That reader could retrieve ranked highlights, traverse graph edges,
 read vectors and obtain exact counts. Both restricted readers received
@@ -4152,7 +4152,7 @@ for both operands before reading either side of a join. A comparison
 that returns false contributes to the count. An unmatched row whose
 comparison returns NULL does not. The focused HTTP test exercises both
 outcomes on a protected left join and checks denial before row capture.
-Stripped Debug CLI `6919dc93a4cc` passed the six-process prepared Pgwire
+Stripped Debug CLI `3d808d196d4e` passed the six-process prepared Pgwire
 range test with distinct and filtered counts, grant revocation on either
 side and leader replacement at the default workload.
 
@@ -5001,7 +5001,7 @@ Preserve the plaintext source and its backups under the original access
 and retention controls until cutover is verified. A clustered rolling
 conversion requires separate orchestration.
 
-Stripped Debug library `5c6cab7b7cbd` passed all 29 protected-table
+Stripped Debug library `b6d32b7f8950` passed all 29 protected-table
 and patch cases. The [recovery tests](../py/packages/embedded/tests/test_protected_tables.py)
 closed the database, took the source offline and exercised both sides of
 the installation rename by moving the verified file before reopen in one
