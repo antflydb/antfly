@@ -1893,3 +1893,103 @@ def test_checkpoint_reconciles_directory_envelope(inventories, tmp_path, change,
         item["sha256"] = row["expected_sha256"] = "fb" * 32
         row["wrapping_key_id"] = "replacement"
         assert reconcile()["status"] == evidence.CLEAR
+
+
+@pytest.mark.parametrize(
+    "change",
+    ["manifest", "blob", "bool", "omission", "unlisted", "wrong-root", "detached"],
+)
+def test_replay_native_repository_coverage(inventories, tmp_path, change):
+    plan, reports, write, now = inventories
+    scope = next(s for s in plan["scopes"] if s["id"] == "local")
+    inventory = tmp_path / scope["inventory"]
+    document = json.loads(inventory.read_bytes())
+    report = reports["local"]
+    root = str(tmp_path / "repository")
+    scope["scope"]["repository_roots"] = [root]
+    coverage = dict(path=root, status="verified", manifest_count=2, blob_count=4)
+    report["repository_coverage"] = [coverage]
+    # Two manifests share a catalog, each references its own shard and a
+    # separately retained orphan must still count toward physical coverage.
+    catalog = dict(
+        path="catalog.afe",
+        role="catalog",
+        content_sha256="aa" * 32,
+        stream_id="aa" * 16,
+        wrapping_key_id="catalog",
+    )
+    for ref, digest, shard in (("one", "d1", "b1"), ("two", "d2", "b2")):
+        identity = dict(ref=ref, format="native_repository")
+        document["copies"].append(
+            dict(
+                **identity,
+                path="repository",
+                sha256=digest * 32,
+                policy="policy",
+                signature_set="signatures",
+            )
+        )
+        report["copies"].append(
+            dict(
+                **identity,
+                expected_sha256=digest * 32,
+                manifest_sha256=digest * 32,
+                verified_object_count=2,
+                wrappers=[
+                    catalog,
+                    dict(
+                        path="shard-1.afe",
+                        role="encrypted_shard",
+                        content_sha256=shard * 32,
+                        stream_id=shard * 16,
+                        wrapping_key_id="shard",
+                    ),
+                ],
+                status="verified_other_key",
+            )
+        )
+    orphan = "de" * 32
+    document["copies"].append(
+        dict(
+            ref="orphan",
+            format="afe",
+            path=f"repository/blobs/sha256/{orphan}",
+            sha256=orphan,
+        )
+    )
+    report["copies"].append(
+        dict(
+            ref="orphan",
+            format="afe",
+            expected_sha256=orphan,
+            wrapping_key_id="current",
+            status="verified_other_key",
+        )
+    )
+
+    def reconcile():
+        inventory.write_text(json.dumps(document))
+        scope["inventory_sha256"] = report["inventory_sha256"] = hashlib.sha256(
+            inventory.read_bytes()
+        ).hexdigest()
+        return evidence.reconcile(write(), lambda: now)
+
+    assert reconcile()["status"] == evidence.CLEAR
+    if change == "manifest":
+        coverage["manifest_count"] += 1
+    elif change == "blob":
+        coverage["blob_count"] += 1
+    elif change == "bool":
+        coverage["manifest_count"] = True
+    elif change == "omission":
+        del coverage["blob_count"]
+    elif change == "unlisted":
+        coverage["unlisted_blob_count"] = 1
+    elif change == "wrong-root":
+        document["copies"][1]["path"] = "elsewhere"
+    else:
+        document["copies"][-1]["path"] = "detached.afe"
+    result = reconcile()
+    assert result["status"] == evidence.UNVERIFIED
+    assert result["fleet"]["unverified_scopes"] == ["local"]
+    assert all(k["status"] == evidence.UNVERIFIED for k in result["fleet"]["keys"])

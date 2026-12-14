@@ -841,7 +841,44 @@ def match_local_artifact(item, row):
             raise ValueError(f"retained {fmt} {field} differs from inventory")
 
 
-def match_local_inventory(raw, report, directory_paths=None):
+def match_repository_coverage(inventory_dir, expected, copies, coverage):
+    """Recompute each covered repository's distinct retained objects."""
+    manifests, blobs = {}, {}
+    for item in expected:
+        if item["format"] not in ("native_repository", "afe"):
+            continue
+        path = (inventory_dir / item["path"]).absolute()
+        if item["format"] == "native_repository":
+            # An entirely destroyed repository still has a root audit.
+            members = manifests.setdefault(path, set())
+            if item.get("disposition") != "destroyed":
+                members.add(item["sha256"])
+                blobs.setdefault(path, set()).update(
+                    wrapper["content_sha256"]
+                    for wrapper in copies[item["ref"]]["wrappers"]
+                )
+        elif (
+            item.get("disposition") != "destroyed"
+            and path.name == item["sha256"]
+            and path.parent.parts[-2:] == ("blobs", "sha256")
+        ):
+            # Orphans only count at their exact content-addressed path.
+            blobs.setdefault(path.parent.parent.parent, set()).add(path.name)
+    if manifests.keys() != {Path(row["path"]) for row in coverage}:
+        raise ValueError("native repository roots differ from inventory")
+    for row in coverage:
+        root = Path(row["path"])
+        if (
+            row.keys() != {"path", "status", "manifest_count", "blob_count"}
+            or type(row["manifest_count"]) is not int
+            or type(row["blob_count"]) is not int
+            or row["manifest_count"] != len(manifests[root])
+            or row["blob_count"] != len(blobs.get(root, ()))
+        ):
+            raise ValueError("native repository coverage differs from inventory")
+
+
+def match_local_inventory(raw, report, directory_paths=None, *, inventory_dir=None):
     copies = {row["ref"]: row for row in report["copies"]}
     expected = local_inventory(raw)
     if copies.keys() != {item["ref"] for item in expected}:
@@ -944,6 +981,10 @@ def match_local_inventory(raw, report, directory_paths=None):
             if row["descriptor"] != descriptor:
                 raise ValueError("Raft generation differs from inventory")
 
+    if coverage := report.get("repository_coverage"):
+        if inventory_dir is None:
+            raise ValueError("missing native repository inventory location")
+        match_repository_coverage(inventory_dir, expected, copies, coverage)
     # Replay control membership in inventory order. Never modify the supplied
     # evidence when the local auditor invalidates a control or a linked file.
     reconcile_index_control_members(controls, members)
@@ -963,7 +1004,9 @@ def match_inventory(entry, report, raw, directory_paths=None):
         raise ValueError("independent inventory digest differs from plan")
     mode, scope = entry["audit"], entry["scope"]
     if mode == LOCAL:
-        return match_local_inventory(raw, report, directory_paths)
+        return match_local_inventory(
+            raw, report, directory_paths, inventory_dir=entry["inventory"].parent
+        )
     if mode in (EBS, S3):
         # The default is a dependency even if no resource has been created yet.
         key, flag = (
