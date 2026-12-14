@@ -5824,12 +5824,21 @@ and 100 ordered HBC hits.
 
 ### Reusing four-bit rows during append-only splits
 
-This experiment exists only in a test build. Use the standalone
-replacement benchmark with `ANTFLY_BENCH_SPLIT_REUSE=1`, leaving
-`ANTFLY_BENCH_SPLIT_CODES` unset. Require nonzero `split_reuse` counts.
-The exact control sets the reuse flag to zero. Keep resident digest
+The review branches enable reuse by default for eligible append-only
+splits. Set `ANTFLY_HBC_SPLIT_REUSE=0` to force exact splits for
+subsequent writes. This does not change existing partitions.
+The standalone benchmark also accepts `ANTFLY_BENCH_SPLIT_REUSE=1`
+for diagnostics. Leave `ANTFLY_BENCH_SPLIT_CODES` unset. Require
+nonzero `split_reuse` counts on the default arm and zero on the
+control. Start both from the same snapshot. Keep resident digest
 rows on in both arms. The standalone Zig test above also exercises
 the append and fallback cases when filtered by `four bit split`.
+
+Require broader recall validation before merge. Compare multiple
+fresh builds per arm against an exhaustive scoped cosine oracle on
+held-out real queries, including selective filters and multiple tenants.
+Report paired differences at 10 and 100 and repeat after updates,
+deletes and reopening. Synthetic counts below are insufficient.
 
 The candidate accepts a version-matched four-bit cosine posting from
 the pinned mutation base only for known-new external writes, an
@@ -5908,3 +5917,83 @@ The timing and recall results above predate this variant.
 The 1,024-row local restart check recovered 100 ordered hits on both
 branches but did not activate split reuse. It cannot establish the
 new bound's effect on pruning or recall.
+
+### Retained split bounds and continued reads
+
+On the v0.3.x standalone Linux binary at `70766d6562` (SHA-256
+`101b88eec70861ccb0374f06f9f5613d59341983639771953f38a38ea7ad25e8`),
+each trial started from a fresh copy of the retained replacement
+shard. Both opened indexes reported four bits. Use the 128 × 128
+backlog, post-acknowledgement replay, process restart and 32-query
+recall setup above with split reuse enabled. Run serially on the
+4-vCPU, 8-GiB VM capped at 300 reads/s. Only the first arm set
+`ANTFLY_EXPERIMENT_RESIDENT_DIGEST_METADATA=1`. For the third arm
+also set `ANTFLY_BENCH_READ_REPLACEMENT_SEED=1` and supply the
+private historical row via `ANTFLY_BENCH_REPLACEMENT_READER_ROW`.
+This checks the existing row on the replacement shard itself.
+The other two arms read a separate active index.
+
+| Metadata and reader | Write p95 / max ms | Reads during dispatch / total | Max read ms | Replay device reads | Targeted / caught up / broad rank one s | Child DB open s |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Resident, separate | 257.5 / 347.3 | 922 / 4,744 | 3.81 | 7,293 | 33.46 / 35.72 / 40.31 | 90.01 |
+| Native, separate | 308.3 / 643.7 | 1,381 / 5,967 | 2.52 | 13,438 | 33.01 / 34.13 / 49.87 | 65.39 |
+| Native, same shard | 209.2 / 949.9 | 130 / 5,023 | 1,218.04 | 14,045 | 32.16 / 33.29 / 54.17 | 57.39 |
+
+Each arm reused 14,385 rows in 91 of 95 splits. All 32 per-query
+hit counts at both cutoffs matched the earlier whole-sphere reuse run.
+Equal counts do not establish identical rankings. With residency,
+all 182 child radii fell below the unit sphere diameter, but only
+six were smaller than a hemisphere. No pruning speedup is established.
+The resident child admitted 2,816 blocks and 81,008,640 bytes of rows.
+Its source-block open took 57.19 s and 7,818 reads. The native children
+used 7,816 and 7,819 reads. These are fully evicted embedded opens.
+The public primary-read readiness gate needs a separate server trial.
+
+All reader loops reported zero errors. The same-shard run advanced
+from 8,715 to 8,843 in process with 3,050 reads through its last
+observed advance. The longest observed plateau was 29.53 s.
+All runs verified 100 projected hits and tenant scope and recovered
+their own 100 ordered HBC hits in a fresh process. These loops issue
+targeted queries as each previous one finishes. They cannot measure
+scheduled skips or HTTP errors. One run per configuration is
+insufficient to infer a latency improvement from residency.
+
+### Distinguishing device stalls from query work
+
+Use Linux guest `time.monotonic_ns()` immediately before reading
+`/sys/block/vdb/stat` every 50 ms. Write each timestamp followed by
+all whitespace-separated counters on one line. Start before dispatch
+and stop after the last response. Run
+`python3 passage_io_trace.py --disk-stats w8.log disk.txt`.
+The report brackets the cold interval only. It rejects gaps over
+150 ms, counter resets and incomplete coverage. These whole-device
+samples include other VM traffic and partial boundary intervals.
+Keep serving cgroup counts separate. Cumulative read milliseconds
+can include many concurrent requests.
+
+Matched four-bit DB waves on the same 300-read/s VM, in run order.
+All cold and warm orders and projections matched the independent
+oracle. Warm p95 uses 80 sequential calls after the scheduled waves.
+No split reuse is evaluated here. A fresh generation is built before
+each wave. Peak process RSS including preparation was 2.74–4.01 GiB.
+The last two runs waited 30 s after `passage_wave_ready` on tmpfs.
+The first five bins cover approximately five seconds after release.
+
+| Revision | Preparation s | Cold wave / slowest s | Serving reads / MB | Device reads/s first five bins / rest | Warm p95 ms |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 2695236f60 | 169.43 | 14.45 / 14.24 | 3,209 / 168.96 | 292 / 182 | 38.36 |
+| 70766d6562 | 172.41 | 14.55 / 14.14 | 3,202 / 168.64 | 285 / 183 | 34.07 |
+| 70766d6562 | 175.49 | 14.09 / 13.70 | 3,209 / 169.04 | 296 / 187 | 35.80 |
+| 2695236f60 | 177.40 | 14.12 / 13.58 | 3,194 / 169.24 | 292 / 186 | 33.84 |
+| 70766d6562 delayed | 178.46 | 13.78 / 13.38 | 3,184 / 169.11 | 291 / 193 | 37.68 |
+| 70766d6562 delayed | 175.94 | 13.83 / 13.24 | 3,188 / 168.47 | 289 / 192 | 33.85 |
+
+Both revisions exceeded the 12 s release target. Waiting after
+preparation did not remove the slowdown. In the four undelayed runs
+mean cumulative device read time per completed read rose from
+0.40–0.61 ms during the first five bins to 145–153 ms afterward.
+This identifies a device queueing or service delay. It does not
+identify the host-side cause. In separate uninstrumented runs on
+`70766d6562`, one cold caller took 4.41–4.95 s (1,138–1,141 reads).
+The width-capped sparse control took 11.59 s for eight queries,
+2,458 reads and 64.89 MB, with 26.79 ms sequential warm p95.
