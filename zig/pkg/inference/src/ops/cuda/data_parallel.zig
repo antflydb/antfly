@@ -243,6 +243,27 @@ pub const Group = struct {
         try self.agree(ctx, digest);
     }
 
+    /// One nonzero contributor per row. Preserve the exact FP64 score
+    /// and the serial summation order using the existing FP32 collective.
+    pub fn gatherScores(self: *Group, ctx: anytype, scores: []f64) !void {
+        var words: [256 * 4]f32 = undefined;
+        if (scores.len > words.len / 4) return error.InvalidTrainingCollective;
+        for (scores, 0..) |value, i| {
+            const parts: [4]u16 = @bitCast(value);
+            for (parts, 0..) |part, j| words[4 * i + j] = @floatFromInt(part);
+        }
+        try self.hostReduce(ctx, words[0 .. scores.len * 4], .sum);
+        for (scores, 0..) |*value, i| {
+            var parts: [4]u16 = undefined;
+            for (&parts, 0..) |*part, j| {
+                const word = words[4 * i + j];
+                if (!(word >= 0 and word <= 65535)) return error.InvalidTrainingCollective;
+                part.* = @intFromFloat(word);
+            }
+            value.* = @bitCast(parts);
+        }
+    }
+
     pub fn meanLoss(self: *Group, ctx: anytype, value: f64) !f64 {
         if (self.world.size == 1) return value;
         var loss = [_]f32{@floatCast(value)};

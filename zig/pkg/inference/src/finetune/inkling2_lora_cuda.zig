@@ -219,6 +219,10 @@ pub const Trainer = struct {
 
     /// Materialize both the vocabulary and all tied attention gradients.
     pub fn backward(self: *Trainer, tokens: []const u32, targets: []const u32) !Step {
+        return self.finishBackward(try self.localBackward(tokens, targets));
+    }
+
+    pub fn localBackward(self: *Trainer, tokens: []const u32, targets: []const u32) !f64 {
         const ctx = self.model.ctx;
         defer if (self.reference != null) ReferenceSchedule.unbind(self.model);
         var batch = try self.forward(tokens, targets);
@@ -233,10 +237,16 @@ pub const Trainer = struct {
         // Its cotangent crosses the same BF16 boundary before decoder backward.
         if (self.reference != null) try tape.math.roundF32ThroughBf16(ctx, grad, grad, tape.values);
         try self.model.trainingGraphVjp(tape);
-        if (self.head.group) |group| try group.average([_]@TypeOf(self.parameters.gradient){
-            self.parameters.gradient, self.head.a.gradient, self.head.b.gradient,
-        });
+        return loss;
+    }
 
+    pub fn gradients(self: *Trainer) [3]Buffer {
+        return .{ self.parameters.gradient, self.head.a.gradient, self.head.b.gradient };
+    }
+
+    pub fn finishBackward(self: *Trainer, loss: f64) !Step {
+        const ctx = self.model.ctx;
+        if (self.head.group) |group| try group.average(self.gradients());
         const math = &self.head.math;
         try math.launchNorm(ctx, .chunks, self.partial, self.parameters.gradient, self.parameters.gradient.len / 4);
         try math.launchNorm(ctx, .finish, self.norm, self.partial, self.partial.len / 4);
@@ -251,10 +261,15 @@ pub const Trainer = struct {
     pub fn train(self: *Trainer, tokens: []const u32, targets: []const u32, step: u32, rate: f64) !Step {
         if (step == 0 or step > 16777216 or !frozen.validLearningRate(rate)) return error.InvalidOptimizerState;
         const result = try self.backward(tokens, targets);
+        try self.applyUpdate(step, rate);
+        return result;
+    }
+
+    pub fn applyUpdate(self: *Trainer, step: u32, rate: f64) !void {
+        if (step == 0 or step > 16777216 or !frozen.validLearningRate(rate)) return error.InvalidOptimizerState;
         const ctx = self.model.ctx;
         try self.parameters.update(ctx, &self.head.optimizer, step, rate);
         try self.head.update(step, rate);
         try ctx.synchronize();
-        return result;
     }
 };

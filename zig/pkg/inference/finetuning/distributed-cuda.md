@@ -12,6 +12,17 @@ The graph training simulator averages on the CPU and the Gemma 4 inference
 pipeline partitions the forward pass. Neither supplies the resident gradient
 synchronization these trainers need.
 
+[GLiDE-2B text LoRA on two RTX A6000s](#two-gpu-glide-2b-text-lora-on-2026-12-14)
+passed the 48-step single-host loss comparison with real NCCL. The
+[600-update follow-up](#600-update-follow-up) measured a transient loss
+difference and slower end-to-end execution on two GPUs.
+[Inkling 2 Mini QLoRA on the same host](#two-gpu-inkling-2-mini-qlora-on-2026-12-14)
+reproduced the uninterrupted adapter and optimizer state byte for byte
+after resume. Its warmed conversation throughput rose 1.996× with one
+conversation per GPU on two alternating prompts. A [follow-up](#unequal-gradients-and-finetome-training)
+checked unequal gradients and found overfitting by epoch five on a small
+instruction dataset. Other results use one physical GPU unless stated.
+
 ## Build and preflight
 
 Use the native Linux `cuda-train-launch` executable. It owns rank
@@ -126,7 +137,7 @@ already export their decision head directly.
 | --- | --- | --- |
 | GLiDE-27B vision LoRA | Interleave rows. Average gradients for the selected vision factors on every step. | The row count and global batch size must be divisible by world size. Keep image files available on every worker. |
 | GLiDE-27B readout, final FFN LoRA and NF4 QLoRA | Global training examples interleaved across ranks before frozen feature computation. Global option width. Average the local mean gradients. | Both training count and batch size must divide evenly by world size. All workers check train/eval overlap. Evaluation is replicated. Reports aggregate training losses and accuracy over all ranks. |
-| Inkling 2 head or all | One conversation per rank at each optimizer step, cyclically from the dataset. Grouped average of head and optional attention gradients before norm and AdamW. | At least one example per worker. Each conversation has equal weight regardless of supervised length. Steps are global optimizer steps. Token fixtures and trajectory capture are single-process only. Full-training resume binds world size. |
+| Inkling 2 head or all | One conversation per rank per microstep, cyclically from the dataset. All-target training can accumulate multiple microsteps. Grouped average of head and optional attention gradients before norm and AdamW. | At least one example per worker. Each conversation has equal weight regardless of supervised length. Steps are global optimizer steps. Token fixtures and trajectory capture are single-process only. Full-training resume binds world size. |
 | GLiNER2.5 resident CUDA | Slice the globally shuffled batch equally. Use the union of participating slots, with zeros on ranks missing an active head. Globally absent heads retain their optimizer state. Average each submission by default. Set `defer_gradient_sync` to true to synchronize before an update, checkpoint or pause. | Set execution to `resident_cuda`. Use divisible dataset and batch sizes. The objective is the mean of rank-local structured losses. Task-specific normalization and dropout can differ from a monolithic batch. World size is bound into the run fingerprint. |
 | EmbeddingGemma 2 retrieval | Assign whole encoder microbatches round-robin. Sum disjoint embedding rows before evaluating the complete global negative matrix on each rank. Sum replay gradients once, since the global loss is already normalized. | Logical batch, ordering and cursor stay global. Uneven tails and idle workers are supported. Choose enough microbatches to keep all workers busy. Resume retains the existing global job identity. |
 | Qwen4 35B-A3B NVFP4 | Split conversations before the frozen decoder, then split each shuffled global batch of supervised tokens. Average the vocabulary LoRA gradients. | Choose shared features or local scratch. The supervised training token count and effective batch size must divide evenly by world size. Resume requires the same number of workers. |
@@ -157,6 +168,105 @@ Qwen4 and Gemma 4 trainers update only the output projection adapters.
 All three require the frozen decoder to fit on one GPU per worker. Expert
 and router weights stay frozen. Inference expert placement is independent
 of these training jobs.
+
+### Inkling validation and optimizer controls
+
+These switches apply to `--targets all` with chat JSONL. The default remains
+one conversation per worker per update, constant learning rate, no clipping,
+full train and validation scoring, and no intermediate checkpoints.
+
+For example, run from `zig/pkg/inference` with the pinned checkpoint and
+a fresh output directory. Create the metrics directory on each host.
+
+```sh
+mkdir -p /runs/inkling-metrics
+zig-out/bin/cuda-train-launch --gpus 2 --timeout 1800 -- \
+  zig-out/bin/antfly-inference-inkling2-train-cuda \
+  "$MODEL_DIR" /data/train.jsonl /runs/inkling \
+  --targets all --rank 4 --seed 7 --max-tokens 512 --steps 80 \
+  --learning-rate 0.0003 --eval-dataset /data/val.jsonl \
+  --eval-every 10 --patience 3 --min-delta 0.001 \
+  --distributed-eval --scoring validation --save-state \
+  --metrics-dir /runs/inkling-metrics
+```
+
+**Selection and resume.** Each multiple of `--eval-every` scores the
+validation set after an optimizer update. The first scheduled score sets
+the baseline. Every strict minimum writes an adapter under
+`best-step-N/`, plus its resumable state with `--save-state`. Keep these
+directories. The top-level export always represents the last completed
+step. Initial scoring and an off-cadence final score do not advance
+patience or change the scheduled minimum. Choose a multiple of the
+interval as the step budget to include the endpoint in selection.
+
+- `--patience N` stops after N consecutive scheduled scores fail to beat
+  the patience reference by more than `--min-delta` (absolute NLL).
+  Zero patience disables stopping. A smaller improvement can still earn
+  a checkpoint. All ranks agree on validation history before branching.
+- `result.json` includes the validation history for this launch, actual
+  and requested steps, `best_step`, `best_eval_nll`, `best_checkpoint`
+  (relative to this output) and `stopped_early`. If
+  `best_from_previous_run` is true, use the earlier run's
+  `best-step-N/`. No copy of the earlier adapter is made.
+- Pass `--resume-state /runs/inkling/training_state.safetensors` with a
+  new output directory and a higher **total** step count. Keep world
+  size, model, training examples, and optimizer controls fixed. Periodic
+  validation also binds the validation examples, cadence, patience and
+  delta. Its versioned state checksums validation history and all nine
+  numerical buffers. A completed patience stop cannot be resumed.
+  Jobs with the default controls retain the original state format.
+
+**Scoring.** `--distributed-eval` interleaves score rows across workers,
+including uneven tails. Workers exchange bounded chunks of per-row losses
+and sum in dataset order with supervised-token weighting. Idle ranks
+still participate. `--scoring validation` skips full train-set scans and
+reports null train NLLs. Both modes verify the exported bytes and rescore
+after reload. Both periodic evaluation and validation-only scoring
+require `--eval-dataset`.
+
+**Optimizer.** `--accumulation-steps K` averages K local conversation
+gradients on device before one grouped NCCL average. The global batch
+is K times world size. For fixed batch 8 use K of 8, 4, 2 and 1 on
+1, 2, 4 and 8 GPUs. Rows cycle in global order. Each update weights
+conversations equally regardless of supervision length. Accumulation
+and clipping use the cuBLAS FP32 scale operation.
+
+- `--max-grad-norm X` applies one scale to all reduced gradients before
+  AdamW. Zero disables clipping. Logs show the pre-clip norm.
+- `--warmup-steps W` ramps from peak/W at step one to peak at W.
+  `--decay-end-step D` linearly decays from peak at step max(1, W)
+  to 10% of peak at D. D must exceed max(1, W) and cover the target
+  steps. Use the same D across split runs. Both switches default to zero.
+
+**Timing and sweeps.** `phase_seconds` reports rank-zero wall intervals
+for runtime setup, model upload, digest and restore, scoring, training,
+best exports, final export and reload checks. They exclude some overhead
+such as input parsing and logging. The update timer includes gradient
+averaging and CUDA stream synchronization. It excludes the scalar loss
+collective. `--metrics-dir DIR` creates exclusive `rank-N.jsonl` files
+for local and global loss, row assignments, counts, rate, gradient
+norms, clipping, timing and validation decisions. Row indices start at
+zero and wrap at the training row count.
+
+Append `--next DATASET NEW_OUTPUT --targets all ...` to run another
+independent job with the same resident decoder, tokenizer, communicator
+and cached hash of the immutable base. Repeat all per-job options,
+including the validation file. Use separate metrics and output paths.
+Every job creates fresh adapters and optimizer state unless explicitly
+resumed. Launcher preflight hashes all inputs up front, so resume from
+completed artifacts in a separate launch.
+
+Run `zig test src/finetune/training_controls.zig --cache-dir .zig-cache`
+for the policy tests. After building the launcher and trainer, set
+`ANTFLY_INKLING2_MODEL_DIR` and run
+`bash scripts/test_inkling2_controls.sh --loopback` for the model-backed
+regression. Loopback shares a physical GPU using the test-only transport.
+On a host with two available GPUs and NCCL, replace `--loopback` with
+`--two-gpu` to run the same checks on real hardware. The script compares
+accumulation against two workers at global batch two, then checks exact
+continuation after an early-stopping patience counter has advanced.
+
+### Qwen4 training
 
 For Qwen4 use the supported RadixArk Qwen4-35B-A3B-NVFP4 ModelOpt directory
 with the shard index and compatibility tokenizer. Use UTF-8 JSONL up to
@@ -491,5 +601,218 @@ loaded as a shared library through the native dynamic loader.
   the trainer. The GLiNER and EmbeddingGemma supervised subprocesses have
   an intermediate parent. Moving the parent-death signal to the launcher's
   pre-exec step preserved those trainers' private supervision.
-- Multi-GPU NCCL traffic, cross-host connectivity, performance and
-  filesystem visibility still require physical cluster qualification.
+
+## Two-GPU GLiDE-2B text LoRA on 2026-12-14
+
+**Passed the single-host correctness check.** The rental run at commit
+`a0d095d375b617600749fabe6820b35e4049689a` compared one and two physical
+RTX A6000 48 GB GPUs on one host. Both runs used the same native
+`cuda-train-launch` and `train-glide` binaries (Zig 0.17.0, ReleaseFast),
+driver 580.105.08, CUDA toolkit 12.8.93 and NCCL 2.26.2+cuda12.8.
+
+The host reported an NV4 link. NCCL logged two distinct devices and
+bidirectional P2P/CUMEM channels. Both ranks passed SUM, grouped AVG, MAX,
+byte broadcast, stream ordering and fused AdamW checks. Host monitoring
+observed 4,340 MiB in use on each GPU simultaneously during training.
+
+### Reproduction settings
+
+- Use `fastino/GLiDE-2B` at `00f122c120cdeed82284106cb77d9bab5a50ad16`.
+  Both the model shard and readout matched the [recorded SHA-256
+  values](../scripts/glide/cuda-l4-2026-11-14.json).
+- Use [24 routing tickets](../testdata/finetune/glide/routing_train.jsonl)
+  and [12 held-out tickets](../testdata/finetune/glide/routing_eval.jsonl).
+  Set decision LoRA rank 4, alpha 3, learning rate 0.001, 16 epochs,
+  global batch 8 and `capture_trajectory=false`.
+- Launch with `--gpus 1`, then `--gpus 2`. Change only `output_dir` in
+  the job JSON. The local batch drops from eight to four per worker.
+
+| Metric | One GPU | Two GPUs |
+| --- | ---: | ---: |
+| Optimizer updates | 48 | 48 |
+| Final global train NLL | 0.48066839 | 0.48067319 |
+| Final evaluation NLL | 0.53101926 | 0.53102227 |
+| Correct, train | 20/24 | 20/24 |
+| Correct, held out | 10/12 | 10/12 |
+| Launch through exit | 19.32 s | 28.07 s |
+| Approximate model load | 14.6 s | 25.4 s |
+
+All 48 step losses were finite. The largest absolute difference was
+4.0571e-6 at step 46, below the provisional 0.001 loss threshold.
+Both jobs exited successfully and published one rank-zero export. All
+six FP32 factors had matching names and shapes and contained finite values.
+
+| Final projection | Max absolute A difference | Max absolute B difference |
+| --- | ---: | ---: |
+| `down_proj` | 9.07e-5 | 8.28e-6 |
+| `gate_proj` | 1.44e-5 | 1.36e-4 |
+| `up_proj` | 1.76e-5 | 3.64773e-4 |
+
+The two-GPU launch took 8.75 seconds longer overall. Loading dominated both
+runs. These timings do not establish steady-state throughput scaling.
+Cross-host networking and filesystem visibility, larger world sizes,
+GLiDE vision LoRA and GLiDE QLoRA still need physical multi-GPU tests.
+
+### 600-update follow-up
+
+The same A6000 host, binaries, model and routing data were used for paired
+60- and 600-update runs. Global batch 8 used 20 and 200 epochs. Global
+batch 24 used 60 and 600 epochs. Compare GPU counts within each batch size.
+All launches exited successfully, produced finite losses and adapter
+values, and published one adapter and report per job.
+
+| Global batch | Paired comparisons | Estimated ms/update, 1 → 2 GPUs | Loop speedup | Wall seconds, 1 → 2 GPUs | Load seconds, 1 → 2 GPUs |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 8 | 4 | 1.6130 → 1.4306 | 1.128× | 20.053 → 28.770 | 16.264 → 24.960 |
+| 24 | 1 | 2.3889 → 1.7648 | 1.354× | 20.687 → 29.396 | 16.209 → 25.489 |
+
+Wall and load times cover the long jobs, using the slowest rank for load.
+Batch 8 reports medians. Its estimated loop speedup ranged from 1.125× to
+1.134× across pairs. Two GPUs saved about 0.11 s over 600 updates but added
+8.72 s to wall time. The difference in median load time alone was 8.70 s.
+Batch 24 was exploratory.
+
+**Timing method.** The LoRA trainer returns through `trainAdapters` before
+the readout path records `ANTFLY_GLIDE_TRAIN_TIMING`. The experiment used
+filesystem birth timestamps from rank-zero staging directory creation to
+adapter file creation. Subtracting the 60-step interval from the 600-step
+interval and dividing by 540 estimates the incremental time per update.
+This assumes that scoring, state agreement and snapshot preparation costs
+are approximately fixed. The full loop lasted about a second. Sustained
+scaling, the cause of the upload delay and the time spent in NCCL remain
+unmeasured.
+
+**Numerical comparison.** At both batch sizes the reported 600-step
+comparisons ended at 24/24 train and 11/12 held-out correct on both
+topologies. Each GPU count produced a single repeatable adapter digest
+across its four long batch-8 runs.
+
+| Global batch | Comparison | Steps with absolute NLL gap > 0.001 | Largest step gap | Final eval NLL, 1 → 2 GPUs |
+| ---: | --- | ---: | --- | ---: |
+| 8 | Pair 4 | 21 | 0.006606 at step 96 | 0.180019 → 0.180041 |
+| 24 | Pair 5 | 0 | 0.00001096 at step 43 | 0.307412 → 0.307151 |
+
+All batch-8 threshold crossings occurred between steps 75 and 111. The
+0.001 threshold was diagnostic for these independently evolving trajectories.
+Across the three effective LoRA updates `(3/4) B @ A` in both comparisons,
+relative L2 differences were below 0.2% and cosines exceeded 0.999998.
+The measurements do not isolate the cause of the temporary divergence.
+
+At batch 24, held-out NLL rose from about 0.194 after 60 updates to about
+0.307 after 600 on both topologies while training loss fell. Use a larger
+validation split to evaluate early stopping before drawing quality conclusions.
+
+## Two-GPU Inkling 2 Mini QLoRA on 2026-12-14
+
+The rental run used the same commit, RTX A6000 pair and software stack as
+[GLiDE-2B](#two-gpu-glide-2b-text-lora-on-2026-12-14). The unmodified native
+trainer loaded the [packed Inkling 2 Mini checkpoint](../CUDA.md#inkling-2-mini-on-nvidia-gb10)
+at `7a67ae2314b44ef05c87fd1d4d311c58aaeb18f6` on each SM86 GPU. NCCL
+reported bidirectional P2P/CUMEM channels on distinct devices. The runs
+used `--targets all --arithmetic fast --rank 4 --seed 7 --learning-rate 0.001`.
+All 48 decoder visits participated in training. The 97 targets cover
+attention and the vocabulary head. Experts and routers stayed frozen.
+
+### Parity and exact continuation
+
+- **Repeated inputs.** For eight updates, one rank cycled through A, B, C, D
+  and two ranks through A, A, B, B, C, C, D, D. All 194 exported factors and
+  nine numerical state buffers matched bit for bit. The state metadata
+  binds the dataset and world size, so the full state files differed.
+  The largest absolute step-loss difference was 6.209e-10. Two ranks
+  reduce the reported loss in FP32. This check exercises identical gradients.
+- **Distinct inputs.** Two ranks processed 16 training chats three times
+  in 24 updates. All 194 factors changed between steps 10 and 24.
+  On six held-out chats, supervised-token NLL went from 0.156931 to
+  1.507056 at step 10 and 0.006074 at step 24. The step-11 gradient norm
+  reached 36.449. The small split and swings limit quality conclusions.
+- **Resume.** Save with `--steps 10 --save-state`. In a fresh output
+  directory use `--steps 24 --resume-state PARTIAL/training_state.safetensors
+  --save-state` with the same two ranks, data and settings. The 14 new
+  updates reproduced the uninterrupted loss suffix exactly. The final
+  `adapter_model.safetensors` and `training_state.safetensors` files were
+  byte-identical to the uninterrupted exports. Adapter reload passed.
+
+### Conversation throughput
+
+Each worker processed one 374-input-token conversation per update. Both
+jobs processed 40 conversations with the checkpoint mapping retained.
+The native `step_seconds` timer includes gradient averaging, AdamW and
+stream synchronization. It excludes scalar loss reduction and logging.
+The warmed means exclude the first three updates per job.
+
+| GPUs | Total updates | Warm mean s/update | Chats/s | Input tokens/s | Launch through exit |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 40 | 1.15470 | 0.866 | 323.893 | 72.236 s |
+| 2 | 20 | 1.15722 | 1.728 | 646.379 | 48.762 s |
+
+Warmed throughput rose 1.996× (99.8% weak-scaling efficiency). End-to-end
+speedup was 1.481×. Doubling the global batch halved the optimizer update
+count. Each topology ran once with two alternating prompts. Fixed-batch
+scaling, sustained scaling and multi-host training remain unmeasured.
+
+Two-update runs on two GPUs also passed save and exact reload at 1,023
+and 2,046 actual input tokens. Rank-zero tracked allocations peaked at
+22.322 and 27.139 GiB respectively. Sampled device usage reached 28,394 MiB
+per GPU on the longer run.
+
+### Unequal gradients and FineTome training
+
+The follow-up used the same binaries and hardware with `--max-tokens 512`
+and `--save-state`. All seven launches produced finite tensors and passed
+exact adapter reload.
+
+**Gradient averaging.** From the same seed at learning rate 0.0003, run
+two single-GPU jobs on X,A and X,B and a two-GPU job on X,X,A,B for two
+updates each. X has the longest reply and gives every job the same first
+update. A and B supervise 10 and 35 tokens. The second distributed loss
+was 1.63741827, within 8.18e-8 of the equal conversation mean. Weighting
+by token count would give 1.61009518.
+
+For each of attention, head A and head B, let `ma, va` and `mb, vb` be the
+two single-GPU jobs' final Adam moments. Compute the expected distributed
+moments in FP64 using the optimizer's FP32 betas. The shared first update
+cancels in the difference of first moments. The correction below accounts
+for averaging gradients before squaring.
+
+```text
+m = (ma + mb) / 2
+v = (va + vb) / 2 - (1 - beta2) * ((ma - mb) / (2 * (1 - beta1)))^2
+```
+
+Maximum relative L2 errors were 4.91e-8 for first moments and 1.46e-7
+for second moments. Using either rank alone, token weighting, or averaging
+uncorrected second moments gave relative errors above 0.44 in every group.
+
+**Checkpoint selection.** Sample 80 training and 32 validation chats from
+`mlabonne/FineTome-100k` at `c2343c1372ff31f51aa21248db18bffa3193efdb`.
+The rental report's `sample.py` and split hashes identify the exact rows.
+Each fresh run used seed 7 and the same 40 length-matched pairs. The
+full-split NLLs below weight supervised tokens. Each update weights the
+two conversations equally.
+
+| Learning rate | Step | Train NLL | Validation NLL | p95 total gradient norm |
+| --- | ---: | ---: | ---: | ---: |
+| Initial | 0 | 0.928023 | 0.858803 | — |
+| 0.0001 | 40 | 0.670046 | 0.626358 | 1.090 |
+| 0.0003 | 40 | 0.620949 | 0.614823 | 0.943 |
+| 0.001 | 40 | 0.579703 | 0.611372 | 1.323 |
+| 0.0003 resumed | 200 | 0.146579 | 1.300558 | 3.566 |
+
+The prespecified rule chose the lowest rate within 1% of the minimum
+validation NLL, selecting 0.0003 at step 40. Restoring that checkpoint
+reproduced both split scores exactly. The last row covers 160 new updates.
+Training NLL continued to fall while validation NLL more than doubled,
+consistent with overfitting. No scores were collected between steps 40
+and 200. The validation split also served for selection, leaving independent
+test performance unknown.
+
+**Timing.** The selected one-epoch launch spent 43.686 of 208.337 seconds
+inside the update timer. The continuation spent 175.782 of 342.110 seconds
+there and averaged 1.822 chats/s over 157 warmed updates. The remaining
+time includes loading, hashing, full-split scoring, export and reload
+checks. No single-GPU FineTome throughput baseline was collected.
+
+GPU 0 reported software thermal limiting in 96.2% of warmed continuation
+samples and GPU 1 in none. The median matched step time rose 0.72% from
+epoch one to five. The measurements do not isolate a thermal effect.

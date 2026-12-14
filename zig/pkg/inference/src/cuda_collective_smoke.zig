@@ -33,6 +33,14 @@ pub fn main() !void {
         }
     }
     if (!try group.pause(&ctx, world.rank == 0)) return error.MissingRankZero;
+    // Match serial validation bitwise, including an uneven last chunk.
+    const expected_scores = [_]f64{ 1.0 / 3.0, 0.123456789012345, 1e-25, 0.0, 8.1 };
+    var scores: [expected_scores.len]f64 = @splat(0);
+    for (expected_scores, 0..) |value, row| {
+        if (world.owns(row)) scores[row] = value;
+    }
+    try group.gatherScores(&ctx, &scores);
+    if (!std.mem.eql(f64, &expected_scores, &scores)) return error.DistributedScoreMismatch;
     const rank: f32 = @floatFromInt(world.rank + 1);
     const size: f32 = @floatFromInt(world.size);
     var input = [_]f32{ rank, -rank, rank, rank };
@@ -99,7 +107,7 @@ pub fn main() !void {
             return error.CollectiveOptimizerMismatch;
     }
     try group.verifyState(&ctx, [_]Buffer{ param.values, param.first_moment, param.second_moment });
-    std.debug.print("NCCL rank {d}/{d} on {s} passed SUM, grouped AVG, MAX, byte broadcast, stream ordering and fused AdamW\n", .{ world.rank, world.size, ctx.info.nameSlice() });
+    std.debug.print("NCCL rank {d}/{d} on {s} passed SUM, grouped AVG, MAX, byte broadcast, stream ordering and fused AdamW, including exact FP64 score gathering\n", .{ world.rank, world.size, ctx.info.nameSlice() });
 }
 
 // Keep the host-only partition tests runnable without the CUDA build graph.

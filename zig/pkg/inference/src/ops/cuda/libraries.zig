@@ -75,6 +75,7 @@ pub const CublasLtMatmulHeuristicResult = extern struct {
 };
 
 const SetWorkspaceFn = *const fn (CublasHandle, ?*anyopaque, usize) callconv(.c) CublasStatus;
+const SscalFn = *const fn (CublasHandle, c_int, *const f32, *anyopaque, c_int) callconv(.c) CublasStatus;
 const SgemmBatchedFn = *const fn (CublasHandle, c_int, c_int, c_int, c_int, c_int, *const f32, *const anyopaque, c_int, *const anyopaque, c_int, *const f32, *anyopaque, c_int, c_int) callconv(.c) CublasStatus;
 const GemmBatchedExFn = *const fn (CublasHandle, c_int, c_int, c_int, c_int, c_int, *const f32, *const anyopaque, c_int, c_int, *const anyopaque, c_int, c_int, *const f32, *anyopaque, c_int, c_int, c_int, c_int, c_int) callconv(.c) CublasStatus;
 const GemmStridedBatchedExFn = *const fn (CublasHandle, c_int, c_int, c_int, c_int, c_int, *const f32, *const anyopaque, c_int, c_int, i64, *const anyopaque, c_int, c_int, i64, *const f32, *anyopaque, c_int, c_int, i64, c_int, c_int, c_int) callconv(.c) CublasStatus;
@@ -113,6 +114,7 @@ const CublasTable = struct {
     setStream: *const fn (CublasHandle, ?*anyopaque) callconv(.c) CublasStatus,
     setMathMode: *const fn (CublasHandle, c_int) callconv(.c) CublasStatus,
     setWorkspace: ?SetWorkspaceFn = null,
+    sscal: ?SscalFn = null,
     sgemmBatched: ?SgemmBatchedFn = null,
     gemmGroupedBatchedEx: ?*const fn (CublasHandle, [*]const c_int, [*]const c_int, [*]const c_int, [*]const c_int, [*]const c_int, [*]const f32, *const anyopaque, c_int, [*]const c_int, *const anyopaque, c_int, [*]const c_int, [*]const f32, *anyopaque, c_int, [*]const c_int, c_int, [*]const c_int, c_int) callconv(.c) CublasStatus = null,
     gemmBatchedEx: ?GemmBatchedExFn = null,
@@ -207,6 +209,7 @@ const CublasLibrary = struct {
                 .setStream = try lookup(&lib, @TypeOf(@as(CublasTable, undefined).setStream), "cublasSetStream_v2"),
                 .setMathMode = try lookup(&lib, @TypeOf(@as(CublasTable, undefined).setMathMode), "cublasSetMathMode"),
                 .setWorkspace = lib.lookup(SetWorkspaceFn, "cublasSetWorkspace_v2"),
+                .sscal = lib.lookup(SscalFn, "cublasSscal_v2"),
                 .sgemmBatched = lib.lookup(SgemmBatchedFn, "cublasSgemmBatched"),
                 .gemmGroupedBatchedEx = lib.lookup(@typeInfo(@FieldType(CublasTable, "gemmGroupedBatchedEx")).optional.child, "cublasGemmGroupedBatchedEx"),
                 .gemmBatchedEx = lib.lookup(GemmBatchedExFn, "cublasGemmBatchedEx"),
@@ -431,6 +434,16 @@ pub const Cublas = struct {
         _ = self.library.fns.destroy(self.handle);
         self.library.deinit();
         self.* = undefined;
+    }
+
+    /// In-place scaling on the same stream as the training collectives.
+    pub fn scaleF32(self: *Cublas, stream: ?*anyopaque, values: *anyopaque, count: usize, factor: f32) !void {
+        const scale = self.library.fns.sscal orelse return error.UnsupportedCublasScale;
+        const n = std.math.cast(c_int, count) orelse return error.InvalidCublasShape;
+        if (n <= 0 or !std.math.isFinite(factor)) return error.InvalidCublasShape;
+        try self.bindStream(stream);
+        try check(scale(self.handle, n, &factor, values, 1));
+        self.calls += 1;
     }
 
     pub fn supportsWorkspace(self: *const Cublas) bool {

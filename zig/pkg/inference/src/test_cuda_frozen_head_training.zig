@@ -286,3 +286,61 @@ test "CUDA frozen vocabulary LoRA checkpoint restores all slots and rejects a fi
     try tmp.dir.writeFile(io, .{ .sub_path = state.file_name, .data = bytes });
     try std.testing.expectError(error.TrainingStateChecksumMismatch, state.restore(a, io, file, &ctx, slots, 4, identity));
 }
+
+test "CUDA frozen vocabulary LoRA validation history covers all optimizer slots" {
+    const state = @import("finetune/cuda_lora_state.zig");
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(dir);
+    const file = try std.fs.path.join(a, &.{ dir, state.file_name });
+    defer a.free(file);
+    var ctx = try Context.initDefault();
+    defer ctx.deinit();
+    const values = [_]f32{ -1, -2, 3, 4, 5, 6, 7, 8, 9 };
+    var device = try cuda.DeviceBuffer.alloc(&ctx, @sizeOf(@TypeOf(values)));
+    defer device.free(&ctx);
+    var slots: [9]cuda.DeviceBuffer = undefined;
+    for (&slots, 0..) |*slot, i| slot.* = try device.borrowRange(i * 4, 4);
+    try device.copyFromHost(&ctx, std.mem.asBytes(&values));
+    const identity: state.Digest = @splat(7);
+    const history: state.History = @splat(15);
+    try state.saveProgress(a, io, dir, &ctx, slots, 3, identity, &history);
+    var restored: state.History = undefined;
+    try std.testing.expectEqual(3, try state.restoreProgress(a, io, file, &ctx, slots, 4, identity, &restored));
+    try std.testing.expectEqual(history, restored);
+    const bytes = try tmp.dir.readFileAlloc(io, state.file_name, a, .limited(8192));
+    defer a.free(bytes);
+    const offset = 8 + std.mem.readInt(u64, bytes[0..8], .little);
+    // Corrupt the last moment, then a validation-history byte.
+    for ([_]usize{ 8, 9 + 34 }) |idx| {
+        bytes[offset + idx * 4] ^= 1;
+        try tmp.dir.writeFile(io, .{ .sub_path = state.file_name, .data = bytes });
+        try std.testing.expectError(error.TrainingStateChecksumMismatch, state.restoreProgress(a, io, file, &ctx, slots, 4, identity, &restored));
+        bytes[offset + idx * 4] ^= 1;
+    }
+}
+
+test "CUDA frozen vocabulary LoRA accumulation and clipping reuse the window" {
+    const Window = @import("finetune/cuda_gradient_window.zig").Window(1);
+    var ctx = try Context.initDefault();
+    defer ctx.deinit();
+    var grad = try cuda.DeviceBuffer.alloc(&ctx, 4 * 4);
+    defer grad.free(&ctx);
+    var window = try Window.init(&ctx, .{grad}, true, true);
+    defer window.deinit(&ctx);
+    const gradients = [_][4]f32{ .{ 2, -2, 1, 2 }, .{ 1, -4, 4, 0 }, .{ 3, 3, -2, 4 } };
+    for (0..2) |_| {
+        for (&gradients, 0..) |*row, i| {
+            try grad.copyFromHost(&ctx, std.mem.asBytes(row));
+            try window.add(&ctx, .{grad}, i, 3);
+        }
+        try window.scale(&ctx, .{grad}, 0.5);
+        var actual: [4]f32 = undefined;
+        try grad.copyToHost(&ctx, std.mem.asBytes(&actual));
+        try ctx.synchronize();
+        try std.testing.expectEqualSlices(f32, &.{ 1, -0.5, 0.5, 1 }, &actual);
+    }
+}

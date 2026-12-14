@@ -34,11 +34,17 @@ pub fn saveAndVerify(
     trainer: *training.Trainer,
     full_trainer: ?*full.Trainer,
 ) !void {
-    const tensor_name = "adapter_model.safetensors";
-    const config_name = "adapter_config.json";
     const cwd = std.Io.Dir.cwd();
     try cwd.createDir(io, out, .default_dir);
     errdefer cwd.deleteDir(io, out) catch {};
+    return saveInto(a, io, out, model_dir, trainer, full_trainer);
+}
+
+/// The caller has exclusively created the output directory for this run.
+pub fn saveInto(a: Allocator, io: std.Io, out: []const u8, model_dir: []const u8, trainer: *training.Trainer, full_trainer: ?*full.Trainer) !void {
+    const tensor_name = "adapter_model.safetensors";
+    const config_name = "adapter_config.json";
+    const cwd = std.Io.Dir.cwd();
     var dir = try cwd.openDir(io, out, .{});
     defer dir.close(io);
     errdefer {

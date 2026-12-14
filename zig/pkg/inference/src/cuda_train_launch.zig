@@ -152,7 +152,7 @@ fn fingerprint(a: Allocator, io: std.Io, opts: Options) ![32]u8 {
         if (args.len < start + 3 or (qwen and !eq(u8, args[1], "train"))) return error.ExpectedTrainingDataset;
         try hashFile(io, &hash, args[start + 1]);
         for (args[start + 3 ..], start + 3..) |arg, i| {
-            if (eq(u8, arg, "--eval-dataset") or eq(u8, arg, "--resume-state")) {
+            if (eq(u8, arg, "--eval-dataset") or eq(u8, arg, "--resume-state") or (inkling and eq(u8, arg, "--next"))) {
                 if (i + 1 == args.len) return error.MissingArgument;
                 try hashFile(io, &hash, args[i + 1]);
             }
@@ -348,6 +348,13 @@ test "native preflight binds trainer, arguments, dataset, resume state and launc
         opts.gpus = 2;
         try std.testing.expect(!std.meta.eql(before, try fingerprint(a, io, opts)));
         opts.gpus = 1;
+        if (start == 1) {
+            const sweep = [_][]const u8{ binary, "model", dataset, "out", "--next", state, "out2" };
+            const first = try fingerprint(a, io, .{ .command = &sweep });
+            try tmp.dir.writeFile(io, .{ .sub_path = "state", .data = "changed next dataset" });
+            try std.testing.expect(!std.meta.eql(first, try fingerprint(a, io, .{ .command = &sweep })));
+            try tmp.dir.writeFile(io, .{ .sub_path = "state", .data = "after" });
+        }
         args[4] = "other";
         try std.testing.expect(!std.meta.eql(before, try fingerprint(a, io, opts)));
     }

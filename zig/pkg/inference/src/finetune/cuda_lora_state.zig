@@ -46,12 +46,15 @@ pub fn headSlots(trainer: *frozen.Trainer) [6]cuda.DeviceBuffer {
     return slot(trainer.a) ++ slot(trainer.b);
 }
 
-fn Layout(comptime n: usize) type {
+pub const History = @import("training_controls.zig").Monitor.Snapshot;
+
+fn Layout(comptime n: usize, comptime history: bool) type {
     if (n != 6 and n != 9) @compileError("unexpected LoRA slot count");
     return struct {
         const names = all_names[all_names.len - n ..];
-        const version: f32 = if (n == 6) 2 else 1;
-        const Metadata = [if (n == 6) 66 else 34]f32;
+        const version: f32 = if (history) 3 else if (n == 6) 2 else 1;
+        const prefix = if (history) 34 + @sizeOf(History) else 34;
+        const Metadata = [if (n == 6 or history) prefix + 32 else 34]f32;
     };
 }
 
@@ -62,7 +65,7 @@ fn checksum(metadata: []const f32, tensors: anytype) Digest {
     return finish(hash);
 }
 
-fn encode(bytes: Digest, values: []f32) void {
+fn encode(bytes: anytype, values: []f32) void {
     for (bytes, values) |byte, *value| value.* = @floatFromInt(byte);
 }
 
@@ -72,7 +75,12 @@ fn matches(bytes: Digest, values: []const f32) bool {
 }
 
 pub fn save(a: std.mem.Allocator, io: std.Io, output: []const u8, ctx: *Context, buffers: anytype, steps: u32, digest: Digest) !void {
-    const L = Layout(buffers.len);
+    return saveProgress(a, io, output, ctx, buffers, steps, digest, null);
+}
+
+pub fn saveProgress(a: std.mem.Allocator, io: std.Io, output: []const u8, ctx: *Context, buffers: anytype, steps: u32, digest: Digest, history: anytype) !void {
+    const with_history = @TypeOf(history) != @TypeOf(null);
+    const L = Layout(buffers.len, with_history);
     const names = L.names;
     var bytes: usize = 0;
     for (buffers) |device| bytes = try std.math.add(usize, bytes, device.len);
@@ -94,13 +102,14 @@ pub fn save(a: std.mem.Allocator, io: std.Io, output: []const u8, ctx: *Context,
     metadata[0] = L.version;
     metadata[1] = @floatFromInt(steps);
     encode(digest, metadata[2..34]);
-    if (buffers.len == 6) {
-        var payload: [6][]const f32 = undefined;
-        for (&payload, tensors[0..6], 0..) |*data, tensor, i| {
+    if (with_history) encode(history.*, metadata[34..L.prefix]);
+    if (buffers.len == 6 or with_history) {
+        var payload: [names.len][]const f32 = undefined;
+        for (&payload, tensors[0..names.len], 0..) |*data, tensor, i| {
             data.* = tensor.data;
             try validateSlot(data.*, i);
         }
-        encode(checksum(metadata[0..34], payload), metadata[34..]);
+        encode(checksum(metadata[0..L.prefix], payload), metadata[L.prefix..]);
     }
     tensors[names.len] = .{ .name = "trainer", .data = &metadata, .shape = &.{metadata.len} };
 
@@ -139,9 +148,14 @@ fn readValues(reader: *const safetensors.MMapReader, name: []const u8, count: us
 }
 
 pub fn restore(a: std.mem.Allocator, io: std.Io, path: []const u8, ctx: *Context, buffers: anytype, total_steps: u32, digest: Digest) !u32 {
+    return restoreProgress(a, io, path, ctx, buffers, total_steps, digest, null);
+}
+
+pub fn restoreProgress(a: std.mem.Allocator, io: std.Io, path: []const u8, ctx: *Context, buffers: anytype, total_steps: u32, digest: Digest, history: anytype) !u32 {
     const absolute = try std.Io.Dir.cwd().realPathFileAlloc(io, path, a);
     defer a.free(absolute);
-    const L = Layout(buffers.len);
+    const with_history = @TypeOf(history) != @TypeOf(null);
+    const L = Layout(buffers.len, with_history);
     const names = L.names;
     var file_limit: usize = 8192;
     for (buffers) |device| file_limit = try std.math.add(usize, file_limit, device.len);
@@ -159,7 +173,13 @@ pub fn restore(a: std.mem.Allocator, io: std.Io, path: []const u8, ctx: *Context
         data.* = try readValues(&reader, name, device.len / 4);
         try validateSlot(data.*, i);
     }
-    if (buffers.len == 6 and !matches(checksum(metadata[0..34], payload), metadata[34..])) return error.TrainingStateChecksumMismatch;
+    if ((buffers.len == 6 or with_history) and !matches(checksum(metadata[0..L.prefix], payload), metadata[L.prefix..])) return error.TrainingStateChecksumMismatch;
+    if (with_history) {
+        for (history, metadata[34..L.prefix]) |*byte, f| {
+            if (!std.math.isFinite(f) or f < 0 or f > 255 or @trunc(f) != f) return error.InvalidLoraTrainingState;
+            byte.* = @intFromFloat(f);
+        }
+    }
     errdefer ctx.synchronize() catch @import("antfly_platform").inference_process_supervisor.restartWorker();
     for (buffers, payload) |device, data| try device.copyFromHost(ctx, std.mem.sliceAsBytes(data));
     try ctx.synchronize();
