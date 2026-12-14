@@ -46270,8 +46270,7 @@ pub const ApplyStore = struct {
                 const effective = (try @import("../sql/relation_lifecycle/target_images.zig").effectiveAttempt(a, txn, group_id, .{ .plan_id = id, .plan_digest = digest }, target.table.table_id)) orelse return error.InvalidCatalogRecord;
                 const initialized = effective.initialized orelse return error.InvalidCatalogRecord;
                 const accepted = stored.native_empty_acceptance.?;
-                accepted.requireImage(initialized.binding, .{ .number = effective.number, .digest = effective.digest }) catch return error.InvalidCatalogRecord;
-                accepted.requireImageAuthority(initialized.identity) catch return error.InvalidCatalogRecord;
+                accepted.requireRetainedImage(&initialized, .{ .number = effective.number, .digest = effective.digest }) catch return error.InvalidCatalogRecord;
                 accepted.verifyRetainedPq(a, txn, group_id) catch |err| return if (err == error.OutOfMemory) err else error.InvalidCatalogRecord;
                 if (accepted.metadata_group_id != group_id or stored.group_id != range.group_id or stored.range_id != metadata_table_manager.rangeDocIdentityRangeId(range) or
                     !std.mem.eql(u8, &stored.plan_digest, &digest) or !initialized.binding.descriptor.eql(descriptor)) return error.InvalidCatalogRecord;

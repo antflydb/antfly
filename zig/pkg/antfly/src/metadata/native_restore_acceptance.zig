@@ -240,6 +240,22 @@ pub const Acceptance = struct {
             self.proof.identity.node_id != initialized.descriptor.owner_node_id or self.proof.identity.store_id != initialized.descriptor.owner_store_id or
             !std.mem.eql(u8, &self.descriptor_fingerprint, &try initialized.descriptor.fingerprint())) return error.InvalidRestoreStaging;
     }
+    /// The caller has authenticated the retained binding at this metadata
+    /// cut. Only clean adoption permits a receipt from an earlier boot.
+    /// Within one boot the original process and full image are still known.
+    pub fn requireRetainedImage(self: *const Acceptance, initialized: *const @import("sql/relation_lifecycle/attestation.zig").SignedBinding, attempt: Attempt) !void {
+        try self.requireImage(initialized.binding, attempt);
+        try self.requireImageAuthority(initialized.identity);
+        if (self.metadata_group_id != initialized.metadata_group_id or self.boot_generation > initialized.boot_generation)
+            return error.InvalidRestoreStaging;
+        if (self.boot_generation == initialized.boot_generation) {
+            if (!std.mem.eql(u8, &self.native_instance, &initialized.binding.native_instance) or
+                !std.mem.eql(u8, &self.initialized_digest, &try initialized.binding.digest())) return error.InvalidRestoreStaging;
+        } else if (initialized.kind != .adopted or std.mem.eql(u8, &self.native_instance, &initialized.binding.native_instance)) {
+            return error.InvalidRestoreStaging;
+        }
+    }
+
     /// Accepting-writer check after current initialized/Boot enrollment has
     /// been authenticated in the same metadata transaction. Stored historical
     /// signatures remain verifiable, but cannot acknowledge a replacement image.

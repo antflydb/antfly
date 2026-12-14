@@ -244,8 +244,7 @@ fn verifyPreviousAcceptance(a: A, reader: anytype, group: u64, bytes: []const u8
         !std.mem.eql(u8, &accepted.plan_digest, &next.scope.plan_digest) or
         accepted.installed.origin_kind != next.origin.kind() or
         !std.mem.eql(u8, &accepted.installed.origin_digest, &try next.origin.digest())) return error.InvalidSqlRelationPersistence;
-    try accepted.requireImage(next.previous_initialized.binding, .{ .number = next.number - 1, .digest = next.previous_attempt_digest });
-    try accepted.requireImageAuthority(next.previous_initialized.identity);
+    try accepted.requireRetainedImage(&next.previous_initialized, .{ .number = next.number - 1, .digest = next.previous_attempt_digest });
     accepted.verifyRetainedPq(a, reader, group) catch |err| return if (err == error.NotFound) error.InvalidSqlRelationPersistence else err;
 }
 
@@ -708,6 +707,31 @@ fn testArchiveAcceptance(a: A, store: anytype, before: attestation.SignedBinding
         adopted.reporter_incarnation += 1;
         adopted.binding.native_instance = @splat(4);
         adopted = try adopted.sign(root);
+        try txn.put(try enrollment.nativeRestorePqRequiredKey(&key, 1, enrolled.store_id, enrolled.root_incarnation), &pq.key_id);
+        // Both signatures remain valid. Reconcile the signed boot and
+        // image with metadata before sealing the receipt into history.
+        for (0..4) |case| {
+            var changed = receipt;
+            changed.native_restore_mldsa87 = null;
+            switch (case) {
+                0 => changed.boot_generation += 1,
+                1 => changed.initialized_digest[0] ^= 1,
+                2 => changed.native_instance = adopted.binding.native_instance,
+                else => {
+                    changed.boot_generation -= 1;
+                    changed.native_instance = adopted.binding.native_instance;
+                },
+            }
+            changed.proof = try changed.proof.sign(root, try changed.digest());
+            try changed.countersign(&pq, pq.key_id);
+            try changed.verifyPq(&public);
+            var inconsistent = owner;
+            inconsistent.native_empty_acceptance = changed;
+            inconsistent.completion_digest = try changed.completionDigest();
+            const encoded = try inconsistent.encodeDurable(a);
+            defer a.free(encoded);
+            try std.testing.expectError(error.InvalidRestoreStaging, reserve(a, &txn, 1, scope, table, boot, origin, encoded));
+        }
         // A v1 image may be adopted under the new verifier. Both the
         // detached signature and the predecessor link are indispensable.
         const first_sig = try adopted.signHybrid(root, &pq);
@@ -724,6 +748,8 @@ fn testArchiveAcceptance(a: A, store: anytype, before: attestation.SignedBinding
         try txn.put(try later.proofKey(&key), &later_sig);
         try std.testing.expect(try stageAdopted(a, &txn, 1, scope, later));
         try std.testing.expectEqualDeep(later, (try effectiveInitialized(a, &txn, 1, scope, table)).?);
+        try receipt.requireRetainedImage(&adopted, receipt.attempt);
+        try receipt.requireRetainedImage(&later, receipt.attempt);
         for (0..5) |case| {
             var invalid = adopted;
             switch (case) {
