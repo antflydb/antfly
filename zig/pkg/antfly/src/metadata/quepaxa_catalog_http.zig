@@ -535,9 +535,9 @@ fn AdapterFor(comptime Group: type) type {
                     .sql_lock_read, .sql_lock_mutate => operations.callSqlLockAuthority(&self.session, a, request, call),
                     .sql_relation_boot_read => operations.callSqlRelationLifecycle(&self.session, a, request, call),
                     .scope_retirement_prepare, .scope_retirement_work, .scope_retirement_manifest, .scope_retirement_observation => operations.callScopeRetirement(&self.session, a, request, call),
-                    .scope_retirement_submit => |submission| operations.submitScopeRetirement(&self.session, a, request, submission),
+                    .scope_retirement_submit => |submission| retryUnapplied(&self.session, request, Adapter.submitScopeRetirement, .{ a, request, submission }),
                     .table_retirement_receipt, .table_retirement_owner_work => operations.callTableRetirement(&self.session, a, request, call),
-                    .table_retirement_submit => |submission| Adapter.submitTableRetirement(&self.session, a, request, submission),
+                    .table_retirement_submit => |submission| retryUnapplied(&self.session, request, Adapter.submitTableRetirement, .{ a, request, submission }),
                     else => error.UnsupportedOperation,
                 };
             }
