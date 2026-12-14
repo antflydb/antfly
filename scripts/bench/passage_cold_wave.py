@@ -488,6 +488,67 @@ def db_wave(path, plan, width, *, warm=False, precision=None):
     )
 
 
+def ordered_posting_trial(path, plan, width, span, rounds=10, *, recovery_metered=True):
+    """Verify a cold 4-bit posting trial with a separate sustained warm phase."""
+    cold, warm = [
+        db_wave(path, plan, width, warm=w, precision=4)[2] for w in (False, True)
+    ]
+    if cold["ordered"] != warm["ordered"] or cold["overlap"] != warm["overlap"]:
+        raise ValueError("ordered results changed after warming")
+    expected_io = {"reads": 0, "bytes": 0} if recovery_metered else None
+    for wave in (cold, warm):
+        if (
+            wave.get("admission", {}).get("inflight") != width
+            or wave["concurrent_recovery_io"] != expected_io
+            or wave.get("projection_image") is not None
+        ):
+            raise ValueError("different admission, recovery or projection treatment")
+    log = path.read_text()
+    traffic = posting_traffic(log, span)
+    warm_runs = re.findall(
+        r"^passage_sustained width=(\d+) samples=(\d+) p50_ns=(\d+) "
+        r"p95_ns=(\d+) p99_ns=(\d+) max_ns=(\d+) reads=0 bytes=0$",
+        log,
+        re.M,
+    )
+    if len(warm_runs) != 1 or log.count("passage_sustained ") != 1:
+        raise ValueError("missing clean sustained warm phase")
+    w, samples, median, p95, p99, worst = map(int, warm_runs[0])
+    if w != width or samples != width * rounds or not 0 < median <= p95 <= p99 <= worst:
+        raise ValueError("invalid sustained warm timings")
+    return dict(
+        cold=cold,
+        warm=warm,
+        posting=traffic,
+        warm_p95_ns=p95,
+        recovery_metered=recovery_metered,
+    )
+
+
+def posting_traffic(log, span):
+    """Logical ordered read calls are distinct from physical device operations."""
+    if span not in (256 * 1024, 1024 * 1024):
+        raise ValueError("invalid posting span")
+    before, marker, after = log.partition("passage_page_io ")
+    if not marker or "passage_ordered_reads " in after:
+        raise ValueError("missing cold boundary or late ordered reads")
+    samples = re.findall(
+        r"^passage_ordered_reads calls=(\d+) bytes=(\d+) span=(\d+)$", before, re.M
+    )
+    if not samples or len(samples) != before.count("passage_ordered_reads "):
+        raise ValueError("missing or malformed ordered reads")
+    calls = size = 0
+    for entry in samples:
+        count, length, reported_span = map(int, entry)
+        if reported_span != span or not count <= length <= count * span:
+            raise ValueError("invalid ordered read treatment")
+        calls += count
+        size += length
+    if not calls:
+        raise ValueError("ordered path inactive")
+    return dict(calls=calls, bytes=size, span=span)
+
+
 def compare(
     control,
     candidate,
