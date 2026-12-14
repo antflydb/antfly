@@ -87,6 +87,7 @@ pub const Journal = struct {
         if (!std.mem.startsWith(u8, key, "\x00\x00__metadata__:") and
             !std.mem.startsWith(u8, key, "\x00\x00__metadata_derived__:") and
             !@import("../initial_child_root_attestation.zig").isPqRequiredKey(key) and
+            !@import("../managed_checkpoint_rollout.zig").isRecordKey(key) and
             !@import("../managed_table_birth.zig").isRecordKey(key) and
             !@import("../managed_table_file.zig").isRecordKey(key)) return error.MetadataCommandMutationScope;
         if (self.verification_filter) |filter| if (!try filter.call(filter.group_id, key)) return;

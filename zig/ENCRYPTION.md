@@ -1927,6 +1927,14 @@ including replay with a downgraded tag and a recomputed digest, and
 recovery from a seed checkpoint.
 [Standby metadata format](pkg/antfly/src/storage/hot_standby/metadata_effects.zig)
 
+Upgrade standby readers before starting a managed checkpoint proof
+rollout. Effects that change its intent, approvals or committed minimum
+use `AFC0` through `AFC7`. Seeds with any of those records use
+`AFMCHK09` through `AFMCHK16`. The other three policy bits keep their
+previous meanings. Standby replay requires a matching intent for each
+pending approval and rejects removal or replacement of a committed
+minimum. Seed import checks that the declared policies match the records.
+
 Hot-standby seed export and import verify each managed table-file
 installation, its retained rotation evidence and each replica cohort
 against the historical enrollment records. These scans include groups

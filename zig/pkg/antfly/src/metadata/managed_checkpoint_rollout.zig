@@ -126,6 +126,28 @@ fn approvalKey(buf: []u8, metadata_group: u64, group: u64, node: u64) ![]const u
     return buf[0 .. base.len + ending.len];
 }
 
+/// Only canonical addresses may enter the command journal, including
+/// deletions for a completed or replaced rollout.
+pub fn isRecordKey(address: []const u8) bool {
+    const head = "metadata:";
+    if (!std.mem.startsWith(u8, address, head) or address.len < head.len + 16) return false;
+    const metadata_group = std.fmt.parseInt(u64, address[head.len..][0..16], 16) catch return false;
+    if (metadata_group == 0) return false;
+    var buf: [144]u8 = undefined;
+    const floor = policy.keyPrefix(&buf, metadata_group) catch return false;
+    if (std.mem.startsWith(u8, address, floor))
+        return (policy.dataGroupForKey(floor, address) catch return false) != null;
+    const base = prefix(&buf, metadata_group) catch return false;
+    if (!std.mem.startsWith(u8, address, base) or address.len < base.len + 16) return false;
+    const tail = address[base.len..];
+    const group = std.fmt.parseInt(u64, tail[0..16], 16) catch return false;
+    if (!@import("antfly_local_sources").common_group_ids.isDataGroupId(group)) return false;
+    if (std.mem.eql(u8, address, intentKey(&buf, metadata_group, group) catch return false)) return true;
+    if (tail.len != 16 + ":approval:".len + 16) return false;
+    const node = std.fmt.parseInt(u64, tail[tail.len - 16 ..], 16) catch return false;
+    return node != 0 and std.mem.eql(u8, address, approvalKey(&buf, metadata_group, group, node) catch return false);
+}
+
 fn optional(txn: anytype, key: []const u8) !?[]const u8 {
     return txn.get(key) catch |err| switch (err) {
         error.NotFound => null,
@@ -145,10 +167,16 @@ pub fn nextVoter(txn: anytype, metadata_group: u64, data_group: u64, replicas: a
     return null;
 }
 
+fn snapshotContains(rows: anytype, key: []const u8) !bool {
+    if (comptime @hasDecl(@typeInfo(@TypeOf(rows)).pointer.child, "contains")) return rows.contains(key);
+    return try optional(rows, key) != null;
+}
+
 /// Restores may retain an intent invalidated by later catalog work. Its
 /// records must still be canonical, belong to this cluster and agree on the
 /// group. A committed proof floor and pending rollout cannot coexist.
 pub fn validateSnapshotRow(a: A, metadata_group: u64, cluster: [32]u8, row_key: []const u8, value: []const u8, rows: anytype) !void {
+    if (!isRecordKey(row_key)) return error.InvalidCheckpointActivation;
     var key_buf: [144]u8 = undefined;
     const row_prefix = try prefix(&key_buf, metadata_group);
     if (!std.mem.startsWith(u8, row_key, row_prefix)) return error.InvalidCheckpointActivation;
@@ -158,14 +186,14 @@ pub fn validateSnapshotRow(a: A, metadata_group: u64, cluster: [32]u8, row_key: 
     const intent = try intentKey(&key_buf, metadata_group, group);
     if (!std.mem.eql(u8, row_key, intent)) {
         const receipt = try decodeReceipt(value);
-        if (receipt.node == 0 or rows.get(intent) == null) return error.InvalidCheckpointActivation;
+        if (receipt.node == 0 or !try snapshotContains(rows, intent)) return error.InvalidCheckpointActivation;
         if (!std.mem.eql(u8, row_key, try approvalKey(&key_buf, metadata_group, group, receipt.node)))
             return error.InvalidCheckpointActivation;
         return;
     }
 
     const floor = try policy.key(&key_buf, metadata_group, group);
-    if (rows.get(floor) != null) return error.InvalidCheckpointActivation;
+    if (try snapshotContains(rows, floor)) return error.InvalidCheckpointActivation;
     var parsed = try std.json.parseFromSlice(activation.Cut, a, value, .{});
     defer parsed.deinit();
     const cut = parsed.value;
@@ -348,6 +376,7 @@ test "checkpoint policy activation persists each verified vote until every curre
     try t.expectEqual(@as(?u64, null), try nextVoter(&memory, 1, cut.data_group, &replicas));
     var keys = memory.rows.iterator();
     while (keys.next()) |entry| {
+        try t.expect(isRecordKey(entry.key_ptr.*));
         try validateSnapshotRow(a, 1, cut.metadata_incarnation, entry.key_ptr.*, entry.value_ptr.*, &memory.rows);
     }
     var snapshot_key_buf: [144]u8 = undefined;

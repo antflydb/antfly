@@ -5679,7 +5679,7 @@ fn expectStandbyPolicyEffect(a: std.mem.Allocator, target: *ApplyStore, effect: 
     for ([_][]const u8{ downgraded_effect, effect }, 0..) |payload, index| {
         const descriptor = try ApplyStore.metadata_chunks.Descriptor.fromEffect(payload);
         const frame = try ApplyStore.metadata_chunks.encodeFrame(a, descriptor, 0, payload);
-        const record: @import("antfly_local_sources").storage_db_replication_record.RecordView = .{ .kind = .metadata_mutation, .payload_codec = .binary, .cluster_id = 7, .timeline_id = 1, .epoch = 1, .lsn = 1, .previous_lsn = 0, .payload = frame };
+        const record: @import("antfly_local_sources").storage_db_replication_record.RecordView = .{ .kind = .metadata_mutation, .payload_codec = .binary, .cluster_id = 7, .timeline_id = 1, .epoch = 1, .lsn = descriptor.sequence, .previous_lsn = descriptor.sequence - 1, .payload = frame };
         if (index == 0) {
             try std.testing.expectError(error.InvalidMetadataHAEffect, target.applyHotStandbyRecord(record));
         } else try target.applyHotStandbyRecord(record);
@@ -5913,6 +5913,110 @@ test "CDC initialization metadata requires enrolled ML-DSA after the proof floor
         try target.requireSubscriptionSignerTxn(&txn, group, hybrid);
         try std.testing.expectError(error.ExternalTransactionDecisionChanged, target.requireSubscriptionSignerTxn(&txn, group, legacy));
     }
+}
+
+test "managed checkpoint proof floor survives standby replay and seed recovery" {
+    const alloc = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/checkpoint-floor-policy", .{tmp.sub_path});
+    var source = try ApplyStore.init(alloc, .{ .root_dir = root });
+    defer source.deinit();
+    const replica_root = try std.fmt.allocPrint(a, "{s}-replica", .{root});
+    var replica = try ApplyStore.init(alloc, .{ .root_dir = replica_root });
+    defer replica.deinit();
+    const group = group_ids.main_metadata_group_id;
+    const incarnation = "11111111111111111111111111111111".*;
+    try source.applyStandaloneCommand(group, .{ .initialize_metadata_incarnation = incarnation });
+    const activation: topology_protocol.Activation = .{ .version = topology_protocol.managed_checkpoint_pq_version, .incarnation = incarnation, .member_count = 1, .membership_fingerprint = @splat(7) };
+    try source.applyStandaloneCommand(group, .{ .activate_topology_protocol = try std.json.Stringify.valueAlloc(a, activation, .{}) });
+    const prior = try source.snapshotBuilder().buildSnapshot(a, group);
+    const floor: checkpoint_policy.Activation = .{ .scope = .{ .metadata_incarnation = incarnation, .data_group = 37 }, .revision = 2, .cohort = @splat(7) };
+    var address: [96]u8 = undefined;
+    const key = try checkpoint_policy.key(&address, group, floor.scope.data_group);
+    const cut: checkpoint_activation.Cut = .{ .metadata_incarnation = incarnation, .data_group = floor.scope.data_group, .catalog_revision = 1, .leader = 1, .leader_term = 3, .cohort = floor.cohort, .nonce = @splat(6) };
+    var buf: [96]u8 = undefined;
+    const intent = try std.fmt.allocPrint(a, "{s}{x:0>16}:intent", .{ try checkpoint_rollout.prefix(&buf, group), floor.scope.data_group });
+    try std.testing.expect(try replica.snapshotBuilder().installSnapshot(a, group, 1, prior));
+    for (1..3) |sequence| {
+        const effect = effect: {
+            var txn = try source.store.beginWriteTxn();
+            errdefer txn.abort();
+            var journal = @import("command_journal.zig").Journal.init(alloc, &txn);
+            defer journal.deinit();
+            try journal.attach();
+            try std.testing.expectError(error.MetadataCommandMutationScope, journal.capture.touch("metadata:8000000000000001:managed-checkpoint-proof-floor:000000000000003g"));
+            if (sequence == 1) {
+                try txn.put(intent, try std.json.Stringify.valueAlloc(a, cut, .{}));
+            } else {
+                try txn.put(key, &try floor.encode());
+                try txn.delete(intent);
+                try std.testing.expect(journal.originals.contains(key));
+            }
+            try std.testing.expect(journal.originals.contains(intent));
+            try journal.accept();
+            const encoded = try ApplyStore.metadata_hot_standby.encode(a, &journal.capture, &txn, .{ .source = @splat(1), .sequence = sequence, .group_id = group, .count = 0 });
+            try txn.commit();
+            break :effect encoded;
+        };
+        try std.testing.expect((try ApplyStore.metadata_hot_standby.Decoder.init(effect)).header.policies.managed_checkpoint);
+        try expectStandbyPolicyEffect(a, &replica, effect);
+        var txn = try replica.store.beginReadTxn();
+        defer txn.abort();
+        try std.testing.expectEqual(@as(?checkpoint_activation.Cut, if (sequence == 1) cut else null), try checkpoint_rollout.readIntent(a, &txn, group, floor.scope.data_group));
+        try std.testing.expect((try replica.hotStandbyProofPolicies(&txn)).managed_checkpoint);
+    }
+    {
+        var txn = try replica.store.beginReadTxn();
+        defer txn.abort();
+        try std.testing.expectEqual(floor, try checkpoint_policy.Activation.decode(try txn.get(key)));
+    }
+    // A correctly framed successor cannot remove or rebind the floor.
+    for ([_]bool{ false, true }) |remove| {
+        var capture = @import("antfly_local_sources").storage_txn_mutation_capture.Capture.init(a);
+        defer capture.deinit();
+        var txn = try source.store.beginWriteTxn();
+        defer txn.abort();
+        txn.mutation_capture = &capture;
+        if (remove) {
+            try txn.delete(key);
+        } else {
+            var changed = floor;
+            changed.cohort[0] ^= 1;
+            try txn.put(key, &try changed.encode());
+        }
+        const replacement = try ApplyStore.metadata_hot_standby.encode(a, &capture, &txn, .{ .source = @splat(1), .sequence = 3, .group_id = group, .count = 0 });
+        const descriptor = try ApplyStore.metadata_chunks.Descriptor.fromEffect(replacement);
+        const frame = try ApplyStore.metadata_chunks.encodeFrame(a, descriptor, 0, replacement);
+        try std.testing.expectError(error.InvalidMetadataHAEffect, replica.applyHotStandbyRecord(.{ .kind = .metadata_mutation, .payload_codec = .binary, .cluster_id = 7, .timeline_id = 1, .epoch = 1, .lsn = 3, .previous_lsn = 2, .payload = frame }));
+    }
+    {
+        var txn = try source.store.beginWriteTxn();
+        defer txn.abort();
+        try txn.put(intent, try std.json.Stringify.valueAlloc(a, cut, .{}));
+        try std.testing.expectError(error.InvalidMetadataHACheckpoint, source.hotStandbyProofPolicies(&txn));
+    }
+    const checkpoint_path = try std.fmt.allocPrint(a, "{s}-seed", .{root});
+    const checkpoint = try source.exportHotStandbyCheckpoint(std.testing.io, checkpoint_path);
+    var seeded = try ApplyStore.init(alloc, .{ .root_dir = try std.fmt.allocPrint(a, "{s}-seeded", .{root}) });
+    defer seeded.deinit();
+    try seeded.importHotStandbyCheckpoint(std.testing.io, checkpoint_path, checkpoint.size_bytes);
+    {
+        var txn = try seeded.store.beginReadTxn();
+        defer txn.abort();
+        try std.testing.expectEqual(floor, try checkpoint_policy.Activation.decode(try txn.get(key)));
+    }
+    {
+        var file = try std.Io.Dir.cwd().openFile(std.testing.io, checkpoint_path, .{ .mode = .read_write });
+        defer file.close(std.testing.io);
+        try file.writePositionalAll(std.testing.io, "AFMCHK01", 0);
+    }
+    var stale = try ApplyStore.init(alloc, .{ .root_dir = try std.fmt.allocPrint(a, "{s}-stale", .{root}) });
+    defer stale.deinit();
+    try std.testing.expectError(error.InvalidMetadataHACheckpoint, stale.importHotStandbyCheckpoint(std.testing.io, checkpoint_path, checkpoint.size_bytes));
 }
 
 test "initial child ML-DSA policy survives Raft snapshots and refuses rollback" {
@@ -20499,6 +20603,10 @@ pub const ApplyStore = struct {
         var publication_buf: [128]u8 = undefined;
         const publication_prefix = try managed_birth.Publication.prefix(&publication_buf, descriptor.group_id);
         var seen_policies: metadata_hot_standby.ProofPolicies = .{};
+        var floor_buf: [96]u8 = undefined;
+        var rollout_buf: [96]u8 = undefined;
+        const floor_prefix = try checkpoint_policy.keyPrefix(&floor_buf, descriptor.group_id);
+        const rollout_prefix = try checkpoint_rollout.prefix(&rollout_buf, descriptor.group_id);
         const child_attest = @import("../initial_child_root_attestation.zig");
         var child_key_buf: [96]u8 = undefined;
         const child_policy_key = try child_attest.pqRequiredKey(&child_key_buf, descriptor.group_id);
@@ -20507,6 +20615,23 @@ pub const ApplyStore = struct {
         const replication_policy_key = try replication_attest.pqRequiredKey(&replication_key_buf, descriptor.group_id);
         while (try decoder.next()) |row| {
             if (managed_file.isWorkKey(row.key) or managed_birth.EnrollmentWork.isKey(row.key)) return error.InvalidMetadataHAEffect;
+            if (std.mem.startsWith(u8, row.key, floor_prefix) or std.mem.startsWith(u8, row.key, rollout_prefix)) {
+                if (!decoder.header.policies.managed_checkpoint or !checkpoint_rollout.isRecordKey(row.key))
+                    return error.InvalidMetadataHAEffect;
+                if (std.mem.startsWith(u8, row.key, floor_prefix)) {
+                    // Publication is one-way. The activation revision is a metadata
+                    // commit index, independent of the standby stream sequence.
+                    const marker = row.value orelse return error.InvalidMetadataHAEffect;
+                    if (try stagingGet(&txn, row.key)) |old| {
+                        if (!std.mem.eql(u8, marker, old)) return error.InvalidMetadataHAEffect;
+                    }
+                    const version = try requireTopologyActivationWithAllocatorTxn(self.alloc, &txn, descriptor.group_id, topology_protocol.managed_checkpoint_pq_version);
+                    checkpoint_policy.validateSnapshotRow(floor_prefix, version.incarnation, row.key, marker) catch return error.InvalidMetadataHAEffect;
+                }
+                seen_policies.managed_checkpoint = true;
+            } else if (checkpoint_rollout.isRecordKey(row.key)) {
+                return error.InvalidMetadataHAEffect;
+            }
             if (store_root_enrollment.nativeRestorePqRequiredParent(descriptor.group_id, row.key)) |parent| {
                 if (!decoder.header.policies.native_restore) return error.InvalidMetadataHAEffect;
                 const marker = row.value orelse return error.InvalidMetadataHAEffect;
@@ -20542,6 +20667,14 @@ pub const ApplyStore = struct {
             if (row.value) |value| try txn.put(row.key, value) else txn.delete(row.key) catch |err| switch (err) {
                 error.NotFound => {},
                 else => return err,
+            };
+        }
+        if (seen_policies.managed_checkpoint) {
+            // Approval rows sort before the intent. Check the final transaction
+            // after deletions and replacements, including untouched approvals.
+            _ = self.validateStandbyCheckpointPolicies(&txn, descriptor.group_id, false) catch |err| switch (err) {
+                error.OutOfMemory, error.Canceled => return err,
+                else => return error.InvalidMetadataHAEffect,
             };
         }
         if (!std.meta.eql(seen_policies, decoder.header.policies) or
@@ -20660,11 +20793,37 @@ pub const ApplyStore = struct {
         return has_pin;
     }
 
+    fn validateStandbyCheckpointPolicies(self: *ApplyStore, txn: *docstore.DocStore.Txn, group: u64, include_floors: bool) !bool {
+        var buf: [96]u8 = undefined;
+        var cursor = try txn.openCursor();
+        defer cursor.close();
+        var activation: ?topology_protocol.Activation = null;
+        for ([_]bool{ false, true }) |floor| {
+            if (floor and !include_floors) continue;
+            const prefix = if (floor) try checkpoint_policy.keyPrefix(&buf, group) else try checkpoint_rollout.prefix(&buf, group);
+            var entry = try cursor.seekAtOrAfter(prefix);
+            while (entry) |row| : (entry = try cursor.next()) {
+                if (!std.mem.startsWith(u8, row.key, prefix)) break;
+                if (activation == null) activation = try requireTopologyActivationWithAllocatorTxn(self.alloc, txn, group, topology_protocol.managed_checkpoint_pq_version);
+                if (floor) {
+                    try checkpoint_policy.validateSnapshotRow(prefix, activation.?.incarnation, row.key, row.value);
+                } else {
+                    try checkpoint_rollout.validateSnapshotRow(self.alloc, group, activation.?.incarnation, row.key, row.value, txn);
+                }
+            }
+        }
+        return activation != null;
+    }
+
     fn hotStandbyProofPolicies(self: *ApplyStore, txn: *docstore.DocStore.Txn) !metadata_hot_standby.ProofPolicies {
         return .{
             .native_restore = try self.validateHotStandbyNativeRestorePqPins(txn),
             .replication_bootstrap = try self.replicationBootstrapPqActiveTxn(txn, group_ids.main_metadata_group_id),
             .initial_child = try self.initialChildMldsa87RequiredTxn(txn, group_ids.main_metadata_group_id),
+            .managed_checkpoint = self.validateStandbyCheckpointPolicies(txn, group_ids.main_metadata_group_id, true) catch |err| switch (err) {
+                error.OutOfMemory, error.Canceled => return err,
+                else => return error.InvalidMetadataHACheckpoint,
+            },
         };
     }
 
@@ -20733,6 +20892,7 @@ pub const ApplyStore = struct {
                 const key = bytes[0..key_len];
                 if (!policies.native_restore and store_root_enrollment.nativeRestorePqRequiredParent(group_ids.main_metadata_group_id, key) != null)
                     return error.InvalidMetadataHACheckpoint;
+                if (!policies.managed_checkpoint and checkpoint_rollout.isRecordKey(key)) return error.InvalidMetadataHACheckpoint;
                 if (!policies.initial_child and std.mem.eql(u8, key, child_key)) return error.InvalidMetadataHACheckpoint;
                 if (!policies.replication_bootstrap and std.mem.eql(u8, key, policy_key)) return error.InvalidMetadataHACheckpoint;
                 if (std.mem.eql(u8, key, metadata_hot_standby.outbox_key)) return error.MetadataHAOutboxPending;

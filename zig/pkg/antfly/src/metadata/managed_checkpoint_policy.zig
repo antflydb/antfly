@@ -113,7 +113,7 @@ pub fn keyPrefix(buf: []u8, metadata_group: u64) ![]const u8 {
     return std.fmt.bufPrint(buf, "metadata:{x:0>16}:managed-checkpoint-proof-floor:", .{metadata_group});
 }
 
-fn dataGroupForKey(prefix: []const u8, row_key: []const u8) !?u64 {
+pub fn dataGroupForKey(prefix: []const u8, row_key: []const u8) !?u64 {
     if (!std.mem.startsWith(u8, row_key, prefix)) return null;
     const tail = row_key[prefix.len..];
     if (tail.len != 16) return error.InvalidCheckpointProofPolicy;
