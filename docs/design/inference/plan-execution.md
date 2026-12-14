@@ -89,6 +89,17 @@ the guide off for that forward.
 A backend's fast path belongs in a rewrite rule, not in a `kind()` branch of
 model code. The model writes plain operators, and the backend picks.
 
+The first registered rule is `head-norm-rope`, for backends with
+`rmsNormHeadsRope`. The query and key norms of Qwen3 and Gemma split one
+token row into heads, normalize each, join them and rotate: `reshape2d`,
+`rmsNorm`, `cloneTensorShape`, `rope`. The rule runs the four as one kernel.
+It is a rule and not an optional entry because the choice depends on the
+frame: a plan asks an optional entry once, outside any frame, and remembers
+a decline, while a rule is applied at flush, inside the frame. On Metal the
+fused kernel sums a head's squares in a different order than the row norm,
+so only a frame that asked for the parallel row kernels takes it, and only
+for a single row.
+
 Backends take part in three ways:
 
 | Mechanism | Use |
@@ -119,6 +130,80 @@ frame fails is cancelled. Nothing in it has run, so the forward fails with
 `PlanDiverged` and `Session` reruns it. After three failures under one key and
 segment ordinal, that segment runs unframed for good. `Stats.declined_frames`
 counts the failures. `ANTFLY_INFERENCE_PLAN_CUDA_GRAPHS=0` turns graphs off.
+
+### CUDA decode attention
+
+Generation on CUDA attends over the paged cache: each key's row is found
+through a block table, keys are polar4 or F16, and values are in whichever
+format the cache stores. Its single-query kernel
+(`gqa_attention_decode_turboquant_fast_f32`) ran one block per head and
+walked the keys in a loop, with a block reduce and two barriers per key, so
+a step's attention grew by about a microsecond per key per layer whatever
+the head shape. The dense F32 kernel behind device-scalar replay
+(`gqa_attention_decode_scalars_fast_f32`) had the same loop.
+
+The generated `attention.gqa_decode_wide` family
+(`tile/families/native/cuda_attention_decode_wide.zig`) replaces both for
+the same shapes: batch one, one query row, no mask or bias, head width a
+multiple of 32 up to 512. A block of 1024 threads serves a head. Each warp
+scores one key at a time, so the block scores 32 keys in the time the old
+kernel scored one. Scores stay in shared memory for a chunk of 2048 keys,
+which is normalized there and joined to the running result with the same
+online softmax rule as on Metal, so the context is not bounded. The value
+sum splits the chunk's keys across groups of `head_dim` threads.
+
+The family is one template with a variant per cache layout. The dense
+variant reads contiguous F32 rows. The paged variant looks each key's row
+up in the block table once, while scoring, and keeps it beside the score so
+the value sum does not look it up again; a key the table does not map takes
+no weight. Head widths of 256 and 512 with eight heads keep their own
+generated score kernels, which get the request first, so the paged variant
+serves the other shapes (Qwen3's 16 heads of width 128 among them).
+
+One dispatch of the dense variant for Qwen3-0.6B's shape (16 heads over 8
+KV heads of width 128) on a GB10:
+
+| Keys | Serial kernel | Wide family |
+|---|---|---|
+| 16 | 19.4 µs | 6.1 µs |
+| 128 | 135 µs | 10.8 µs |
+| 512 | 535 µs | 22.6 µs |
+| 2048 | 2.13 ms | 74.5 µs |
+| 6200 | 10.0 ms | 493 µs |
+
+Each variant agrees with the serial kernel it replaces to 2e-5 in its
+kernel test. The sums join in a different order, so a long greedy decode
+can diverge from the serial kernel's tokens at a near tie.
+`launch_attention_gqa_decode_wide` counts the launches of either variant
+(`gqa_wide=` in `--print-timing`), and
+`ANTFLY_CUDA_DISABLE_WIDE_GQA_DECODE=1` restores the serial kernels.
+
+End to end, Qwen3-0.6B (safetensors) greedy decode on a GB10, release
+build, each pair run back to back with and without the off switch, tokens
+per second:
+
+| Tokens | Serial kernel | Wide family |
+|---|---|---|
+| 32 | 102.6–102.9 | 111.9 |
+| 128 | 82.2 | 108.8–109.0 |
+| 256 | 65.2–65.3 | 106.6–107.2 |
+| 512 | 46.3–46.4 | 103.5–103.6 |
+| 1024 | 29.4 | 97.2–97.6 |
+| 2048 | 16.9 | 86.9 |
+
+The generated tokens are identical with and without the family at every
+length. Under graph replay the same model goes from 92.0 to 127.5 tokens per
+second at 128 tokens and from 49.4 to 120.6 at 512. Gemma 4 E2B is unchanged
+(113.6–113.9 at 128 tokens, 112.9–113.1 at 512, same tokens): its layers go
+to the split routes for head widths 256 and 512, and it launches no wide
+kernel.
+
+The decode loop can also replay one persistent graph per step instead of
+launching each kernel
+(`ANTFLY_INFERENCE_CUDA_DECODE_GRAPH_REPLAY=auto|required|off`). Automatic
+mode is on only for the Gemma 4 checkpoints qualified for it. For another
+model it is opt-in, with the cache capacity the graph was captured for set
+by `ANTFLY_INFERENCE_CUDA_CAPTURE_FORCE_KV_CAPACITY`.
 
 ### WebGPU
 
@@ -153,9 +238,33 @@ writes the same cache rows again.
 **Parallel rows.** The serial single-row kernels fix a summation order that
 recorded token histories depend on. A plan frame answers to its own parity
 checks, so it asks for kernels that reduce a row across a SIMD group
-(`setParallelRowKernels`): RMS norm, and the generated
-`quant_metal.dense_gemv` family, which computes four output rows per group
-for f32, f16 and bf16 weights.
+(`setParallelRowKernels`):
+
+- RMS norm;
+- the generated `quant_metal.dense_gemv` family, which computes four output
+  rows per group for f32, f16 and bf16 weights;
+- the generated `quant_metal.row_gemv` family
+  (`tile/families/native/metal_quant_metal_row_gemv.zig`), which computes
+  two output rows per group for Q4_K, Q6_K and Q4_0 weights and for the
+  Q4_K pair that shares one input. `quant_row_gemv_calls` counts its
+  dispatches and `ANTFLY_METAL_DISABLE_QUANT_ROW_GEMV=1` turns it off.
+
+Per token of Qwen3-0.6B's 28 layers, in a microbenchmark of the projections
+alone:
+
+| Weights | Serial kernel | Row family |
+|---|---|---|
+| Q4_K | 1.96–2.01 ms (1.30–1.33 ms for the `v2` variant) | 1.07–1.13 ms |
+| Q4_K pair | 0.59 ms | 0.34 ms |
+| Q6_K | 1.60–1.64 ms | 1.45–1.48 ms |
+| Q4_0 | 1.39 ms | 1.00 ms |
+
+Q8_0 ties its serial kernel and keeps it. So does a Q6_K vocabulary head,
+where the serial kernel is faster, and Q4_0 at Gemma's shapes.
+
+`ANTFLY_METAL_PARALLEL_ROW_KERNELS=1` turns these kernels on for every
+frame. It is a measurement switch for a decoder that has not moved onto
+plan frames: its tokens may differ from the decoder's recorded history.
 
 **Wide decode attention.** The ordered single-query kernel over a paged
 cache walks a head's keys in a loop on each thread. A loop iteration costs
@@ -167,9 +276,20 @@ thread scores its own keys with four-wide loads, the group reduces the
 maximum and the sum, and the keys of a four-wide output block are split
 across the threads that own it. It has 256- and 1024-thread variants, for
 one query row over an F16 cache with a power-of-two head width from 32 to
-512, and up to 4096 keys. Other shapes keep the ordered kernel.
-`attention_decode_wide_calls` in the runtime's memory snapshot counts its
-dispatches.
+512, with or without a sliding window. Other shapes keep the ordered
+kernel. `attention_decode_wide_calls` in the runtime's memory snapshot
+counts its dispatches.
+
+A threadgroup holds one score and one page offset per key, and the device
+allows 32 KB of threadgroup memory. So a cache past 3072 keys takes the
+family's chunked variants, which join chunks of 3072 keys with an online
+softmax: they keep the largest score seen so far, and rescale the running
+value sum and weight total by `exp(previous maximum - new maximum)` before
+adding a chunk. The chunk loop is a compile-time choice. Left in the
+single-chunk kernel it cost a 64-wide head about 1.5 µs per dispatch, which
+is a quarter of the dispatch at 128 keys. The ordered kernels stop at 4096
+keys; past that a shape the wide family does not serve takes the general
+paged kernel.
 
 **Staged readback.** The `toFloat32` that ends a step reads private
 storage, which took a second command buffer, a wait, and an idle device in
@@ -179,6 +299,63 @@ itself copies the tensor into a mapped buffer. `toFloat32` then copies from
 that buffer. The staged copy is used once, only for the same tensor and
 storage, and only if the frame was submitted by the plan and no frame began
 since.
+
+**Decode speed.** Greedy decode of 128 tokens, release builds on an idle
+Apple M4 Max, against llama.cpp (`llama-bench -p 0 -n 128`) on the same
+machine:
+
+| Model | Weights | Decode path | Tokens per second | llama.cpp |
+|---|---|---|---|---|
+| SmolLM2-135M | F16 GGUF | planned steps | 400–416 | 411–423 |
+| SmolLM2-135M | BF16 safetensors | planned steps | 394–410 | — |
+| Qwen3-0.6B | Q4_K_M GGUF | planned steps | 336–338 | 349–356 |
+| Qwen3-0.6B | BF16 safetensors | planned steps | 187–188 | — |
+| Gemma 4 E2B | Q4_0 GGUF | live whole-model executor | 138–140 | 113–119 |
+| Gemma 4 E2B | Q4_0 GGUF | generation pipeline decoder | 130.5 | 113–119 |
+| Gemma 4 E4B | Q4_0 GGUF | live whole-model executor | 77.5–77.9 | — |
+| Gemma 4 E4B | Q4_0 GGUF | generation pipeline decoder | 77.6–77.7 | — |
+
+Without the row family Qwen3-0.6B Q4_K_M decodes at 270–272 tokens per
+second with the same tokens, and through the pipeline's own decode
+(`ANTFLY_GPT_PLAIN_KV=0`) at 13.9.
+
+The `head-norm-rope` rule takes 56 dispatches out of each Qwen3-0.6B step,
+which leaves about 350. Back to back against the build without the rule,
+Q4_K_M decodes at 336–338 tokens per second against 334–337 with the same
+tokens. The kernels it removed were already near the cost floor of a
+dispatch (3 to 6 µs each), so the rule gains little.
+
+What remains to llama.cpp is about 4%, and it is device time. Over a
+127-step decode the GPU reports 366–369 ms of work in 377–382 ms of wall
+time, so the host between frames (the logits readback, sampling, and the
+next token's upload) costs about 3% and a step is 2.9 ms on the device.
+Of that, 0.34 ms is the vocabulary projection (Q6_K, 151,936 rows). The
+rest is spread over the other dispatches at 3 to 14 µs each, with no one
+kernel standing out. A greedy step that chose its token on the device
+would save part of the host share; the planned step does not do that yet.
+
+Longer greedy decodes from the same short prompt, tokens per second
+over the whole decode:
+
+| Tokens decoded | SmolLM2-135M BF16 | Qwen3-0.6B BF16 | Qwen3-0.6B Q4_K_M |
+|---|---|---|---|
+| 600 | 379–380 | — | — |
+| 3000 | 306–307 | 156 | 241–246 |
+| 4300 | 267 | 144 | 215–216 |
+| 6500 | 223 | 129 | 182 |
+
+The last two rows cross the 3072-key chunk boundary. Before the chunked
+variants a cache past 4096 keys fell to the general paged kernel, and
+SmolLM2-135M did not finish 4300 tokens in six minutes.
+
+Gemma 4's two paths emit the same tokens and spend the same GPU time. On
+E2B the pipeline decoder waits on the host about 0.7 ms longer per token; on
+E4B the two are level. The family stays on the executor. Forcing parallel
+rows (`ANTFLY_METAL_PARALLEL_ROW_KERNELS=1`) moves E2B to 142.5–143.2 on the
+executor and 133.2–133.5 through the pipeline decoder with the same tokens
+on this prompt, and leaves E4B where it was. The executor keeps the ordered
+kernels: the family's qualified token histories depend on their summation
+order, and 2.5% on one checkpoint does not pay for requalifying them.
 
 ### Backend traits
 
@@ -333,10 +510,11 @@ normalization. Against the host front end the largest difference is 5e-5.
   context built from the view, with the result left on the device so the
   call joins an open frame. A decode step over the KV that prefill filled
   is then one segment up to its logits readback.
-- **Decode modes.** `ANTFLY_GPT_PLAIN_KV` picks the step: `0` (the
-  pipeline's own decode), `1` and `plan` (dense cache, eager or planned),
-  `paged` and `paged-plan` (views, eager or planned). Unset, a sequence
-  decodes with planned paged steps when all of these hold:
+- **Decode switch.** A planned step is always the paged one: views of the
+  sequence's paged KV, run through a plan. `ANTFLY_GPT_PLAIN_KV=0` keeps
+  the pipeline's own decode, and `1` takes planned steps on a backend whose
+  trait is off. Unset, a sequence decodes with planned steps when all of
+  these hold:
   - the backend's `planned_decode` trait is set (native and Metal);
   - `gpt.plainKvServes` accepts the model: rotary positions, no sliding
     window, no expert routing, and a family whose step has no state besides
@@ -349,7 +527,7 @@ normalization. Against the host front end the largest difference is 5e-5.
 
   A step that fails the last check decodes through the pipeline's own
   attention. A planned step that diverges, or whose frame the backend
-  declines, runs again and writes the same cache rows. Explicit modes apply
+  declines, runs again and writes the same cache rows. The switch applies
   only to models `plainKvServes` accepts, since other attention paths
   ignore the cache.
 - **Greedy TDT.** A blank leaves Parakeet's prediction network unchanged,
@@ -543,6 +721,28 @@ Parakeet on WebGPU, on a warm second request: rtf 0.046 eager and 0.045–0.046
 planned. A first request is faster planned: rtf 0.070–0.083 against
 0.12–0.17.
 
+The decode kernels are tested in the main suite, each against the kernel or
+host result it replaces:
+
+- `--test-filter "wide decode attention"`: the Metal family against the
+  native result over F16 paged caches from 41 to 6200 keys, including 3072
+  and 3073 on either side of the chunk boundary, and (with `-Dcuda=true` on
+  a CUDA host) both variants of the CUDA family against the serial kernels
+  from 1 to 4500 keys, with sliding windows, and 2048 and 2049 keys on
+  either side of the chunk boundary. The dense cases add a cache offset.
+  The paged cases add polar4 and F16 keys, F32 and F16 values, a block
+  table in reverse physical order, a page the table does not map, and
+  positions read from device scalars;
+- `--test-filter "GPT head norm and RoPE"`: the `head-norm-rope` rule
+  against the four ordered entries on a device;
+- `--test-filter "quantized row GEMV"`: the row family against dequantized
+  weights for each format it serves.
+
+Greedy decode on Metal emits the same tokens with and without the row
+family, and the same tokens from the build that looped over chunks in one
+kernel and the build with separate chunked variants, at 128, 3000, 4300 and
+6500 tokens for SmolLM2-135M and Qwen3-0.6B in both of their weight formats.
+
 On host backends the gain is memory:
 
 - Nemotron 3: 15.9 MB of activations fit a 270 KB arena.
@@ -555,7 +755,18 @@ On host backends the gain is memory:
   Metal. Everything else keeps its own decode loop and the regions behind
   it (`regions.replay`, `regions.decoder`):
   - the Gemma family, Qwen 3.5, Qwen3-VL and DeepSeek on Metal, which the
-    live whole-model executor decodes with kernels tuned per family;
+    live whole-model executor decodes with kernels tuned per family. Gemma 4
+    E2B is faster there than through the pipeline's decoder and E4B is level
+    (see Decode speed), so the family stays, and with it the short-prefix
+    attention case for eight heads of width 256 or 512 that only its frames
+    reach. No Qwen 3.5 checkpoint was on a test host, so its
+    move, which needs the state it carries between steps as a tensor op, is
+    not written;
+  - Qwen4 and Inkling 2, which are resident sessions with their own decoders
+    outside `ComputeBackend` (`architectures/qwen4_session.zig`,
+    `architectures/inkling2_session.zig`). Inkling 2 Mini decodes at 39.9
+    tokens per second on a GB10 that a training job was sharing. No Qwen4
+    checkpoint was on a test host;
   - models with expert routing, sliding windows, learned positions, or
     state between steps besides the cache;
   - server requests the scheduler batches across sequences, and any batch
@@ -573,11 +784,15 @@ On host backends the gain is memory:
   `planned_decode` is off for CUDA. Relaunching a decode step needs paged
   attention that takes its scratch from the arena, and the step's position
   and length held in device buffers rather than in call arguments.
-- **Generated cache attention beyond Metal decode.** Metal's single-query
-  step over an F16 paged cache runs the generated `attention.decode_wide`
-  family. Still on each backend's hand-written paged or dense kernels: CPU,
-  CUDA and WGSL; F32 caches; more than one query row; and contexts past
-  4096 keys.
+- **Generated cache attention beyond single-query decode.** A single query
+  row runs a generated family on Metal (`attention.decode_wide`, over an F16
+  paged cache) and on CUDA (`attention.gqa_decode_wide`, over the paged
+  cache and over dense F32 rows). Still on each backend's hand-written
+  kernels: CPU and WGSL; F32 caches on Metal; and more than one query row.
+  Neither of the last two has a planned user: every
+  model's paged cache defaults to F16 (there is no BF16 cache format, and
+  F32 is set only in a test), and a planned step runs one query row. They
+  are worth generating when prefill or batched steps move onto plans.
 - **TDT.** The device prediction network runs as a relaunched step where
   the backend can relaunch. The joint network and the token walk are still
   one readback per window.
