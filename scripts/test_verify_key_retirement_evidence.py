@@ -1048,3 +1048,165 @@ def test_raft_rotation_retention_requires_exact_identity(fmt, fields, change):
     row.update(change)
     with pytest.raises(ValueError):
         evidence.match_local_inventory(raw, {"copies": [row]})
+
+
+@pytest.fixture
+def destroyed_fleet_copies(inventories, tmp_path, capsys):
+    import verify_retained_backup_keys as local
+
+    plan, reports, write, _ = inventories
+    scope = next(item for item in plan["scopes"] if item["id"] == "local")
+    scope["scope"]["directory_envelope_roots"] = []
+    inventory = tmp_path / scope["inventory"]
+    copies = [
+        dict(ref=fmt, format=fmt, path=fmt, disposition="destroyed", sha256=token * 32)
+        for fmt, token in (("afe", "ab"), ("aflite", "cd"))
+    ]
+    inventory.write_text(json.dumps(dict(version=1, copies=copies)))
+    registry = tmp_path / "records" / "destruction.json"
+    registry.parent.mkdir()
+    receipt = registry.with_name("batch-receipt")
+    receipt.write_bytes(b"independently retained confirmation")
+    records = {
+        item["ref"]: dict(
+            format=item["format"],
+            sha256=item["sha256"],
+            receipt=receipt.name,
+            receipt_sha256=hashlib.sha256(receipt.read_bytes()).hexdigest(),
+            confirmed_at="2024-01-01T00:00:00Z",
+        )
+        for item in copies
+    }
+    registry.write_text(json.dumps(records))
+    scope.update(
+        inventory_sha256=hashlib.sha256(inventory.read_bytes()).hexdigest(),
+        destruction_records=str(registry.relative_to(tmp_path)),
+        destruction_records_sha256=hashlib.sha256(registry.read_bytes()).hexdigest(),
+    )
+    assert (
+        local.main(
+            [
+                str(inventory),
+                "--destruction-records",
+                str(registry),
+                "--retiring-key",
+                "old",
+            ]
+        )
+        == 0
+    )
+    reports["local"] = json.loads(capsys.readouterr().out)
+    return scope, reports["local"], write, registry, receipt
+
+
+def test_fleet_authenticates_each_batch_receipt_once(
+    destroyed_fleet_copies, monkeypatch
+):
+    scope, _, write, _, receipt = destroyed_fleet_copies
+    calls = []
+    digest = evidence.destruction_receipt_digest
+
+    def count(path):
+        calls.append(path)
+        return digest(path)
+
+    monkeypatch.setattr(evidence, "destruction_receipt_digest", count)
+    report = evidence.reconcile(write(), lambda: datetime.now(UTC))
+    assert report["status"] == evidence.CLEAR
+    local = next(item for item in report["scopes"] if item["id"] == "local")
+    assert local["destruction_records_sha256"] == scope["destruction_records_sha256"]
+    assert local["verified_destructions"] == 2
+    assert calls == [receipt]
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        "unpinned",
+        "registry",
+        "report_digest",
+        "receipt",
+        "absent",
+        "wrong_copy",
+        "wrong_format",
+        "wrong_confirmed_at",
+        "wrong_path",
+        "wrong_hash",
+        "missing_record",
+    ],
+)
+def test_fleet_rejects_unbound_destruction(destroyed_fleet_copies, change):
+    scope, report, write, registry, receipt = destroyed_fleet_copies
+    if change == "unpinned":
+        del scope["destruction_records"], scope["destruction_records_sha256"]
+    elif change == "registry":
+        registry.write_bytes(registry.read_bytes() + b"\n")
+        report["destruction_records_sha256"] = hashlib.sha256(
+            registry.read_bytes()
+        ).hexdigest()
+    elif change == "report_digest":
+        report["destruction_records_sha256"] = "aa" * 32
+    elif change == "receipt":
+        receipt.write_bytes(b"changed")
+    elif change == "absent":
+        receipt.unlink()
+    else:
+        records = json.loads(registry.read_bytes())
+        if change == "missing_record":
+            del records["aflite"]
+        else:
+            records["aflite"].update(
+                {
+                    "wrong_copy": dict(sha256="ab" * 32),
+                    "wrong_format": dict(format="afe"),
+                    "wrong_confirmed_at": dict(confirmed_at="2024-01-01T00:00:01Z"),
+                    "wrong_path": dict(receipt="not-the-receipt"),
+                    "wrong_hash": dict(receipt_sha256="ab" * 32),
+                }[change]
+            )
+        registry.write_text(json.dumps(records))
+        scope["destruction_records_sha256"] = report["destruction_records_sha256"] = (
+            hashlib.sha256(registry.read_bytes()).hexdigest()
+        )
+    verdict = evidence.reconcile(write(), lambda: datetime.now(UTC))
+    assert verdict["status"] == evidence.UNVERIFIED
+    assert verdict["fleet"]["unverified_scopes"] == ["local"]
+    assert all(key["status"] == evidence.UNVERIFIED for key in verdict["fleet"]["keys"])
+
+
+@pytest.mark.parametrize("source", ["registry", "receipt"])
+def test_fleet_rechecks_destruction_files_after_reconciliation(
+    destroyed_fleet_copies, source, monkeypatch
+):
+    _, _, write, registry, receipt = destroyed_fleet_copies
+    summarize = evidence.fleet_status
+
+    def mutate(*args):
+        verdict = summarize(*args)
+        (registry if source == "registry" else receipt).write_bytes(b"changed")
+        return verdict
+
+    monkeypatch.setattr(evidence, "fleet_status", mutate)
+    with pytest.raises(ValueError, match="retirement evidence changed"):
+        evidence.reconcile(write(), lambda: datetime.now(UTC))
+
+
+@pytest.mark.parametrize(
+    "field, invalid",
+    [
+        ("destruction_records", " "),
+        ("destruction_records_sha256", "cd" * 31),
+        ("destruction_records", None),
+        ("destruction_records_sha256", None),
+    ],
+)
+def test_destruction_registry_requires_path_and_pin(
+    destroyed_fleet_copies, field, invalid
+):
+    scope, _, write, _, _ = destroyed_fleet_copies
+    if invalid is None:
+        del scope[field]
+    else:
+        scope[field] = invalid
+    with pytest.raises(ValueError):
+        evidence.reconcile(write(), lambda: datetime.now(UTC))

@@ -758,6 +758,14 @@ def load_destruction_records(path):
     return records, observed, hashlib.sha256(raw).hexdigest()
 
 
+def destruction_receipt_digest(path):
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
 def verify_destruction(copy, args, source_path, verified_sources):
     record = args.destruction_records.get(copy["ref"])
     if record is None:
@@ -786,11 +794,7 @@ def verify_destruction(copy, args, source_path, verified_sources):
         registry = args.destruction_records_generation
         receipt = registry[0].parent / record["receipt"]
         sources = [registry, (source_path, None), recovery_generation(receipt)]
-        receipt_hash = hashlib.sha256()
-        with receipt.open("rb") as stream:
-            for chunk in iter(lambda: stream.read(1024 * 1024), b""):
-                receipt_hash.update(chunk)
-        if receipt_hash.hexdigest() != record["receipt_sha256"]:
+        if destruction_receipt_digest(receipt) != record["receipt_sha256"]:
             return {
                 "status": "unverified",
                 "reason": "destruction_receipt_digest_mismatch",

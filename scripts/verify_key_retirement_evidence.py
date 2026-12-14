@@ -20,6 +20,9 @@ Version 1 checks each scope's selected keys. Version 2 adds fleet_retiring_keys,
 the exact union of those selections, and checks every listed key against every
 scope. Version 3 additionally requires an inventory path on each scope and
 replays coverage from those independent files before accepting a report.
+For local inventories with destroyed copies, include destruction_records and
+destruction_records_sha256 on the version 3 scope. Preserve each receipt at
+the location specified in the independently pinned destruction registry.
 Use stable, unique key identifiers across the fleet for versions 2 and 3.
 """
 
@@ -57,14 +60,16 @@ from verify_retained_backup_keys import (
     RUN_CIPHERS,
     WAL_CIPHERS,
     current_generations,
+    destruction_receipt_digest,
     directory_artifact_identity,
     index_control_members,
-    reconcile_index_control_members,
     inventory as local_inventory,
+    load_destruction_records,
     managed_table_inventory,
     native_primary_ciphers,
     native_primary_owner_groups,
     physical_wrapper_locations,
+    reconcile_index_control_members,
     recovery_generation,
     unique_fields,
 )
@@ -137,7 +142,26 @@ def read_plan(raw, base):
     if plan["version"] == 3:
         required.add("inventory")
     for entry in plan["scopes"]:
-        if not isinstance(entry, dict) or entry.keys() != required:
+        if not isinstance(entry, dict):
+            raise ValueError("invalid retirement scope")
+        expected = required
+        if (
+            plan["version"] == 3
+            and entry.get("audit") == LOCAL
+            and "destruction_records" in entry
+        ):
+            expected = required | {"destruction_records", "destruction_records_sha256"}
+            records_path = entry["destruction_records"]
+            digest = entry.get("destruction_records_sha256")
+            if (
+                not isinstance(records_path, str)
+                or not records_path.strip()
+                or not isinstance(digest, str)
+                or not re.fullmatch("[0-9a-f]{64}", digest)
+            ):
+                raise ValueError("invalid destruction registry path or digest")
+            entry["destruction_records"] = (base / records_path).absolute()
+        if entry.keys() != expected:
             raise ValueError("invalid retirement scope")
         identity, mode, scope, report_path = (
             entry[field] for field in ("id", "audit", "scope", "report")
@@ -846,6 +870,49 @@ def match_inventory(entry, report, raw):
         raise ValueError("retained resource evidence differs from inventory")
 
 
+def match_destruction_records(entry, report, sources, result):
+    """Replay the trusted receipt chain. The local auditor checks physical absence."""
+    destroyed = [
+        row for row in report["copies"] if row["status"] == "destruction_confirmed"
+    ]
+    if "destruction_records" not in entry:
+        if destroyed:
+            raise ValueError("missing independent destruction registry")
+        return
+    records, registry, digest = load_destruction_records(entry["destruction_records"])
+    if digest != entry["destruction_records_sha256"] or digest != report.get(
+        "destruction_records_sha256"
+    ):
+        raise ValueError("destruction registry digest differs from plan or report")
+    sources.append(registry)
+    receipts = {}
+    for row in destroyed:
+        # local_status validated receipt fields and timestamps. match_local_inventory
+        # bound this row to the expected disposition, format, ref and content digest.
+        record = records.get(row["ref"])
+        if not isinstance(record, dict) or any(
+            record.get(field) != row[reported]
+            for field, reported in (
+                ("format", "format"),
+                ("sha256", "expected_sha256"),
+                ("receipt", "destruction_receipt"),
+                ("receipt_sha256", "destruction_receipt_sha256"),
+                ("confirmed_at", "destruction_confirmed_at"),
+            )
+        ):
+            raise ValueError("destruction record differs from retained copy evidence")
+        # Use only receipt paths from the independently pinned registry. Batch
+        # destruction can legitimately reference one receipt for many copies.
+        path = registry[0].parent / record["receipt"]
+        if path not in receipts:
+            sources.append(recovery_generation(path))
+            receipts[path] = destruction_receipt_digest(path)
+        if receipts[path] != record["receipt_sha256"]:
+            raise ValueError("destruction receipt digest differs from registry")
+    result["destruction_records_sha256"] = digest
+    result["verified_destructions"] = len(destroyed)
+
+
 def reconcile(plan_path, clock):
     plan_source = recovery_generation(plan_path.absolute())
     raw = plan_source[0].read_bytes()
@@ -873,6 +940,8 @@ def reconcile(plan_path, clock):
                     fleet.envelopes = bindings
                 sources.append(inventory)
                 result["inventory_sha256"] = entry["inventory_sha256"]
+                if entry["audit"] == LOCAL:
+                    match_destruction_records(entry, report, sources, result)
             result["status"] = status
             reports[identity] = (entry, report, fleet)
             observed[identity] = sources
@@ -884,11 +953,14 @@ def reconcile(plan_path, clock):
                 continue
         except OSError:
             pass
-        reason = (
-            "evidence report or inventory changed"
-            if len(sources) > 1
-            else "evidence report changed"
-        )
+        if len(sources) > 2:
+            reason = (
+                "evidence report, inventory, destruction registry or receipt changed"
+            )
+        elif len(sources) == 2:
+            reason = "evidence report or inventory changed"
+        else:
+            reason = "evidence report changed"
         results[identity].update(status=UNVERIFIED, reason=reason)
         reports.pop(identity)
 

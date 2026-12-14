@@ -498,6 +498,14 @@ each retained generation separately. Keep the inventories and reports
 stable through reconciliation.
 The verifier checks their file generations again before publishing the result.
 
+For a version 3 local scope with destroyed copies, include
+`destruction_records` relative to the plan and pin the registry digest
+independently in `destruction_records_sha256`. The fleet verifier matches
+each destroyed copy and its confirmation time against the registry, then
+hashes the receipt relative to the registry directory. Keep both files
+stable until verification finishes. The local auditor still checks that
+the copy is physically absent.
+
 Version 2 plans omit the `inventory` path. They retain the fleet key check
 and trust the auditor’s assertion of inventory coverage. Version 1 plans
 check only each scope’s own targets and remain available for cipher-only
