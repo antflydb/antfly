@@ -9716,6 +9716,12 @@ fn saveReusedSplitChild(self: anytype, txn: anytype, node: *types.Node, parent: 
     if (builtin.is_test) std.debug.print("split_cap parent={d:.6} child={d:.6}\n", .{ parent.covering_radius, node.covering_radius });
     try savePackedNodeValue(self, txn, node);
     try saveQuantized(self, txn, node.id, &child, nowNsU64Fixed, elapsedSinceU64Fixed);
+    // The left child reuses its parent's ID. Overwrite any dirty state
+    // staged before the split in the same transaction as the new payload.
+    node.posting_state = parent.posting_state;
+    posting.PostingStore.noteCentroidRefreshed(node);
+    posting.PostingStore.notePayloadRefreshed(node);
+    try posting.PostingStore.saveState(self, txn, node.id, node.posting_state);
     clearDeferredQuantizedNode(self, node.id);
     try self.cacheNode(node);
     try saveNodeSplitRange(self, txn, node, isNotFoundGeneric);
