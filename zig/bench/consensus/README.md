@@ -1250,6 +1250,15 @@ replan after a prefix conflict. All six cold-quorum checks passed. In the
 3.94 s, and its local store reporter logged repeated status-generation
 conflicts. The trial did not establish the cause of that entire delay.
 
+When the local store-status generation changes during collection, the data
+server discards the capture and schedules a fresh report for the next
+control round. The focused runtime test forces this race and verifies that
+metadata receives only the replacement report. In three more alternating
+five-shard pairs, median route-removal-to-safe-termination time was 1.03 s
+with the previous reporter and 1.04 s with the updated reporter. All six
+cold-quorum checks passed. The earlier 13 s post-route stall still needs
+diagnosis.
+
 Use `--cross-shard-voter-replacement` to exercise the same drain on two
 shards. Each public transaction reads versions from both tables and writes a
 unique pair of documents. The fixture requires committed requests during

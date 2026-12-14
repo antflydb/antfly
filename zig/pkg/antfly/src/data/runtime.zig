@@ -32077,6 +32077,14 @@ pub const DataServer = struct {
 
     // Called under the publication lock, including by deterministic failure tests.
     fn handleStoreReportFailure(self: *DataServer, err: anyerror) void {
+        if (err == error.StaleLocalGroupStatusGeneration) {
+            // The local observation was superseded before publication.
+            // Collect the new generation on the next control round without
+            // discarding the acknowledged report base or delaying the retry.
+            self.store_report_update_retry_at_ms = 0;
+            self.markStoreStatusDirtyImmediate();
+            return;
+        }
         const permanent = switch (err) {
             error.ResourceRequestTooLarge, error.CatalogCommandTooLarge, error.InvalidStoreReporterFence, error.InvalidStoreStatusRequest => true,
             else => false,
@@ -48950,11 +48958,11 @@ fn consumerTests() type {
             server.markStoreStatusDirtyImmediate();
             fake.release.store(true, .release);
             server.store_report_worker_future.?.await(server.store_report_worker_lease.?.io());
-            try std.testing.expectError(error.StaleLocalGroupStatusGeneration, server.reportStoreStatus());
+            try std.testing.expectEqual(@as(u16, 0), server.store_report_failure.load(.acquire));
+            try std.testing.expectEqual(@as(u64, 0), server.store_report_update_retry_at_ms);
             try std.testing.expectEqual(@as(usize, 0), fake.writes.load(.acquire));
             try std.testing.expect(server.store_report_collection == null);
             try std.testing.expect(server.store_status_dirty.load(.acquire));
-            server.store_report_update_retry_at_ms = 0;
             try Fake.fullRound(&server);
             try std.testing.expectEqual(@as(usize, 1), fake.writes.load(.acquire));
             try std.testing.expect(!server.store_status_dirty.load(.acquire));
