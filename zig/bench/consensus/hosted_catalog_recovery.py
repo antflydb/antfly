@@ -1620,6 +1620,129 @@ def assert_public_sql_sequence_recovery(cluster, apis):
     assert status != 200 and reply.get("code") == "42P01", (status, reply)
 
 
+def assert_native_temporary_recovery(
+    cluster, processes, apis, start_data, metadata_backend, placement_backend, cli
+):
+    def catalog_voter():
+        return await_raft_metadata_leader(cluster) if metadata_backend == "raft" else 2
+
+    def read_catalog(voter, query):
+        return request(
+            cluster,
+            voter,
+            "POST",
+            "/internal/v1/system-catalog",
+            query,
+            headers={
+                "X-Antfly-Setting-Grant": setting_grant(
+                    cluster.credentials, query, "admin"
+                ),
+                "X-Antfly-Raft-Mutation-Remaining-Ms": "5000",
+                "X-Antfly-Raft-Mutation-Forwards-Remaining": "0",
+                "X-Antfly-Raft-Mutation-Campaign-Allowed": "false",
+            },
+        )
+
+    voter = catalog_voter()
+    status, body = request(
+        cluster, voter, "POST", "/internal/v1/catalog/linearizable-snapshot", {}
+    )
+    assert status == 200, (status, body)
+    incarnation = json.loads(body)["status"]["metadata_incarnation"]
+    for node in apis:
+        proof = json.loads(
+            subprocess.check_output(
+                [
+                    str(cli),
+                    "internal",
+                    "store-root",
+                    "proof",
+                    "--replica-root-dir",
+                    str(cluster.root / f"data-{node}" / "data" / "replicas"),
+                    "--metadata-incarnation",
+                    incarnation,
+                    "--node-id",
+                    str(node),
+                    "--store-id",
+                    str(node),
+                ]
+            )
+        )
+        identity = proof["identity"]
+        identity["root_incarnation"] = int(identity["root_incarnation"])
+        identity["public_key"] = list(bytes.fromhex(identity["public_key"]))
+        proof["signature"] = list(bytes.fromhex(proof["signature"]))
+        catalog_call(cluster, voter, {"store_root_enroll": proof})
+
+    node = 100
+    boot_query = {"sql_relation_boot_read": {"node": node}}
+    lifetimes = {"sql_relation_lifetime_page": {"selection": {"node": node}}}
+
+    def ready_boot(voter, previous=0):
+        deadline = time.monotonic() + 35
+        while True:
+            status, body = read_catalog(voter, boot_query)
+            if status == 200:
+                result = json.loads(body)
+                boot = result.get("record")
+                if (
+                    result["registration_current"]
+                    and boot
+                    and boot["generation"] > previous
+                    and boot["phase"] == "ready"
+                ):
+                    if previous:
+                        status, page = read_catalog(voter, lifetimes)
+                        if status == 200 and not json.loads(page)["entries"]:
+                            return boot
+                    else:
+                        return boot
+            assert time.monotonic() < deadline, (node, previous, status, body)
+            time.sleep(0.25)
+
+    before = ready_boot(voter)
+    endpoint = apis[node] + "/db/v1/sql"
+    status, body = json_request(endpoint + "/connections", "POST", {}, timeout=20)
+    assert status == 200, (status, body)
+    connection = json.loads(body)["connection_id"]
+    statements = (
+        "CREATE TEMP TABLE private_owner(id BIGINT PRIMARY KEY)",
+        "INSERT INTO private_owner VALUES (1)",
+        "SELECT id FROM private_owner",
+    )
+    for statement in statements:
+        deadline = time.monotonic() + 25
+        while True:
+            status, body = json_request(
+                endpoint,
+                "POST",
+                {"statement": statement, "connection_id": connection},
+                timeout=20,
+            )
+            result = json.loads(body)
+            if status == 200:
+                break
+            assert (
+                statement == statements[0]
+                and ddl_not_admitted(status, result)
+                and (time.monotonic() < deadline)
+            ), (statement, status, result)
+            time.sleep(0.25)
+    assert result["rows"] == [["1"]], result
+    status, body = read_catalog(voter, lifetimes)
+    assert status == 200 and len(json.loads(body)["entries"]) == 1, (status, body)
+
+    processes[node].kill()
+    assert processes[node].wait(timeout=15) == -signal.SIGKILL
+    cluster.stop(1)
+    restart_catalog_majority(
+        cluster, placement_backend, metadata_backend=metadata_backend
+    )
+    start_data(node)
+    after = ready_boot(catalog_voter(), before["generation"])
+    assert after["unclean_restart"], after
+
+
 def assert_public_sql_recovery(
     cluster,
     processes,
@@ -1632,8 +1755,19 @@ def assert_public_sql_recovery(
     sql_fk=False,
     sql_fk_partition=False,
     sql_session=False,
+    sql_temp_cli=None,
     sql_validation_cli=None,
 ):
+    if sql_temp_cli:
+        return assert_native_temporary_recovery(
+            cluster,
+            processes,
+            apis,
+            start_data,
+            metadata_backend,
+            placement_backend,
+            sql_temp_cli,
+        )
     scope_retirement = sql_drop in SCOPE_RETIREMENT
     retire_database = sql_drop in DATABASE_RETIREMENT
     force = sql_drop in FORCED_DATABASE_RETIREMENT
@@ -2998,6 +3132,7 @@ def assert_initial_placement(
     sql_fk_partition=False,
     sql_sequence=False,
     sql_session=False,
+    sql_temp_cli=None,
     sql_validation_cli=None,
     mixed_rows=None,
     mixed_profile="custom_schema",
@@ -6680,6 +6815,7 @@ def assert_initial_placement(
                                 sql_fk=sql_fk,
                                 sql_fk_partition=sql_fk_partition,
                                 sql_session=sql_session,
+                                sql_temp_cli=sql_temp_cli,
                             )
                             return intents
                         if worker_probe is not None:
@@ -6883,6 +7019,7 @@ def assert_initial_placement(
                             sql_fk=sql_fk,
                             sql_fk_partition=sql_fk_partition,
                             sql_session=sql_session,
+                            sql_temp_cli=sql_temp_cli,
                             sql_validation_cli=sql_validation_cli,
                         )
                         return intents
@@ -8500,6 +8637,12 @@ if __name__ == "__main__":
         help="Verify a public SQL session retains its table snapshot across a concurrent write and metadata recovery",
     )
     qualification.add_argument(
+        "--sql-temp",
+        type=Path,
+        metavar="ANTFLY_CLI",
+        help="Enroll data roots and verify temporary table retirement after owner and catalog restart",
+    )
+    qualification.add_argument(
         "--sql-schema-validation",
         type=Path,
         metavar="ANTFLY_CLI",
@@ -8612,6 +8755,8 @@ if __name__ == "__main__":
         help="Kill the assigned QuePaxa partition parent voter after its ready receipt",
     )
     args = parser.parse_args()
+    if args.sql_temp:
+        args.sql_session = True
     previous_replacement = (
         args.replacement_previous_metadata_binary,
         args.replacement_previous_data_binary,
@@ -8879,6 +9024,7 @@ if __name__ == "__main__":
                     else bool(args.sql_fk_partition)
                 ),
                 sql_session=args.sql_session,
+                sql_temp_cli=args.sql_temp.resolve() if args.sql_temp else None,
                 mixed_rows=args.mixed_rows,
                 mixed_profile=args.mixed_profile,
                 mixed_row_lifecycle=args.mixed_row_lifecycle,
@@ -8963,6 +9109,12 @@ if __name__ == "__main__":
             or args.sql_schema_validation
         ):
             exercise_raft_definitions(args.binary.resolve(), Path(root) / "raft")
+    if args.sql_temp:
+        print(
+            f"{args.metadata_backend} catalog and data recovered the restarted native owner "
+            "and retired its former temporary table."
+        )
+        raise SystemExit(0)
     if args.sql_session:
         print(
             "A public SQL connection retained its table snapshot across a concurrent "
