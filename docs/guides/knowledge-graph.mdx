@@ -213,7 +213,7 @@ For a graph index named `links` on `tasks` with an `assigned` edge type, send th
 }
 ```
 
-A string target such as `"target": "person/ada"` refers to a key in `tasks` by default. For a string target, you can specify the destination table in `target_table` or `metadata.target_table`. Choose one form per edge. Antfly stores the table in the edge metadata and rejects duplicate routing declarations.
+A string target such as `"target": "person/ada"` refers to a key in `tasks` by default. For a string target, you can specify the destination table in `target_table` or `metadata.target_table`. Choose one form per edge. Edge objects accept only `target`, `target_table`, `edge_id`, `weight`, and `metadata`. Put custom fields inside `metadata`. Antfly stores the table in the edge metadata and rejects duplicate routing declarations.
 
 To find Ada's tasks, query the `links` index on `tasks` with `"direction": "in"` and `"start": {"identities": [{"table": "people", "key": "person/ada"}]}`. This excludes assignments to the same key in `tasks`. If an earlier version ignored a top-level `target_table`, rewrite those edges with the intended destination.
 
@@ -426,3 +426,20 @@ Then prompt it with the outcome, for example "build a knowledge graph of the com
 - The [antfly-docs-knowledge-base example](https://github.com/antflydb/antfly/tree/main/examples/antfly-docs-knowledge-base) builds the same graph over Antfly's own docs, on embedded Antfly Lite or a server.
 - [Tree and Graph Navigation](/docs/guides/graph-navigation) to let the retrieval agent walk this graph when it answers a question.
 - [Artifact-Backed Indexes](/docs/guides/artifact-indexes) for edge metadata, temporal filters, and path queries over the same index.
+
+### Inspect a document's resolved mentions
+
+For a resolver with `resolution_artifact` set to `people_res`, request
+`GET /db/v1/tables/notes/documents/note-1/artifacts/people_res`.
+The `resolution.entities` array contains one record per resolved mention,
+including `local_id`, `decision`, `confidence`, and `doc_ref` with the
+destination table and key. Check the decision before treating a reference
+as an accepted match. The response also reports `resolution.skipped_mentions`.
+With `?detail=raw`, `manifest_json` contains the same resolution as a JSON
+string. Use the configured name directly, without constructing internal
+per-mention keys.
+
+To refresh a range, send `{"limit":10}` to
+`POST /db/v1/tables/notes/artifacts/people_res/reprocess`.
+This refreshes the source artifact, so other consumers of that source can
+also run. Follow the normal reprocess continuation for larger tables.
