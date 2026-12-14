@@ -35,6 +35,7 @@ pub fn configurePlaintextRead(root: *Adapter, statement: local.sql_ast.Statement
     const select = statement.select;
     root.managed_plaintext_projections = select.columns;
     root.managed_group_keys = select.group_by;
+    root.managed_having = select.having;
     root.managed_distinct_keys = select.distinct;
     root.managed_plaintext_order = select.order_by;
     root.managed_plaintext_predicate = select.predicate;
@@ -44,7 +45,7 @@ pub fn configurePlaintextRead(root: *Adapter, statement: local.sql_ast.Statement
 /// identically on the buffered path so the retained authority includes
 /// hidden partition keys as well as columns returned to the client.
 pub fn configureMaterializedRead(root: *Adapter, statement: local.sql_ast.Statement) void {
-    if (statement == .select and (statement.select.count_all or statement.select.distinct != null or statement.select.group_by.len != 0 or hasAggregate(statement.select.columns))) {
+    if (statement == .select and (statement.select.count_all or statement.select.having != null or statement.select.distinct != null or statement.select.group_by.len != 0 or hasAggregate(statement.select.columns))) {
         configurePlaintextRead(root, statement);
     } else {
         _ = configureJoinedRead(root, statement);
@@ -62,19 +63,58 @@ fn directKeys(keys: []const *const local.sql_ast.Scalar) bool {
     return true;
 }
 
-// Admit only built-in aggregates with no hidden filter, ordering, window
-// or subquery inputs. Their argument is resolved against the input schema.
-fn directAggregate(node: *const local.sql_ast.Scalar) bool {
-    if (node.* != .call) return false;
-    const call = node.call;
-    if (call.operator or call.aggregate != null or call.filter != null or call.window != null or
-        call.subquery != null or call.within_group != null) return false;
-    if (call.star) return !call.distinct and call.args.len == 0 and std.mem.eql(u8, call.name, "count");
-    if (call.args.len != 1 or call.args[0].* != .column) return false;
-    for ([_][]const u8{ "count", "sum", "min", "max", "avg" }) |name| {
-        if (std.mem.eql(u8, call.name, name)) return true;
+// Use the same bounded walk at admission and when collecting private
+// inputs. An aggregate FILTER sees the input row, never another aggregate.
+const AggregateInputs = struct {
+    root: *const Adapter,
+    target: domain.Target,
+    names: []const []const u8,
+    selected: *PrivateColumns,
+
+    fn visit(inputs: ?AggregateInputs, node: *const local.sql_ast.Scalar, allow_aggregate: bool, depth: usize) error{Forbidden}!void {
+        if (depth == 0) return error.Forbidden;
+        switch (node.*) {
+            .literal => {},
+            .column => |field| if (inputs) |binding| {
+                try selectInputKey(binding.root, binding.target, binding.names, field, binding.selected);
+            },
+            .binary => |pair| switch (pair.op) {
+                .eq, .neq, .lt, .lte, .gt, .gte, .@"and", .@"or", .is_distinct, .is_not_distinct => {
+                    try visit(inputs, pair.left, allow_aggregate, depth - 1);
+                    try visit(inputs, pair.right, allow_aggregate, depth - 1);
+                },
+                else => return error.Forbidden,
+            },
+            .unary => |term| switch (term.op) {
+                .not, .is_null, .is_not_null => try visit(inputs, term.operand, allow_aggregate, depth - 1),
+                else => return error.Forbidden,
+            },
+            .call => |call| {
+                if (!allow_aggregate or call.operator or call.aggregate != null or call.window != null or
+                    call.subquery != null or call.within_group != null) return error.Forbidden;
+                if (call.star) {
+                    if (call.distinct or call.args.len != 0 or !std.mem.eql(u8, call.name, "count")) return error.Forbidden;
+                } else {
+                    if (call.args.len != 1 or call.args[0].* != .column) return error.Forbidden;
+                    for ([_][]const u8{ "count", "sum", "min", "max", "avg" }) |name| {
+                        if (std.mem.eql(u8, call.name, name)) break;
+                    } else return error.Forbidden;
+                    try visit(inputs, call.args[0], false, depth - 1);
+                }
+                if (call.filter) |filter| try visit(inputs, filter, false, depth - 1);
+            },
+            else => return error.Forbidden,
+        }
     }
-    return false;
+};
+
+fn directHaving(having: ?*const local.sql_ast.Scalar) bool {
+    if (having) |expr| AggregateInputs.visit(null, expr, true, 32) catch return false;
+    return true;
+}
+
+fn directAggregate(node: *const local.sql_ast.Scalar) bool {
+    return node.* == .call and directHaving(node);
 }
 
 fn hasAggregate(columns: []const local.sql_ast.Projection) bool {
@@ -89,7 +129,7 @@ fn hasAggregate(columns: []const local.sql_ast.Projection) bool {
 pub fn requiresInMemoryRead(root: *const Adapter) bool {
     return root.managed_plaintext_projections.len != 0 and root.managed_join == null and
         root.managed_plaintext_order.len == 0 and root.managed_distinct_keys == null and
-        root.managed_group_keys.len == 0 and !hasAggregate(root.managed_plaintext_projections);
+        root.managed_having == null and root.managed_group_keys.len == 0 and !hasAggregate(root.managed_plaintext_projections);
 }
 
 fn directOrder(orders: []const local.sql_ast.Order) bool {
@@ -105,7 +145,7 @@ pub fn configureJoinedRead(root: *Adapter, statement: local.sql_ast.Statement) b
     const source = select.source orelse return false;
     if (source.* != .join or select.ctes.len != 0 or !directKeys(select.distinct orelse &.{}) or
         select.set_operation != null or select.values_arms.len != 0 or select.windows.len != 0 or
-        !directKeys(select.group_by) or select.having != null or !directOrder(select.order_by) or
+        !directKeys(select.group_by) or !directHaving(select.having) or !directOrder(select.order_by) or
         select.locking != null or (select.columns.len == 0 and !select.count_all) or !directJoin(source, 32)) return false;
     if (select.predicate) |predicate| if (!isManagedScalarFilter(predicate, 32)) return false;
     for (select.columns) |column| {
@@ -121,6 +161,7 @@ pub fn configureJoinedRead(root: *Adapter, statement: local.sql_ast.Statement) b
     }
     root.managed_join = source;
     root.managed_group_keys = select.group_by;
+    root.managed_having = select.having;
     root.managed_distinct_keys = select.distinct;
     root.managed_plaintext_order = select.order_by;
     root.managed_plaintext_projections = select.columns;
@@ -250,7 +291,7 @@ fn directRead(statement: local.sql_ast.Statement) bool {
     const select = statement.select;
     if (select.table == null or select.source != null or select.ctes.len != 0 or !directKeys(select.distinct orelse &.{}) or
         select.set_operation != null or select.values_arms.len != 0 or select.windows.len != 0 or
-        (!select.count_all and select.columns.len == 0) or !directKeys(select.group_by) or select.having != null or !directOrder(select.order_by) or
+        (!select.count_all and select.columns.len == 0) or !directKeys(select.group_by) or !directHaving(select.having) or !directOrder(select.order_by) or
         select.locking != null) return false;
     if (select.predicate) |predicate| if (!isManagedScalarFilter(predicate, 32)) return false;
     for (select.columns) |column| {
@@ -596,13 +637,15 @@ pub fn bind(root: *Adapter, a: A, target: domain.Target, table: domain.ResolvedT
             return error.InvalidSqlBackendResponse;
     }
     var selected: PrivateColumns = .empty;
+    const inputs: AggregateInputs = .{ .root = root, .target = target, .names = protected_names, .selected = &selected };
+    if (action == .read) if (root.managed_having) |having| try AggregateInputs.visit(inputs, having, true, 32);
     if (action == .read) if (root.managed_plaintext_predicate) |predicate|
         try selectFilterKeys(root, target, predicate, protected_names, &selected);
     if (action == .read) if (root.managed_join) |source| try selectJoinKeys(source, target, protected_names, &selected);
     if (action == .read) for (root.managed_plaintext_projections) |projection| {
         if (projection.expression) |expr| {
-            if (!directAggregate(expr)) return error.Forbidden;
-            if (!expr.call.star) try selectInputKey(root, target, protected_names, expr.call.args[0].column, &selected);
+            if (expr.* != .call) return error.Forbidden;
+            try AggregateInputs.visit(inputs, expr, true, 32);
             continue;
         }
         if (root.managed_join) |source| if (!projectsFrom(source, target, projection.field)) continue;

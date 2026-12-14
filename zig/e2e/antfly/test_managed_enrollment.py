@@ -5481,6 +5481,31 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
                 ).fetchall()
             )
 
+        def aggregate_filter():
+            return reads.execute(
+                "SELECT count(*) FILTER (WHERE notes = %s), "
+                "sum(visits) FILTER (WHERE notes = %s AND visits > 20) "
+                "FROM range_labels WHERE visits > 0",
+                (label_marker, label_marker),
+                prepare=True,
+            ).fetchone()
+
+        def hidden_having():
+            return reads.execute(
+                "SELECT visits FROM range_labels WHERE visits > 0 "
+                "GROUP BY visits HAVING count(notes) > 0 ORDER BY visits",
+                prepare=True,
+            ).fetchall()
+
+        def joined_having():
+            return reads.execute(
+                "SELECT r._id "
+                + joined
+                + " GROUP BY r._id HAVING count(*) FILTER (WHERE l.notes = %s) > 0",
+                (label_marker,),
+                prepare=True,
+            ).fetchall()
+
         def distinct_count():
             return reads.execute(
                 "SELECT count(DISTINCT notes) FROM range_labels WHERE visits > 0",
@@ -5506,6 +5531,9 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
             ).fetchall() == [(42,)]
             assert grouped_visits() == [(1, 9), (1, 15), (2, 55)]
             assert grouped_join() == [(1, 13), (1, 15)]
+            assert aggregate_filter() == (2, 42)
+            assert hidden_having() == [(9,), (13,), (15,), (42,)]
+            assert joined_having() == [("0-lower",)]
             assert distinct_count() == (3,)
             assert distinct_joined() == [("0-lower",), ("z-upper",)]
 
@@ -5554,6 +5582,9 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
             filtered_join,
             grouped_visits,
             grouped_join,
+            aggregate_filter,
+            hidden_having,
+            joined_having,
             distinct_count,
             ambiguous_key,
         ):
@@ -5611,6 +5642,9 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
             filtered_join,
             grouped_visits,
             grouped_join,
+            aggregate_filter,
+            hidden_having,
+            joined_having,
             distinct_count,
             ambiguous_key,
         ):

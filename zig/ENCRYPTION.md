@@ -3884,8 +3884,19 @@ single column of a supported SQL type. A protected grouping key or
 aggregate argument requires its own decrypt grant even when the result
 contains only counts. Group keys resolve input names before output
 aliases. Buffered results recheck those grants before delivery.
-`HAVING`, aggregate filters and user-defined aggregates are outside
-this managed plaintext path.
+`HAVING` and aggregate `FILTER (WHERE ...)` can use direct columns,
+literals, comparisons, Boolean combinations and null checks. `HAVING`
+can also use the supported aggregates. Every protected input requires
+its own decrypt grant even if the client sees only public IDs or a
+count. Nested aggregates, user-defined functions and subqueries in
+these predicates are outside this managed plaintext path.
+
+On encrypted APFS, stripped Debug CLI `19a81594fd7e` passed the clustered
+range test with prepared filtered counts and sums, a hidden protected
+argument in `HAVING`, and a join with a filtered count in `HAVING`.
+Each statement failed before the grant and after revocation. The same
+statements returned the expected rows with the grant, including after
+data leader replacement and regrant.
 
 Stripped Debug CLI `e9889d44f781` passed the encrypted APFS cluster
 test with 256 distinct 60 KiB protected grouping keys. It returned
