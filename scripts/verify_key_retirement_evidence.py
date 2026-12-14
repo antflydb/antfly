@@ -414,14 +414,16 @@ def retained_bindings(entry, report, scan):
     local = entry["audit"] == LOCAL
     for copy in report["copies"]:
         fmt = copy.get("format", "afe")
-        if fmt not in ("afe", "managed_afe", NATIVE_PRIMARY_AFE_FORMAT):
+        if fmt not in ("afe", "aflite", "managed_afe", NATIVE_PRIMARY_AFE_FORMAT):
             continue
         if local and copy["status"] == "destruction_confirmed":
             continue
         # S3's storage key, recovery profiles and table enumeration order
         # may differ across copies. Inner keys and their roles cannot.
         inner = ()
-        if fmt == "managed_afe":
+        if fmt == "aflite":
+            inner = (copy["object_id"],)
+        elif fmt == "managed_afe":
             tables = copy["tables" if local else "managed_tables"]
             inner = (
                 sorted(copy.get("ordinary_tables", [])),
@@ -814,6 +816,10 @@ def match_local_inventory(raw, report, directory_paths=None):
         if destroyed:
             continue
         match_local_artifact(item, row)
+        if item["format"] == "aflite" and not re.fullmatch(
+            "[0-9a-f]{32}", row["object_id"]
+        ):
+            raise ValueError("invalid Lite file identity")
         if directory_paths is not None and item["format"] == "directory_key":
             directory_paths[item["ref"]] = item["path"]
         if item["format"] == "directory_index_control" or "control_ref" in item:

@@ -1477,3 +1477,35 @@ def test_same_scope_native_archive_requires_consistent_group_keys(
     result = evidence.reconcile(write(), lambda: now)
     assert result["status"] == evidence.UNVERIFIED
     assert result["fleet"]["unverified_scopes"] == ["local"]
+
+
+@pytest.mark.parametrize("field", ["wrapping_key_id", "object_id"])
+def test_same_lite_file_requires_one_key_and_identity(inventories, tmp_path, field):
+    plan, reports, write, now = inventories
+    scope = next(s for s in plan["scopes"] if s["id"] == "local")
+    inventory = tmp_path / scope["inventory"]
+    document = json.loads(inventory.read_bytes())
+    for ref in ("live", "retained"):
+        document["copies"].append(
+            dict(ref=ref, format="aflite", path=ref + ".aflite", sha256="65" * 32)
+        )
+        reports["local"]["copies"].append(
+            dict(
+                ref=ref,
+                format="aflite",
+                expected_sha256="65" * 32,
+                status="verified_other_key",
+                wrapping_key_id="active",
+                object_id="ab" * 16,
+            )
+        )
+    inventory.write_text(json.dumps(document))
+    scope["inventory_sha256"] = reports["local"]["inventory_sha256"] = hashlib.sha256(
+        inventory.read_bytes()
+    ).hexdigest()
+    assert evidence.reconcile(write(), lambda: now)["status"] == evidence.CLEAR
+    mirror = reports["local"]["copies"][-1]
+    mirror[field] = "cd" * 16 if field == "object_id" else "different"
+    result = evidence.reconcile(write(), lambda: now)
+    assert result["status"] == evidence.UNVERIFIED
+    assert result["fleet"]["unverified_scopes"] == ["local"]

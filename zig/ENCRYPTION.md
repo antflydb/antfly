@@ -7225,7 +7225,8 @@ the audit window. An omitted copy fails reconciliation even when the report
 repeats the expected digest. For byte-identical local and S3 archives,
 the format, outer wrapping key and managed table key assignments must
 agree. Local native primary archives must also agree on each group's
-wrapping key. Conflicting evidence blocks clearance across the fleet
+wrapping key. Identical retained Lite files must report the same file
+ID and wrapping key. Conflicting evidence blocks clearance across the fleet
 while preserving reported dependencies. S3 storage keys can differ
 between copies. Version 2 checks fleet keys but relies on
 the auditor for inventory coverage. Version 4 additionally checks an
