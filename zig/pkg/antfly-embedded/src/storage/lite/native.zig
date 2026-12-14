@@ -20186,13 +20186,18 @@ pub const NativeFile = struct {
         errdefer deleteFilePath(io, tmp_path) catch {};
 
         const copied = raw_copy: {
-            const clone = if (allow_clone) try self.cloneQueryImage(io, tmp_path) else null;
+            // Cloning operates on the whole descriptor. A newer writer tail may
+            // already exceed the admission budget even when this pin fits.
+            const clone = if (allow_clone and source_size <= limit) try self.cloneQueryImage(io, tmp_path) else null;
             var out_file = clone orelse try createSnapshotFile(io, tmp_path);
             defer out_file.close(io);
+            if (cancel) |token| try token.check();
+            if (clone != null) try out_file.setLength(io, snapshot_size);
 
-            const chunk_size: usize = 1024 * 1024;
-            const buffer_len: usize = @intCast(@min(@as(u64, chunk_size), snapshot_size));
-            const buffer = try self.allocator.alloc(u8, @max(buffer_len, 1));
+            // Clones only need scratch for the verified redo stream and the
+            // zero-fill fallback on filesystems without hole punching.
+            const chunk_size: usize = if (clone == null) 1024 * 1024 else if (self.redo != null) 64 * 1024 else 0;
+            const buffer = try self.allocator.alloc(u8, @intCast(@min(chunk_size, snapshot_size)));
             defer self.allocator.free(buffer);
 
             var slot_sequence = checkpoint.commit_sequence;
@@ -20293,7 +20298,8 @@ pub const NativeFile = struct {
             destination.header.checkpoints = .{ snapshot_checkpoint, .{ .page_count = 0 } };
             destination.header.active_checkpoint = 0;
             if (exported_frontier) |cut| try destination.sealSnapshotRedo(cut);
-            try out_file.setLength(io, snapshot_size);
+            if (clone == null) try out_file.setLength(io, snapshot_size);
+            if (cancel) |token| try token.check();
             try out_file.sync(io);
             break :raw_copy true;
         };
@@ -20302,10 +20308,8 @@ pub const NativeFile = struct {
             return self.copyMaterializedSnapshot(dest_path, self.redo.?.syncedSequence(), source_size, limit, cancel);
         }
 
-        renameFilePath(io, tmp_path, dest_path) catch |err| {
-            deleteFilePath(io, tmp_path) catch {};
-            return err;
-        };
+        if (cancel) |token| try token.check();
+        try renameFilePath(io, tmp_path, dest_path);
         try fs_paths.syncDirPortable(
             io,
             std.fs.path.dirname(dest_path) orelse ".",
@@ -29343,6 +29347,52 @@ test "lite native free map does not reuse pages while reader pins older checkpoi
 
     const report = try writer.check();
     try std.testing.expect(report.valid);
+}
+
+test "lite query snapshot cancels staged output and bounds a newer writer tail" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const source = try testPath(a, tmp, "source.aflite");
+    defer a.free(source);
+    const dest = try testPath(a, tmp, "query.aflite");
+    defer a.free(dest);
+    const staging = try std.fmt.allocPrint(a, "{s}.tmp-aflite-snapshot", .{dest});
+    defer a.free(staging);
+    var writer = try NativeFile.createWithIo(a, io, source, .{});
+    defer writer.close();
+    try writer.putDocument("key", "pinned");
+    var reader = try NativeFile.openWithIo(a, io, source, .{ .read_only = true });
+    defer reader.close();
+    const size = (try reader.file.stat(io)).size;
+    const Probe = struct {
+        path: []const u8,
+        fn check(raw: *const anyopaque) !void {
+            const probe: *const @This() = @ptrCast(@alignCast(raw));
+            std.Io.Dir.cwd().access(std.testing.io, probe.path, .{}) catch |err| switch (err) {
+                error.FileNotFound => return,
+                else => return err,
+            };
+            return error.DeadlineExceeded;
+        }
+    };
+    const probe: Probe = .{ .path = staging };
+    const token: maintenance.CancelToken = .{ .parent = .{ .ptr = &probe, .check_fn = Probe.check } };
+    try std.testing.expectError(error.DeadlineExceeded, reader.copyQuerySnapshot(dest, false, size, &token));
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, staging, .{}));
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, dest, .{}));
+
+    try writer.putDocument("key", &@as([16384]u8, @splat('x')));
+    try std.testing.expect((try writer.file.stat(io)).size > size);
+    const report = try reader.copyQuerySnapshot(dest, false, size, &.{});
+    try std.testing.expect(report.tail_bytes > 0);
+    try std.testing.expectEqual(report.snapshot_size, (try std.Io.Dir.cwd().statFile(io, dest, .{})).size);
+    var reopened = try NativeFile.openWithIo(a, io, dest, .{ .read_only = true });
+    defer reopened.close();
+    const value = (try reopened.getDocumentAlloc(a, "key")).?;
+    defer a.free(value);
+    try std.testing.expectEqualStrings("pinned", value);
 }
 
 test "lite native stable snapshot preserves pinned reader checkpoint while writer advances" {
@@ -43177,6 +43227,14 @@ test "lite redo segment rotation switches extents and recovers the selected exte
 }
 
 test "lite redo pinned snapshot excludes commits in a newer extent" {
+    try exercisePinnedSnapshot(false);
+}
+
+test "lite query snapshot excludes later redo extents and handles recycled logs" {
+    try exercisePinnedSnapshot(true);
+}
+
+fn exercisePinnedSnapshot(query: bool) !void {
     const a = std.testing.allocator;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
@@ -43199,7 +43257,7 @@ test "lite redo pinned snapshot excludes commits in a newer extent" {
     try writer.putDocument("after", "excluded");
     try writer.commitTransaction();
     const sequence = reader.committedSequence();
-    _ = try reader.copyStableSnapshotToPath(backup, false);
+    _ = if (query) try reader.copyQuerySnapshot(backup, false, std.math.maxInt(u64), &.{}) else try reader.copyStableSnapshotToPath(backup, false);
     {
         var reopened = try NativeFile.openWithIo(a, io, backup, .{ .read_only = true });
         defer reopened.close();
@@ -43212,7 +43270,7 @@ test "lite redo pinned snapshot excludes commits in a newer extent" {
     try writer.beginTransaction();
     try writer.putDocument("new-extent", "excluded");
     try writer.commitTransaction();
-    _ = try reader.copyStableSnapshotToPath(backup, true);
+    _ = if (query) try reader.copyQuerySnapshot(backup, true, std.math.maxInt(u64), &.{}) else try reader.copyStableSnapshotToPath(backup, true);
 
     var reopened = try NativeFile.openWithIo(a, io, backup, .{ .read_only = true });
     defer reopened.close();
