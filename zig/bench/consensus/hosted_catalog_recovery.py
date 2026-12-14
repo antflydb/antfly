@@ -141,8 +141,10 @@ def quepaxa_applied_index(checkpoint, *, allow_pending=False):
     assert (len(encoded), encoded[:4]) in (
         (92, b"QPC2"),
         (92, b"QPC4"),
+        (92, b"QPC6"),
         (132, b"QPC3"),
         (132, b"QPC5"),
+        (132, b"QPC7"),
     ), checkpoint
     return int.from_bytes(encoded[20:28], "little")
 
@@ -273,6 +275,17 @@ def snapshot_receipt_bytes(path):
     original = int.from_bytes(header[24:32], "big") * 256
     assert original > 64 * 1024 and 0 < packed < original, (path, packed, original)
     return packed, original
+
+
+def selected_checkpoint_dir(root):
+    selector = root / "quepaxa-voter-wal.v1"
+    if not selector.exists():
+        return root
+    selection = selector.read_bytes()
+    if selection[:4] == b"QWG1":
+        return root
+    assert selection[:4] in (b"QWG2", b"QWG3"), selection
+    return root / f"quepaxa-wal-{selection[4:20].hex()}"
 
 
 def exercise_public_cutover_traffic(
@@ -4189,9 +4202,16 @@ def assert_initial_placement(
             )
             journal_dir = selector.parent if generation[:4] == b"QWG1" else snapshot_dir
             cursor_path = journal_dir / "quepaxa-applied.v1"
-            assert cursor_path.read_bytes()[:4] in (b"QPC4", b"QPC5"), cursor_path
+            assert cursor_path.read_bytes()[:4] in (b"QPC6", b"QPC7"), cursor_path
+            archive_cut = int.from_bytes(generation[60:68], "little")
             journal_bytes = (journal_dir / "quepaxa-results.v2").stat().st_size
-            assert journal_bytes == quepaxa_applied_index(cursor_path) * 128
+            assert (
+                journal_bytes
+                == (quepaxa_applied_index(cursor_path) - archive_cut) * 128
+            )
+            archive_bytes = (journal_dir / "quepaxa-results-prefix.v1").stat().st_size
+            assert archive_bytes == 100 + archive_cut * 84
+            assert not (selector.parent / "quepaxa-results.v2").exists()
             print(
                 json.dumps(
                     {
@@ -4199,6 +4219,7 @@ def assert_initial_placement(
                         "receipt_bytes": receipt_bytes,
                         "legacy_receipt_bytes": original_bytes,
                         "local_journal_bytes": journal_bytes,
+                        "local_archive_bytes": archive_bytes,
                     }
                 ),
                 flush=True,
@@ -4308,13 +4329,15 @@ def assert_initial_placement(
             return json.loads(body)
 
         def assert_compacted_checkpoint(voter):
-            (checkpoint,) = (
+            (replica,) = (
                 path
-                for path in (cluster.root / f"data-{voter}").rglob("quepaxa-applied.v1")
-                if f"group-{group}" in path.parts
-                and path.parent.name.endswith("-quepaxa-epoch-2")
+                for path in (cluster.root / f"data-{voter}").rglob("*-quepaxa-epoch-2")
+                if f"group-{group}" in path.parts and path.is_dir()
             )
-            assert checkpoint.read_bytes()[:4] in (b"QPC3", b"QPC5"), checkpoint
+            checkpoint = selected_checkpoint_dir(replica) / "quepaxa-applied.v1"
+            assert checkpoint.read_bytes()[:4] in (b"QPC3", b"QPC5", b"QPC7"), (
+                checkpoint
+            )
             resident = checkpoint.parent / "quepaxa-compaction-snapshot.v1"
             assert resident.is_file(), resident
             wal_root = checkpoint.parent / "wal"
@@ -5463,11 +5486,11 @@ def assert_initial_placement(
         def epoch_checkpoint(voter):
             root = cluster.root / f"data-{voter}"
             paths = [
-                path
-                for path in root.rglob("quepaxa-applied.v1")
-                if f"group-{group}" in path.parts
-                and path.parent.name.endswith("-quepaxa-epoch-2")
+                selected_checkpoint_dir(path) / "quepaxa-applied.v1"
+                for path in root.rglob("*-quepaxa-epoch-2")
+                if f"group-{group}" in path.parts and path.is_dir()
             ]
+            paths = [path for path in paths if path.exists()]
             assert len(paths) <= 1, paths
             return paths[0] if paths else None
 
@@ -5638,14 +5661,14 @@ def assert_initial_placement(
                         package = path.parent / "quepaxa-handoff-archive.v1"
                         with package.open("rb") as image:
                             assert image.read(8) == b"AFQASNP3", package
-                        (checkpoint,) = (
-                            cursor
-                            for cursor in retired_root.rglob("quepaxa-applied.v1")
-                            if f"group-{group}" in cursor.parts
-                            and cursor.parent.name.endswith("-quepaxa-epoch-2")
+                        (replica,) = (
+                            root
+                            for root in retired_root.rglob("*-quepaxa-epoch-2")
+                            if f"group-{group}" in root.parts and root.is_dir()
                         )
-                        if not (checkpoint.parent / "wal").exists() and not list(
-                            checkpoint.parent.glob("quepaxa-retired-wal-*")
+                        active = selected_checkpoint_dir(replica)
+                        if not (active / "wal").exists() and not list(
+                            active.glob("quepaxa-retired-wal-*")
                         ):
                             break
                     time.sleep(0.2)
@@ -5846,16 +5869,17 @@ def assert_initial_placement(
 
         def applied_index(voter):
             if quepaxa_data:
-                checkpoint = (
+                replica = (
                     cluster.root
                     / f"data-{voter}"
                     / "data"
                     / "replicas"
                     / f"group-{group}"
                     / f"node-{voter}"
-                    / "quepaxa-applied.v1"
                 )
-                return quepaxa_applied_index(checkpoint)
+                return quepaxa_applied_index(
+                    selected_checkpoint_dir(replica) / "quepaxa-applied.v1"
+                )
             status, body = request(cluster, node, "POST", admin_route, {})
             if status == 503:
                 return 0
@@ -5963,7 +5987,7 @@ def assert_initial_placement(
             replica_root = cluster.root / f"data-{lagging}" / "data" / "replicas"
             replica = replica_root / f"group-{group}" / f"node-{lagging}"
             assert (replica_root / f"quepaxa-data-admitted-{group}").is_file()
-            assert (replica / "quepaxa-applied.v1").is_file()
+            assert (selected_checkpoint_dir(replica) / "quepaxa-applied.v1").is_file()
             parked = cluster.root / f"parked-voter-{lagging}"
             replica.rename(parked)
             offset = logs[lagging].stat().st_size

@@ -102,19 +102,29 @@ pub const Results = struct {
     application: u64,
     base_index: u64 = 0,
     format: JournalFormat = .legacy,
+    archive: ?Archive = null,
 
     pub fn filenameFor(format: JournalFormat) []const u8 {
         return if (format == .compact) compact_filename else filename;
     }
 
+    pub fn tailBase(self: Results) u64 {
+        return if (self.archive) |archive| archive.index else self.base_index;
+    }
+
+    pub fn close(self: Results) void {
+        if (self.archive) |archive| archive.file.close(self.io);
+        self.file.close(self.io);
+    }
+
     fn offset(self: Results, index: u64) !u64 {
-        if (index <= self.base_index) return error.InvalidApplicationResult;
-        return std.math.mul(u64, index - self.base_index - 1, self.format.size());
+        if (index <= self.tailBase()) return error.InvalidApplicationResult;
+        return std.math.mul(u64, index - self.tailBase() - 1, self.format.size());
     }
 
     fn endOffset(self: Results, index: u64) !u64 {
-        if (index < self.base_index) return error.InvalidApplicationResult;
-        return std.math.mul(u64, index - self.base_index, self.format.size());
+        if (index < self.tailBase()) return error.InvalidApplicationResult;
+        return std.math.mul(u64, index - self.tailBase(), self.format.size());
     }
 
     pub fn recover(self: Results, log: anytype, index: u64, hash: [32]u8) !bool {
@@ -156,6 +166,10 @@ pub const Results = struct {
     }
 
     fn read(self: Results, index: u64, frame: *Frame) !void {
+        if (self.archive) |archive| if (index <= archive.index) {
+            frame.* = try archive.read(self.io, self.group, self.application, self.base_index, index, self.observer.compact_tags);
+            return;
+        };
         if (!try self.readAt(try self.offset(index), frame) or !self.matches(index, frame)) return error.InvalidApplicationResult;
     }
 
@@ -186,7 +200,7 @@ pub const Results = struct {
         errdefer a.free(bytes);
         var buffer: [64 * 1024]u8 = undefined;
         var file_reader = self.file.reader(self.io, &buffer);
-        var reader: JournalReader = .{ .reader = &file_reader.interface, .format = self.format, .tags = self.observer.compact_tags };
+        var reader = self.journalReader(&file_reader.interface);
         var remaining = bytes;
         while (remaining.len != 0) : (remaining = remaining[@sizeOf(Frame)..]) {
             remaining[0..@sizeOf(Frame)].* = reader.take() catch |err| return journalReadError(file_reader, err);
@@ -213,13 +227,26 @@ pub const Results = struct {
         digest: [32]u8,
         format: JournalFormat = .legacy,
         tags: ?TagCodec = null,
+        archive: ?Archive = null,
+        base: u64 = 0,
+        group: u64 = 0,
+        application: u64 = 0,
 
         pub fn writePackedTo(self: SnapshotPrefix, writer: *std.Io.Writer) !void {
             var buffer: [64 * 1024]u8 = undefined;
             var hash = std.crypto.hash.Blake3.init(.{});
             var file_reader = self.file.reader(self.io, &buffer);
-            var reader: JournalReader = .{ .reader = &file_reader.interface, .format = self.format, .tags = self.tags };
-            var remaining = self.len / self.format.size();
+            var reader: JournalReader = .{
+                .reader = &file_reader.interface,
+                .format = self.format,
+                .tags = self.tags,
+                .archive = self.archive,
+                .group = self.group,
+                .application = self.application,
+                .base = self.base,
+                .io = self.io,
+            };
+            var remaining = self.len / self.format.size() + if (self.archive) |archive| archive.index - self.base else 0;
             while (remaining != 0) : (remaining -= 1) {
                 const frame = reader.take() catch |err| return journalReadError(file_reader, err);
                 hash.update(&frame);
@@ -249,9 +276,11 @@ pub const Results = struct {
         rejection: *const fn ([]const u8) anyerror,
         format: JournalFormat = .legacy,
         tags: ?TagCodec = null,
+        archive: ?Archive = null,
 
         pub fn deinit(self: PinnedPrefix) void {
             self.proof.deinit(self.alloc);
+            if (self.archive) |archive| archive.file.close(self.io);
             self.file.close(self.io);
         }
 
@@ -261,7 +290,16 @@ pub const Results = struct {
         pub fn validate(self: PinnedPrefix) !SnapshotPrefix {
             var buffer: [64 * 1024]u8 = undefined;
             var file_reader = self.file.reader(self.io, &buffer);
-            var reader: JournalReader = .{ .reader = &file_reader.interface, .format = self.format, .tags = self.tags };
+            var reader: JournalReader = .{
+                .reader = &file_reader.interface,
+                .format = self.format,
+                .tags = self.tags,
+                .archive = self.archive,
+                .group = self.group,
+                .application = self.application,
+                .base = self.proof.base.index,
+                .io = self.io,
+            };
             var digest = std.crypto.hash.Blake3.init(.{});
             var packed_len: usize = 0;
             var hash = self.proof.base.hash;
@@ -279,7 +317,19 @@ pub const Results = struct {
             if (!std.mem.eql(u8, &hash, &self.proof.end.hash)) return error.WrongApplicationHistory;
             var validated: [32]u8 = undefined;
             digest.final(&validated);
-            return .{ .io = self.io, .file = self.file, .len = self.len, .packed_len = packed_len, .digest = validated, .format = self.format, .tags = self.tags };
+            return .{
+                .io = self.io,
+                .file = self.file,
+                .len = self.len,
+                .packed_len = packed_len,
+                .digest = validated,
+                .format = self.format,
+                .tags = self.tags,
+                .archive = self.archive,
+                .base = self.proof.base.index,
+                .group = self.group,
+                .application = self.application,
+            };
         }
     };
 
@@ -290,6 +340,11 @@ pub const Results = struct {
         const len = try self.prefixBytes(index);
         const file = try dir.openFile(self.io, filenameFor(self.format), .{ .follow_symlinks = false });
         errdefer file.close(self.io);
+        const archive: ?Archive = if (self.archive) |existing| .{
+            .file = try dir.openFile(self.io, Archive.filename, .{ .follow_symlinks = false }),
+            .index = existing.index,
+        } else null;
+        errdefer if (archive) |value| value.file.close(self.io);
         return .{
             .alloc = a,
             .io = self.io,
@@ -301,6 +356,7 @@ pub const Results = struct {
             .rejection = self.observer.rejection,
             .format = self.format,
             .tags = self.observer.compact_tags,
+            .archive = archive,
         };
     }
 
@@ -308,8 +364,32 @@ pub const Results = struct {
         reader: *std.Io.Reader,
         format: JournalFormat,
         tags: ?TagCodec,
+        archive: ?Archive = null,
+        group: u64 = 0,
+        application: u64 = 0,
+        base: u64 = 0,
+        io: std.Io = undefined,
+        archived_frames_read: u64 = 0,
+        archive_buffer: [128 * @sizeOf(Archive.Record)]u8 = undefined,
+        buffered_frames: usize = 0,
+        next_frame: usize = 0,
 
         fn take(self: *JournalReader) !Frame {
+            if (self.archive) |archive| if (self.archived_frames_read < archive.index - self.base) {
+                if (self.next_frame == self.buffered_frames) {
+                    const remaining = archive.index - self.base - self.archived_frames_read;
+                    self.buffered_frames = @intCast(@min(128, remaining));
+                    self.next_frame = 0;
+                    const buffer = self.archive_buffer[0 .. self.buffered_frames * @sizeOf(Archive.Record)];
+                    const position = try Archive.length(self.base, self.base + self.archived_frames_read);
+                    if (try archive.file.readPositionalAll(self.io, buffer, position) != buffer.len)
+                        return error.InvalidApplicationResultsLength;
+                }
+                const record_start = self.next_frame * @sizeOf(Archive.Record);
+                self.next_frame += 1;
+                self.archived_frames_read += 1;
+                return Archive.decodeRecord(self.archive_buffer[record_start..][0..@sizeOf(Archive.Record)], self.group, self.application, self.base + self.archived_frames_read, self.tags);
+            };
             return switch (self.format) {
                 .legacy => blk: {
                     const frame = try self.reader.takeArray(@sizeOf(Frame));
@@ -320,6 +400,19 @@ pub const Results = struct {
             };
         }
     };
+
+    fn journalReader(self: Results, reader: *std.Io.Reader) JournalReader {
+        return .{
+            .reader = reader,
+            .format = self.format,
+            .tags = self.observer.compact_tags,
+            .archive = self.archive,
+            .group = self.group,
+            .application = self.application,
+            .base = self.base_index,
+            .io = self.io,
+        };
+    }
 
     fn journalReadError(reader: std.Io.File.Reader, err: anyerror) anyerror {
         return switch (err) {
@@ -332,7 +425,7 @@ pub const Results = struct {
     /// Verify a stored package without opening or mutating a result journal.
     pub fn verifySnapshot(log: anytype, index: u64, bytes: []const u8, rejection: *const fn ([]const u8) anyerror) !void {
         var reader = std.Io.Reader.fixed(bytes);
-        try verifySnapshotReader(log, index, bytes.len, &reader, rejection);
+        try verifySnapshotReader(log, index, bytes.len, &reader, rejection, null);
     }
 
     pub fn verifySnapshotFile(log: anytype, index: u64, io: std.Io, file: std.Io.File, position: usize, len: usize, encoding: SnapshotEncoding, rejection: *const fn ([]const u8) anyerror) !void {
@@ -347,10 +440,109 @@ pub const Results = struct {
 
     fn verifyEncodedReader(log: anytype, index: u64, len: usize, reader: *std.Io.Reader, encoding: SnapshotEncoding, rejection: *const fn ([]const u8) anyerror) !void {
         switch (encoding) {
-            .frames => try verifySnapshotReader(log, index, len, reader, rejection),
+            .frames => try verifySnapshotReader(log, index, len, reader, rejection, null),
             .outcomes => try unpackSnapshot(log, index, len, reader, rejection, null),
         }
     }
+
+    /// Fold the authenticated snapshot into an immutable prefix in the
+    /// private generation. Its scoped header certifies the cut, and each
+    /// record independently checks its position, decision, and outcome.
+    pub fn stageArchive(log: anytype, index: u64, io: std.Io, dir: std.Io.Dir, source: std.Io.File, position: usize, len: usize, encoding: SnapshotEncoding, observer: Observer) !void {
+        const base = if (log.config.snapshot_base) |anchor| anchor.index else 0;
+        if (index <= base or observer.compact_tags == null) return error.InvalidApplicationResult;
+        const file = try dir.createFile(io, Archive.filename, .{ .exclusive = true });
+        defer file.close(io);
+        var header: [Archive.header_size]u8 = undefined;
+        header[0..4].* = "QRA1".*;
+        std.mem.writeInt(u64, header[4..12], log.config.group, .little);
+        std.mem.writeInt(u64, header[12..20], log.config.application, .little);
+        std.mem.writeInt(u64, header[20..28], base, .little);
+        std.mem.writeInt(u64, header[28..36], index, .little);
+        header[36..68].* = try log.prefixHash(index);
+        std.crypto.hash.Blake3.hash(header[0..68], header[68..100], .{});
+        var output_buffer: [64 * 1024]u8 = undefined;
+        var output = file.writer(io, &output_buffer);
+        const writer: JournalWriter = .{ .writer = &output.interface, .format = .compact, .tags = observer.compact_tags, .archive = true };
+        output.interface.writeAll(&header) catch |err| return output.err orelse err;
+        var input_buffer: [64 * 1024]u8 = undefined;
+        var input = source.reader(io, &input_buffer);
+        try input.seekTo(position);
+        (switch (encoding) {
+            .frames => verifySnapshotReader(log, index, len, &input.interface, observer.rejection, writer),
+            .outcomes => unpackSnapshot(log, index, len, &input.interface, observer.rejection, writer),
+        }) catch |err| switch (err) {
+            error.ReadFailed, error.EndOfStream => return journalReadError(input, err),
+            error.WriteFailed => return output.err orelse err,
+            else => return err,
+        };
+        output.interface.flush() catch |err| return output.err orelse err;
+        if (try file.length(io) != try Archive.length(base, index)) return error.InvalidApplicationResultsLength;
+        try file.sync(io);
+    }
+
+    pub const Archive = struct {
+        pub const filename = "quepaxa-results-prefix.v1";
+        const header_size = 100;
+        const Record = [84]u8;
+        file: std.Io.File,
+        index: u64,
+
+        fn length(base: u64, end: u64) !u64 {
+            return std.math.add(u64, header_size, try std.math.mul(u64, end - base, @sizeOf(Record)));
+        }
+
+        pub fn open(io: std.Io, dir: std.Io.Dir, log: anytype) !Archive {
+            const file = try dir.openFile(io, Archive.filename, .{ .follow_symlinks = false });
+            errdefer file.close(io);
+            var header: [header_size]u8 = undefined;
+            if (try file.readPositionalAll(io, &header, 0) != header.len or
+                !std.mem.eql(u8, header[0..4], "QRA1")) return error.InvalidApplicationResult;
+            var checksum: [32]u8 = undefined;
+            std.crypto.hash.Blake3.hash(header[0..68], &checksum, .{});
+            if (!std.mem.eql(u8, &checksum, header[68..100])) return error.InvalidApplicationResult;
+            const base = if (log.config.snapshot_base) |anchor| anchor.index else 0;
+            const index = std.mem.readInt(u64, header[28..36], .little);
+            if (std.mem.readInt(u64, header[4..12], .little) != log.config.group or
+                std.mem.readInt(u64, header[12..20], .little) != log.config.application or
+                std.mem.readInt(u64, header[20..28], .little) != base or index <= base or
+                !std.mem.eql(u8, header[36..68], &try log.prefixHash(index))) return error.WrongApplicationHistory;
+            if (try file.length(io) != try length(base, index)) return error.InvalidApplicationResultsLength;
+            return .{ .file = file, .index = index };
+        }
+
+        pub fn reuse(io: std.Io, source: std.Io.Dir, target: std.Io.Dir) !void {
+            std.Io.Dir.hardLink(source, Archive.filename, target, Archive.filename, io, .{}) catch |err| switch (err) {
+                error.AccessDenied, error.PermissionDenied, error.OperationUnsupported, error.CrossDevice, error.LinkQuotaExceeded => {
+                    try std.Io.Dir.copyFile(source, Archive.filename, target, Archive.filename, io, .{ .replace = false });
+                    const copy = try target.openFile(io, Archive.filename, .{ .follow_symlinks = false });
+                    defer copy.close(io);
+                    try copy.sync(io);
+                },
+                else => return err,
+            };
+        }
+
+        fn read(self: Archive, io: std.Io, group: u64, application: u64, base: u64, index: u64, tags: ?TagCodec) !Frame {
+            if (index <= base or index > self.index) return error.InvalidApplicationResult;
+            var record: Record = undefined;
+            if (try self.file.readPositionalAll(io, &record, try length(base, index - 1)) != record.len)
+                return error.InvalidApplicationResultsLength;
+            return decodeRecord(&record, group, application, index, tags);
+        }
+
+        fn decodeRecord(record: *const Record, group: u64, application: u64, index: u64, tags: ?TagCodec) !Frame {
+            var compact: CompactFrame = undefined;
+            compact[0..4].* = "QOR2".*;
+            std.mem.writeInt(u64, compact[4..12], group, .little);
+            std.mem.writeInt(u64, compact[12..20], application, .little);
+            std.mem.writeInt(u64, compact[20..28], index, .little);
+            compact[28..96].* = record[0..68].*;
+            std.crypto.hash.Blake3.hash(compact[0..96], compact[96..128], .{});
+            if (!std.mem.eql(u8, compact[96..112], record[68..84])) return error.InvalidApplicationResult;
+            return decodeCompactBody(&compact, tags);
+        }
+    };
 
     pub fn validateEncodedPrefix(self: Results, log: anytype, index: u64, bytes: []const u8, encoding: SnapshotEncoding) !void {
         try self.requireScope(log);
@@ -389,11 +581,18 @@ pub const Results = struct {
         writer: *std.Io.Writer,
         format: JournalFormat,
         tags: ?TagCodec,
+        archive: bool = false,
 
         fn write(self: JournalWriter, frame: *const Frame) !void {
             switch (self.format) {
                 .legacy => try self.writer.writeAll(frame),
-                .compact => try self.writer.writeAll(&try encodeCompact(frame, self.tags)),
+                .compact => {
+                    const compact = try encodeCompact(frame, self.tags);
+                    if (self.archive)
+                        try self.writer.writeAll(compact[28..112])
+                    else
+                        try self.writer.writeAll(&compact);
+                },
             }
         }
     };
@@ -440,7 +639,7 @@ pub const Results = struct {
             return error.UnsupportedApplicationResult;
     }
 
-    fn verifySnapshotReader(log: anytype, index: u64, len: usize, reader: *std.Io.Reader, rejection: *const fn ([]const u8) anyerror) !void {
+    fn verifySnapshotReader(log: anytype, index: u64, len: usize, reader: *std.Io.Reader, rejection: *const fn ([]const u8) anyerror, writer: ?JournalWriter) !void {
         const base = if (log.config.snapshot_base) |anchor| anchor.index else 0;
         if (index < base or len != try std.math.mul(u64, index - base, @sizeOf(Frame)))
             return error.InvalidApplicationResultsLength;
@@ -458,6 +657,7 @@ pub const Results = struct {
             if (std.mem.readInt(u256, frame[28..60], .big) != committed.value or
                 !std.mem.eql(u8, frame[60..92], &committed.hash)) return error.WrongApplicationHistory;
             try requireKnownRejection(frame, rejection);
+            if (writer) |out| try out.write(frame);
             hash = committed.hash;
         }
         if (!std.mem.eql(u8, &hash, &try log.prefixHash(index))) return error.WrongApplicationHistory;
@@ -534,6 +734,10 @@ pub const Results = struct {
         var sum: [32]u8 = undefined;
         std.crypto.hash.Blake3.hash(compact[0..96], &sum, .{});
         if (!std.mem.eql(u8, &sum, compact[96..]) or !std.mem.eql(u8, compact[0..4], "QOR2")) return error.InvalidApplicationResult;
+        return decodeCompactBody(compact, tags);
+    }
+
+    fn decodeCompactBody(compact: *const CompactFrame, tags: ?TagCodec) !Frame {
         const code = std.mem.readInt(u32, compact[92..96], .little);
         const id: u31 = @truncate(code);
         const observation: Observation = if (code == 0) .{} else blk: {
@@ -677,4 +881,40 @@ test "packed receipt snapshots reconstruct original success and rejection outcom
     const allocator_bytes = try compact_results.readLegacyPrefix(std.testing.allocator, 7, original.len);
     defer std.testing.allocator.free(allocator_bytes);
     try std.testing.expectEqualSlices(u8, &original, allocator_bytes);
+
+    packed_buffer[0] = 0;
+    const packed_file = try dir.dir.createFile(io, "packed", .{ .read = true });
+    defer packed_file.close(io);
+    try packed_file.writePositionalAll(io, &packed_buffer, 0);
+    try Results.stageArchive(log, 7, io, dir.dir, packed_file, 0, packed_buffer.len, .outcomes, compact_results.observer);
+    const archive = try Results.Archive.open(io, dir.dir, log);
+    defer archive.file.close(io);
+    const tail_file = try dir.dir.createFile(io, "tail", .{ .read = true });
+    defer tail_file.close(io);
+    var rotated = compact_results;
+    rotated.file = tail_file;
+    rotated.archive = archive;
+    try std.testing.expectEqual(100 + 3 * 84, try archive.file.length(io));
+    try std.testing.expect(!(try rotated.recover(log, 7, try log.prefixHash(7))));
+    try std.testing.expect((try rotated.outcome(7, 14, try log.prefixHash(7))).primary_effect_absent);
+    try rotated.append(8, 16, try log.prefixHash(8), .{});
+    try std.testing.expect(try rotated.recover(log, 7, try log.prefixHash(7)));
+    try std.testing.expectEqual(128, try tail_file.length(io));
+    const combined = try rotated.readLegacyPrefix(std.testing.allocator, 8, original.len + 256);
+    defer std.testing.allocator.free(combined);
+    try std.testing.expectEqualSlices(u8, &original, combined[0..original.len]);
+    const newest = try Results.encodeFrame(7, 8, 8, 16, try log.prefixHash(8), .{});
+    try std.testing.expectEqualSlices(u8, &newest, combined[original.len..]);
+    try dir.dir.createDir(io, "reused", .default_dir);
+    const reused_dir = try dir.dir.openDir(io, "reused", .{});
+    defer reused_dir.close(io);
+    try Results.Archive.reuse(io, dir.dir, reused_dir);
+    const reused = try Results.Archive.open(io, reused_dir, log);
+    defer reused.file.close(io);
+    const retained = try reused.read(io, 7, 8, 4, 7, tags);
+    try std.testing.expectEqualSlices(u8, original[512..768], &retained);
+    const damaged_archive = try dir.dir.openFile(io, Results.Archive.filename, .{ .mode = .read_write });
+    defer damaged_archive.close(io);
+    try damaged_archive.writePositionalAll(io, &.{0xff}, Results.Archive.header_size);
+    try std.testing.expectError(error.InvalidApplicationResult, rotated.outcome(5, 10, try log.prefixHash(5)));
 }

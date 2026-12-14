@@ -226,15 +226,16 @@ reconstruct the local result journal. Readers also accept earlier native
 snapshots containing full receipt frames. New hosted voters write 128-byte
 local frames with stable rejection IDs, full decision and prefix digests,
 and a checksum. A cursor records the journal format, and existing voter
-roots keep reading and writing their original 256-byte frames. Both
-formats retain one frame per outcome. The application snapshot package is
-capped at 1 GiB.
-For a subsequent WAL compaction on the same voter root, the selected
-generation can reuse the drained voter's result journal through a hard
-link. The new cursor is durable before the selector changes, and only the
-selected generation reopens for writes. A partial unpublished result
-uses an independent copy of the complete prefix. The server logs the time
-from drain to reopen as `cutover_ms`.
+roots keep reading their recorded journal format. Compaction of a
+compact-format voter stages the snapshot's receipt prefix as an immutable
+archive with 84-byte records. The writable journal starts at the archive
+cut and retains the applied suffix. Recovery verifies the archive anchor
+against the retained WAL and checks archived records when serving a
+retry. Receipt history remains available across later compactions.
+The new cursor is durable before the selector changes, and startup
+reclaims superseded local files after verifying the selected generation.
+The application snapshot package is capped at 1 GiB. The server logs the
+time from drain to reopen as `cutover_ms`.
 
 The [maintenance model](../../specs/tla/QuePaxaMaintenance.tla) explores
 delayed probes, deferral, unmount, and reopen on fixed three- and five-voter

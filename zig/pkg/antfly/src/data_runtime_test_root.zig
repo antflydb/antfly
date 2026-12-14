@@ -2863,7 +2863,10 @@ const QuePaxaWorkHandoff = struct {
         const compacted_dir = try compacted.openDir(io, replica_dir);
         defer compacted_dir.close(io);
         const new_receipts = try compacted_dir.statFile(io, receipt_name, .{});
-        try std.testing.expectEqual(old_receipts.inode, new_receipts.inode);
+        try std.testing.expectEqual((recompaction_cut - image_cut) * 128, new_receipts.size);
+        try std.testing.expect(new_receipts.size < old_receipts.size);
+        const archive = try compacted_dir.statFile(io, @import("quepaxa/results.zig").Results.Archive.filename, .{});
+        try std.testing.expectEqual(100 + image_cut * 84, archive.size);
         {
             // Reopen must authenticate the full file even though local
             // compaction reuses the already installed application image.
@@ -2913,6 +2916,20 @@ const QuePaxaWorkHandoff = struct {
         try lagging.expectRow(io, "{\"count\":4}");
         try lagging.expectRowInGroup(io, group, "after-capture", "{\"count\":5}");
         try lagging.expectRowInGroup(io, group, "after-stage", "{\"count\":6}");
+
+        const reused = try lagging.replica.prepareMountedCompaction(image);
+        try lagging.host.publishMountedCompaction(reused, reopened_options.authority);
+        const next = (try voter_wal.Generation.read(io, replica_dir)) orelse return error.MissingVoterWalGeneration;
+        const next_dir = try next.openDir(io, replica_dir);
+        defer next_dir.close(io);
+        const reused_archive = try next_dir.statFile(io, @import("quepaxa/results.zig").Results.Archive.filename, .{});
+        try std.testing.expectEqual(archive.inode, reused_archive.inode);
+        lagging.replica = try Replica.open(lagging.table_host, &network.router, reopened_options);
+        lagging.host.publish(group, .{ .three = lagging.replica }, null);
+        try std.testing.expectError(error.FileNotFound, replica_dir.access(io, &compacted.name(), .{}));
+        try lagging.table_host.batchIdentified(a, fence, binding.table, new, .none, 44);
+        try lagging.table_host.batchIdentified(a, fence, binding.table, post_stage, .none, 46);
+        try std.testing.expectEqual(recompaction_cut, try lagging.replica.appliedIndex());
     }
 
     fn runHostedSplitSource(io: std.Io, dir: std.Io.Dir, root: []const u8) !void {

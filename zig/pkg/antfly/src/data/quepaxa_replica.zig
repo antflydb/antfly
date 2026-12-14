@@ -270,7 +270,8 @@ pub fn Replica(comptime voters: usize) type {
             else
                 (try Checkpoint.checkedNativeSnapshot(&self.log, image.?, key, staged_snapshot_limit, applied)).cut;
             const anchor: qp.membership.Anchor = .{ .index = snapshot_cut.index, .hash = snapshot_cut.prefix };
-            const generation = if (self.checkpoint.dir.handle == root.handle)
+            const archive_results = self.checkpoint.results.?.format == .compact;
+            const generation = if (!archive_results and self.checkpoint.dir.handle == root.handle)
                 try voter_wal.Generation.stage(io, root, cut, anchor)
             else
                 try voter_wal.Generation.stageCheckpointCopy(io, root, cut, anchor);
@@ -302,7 +303,7 @@ pub fn Replica(comptime voters: usize) type {
                 defer journal.close();
                 var log = try Log.recoverCompactedVoter(a, &journal, self.log.config, cut, compaction);
                 defer log.deinit();
-                try verifyVoterSnapshot(io, dir, &log, generation, key);
+                try self.stageCompactionSnapshot(dir, &log, generation, key);
                 try self.verifyCompactedCheckpoint(dir, &log, generation);
             }
             publishing = true;
@@ -311,7 +312,7 @@ pub fn Replica(comptime voters: usize) type {
 
         fn verifyCompactedCheckpoint(self: *Self, dir: std.Io.Dir, log: *Log, generation: voter_wal.Generation) !void {
             if (generation.checkpoint == .copied) {
-                try self.checkpoint.stageCompactedCursor(dir, log);
+                try self.checkpoint.stageCompactedCursor(dir, log, self.checkpoint.results.?.format == .compact);
                 var checkpoint = try Checkpoint.openWithResults(self.genesis.io, dir, log, self.machine.stateMachine(), .recover, self.results.observer());
                 defer checkpoint.deinit();
                 try checkpoint.confirmCompactedVoting(log);
@@ -496,7 +497,8 @@ pub fn Replica(comptime voters: usize) type {
                 break :pinned try self.log.pinVoterRewrite(prior);
             };
 
-            const generation = if (self.checkpoint.dir.handle == root.handle)
+            const archive_results = self.checkpoint.results.?.format == .compact;
+            const generation = if (!archive_results and self.checkpoint.dir.handle == root.handle)
                 try voter_wal.Generation.stage(io, root, pinned.cut, anchor)
             else
                 try voter_wal.Generation.stageCheckpointCopy(io, root, pinned.cut, anchor);
@@ -525,8 +527,24 @@ pub fn Replica(comptime voters: usize) type {
             errdefer stage.journal.close();
             stage.rewrite = try pinned.prepare(a, &stage.journal, Peer.archiveCompaction(anchor, key));
             errdefer stage.rewrite.deinit();
-            try verifyVoterSnapshot(io, dir, &stage.rewrite.log, generation, key);
+            try self.stageCompactionSnapshot(dir, &stage.rewrite.log, generation, key);
             return stage;
+        }
+
+        fn stageCompactionSnapshot(self: *Self, dir: std.Io.Dir, log: *Log, generation: voter_wal.Generation, key: [32]u8) !void {
+            const io = self.genesis.io;
+            const file = try dir.openFile(io, voter_wal.snapshot_name, .{ .follow_symlinks = false });
+            defer file.close(io);
+            const image = try checkedVoterSnapshot(io, file, log, generation, key);
+            const Results = @import("../quepaxa/results.zig").Results;
+            const results = self.checkpoint.results.?;
+            if (results.format != .compact) return;
+            if (results.archive) |archive| if (image.cut.index <= archive.index) {
+                // The requested application image can predate the receipt
+                // archive. Keep that already verified prefix intact.
+                return Results.Archive.reuse(io, self.checkpoint.dir, dir);
+            };
+            try Results.stageArchive(log, image.cut.index, io, dir, file, image.results_offset, image.results_len, image.results_encoding, self.results.observer());
         }
 
         fn discardGeneration(self: *Self, generation: voter_wal.Generation) void {
@@ -973,6 +991,11 @@ pub fn Replica(comptime voters: usize) type {
                 break :checkpoint try Checkpoint.openWithResults(io, dir, &self.log, machine, .recover, observer);
             } else try self.genesis.openApplication(&self.log, self.machine.stateMachine(), self.results.observer());
             errdefer self.checkpoint.deinit();
+            if (generation) |selected| if (selected.checkpoint == .copied) {
+                if (self.checkpoint.results.?.archive) |archive| {
+                    if (archive.index < selected.snapshot.index) return error.WrongApplicationHistory;
+                }
+            };
             try self.validateProjection(options.projection);
             if (restore_owner) |value|
                 try self.prepareRestoreOwner(options, value);
@@ -1019,7 +1042,7 @@ pub fn Replica(comptime voters: usize) type {
                 }
                 try fs.syncDirectoryHandlePortable(io, dir);
             }
-            voter_wal.Generation.reclaimSuperseded(generation, io, self.genesis.dir) catch |err| {
+            self.reclaimSuperseded(generation) catch |err| {
                 if (err == error.Canceled) return err;
                 std.log.warn("QuePaxa superseded WAL cleanup deferred group_id={d} err={s}", .{ config.group, @errorName(err) });
             };
@@ -1046,6 +1069,16 @@ pub fn Replica(comptime voters: usize) type {
             const file = try dir.openFile(io, voter_wal.snapshot_name, .{ .follow_symlinks = false });
             defer file.close(io);
             _ = try checkedVoterSnapshot(io, file, log, generation, key);
+        }
+
+        fn reclaimSuperseded(self: *Self, generation: ?voter_wal.Generation) !void {
+            const io = self.genesis.io;
+            const root = self.genesis.dir;
+            try voter_wal.Generation.reclaimSuperseded(generation, io, root);
+            if (generation) |selected| {
+                if (selected.checkpoint == .copied and self.checkpoint.results.?.archive != null)
+                    try Checkpoint.reclaimRootJournal(io, root);
+            }
         }
 
         fn checkedVoterSnapshot(io: std.Io, file: std.Io.File, log: *Log, generation: voter_wal.Generation, key: [32]u8) !Snapshot.NativeFile {

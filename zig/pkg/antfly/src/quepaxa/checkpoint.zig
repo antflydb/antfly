@@ -99,7 +99,7 @@ pub const CheckpointedApply = struct {
         };
         errdefer lock.close(io);
         var self = CheckpointedApply{ .io = io, .dir = dir, .lock = lock, .machine = machine, .group = log.config.group, .application = log.config.application, .incarnation = log.config.incarnation, .base_index = base_index };
-        errdefer if (self.results) |results| results.file.close(io);
+        errdefer if (self.results) |results| results.close();
         if (mode == .create) {
             if (observer) |obs| {
                 if (dir.openFile(io, filename, .{})) |existing| {
@@ -133,8 +133,9 @@ pub const CheckpointedApply = struct {
             self.hash = bytes[28..60].*;
             const magic = bytes[0..4];
             const pending = std.mem.eql(u8, magic, "QPR1") or std.mem.eql(u8, magic, "QPR2");
-            const restored = std.mem.eql(u8, magic, "QPC3") or std.mem.eql(u8, magic, "QPC5");
-            const format: results_mod.JournalFormat = if (std.mem.eql(u8, magic, "QPC4") or std.mem.eql(u8, magic, "QPC5") or std.mem.eql(u8, magic, "QPR2"))
+            const archived = std.mem.eql(u8, magic, "QPC6") or std.mem.eql(u8, magic, "QPC7");
+            const restored = std.mem.eql(u8, magic, "QPC3") or std.mem.eql(u8, magic, "QPC5") or std.mem.eql(u8, magic, "QPC7");
+            const format: results_mod.JournalFormat = if (archived or std.mem.eql(u8, magic, "QPC4") or std.mem.eql(u8, magic, "QPC5") or std.mem.eql(u8, magic, "QPR2"))
                 .compact
             else
                 .legacy;
@@ -152,12 +153,13 @@ pub const CheckpointedApply = struct {
                 } else {
                     return error.InvalidApplicationCheckpoint;
                 }
-            } else if (!std.mem.eql(u8, magic, if (observer == null) "QPC1" else if (format == .compact) "QPC4" else "QPC2")) return error.InvalidApplicationCheckpoint;
+            } else if (!std.mem.eql(u8, magic, if (observer == null) "QPC1" else if (archived) "QPC6" else if (format == .compact) "QPC4" else "QPC2")) return error.InvalidApplicationCheckpoint;
             if (!std.meta.eql(self.hash, try log.prefixHash(self.index))) return error.WrongApplicationHistory;
             if (observer) |obs| {
                 if (format == .compact and obs.compact_tags == null) return error.UnsupportedApplicationResult;
                 const file = try dir.openFile(io, results_mod.Results.filenameFor(format), .{ .mode = .read_write, .follow_symlinks = false });
                 self.results = .{ .io = io, .file = file, .observer = obs, .group = self.group, .application = self.application, .base_index = base_index, .format = format };
+                if (archived) self.results.?.archive = try results_mod.Results.Archive.open(io, dir, log);
                 if (self.snapshot_state != .pending) self.resume_result = try self.results.?.recover(log, self.index, self.hash);
             }
             // A previous process may have stopped after rename and before
@@ -438,7 +440,7 @@ pub const CheckpointedApply = struct {
     };
 
     pub fn deinit(self: *CheckpointedApply) void {
-        if (self.results) |results| results.file.close(self.io);
+        if (self.results) |results| results.close();
         self.lock.close(self.io);
         self.* = undefined;
     }
@@ -467,6 +469,16 @@ pub const CheckpointedApply = struct {
         return true;
     }
 
+    /// Called after selecting and reopening an archived generation under
+    /// the root lock. Its checkpoint is now authoritative for this voter.
+    pub fn reclaimRootJournal(io: std.Io, root: std.Io.Dir) !void {
+        const Results = results_mod.Results;
+        for ([_][]const u8{ filename, Results.filenameFor(.legacy), Results.filenameFor(.compact) }) |name| {
+            root.deleteFile(io, name) catch |err| if (err != error.FileNotFound) return err;
+        }
+        try fs.syncDirectoryHandlePortable(io, root);
+    }
+
     /// Reuse a retained voter's durable local projection when the old process
     /// stopped short of the seal. Its cursor and any complete pending result
     /// must be on the authenticated inherited WAL prefix.
@@ -485,7 +497,7 @@ pub const CheckpointedApply = struct {
     /// before staging and close it after publication, before reopening the
     /// selected generation. Both generations refer to the same projection
     /// and may also share the result journal.
-    pub fn stageCompactedCursor(self: *const CheckpointedApply, target: std.Io.Dir, log: anytype) !void {
+    pub fn stageCompactedCursor(self: *const CheckpointedApply, target: std.Io.Dir, log: anytype, archived: bool) !void {
         const index = try self.appliedIndex(log.config.group);
         const base = if (log.config.snapshot_base) |anchor| anchor.index else 0;
         if (self.application != log.config.application or !std.meta.eql(self.incarnation, log.config.incarnation) or
@@ -495,6 +507,16 @@ pub const CheckpointedApply = struct {
             return error.WrongApplicationHistory;
         if (try exists(self.io, target)) return error.PathAlreadyExists;
         const results = self.results orelse return error.ApplicationResultsUnavailable;
+        if (archived) {
+            const archive = try results_mod.Results.Archive.open(self.io, target, log);
+            defer archive.file.close(self.io);
+            if (results.format != .compact or archive.index < results.tailBase() or archive.index > index)
+                return error.WrongApplicationHistory;
+            const end = try results.prefixBytes(try std.math.add(u64, index, @intFromBool(self.resume_result)));
+            try self.copyJournalRange(target, results.file, results_mod.Results.filenameFor(results.format), try results.prefixBytes(archive.index), end, .{});
+            return self.publishStagedCursor(target, index, archive);
+        }
+        if (results.archive != null) return error.WrongApplicationHistory;
         const length = try results.prefixBytes(try std.math.add(u64, index, @intFromBool(self.resume_result)));
         if (try results.file.length(self.io) == length) reuse: {
             try results.file.sync(self.io);
@@ -503,7 +525,7 @@ pub const CheckpointedApply = struct {
                 error.AccessDenied, error.PermissionDenied, error.OperationUnsupported, error.CrossDevice, error.LinkQuotaExceeded => break :reuse,
                 else => return err,
             };
-            return self.publishStagedCursor(target, index);
+            return self.publishStagedCursor(target, index, null);
         }
         // A partial unpublished frame is excluded when a separate file is
         // needed. Successor roots always use this private-copy path.
@@ -513,27 +535,36 @@ pub const CheckpointedApply = struct {
     fn copyCursor(self: *const CheckpointedApply, target: std.Io.Dir, index: u64, context: @import("antfly_local_sources").api_operation.RequestContext) !void {
         const results = self.results orelse return error.ApplicationResultsUnavailable;
         const length = try results.prefixBytes(try std.math.add(u64, index, @intFromBool(self.resume_result)));
-        var file = try target.createFileAtomic(self.io, results_mod.Results.filenameFor(results.format), .{ .replace = true });
+        if (results.archive) |archive| {
+            const archive_size = std.math.cast(usize, try archive.file.length(self.io)) orelse return error.SnapshotTooLarge;
+            try self.copyJournalRange(target, archive.file, results_mod.Results.Archive.filename, 0, archive_size, context);
+        }
+        try self.copyJournalRange(target, results.file, results_mod.Results.filenameFor(results.format), 0, length, context);
+        try self.publishStagedCursor(target, index, results.archive);
+    }
+
+    fn copyJournalRange(self: *const CheckpointedApply, target: std.Io.Dir, source: std.Io.File, name: []const u8, start: usize, end: usize, context: @import("antfly_local_sources").api_operation.RequestContext) !void {
+        var file = try target.createFileAtomic(self.io, name, .{ .replace = true });
         defer file.deinit(self.io);
         var buffer: [16 * 1024]u8 = undefined;
-        var offset: usize = 0;
-        while (offset < length) {
+        var offset = start;
+        while (offset < end) {
             try context.ensureActive();
-            const bytes = buffer[0..@min(length - offset, buffer.len)];
-            if (try results.file.readPositionalAll(self.io, bytes, offset) != bytes.len)
+            const bytes = buffer[0..@min(end - offset, buffer.len)];
+            if (try source.readPositionalAll(self.io, bytes, offset) != bytes.len)
                 return error.InvalidApplicationResultsLength;
             try file.file.writeStreamingAll(self.io, bytes);
             offset += bytes.len;
         }
         try file.file.sync(self.io);
         try file.replace(self.io);
-        try self.publishStagedCursor(target, index);
     }
 
-    fn publishStagedCursor(self: *const CheckpointedApply, target: std.Io.Dir, index: u64) !void {
+    fn publishStagedCursor(self: *const CheckpointedApply, target: std.Io.Dir, index: u64, archive: ?results_mod.Results.Archive) !void {
         try fs.syncDirectoryHandlePortable(self.io, target);
         var seeded = self.*;
         seeded.dir = target;
+        seeded.results.?.archive = archive;
         try seeded.publish(index, self.hash, false);
     }
 
@@ -662,10 +693,11 @@ pub const CheckpointedApply = struct {
         var buffer: [snapshot_size]u8 = undefined;
         const bytes = buffer[0..if (self.snapshot_state == .none) size else snapshot_size];
         const compact = if (self.results) |results| results.format == .compact else false;
+        const archived = if (self.results) |results| results.archive != null else false;
         bytes[0..4].* = switch (self.snapshot_state) {
-            .none => if (self.results == null) "QPC1".* else if (compact) "QPC4".* else "QPC2".*,
+            .none => if (self.results == null) "QPC1".* else if (archived) "QPC6".* else if (compact) "QPC4".* else "QPC2".*,
             .pending => if (compact) "QPR2".* else "QPR1".*,
-            .restored => if (compact) "QPC5".* else "QPC3".*,
+            .restored => if (archived) "QPC7".* else if (compact) "QPC5".* else "QPC3".*,
         };
         std.mem.writeInt(u64, bytes[4..12], self.group, .little);
         std.mem.writeInt(u64, bytes[12..20], self.application, .little);
