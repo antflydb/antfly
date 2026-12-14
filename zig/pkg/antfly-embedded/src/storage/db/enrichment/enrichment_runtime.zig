@@ -34924,6 +34924,8 @@ fn requestMediaWindowProtocol(runtime: *EnrichmentRuntime, receipt_pending: ?*bo
 }
 
 fn proposeReaderProvenanceFloor(runtime: *EnrichmentRuntime) !void {
+    // The freestanding runtime has no replicas to carry through an upgrade.
+    if (comptime builtin.os.tag == .freestanding) return;
     // Older replicas may hold the floor throughout a rolling upgrade. Keep
     // proposals bounded across documents and avoid retrying their OCR.
     const now = runtime.deadline_clock.nowRealtimeMs();

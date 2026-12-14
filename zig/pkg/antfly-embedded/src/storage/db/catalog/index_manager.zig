@@ -3574,14 +3574,20 @@ pub const IndexManager = struct {
         pub fn recordDrops(self: *GraphIndex, drops: types.GraphRelationDrops) void {
             inline for (@typeInfo(types.GraphRelationDrops).@"struct".field_names) |field| {
                 const delta = @field(drops, field);
-                if (delta != 0) _ = @atomicRmw(u64, &@field(self.relation_drops, field), .Add, delta, .monotonic);
+                // Single-threaded targets such as wasm32 have no 64-bit atomics.
+                if (delta != 0) {
+                    if (builtin.single_threaded)
+                        @field(self.relation_drops, field) += delta
+                    else
+                        _ = @atomicRmw(u64, &@field(self.relation_drops, field), .Add, delta, .monotonic);
+                }
             }
         }
 
         pub fn relationDrops(self: *const GraphIndex) types.GraphRelationDrops {
             var result: types.GraphRelationDrops = .{};
             inline for (@typeInfo(types.GraphRelationDrops).@"struct".field_names) |field|
-                @field(result, field) = @atomicLoad(u64, &@field(self.relation_drops, field), .monotonic);
+                @field(result, field) = if (builtin.single_threaded) @field(self.relation_drops, field) else @atomicLoad(u64, &@field(self.relation_drops, field), .monotonic);
             return result;
         }
 
