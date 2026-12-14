@@ -2872,8 +2872,12 @@ pub const Replica = struct {
         if (scope.kind == .document or scope.bounds == null or cohort.members.len > row_log.Activation.max_voters)
             return error.InvalidManagedApplyIdentity;
         var keys: [row_log.Activation.max_voters][32]u8 = undefined;
-        for (cohort.members, keys[0..cohort.members.len]) |member, *key| key.* = member.identity.public_key;
-        try activation.verify(scope.cohort_digest, term, keys[0..cohort.members.len]);
+        var pins: [row_log.Activation.max_voters]?[32]u8 = undefined;
+        for (cohort.members, 0..) |*member, index| {
+            keys[index] = member.identity.public_key;
+            pins[index] = member.activation_key_id;
+        }
+        try activation.verifyPinned(scope.cohort_digest, term, keys[0..cohort.members.len], pins[0..cohort.members.len]);
     }
 
     /// The host keeps the replica and its mounted Lite owner alive until
@@ -4182,6 +4186,7 @@ pub const Replica = struct {
         var operation_activation = self.row_operation_activation;
         var no_match_activation = self.row_no_match_activation;
         var projected_proofs: usize = 0;
+        var projected_proof_bytes: usize = 0;
         if (entries.len == 0 or entries[entries.len - 1].index != batch.commit_index) return error.InvalidCommittedEntriesEncoding;
         for (entries, 0..) |entry, i| {
             if (entry.index == 0 or entry.term == 0 or (i > 0 and entry.index - 1 != entries[i - 1].index))
@@ -4196,6 +4201,7 @@ pub const Replica = struct {
             if (row_log.hasNoMatch(entry.data) and (no_match_activation orelse entry.index) >= entry.index)
                 return error.TableTopologyProtocolUpgradeRequired;
             if (row_log.Activation.hasPrefix(entry.data)) {
+                const previous_count = projected_proofs;
                 const proof = try row_log.Activation.decode(entry.data);
                 if (proof.challenge.protocol == .no_match_wal) {
                     const previous = operation_activation orelse return error.InvalidManagedApplyIdentity;
@@ -4221,6 +4227,7 @@ pub const Replica = struct {
                     if (activation == null) activation = .{ .index = entry.index, .protocol = proof.challenge.protocol };
                     if (activation.?.index == entry.index) projected_proofs += 1;
                 }
+                if (projected_proofs != previous_count) projected_proof_bytes += entry.data.len;
             }
         }
         if (native == 0 and projected_proofs == 0) return self.applyProjection(batch);
@@ -4233,8 +4240,8 @@ pub const Replica = struct {
         const Digest = std.crypto.hash.Blake3;
         const redacted = try a.alloc([row_log.Projection.max_encoded_bytes]u8, native);
         defer a.free(redacted);
-        const max_projected_proof_bytes = @max(activation_put_prefix.len, reaffirmation_put_prefix.len, operation_activation_put_prefix.len, no_match_activation_put_prefix.len) + 8 + row_log.Activation.max_encoded_bytes;
-        const projected_activations = try a.alloc([max_projected_proof_bytes]u8, projected_proofs);
+        const max_overhead = @max(activation_put_prefix.len, reaffirmation_put_prefix.len, operation_activation_put_prefix.len, no_match_activation_put_prefix.len) + 8;
+        const projected_activations = try a.alloc(u8, projected_proof_bytes + max_overhead * projected_proofs);
         defer a.free(projected_activations);
         var next_proof: usize = 0;
         var next: usize = 0;
@@ -4254,8 +4261,8 @@ pub const Replica = struct {
             else
                 null;
             if (prefix) |put| {
-                const output = &projected_activations[next_proof];
-                next_proof += 1;
+                const output = projected_activations[next_proof..];
+                next_proof += put.len + 8 + data.len;
                 @memcpy(output[0..put.len], put);
                 std.mem.writeInt(u64, output[put.len..][0..8], entry.index, .big);
                 const end = put.len + 8 + data.len;
@@ -5227,11 +5234,12 @@ test "controlled data replica requires catalog and physical authority for both d
 }
 
 test "managed relational activation survives cold reopen and rejects mismatched stores" {
-    try exerciseActivationRecovery(.legacy);
-    try exerciseActivationRecovery(.protected_wal);
+    try exerciseActivationRecovery(.legacy, false);
+    try exerciseActivationRecovery(.protected_wal, false);
+    try exerciseActivationRecovery(.protected_wal, true);
 }
 
-fn exerciseActivationRecovery(protocol: row_log.Activation.Protocol) !void {
+fn exerciseActivationRecovery(protocol: row_log.Activation.Protocol, hybrid: bool) !void {
     const a = std.testing.allocator;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
@@ -5256,6 +5264,7 @@ fn exerciseActivationRecovery(protocol: row_log.Activation.Protocol) !void {
     const pair = try std.crypto.sign.Ed25519.KeyPair.generateDeterministic(@splat(7));
     var members: [1]Replica.CohortReplica = undefined;
     members[0].identity.public_key = pair.public_key.toBytes();
+    members[0].activation_key_id = null;
     var voters = [_]u64{4};
     const cohort_digest: [32]u8 = @splat(8);
     const activation_index = 1;
@@ -5281,7 +5290,18 @@ fn exerciseActivationRecovery(protocol: row_log.Activation.Protocol) !void {
             .nonce = @splat(9),
             .protocol = protocol,
         };
-        const proof = try (row_log.Activation{ .challenge = challenge, .signatures = &.{(try pair.sign(&try challenge.transcript(), null)).toBytes()} }).encode(a);
+        const transcript = try challenge.transcript();
+        const signature = (try pair.sign(&transcript, null)).toBytes();
+        var contributions: [1]row_log.Activation.Contribution = undefined;
+        if (hybrid) {
+            var pq = try local.storage_db_root_signing_identity.preparePqIdentity(a, io, root);
+            defer std.crypto.secureZero(u8, &pq.seed);
+            members[0].activation_key_id = pq.key_id;
+            var signer = try row_log.Activation.Signer.init(&pq, pq.key_id);
+            defer std.crypto.secureZero(u8, &signer.root.seed);
+            contributions[0] = try signer.countersign(.approval, &transcript, signature);
+        }
+        const proof = try (row_log.Activation{ .challenge = challenge, .signatures = &.{signature}, .contributions = if (hybrid) &contributions else &.{} }).encode(a);
         defer a.free(proof);
         const entry: raft.Entry = .{ .index = activation_index, .term = hard.current_term, .data = proof };
         try legacy.wal.groupStorage().persistReady(31, .{ .hard_state = hard, .entries = &.{entry} });
@@ -5343,6 +5363,11 @@ fn exerciseActivationRecovery(protocol: row_log.Activation.Protocol) !void {
         var wrong_decoder = committed_decoder;
         wrong_decoder.initial.?.term += 1;
         try std.testing.expectError(error.InvalidManagedApplyIdentity, reopened.requireCheckpointDecoderState(a, wrong_decoder));
+        if (hybrid) {
+            members[0].activation_key_id.?[0] ^= 1;
+            try std.testing.expectError(error.InvalidManagedApplyIdentity, reopened.requireCheckpointDecoderState(a, committed_decoder));
+            members[0].activation_key_id.?[0] ^= 1;
+        }
         members[0].identity.public_key[0] ^= 1;
         try std.testing.expectError(error.InvalidManagedApplyIdentity, reopened.requireCheckpointDecoderState(a, committed_decoder));
         try std.testing.expectError(error.InvalidManagedApplyIdentity, reopened.restoreRowState());

@@ -1837,6 +1837,18 @@ can migrate with PR #2007.
 | Managed Raft peer and snapshot authorization | The sender proves its enrolled physical root identity at the application layer. Checkpoint offers, grants and receipts support an ML-DSA-87 countersignature. Qualify the activated checkpoint floor, cohort channel establishment, and live and pinned snapshot transfers independently of the TLS server certificate. [Cohort transport](pkg/antfly/src/raft/transport/managed_cohort.zig) · [Snapshot grants](pkg/antfly/src/raft/transport/managed_snapshot_peer.zig) |
 | SELinux relabel authorizations | The trusted ingress signs the catalog cut checked at consensus apply. Verify older commands during replay and the current verifier after rotation. [Relabel authorization](pkg/antfly-embedded/src/system_catalog/security_labels.zig) |
 
+At decoder 338, new managed cohorts record each enrolled voter's
+verifier fingerprint. Each pinned voter countersigns its initial
+attestation. Term activation binds the request and each approval to the
+voter and challenge, and retains the contributions in voter order.
+Recovery checks the recorded membership. Enrolling a verifier later
+does not rewrite a classical cohort or its historical log.
+The stripped Debug recovery tests verified a cold reopen and rejection
+of mismatched stores, missing voter approvals and altered signatures.
+Ordinary Raft open and batch authentication remain separate rollout work.
+[Managed membership](pkg/antfly/src/metadata/managed_replica_cohort.zig) ·
+[Term activation](pkg/antfly/src/raft/transport/managed_cohort.zig)
+
 Upgrade metadata members and hosted relational data owners and enroll the
 physical roots' ML-DSA-87 verifiers before setting
 `ANTFLY_REQUIRE_PQ_INITIAL_CHILD=1` on the metadata voters. The publication

@@ -36,7 +36,7 @@ pub const max_bytes = 2 * 1024 * 1024;
 const max_replicas = 255;
 comptime {
     // Preserve the historical envelope and accommodate every voter.
-    if (max_bytes < 256 * 1024 + max_replicas * (@sizeOf(proofs.EncodedSignature) + 24) or
+    if (max_bytes < 256 * 1024 + max_replicas * (@sizeOf(proofs.EncodedSignature) + 256) or
         max_bytes + 16 > protocol.max_transition_command_bytes)
         @compileError("managed replica cohort exceeds the transition wire budget");
 }
@@ -178,11 +178,15 @@ pub const Replica = struct {
     reporter_incarnation: u64,
     signature: [64]u8,
     mldsa87: ?proofs.EncodedSignature = null,
+    // Persist the authenticated pin so offline activation replay can verify
+    // each voter independently of subsequent changes in live registration.
+    activation_key_id: ?[32]u8 = null,
 
     const context = "antfly/managed-table/initial-cohort/mldsa87/v1";
 
     pub fn nativeJsonSkipField(self: *const Replica, comptime field: []const u8) bool {
-        return std.mem.eql(u8, field, "mldsa87") and self.mldsa87 == null;
+        return (std.mem.eql(u8, field, "mldsa87") and self.mldsa87 == null) or
+            (std.mem.eql(u8, field, "activation_key_id") and self.activation_key_id == null);
     }
 
     pub fn jsonStringify(self: Replica, writer: anytype) @TypeOf(writer.*).Error!void {
@@ -198,6 +202,7 @@ pub const Replica = struct {
         if (pq.root_incarnation != self.identity.root_incarnation) return error.StoreRootEnrollmentChanged;
         try self.verify(try scope.digest(), scope.range.metadata_incarnation);
         self.mldsa87 = proofs.encodeSignature(&try pq.sign(&try self.pqMessage(scope, pq.key_id), context));
+        self.activation_key_id = pq.key_id;
     }
 
     /// Called after the classical proof has been validated. Fresh admission
@@ -208,7 +213,9 @@ pub const Replica = struct {
             return;
         };
         const encoded = &(self.mldsa87 orelse return error.StoreRootEnrollmentChanged);
-        const message = try self.pqMessage(scope, signing.pqKeyId(verifier));
+        const id = self.activation_key_id orelse return error.StoreRootEnrollmentChanged;
+        if (!std.crypto.timing_safe.eql([32]u8, id, signing.pqKeyId(verifier))) return error.StoreRootEnrollmentChanged;
+        const message = try self.pqMessage(scope, id);
         proofs.verifySignature(encoded, verifier, &message, context) catch return error.StoreRootEnrollmentChanged;
     }
 
@@ -230,6 +237,7 @@ pub const Replica = struct {
     }
 
     fn verify(self: Replica, scoped: [32]u8, cluster: [32]u8) !void {
+        if ((self.activation_key_id != null) != (self.mldsa87 != null)) return error.StoreRootEnrollmentChanged;
         const message = try messageFor(scoped, cluster, self.identity, self.reporter_incarnation);
         signing.verify(self.identity.public_key, &message, self.signature) catch return error.StoreRootEnrollmentChanged;
     }

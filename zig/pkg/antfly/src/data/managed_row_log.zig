@@ -51,7 +51,51 @@ pub const Activation = struct {
     const header_bytes = magic_bytes.len + 32 + 8 + 32 + 1;
     const signature_bytes = 64;
     pub const max_voters = std.math.maxInt(u8);
-    pub const max_encoded_bytes = header_bytes + @as(usize, max_voters) * signature_bytes;
+    const signing = @import("antfly_local_sources").storage_db_root_signing_identity;
+    const hybrid_tag = "AFMLPQ01";
+    const public_size = @sizeOf(signing.PqPublicKey);
+    pub const Contribution = [public_size + @sizeOf(signing.PqSignature)]u8;
+    pub const max_encoded_bytes = header_bytes + hybrid_tag.len + @as(usize, max_voters) * (signature_bytes + @sizeOf(Contribution));
+    pub const Purpose = enum { request, approval };
+    fn domain(purpose: Purpose) []const u8 {
+        return switch (purpose) {
+            .request => "antfly/managed-raft/activation-request/mldsa87/v1",
+            .approval => "antfly/managed-raft/activation-approval/mldsa87/v1",
+        };
+    }
+
+    fn message(transcript: []const u8, classical: [64]u8, id: [32]u8) [48]u8 {
+        var hash = std.crypto.hash.sha2.Sha384.init(.{});
+        hash.update(transcript);
+        hash.update(&classical);
+        hash.update(&id);
+        return hash.finalResult();
+    }
+
+    pub const Signer = struct {
+        root: signing.PqIdentity,
+        public: signing.PqPublicKey,
+
+        pub fn init(root: *const signing.PqIdentity, pin: [32]u8) !Signer {
+            var pair = try signing.MLDSA87.KeyPair.generateDeterministic(root.seed);
+            defer std.crypto.secureZero(u8, std.mem.asBytes(&pair.secret_key));
+            const public = pair.public_key.toBytes();
+            if (!std.crypto.timing_safe.eql([32]u8, signing.pqKeyId(&public), pin) or
+                !std.crypto.timing_safe.eql([32]u8, pin, root.key_id)) return error.StoreRootEnrollmentChanged;
+            return .{ .root = root.*, .public = public };
+        }
+
+        pub fn countersign(self: *const Signer, purpose: Purpose, transcript: []const u8, classical: [64]u8) !Contribution {
+            const signature = try self.root.sign(&message(transcript, classical, self.root.key_id), domain(purpose));
+            return self.public ++ signature;
+        }
+    };
+
+    pub fn verifyContribution(proof: *const Contribution, pin: [32]u8, purpose: Purpose, transcript: []const u8, classical: [64]u8) !void {
+        const public = proof[0..public_size];
+        if (!std.crypto.timing_safe.eql([32]u8, signing.pqKeyId(public), pin)) return error.Forbidden;
+        signing.verifyPq(public, &message(transcript, classical, pin), domain(purpose), proof[public_size..]) catch return error.Forbidden;
+    }
     pub const Protocol = enum { legacy, protected_wal, reaffirmed_wal, operation_wal, no_match_wal };
 
     pub const Challenge = struct {
@@ -84,6 +128,9 @@ pub const Activation = struct {
 
     challenge: Challenge,
     signatures: []const [signature_bytes]u8,
+    /// One contribution per pinned voter in immutable membership order.
+    /// No extension is emitted for historical, unpinned memberships.
+    contributions: []const Contribution = &.{},
 
     pub fn hasPrefix(bytes: []const u8) bool {
         return std.mem.startsWith(u8, bytes, magic_bytes) or std.mem.startsWith(u8, bytes, legacy_magic_bytes) or isReaffirmation(bytes) or isOperationActivation(bytes) or isNoMatchActivation(bytes);
@@ -104,7 +151,11 @@ pub const Activation = struct {
     pub fn encode(self: Activation, a: std.mem.Allocator) ![]u8 {
         _ = try self.challenge.transcript();
         if (self.signatures.len == 0 or self.signatures.len > max_voters) return error.InvalidManagedApplyIdentity;
-        const output = try a.alloc(u8, header_bytes + self.signatures.len * signature_bytes);
+        if (self.contributions.len > self.signatures.len or (self.contributions.len != 0 and self.challenge.protocol == .legacy))
+            return error.InvalidManagedApplyIdentity;
+        const classical_end = header_bytes + self.signatures.len * signature_bytes;
+        const tail = if (self.contributions.len == 0) 0 else hybrid_tag.len + self.contributions.len * @sizeOf(Contribution);
+        const output = try a.alloc(u8, classical_end + tail);
         output[0..magic_bytes.len].* = switch (self.challenge.protocol) {
             .legacy => legacy_magic_bytes.*,
             .protected_wal => magic_bytes.*,
@@ -114,14 +165,28 @@ pub const Activation = struct {
         };
         self.challenge.write(output[magic_bytes.len..][0..72]);
         output[header_bytes - 1] = @intCast(self.signatures.len);
-        @memcpy(output[header_bytes..], std.mem.sliceAsBytes(self.signatures));
+        @memcpy(output[header_bytes..classical_end], std.mem.sliceAsBytes(self.signatures));
+        if (tail != 0) {
+            @memcpy(output[classical_end..][0..hybrid_tag.len], hybrid_tag);
+            @memcpy(output[classical_end + hybrid_tag.len ..], std.mem.sliceAsBytes(self.contributions));
+        }
         return output;
     }
 
     pub fn decode(bytes: []const u8) !Activation {
         if (bytes.len < header_bytes or bytes.len > max_encoded_bytes or !hasPrefix(bytes)) return error.InvalidManagedApplyIdentity;
         const count = bytes[header_bytes - 1];
-        if (count == 0 or bytes.len != header_bytes + @as(usize, count) * signature_bytes) return error.InvalidManagedApplyIdentity;
+        const classical_end = header_bytes + @as(usize, count) * signature_bytes;
+        if (count == 0 or bytes.len < classical_end) return error.InvalidManagedApplyIdentity;
+        const tail = bytes[classical_end..];
+        const contributions: []const Contribution = if (tail.len == 0) &.{} else proofs: {
+            if (std.mem.startsWith(u8, bytes, legacy_magic_bytes) or !std.mem.startsWith(u8, tail, hybrid_tag))
+                return error.InvalidManagedApplyIdentity;
+            const raw = tail[hybrid_tag.len..];
+            if (raw.len == 0 or raw.len % @sizeOf(Contribution) != 0 or raw.len / @sizeOf(Contribution) > count)
+                return error.InvalidManagedApplyIdentity;
+            break :proofs std.mem.bytesAsSlice(Contribution, raw);
+        };
         const body = bytes[magic_bytes.len..];
         const result: Activation = .{
             .challenge = .{
@@ -139,21 +204,34 @@ pub const Activation = struct {
                 else
                     .protected_wal,
             },
-            .signatures = std.mem.bytesAsSlice([signature_bytes]u8, bytes[header_bytes..]),
+            .signatures = std.mem.bytesAsSlice([signature_bytes]u8, bytes[header_bytes..classical_end]),
+            .contributions = contributions,
         };
         _ = try result.challenge.transcript();
         return result;
     }
 
     pub fn verify(self: Activation, cohort_digest: [32]u8, term: u64, voter_keys: []const [32]u8) !void {
+        return self.verifyPinned(cohort_digest, term, voter_keys, &.{});
+    }
+
+    pub fn verifyPinned(self: Activation, cohort_digest: [32]u8, term: u64, voter_keys: []const [32]u8, pins: []const ?[32]u8) !void {
+        if (pins.len != 0 and pins.len != voter_keys.len) return error.InvalidManagedApplyIdentity;
         if (self.challenge.term != term or self.signatures.len == 0 or self.signatures.len != voter_keys.len or
             !std.crypto.timing_safe.eql([32]u8, self.challenge.cohort_digest, cohort_digest)) return error.InvalidManagedApplyIdentity;
         const transcript = try self.challenge.transcript();
         const Ed25519 = std.crypto.sign.Ed25519;
-        for (self.signatures, voter_keys) |signature, key| {
+        var next: usize = 0;
+        for (self.signatures, voter_keys, 0..) |signature, key, index| {
             const verifier = Ed25519.PublicKey.fromBytes(key) catch return error.InvalidManagedApplyIdentity;
             Ed25519.Signature.fromBytes(signature).verify(&transcript, verifier) catch return error.InvalidManagedApplyIdentity;
+            if (pins.len == 0) continue;
+            const id = pins[index] orelse continue;
+            if (next == self.contributions.len) return error.InvalidManagedApplyIdentity;
+            verifyContribution(&self.contributions[next], id, .approval, &transcript, signature) catch return error.InvalidManagedApplyIdentity;
+            next += 1;
         }
+        if (next != self.contributions.len) return error.InvalidManagedApplyIdentity;
     }
 };
 
