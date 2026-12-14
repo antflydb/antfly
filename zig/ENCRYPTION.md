@@ -142,6 +142,13 @@ envelopes and the table primary and change journal envelopes. With the data
 voters stopped, they scanned each replica root for sampled row and index
 values, then verified recovery after restart. The six-case run included
 Raft document split and merge controls and passed in 113.26 seconds.
+The split and merge drills on stripped Debug CLI `b511c8e54730`
+authenticated the directory keys twice, with all three voters stopped
+before and after the cold recovery query. Each owner retained its store
+ID. Both scans checked the full replica roots for sampled raw and
+Base64-encoded prefixes from indexed columns and payloads. This covers
+files present at either stop. It cannot detect a temporary file already
+removed before the scan.
 [Topology drills](e2e/antfly/test_backup_restore.py)
 
 Storage owners can use a caller-provided allocator for database work.

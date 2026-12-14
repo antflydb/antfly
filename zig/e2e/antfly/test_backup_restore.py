@@ -17,6 +17,7 @@
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
 import os
@@ -3995,6 +3996,21 @@ def _assert_indexed_relational_rows(cluster, session, table, schema_version, row
         )
 
 
+def _audit_cold_index_transition(cluster, groups, rows):
+    # Stop writers before examining retained generations and scratch files.
+    for process in cluster.data_procs:
+        assert process.poll() is None, cluster.debug_logs()
+        process.kill()
+    for process in cluster.data_procs:
+        process.wait(timeout=10)
+    markers = []
+    for key in rows if len(rows) <= 4 else (min(rows), max(rows)):
+        for value in rows[key].values():
+            prefix = value.encode()[:48]
+            markers.extend((prefix, base64.b64encode(prefix)))
+    return _assert_quepaxa_table_protection(cluster, groups, markers)
+
+
 @pytest.mark.parametrize(
     "three_by_three_backup_cluster",
     [
@@ -4060,20 +4076,12 @@ def test_encrypted_quepaxa_relational_split_recovers_index(
         assert split is not None, cluster.debug_logs()
         assert split[0] == initial[0] and initial[1] < split[1]
 
-        for process in cluster.data_procs:
-            process.kill()
-        for process in cluster.data_procs:
-            process.wait(timeout=10)
-        markers = tuple(
-            value.encode()
-            for key in ("row:000", "row:095")
-            for value in rows[key].values()
-        )
-        _assert_quepaxa_table_protection(cluster, split[1], markers)
+        before = _audit_cold_index_transition(cluster, split[1], rows)
         for index in range(len(cluster.data_procs)):
             cluster.restart_crashed_node(metadata=False, index=index)
 
         _assert_indexed_relational_rows(cluster, session, table, schema_version, rows)
+        assert _audit_cold_index_transition(cluster, split[1], rows) == before
 
 
 @pytest.mark.parametrize(
@@ -4121,17 +4129,11 @@ def test_encrypted_quepaxa_relational_merge_recovers_index(
         ]
         _assert_indexed_relational_rows(cluster, session, table, schema_version, rows)
 
-        for process in cluster.data_procs:
-            process.kill()
-        for process in cluster.data_procs:
-            process.wait(timeout=10)
-        markers = tuple(
-            value[:52].encode() for row in rows.values() for value in row.values()
-        )
-        _assert_quepaxa_table_protection(cluster, merged[1], markers)
+        before = _audit_cold_index_transition(cluster, merged[1], rows)
         for index in range(len(cluster.data_procs)):
             cluster.restart_crashed_node(metadata=False, index=index)
         _assert_indexed_relational_rows(cluster, session, table, schema_version, rows)
+        assert _audit_cold_index_transition(cluster, merged[1], rows) == before
 
 
 @pytest.mark.skipif(
