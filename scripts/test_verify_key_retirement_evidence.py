@@ -1509,3 +1509,219 @@ def test_same_lite_file_requires_one_key_and_identity(inventories, tmp_path, fie
     result = evidence.reconcile(write(), lambda: now)
     assert result["status"] == evidence.UNVERIFIED
     assert result["fleet"]["unverified_scopes"] == ["local"]
+
+
+@pytest.mark.parametrize(
+    "fmt,change",
+    [
+        ("raft_cohort_snapshot", "role"),
+        ("raft_cohort_selection", "phase"),
+        ("raft_rotation_capture", "sequence"),
+        ("raft_managed_primary", "role"),
+        ("raft_physical_generation", "path"),
+        ("raft_ordinary_state", "dependency"),
+    ],
+)
+def test_raft_mirrors_bind_the_same_wrappers(inventories, tmp_path, fmt, change):
+    from copy import deepcopy
+
+    plan, reports, write, now = inventories
+    scope = next(s for s in plan["scopes"] if s["id"] == "local")
+    mirror = deepcopy(scope)
+    mirror.update(
+        id="replica", report="replica.json", inventory="replica.inventory.json"
+    )
+    mirror["scope"]["directory_envelope_roots"] = []
+    plan["scopes"].append(mirror)
+    reports["replica"] = deepcopy(reports["local"])
+    reports["replica"].update(directory_envelope_coverage=[], copies=[])
+    cut = dict(term=2, index=3, donor=4)
+    common = dict(group=1, cohort="aa" * 32, scope="bb" * 16)
+    primary = dict(kind="document", primary_binding="cc" * 32, file_id="dd" * 16)
+    if fmt in evidence.RAFT_DIRECTORY_FORMATS:
+        descriptor = dict(
+            **common,
+            wal_owner="node",
+            apply_scope="ab" * 16,
+            snapshots=[
+                dict(path=f"snapshots/state-{i}-2.snap", cut={**cut, "index": i})
+                for i in (3, 4)
+            ],
+        )
+        ordinary = fmt == "raft_ordinary_state"
+        if not ordinary:
+            descriptor.update(**primary, base_cut=cut)
+        fields = dict(descriptor=descriptor)
+        locations = evidence.physical_wrapper_locations(descriptor, ordinary=ordinary)
+        wrappers = [
+            dict(role=role, path=path, wrapping_key_id=f"{role}-{path}")
+            for role, path in sorted(locations)
+        ]
+    else:
+        fields = {
+            "raft_cohort_snapshot": dict(**common, **cut, owner="node"),
+            "raft_cohort_selection": dict(
+                group=1,
+                enrollment="ee" * 32,
+                cohort=common["cohort"],
+                file_id=primary["file_id"],
+            ),
+            "raft_rotation_capture": dict(**common, **cut, sequence=1),
+            "raft_managed_primary": primary,
+        }[fmt]
+        wrappers = [
+            dict(role=role, wrapping_key_id=role, cipher="aes256-gcm")
+            for role in sorted(evidence.RAFT_WRAPPER_ROLES[fmt])
+        ]
+
+    def add(entry):
+        report = reports[entry["id"]]
+        path = tmp_path / entry["inventory"]
+        doc = (
+            json.loads(path.read_bytes())
+            if path.exists()
+            else dict(version=1, copies=[])
+        )
+        identity = dict(ref="retained", format=fmt, **deepcopy(fields))
+        item = dict(**identity, path=entry["id"], sha256="ef" * 32)
+        row = dict(
+            **identity,
+            expected_sha256=item["sha256"],
+            status="verified_other_key",
+            wrappers=deepcopy(wrappers),
+        )
+        if fmt == "raft_cohort_selection":
+            row["phase"] = "selected"
+        doc["copies"].append(item)
+        report["copies"].append(row)
+
+        def pin():
+            path.write_text(json.dumps(doc))
+            entry["inventory_sha256"] = report["inventory_sha256"] = hashlib.sha256(
+                path.read_bytes()
+            ).hexdigest()
+
+        pin()
+        return item, row, pin
+
+    add(scope)
+    item, row, pin = add(mirror)
+    row["wrappers"].reverse()
+    if "descriptor" in item:
+        item["descriptor"]["snapshots"].reverse()
+    pin()
+    assert evidence.reconcile(write(), lambda: now)["status"] == evidence.CLEAR
+    if change == "phase":
+        row["phase"] = "fenced"
+    elif change == "sequence":
+        row["sequence"] = item["sequence"] = 2
+    elif change == "dependency":
+        row["wrappers"][0]["wrapping_key_id"] = "previous"
+    else:
+        # An unchanged set of keys still has to match each role and path.
+        a, b = [
+            w for w in row["wrappers"] if change == "role" or w["role"] == "snapshot"
+        ][:2]
+        a["wrapping_key_id"], b["wrapping_key_id"] = (
+            b["wrapping_key_id"],
+            a["wrapping_key_id"],
+        )
+    pin()
+    result = evidence.reconcile(write(), lambda: now)
+    assert result["status"] == evidence.UNVERIFIED
+    assert set(result["fleet"]["unverified_scopes"]) == {"local", "replica"}
+    if change == "dependency":
+        previous = next(k for k in result["fleet"]["keys"] if k["key"] == "previous")
+        assert previous["dependencies"] == [
+            dict(scope_id="replica", ref="retained", format=fmt)
+        ]
+    else:
+        item["sha256"] = row["expected_sha256"] = "fa" * 32
+        pin()
+        assert evidence.reconcile(write(), lambda: now)["status"] == evidence.CLEAR
+
+
+@pytest.mark.parametrize(
+    "change", ["manifest", "catalog", "digest", "stream", "key", "duplicate"]
+)
+def test_native_repository_blobs_reconcile_with_independent_afe(
+    inventories, tmp_path, change
+):
+    plan, reports, write, now = inventories
+    scope = next(s for s in plan["scopes"] if s["id"] == "local")
+    inventory = tmp_path / scope["inventory"]
+    document = json.loads(inventory.read_bytes())
+    rows = reports["local"]["copies"]
+    shard = dict(
+        path="shard-42.afe",
+        role="encrypted_shard",
+        content_sha256="bb" * 32,
+        stream_id="ab" * 16,
+        wrapping_key_id="current",
+    )
+    catalog = dict(
+        path="catalog.afe",
+        role="catalog",
+        content_sha256="bc" * 32,
+        stream_id="ac" * 16,
+        wrapping_key_id="catalog",
+    )
+    for ref, wrappers in (
+        ("first", [shard, catalog]),
+        ("second", [dict(catalog), dict(shard)]),
+    ):
+        identity = dict(ref=ref, format="native_repository")
+        document["copies"].append(
+            dict(
+                **identity,
+                path=ref,
+                sha256="fa" * 32,
+                signature_set="signatures",
+                policy="policy",
+            )
+        )
+        rows.append(
+            dict(
+                **identity,
+                expected_sha256="fa" * 32,
+                manifest_sha256="fa" * 32,
+                verified_object_count=2,
+                wrappers=wrappers,
+                status="verified_other_key",
+            )
+        )
+    blob = dict(ref="blob", format="afe")
+    document["copies"].append(
+        dict(**blob, path="shard.afe", sha256=shard["content_sha256"])
+    )
+    rows.append(
+        dict(
+            **blob,
+            expected_sha256=shard["content_sha256"],
+            wrapping_key_id=shard["wrapping_key_id"],
+            status="verified_other_key",
+        )
+    )
+    inventory.write_text(json.dumps(document))
+    scope["inventory_sha256"] = reports["local"]["inventory_sha256"] = hashlib.sha256(
+        inventory.read_bytes()
+    ).hexdigest()
+    assert evidence.reconcile(write(), lambda: now)["status"] == evidence.CLEAR
+    if change == "manifest":
+        rows[-2]["manifest_sha256"] = "ab" * 32
+    elif change == "catalog":
+        catalog["role"] = "encrypted_shard"
+    elif change == "digest":
+        shard["content_sha256"] = "ba" * 32
+    elif change == "duplicate":
+        shard["content_sha256"] = catalog["content_sha256"]
+    elif change == "stream":
+        shard["stream_id"] = "ad" * 16
+    else:
+        rows[-1]["wrapping_key_id"] = "previous"
+    result = evidence.reconcile(write(), lambda: now)
+    assert result["status"] == evidence.UNVERIFIED
+    assert result["fleet"]["unverified_scopes"] == ["local"]
+    if change == "key":
+        previous = next(k for k in result["fleet"]["keys"] if k["key"] == "previous")
+        assert previous["dependencies"] == [dict(scope_id="local", **blob)]

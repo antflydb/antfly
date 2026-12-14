@@ -498,6 +498,14 @@ each retained generation separately. Keep the inventories and reports
 stable through reconciliation.
 The verifier checks their file generations again before publishing the result.
 
+For identical Raft artifacts, the verifier compares the inventory
+identity and the wrapping key assigned to each role and snapshot path.
+Reordering the entries is safe. Swapping keys between roles blocks
+retirement even when the set of key IDs stays the same. Copies of a
+native repository manifest must also agree on each member's path,
+content digest and stream ID. The verifier checks each encrypted blob's
+wrapping key across manifests and independent local and S3 archive copies.
+
 For a version 3 or 4 local scope with destroyed copies, include
 `destruction_records` relative to the plan and pin the registry digest
 independently in `destruction_records_sha256`. The fleet verifier matches

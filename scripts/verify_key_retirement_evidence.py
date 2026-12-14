@@ -405,6 +405,26 @@ class FleetEvidence:
         self.unresolved.extend((key, resource) for key in unresolved)
 
 
+def raft_binding(copy):
+    """Preserve wrapper assignments, independent of audit and snapshot order."""
+    fmt = copy["format"]
+    if fmt in RAFT_DIRECTORY_FORMATS:
+        descriptor = copy["descriptor"]
+        identity = {
+            **descriptor,
+            "snapshots": {s["path"]: s for s in descriptor["snapshots"]},
+        }
+        wrappers = {
+            (w["role"], w["path"]): w["wrapping_key_id"] for w in copy["wrappers"]
+        }
+    else:
+        identity = {field: copy[field] for field in RAFT_ARTIFACT_FIELDS[fmt]}
+        if fmt == "raft_cohort_selection":
+            identity["phase"] = copy["phase"]
+        wrappers = {w["role"]: w["wrapping_key_id"] for w in copy["wrappers"]}
+    return fmt, identity, wrappers
+
+
 def retained_bindings(entry, report, scan):
     """Compare only identities bound to the same independently pinned bytes."""
     for digest, binding in scan.envelopes.items():
@@ -414,9 +434,23 @@ def retained_bindings(entry, report, scan):
     local = entry["audit"] == LOCAL
     for copy in report["copies"]:
         fmt = copy.get("format", "afe")
-        if fmt not in ("afe", "aflite", "managed_afe", NATIVE_PRIMARY_AFE_FORMAT):
-            continue
         if local and copy["status"] == "destruction_confirmed":
+            continue
+        if local and fmt == "native_repository":
+            # A manifest fixes its logical paths and blob identities. The
+            # same encrypted blob can also appear under another manifest,
+            # in an offline archive or as an independently audited S3 copy.
+            members = {}
+            for wrapper in copy["wrappers"]:
+                digest = wrapper["content_sha256"]
+                members[wrapper["path"]] = (digest, wrapper["stream_id"])
+                yield digest, ("afe", wrapper["wrapping_key_id"], ())
+            yield copy["expected_sha256"], (fmt, members)
+            continue
+        if local and (fmt in RAFT_ARTIFACT_FIELDS or fmt in RAFT_DIRECTORY_FORMATS):
+            yield copy["expected_sha256"], raft_binding(copy)
+            continue
+        if fmt not in ("afe", "aflite", "managed_afe", NATIVE_PRIMARY_AFE_FORMAT):
             continue
         # S3's storage key, recovery profiles and table enumeration order
         # may differ across copies. Inner keys and their roles cannot.
@@ -757,6 +791,27 @@ def match_report(entry, report, start, end, now, fleet):
 def match_local_artifact(item, row):
     """Compare authenticated identifiers without coercing boolean or float IDs."""
     fmt = item["format"]
+    if fmt == "native_repository":
+        wrappers = row["wrappers"]
+        paths = string_set([w["path"] for w in wrappers])
+        string_set([w["content_sha256"] for w in wrappers])
+        if (
+            row["manifest_sha256"] != item["sha256"]
+            or "catalog.afe" not in paths
+            or len(paths) < 2
+        ):
+            raise ValueError("incomplete native manifest evidence")
+        for wrapper in wrappers:
+            path = wrapper["path"]
+            if (
+                (path != "catalog.afe" and not re.fullmatch(r"shard-[0-9]+\.afe", path))
+                or wrapper["role"]
+                != ("catalog" if path == "catalog.afe" else "encrypted_shard")
+                or not re.fullmatch("[0-9a-f]{64}", wrapper["content_sha256"])
+                or not re.fullmatch("[0-9a-f]{32}", wrapper["stream_id"])
+            ):
+                raise ValueError("invalid native repository blob evidence")
+        return
     if fmt in RAFT_ARTIFACT_FIELDS:
         fields = RAFT_ARTIFACT_FIELDS[fmt]
         if fmt == "raft_cohort_selection" and row.get("phase") not in (
