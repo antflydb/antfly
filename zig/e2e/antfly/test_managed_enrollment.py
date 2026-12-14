@@ -5561,6 +5561,16 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
                 prepare=True,
             ).fetchone()
 
+        def boolean_aggregates():
+            # The keys agree only across different IDs. Neither private
+            # operand appears in the result, but both require grants.
+            return reads.execute(
+                "SELECT bool_and(r.notes <> l.notes), bool_or(r.notes = l.notes), "
+                "bool_or(l.notes = %s) FILTER (WHERE l.visits > 20) " + joined,
+                (label_marker,),
+                prepare=True,
+            ).fetchone()
+
         def hidden_having():
             return reads.execute(
                 "SELECT visits FROM range_labels WHERE visits > 0 "
@@ -5631,6 +5641,7 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
             assert grouped_visits() == [(1, 9), (1, 15), (2, 55)]
             assert grouped_join() == [(1, 13), (1, 15)]
             assert aggregate_filter() == (2, 42)
+            assert boolean_aggregates() == (True, False, None)
             assert hidden_having() == [(9,), (13,), (15,), (42,)]
             assert joined_having() == [("0-lower",)]
             assert hidden_aggregate_order() == [(42,), (9,), (13,), (15,)]
@@ -5712,6 +5723,7 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
             grouped_visits,
             grouped_join,
             aggregate_filter,
+            boolean_aggregates,
             hidden_having,
             joined_having,
             hidden_aggregate_order,
@@ -5783,6 +5795,7 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
             grouped_visits,
             grouped_join,
             aggregate_filter,
+            boolean_aggregates,
             hidden_having,
             joined_having,
             hidden_aggregate_order,
@@ -6275,6 +6288,8 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
             both_residual()
         with pytest.raises(psycopg.errors.InsufficientPrivilege):
             boolean_join_filter()
+        with pytest.raises(psycopg.errors.InsufficientPrivilege):
+            boolean_aggregates()
         assert mixed_boolean_filter() == [(9,)]
         assert branch_residual() == [("0-lower",), ("z-upper",)]
         assert mixed_residual() == [(11,)]
