@@ -25619,6 +25619,7 @@ pub const IndexManager = struct {
                     .wal_no_sync = self.relaxed_split_durability,
                     .scratch_dir = if (self.text_main_backend == .native_catalog) self.native_catalog_scratch_dir else null,
                 };
+                var restart_trace = @import("../../benchmark_device_io.zig").RestartTrace.begin();
                 var persistent = openTextPersistentIndexWithRetry(self.alloc, persistent_opts) catch |err| {
                     std.log.warn("full_text open failed step=persistent_open name={s} err={s}", .{
                         cfg.name,
@@ -25627,6 +25628,7 @@ pub const IndexManager = struct {
                     return err;
                 };
                 if (self.resource_manager) |manager| persistent.attachResourceManager(manager);
+                if (restart_trace) |*trace| trace.mark("text_persistent");
                 var persistent_moved = false;
                 errdefer if (!persistent_moved) persistent.close();
                 const runtime_schema = loadRuntimeSchemaForPersistentTextIndex(self.alloc, store, cfg, &persistent) catch |err| {
@@ -25705,6 +25707,7 @@ pub const IndexManager = struct {
                     self.freeTextIndexEntry(&entry);
                 }
 
+                if (restart_trace) |*trace| trace.mark("text_schema");
                 const persisted_ranges = entry.persistent.activeSegmentRanges(self.alloc) catch |err| {
                     std.log.warn("full_text open failed step=active_segment_ranges name={s} err={s}", .{
                         cfg.name,
@@ -25717,6 +25720,7 @@ pub const IndexManager = struct {
                     self.alloc.free(persisted_ranges);
                 }
 
+                if (restart_trace) |*trace| trace.mark("text_ranges");
                 const rebuild_state = self.rebuildState(.full_text, entry.rebuild_root_path, entry.config);
                 var resume_from = rebuild_state.checkWithIo(self.alloc, self.checkpointIo()) catch |err| {
                     std.log.warn("full_text open failed step=rebuild_state_check name={s} err={s}", .{
@@ -25763,6 +25767,7 @@ pub const IndexManager = struct {
                         .backfill_ns = backfill_ns,
                     });
                 }
+                if (restart_trace) |*trace| trace.mark("text_merge_check");
                 return .{ .full_text = entry };
             },
             .dense_vector => {

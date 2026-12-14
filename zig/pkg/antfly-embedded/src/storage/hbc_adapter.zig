@@ -5374,7 +5374,7 @@ const ExperimentalPostingCheckpointBuild = struct {
 // Only the checkpoint builder touches the time slice. The publication owner
 // may force progress at any time, and shutdown has precedence over both.
 const PostingCheckpointPacing = struct {
-    stop: std.atomic.Value(bool) = .init(false),
+    stop: if (builtin.is_test) std.atomic.Value(bool) else void = if (builtin.is_test) .init(false) else {},
     pause_for_close: if (builtin.is_test) bool else void = if (builtin.is_test) false else {},
     forced: std.atomic.Value(bool) = .init(false),
     serving_debt: std.atomic.Value(bool) = .init(false),
@@ -5406,7 +5406,7 @@ fn yieldExperimentalCheckpointForForeground(
     resource_manager: ?*resource_manager_mod.ResourceManager,
     pacing: ?*PostingCheckpointPacing,
 ) !void {
-    if (pacing) |worker| if (worker.stop.load(.acquire)) return error.Canceled;
+    if (builtin.is_test) if (pacing) |worker| if (worker.stop.load(.acquire)) return error.Canceled;
     const manager = resource_manager orelse return;
     const worker = pacing orelse {
         // Synchronous callers retain their existing admission policy.
@@ -5425,7 +5425,7 @@ fn yieldExperimentalCheckpointForForeground(
         const elapsed = elapsedSince(start);
         if (elapsed >= budget) break;
         platform.time.sleepNs(@min(std.time.ns_per_ms, budget - elapsed));
-        if (worker.stop.load(.acquire) or manager.physical_maintenance_stopping.load(.acquire)) return error.Canceled;
+        if ((builtin.is_test and worker.stop.load(.acquire)) or manager.physical_maintenance_stopping.load(.acquire)) return error.Canceled;
         if (worker.forced.load(.acquire) or !manager.shouldDeferOptionalMaintenanceForForegroundTraffic()) return;
     }
     worker.yield_after_ns = nowNs() +| PostingCheckpointPacing.work_slice_ns;
@@ -6865,16 +6865,19 @@ pub const HBCIndex = struct {
     }
 
     pub fn openWithLsmOptions(alloc: Allocator, path: [*:0]const u8, config: HBCConfig, lsm_options: hbc_backend.LsmOptions) !HBCIndex {
+        var restart_trace = @import("benchmark_device_io.zig").RestartTrace.begin();
         var opened = try hbc_backend.openBackendWithLsmOptions(alloc, path, config, lsm_options);
         errdefer opened.close(alloc);
 
         var store = try openVectorIndexStore(alloc, opened);
         errdefer store.deinit();
 
+        if (restart_trace) |*trace| trace.mark("dense_backend");
         var posting_snapshot: ?posting_segment_store_mod.OpenedWithSegment = null;
         defer if (posting_snapshot) |*snapshot| snapshot.deinit();
         const metadata = if (opened == .native) blk: {
             posting_snapshot = try openNativePostingStartupSnapshot(alloc, opened.native, lsm_options.retain_native_posting_startup_snapshot);
+            if (restart_trace) |*trace| trace.mark("dense_posting_open");
             break :blk try loadNativeIndexMetadata(alloc, &posting_snapshot.?);
         } else if (lsm_options.backend_options.backend.read_only) blk: {
             var txn = try store.beginRead();
@@ -10273,12 +10276,17 @@ pub const HBCIndex = struct {
     // can leave its sealed WAL for reopen. Publish a completed build, including
     // one that finishes between the stop request and the join.
     fn joinPostingCheckpointForClose(self: *HBCIndex) bool {
+        // Leaving a large sealed tail increased cold recovery time more
+        // than it saved on shutdown. Keep this experiment test-only.
+        if (!builtin.is_test or (!self.pause_checkpoint_for_close_test and
+            !platform.env.getenvBool("ANTFLY_BENCH_DEFER_CLOSE_CHECKPOINT")))
+            return self.forceExperimentalPostingCheckpointBuild(true);
         lockAtomic(&self.experimental_posting_checkpoint_build_mu);
         defer self.experimental_posting_checkpoint_build_mu.unlock();
         const build = self.experimental_posting_checkpoint_build orelse return false;
         if (self.experimental_posting_write_store) |*store| {
             if (build.kind == .full and self.experimentalPostingWalAuthoritative() and
-                !(builtin.is_test and platform.env.getenvBool("ANTFLY_BENCH_FORCE_CLOSE_CHECKPOINT")) and
+                !platform.env.getenvBool("ANTFLY_BENCH_FORCE_CLOSE_CHECKPOINT") and
                 store.checkpoint != null and !store.poisoned and
                 store.wal_generation == build.wal_generation and
                 store.wal_committed_bytes >= build.flattened_wal_bytes and
@@ -13452,6 +13460,7 @@ pub const HBCIndex = struct {
         expected_source_sequence: ?u64,
         replay_wal: bool,
     ) !*ExperimentalPostingReadState {
+        var restart_trace = @import("benchmark_device_io.zig").RestartTrace.begin();
         defer if (opened.wal) |*wal| wal.deinit();
         var retained_segments_owned = true;
         errdefer if (retained_segments_owned) {
@@ -13474,6 +13483,7 @@ pub const HBCIndex = struct {
             segments[index] = try retained.verifiedReader(alloc);
             segment_count += 1;
         }
+        if (restart_trace) |*trace| trace.mark("dense_segment_readers");
         var encoded_metadata: ?[]const u8 = null;
         var segment_index = segments.len;
         while (segment_index > 0) {
@@ -13524,6 +13534,7 @@ pub const HBCIndex = struct {
         // block once when first touched. Avoid the generic segment payload CRC
         // here: hashing the entire nested container would fault every metadata
         // page on an otherwise cold mmap.
+        if (restart_trace) |*trace| trace.mark("dense_metadata");
         var vector_directory = if (try segments[0].getNestedContainer(0, .vector_directory)) |bytes|
             try vectorindex_hbc_vector_directory.Reader.init(alloc, bytes)
         else
@@ -13539,6 +13550,7 @@ pub const HBCIndex = struct {
                 std.debug.print("passage_directory_prime bytes={d} wall_ns={d}\n", .{ directory.data.len, platform_time.monotonicNs() - start });
             }
         }
+        if (restart_trace) |*trace| trace.mark("dense_vectors");
         var quantized_directory = if (try segments[0].getNestedContainer(0, .quantized_directory)) |bytes|
             try vectorindex_quantized_directory.VerifiedReader.init(alloc, bytes)
         else
@@ -13558,6 +13570,7 @@ pub const HBCIndex = struct {
         }
         var quantized_directory_owned = quantized_directory != null;
         errdefer if (quantized_directory_owned) if (quantized_directory) |*directory| directory.deinit();
+        if (restart_trace) |*trace| trace.mark("dense_quantized");
         const state = try alloc.create(ExperimentalPostingReadState);
         errdefer alloc.destroy(state);
         state.* = .{
@@ -13581,12 +13594,16 @@ pub const HBCIndex = struct {
         if (resource_manager) |manager| try state.attachPatchCacheManager(manager);
         const profile_open = @import("dense_perf_experiments.zig").enabled("ANTFLY_DB_OPEN_PROFILE");
         const activate_start = if (profile_open) nowNs() else 0;
+        if (restart_trace) |*trace| trace.mark("dense_state");
         try state.materializeWal(&wal);
         const wal_end = if (profile_open) nowNs() else 0;
+        if (restart_trace) |*trace| trace.mark("dense_wal");
         try state.loadDeltaScanBlocks(metadata_config.dims, metadata_config.metric);
         const blocks_end = if (profile_open) nowNs() else 0;
+        if (restart_trace) |*trace| trace.mark("dense_deltas");
         try state.rebuildScanAdmission(metadata_config.dims, scanQuantizationBits(metadata_config));
         const admission_end = if (profile_open) nowNs() else 0;
+        if (restart_trace) |*trace| trace.mark("dense_admission");
         try state.rebuildRowDebt();
         if (profile_open) std.log.info("dense_posting_activation_profile segments={} immutable_changed={} wal_ns={} scan_blocks_ns={} admission_ns={} row_debt_ns={}", .{
             segments.len, state.latest_leaf_delta.count(), wal_end -| activate_start, blocks_end -| wal_end, admission_end -| blocks_end, elapsedSince(admission_end),
@@ -13597,6 +13614,7 @@ pub const HBCIndex = struct {
         wal.replay.deinit();
         wal_owned = false;
         state_initialized = false;
+        if (restart_trace) |*trace| trace.mark("dense_row_debt");
         return state;
     }
 
