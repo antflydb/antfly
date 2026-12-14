@@ -442,9 +442,11 @@ fn AdapterFor(comptime Group: type) type {
 
             fn ensureDecoderActivation(self: *@This(), required_version: u16) !u16 {
                 try self.request.ensureActive();
-                // Graph registry admission may activate its own decoder.
+                // Graph definition and registry admission may activate their
+                // own decoder.
                 // The voter rechecks the live membership before publishing it.
-                if (required_version != Catalog.graph_topology_version and required_version != Catalog.graph_receipt_topology_version and
+                if (required_version != topology_protocol.graph_definition_version and
+                    required_version != Catalog.graph_topology_version and required_version != Catalog.graph_receipt_topology_version and
                     required_version != topology_protocol.graph_unadmitted_abort_version)
                     _ = try self.ensureTableTopologyProtocolReadyWithContext(self.request, required_version);
                 const cut = self.cut orelse return error.MetadataSnapshotUnavailable;
@@ -477,7 +479,8 @@ fn AdapterFor(comptime Group: type) type {
                     Catalog.table_topology_version;
                 const graph_receipt_admission = command == .apply_sql_prepared_transaction and
                     (required == Catalog.graph_receipt_topology_version or required == topology_protocol.graph_unadmitted_abort_version);
-                if ((required > limit and !graph_receipt_admission) or
+                const graph_definition = command == .apply_system_catalog and required == topology_protocol.graph_definition_version;
+                if ((required > limit and !graph_receipt_admission and !graph_definition) or
                     (activation != null and Catalog.topologyActivationDecoder(activation.?.version) == null)) return error.TableTopologyProtocolUpgradeRequired;
                 const entropy: std.Random.IoSource = .{ .io = self.group.peer.io };
                 const id = entropy.interface().int(u128) | 1;
@@ -659,8 +662,22 @@ fn AdapterFor(comptime Group: type) type {
                     .create, .rename, .drop => true,
                     else => false,
                 },
+                .graph => switch (mutation.action) {
+                    .create, .set_definition, .drop => true,
+                    else => false,
+                },
+                .query_source => switch (mutation.action) {
+                    .create, .drop => true,
+                    else => false,
+                },
                 else => false,
             };
+        }
+
+        fn mutateOrdinaryCatalog(session: *CatalogMutation, a: std.mem.Allocator, request: operation.RequestContext, mutation: @import("antfly_local_sources").system_catalog_domain.Request) ![]u8 {
+            if (mutation.mutation.kind == .graph)
+                try session.ensureSubmissionDecoder(request, topology_protocol.graph_definition_version);
+            return @import("../system_catalog/operations.zig").mutate(session, a, request, mutation);
         }
 
         fn supportsPreparedCatalogMutation(
@@ -669,6 +686,7 @@ fn AdapterFor(comptime Group: type) type {
             relation_action: ?@import("antfly_local_sources").system_catalog_domain.Action,
         ) bool {
             if (relation_action) |action| return view == null and mutation.kind == .table and mutation.action == action;
+            if (mutation.kind == .graph or mutation.kind == .query_source) return false;
             if (mutation.kind != .view) return supportsOrdinaryCatalogMutation(mutation);
             const change = (view orelse return false).operation;
             return switch (change) {
@@ -969,7 +987,7 @@ fn AdapterFor(comptime Group: type) type {
                 => return retryUnapplied(&session, request, submitBackupRestore, .{ a, request, input }),
                 .mutate => |mutation| {
                     if (!supportsOrdinaryCatalogMutation(mutation.mutation)) return error.UnsupportedOperation;
-                    return retryUnapplied(&session, request, operations.mutate, .{ a, request, mutation });
+                    return retryUnapplied(&session, request, mutateOrdinaryCatalog, .{ a, request, mutation });
                 },
                 .sql_catalog_prepare => |prepare| {
                     if (!supportsPreparedCatalogMutation(prepare.request.mutation, if (prepare.view) |view| view.mutation else null, if (prepare.relation) |relation| relation.action() else null)) return error.UnsupportedOperation;

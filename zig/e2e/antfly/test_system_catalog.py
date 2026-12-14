@@ -255,6 +255,91 @@ def test_distributed_catalog_renames_preserve_table_identity(
 
 
 @both_replication_backends
+def test_distributed_graph_and_saved_source_survive_cold_catalog(
+    three_by_three_backup_cluster,
+):
+    cluster = three_by_three_backup_cluster
+    writer, reader = cluster.data_api_urls[:2]
+    graph_path = "/graphs/catalog_graph"
+    source_path = "/sources/catalog_source"
+    table = "catalog_graph_rows"
+    archive = "catalog_archive_rows"
+    source = {"union": [{"table": table}, {"table": archive}]}
+    definition = {"labels": [{"name": "Document", "table": table}], "relationships": []}
+    replacement = {"labels": [{"name": "Article", "table": table}], "relationships": []}
+
+    with requests.Session() as session:
+
+        def call(origin, method, path, body=None, *, accepted):
+            response = session.request(method, origin + path, json=body, timeout=20)
+            assert response.status_code in accepted, (
+                f"{method} {path}: {response.status_code} {response.text}\n"
+                f"{cluster.debug_logs()}"
+            )
+            return response.json() if response.content else None
+
+        created = call(
+            writer, "POST", f"/tables/{table}", {"num_shards": 1}, accepted=(200, 201)
+        )
+        call(
+            writer, "POST", f"/tables/{archive}", {"num_shards": 1}, accepted=(200, 201)
+        )
+        call(writer, "POST", graph_path, definition, accepted=(201,))
+        original = call(reader, "GET", graph_path, accepted=(200,))
+        assert original["revision"] == "1"
+        saved = call(writer, "POST", source_path, {"source": source}, accepted=(201,))
+        assert saved["source"] == source
+        update = {"expected_revision": original["revision"], "definition": replacement}
+        updated = call(writer, "PUT", graph_path, update, accepted=(200,))
+        assert updated["graph_id"] == original["graph_id"]
+        assert updated["revision"] == "2"
+        assert call(reader, "PUT", graph_path, update, accepted=(409,))["code"] == (
+            "CatalogGenerationChanged"
+        )
+        cluster.table_ids[table] = int(created["table_id"])
+        topology = wait_until(
+            lambda: cluster.fully_replicated_topology(table, shard_count=1),
+            timeout_s=60,
+        )
+        assert topology, cluster.debug_logs()
+        if cluster.backend == "raft":
+            cluster.wait_for_group_leader(next(iter(topology[1])))
+        call(
+            writer,
+            "POST",
+            f"/tables/{table}/batch",
+            {"inserts": {"shared:one": {"title": "preserved"}}},
+            accepted=(200, 201),
+        )
+
+        for process in cluster.metadata_procs[:2]:
+            process.kill()
+        for index, process in enumerate(cluster.metadata_procs[:2]):
+            process.wait(timeout=10)
+            cluster.restart_crashed_node(metadata=True, index=index)
+        cluster.metadata_procs[2].kill()
+        cluster.metadata_procs[2].wait(timeout=10)
+
+        recovered = call(reader, "GET", graph_path, accepted=(200,))
+        assert recovered["graph_id"] == original["graph_id"]
+        assert recovered["revision"] == "2"
+        assert recovered["definition"]["labels"] == replacement["labels"]
+        assert call(reader, "GET", source_path, accepted=(200,)) == saved
+        queried = call(
+            reader,
+            "POST",
+            graph_path + "/query",
+            {"query": "MATCH (n:Article) RETURN n.title"},
+            accepted=(200,),
+        )
+        assert queried["rows"] == [[{"type": "string", "value": "preserved"}]]
+        call(reader, "DELETE", graph_path, accepted=(204,))
+        call(reader, "DELETE", source_path, accepted=(204,))
+        call(writer, "GET", graph_path, accepted=(404,))
+        call(writer, "GET", source_path, accepted=(404,))
+
+
+@both_replication_backends
 def test_distributed_sql_type_catalog_survives_cold_majority(
     three_by_three_backup_cluster,
 ):
