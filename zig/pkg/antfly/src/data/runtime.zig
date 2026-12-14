@@ -3154,7 +3154,7 @@ fn onlineMergeMaintenanceScope(req: antfly.db.types.BatchRequest) ?@import("antf
     return if (std.meta.eql(shape, isolated)) command.scope() else null;
 }
 
-fn needsDenseRepairWritePreflight(req: antfly.db.types.BatchRequest) bool {
+pub fn needsDenseRepairWritePreflight(req: antfly.db.types.BatchRequest) bool {
     // The published donor has no serving route. These isolated controls use
     // its retained physical descriptor and the exact scope at ordered apply.
     if (onlineMergeMaintenanceScope(req) != null) return false;
@@ -15537,11 +15537,11 @@ pub const DataServer = struct {
         quepaxa: *@import("quepaxa_table.zig").TableHost,
     };
 
-    fn fkGenerationControlTarget(self: *DataServer, group_id: u64, table_name: []const u8, native: ?@import("antfly_local_sources").common_topology_records.RelationPersistence.Descriptor, quepaxa_supported: bool, scope: ?*antfly.public_api.ProvisionedKernelOwnerSource.NativeRetirementScope, context: antfly.public_api.operation.RequestContext) !FkGenerationControlTarget {
+    fn fkGenerationControlTarget(self: *DataServer, group_id: u64, table_name: []const u8, native: ?@import("antfly_local_sources").common_topology_records.RelationPersistence.Descriptor, scope: ?*antfly.public_api.ProvisionedKernelOwnerSource.NativeRetirementScope, context: antfly.public_api.operation.RequestContext) !FkGenerationControlTarget {
         try context.ensureActive();
         if (self.quepaxa_shards) |host| switch (host.route(group_id)) {
             .mounted => |mounted| {
-                if (native != null or !quepaxa_supported) return error.UnsupportedOperation;
+                if (native != null) return error.UnsupportedOperation;
                 return .{ .quepaxa = mounted };
             },
             .unavailable => return error.GenerationAdmissionPending,
@@ -15604,7 +15604,7 @@ pub const DataServer = struct {
                     return mounted.retireSqlDrop(a, fence, table, req, context.cancellation);
                 }
                 if (token != null) return error.GenerationAdmissionPending;
-                return mounted.applyParentGeneration(a, fence, table, command, context.cancellation);
+                return mounted.applyGenerationControl(a, fence, table, command, context.cancellation);
             },
         }
     }
@@ -15704,7 +15704,7 @@ pub const DataServer = struct {
         };
         const decision = try std.json.parseFromSliceLeaky(ParentDecision, scratch, decision_bytes, .{ .allocate = .alloc_always, .ignore_unknown_fields = true });
         const native_lane = decision.parent_table.sql_persistence != null;
-        const target = try self.fkGenerationControlTarget(group_id, table_name, decision.parent_table.sql_persistence, decision.sql_drop_control or decision.fence.role == .child_generation_parent, null, context);
+        const target = try self.fkGenerationControlTarget(group_id, table_name, decision.parent_table.sql_persistence, null, context);
         if (decision.parent_table.table_id != request.parent_table_id or
             !std.mem.eql(u8, decision.parent_table.name, table_name) or
             decision.parent_range.group_id != group_id or
@@ -15942,7 +15942,7 @@ pub const DataServer = struct {
             null;
         defer if (retirement_scope) |*retirement| retirement.deinit();
         const native_scope: ?*antfly.public_api.ProvisionedKernelOwnerSource.NativeRetirementScope = if (retirement_scope) |*retirement| retirement else null;
-        const target = try self.fkGenerationControlTarget(group_id, table_name, decision.child_before.sql_persistence, decision.sql_drop_control, native_scope, context);
+        const target = try self.fkGenerationControlTarget(group_id, table_name, decision.child_before.sql_persistence, native_scope, context);
         if (decision.document_source) return self.documentRetirementSourceControl(scratch, alloc, table_name, group_id, request, decision, target, native_scope, context);
         if (decision.sql_drop_control and request.action == .install) return error.InvalidGenerationPublication;
         if (decision.child_before.table_id != request.child_table_id or
@@ -16050,6 +16050,17 @@ pub const DataServer = struct {
             (request.action != .fence and (status.completed == null or !status.completed.?.eql(decision.fence)))) return error.GenerationAdmissionChanged;
         const coverage_ready = request.action == .install and decision.historical_reference_coverage;
         if (coverage_ready) {
+            if (!native_lane and comptime linked_storage) {
+                // Coverage pages use the public owner route. Reconcile the
+                // serving catalog after the ordered install so a deferred
+                // owner does not block the pages this receipt depends on.
+                const source = try self.ensureKernelOwnerSource();
+                const reconciled = try source.reconcileServingCatalogAtRoot(group_id, table_name, context);
+                switch (reconciled.state) {
+                    .complete, .repair_pending => {},
+                    .busy, .degraded, .restore_repair_pending => return error.GenerationAdmissionPending,
+                }
+            }
             const activation = @import("antfly_local_sources").storage_db_relational_integrity_activation_contract;
             var coverage_response = (try self.fkGenerationSourceLookup(scratch, group_id, table_name, native_lane, native_scope, .coverage, context)) orelse return error.GenerationAdmissionPending;
             defer coverage_response.deinit(scratch);
@@ -17659,7 +17670,7 @@ pub const DataServer = struct {
         return .{
             .ptr = self,
             .vtable = &.{
-                .replicated_retirement = acquireReplicatedRetirement,
+                .replicated_work = acquireReplicatedWork,
                 .is_local_leader = struct {
                     fn isLocalLeader(ptr: *anyopaque, group_id: u64) bool {
                         const server: *DataServer = @ptrCast(@alignCast(ptr));
@@ -17684,7 +17695,7 @@ pub const DataServer = struct {
         };
     }
 
-    fn acquireReplicatedRetirement(ptr: *anyopaque, group: u64, context: antfly.public_api.operation.RequestContext) !@import("../api/group_work_ownership.zig").ReplicatedRetirement {
+    fn acquireReplicatedWork(ptr: *anyopaque, group: u64, context: antfly.public_api.operation.RequestContext) !@import("../api/group_work_ownership.zig").ReplicatedWork {
         const self: *DataServer = @ptrCast(@alignCast(ptr));
         const host = self.quepaxa_shards orelse return .fallback;
         try context.ensureActive();

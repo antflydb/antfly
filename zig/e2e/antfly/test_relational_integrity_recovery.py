@@ -667,6 +667,169 @@ def test_initial_not_valid_fk_enforces_new_rows_after_cold_restart(
         assert wait_until(children_absent, timeout_s=60), cluster.debug_logs()
 
 
+@backups._replication_backends(auth_enabled=True)
+@pytest.mark.parametrize("ingress", ["rest", "sql"])
+def test_publish_not_valid_fk_with_existing_rows(
+    three_by_three_backup_cluster, ingress
+):
+    cluster = three_by_three_backup_cluster
+    if cluster.backend == "quepaxa":
+        cluster._enroll_store_roots()
+    parent, child = "publication_fk_parent", "publication_fk_child"
+    base = cluster.data_api_urls[0]
+    child_url = f"{base}/tables/{child}"
+    with requests.Session() as session:
+        session.auth = ("admin", backups.AUTH_BOOTSTRAP_PASSWORD)
+        for name in (parent, child):
+            schema = _schema()
+            schema["unique_constraints"][0]["name"] = f"{name}_pk"
+            backups._create_cluster_table_when_admitted(
+                cluster, session, name, {"num_shards": 3, "schema": schema}
+            )
+            assert wait_until(
+                lambda: cluster.fully_replicated_topology(name), timeout_s=90
+            ), cluster.debug_logs()
+
+        historical_orphan = {"id": 99}
+        backups._seed_cluster_docs_when_writable(
+            cluster, session, parent, {"0:parent": {"id": 17}, "8:spare": {"id": 18}}
+        )
+        backups._seed_cluster_docs_when_writable(
+            cluster,
+            session,
+            child,
+            {"z:existing-child": {"id": 17}, "0:historical-orphan": historical_orphan},
+        )
+
+        if ingress == "rest":
+            foreign_keys = _schema(parent)["foreign_keys"]
+            foreign_keys[0]["not_valid"] = True
+            response = session.patch(
+                f"{child_url}/schema", json={"foreign_keys": foreign_keys}, timeout=30
+            )
+            assert response.status_code == 202, (
+                f"{response.text}\n{cluster.debug_logs()}"
+            )
+            accepted = response.json()
+            assert accepted["code"] == "fk_generation_publication"
+        else:
+            response = session.post(
+                f"{base}/sql",
+                json={
+                    "statement": f"ALTER TABLE {child} ADD CONSTRAINT parent_fk "
+                    f"FOREIGN KEY (id) REFERENCES {parent} (id) ON DELETE CASCADE NOT VALID"
+                },
+                timeout=30,
+            )
+            assert response.status_code in (200, 202), (
+                response.text,
+                cluster.debug_logs(),
+            )
+            accepted = response.json()["ddl_receipt"]
+            assert accepted["fk_generation_publication_id"]
+
+        def published():
+            observed = session.get(child_url, timeout=5)
+            if observed.status_code in (503, 504):
+                return False
+            schema = backups._check_response(observed)["schema"]
+            if schema.get("version", 0) != accepted["schema_version"]:
+                return False
+            assert schema["foreign_keys"][0]["not_valid"] is True
+            return True
+
+        status_call = json.dumps(
+            {"fk_generation_publication_status": int(accepted["table_id"])},
+            separators=(",", ":"),
+        ).encode()
+        last_publication = {}
+
+        def complete():
+            nonlocal last_publication
+            headers = {
+                **internal_service_headers(),
+                **setting_authority_header(status_call, "read"),
+                "Content-Type": "application/json",
+                "X-Antfly-Raft-Mutation-Remaining-Ms": "5000",
+                "X-Antfly-Raft-Mutation-Forwards-Remaining": "0",
+                "X-Antfly-Raft-Mutation-Campaign-Allowed": "false",
+            }
+            for url in cluster.metadata_admin_urls:
+                observed = session.post(
+                    f"{url}/internal/v1/system-catalog",
+                    data=status_call,
+                    headers=headers,
+                    timeout=6,
+                )
+                if observed.status_code in (503, 504):
+                    continue
+                state = backups._check_response(observed)
+                last_publication = {
+                    "phase": state["phase"],
+                    "revision": state["revision"],
+                    "installed": [
+                        receipt["group_id"] for receipt in state["child_installed"]
+                    ],
+                    "child_groups": [
+                        owner["group_id"] for owner in state["plan"]["child_ranges"]
+                    ],
+                    "parent_coverage_acks": len(state["parent_coverage_acknowledged"]),
+                }
+                assert state["phase"] != "canceled", last_publication
+                return state["phase"] == "published"
+            return False
+
+        if not wait_until(complete, timeout_s=90):
+            diagnostics = []
+            for name in (parent, child):
+                try:
+                    status = session.get(
+                        f"{base}/tables/{name}/constraints/status", timeout=5
+                    )
+                    diagnostics.append(
+                        f"{name}: {status.status_code} {status.text[:2000]}"
+                    )
+                except requests.RequestException as exc:
+                    diagnostics.append(f"{name}: {exc}")
+            pytest.fail(
+                "\n".join([str(last_publication), *diagnostics, cluster.debug_logs()])
+            )
+        assert wait_until(published, timeout_s=30), cluster.debug_logs()
+        backups._assert_constraint_rejected(
+            cluster,
+            session,
+            child,
+            {"8:new-orphan": {"id": 98}},
+            "ForeignKeyParentMissing",
+        )
+        backups._seed_cluster_docs_when_writable(
+            cluster, session, child, {"8:new-child": {"id": 18}}
+        )
+        backups._batch_cluster_docs_when_writable(
+            cluster, session, parent, deletes=("0:parent", "8:spare")
+        )
+
+        def cascaded():
+            for key in ("z:existing-child", "8:new-child"):
+                observed = session.get(
+                    f"{child_url}/documents/{key}",
+                    params={"consistency": "read_index"},
+                    timeout=5,
+                )
+                assert observed.status_code in (200, 404, 503, 504), observed.text
+                if observed.status_code != 404:
+                    return False
+            return True
+
+        assert wait_until(cascaded, timeout_s=60), cluster.debug_logs()
+        observed = session.get(
+            f"{child_url}/documents/0:historical-orphan",
+            params={"consistency": "read_index"},
+            timeout=5,
+        )
+        assert backups._check_response(observed) == historical_orphan
+
+
 @pytest.mark.parametrize(
     "owner_link_fault,offline_mode",
     [

@@ -2163,6 +2163,10 @@ pub const MetadataHttpClient = struct {
             else => return err,
         };
         defer resp.deinit(self.alloc);
+        if (resp.status == 409 and
+            responseHasHeaderValueAnyStatus(resp, routes.Routes.raft_mutation_outcome_header, routes.Routes.raft_mutation_outcome_not_proposed) and
+            responseHasHeaderValueAnyStatus(resp, routes.Routes.table_mutation_error_header, routes.Routes.table_mutation_error_fk_publication))
+            return error.ForeignKeyGenerationPublicationRequired;
         mapResponseStatus(resp, error.InvalidSchemaUpdateRequest, error.TableNotFound, error.SchemaVersionChanged) catch |err| switch (err) {
             error.UnexpectedHttpStatus => return error.MetadataMutationOutcomeUnknown,
             else => return err,

@@ -1124,17 +1124,21 @@ fn AdapterFor(comptime Group: type) type {
                 },
                 .fk_generation_publication_begin => |plan| {
                     if (!request.fk_generation_publication_authority) return error.Forbidden;
-                    // This profile implements the relational shard source controls.
-                    if (plan.sql_drop == null or plan.table_retirement != null or plan.isDocumentSource()) return error.UnsupportedOperation;
-                    try session.ensureCatalogDecoderActivation(request, topology_protocol.sql_drop_generation_version);
-                    return operations.mutateFkGenerationPublication(&session, a, request, .{
+                    if (plan.table_retirement != null or plan.isDocumentSource()) return error.UnsupportedOperation;
+                    const command: @import("fk_generation_publication.zig").Command = .{
                         .plan_id = plan.id,
                         .child_table_id = plan.child_before.table_id,
                         .expected_revision = 0,
                         .action = .begin,
                         .plan = plan,
                         .catalog_coverage = plan.catalog_coverage,
-                    });
+                    };
+                    const bytes = try std.json.Stringify.valueAlloc(a, command, .{});
+                    defer a.free(bytes);
+                    const required = try service.transitionRequiredCoordinatedDecoderVersion(a, .{ .apply_fk_generation_publication = bytes });
+                    const floor = if (plan.sql_drop != null) topology_protocol.sql_drop_generation_version else topology_protocol.fk_generation_column_addition_version;
+                    try session.ensureCatalogDecoderActivation(request, @max(floor, required));
+                    return operations.mutateFkGenerationPublication(&session, a, request, command);
                 },
                 .fk_generation_publication_mutate => |command| {
                     if (command.action == .begin) return error.UnsupportedOperation;

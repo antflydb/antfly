@@ -29,7 +29,7 @@ pub const NativeSelection = struct {
     purpose: NativePurpose,
 };
 pub const RetirementToken = @import("../data/quepaxa_work.zig").Token.Encoded;
-pub const ReplicatedRetirement = union(enum) {
+pub const ReplicatedWork = union(enum) {
     fallback,
     unavailable,
     owned: RetirementToken,
@@ -42,7 +42,7 @@ pub const Source = struct {
     pub const VTable = struct {
         is_local_leader: *const fn (ptr: *anyopaque, group_id: u64) bool,
         native_local: ?*const fn (*anyopaque, std.mem.Allocator, NativeSelection, RequestContext) anyerror!bool = null,
-        replicated_retirement: ?*const fn (*anyopaque, u64, RequestContext) anyerror!ReplicatedRetirement = null,
+        replicated_work: ?*const fn (*anyopaque, u64, RequestContext) anyerror!ReplicatedWork = null,
     };
 
     pub fn isLocalLeader(self: Source, group_id: u64) bool {
@@ -54,7 +54,7 @@ pub fn scheduleRetirement(source: ?Source, a: std.mem.Allocator, table_id: u64, 
     if (table_id == 0 or group_id == 0) return error.InvalidCatalogRecord;
     selected.* = context;
     selected.retirement_work_token = null;
-    if (descriptor == null) if (source) |scheduler| if (scheduler.vtable.replicated_retirement) |acquire| {
+    if (descriptor == null) if (source) |scheduler| if (scheduler.vtable.replicated_work) |acquire| {
         switch (try acquire(scheduler.ptr, group_id, context)) {
             .fallback => {},
             .unavailable => return false,
@@ -65,13 +65,23 @@ pub fn scheduleRetirement(source: ?Source, a: std.mem.Allocator, table_id: u64, 
             },
         }
     };
-    return mayCoordinate(source, a, table_id, group_id, descriptor, .retirement, context);
+    return mayCoordinateFallback(source, a, table_id, group_id, descriptor, .retirement, context);
 }
 
-/// Permanent groups retain their existing Raft scheduling election. Native
-/// groups never fall through to Raft, including on mixed-mode data nodes.
+/// Schedule from the mounted replication engine or the captured native owner.
 pub fn mayCoordinate(source: ?Source, a: std.mem.Allocator, table_id: u64, group_id: u64, descriptor: ?Persistence.Descriptor, purpose: NativePurpose, context: RequestContext) !bool {
     if (table_id == 0 or group_id == 0) return error.InvalidCatalogRecord;
+    if (descriptor == null) if (source) |scheduler| if (scheduler.vtable.replicated_work) |acquire| {
+        switch (try acquire(scheduler.ptr, group_id, context)) {
+            .fallback => {},
+            .unavailable => return false,
+            .owned => return true,
+        }
+    };
+    return mayCoordinateFallback(source, a, table_id, group_id, descriptor, purpose, context);
+}
+
+fn mayCoordinateFallback(source: ?Source, a: std.mem.Allocator, table_id: u64, group_id: u64, descriptor: ?Persistence.Descriptor, purpose: NativePurpose, context: RequestContext) !bool {
     if (descriptor) |native| {
         try native.validate();
         const selected = source orelse return false;
@@ -85,7 +95,7 @@ test "SQL relation lifetime maintenance selects captured native owner without a 
     const Fake = struct {
         raft_calls: usize = 0,
         native_calls: usize = 0,
-        replicated: ReplicatedRetirement = .fallback,
+        replicated: ReplicatedWork = .fallback,
         fn raft(ptr: *anyopaque, _: u64) bool {
             const self: *@This() = @ptrCast(@alignCast(ptr));
             self.raft_calls += 1;
@@ -96,7 +106,7 @@ test "SQL relation lifetime maintenance selects captured native owner without a 
             self.native_calls += 1;
             return selection.table_id == 11 and selection.group_id == 22 and selection.descriptor.owner_node_id == 33 and selection.purpose == .retirement;
         }
-        fn retirement(ptr: *anyopaque, _: u64, _: RequestContext) !ReplicatedRetirement {
+        fn retirement(ptr: *anyopaque, _: u64, _: RequestContext) !ReplicatedWork {
             const self: *@This() = @ptrCast(@alignCast(ptr));
             return self.replicated;
         }
@@ -108,7 +118,7 @@ test "SQL relation lifetime maintenance selects captured native owner without a 
     try std.testing.expect(!try mayCoordinate(null, a, 11, 22, descriptor, .retirement, .{}));
     try std.testing.expect(!try mayCoordinate(raft_only, a, 11, 22, descriptor, .retirement, .{}));
     try std.testing.expectEqual(@as(usize, 0), fake.raft_calls);
-    const source: Source = .{ .ptr = &fake, .vtable = &.{ .is_local_leader = Fake.raft, .native_local = Fake.native, .replicated_retirement = Fake.retirement } };
+    const source: Source = .{ .ptr = &fake, .vtable = &.{ .is_local_leader = Fake.raft, .native_local = Fake.native, .replicated_work = Fake.retirement } };
     try std.testing.expect(try mayCoordinate(source, a, 11, 22, descriptor, .retirement, .{}));
     try std.testing.expect(!try mayCoordinate(source, a, 12, 22, descriptor, .retirement, .{}));
     try std.testing.expect(!try mayCoordinate(source, a, 11, 22, descriptor, .serving, .{}));
@@ -118,8 +128,10 @@ test "SQL relation lifetime maintenance selects captured native owner without a 
     var token: RetirementToken = undefined;
     var selected: RequestContext = undefined;
     fake.replicated = .unavailable;
+    try std.testing.expect(!try mayCoordinate(source, a, 11, 22, null, .serving, .{}));
     try std.testing.expect(!try scheduleRetirement(source, a, 11, 22, null, .{}, &token, &selected));
     fake.replicated = .{ .owned = @splat(9) };
+    try std.testing.expect(try mayCoordinate(source, a, 11, 22, null, .serving, .{}));
     try std.testing.expect(try scheduleRetirement(source, a, 11, 22, null, .{}, &token, &selected));
     try std.testing.expectEqualSlices(u8, &@as(RetirementToken, @splat(9)), selected.retirement_work_token.?);
     try std.testing.expect(try scheduleRetirement(source, a, 11, 22, descriptor, .{}, &token, &selected));

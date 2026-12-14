@@ -345,7 +345,7 @@ pub const TableHost = struct {
         claim_graph_request: *const fn (*anyopaque, std.mem.Allocator, metadata.CatalogRouteFence, []const u8, types.BatchRequest, types.CancellationToken, u128) anyerror!GraphRequestClaim,
         history_control: *const fn (*anyopaque, std.mem.Allocator, metadata.CatalogRouteFence, []const u8, HistoryCommand, *?types.OrderedApplyReceipt) anyerror!void,
         work: Work,
-        parent_generation: *const fn (*anyopaque, std.mem.Allocator, metadata.CatalogRouteFence, []const u8, TopologyCommand, types.CancellationToken) anyerror!void,
+        generation_control: *const fn (*anyopaque, std.mem.Allocator, metadata.CatalogRouteFence, []const u8, TopologyCommand, types.CancellationToken) anyerror!void,
         private_child: *const fn (*anyopaque, std.mem.Allocator, []const u8, metadata.MetadataClusterIncarnation, InitialChildBootstrap, operation.RequestContext, ?InitialChildMutation) anyerror!u64,
         split_destination: *const fn (*anyopaque, std.mem.Allocator, types.BatchRequest, operation.RequestContext, WorkToken) anyerror!u64,
         split_median_key: *const fn (*anyopaque, std.mem.Allocator, u64) anyerror!?[]u8,
@@ -478,7 +478,7 @@ pub const TableHost = struct {
             .claim_graph_request = @TypeOf(table.*).claimGraphRequest,
             .history_control = @TypeOf(table.*).submitHistoryControl,
             .work = table.workDispatch(),
-            .parent_generation = @TypeOf(table.*).parentGeneration,
+            .generation_control = @TypeOf(table.*).generationControl,
             .private_child = @TypeOf(table.*).privateChild,
             .split_destination = @TypeOf(table.*).writeSplitDestination,
             .split_median_key = @TypeOf(table.*).splitMedianKey,
@@ -667,11 +667,11 @@ pub const TableHost = struct {
         try entry.writes.batchGroupRoutedWithCancellation(a, fence, table, req, cancellation);
     }
 
-    /// Called by the authenticated parent control after reading its metadata decision.
-    pub fn applyParentGeneration(self: *TableHost, a: std.mem.Allocator, fence: metadata.CatalogRouteFence, table: []const u8, command: TopologyCommand, cancellation: types.CancellationToken) !void {
+    /// Submit an owner control derived from an authenticated metadata decision.
+    pub fn applyGenerationControl(self: *TableHost, a: std.mem.Allocator, fence: metadata.CatalogRouteFence, table: []const u8, command: TopologyCommand, cancellation: types.CancellationToken) !void {
         const entry = (try self.acquire(fence.route.group_id)) orelse return error.GenerationAdmissionPending;
         defer self.release(entry);
-        return entry.parent_generation(entry.work.ptr, a, fence, table, command, cancellation) catch |err| switch (err) {
+        return entry.generation_control(entry.work.ptr, a, fence, table, command, cancellation) catch |err| switch (err) {
             error.ApplicationDecoderUnavailable => error.TableTopologyProtocolUpgradeRequired,
             else => err,
         };
@@ -1847,13 +1847,13 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             return self.batchRouted(a, fence, table, incoming, cancellation, token, null, false, null, null);
         }
 
-        fn parentGeneration(ptr: *anyopaque, a: std.mem.Allocator, fence: metadata.CatalogRouteFence, table: []const u8, command: TopologyCommand, cancellation: types.CancellationToken) anyerror!void {
+        fn generationControl(ptr: *anyopaque, a: std.mem.Allocator, fence: metadata.CatalogRouteFence, table: []const u8, command: TopologyCommand, cancellation: types.CancellationToken) anyerror!void {
             const self: *Self = @ptrCast(@alignCast(ptr));
-            try validateParentGeneration(command);
+            try validateGenerationControl(command);
             return self.batchRouted(a, fence, table, .{ .relational_topology = command }, cancellation, null, null, true, null, null);
         }
 
-        fn batchRouted(self: *@This(), a: std.mem.Allocator, fence: metadata.CatalogRouteFence, table: []const u8, incoming: types.BatchRequest, cancellation: types.CancellationToken, work_token: ?WorkToken, proposal_receipt: ?*types.OrderedApplyReceipt, parent_generation: bool, identity: ?RequestIdentity, private_control: ?*const merge_write.OrderedAdmission) !void {
+        fn batchRouted(self: *@This(), a: std.mem.Allocator, fence: metadata.CatalogRouteFence, table: []const u8, incoming: types.BatchRequest, cancellation: types.CancellationToken, work_token: ?WorkToken, proposal_receipt: ?*types.OrderedApplyReceipt, generation_control: bool, identity: ?RequestIdentity, private_control: ?*const merge_write.OrderedAdmission) !void {
             if (!self.publicServing()) return error.UnsupportedTableCommand;
             // The proposal carries durable effects. This callback is local to
             // the frontend and cannot be replayed by the applying voters.
@@ -1938,7 +1938,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                     if (req.sync_level != .write or work_token != null or identity != null)
                         return error.UnsupportedTableCommand;
                     try local.storage_db_relational_integrity_topology_contract.validateBackupControlBatch(req);
-                } else if (!parent_generation) try validateRetirementControl(req);
+                } else if (!generation_control) try validateRetirementControl(req);
                 if (control.fence.role == .document_retirement_source and work_token == null) return error.ShardWorkChanged;
                 if (control.fence.owner_group_id != group or !control.fence.namespace.eql(.{
                     .table_id = fence.table_id,
@@ -2212,7 +2212,12 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                             try proof.validate(rewrite.input);
                         },
                     };
-                    var owner = try self.preflightRows(a, req, fence, routing.snapshot.value, deadline, cancellation, work.history_control == null);
+                    // An isolated FK install is authorized by the ordered
+                    // fence. The serving writer it replaces may still be
+                    // closed, so use the same preflight rule as Raft.
+                    const preflight_write = work.history_control == null and
+                        (req.relational_topology == null or runtime.needsDenseRepairWritePreflight(req));
+                    var owner = try self.preflightRows(a, req, fence, routing.snapshot.value, deadline, cancellation, preflight_write);
                     defer if (owner) |*value| value.deinit(a);
                     const projection = self.apply.topology_apply_store orelse return error.StorageKernelOwnerUnavailable;
                     if (prefix == 0) {
@@ -2257,7 +2262,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                         else
                             row_protocol;
                         break :required_version @max(minimum, try runtime.DataServer.requiredRaftBatchProtocolVersion(a, req));
-                    } else if (isDagActivationCommand(req) or req.graph_endpoint_cleanup or req.transaction != null)
+                    } else if (isDagActivationCommand(req) or req.graph_endpoint_cleanup or req.transaction != null or req.relational_topology != null)
                         writeProtocol(req, try requiredBatchProtocol(a, req))
                     else
                         writeProtocol(req, 0);
@@ -3410,22 +3415,31 @@ fn validateOwnedControl(a: std.mem.Allocator, req: types.BatchRequest) !void {
     return local.storage_db_artifact_publication_transport.validateBatchRequest(req);
 }
 
-fn validateParentGeneration(command: TopologyCommand) !void {
-    if (command.fence.role != .child_generation_parent or command.sql_drop_control) return error.UnsupportedTableCommand;
-    if (command.transfer != null or command.parent_retirement != null or command.parent_activation != null or
-        command.child_schema_install != null or command.initial_child_provision != null or command.initial_child_control != null or
-        command.graph_retirement != null or command.generation_handoff != null or command.generation_handoff_seal != null or
-        command.generation_handoff_install != null or command.document_schema_digest != null) return error.InvalidBatchRequest;
-    if ((command.child_generation_reference_coverage_required and command.action != .activate_child_generation) or
-        (command.child_reference_coverage_ready and command.action != .acknowledge_child_generation)) return error.InvalidBatchRequest;
-    switch (command.action) {
-        .begin => if (command.child_generations != null) return error.InvalidBatchRequest,
+fn validateGenerationControl(command: TopologyCommand) !void {
+    const role = command.fence.role;
+    const source = role == .child_generation_source or role == .child_generation_dual;
+    const parent = role == .child_generation_parent or role == .child_generation_dual;
+    const action = command.action;
+    var expected: TopologyCommand = .{ .fence = command.fence, .action = action };
+    switch (action) {
+        .begin => if (!source and !parent) return error.UnsupportedTableCommand,
+        .cancel_child_generation_source => if (!source) return error.UnsupportedTableCommand,
+        .install_child_schema => {
+            if (!source) return error.UnsupportedTableCommand;
+            expected.child_schema_install = command.child_schema_install orelse return error.InvalidBatchRequest;
+        },
         .stage_child_generation, .activate_child_generation, .acknowledge_child_generation, .cancel => {
+            if (!parent) return error.UnsupportedTableCommand;
             const transitions = command.child_generations orelse return error.InvalidBatchRequest;
             if (transitions.len == 0) return error.InvalidBatchRequest;
+            expected.child_generations = transitions;
+            expected.child_generation_reference_coverage_required = action == .activate_child_generation and command.child_generation_reference_coverage_required;
+            expected.child_reference_coverage_ready = action == .acknowledge_child_generation and command.child_reference_coverage_ready;
         },
         else => return error.UnsupportedTableCommand,
     }
+    if (!std.meta.eql(command, expected)) return error.InvalidBatchRequest;
+    _ = try command.fence.encode();
 }
 
 fn validateRetirementControl(req: types.BatchRequest) !void {
@@ -3464,7 +3478,7 @@ fn writeProtocol(req: types.BatchRequest, minimum: u16) u16 {
     if (req.row_policy_publication != null) return @max(row_protocol, forwarding.graphTransactionProtocol(req) orelse 0);
     if (req.context_dependency != null or req.graph_endpoint_cleanup or isDagActivationCommand(req)) return @max(row_protocol, minimum);
     if (forwarding.retirementControlProtocol(req)) |floor| return floor;
-    if (req.relational_topology != null) return retirement_protocol;
+    if (req.relational_topology != null) return @max(retirement_protocol, minimum);
     if (local.api_internal_batch.requiresCompletionProtocol(req))
         return @max(transaction_protocol, forwarding.externalTransactionProtocol(req) orelse 0, minimum);
     if (forwarding.externalTransactionProtocol(req)) |floor| return @max(floor, minimum);
