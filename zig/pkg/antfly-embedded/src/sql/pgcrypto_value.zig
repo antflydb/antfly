@@ -13,7 +13,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! PostgreSQL pgcrypto symmetric message profiles (RFC 4880).
+//! PostgreSQL pgcrypto value message profiles (RFC 4880).
 //! The passphrase controls the value and is independent of database keys.
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -743,12 +743,125 @@ fn deflateLiteral(alloc: Allocator, output: *SecretWriter, options: Options, kin
     compressor.finish() catch return output.failure orelse error.PgpValueTooLarge;
 }
 
+// PostgreSQL compatibility only. The caller supplies a trusted binary
+// public certificate. Do not infer trust from self-signatures or key IDs.
+const Recipient = struct {
+    id: [8]u8,
+    modulus: []const u8,
+    algorithm: u8,
+};
+
+fn rsaPublicParts(body: []const u8) ![]const u8 {
+    var rest = body;
+    const prefix = try consume(&rest, 6);
+    if (prefix[0] != 4 or (prefix[5] != 1 and prefix[5] != 2 and prefix[5] != 3)) return error.UnsupportedPgpProfile;
+    const bits = std.mem.readInt(u16, (try consume(&rest, 2))[0..2], .big);
+    if (bits != 3072 and bits != 4096) return error.UnsupportedPgpProfile;
+    const modulus = try consume(&rest, bits / 8);
+    // Canonical positive MPI followed by the public exponent 65537.
+    if (modulus[0] < 128 or modulus[modulus.len - 1] & 1 == 0 or
+        !std.mem.eql(u8, rest, &.{ 0, 17, 1, 0, 1 })) return error.InvalidPgpMessage;
+    return modulus;
+}
+
+fn publicRecipient(key: []const u8, work: *Context) !Recipient {
+    var input = key;
+    var primary = false;
+    var result: ?Recipient = null;
+    while (input.len != 0) {
+        const header = (try consume(&input, 1))[0];
+        const tag = packetTag(header) orelse return error.InvalidPgpMessage;
+        const length = try packetLength(&input, header);
+        if (length.partial) return error.UnsupportedPgpProfile;
+        const body = try consume(&input, length.n);
+        try work.charge(1 + body.len / 64);
+        if (!primary and tag != 6 and tag != 10) return error.InvalidPgpMessage;
+        switch (tag) {
+            6 => {
+                if (primary) return error.InvalidPgpMessage;
+                _ = try rsaPublicParts(body);
+                primary = true;
+            },
+            14 => {
+                const modulus = try rsaPublicParts(body);
+                if (body[5] == 3) continue;
+                if (result != null) return error.InvalidPgpMessage;
+                result = .{ .modulus = modulus, .algorithm = body[5], .id = (try encryptionSubkey(body, work)) orelse return error.InvalidPgpMessage };
+            },
+            2, 10, 12, 13, 17 => {},
+            else => return error.InvalidPgpMessage,
+        }
+    }
+    return result orelse error.InvalidPgpMessage;
+}
+
+// RFC 4880 section 5.1. Keep RSA confined to public exponentiation
+// of a freshly padded session key. No secret RSA material enters SQL.
+fn publicSession(packet: *[524]u8, recipient: Recipient, cipher: Cipher, session: []const u8, io: std.Io, work: *Context) ![]const u8 {
+    try work.charge(8192);
+    var scratch: [512]u8 = undefined;
+    defer std.crypto.secureZero(u8, &scratch);
+    const block = scratch[0..recipient.modulus.len];
+    block[0] = 0;
+    block[1] = 2;
+    const separator = block.len - session.len - 4;
+    // Rejection sample nonzero padding bytes without a biased mapping.
+    var filled: usize = 2;
+    while (filled < separator) {
+        try work.charge(1 + separator - filled);
+        try work.poll();
+        io.randomSecure(block[filled..separator]) catch |err| switch (err) {
+            error.Canceled => return error.Canceled,
+            else => return error.SqlEntropyUnavailable,
+        };
+        for (block[filled..separator]) |byte| {
+            if (byte == 0) continue;
+            block[filled] = byte;
+            filled += 1;
+        }
+    }
+    block[separator] = 0;
+    block[separator + 1] = @backingInt(cipher);
+    @memcpy(block[separator + 2 ..][0..session.len], session);
+    var checksum: u16 = 0;
+    for (session) |byte| checksum += byte;
+    std.mem.writeInt(u16, block[block.len - 2 ..][0..2], checksum, .big);
+
+    const M = std.crypto.ff.Modulus(4096);
+    const modulus = M.fromBytes(recipient.modulus, .big) catch return error.InvalidPgpMessage;
+    var encoded = M.Fe.fromBytes(modulus, block, .big) catch return error.InvalidPgpMessage;
+    defer std.crypto.secureZero(u8, std.mem.asBytes(&encoded));
+    const ciphertext = modulus.powWithEncodedPublicExponent(encoded, &.{ 1, 0, 1 }, .big) catch return error.InvalidPgpMessage;
+    try work.poll();
+    ciphertext.toBytes(&scratch, .big) catch return error.InvalidPgpMessage;
+    const mpi = std.mem.trimStart(u8, &scratch, &.{0});
+    if (mpi.len == 0) return error.InvalidPgpMessage;
+    packet[0] = 3;
+    packet[1..9].* = recipient.id;
+    packet[9] = recipient.algorithm;
+    std.mem.writeInt(u16, packet[10..12], @intCast(mpi.len * 8 - @clz(mpi[0])), .big);
+    @memcpy(packet[12..][0..mpi.len], mpi);
+    return packet[0 .. 12 + mpi.len];
+}
+
+pub fn encryptPublic(alloc: Allocator, options: Options, kind: Kind, data: []const u8, key: []const u8, entropy: *const [entropy_size]u8, io: std.Io, max_bytes: usize, work: *Context) ![]u8 {
+    if (key.len > max_bytes or data.len > max_bytes or data.len > std.math.maxInt(u32) - 128) return error.PgpValueTooLarge;
+    const recipient = try publicRecipient(key, work);
+    var packet: [524]u8 = undefined;
+    const body = try publicSession(&packet, recipient, options.cipher, entropy[25..][0..options.cipher.keyLen()], io, work);
+    return encryptMessage(alloc, options, kind, data, "", body, entropy, max_bytes, work);
+}
+
 pub fn encrypt(alloc: Allocator, options: Options, kind: Kind, data: []const u8, password: []const u8, entropy: *const [entropy_size]u8, max_bytes: usize, work: *Context) ![]u8 {
     try work.charge(0);
     if (password.len == 0) return error.PgpEmptyPassphrase;
     // Accept legacy MD5 and RIPEMD-160 S2K only for authenticated recovery.
     if (options.s2k_hash == .md5 or options.s2k_hash == .ripemd160) return error.PgpUnsupportedDigest;
     if (data.len > std.math.maxInt(u32) - 128 or data.len > max_bytes or password.len > max_bytes) return error.PgpValueTooLarge;
+    return encryptMessage(alloc, options, kind, data, password, null, entropy, max_bytes, work);
+}
+
+fn encryptMessage(alloc: Allocator, options: Options, kind: Kind, data: []const u8, password: []const u8, public_packet: ?[]const u8, entropy: *const [entropy_size]u8, max_bytes: usize, work: *Context) ![]u8 {
     const newlines = if (kind == .text and options.convert_crlf) try lineEndingCount(true, data, work) else 0;
     const payload_len = std.math.add(usize, data.len, newlines) catch return error.PgpValueTooLarge;
     if (payload_len > std.math.maxInt(u32) - 128) return error.PgpValueTooLarge;
@@ -763,7 +876,7 @@ pub fn encrypt(alloc: Allocator, options: Options, kind: Kind, data: []const u8,
     const body_len = if (use_compression) 1 + compressed.writer.end else literal_len;
     const encrypted_len = 1 + 18 + 1 + lengthBytes(body_len) + body_len + 22;
     const session_len = if (options.separate_session_key) 1 + options.cipher.keyLen() else 0;
-    const session_packet_len = s2k_packet_len + session_len;
+    const session_packet_len = if (public_packet) |packet| packet.len else s2k_packet_len + session_len;
     const total = 1 + lengthBytes(session_packet_len) + session_packet_len + 1 + lengthBytes(encrypted_len) + encrypted_len;
     if (total > max_bytes) return error.PgpValueTooLarge;
     const out = try alloc.alloc(u8, total);
@@ -776,16 +889,21 @@ pub fn encrypt(alloc: Allocator, options: Options, kind: Kind, data: []const u8,
     const code = options.s2k_count_code orelse (96 + (entropy[24] & 31));
     var s2k_options = options;
     if (options.separate_session_key) s2k_options.cipher = options.s2k_cipher orelse options.cipher;
-    try writePacketHeader(&writer, 3, session_packet_len);
-    try writer.writeAll(&.{ 4, @backingInt(s2k_options.cipher), 3, @backingInt(options.s2k_hash) });
-    try writer.writeAll(salt);
-    try writer.writeByte(code);
     const session_key = entropy[25..][0..options.cipher.keyLen()];
-    if (options.separate_session_key) {
-        const wrapped_start = writer.end;
-        try writer.writeByte(@backingInt(options.cipher));
-        try writer.writeAll(session_key);
-        try crypt(false, s2k_options, out[wrapped_start..writer.end], password, salt, code, work);
+    if (public_packet) |packet| {
+        try writePacketHeader(&writer, 1, packet.len);
+        try writer.writeAll(packet);
+    } else {
+        try writePacketHeader(&writer, 3, session_packet_len);
+        try writer.writeAll(&.{ 4, @backingInt(s2k_options.cipher), 3, @backingInt(options.s2k_hash) });
+        try writer.writeAll(salt);
+        try writer.writeByte(code);
+        if (options.separate_session_key) {
+            const wrapped_start = writer.end;
+            try writer.writeByte(@backingInt(options.cipher));
+            try writer.writeAll(session_key);
+            try crypt(false, s2k_options, out[wrapped_start..writer.end], password, salt, code, work);
+        }
     }
     try writePacketHeader(&writer, 18, encrypted_len);
     try writer.writeByte(1);
@@ -820,7 +938,7 @@ pub fn encrypt(alloc: Allocator, options: Options, kind: Kind, data: []const u8,
     defer std.crypto.secureZero(u8, &digest);
     try mdc(out[start..writer.end], &digest, work);
     try writer.writeAll(&digest);
-    if (options.separate_session_key) {
+    if (public_packet != null or options.separate_session_key) {
         try cryptWithSessionKey(false, options.cipher, out[start..], session_key, work);
     } else {
         try crypt(false, options, out[start..], password, salt, code, work);
@@ -1396,4 +1514,36 @@ test "pgcrypto S2K counts round upward across all OpenPGP work factors" {
     var limited: Context = .{ .alloc = std.testing.allocator, .remaining = 100 };
     const expensive = try parseOptions("s2k-count=65011712");
     try std.testing.expectError(error.SqlProgramLimitExceeded, encrypt(std.testing.allocator, expensive, .binary, "value", "pass", &entropy, 1024, &limited));
+}
+
+test "pgcrypto public sessions require one canonical encryption subkey and bounded work" {
+    var work: Context = .{ .alloc = std.testing.allocator };
+    // Synthetic public MPI for framing tests only. Real certificate
+    // interoperability is checked with GnuPG and PostgreSQL over pgwire.
+    const body = [_]u8{ 4, 0, 0, 0, 1, 1, 12, 0 } ++ @as([384]u8, @splat(255)) ++ [_]u8{ 0, 17, 1, 0, 1 };
+    const primary = [_]u8{ 0x99, 1, 141 } ++ body;
+    const subkey = [_]u8{ 0xb9, 1, 141 } ++ body;
+    const cert = primary ++ subkey;
+    const entropy: [entropy_size]u8 = @splat(17);
+    const alloc = std.testing.allocator;
+    const encrypted = try encryptPublic(alloc, .{}, .text, "hello", &cert, &entropy, std.testing.io, 4096, &work);
+    defer alloc.free(encrypted);
+    var expected: [16]u8 = undefined;
+    var actual: [16]u8 = undefined;
+    try std.testing.expectEqualStrings(try keyId(&cert, &expected, &work), try keyId(encrypted, &actual, &work));
+    try std.testing.expectError(error.InvalidPgpMessage, publicRecipient(&primary, &work));
+    try std.testing.expectError(error.InvalidPgpMessage, publicRecipient(&subkey, &work));
+    try std.testing.expectError(error.InvalidPgpMessage, publicRecipient(&(cert ++ subkey), &work));
+    try std.testing.expectError(error.InvalidPgpMessage, publicRecipient(cert[0 .. cert.len - 1], &work));
+    var damaged = cert;
+    damaged[primary.len] = 0x9d; // secret subkey
+    try std.testing.expectError(error.InvalidPgpMessage, publicRecipient(&damaged, &work));
+    damaged = cert;
+    damaged[primary.len + 9] = 8; // outside the accepted modulus widths
+    try std.testing.expectError(error.UnsupportedPgpProfile, publicRecipient(&damaged, &work));
+    damaged = cert;
+    damaged[cert.len - 1] = 3;
+    try std.testing.expectError(error.InvalidPgpMessage, publicRecipient(&damaged, &work));
+    work.remaining = 100;
+    try std.testing.expectError(error.SqlProgramLimitExceeded, encryptPublic(alloc, .{}, .text, "hello", &cert, &entropy, std.testing.io, 4096, &work));
 }

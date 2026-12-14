@@ -19,6 +19,8 @@ import os
 import random
 import secrets
 import shutil
+import subprocess
+import tempfile
 from pathlib import Path
 
 import conftest as harness
@@ -441,10 +443,7 @@ def assert_hash_and_random_interoperability(antfly, reference, psycopg, text, ke
     assert text not in str(failure.value)
 
 
-@pytest.mark.postgres_integration
-@pytest.mark.e2e_resource("antfly_process")
-def test_pgcrypto_symmetric_values_through_pgwire(monkeypatch):
-    psycopg = pytest.importorskip("psycopg")
+def _postgres_reference(monkeypatch):
     if not (
         os.environ.get("ANTFLY_PG_BIN")
         or shutil.which("initdb")
@@ -453,6 +452,15 @@ def test_pgcrypto_symmetric_values_through_pgwire(monkeypatch):
         pytest.skip("PostgreSQL 18+ is required for the pgcrypto oracle")
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[3] / "scripts"))
     from generate_sql_postgres_reference import postgres
+
+    return postgres
+
+
+@pytest.mark.postgres_integration
+@pytest.mark.e2e_resource("antfly_process")
+def test_pgcrypto_symmetric_values_through_pgwire(monkeypatch):
+    psycopg = pytest.importorskip("psycopg")
+    postgres = _postgres_reference(monkeypatch)
 
     binary = harness.resolve_binary_path(
         os.environ.get("ANTFLY_BIN", str(harness.DEFAULT_ANTFLY_BIN))
@@ -856,6 +864,128 @@ def test_pgcrypto_symmetric_values_through_pgwire(monkeypatch):
                 "SELECT secret, pgp_sym_decrypt(secret, %s) FROM vault WHERE id = 1",
                 (password,),
             ).fetchone() == (stored, text)
+        success = True
+    finally:
+        server.stop(test_failed=not success)
+
+
+def _recipient_keys(width):
+    with tempfile.TemporaryDirectory(prefix="afpg-") as home:
+        command = ["gpg", "--homedir", home, "--no-options", "--batch", "--rfc4880"]
+        try:
+            subprocess.run(
+                [*command, "--generate-key"],
+                input=f"""%no-protection
+Key-Type: RSA
+Key-Usage: sign
+Key-Length: {width}
+Subkey-Type: RSA
+Subkey-Usage: encrypt
+Subkey-Length: {width}
+Name-Real: Antfly SQL Fixture
+Expire-Date: 0
+%commit
+""",
+                text=True,
+                check=True,
+                capture_output=True,
+                timeout=90,
+            )
+            public = subprocess.check_output([*command, "--export"], timeout=15)
+            private = subprocess.check_output(
+                [*command, "--export-secret-keys"], timeout=15
+            )
+        finally:
+            subprocess.run(
+                ["gpgconf", "--homedir", home, "--kill", "gpg-agent"],
+                check=True,
+                timeout=15,
+            )
+    return public, private
+
+
+@pytest.mark.postgres_integration
+@pytest.mark.e2e_resource("antfly_process")
+@pytest.mark.parametrize("width", [3072, 4096])
+def test_pgcrypto_public_recipient_through_pgwire(monkeypatch, width):
+    """Use a disposable GnuPG certificate. Only PostgreSQL sees the private key."""
+    psycopg = pytest.importorskip("psycopg")
+    if not shutil.which("gpg") or not shutil.which("gpgconf"):
+        pytest.skip("requires GnuPG for disposable recipient keys")
+    postgres = _postgres_reference(monkeypatch)
+
+    binary = harness.resolve_binary_path(
+        os.environ.get("ANTFLY_BIN", str(harness.DEFAULT_ANTFLY_BIN))
+    )
+    public, private = _recipient_keys(width)
+    server = harness.StandaloneAntflyServer(binary, "127.0.0.1", 0, pgwire=True)
+    success = False
+    try:
+        with (
+            postgres() as reference,
+            psycopg.connect(
+                host="127.0.0.1",
+                port=server.pgwire_port,
+                dbname="default",
+                user="admin",
+                password=harness.AUTH_BOOTSTRAP_PASSWORD,
+                sslmode="disable",
+                autocommit=True,
+            ) as antfly,
+        ):
+            reference.execute("CREATE EXTENSION pgcrypto")
+            expected = reference.execute("SELECT pgp_key_id(%s)", (public,)).fetchone()
+            for suffix, value in (
+                ("", "snow 雪-" + secrets.token_hex(16)),
+                ("_bytea", bytes(range(256)) * 32),
+            ):
+                for profile in (
+                    None,
+                    "cipher-algo=aes192,compress-algo=1",
+                    "cipher-algo=aes256,compress-algo=2,unicode-mode=1",
+                ):
+                    params = (
+                        (value, public) if profile is None else (value, public, profile)
+                    )
+                    query = (
+                        f"SELECT pgp_pub_encrypt{suffix}("
+                        + ",".join(["%s"] * len(params))
+                        + ")"
+                    )
+                    first, second = (
+                        antfly.execute(query, params, prepare=True).fetchone()[0]
+                        for _ in range(2)
+                    )
+                    assert first != second
+                    for db in (reference, antfly):
+                        assert (
+                            db.execute(
+                                "SELECT pgp_key_id(%s)", (first,), prepare=True
+                            ).fetchone()
+                            == expected
+                        )
+                    assert reference.execute(
+                        f"SELECT pgp_pub_decrypt{suffix}(%s,%s)",
+                        (first, private),
+                        prepare=True,
+                    ).fetchone() == (value,)
+                    damaged = first[:-1] + bytes([first[-1] ^ 1])
+                    with pytest.raises(psycopg.Error):
+                        reference.execute(
+                            f"SELECT pgp_pub_decrypt{suffix}(%s,%s)", (damaged, private)
+                        )
+            assert antfly.execute(
+                "SELECT pgp_pub_encrypt(NULL::text,'bad'::bytea),pgp_pub_encrypt_bytea('data'::bytea,NULL::bytea)"
+            ).fetchone() == (None, None)
+            for invalid in (public[:-1], public + public, b"", b"not a key"):
+                with pytest.raises(psycopg.Error) as failure:
+                    antfly.execute(
+                        "SELECT pgp_pub_encrypt('value',%s)", (invalid,), prepare=True
+                    )
+                assert failure.value.sqlstate == "39000"
+            with pytest.raises(psycopg.Error) as failure:
+                antfly.execute("SELECT pgp_pub_encrypt('value','key'::text)")
+            assert failure.value.sqlstate == "42883"
         success = True
     finally:
         server.stop(test_failed=not success)

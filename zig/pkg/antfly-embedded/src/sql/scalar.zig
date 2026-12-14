@@ -877,11 +877,13 @@ pub const Function = enum {
     decrypt_iv,
     crypt,
     gen_salt,
+    pgp_pub_encrypt,
+    pgp_pub_encrypt_bytea,
 
     pub fn volatility(self: Function) Volatility {
         if (@import("advisory_effects.zig").function(@tagName(self)) != null) return .@"volatile";
         return switch (self) {
-            .@"$routine", .ai_decide, .ai_choice, .ai_score, .ai_probability, .pgp_sym_encrypt, .pgp_sym_encrypt_bytea, .gen_random_bytes, .gen_salt, .gen_random_uuid, .uuidv7, .nextval, .currval, .lastval, .setval, .pg_current_xact_id => .@"volatile",
+            .@"$routine", .ai_decide, .ai_choice, .ai_score, .ai_probability, .pgp_sym_encrypt, .pgp_sym_encrypt_bytea, .pgp_pub_encrypt, .pgp_pub_encrypt_bytea, .gen_random_bytes, .gen_salt, .gen_random_uuid, .uuidv7, .nextval, .currval, .lastval, .setval, .pg_current_xact_id => .@"volatile",
             .now, .transaction_timestamp, .@"$current_timestamp", .@"$current_date", .@"$current_user", .current_setting, .date_part, .extract, .date_trunc, .to_jsonb, .jsonb_build_object, .concat, .concat_ws, .current_schemas, .col_description, .pg_get_serial_sequence, .has_schema_privilege, .pg_current_wal_lsn => .stable,
             else => .immutable,
         };
@@ -889,6 +891,7 @@ pub const Function = enum {
 };
 
 const PgpSignature = struct {
+    public_key: bool = false,
     encrypting: bool,
     input: ast.ColumnType,
     result: ast.ColumnType,
@@ -903,6 +906,8 @@ fn rawCipher(function: Function) bool {
 
 fn pgpSignature(function: Function) ?PgpSignature {
     return switch (function) {
+        .pgp_pub_encrypt => .{ .public_key = true, .encrypting = true, .input = .string, .result = .bytea },
+        .pgp_pub_encrypt_bytea => .{ .public_key = true, .encrypting = true, .input = .bytea, .result = .bytea },
         .pgp_sym_encrypt => .{ .encrypting = true, .input = .string, .result = .bytea },
         .pgp_sym_encrypt_bytea => .{ .encrypting = true, .input = .bytea, .result = .bytea },
         .pgp_sym_decrypt => .{ .encrypting = false, .input = .bytea, .result = .string },
@@ -4233,7 +4238,7 @@ pub fn validateFunctionArity(function: Function, count: usize) !void {
     }
     const valid = switch (function) {
         .digest, .hmac, .gen_random_bytes, .encrypt, .decrypt, .encrypt_iv, .decrypt_iv, .crypt, .gen_salt => unreachable,
-        .pgp_sym_encrypt, .pgp_sym_encrypt_bytea, .pgp_sym_decrypt, .pgp_sym_decrypt_bytea => unreachable,
+        .pgp_sym_encrypt, .pgp_sym_encrypt_bytea, .pgp_sym_decrypt, .pgp_sym_decrypt_bytea, .pgp_pub_encrypt, .pgp_pub_encrypt_bytea => unreachable,
         .pg_advisory_lock, .pg_advisory_lock_shared, .pg_try_advisory_lock, .pg_try_advisory_lock_shared, .pg_advisory_unlock, .pg_advisory_unlock_shared, .pg_advisory_unlock_all, .pg_advisory_xact_lock, .pg_advisory_xact_lock_shared, .pg_try_advisory_xact_lock, .pg_try_advisory_xact_lock_shared => unreachable,
         .@"$routine" => false,
         .numrange, .daterange, .tsrange, .tstzrange, .isempty, .lower_inc, .upper_inc, .lower_inf, .upper_inf => unreachable,
@@ -4714,7 +4719,7 @@ const Binder = struct {
                     var nullable = false;
                     for (call.args, 0..) |arg, i| {
                         const input = try self.infer(arg, depth + 1);
-                        const desired: ast.ColumnType = if (i == 0) first else if (function == .armor) .array else .string;
+                        const desired: ast.ColumnType = if (i == 0) first else if (i == 1 and pgp != null and pgp.?.public_key) .bytea else if (function == .armor) .array else .string;
                         const unknown = arg.* == .literal and arg.literal == .string;
                         if (input.kind != null and input.kind != desired and !unknown) return error.SqlUndefinedFunction;
                         if (desired == .array and input.element_type != null and input.element_type != .text)
@@ -5546,6 +5551,8 @@ const Binder = struct {
             const nested_constructor = function == .@"$array" and self.arrayChildren(call.args);
             for (call.args, args, 0..) |arg, *out, i| {
                 const desired: ?ast.ColumnType = switch (function) {
+                    .pgp_pub_encrypt => if (i == 1) .bytea else .string,
+                    .pgp_pub_encrypt_bytea => if (i < 2) .bytea else .string,
                     .pgp_key_id, .convert_from, .pgp_sym_decrypt, .pgp_sym_decrypt_bytea, .pgp_sym_encrypt_bytea => if (i == 0) .bytea else .string,
                     .armor => if (i == 0) .bytea else .array,
                     .dearmor, .convert_to, .pgp_sym_encrypt => .string,
@@ -6981,7 +6988,7 @@ const Evaluator = struct {
                     const input = try self.runDatum(call.args[0], depth + 1);
                     const pass = try self.runDatum(call.args[1], depth + 1);
                     if (input.sql_null or pass.sql_null) break :blk .{};
-                    if (pass.value != .string) return error.SqlTypeMismatch;
+                    if (!pgp.public_key and pass.value != .string) return error.SqlTypeMismatch;
                     const value = if (pgp.input == .bytea) input.bytes() orelse return error.SqlTypeMismatch else if (input.value == .string) input.value.string else return error.SqlTypeMismatch;
                     const codec = @import("pgcrypto_value.zig");
                     const profile = if (call.args.len == 3) selected: {
@@ -7000,7 +7007,9 @@ const Evaluator = struct {
                             error.Canceled => return error.Canceled,
                             else => return error.SqlEntropyUnavailable,
                         };
-                        break :encrypted try codec.encrypt(self.alloc, profile, if (pgp.input == .bytea) .binary else .text, value, pass.value.string, &entropy, limit, self.workOwner());
+                        const kind: codec.Kind = if (pgp.input == .bytea) .binary else .text;
+                        if (pgp.public_key) break :encrypted try codec.encryptPublic(self.alloc, profile, kind, value, pass.bytes() orelse return error.SqlTypeMismatch, &entropy, io, limit, self.workOwner());
+                        break :encrypted try codec.encrypt(self.alloc, profile, kind, value, pass.value.string, &entropy, limit, self.workOwner());
                     } else try codec.decryptWithOptions(self.alloc, profile, if (pgp.result == .bytea) .binary else .text, value, pass.value.string, limit, self.workOwner());
                     errdefer {
                         std.crypto.secureZero(u8, bytes);

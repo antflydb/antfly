@@ -5529,6 +5529,38 @@ between and after packets. Both rejected damaged encrypted bodies.
 The focused codec suite also rejected truncated markers and an
 indeterminate session length.
 
+For applications exchanging values with a PostgreSQL recipient,
+`pgp_pub_encrypt(text, bytea [, text])` and
+`pgp_pub_encrypt_bytea(bytea, bytea [, text])` return binary OpenPGP
+messages. Supply a trusted binary public certificate as the second
+parameter. Use `dearmor` first for ASCII armor. Each call generates
+a fresh AES session key. Only the session key is wrapped with RSA.
+The encrypted message uses the same integrity protection, literal
+encoding and compression options as the symmetric functions.
+
+This compatibility profile accepts version 4 RSA primary keys and one
+encryption-capable RSA subkey. Each must have a 3,072-bit or 4,096-bit
+modulus and public exponent 65,537. The application must authenticate
+the certificate and check its binding, usage, expiration and revocation
+before passing it to SQL. Antfly parses the supplied key material without
+validating certificate signatures. It rejects secret key packets and
+multiple encryption subkeys. Keep private keys with the recipient.
+Antfly does not implement `pgp_pub_decrypt` or its binary variant.
+
+This classical OpenPGP profile provides no post-quantum protection.
+It is independent of table, archive, proof and transport keys.
+[PostgreSQL public encryption](https://www.postgresql.org/docs/18/pgcrypto.html) ·
+[OpenPGP session packet](https://www.rfc-editor.org/rfc/rfc4880.html#section-5.1)
+
+PostgreSQL 18.7 decrypted text and binary values from stripped Debug
+CLI `0cffd8028834` under both GnuPG 2.5.24 key widths. The
+[prepared Pgwire tests](e2e/antfly/test_pgcrypto.py) covered AES-128,
+AES-192 with ZIP and AES-256 with ZLIB, distinct ciphertexts on repeat,
+recipient IDs and damaged bodies. The first run of the existing symmetric
+test returned SQLSTATE `40001` during a decrypt. An unchanged full rerun
+and an isolated symmetric rerun passed. The initial connection-state
+failure remains unexplained.
+
 For text transport, `armor(bytea)` emits PostgreSQL-compatible OpenPGP
 ASCII armor. The three-argument `armor(bytea, text[], text[])` overload
 accepts paired one-dimensional ASCII header arrays. `dearmor(text)`
