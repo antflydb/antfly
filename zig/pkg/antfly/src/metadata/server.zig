@@ -2499,6 +2499,7 @@ const ConfirmedAgentGroup = struct {
         return .{
             .persistence = jobs.Persistence.fromLocal(svc, .{ .get = get, .scan = scan, .cas = cas }),
             .work_methods = jobs.GroupWorkAuthority.adapt(.{ .acquire = acquire, .publish = publish }),
+            .worker_node = jobs.FencedAgentGroup.workerLookup(assignedWorker),
         };
     }
 
@@ -2506,6 +2507,18 @@ const ConfirmedAgentGroup = struct {
         const svc: *service.MetadataHttpService = @ptrCast(@alignCast(raw));
         return svc.confirmedAgentGroup();
     }
+    fn assignedWorker(raw: *anyopaque) !?u64 {
+        const svc: *service.MetadataHttpService = @ptrCast(@alignCast(raw));
+        const node = (try (try resolve(raw)).assignedWorker()) orelse return null;
+        if (node == metadataSessionLocalNodeId(raw)) return node;
+        // Only the operator-configured API cohort can receive a forwarded
+        // public credential. A data-store registration cannot supply this URL.
+        for (svc.reallocation_protocol_peers) |peer| {
+            if (peer.node_id == node and peer.orchestration_url != null and peer.orchestration_url.?.len != 0) return node;
+        }
+        return error.RestoreJobPersistenceUnavailable;
+    }
+
     fn get(raw: *anyopaque, a: std.mem.Allocator, key: []const u8) !?[]u8 {
         return (try resolve(raw)).persistence.get(a, key);
     }

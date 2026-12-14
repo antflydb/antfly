@@ -94,6 +94,24 @@ pub const FencedAgentGroup = extern struct {
     persistence: Persistence,
     work_methods: *const GroupWorkAuthority.Methods,
 
+    worker_node: ?*const fn (*anyopaque, *u64) callconv(.c) errors.Status = null,
+
+    pub fn assignedWorker(self: FencedAgentGroup) !?u64 {
+        const lookup = self.worker_node orelse return null;
+        var node: u64 = 0;
+        try check(lookup(self.persistence.context, &node));
+        return if (node != 0) node else null;
+    }
+
+    pub fn workerLookup(comptime lookup: *const fn (*anyopaque) anyerror!?u64) *const fn (*anyopaque, *u64) callconv(.c) errors.Status {
+        return struct {
+            fn call(ptr: *anyopaque, node: *u64) callconv(.c) errors.Status {
+                node.* = (lookup(ptr) catch |err| return errors.statusFromErrorWithFallback(err, error.RestoreJobPersistenceUnavailable)) orelse 0;
+                return .ok;
+            }
+        }.call;
+    }
+
     pub fn workAuthority(self: FencedAgentGroup) GroupWorkAuthority {
         return .{ .ptr = self.persistence.context, .methods = self.work_methods };
     }

@@ -154,10 +154,20 @@ fn exerciseRaftAgentAuthority(scenario: enum { worker_handoff, external_placemen
         var response = try http.executor().execute(alloc, .{ .method = .GET, .uri = endpoint });
         defer response.deinit(alloc);
         try std.testing.expectEqual(200, response.status);
+        const cancel_endpoint = try std.fmt.allocPrint(a, "{s}/cancel", .{endpoint});
+        var cancel = try http.executor().execute(alloc, .{ .method = .POST, .uri = cancel_endpoint });
+        defer cancel.deinit(alloc);
+        try std.testing.expectEqual(200, cancel.status);
+        try std.testing.expect((try api.research_job_store.load(a, key, "")).?.cancel_requested);
         const successor = servers[2].agent_host.?;
         _ = try successor.voter.jobs.claim(started.lease_token.?.generation);
         try std.testing.expectError(error.JobOwnerChanged, worker.activate(other));
         try std.testing.expectError(error.NotLeader, binding.workAuthority().publish(started.lease_token.?, "documents/agents:research:late", null, "{}"));
+        var forwarded = try http.executor().execute(alloc, .{ .method = .POST, .uri = cancel_endpoint });
+        defer forwarded.deinit(alloc);
+        try std.testing.expectEqual(200, forwarded.status);
+        const current = servers[2].server.owned_public_http_server.?;
+        try std.testing.expectEqual(.cancelled, (try current.research_job_store.load(a, key, "")).?.state);
         return;
     }
     if (scenario == .external_placement) {

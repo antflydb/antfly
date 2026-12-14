@@ -10672,6 +10672,37 @@ pub const AntflyApiHandler = struct {
         return ctx.response.build();
     }
 
+    fn forwardResearchJob(self: *AntflyApiHandler, ctx: *httpx.Context, body: []const u8) !?httpx.Response {
+        if (self.api_server.dedicated_agent_group == null) return null;
+        const target = try ctx.request.uri.requestPath(ctx.allocator);
+        defer ctx.allocator.free(target);
+        const cancellation = requestCancellation(ctx);
+        const timeout = try operationContext(ctx, null).remainingTimeoutMs();
+        var headers: [2]http_common.RequestHeader = undefined;
+        var count: usize = 0;
+        for ([_][]const u8{ ApiHttpServer.agent_worker_hop_header, http_server_mod.trusted_principal_header }) |name| {
+            if (ctx.header(name)) |value| {
+                headers[count] = .{ .name = name, .value = value };
+                count += 1;
+            }
+        }
+        var response = (self.api_server.forwardAgentWorkerRequest(.{
+            .method = switch (ctx.request.method) {
+                .POST => .POST,
+                .DELETE => .DELETE,
+                else => return error.UnsupportedMethod,
+            },
+            .uri = target,
+            .headers = headers[0..count],
+            .authorization = ctx.header("authorization"),
+            .content_type = ctx.header("content-type"),
+            .body = body,
+            .timeout_ms = timeout orelse 30_000,
+            .cancellation = &cancellation,
+        }) catch |err| return try researchErrorResponse(ctx, err)) orelse return null;
+        return try respondOwnedContextualResponse(ctx, &response, self.api_server.alloc);
+    }
+
     pub fn startResearchJob(self: *AntflyApiHandler, ctx: *httpx.Context) !httpx.Response {
         var authenticated_identity: ?AuthenticatedIdentity = null;
         defer if (authenticated_identity) |*identity| identity.deinit(self.api_server.alloc);
@@ -10679,6 +10710,7 @@ pub const AntflyApiHandler = struct {
         const alloc = ctx.allocator;
         const source = self.api_server.table_reads orelse return jsonErrorResponse(ctx, 404, "not found");
         const body_data = (try ctx.body()) orelse return jsonErrorResponse(ctx, 400, "invalid research job request");
+        if (try self.forwardResearchJob(ctx, body_data)) |response| return response;
         if (try self.acquirePublicOperation(ctx, "startResearchJob")) |response| return response;
         defer self.releasePublicOperation("startResearchJob");
 
@@ -10762,8 +10794,10 @@ pub const AntflyApiHandler = struct {
         var arena_impl = std.heap.ArenaAllocator.init(ctx.allocator);
         defer arena_impl.deinit();
         const arena = arena_impl.allocator();
+        const request_body = try ctx.body();
+        if (try self.forwardResearchJob(ctx, request_body orelse "")) |response| return response;
         var phases: usize = 1;
-        if (try ctx.body()) |body| if (std.mem.trim(u8, body, " \t\r\n").len > 0) {
+        if (request_body) |body| if (std.mem.trim(u8, body, " \t\r\n").len > 0) {
             const parsed = std.json.parseFromSliceLeaky(metadata_openapi.ResearchJobAdvanceRequest, arena, body, .{ .ignore_unknown_fields = true }) catch
                 return jsonErrorResponse(ctx, 400, "invalid research job advance request");
             if (parsed.max_phases) |value| {
@@ -10800,6 +10834,7 @@ pub const AntflyApiHandler = struct {
         defer if (authenticated_identity) |*identity| identity.deinit(self.api_server.alloc);
         if (try self.authorizeRequest(ctx, &authenticated_identity)) |resp| return resp;
         if (!research_jobs.validJobId(job_id)) return jsonErrorResponse(ctx, 404, "not found");
+        if (try self.forwardResearchJob(ctx, "")) |response| return response;
         var arena_impl = std.heap.ArenaAllocator.init(ctx.allocator);
         defer arena_impl.deinit();
         const record = (self.api_server.cancelAgentJob(.research, arena_impl.allocator(), job_id, authenticated_identity) catch |err| return researchErrorResponse(ctx, err)) orelse

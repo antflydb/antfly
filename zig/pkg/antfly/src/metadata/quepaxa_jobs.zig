@@ -559,7 +559,13 @@ pub fn Voter(comptime Peer: type) type {
         }
 
         fn groupCapability(group: *Group(Peer)) jobs.FencedAgentGroup {
-            return .{ .persistence = group.persistence(), .work_methods = group.workAuthority().methods };
+            return .{ .persistence = group.persistence(), .work_methods = group.workAuthority().methods, .worker_node = jobs.FencedAgentGroup.workerLookup(assignedWorker) };
+        }
+
+        fn assignedWorker(raw: *anyopaque) !?u64 {
+            const group: *Group(Peer) = @ptrCast(@alignCast(raw));
+            const owner = (try group.owner()) orelse return null;
+            return owner.node;
         }
 
         pub fn metadataHostMount(self: *Self, mode: @import("agent_placement.zig").Mode) @import("agent_placement.zig").Mount {

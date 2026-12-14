@@ -4435,6 +4435,7 @@ pub const ApiHttpServer = struct {
     document_work_in_flight: std.atomic.Value(usize) = .init(0),
     document_cursor: usize = 0,
     document_schedule_mutex: std.atomic.Mutex = .unlocked,
+    dedicated_agent_group: ?@import("../metadata/job_state.zig").FencedAgentGroup = null,
     research_job_store: research_jobs.Store = .{ .alloc = undefined, .cfg = .{} },
     /// Durable retrieval agent jobs, run as MCP tasks.
     retrieval_job_store: research_jobs.Store = .{ .alloc = undefined, .cfg = .{ .namespace = .retrieval } },
@@ -5693,6 +5694,7 @@ pub const ApiHttpServer = struct {
             if (store.replicated != null or store.jobs.count() != 0) return error.Conflict;
             if (store.cfg.max_active_per_owner != @import("../metadata/job_state.zig").max_active_per_owner) return error.InvalidArgument;
         }
+        self.dedicated_agent_group = group;
         inline for (stores) |store| {
             store.replicated = group.persistence;
             store.work_authority = group.workAuthority();
@@ -11309,6 +11311,39 @@ pub const ApiHttpServer = struct {
             return grant.generation == term;
         }
         return true;
+    }
+
+    pub const agent_worker_hop_header = "X-Antfly-Agent-Worker-Hop";
+
+    pub fn forwardAgentWorkerRequest(self: *ApiHttpServer, request: http_common.HttpRequest) !?contextual_operations.OwnedResponse {
+        const group = self.dedicated_agent_group orelse return null;
+        if (group.worker_node == null) return null;
+        const router = self.cfg.session_router orelse return error.RestoreJobPersistenceUnavailable;
+        const node = (try group.assignedWorker()) orelse return error.NotLeader;
+        if (node == router.localNodeId()) return null;
+        if (request.header(agent_worker_hop_header) != null) return error.TopologyChanged;
+        const transport = self.cfg.session_executor orelse return error.RestoreJobPersistenceUnavailable;
+        const base = (try router.nodeBaseUri(self.alloc, node)) orelse return error.RestoreJobPersistenceUnavailable;
+        defer self.alloc.free(base);
+        const uri = try @import("../common/http/url_path.zig").join(self.alloc, base, request.uri);
+        defer self.alloc.free(uri);
+        var headers: [2]http_common.RequestHeader = .{
+            .{ .name = agent_worker_hop_header, .value = "1" }, undefined,
+        };
+        var count: usize = 1;
+        if (request.header(trusted_principal_header)) |principal| {
+            headers[count] = .{ .name = trusted_principal_header, .value = principal };
+            count += 1;
+        }
+        var outgoing = request;
+        outgoing.uri = uri;
+        outgoing.headers = headers[0..count];
+        var response = transport.execute(self.alloc, outgoing) catch |err| switch (err) {
+            error.Canceled, error.OutOfMemory => return err,
+            else => return error.RestoreJobPersistenceUnavailable,
+        };
+        defer response.deinit(self.alloc);
+        return try self.takeForwardedResponse(&response);
     }
 
     pub const AgentJobKick = enum { scheduled, ran_inline, not_needed, busy };
