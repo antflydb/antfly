@@ -874,6 +874,7 @@ class MultiNodeScalingCluster:
         tick_ms: int | None = 25,
         backend: str = "raft",
         replication_factor: int = 1,
+        root_parent: Path | None = None,
         metadata_binary: str | None = None,
         data_binary: str | None = None,
     ):
@@ -889,7 +890,9 @@ class MultiNodeScalingCluster:
             self.catalog_incarnation = secrets.token_hex(16)
             self.process_env["ANTFLY_QUEPAXA_PEER_KEY"] = secrets.token_hex(32)
         self.host = "127.0.0.1"
-        self.tempdir = tempfile.TemporaryDirectory(prefix="antfly-zig-scaling-e2e-")
+        self.tempdir = tempfile.TemporaryDirectory(
+            prefix="antfly-zig-scaling-e2e-", dir=root_parent
+        )
         self.root = Path(self.tempdir.name)
         self.max_shard_size_bytes = max_shard_size_bytes
         self.tick_ms = tick_ms

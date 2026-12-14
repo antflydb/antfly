@@ -3684,8 +3684,21 @@ def _exercise_encrypted_document_merge(cluster):
 def _assert_group_local_rows(
     cluster, topology, documents, *, voters=None, consistency="stale"
 ):
+    _assert_local_rows_at(
+        cluster,
+        cluster.last_metadata_snapshots[0],
+        cluster.data_urls,
+        topology,
+        documents,
+        voters=voters,
+        consistency=consistency,
+    )
+
+
+def _assert_local_rows_at(
+    cluster, snapshot, urls, topology, documents, *, voters=None, consistency="stale"
+):
     table_id, groups = topology
-    snapshot = cluster.last_metadata_snapshots[0]
     assert snapshot is not None
     (physical_name,) = [
         item["name"] for item in snapshot["tables"] if item["table_id"] == table_id
@@ -3703,7 +3716,7 @@ def _assert_group_local_rows(
 
     with requests.Session() as session:
         session.headers.update(internal_service_headers())
-        for index, data_url in enumerate(cluster.data_urls):
+        for index, data_url in enumerate(urls):
             if voters is not None and index not in voters:
                 continue
             for key, expected in documents.items():
@@ -4213,6 +4226,10 @@ def _assert_indexed_relational_rows(
 
 
 def _verify_cold_index_transition(cluster, session, table, version, topology, rows):
+    count = len(cluster.data_procs)
+    first = (0, 1) if cluster.backend == "raft" and count == 3 else (0, 1, 2)
+    assert count in (3, 5)
+    laggards = tuple(range(len(first), count))
     keys = (min(rows), max(rows))
     changes = {
         key: {
@@ -4229,7 +4246,7 @@ def _verify_cold_index_transition(cluster, session, table, version, topology, ro
             }
             for key in keys
         }
-        if len(cluster.data_procs) == 5
+        if laggards
         else {}
     )
     markers = []
@@ -4299,16 +4316,12 @@ def _verify_cold_index_transition(cluster, session, table, version, topology, ro
         else:
             assert observed == stores
 
-    count = len(cluster.data_procs)
-    first = (0, 1) if cluster.backend == "raft" and count == 3 else (0, 1, 2)
-    assert count in (3, 5)
     cluster.assert_processes_alive()
     cluster.restart_cold_majority(metadata=False, voters=first, inspect_stopped=audit)
     _assert_indexed_relational_rows(
         cluster, session, table, version, rows, voters=first
     )
 
-    laggards = tuple(range(len(first), count))
     if laggards:
         # Replace indexed keys in both ranges and reopen just one voter
         # from the committing quorum alongside every lagging voter.
@@ -4328,45 +4341,183 @@ def _verify_cold_index_transition(cluster, session, table, version, topology, ro
         )
         _assert_group_local_rows(cluster, topology, changes, voters=second)
 
-        if successors:
-            # Retire both rewritten index keys on the second majority. Only
-            # a former laggard carries that decision into the third majority.
-            counts = _batch_cluster_docs_when_writable(
-                cluster,
-                session,
-                table,
-                inserts=successors,
-                deletes=keys,
-                offline_data=first[:-1],
+        # Retire both rewritten index keys on the second majority. Only
+        # a former laggard carries that decision into the third majority.
+        counts = _batch_cluster_docs_when_writable(
+            cluster,
+            session,
+            table,
+            inserts=successors,
+            deletes=keys,
+            offline_data=first[:-1],
+        )
+        assert counts and counts["deleted"] == counts["inserted"] == len(keys)
+        remaining = {k: v for k, v in rows.items() if k not in changes} | successors
+        local = successors | dict.fromkeys(keys)
+
+        def verify_retirement(voters):
+            # Confirm live rows on each group before interpreting a local
+            # 404 as evidence of deletion. Routed reads may hit one peer.
+            _assert_group_local_rows(cluster, topology, local, voters=voters)
+            _assert_indexed_relational_rows(
+                cluster, session, table, version, remaining, voters=voters
             )
-            assert counts and counts["deleted"] == counts["inserted"] == len(keys)
-            remaining = {k: v for k, v in rows.items() if k not in changes} | successors
-            local = successors | dict.fromkeys(keys)
 
-            def verify_retirement(voters):
-                # Confirm live rows on each group before interpreting a local
-                # 404 as evidence of deletion. Routed reads may hit one peer.
-                _assert_group_local_rows(cluster, topology, local, voters=voters)
-                _assert_indexed_relational_rows(
-                    cluster, session, table, version, remaining, voters=voters
-                )
+        verify_retirement(second)
+        for voters in ((*first[:-1], laggards[0]), tuple(range(count))):
+            cluster.restart_cold_majority(
+                metadata=False, voters=voters, inspect_stopped=audit
+            )
+            verify_retirement(voters)
 
-            verify_retirement(second)
-            for voters in ((*first[:-1], laggards[0]), tuple(range(count))):
-                cluster.restart_cold_majority(
-                    metadata=False, voters=voters, inspect_stopped=audit
-                )
-                verify_retirement(voters)
-
-    cluster.assert_processes_alive(
-        offline_data=first[:-1] if laggards and not successors else ()
-    )
+    cluster.assert_processes_alive()
     for process in cluster.data_procs:
         if process.poll() is None:
             process.kill()
     for process in cluster.data_procs:
         process.wait(timeout=10)
     audit()
+
+
+@e2e_resource("antfly_process")
+def test_encrypted_raft_replacement_voter(monkeypatch):
+    from encrypted_volumes import encrypted_image
+    from test_scaling import (
+        MultiNodeScalingCluster,
+        _all_metadata_snapshots,
+        _assert_docs_readable,
+        _insert_docs,
+        _wait_for_group_count,
+        _wait_node_shutdown_phase,
+    )
+
+    binary = resolve_binary_path(os.environ.get("ANTFLY_BIN", str(DEFAULT_ANTFLY_BIN)))
+    with encrypted_image("raft-drain") as work:
+        monkeypatch.setenv("TMPDIR", str(work))
+        monkeypatch.setenv("ANTFLY_RAFT_DATA_SNAPSHOT_SCOPE", secrets.token_hex(16))
+        rings = {}
+        for role in ("PRIMARY", "DATA", "DATA_SNAPSHOT"):
+            ring = work / f"{role}.json"
+            ring.touch(mode=0o600)
+            ring.write_text(
+                json.dumps(
+                    {
+                        "active": "test",
+                        "keys": [{"id": "test", "key": secrets.token_hex(32)}],
+                    }
+                )
+            )
+            monkeypatch.setenv(f"ANTFLY_RAFT_{role}_KEYRING", str(ring))
+            rings[role] = ring
+        cluster = MultiNodeScalingCluster(
+            binary, initial_data_node_count=4, replication_factor=3, root_parent=work
+        )
+        try:
+            table = f"encrypted_drain_{time.time_ns()}"
+            cluster.create_table(table, num_shards=1)
+            groups = _wait_for_group_count(cluster, table, min_count=1)
+            (group,) = groups
+            initial = {"seed": {"body": secrets.token_hex(32)}}
+            fresh = {"new": {"body": secrets.token_hex(32)}}
+            _insert_docs(cluster, table, initial)
+
+            def roster():
+                snapshots = _all_metadata_snapshots(cluster)
+                if not snapshots:
+                    return None
+                rosters = [
+                    {
+                        item["record"]["local_node_id"]
+                        for item in snap["placement_intents"]
+                        if item["record"]["group_id"] == group
+                        and item["serving_state"] == "serving"
+                    }
+                    for snap in snapshots
+                ]
+                return (
+                    rosters[0]
+                    if len(rosters[0]) == 3 and all(r == rosters[0] for r in rosters)
+                    else None
+                )
+
+            before = wait_until(roster, timeout_s=60)
+            assert before, cluster.debug_logs()
+            outgoing = max(before)
+            nodes = {node["id"]: node for node in cluster.data_nodes}
+            after = nodes.keys() - {outgoing}
+            (incoming,) = after - before
+            cluster.request_node_shutdown(outgoing)
+            complete, status = _wait_node_shutdown_phase(
+                cluster, outgoing, "complete", timeout_s=90
+            )
+            assert complete and complete["safe_to_terminate"], (
+                status,
+                cluster.debug_logs(),
+            )
+            cluster.stop_data_node(outgoing)
+            cluster.finalize_node_shutdown(outgoing)
+            assert wait_until(lambda: roster() == after, timeout_s=60), (
+                cluster.debug_logs()
+            )
+            _insert_docs(cluster, table, fresh)
+            _assert_docs_readable(
+                cluster, table, initial | fresh, consistency="read_index"
+            )
+            snapshot = cluster.metadata_snapshot()
+            (table_id,) = [
+                r["table_id"] for r in snapshot["ranges"] if r["group_id"] == group
+            ]
+
+            def check_local(voters, docs):
+                _assert_local_rows_at(
+                    cluster,
+                    snapshot,
+                    [cluster.data_base_url_for_node(nodes[node]) for node in voters],
+                    (table_id, groups),
+                    docs,
+                )
+
+            check_local(after, initial | fresh)
+            # Force the replacement to participate in quorum. One survivor
+            # alone cannot recover the new roster or admit a fresh append.
+            for node in after:
+                proc = cluster.data_proc_by_node_id[node]
+                proc.kill()
+                proc.wait(timeout=10)
+            majority = (incoming, min(before & after))
+            for node in majority:
+                cluster._start_data_node(nodes[node])
+            tail = {"cold": {"body": secrets.token_hex(32)}}
+            _insert_docs(cluster, table, tail)
+            check_local(majority, initial | fresh | tail)
+            _assert_docs_readable(
+                cluster, table, initial | fresh | tail, consistency="read_index"
+            )
+            for node in majority:
+                cluster.stop_data_node(node)
+            markers = [v["body"].encode() for v in (initial | fresh | tail).values()]
+            markers += [base64.b64encode(marker) for marker in markers]
+            stores = set()
+            for node in after:
+                replica = cluster.root / f"data-{node}-replicas"
+                identity = (replica / "root_identity.checkpoint").read_bytes()
+                for role, dirs in (
+                    ("DATA", _raft_apply_directories(replica, groups, identity)),
+                    (
+                        "PRIMARY",
+                        _table_directory_stores(replica, group, identity, "raft"),
+                    ),
+                ):
+                    for path, owner in dirs:
+                        assert path.stat().st_dev == work.stat().st_dev
+                        report = _verify_directory_key(
+                            binary, path, owner, rings[role], "test"
+                        )
+                        stores.add(report["store_id"])
+                        _assert_markers_absent(path, markers)
+            assert len(stores) == 12
+        finally:
+            cluster.stop()
 
 
 @e2e_resource("antfly_process")
