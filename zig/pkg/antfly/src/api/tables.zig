@@ -2055,12 +2055,16 @@ fn applySchemaRecordWithEpoch(alloc: std.mem.Allocator, table: *const metadata_t
     }
 
     if (table.read_schema_json.len == 0) {
-        const normalized_read_schema_json = if (table.schema_json.len > 0)
-            try normalizeSchemaRecord(alloc, table.schema_json, current_version, null, format)
+        const read_schema_json = if (table.schema_json.len == 0)
+            try normalizeSchemaVersion(alloc, "{}", 0)
+        else if (fk_publication)
+            // Coordinated publication pins the installed definition, including
+            // its column lineage and index lifetimes, until the successor settles.
+            try alloc.dupe(u8, table.schema_json)
         else
-            try normalizeSchemaVersion(alloc, "{}", 0);
+            try normalizeSchemaRecord(alloc, table.schema_json, current_version, null, format);
         alloc.free(updated.read_schema_json);
-        updated.read_schema_json = normalized_read_schema_json;
+        updated.read_schema_json = read_schema_json;
     }
 
     const next_indexes_json = try upsertVersionedFullTextIndexFromReadIndex(alloc, updated.indexes_json, current_version, next_version, pinned_incarnation, table.full_text_read_index);

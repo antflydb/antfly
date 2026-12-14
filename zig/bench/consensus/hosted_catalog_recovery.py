@@ -1352,7 +1352,10 @@ def assert_definition_changes(cluster, node, table, admin_route, head, other_nod
 def catalog_call(cluster, voter, query, *, retryable=False, expected_status=200):
     headers = {}
     purpose = None
-    if "fk_initial_create_status" in query:
+    if (
+        "fk_initial_create_status" in query
+        or "fk_generation_publication_status" in query
+    ):
         purpose = "read"
     elif any(
         call in query
@@ -2081,20 +2084,47 @@ def assert_public_sql_recovery(
         return
 
     if sql_fk:
+
+        def submit_fk(endpoint, statement):
+            deadline = time.monotonic() + 30
+            while True:
+                status, reply = mutate(endpoint, statement)
+                if not ddl_not_admitted(status, reply) or time.monotonic() >= deadline:
+                    break
+                time.sleep(0.4)
+            assert status in (200, 202), (status, reply)
+            receipt = reply["ddl_receipt"]
+            assert receipt["fk_generation_publication_id"], receipt
+            return receipt
+
+        def await_fk_publication(receipt):
+            publication_id = receipt["fk_generation_publication_id"]
+            query = {"fk_generation_publication_status": int(receipt["table_id"])}
+            deadline = time.monotonic() + 105
+            while True:
+                installed = catalog_call(
+                    cluster, catalog_readers()[0], query, retryable=True
+                )
+                if installed is not None:
+                    observed = installed["plan"]["id"]
+                    observed_id = (
+                        observed.encode()
+                        if isinstance(observed, str)
+                        else bytes(observed)
+                    )
+                    assert observed_id.hex() == publication_id, installed
+                    assert installed["phase"] != "canceled", installed
+                    if installed["phase"] == "published":
+                        return
+                assert time.monotonic() < deadline, (receipt, installed)
+                time.sleep(0.4)
+
         child = "sql_fk_qualification"
-        statement = (
+        receipt = submit_fk(
+            api,
             f"CREATE TABLE {child} (id TEXT PRIMARY KEY, parent_id TEXT NOT NULL, "
-            f"CONSTRAINT qualification_parent FOREIGN KEY (parent_id) REFERENCES {name}(id))"
+            f"CONSTRAINT qualification_parent FOREIGN KEY (parent_id) REFERENCES {name}(id))",
         )
-        deadline = time.monotonic() + 30
-        while True:
-            status, reply = mutate(api, statement)
-            if not ddl_not_admitted(status, reply) or time.monotonic() >= deadline:
-                break
-            time.sleep(0.4)
-        assert status in (200, 202), (status, reply)
-        receipt = reply["ddl_receipt"]
-        assert receipt["fk_generation_publication_id"], receipt
         child_id = int(receipt["table_id"])
         publication_query = {"fk_initial_create_status": child_id}
         deadline = time.monotonic() + 105
@@ -2179,6 +2209,34 @@ def assert_public_sql_recovery(
         reject_fk(api, f"DELETE FROM {name} WHERE id = 'b'")
         read_child(api, [["child", "b"]])
 
+        populated = "sql_fk_populated_qualification"
+        create(
+            f"CREATE TABLE {populated} (id TEXT PRIMARY KEY, parent_id TEXT NOT NULL)"
+        )
+        historical_rows = [["existing-child", "historical-parent"]]
+        select_populated = f"SELECT id, parent_id FROM {populated} ORDER BY id"
+        read_rows(peer, select_populated, [], await_visibility=True)
+        write(peer, f"INSERT INTO {name} (id, score) VALUES ('historical-parent', 40)")
+        write(
+            survivor,
+            f"INSERT INTO {populated} (id, parent_id) "
+            "VALUES ('existing-child', 'historical-parent')",
+            await_visibility=True,
+        )
+        alter_receipt = submit_fk(
+            api,
+            f"ALTER TABLE {populated} ADD CONSTRAINT qualification_historical_parent "
+            f"FOREIGN KEY (parent_id) REFERENCES {name}(id)",
+        )
+        restart_metadata()
+        await_fk_publication(alter_receipt)
+        read_rows(peer, select_populated, historical_rows, await_visibility=True)
+        reject_fk(peer, f"DELETE FROM {name} WHERE id = 'historical-parent'")
+        reject_fk(
+            survivor,
+            f"INSERT INTO {populated} (id, parent_id) VALUES ('orphan', 'missing')",
+        )
+
         survivor, peer = restart_data_majority((101, 102))
         read_child(survivor, [["child", "b"]], await_visibility=True)
         read_child(peer, [["child", "b"]], await_visibility=True)
@@ -2186,6 +2244,20 @@ def assert_public_sql_recovery(
         write(peer, f"DELETE FROM {child} WHERE id = 'child'")
         write(survivor, f"DELETE FROM {name} WHERE id = 'b'")
         read_child(peer, [])
+        read_rows(peer, select_populated, historical_rows, await_visibility=True)
+        reject_fk(survivor, f"DELETE FROM {name} WHERE id = 'historical-parent'")
+        drop_receipt = submit_fk(
+            peer,
+            f"ALTER TABLE {populated} DROP CONSTRAINT qualification_historical_parent",
+        )
+        assert drop_receipt["schema_version"] > alter_receipt["schema_version"]
+        await_fk_publication(drop_receipt)
+        write(survivor, f"DELETE FROM {name} WHERE id = 'historical-parent'")
+        read_rows(peer, select_populated, historical_rows)
+        print(
+            "Recovered a foreign key added to a populated table, enforced its historical reference, "
+            "and released the reference after dropping the constraint."
+        )
 
         # Race an insert and a delete through separate ingress voters. A
         # serialization failure can be replayed after the competing statement

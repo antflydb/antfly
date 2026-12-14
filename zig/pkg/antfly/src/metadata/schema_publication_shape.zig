@@ -220,6 +220,24 @@ pub fn requireTableImages(alloc: std.mem.Allocator, before: records.TableRecord,
         return error.InvalidGenerationPublication;
 }
 
+test "system catalog FK column publication retains binding history after the prior schema settles" {
+    const alloc = std.testing.allocator;
+    const schema_records = @import("../api/tables.zig");
+    const foreign_key =
+        \\"foreign_keys":[{"name":"rows_parent_fkey","child_columns":["parent_id"],"parent_table":"parents","parent_columns":["id"]}]
+    ;
+    const original = try std.mem.replaceOwned(u8, alloc, fk_column_after, foreign_key, "\"foreign_keys\":[]");
+    defer alloc.free(original);
+    const installed = try schema_records.normalizeSchemaWithPredecessor(alloc, fk_column_after, 3, original);
+    defer alloc.free(installed);
+    const before: records.TableRecord = .{ .table_id = 7, .name = "rows", .schema_json = installed };
+    try std.testing.expect(std.mem.indexOf(u8, installed, "x-antfly-column-lineage") != null);
+    const after = try schema_records.prepareForeignKeyPublicationRecord(alloc, &before, original);
+    defer tables.freeTable(alloc, after);
+    try requireTableImages(alloc, before, after);
+    try requireForeignKeySchemaDelta(alloc, before.schema_json, after.schema_json);
+}
+
 const reader_test_before =
     \\{"version":1,"storage_mode":"relational","default_type":"row","document_schemas":{"row":{"schema":{"type":"object","properties":{"id":{"type":"integer"}},"additionalProperties":false}}}}
 ;

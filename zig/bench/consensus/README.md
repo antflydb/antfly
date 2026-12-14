@@ -172,8 +172,12 @@ must succeed after background recovery releases their locks.
 
 Use `--sql-fk zig-out/bin/antfly-cli` with matching metadata and data
 engines to exercise foreign-key publication, enforcement after cold restarts,
-and a child insert racing a parent delete. The same workload and SQL assertions
-run with `--quepaxa-data` or `--metadata-backend raft`.
+and a child insert racing a parent delete. The workload adds a foreign key
+to a populated table, recovers its admission after a cold metadata restart,
+and verifies enforcement on historical rows after restarting the data quorum.
+It then drops the constraint and verifies the former parent can be deleted
+while the child row remains. The same workload and SQL assertions run with
+`--quepaxa-data` or `--metadata-backend raft`.
 
 Use `--sql-schema-validation zig-out/bin/antfly-cli` with `--data-binary` and
 Raft data shards to check distributed `ALTER COLUMN … SET NOT NULL` through
