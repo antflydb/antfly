@@ -6222,6 +6222,16 @@ const Evaluator = struct {
 
     fn compareValues(self: *Evaluator, left: Datum, right: Datum) !std.math.Order {
         if (!left.sql_null and !right.sql_null and left.value == .string and right.value == .string) return self.compareJson(left.value, right.value);
+        // As for text, charge binary comparison bytes to the input
+        // allowance. The expression step limit is smaller than two
+        // supported managed BYTEA keys.
+        if (!left.sql_null and !right.sql_null and left.bytes() != null and right.bytes() != null) {
+            try self.workOwner().charge(1);
+            const remaining = self.limits.input_bytes -| self.inputBytes().*;
+            var work: json_order.Budget = .{ .remaining = remaining };
+            defer self.inputBytes().* += remaining - work.remaining;
+            return compareDatumsWithBudget(left, right, &work);
+        }
         var work = self.workBudget();
         return compareDatumsWithBudget(left, right, &work);
     }
@@ -12248,4 +12258,21 @@ test "pgcrypto hash and random byte calls honor typed results and execution limi
     try std.testing.expectEqual(@as(usize, 32), first.len);
     try std.testing.expectEqual(first.len, second.len);
     try std.testing.expect(!std.mem.eql(u8, first, second));
+}
+
+test "SQL binary comparison charges cumulative input and expression steps separately" {
+    const value: ByteaValue = .{ .bytes = "wide" };
+    const key = Datum.typedBytes(&value);
+    var vm: Evaluator = .{
+        .program = undefined,
+        .alloc = std.testing.allocator,
+        .cells = &.{},
+        .parameters = &.{},
+        .limits = .{ .steps = 2, .input_bytes = 16 },
+    };
+    try std.testing.expectEqual(std.math.Order.eq, try vm.compareValues(key, key));
+    try std.testing.expectEqual(1, vm.remainingSteps());
+    try std.testing.expectError(error.SqlProgramLimitExceeded, vm.compareValues(key, key));
+    vm.limits.input_bytes = 128;
+    try std.testing.expectError(error.SqlProgramLimitExceeded, vm.compareValues(key, key));
 }

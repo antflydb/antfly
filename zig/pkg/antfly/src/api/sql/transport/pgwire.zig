@@ -2659,8 +2659,8 @@ const OwnedRead = struct {
             .result_rows = if (plan.compiled().statement == .copy_to) std.math.maxInt(usize) else request.limit,
             .page_rows = 256,
             // Bound retained plaintext while amortizing authority checks on large binary reads.
-            .page_bytes = if (managed_plaintext) 1024 * 1024 else default_limits.page_bytes,
-            .spill_bytes = if (managed_plaintext) 0 else default_limits.spill_bytes,
+            .page_bytes = if (managed_plaintext and self.native_adapter.managed_join == null) 1024 * 1024 else default_limits.page_bytes,
+            .spill_bytes = if (managed_plaintext and self.native_adapter.managed_join == null) 0 else default_limits.spill_bytes,
             .parameter_cells = request.parameter_cells,
             .parameter_owner = request.parameter_owner,
         });

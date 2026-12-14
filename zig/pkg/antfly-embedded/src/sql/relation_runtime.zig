@@ -1796,6 +1796,11 @@ fn Engine(comptime Context: type) type {
                 var retained: usize = 0;
                 const limits = self.engine.context.limits;
                 var target = limits.retained_bytes / 32;
+                // Hidden comparison keys remain live until projection, even
+                // when the result contains only public IDs.
+                if (self.engine.context.spill) |manager| {
+                    if (manager.protect_pages) target = @min(target, limits.page_bytes);
+                }
                 if (self.node.operation == .scan) {
                     if (self.engine.context.binding.relation) |relation| {
                         const scan = relation.scans[self.node.operation.scan.index];
@@ -3186,7 +3191,17 @@ fn Engine(comptime Context: type) type {
                     // until its last retained row has been transferred. Reserve
                     // that lane before admitting build payloads, not after OOM.
                     const retained = self.engine.context.limits.retained_bytes;
-                    const build_bytes = if (!shared and self.engine.context.spill != null) retained - retained / 4 else retained;
+                    // Protected joins also retain decoded private pages and ciphertext
+                    // during transfer. Leave room for both scans under the live
+                    // transport budget, which can be below the statement limit.
+                    const protected = if (self.engine.context.spill) |manager| manager.protect_pages else false;
+                    const available = if (protected) @import("memory_budget.zig").headroom(self.engine.context.alloc) orelse retained else retained;
+                    const build_bytes = if (protected)
+                        @min(available / 4, retained / 4, 4 * 1024 * 1024)
+                    else if (!shared and self.engine.context.spill != null)
+                        retained - retained / 4
+                    else
+                        retained;
                     self.hash_join = try operators.HashJoin.create(self.engine.context.alloc, .{ .rows = self.engine.context.limits.scan_rows, .bytes = build_bytes, .spill = self.engine.context.spill, .widen_control = .{ .ptr = self.engine.context.backend.ptr, .check = self.engine.context.backend.vtable.checkpoint } });
                     if (!shared and kind != .left and kind != .full) try self.prepareScanFilter(if (self.flipped_join) join.right_keys else join.left_keys);
                     var scratch = std.heap.ArenaAllocator.init(self.engine.context.alloc);
@@ -3198,7 +3213,10 @@ fn Engine(comptime Context: type) type {
                         const batch = try self.right.?.nextBatch(a, count, null);
                         if (batch.len() == 0) break;
                         const keys_ = try self.keyBatch(a, if (self.flipped_join) join.left_keys else join.right_keys, batch, null);
-                        if (!shared and self.engine.context.spill != null) {
+                        // Keep the probe side streaming for managed joins. A
+                        // partitioned join would spool both private inputs and
+                        // split the bounded workspace across multiple workers.
+                        if (!protected and !shared and self.engine.context.spill != null) {
                             if (self.partition_join) |owner| {
                                 try owner.addBatch(true, batch, keys_, 0);
                             } else {
@@ -3208,7 +3226,7 @@ fn Engine(comptime Context: type) type {
                                     // the enclosing operator, and result delivery. Reserve
                                     // a statement lane for those consumers before assigning
                                     // the remaining workspace to serial or parallel builds.
-                                    const workspace = self.engine.context.limits.retained_bytes - self.engine.context.limits.retained_bytes / 4;
+                                    const workspace = build_bytes;
                                     const owner = try @import("partition_join.zig").Join.create(self.engine.context.alloc, self.engine.context.spill.?, workspace, self.engine.context.limits.scan_rows, self.engine.context.limits.retained_bytes / 8, kind == .left or kind == .full, kind == .right or kind == .full);
                                     self.partition_join = owner;
                                     var transfer = std.heap.ArenaAllocator.init(self.engine.context.alloc);

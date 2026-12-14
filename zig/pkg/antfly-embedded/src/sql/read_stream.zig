@@ -1140,6 +1140,12 @@ pub const Stream = struct {
         }
         if (statement_backend.execution_binding_validator) |validator| try validator.validate(validator.ptr, self.budget.allocator(), binding);
         statement_backend.execution_binding_validator = null;
+        const protected_join = binding.relation != null and binding.projectsManagedPlaintext();
+        if (protected_join) {
+            self.budget.erase_on_free = true;
+            statement_backend.distributed_join = null;
+            statement_backend.spill_manager = null;
+        }
         self.parameter_invocation = binding.parameter_invocation;
         statement_backend.parameter_invocation = binding.parameter_invocation;
         if (self.parameter_invocation) |invocation| try invocation.prepareNativeOrJson(self.budget.allocator(), parameters, limits.parameter_cells, .{ .bytes = limits.retained_bytes, .wire_bytes = limits.retained_bytes, .error_context = limits.error_context, .payload_owner = limits.parameter_owner });
@@ -1196,7 +1202,7 @@ pub const Stream = struct {
             };
             if (binding.aggregate) |bound| external = external or decisions.hasExternalPrograms(bound.outputs) or decisions.hasExternalPrograms(bound.orders);
             if (binding.window) |bound| external = external or decisions.hasExternalPrograms(bound.outputs) or decisions.hasExternalPrograms(bound.orders);
-            if (external or (backend.execution_io == null and backend.spill_manager == null) or limits.spill_bytes == 0 or (binding.table == null and compiled.statement != .copy_to)) {
+            if (protected_join or external or (backend.execution_io == null and backend.spill_manager == null) or limits.spill_bytes == 0 or (binding.table == null and compiled.statement != .copy_to)) {
                 if (backend.index_attribution) |host| host.bind(host.ptr, null);
                 if (self.parameter_invocation) |invocation| invocation.deinitFrame();
                 if (self.settings) |view| view.deinit();
@@ -1287,14 +1293,12 @@ pub const Stream = struct {
         if (!self.exhausted) {
             if (binding.relation != null) {
                 if (limits.spill_bytes != 0) {
-                    if (backend.spill_manager) |manager| {
-                        self.context.spill = manager;
-                    } else if (backend.execution_io) |io| {
+                    if (runtime.statementSpill(self.budget.allocator(), backend, limits, protected_join)) |owned| {
                         const manager = try self.budget.allocator().create(@import("spill.zig").Manager);
-                        manager.* = .{ .alloc = self.budget.allocator(), .io = io, .context = backend.ptr, .checkpoint = backend.vtable.checkpoint, .root = limits.spill_root, .max_bytes = limits.spill_bytes, .buffer_bytes = @min(4096, @max(128, limits.retained_bytes / 512)), .max_record_bytes = limits.retained_bytes };
+                        manager.* = owned;
                         self.stream_manager = manager;
                         self.context.spill = manager;
-                    }
+                    } else self.context.spill = statement_backend.spill_manager;
                 }
                 self.cursor = try @import("relation_runtime.zig").openCursor(self.context);
             } else {
@@ -2806,15 +2810,35 @@ const QueryBenchBackend = struct {
             if (page.after != null) page.after = try std.fmt.allocPrint(a, "{d}", .{cursor.fixture.offset});
             return page;
         }
+        fn binaryKeys(raw: *anyopaque, a: std.mem.Allocator, wanted: u32) !catalog.Page {
+            const cursor: *@This() = @ptrCast(@alignCast(raw));
+            const state = &cursor.fixture;
+            const rows = try a.alloc(catalog.Row, @min(wanted, 4, state.count - state.offset));
+            const layout = try catalog.Row.TypedLayout.init(a, &.{ "n", "notes" });
+            for (rows) |*row| {
+                const data = try a.alloc(u8, 60 * 1024);
+                @memset(data, 0xab);
+                std.mem.writeInt(u64, data[0..8], state.offset, .little);
+                const binary: @import("bytea_value.zig").Value = .{ .bytes = data };
+                row.* = try catalog.Row.fromDatums(a, "id", layout, &.{
+                    catalog.Row.Cell.fromJson(.{ .integer = @intCast(state.offset) }),
+                    catalog.Row.Cell.typedBytes(&binary),
+                });
+                state.offset += 1;
+            }
+            return .{ .rows = rows, .after = if (state.offset < state.count) try std.fmt.allocPrint(a, "{d}", .{state.offset}) else null };
+        }
         fn close(raw: *anyopaque) void {
             const cursor: *@This() = @ptrCast(@alignCast(raw));
             cursor.a.destroy(cursor);
         }
     };
-    fn wideOpen(raw: *anyopaque, a: std.mem.Allocator, _: catalog.Table, _: catalog.Scan) !?catalog.Cursor {
+    fn wideOpen(raw: *anyopaque, a: std.mem.Allocator, table: catalog.Table, _: catalog.Scan) !?catalog.Cursor {
         const owner = try a.create(Wide);
         const fixture: *QueryBenchBackend = @ptrCast(@alignCast(raw));
         owner.* = .{ .a = a, .fixture = .{ .count = fixture.wide_rows } };
+        if (table.columns.len == 2 and table.columns[1].type == .bytea)
+            return .{ .ptr = owner, .next = Wide.binaryKeys, .close = Wide.close };
         return .{ .ptr = owner, .next = Wide.next, .next_columns = Wide.columns, .close = Wide.close, .estimated_rows = 100000 };
     }
     const Statement = struct {
@@ -2957,12 +2981,69 @@ test "SQL streaming relational columns preserve successful prefixes before resid
     }
 }
 
+test "protected spill joins wide hidden binary keys within a smaller transport budget" {
+    const a = std.testing.allocator;
+    var fixture: QueryBenchBackend = .{ .wide_rows = 96 };
+    var backend = Fixture.backend(undefined);
+    var vt = backend.vtable.*;
+    vt.resolve = struct {
+        fn resolve(_: *anyopaque, _: std.mem.Allocator, _: @import("ast.zig").Name, _: catalog.Action) !catalog.Table {
+            return .{ .id = 1, .physical_name = "docs", .schema_version = 1, .managed_private_projections = &.{"notes"}, .columns = &.{
+                .{ .name = "n", .path = "n", .type = .integer },
+                .{ .name = "notes", .path = "notes", .type = .bytea },
+            } };
+        }
+    }.resolve;
+    vt.open_scan = QueryBenchBackend.wideOpen;
+    vt.open_statement = QueryBenchBackend.wideStatement;
+    vt.checkpoint = QueryBenchBackend.check;
+    backend.ptr = &fixture;
+    backend.vtable = &vt;
+    backend.execution_io = std.testing.io;
+    backend.pinned_statement_snapshot = true;
+    var compiled = try compiler.compile(a, "SELECT a.n, b.n FROM docs a JOIN docs b ON a.notes = b.notes", .{});
+    defer compiled.deinit();
+    var transport: @import("memory_budget.zig") = .{ .backing = a, .limit = 16 << 20 };
+    const stream = (try Stream.open(transport.allocator(), backend, &compiled, &.{}, .{})).?;
+    defer stream.close();
+    var seen: [96]bool = @splat(false);
+    while (true) {
+        var page = try stream.next(32);
+        defer page.deinit();
+        for (page.output.rows) |row| {
+            try std.testing.expectEqual(row[0].integer, row[1].integer);
+            const key: usize = @intCast(row[0].integer);
+            try std.testing.expect(!seen[key]);
+            seen[key] = true;
+        }
+        if (page.exhausted) break;
+    }
+    try std.testing.expect(std.mem.allEqual(bool, &seen, true));
+    try std.testing.expect(stream.stream_manager.?.protect_pages);
+    try std.testing.expect(stream.stream_manager.?.written_bytes != 0);
+}
+
 test "SQL streaming joins own bounded spill state through paged delivery" {
+    try checkWideSpill(false);
+}
+
+test "protected spill streaming joins encrypt pages under a shared quota" {
+    try checkWideSpill(true);
+}
+
+fn checkWideSpill(protected: bool) !void {
     const a = std.testing.allocator;
     var fixture: QueryBenchBackend = .{ .wide_rows = 8000 };
     var backend = Fixture.backend(undefined);
     var vtable = backend.vtable.*;
-    vtable.resolve = QueryBenchBackend.wideResolve;
+    const Protected = struct {
+        fn resolve(raw: *anyopaque, alloc: std.mem.Allocator, name: @import("ast.zig").Name, action: catalog.Action) !catalog.Table {
+            var table = try QueryBenchBackend.wideResolve(raw, alloc, name, action);
+            table.managed_private_projections = &.{"c1"};
+            return table;
+        }
+    };
+    vtable.resolve = if (protected) Protected.resolve else QueryBenchBackend.wideResolve;
     vtable.open_scan = QueryBenchBackend.wideOpen;
     vtable.open_statement = QueryBenchBackend.wideStatement;
     vtable.checkpoint = QueryBenchBackend.check;
@@ -2970,11 +3051,31 @@ test "SQL streaming joins own bounded spill state through paged delivery" {
     backend.vtable = &vtable;
     backend.execution_io = std.testing.io;
     backend.pinned_statement_snapshot = true;
-    var compiled = try compiler.compile(a, "SELECT a.n, a.c1, a.c2, a.c3, a.c4, a.c5, a.c6, a.c7, b.n, b.c1, b.c2, b.c3, b.c4, b.c5, b.c6, b.c7 FROM docs a JOIN docs b ON a.n = b.n", .{});
+    var parent: @import("spill.zig").Manager = .{ .alloc = a, .io = std.testing.io, .context = &fixture, .checkpoint = QueryBenchBackend.check };
+    defer parent.deinit();
+    if (protected) backend.spill_manager = &parent;
+    // The protected key is deliberately absent from the result.
+    const query = if (protected)
+        "SELECT a.n, b.n FROM docs a JOIN docs b ON a.c1 = b.c1"
+    else
+        "SELECT a.n, a.c1, a.c2, a.c3, a.c4, a.c5, a.c6, a.c7, b.n, b.c1, b.c2, b.c3, b.c4, b.c5, b.c6, b.c7 FROM docs a JOIN docs b ON a.n = b.n";
+    var compiled = try compiler.compile(a, query, .{});
     defer compiled.deinit();
+    if (protected) {
+        const blocked = (try Stream.open(a, backend, &compiled, &.{}, .{ .spill_bytes = 0 })).?;
+        defer blocked.close();
+        try std.testing.expect(blocked.stream_manager == null);
+        try std.testing.expect(blocked.context.spill == null);
+        try std.testing.expect(blocked.context.backend.spill_manager == null);
+    }
     const stream = (try Stream.open(a, backend, &compiled, &.{}, .{ .retained_bytes = 2 * 1024 * 1024 })).?;
     defer stream.close();
     try std.testing.expect(stream.stream_manager != null);
+    try std.testing.expectEqual(protected, stream.stream_manager.?.protect_pages);
+    if (protected) {
+        try std.testing.expect(stream.budget.erase_on_free);
+        try std.testing.expect(stream.stream_manager.?.quota_parent == &parent);
+    }
     var count: usize = 0;
     var checksum: i64 = 0;
     while (true) {

@@ -2003,7 +2003,14 @@ and resolves the peer's current enrollment and the policy revision
 in the same metadata transaction. Hosted offer workers use that
 read and the prepared key at the current physical root. A mounted
 group rejects delayed or missing policy revisions after observing a
-strict revision. Compatibility with an older catalog requires a
+strict revision. Once activated, the countersignature on each live
+checkpoint offer and rotation readiness vote also covers the policy
+revision. A vote or offer from an earlier revision fails even if both
+physical roots and keys are unchanged. Upgrade peers together if they
+already enforce a strict policy from an earlier PR build. Before activation
+the signed fields are unchanged. This change leaves retained proof formats
+and historical verification unchanged.
+Compatibility with an older catalog requires a
 fresh read of its decoder version and exact bootstrap ticket.
 Snapshot grants and cutover use the same authority. The native recovery
 suite exercises hybrid offer and grant negotiation, downgrade rejection,
@@ -2732,9 +2739,13 @@ artifact highlight to a reader with unrestricted source access.
 [Artifact source authorization tests](e2e/antfly/test_context_sources_auth.py)
 
 For an index built from a generated artifact, the coordinator rechecks
-the caller’s current source-table access. Outgoing graph traversal
-carries the authorized source IDs and index incarnation to the storage
-owner. That owner checks both under the same read lease as the edge.
+the caller’s current source-table access. Each named traversal carries
+the authorized source IDs and its own index incarnation to the storage
+owner. The coordinator validates all named traversals before the first
+shard request. For incoming edges, including the reverse half of a
+bidirectional traversal, it queries every pinned owner directly because
+the incoming route cache lacks source authorization. Each owner checks
+the source IDs and index incarnation under the same read lease as the edge.
 An older worker cannot serve this request by dropping those checks.
 Upgrade the private storage engine to descriptor 96 before using
 these queries.
@@ -2751,8 +2762,12 @@ temporary directory. Two earlier suite runs stopped the missing-reference
 case during a write with HTTP 409 and 503 respectively. That case passed
 alone. The cause of the intermittent write failures remains unresolved.
 
-For protected graph indexes, incoming and bidirectional traversal,
-patterns, shortest paths, graph metrics, multiple named graph queries
+Stripped Debug CLI `0bf7f1a16375` passed four packaged graph and ranked
+authorization cases on one and three shards, using directories and
+encrypted APFS. Multiple named, incoming and bidirectional traversals
+were checked through grant revocation, restart and regrant.
+
+For protected graph indexes, patterns, shortest paths, graph metrics
 and combined graph queries with a separate retrieval lane remain
 unsupported. Fused traversal retrievers use a separate execution path.
 [Graph and ranked access tests](e2e/antfly/test_context_sources_auth.py)
@@ -3651,7 +3666,7 @@ FROM range_records r JOIN range_labels l ON r.notes = l.notes
 ```
 
 The local executor compares plaintext within the statement memory
-budget. It disables spill and distributed joins, prevents dynamic probe
+budget. It disables distributed joins, prevents dynamic probe
 filters from passing keys to native scans, and clears allocations on
 release. Residual predicates must use public columns. Protected joins
 exclude held cursors, expressions, ordering, grouping and distinct
@@ -3684,8 +3699,33 @@ revocation, and absence of the private markers on all three replicas.
 Stripped Debug CLI `6ef5479fa580` repeated the 15 MiB workload with
 protected equality keys after leader replacement, matching the one pair
 of IDs and denying access after revocation. Only one input was large.
-Both sides projecting large private values can still exhaust memory.
-Spilling protected data to disk remains disabled.
+When both inputs are large, a protected join can use authenticated
+temporary files. The streaming and materialized executors both check the
+bound scans, including protected keys omitted from the output. Each
+logical run gets a fresh ChaCha20-Poly1305 key from the operating
+system. Only ciphertext reaches the unlinked file. The executor keeps
+the key, length, and current tag and counter for each 4 KiB page in
+memory, charged to the statement. A partial write authenticates the
+previous page before changing it. A replacement run that reuses a disk
+extent gets a different key. The owner clears the key on close.
+
+The statement retains its disk and memory limits. A zero spill allowance
+still prohibits disk use. Failure to obtain randomness, open the directory
+or authenticate a page stops the operation. Spill file sizes and access
+patterns remain visible. Continue to provision `ANTFLY_SQL_SPILL_DIR` on
+an encrypted volume for all SQL workers. Ordinary SQL and search scratch
+files do not inherit a managed join’s key.
+
+Stripped Debug CLI `2b57ce57838f` passed the clustered Pgwire test on
+encrypted APFS with `ANTFLY_MANAGED_WIDE_JOIN=1` and
+`ANTFLY_MANAGED_RANGE_LOAD_ROWS=256`. Each input held 15 MiB of added
+protected values under a 16 MiB Pgwire limit. The executor spilled the
+build side and streamed the probe side. The test observed the temporary
+directory during execution, checked cleanup and revocation, and verified
+both matching ID pairs again after leader replacement. Focused tests
+checked ciphertext, page substitution, truncation, replay, and the zero
+spill allowance. These are correctness checks. Throughput with encrypted
+spill still needs a stripped ReleaseFast benchmark.
 
 The focused Pgwire test joined two scans of one managed table with two
 shards. It checked that all four captures preceded the confirmations and
@@ -4004,7 +4044,7 @@ A direct projection such as
 `SELECT notes, visits FROM research.records WHERE _id = 'visit-42'` returns
 the protected column as `BYTEA` when the caller holds the table's reader and
 decrypt roles. Literal and parameterized prepared statements recheck those
-roles on each execution. Protected reads disable SQL spill, close their
+roles on each execution. Single-table protected reads disable SQL spill, close their
 pgwire stream at exhaustion, and exclude SQL cursors that can materialize
 results to disk. A wildcard projection returns the public columns.
 
@@ -4929,7 +4969,7 @@ test exchanged ZIP and ZLIB text and binary values with PostgreSQL 18.7
 in both directions, including 32 KiB binary values.
 With `sess-key=1`, a random AES session key encrypts each value and
 the passphrase-derived key encrypts that session key. The supported
-`s2k-cipher-algo` options are `aes`, `aes128` and `aes256`. The pgwire
+`s2k-cipher-algo` options are `aes`, `aes128`, `aes192` and `aes256`. The pgwire
 test exchanged text and binary values with PostgreSQL 18.7 in both
 directions, using AES-128 for the session and AES-256 for wrapping,
 and with the algorithms reversed.
@@ -4997,13 +5037,17 @@ empty, UTF-8 and longer than 72-byte values, NULL propagation, work
 limits and invalid argument types.
 
 For compatibility with existing PostgreSQL values, `encrypt`, `decrypt`,
-`encrypt_iv` and `decrypt_iv` accept binary inputs with AES-128 or
+`encrypt_iv` and `decrypt_iv` accept binary inputs with AES-128, AES-192 or
 AES-256 and CBC, ECB or CFB mode. These raw operations provide no
 authentication. They have no role in managed storage encryption.
-Keys of 17–24 bytes require AES-192 in PostgreSQL. The current provider
-does not implement that variant, so Antfly returns SQLSTATE `22023`.
+Keys of 17–24 bytes select AES-192, with shorter keys in this range
+zero-padded to 24 bytes.
 Stripped Debug CLI `006902cef94f` passed the PostgreSQL 18.7 comparison
 for 44 combinations of mode, data, key and initialization vector.
+Stripped Debug CLI `0bf7f1a16375` passed the expanded PostgreSQL 18.7
+comparison with 56 raw AES cases. It exchanged AES-192 OpenPGP text and
+binary values both ways with direct encryption, AES-192 session keys
+and AES-192 wrapping keys.
 
 The stripped macOS arm64 package at SHA-256 prefix `8b5d0e26392b`
 exchanged SHA-384 and SHA-512 S2K messages with PostgreSQL 18.7 through

@@ -353,6 +353,31 @@ fn runBound(alloc: std.mem.Allocator, arena: std.mem.Allocator, backend: catalog
     return runWithBinding(alloc, arena, backend, compiled, binding, parameters, limits, sink, false);
 }
 
+/// Protected joins own their cipher state even when the execution host
+/// supplies a shared manager. Borrow only its directory and quota.
+pub fn statementSpill(alloc: std.mem.Allocator, backend: catalog.Backend, limits: Limits, protected_join: bool) ?@import("spill.zig").Manager {
+    if (limits.spill_bytes == 0) return null;
+    if (backend.spill_manager) |parent| {
+        if (!protected_join) return null;
+        var child = parent.scoped(alloc);
+        child.max_bytes = @min(child.max_bytes, limits.spill_bytes);
+        child.protect_pages = true;
+        return child;
+    }
+    const io = backend.execution_io orelse return null;
+    return .{
+        .alloc = alloc,
+        .io = io,
+        .context = backend.ptr,
+        .checkpoint = backend.vtable.checkpoint,
+        .root = limits.spill_root,
+        .max_bytes = limits.spill_bytes,
+        .buffer_bytes = @min(4096, @max(128, limits.retained_bytes / 512)),
+        .max_record_bytes = limits.retained_bytes,
+        .protect_pages = protected_join,
+    };
+}
+
 fn runWithBinding(alloc: std.mem.Allocator, arena: std.mem.Allocator, backend: catalog.Backend, compiled: *const compiler.Compiled, binding: describe.BoundStatement, parameters: []const Json, limits: Limits, sink: ?RowSink, expressions_prepared: bool) !Output {
     // All statement sources have now been bound and authorized. Transaction
     // providers may establish their immutable cut here, including scalar-only
@@ -376,11 +401,8 @@ fn runWithBinding(alloc: std.mem.Allocator, arena: std.mem.Allocator, backend: c
     defer if (owns_frame) binding.parameter_invocation.?.deinitFrame();
     if ((compiled.statement == .select or compiled.statement == .effect_block) and !expressions_prepared) try @import("execution_prepare.zig").validate(alloc, backend, binding);
     const prepared_parameters = if (binding.parameter_invocation) |invocation| try invocation.compatibilityValues(arena) else parameters;
-    var manager: ?@import("spill.zig").Manager = null;
+    var manager = statementSpill(alloc, backend, limits, protected_join);
     defer if (manager) |*owned| owned.deinit();
-    if (!protected_join and backend.spill_manager == null and limits.spill_bytes != 0) if (backend.execution_io) |io| {
-        manager = .{ .alloc = alloc, .io = io, .context = backend.ptr, .checkpoint = backend.vtable.checkpoint, .root = limits.spill_root, .max_bytes = limits.spill_bytes, .buffer_bytes = @min(4096, @max(128, limits.retained_bytes / 512)), .max_record_bytes = limits.retained_bytes };
-    };
     var attribution = try IndexAttribution.init(arena, binding);
     if (backend.index_attribution) |host| host.bind(host.ptr, attribution.observer());
     defer if (backend.index_attribution) |host| host.bind(host.ptr, null);

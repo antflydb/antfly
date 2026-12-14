@@ -1437,6 +1437,13 @@ def managed_enrollment_cluster(request, tmp_path, monkeypatch):
     if binary.name != "antfly" or not binary.exists():
         pytest.skip(f"managed enrollment e2e requires the antfly binary: {binary}")
     monkeypatch.setenv("ANTFLY_BOOTSTRAP_ADMIN_PASSWORD", AUTH_BOOTSTRAP_PASSWORD)
+    if (
+        request.node.name == "test_clustered_managed_relational_range_reads"
+        and os.environ.get("ANTFLY_MANAGED_WIDE_JOIN") == "1"
+    ):
+        spill_root = tmp_path / "managed-sql-spill"
+        spill_root.mkdir(mode=0o700)
+        monkeypatch.setenv("ANTFLY_SQL_SPILL_DIR", str(spill_root.resolve()))
     callspec = getattr(request.node, "callspec", None)
     previous_package = (
         os.environ.get("ANTFLY_PRE_DOCUMENT_PATHS_BIN")
@@ -5045,6 +5052,10 @@ def test_clustered_relational_column_replacement(
 def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
     psycopg = pytest.importorskip("psycopg")
     load_rows = int(os.environ.get("ANTFLY_MANAGED_RANGE_LOAD_ROWS", "0"))
+    wide_join = os.environ.get("ANTFLY_MANAGED_WIDE_JOIN") == "1"
+    if wide_join:
+        assert load_rows >= 256, "set ANTFLY_MANAGED_RANGE_LOAD_ROWS=256 or higher"
+        spill_root = Path(os.environ["ANTFLY_SQL_SPILL_DIR"])
     pause_seconds = int(os.environ.get("ANTFLY_MANAGED_RANGE_PAUSE_SECONDS", "0"))
     cluster = managed_enrollment_cluster
     origin = cluster.current_metadata_leader()
@@ -5163,8 +5174,8 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
         {"target": target, "key_hex": key.encode().hex(), "require_serving": True}
         for key, _, _ in (rows[0], rows[-1])
     ]
-    routes = []
-    for lookup in lookups:
+
+    def point_route(lookup):
         route = wait_until(
             lambda: cluster.catalog_read(
                 {
@@ -5178,7 +5189,9 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
             timeout_s=30,
         )
         assert route is not None, cluster.debug_logs()
-        routes.append(route)
+        return route
+
+    routes = [point_route(lookup) for lookup in lookups]
     assert len({int(route["range"]["group_id"]) for route in routes}) == 2, routes
 
     for credentials, access in ((writer, "write"), (reader, "read")):
@@ -5308,7 +5321,9 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
         )
 
         def matched_ids():
-            return reads.execute(hidden_keys, prepare=True).fetchall()
+            return sorted(reads.execute(hidden_keys, prepare=True).fetchall())
+
+        expected_matches = [("0-lower", "z-upper")]
 
         def mixed_key_rows():
             return reads.execute(
@@ -5326,7 +5341,7 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
             (*expected_private[0], label_marker),
             (*expected_private[1], rows[0][2]),
         ]
-        assert matched_ids() == [("0-lower", "z-upper")]
+        assert matched_ids() == expected_matches
         assert mixed_key_rows() == [(9, "label-only")]
         with (
             psycopg.ClientCursor(reads) as cursor,
@@ -5494,20 +5509,40 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
             abandoned_at = time.monotonic()
             # The protected column frame, including its headers, is capped at 64 KiB.
             payload = secrets.token_bytes(60 * 1024)
-            encoded = base64.b64encode(payload).decode()
             midpoint = load_rows // 2
+            encoded_payload = base64.b64encode(payload).decode()
+            if wide_join:
+                label_payload = secrets.token_bytes(len(payload))
 
-            def load_key(index):
-                prefix = "1-load" if index < midpoint else "y-load"
-                return f"{prefix}-{index:06d}"
+            def load_key(index, table=target):
+                prefix = "1" if index < midpoint else "y"
+                suffix = "load" if table == target else "label"
+                return f"{prefix}-{suffix}-{index:06d}"
 
-            def seed_shard(route, indices):
+            def load_value(index, table=target):
+                if not wide_join:
+                    return payload
+                # Keep all keys distinct within a side. Only the final pair
+                # compares equal, even though the two row IDs differ.
+                body = (
+                    payload
+                    if table == target or index == load_rows - 1
+                    else label_payload
+                )
+                return body[:33] + index.to_bytes(8, "big") + body[41:]
+
+            def seed_shard(table, route, indices):
                 urls = [url for url in route["data_urls"] if url is not None]
                 with requests.Session() as client:
                     for index in indices:
+                        encoded = (
+                            base64.b64encode(load_value(index, table)).decode()
+                            if wide_join
+                            else encoded_payload
+                        )
                         lookup = {
-                            "target": target,
-                            "key_hex": load_key(index).encode().hex(),
+                            "target": table,
+                            "key_hex": load_key(index, table).encode().hex(),
                             "require_serving": True,
                         }
 
@@ -5559,17 +5594,31 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
                                 f"Seeded {index - indices.start + 1}/{len(indices)} rows in group {route['range']['group_id']}"
                             )
 
-            started = time.monotonic()
-            with ThreadPoolExecutor(max_workers=2) as workers:
-                left = workers.submit(seed_shard, routes[0], range(midpoint))
-                right = workers.submit(
-                    seed_shard, routes[1], range(midpoint, load_rows)
+            def seed_table(table, table_routes):
+                started = time.monotonic()
+                with ThreadPoolExecutor(max_workers=2) as workers:
+                    left = workers.submit(
+                        seed_shard, table, table_routes[0], range(midpoint)
+                    )
+                    right = workers.submit(
+                        seed_shard, table, table_routes[1], range(midpoint, load_rows)
+                    )
+                    left.result()
+                    right.result()
+                print(
+                    f"Seeded {load_rows} protected rows in {table['table']} in {time.monotonic() - started:.3f}s"
                 )
-                left.result()
-                right.result()
-            print(
-                f"Seeded {load_rows} protected rows in {time.monotonic() - started:.3f}s"
-            )
+
+            seed_table(target, routes)
+            if wide_join:
+                label_routes = [
+                    point_route({**lookup, "target": other}) for lookup in lookups
+                ]
+                assert len({route["range"]["group_id"] for route in label_routes}) == 2
+                seed_table(other, label_routes)
+                expected_matches.append(
+                    (load_key(load_rows - 1), load_key(load_rows - 1, other))
+                )
 
             # Setup can outlast the Pgwire idle timeout.
             reads = refreshed.enter_context(connect(reader))
@@ -5590,7 +5639,7 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
                             time.sleep(pause_seconds)
                     index = -visits - 1
                     assert 0 <= index < load_rows and key == load_key(index)
-                    assert index not in seen and notes == payload
+                    assert index not in seen and notes == load_value(index)
                     seen.add(index)
                 elapsed = time.monotonic() - started
                 assert len(seen) == load_rows and first_row is not None
@@ -5605,7 +5654,8 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
             for revoke_during_scan in (False, True):
                 with reads.cursor(binary=True) as cursor:
                     stream = cursor.stream(load_query, binary=True)
-                    assert next(stream)[2] == payload
+                    _, visits, notes = next(stream)
+                    assert notes == load_value(-visits - 1)
                     if revoke_during_scan:
                         control.execute(f"REVOKE {role_names[2]} FROM {reader[0]}")
                         expected_error = psycopg.errors.InsufficientPrivilege
@@ -5614,8 +5664,8 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
                         expected_error = psycopg.errors.QueryCanceled
                     delivered = 1
                     with pytest.raises(expected_error):
-                        for _, _, notes in stream:
-                            assert notes == payload
+                        for _, visits, notes in stream:
+                            assert notes == load_value(-visits - 1)
                             delivered += 1
                     assert delivered < load_rows
                 # Reuse the same session and query. No row may be returned
@@ -5628,6 +5678,29 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
                 assert public_rows() == [("z-upper", 5)]
                 control.execute(f"GRANT {role_names[2]} TO {reader[0]}")
                 assert private_rows() == rows
+            if wide_join:
+                control.execute(f"GRANT {role_names[4]} TO {reader[0]}")
+                # Observe the private query directory while the server owns
+                # the unlinked files. A clean directory afterward is also
+                # possible when execution stays entirely in memory.
+                assert not list(spill_root.iterdir())
+                with ThreadPoolExecutor(max_workers=1) as worker:
+                    result = worker.submit(matched_ids)
+                    observed = False
+                    while not result.done():
+                        if any(spill_root.glob("antfly-sql-*")):
+                            observed = True
+                            break
+                        time.sleep(0.002)
+                    print(f"Wide managed join observed spill directory={observed}")
+                    assert result.result() == expected_matches
+                assert observed, "wide managed join did not create a spill directory"
+                assert not list(spill_root.iterdir())
+                control.execute(f"REVOKE {role_names[4]} FROM {reader[0]}")
+                with pytest.raises(psycopg.errors.InsufficientPrivilege):
+                    matched_ids()
+                assert not list(spill_root.iterdir())
+
             load_marker = payload[:33]
             time.sleep(max(0, 32 - (time.monotonic() - abandoned_at)))
             expired_page = retained(
@@ -5678,7 +5751,7 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
         assert joined_private() == expected_private
         assert joined_rows() == expected_join
         control.execute(f"GRANT {role_names[4]} TO {reader[0]}")
-        assert matched_ids() == [("0-lower", "z-upper")]
+        assert matched_ids() == expected_matches
         control.execute(f"REVOKE {role_names[2]} FROM {reader[0]}")
         with pytest.raises(psycopg.errors.InsufficientPrivilege):
             matched_ids()
@@ -5693,8 +5766,12 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
     markers = (label_marker, *(notes for _, _, notes in rows))
     if load_rows:
         markers += (load_marker,)
-    for node in range(4, 7):
-        assert_no_cleartext(
-            cluster.root / f"data-{node}-replicas",
-            markers + tuple(base64.b64encode(notes) for notes in markers),
-        )
+    if wide_join:
+        markers += (label_payload[:33],)
+        assert not list(spill_root.iterdir())
+    encoded_markers = markers + tuple(base64.b64encode(notes) for notes in markers)
+    if wide_join:
+        assert_no_cleartext(cluster.root, encoded_markers)
+    else:
+        for node in range(4, 7):
+            assert_no_cleartext(cluster.root / f"data-{node}-replicas", encoded_markers)

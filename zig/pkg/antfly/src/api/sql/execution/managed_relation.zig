@@ -88,7 +88,7 @@ const PrivateColumns = std.StaticBitSet(protected.definition.max_protected_field
 
 /// Even an equality returning only public IDs reveals information about
 /// both keys. Retain each operand in the scan policy so grant revocation,
-/// cursor restrictions and the no-spill rule also apply to hidden keys.
+/// cursor restrictions and spill encryption also apply to hidden keys.
 fn selectJoinKeys(source: *const local.sql_ast.Relation, target: domain.Target, protected_names: []const []const u8, selected: *PrivateColumns) !void {
     if (source.* != .join) return;
     const on = source.join.condition.?.binary;
