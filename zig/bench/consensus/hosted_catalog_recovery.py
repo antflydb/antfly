@@ -2711,10 +2711,11 @@ def assert_public_sql_recovery(
         assert int(retirement["table_id"]) == int(published["table_id"]), retirement
 
         restart_metadata()
-        # Retain the original retirement intent while the missing voter
-        # rejoins and the serving data processes recover from their roots.
-        survivor, peer, _ = restart_data_majority((101, 102, 100))
+        if placement_backend == "raft":
+            survivor, peer, _ = restart_data_majority((101, 102, 100))
         await_fk_publication(retirement)
+        if placement_backend == "quepaxa":
+            assert processes[100].poll() is not None
         assert all(resolve(voter, child) is None for voter in catalog_readers())
         select_parent = f"SELECT id FROM {name} WHERE id = '{retiring_key}'"
         read_rows(survivor, select_parent, [[retiring_key]])

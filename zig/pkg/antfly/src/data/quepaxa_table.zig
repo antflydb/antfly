@@ -104,12 +104,13 @@ pub const transaction_protocol = protocol.batch_nonhistory_producer_protocol_ver
 pub const retirement_protocol = protocol.batch_sql_drop_control_protocol_version;
 pub const five_voter_successor_decoder_version: u16 = 84;
 pub const decoder_version = protocol.batch_active_graph_merge_protocol_version;
-// The first hosted release includes schema controls and exact distributed
-// transactions. A cold majority can activate those baseline formats.
-const baseline_transaction_decoder = protocol.batch_external_transaction_protocol_version;
+// The first hosted release includes schema controls, SQL DROP fencing, and
+// exact distributed transactions. A cold majority can activate these formats.
+const baseline_decoder_version = protocol.batch_external_transaction_protocol_version;
 comptime {
-    std.debug.assert(decoder_version >= baseline_transaction_decoder);
-    std.debug.assert(baseline_transaction_decoder >= protocol.batch_schema_owner_control_protocol_version);
+    std.debug.assert(decoder_version >= baseline_decoder_version);
+    std.debug.assert(baseline_decoder_version >= protocol.batch_schema_owner_control_protocol_version);
+    std.debug.assert(baseline_decoder_version >= retirement_protocol);
 }
 const restore_protocol = protocol.batch_document_retirement_protocol_version;
 const restore = local.storage_db_restore_staging_contract;
@@ -685,7 +686,10 @@ pub const TableHost = struct {
         try validateRetirementControl(req);
         const entry = (try self.acquire(fence.route.group_id)) orelse return error.GenerationAdmissionPending;
         defer self.release(entry);
-        try entry.writes.batchGroupRoutedWithCancellation(a, fence, table, req, cancellation);
+        return entry.writes.batchGroupRoutedWithCancellation(a, fence, table, req, cancellation) catch |err| switch (err) {
+            error.ApplicationDecoderUnavailable => error.TableTopologyProtocolUpgradeRequired,
+            else => err,
+        };
     }
 
     /// Submit an owner control derived from an authenticated metadata decision.
@@ -2443,10 +2447,10 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                         }
                     }
                     if (active < required) {
-                        // A previously idle participant can see its first
-                        // transaction after a voter stops. Post-baseline
-                        // transaction formats still require all decoders.
-                        if (req.transaction != null and required <= baseline_transaction_decoder)
+                        // Baseline transaction and retirement controls can
+                        // first arrive after a voter stops.
+                        const sql_drop = if (req.relational_topology) |control| control.sql_drop_control else false;
+                        if ((req.transaction != null or sql_drop) and required <= baseline_decoder_version)
                             try quorum.run(.admission, Peer.requireDecoderQuorum, .{ self.peer, required })
                         else
                             try quorum.run(.admission, Peer.requireDecoderVersion, .{ self.peer, required });
