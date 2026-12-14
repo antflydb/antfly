@@ -61,6 +61,24 @@ pub const Mode = enum { provision, recover };
 pub const Paths = struct { root: []const u8, catalog: ?[]const u8, snapshots: []const u8 };
 const marker = "antfly-agent-placement";
 pub const staged_backup_marker = "antfly-agent-backup-staged";
+pub const staged_backup_admission = "antfly-agent-backup-admission.v1";
+pub const staged_backup_receipt = "antfly-agent-backup-stage.v1";
+pub const StageChallenge = [80]u8;
+pub const StagedAdmission = [96]u8;
+
+pub fn readStageChallenge(io: std.Io, dir: std.Io.Dir) !StageChallenge {
+    var buffer: [@sizeOf(StageChallenge) + 1]u8 = undefined;
+    const bytes = try dir.readFile(io, staged_backup_receipt, &buffer);
+    if (bytes.len != @sizeOf(StageChallenge) or !std.mem.eql(u8, bytes[0..8], "AFAGADM1"))
+        return error.InvalidAgentBackupAdmission;
+    return bytes[0..@sizeOf(StageChallenge)].*;
+}
+
+pub fn verifyStagedAdmission(challenge: StageChallenge, admission: StagedAdmission) !void {
+    const Ed25519 = std.crypto.sign.Ed25519;
+    const authority = Ed25519.PublicKey.fromBytes(admission[0..32].*) catch return error.InvalidAgentBackupAdmission;
+    Ed25519.Signature.fromBytes(admission[32..96].*).verify(&challenge, authority) catch return error.InvalidAgentBackupAdmission;
+}
 
 /// Raft may create an ordinary root. An independent placement can only win
 /// the same directory name by publishing an already sealed, fresh root.
@@ -109,6 +127,20 @@ fn publish(io: std.Io, paths: Paths, seal: *const Seal, observer: anytype) !void
     while (try entries.next(io)) |entry| {
         if (entry.kind != .directory or !std.mem.eql(u8, entry.name, marker)) return error.AgentPlacementStorageOccupied;
     }
+    try publishSeal(io, dir, seal);
+    if (@TypeOf(observer) != @TypeOf(null)) try observer.hit(Cut.prepared);
+    try std.Io.Dir.renamePreserve(parent, staging, parent, name, io);
+    if (@TypeOf(observer) != @TypeOf(null)) try observer.hit(Cut.published);
+}
+
+/// Prepare the ordinary placement proof while the admission guard remains
+/// closed. The offline backup coordinator publishes authorization last.
+pub fn publishStagedPlacement(io: std.Io, dir: std.Io.Dir, metadata_group: u64, scope: Scope) !void {
+    try dir.access(io, staged_backup_marker, .{});
+    try publishSeal(io, dir, &try scope.seal(metadata_group));
+}
+
+fn publishSeal(io: std.Io, dir: std.Io.Dir, seal: *const Seal) !void {
     try ensureDir(io, dir, marker);
     const proof = try dir.openDir(io, marker, .{ .iterate = true, .follow_symlinks = false });
     defer proof.close(io);
@@ -125,9 +157,6 @@ fn publish(io: std.Io, paths: Paths, seal: *const Seal, observer: anytype) !void
     try file.sync(io);
     try fs.syncDirectoryHandlePortable(io, proof);
     try fs.syncDirectoryHandlePortable(io, dir);
-    if (@TypeOf(observer) != @TypeOf(null)) try observer.hit(Cut.prepared);
-    try std.Io.Dir.renamePreserve(parent, staging, parent, name, io);
-    if (@TypeOf(observer) != @TypeOf(null)) try observer.hit(Cut.published);
 }
 
 fn ensureDir(io: std.Io, parent: std.Io.Dir, name: []const u8) !void {
@@ -144,7 +173,13 @@ fn inspect(io: std.Io, path: []const u8, expected: ?Seal) !bool {
     };
     defer dir.close(io);
     if (dir.statFile(io, staged_backup_marker, .{ .follow_symlinks = false })) |_| {
-        return error.AgentBackupAwaitingAdmission;
+        var buffer: [@sizeOf(StagedAdmission) + 1]u8 = undefined;
+        const admission = dir.readFile(io, staged_backup_admission, &buffer) catch |err| switch (err) {
+            error.FileNotFound => return error.AgentBackupAwaitingAdmission,
+            else => return err,
+        };
+        if (admission.len != @sizeOf(StagedAdmission)) return error.InvalidAgentBackupAdmission;
+        try verifyStagedAdmission(try readStageChallenge(io, dir), admission[0..@sizeOf(StagedAdmission)].*);
     } else |err| if (err != error.FileNotFound) return err;
     const stat = dir.statFile(io, marker, .{ .follow_symlinks = false }) catch |err| switch (err) {
         error.FileNotFound => return if (expected == null) true else error.MissingAgentPlacement,

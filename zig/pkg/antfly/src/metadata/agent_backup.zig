@@ -356,6 +356,25 @@ pub const CatalogRecoveryTarget = struct {
     }
 };
 
+const Wal = @import("../storage/wal_runtime.zig").WAL;
+const JobLog = qp.ReplicaLog(job_voter_count, Wal);
+const placement_store = @import("agent_placement.zig");
+const replica_root = @import("../replication/replica_root.zig");
+const fs = @import("antfly_runtime_fs").fs_paths;
+pub const AdmissionChallenge = placement_store.StageChallenge;
+
+fn jobConfig(grant: Grant, members: [job_voter_count]u64, node: u64) JobLog.Config {
+    return .{
+        .node = node,
+        .group = grant.agent_group,
+        .members = members,
+        .epoch = 1,
+        .ordered_membership = true,
+        .incarnation = grant.agent_incarnation,
+        .application = @import("quepaxa_jobs.zig").bound_application_id,
+    };
+}
+
 /// Build replica storage at the certified cut in a private directory. A
 /// startup guard prevents these WALs from serving before explicit admission.
 pub fn stageFreshVoter(a: std.mem.Allocator, io: std.Io, encoded: []const u8, expected: Grant, key: [32]u8, root: []const u8, node: u64) !void {
@@ -379,9 +398,8 @@ pub fn stageFreshVoter(a: std.mem.Allocator, io: std.Io, encoded: []const u8, ex
     errdefer cwd.deleteTree(io, root) catch {};
     const catalog_root = try std.fs.path.join(a, &.{ root, "catalog" });
     defer a.free(catalog_root);
-    const jobs_root = try std.fs.path.join(a, &.{ root, "jobs" });
+    const jobs_root = try std.fs.path.join(a, &.{ root, "catalog.quepaxa-agents" });
     defer a.free(jobs_root);
-    const fs = @import("antfly_runtime_fs").fs_paths;
     try fs.createDirPathPortable(io, catalog_root);
     try fs.createDirPathPortable(io, jobs_root);
     {
@@ -413,21 +431,11 @@ pub fn stageFreshVoter(a: std.mem.Allocator, io: std.Io, encoded: []const u8, ex
     try raft_wal.setAppliedIndex(package.catalog_index);
     try raft_wal.flushForShutdown();
 
-    const Wal = @import("../storage/wal_runtime.zig").WAL;
-    const Log = qp.ReplicaLog(job_voter_count, Wal);
     const wal_path = try std.fmt.allocPrintSentinel(a, "{s}/wal", .{jobs_root}, 0);
     defer a.free(wal_path);
     var job_wal = try Wal.open(wal_path.ptr, .{ .backend = .lsm });
     defer job_wal.close();
-    var jobs_log = try Log.create(a, &job_wal, .{
-        .node = node,
-        .group = expected.agent_group,
-        .members = history.members,
-        .epoch = 1,
-        .ordered_membership = true,
-        .incarnation = expected.agent_incarnation,
-        .application = @import("quepaxa_jobs.zig").bound_application_id,
-    });
+    var jobs_log = try JobLog.create(a, &job_wal, jobConfig(expected, history.members, node));
     defer jobs_log.deinit();
     commands = history.commands;
     while (try Package.JobHistory.next(&commands)) |command| {
@@ -445,8 +453,123 @@ pub fn stageFreshVoter(a: std.mem.Allocator, io: std.Io, encoded: []const u8, ex
     try job_store.installQuePaxaSnapshot(a, expected.agent_group, package.jobs.index, package.jobs.payload, null, package.jobs.prefix);
     try fs.syncDirPortable(io, jobs_root);
     try fs.syncDirPortable(io, catalog_root);
-    try fs.syncDirPortable(io, root);
+    var challenge: AdmissionChallenge = undefined;
+    challenge[0..8].* = "AFAGADM1".*;
+    std.crypto.hash.Blake3.hash(encoded, challenge[8..40], .{});
+    std.mem.writeInt(u64, challenge[40..48], node, .big);
+    try io.randomSecure(challenge[48..]);
+    const dir = try cwd.openDir(io, catalog_root, .{ .follow_symlinks = false });
+    defer dir.close(io);
+    try publishFile(io, dir, placement_store.staged_backup_receipt, &challenge);
     try fs.syncDirPortable(io, std.fs.path.dirname(root) orelse ".");
+}
+
+fn publishFile(io: std.Io, dir: std.Io.Dir, name: []const u8, bytes: []const u8) !void {
+    var file = try dir.createFileAtomic(io, name, .{ .replace = false, .permissions = .fromMode(0o600) });
+    defer file.deinit(io);
+    try file.file.writeStreamingAll(io, bytes);
+    try file.file.sync(io);
+    try file.link(io);
+    try fs.syncDirectoryHandlePortable(io, dir);
+}
+
+pub fn admissionChallenge(io: std.Io, root: []const u8) !AdmissionChallenge {
+    const dir = try std.Io.Dir.cwd().openDir(io, root, .{ .follow_symlinks = false });
+    defer dir.close(io);
+    const catalog = try dir.openDir(io, "catalog", .{ .follow_symlinks = false });
+    defer catalog.close(io);
+    return placement_store.readStageChallenge(io, catalog);
+}
+
+/// The configured authority signs only after fencing the previous deployment.
+/// A signature binds one staged root, its voter ID and the exact backup bytes.
+/// Publish both enrollment proofs before releasing the catalog startup guard.
+pub fn admitFreshVoter(a: std.mem.Allocator, io: std.Io, encoded: []const u8, expected: Grant, key: [32]u8, root: []const u8, node: u64, authority: [32]u8, signature: [64]u8) !void {
+    const cwd = std.Io.Dir.cwd();
+    const stage = try cwd.openDir(io, root, .{ .follow_symlinks = false });
+    defer stage.close(io);
+    const lock = try replica_root.lockReplica(io, stage);
+    defer lock.close(io);
+    const catalog = try stage.openDir(io, "catalog", .{ .follow_symlinks = false });
+    defer catalog.close(io);
+    const challenge = try placement_store.readStageChallenge(io, catalog);
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.Blake3.hash(encoded, &digest, .{});
+    if (!std.mem.eql(u8, &digest, challenge[8..40]) or std.mem.readInt(u64, challenge[40..48], .big) != node)
+        return error.InvalidAgentBackupAdmission;
+    const admission = authority ++ signature;
+    try placement_store.verifyStagedAdmission(challenge, admission);
+
+    const package = try Package.open(encoded, expected, key, max_package_bytes);
+    const members = package.catalog_members orelse return error.MissingAgentBackupCatalogRoster;
+    const history = package.job_history orelse return error.MissingAgentBackupHistory;
+    if (std.mem.indexOfScalar(u64, &members, node) == null) return error.AgentPlacementMismatch;
+    var proof: [@sizeOf(placement_store.StagedAdmission) + 1]u8 = undefined;
+    if (catalog.readFile(io, placement_store.staged_backup_admission, &proof)) |accepted| {
+        if (!std.mem.eql(u8, accepted, &admission)) return error.InvalidAgentBackupAdmission;
+        try fs.syncDirectoryHandlePortable(io, catalog);
+        return;
+    } else |err| if (err != error.FileNotFound) return err;
+
+    const catalog_root = try std.fs.path.join(a, &.{ root, "catalog" });
+    defer a.free(catalog_root);
+    var layout = try raft_storage.ReplicaPathLayout.initForLocalNode(a, catalog_root, expected.metadata_group, node);
+    defer layout.deinit(a);
+    var raft_wal = try raft_storage.WalReplicaState.init(a, layout, .{});
+    defer raft_wal.deinit();
+    const receipt = try raft_wal.publishedSnapshotReceipt(.{ .index = package.catalog_index, .term = package.catalog_term });
+    var initial = try raft_wal.storage().initialState(a);
+    defer initial.deinit(a);
+    if (!receipt.matchesInline(package.catalog_payload) or initial.hard_state.commit_index != package.catalog_index or
+        raft_wal.completedAppliedIndex() != package.catalog_index or !std.mem.eql(u64, initial.conf_state.voters, &members)) return error.WrongApplicationHistory;
+    var catalog_store = try metadata_storage.ApplyStore.init(a, .{ .root_dir = catalog_root, .read_only = true });
+    defer catalog_store.deinit();
+    const catalog_cursor = (try catalog_store.latestCheckpoint(expected.metadata_group)) orelse return error.MissingMetadataCheckpoint;
+    const catalog_id = (try catalog_store.getMetadataIncarnation(expected.metadata_group)) orelse return error.MissingMetadataIncarnation;
+    const placement = (try catalog_store.getJobState(a, expected.metadata_group, Grant.key)) orelse return error.MissingAgentPlacement;
+    defer a.free(placement);
+    if (catalog_cursor.commit_index != package.catalog_index or catalog_cursor.quepaxa_prefix != null or
+        !std.meta.eql(catalog_id, expected.metadata_incarnation) or !std.meta.eql(try Grant.decode(placement), expected)) return error.WrongApplicationHistory;
+
+    const jobs = try stage.openDir(io, "catalog.quepaxa-agents", .{ .follow_symlinks = false });
+    defer jobs.close(io);
+    const job_lock = try replica_root.lockReplica(io, jobs);
+    defer job_lock.close(io);
+    try jobs.access(io, "wal", .{});
+    const path = try std.fmt.allocPrintSentinel(a, "{s}/catalog.quepaxa-agents/wal", .{root}, 0);
+    defer a.free(path);
+    var wal = try Wal.open(path.ptr, .{ .backend = .lsm });
+    defer wal.close();
+    const config = jobConfig(expected, history.members, node);
+    var log = try JobLog.recover(a, &wal, config);
+    defer log.deinit();
+    if (log.committed != package.jobs.index or !std.meta.eql(try log.prefixHash(log.committed), package.jobs.prefix)) return error.WrongApplicationHistory;
+    const jobs_projection = try std.fs.path.join(a, &.{ root, "catalog.quepaxa-agents", "metadata" });
+    defer a.free(jobs_projection);
+    var job_store = try metadata_storage.ApplyStore.init(a, .{ .root_dir = jobs_projection, .read_only = true });
+    defer job_store.deinit();
+    const job_cursor = (try job_store.latestCheckpoint(expected.agent_group)) orelse return error.MissingMetadataCheckpoint;
+    const job_prefix = job_cursor.quepaxa_prefix orelse return error.WrongApplicationHistory;
+    const job_id = (try job_store.getMetadataIncarnation(expected.agent_group)) orelse return error.MissingMetadataIncarnation;
+    if (job_cursor.commit_index != package.jobs.index or !std.meta.eql(job_prefix, package.jobs.prefix) or
+        !std.meta.eql(job_id, expected.agent_incarnation)) return error.WrongApplicationHistory;
+
+    const claim = replica_root.claim_prefix ++ std.fmt.bytesToHex(try config.genesisIdentity(), .lower);
+    try ensureEmptyMarker(io, jobs, claim);
+    try ensureEmptyMarker(io, jobs, replica_root.ready_name);
+    try placement_store.publishStagedPlacement(io, catalog, expected.metadata_group, .{ .group = expected.agent_group, .incarnation = expected.agent_incarnation });
+    try publishFile(io, catalog, placement_store.staged_backup_admission, &admission);
+}
+
+fn ensureEmptyMarker(io: std.Io, dir: std.Io.Dir, name: []const u8) !void {
+    publishFile(io, dir, name, "") catch |err| switch (err) {
+        error.PathAlreadyExists => {
+            const entry = try dir.statFile(io, name, .{ .follow_symlinks = false });
+            if (entry.kind != .file or entry.size != 0) return error.InvalidAgentBackupAdmission;
+            try fs.syncDirectoryHandlePortable(io, dir);
+        },
+        else => return err,
+    };
 }
 
 fn verifyCatalogIdentity(a: std.mem.Allocator, log: @import("raft_engine").core.Storage, grant: Grant, through: u64) !void {
