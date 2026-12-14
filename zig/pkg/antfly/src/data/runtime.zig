@@ -9530,6 +9530,7 @@ pub const DataServer = struct {
     /// thread to continue during blocking restore and catalog durability I/O.
     data_raft_reconcile_mutex: std.atomic.Mutex = .unlocked,
     initial_fk_retirement_running: std.atomic.Value(bool) = .init(false),
+    initial_fk_page_auth: @import("fk_retirement_worker.zig").PageAuth = .{},
     managed_file_provisioning: ?@import("managed_replica.zig").ManagedFileProvisioning = null,
     managed_range_keys: ?ManagedRangeKeys = null,
     managed_raft_ranges: ?*ManagedRaftRanges = null,
@@ -14107,22 +14108,18 @@ pub const DataServer = struct {
         }, self.reporter_incarnation, page_request, root.seed);
         // Page authorization proves enrollment before any local destructive
         // action, including replay of a durable prepared journal.
-        const bytes = RemoteMetadataSource.remoteSystemCatalog(remote, self.alloc, .{ .cancellation = .fromAtomic(&self.background_jobs_shutdown), .deadline_ns = self.initial_fk_retirement_deadline_ns }, .{ .fk_initial_retirement_signed_page = signed_page }) catch |err| switch (err) {
-            // Enrollment is intentionally an administrator action. Ordinary
-            // stores without hidden replicas need not enroll, so this is an
-            // inactive maintenance lane, not an operational failure.
+        const retirement = @import("fk_retirement_worker.zig");
+        var ack_signer: ?@import("antfly_local_sources").storage_db_root_signing_identity.PqIdentity = null;
+        defer if (ack_signer) |*signer| std.crypto.secureZero(u8, &signer.seed);
+        const page = self.initial_fk_page_auth.fetch(self.alloc, io, self.write_source.replica_root_dir, snapshot.status.metadata_group_id, remote.statusSource(), .{
+            .cancellation = .fromAtomic(&self.background_jobs_shutdown),
+            .deadline_ns = self.initial_fk_retirement_deadline_ns,
+        }, signed_page, &ack_signer) catch |err| switch (err) {
+            // Ordinary stores with no hidden replicas need not enroll.
             error.StoreRootEnrollmentChanged => return,
             else => return err,
         };
-        defer self.alloc.free(bytes);
-        var page = try std.json.parseFromSlice(wire.PageResponse, self.alloc, bytes, .{});
         defer page.deinit();
-        try page.value.validate(snapshot.status.metadata_group_id, page_request);
-        // Resolve the pinned signer before recovering an intent or starting
-        // an unlink. A missing or replaced checkpoint defers the entire round.
-        const retirement = @import("fk_retirement_worker.zig");
-        var ack_signer = try retirement.loadAckSigner(self.alloc, io, self.write_source.replica_root_dir, root_incarnation, page.value.ack_pq_key_id);
-        defer if (ack_signer) |*signer| std.crypto.secureZero(u8, &signer.seed);
         var worker: retirement.Worker = .{
             .alloc = self.alloc,
             .io = io,

@@ -19,6 +19,10 @@
 //! canceled work and current physical-root registration.
 const std = @import("std");
 const auth = @import("fk_initial_retirement_auth.zig");
+const signing = @import("antfly_local_sources").storage_db_root_signing_identity;
+const base64 = std.base64.standard_no_pad;
+const EncodedSignature = [base64.Encoder.calcSize(@sizeOf(signing.PqSignature))]u8;
+const page_context = "antfly/initial-fk-retirement-page/mldsa87/v1";
 const contract = @import("fk_initial_retirement_contract.zig");
 const retirement = @import("fk_initial_retirement.zig");
 
@@ -48,7 +52,17 @@ pub const SignedPageRequest = struct {
     page: PageRequest,
     signature: [64]u8,
 
-    fn digest(self: @This()) ![32]u8 {
+    mldsa87: ?EncodedSignature = null,
+
+    pub fn nativeJsonSkipField(self: *const @This(), comptime field: []const u8) bool {
+        return std.mem.eql(u8, field, "mldsa87") and self.mldsa87 == null;
+    }
+
+    pub fn jsonStringify(self: @This(), writer: anytype) @TypeOf(writer.*).Error!void {
+        try @import("store_root_enrollment.zig").writeFields(self, writer);
+    }
+
+    fn digest(self: *const @This()) ![32]u8 {
         if (self.reporter_incarnation == 0 or self.page.store_id != self.identity.store_id or self.page.root_incarnation != self.identity.root_incarnation or
             self.page.limit == 0 or self.page.limit > max_page_items or
             (self.page.after_key != null and self.page.after_key.?.len > max_cursor_len)) return error.InvalidInitialFkRetirementPage;
@@ -66,10 +80,42 @@ pub const SignedPageRequest = struct {
         return result;
     }
 
-    pub fn verify(self: @This()) !void {
+    /// Cheap preflight before the linearizable read. Only verifyEnrolled
+    /// can authorize a page against its current metadata policy.
+    pub fn verify(self: *const @This()) !void {
         const message = try self.digest();
         const verifier = try std.crypto.sign.Ed25519.PublicKey.fromBytes(self.identity.public_key);
         std.crypto.sign.Ed25519.Signature.fromBytes(self.signature).verify(&message, verifier) catch return error.InvalidInitialFkRetirementSignature;
+    }
+
+    fn pqMessage(self: *const @This(), group: u64, key_id: [32]u8) ![136]u8 {
+        try self.page.validate(group);
+        var group_bytes: [8]u8 = undefined;
+        std.mem.writeInt(u64, &group_bytes, group, .little);
+        return group_bytes ++ (try self.digest()) ++ self.signature ++ key_id;
+    }
+
+    pub fn countersign(self: *@This(), group: u64, pq: *const signing.PqIdentity) !void {
+        if (pq.root_incarnation != self.identity.root_incarnation) return error.StoreRootEnrollmentChanged;
+        try self.verify();
+        const signature = try pq.sign(&try self.pqMessage(group, pq.key_id), page_context);
+        var encoded: EncodedSignature = undefined;
+        _ = base64.Encoder.encode(&encoded, &signature);
+        self.mldsa87 = encoded;
+    }
+
+    pub fn verifyEnrolled(self: *const @This(), group: u64, public: ?*const signing.PqPublicKey) !void {
+        try self.verify();
+        try self.page.validate(group);
+        const verifier = public orelse {
+            if (self.mldsa87 != null) return error.Forbidden;
+            return;
+        };
+        const encoded = &(self.mldsa87 orelse return error.Forbidden);
+        var signature: signing.PqSignature = undefined;
+        base64.Decoder.decode(&signature, encoded) catch return error.Forbidden;
+        const binding = try self.pqMessage(group, signing.pqKeyId(verifier));
+        signing.verifyPq(verifier, &binding, page_context, &signature) catch return error.Forbidden;
     }
 
     pub fn sign(identity: @import("store_root_enrollment.zig").Identity, reporter_incarnation: u64, page: PageRequest, seed: [32]u8) !@This() {
@@ -106,6 +152,33 @@ test "hosted initial FK retirement page signature binds root reporter and cursor
     };
     const signed = try SignedPageRequest.sign(identity, 4, .{ .store_id = 2, .root_incarnation = 3, .limit = 1 }, seed);
     try signed.verify();
+    const a = std.testing.allocator;
+    const legacy = try std.json.Stringify.valueAlloc(a, signed, .{});
+    defer a.free(legacy);
+    try std.testing.expect(std.mem.indexOf(u8, legacy, "mldsa87") == null);
+    const pq_seed: [32]u8 = @splat(12);
+    const public = (try signing.MLDSA87.KeyPair.generateDeterministic(pq_seed)).public_key.toBytes();
+    var pq: signing.PqIdentity = .{ .seed = pq_seed, .root_incarnation = identity.root_incarnation, .key_id = signing.pqKeyId(&public) };
+    var hybrid = signed;
+    try signed.verifyEnrolled(1, null);
+    try std.testing.expectError(error.Forbidden, signed.verifyEnrolled(1, &public));
+    try hybrid.countersign(1, &pq);
+    const encoded = try std.json.Stringify.valueAlloc(a, hybrid, .{});
+    defer a.free(encoded);
+    const decoded = try std.json.parseFromSlice(SignedPageRequest, a, encoded, .{});
+    defer decoded.deinit();
+    try decoded.value.verifyEnrolled(1, &public);
+    try std.testing.expectError(error.Forbidden, hybrid.verifyEnrolled(2, &public));
+    try std.testing.expectError(error.Forbidden, hybrid.verifyEnrolled(1, null));
+    const other = (try signing.MLDSA87.KeyPair.generateDeterministic(@splat(13))).public_key.toBytes();
+    try std.testing.expectError(error.Forbidden, hybrid.verifyEnrolled(1, &other));
+    var spliced = try SignedPageRequest.sign(identity, 5, signed.page, seed);
+    spliced.mldsa87 = hybrid.mldsa87;
+    try std.testing.expectError(error.Forbidden, spliced.verifyEnrolled(1, &public));
+    hybrid.mldsa87.?[0] = '!';
+    try std.testing.expectError(error.Forbidden, hybrid.verifyEnrolled(1, &public));
+    pq.root_incarnation += 1;
+    try std.testing.expectError(error.StoreRootEnrollmentChanged, hybrid.countersign(1, &pq));
     var changed = signed;
     changed.reporter_incarnation += 1;
     try std.testing.expectError(error.InvalidInitialFkRetirementSignature, changed.verify());

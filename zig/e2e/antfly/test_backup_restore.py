@@ -6820,15 +6820,16 @@ def test_cross_backend_table_recovery(
         )
 
 
+_RAFT_ROLL_ORDERS = ("metadata-first", "data-first", "node-order", "leader-first")
+
+
 @e2e_resource("antfly_process")
 @pytest.mark.skipif(
     not os.environ.get("ANTFLY_RELEASED_RAFT_BIN"),
     reason="set ANTFLY_RELEASED_RAFT_BIN to a released plaintext Raft CLI",
 )
 @pytest.mark.parametrize("storage_mode", ["document", "relational"])
-@pytest.mark.parametrize(
-    "roll_order", ["metadata-first", "data-first", "node-order", "leader-first"]
-)
+@pytest.mark.parametrize("roll_order", _RAFT_ROLL_ORDERS)
 @pytest.mark.parametrize("shard_count", [1, 3], ids=["single", "multi"])
 def test_released_plaintext_raft_rolling_upgrade(
     monkeypatch, storage_mode, roll_order, shard_count
@@ -6909,6 +6910,7 @@ def _rolled_plaintext_raft(
             if roll_order == "data-first":
                 roles.reverse()
             upgraded_data = set()
+            upgraded_metadata = set()
             for metadata, processes in roles:
                 order = list(range(len(processes)))
                 if metadata:
@@ -6968,14 +6970,20 @@ def _rolled_plaintext_raft(
                         and os.getenv("ANTFLY_QUALIFY_MIXED_FORWARDING") == "1"
                     ):
                         target = index
-                    if not metadata:
+                    if metadata:
+                        upgraded_metadata.add(index)
+                    else:
                         upgraded_data.add(index)
-                    if shard_count > 1 and 0 < len(upgraded_data) < len(
-                        cluster.data_procs
+                    # An upgraded coordinator needs both the participant
+                    # fence and decision admission from current metadata.
+                    # An all-released metadata roster cannot authorize the
+                    # first atomic batch even after every data voter rolls.
+                    mixed_data = 0 < len(upgraded_data) < len(cluster.data_procs)
+                    if (
+                        shard_count > 1
+                        and not metadata
+                        and (mixed_data or not upgraded_metadata)
                     ):
-                        # The old leader cannot enforce a v2 decision fence.
-                        # Assert definitive rejection through the new voter
-                        # before issuing independent writes to each shard.
                         denied = rows(f"denied-{step}")
                         rejected_rows.update(denied)
                         base = f"{cluster.data_api_urls[index]}/tables/{table}"
@@ -6984,7 +6992,9 @@ def _rolled_plaintext_raft(
                             json={"sync_level": "write", "inserts": denied},
                             timeout=15,
                         )
-                        assert rejected.status_code == 503, rejected.text
+                        assert _precommit_batch_retry_delay(rejected) is not None, (
+                            rejected.text
+                        )
                         assert (
                             rejected.json()["code"] == "transaction_precommit_aborted"
                         )
@@ -6994,6 +7004,17 @@ def _rolled_plaintext_raft(
                             )
                             assert response.status_code == 404, response.status_code
                         _assert_group_local_rows(cluster, original, retained)
+                    # A metadata election can move admission between old
+                    # and new leaders. Keep the denied request intact and
+                    # use independent per-shard writes until both sets roll.
+                    if (
+                        shard_count > 1
+                        and upgraded_data
+                        and (
+                            mixed_data
+                            or len(upgraded_metadata) < len(cluster.metadata_procs)
+                        )
+                    ):
                         batches = [
                             {k: v for k, v in changes.items() if k.startswith(prefix)}
                             for prefix in prefixes
@@ -7072,8 +7093,9 @@ def _rolled_plaintext_raft(
 )
 @pytest.mark.parametrize("storage_mode", ["document", "relational"])
 @pytest.mark.parametrize("target_backend", ["raft", "quepaxa"])
+@pytest.mark.parametrize("roll_order", _RAFT_ROLL_ORDERS)
 def test_released_plaintext_raft_rolling_encrypted_transfer(
-    monkeypatch, storage_mode, target_backend
+    monkeypatch, storage_mode, target_backend, roll_order
 ):
     """Export the actual post-upgrade roots, including the mixed-version writes."""
     from encrypted_volumes import encrypted_disk
@@ -7096,7 +7118,7 @@ def test_released_plaintext_raft_rolling_encrypted_transfer(
             protect_apply=target_backend == "raft",
             evolve_index=storage_mode == "document",
             released_raft_binary=released,
-            roll_order="metadata-first",
+            roll_order=roll_order,
         )
 
 

@@ -13154,7 +13154,10 @@ fn testInitialFkHiddenPlacement(comptime quepaxa: bool) !void {
         try std.testing.expectError(error.InvalidInitialFkRetirementSignature, recovered.storeRootControlJson(proof_alloc, group_id, .{ .preflight_ack = hybrid }));
         activation.version = topology_protocol.initial_fk_retirement_pq_version;
         try recovered.applyStandaloneCommand(group_id, .{ .activate_topology_protocol = try std.json.Stringify.valueAlloc(proof_alloc, activation, .{}) });
-        const active = try recovered.storeRootControlJson(proof_alloc, group_id, .{ .authorized_page = request });
+        try std.testing.expectError(error.Forbidden, recovered.storeRootControlJson(proof_alloc, group_id, .{ .authorized_page = request }));
+        var signed_page = request;
+        try signed_page.countersign(group_id, &pq);
+        const active = try recovered.storeRootControlJson(proof_alloc, group_id, .{ .authorized_page = signed_page });
         const page = try std.json.parseFromSliceLeaky(fk_initial_retirement_wire.PageResponse, proof_alloc, active, .{});
         try std.testing.expectEqualDeep(pq.key_id, page.ack_pq_key_id.?);
         try recovered.applyStandaloneCommand(group_id, .{ .ack_initial_fk_retirement = try std.json.Stringify.valueAlloc(proof_alloc, classic, .{}) });
@@ -25159,8 +25162,7 @@ pub const ApplyStore = struct {
                 }
                 const ack_verifier = try self.initialFkRetirementAckVerifierTxn(&txn, group_id, identity);
                 const request = control.authorized_page;
-                try request.verify();
-                try request.page.validate(group_id);
+                try request.verifyEnrolled(group_id, ack_verifier);
                 const current = (try self.loadStoreHeaderTxn(&txn, group_id, identity.store_id)) orelse return error.InitialFkRetirementReporterChanged;
                 defer metadata_table_manager.freeStore(self.alloc, current);
                 if (!current.live or current.node_id != identity.node_id or current.reporter_incarnation != request.reporter_incarnation or

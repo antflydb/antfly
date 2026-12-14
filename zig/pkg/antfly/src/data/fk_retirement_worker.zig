@@ -20,6 +20,8 @@ const std = @import("std");
 const fs = @import("antfly_runtime_fs").fs_paths;
 const contract = @import("../metadata/fk_initial_retirement_contract.zig");
 const auth = @import("../metadata/fk_initial_retirement_auth.zig");
+const wire = @import("../metadata/fk_initial_retirement_wire.zig");
+const RequestContext = @import("antfly_local_sources").api_operation.RequestContext;
 const signing = @import("antfly_local_sources").storage_db_root_signing_identity;
 const publication = @import("antfly_local_sources").storage_db_relational_initial_child_publication;
 
@@ -109,6 +111,48 @@ pub fn loadAckSigner(alloc: std.mem.Allocator, io: std.Io, root_dir: []const u8,
     if (!std.meta.eql(signer.key_id, expected)) return error.StoreRootEnrollmentChanged;
     return signer;
 }
+
+/// Only the serialized retirement round touches this pin. The catalog can
+/// activate retirement independently of other store-root proof families.
+pub const PageAuth = struct {
+    pin: ?[32]u8 = null,
+
+    pub fn fetch(self: *@This(), a: std.mem.Allocator, io: std.Io, root_dir: []const u8, group: u64, source: anytype, context: RequestContext, request: wire.SignedPageRequest, signer: *?signing.PqIdentity) !std.json.Parsed(wire.PageResponse) {
+        if (self.pin == null) {
+            if (read(a, group, source, context, request)) |page| {
+                // The active verifier must authorize both discovery and the
+                // subsequent ACK. Never act on an unbound pin advertisement.
+                if (page.value.ack_pq_key_id == null) return page;
+                page.deinit();
+            } else |err| {
+                if (err != error.Forbidden) return err;
+            }
+        }
+        try context.ensureActive();
+        const root = request.identity.root_incarnation;
+        signer.* = if (self.pin != null)
+            try loadAckSigner(a, io, root_dir, root, self.pin)
+        else
+            (try signing.loadPqIdentity(a, io, root_dir, root)) orelse return error.InitialFkRetirementSigningKeyUnavailable;
+        const pq = &signer.*.?;
+        var signed = request;
+        try signed.countersign(group, pq);
+        const page = try read(a, group, source, context, signed);
+        errdefer page.deinit();
+        if (!std.meta.eql(page.value.ack_pq_key_id, @as(?[32]u8, pq.key_id))) return error.StoreRootEnrollmentChanged;
+        self.pin = pq.key_id;
+        return page;
+    }
+
+    fn read(a: std.mem.Allocator, group: u64, source: anytype, context: RequestContext, request: wire.SignedPageRequest) !std.json.Parsed(wire.PageResponse) {
+        const bytes = try source.systemCatalog(a, context, .{ .fk_initial_retirement_signed_page = request });
+        defer a.free(bytes);
+        const page = try std.json.parseFromSlice(wire.PageResponse, a, bytes, .{ .allocate = .alloc_always });
+        errdefer page.deinit();
+        try page.value.validate(group, request.page);
+        return page;
+    }
+};
 
 pub const Worker = struct {
     alloc: std.mem.Allocator,
@@ -741,6 +785,58 @@ test "FK retirement worker selects only the negotiated staged ACK signer" {
     try std.testing.expectError(error.StoreRootEnrollmentChanged, loadAckSigner(alloc, io, root, identity.root_incarnation, @splat(2)));
     const selected = (try loadAckSigner(alloc, io, root, identity.root_incarnation, staged.key_id)).?;
     try std.testing.expectEqualDeep(staged, selected);
+}
+
+test "FK retirement worker negotiates the discovery signer and never downgrades" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(path);
+    const root = try signing.loadOrCreate(a, io, path);
+    const request = try wire.SignedPageRequest.sign(.{
+        .metadata_incarnation = @splat('7'),
+        .node_id = 1,
+        .store_id = 2,
+        .root_incarnation = root.root_incarnation,
+        .public_key = root.public_key,
+    }, 4, .{ .store_id = 2, .root_incarnation = root.root_incarnation }, root.seed);
+
+    const Source = struct {
+        verifier: ?*const signing.PqPublicKey = null,
+        calls: usize = 0,
+        reply_pin: ?[32]u8 = null,
+
+        pub fn systemCatalog(self: *@This(), alloc: std.mem.Allocator, _: RequestContext, call: anytype) ![]u8 {
+            self.calls += 1;
+            try call.fk_initial_retirement_signed_page.verifyEnrolled(1, self.verifier);
+            return std.json.Stringify.valueAlloc(alloc, wire.PageResponse{ .items = &.{}, .ack_pq_key_id = self.reply_pin }, .{});
+        }
+    };
+    var source: Source = .{};
+    var state: PageAuth = .{};
+    var signer: ?signing.PqIdentity = null;
+    defer if (signer) |*pq| std.crypto.secureZero(u8, &pq.seed);
+    const staged = try signing.preparePqIdentity(a, io, path);
+    const public = (try signing.MLDSA87.KeyPair.generateDeterministic(staged.seed)).public_key.toBytes();
+    (try state.fetch(a, io, path, 1, &source, .{}, request, &signer)).deinit();
+    try std.testing.expect(signer == null);
+    try std.testing.expectEqual(1, source.calls);
+    source.verifier = &public;
+    source.reply_pin = staged.key_id;
+    (try state.fetch(a, io, path, 1, &source, .{}, request, &signer)).deinit();
+    try std.testing.expectEqual(3, source.calls);
+    try std.testing.expectEqualDeep(staged, signer.?);
+    (try state.fetch(a, io, path, 1, &source, .{}, request, &signer)).deinit();
+    try std.testing.expectEqual(4, source.calls);
+    source.reply_pin = @splat(9);
+    try std.testing.expectError(error.StoreRootEnrollmentChanged, state.fetch(a, io, path, 1, &source, .{}, request, &signer));
+    source.reply_pin = null;
+    try std.testing.expectError(error.StoreRootEnrollmentChanged, state.fetch(a, io, path, 1, &source, .{}, request, &signer));
+    source.verifier = null;
+    try std.testing.expectError(error.Forbidden, state.fetch(a, io, path, 1, &source, .{}, request, &signer));
+    try std.testing.expectEqual(7, source.calls);
 }
 
 test "FK retirement worker recovers every durable unlink and ACK crash boundary" {

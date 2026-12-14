@@ -1947,7 +1947,7 @@ can migrate with PR #2007.
 
 | Proof | Signer and location to qualify |
 | --- | --- |
-| Initial foreign-key retirement acknowledgments | At metadata decoder 339, a worker with an enrolled ML-DSA-87 key checks the staged signer before unlinking and countersigns each new acknowledgment. Metadata rechecks the enrollment at apply. Exact observations of committed classical acknowledgments remain valid. Reissue a preexisting enrollment after decoder rollout to request activation. Discovery page requests still use Ed25519. [Verifier](pkg/antfly/src/metadata/fk_initial_retirement_ack.zig) · [Worker](pkg/antfly/src/data/fk_retirement_worker.zig) |
+| Initial foreign-key retirement discovery and acknowledgments | At metadata decoder 339, a worker with an enrolled ML-DSA-87 key checks the staged signer before unlinking and countersigns each new acknowledgment. Metadata rechecks the enrollment at apply. Exact observations of committed classical acknowledgments remain valid. Reissue a preexisting enrollment after decoder rollout to request activation. The same activation gate requires hybrid discovery requests. The page signature binds the metadata group, root, reporter, cursor, page limit and enrolled verifier. The worker pins the successful verifier and checks it against the acknowledgment key before acting. [Verifier](pkg/antfly/src/metadata/fk_initial_retirement_ack.zig) · [Worker](pkg/antfly/src/data/fk_retirement_worker.zig) |
 | Schema validation and logical capture evidence | The enrolled storage owner signs evidence that metadata accepts. Restore a catalog that still references the old root generation. [Store-root attestation](pkg/antfly/src/metadata/store_root_attestation.zig) · [Schema validation](pkg/antfly/src/metadata/schema_validation/attestation.zig) · [Logical capture](pkg/antfly/src/api/logical_replication_publisher_attestation.zig) |
 | Replication initialization and child-root receipts | Subscription bootstrap and routed snapshot-page proofs support ML-DSA-87 with metadata decoder 289. Decoder 304 supports hybrid initial foreign-key child-root receipts for hosted provision and release. Each proof family sets its own durable group minimum on acceptance of the first hybrid receipt. [Replication initialization](pkg/antfly/src/metadata/replication_initialization_attestation.zig) · [Child-root receipts](pkg/antfly/src/metadata/initial_child_root_attestation.zig) |
 | SQL relation lifecycle and restore authorization | Storage owners sign relation bindings and boot requests. For an unpublished SQL target, repeat cancellation staging and cold retirement lookup verify the detached ML-DSA-87 signature on hybrid images. The cold test rejects missing and damaged signatures and permits historical version 1 images after later enrollment. Before superseding an empty-target restore receipt, reservation and cold verification check its plan, origin, previous image, attempt and original enrollment. Invalid evidence leaves the previous attempt intact. [Target images](pkg/antfly/src/metadata/sql/relation_lifecycle/target_images.zig) [Cancellation proof](pkg/antfly/src/metadata/sql/relation_lifecycle/unpublished_retirement.zig) Recover a pending boot and a retained terminal restore proof across physical-root rotation. Check that a historical binding cannot authorize a fresh boot or publish a replacement root. [Relation bindings](pkg/antfly/src/metadata/sql/relation_lifecycle/attestation.zig) · [Boot requests](pkg/antfly/src/metadata/sql/relation_lifecycle/boot_wire.zig) · [Terminal restore proof](pkg/antfly/src/metadata/sql/relation_lifecycle/restore_terminal.zig) |
@@ -6443,7 +6443,9 @@ cold restart. These fixtures do not qualify multi-shard transactions
 or live changes to the voting set during the binary roll.
 
 **Multi-shard writes during the roll.** Pause atomic multi-shard batches
-until all data voters have upgraded. Released leaders cannot validate
+until both metadata and data voters have upgraded. During a data-first
+roll, a released metadata group can still reject decision admission
+after the last data restart. Released data leaders cannot validate
 the version 2 decision fence used to guard commits during topology
 changes. For ordinary stateless batches on one table, the upgraded
 coordinator checks locally hosted Raft participant groups before the
@@ -6479,6 +6481,15 @@ three data replicas. All 30 source rows survived, including one untouched
 released row per shard. Six rejected keys remained absent and a new
 destination write survived. The checks covered 30 distinct Raft store
 identities or 39 QuePaxa identities including nine consensus WALs.
+
+Stripped Debug CLI `40d0c303e439` passed the other twelve rolling
+transfers on encrypted APFS. Both table types recovered on both backends
+after data-first, data-node-order and data-leader-first upgrades.
+Each data-first case confirmed three explicit aborts across three ranges,
+including the interval with current data voters and released metadata.
+All nine rejected keys stayed absent after encrypted recovery. The other
+orders checked six rejected keys. Independent per-shard writes continued
+during the transition. This does not qualify uninterrupted atomic writes.
 
 All four v0.3.10 transfers to encrypted QuePaxa passed. Six of eight
 transfers to encrypted Raft passed initially. Both portable relational
