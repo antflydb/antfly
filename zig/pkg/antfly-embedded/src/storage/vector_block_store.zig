@@ -3626,6 +3626,22 @@ pub const Opened = struct {
         return self.locatePayload(key, hash, max_source_sequence, expected_revision, true, null);
     }
 
+    /// For a lagging posting reader, return only a current vector proven
+    /// unchanged since that cut. Never perform a historical lookup here:
+    /// it could step past a newer tombstone or an overwritten payload.
+    pub fn locateUnchanged(self: *const Opened, key: []const u8, hash: u64, posting_sequence: u64, primary_sequence: u64) !?LocatedValue {
+        if (posting_sequence == 0 or posting_sequence >= primary_sequence or
+            self.store.covered_source_sequence != primary_sequence) return null;
+        const latest = try self.locateHashed(key, hash, primary_sequence, null);
+        if (latest != .vector) return null;
+        const modified = switch (latest.vector) {
+            .wal => |v| v.source_sequence,
+            .block => |b| b.location.source_sequence,
+        };
+        if (modified == 0 or modified > posting_sequence) return null;
+        return latest.vector;
+    }
+
     pub fn locateMatrixPayload(self: *const Opened, key: []const u8, hash: u64, redirects: ?*usize) !LocatedLookup {
         return self.locatePayload(key, hash, self.store.covered_source_sequence, null, true, redirects);
     }
@@ -8519,6 +8535,7 @@ test "vector block store staged WAL checkpoint preserves concurrent updates tomb
         try store.appendBatch(1, &.{
             .{ .kind = .upsert, .key = "a", .source_sequence = 1, .revision = 1, .vector = &.{1} },
             .{ .kind = .upsert, .key = "b", .source_sequence = 1, .revision = 1, .vector = &.{2} },
+            .{ .kind = .upsert, .key = "stable", .source_sequence = 1, .revision = 1, .vector = &.{5} },
         }, 1, .{});
         if (sealed) try std.testing.expect(try store.sealWal());
         var old = try Store.openWithBlocks(alloc, memory.storage(), "/staged-wal-suffix");
@@ -8543,6 +8560,13 @@ test "vector block store staged WAL checkpoint preserves concurrent updates tomb
         for (0..2) |_| {
             var reopened = try Store.openWithBlocks(alloc, memory.storage(), "/staged-wal-suffix");
             defer reopened.deinit();
+            for ([_][]const u8{ "a", "b", "c", "absent" }) |key|
+                try std.testing.expect(try reopened.locateUnchanged(key, vector_block.keyHash(key), 1, 3) == null);
+            const hash = vector_block.keyHash("stable");
+            try std.testing.expect(try reopened.locateUnchanged("stable", hash, 1, 4) == null);
+            try std.testing.expect(try reopened.locateUnchanged("stable", hash, 0, 3) == null);
+            const stable = (try reopened.locateUnchanged("stable", hash, 1, 3)).?;
+            try std.testing.expectEqualSlices(f32, &.{5}, (try reopened.viewExact(stable)).vectorView().?);
             try std.testing.expectEqualSlices(f32, &.{3}, (try reopened.get("a", 3, 2)).vector.vectorView().?);
             try std.testing.expect((try reopened.get("b", 3, 2)) == .tombstone);
             try std.testing.expectEqualSlices(f32, &.{4}, (try reopened.get("c", 3, 1)).vector.vectorView().?);
