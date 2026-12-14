@@ -212,6 +212,7 @@ pub const Prepared = struct {
 const Loaded = struct {
     table_id: u64,
     name: []const u8,
+    persistence: ?@import("../common/relation_persistence.zig").Descriptor,
     view: registry.SchemaView,
     catalog: catalog.Catalog,
     catalog_digest: [32]u8,
@@ -1448,6 +1449,7 @@ const Builder = struct {
             .name = try self.alloc.dupe(u8, record.name),
             .view = view,
             .table_id = record.table_id,
+            .persistence = record.sql_persistence,
             .catalog = bindings,
             .catalog_digest = @import("../storage/db/relational/schema_change/schema_owner_contract.zig").hash(bytes),
             .uniques = try view.validator().?.schema.relationalUniqueDefinitions(self.alloc),
@@ -2943,6 +2945,24 @@ fn requireForeignKeyValidationSelection(table: *Loaded, names: []const []const u
     }
 }
 
+/// Keep the catalog's native owner on activation intents, including empty
+/// checkpoints. The transaction router revalidates it against the live cut.
+pub fn bindActivationParticipant(intent: *contract.TableCommitRequest, persistence: ?@import("../common/relation_persistence.zig").Descriptor, control: RequestContext) !void {
+    intent.relation_owner_minter = try activationOwnerMinter(persistence, control);
+    intent.sql_persistence = persistence;
+}
+
+pub fn activationOwnerMinter(persistence: ?@import("../common/relation_persistence.zig").Descriptor, control: RequestContext) !?@import("../common/relation_owner_authority.zig").Minter {
+    const descriptor = persistence orelse return null;
+    if (descriptor.kind != .temporary) return null;
+    const minter = control.sql_relation_owner_minter orelse return null;
+    if (control.sql_relation_owner) |owner| {
+        if (!owner.eql(minter.owner)) return error.SqlTemporaryRelationNotOwned;
+    }
+    try descriptor.requireConnectionOwner(minter.owner);
+    return minter;
+}
+
 fn prepareBackfillMode(alloc: Allocator, source: reads.TableReadSource, metadata: []const TableRecord, table_name: []const u8, rows: []const BackfillRow, phase: BackfillPhase, validation_names: ?[]const []const u8, coverage_ranges: ?[]const RangeRecord, request: RequestContext) !Prepared {
     if (rows.len > 4096) return error.TransactionTooLarge;
     var arena = std.heap.ArenaAllocator.init(alloc);
@@ -2952,6 +2972,7 @@ fn prepareBackfillMode(alloc: Allocator, source: reads.TableReadSource, metadata
     const table = try builder.load(table_name);
     if (validation_names) |names| try requireForeignKeyValidationSelection(table, names);
     const row_table_index = try builder.outputIndex(table_name, table.view.version());
+    try bindActivationParticipant(&builder.output.items[row_table_index], table.persistence, builder.control);
     // An empty native page has no claims, references, or parent observations.
     // Its source catalog is still validated above, and the caller commits the
     // exact activation checkpoint/EOF CAS. Resolving external parents here
@@ -3039,6 +3060,8 @@ fn prepareBackfillMode(alloc: Allocator, source: reads.TableReadSource, metadata
     }
     for (builder.output.items, builder.command_lists.items, builder.predicate_lists.items) |*table_request, commands, predicates| {
         _ = try planner.storage.validateCommandAdmission(commands.items);
+        const participant = try builder.load(table_request.table_name);
+        try bindActivationParticipant(table_request, participant.persistence, builder.control);
         table_request.integrity_commands = if (validation_failure == null) commands.items else &.{};
         table_request.predicates = predicates.items;
     }
@@ -3072,12 +3095,20 @@ test "empty activation page validates source catalog without probing external pa
     };
     var fake: Fake = .{ .catalog = encoded };
     const source: reads.TableReadSource = .{ .ptr = &fake, .vtable = &.{ .lookup = Fake.lookup, .scan = undefined, .query = undefined } };
-    const metadata = [_]TableRecord{.{ .table_id = 12, .name = "children", .schema_json = definition }};
+    const persistence: @import("../common/relation_persistence.zig").Descriptor = .{
+        .kind = .unlogged,
+        .owner_node_id = 7,
+        .owner_store_id = 7,
+        .generation_instance = @splat(1),
+        .data_generation = 2,
+    };
+    const metadata = [_]TableRecord{.{ .table_id = 12, .name = "children", .schema_json = definition, .sql_persistence = persistence }};
     var prepared = try prepareBackfillWithCoverage(alloc, source, &metadata, &.{}, "children", &.{}, .foreign_key);
     defer prepared.deinit();
     try std.testing.expectEqual(@as(usize, 1), fake.calls);
     try std.testing.expectEqual(@as(usize, 1), prepared.tables.len);
     try std.testing.expectEqualStrings("children", prepared.tables[0].table_name);
+    try std.testing.expectEqualDeep(persistence, prepared.tables[0].sql_persistence.?);
     try std.testing.expectEqual(@as(usize, 0), prepared.tables[0].integrity_commands.len);
     try std.testing.expectEqual(@as(usize, 0), prepared.tables[0].writes.len);
     try std.testing.expectError(error.TableNotFound, prepareBackfillWithCoverage(alloc, source, &metadata, &.{}, "children", &.{.{ .key = "row", .json = "{\"id\":1}", .version = 1, .expected_content_digest = @splat(1) }}, .foreign_key));

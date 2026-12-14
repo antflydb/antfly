@@ -81,7 +81,7 @@ fn runPageMode(alloc: Allocator, reader: reads.TableReadSource, writer: writes.T
     // the same absolute deadline; no cursor advances until its complete 2PC.
     for (0..8) |_| {
         try control.ensureActive();
-        switch (try runAttempt(alloc, reader, writer, tables, ranges, table.name, owner.start_key, &budget, validation_id, control)) {
+        switch (try runAttempt(alloc, reader, writer, tables, ranges, table, owner.start_key, &budget, validation_id, control)) {
             .idle => return false,
             .progressed => return true,
             .shrink => continue,
@@ -108,10 +108,16 @@ fn deterministicValidationFailure(err: anyerror) bool {
     };
 }
 
-fn runAttempt(alloc: Allocator, reader: reads.TableReadSource, writer: writes.TableWriteSource, tables: []const records.TableRecord, ranges: []const records.RangeRecord, table_name: []const u8, range_key: []const u8, budget: *AdaptiveBudget, validation_id: ?[16]u8, control: RequestContext) !Attempt {
+fn runAttempt(alloc: Allocator, reader: reads.TableReadSource, writer: writes.TableWriteSource, tables: []const records.TableRecord, ranges: []const records.RangeRecord, table: records.TableRecord, range_key: []const u8, budget: *AdaptiveBudget, validation_id: ?[16]u8, control: RequestContext) !Attempt {
+    const table_name = table.name;
     const request_json = try std.json.Stringify.valueAlloc(alloc, .{ .mode = if (validation_id != null) "validation_page" else "page", .max_rows = budget.rows, .validation_id = validation_id }, .{ .emit_null_optional_fields = false });
     defer alloc.free(request_json);
-    var response = (try reader.lookup(alloc, table_name, range_key, .{ .relational_activation_json = request_json, .execution_deadline_ns = control.deadline_ns, .cancellation = control.cancellation }, .read_index)) orelse return .idle;
+    var response = (try reader.lookup(alloc, table_name, range_key, .{
+        .relational_activation_json = request_json,
+        .execution_deadline_ns = control.deadline_ns,
+        .cancellation = control.cancellation,
+        .relation_owner_minter = try planner.activationOwnerMinter(table.sql_persistence, control),
+    }, .read_index)) orelse return .idle;
     defer response.deinit(alloc);
     var parsed = try std.json.parseFromSlice(struct {
         rows: []planner.BackfillRow,
@@ -129,7 +135,7 @@ fn runAttempt(alloc: Allocator, reader: reads.TableReadSource, writer: writes.Ta
         // The native reader may diagnose an individually oversized source
         // row before projecting it. Its failure envelope retains the exact
         // original checkpoint and never advances source coverage.
-        try recordFailure(alloc, reader, writer, table_name, parsed.value.rows, null, parsed.value.command, progress.failure, control);
+        try recordFailure(alloc, reader, writer, table, parsed.value.rows, null, parsed.value.command, progress.failure, control);
         return .progressed;
     }
     const phase: planner.BackfillPhase = switch (parsed.value.phase) {
@@ -157,7 +163,7 @@ fn runAttempt(alloc: Allocator, reader: reads.TableReadSource, writer: writes.Ta
         if (err == error.TransactionTooLarge and budget.shrink(parsed.value.rows.len)) return .shrink;
         if (err == error.TransactionTooLarge or deterministicValidationFailure(err)) {
             if (budget.shrink(parsed.value.rows.len)) return .shrink;
-            try recordFailure(alloc, reader, writer, table_name, parsed.value.rows, null, parsed.value.command, @errorName(err), control);
+            try recordFailure(alloc, reader, writer, table, parsed.value.rows, null, parsed.value.command, @errorName(err), control);
             return .progressed;
         }
         return err;
@@ -184,7 +190,7 @@ fn runAttempt(alloc: Allocator, reader: reads.TableReadSource, writer: writes.Ta
         if (err == error.TransactionTooLarge and budget.shrink(parsed.value.rows.len)) return .shrink;
         if (err == error.TransactionTooLarge or deterministicValidationFailure(err)) {
             if (budget.shrink(parsed.value.rows.len)) return .shrink;
-            try recordFailure(alloc, reader, writer, table_name, parsed.value.rows, &prepared, parsed.value.command, @errorName(err), control);
+            try recordFailure(alloc, reader, writer, table, parsed.value.rows, &prepared, parsed.value.command, @errorName(err), control);
             return .progressed;
         }
         return err;
@@ -195,7 +201,7 @@ fn runAttempt(alloc: Allocator, reader: reads.TableReadSource, writer: writes.Ta
             if (conflict.reason) |reason| switch (reason) {
                 .unique_constraint_violation, .foreign_key_parent_missing => {
                     if (budget.shrink(parsed.value.rows.len)) return .shrink;
-                    try recordFailure(alloc, reader, writer, table_name, parsed.value.rows, &prepared, parsed.value.command, @tagName(reason), control);
+                    try recordFailure(alloc, reader, writer, table, parsed.value.rows, &prepared, parsed.value.command, @tagName(reason), control);
                     return .progressed;
                 },
                 else => {},
@@ -206,7 +212,7 @@ fn runAttempt(alloc: Allocator, reader: reads.TableReadSource, writer: writes.Ta
     return .progressed;
 }
 
-pub fn recordFailure(alloc: Allocator, reader: reads.TableReadSource, writer: writes.TableWriteSource, table: []const u8, rows: []const planner.BackfillRow, prepared: ?*planner.Prepared, command: activation.Command, failure: []const u8, control: RequestContext) !void {
+pub fn recordFailure(alloc: Allocator, reader: reads.TableReadSource, writer: writes.TableWriteSource, table: records.TableRecord, rows: []const planner.BackfillRow, prepared: ?*planner.Prepared, command: activation.Command, failure: []const u8, control: RequestContext) !void {
     if (rows.len == 0) return error.ConstraintActivationChanged;
     const missing_parent = std.mem.eql(u8, failure, "ForeignKeyParentMissing") or std.mem.eql(u8, failure, "foreign_key_parent_missing");
     const diagnostic = missing_parent and (prepared == null or prepared.?.backfill_partial);
@@ -230,10 +236,13 @@ pub fn recordFailure(alloc: Allocator, reader: reads.TableReadSource, writer: wr
     failed.next = encoded;
     failed.diagnostic = diagnostic;
     const requests = if (prepared) |page| try owned.dupe(contract.TableCommitRequest, page.tables) else try owned.alloc(contract.TableCommitRequest, 1);
-    if (prepared == null) requests[0] = .{ .table_name = table };
+    if (prepared == null) {
+        requests[0] = .{ .table_name = table.name };
+        try planner.bindActivationParticipant(&requests[0], table.sql_persistence, control);
+    }
     for (requests) |*request| {
         request.integrity_commands = &.{};
-        if (std.mem.eql(u8, request.table_name, table)) {
+        if (std.mem.eql(u8, request.table_name, table.name)) {
             const guards = try owned.alloc(@import("../storage/db/types.zig").TransactionVersionPredicate, rows.len);
             for (guards, rows) |*guard, row| guard.* = .{ .key = row.key, .expected_version = row.version, .expected_content_digest = row.expected_content_digest orelse return error.MissingPrimaryObservation };
             request.predicates = guards;
