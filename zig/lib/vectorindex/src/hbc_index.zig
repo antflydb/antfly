@@ -9584,6 +9584,26 @@ fn saveReusedSplitChild(self: anytype, txn: anytype, node: *types.Node, parent: 
     try saveNodeSplitRange(self, txn, node, isNotFoundGeneric);
 }
 
+// Reconstructed rows can move an entire repeated group across a partition
+// boundary. Count surplus codes at this leaf's common scoring origin. Even
+// identical codes are only a signal to load originals, never proof that two
+// vectors (or two documents) are interchangeable.
+fn repetitiveSplitCodes(alloc: std.mem.Allocator, codes: *const proto.RaBitQuantizedVectorSet) bool {
+    const n = codes.getCount();
+    const threshold = std.math.divCeil(usize, n, 6) catch unreachable;
+    var seen: std.StringHashMapUnmanaged(void) = .empty;
+    defer seen.deinit(alloc);
+    // Bound optional classification scratch even for oversized leaves.
+    if (n > 8192) return true;
+    seen.ensureTotalCapacity(alloc, @intCast(n)) catch return true;
+    for (0..n) |i| {
+        _ = seen.getOrPutAssumeCapacity(codes.exCode(i));
+        if (i + 1 - seen.count() >= threshold) return true;
+        if (n - seen.count() < threshold) return false;
+    }
+    return false;
+}
+
 // Diagnostic only. Matching quantized rows are proxy locations for
 // partitioning. Never use them to infer exact payload identity or visibility.
 fn splitRouteExperiment(self: anytype, txn: anytype, options: hbc_runtime.BatchInsertOptions, ids: []const u64, matrix: []f32, codes: *const proto.RaBitQuantizedVectorSet, mode: anytype) !void {
@@ -9684,7 +9704,14 @@ pub fn splitLeafWithOptions(
     // Test-only controls isolate the matrix used to choose members from
     // the payload and radius published for each child. Both pay exact I/O.
     const diagnostic = if (builtin.is_test and can_reuse) try self.splitDiagnosticMode() else .normal;
+    if (can_reuse and reused != null and diagnostic == .normal and repetitiveSplitCodes(self.alloc, &reused.?.rabit)) {
+        // Keep the validated scoring columns. Restore the routing matrix
+        // through the same workspace and batch lookup as an exact split.
+        try loadTransformedVectorIdsIntoMatrix(self, txn, leaf.members, vec_data, options);
+        if (builtin.is_test) std.debug.print("split_exact_routing members={}\n", .{count});
+    }
     if (builtin.is_test and can_reuse and reused != null) switch (diagnostic) {
+        .unguarded_route => std.debug.print("split_diagnostic unguarded_route\n", .{}),
         .batch_route, .guard_route, .representative_route, .all_groups => try splitRouteExperiment(self, txn, options, leaf.members, vec_data, &reused.?.rabit, diagnostic),
         else => {},
     };
@@ -14527,6 +14554,27 @@ test "duplicate partition distances preserve weighted splits and collision safet
         }
         if (builtin.mode == .fast) std.debug.print("split_distances unique={} reconstructed={} runs={} control_ns={} adaptive_ns={}\n", .{ unique, reconstructed, runs, ns[0], ns[1] });
     }
+}
+
+test "four bit split routing guards repeated codes per leaf" {
+    var center: [16]f32 = @splat(0);
+    var counts: [13]u32 = @splat(0);
+    var words = [_]u64{ 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12 };
+    var codes = proto.RaBitQuantizedVectorSet{ .centroid = &center, .code_counts = &counts, .ex_bits = 4, .ex_codes = &words };
+    const a = std.testing.allocator;
+    try std.testing.expect(!repetitiveSplitCodes(a, &codes));
+    words[12] = 1;
+    words[11] = 1;
+    try std.testing.expect(!repetitiveSplitCodes(a, &codes));
+    words[10] = 2;
+    try std.testing.expect(repetitiveSplitCodes(a, &codes));
+    codes.code_counts = counts[0..12];
+    try std.testing.expect(repetitiveSplitCodes(a, &codes));
+    @memset(&words, 0);
+    try std.testing.expect(repetitiveSplitCodes(a, &codes));
+    for (&words, 0..) |*word, i| word.* = i;
+    var failing = std.testing.FailingAllocator.init(a, .{ .fail_index = 0 });
+    try std.testing.expect(repetitiveSplitCodes(failing.allocator(), &codes));
 }
 
 test "four bit split routing against exhaustive cosine" {

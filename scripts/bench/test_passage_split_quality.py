@@ -19,6 +19,7 @@ from passage_split_quality import (
     clustered_recall,
     compare,
     expand_questions,
+    guarded_routing,
     receipts,
     synthetic,
 )
@@ -37,6 +38,29 @@ def make_log(seed, reuse):
 
 
 class SplitQuality(unittest.TestCase):
+    def test_guarded_routing_requires_eligible_split(self):
+        reuse = "split_reuse members=10 decoded=8 exact_suffix=2\n"
+        guard = "split_exact_routing members=10\n"
+        self.assertEqual(
+            guarded_routing(reuse + guard + reuse),
+            {"eligible": 2, "guarded": 1, "prefix": 16, "requested": 8},
+        )
+        for bad in (guard, reuse + guard * 2, reuse + guard.replace("10", "9")):
+            with self.assertRaises(ValueError):
+                guarded_routing(bad)
+        with self.assertRaises(ValueError):
+            guarded_routing(reuse + guard, diagnostic="unguarded_route")
+
+    def test_effort_requires_exactly_one_explicit_marker(self):
+        base = make_log(17, True)
+        marker = "split_effort value=0.55\n"
+        self.assertEqual(receipts(marker + base, 17, True, effort=0.55)[0], 1)
+        with self.assertRaisesRegex(ValueError, "effort"):
+            receipts(marker + base, 17, True)
+        for bad in (base, marker * 2 + base, marker.replace("55", "56") + base):
+            with self.assertRaisesRegex(ValueError, "effort"):
+                receipts(bad, 17, True, effort=0.55)
+
     def test_synthetic_scopes_and_cutoffs(self):
         sample = synthetic(512)
         self.assertEqual(len(sample["rows"]), 4096)
@@ -140,6 +164,15 @@ class SplitQuality(unittest.TestCase):
         self.assertEqual(report[100]["questions"], 3)
         self.assertEqual(report[100]["paired_pp_95"], [1.0, 1.0])
         self.assertEqual(report[10]["paired_pp_95"], [0.0, 0.0])
+        raised = {
+            k: (a, "split_effort value=0.55\n" + b) for k, (a, b) in pairs.items()
+        }
+        with self.assertRaisesRegex(ValueError, "effort"):
+            clustered_recall(raised, probes, draws=100)
+        tuned = clustered_recall(raised, probes, draws=100, efforts=(None, 0.55))
+        self.assertEqual(tuned[10]["efforts"], [0.5, 0.55])
+        self.assertNotIn("default_pct", tuned[10])
+        self.assertEqual(tuned[10]["reuse_pct"], report[10]["default_pct"])
         diagnostics = {
             k: (a, "split_diagnostic exact_route\n" + b) for k, (a, b) in pairs.items()
         }
