@@ -125,12 +125,14 @@ const ScalarInputs = struct {
                     if (call.distinct or call.args.len != 0 or !std.mem.eql(u8, call.name, "count")) return error.Forbidden;
                 } else {
                     if (call.args.len != 1) return error.Forbidden;
-                    // Boolean aggregates can consume the same row predicates
-                    // as FILTER. Bind both operands even for a public result.
-                    const boolean = std.mem.eql(u8, call.name, "bool_and") or std.mem.eql(u8, call.name, "bool_or");
-                    if (!boolean) {
+                    // COUNT(expr) observes nullability and COUNT(DISTINCT expr)
+                    // also discloses how many different truth values occurred.
+                    // Bind every operand even for a public numeric result.
+                    const accepts_predicate = std.mem.eql(u8, call.name, "count") or
+                        std.mem.eql(u8, call.name, "bool_and") or std.mem.eql(u8, call.name, "bool_or");
+                    if (!accepts_predicate) {
                         if (call.args[0].* != .column) return error.Forbidden;
-                        for ([_][]const u8{ "count", "sum", "min", "max", "avg" }) |name| {
+                        for ([_][]const u8{ "sum", "min", "max", "avg" }) |name| {
                             if (std.mem.eql(u8, call.name, name)) break;
                         } else return error.Forbidden;
                     }

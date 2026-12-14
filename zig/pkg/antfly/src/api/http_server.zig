@@ -45397,6 +45397,24 @@ test "HTTP managed table principal issues live document and typed SQL point gran
                 try std.testing.expectEqual(@as(i64, 2), (try result.cell(alloc, 0, 0)).value.integer);
             }
 
+            // Only one right row qualifies. COUNT includes the false
+            // comparison and skips the unmatched row's NULL comparison.
+            request.statement = "SELECT count(l.notes <> r.notes), count(DISTINCT l.notes = r.notes) FROM research.records l LEFT JOIN research.records r ON l._id = r._id AND r.visits = 5";
+            self.route.sql_authority.?.roles = initial_roles;
+            self.beginRangeStatement(.protected_join, false);
+            try std.testing.expectError(error.Forbidden, backend.vtable.execute(backend.context, alloc, login, request));
+            try std.testing.expectEqual(@as(u4, 0), self.capture_mask);
+            self.route.sql_authority.?.roles = &authorizing_roles;
+            self.beginRangeStatement(.protected_join, false);
+            {
+                var result = try backend.vtable.execute(backend.context, alloc, login, request);
+                defer result.deinit();
+                try self.requireConfirmed();
+                try std.testing.expectEqual(@as(usize, 1), result.rowCount());
+                try std.testing.expectEqual(@as(i64, 1), (try result.cell(alloc, 0, 0)).value.integer);
+                try std.testing.expectEqual(@as(i64, 1), (try result.cell(alloc, 0, 1)).value.integer);
+            }
+
             self.beginRangeStatement(.protected_join, false);
             request.statement = "SELECT DISTINCT ON (notes) l._id FROM research.records l JOIN research.records r ON l._id = r._id";
             try std.testing.expectError(error.Forbidden, backend.vtable.execute(backend.context, alloc, login, request));

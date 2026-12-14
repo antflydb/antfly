@@ -4147,6 +4147,15 @@ operands and any filter inputs require grants. Stripped Debug CLI
 `728aa0bbd42d` passed the clustered prepared join test with revocation
 on each side and a filtered aggregate that returns NULL on empty input.
 
+Managed `count(predicate)` and `count(DISTINCT predicate)` check grants
+for both operands before reading either side of a join. A comparison
+that returns false contributes to the count. An unmatched row whose
+comparison returns NULL does not. The focused HTTP test exercises both
+outcomes on a protected left join and checks denial before row capture.
+Stripped Debug CLI `6919dc93a4cc` passed the six-process prepared Pgwire
+range test with distinct and filtered counts, grant revocation on either
+side and leader replacement at the default workload.
+
 An aggregate in `ORDER BY` requires grants on its input and filter
 columns even when the result contains only public IDs. Stripped Debug
 CLI `f091afbe0b6f` passed direct and joined prepared queries on encrypted
