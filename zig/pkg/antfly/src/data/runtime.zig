@@ -1379,6 +1379,11 @@ pub const RaftTableApplyStateMachine = struct {
         StaleSplitBootstrap,
         SplitReplicationSequenceGap,
         ConflictingSplitTransition,
+        PrivateIndexOwnerJobChanged,
+        PrivateIndexPublicationCanceled,
+        PrivateIndexCancellationRequired,
+        PrivateIndexPublicationRequired,
+        PrivateIndexTargetValidationRequired,
 
         fn fromError(err: anyerror) ?ExpectedApplyFailure {
             inline for (@typeInfo(@import("antfly_local_sources").storage_db_artifact_seeds.Error).error_set.error_names.?) |field| {
@@ -1527,11 +1532,26 @@ pub const RaftTableApplyStateMachine = struct {
                 .StaleSplitBootstrap => error.StaleSplitBootstrap,
                 .SplitReplicationSequenceGap => error.SplitReplicationSequenceGap,
                 .ConflictingSplitTransition => error.ConflictingSplitTransition,
+                .PrivateIndexOwnerJobChanged => error.PrivateIndexOwnerJobChanged,
+                .PrivateIndexPublicationCanceled => error.PrivateIndexPublicationCanceled,
+                .PrivateIndexCancellationRequired => error.PrivateIndexCancellationRequired,
+                .PrivateIndexPublicationRequired => error.PrivateIndexPublicationRequired,
+                .PrivateIndexTargetValidationRequired => error.PrivateIndexTargetValidationRequired,
                 else => unreachable, // Stable semantic cases handled above.
             };
         }
 
         fn forRequest(err: anyerror, req: antfly.db.types.BatchRequest) ?ExpectedApplyFailure {
+            // An ordered control can race a different phase of the same job.
+            // Persist the rejection so either engine can apply the next slot.
+            if (req.relational_index_owner_control != null) switch (err) {
+                error.PrivateIndexOwnerJobChanged => return .PrivateIndexOwnerJobChanged,
+                error.PrivateIndexPublicationCanceled => return .PrivateIndexPublicationCanceled,
+                error.PrivateIndexCancellationRequired => return .PrivateIndexCancellationRequired,
+                error.PrivateIndexPublicationRequired => return .PrivateIndexPublicationRequired,
+                error.PrivateIndexTargetValidationRequired => return .PrivateIndexTargetValidationRequired,
+                else => {},
+            };
             if (req.split_replication != null) switch (err) {
                 error.SplitBootstrapIncomplete => return .SplitBootstrapIncomplete,
                 error.StaleSplitBootstrap => return .StaleSplitBootstrap,

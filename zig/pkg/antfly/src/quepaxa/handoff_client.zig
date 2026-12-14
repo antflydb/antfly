@@ -461,7 +461,21 @@ test "QuePaxa streams and authenticates a native package above the inline limit"
     try Snapshot.writeNativeFile(io, archive, cut, .{
         .ptr = &native,
         .vtable = &.{ .len = Native.len, .write_to = Native.stream, .read_all = Native.noInline, .deinit = Native.deinit },
-    }, .{ .file = results, .io = io, .len = result_len, .packed_len = cut.index, .digest = digest }, key, null, Wire.max_handoff_snapshot_bytes);
+    }, .{
+        .file = results,
+        .io = io,
+        .packed_len = cut.index,
+        .proof = .{
+            .base = .{ .index = 0, .hash = @splat(0) },
+            .end = .{ .index = cut.index, .hash = cut.prefix },
+            .current_epoch = 1,
+            .parent_index = 0,
+            .inherited_cuts = &.{},
+        },
+        .digest = digest,
+        .group = cut.group,
+        .application = cut.application,
+    }, key, null, Wire.max_handoff_snapshot_bytes);
 
     var donor: Donor = .{
         .io = io,

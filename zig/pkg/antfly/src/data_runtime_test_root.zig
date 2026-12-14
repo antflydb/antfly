@@ -2194,6 +2194,19 @@ test "QuePaxa shard work transfers between voters" {
     try scenario.await(io);
 }
 
+test "QuePaxa index owner controls require current shard work" {
+    const a = std.testing.allocator;
+    var dir = std.testing.tmpDir(.{});
+    defer dir.cleanup();
+    const root = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{dir.sub_path});
+    defer a.free(root);
+    var worker = std.Io.Threaded.init(a, .{ .stack_size = 32 * 1024 * 1024 });
+    defer worker.deinit();
+    const io = worker.io();
+    var scenario = try io.concurrent(QuePaxaWorkHandoff.runIndexOwnerControl, .{ io, dir.dir, root });
+    try scenario.await(io);
+}
+
 test "QuePaxa data voter resumes selected snapshot after interrupted native install" {
     const a = std.testing.allocator;
     var dir = std.testing.tmpDir(.{});
@@ -2759,7 +2772,7 @@ const QuePaxaWorkHandoff = struct {
         const Results = @import("quepaxa/results.zig").Results;
         const restored_results = lagging.replica.checkpoint.results.?;
         try std.testing.expectEqual(cut, restored_results.archive.?.index);
-        try std.testing.expectEqual(100 + cut * 84, try restored_results.archive.?.file.length(io));
+        try std.testing.expectEqual(100 + cut * 52, try restored_results.archive.?.file.length(io));
         try std.testing.expectEqual(0, try restored_results.file.length(io));
         try lagging.table_host.batchIdentified(a, fence, binding.table, after, .none, 42);
         try std.testing.expectEqual(cut, try lagging.replica.appliedIndex());
@@ -2843,7 +2856,7 @@ const QuePaxaWorkHandoff = struct {
             const journal = try restored_dir.openFile(io, Results.Archive.filename, .{ .mode = .read_write });
             defer journal.close(io);
             var byte: [1]u8 = undefined;
-            const archived_receipt = 100 + 64;
+            const archived_receipt = 100 + 32;
             try std.testing.expectEqual(byte.len, try journal.readPositionalAll(io, &byte, archived_receipt));
             try journal.writePositionalAll(io, &.{byte[0] ^ 1}, archived_receipt);
             var discarded = std.Io.Writer.Discarding.init(&.{});
@@ -2875,7 +2888,7 @@ const QuePaxaWorkHandoff = struct {
         try std.testing.expectEqual((recompaction_cut - image_cut) * 128, new_receipts.size);
         try std.testing.expect(new_receipts.size < old_receipts.size);
         const archive = try compacted_dir.statFile(io, Results.Archive.filename, .{});
-        try std.testing.expectEqual(100 + image_cut * 84, archive.size);
+        try std.testing.expectEqual(100 + image_cut * 52, archive.size);
         {
             // Reopen must authenticate the full file even though local
             // compaction reuses the already installed application image.
@@ -4321,6 +4334,112 @@ const QuePaxaWorkHandoff = struct {
         var row = try lease.lease.entry.owner.lookupJson(binding.table, "{\"key\":\"doc:z\"}");
         defer row.deinit();
         try std.testing.expectEqualStrings(expected, row.bytes());
+    }
+
+    fn runIndexOwnerControl(io: std.Io, dir: std.Io.Dir, root: []const u8) !void {
+        var phase: []const u8 = "prepare the routed table";
+        errdefer std.debug.print("index owner control failed while {s}\n", .{phase});
+        const local = @import("antfly_local_sources");
+        const control = local.storage_db_relational_index_raft_contract;
+        const schema_json =
+            \\{"version":1,"storage_mode":"relational","default_type":"row","document_schemas":{"row":{"schema":{"type":"object","properties":{"id":{"type":"integer"}},"additionalProperties":false}}}}
+        ;
+        var tables = [_]app.metadata.table_manager.TableRecord{.{
+            .table_id = binding.table_id,
+            .name = binding.table,
+            .placement_role = "data",
+            .schema_json = schema_json,
+        }};
+        var ranges = [_]app.metadata.table_manager.RangeRecord{.{
+            .group_id = group,
+            .range_id = group,
+            .table_id = binding.table_id,
+            .start_key = "",
+            .end_key = null,
+        }};
+        var catalog_fixture = Catalog{ .snapshot = .{
+            .status = .{ .metadata_group_id = binding.metadata_group, .metadata_incarnation = binding.metadata_incarnation, .metadata_epoch = 17, .metrics = .{} },
+            .tables = &tables,
+            .ranges = &ranges,
+            .stores = &.{},
+            .placement_intents = &.{},
+            .split_transitions = &.{},
+            .merge_transitions = &.{},
+        } };
+        const catalog = catalog_fixture.source();
+        var routing = (try app.public_api.table_catalog.authoritativeTableRoutingSnapshot(a, catalog, binding.table, null)) orelse return error.TableNotFound;
+        defer routing.deinit(a);
+        const fence = routing.fenceForRoute(routing.resolveRouteForKey("doc").?);
+        const namespace = fence.route.identity_namespace;
+        var schema = try local.schema_mod.parseValidatedTableSchema(a, schema_json);
+        defer schema.deinit(a);
+        var prior = try local.schema_relational_declarations.compileCatalog(a, schema, binding.table_id, null);
+        defer prior.deinit();
+        const intent: control.Admission = .{
+            .id = @splat(1),
+            .plan_digest = @splat(2),
+            .owner_digest = @splat(3),
+            .ordinal = 0,
+            .fence = .{
+                .transition_id = 9,
+                .attempt = 1,
+                .owner_group_id = group,
+                .peer_group_id = group,
+                .role = .index_build,
+                .namespace = .{ .table_id = namespace.table_id, .shard_id = namespace.shard_id, .range_id = namespace.range_id },
+                .catalog_digest = local.storage_db_relational_index_inputs.digest(prior.value),
+            },
+            .candidate_digest = @splat(4),
+            .reservation_digest = @splat(5),
+        };
+        const req: app.db.types.BatchRequest = .{ .sync_level = .write, .relational_index_owner_control = .{ .cancel_intent = intent } };
+
+        var network = Network{ .router = .{ .alloc = a, .io = io } };
+        defer network.router.deinit();
+        var voters: [3]Voter = undefined;
+        var opened: usize = 0;
+        defer for (voters[0..opened]) |*voter| voter.deinit();
+        for (&voters, 0..) |*voter, index| {
+            try voter.init(io, dir, root, &network, catalog, index);
+            opened += 1;
+        }
+        const original = voters[0].table_host;
+        const successor = voters[1].table_host;
+        phase = "claiming work and preparing the initial owner";
+        const old = try original.claimWork(group, 0, .none);
+        var write: [1]app.db.types.BatchWrite = undefined;
+        try original.batchOwned(a, fence, binding.table, batch("{\"id\":1}", &write), .none, old);
+        phase = "transferring work and checking invalid submissions";
+        const current = try successor.claimWork(group, old.generation, .none);
+        try std.testing.expectError(error.ShardWorkChanged, original.batchOwned(a, fence, binding.table, req, .none, old));
+        try std.testing.expectError(error.ShardWorkChanged, successor.batcher().batchGroupRoutedWithCancellation(a, fence, binding.table, req, .none));
+        var wrong_owner = req;
+        wrong_owner.relational_index_owner_control.?.cancel_intent.fence.namespace.range_id += 1;
+        try std.testing.expectError(error.IdentityNamespaceMismatch, successor.batchOwned(a, fence, binding.table, wrong_owner, .none, current));
+        var mixed = req;
+        mixed.writes = &write;
+        try std.testing.expectError(error.InvalidBatchRequest, successor.batchOwned(a, fence, binding.table, mixed, .none, current));
+
+        phase = "applying cancellation through the current owner";
+        var receipt: app.db.types.OrderedApplyReceipt = .{ .term = 0, .index = 0 };
+        try successor.batchOwnedObserved(a, fence, binding.table, req, .none, current, &receipt);
+        try std.testing.expect(receipt.index > current.generation);
+
+        phase = "committing a rejection and retrying the accepted intent";
+        var conflicting = req;
+        conflicting.relational_index_owner_control.?.cancel_intent.id[0] ^= 1;
+        try std.testing.expectError(error.PrivateIndexOwnerJobChanged, successor.batchOwned(a, fence, binding.table, conflicting, .none, current));
+        try successor.batchOwned(a, fence, binding.table, req, .none, current);
+        phase = "reading the stored cancellation intent";
+        const request: control.CancellationRequest = .{ .cancel = intent };
+        var session = try voters[1].bound.owner.acquireRaftIndexOwnerSession(group, binding.table, request.identity(), .{});
+        defer session.deinit();
+        var observed = try session.cancelStep(a, request, false);
+        defer observed.deinit();
+        const persisted = observed.value.progress.cancel.intent orelse return error.MissingPrivateIndexCancellation;
+        try std.testing.expect(persisted.intent.eql(intent));
+        try std.testing.expectEqual(receipt.index, persisted.position.raft.index);
+        try std.testing.expectEqual(receipt.term, persisted.position.raft.term);
     }
 
     fn run(io: std.Io, dir: std.Io.Dir, root: []const u8) !void {
