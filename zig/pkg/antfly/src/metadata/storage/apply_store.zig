@@ -85817,7 +85817,7 @@ test "trigger restore cold lease checkpoint scanner rejects orphan authority aft
     defer read.abort();
     try std.testing.expectError(error.InvalidRestoreStaging, verifySqlSequenceCheckpointTxn(a, &read));
     const snapshot_row: docstore.OwnedKVPair = .{ .key = lease_key, .value = @constCast(&[_]u8{1}) };
-    try std.testing.expectError(error.InvalidMetadataSnapshot, validateMetadataSnapshotRows(a, 1, &.{snapshot_row}));
+    try std.testing.expectError(error.InvalidMetadataSnapshot, validateMetadataSnapshotRows(a, 1, &[_]docstore.OwnedKVPair{snapshot_row}));
 }
 
 test "SQL native recovery captures same-cut catalog intent while ordinary serving remains fenced" {
