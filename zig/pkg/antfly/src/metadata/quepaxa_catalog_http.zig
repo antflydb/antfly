@@ -865,7 +865,15 @@ fn AdapterFor(comptime Group: type) type {
                 .relational_index_source_complete => |value| value.decoderVersion(),
                 .relational_index_publish_decide => topology_protocol.index_publication_decision_version,
                 .relational_index_owner_ack => |ack| if (ack.signed.quepaxa != null) topology_protocol.quepaxa_index_receipt_version else topology_protocol.index_publication_head_version,
-                .relational_index_prepare, .relational_index_begin, .relational_index_cancel => topology_protocol.index_publication_head_version,
+                .relational_index_prepare => |prepare| tbl: {
+                    try session.ensureLinearizableReadWithContext(request);
+                    break :tbl try session.group.store.relationalIndexPlacementDecoder(session.metadata_group_id, prepare.guard.owner.table_id);
+                },
+                .relational_index_begin => |begin| tbl: {
+                    try session.ensureLinearizableReadWithContext(request);
+                    break :tbl try session.group.store.relationalIndexPlacementDecoder(session.metadata_group_id, begin.begin.plan.before.table_id);
+                },
+                .relational_index_cancel => topology_protocol.index_publication_head_version,
                 else => unreachable,
             };
             try session.ensureSubmissionDecoder(request, required);

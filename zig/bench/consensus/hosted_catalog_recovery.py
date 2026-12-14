@@ -2252,7 +2252,12 @@ def assert_public_sql_recovery(
                         "published",
                     ), result
                 else:
-                    assert status in (503, 504), (status, body)
+                    # The definition can change between resolving the table
+                    # guard and reading the publication. Retry the same token.
+                    changed_during_read = status == 409 and json.loads(body) == {
+                        "error": "CatalogGenerationChanged"
+                    }
+                    assert status in (503, 504) or changed_during_read, (status, body)
                 assert time.monotonic() < deadline, (status, body)
                 time.sleep(0.25)
 

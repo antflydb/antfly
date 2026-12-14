@@ -1049,6 +1049,17 @@ pub const ReleaseGrant = struct {
     installed: local.storage_db_relational_index_validation.Installed,
     decision_digest: Digest,
     installation_proof: RootProof,
+    installation_quepaxa: ?SignedReceipt.QuePaxaPrefix = null,
+
+    pub fn jsonStringify(self: @This(), writer: anytype) !void {
+        if (self.installation_quepaxa != null) return writer.write(.{
+            .installed = self.installed,
+            .decision_digest = self.decision_digest,
+            .installation_proof = self.installation_proof,
+            .installation_quepaxa = self.installation_quepaxa,
+        });
+        return writer.write(.{ .installed = self.installed, .decision_digest = self.decision_digest, .installation_proof = self.installation_proof });
+    }
 
     pub fn decisionDigest(group: u64, incarnation: local.metadata_incarnation.MetadataClusterIncarnation, head: progress.Head) !Digest {
         try head.validate();
@@ -1070,7 +1081,7 @@ pub const ReleaseGrant = struct {
     pub fn validateFor(self: @This(), group: u64, incarnation: local.metadata_incarnation.MetadataClusterIncarnation, head: progress.Head, owner: progress.OwnerState) !void {
         try (InstallGrant{ .validation = self.installed.command.validation, .decision_digest = self.installed.command.metadata_decision }).validateFor(group, incarnation, head, owner);
         const receipt = try self.installed.command.receiptAt(self.installed.position);
-        const signed: SignedReceipt = .{ .receipt = receipt, .proof = self.installation_proof };
+        const signed: SignedReceipt = .{ .receipt = receipt, .proof = self.installation_proof, .quepaxa = self.installation_quepaxa };
         signed.verifySignature() catch return error.InvalidCatalogRecord;
         if (!std.mem.eql(u8, &self.decision_digest, &try decisionDigest(group, incarnation, head)) or
             !std.mem.eql(u8, &self.installation_proof.identity.metadata_incarnation, &incarnation) or
@@ -1089,6 +1100,7 @@ pub fn requireReleaseReceipt(group: u64, incarnation: local.metadata_incarnation
         .installed = .{ .command = witness.command, .position = installed.signed.receipt.position },
         .decision_digest = try ReleaseGrant.decisionDigest(group, incarnation, head),
         .installation_proof = installed.signed.proof,
+        .installation_quepaxa = installed.signed.quepaxa,
     };
     try grant.validateFor(group, incarnation, head, owner);
     if (!std.meta.eql(try grant.intent().receiptAt(signed.receipt.position), signed.receipt)) return error.IndexOwnerReceiptChanged;
@@ -1147,6 +1159,17 @@ pub const CancellationReleaseGrant = struct {
     canceled: local.storage_db_relational_index_owner_job.Canceled,
     decision_digest: Digest,
     cleanup_proof: RootProof,
+    cleanup_quepaxa: ?SignedReceipt.QuePaxaPrefix = null,
+
+    pub fn jsonStringify(self: @This(), writer: anytype) !void {
+        if (self.cleanup_quepaxa != null) return writer.write(.{
+            .canceled = self.canceled,
+            .decision_digest = self.decision_digest,
+            .cleanup_proof = self.cleanup_proof,
+            .cleanup_quepaxa = self.cleanup_quepaxa,
+        });
+        return writer.write(.{ .canceled = self.canceled, .decision_digest = self.decision_digest, .cleanup_proof = self.cleanup_proof });
+    }
 
     pub fn intent(self: @This()) @FieldType(native_control.CancellationReleaseOutcome, "intent") {
         return .{ .canceled = self.canceled, .metadata_decision = self.decision_digest };
@@ -1155,7 +1178,7 @@ pub const CancellationReleaseGrant = struct {
     pub fn validateFor(self: @This(), group: u64, incarnation: local.metadata_incarnation.MetadataClusterIncarnation, head: progress.Head, owner: progress.OwnerState) !void {
         try owner.validate();
         const receipt = try self.canceled.receipt();
-        const signed: SignedReceipt = .{ .receipt = receipt, .proof = self.cleanup_proof };
+        const signed: SignedReceipt = .{ .receipt = receipt, .proof = self.cleanup_proof, .quepaxa = self.cleanup_quepaxa };
         signed.verifySignature() catch return error.InvalidCatalogRecord;
         if (!std.mem.eql(u8, &self.cleanup_proof.identity.metadata_incarnation, &incarnation) or !std.meta.eql(receipt.owner, owner.owner) or
             !std.mem.eql(u8, &receipt.candidate_digest, &head.candidate_digest) or
@@ -1170,7 +1193,7 @@ pub const CancellationReleaseGrant = struct {
 /// A signed action tag alone is not evidence of the cohort release decision.
 pub fn requireCancellationReleaseReceipt(group: u64, incarnation: local.metadata_incarnation.MetadataClusterIncarnation, head: progress.Head, owner: progress.OwnerState, canceled: StoredProof.Decoded, signed: SignedReceipt, terminal: ?TerminalWitness) !void {
     const witness = canceled.cancellation orelse return error.InvalidCatalogRecord;
-    const grant: CancellationReleaseGrant = .{ .canceled = witness.record, .cleanup_proof = canceled.signed.proof, .decision_digest = try cancellationReleaseDecisionDigest(group, incarnation, head) };
+    const grant: CancellationReleaseGrant = .{ .canceled = witness.record, .cleanup_proof = canceled.signed.proof, .cleanup_quepaxa = canceled.signed.quepaxa, .decision_digest = try cancellationReleaseDecisionDigest(group, incarnation, head) };
     try grant.validateFor(group, incarnation, head, owner);
     if (!std.meta.eql(try grant.intent().receiptAt(signed.receipt.position), signed.receipt)) return error.IndexOwnerReceiptChanged;
     if (terminal) |physical| {
@@ -1191,6 +1214,16 @@ pub const RaftTerminalGrant = struct {
     pub const Intent = union(enum) { release: raft_control.Release.Intent, cancel_release: raft_control.Release.CancellationIntent };
     metadata_decision: Digest,
     predecessor_proof: RootProof,
+    predecessor_quepaxa: ?SignedReceipt.QuePaxaPrefix = null,
+
+    pub fn jsonStringify(self: @This(), writer: anytype) !void {
+        if (self.predecessor_quepaxa != null) return writer.write(.{
+            .metadata_decision = self.metadata_decision,
+            .predecessor_proof = self.predecessor_proof,
+            .predecessor_quepaxa = self.predecessor_quepaxa,
+        });
+        return writer.write(.{ .metadata_decision = self.metadata_decision, .predecessor_proof = self.predecessor_proof });
+    }
 
     pub fn intent(self: @This(), retained: RaftRecoveryGrant.Retained) !Intent {
         return switch (retained) {
@@ -1201,8 +1234,8 @@ pub const RaftTerminalGrant = struct {
     }
     pub fn validateFor(self: @This(), group: u64, incarnation: local.metadata_incarnation.MetadataClusterIncarnation, head: progress.Head, owner: progress.OwnerState, retained: RaftRecoveryGrant.Retained) !void {
         switch (try self.intent(retained)) {
-            .release => |value| try (ReleaseGrant{ .installed = value.installed, .decision_digest = value.metadata_decision, .installation_proof = self.predecessor_proof }).validateFor(group, incarnation, head, owner),
-            .cancel_release => |value| try (CancellationReleaseGrant{ .canceled = value.canceled, .decision_digest = value.metadata_decision, .cleanup_proof = self.predecessor_proof }).validateFor(group, incarnation, head, owner),
+            .release => |value| try (ReleaseGrant{ .installed = value.installed, .decision_digest = value.metadata_decision, .installation_proof = self.predecessor_proof, .installation_quepaxa = self.predecessor_quepaxa }).validateFor(group, incarnation, head, owner),
+            .cancel_release => |value| try (CancellationReleaseGrant{ .canceled = value.canceled, .decision_digest = value.metadata_decision, .cleanup_proof = self.predecessor_proof, .cleanup_quepaxa = self.predecessor_quepaxa }).validateFor(group, incarnation, head, owner),
         }
     }
 
@@ -1258,7 +1291,7 @@ pub const RaftRecoveryGrant = struct {
 
     pub fn initTerminal(group: u64, incarnation: local.metadata_incarnation.MetadataClusterIncarnation, head: progress.Head, owner: progress.OwnerState, dispatch: Dispatch, accepted: SignedReceipt, predecessor: StoredProof.Decoded, metadata_decision: Digest, signing: RaftSigningView) !@This() {
         try dispatch.requireOwner(owner.owner);
-        const terminal: RaftTerminalGrant = .{ .metadata_decision = metadata_decision, .predecessor_proof = predecessor.signed.proof };
+        const terminal: RaftTerminalGrant = .{ .metadata_decision = metadata_decision, .predecessor_proof = predecessor.signed.proof, .predecessor_quepaxa = predecessor.signed.quepaxa };
         var result: @This() = .{ .table_name = dispatch.table_name, .intent = .{ .id = head.plan_id, .plan_digest = head.plan_digest, .owner_digest = owner.owner.fence_digest, .ordinal = owner.owner.ordinal, .fence = try privateIndexFence(dispatch.id, dispatch.owner), .candidate_digest = head.candidate_digest, .reservation_digest = head.reservation_digest }, .accepted = accepted, .signing = signing, .terminal = terminal };
         if (predecessor.installation) |witness| result.retained = .{ .installation = .{ .command = witness.command, .position = predecessor.signed.receipt.position } } else if (predecessor.cancellation) |witness| result.retained = .{ .cancellation = .{ .record = witness.record, .predecessor_commitment = try cancellationPredecessorCommitment(owner) } } else return error.InvalidCatalogRecord;
         try terminal.validateFor(group, incarnation, head, owner, result.retained);

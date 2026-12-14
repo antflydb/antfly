@@ -1116,6 +1116,10 @@ pub const RaftApplyStore = struct {
         try request.validate();
         return self.catalogProjection([]u8, alloc, group_id, .{ .relational_index_status = request });
     }
+    pub fn relationalIndexPlacementDecoder(self: *RaftApplyStore, group_id: u64, table_id: u64) !u16 {
+        return self.catalogProjection(u16, self.alloc, group_id, .{ .relational_index_placement_decoder = table_id });
+    }
+
     pub fn relationalIndexPrepareCutJson(self: *RaftApplyStore, alloc: std.mem.Allocator, group_id: u64, request: @import("../metadata/relational_index/publication.zig").PrepareRequest) ![]u8 {
         try request.validate();
         return self.catalogProjection([]u8, alloc, group_id, .{ .relational_index_prepare = request });

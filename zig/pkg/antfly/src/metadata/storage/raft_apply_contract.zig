@@ -586,6 +586,7 @@ pub const CatalogProjectionRequest = union(enum) {
     standalone_native_owner_binding: void,
     relational_index_status: @import("../relational_index/publication.zig").StatusRequest,
     relational_index_prepare: @import("../relational_index/publication.zig").PrepareRequest,
+    relational_index_placement_decoder: u64,
     relational_index_admission_status: @import("../relational_index/publication.zig").AdmissionRequest,
     relational_index_begin_preflight: @import("../relational_index/publication.zig").BeginRequest,
     relational_index_publish_preflight: @import("../relational_index/publication.zig").DecidePublish,

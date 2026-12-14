@@ -28284,6 +28284,7 @@ pub const ApplyStore = struct {
             .installed = .{ .command = witness.command, .position = accepted.signed.receipt.position },
             .decision_digest = try index_publication.ReleaseGrant.decisionDigest(group_id, incarnation, head),
             .installation_proof = accepted.signed.proof,
+            .installation_quepaxa = accepted.signed.quepaxa,
         };
         try grant.validateFor(group_id, incarnation, head, owner);
         _ = try self.currentIndexBuildOwnerTxnImpl(txn, group_id, grant.installed.command.validation.command.binding, null, .installation);
@@ -28926,6 +28927,7 @@ pub const ApplyStore = struct {
                 .installed = .{ .command = witness.command, .position = accepted.signed.receipt.position },
                 .decision_digest = try index_publication.ReleaseGrant.decisionDigest(group_id, incarnation, head),
                 .installation_proof = accepted.signed.proof,
+                .installation_quepaxa = accepted.signed.quepaxa,
             };
         }
         if (request.operation == .cancel_release) {
@@ -28934,7 +28936,7 @@ pub const ApplyStore = struct {
             // A replacement root/report is not permission to lift a fence on
             // behalf of the root that actually acknowledged cohort cleanup.
             try self.requireIndexOwnerRootReceiptTxn(&txn, group_id, accepted.signed, head.reader_requirements);
-            decision.cancellation_release = .{ .canceled = witness.record, .decision_digest = try index_publication.cancellationReleaseDecisionDigest(group_id, incarnation, head), .cleanup_proof = accepted.signed.proof };
+            decision.cancellation_release = .{ .canceled = witness.record, .decision_digest = try index_publication.cancellationReleaseDecisionDigest(group_id, incarnation, head), .cleanup_proof = accepted.signed.proof, .cleanup_quepaxa = accepted.signed.quepaxa };
         }
         var route_arena = std.heap.ArenaAllocator.init(self.alloc);
         defer route_arena.deinit();
@@ -29175,6 +29177,18 @@ pub const ApplyStore = struct {
         try txn.delete(try index_publication.activeKey(&buf, group_id, decision.table_id));
     }
 
+    pub fn relationalIndexPlacementDecoder(self: *ApplyStore, group: u64, table_id: u64) !u16 {
+        var txn = try self.beginIndexedReportRead(group);
+        defer txn.abort();
+        const groups = try self.indexedTableRangeIdsBoundedTxn(self.alloc, &txn, group, table_id, index_progress.max_owners);
+        defer self.alloc.free(groups);
+        for (groups) |id| {
+            if (try usesQuePaxaPlacementTxn(&txn, group, id))
+                return topology_protocol.quepaxa_index_delivery_version;
+        }
+        return topology_protocol.index_publication_head_version;
+    }
+
     pub fn relationalIndexPrepareCutJson(self: *ApplyStore, alloc: std.mem.Allocator, group_id: u64, request: index_publication.PrepareRequest) ![]u8 {
         try request.validate();
         var arena = std.heap.ArenaAllocator.init(self.alloc);
@@ -29211,7 +29225,8 @@ pub const ApplyStore = struct {
         if (ids.len == 0) return error.GenerationPublicationChanged;
         const ranges = try a.alloc(metadata.RangeRecord, ids.len);
         for (ids, ranges) |id, *range| {
-            if (authority == .raft and try usesQuePaxaPlacementTxn(&txn, group_id, id)) return error.UnsupportedNativeIndexOwner;
+            if (authority == .raft and try usesQuePaxaPlacementTxn(&txn, group_id, id))
+                _ = try self.standbyRelationActivationTxn(&txn, group_id, topology_protocol.quepaxa_index_delivery_version);
             range.* = try decodeRangeRecord(a, try txn.get(try rangeKeyForGroup(&buf, group_id, id)));
         }
         metadata_table_manager.sortKeyspaceRanges(metadata.RangeRecord, ranges);
@@ -29263,10 +29278,10 @@ pub const ApplyStore = struct {
         const ranges = try self.alloc.alloc(metadata.RangeRecord, plan.owners.len);
         defer self.alloc.free(ranges);
         for (plan.owners, ranges) |owner, *range| {
-            // A Raft owner plan cannot reserve a QuePaxa range. Treat a
-            // placement change after preflight as a losing catalog CAS.
+            // Ordered owner plans share the same command shapes. Require
+            // the authenticated delivery decoder at the actual serving cut.
             if (owner.receipt_authority == .raft and try usesQuePaxaPlacementTxn(txn, group_id, owner.range.group_id))
-                return error.GenerationPublicationChanged;
+                _ = try self.standbyRelationActivationTxn(txn, group_id, topology_protocol.quepaxa_index_delivery_version);
             range.* = owner.range;
         }
         try self.validateFkGenerationTableTxn(txn, group_id, plan.before, ranges);
