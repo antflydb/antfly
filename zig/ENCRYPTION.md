@@ -6333,6 +6333,16 @@ plaintext source, a retry from the unchanged sealed archive reclaimed the
 abandoned staging directory. The recovered database reopened with only
 the destination keyring.
 
+All 16 cases passed with CLI `6c10741cfbd7` and SDK `ac40831fa9ef`.
+The two additional cases take a backup after rewrapping the root and
+document table while the relational table still uses the old key.
+Either key alone failed to publish a backup. With both keys, the backup
+restored under a new owner after removal of the live store and original
+keys. The SDK verified the root, document and relational rows.
+An older local SDK build, `7f96ae34c2d9`, failed SQL reads with
+`RelationalIndexCatalogSchemaMismatch` on both the cutover and
+mid-rotation paths. Verify the intended reader build before retirement.
+
 [Released writer and recovery cases](../py/packages/embedded/tests/test_released_plaintext_upgrade.py)
 
 Keyring mounts for embedded databases and managed QuePaxa table directories require

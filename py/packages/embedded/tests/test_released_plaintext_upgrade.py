@@ -499,3 +499,101 @@ def test_released_directory_restart_during_staging(require_native, tmp_path, mon
     ) as reader:
         assert_rows(reader)
     assert_protected(destination)
+
+
+@pytest.mark.parametrize("source", ["directory", "source.afb"], ids=["directory", "lite-v7-export"])
+def test_released_cli_backup_during_partial_rotation(tmp_path, monkeypatch, source):
+    """Recover a released store from the first backup made between table rewraps."""
+    binary = os.environ.get("ANTFLY_BIN")
+    if not binary:
+        pytest.skip("set ANTFLY_BIN to the packaged CLI")
+    monkeypatch.setenv("ANTFLY_BACKUP_WRITE_CIPHER", "aes256-gcm")
+
+    def cli(*args, failure=None):
+        result = subprocess.run([binary, *args], capture_output=True, timeout=60)
+        if failure is not None:
+            assert result.returncode > 0 and failure in result.stderr, result.stderr
+        else:
+            assert result.returncode == 0, result.stderr
+        return result.stdout
+
+    def primaries(root, owner, root_ring, relational_ring):
+        identities = set()
+        for table_id in (None, 2, 3):
+            path = root if table_id is None else root / "embedded" / "tables" / str(table_id)
+            args = [] if table_id is None else ["--table-id", str(table_id)]
+            ring = relational_ring if table_id == 3 else root_ring
+            report = json.loads(cli("storage", "verify-directory-key", path / "directory.key", owner, ring, *args))
+            assert report["wrapping_key_id"] == json.loads(ring.read_text())["active"]
+            identities.add(report["store_id"])
+        assert len(identities) == 3
+        return identities
+
+    assert hashlib.sha256(FIXTURE.read_bytes()).hexdigest() == FIXTURE_SHA256
+    legacy = tmp_path / "legacy"
+    with zipfile.ZipFile(FIXTURE) as fixture:
+        fixture.extractall(legacy)
+    transfer = write_ring(tmp_path / "transfer.json")
+    migration = tmp_path / "migration.afe"
+    if source == "directory":
+        cli("storage", "export-encrypted-directory", legacy / source, migration, transfer)
+    else:
+        cli("backup", "encrypt", "--input", legacy / source, "--out", migration, "--keyring", transfer)
+    assert_protected(migration)
+    old = write_ring(tmp_path / "old.json")
+    new = write_ring(tmp_path / "new.json")
+    config = json.loads(new.read_text())
+    config["active"] = config["keys"][0]["id"] = "next"
+    new.write_text(json.dumps(config))
+    both = write_ring(tmp_path / "both.json")
+    config["keys"].extend(json.loads(old.read_text())["keys"])
+    both.write_text(json.dumps(config))
+    live = tmp_path / "live"
+    cli("storage", "restore-encrypted-directory", migration, live, transfer, "cutover", old)
+    shutil.rmtree(legacy)
+    migration.unlink()
+    transfer.unlink()
+
+    # Rotate the root and document store. The last table in the released
+    # catalog still needs the old key, even after the new root authenticates.
+    cli("storage", "rewrap-directory-primary", live, "cutover", old, new)
+    cli("storage", "rewrap-directory-primary", live / "embedded/tables/2", "cutover", old, new, "--table-id", "2")
+    before = primaries(live, "cutover", new, old)
+    backup = tmp_path / "mid-rotation.afe"
+    archive_ring = write_ring(tmp_path / "archive.json")
+    export = ["storage", "export-encrypted-directory", live, backup, archive_ring, "--source-keyring", "cutover"]
+    cli(*export, old, failure=b"DirectoryExportOpenFailed")
+    assert not backup.exists()
+    cli(*export, new, failure=b"DirectoryExportFailed")
+    assert not backup.exists()
+    cli(*export, both)
+    assert_protected(backup)
+    assert_protected(live)
+    assert primaries(live, "cutover", new, old) == before
+    shutil.rmtree(live)
+    for ring in (old, new, both):
+        ring.unlink()
+
+    restored = tmp_path / "restored"
+    recovery = write_ring(tmp_path / "recovery.json")
+    cli("storage", "restore-encrypted-directory", backup, restored, archive_ring, "recovery", recovery)
+    backup.unlink()
+    archive_ring.unlink()
+    assert primaries(restored, "recovery", recovery, recovery).isdisjoint(before)
+    assert_protected(restored)
+    # Keep the packaged CLI drill runnable without an embedded SDK. A
+    # configured SDK must also recover all three released records directly.
+    try:
+        af.validate_abi()
+    except af.LibraryNotFoundError:
+        if os.environ.get("ANTFLY_LIBRARY") or os.environ.get("ANTFLY_LITE_REQUIRE_LIBRARY") == "1":
+            raise
+        return
+    with af.open(
+        restored,
+        storage=af.Storage.DIRECTORY,
+        mode=af.OpenMode.READONLY,
+        directory_owner="recovery",
+        directory_keyring=recovery,
+    ) as reader:
+        assert_rows(reader)
