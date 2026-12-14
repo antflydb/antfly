@@ -175,8 +175,10 @@ pub const Record = struct {
 pub const Migration = struct {
     stage: [16]u8,
     source_sha256: [32]u8,
-    file_sha256: [32]u8,
+    /// Null while the encrypted candidate still needs a source comparison.
+    file_sha256: ?[32]u8,
     rows: u64,
+    resumed_rows: u64 = 0,
 };
 
 pub const Reservation = struct {

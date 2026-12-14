@@ -4963,26 +4963,37 @@ Count both key versions as required until the file checks succeed and
 the normal retirement inventory accounts for the published table.
 
 Repeat the original migration call with the same name, schema and trusted
-source digest to publish. If the reservation exists, the engine verifies
-the entire encrypted file and opens both envelopes at the staged or
-installed location. Recovery can finish after the original media have
-been unmounted. Check the policy and file ID first after an uncertain
-commit because publication may already have succeeded. Before the
-checkpoint commits, an interrupted copy must restart from the source.
-A process crash during that copy may leave private staging directories.
+source digest. Check the policy and file ID first after an uncertain commit
+because publication may already have succeeded.
+
+* In `copying`, keep the unchanged original available. The catalog reports
+  zero verified rows and a null file digest. The encrypted candidate saves
+  its last row key, count, source digest and file identity every 256 rows
+  and on the last page. Recovery compares any rows committed beyond that
+  cursor before appending more. The receipt reports `resumed_rows` from the
+  saved cursor. Verification reopens the candidate and checks all rows
+  from the beginning. A portable export must be imported into encrypted
+  scratch storage again on retry.
+* In `verified`, the engine checks the entire encrypted file digest and
+  opens both envelopes at the staged or installed location. The original
+  media may be unmounted.
+
+A crash can leave private staging directories outside the catalog if it
+occurs before registration or during portable export import.
 Preserve the plaintext source and its backups under the original access
 and retention controls until cutover is verified. A clustered rolling
 conversion requires separate orchestration.
 
-Stripped Debug library `f6c0c7ced561` passed all 28 protected-table
+Stripped Debug library `5c6cab7b7cbd` passed all 29 protected-table
 and patch cases. The [recovery tests](../py/packages/embedded/tests/test_protected_tables.py)
 closed the database, took the source offline and exercised both sides of
 the installation rename by moving the verified file before reopen in one
 case. They rejected a missing field key, a changed file, swapped candidates,
 a different digest, changed field paths and changed decrypt or index grants.
-Two independent reservations published in reverse order. The tests cover
-recovery from these disk states. Power loss during sync and partial copies
-before verification remain unqualified.
+Two independent reservations published in reverse order. A separate process was
+killed during a 4,096-document copy. Recovery reused the same file ID
+and a nonzero cursor, then verified redaction and decryption on both
+sides of the cursor. Power loss during sync remains unqualified.
 
 #### Rotating a named table’s wrapping keys
 

@@ -327,7 +327,8 @@ fn pendingMigrations(root: *h.Handle, secret: []const u8, out: *Buffer) !void {
         table_id: u64,
         rows: u64,
         source_sha256: []const u8,
-        file_sha256: []const u8,
+        file_sha256: ?[]const u8,
+        state: enum { copying, verified },
         file_id: []const u8,
 
         fn less(_: void, x: @This(), y: @This()) bool {
@@ -349,7 +350,8 @@ fn pendingMigrations(root: *h.Handle, secret: []const u8, out: *Buffer) !void {
             .table_id = entry.value.protection.policy.table_id,
             .rows = job.rows,
             .source_sha256 = try std.fmt.allocPrint(a, "{x}", .{&job.source_sha256}),
-            .file_sha256 = try std.fmt.allocPrint(a, "{x}", .{&job.file_sha256}),
+            .file_sha256 = if (job.file_sha256) |digest| try std.fmt.allocPrint(a, "{x}", .{&digest}) else null,
+            .state = if (job.file_sha256 == null) .copying else .verified,
             .file_id = try std.fmt.allocPrint(a, "{x}", .{&entry.value.reservation.file_id}),
         });
     }
@@ -378,7 +380,7 @@ fn migratePlaintext(root: *h.Handle, name: []const u8, secret: []const u8, schem
     var digest: [32]u8 = undefined;
     _ = std.fmt.hexToBytes(&digest, sha256) catch return error.InvalidArgument;
     const result = try catalog.migratePlaintext(root, name, secret, schema, source, digest, stage_only);
-    out.* = try api.stringifyJson(.{ .rows = result.rows, .source_sha256 = std.fmt.bytesToHex(result.source_sha256, .lower)[0..], .file_id = std.fmt.bytesToHex(result.enrollment.file_id, .lower)[0..] });
+    out.* = try api.stringifyJson(.{ .rows = result.rows, .resumed_rows = result.resumed_rows, .source_sha256 = std.fmt.bytesToHex(result.source_sha256, .lower)[0..], .file_id = std.fmt.bytesToHex(result.enrollment.file_id, .lower)[0..] });
 }
 
 pub fn antfly_db_protected_rekey_field(ptr: ?*anyopaque, name: Slice, operator_secret: Slice, request: Slice, out_ptr: ?*Buffer) callconv(.c) Code {

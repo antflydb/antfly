@@ -368,6 +368,39 @@ pub fn create(handle: *h.Handle, name: []const u8, schema: []const u8, if_not_ex
     } else try persist(handle);
 }
 
+const MigrationCopy = struct {
+    handle: *h.Handle,
+    reservation: catalog.Reservation,
+    source_sha256: [32]u8,
+
+    fn reserve(raw: *anyopaque, stage: [16]u8) !void {
+        const self: *@This() = @ptrCast(@alignCast(raw));
+        var entry = self.reservation;
+        entry.migration = .{ .stage = stage, .source_sha256 = self.source_sha256, .file_sha256 = null, .rows = 0 };
+        entry.reservation.tag = try entry.migrationTag(self.handle.alloc, self.handle.protected_authority.?.secret);
+        try reserveProtected(self.handle, entry);
+    }
+
+    fn discard(raw: *anyopaque) !void {
+        const self: *@This() = @ptrCast(@alignCast(raw));
+        const handle = self.handle;
+        const pending = handle.pending_enrollments.fetchRemove(self.reservation.protection.policy.table).?;
+        errdefer handle.pending_enrollments.putAssumeCapacity(pending.key, pending.value);
+        try persist(handle);
+        pending.value.deinit();
+    }
+
+    fn complete(self: *@This(), job: catalog.Migration) !void {
+        const handle = self.handle;
+        const entry = &handle.pending_enrollments.getPtr(self.reservation.protection.policy.table).?.value;
+        const before = entry.*;
+        errdefer entry.* = before;
+        entry.migration = job;
+        entry.reservation.tag = try entry.migrationTag(handle.alloc, handle.protected_authority.?.secret);
+        try persist(handle);
+    }
+};
+
 pub fn migratePlaintext(handle: *h.Handle, name: []const u8, secret: []const u8, schema: []const u8, source: []const u8, digest: [32]u8, stage_only: bool) !@import("../storage/lite/protected_documents.zig").Table.MigrationReceipt {
     const values = @import("../storage/lite/protected_documents.zig");
     const authority = handle.protected_authority orelse return error.Forbidden;
@@ -392,28 +425,35 @@ pub fn migratePlaintext(handle: *h.Handle, name: []const u8, secret: []const u8,
     if (pending) |entry| {
         const job = entry.value.migration orelse return error.TableAlreadyExists;
         if (!entry.value.matches(desc) or !std.mem.eql(u8, &job.source_sha256, &digest)) return error.SourceFileChanged;
-    } else {
-        var reservation = try protected.reserve(handle, desc);
-        var cfg = try authority.config(desc);
-        cfg.enrollment = .{ .reserved = reservation.reservation };
-        try protected.ensureTableDirectory(io, base, path);
-        const candidate = try values.Table.preparePlaintext(handle.alloc, io, source, path, digest, cfg, desc.relational_schema);
-        var retained = false;
-        defer if (retained) candidate.retain() else candidate.deinit();
-        reservation.migration = try candidate.checkpoint();
-        reservation.reservation.tag = try reservation.migrationTag(a, secret);
-        reserveProtected(handle, reservation) catch |err| {
-            retained = err == error.SqlMutationOutcomeUnknown;
-            return err;
+    }
+    if (pending == null or pending.?.value.migration.?.file_sha256 == null) {
+        var copy: MigrationCopy = .{
+            .handle = handle,
+            .reservation = if (pending) |entry| entry.value else try protected.reserve(handle, desc),
+            .source_sha256 = digest,
         };
-        retained = true;
+        var session: values.Table.CopySession = .{ .context = &copy, .reserve = MigrationCopy.reserve, .discard = MigrationCopy.discard };
+        const cfg = if (pending) |entry| blk: {
+            const confirmed = try protected.authenticateMigration(handle, a, entry.value);
+            session.resume_stage = entry.value.migration.?.stage;
+            break :blk try authority.config(confirmed);
+        } else blk: {
+            var initial = try authority.config(desc);
+            initial.enrollment = .{ .reserved = copy.reservation.reservation };
+            try protected.ensureTableDirectory(io, base, path);
+            break :blk initial;
+        };
+        const candidate = try values.Table.preparePlaintext(handle.alloc, io, source, path, digest, cfg, desc.relational_schema, &session);
+        defer candidate.retain();
+        try copy.complete(try candidate.checkpoint());
         if (stage_only) return candidate.receipt;
     }
 
     const entry = handle.pending_enrollments.get(name).?.value;
     const job = entry.migration.?;
+    if (job.file_sha256 == null) return error.InvalidEmbeddedTableCatalog;
     const verified = try protected.verifyMigration(handle, a, entry);
-    const result: values.Table.MigrationReceipt = .{ .enrollment = verified.receipt, .rows = job.rows, .source_sha256 = job.source_sha256 };
+    const result: values.Table.MigrationReceipt = .{ .enrollment = verified.receipt, .rows = job.rows, .source_sha256 = job.source_sha256, .resumed_rows = job.resumed_rows };
     if (stage_only) return result;
     // A failed catalog commit can leave the exact verified file at either
     // location. Never replace another installation or open a writer until

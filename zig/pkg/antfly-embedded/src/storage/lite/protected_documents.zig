@@ -795,6 +795,16 @@ const StagedFile = struct {
         return .{ .allocator = a, .io = io, .dir = dir, .token = random, .path = try std.fs.path.join(a, &.{ dir, "table.aflite" }) };
     }
 
+    fn reopenStage(a: A, io: std.Io, parent: []const u8, token: [16]u8) !StagedFile {
+        const dir = try std.fmt.allocPrint(a, "{s}/.antfly-protected-{x}", .{ parent, &token });
+        errdefer a.free(dir);
+        if ((try std.Io.Dir.cwd().statFile(io, dir, .{ .follow_symlinks = false })).kind != .directory) return error.SourceFileChanged;
+        const path = try std.fs.path.join(a, &.{ dir, "table.aflite" });
+        errdefer a.free(path);
+        if ((try std.Io.Dir.cwd().statFile(io, path, .{ .follow_symlinks = false })).kind != .file) return error.SourceFileChanged;
+        return .{ .allocator = a, .io = io, .dir = dir, .path = path, .token = token };
+    }
+
     fn deinit(self: StagedFile) void {
         std.Io.Dir.cwd().deleteTree(self.io, self.dir) catch {};
         self.release();
@@ -821,13 +831,22 @@ pub const Table = opaque {
         enrollment: EnrollmentReceipt,
         source_sha256: [32]u8,
         rows: u64,
+        resumed_rows: u64 = 0,
+    };
+
+    pub const CopySession = struct {
+        context: *anyopaque,
+        reserve: *const fn (*anyopaque, [16]u8) anyerror!void,
+        discard: *const fn (*anyopaque) anyerror!void,
+        resume_stage: ?[16]u8 = null,
+        retained: bool = false,
     };
 
     /// Convert a detached, immutable single-table Lite image. The operator
     /// supplies its trusted SHA-256 and a reservation for a new file. Nothing
     /// is installed until the closed candidate passes a full read-only scan.
     pub fn migratePlaintext(a: A, io: std.Io, source_path: []const u8, destination: []const u8, expected_sha256: [32]u8, config: Config, schema: ?[]const u8) !MigrationReceipt {
-        const candidate = try preparePlaintext(a, io, source_path, destination, expected_sha256, config, schema);
+        const candidate = try preparePlaintext(a, io, source_path, destination, expected_sha256, config, schema, null);
         defer candidate.deinit();
         try std.Io.Dir.cwd().renamePreserve(candidate.stage.path, .cwd(), destination, io);
         try fs.syncDirPortable(io, std.fs.path.dirname(destination) orelse ".");
@@ -853,7 +872,7 @@ pub const Table = opaque {
             const digest = try migrationDigest(io, self.stage.path);
             try fs.syncDirPortable(io, self.stage.dir);
             try fs.syncDirPortable(io, std.fs.path.dirname(self.stage.dir) orelse ".");
-            return .{ .stage = self.stage.token, .source_sha256 = self.receipt.source_sha256, .file_sha256 = digest, .rows = self.receipt.rows };
+            return .{ .stage = self.stage.token, .source_sha256 = self.receipt.source_sha256, .file_sha256 = digest, .rows = self.receipt.rows, .resumed_rows = self.receipt.resumed_rows };
         }
     };
 
@@ -867,9 +886,12 @@ pub const Table = opaque {
         return hash.finalResult();
     }
 
-    pub fn preparePlaintext(a: A, io: std.Io, source_path: []const u8, destination: []const u8, expected_sha256: [32]u8, config: Config, schema: ?[]const u8) !Candidate {
-        if (config.replica != null or config.enrollment != .reserved or config.enrolled_file_id != null)
-            return error.InvalidProtectedFieldPolicy;
+    pub fn preparePlaintext(a: A, io: std.Io, source_path: []const u8, destination: []const u8, expected_sha256: [32]u8, config: Config, schema: ?[]const u8, session: ?*CopySession) !Candidate {
+        const resuming = session != null and session.?.resume_stage != null;
+        if (config.replica != null or (if (resuming)
+            config.enrollment != .confirmed or config.enrolled_file_id == null
+        else
+            config.enrollment != .reserved or config.enrolled_file_id != null)) return error.InvalidProtectedFieldPolicy;
         // Older released Lite file layouts require the matching writer's
         // portable export. Import into a disposable encrypted root and scan
         // only primary values. Never publish or serve its derived indexes.
@@ -891,7 +913,7 @@ pub const Table = opaque {
             if (source.backend.native_docstore.?.file.page_cipher == null) return error.InvalidProtectedFieldPolicy;
             try source.db.importPortableFileIntoUnpublishedEmpty(a, io, file, stat.size, db.embeddedRootIdentity());
             try source.db.sync(true);
-            return migrateSource(a, io, &source, file, stat, destination, expected_sha256, config, schema);
+            return migrateSource(a, io, &source, file, stat, destination, expected_sha256, config, schema, session);
         }
         var source = try db.Connection.open(a, source_path, .query_readonly);
         defer source.close();
@@ -900,10 +922,10 @@ pub const Table = opaque {
         const file = native.file.file;
         const stat = try file.stat(io);
         try verifySource(io, file, stat, expected_sha256);
-        return migrateSource(a, io, &source, file, stat, destination, expected_sha256, config, schema);
+        return migrateSource(a, io, &source, file, stat, destination, expected_sha256, config, schema, session);
     }
 
-    fn migrateSource(a: A, io: std.Io, source: *db.Connection, file: std.Io.File, stat: std.Io.File.Stat, destination: []const u8, expected_sha256: [32]u8, config: Config, schema: ?[]const u8) !Candidate {
+    fn migrateSource(a: A, io: std.Io, source: *db.Connection, file: std.Io.File, stat: std.Io.File.Stat, destination: []const u8, expected_sha256: [32]u8, config: Config, schema: ?[]const u8, session: ?*CopySession) !Candidate {
         // A root with named tables cannot be flattened into one policy.
         {
             var txn = try source.db.core.store.beginReadTxn();
@@ -932,17 +954,42 @@ pub const Table = opaque {
                 return error.InvalidProtectedFieldPolicy;
         }
         const parent = std.fs.path.dirname(destination) orelse ".";
-        const stage = try StagedFile.init(a, io, parent);
-        errdefer stage.deinit();
+        const token = if (session) |copy| copy.resume_stage else null;
+        const stage = if (token) |id| try StagedFile.reopenStage(a, io, parent, id) else try StagedFile.init(a, io, parent);
+        var uncertain = false;
+        errdefer {
+            if (token != null or (session != null and session.?.retained)) {
+                // A synchronous error during a new import can roll back the
+                // reservation. Never delete after an uncertain catalog write.
+                if (token == null and !uncertain) {
+                    const copy = session.?;
+                    if (copy.discard(copy.context)) |_| stage.deinit() else |_| stage.release();
+                } else stage.release();
+            } else stage.deinit();
+        }
         const receipt: MigrationReceipt = blk: {
-            const writer = try createWithSchema(a, io, stage.path, config, schema);
+            const writer = if (token != null)
+                try openWithSchema(a, io, stage.path, config, false, schema)
+            else
+                try createWithSchema(a, io, stage.path, config, schema);
             defer writer.close();
             const installed = try writer.signedEnrollment(config.signing_secret);
-            try config.enrollment.reserved.confirm(installed);
-            const rows = try migrateRows(source, writer.state(), false);
+            if (config.enrollment == .reserved) try config.enrollment.reserved.confirm(installed);
+            if (session) |copy| if (token == null) {
+                try fs.syncDirPortable(io, stage.dir);
+                try fs.syncDirPortable(io, parent);
+                copy.reserve(copy.context, stage.token) catch |err| {
+                    uncertain = err == error.SqlMutationOutcomeUnknown;
+                    copy.retained = uncertain;
+                    return err;
+                };
+                copy.retained = true;
+            };
+            var resumed: u64 = 0;
+            const rows = try migrateRows(source, writer.state(), false, if (session != null) expected_sha256 else null, &resumed);
             if (schema == null) try migrateDocumentFloor(source, writer.state(), false);
             try writer.state().connection.db.sync(true);
-            break :blk .{ .enrollment = installed, .source_sha256 = expected_sha256, .rows = rows };
+            break :blk .{ .enrollment = installed, .source_sha256 = expected_sha256, .rows = rows, .resumed_rows = resumed };
         };
         {
             var confirmed = config;
@@ -951,7 +998,7 @@ pub const Table = opaque {
             const reader = try openWithSchema(a, io, stage.path, confirmed, true, schema);
             defer reader.close();
             _ = try reader.confirmEnrollment(config.signing_secret);
-            if (try migrateRows(source, reader.state(), true) != receipt.rows) return error.SourceFileChanged;
+            if (try migrateRows(source, reader.state(), true, null, null) != receipt.rows) return error.SourceFileChanged;
             if (schema == null) try migrateDocumentFloor(source, reader.state(), true);
         }
         try verifySource(io, file, stat, expected_sha256);
@@ -991,35 +1038,65 @@ pub const Table = opaque {
         try txn.commit();
     }
 
-    fn migrateRows(source: *db.Connection, target: *State, verify: bool) !u64 {
+    const copy_cursor_key = "\x00antfly/protected-table/plaintext-copy/v1";
+
+    fn migrateRows(source: *db.Connection, target: *State, verify: bool, digest: ?[32]u8, resumed: ?*u64) !u64 {
         const a = target.alloc;
+        const store = target.connection.backend.native_docstore.?;
         var pending: RekeyBatch = .{ .alloc = a, .target = target };
         defer pending.deinit();
-        var cursor: [1024]u8 = undefined;
+        // The cursor is encrypted with the candidate. Its identity binds the
+        // source cut and physical recipient, even across a replica rollback.
+        var cursor: [56 + 1024]u8 = undefined;
         var after: []const u8 = "";
         var rows: u64 = 0;
+        if (digest) |pin| {
+            cursor[0..32].* = pin;
+            cursor[32..48].* = target.config.enrolled_file_id.?;
+            if (try store.getCatalogRecordAlloc(a, copy_cursor_key)) |saved| {
+                defer a.free(saved);
+                if (saved.len <= 56 or saved.len > cursor.len or !std.mem.eql(u8, saved[0..48], cursor[0..48])) return error.SourceFileChanged;
+                rows = std.mem.readInt(u64, saved[48..56], .little);
+                if (rows == 0) return error.CorruptInput;
+                @memcpy(cursor[56..saved.len], saved[56..]);
+                after = cursor[56..saved.len];
+                try checkRow(after);
+                resumed.?.* = rows;
+            }
+        }
+        // A crash may leave a committed prefix beyond the durable cursor.
+        // Verify that prefix exactly before appending any missing rows.
+        var reconcile = digest != null;
         while (true) {
             const options: db_types.ScanOptions = .{ .resume_from_key = after.len != 0, .limit = 256 };
             var page = try source.db.scan(a, after, "", options);
             defer page.deinit(a);
-            if (verify) {
+            var existing: usize = 0;
+            if (verify or reconcile) {
                 var copied = try target.connection.db.scan(a, after, "", options);
                 defer copied.deinit(a);
-                if (page.hashes.len != copied.hashes.len) return error.SourceFileChanged;
-                for (page.hashes, copied.hashes) |want, got| {
+                existing = copied.hashes.len;
+                if (existing > page.hashes.len or (verify and existing != page.hashes.len)) return error.SourceFileChanged;
+                for (page.hashes[0..existing], copied.hashes) |want, got| {
                     if (!std.mem.eql(u8, want.id, got.id)) return error.SourceFileChanged;
                 }
+                if (existing < page.hashes.len) reconcile = false;
             }
             if (page.hashes.len == 0) break;
-            for (page.hashes) |entry| {
+            for (page.hashes, 0..) |entry, i| {
                 try checkRow(entry.id);
                 if (std.mem.order(u8, after, entry.id) != .lt) return error.SourceFileChanged;
-                try migrateRow(source, &pending, entry.id, verify);
-                @memcpy(cursor[0..entry.id.len], entry.id);
-                after = cursor[0..entry.id.len];
-                rows += 1;
+                try migrateRow(source, &pending, entry.id, i < existing);
+                @memcpy(cursor[56..][0..entry.id.len], entry.id);
+                after = cursor[56..][0..entry.id.len];
+                rows = try std.math.add(u64, rows, 1);
             }
             try pending.flush();
+            if (digest != null) {
+                std.mem.writeInt(u64, cursor[48..56], rows, .little);
+                try store.putCatalogRecord(copy_cursor_key, cursor[0 .. 56 + after.len]);
+                try target.connection.db.sync(true);
+            }
         }
         return rows;
     }

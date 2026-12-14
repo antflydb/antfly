@@ -227,6 +227,102 @@ def test_pending_migration_inventory_survives_independent_publication(require_na
         assert db.pending_plaintext_migrations(operator_secret=secret) == []
 
 
+def test_resume_interrupted_field_copy(require_native, tmp_path):
+    source = tmp_path / "input.aflite"
+    path = tmp_path / "main"
+    secret, options, schema = _migration_config(tmp_path)
+    total = 4096
+
+    def row(i):
+        return {"count": i, "notes": f"private-{i}-" + "x" * 1024}
+
+    with af.create(source, storage=af.Storage.LITE) as writer:
+        for start in range(0, total, 256):
+            writer.batch_json({"inserts": {f"visit-{i:05}": row(i) for i in range(start, start + 256)}})
+    digest = hashlib.sha256(source.read_bytes()).hexdigest()
+    child = subprocess.Popen(
+        [
+            sys.executable,
+            "-c",
+            """
+import json, sys
+import antfly_embedded as af
+path, source, digest, options, schema, key = json.load(sys.stdin)
+secret = bytes.fromhex(key)
+with af.open(path, storage=af.Storage.DIRECTORY) as db:
+    db.configure_protected_tables(options, signing_secret=secret)
+    db.migrate_plaintext_table("reports", schema, source=source, source_sha256=digest,
+                               operator_secret=secret, stage_only=True)
+""",
+        ],
+        stdin=subprocess.PIPE,
+        env={
+            **os.environ,
+            "PYTHONPATH": str(Path(af.__file__).resolve().parent.parent)
+            + os.pathsep
+            + os.environ.get("PYTHONPATH", ""),
+        },
+    )
+    try:
+        child.stdin.write(json.dumps([str(path), str(source), digest, options, schema, secret.hex()]).encode())
+        child.stdin.close()
+        tables = path / "embedded" / "tables"
+        deadline = time.monotonic() + 60
+        initial = None
+        while time.monotonic() < deadline and child.poll() is None:
+            candidate = next(tables.glob(".antfly-protected-*/table.aflite"), None)
+            if candidate:
+                size = candidate.stat().st_size
+                if initial is None:
+                    initial = size
+                if size >= initial + 2 * 1024 * 1024:
+                    break
+            time.sleep(0.005)
+        else:
+            pytest.fail(f"copy did not reach interruption point (exit={child.poll()})")
+    finally:
+        child.kill()
+        child.wait(timeout=10)
+
+    request = dict(source=str(source), source_sha256=digest, operator_secret=secret)
+    with af.open(path, storage=af.Storage.DIRECTORY) as db:
+        db.configure_protected_tables(options, signing_secret=secret)
+        (job,) = db.pending_plaintext_migrations(operator_secret=secret)
+        assert job["state"] == "copying"
+        assert job["file_sha256"] is None
+        assert job["rows"] == 0
+        pending = db.protected_table("reports")
+        assert pending.key_dependencies(operator_secret=secret)["file_id"] == job["file_id"]
+        assert "reports" not in db.list_tables()
+        with pytest.raises(af.errors.AntflyError):
+            db.migrate_plaintext_table("reports", schema, **dict(request, source_sha256="0" * 64))
+        offline = source.rename(tmp_path / "offline.aflite")
+        with pytest.raises(af.errors.AntflyError):
+            db.migrate_plaintext_table("reports", schema, **request)
+        with af.create(source, storage=af.Storage.LITE) as other:
+            other.batch_json({"inserts": {"different": row(0)}})
+        with pytest.raises(af.errors.AntflyError):
+            db.migrate_plaintext_table("reports", schema, **request)
+        offline.replace(source)
+        receipt = db.migrate_plaintext_table("reports", schema, stage_only=True, **request)
+        assert receipt["file_id"] == job["file_id"]
+        assert receipt["rows"] == total
+        assert 0 < receipt["resumed_rows"] < total
+        assert receipt["resumed_rows"] % 256 == 0
+        (verified,) = db.pending_plaintext_migrations(operator_secret=secret)
+        assert verified["state"] == "verified"
+        source.rename(offline)
+        assert db.migrate_plaintext_table("reports", schema, **request) == receipt
+        table = db.protected_table("reports")
+        policy = table.policy()["policy"]
+        read = _proof(secret, policy, ["reader"], "read", relational=False)
+        decrypt = _proof(secret, policy, ["reader", "decryptor"], "read", relational=False)
+        for i in (0, receipt["resumed_rows"] - 1, receipt["resumed_rows"], total - 1):
+            key = f"visit-{i:05}"
+            assert table.get(read, key) == ({"count": i}, None)
+            assert table.get(decrypt, key, decrypt=True) == (row(i), None)
+
+
 def test_released_plaintext_field_migration(require_native, tmp_path):
     # Unmodified v0.3.10 arm64 CLI (158465942293) wrote a v7 Lite file
     # using lite init and lite batch, then ran lite export on the closed file.

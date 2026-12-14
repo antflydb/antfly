@@ -346,9 +346,8 @@ pub const VerifiedMigration = struct {
 
 /// Only use paths derived from the authenticated identity. The catalog
 /// contains no caller-supplied source or destination path.
-pub fn verifyMigration(handle: *h.Handle, a: A, entry: catalog.Reservation) !VerifiedMigration {
+pub fn authenticateMigration(handle: *h.Handle, a: A, entry: catalog.Reservation) !catalog.Protection {
     const authority = handle.protected_authority orelse return error.Forbidden;
-    const job = entry.migration orelse return error.InvalidEmbeddedTableCatalog;
     const expected = try entry.migrationTag(a, authority.secret);
     if (!std.crypto.timing_safe.eql([32]u8, expected, entry.reservation.tag)) return error.Forbidden;
     var confirmed = entry.protection;
@@ -356,6 +355,14 @@ pub fn verifyMigration(handle: *h.Handle, a: A, entry: catalog.Reservation) !Ver
     try entry.reservation.confirm(receipt);
     confirmed.enrolled_file_id = receipt.file_id;
     confirmed.enrollment_tag = receipt.tag;
+    return confirmed;
+}
+
+pub fn verifyMigration(handle: *h.Handle, a: A, entry: catalog.Reservation) !VerifiedMigration {
+    const authority = handle.protected_authority orelse return error.Forbidden;
+    const confirmed = try authenticateMigration(handle, a, entry);
+    const job = entry.migration.?;
+    const receipt: values.EnrollmentReceipt = .{ .file_id = confirmed.enrolled_file_id.?, .tag = confirmed.enrollment_tag.? };
     const cfg = try authority.config(confirmed);
     const io = authority.io.io();
     const final = try pathAlloc(a, handle.embedded_path orelse return error.InvalidArgument, .{ .id = confirmed.policy.table_id, .name = confirmed.policy.table, .protection = confirmed });
@@ -369,8 +376,10 @@ pub fn verifyMigration(handle: *h.Handle, a: A, entry: catalog.Reservation) !Ver
     };
     if (!installed and (try std.Io.Dir.cwd().statFile(io, dir, .{ .follow_symlinks = false })).kind != .directory) return error.SourceFileChanged;
     const path = if (installed) final else try std.fs.path.join(a, &.{ dir, "table.aflite" });
-    const digest = try values.Table.migrationDigest(io, path);
-    if (!std.mem.eql(u8, &job.file_sha256, &digest)) return error.SourceFileChanged;
+    if (job.file_sha256) |expected| {
+        const digest = try values.Table.migrationDigest(io, path);
+        if (!std.mem.eql(u8, &expected, &digest)) return error.SourceFileChanged;
+    } else if (installed) return error.SourceFileChanged;
     const owner = try openRecordedFile(handle.alloc, io, path, cfg, confirmed.relational_schema);
     defer owner.close();
     switch (owner) {

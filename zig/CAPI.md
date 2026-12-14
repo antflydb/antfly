@@ -717,7 +717,9 @@ plaintext Lite image or portable `.afb` export into a new protected table
 on a writable directory root. Supply the operator secret, the protected
 create schema, source path and trusted hexadecimal SHA-256 digest of
 the file (64 characters).
-The response contains `rows`, `source_sha256` and `file_id`. Free it with
+The response contains `rows`, `resumed_rows`, `source_sha256` and `file_id`.
+The resumed count gives the number of rows in the encrypted checkpoint
+used by the successful copy attempt. A fresh copy returns zero. Free it with
 `antfly_buffer_free`. The operation holds the exclusive root guard.
 If the result is uncertain, reopen the root and check the table policy
 and key dependencies before retrying. The original file remains intact.
@@ -731,9 +733,11 @@ must be nonempty but the source file may be offline.
 
 `antfly_db_protected_pending_migrations` takes the operator secret and
 an output buffer. It returns a JSON array of authenticated catalog
-reservations ordered by table ID. Each item contains `table`, `table_id`,
-`rows`, `source_sha256`, `file_sha256` and `file_id`. Discovery works
-without opening the candidates. For each name use
+reservations ordered by table ID. Each item contains `state`, `table`, `table_id`,
+`rows`, `source_sha256`, `file_sha256` and `file_id`. While `state` is `copying`,
+`rows` is zero and `file_sha256` is null. Repeat the call with the original
+source available to resume. Only `verified` candidates support publication
+with the source offline. Discovery works without opening the candidates. For each name use
 `antfly_db_protected_inventory_files` and
 `antfly_db_protected_key_dependencies` to check the pending copy and
 its providers. Treat a failed check as an unresolved key dependency.

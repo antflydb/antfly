@@ -404,8 +404,9 @@ class Database:
         The source is retained. The returned receipt identifies the installed
         file, verified row count and source digest. With stage_only=True
         the catalog reserves the name without serving it. Repeat with the
-        same schema and digest to publish after an interruption. A staged
-        import can finish even when the original source has been unmounted.
+        same schema and digest after an interruption. A copying job requires
+        the unchanged source. A verified job can publish with it unmounted.
+        The receipt includes resumed_rows from the last saved copy cursor.
         """
         if not isinstance(operator_secret, bytes):
             raise TypeError("operator_secret must be bytes")
