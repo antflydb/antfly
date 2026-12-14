@@ -3065,6 +3065,76 @@ test "enrolled HBC posting segments cold-load the directory and authenticate bor
     try std.testing.expectError(error.AuthenticationFailed, verified.getBase(7));
 }
 
+test "enrolled HBC posting suffix compaction protects retired leases and binds identical deltas to their generation" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root);
+    var native = try lsm_backend.NativeStorage.init(a, .threaded);
+    defer native.deinit();
+    const storage = native.storage();
+    var parent = lsm_backend.WalProtection.initForDirectory(io, &@splat(39), @splat(107));
+    defer parent.deinit();
+    const scope = DirectoryScope.init(&parent, "profiles");
+    const marker = "private-retained-posting";
+    var writer = posting_segment.Writer.init(a);
+    defer writer.deinit();
+    try writer.appendBaseAt(7, 1, marker);
+    const bytes = try writer.build();
+    defer a.free(bytes);
+    const retired_path = try checkpointSegmentPathAlloc(a, root, 2);
+    defer a.free(retired_path);
+    const live_path = try checkpointSegmentPathAlloc(a, root, 4);
+    defer a.free(live_path);
+    const retired_wire = retired: {
+        var store = try Store.openScoped(a, storage, root, false, scope);
+        defer store.deinit();
+        try store.publishCheckpoint(1, 1, bytes);
+        for (2..4) |generation| {
+            const staged = try store.stageCheckpointSegment(generation, bytes);
+            try store.publishStagedDeltaPreservingWalTail(generation, 1, bytes, 0, staged);
+        }
+        var old = try Store.openScopedWithSegments(a, storage, root, true, true, scope);
+        defer old.deinit();
+        const staged = try store.stageCheckpointSegment(4, bytes);
+        var prepared = try store.prepareStagedReceiptPreservingWalTail(4, 1, 0, staged, .compact_deltas);
+        defer prepared.deinit();
+        var next = try prepared.openReadersReusing(old.segments);
+        defer next.deinit();
+        try std.testing.expectEqual(old.segments[0].shared, next.segments[0].shared);
+        try store.commitPrepared(&prepared);
+        prepared.reclaimObsoleteWithLeases(old.segments);
+
+        // A query pinned before publication can fault in a retired page for
+        // the first time after CURRENT changes. Its file stays encrypted.
+        try std.testing.expect(old.segments[1].shared.payload.paged.values[0].address.load(.acquire) == null);
+        var reader = try old.segments[1].verifiedReader(a);
+        defer reader.deinit();
+        try std.testing.expectEqualStrings(marker, (try reader.getBase(7)).?);
+        break :retired try storage.readFileAlloc(a, retired_path, 1024 * 1024);
+    };
+    defer a.free(retired_wire);
+    try std.testing.expect(std.mem.indexOf(u8, retired_wire, marker) == null);
+    try std.testing.expectError(error.FileNotFound, storage.fileSize(retired_path));
+    {
+        var cold = try Store.openScopedWithSegments(a, storage, root, true, true, scope);
+        defer cold.deinit();
+        try std.testing.expectEqual(2, cold.segments.len);
+        var reader = try cold.segments[1].verifiedReader(a);
+        defer reader.deinit();
+        try std.testing.expectEqualStrings(marker, (try reader.getBase(7)).?);
+    }
+    // Both deltas have the same admission checksum and plaintext. Only the
+    // generation binding distinguishes the retained copy from its successor.
+    const live_wire = try storage.readFileAlloc(a, live_path, 1024 * 1024);
+    defer a.free(live_wire);
+    try std.testing.expect(std.mem.indexOf(u8, live_wire, marker) == null);
+    try generation_publication.replaceColdImmutable(a, storage, live_path, retired_wire);
+    try std.testing.expectError(error.AuthenticationFailed, Store.openScopedWithSegments(a, storage, root, true, true, scope));
+}
+
 test "enrolled HBC posting WAL authenticates sealed extents, active snapshot cuts and checkpoint controls" {
     const a = std.testing.allocator;
     const io = std.testing.io;
