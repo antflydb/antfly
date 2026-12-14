@@ -566,6 +566,8 @@ pub fn add(b: *std.Build, sentencepiece_proto_source: std.Build.LazyPath) Result
     embedded_support_wasm_mod.addImport("antfly_decisions", wasm_decisions_mod);
     inference_wasm_inference_mod.addImport("antfly_decisions", wasm_decisions_mod);
     inference_wasm_inference_mod.addImport("antfly_extracting", wasm_extracting_mod);
+    // Live diarization keeps its speaker timeline in the chunker library.
+    inference_wasm_inference_mod.addImport("inference_chunker", wasm_chunker_mod);
     inference_wasm_inference_mod.addImport("antfly_runtime_abi", wasm_runtime_abi_mod);
     inference_wasm_inference_mod.addImport("build_options", inference_wasm_build_options_mod);
     inference_wasm_inference_mod.addImport("inference_audio", wasm_inference_audio_mod);

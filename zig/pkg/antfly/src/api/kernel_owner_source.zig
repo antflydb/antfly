@@ -180,8 +180,33 @@ fn exerciseStagedColdOwnerBatch() !void {
         observed_abandoned_close: bool = false,
         batch_acknowledged: bool = false,
         prior_reader: ?Source.Lease = null,
+        inspections: usize = 0,
         reader_fenced_publication: bool = false,
         failure: ?anyerror = null,
+
+        fn admitInspection(_: *anyopaque) bool {
+            return true;
+        }
+
+        // Pause a real scoped query after owner admission. Model one recovery
+        // turn per observed refusal without depending on wall time or slow I/O.
+        fn inspectWhilePinned(ptr: *anyopaque) anyerror!void {
+            const f: *@This() = @ptrCast(@alignCast(ptr));
+            if (f.inspections != 0) return;
+            const source = f.source.pairedWriteSource();
+            const options: db_types.ArtifactRepairRunOptions = .{
+                .startup_publication = .{ .ptr = f, .try_begin = admitInspection },
+            };
+            for (0..67) |_| {
+                var observation = (try source.reconcileTableGroupLocalObserved(std.testing.allocator, 2, "docs", null, false, options, false)) orelse return error.MissingTable;
+                defer observation.deinit(std.testing.allocator);
+                if (observation.result.state == .busy) return error.ConfiguredInspectionBlockedByQuery;
+                try std.testing.expectEqual(0, observation.result.indexes_added);
+                if (observation.runtime_status == null) return error.MissingLiveOwnerStatus;
+                f.inspections += 1;
+            }
+        }
+
         fn releaseReader(f: *@This()) void {
             if (f.prior_reader) |*lease| lease.deinit();
             f.prior_reader = null;
@@ -314,9 +339,17 @@ fn exerciseStagedColdOwnerBatch() !void {
                 }
                 var binding = try owner.loadDescriptorWithDeadline(a, 2, "docs", null);
                 defer binding.deinit(a);
+                {
+                    var held = owner.tryPinStartupOwner(2, "docs", binding.view()) orelse return error.MissingReaderPin;
+                    defer held.deinit();
+                    try expectDenseCatchUp(&owner);
+                }
+                owner.test_apply_control_hooks.?.before_kernel_query = Fixture.inspectWhilePinned;
+                try expectDenseCatchUp(&owner);
+                owner.test_apply_control_hooks.?.before_kernel_query = null;
+                try std.testing.expectEqual(@as(usize, 67), f.inspections);
                 var held = owner.tryPinStartupOwner(2, "docs", binding.view()) orelse return error.MissingReaderPin;
                 defer held.deinit();
-                try expectDenseCatchUp(&owner);
                 // Repeating startup discovery under a retained reader must
                 // inspect live debt without re-publishing an unchanged owner.
                 const Check = struct {
@@ -1722,6 +1755,7 @@ pub const ProvisionedKernelOwnerSource = struct {
     const ApplyControlTestHooks = struct {
         in_recovery: ?*const fn (*anyopaque, u64) void = null,
         primary_available: ?*const fn (*anyopaque) void = null,
+        before_kernel_query: ?*const fn (*anyopaque) anyerror!void = null,
         primary_saturated: ?*const fn (*anyopaque) void = null,
         ptr: *anyopaque,
         before_open: ?*const fn (*anyopaque) void = null,
@@ -11306,6 +11340,9 @@ pub const ProvisionedKernelOwnerSource = struct {
         var execution = @import("antfly_local_sources").storage_local_query_controls.executionOptions(scoped);
         execution.raw_search_result = @intFromBool(raw_search_result);
         if (query_id) |id| std.log.info("antfly_stall_dense query={d} group={d} phase=kernel_query at_ns={d}", .{ id, group_id, platform_time.monotonicNs() });
+        if (@import("builtin").is_test) if (self.test_apply_control_hooks) |hooks| {
+            if (hooks.before_kernel_query) |pause| try pause(hooks.ptr);
+        };
         var response = lease.owner().queryJsonWithOptions(table_name, request_json, .{
             .execution_deadline_ns = req.execution_deadline_ns,
             .cancellation_ctx = if (cancellation != null) @ptrCast(&cancellation.?) else null,

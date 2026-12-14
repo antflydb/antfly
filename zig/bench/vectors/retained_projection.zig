@@ -115,7 +115,7 @@ pub fn build(init: std.process.Init, original: []const u8, vectors: []const u8, 
             const x = try exact.vector(offsets.get(id) orelse return error.UnknownMember);
             const bytes = std.mem.asBytes(h);
             const enc = try vi.vector_block.encodeVectorIntoWithStats(.float16, x, bytes);
-            v.* = .{ .bytes = bytes, .scale = enc.scale, .error_norm = enc.quantization.error_norm, .decoded_norm_lower_bound = enc.quantization.decoded_norm_lower_bound, .checksum = std.hash.Crc32.hash(bytes) };
+            v.* = .{ .bytes = bytes, .scale = enc.scale, .error_norm = enc.quantization.error_norm, .decoded_norm_lower_bound = enc.quantization.decoded_norm_lower_bound, .checksum = @import("antfly_hash").Crc32.hash(bytes) };
         }
         try writer.appendWithLeafPlanes(leaf, &view.asProto(), std.mem.sliceAsBytes(view.member_ids), values);
     }
