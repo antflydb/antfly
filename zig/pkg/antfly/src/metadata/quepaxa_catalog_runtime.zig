@@ -135,7 +135,6 @@ pub fn Server(comptime voters: usize) type {
         ready: std.atomic.Value(bool) = .init(false),
         wal_recovery_required: std.atomic.Value(bool) = .init(false),
         schema_reconciliation: schema_coordinator.Coordinator = .{},
-        scope_retirement_cursor: u64 = 0,
         work_coordinator: @import("quepaxa_catalog.zig").WorkCoordinator = .{},
 
         pub fn start(a: std.mem.Allocator, io: std.Io, host: *Host, peer: Address, admin: Address, credentials: ServiceAuth) !*Self {
@@ -253,23 +252,6 @@ pub fn Server(comptime voters: usize) type {
             _ = try self.schema_reconciliation.step(self.alloc, self.host.profile.group, self, now_ns);
         }
 
-        pub fn reconcileScopeRetirement(self: *Self) !void {
-            if (!self.ready.load(.acquire)) return;
-            const source = self.admin.source;
-            const driver: @import("../api/scope_retirement_coordinator.zig").CatalogDriver = .{
-                .alloc = self.alloc,
-                .io = self.host.voter.catalog.peer.io,
-                .source = source.ptr,
-                .call = source.vtable.system_catalog orelse return error.UnsupportedOperation,
-                .group = self.host.profile.group,
-            };
-            self.scope_retirement_cursor = try driver.step(self.scope_retirement_cursor, .{
-                .deadline_ns = time.monotonicNs() +| std.time.ns_per_s,
-                .setting_admin = true,
-                .schema_validation_authority = true,
-            });
-        }
-
         pub fn reconcileWorkOwnership(self: *Self, now_ns: u64) !?@import("job_state.zig").WorkToken {
             if (!self.ready.load(.acquire)) return null;
             return self.work_coordinator.step(&self.host.voter.catalog, now_ns);
@@ -285,9 +267,11 @@ pub fn Server(comptime voters: usize) type {
             var last_expiry_error: ?anyerror = null;
             var last_notification_error: ?anyerror = null;
             var last_temporary_error: ?anyerror = null;
+            var last_scope_error: ?anyerror = null;
             var expiry_after: ?@import("changefeed_control.zig").Id = null;
             var notification_cursor: @import("../api/sql/notifications/maintenance.zig").Cursor = .{};
             var temporary_after: u64 = 0;
+            var scope_after: u64 = 0;
             while (true) {
                 const owner = if (self.reconcileWorkOwnership(time.monotonicNs())) |local| owner: {
                     last_error = null;
@@ -314,6 +298,7 @@ pub fn Server(comptime voters: usize) type {
                         expiry_after = null;
                         notification_cursor = .{};
                         temporary_after = 0;
+                        scope_after = 0;
                         std.log.info("QuePaxa metadata work assigned node={d} generation={d}", .{ token.node, token.generation });
                     }
                     generation = token.generation;
@@ -370,6 +355,25 @@ pub fn Server(comptime voters: usize) type {
                             if (last_temporary_error == null or last_temporary_error.? != err)
                                 std.log.warn("QuePaxa temporary namespace retirement deferred err={s}", .{@errorName(err)});
                             last_temporary_error = err;
+                        },
+                    }
+                    if (catalog_http.advanceScopeRetirement(&self.host.voter.catalog, token, scope_after, .{
+                        .deadline_ns = time.monotonicNs() +| std.time.ns_per_s,
+                        .setting_admin = true,
+                        .schema_validation_authority = true,
+                    })) |next| {
+                        scope_after = next;
+                        last_scope_error = null;
+                    } else |err| switch (err) {
+                        error.Canceled, error.Cancelled => return,
+                        error.NotLeader, error.MetadataSnapshotUnavailable => {},
+                        else => {
+                            if (!@import("schema_validation/coordinator.zig").isDeferred(err) and
+                                (last_scope_error == null or last_scope_error.? != err))
+                            {
+                                std.log.warn("QuePaxa catalog scope retirement deferred err={s}", .{@errorName(err)});
+                                last_scope_error = err;
+                            }
                         },
                     }
                 } else if (generation) |previous| {

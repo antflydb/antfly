@@ -534,10 +534,17 @@ fn AdapterFor(comptime Group: type) type {
                 return switch (call) {
                     .sql_lock_read, .sql_lock_mutate => operations.callSqlLockAuthority(&self.session, a, request, call),
                     .sql_relation_boot_read => operations.callSqlRelationLifecycle(&self.session, a, request, call),
-                    .scope_retirement_prepare => operations.callScopeRetirement(&self.session, a, request, call),
+                    .scope_retirement_prepare, .scope_retirement_work, .scope_retirement_manifest, .scope_retirement_observation => operations.callScopeRetirement(&self.session, a, request, call),
                     .scope_retirement_submit => |submission| operations.submitScopeRetirement(&self.session, a, request, submission),
+                    .table_retirement_receipt, .table_retirement_owner_work => operations.callTableRetirement(&self.session, a, request, call),
+                    .table_retirement_submit => |submission| Adapter.submitTableRetirement(&self.session, a, request, submission),
                     else => error.UnsupportedOperation,
                 };
+            }
+
+            fn dispatch(raw: *anyopaque, a: std.mem.Allocator, request: operation.RequestContext, input: @import("../system_catalog/server_call.zig").Call) anyerror![]u8 {
+                const self: *@This() = @ptrCast(@alignCast(raw));
+                return self.systemCatalog(a, request, input);
             }
         };
 
@@ -1733,6 +1740,19 @@ pub fn retireAbandonedTemporaryNamespace(group: anytype, owner: WorkToken, after
     if (activation.version < topology_protocol.sql_relation_persistence_version) return;
     var source = catalogWorkerSource(group, owner, request);
     try abandoned_temporary.stepCatalog(group.peer.alloc, &source, id, after, request);
+}
+
+pub fn advanceScopeRetirement(group: anytype, owner: WorkToken, after: u64, request: operation.RequestContext) !u64 {
+    const Source = AdapterFor(@TypeOf(group.*)).CatalogWorkerSource;
+    var source = catalogWorkerSource(group, owner, request);
+    const driver: @import("../api/scope_retirement_coordinator.zig").CatalogDriver = .{
+        .alloc = group.peer.alloc,
+        .io = group.peer.io,
+        .source = &source,
+        .call = Source.dispatch,
+        .group = group.peer.log.config.group,
+    };
+    return driver.step(after, request);
 }
 
 const PressurePeerSource = struct {

@@ -513,12 +513,13 @@ The hosted catalog also supplies the existing table create and drop HTTP handler
 The hosted catalog serves the shared table-retirement workflow for manifest preparation, reservation, work discovery, and exact outcome lookup. Submissions use the existing binary route and administrative grant, with admission fenced by the QuePaxa catalog prefix. The metadata HTTP suite reserves and cancels a retirement on a surviving quorum. A repeated cancellation returns its original receipt. The data worker acquires ordered shard authority before committing a source fence. The catalog publishes the removal after validating the owner receipt against the reserved plan.
 
 The QuePaxa metadata process runs the same database and schema retirement
-coordinator as the Raft-backed API. Each catalog transition uses the durable
-scope identity and expected revision, and shard effects remain with the data
-owners. The metadata HTTP suite submits an empty database retirement through
-the signed scope-retirement route, retries it through a different voter, and
-alternates coordinator steps across the surviving quorum until the database
-is removed. The [production process fixture](../../bench/consensus/README.md)
+coordinator as the Raft-backed API. Each background catalog transition uses
+the committed worker assignment, durable scope identity, and expected
+revision. Shard effects remain with the data owners. The metadata HTTP suite
+submits an empty database retirement through the signed scope-retirement
+route and retries it through a different voter. After a worker handoff, the
+former worker's drain is rejected and the new worker removes the database.
+The [production process fixture](../../bench/consensus/README.md)
 also exercises populated `DROP SCHEMA CASCADE` and `DROP DATABASE` through
 both engines. It checks publication and recovers the same committed receipt
 after a cold metadata majority restart.

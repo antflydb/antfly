@@ -2990,8 +2990,25 @@ test "QuePaxa HTTP catalog runtime serves signed requests with an exclusive engi
     try servers[1].?.activate();
     try servers[2].?.activate();
     const query: CatalogCall = .{ .scope_retirement_observation = reserved_view.outcome.?.query };
-    for (0..24) |round| {
-        try servers[1 + round % 2].?.reconcileScopeRetirement();
+    const retirement_adapter = antfly.metadata.quepaxa_catalog_http;
+    const retirement_request: antfly.public_api.operation.RequestContext = .{ .setting_admin = true, .schema_validation_authority = true };
+    const previous_scope_owner = try survivor.claimWork(0);
+    var previous_scope_source = retirement_adapter.TestDriver.workerSource(survivor, previous_scope_owner, retirement_request);
+    const work_bytes = try previous_scope_source.systemCatalog(tmp, retirement_request, .{ .scope_retirement_work = 0 });
+    const scope_work = (try std.json.parseFromSliceLeaky(?retirement_adapter.TestDriver.scopeRetirement.Work, tmp, work_bytes, .{})) orelse
+        return error.MissingRetirementWork;
+    try std.testing.expectEqualDeep(query.scope_retirement_observation.lookup, scope_work.head.lookup);
+    const scope_peer = &hosts[2].?.voter.catalog;
+    const scope_owner = try scope_peer.claimWork(previous_scope_owner.generation);
+    try std.testing.expectError(error.NotLeader, previous_scope_source.systemCatalog(tmp, retirement_request, .{
+        .scope_retirement_submit = .{ .admission = .{ .nonce = @splat(59), .head = 0 }, .operation = .{
+            .drain = .{ .lookup = scope_work.head.lookup, .expected_revision = scope_work.head.progress.revision },
+        } },
+    }));
+    try std.testing.expectEqual(scope_owner.generation, (try scope_peer.readCut()).index);
+    var retirement_after: u64 = 0;
+    for (0..24) |_| {
+        retirement_after = try retirement_adapter.advanceScopeRetirement(scope_peer, scope_owner, retirement_after, retirement_request);
         const state = try client.readSystemCatalog(peer_uri, query, 5000, null);
         defer state.deinit(a);
         const retirement_view = try std.json.parseFromSliceLeaky(ReceiptView, tmp, state.body, .{ .ignore_unknown_fields = true });
@@ -3074,7 +3091,7 @@ test "QuePaxa HTTP catalog runtime serves signed requests with an exclusive engi
         defer recovered_voter.peer.mutex.unlock(io);
         recovered_voter.peer.config.decoder_version = restore_decoder;
     }
-    const original_restore_owner = try survivor.claimWork(0);
+    const original_restore_owner = try survivor.claimWork(scope_owner.generation);
     const restore_peer = &hosts[2].?.voter.catalog;
     const restore_owner = try restore_peer.claimWork(original_restore_owner.generation);
     var owned_reservation: CatalogCall = .{ .restore_worker_apply = .{

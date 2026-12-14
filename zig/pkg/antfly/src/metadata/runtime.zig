@@ -1697,8 +1697,6 @@ fn runCatalog(server: anytype, io: std.Io, supervisor: *antfly.common.runtime_li
     var placement_at_ms: u64 = 0;
     var last_schema_error: ?anyerror = null;
     var last_catalog_storage_error: ?anyerror = null;
-    var scope_retirement_at_ns: u64 = 0;
-    var last_scope_retirement_error: ?anyerror = null;
     var workers: std.Io.Group = .init;
     defer workers.cancel(io);
     try workers.concurrent(io, Runtime.runCatalogCheckpointMaintenance, .{ server, io, options.root, options.key });
@@ -1732,20 +1730,6 @@ fn runCatalog(server: anytype, io: std.Io, supervisor: *antfly.common.runtime_li
                 last_schema_error = err;
             }
         };
-        if (now_ns >= scope_retirement_at_ns) {
-            scope_retirement_at_ns = now_ns +| std.time.ns_per_s;
-            if (server.reconcileScopeRetirement()) {
-                last_scope_retirement_error = null;
-            } else |err| {
-                if (err != error.MetadataSnapshotUnavailable and
-                    !@import("schema_validation/coordinator.zig").isDeferred(err) and
-                    (last_scope_retirement_error == null or last_scope_retirement_error.? != err))
-                {
-                    std.log.warn("QuePaxa catalog scope retirement deferred err={s}", .{@errorName(err)});
-                    last_scope_retirement_error = err;
-                }
-            }
-        }
         if (now_ns >= relation_at_ns) {
             relation_at_ns = now_ns +| @import("relation_reconciliation_worker.zig").round_interval_ns;
             const result = if (server.host.voter.catalog.reconcileRelations(&prefer_relation_gc, now_ns)) |result| ready: {
