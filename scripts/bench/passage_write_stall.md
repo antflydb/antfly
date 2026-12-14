@@ -4919,3 +4919,39 @@ pinned. Missing primary rows are dropped before postprocessing. Special
 fields, TTL, unsupported request forms and incomplete generation coverage
 retain the synchronized path. In particular, this does not prove that a
 replacement behind the source tip can detach its cold query.
+
+### Shutdown at the dense replay boundary
+
+On the retained four-bit run at `2695236f60`, all 16,384 writes acknowledged
+and 1,036 continuing reads matched. Dense replay had 106,624 outstanding
+rows before dispatch and still lacked 27,264 rows 600 seconds after the
+last acknowledgement. The 30-second shutdown watchdog fired during both
+preparation and the post-write shutdown. After restart, broad rank one
+was observed at 102.88 seconds and sequence equality at 103.25 seconds.
+The log showed successive groups of 12,416 vectors separated by tens of
+seconds. The gaps include work outside the apply call.
+
+Run these from `zig/` to exercise the worker with a memory journal.
+
+```sh
+zig test pkg/antfly-embedded/src/storage/db/derived/replay_quantum.zig -lc
+zig build antfly-storage-index-worker-lifecycle-test
+ANTFLY_EXPERIMENT_DENSE_APPLY_BUDGET=1 zig build antfly-storage-index-worker-lifecycle-test
+```
+
+The shutdown test requests shutdown inside source capture. The old worker
+started another dense apply. The revised worker abandons the unstarted
+window and a fresh worker can replay its record. In-flight applies still
+finish atomically. The historical watchdog did not log the blocking stage.
+
+The optional controller learns per worker from completed single-window
+background applies. Above eight seconds, it scales the next item limit
+toward three seconds. It grows by a quarter after a fast, at least
+half-full apply. Forced drains, explicit unlimited item settings and
+multi-window dispatch retain their ordinary limits. The journal test
+injects an illustrative 79-second apply, verifies a shorter next window,
+then exercises an oversized record and a forced drain. This tests scheduling
+and sequence accounting. To evaluate throughput, compare equal backlogs
+with the opt-in off and on. Use `ANTFLY_EXPERIMENT_CAPTURE_STAGES=1`
+in separate diagnostics to distinguish collection from apply and compare
+admitted items, checkpoint bytes, write p95 and shutdown time.
