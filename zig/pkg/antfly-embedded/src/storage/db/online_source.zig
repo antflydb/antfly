@@ -357,10 +357,11 @@ pub fn stagePinned(txn: anytype, scope: Scope, seal_digest: [32]u8) !void {
 /// marker and outbox. For final_fence it must additionally check transaction
 /// drainage under that same apply fence before calling stage.
 fn admitRetention(txn: anytype, scope: Scope, limit: u64, binding: ?@import("artifact_inventory.zig").Binding, ttl_sources: bool) !u64 {
-    if (binding) |expected| if (expected.effect_protocol >= 16) {
+    if (binding) |expected| if (expected.supportsProducerWitnesses()) {
         var ordered = (try @import("artifact_inventory.zig").load(std.heap.page_allocator, txn)) orelse return error.ArtifactCatalogDrift;
         defer ordered.deinit();
         if (!std.meta.eql(ordered.value.command.binding, expected)) return error.ArtifactCatalogDrift;
+        if (expected.effect_protocol == 15 and !try ordered.value.command.catalogs.hasGraph()) return error.OnlineMergeArtifactTailsUnsupported;
         return retained.admitWithSourceCapabilities(txn, scope.namespace(), scope.consumer_epoch, scope.pin(), limit, true, true, true, ttl_sources);
     };
     if (ttl_sources) return retained.admitWithSourceCapabilities(txn, scope.namespace(), scope.consumer_epoch, scope.pin(), limit, try directVectorMode(txn, binding), true, false, true);

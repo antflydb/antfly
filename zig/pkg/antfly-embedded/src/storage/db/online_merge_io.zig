@@ -129,6 +129,12 @@ fn rewriteTailJson(db: *DB, alloc: Allocator, scope: source.Scope, after: u64, o
 
 fn admissionFactsJson(db: *DB, alloc: Allocator, request: wire.Request, cancellation: types.CancellationToken) ![]u8 {
     try advanceArtifactFootprintBounded(db);
+    // Scan an immutable read view without holding the apply lock. Below, the
+    // graph-family epoch and exact catalog binding must still match the scan.
+    const graph_proof = if (request.scope.authority == .raft and request.scope.fence.role == .merge_source)
+        try graphFootprintProof(db, alloc, cancellation)
+    else
+        null;
     db.core.lockApplyShared();
     defer db.core.unlockApplyShared();
     var txn = try db.core.store.beginReadTxn();
@@ -163,15 +169,22 @@ fn admissionFactsJson(db: *DB, alloc: Allocator, request: wire.Request, cancella
             integrity_ready = (try activation.status(&txn, compiled)).state == .enforced;
         }
     }
-    var eligible = table_facts.mode_initialized and
-        integrity_ready and !try @import("relational/integrity/retirement.zig").active(&txn) and
-        try rowDerivedTransferIndexesAssumeApply(db, alloc, request.scope.authority == .raft);
     var artifact_preview = db.artifactInventoryCommand(alloc) catch |err| switch (err) {
         error.OnlineMergeArtifactTailsUnsupported => null,
         else => return err,
     };
     defer if (artifact_preview) |*preview| preview.catalogs.deinit(alloc);
     const artifact_ready = if (artifact_preview) |preview| try db.artifactMaterializationsReady(&txn, preview.catalogs) else false;
+    if (graph_proof) |proof| {
+        const footprint = @import("../artifact_footprint.zig");
+        if (!artifact_ready or !std.meta.eql(proof.binding, artifact_preview.?.binding) or
+            (try footprint.load(&txn)).epochs[@backingInt(footprint.Family.graph)] != proof.epoch)
+            return error.StorageReadTemporarilyUnavailable;
+    }
+    const transferable_graph = graph_proof != null;
+    var eligible = table_facts.mode_initialized and
+        integrity_ready and !try @import("relational/integrity/retirement.zig").active(&txn) and
+        try transferIndexesAssumeApply(db, alloc, request.scope.authority == .raft, transferable_graph);
     if (eligible and request.scope.authority == .raft and request.scope.fence.role == .merge_source) {
         if (artifact_preview) |preview| {
             // Catalog withdrawal and the successor baseline can finish in
@@ -779,6 +792,17 @@ fn sourceStatusJson(db: *DB, alloc: Allocator, scope: source.Scope, cancellation
     };
     const retained = try @import("../retained_effects.zig").load(&txn);
     if (retained) |value| if (!std.mem.eql(u8, &value.namespace, &scope.namespace())) return error.OnlineSourceScopeChanged;
+    const transferable_graph = graph: {
+        if (scope.authority != .raft or scope.fence.role != .merge_source) break :graph false;
+        const inventory = @import("artifact_inventory.zig");
+        if (progress) |current| {
+            const observed = try inventory.status(alloc, &txn, scope.namespace());
+            const binding = observed.ordered orelse break :graph false;
+            if (!observed.ready or !binding.supportsProducerWitnesses() or !std.meta.eql(current.artifact_catalog, observed.ordered))
+                break :graph false;
+        }
+        break :graph try graphCatalogTransferable(alloc, try inventory.catalogs(&txn));
+    };
     const response: wire.SourceStatus = .{
         .scope = scope,
         .certificate = if (progress != null and progress.?.phase != .released) progress.?.published_certificate orelse certificate else null,
@@ -789,7 +813,7 @@ fn sourceStatusJson(db: *DB, alloc: Allocator, scope: source.Scope, cancellation
         .fence = try topology.current(&txn),
         .next_epoch = try topology.nextEpoch(&txn),
         .drained = !try @import("../transactions.zig").TxnManager.hasTopologySensitiveTransactionsInView(alloc, &txn),
-        .row_derived_indexes = try rowDerivedTransferIndexesAssumeApply(db, alloc, scope.authority == .raft),
+        .row_derived_indexes = try transferIndexesAssumeApply(db, alloc, scope.authority == .raft, transferable_graph),
     };
     try cancellation.check();
     return std.json.Stringify.valueAlloc(alloc, response, .{});
@@ -833,6 +857,122 @@ pub fn requireAdmissibleSourceAtCommitAssumeApply(db: *DB, alloc: Allocator) !vo
 }
 
 fn rowDerivedTransferIndexesAssumeApply(db: *DB, alloc: Allocator, coordinated: bool) !bool {
+    return transferIndexesAssumeApply(db, alloc, coordinated, false);
+}
+
+const GraphFootprintProof = struct {
+    binding: @import("artifact_inventory.zig").Binding,
+    epoch: u64,
+};
+
+fn graphFootprintProof(db: *DB, alloc: Allocator, cancellation: types.CancellationToken) !?GraphFootprintProof {
+    const footprint = @import("../artifact_footprint.zig");
+    const inventory = @import("artifact_inventory.zig");
+    var read = try db.core.store.beginReadTxnWithBlockCacheAdmission(.transient);
+    defer read.abort();
+    if (try inventory.requiresDagCohort(alloc, &read)) return null;
+    const catalogs = try inventory.catalogs(&read);
+    // The export format binds each graph record to a declared index
+    // generation. Table-wide DAG state requires its own recovery cohort.
+    if (!try graphCatalogTransferable(alloc, catalogs)) return null;
+    const namespace = @import("online_source_contract.zig").namespaceBytes(db.core.identity_namespace);
+    const observed = try inventory.status(alloc, &read, namespace);
+    // A first transfer may order the binding together with source admission.
+    // The metadata plan and the ordered command carry this exact inventory.
+    const binding = (try inventory.desiredCommand(alloc, &read, namespace, catalogs, observed, 14)).binding;
+    if (!binding.supportsProducerWitnesses()) return null;
+    var plan = try @import("online_graph_artifacts.zig").Plan.init(alloc, catalogs, binding, catalogs, binding);
+    defer plan.deinit();
+    const keys = @import("../internal_keys.zig");
+    var cursor = try read.openPhysicalKeyCursorAdapter();
+    defer cursor.close();
+    var entry = try cursor.seekAtOrAfter(&.{keys.user_namespace});
+    while (entry) |item| : (entry = try cursor.next()) {
+        try cancellation.check();
+        if (!keys.isInternalUserKey(item.key)) break;
+        if (footprint.classify(item.key) != .graph) continue;
+        const value = try read.get(item.key);
+        plan.validateSource(alloc, item.key, value) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => return null,
+        };
+        const limits = @import("source_artifact_batch.zig");
+        if (item.key.len > limits.max_key_bytes or value.len +| item.key.len +| 12 > limits.max_bytes) return null;
+    }
+    const facts = try footprint.load(&read);
+    return .{ .binding = binding, .epoch = facts.epochs[@backingInt(footprint.Family.graph)] };
+}
+
+test "relational index system online merge proves active graph footprint against the ordered catalog" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/active-graph", .{tmp.sub_path});
+    defer a.free(path);
+    var db = try DB.open(a, path, .{
+        .identity_namespace = .{ .table_id = 1, .shard_id = 2, .range_id = 2 },
+        .primary_backend = .{ .lsm = .{} },
+        .start_index_workers = false,
+        .start_optional_runtimes = false,
+    });
+    defer db.close();
+    try db.setSchemaJson(a, "{}");
+    try db.updateRange(.{ .start = "a", .end = "m" });
+    try db.addIndex(.{ .name = "graph", .kind = .graph, .config_json = "{}" });
+    try db.batch(.{
+        .writes = &.{.{ .key = "doc", .value = "{}" }},
+        .graph_writes = &.{.{ .index_name = "graph", .source = "doc", .target = "neighbor", .edge_type = "links" }},
+    });
+    const request: wire.Request = .{ .scope = .{
+        .fence = .{ .admission_epoch = 0, .attempt = 0, .transition_id = 7, .owner_group_id = 2, .peer_group_id = 3, .role = .merge_source, .namespace = db.core.identity_namespace, .catalog_digest = @splat(0) },
+        .receiver_namespace = .{ .table_id = 1, .shard_id = 3, .range_id = 3 },
+        .consumer_epoch = 0,
+        .copy_attempt = .{},
+    }, .operation = .{ .admission = .donor } };
+    const Fetch = struct {
+        fn eligible(owner: *DB, input: wire.Request) !bool {
+            const raw = try executeJson(owner, a, input, .none);
+            defer a.free(raw);
+            const parsed = try std.json.parseFromSlice(wire.AdmissionFacts, a, raw, .{});
+            defer parsed.deinit();
+            return parsed.value.eligible;
+        }
+    };
+    try std.testing.expect(try Fetch.eligible(&db, request));
+    var command = try db.artifactInventoryCommand(a);
+    defer command.catalogs.deinit(a);
+    try std.testing.expect(command.binding.supportsProducerWitnesses());
+    try @import("artifact_reconcile.zig").validateDesired(a, command);
+    try @import("antfly_server_test_sources").local_test_sources.storage_server_db_adapter.applyOrdered(&db, .{ .artifact_catalog = command }, .{ .term = 1, .index = 1 });
+    try std.testing.expect(try Fetch.eligible(&db, request));
+
+    const keys = @import("../internal_keys.zig");
+    const unbound = try keys.graphEdgeArtifactKeyAlloc(a, "doc", "retired", "links", "neighbor");
+    defer a.free(unbound);
+    try db.core.store.put(unbound, "a graph key outside the ordered catalog");
+    try std.testing.expect(!try Fetch.eligible(&db, request));
+    try db.core.store.delete(unbound);
+    try std.testing.expect(try Fetch.eligible(&db, request));
+}
+
+fn graphCatalogTransferable(alloc: Allocator, catalogs: @import("artifact_inventory.zig").Catalogs) !bool {
+    if (catalogs.indexes.len == 0) return false;
+    const indexes = @import("catalog/index_manager.zig");
+    var found = false;
+    var view = try @import("artifact_catalog_view.zig").Iterator.init(catalogs.indexes);
+    while (try view.next()) |entry| {
+        if (entry.kind != 3) continue;
+        var config = try indexes.parseGraphConfig(alloc, entry.config);
+        defer config.deinit(alloc);
+        for (config.edge_type_configs) |edge| {
+            if (edge.topology == .dag) return false;
+        }
+        found = true;
+    }
+    return found;
+}
+
+fn transferIndexesAssumeApply(db: *DB, alloc: Allocator, coordinated: bool, transferable_graph: bool) !bool {
     // Protocol support alone does not prove that this owner's backend can
     // produce and retain the immutable native source pin.
     if (db.backend_runtime.filesystemIo() == null or db.physical_root_mode != .filesystem_managed or db.local_execution.source_vectors.load(.acquire) != null) return false;
@@ -866,9 +1006,11 @@ fn rowDerivedTransferIndexesAssumeApply(db: *DB, alloc: Allocator, coordinated: 
         // This handoff carries no enrollment for the successor source.
         if (try @import("artifact_inventory.zig").requiresDagCohort(alloc, &read)) return false;
         const facts = try footprint.load(&read);
-        // Protocol 14 carries direct vectors, never latent graph/generated/
-        // resolver records. A graph-free catalog is not evidence of absence.
-        const required = footprint.all & ~(if (coordinated) footprint.bit(.vector) else @as(u8, 0));
+        // Only omit the graph absence requirement after validating its
+        // physical records against the bound transfer catalog.
+        const allowed = (if (coordinated) footprint.bit(.vector) else @as(u8, 0)) |
+            (if (transferable_graph) footprint.bit(.graph) else @as(u8, 0));
+        const required = footprint.all & ~allowed;
         if (facts.certified & facts.present & required != 0) return false;
         if (facts.certified & required != required) return error.StorageReadTemporarilyUnavailable;
     }
@@ -898,6 +1040,7 @@ fn rowDerivedTransferIndexesAssumeApply(db: *DB, alloc: Allocator, coordinated: 
     const indexes = try db.core.listIndexes(alloc);
     defer types.freeIndexConfigs(alloc, indexes);
     for (indexes) |index| if (index.kind != .full_text) {
+        if (index.kind == .graph and transferable_graph) continue;
         // Native rewrite authorities do not order vector publication through
         // a Raft marker. Only the distributed merge family can retain REF4.
         if (!coordinated or !@import("online_vector_artifacts.zig").isEnabled() or
@@ -943,16 +1086,19 @@ pub fn requireSnapshotIndexes(db: *DB, alloc: Allocator, identity: pages.Source,
     if (!std.meta.eql(identity.integrity, certificate.integrity) or identity.provenance_required != certificate.provenance_required or !std.mem.eql(u8, &identity.pin_digest, &try certificate.digest())) return error.SourceSnapshotCutMismatch;
     db.core.lockApplyShared();
     defer db.core.unlockApplyShared();
-    if (!try rowDerivedTransferIndexesAssumeApply(db, alloc, certificate.integrity != null or identity.artifact_catalog != null)) return error.TableTopologyProtocolUpgradeRequired;
-    if (identity.artifact_catalog) |binding| {
+    const transferable_graph = graph: {
+        const binding = identity.artifact_catalog orelse break :graph false;
+        const inventory = @import("artifact_inventory.zig");
         var txn = try db.core.store.beginProbeTxn();
         defer txn.abort();
-        try @import("artifact_inventory.zig").requireReady(alloc, &txn, scope_namespace: {
+        try inventory.requireReady(alloc, &txn, scope_namespace: {
             var namespace: [24]u8 = undefined;
             @import("doc_identity.zig").encodeNamespace(&namespace, identity.namespace);
             break :scope_namespace namespace;
         }, binding);
-    }
+        break :graph binding.supportsProducerWitnesses() and try graphCatalogTransferable(alloc, try inventory.catalogs(&txn));
+    };
+    if (!try transferIndexesAssumeApply(db, alloc, certificate.integrity != null or identity.artifact_catalog != null, transferable_graph)) return error.TableTopologyProtocolUpgradeRequired;
     if (certificate.integrity != null) {
         var txn = try db.core.store.beginProbeTxn();
         defer txn.abort();

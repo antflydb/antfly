@@ -103,7 +103,7 @@ pub const row_protocol = protocol.batch_row_producer_protocol_version;
 pub const transaction_protocol = protocol.batch_nonhistory_producer_protocol_version;
 pub const retirement_protocol = protocol.batch_sql_drop_control_protocol_version;
 pub const five_voter_successor_decoder_version: u16 = 84;
-pub const decoder_version = @max(protocol.batch_split_destination_protocol_version, five_voter_successor_decoder_version);
+pub const decoder_version = protocol.batch_active_graph_merge_protocol_version;
 const restore_protocol = protocol.batch_document_retirement_protocol_version;
 const restore = local.storage_db_restore_staging_contract;
 

@@ -2885,6 +2885,7 @@ def _exercise_online_document_merge(
     expect_online=True,
     table_name=None,
     schema=None,
+    indexes=None,
     documents=None,
     timings=None,
     offline_data_after_accept: tuple[int, ...] = (),
@@ -2898,6 +2899,8 @@ def _exercise_online_document_merge(
     }
     if schema is not None:
         table_config["schema"] = schema
+    if indexes is not None:
+        table_config["indexes"] = indexes
     _create_full_roster_table(
         cluster,
         session,

@@ -114,6 +114,7 @@ pub const Catalogs = struct {
             defer @import("types.zig").freeIndexConfigs(alloc, configs);
             for (configs) |cfg| {
                 if (cfg.kind == .graph) {
+                    required = @max(required, 15);
                     var graph = try indexes.parseGraphConfig(alloc, cfg.config_json);
                     defer graph.deinit(alloc);
                     for (graph.edge_type_configs) |edge| {
@@ -155,6 +156,15 @@ pub const Catalogs = struct {
         // AIDX contains arbitrary generation/count bytes, not UTF-8. Catalog
         // control messages are bounded and occur once per schema/copy epoch.
         try @import("relational/integrity/json.zig").write(self, stream);
+    }
+
+    pub fn hasGraph(self: Catalogs) !bool {
+        if (self.indexes.len == 0) return false;
+        var indexes = try @import("artifact_catalog_view.zig").Iterator.init(self.indexes);
+        while (try indexes.next()) |index| {
+            if (index.kind == 3) return true;
+        }
+        return false;
     }
 
     pub fn graphConfig(self: Catalogs, name: []const u8, generation: u64) ![]const u8 {

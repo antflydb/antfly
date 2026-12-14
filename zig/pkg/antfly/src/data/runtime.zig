@@ -15128,6 +15128,7 @@ pub const DataServer = struct {
                 // the inventory's effect language as well as the basic row
                 // and copy commands. Retry an unreachable voter.
                 const minimum = switch (binding.effect_protocol) {
+                    15 => versions.batch_active_graph_merge_protocol_version,
                     16 => versions.batch_group_source_protocol_version,
                     17...std.math.maxInt(u16) => versions.batch_execution_identity_protocol_version,
                     else => versions.batch_document_revisions_protocol_version,
@@ -15249,12 +15250,14 @@ pub const DataServer = struct {
         } else 5 * std.time.ns_per_s;
         const deadline_ns = self.dataRaftMonotonicNs() +| budget_ns;
         var protocol_supported = true;
+        var minimum_decoder = @import("../common/data_raft_protocol.zig").batch_protocol_version;
         for (plan.peers) |peer| {
             try context.ensureActive();
             const version = self.probeDataRaftBatchProtocolVersion(alloc, peer.node_id, peer.raft_url, deadline_ns, &cancellation);
             // Unknown/unreachable is retryable, not evidence that an ordinary
             // merge should be selected. A positively observed older peer is.
             if (!try onlineMergePeerEligible(version)) protocol_supported = false;
+            minimum_decoder = @min(minimum_decoder, version);
         }
         // Preview only: the persisted metadata attempt pins this inventory.
         // The actual payload is committed atomically with source admission or
@@ -15285,6 +15288,10 @@ pub const DataServer = struct {
             if (!raft.host.http_host.host.isLocalLeader(group_id)) return error.GroupLeaderUnavailable;
             const status = raft.host.http_host.host.raftStatus(group_id) orelse return error.UnknownGroup;
             try validateOnlineMergeAdmissionAuthority(authority.term, status.hard.current_term, plan.conf_state_fingerprint, dataRaftConfStateFingerprint(status.conf_state));
+        }
+        if (parsed.value.artifact_catalog) |binding| {
+            if (binding.effect_protocol == 15 and minimum_decoder < @import("../common/data_raft_protocol.zig").batch_active_graph_merge_protocol_version)
+                protocol_supported = false;
         }
         parsed.value.eligible = parsed.value.eligible and protocol_supported;
         parsed.value.donor_term = authority.term;
@@ -20244,6 +20251,10 @@ pub const DataServer = struct {
     pub fn requiredRaftBatchProtocolVersion(alloc: std.mem.Allocator, req: antfly.db.types.BatchRequest) !u16 {
         const forwarding = @import("../api/internal_batch_forwarding.zig");
         var required = try baseRequiredRaftBatchProtocolVersion(alloc, req);
+        if (req.artifact_catalog) |command| {
+            if (onlineMergeRaftBatchRequiresArtifactBarrier(req) and try command.catalogs.hasGraph())
+                required = @max(required, @import("../common/data_raft_protocol.zig").batch_active_graph_merge_protocol_version);
+        }
         if (antfly.db.types.requiresCatalogEffectProtocol(req, @import("antfly_local_sources").storage_db_artifact_inventory.document_reader_provenance_protocol))
             required = @max(required, @import("../common/data_raft_protocol.zig").batch_document_reader_provenance_protocol_version);
         if (req.split_transition) |transition| if (transition.kind == .cancel) {

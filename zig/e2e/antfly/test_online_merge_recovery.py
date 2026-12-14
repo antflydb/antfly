@@ -2479,6 +2479,101 @@ def test_online_merge_recovers_after_owner_link_outage_and_crash(
 
 
 @backups.both_replication_backends
+@pytest.mark.parametrize("owner_link_fault", ["snapshot"], indirect=True)
+def test_online_merge_moves_active_graph_index(faulted_merge_cluster, owner_link_fault):
+    cluster = faulted_merge_cluster
+    if cluster.backend == "quepaxa":
+        cluster._enroll_store_roots()
+    source, target, replacement = "0:small", "0:large", "8:base"
+    documents = {
+        source: {"neighbors": [target]},
+        target: {"label": "donor target"},
+        replacement: {"label": "receiver target"},
+        "z:untouched": {"label": "unrelated range"},
+    }
+    query = {
+        "graph_queries": {
+            "neighbors": {
+                "index": "network",
+                "traverse": {
+                    "start": {"keys": [source]},
+                    "edge_types": ["links"],
+                    "max_depth": 1,
+                },
+            }
+        },
+        "limit": 10,
+    }
+
+    def has_edge(cluster, session, table, expected):
+        for base in cluster.data_api_urls:
+            response = session.post(
+                f"{base}/tables/{table}/query", json=query, timeout=10
+            )
+            if response.status_code in (404, 503, 504):
+                return False
+            result = backups._check_response(response)
+            graph = result["responses"][0].get("graph_results", {}).get("neighbors")
+            if graph is None or {node["key"] for node in graph["nodes"]} != {expected}:
+                return False
+        return True
+
+    def require_seeded_edge(cluster, session, table, seeded):
+        backups._batch_cluster_docs_when_writable(
+            cluster,
+            session,
+            table,
+            inserts={source: seeded[source]},
+            sync_level="full_index",
+        )
+        assert wait_until(
+            lambda: has_edge(cluster, session, table, target), timeout_s=90
+        ), cluster.debug_logs()
+
+    def write_after_snapshot(cluster, _table_id, _donor, _receiver, table, seeded):
+        assert wait_until(owner_link_fault.observed, timeout_s=90), cluster.debug_logs()
+        try:
+            with requests.Session() as session:
+                updated = {"neighbors": [replacement]}
+                backups._batch_cluster_docs_when_writable(
+                    cluster,
+                    session,
+                    table,
+                    inserts={source: updated},
+                    sync_level="full_index",
+                )
+                assert wait_until(
+                    lambda: has_edge(cluster, session, table, replacement), timeout_s=45
+                ), cluster.debug_logs()
+                seeded[source] = updated
+        finally:
+            owner_link_fault.heal()
+
+    table = backups._exercise_online_document_merge(
+        cluster,
+        documents=documents,
+        indexes={
+            "network": {
+                "type": "graph",
+                "edge_types": [{"name": "links", "field": "neighbors"}],
+            },
+        },
+        before_merge=require_seeded_edge,
+        after_accept=write_after_snapshot,
+    )
+    with requests.Session() as session:
+        assert wait_until(
+            lambda: has_edge(cluster, session, table, replacement), timeout_s=45
+        ), cluster.debug_logs()
+        backups._seed_cluster_docs_when_writable(
+            cluster, session, table, {source: {"neighbors": [target]}}
+        )
+        assert wait_until(
+            lambda: has_edge(cluster, session, table, target), timeout_s=45
+        ), cluster.debug_logs()
+
+
+@backups.both_replication_backends
 @pytest.mark.parametrize(
     "owner_link_fault,crash",
     [("snapshot", "owner"), ("release", "reply_loss"), ("snapshot", "child_owner")],

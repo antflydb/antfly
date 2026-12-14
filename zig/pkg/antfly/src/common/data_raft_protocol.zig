@@ -90,7 +90,9 @@ pub const quepaxa_five_voter_merge_decoder_version: u16 = 83;
 pub const batch_merge_proof_completion_protocol_version: u16 = 84;
 /// Version 85 rebinds graph artifact generations when adopting source proofs.
 pub const batch_merge_graph_proof_protocol_version: u16 = 85;
-pub const batch_protocol_version: u16 = batch_merge_graph_proof_protocol_version;
+/// Version 86 admits active ordinary graph catalogs and retains their afterimages.
+pub const batch_active_graph_merge_protocol_version: u16 = 86;
+pub const batch_protocol_version: u16 = batch_active_graph_merge_protocol_version;
 pub const maximum_decodable_batch_protocol_version: u16 = batch_protocol_version;
 pub const batch_split_origin_enrollment_protocol_version: u16 = 54;
 pub const batch_split_history_seed_protocol_version: u16 = 53;
