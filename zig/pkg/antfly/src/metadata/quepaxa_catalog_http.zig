@@ -475,6 +475,7 @@ fn AdapterFor(comptime Group: type) type {
                     required_version != Catalog.graph_topology_version and required_version != Catalog.graph_receipt_topology_version and
                     required_version != topology_protocol.graph_unadmitted_abort_version and
                     required_version != topology_protocol.index_delivery_version and
+                    required_version != topology_protocol.quepaxa_index_receipt_version and
                     required_version != topology_protocol.sql_partition_membership_version and
                     required_version != topology_protocol.quepaxa_schema_prefix_version and
                     required_version != topology_protocol.quepaxa_schema_replay_version)
@@ -515,7 +516,8 @@ fn AdapterFor(comptime Group: type) type {
                 const schema_prefix = command == .apply_schema_validation and
                     (required == topology_protocol.quepaxa_schema_prefix_version or required == topology_protocol.quepaxa_schema_replay_version);
                 const index_delivery = Catalog.isRelationalIndexDelivery(command) and required == topology_protocol.index_delivery_version;
-                if ((required > limit and !graph_receipt_admission and !graph_definition and !partition_membership and !schema_prefix and !index_delivery) or
+                const index_receipt = command == .ack_relational_index_publication and required == topology_protocol.quepaxa_index_receipt_version;
+                if ((required > limit and !graph_receipt_admission and !graph_definition and !partition_membership and !schema_prefix and !index_delivery and !index_receipt) or
                     (activation != null and Catalog.topologyActivationDecoder(activation.?.version) == null)) return error.TableTopologyProtocolUpgradeRequired;
                 const entropy: std.Random.IoSource = .{ .io = self.group.peer.io };
                 const id = entropy.interface().int(u128) | 1;
@@ -772,7 +774,8 @@ fn AdapterFor(comptime Group: type) type {
             const required = switch (input) {
                 .relational_index_source_accept, .relational_index_source_complete => topology_protocol.index_delivery_version,
                 .relational_index_publish_decide => topology_protocol.index_publication_decision_version,
-                .relational_index_prepare, .relational_index_begin, .relational_index_owner_ack, .relational_index_cancel => topology_protocol.index_publication_head_version,
+                .relational_index_owner_ack => |ack| if (ack.signed.quepaxa != null) topology_protocol.quepaxa_index_receipt_version else topology_protocol.index_publication_head_version,
+                .relational_index_prepare, .relational_index_begin, .relational_index_cancel => topology_protocol.index_publication_head_version,
                 else => unreachable,
             };
             try session.ensureSubmissionDecoder(request, required);

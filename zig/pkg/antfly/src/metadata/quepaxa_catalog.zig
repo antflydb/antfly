@@ -51,7 +51,7 @@ pub fn topologyActivationDecoder(version: u16) ?u16 {
         restore_activation_decoder_version
     else switch (version) {
         graph_topology_version => topology_protocol.quepaxa_graph_registry_version,
-        graph_receipt_topology_version, topology_protocol.graph_unadmitted_abort_version, topology_protocol.quepaxa_schema_prefix_version, topology_protocol.quepaxa_schema_replay_version => version,
+        graph_receipt_topology_version, topology_protocol.graph_unadmitted_abort_version, topology_protocol.quepaxa_schema_prefix_version, topology_protocol.quepaxa_schema_replay_version, topology_protocol.quepaxa_index_receipt_version => version,
         else => null,
     };
 }
@@ -867,10 +867,16 @@ pub fn Group(comptime Peer: type) type {
                     try self.peer.requireDecoderVersion(decoder);
                 }
             }
-            if (isRelationalIndexDelivery(command)) {
+            const index_decoder: u16 = if (isRelationalIndexDelivery(command))
+                topology_protocol.index_delivery_version
+            else if (command == .ack_relational_index_publication and @import("schema_reader_wire.zig").requiresQuePaxaPrefix(command.ack_relational_index_publication))
+                topology_protocol.quepaxa_index_receipt_version
+            else
+                0;
+            if (index_decoder != 0) {
                 if (prefix == null) return error.WrongCatalogCut;
                 const active = (try self.store.topologyActivation(cfg.group)) orelse return error.ApplicationDecoderUnavailable;
-                if (!active.satisfies(self.topologyActivation(topology_protocol.index_delivery_version))) return error.ApplicationDecoderUnavailable;
+                if (!active.satisfies(self.topologyActivation(index_decoder))) return error.ApplicationDecoderUnavailable;
             }
             if (command == .apply_sql_prepared_transaction) {
                 const wire = @import("schema_reader_wire.zig");

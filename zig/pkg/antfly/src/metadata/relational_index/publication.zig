@@ -307,9 +307,63 @@ pub const SignedReceipt = struct {
     pub const encoded_len = 512;
     receipt: progress.Receipt,
     proof: RootProof,
+    quepaxa: ?QuePaxaPrefix = null,
+
+    pub const QuePaxaPrefix = struct {
+        incarnation: [32]u8,
+        configuration: u64,
+        index: u64,
+        hash: Digest,
+
+        const wire_size = 80;
+        fn encode(self: QuePaxaPrefix) [wire_size]u8 {
+            var bytes: [wire_size]u8 = undefined;
+            @memcpy(bytes[0..32], &self.incarnation);
+            std.mem.writeInt(u64, bytes[32..40], self.configuration, .little);
+            std.mem.writeInt(u64, bytes[40..48], self.index, .little);
+            @memcpy(bytes[48..80], &self.hash);
+            return bytes;
+        }
+        fn decode(bytes: *const [wire_size]u8) QuePaxaPrefix {
+            return .{
+                .incarnation = bytes[0..32].*,
+                .configuration = std.mem.readInt(u64, bytes[32..40], .little),
+                .index = std.mem.readInt(u64, bytes[40..48], .little),
+                .hash = bytes[48..80].*,
+            };
+        }
+    };
+
+    pub fn jsonStringify(self: SignedReceipt, writer: anytype) !void {
+        if (self.quepaxa) |cut| return writer.write(.{ .receipt = self.receipt, .proof = self.proof, .quepaxa = cut });
+        return writer.write(.{ .receipt = self.receipt, .proof = self.proof });
+    }
+
+    /// The logical action receipt remains stable if a successor re-attests it.
+    /// The accepting signature also commits the exact prefix used to attest it.
+    pub fn evidenceDigest(self: SignedReceipt) !Digest {
+        try self.validateShape();
+        const logical = try self.receipt.digest();
+        const cut = self.quepaxa orelse return logical;
+        var hash = std.crypto.hash.Blake3.init(.{});
+        hash.update("antfly:index-owner-quepaxa-prefix:v1");
+        hash.update(&logical);
+        hash.update(&cut.encode());
+        var result: Digest = undefined;
+        hash.final(&result);
+        return result;
+    }
+
+    pub fn completedPrefix(self: SignedReceipt) ?local.storage_read_consistency.ReadSafetyBarrier.FrozenProof {
+        const cut = self.quepaxa orelse return null;
+        return .{
+            .applied_index = cut.index,
+            .quepaxa = .{ .incarnation = cut.incarnation, .configuration = cut.configuration, .prefix = cut.hash },
+        };
+    }
 
     pub fn commitment(self: SignedReceipt) !Digest {
-        return self.proof.commitment(try self.receipt.digest());
+        return self.proof.commitment(try self.evidenceDigest());
     }
 
     fn validateShape(self: SignedReceipt) !void {
@@ -324,6 +378,12 @@ pub const SignedReceipt = struct {
             .raft => progress.Authority.raft,
             .native => progress.Authority.native,
         }) return error.InvalidIndexOwnerReceipt;
+        if (self.quepaxa) |cut| {
+            if (self.receipt.position != .raft or self.proof.native_pin != null or
+                !std.mem.eql(u8, &cut.incarnation, &self.proof.identity.metadata_incarnation) or
+                cut.configuration < self.receipt.position.raft.term or cut.index < self.receipt.position.raft.index or
+                std.mem.allEqual(u8, &cut.hash, 0)) return error.InvalidIndexOwnerReceipt;
+        }
         if (self.proof.native_pin) |pin| {
             const namespace = self.receipt.owner.namespace;
             if (pin.table_id != namespace.table_id or pin.shard_id != namespace.shard_id or pin.range_id != namespace.range_id) return error.InvalidIndexOwnerReceipt;
@@ -335,23 +395,22 @@ pub const SignedReceipt = struct {
     }
 
     pub fn verifySignature(self: SignedReceipt) !void {
-        try self.validateShape();
-        const logical_digest = self.receipt.digest() catch return error.InvalidIndexOwnerReceipt;
-        self.proof.verify(logical_digest) catch return error.InvalidIndexOwnerReceipt;
+        self.proof.verify(self.evidenceDigest() catch return error.InvalidIndexOwnerReceipt) catch return error.InvalidIndexOwnerReceipt;
     }
 
     /// Canonical physical representation, not an ownership grant. Admission
     /// verifies the signature/current root before staging this fixed record.
     pub const pinned_encoded_len = encoded_len + 48;
+    pub const quepaxa_encoded_len = encoded_len + QuePaxaPrefix.wire_size;
     pub const Encoded = struct {
-        bytes: [pinned_encoded_len]u8,
+        bytes: [quepaxa_encoded_len]u8,
         len: usize,
         pub fn slice(self: *const @This()) []const u8 {
             return self.bytes[0..self.len];
         }
     };
     pub fn encode(self: SignedReceipt) ![encoded_len]u8 {
-        if (self.proof.native_pin != null) return error.InvalidIndexOwnerReceipt;
+        if (self.proof.native_pin != null or self.quepaxa != null) return error.InvalidIndexOwnerReceipt;
         return self.encodeFixed();
     }
     pub fn encodeDurable(self: SignedReceipt) !Encoded {
@@ -363,6 +422,12 @@ pub const SignedReceipt = struct {
             result.bytes[4] = 2;
             @memcpy(result.bytes[480..528], &try pin.encode());
             @memcpy(result.bytes[528..560], &digest(result.bytes[0..528]));
+        } else if (self.quepaxa) |cut| {
+            result.len = quepaxa_encoded_len;
+            result.bytes[4] = 3;
+            const end = quepaxa_encoded_len - 32;
+            @memcpy(result.bytes[480..end], &cut.encode());
+            @memcpy(result.bytes[end..][0..32], &digest(result.bytes[0..end]));
         }
         return result;
     }
@@ -401,14 +466,21 @@ pub const SignedReceipt = struct {
     }
 
     pub fn decode(bytes: []const u8) !SignedReceipt {
-        if (bytes.len == pinned_encoded_len) {
-            if (!std.mem.eql(u8, bytes[0..4], "AIPR") or bytes[4] != 2 or !std.mem.eql(u8, &digest(bytes[0..528]), bytes[528..560])) return error.InvalidCatalogRecord;
+        if (bytes.len == pinned_encoded_len or bytes.len == quepaxa_encoded_len) {
+            const has_prefix = bytes.len == quepaxa_encoded_len;
+            const version: u8 = if (has_prefix) 3 else 2;
+            const end = bytes.len - 32;
+            if (!std.mem.eql(u8, bytes[0..4], "AIPR") or bytes[4] != version or !std.mem.eql(u8, &digest(bytes[0..end]), bytes[end..])) return error.InvalidCatalogRecord;
             var legacy: [encoded_len]u8 = undefined;
             @memcpy(legacy[0..480], bytes[0..480]);
             legacy[4] = 1;
             @memcpy(legacy[480..512], &digest(legacy[0..480]));
             var value = try decodeFixed(&legacy, false);
-            value.proof.native_pin = @import("antfly_local_sources").common_topology_records.RelationPersistence.PhysicalPin.decode(bytes[480..528]) catch return error.InvalidCatalogRecord;
+            if (has_prefix) {
+                value.quepaxa = QuePaxaPrefix.decode(bytes[480..][0..QuePaxaPrefix.wire_size]);
+            } else {
+                value.proof.native_pin = local.common_topology_records.RelationPersistence.PhysicalPin.decode(bytes[480..528]) catch return error.InvalidCatalogRecord;
+            }
             value.verifySignature() catch return error.InvalidCatalogRecord;
             return value;
         }
@@ -622,14 +694,24 @@ pub const StoredProof = struct {
         }
         return result;
     }
+    pub fn hasQuePaxaPrefix(raw: []const u8) bool {
+        const signed = if (std.mem.startsWith(u8, raw, magic)) raw[magic.len..] else raw;
+        return signed.len >= SignedReceipt.quepaxa_encoded_len and std.mem.startsWith(u8, signed, "AIPR") and signed[4] == 3;
+    }
+
     pub fn decode(alloc: Allocator, raw: []const u8) !Decoded {
-        if ((raw.len == SignedReceipt.encoded_len or raw.len == SignedReceipt.pinned_encoded_len) and std.mem.eql(u8, raw[0..4], "AIPR")) {
+        if ((raw.len == SignedReceipt.encoded_len or raw.len == SignedReceipt.pinned_encoded_len or raw.len == SignedReceipt.quepaxa_encoded_len) and std.mem.eql(u8, raw[0..4], "AIPR")) {
             const signed = try SignedReceipt.decode(raw);
             requireWitnesses(signed, null, null, null, null) catch return error.InvalidCatalogRecord;
             return .{ .signed = signed, .validation = null };
         }
         if (raw.len <= 8 + SignedReceipt.encoded_len or raw.len > max_ack_bytes or !std.mem.eql(u8, raw[0..8], magic)) return error.InvalidCatalogRecord;
-        const receipt_len: usize = if (raw[12] == 2) SignedReceipt.pinned_encoded_len else SignedReceipt.encoded_len;
+        const receipt_len: usize = switch (raw[12]) {
+            1 => SignedReceipt.encoded_len,
+            2 => SignedReceipt.pinned_encoded_len,
+            3 => SignedReceipt.quepaxa_encoded_len,
+            else => return error.InvalidCatalogRecord,
+        };
         if (raw.len <= 8 + receipt_len) return error.InvalidCatalogRecord;
         const signed = try SignedReceipt.decode(raw[8..][0..receipt_len]);
         var parsed = std.json.parseFromSlice(Witnesses, alloc, raw[8 + receipt_len ..], .{ .ignore_unknown_fields = false, .max_value_len = 128 }) catch |err| switch (err) {
@@ -3142,6 +3224,47 @@ pub const testing = if (@import("builtin").is_test) struct {
         };
     }
 } else struct {};
+
+test "relational index publication signs and retains a QuePaxa prefix without changing the logical receipt" {
+    const seed: [32]u8 = @splat(9);
+    const pair = try std.crypto.sign.Ed25519.KeyPair.generateDeterministic(seed);
+    const root: local.storage_db_root_signing_identity.State = .{ .seed = seed, .root_incarnation = 7, .public_key = pair.public_key.toBytes() };
+    var receipt = (try testing.fencedAck()).signed.receipt;
+    receipt.owner.authority = .raft;
+    receipt.position = .{ .raft = .{ .term = 2, .index = 10 } };
+    const legacy = try testing.signedHistoricalReceipt(receipt, @splat(1));
+    var bound = legacy;
+    bound.quepaxa = .{ .incarnation = legacy.proof.identity.metadata_incarnation, .configuration = 2, .index = 11, .hash = @splat(8) };
+    try std.testing.expectError(error.InvalidIndexOwnerReceipt, bound.verifySignature());
+    bound.proof = try bound.proof.sign(root, try bound.evidenceDigest());
+    try bound.verifySignature();
+    try std.testing.expectEqualDeep(legacy.receipt, bound.receipt);
+    try std.testing.expect(!std.meta.eql(try legacy.commitment(), try bound.commitment()));
+    try std.testing.expectEqual(@as(u64, 11), bound.completedPrefix().?.applied_index);
+
+    const stored = try StoredProof.encode(bound, null, null, null, null);
+    try std.testing.expect(StoredProof.hasQuePaxaPrefix(stored.slice()));
+    const decoded = try StoredProof.decode(std.testing.allocator, stored.slice());
+    try std.testing.expectEqualDeep(bound, decoded.signed);
+    const json = try std.json.Stringify.valueAlloc(std.testing.allocator, bound, .{});
+    defer std.testing.allocator.free(json);
+    const parsed = try std.json.parseFromSlice(SignedReceipt, std.testing.allocator, json, .{});
+    defer parsed.deinit();
+    try std.testing.expectEqualDeep(bound, parsed.value);
+
+    var changed = bound;
+    changed.quepaxa.?.hash[0] ^= 1;
+    try std.testing.expectError(error.InvalidIndexOwnerReceipt, changed.verifySignature());
+    changed = bound;
+    changed.quepaxa.?.incarnation[0] ^= 1;
+    try std.testing.expectError(error.InvalidIndexOwnerReceipt, changed.evidenceDigest());
+    changed = bound;
+    changed.quepaxa.?.index = 9;
+    try std.testing.expectError(error.InvalidIndexOwnerReceipt, changed.evidenceDigest());
+    changed = bound;
+    changed.quepaxa = null;
+    try std.testing.expectError(error.InvalidIndexOwnerReceipt, changed.verifySignature());
+}
 
 test "relational index publication ACK status binds exact committed digest not revisions or phases" {
     const request = try testing.fencedAck();

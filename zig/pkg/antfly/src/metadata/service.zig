@@ -4529,6 +4529,8 @@ fn baseRequiredCoordinatedDecoderVersion(a: std.mem.Allocator, command: metadata
     // table-definition profile can return a weaker decoder requirement.
     if (command == .complete_relational_index_source or command == .accept_relational_index_delivery)
         return metadata_topology_protocol.index_delivery_version;
+    if (command == .ack_relational_index_publication and @import("schema_reader_wire.zig").requiresQuePaxaPrefix(command.ack_relational_index_publication))
+        return metadata_topology_protocol.quepaxa_index_receipt_version;
     if (command == .begin_relational_index_publication or command == .ack_relational_index_publication or command == .cancel_relational_index_publication)
         return metadata_topology_protocol.index_publication_head_version;
     const has_reader_requirements = switch (command) {

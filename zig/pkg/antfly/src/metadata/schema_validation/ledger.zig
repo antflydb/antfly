@@ -84,7 +84,7 @@ pub fn requiredDecoderVersion(bytes: []const u8) u16 {
     const manifest = decoderJson(bytes) orelse return protocol.sql_sequence_retirement_version;
     const wire = @import("../schema_reader_wire.zig");
     if (wire.requiresQuePaxaSchemaReplay(manifest)) return protocol.quepaxa_schema_replay_version;
-    if (wire.requiresQuePaxaSchemaPrefix(manifest)) return if (requiresAdmissionAuthority(bytes))
+    if (wire.requiresQuePaxaPrefix(manifest)) return if (requiresAdmissionAuthority(bytes))
         protocol.quepaxa_schema_replay_version
     else
         protocol.quepaxa_schema_prefix_version;

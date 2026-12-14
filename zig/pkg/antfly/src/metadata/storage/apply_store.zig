@@ -27915,7 +27915,7 @@ pub const ApplyStore = struct {
             if (previous.cancellation) |witness| previous_cancellation_predecessor = witness.predecessor_commitment;
         } else if (retained != null) return error.InvalidCatalogRecord;
         const cleanup_refresh = head.phase == .canceling and logical_present and (action == .fenced or action == .reserved) and (try previous_owner.latestReceiptAction()) == action;
-        try self.requireIndexOwnerRootProofTxn(txn, group_id, ack.signed.receipt.owner, ack.signed.receipt.position, ack.signed.proof, head.reader_requirements, action == .canceled or action == .cancel_released or cleanup_refresh);
+        try self.requireIndexOwnerSignedCutTxn(txn, group_id, ack.signed, head.reader_requirements, action == .canceled or action == .cancel_released or cleanup_refresh);
         if (ack.validation) |witness| {
             if (logical_present and (try previous_owner.latestReceiptAction()) == .validated) {
                 _ = try self.verifyRelationalIndexAuditModeTxn(txn, group_id, witness.signed, witness.outcome, .validation_recovery);
@@ -27967,7 +27967,20 @@ pub const ApplyStore = struct {
     }
 
     fn requireIndexOwnerRootReceiptTxn(self: *ApplyStore, txn: *docstore.DocStore.Txn, group_id: u64, signed: index_publication.SignedReceipt, requirements: ?@import("antfly_local_sources").common_schema_readers.ReaderRequirements) !void {
-        return self.requireIndexOwnerRootProofTxn(txn, group_id, signed.receipt.owner, signed.receipt.position, signed.proof, requirements, signed.receipt.action == .canceled or signed.receipt.action == .cancel_released);
+        return self.requireIndexOwnerSignedCutTxn(txn, group_id, signed, requirements, signed.receipt.action == .canceled or signed.receipt.action == .cancel_released);
+    }
+
+    fn requireIndexOwnerSignedCutTxn(self: *ApplyStore, txn: *docstore.DocStore.Txn, group_id: u64, signed: index_publication.SignedReceipt, requirements: ?@import("antfly_local_sources").common_schema_readers.ReaderRequirements, cleanup: bool) !void {
+        const owner = signed.receipt.owner;
+        const completed = signed.completedPrefix();
+        if (completed != null)
+            _ = try self.standbyRelationActivationTxn(txn, group_id, topology_protocol.quepaxa_index_receipt_version);
+        try owner.validate();
+        try self.requireOwnerRootProofTxn(txn, group_id, .{
+            .group_id = owner.group_id,
+            .namespace = owner.namespace,
+            .authority = if (owner.authority == .raft) .raft else .native,
+        }, signed.receipt.position, signed.proof, requirements, .{ .cleanup = cleanup, .allow_quepaxa_prefix = true, .completed = completed });
     }
 
     /// Shared physical authority checks. Callers verify the domain-specific
@@ -27981,7 +27994,7 @@ pub const ApplyStore = struct {
                 .native => .native,
                 .raft => .raft,
             },
-        }, cut, proof, requirements, .{ .cleanup = cleanup });
+        }, cut, proof, requirements, .{ .cleanup = cleanup, .allow_quepaxa_prefix = true });
     }
 
     const OwnerRootProofOptions = struct {
@@ -28758,7 +28771,7 @@ pub const ApplyStore = struct {
             if (try owner.latestReceiptAction()) |latest| if (latest == .fenced or latest == .reserved or latest == .validated or latest == .installed or latest == .released or latest == .cancel_released or latest == .canceled) {
                 const accepted = try index_publication.storedProof(self.alloc, try txn.get(try index_publication.proofKey(&buf, group_id, request.table_id, ordinal, latest)), head, owner, latest);
                 const control_cleanup = (head.phase == .canceling and (latest == .fenced or latest == .reserved)) or latest == .canceled or latest == .cancel_released;
-                self.requireIndexOwnerRootProofTxn(&txn, group_id, accepted.signed.receipt.owner, accepted.signed.receipt.position, accepted.signed.proof, head.reader_requirements, control_cleanup) catch |err| switch (err) {
+                self.requireIndexOwnerSignedCutTxn(&txn, group_id, accepted.signed, head.reader_requirements, control_cleanup) catch |err| switch (err) {
                     error.IndexOwnerReceiptChanged => raft_recovery_proof = accepted,
                     else => return err,
                 };
@@ -65016,6 +65029,8 @@ fn validateSchemaReaderSnapshotCut(alloc: std.mem.Allocator, group_id: u64, rows
     };
     var head_prefix_buf: [160]u8 = undefined;
     const heads_prefix = try index_publication.headPrefix(&head_prefix_buf, group_id);
+    var index_proof_buf: [160]u8 = undefined;
+    const index_proofs = try index_publication.proofsPrefix(&index_proof_buf, group_id);
     var native_key_buf: [192]u8 = undefined;
     const native_key = try standalone_native_owner.key(&native_key_buf, group_id);
     const restart_prefix = try std.fmt.allocPrint(alloc, "\x00\x00__metadata__:store_report_cursor_v1:{d}:native_restart:", .{group_id});
@@ -65035,6 +65050,8 @@ fn validateSchemaReaderSnapshotCut(alloc: std.mem.Allocator, group_id: u64, rows
     const agent_prefix = try jobStateKeyForGroup(&placement_buf, group_id, @import("../job_state.zig").agent_key_prefix);
     var required_version: u16 = if (placement != null) topology_protocol.agent_placement_version else 0;
     for (rows) |row| {
+        if (std.mem.startsWith(u8, row.key, index_proofs) and index_publication.StoredProof.hasQuePaxaPrefix(row.value))
+            required_version = @max(required_version, topology_protocol.quepaxa_index_receipt_version);
         if (placement != null and std.mem.startsWith(u8, row.key, agent_prefix)) return error.InvalidMetadataSnapshot;
         if (std.mem.startsWith(u8, row.key, capture_prefix))
             required_version = @max(required_version, topology_protocol.sql_publication_capture_version);
