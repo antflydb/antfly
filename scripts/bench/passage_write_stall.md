@@ -3090,8 +3090,8 @@ From `zig/`, run the local negative controls with
 
 ```sh
 zig test -lc --test-filter 'metadata admission fences' \
-  --dep vector_block -Mroot=pkg/antfly-embedded/src/storage/vector_admission_bench.zig \
-  --dep antfly_hash -Mvector_block=lib/vectorindex/src/vector_block.zig \
+  --dep antfly_vectorindex -Mroot=pkg/antfly-embedded/src/storage/vector_admission_bench.zig \
+  --dep antfly_hash -Mantfly_vectorindex=lib/vectorindex/src/mod.zig \
   -Mantfly_hash=lib/hash/src/mod.zig
 ```
 
