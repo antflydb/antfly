@@ -2982,6 +2982,14 @@ test "SQL streaming relational columns preserve successful prefixes before resid
 }
 
 test "protected spill joins wide hidden binary keys within a smaller transport budget" {
+    try checkBinaryKeySpill(false);
+}
+
+test "protected spill retains matched flags for full outer join output" {
+    try checkBinaryKeySpill(true);
+}
+
+fn checkBinaryKeySpill(outer: bool) !void {
     const a = std.testing.allocator;
     var fixture: QueryBenchBackend = .{ .wide_rows = 96 };
     var backend = Fixture.backend(undefined);
@@ -3001,22 +3009,45 @@ test "protected spill joins wide hidden binary keys within a smaller transport b
     backend.vtable = &vt;
     backend.execution_io = std.testing.io;
     backend.pinned_statement_snapshot = true;
-    var compiled = try compiler.compile(a, "SELECT a.n, b.n FROM docs a JOIN docs b ON a.notes = b.notes", .{});
+    const sql = if (outer)
+        "SELECT a.n, b.n FROM docs a FULL OUTER JOIN docs b ON a.notes = b.notes AND a.n <> 7"
+    else
+        "SELECT a.n, b.n FROM docs a JOIN docs b ON a.notes = b.notes";
+    var compiled = try compiler.compile(a, sql, .{});
     defer compiled.deinit();
     var transport: @import("memory_budget.zig") = .{ .backing = a, .limit = 16 << 20 };
-    const stream = (try Stream.open(transport.allocator(), backend, &compiled, &.{}, .{})).?;
+    const stream = (try Stream.open(transport.allocator(), backend, &compiled, &.{}, .{ .execution_batch_rows = 8, .page_rows = 8 })).?;
     defer stream.close();
     var seen: [96]bool = @splat(false);
+    var build_writes: ?u64 = null;
+    var unmatched: [2]bool = @splat(false);
     while (true) {
         var page = try stream.next(32);
         defer page.deinit();
+        // Only an outer join that emits unmatched build rows needs
+        // to rewrite authenticated pages while probing.
+        const writes = stream.stream_manager.?.write_calls;
+        if (!outer) if (build_writes) |first| try std.testing.expectEqual(first, writes);
+        build_writes = writes;
         for (page.output.rows) |row| {
+            if (outer and (row[0] == .null or row[1] == .null)) {
+                const side: usize = if (row[0] == .null) 1 else 0;
+                try std.testing.expectEqual(7, row[side].integer);
+                try std.testing.expect(!unmatched[side]);
+                unmatched[side] = true;
+                continue;
+            }
             try std.testing.expectEqual(row[0].integer, row[1].integer);
             const key: usize = @intCast(row[0].integer);
             try std.testing.expect(!seen[key]);
             seen[key] = true;
         }
         if (page.exhausted) break;
+    }
+    if (outer) {
+        try std.testing.expect(unmatched[0] and unmatched[1]);
+        try std.testing.expect(!seen[7]);
+        seen[7] = true;
     }
     try std.testing.expect(std.mem.allEqual(bool, &seen, true));
     try std.testing.expect(stream.stream_manager.?.protect_pages);

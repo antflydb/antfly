@@ -3056,12 +3056,22 @@ fn Engine(comptime Context: type) type {
                     return .{ .reader = .{ .ptr = self, .read = cell, .read_json = json, .read_frozen = frozen, .read_identity = identity, .read_decimal_selected = decimal, .read_physical_selected = physical, .count = self.rows.len, .width = self.width } };
                 }
             };
-            fn nextJoinRow(self: *Iterator, join: JoinPlan, may_advance: bool) anyerror!?JoinRow {
-                const kind = if (self.flipped_join) switch (join.kind) {
+            fn physicalJoinKind(self: *const Iterator, join: JoinPlan) @FieldType(JoinPlan, "kind") {
+                return if (self.flipped_join) switch (join.kind) {
                     .right => .left,
                     .left => .right,
                     else => join.kind,
                 } else join.kind;
+            }
+            fn acceptMatch(self: *Iterator, join: JoinPlan, index: usize) !void {
+                self.left_matched = true;
+                // Only unmatched build output consumes the flag. Marking
+                // every inner match rewrites a whole authenticated spill page.
+                const kind = self.physicalJoinKind(join);
+                if (kind == .right or kind == .full) try self.hash_join.?.markMatched(index);
+            }
+            fn nextJoinRow(self: *Iterator, join: JoinPlan, may_advance: bool) anyerror!?JoinRow {
+                const kind = self.physicalJoinKind(join);
                 while (true) {
                     try self.engine.checkpoint();
                     if (self.probe) |*probe| {
@@ -3069,8 +3079,7 @@ fn Engine(comptime Context: type) type {
                             try self.engine.checkpoint();
                             const pair: JoinRow = .{ .probe = self.probe_index - 1, .build = match.index };
                             if (join.condition == null) {
-                                self.left_matched = true;
-                                try self.hash_join.?.markMatched(match.index);
+                                try self.acceptMatch(join, match.index);
                             }
                             return pair;
                         }
@@ -3149,8 +3158,7 @@ fn Engine(comptime Context: type) type {
                                     break;
                                 }
                                 if (!value.value.bool) continue;
-                                self.left_matched = true;
-                                try self.hash_join.?.markMatched(pair.build.?);
+                                try self.acceptMatch(join, pair.build.?);
                             }
                             rows.items[count] = pair;
                             count += 1;
@@ -3173,11 +3181,7 @@ fn Engine(comptime Context: type) type {
             }
             const JoinPlan = @FieldType(@FieldType(binding.Node, "operation"), "join");
             fn prepareJoin(self: *Iterator, join: JoinPlan) anyerror!void {
-                const kind = if (self.flipped_join) switch (join.kind) {
-                    .right => .left,
-                    .left => .right,
-                    else => join.kind,
-                } else join.kind;
+                const kind = self.physicalJoinKind(join);
                 const build = if (self.flipped_join) join.left else join.right;
                 const shared = (self.recursive_id != null or self.apply_mode) and outerMask(build) == 0 and (self.recursive_id == null or !dependsOn(build, self.recursive_id.?)) and kind != .right and kind != .full;
                 if (self.hash_join == null and shared) if (self.engine.static_hashes.get(self.node)) |cached| {
@@ -3298,11 +3302,7 @@ fn Engine(comptime Context: type) type {
                 if (join.membership != null) return self.nextMembership(alloc, join);
                 try self.prepareJoin(join);
                 if (self.partition_join != null) return self.nextPartitionJoin(alloc, join);
-                const kind = if (self.flipped_join) switch (join.kind) {
-                    .right => .left,
-                    .left => .right,
-                    else => join.kind,
-                } else join.kind;
+                const kind = self.physicalJoinKind(join);
                 while (true) {
                     try self.engine.checkpoint();
                     if (self.probe) |*probe| {
@@ -3319,8 +3319,7 @@ fn Engine(comptime Context: type) type {
                                 if (accepted.value != .bool) return error.SqlTypeMismatch;
                                 if (!accepted.value.bool) continue;
                             }
-                            self.left_matched = true;
-                            try self.hash_join.?.markMatched(match.index);
+                            try self.acceptMatch(join, match.index);
                             const owned = try alloc.alloc(Datum, values.len);
                             for (values, owned) |value, *cell| cell.* = try operators.cloneDatum(alloc, value);
                             return owned;
