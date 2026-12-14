@@ -1693,6 +1693,20 @@ All six stores had distinct identities and used the intended wrapping
 key. Deployment qualification still includes every TLS termination hop.
 [Peer TLS drills](e2e/antfly/test_post_quantum_ingress.py)
 
+For a private CA rollover, distribute trust in both issuers before moving
+the metadata, data and control listeners to new certificates. Confirm
+traffic on all three routes before removing the old issuer. A data process
+can exit with `TlsCertificateNotVerified` if it encounters a retired
+control certificate. Restore a trusted listener before restarting it.
+
+Stripped Debug CLI `8c8e279dbf18` exercised that sequence with six
+QuePaxa processes and ML-DSA-87 certificates. After a full restart with
+only the new issuer, restoring the previous certificates failed even
+with the required hybrid key exchange. After listener recovery and data
+process restart, all three data endpoints returned rows written before,
+during and after the transition. The drill used a cold trust cutover.
+Rolling CA removal with live connections remains unqualified.
+
 The six-process qualification uses ML-KEM-1024 and ML-DSA-87 for metadata
 and data Raft peers and data-to-metadata control calls. It checks that both
 Raft networks reuse authenticated connections, rejects a classical-only data

@@ -65,7 +65,7 @@ def _require_tls_support(openssl, group, pq_certificate):
     return supported_groups
 
 
-def _tls_certificate(tmp_path, openssl, certificate_key):
+def _tls_certificate(tmp_path, openssl, certificate_key, *, issuer="Antfly PQ test CA"):
     pq_certificate = certificate_key == "ML-DSA-87"
     cert = tmp_path / "certificate.pem"
     key = tmp_path / "private.pem"
@@ -104,7 +104,7 @@ def _tls_certificate(tmp_path, openssl, certificate_key):
                 certificate_key,
                 "-nodes",
                 "-subj",
-                "/CN=Antfly PQ test CA",
+                f"/CN={issuer}",
                 "-days",
                 "1",
                 "-addext",
@@ -991,6 +991,13 @@ def test_quepaxa_peers_require_post_quantum_tls(tmp_path):
     group = "SecP384r1MLKEM1024"
     _require_tls_support(openssl, group, pq_certificate=True)
     ca, _, pem = _tls_certificate(tmp_path, openssl, "ML-DSA-87")
+    replacement = tmp_path / "replacement"
+    replacement.mkdir()
+    new_ca, _, new_pem = _tls_certificate(
+        replacement, openssl, "ML-DSA-87", issuer="Antfly QuePaxa successor CA"
+    )
+    overlap = tmp_path / "overlap.pem"
+    overlap.write_bytes(ca.read_bytes() + new_ca.read_bytes())
     binary = harness.resolve_binary_path(
         os.environ.get("ANTFLY_BIN", str(harness.DEFAULT_ANTFLY_BIN))
     )
@@ -1009,13 +1016,13 @@ def test_quepaxa_peers_require_post_quantum_tls(tmp_path):
                 super()._write_config()
                 self.process_env.update(
                     ANTFLY_RAFT_TLS_KEY_EXCHANGE="require_mlkem1024_mldsa87",
-                    ANTFLY_RAFT_TLS_CA_FILE=str(ca),
+                    ANTFLY_RAFT_TLS_CA_FILE=str(overlap),
                 )
-                control_ports = self.port_reservations.reserve_many(3)
+                self.control_ports = self.port_reservations.reserve_many(3)
                 self.metadata_peer_ports = self.port_reservations.reserve_many(3)
                 self.data_peer_ports = self.port_reservations.reserve_many(3)
                 self.control_urls = [
-                    f"https://localhost:{port}" for port in control_ports
+                    f"https://localhost:{port}" for port in self.control_ports
                 ]
                 config = json.loads(self.config_path.read_text())
                 config["metadata"]["orchestration_urls"] = dict(
@@ -1027,14 +1034,8 @@ def test_quepaxa_peers_require_post_quantum_tls(tmp_path):
                 }
                 self.config_path.write_text(json.dumps(config), encoding="utf-8")
 
-                control_proxy.enter_context(
-                    self.proxy(
-                        "control",
-                        group,
-                        control_ports,
-                        self.metadata_admin_ports,
-                        reserved=True,
-                    )
+                self.control_log = control_proxy.enter_context(
+                    self.control("control", pem, reserved=True)
                 )
                 self.metadata_log = metadata_proxy.enter_context(
                     self.metadata_peers("metadata", group, reserved=True)
@@ -1055,7 +1056,9 @@ def test_quepaxa_peers_require_post_quantum_tls(tmp_path):
                     f"https://localhost:{self.data_peer_ports[index]}",
                 ]
 
-            def proxy(self, name, tls_group, ports, backends, *, reserved):
+            def proxy(
+                self, name, tls_group, ports, backends, *, reserved, identity=pem
+            ):
                 def start_process(start):
                     if reserved:
                         return self.port_reservations.handoff_to(tuple(ports), start)
@@ -1064,41 +1067,69 @@ def test_quepaxa_peers_require_post_quantum_tls(tmp_path):
                 return _raft_tls_proxy(
                     haproxy,
                     tmp_path / name,
-                    pem,
+                    identity,
                     tls_group,
                     list(zip(ports, backends, strict=True)),
                     start_process,
                 )
 
-            def metadata_peers(self, name, tls_group, *, reserved=False):
+            def control(self, name, identity, *, reserved=False):
+                return self.proxy(
+                    name,
+                    group,
+                    self.control_ports,
+                    self.metadata_admin_ports,
+                    reserved=reserved,
+                    identity=identity,
+                )
+
+            def metadata_peers(self, name, tls_group, *, reserved=False, identity=pem):
                 return self.proxy(
                     name,
                     tls_group,
                     self.metadata_peer_ports,
                     self.metadata_raft_ports,
                     reserved=reserved,
+                    identity=identity,
                 )
 
-            def data_peers(self, name, tls_group, *, reserved=False):
+            def data_peers(self, name, tls_group, *, reserved=False, identity=pem):
                 return self.proxy(
                     name,
                     tls_group,
                     self.data_peer_ports,
                     self.data_raft_ports,
                     reserved=reserved,
+                    identity=identity,
                 )
 
-        def require_peer_traffic(log):
-            assert wait_until(
-                lambda: '"POST /quepaxa/v1/peer ' in log.read_text(), timeout_s=15
-            ), log.read_text()
+        def require_peer_traffic(log, route='"POST /quepaxa/v1/peer '):
+            def served_all():
+                listeners = set()
+                for line in log.read_text().splitlines():
+                    if route not in line:
+                        continue
+                    fields = line.split()
+                    if fields[5].startswith("2"):
+                        listeners.add(fields[2])
+                return listeners == {"peer0~", "peer1~", "peer2~"}
 
-        def require_rejected_peer(log, request):
+            assert wait_until(served_all, timeout_s=15), log.read_text()[-2000:]
+
+        def require_rejected_listeners(log, reason):
+            def rejected_all():
+                return {
+                    line.split()[2].split("/")[0]
+                    for line in log.read_text().splitlines()
+                    if reason in line
+                } == {"peer0", "peer1", "peer2"}
+
+            assert wait_until(rejected_all, timeout_s=20), log.read_text()[-2000:]
+
+        def require_rejected_peer(log, request, reason):
             with ThreadPoolExecutor(max_workers=1) as workers:
                 response = workers.submit(request)
-                assert wait_until(
-                    lambda: "no suitable key share" in log.read_text(), timeout_s=20
-                ), log.read_text()
+                require_rejected_listeners(log, reason)
                 try:
                     assert not response.result().ok
                 except requests.Timeout:
@@ -1118,50 +1149,128 @@ def test_quepaxa_peers_require_post_quantum_tls(tmp_path):
             _seed_cluster_docs_when_writable(
                 cluster, api, table, {"before": {"phase": "before"}}
             )
+            # The active owner handles catalog updates. Every control
+            # endpoint independently serves runtime topology discovery.
+            discovery = '"GET /metadata/v1/runtime-topology '
+            require_peer_traffic(cluster.control_log, discovery)
             require_peer_traffic(cluster.metadata_log)
             require_peer_traffic(cluster.data_log)
 
-            metadata_proxy.close()
-            with cluster.metadata_peers("metadata-classical", "X25519") as rejected:
-                require_rejected_peer(
-                    rejected,
-                    lambda: cluster.metadata_snapshot_response(0, request_timeout_s=6),
+            def exercise_peers(name, offered_group, reason, phase):
+                metadata_proxy.close()
+                with cluster.metadata_peers(
+                    "metadata-" + name, offered_group
+                ) as rejected:
+                    require_rejected_peer(
+                        rejected,
+                        lambda: cluster.metadata_snapshot_response(
+                            0, request_timeout_s=6
+                        ),
+                        reason,
+                    )
+                recovered = metadata_proxy.enter_context(
+                    cluster.metadata_peers("metadata-" + phase, group, identity=new_pem)
                 )
-            metadata_recovered = metadata_proxy.enter_context(
-                cluster.metadata_peers("metadata-recovered", group)
+                assert wait_until(cluster.all_data_nodes_registered, timeout_s=45), (
+                    cluster.debug_logs()
+                )
+                require_peer_traffic(recovered)
+
+                data_proxy.close()
+                with cluster.data_peers("data-" + name, offered_group) as rejected:
+                    require_rejected_peer(
+                        rejected,
+                        lambda: api.post(
+                            f"{cluster.data_api_urls[0]}/tables/{table}/batch",
+                            json={
+                                "inserts": {name: {"phase": "blocked"}},
+                                "sync_level": "write",
+                            },
+                            timeout=10,
+                        ),
+                        reason,
+                    )
+                recovered = data_proxy.enter_context(
+                    cluster.data_peers("data-" + phase, group, identity=new_pem)
+                )
+                _seed_cluster_docs_when_writable(
+                    cluster, api, table, {phase: {"phase": phase}}
+                )
+                require_peer_traffic(recovered)
+
+            def check_rows(*phases):
+                for base in cluster.data_api_urls:
+                    for phase in phases:
+                        assert wait_until(
+                            lambda base=base, phase=phase: (
+                                _lookup_doc_from_url(
+                                    api, base, table, phase, timeout_s=2
+                                )
+                                == {"phase": phase}
+                            ),
+                            timeout_s=30,
+                        ), cluster.debug_logs()
+
+            exercise_peers("classical", "X25519", "no suitable key share", "after")
+            check_rows("before", "after")
+
+            # Switch all internal listeners before retiring the original issuer.
+            control_proxy.close()
+            rotated_control = control_proxy.enter_context(
+                cluster.control("control-rotated", new_pem)
             )
-            assert wait_until(cluster.all_data_nodes_registered, timeout_s=30), (
+            cluster.process_env["ANTFLY_RAFT_TLS_CA_FILE"] = str(new_ca)
+            for metadata in (False, True):
+                processes = cluster.metadata_procs if metadata else cluster.data_procs
+                for proc in processes:
+                    proc.kill()
+                for proc in processes:
+                    proc.wait(timeout=10)
+            for metadata in (True, False):
+                cluster.restart_crashed_nodes(metadata=metadata, indices=range(3))
+            assert wait_until(cluster.all_data_nodes_registered, timeout_s=45), (
                 cluster.debug_logs()
             )
-            require_peer_traffic(metadata_recovered)
 
-            data_proxy.close()
-            with cluster.data_peers("data-classical", "X25519") as rejected:
-                require_rejected_peer(
-                    rejected,
-                    lambda: api.post(
-                        f"{cluster.data_api_urls[0]}/tables/{table}/batch",
-                        json={
-                            "inserts": {"isolated": {"phase": "blocked"}},
-                            "sync_level": "write",
-                        },
-                        timeout=10,
-                    ),
-                )
-            data_recovered = data_proxy.enter_context(
-                cluster.data_peers("data-recovered", group)
+            # Retired listeners still offer the required ML-KEM group and
+            # ML-DSA-87 leaf. Only the issuer has fallen out of trust.
+            require_peer_traffic(rotated_control, discovery)
+            control_proxy.close()
+            offsets = [path.stat().st_size for path in cluster.data_log_paths]
+            with cluster.control("control-retired", pem) as rejected:
+                require_rejected_listeners(rejected, "SSL handshake failure")
+                # A failed metadata authentication can end a data process's
+                # control loop. Require the precise cause before cold recovery.
+                for proc, path, offset in zip(
+                    cluster.data_procs, cluster.data_log_paths, offsets, strict=True
+                ):
+
+                    def since_switch(path=path, offset=offset):
+                        with path.open("rb") as log:
+                            log.seek(offset)
+                            return log.read()
+
+                    assert wait_until(
+                        lambda since_switch=since_switch: (
+                            b"TlsCertificateNotVerified" in since_switch()
+                        ),
+                        timeout_s=15,
+                    ), cluster.debug_logs()
+                    proc.kill()
+                    status = proc.wait(timeout=10)
+                    if status != -signal.SIGKILL:
+                        assert status == 1 and (
+                            b"data server round failed err=TlsCertificateNotVerified"
+                            in since_switch()
+                        ), cluster.debug_logs()
+            assert " HTTP/" not in rejected.read_text()
+            current_control = control_proxy.enter_context(
+                cluster.control("control-current", new_pem)
             )
-            expected = {"phase": "after"}
-            _seed_cluster_docs_when_writable(cluster, api, table, {"after": expected})
-            require_peer_traffic(data_recovered)
-            for base in cluster.data_api_urls:
-                assert wait_until(
-                    lambda: (
-                        _lookup_doc_from_url(api, base, table, "after", timeout_s=2)
-                        == expected
-                    ),
-                    timeout_s=30,
-                ), cluster.debug_logs()
+            cluster.restart_crashed_nodes(metadata=False, indices=range(3))
+            require_peer_traffic(current_control, discovery)
+            exercise_peers("retired", group, "SSL handshake failure", "rotated")
+            check_rows("before", "after", "rotated")
             success = True
         finally:
             cluster.stop(test_failed=not success)
