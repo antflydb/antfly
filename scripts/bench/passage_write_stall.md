@@ -6192,3 +6192,34 @@ anchor for each predicate.
 Keep the merge hold. The top-ten interval still permits a small loss.
 Check transfer to larger, duplicate-bearing populations and repeated
 splits before treating the sampled improvement as a general guarantee.
+
+### Split recall with duplicate payloads
+
+For the larger archive trial add `--duplicate-sample` alongside
+`--questions`. This preserves repeated payloads when sampling 16,384
+distinct members. Held-out vectors remain excluded. When a cosine
+score straddles a cutoff, the fixture records the entire tied group.
+The benchmark credits at most the number of slots occupied by that
+group in the exhaustive top k. A second tied hit cannot replace a
+missed higher-scoring ID. Reopen still requires exactly the same
+ordered IDs. This changes only the benchmark.
+
+A separate local Debug stress check used 4,096 synthetic rows in
+eight disjoint scopes across two tenants. Within each scope, in row
+order, copy the first vector of each group of seven onto the other
+members, including the final partial group. Recompute cosine labels
+for one query per scope. All 16 cutoffs crossed a seven-way tie.
+The v0.3.x runs gave these hit counts out of 80 and 800 per order.
+
+| Order | Exact @10 | Reuse @10 | Exact @100 | Reuse @100 |
+| --- | ---: | ---: | ---: | ---: |
+| 17 | 47 | 32 | 476 | 470 |
+| 31 | 61 | 60 | 506 | 480 |
+| 83 | 53 | 54 | 578 | 473 |
+
+Main reproduced order 17. Every build passed the tenant, projection
+and ordered reopen checks. Across the three release-branch orders,
+reuse lost 15/240 hits at 10 and 137/2,400 at 100. These eight
+synthetic queries expose sensitivity to repeated vectors and insertion
+order. They do not establish the cause or estimate the effect on
+OfficeQA. Keep the merge hold while investigating this regression.

@@ -30,7 +30,14 @@ from pathlib import Path
 ROW = struct.Struct("<768f")
 
 
-def prepare(plan, payload):
+def boundary_ties(ranked, k):
+    """Return all tied IDs only when a tie straddles the exact cutoff."""
+    if len(ranked) <= k or ranked[k - 1][0] != ranked[k][0]:
+        return []
+    return [i for score, i in ranked if score == ranked[k][0]]
+
+
+def prepare(plan, payload, *, duplicate_sample=False):
     questions = plan["queries"]
     if len(questions) != 8 or len({q["tenant"] for q in questions}) != 2:
         raise ValueError("expected eight scopes across two tenants")
@@ -50,13 +57,13 @@ def prepare(plan, payload):
                 raise ValueError("ambiguous scope membership")
             membership[member] = owner, mask | (1 << scope)
 
-    # Keep only one row per distinct vector to avoid ambiguous ID ties.
     # Reserve query vectors before sampling, including across tenant copies.
+    # The larger sample preserves repeated payloads under distinct identities.
     rng = random.Random(812)
     held = []
     seen = {hashlib.sha256(ROW.pack(*q["vector"])).digest() for q in questions}
 
-    def take(ids, count):
+    def take(ids, count, *, allow_duplicates=False):
         pool = sorted(ids)
         rng.shuffle(pool)
         result = []
@@ -66,7 +73,8 @@ def prepare(plan, payload):
             digest = hashlib.sha256(raw).digest()
             if digest in seen:
                 continue
-            seen.add(digest)
+            if not allow_duplicates:
+                seen.add(digest)
             vector = ROW.unpack(raw)
             norm = math.hypot(*vector)
             if not math.isfinite(norm) or not norm:
@@ -78,7 +86,11 @@ def prepare(plan, payload):
 
     for q in questions:
         held.append([v for _, v in take(q["eligible"], 8)])
-    sample = take(membership, 4096)
+    sample = take(
+        membership,
+        16384 if duplicate_sample else 4096,
+        allow_duplicates=duplicate_sample,
+    )
     rows = [
         dict(vector=v, tenant=membership[i][0], scopes=membership[i][1])
         for i, v in sample
@@ -105,9 +117,13 @@ def prepare(plan, payload):
                 )
 
             ranked = sorted(((-score(i), i) for i in ids))
-            for k in (10, 100):
-                if k < len(ranked) and ranked[k - 1][0] == ranked[k][0]:
-                    raise ValueError("ambiguous oracle cutoff")
+            ties = {
+                f"ties{k}": group
+                for k in (10, 100)
+                if (group := boundary_ties(ranked, k))
+            }
+            if not duplicate_sample and ties:
+                raise ValueError("ambiguous oracle cutoff")
             probes.append(
                 dict(
                     scope=scope,
@@ -115,6 +131,7 @@ def prepare(plan, payload):
                     held_out=j != 0,
                     vector=v,
                     oracle=[i for _, i in ranked[:100]],
+                    **ties,
                 )
             )
     return dict(rows=rows, probes=probes)
@@ -174,9 +191,9 @@ def expand_questions(fixture, scoped, queries):
             )
 
         ranked = sorted((-score(j), j) for j in ids)
-        for k in (10, 100):
-            if k < len(ranked) and ranked[k - 1][0] == ranked[k][0]:
-                raise ValueError("ambiguous oracle cutoff")
+        ties = {
+            f"ties{k}": group for k in (10, 100) if (group := boundary_ties(ranked, k))
+        }
         probes.append(
             dict(
                 scope=scope,
@@ -184,6 +201,7 @@ def expand_questions(fixture, scoped, queries):
                 held_out=False,
                 vector=v,
                 oracle=[j for _, j in ranked[:100]],
+                **ties,
             )
         )
     return dict(rows=rows, probes=probes)
@@ -327,13 +345,20 @@ if __name__ == "__main__":
     parser.add_argument("payload", type=Path)
     parser.add_argument("out", type=Path)
     parser.add_argument("--questions", type=Path, help="full archive queries.json")
+    parser.add_argument(
+        "--duplicate-sample",
+        action="store_true",
+        help="sample 16,384 members without deduplicating vectors",
+    )
     args = parser.parse_args()
+    if args.duplicate_sample and not args.questions:
+        parser.error("--duplicate-sample requires --questions")
     with (
         args.payload.open("rb") as stream,
         mmap.mmap(stream.fileno(), 0, access=mmap.ACCESS_READ) as data,
     ):
         scoped = json.loads(args.scoped.read_bytes())
-        fixture = prepare(scoped, data)
+        fixture = prepare(scoped, data, duplicate_sample=args.duplicate_sample)
         if args.questions:
             fixture = expand_questions(
                 fixture, scoped, json.loads(args.questions.read_bytes())

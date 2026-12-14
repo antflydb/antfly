@@ -122415,10 +122415,39 @@ test "passage replacement distinguishes a prior primary acknowledgement from a s
 // cosine labels supplied by passage_split_quality.py.
 fn runScopedSplitQuality(path: []const u8) !void {
     const Row = struct { tenant: u8, scopes: u8, vector: [768]f32 };
-    const Probe = struct { tenant: u8, scope: u3, held_out: bool, vector: [768]f32, oracle: [100]usize };
+    const Probe = struct {
+        tenant: u8,
+        scope: u3,
+        held_out: bool,
+        vector: [768]f32,
+        oracle: [100]usize,
+        ties10: []const usize = &.{},
+        ties100: []const usize = &.{},
+
+        // Credit interchangeable IDs only up to the number of positions
+        // occupied by the boundary score. They cannot replace better hits.
+        fn recall(self: *const @This(), ranking: []const usize, ties: []const usize) !usize {
+            const expected = self.oracle[0..ranking.len];
+            var slots: usize = 0;
+            var boundary: usize = 0;
+            var strict: usize = 0;
+            for (expected) |id| {
+                if (std.mem.indexOfScalar(usize, ties, id) != null) slots += 1;
+            }
+            if (ties.len != 0 and (slots == 0 or slots == ties.len)) return error.InvalidOracleTie;
+            for (ranking) |id| {
+                if (std.mem.indexOfScalar(usize, ties, id) != null) {
+                    boundary += 1;
+                } else if (std.mem.indexOfScalar(usize, expected, id) != null) {
+                    strict += 1;
+                }
+            }
+            return strict + @min(slots, boundary);
+        }
+    };
     const Plan = struct { rows: []Row, probes: []Probe };
     const a = std.heap.smp_allocator;
-    const raw = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, path, a, .limited(128 << 20));
+    const raw = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, path, a, .limited(384 << 20));
     defer a.free(raw);
     const parsed = try std.json.parseFromSlice(Plan, a, raw, .{});
     defer parsed.deinit();
@@ -122588,8 +122617,6 @@ fn runScopedSplitQuality(path: []const u8) !void {
             });
             defer result.deinit();
             if (result.hits.len != 100) return error.IncompleteScopedResult;
-            var hits10: usize = 0;
-            var hits100: usize = 0;
             for (result.hits, 0..) |hit, rank| {
                 if (!std.mem.startsWith(u8, hit.id, "q-")) return error.ForeignOracleKey;
                 const physical = try std.fmt.parseInt(usize, hit.id[2..], 10);
@@ -122605,11 +122632,9 @@ fn runScopedSplitQuality(path: []const u8) !void {
                 const page = doc.value.object.get("page") orelse return error.MissingPageProjection;
                 const owner = doc.value.object.get("tenant") orelse return error.MissingPageProjection;
                 if (page != .string or owner != .string or !std.mem.eql(u8, page.string, keys[i]) or !std.mem.eql(u8, owner.string, tenant)) return error.PrimaryProjectionMismatch;
-                if (std.mem.indexOfScalar(usize, &probe.oracle, i)) |pos| {
-                    hits100 += 1;
-                    hits10 += @intFromBool(rank < 10 and pos < 10);
-                }
             }
+            const hits10 = try probe.recall(ranking[0..10], probe.ties10);
+            const hits100 = try probe.recall(ranking, probe.ties100);
             std.debug.print("split_quality order={} pass={} ordinal={} scope={} tenant={} held_out={} hits10={} hits100={}\n", .{ seed, pass, ordinal, probe.scope, probe.tenant, probe.held_out, hits10, hits100 });
         }
     }

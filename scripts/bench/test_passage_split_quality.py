@@ -14,7 +14,13 @@
 # limitations under the License.
 
 import unittest
-from passage_split_quality import clustered_recall, compare, expand_questions, receipts
+from passage_split_quality import (
+    boundary_ties,
+    clustered_recall,
+    compare,
+    expand_questions,
+    receipts,
+)
 
 
 def make_log(seed, reuse):
@@ -30,6 +36,13 @@ def make_log(seed, reuse):
 
 
 class SplitQuality(unittest.TestCase):
+    def test_boundary_ties_include_both_sides_of_cutoff(self):
+        ranked = [(0, 3), (1, 5), (1, 8), (1, 9), (2, 1)]
+        for k in (1, 4, 5):
+            self.assertEqual(boundary_ties(ranked, k), [])
+        for k in (2, 3):
+            self.assertEqual(boundary_ties(ranked, k), [5, 8, 9])
+
     def test_clustered_recall_pairs_all_variants_and_orders(self):
         probes = [
             dict(
