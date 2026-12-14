@@ -13,6 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import hashlib
 import json
 from datetime import UTC, datetime, timedelta
 
@@ -620,3 +621,256 @@ def test_fleet_cannot_publish_after_report_changes(retirement, monkeypatch, caps
     assert report["status"] == evidence.UNVERIFIED
     assert "changed during fleet reconciliation" in report["reason"]
     assert "fleet" not in report
+
+
+@pytest.fixture
+def inventories(retirement, tmp_path):
+    plan, reports, write, now = fleet_plan(retirement)
+    plan["version"] = 3
+    key = "arn:aws:kms:us-west-2:111111111111:key/current"
+    account = dict(account_id="111111111111", region="us-west-2")
+    snapshot = reports["ebs"]["snapshots"][0]
+    snapshot.update(snapshot_id="snap-abcd1234", kms_key_arn=key)
+    reports["ebs"].update(
+        ebs_default_kms_key_arn=key, ebs_default_uses_retiring_key=False
+    )
+    owner = reports["vaults"]["vaults"][0]
+    owner["kms_key_arn"] = key
+    point = "arn:aws:backup:us-west-2:111111111111:recovery-point:one"
+    owner["recovery_points"] = [
+        dict(recovery_point_arn=point, kms_key_arn=key, required_retiring_keys=[])
+    ]
+    s3 = reports["s3"]
+    s3.update(bucket_key_arn=key, bucket_default_uses_retiring_key=False)
+    archive = s3["copies"][0]
+    archive.update(
+        size_bytes=64, sha256="ab" * 32, kms_key_arn=key, recovery_profile="cold"
+    )
+    local = reports["local"]["copies"][0]
+    local.update(expected_sha256="cc" * 32)
+    gcs_scope = dict(project_number="123", bucket="test", prefix="cold/")
+    gcs_key = "projects/123/locations/us/keyRings/r/cryptoKeys/k"
+    plan["fleet_retiring_keys"].append(gcs_key)
+    plan["scopes"].append(
+        dict(
+            id="gcs",
+            audit=evidence.GCS,
+            scope=gcs_scope,
+            report="gcs.json",
+            retiring_keys=[gcs_key],
+            retiring_archive_ciphers=[],
+        )
+    )
+    generation = dict(
+        name="cold/one", generation="12", state="soft_deleted", restore_token="token"
+    )
+    reports["gcs"] = dict(
+        **gcs_scope,
+        audit=evidence.GCS,
+        status=evidence.CLEAR,
+        started_at=s3["started_at"],
+        completed_at=s3["completed_at"],
+        retiring_keys=[gcs_key],
+        incomplete_reasons=[],
+        copies=[
+            dict(
+                **generation,
+                kms_key_name=None,
+                required_retiring_keys=[],
+                unresolved_retiring_keys=[],
+            )
+        ],
+        bucket_default_kms_key_name=None,
+        bucket_default_required_retiring_keys=[],
+        bucket_default_unresolved_retiring_keys=[],
+    )
+    documents = {
+        "local": dict(
+            copies=[
+                dict(
+                    ref="generation",
+                    format="directory_key",
+                    path="directory.key",
+                    sha256=local["expected_sha256"],
+                    owner="node",
+                )
+            ]
+        ),
+        "ebs": dict(
+            **account,
+            volumes=[],
+            snapshots=[dict(snapshot_id=snapshot["snapshot_id"], kms_key_arn=key)],
+        ),
+        "vaults": dict(
+            **account,
+            vaults=[
+                dict(
+                    vault_arn=owner["vault_arn"],
+                    kms_key_arn=key,
+                    recovery_points=[dict(recovery_point_arn=point, kms_key_arn=key)],
+                )
+            ],
+        ),
+        "view": dict(
+            account_id="222222222222",
+            region=account["region"],
+            vaults=[
+                dict(
+                    vault_arn=reports["view"]["vaults"][0]["vault_arn"],
+                    source_vault_arn=owner["vault_arn"],
+                    kms_key_arn=None,
+                    recovery_points=[],
+                )
+            ],
+        ),
+        "s3": dict(
+            bucket=s3["bucket"],
+            bucket_owner=s3["bucket_owner"],
+            prefix=s3["prefix"],
+            copies=[
+                {
+                    field: value
+                    for field, value in archive.items()
+                    if field
+                    not in {
+                        "required_retiring_keys",
+                        "uses_retiring_archive_cipher",
+                        "managed_tables",
+                        "cipher",
+                        "wrapping_key_id",
+                    }
+                }
+            ],
+        ),
+        "gcs": dict(**gcs_scope, copies=[generation]),
+    }
+    for scope in plan["scopes"]:
+        name = scope["id"]
+        scope["inventory"] = f"{name}.inventory.json"
+        raw = json.dumps(dict(version=1, **documents[name])).encode()
+        (tmp_path / scope["inventory"]).write_bytes(raw)
+        scope["inventory_sha256"] = reports[name]["inventory_sha256"] = hashlib.sha256(
+            raw
+        ).hexdigest()
+    return plan, reports, write, now
+
+
+def test_version_three_matches_independent_inventories(inventories, capsys):
+    plan, reports, write, _ = inventories
+    assert evidence.main([str(write())]) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert [row["inventory_sha256"] for row in result["scopes"]] == [
+        row["inventory_sha256"] for row in plan["scopes"]
+    ]
+    reports["s3"]["copies"][0]["managed_tables"][1]["field_wrapping_key_id"] = "old"
+    reports["s3"]["copies"][0]["required_retiring_keys"] = ["old"]
+    reports["s3"]["status"] = evidence.DEPENDENCY
+    assert evidence.main([str(write())]) == 1
+    result = json.loads(capsys.readouterr().out)
+    assert result["fleet"]["keys"][0]["dependencies"][0]["scope_id"] == "s3"
+
+
+@pytest.mark.parametrize(
+    "scope,change",
+    [
+        ("local", lambda r: r["copies"][0].update(ref="other")),
+        ("local", lambda r: r["copies"][0].update(expected_sha256="aa" * 32)),
+        ("ebs", lambda r: r.update(snapshots=[])),
+        ("ebs", lambda r: r.update(ebs_default_uses_retiring_key=True)),
+        ("ebs", lambda r: r["snapshots"][0].update(kms_key_arn=None)),
+        ("vaults", lambda r: r["vaults"][0].update(recovery_points=[])),
+        ("view", lambda r: r.update(vaults=[])),
+        ("s3", lambda r: r.update(copies=[])),
+        ("s3", lambda r: r.update(bucket_default_uses_retiring_key=True)),
+        ("s3", lambda r: r["copies"][0].update(recovery_profile="other")),
+        ("s3", lambda r: r["copies"][0].update(sha256="ab" * 31 + "cc")),
+        ("gcs", lambda r: r.update(copies=[])),
+        ("gcs", lambda r: r["copies"][0].update(restore_token="other")),
+    ],
+)
+def test_version_three_rejects_incomplete_reports_with_valid_digests(
+    inventories, scope, change
+):
+    _, reports, write, now = inventories
+    change(reports[scope])
+    result = evidence.reconcile(write(), lambda: now)
+    assert result["status"] == evidence.UNVERIFIED
+    assert scope in result["fleet"]["unverified_scopes"]
+    assert all(row["status"] == evidence.UNVERIFIED for row in result["fleet"]["keys"])
+
+
+def test_version_three_requires_inventory_and_rechecks_its_digest(inventories):
+    plan, reports, write, now = inventories
+    path = write()
+    (path.parent / "gcs.inventory.json").write_text("{}")
+    reports["local"]["copies"][0]["wrapping_key_id"] = "previous"
+    result = evidence.reconcile(write(), lambda: now)
+    assert result["status"] == evidence.UNVERIFIED
+    assert result["fleet"]["unverified_scopes"] == ["gcs"]
+    assert result["fleet"]["keys"][1]["dependencies"][0]["scope_id"] == "local"
+    del plan["scopes"][0]["inventory"]
+    with pytest.raises(ValueError):
+        evidence.reconcile(write(), lambda: now)
+
+
+def test_version_three_rechecks_inventories_after_reconciliation(
+    inventories, monkeypatch, capsys
+):
+    _, _, write, _ = inventories
+    path = write()
+    summarize = evidence.fleet_status
+
+    def mutate(*args):
+        result = summarize(*args)
+        (path.parent / "ebs.inventory.json").write_text("{}")
+        return result
+
+    monkeypatch.setattr(evidence, "fleet_status", mutate)
+    assert evidence.main([str(path)]) == 2
+    result = json.loads(capsys.readouterr().out)
+    assert result["status"] == evidence.UNVERIFIED
+    assert "fleet" not in result
+
+
+@pytest.mark.parametrize(
+    "fmt,planned,actual,incomplete",
+    [
+        (
+            "managed_afe",
+            dict(tables=["a", "b"], ordinary_tables=["c"]),
+            dict(tables=[{"table": "b"}, {"table": "a"}], ordinary_tables=["c"]),
+            dict(tables=[{"table": "a"}]),
+        ),
+        (
+            "native_primary_afe",
+            dict(native_primary_owners=[dict(group_id=8, owner="node")]),
+            dict(native_primaries=[dict(group_id=8)]),
+            dict(native_primaries=[dict(group_id=9)]),
+        ),
+        (
+            "raft_ordinary_state",
+            dict(descriptor=dict(group=42, snapshots=[])),
+            dict(descriptor=dict(group=42, snapshots=[], cohort=None, scope=None)),
+            dict(descriptor=dict(group=43, snapshots=[], cohort=None, scope=None)),
+        ),
+        (
+            "afe",
+            dict(disposition="destroyed"),
+            dict(status="destruction_confirmed"),
+            dict(status="verified_other_key"),
+        ),
+    ],
+)
+def test_local_inventory_binds_components_and_destruction(
+    fmt, planned, actual, incomplete
+):
+    identity = dict(ref="retained", format=fmt)
+    expected = dict(**identity, sha256="aa" * 32, path="copy", **planned)
+    raw = json.dumps(dict(version=1, copies=[expected])).encode()
+    row = dict(**identity, expected_sha256=expected["sha256"])
+    row.update(status="verified_other_key")
+    row.update(actual)
+    evidence.match_local_inventory(raw, {"copies": [row]})
+    row.update(incomplete)
+    with pytest.raises(ValueError):
+        evidence.match_local_inventory(raw, {"copies": [row]})

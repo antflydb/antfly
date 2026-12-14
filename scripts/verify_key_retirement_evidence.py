@@ -18,7 +18,9 @@
 
 Version 1 checks each scope's selected keys. Version 2 adds fleet_retiring_keys,
 the exact union of those selections, and checks every listed key against every
-scope. Use version 2 when key identifiers are stable and unique across the fleet.
+scope. Version 3 additionally requires an inventory path on each scope and
+replays coverage from those independent files before accepting a report.
+Use stable, unique key identifiers across the fleet for versions 2 and 3.
 """
 
 import argparse
@@ -28,11 +30,18 @@ import re
 from datetime import UTC, datetime
 from pathlib import Path
 
+from verify_aws_storage_encryption import (
+    VerificationError,
+    backup_vault_inventory,
+    ebs_retirement_inventory,
+    s3_retirement_inventory,
+)
 from verify_gcs_retirement import (
     AUDIT as GCS,
     KMS_KEY as GCS_KMS_KEY,
     SCOPE as GCS_SCOPE,
     identity as gcs_identity,
+    inventory_copies as gcs_inventory,
     key_dependencies as gcs_key_dependencies,
 )
 from verify_retained_backup_keys import (
@@ -47,8 +56,10 @@ from verify_retained_backup_keys import (
     RUN_CIPHERS,
     WAL_CIPHERS,
     current_generations,
+    inventory as local_inventory,
     managed_table_inventory,
     native_primary_ciphers,
+    native_primary_owner_groups,
     physical_wrapper_locations,
     recovery_generation,
     unique_fields,
@@ -93,18 +104,18 @@ def string_set(values):
 def read_plan(raw, base):
     plan = json.loads(raw, object_pairs_hook=unique_fields)
     fields = {"version", "not_before", "valid_until", "scopes"}
-    if isinstance(plan, dict) and plan.get("version") == 2:
+    if isinstance(plan, dict) and plan.get("version") in (2, 3):
         fields.add("fleet_retiring_keys")
     if (
         not isinstance(plan, dict)
         or plan.keys() != fields
         or type(plan["version"]) is not int
-        or plan["version"] not in (1, 2)
+        or plan["version"] not in (1, 2, 3)
         or not isinstance(plan["scopes"], list)
         or not plan["scopes"]
     ):
         raise ValueError(
-            "expected a version 1 or 2 retirement plan with required scopes"
+            "expected a version 1, 2 or 3 retirement plan with required scopes"
         )
     start, end = timestamp(plan["not_before"]), timestamp(plan["valid_until"])
     if start >= end:
@@ -119,6 +130,8 @@ def read_plan(raw, base):
         "retiring_keys",
         "retiring_archive_ciphers",
     }
+    if plan["version"] == 3:
+        required.add("inventory")
     for entry in plan["scopes"]:
         if not isinstance(entry, dict) or entry.keys() != required:
             raise ValueError("invalid retirement scope")
@@ -138,7 +151,12 @@ def read_plan(raw, base):
             or not re.fullmatch(r"[0-9a-f]{64}", entry["inventory_sha256"])
         ):
             raise ValueError("invalid or duplicate retirement scope")
-        path = (base / report_path).resolve()
+        path = (base / report_path).absolute()
+        if plan["version"] == 3:
+            name = entry["inventory"]
+            if not isinstance(name, str) or not name.strip():
+                raise ValueError("invalid independent retirement inventory path")
+            entry["inventory"] = (base / name).absolute()
         if mode == LOCAL:
             for roots in scope.values():
                 if any(not Path(root).is_absolute() for root in string_set(roots)):
@@ -163,7 +181,8 @@ def read_plan(raw, base):
             ),
             entry["inventory_sha256"] if mode == LOCAL else "",
         )
-        if path in paths or unique_scope in scopes:
+        resolved_path = path.resolve()
+        if resolved_path in paths or unique_scope in scopes:
             raise ValueError("duplicate evidence report or scope")
         keys = string_set(entry["retiring_keys"])
         ciphers = string_set(entry["retiring_archive_ciphers"])
@@ -177,11 +196,11 @@ def read_plan(raw, base):
         ):
             raise ValueError("invalid retirement targets for scope")
         ids.add(identity)
-        paths.add(path)
+        paths.add(resolved_path)
         scopes.add(unique_scope)
         entry["report"] = path
     fleet = set()
-    if plan["version"] == 2:
+    if plan["version"] in (2, 3):
         fleet = string_set(plan["fleet_retiring_keys"])
         selected = {key for entry in plan["scopes"] for key in entry["retiring_keys"]}
         if not fleet or fleet != selected:
@@ -637,6 +656,118 @@ def match_report(entry, report, start, end, now, fleet):
     return status
 
 
+def match_local_inventory(raw, report):
+    copies = {row["ref"]: row for row in report["copies"]}
+    expected = local_inventory(raw)
+    if copies.keys() != {item["ref"] for item in expected}:
+        raise ValueError("local retention references differ from inventory")
+    for item in expected:
+        row = copies[item["ref"]]
+        destroyed = item.get("disposition") == "destroyed"
+        if (
+            row["format"] != item["format"]
+            or row["expected_sha256"] != item["sha256"]
+            or destroyed != (row["status"] == "destruction_confirmed")
+            or any(
+                row.get(field) != item.get(field)
+                for field in (
+                    "recovery_profile",
+                    "transfer_recovery_profile",
+                    "field_recovery_profile",
+                    "primary_recovery_profile",
+                )
+            )
+        ):
+            raise ValueError(
+                "local copy identity or disposition differs from inventory"
+            )
+        if destroyed:
+            continue
+        if row["format"] == "managed_afe":
+            actual = managed_table_inventory(
+                {**row, "tables": [table["table"] for table in row["tables"]]}
+            )
+            if actual != managed_table_inventory(item):
+                raise ValueError("managed table coverage differs from inventory")
+        elif row["format"] == NATIVE_PRIMARY_AFE_FORMAT:
+            groups = {primary["group_id"] for primary in row["native_primaries"]}
+            if groups != native_primary_owner_groups(item["native_primary_owners"]):
+                raise ValueError("native primary coverage differs from inventory")
+        elif row["format"] in RAFT_DIRECTORY_FORMATS:
+            descriptor = item["descriptor"]
+            if row["format"] == ORDINARY_STATE_FORMAT:
+                descriptor = {"cohort": None, "scope": None, **descriptor}
+            if row["descriptor"] != descriptor:
+                raise ValueError("Raft generation differs from inventory")
+
+
+def match_inventory(entry, report, raw):
+    """Replay each auditor's inventory parser after validating report uniqueness."""
+    if hashlib.sha256(raw).hexdigest() != entry["inventory_sha256"]:
+        raise ValueError("independent inventory digest differs from plan")
+    mode, scope = entry["audit"], entry["scope"]
+    if mode == LOCAL:
+        return match_local_inventory(raw, report)
+    if mode in (EBS, S3):
+        # The default is a dependency even if no resource has been created yet.
+        key, flag = (
+            ("ebs_default_kms_key_arn", "ebs_default_uses_retiring_key")
+            if mode == EBS
+            else ("bucket_key_arn", "bucket_default_uses_retiring_key")
+        )
+        if report[flag] is not (report[key] in entry["retiring_keys"]):
+            raise ValueError("inconsistent default key dependency")
+    if mode == EBS:
+        expected = ebs_retirement_inventory(raw, scope["account_id"], scope["region"])
+        actual = tuple(
+            {
+                row[identity]: (
+                    row["kms_key_arn"],
+                    tuple(sorted(row["associated_kms_key_arns"])),
+                )
+                for row in report[name]
+            }
+            for name, identity in (
+                ("volumes", "volume_id"),
+                ("snapshots", "snapshot_id"),
+            )
+        )
+    elif mode == VAULTS:
+        expected = backup_vault_inventory(raw, scope["account_id"], scope["region"])
+        actual = {
+            vault["vault_arn"]: (
+                vault["kms_key_arn"],
+                vault["source_vault_arn"],
+                {
+                    point["recovery_point_arn"]: point["kms_key_arn"]
+                    for point in vault["recovery_points"]
+                },
+            )
+            for vault in report["vaults"]
+        }
+    elif mode == GCS:
+        inventory = json.loads(raw, object_pairs_hook=unique_fields)
+        expected = gcs_inventory(inventory)
+        if any(inventory[field] != value for field, value in scope.items()):
+            raise ValueError("GCS inventory scope differs from plan")
+        actual = {gcs_identity(row) for row in report["copies"]}
+    else:
+        expected = s3_retirement_inventory(raw, argparse.Namespace(**scope))
+        # S3 audits preserve the complete inventory row, including managed
+        # table names and recovery profile, and add authenticated evidence.
+        actual = {}
+        for row in report["copies"]:
+            identity = row["object_key"], row["version_id"]
+            if identity not in expected or type(row["size_bytes"]) is not int:
+                raise ValueError("unexpected S3 version evidence")
+            actual[identity] = {field: row[field] for field in expected[identity]}
+            for field in ("format", "ordinary_tables"):
+                if field in row and field not in expected[identity]:
+                    raise ValueError("unexpected S3 inventory metadata")
+    if actual != expected:
+        raise ValueError("retained resource evidence differs from inventory")
+
+
 def reconcile(plan_path, clock):
     plan_source = recovery_generation(plan_path.absolute())
     raw = plan_source[0].read_bytes()
@@ -655,18 +786,30 @@ def reconcile(plan_path, clock):
             result["report_sha256"] = hashlib.sha256(evidence).hexdigest()
             report = json.loads(evidence, object_pairs_hook=unique_fields)
             fleet = FleetEvidence(targets) if targets else None
-            result["status"] = match_report(entry, report, start, end, clock(), fleet)
+            status = match_report(entry, report, start, end, clock(), fleet)
+            sources = [source]
+            if "inventory" in entry:
+                inventory = recovery_generation(entry["inventory"])
+                match_inventory(entry, report, inventory[0].read_bytes())
+                sources.append(inventory)
+                result["inventory_sha256"] = entry["inventory_sha256"]
+            result["status"] = status
             reports[identity] = (entry, report, fleet)
-            observed[identity] = source
-        except (OSError, ValueError, TypeError, KeyError) as error:
+            observed[identity] = sources
+        except (OSError, ValueError, TypeError, KeyError, VerificationError) as error:
             result["reason"] = str(error)
-    for identity, source in observed.items():
+    for identity, sources in observed.items():
         try:
-            if current_generations([source]):
+            if current_generations(sources):
                 continue
         except OSError:
             pass
-        results[identity].update(status=UNVERIFIED, reason="evidence report changed")
+        reason = (
+            "evidence report or inventory changed"
+            if len(sources) > 1
+            else "evidence report changed"
+        )
+        results[identity].update(status=UNVERIFIED, reason=reason)
         reports.pop(identity)
 
     # Restore-access views contain no independent copy. Require an audit of
@@ -695,7 +838,9 @@ def reconcile(plan_path, clock):
                 source_vaults=sorted(missing),
             )
     fleet_result = fleet_status(targets, reports, results) if targets else None
-    if targets and not current_generations([observed[key] for key in reports]):
+    if targets and not current_generations(
+        [source for key in reports for source in observed[key]]
+    ):
         raise ValueError("retirement evidence changed during fleet reconciliation")
     if not current_generations([plan_source]) or clock() > end:
         raise ValueError("retirement plan changed or its evidence window expired")

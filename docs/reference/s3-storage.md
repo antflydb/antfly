@@ -450,7 +450,7 @@ other copies before retiring a key.
 
 ### Reconciling retirement evidence across storage scopes
 
-For fleet key retirement, prepare a trusted JSON plan with `version: 2`, a UTC `not_before` and
+For fleet key retirement, prepare a trusted JSON plan with `version: 3`, a UTC `not_before` and
 `valid_until`, and an explicit `scopes` array. Include every relevant EC2
 account and Region, owned backup vault inventory, S3 and GCS prefixes, and
 local retention inventory. Keep the planned inventory digests independent of
@@ -458,9 +458,12 @@ the reports. Collect each required report within the window using audit
 commands that emit the audit type, inventory digest and timestamps. Keep
 the files in a trusted evidence location.
 
-Each scope has an `id`, `audit`, `scope`, `inventory_sha256`, `report`,
-`retiring_keys` and `retiring_archive_ciphers`. The report path can be
-relative to the plan. Use an empty list for a target category that does
+Each scope has an `id`, `audit`, `scope`, `inventory`, `inventory_sha256`,
+`report`, `retiring_keys` and `retiring_archive_ciphers`. Both `inventory`
+and `report` are file paths and can be relative to the plan. Preserve the
+exact inventory bytes supplied to the auditor, including any final newline.
+Compute `inventory_sha256` from those bytes before collecting the report.
+Use an empty list for a target category that does
 not apply to that scope. Record the key identifiers used by that storage
 scope, including exact KMS ARNs and historical Antfly key IDs as applicable.
 
@@ -469,9 +472,24 @@ scopes’ `retiring_keys`. Include at least one key. Use stable, unique IDs
 across the fleet and the same ID wherever a key is reused. The verifier
 checks every listed key against every verified inventory. For example,
 a local replica that still references a key selected only in an S3 scope
-blocks retirement even if both individual audits were clear. Version 1
-plans check only each scope’s own targets and remain available for
-cipher-only reviews.
+blocks retirement even if both individual audits were clear.
+
+Version 3 recomputes each inventory digest and checks the report against
+the original list of retained resources. A report that omits a copy while
+repeating the right digest fails verification. The verifier compares
+EBS volume and snapshot keys, AWS Backup vault ownership and recovery
+point keys, S3 version metadata and managed table lists, and GCS
+generation identities including state and restore token. For local
+copies it checks references, formats, digests, destruction dispositions
+and recovery profile names. It also checks managed table names,
+native primary groups and physical Raft generation descriptors when
+applicable. Keep the inventories and reports stable through reconciliation.
+The verifier checks their file generations again before publishing the result.
+
+Version 2 plans omit the `inventory` path. They retain the fleet key check
+and trust the auditor’s assertion of inventory coverage. Version 1 plans
+check only each scope’s own targets and remain available for cipher-only
+reviews. Cipher targets remain specific to each scope in all three versions.
 
 Inspect `fleet.keys` for dependencies and unresolved references by key
 and `fleet.unverified_scopes` for gaps. A scope’s `audit_status` preserves
@@ -508,8 +526,8 @@ report covering the same target keys. Exit 0 means all
 planned scopes are clear, 1 means a verified dependency remains, and 2
 means some evidence is missing, stale, inconsistent or changed during
 reconciliation. The JSON includes the plan and report digests and
-preserves each scope's result. Keep the reports, plan, and verifier output
-together. The scope plan and reports come from trusted sources. This
+preserves each scope's result. Keep the inventories, reports, plan and
+verifier output together. The scope plan and reports come from trusted sources. This
 reconciliation complements production recovery drills and applies only
 to the scopes listed in the plan.
 

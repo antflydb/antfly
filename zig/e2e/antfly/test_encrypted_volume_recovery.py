@@ -25,6 +25,7 @@ import subprocess
 import sys
 import tempfile
 from contextlib import ExitStack, contextmanager
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import quote
 
@@ -186,7 +187,52 @@ def test_lite_cli_cold_recovery_with_independent_keys(tmp_path):
     )
     binary = resolve_binary_path(os.environ.get("ANTFLY_BIN", str(DEFAULT_ANTFLY_BIN)))
 
+    def reconcile(retiring, report, start):
+        plan = tmp_path / "plan.json"
+        evidence = tmp_path / "audit.json"
+        plan.write_text(
+            json.dumps(
+                {
+                    "version": 3,
+                    "not_before": start.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                    "valid_until": (start + timedelta(minutes=5)).strftime(
+                        "%Y-%m-%dT%H:%M:%SZ"
+                    ),
+                    "fleet_retiring_keys": [retiring],
+                    "scopes": [
+                        {
+                            "id": "cold",
+                            "audit": "retained-backup-keys",
+                            "inventory": manifest.name,
+                            "inventory_sha256": hashlib.sha256(
+                                manifest.read_bytes()
+                            ).hexdigest(),
+                            "scope": {
+                                "repository_roots": [],
+                                "directory_envelope_roots": [],
+                            },
+                            "report": evidence.name,
+                            "retiring_keys": [retiring],
+                            "retiring_archive_ciphers": [],
+                        }
+                    ],
+                }
+            )
+        )
+        evidence.write_text(json.dumps(report))
+        verdict = subprocess.run(
+            [
+                sys.executable,
+                script.with_name("verify_key_retirement_evidence.py"),
+                plan,
+            ],
+            capture_output=True,
+            timeout=30,
+        )
+        return verdict.returncode, json.loads(verdict.stdout)
+
     def audit(retiring):
+        start = datetime.now(timezone.utc)
         manifest.write_text(json.dumps({"version": 1, "copies": copies}))
         result = subprocess.run(
             [
@@ -213,6 +259,17 @@ def test_lite_cli_cold_recovery_with_independent_keys(tmp_path):
             report["inventory_sha256"]
             == hashlib.sha256(manifest.read_bytes()).hexdigest()
         )
+        code, verdict = reconcile(retiring, report, start)
+        assert code == result.returncode, verdict
+        if code == 1:
+            assert {
+                row["ref"] for row in verdict["fleet"]["keys"][0]["dependencies"]
+            } == {copy["ref"] for copy in copies}
+        elif code == 0:
+            # An otherwise valid report that drops the retained AFE and keeps
+            # the original inventory digest cannot clear the writer key.
+            incomplete = {**report, "copies": report["copies"][:1]}
+            assert reconcile(retiring, incomplete, start)[0] == 2
         return result.returncode, [r["status"] for r in report["copies"]]
 
     assert audit("writer") == (0, ["verified_other_key", "verified_other_key"])
