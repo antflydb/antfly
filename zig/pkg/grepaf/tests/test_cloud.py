@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 # Copyright 2026 Antfly, Inc.
 # SPDX-License-Identifier: Apache-2.0
 #
@@ -18,7 +17,6 @@
 
 import json
 import os
-from pathlib import Path
 import subprocess
 import sys
 import tempfile
@@ -26,6 +24,7 @@ import threading
 import time
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 
 BINARY = str(Path(sys.argv.pop(1)).resolve())
 
@@ -55,10 +54,15 @@ class CloudTests(unittest.TestCase):
                 self.send_response(status)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(raw)))
-                for key, value in headers.items():
-                    if "\r" in key or "\n" in key or "\r" in value or "\n" in value:
+                for key, header_value in headers.items():
+                    if (
+                        "\r" in key
+                        or "\n" in key
+                        or "\r" in header_value
+                        or "\n" in header_value
+                    ):
                         continue
-                    self.send_header(key.replace("_", "-"), value)
+                    self.send_header(key.replace("_", "-"), header_value)
                 self.end_headers()
                 self.wfile.write(raw)
 
@@ -161,6 +165,8 @@ class CloudTests(unittest.TestCase):
                                         else "searchable",
                                         "valid_until": 1
                                         if test.mode == "expired"
+                                        else test.deadline
+                                        if test.mode == "expires_in_flight"
                                         else int(time.time()) + 900,
                                     },
                                 },
@@ -245,6 +251,8 @@ class CloudTests(unittest.TestCase):
                         X_Antfly_Subject=subject,
                     )
                     return
+                if test.mode == "expires_in_flight":
+                    time.sleep(max(0, test.deadline - time.time() + 0.05))
                 hits = []
                 if not body.get("search_after"):
                     # A full page exercises proof reuse on snapshot continuation.
@@ -378,6 +386,7 @@ class CloudTests(unittest.TestCase):
             [BINARY, "--profile", "fixture", *args],
             cwd=self.directory,
             env=self.env,
+            check=False,
             capture_output=True,
             timeout=20,
             input=b"",
@@ -511,6 +520,9 @@ class CloudTests(unittest.TestCase):
                 result = self.run_cli("--source", "manuals", "retry budget")
                 self.assertEqual(result.returncode, 2, result.stderr)
                 self.assertIn(b"SourceNotSearchable", result.stderr)
+                self.assertIn(b"manuals", result.stderr)
+                self.assertIn(b"Results are incomplete", result.stderr)
+                self.assertIn(b"permission renewal", result.stderr)
                 self.assertFalse(self.content_requests)
 
     def test_policy_changes_on_snapshot_continuation_preserve_partial_results(self):
@@ -520,8 +532,32 @@ class CloudTests(unittest.TestCase):
                 result = self.run_cli("--source", "manuals", "retry budget")
                 self.assertEqual(result.returncode, 2, result.stderr)
                 self.assertIn(b"SourceAccessChanged", result.stderr)
+                self.assertIn(b"manuals", result.stderr)
+                self.assertIn(b"Results are incomplete", result.stderr)
+                self.assertIn(b"access changed during search", result.stderr)
                 self.assertIn(b"Doc retry budget", result.stdout)
                 self.assertTrue(self.content_requests[-1][1])
+
+    def test_page_arriving_after_lease_expiry_is_not_emitted(self):
+        self.mode = "expires_in_flight"
+        self.deadline = int(time.time()) + 3
+        result = self.run_cli("--source", "manuals", "retry budget")
+        self.assertTrue(self.content_requests)
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertIn(b"SourceNotSearchable", result.stderr)
+        self.assertEqual(result.stdout, b"")
+
+    def test_incomplete_source_json_identifies_the_failed_publication(self):
+        self.mode = "source-publication-changed"
+        result = self.run_cli("--json", "--source", "manuals", "retry budget")
+        self.assertEqual(result.returncode, 2, result.stderr)
+        events = [json.loads(line) for line in result.stdout.splitlines()]
+        errors = [row for row in events if row["type"] == "error"]
+        self.assertEqual(len(errors), 1)
+        self.assertEqual(errors[0]["path"], "manuals")
+        self.assertEqual(errors[0]["message"], "SourcePublicationChanged")
+        self.assertFalse(errors[0]["complete"])
+        self.assertIn("Rerun", errors[0]["hint"])
 
     def test_publication_changes_on_continuations_fail_closed(self):
         for mode in ("source-publication-changed", "source-publication-header-changed"):
@@ -530,6 +566,9 @@ class CloudTests(unittest.TestCase):
                 result = self.run_cli("--source", "manuals", "retry budget")
                 self.assertEqual(result.returncode, 2, result.stderr)
                 self.assertIn(b"SourcePublicationChanged", result.stderr)
+                self.assertIn(b"manuals", result.stderr)
+                self.assertIn(b"Results are incomplete", result.stderr)
+                self.assertIn(b"Rerun the search from the beginning", result.stderr)
                 self.assertIn(b"Doc retry budget", result.stdout)
 
     def test_private_rows_require_authenticated_response_context(self):
