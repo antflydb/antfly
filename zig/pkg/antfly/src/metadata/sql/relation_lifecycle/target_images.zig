@@ -209,6 +209,22 @@ pub fn effectiveInitialized(a: A, reader: anytype, group: u64, scope: attestatio
     return value.initialized;
 }
 
+// A retired receipt must still authenticate its own image under the
+// enrollment that accepted it. Check before archiving as well as on cold
+// verification, so a successor cannot seal unusable history into its digest.
+fn verifyPreviousAcceptance(a: A, reader: anytype, group: u64, bytes: []const u8, next: *const Attempt) !void {
+    if (next.number < 2 or next.previous_attempt_uninitialized) return error.InvalidSqlRelationPersistence;
+    const receipt = try staging.OwnerReceipt.decodeNative(a, bytes);
+    const accepted = &(receipt.native_empty_acceptance orelse return error.InvalidSqlRelationPersistence);
+    if (accepted.metadata_group_id != group or
+        !std.mem.eql(u8, &accepted.plan_digest, &next.scope.plan_digest) or
+        !std.mem.eql(u8, &accepted.proof.identity.metadata_incarnation, &next.previous_initialized.identity.metadata_incarnation) or
+        accepted.installed.origin_kind != next.origin.kind() or
+        !std.mem.eql(u8, &accepted.installed.origin_digest, &try next.origin.digest())) return error.InvalidSqlRelationPersistence;
+    try accepted.requireImage(next.previous_initialized.binding, .{ .number = next.number - 1, .digest = next.previous_attempt_digest });
+    accepted.verifyRetainedPq(a, reader, group) catch |err| return if (err == error.NotFound) error.InvalidSqlRelationPersistence else err;
+}
+
 /// The owning metadata receiver validates the actual immutable job's reset
 /// guard, unpublished-empty state, current registration and source LossFence
 /// in this same transaction before calling reserve. It atomically removes the
@@ -232,6 +248,7 @@ pub fn reserve(a: A, txn: anytype, group: u64, scope: attestation.CreationScope,
     }
     const next: Attempt = .{ .scope = scope, .number = std.math.add(u64, current.number, 1) catch return error.CatalogGenerationExhausted, .previous_attempt_digest = current.digest, .previous_initialized = before, .previous_attempt_boot_generation = prior_boot_generation, .previous_attempt_uninitialized = current.initialized == null, .previous_acceptance_digest = acceptance_digest, .origin = origin, .boot = boot };
     try next.validate();
+    if (acceptance) |bytes| try verifyPreviousAcceptance(a, txn, group, bytes, &next);
     var key: [320]u8 = undefined;
     if (try optional(txn, try attemptKey(&key, group, scope, table, next.number)) != null) return error.InvalidSqlRelationPersistence;
     if (try optional(txn, try acceptanceHistoryKey(&key, group, scope, table, current.number)) != null) return error.InvalidSqlRelationPersistence;
@@ -428,11 +445,8 @@ pub fn verifyDirectory(backing: A, reader: anytype, group: u64, rows: anytype, c
                 const expected = next.previous_acceptance_digest orelse return error.InvalidSqlRelationPersistence;
                 var digest: [32]u8 = undefined;
                 std.crypto.hash.Blake3.hash(item.value, &digest, .{});
-                if (!std.mem.eql(u8, &digest, &expected) or next.previous_attempt_uninitialized) return error.InvalidSqlRelationPersistence;
-                const receipt = try staging.OwnerReceipt.decodeNative(a, item.value);
-                const accepted = receipt.native_empty_acceptance orelse return error.InvalidSqlRelationPersistence;
-                try accepted.requireImage(next.previous_initialized.binding, .{ .number = selected.ordinal, .digest = next.previous_attempt_digest });
-                try accepted.verifyRetainedPq(a, reader, group);
+                if (!std.mem.eql(u8, &digest, &expected) or next.number != selected.ordinal + 1 or !std.meta.eql(next.scope, scope)) return error.InvalidSqlRelationPersistence;
+                try verifyPreviousAcceptance(a, reader, group, item.value, &next);
             },
             .uuid => {
                 counts.images += 1;
@@ -571,9 +585,75 @@ test "SQL native image attempts durably supersede an uninitialized reservation a
     open = false;
     store = try docstore.DocStore.open(a, path.ptr, .{});
     open = true;
+    // After reopen, the predecessor may have been accepted classically or
+    // with a countersignature. Neither may be assigned to another attempt.
+    try testArchiveAcceptance(a, &store, successor, try third.digest(), boot, origin, root);
     var txn = try store.beginReadTxn();
     defer txn.abort();
     const accepted = (try effectiveAttempt(a, &txn, 1, scope, before.binding.table_id)).?;
     try std.testing.expectEqual(@as(u64, 3), accepted.number);
     try std.testing.expectEqual(@as(u128, 123), accepted.initialized.?.binding.physical_root_incarnation);
+}
+
+fn testArchiveAcceptance(a: A, store: anytype, before: attestation.SignedBinding, digest: [32]u8, boot: boots.Record, origin: Origin, root: @import("antfly_local_sources").storage_db_root_signing_identity.State) !void {
+    const signing = @import("antfly_local_sources").storage_db_root_signing_identity;
+    const enrollment = @import("../../store_root_enrollment.zig");
+    const scope = before.creation_scope.?;
+    const binding = before.binding;
+    const pin = try p.PhysicalPin.fromBinding(binding);
+    const install: @import("antfly_local_sources").storage_db_native_empty_generation.Install = .{ .scope = @splat(5), .origin = origin, .transitions = &.{} };
+    var receipt: @import("../../native_restore_acceptance.zig").Acceptance = .{
+        .metadata_group_id = 1,
+        .group_id = binding.shard_id,
+        .range_id = binding.range_id,
+        .plan_digest = scope.plan_digest,
+        .attempt = .{ .number = 3, .digest = digest },
+        .initialized_digest = try binding.digest(),
+        .descriptor_fingerprint = try binding.descriptor.fingerprint(),
+        .boot_generation = before.boot_generation,
+        .native_instance = binding.native_instance,
+        .installed = .{ .scope = install.scope, .origin_kind = origin.kind(), .origin_digest = try origin.digest(), .install_digest = try install.digest(), .position = .{ .namespace = .{ .table_id = binding.table_id, .shard_id = binding.shard_id, .range_id = binding.range_id }, .sequence = 2 } },
+        .proof = .{ .identity = before.identity, .reporter_incarnation = before.reporter_incarnation, .authority = .{ .native = try attestation.nativeAuthorityDigest(before.identity, pin) }, .native_pin = pin, .root_generation = 1, .signature = @splat(0) },
+    };
+    receipt.proof = try receipt.proof.sign(root, try receipt.digest());
+    var owner: staging.OwnerReceipt = .{ .group_id = receipt.group_id, .range_id = receipt.range_id, .plan_digest = receipt.plan_digest, .completion_digest = try receipt.completionDigest(), .native_empty_acceptance = receipt };
+    const historical = try owner.encodeDurable(a);
+    defer a.free(historical);
+    const seed: [32]u8 = @splat(42);
+    var pair = try signing.MLDSA87.KeyPair.generateDeterministic(seed);
+    defer std.crypto.secureZero(u8, std.mem.asBytes(&pair.secret_key));
+    const public = pair.public_key.toBytes();
+    const pq: signing.PqIdentity = .{ .root_incarnation = root.root_incarnation, .seed = seed, .key_id = signing.pqKeyId(&public) };
+    try receipt.countersign(&pq, pq.key_id);
+    owner.native_empty_acceptance = receipt;
+    owner.completion_digest = try receipt.completionDigest();
+    const hybrid = try owner.encodeDurable(a);
+    defer a.free(hybrid);
+    var enrolled = before.identity;
+    enrolled.pq_key_id = pq.key_id;
+    const record_bytes = try std.json.Stringify.valueAlloc(a, enrolled, .{});
+    defer a.free(record_bytes);
+    var key: [320]u8 = undefined;
+    for ([_][]const u8{ historical, hybrid }) |bytes| {
+        var txn = try store.beginWriteTxn();
+        defer txn.abort();
+        try txn.put(try enrollment.key(&key, 1, enrolled.store_id, enrolled.root_incarnation), record_bytes);
+        try txn.put(try enrollment.nativeRestorePqRequiredKey(&key, 1, enrolled.store_id, enrolled.root_incarnation), &pq.key_id);
+        try std.testing.expectError(error.InvalidSqlRelationPersistence, reserve(a, &txn, 1, scope, binding.table_id, boot, origin, hybrid));
+        try txn.put(try enrollment.pqKey(&key, 1, enrolled.store_id, enrolled.root_incarnation), &public);
+        // Recompute the enclosing completion digest. The inner ML-DSA
+        // verification must independently reject the altered signature.
+        var damaged = owner;
+        const sig = &damaged.native_empty_acceptance.?.native_restore_mldsa87.?.signature;
+        sig[0] = if (sig[0] == 'A') 'B' else 'A';
+        damaged.completion_digest = try damaged.native_empty_acceptance.?.completionDigest();
+        const corrupt = try damaged.encodeDurable(a);
+        defer a.free(corrupt);
+        try std.testing.expectError(error.InvalidGenerationPublication, reserve(a, &txn, 1, scope, binding.table_id, boot, origin, corrupt));
+        try std.testing.expectEqual(@as(u64, 3), (try currentAttempt(&txn, 1, scope, binding.table_id)).?.number);
+        try std.testing.expectEqual(null, try optional(&txn, try acceptanceHistoryKey(&key, 1, scope, binding.table_id, 3)));
+        const next = try reserve(a, &txn, 1, scope, binding.table_id, boot, origin, bytes);
+        try std.testing.expectEqual(@as(u64, 4), next.number);
+        try std.testing.expectEqualSlices(u8, bytes, try txn.get(try acceptanceHistoryKey(&key, 1, scope, binding.table_id, 3)));
+    }
 }

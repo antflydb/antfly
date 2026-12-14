@@ -500,11 +500,18 @@ def retained_bindings(entry, report, scan):
         fields = (
             ("bucket_owner", "region", "bucket_key_arn")
             if entry["audit"] == S3
-            else ("project_number", "bucket_default_kms_key_name")
+            else (
+                "project_number",
+                "bucket_default_kms_key_name",
+                "bucket_created_at",
+                "bucket_metageneration",
+            )
         )
         yield (
             ("bucket", entry["audit"], report["bucket"]),
-            tuple(report[field] for field in fields),
+            # Older GCS metadata-only reports lack both revision fields.
+            # Do not combine them with a pinned bucket incarnation.
+            tuple(report.get(field) for field in fields),
         )
     # Overlapping prefixes may audit the same object under different roles.
     # Bind storage keys to provider versions, never to ciphertext shared by
@@ -512,7 +519,19 @@ def retained_bindings(entry, report, scan):
     if "inventory" in entry and entry["audit"] == GCS:
         for copy in report["copies"]:
             generation = (GCS, report["bucket"], *gcs_identity(copy)[:3])
-            yield generation, (report["project_number"], copy["kms_key_name"])
+            yield (
+                generation,
+                (
+                    report["project_number"],
+                    copy["kms_key_name"],
+                    copy["state"],
+                ),
+            )
+            # Size and metadata revision can be absent for a soft-deleted
+            # generation. Compare each where the provider reported it.
+            for field in ("size_bytes", "metageneration"):
+                if field in copy:
+                    yield (*generation, field), copy[field]
         return
     if "inventory" not in entry or entry["audit"] not in (S3, LOCAL):
         return
@@ -759,6 +778,13 @@ def cloud_status(mode, report, keys, ciphers, fleet):
     elif mode == GCS:
         if report["incomplete_reasons"] != []:
             raise ValueError("GCS generation coverage is incomplete")
+        if "bucket_created_at" in report or "bucket_metageneration" in report:
+            if (
+                not isinstance(report.get("bucket_created_at"), str)
+                or not report["bucket_created_at"].strip()
+                or not GCS_NUMBER.fullmatch(report["bucket_metageneration"])
+            ):
+                raise ValueError("invalid GCS bucket revision")
         copies = evidence_rows(report["copies"])
         identities = [gcs_identity(copy) for copy in copies]
         if len({identity[:3] for identity in identities}) != len(copies) or any(
@@ -783,6 +809,14 @@ def cloud_status(mode, report, keys, ciphers, fleet):
                 default="bucket",
             )
         for copy in copies:
+            if (
+                "metageneration" in copy
+                and not GCS_NUMBER.fullmatch(copy["metageneration"])
+            ) or (
+                "size_bytes" in copy
+                and (type(copy["size_bytes"]) is not int or copy["size_bytes"] < 0)
+            ):
+                raise ValueError("invalid GCS generation metadata")
             if fleet:
                 fleet.gcs(
                     copy["kms_key_name"],

@@ -873,6 +873,61 @@ def test_overlapping_prefixes_bind_provider_versions(
 
 
 @pytest.mark.parametrize(
+    "bucket_change,object_change,conflict",
+    [
+        ({}, {}, False),
+        ({"bucket_created_at": "2026-03-02T00:00:00Z"}, {}, True),
+        ({"bucket_metageneration": "4"}, {}, True),
+        ({}, {"state": "noncurrent"}, True),
+        ({}, {"metageneration": "6"}, True),
+        ({}, {"size_bytes": 1025}, True),
+        ({}, {"generation": "13", "size_bytes": 1025}, False),
+    ],
+)
+def test_gcs_fleet_reconciles_bucket_and_object_revisions(
+    inventories, tmp_path, bucket_change, object_change, conflict
+):
+    plan, reports, write, now = inventories
+    primary = next(s for s in plan["scopes"] if s["id"] == "gcs")
+    inventory = json.loads((tmp_path / primary["inventory"]).read_bytes())
+    original = reports["gcs"]
+    original.update(bucket_created_at="2026-03-01T00:00:00Z", bucket_metageneration="3")
+    original["copies"][0].update(metageneration="5", size_bytes=1024)
+    # Retain the same provider identity across the state transition. A
+    # separate soft-delete token identifies an independent recoverable copy.
+    original["copies"][0].pop("restore_token")
+    inventory["copies"][0].pop("restore_token")
+    raw = json.dumps(inventory).encode()
+    (tmp_path / primary["inventory"]).write_bytes(raw)
+    primary["inventory_sha256"] = original["inventory_sha256"] = hashlib.sha256(
+        raw
+    ).hexdigest()
+
+    scope = deepcopy(primary)
+    report = reports["overlap"] = deepcopy(original)
+    scope.update(id="overlap", report="overlap.json", inventory="overlap.inventory")
+    plan["scopes"].append(scope)
+    inventory["prefix"] = scope["scope"]["prefix"] = report["prefix"] = ""
+    report.update(bucket_change)
+    report["copies"][0].update(object_change)
+    for key, value in object_change.items():
+        if key in inventory["copies"][0]:
+            inventory["copies"][0][key] = value
+    raw = json.dumps(inventory).encode()
+    (tmp_path / scope["inventory"]).write_bytes(raw)
+    scope["inventory_sha256"] = report["inventory_sha256"] = hashlib.sha256(
+        raw
+    ).hexdigest()
+    result = evidence.reconcile(write(), lambda: now)
+    status = evidence.UNVERIFIED if conflict else evidence.CLEAR
+    assert result["status"] == status
+    assert all(row["status"] == status for row in result["fleet"]["keys"])
+    assert result["fleet"]["unverified_scopes"] == (
+        ["gcs", "overlap"] if conflict else []
+    )
+
+
+@pytest.mark.parametrize(
     "scope,change",
     [
         ("local", lambda r: r["copies"][0].update(ref="other")),
@@ -888,6 +943,11 @@ def test_overlapping_prefixes_bind_provider_versions(
         ("s3", lambda r: r["copies"][0].update(sha256="ab" * 31 + "cc")),
         ("gcs", lambda r: r.update(copies=[])),
         ("gcs", lambda r: r["copies"][0].update(restore_token="other")),
+        ("gcs", lambda r: r.update(bucket_metageneration="2")),
+        ("gcs", lambda r: r.update(bucket_created_at="2026-03-01T00:00:00Z")),
+        ("gcs", lambda r: r["copies"][0].update(metageneration="0")),
+        ("gcs", lambda r: r["copies"][0].update(size_bytes=True)),
+        ("gcs", lambda r: r["copies"][0].update(size_bytes=-1)),
     ],
 )
 def test_version_three_rejects_incomplete_reports_with_valid_digests(
