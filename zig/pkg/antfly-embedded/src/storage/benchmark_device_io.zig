@@ -230,3 +230,67 @@ test "wave RSS separates anonymous and file pages from lifetime peak" {
     try std.testing.expectError(error.InvalidMemorySample, residentCounts(sample ++ "VmRSS: 123 kB"));
     try std.testing.expectError(error.InvalidMemorySample, residentCounts("VmRSS: 123 B\nRssAnon: 100 kB\nRssFile: 23 kB\nVmHWM: 123 kB"));
 }
+
+/// Call only after syncing disposable scratch files. A completed sync
+/// may race page release. Never start timing until mincore confirms
+/// every page is absent, including on the last attempt.
+pub fn evictSyncedFixture(alloc: std.mem.Allocator, file: std.Io.File, map: []align(std.heap.page_size_min) u8) !usize {
+    return evictReconstructedFile(ReconstructedFile{ .alloc = alloc, .file = file, .map = map });
+}
+
+fn evictReconstructedFile(file: anytype) !usize {
+    for ([_]u64{ 1, 4, 16, 64 }) |delay| {
+        return file.evict() catch |err| switch (err) {
+            error.FixturePagesStillResident => {
+                try file.wait(delay);
+                continue;
+            },
+            else => return err,
+        };
+    }
+    return file.evict();
+}
+
+const ReconstructedFile = struct {
+    alloc: std.mem.Allocator,
+    file: std.Io.File,
+    map: []align(std.heap.page_size_min) u8,
+
+    fn evict(self: @This()) !usize {
+        return evictMappedFile(self.alloc, self.file, self.map);
+    }
+
+    fn wait(self: @This(), delay: u64) !void {
+        try self.file.sync(std.testing.io);
+        try std.testing.io.sleep(.fromMilliseconds(@intCast(delay)), .awake);
+    }
+};
+
+test "cold reconstructed files require verified eviction even after transient residency" {
+    const Probe = struct {
+        remaining: usize,
+        waited: u64 = 0,
+        unavailable: bool = false,
+        fn evict(self: *@This()) !usize {
+            if (self.unavailable) return error.ResidencyUnavailable;
+            if (self.remaining == 0) return 42;
+            self.remaining -= 1;
+            return error.FixturePagesStillResident;
+        }
+        fn wait(self: *@This(), delay: u64) !void {
+            self.waited += delay;
+        }
+    };
+    var transient = Probe{ .remaining = 1 };
+    try std.testing.expectEqual(42, try evictReconstructedFile(&transient));
+    try std.testing.expectEqual(1, transient.waited);
+    var last = Probe{ .remaining = 4 };
+    try std.testing.expectEqual(42, try evictReconstructedFile(&last));
+    try std.testing.expectEqual(85, last.waited);
+    var pinned = Probe{ .remaining = 5 };
+    try std.testing.expectError(error.FixturePagesStillResident, evictReconstructedFile(&pinned));
+    try std.testing.expectEqual(85, pinned.waited);
+    var unavailable = Probe{ .remaining = 0, .unavailable = true };
+    try std.testing.expectError(error.ResidencyUnavailable, evictReconstructedFile(&unavailable));
+    try std.testing.expectEqual(0, unavailable.waited);
+}
