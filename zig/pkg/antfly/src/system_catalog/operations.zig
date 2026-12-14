@@ -2778,7 +2778,8 @@ pub fn mutateFkInitialCreate(svc: anytype, alloc: std.mem.Allocator, context: op
     const owner_minimum: u16 = if (command.plan) |plan| (if (plan.sql_owner != null) protocol.sql_authorization_version else 0) else 0;
     const guarded_minimum: u16 = if (command.plan) |plan| (if (plan.expected_incarnation != null) protocol.guarded_generation_admission_version else if (plan.support_schema_format != .legacy or fk_publication.hasStampedSupport(plan.parents)) protocol.guarded_publication_version else 0) else 0;
     const fence_minimum: u16 = if (command.plan != null and command.plan.?.command_fence != null) protocol.fenced_initial_create_version else 0;
-    const minimum = @max(ordinary_minimum, owner_minimum, guarded_minimum, fence_minimum);
+    const receipt_minimum: u16 = if (command.child_receipt != null and command.child_receipt.?.native_attestation != null) protocol.native_initial_fk_receipt_version else 0;
+    const minimum = @max(ordinary_minimum, owner_minimum, guarded_minimum, fence_minimum, receipt_minimum);
     const readiness = try svc.ensureTableTopologyProtocolReadyWithContext(context, minimum);
     try svc.ensureLinearizableReadWithContext(context);
     svc.lockCatalogMutation();

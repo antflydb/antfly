@@ -484,6 +484,7 @@ fn AdapterFor(comptime Group: type) type {
                     required_version != topology_protocol.fenced_fk_generation_version and
                     required_version != topology_protocol.native_schema_migration_version and
                     required_version != topology_protocol.native_fk_loss_version and
+                    required_version != topology_protocol.native_initial_fk_receipt_version and
                     required_version != topology_protocol.sql_partition_membership_version and
                     required_version != topology_protocol.quepaxa_schema_prefix_version and
                     required_version != topology_protocol.quepaxa_schema_replay_version)
@@ -528,7 +529,8 @@ fn AdapterFor(comptime Group: type) type {
                 const index_receipt = command == .ack_relational_index_publication and required == topology_protocol.quepaxa_index_receipt_version;
                 const fenced_fk_publication = (command == .apply_fk_generation_publication and
                     (required == topology_protocol.fenced_fk_generation_version or required == topology_protocol.native_fk_loss_version)) or
-                    (command == .apply_fk_initial_create and required == topology_protocol.fenced_initial_create_version);
+                    (command == .apply_fk_initial_create and
+                        (required == topology_protocol.fenced_initial_create_version or required == topology_protocol.native_initial_fk_receipt_version));
                 if ((required > limit and !graph_receipt_admission and !graph_definition and !partition_membership and !schema_prefix and !index_delivery and !index_receipt and !fenced_fk_publication) or
                     (activation != null and Catalog.topologyActivationDecoder(activation.?.version) == null)) return error.TableTopologyProtocolUpgradeRequired;
                 const entropy: std.Random.IoSource = .{ .io = self.group.peer.io };

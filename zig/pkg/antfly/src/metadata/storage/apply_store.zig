@@ -24805,6 +24805,24 @@ pub const ApplyStore = struct {
             if (query.creation_scope == null) return null;
         }
         const proof = if (query.creation_scope) |scope| hidden: {
+            var key: [320]u8 = undefined;
+            if (try stagingGet(txn, try fk_generation_publication.initialKey(&key, group, table))) |raw| {
+                const initial = try std.json.parseFromSliceLeaky(fk_generation_publication.InitialPublication, a, raw, .{ .allocate = .alloc_always });
+                if (std.mem.eql(u8, &initial.plan.id, &scope.plan_id)) {
+                    if (initial.plan.child.table_id != table or !std.mem.eql(u8, &initial.plan_digest, &scope.plan_digest))
+                        return error.SqlRelationOwnerChanged;
+                    if (initial.phase == .canceling or initial.phase == .canceled) return null;
+                    if (initial.native_child_binding) |binding| {
+                        try binding.verify();
+                        const range = for (initial.plan.child_ranges) |candidate| {
+                            if (candidate.table_id == table) break candidate;
+                        } else return error.InvalidGenerationPublication;
+                        try requireHiddenInitialChildReservationTxn(txn, group, initial, range);
+                        break :hidden binding;
+                    }
+                    return null;
+                }
+            }
             break :hidden (try @import("../sql/relation_lifecycle/target_images.zig").effectiveInitialized(a, txn, group, scope, table)) orelse return null;
         } else active: {
             const entry = (try sql_relation_lifetimes.read(a, txn, group, table)) orelse return null;
@@ -25628,6 +25646,31 @@ pub const ApplyStore = struct {
         return std.json.Stringify.valueAlloc(alloc, decision, .{});
     }
 
+    fn requireNativeInitialFkChildTxn(self: *ApplyStore, a: std.mem.Allocator, txn: *docstore.DocStore.Txn, group: u64, publication: fk_generation_publication.InitialPublication, proof: @import("../sql/relation_lifecycle/attestation.zig").SignedBinding) !void {
+        _ = try self.requireTopologyActivationTxn(txn, group, topology_protocol.native_initial_fk_receipt_version);
+        try proof.verify();
+        try requireSqlRelationInitializedTarget(proof, publication.plan.child, publication.plan.child_ranges);
+        try requireHiddenInitialChildReservationTxn(txn, group, publication, publication.plan.child_ranges[0]);
+        const schema_digest = try restore_staging.runtimeSchemaDigestForTable(a, publication.plan.child.schema_json);
+        if (proof.metadata_group_id != group or !std.mem.eql(u8, &proof.binding.schema_digest, &schema_digest))
+            return error.InvalidGenerationPublication;
+        // Validation here is read-only. An old boot may win a slot after
+        // losing its registration, in which case apply drops that receipt.
+        const boot = self.requireReadySqlRelationTxn(txn, group, proof.binding.descriptor) catch |err| switch (err) {
+            error.SqlRelationOwnerUnavailable,
+            error.SqlRelationOwnerChanged,
+            error.SqlRelationRecoveryIncomplete,
+            error.StoreRootEnrollmentChanged,
+            error.InvalidStoreRootEnrollment,
+            error.UnknownStore,
+            => return error.InitialChildRootReceiptChanged,
+            else => return err,
+        };
+        if (boot.generation != proof.boot_generation or boot.reporter_incarnation != proof.reporter_incarnation or
+            !std.mem.eql(u8, &boot.instance, &proof.binding.native_instance) or
+            !std.meta.eql(boot.identity, proof.identity)) return error.InitialChildRootReceiptChanged;
+    }
+
     fn requireInitialChildRootReceiptTxn(self: *ApplyStore, txn: *docstore.DocStore.Txn, group_id: u64, receipt: @import("../../api/relational_fk_generation_publication.zig").InitialChildReceipt) !void {
         const proof = receipt.root_attestation orelse return error.InitialChildRootReceiptChanged;
         proof.verify(receipt.digest()) catch return error.InitialChildRootReceiptChanged;
@@ -25873,19 +25916,22 @@ pub const ApplyStore = struct {
                     try @import("antfly_local_sources").common_topology_records.RelationPersistence.requireForeignKeyClasses(sealed.child.sql_persistence, parent.table.sql_persistence);
                 }
             }
-            if (command.child_receipt) |receipt| if (previous.plan.retirement_scope == .hosted_store) {
-                // Logical cancellation does not retire a physical replica:
-                // every historical placement still needs its unlink ACK.
-                // Public visibility, in contrast, requires an enrolled live
-                // root with the exact current placement generation.
-                if (receipt.action != .cancel)
-                    try self.requireInitialChildRootReceiptTxn(txn, group_id, receipt);
-            };
-            // A competing proposer may already have committed this revision.
-            // This check precedes all writes; committed Raft replay can skip
-            // only that stale command while preserving all other validation.
+            // Check the revision before validating any owner observations.
             if (command.expected_revision != previous.revision)
                 return error.StaleInitialFkCreateCommand;
+            if (command.child_receipt) |receipt| {
+                if (receipt.native_attestation) |native| {
+                    // Verify the exact phase and signed binding before joining
+                    // it to the current enrolled owner and hidden reservation.
+                    try previous.plan.verifyChildReceipt(previous.candidate, previous.plan_digest, receipt);
+                    try self.requireNativeInitialFkChildTxn(a, txn, group_id, previous, native.binding);
+                } else if (previous.plan.retirement_scope == .hosted_store and receipt.action != .cancel) {
+                    try self.requireInitialChildRootReceiptTxn(txn, group_id, receipt);
+                }
+            }
+            if (command.action == .publish_child) if (previous.native_child_binding) |binding| {
+                try self.requireNativeInitialFkChildTxn(a, txn, group_id, previous, binding);
+            };
             if (command.parent_receipt) |receipt| try self.requireNativeFkPlanReceiptTxn(txn, group_id, previous.plan, receipt);
             publication = if (command.action == .partition_reconcile) reconcile: {
                 const lookup = previous.partition_journal orelse return error.GenerationPublicationChanged;
@@ -25930,6 +25976,7 @@ pub const ApplyStore = struct {
                 const overlay = try creationSequenceOverlay(a, sealed_counters);
                 var prepared_child = (try self.prepareTableRecordWithSequenceOverlayTxnMode(txn, group_id, try tableKeyForGroup(&table_key_buf, group_id, publication.plan.child.table_id), publication.plan.child, true, overlay)) orelse return error.GenerationPublicationChanged;
                 defer prepared_child.deinit(self.alloc);
+                prepared_child.native_initialized = publication.native_child_binding;
                 if (sealed_counters) |counters| {
                     var registry = try RelationRegistry(docstore.DocStore.Txn).init(a, txn, group_id);
                     for (counters.sequences) |item| {
@@ -65446,8 +65493,12 @@ fn validateSchemaReaderSnapshotCut(alloc: std.mem.Allocator, group_id: u64, rows
                     required_version = @max(required_version, topology_protocol.sql_partition_membership_version);
             }
         } else {
-            if (std.mem.startsWith(u8, row.key, initial_prefix) and @import("../schema_reader_wire.zig").requiresSqlCommandFence(row.value))
-                required_version = @max(required_version, topology_protocol.fenced_initial_create_version);
+            if (std.mem.startsWith(u8, row.key, initial_prefix)) {
+                if (@import("../schema_reader_wire.zig").requiresSqlCommandFence(row.value))
+                    required_version = @max(required_version, topology_protocol.fenced_initial_create_version);
+                if (@import("../schema_reader_wire.zig").hasNativeInitialFkBinding(row.value))
+                    required_version = @max(required_version, topology_protocol.native_initial_fk_receipt_version);
+            }
             for (plan_prefixes) |prefix| {
                 if (std.mem.startsWith(u8, row.key, prefix)) {
                     if (@import("../schema_reader_wire.zig").requiresTruncatePreparation(row.value))
@@ -87901,13 +87952,135 @@ test "SQL native initial foreign-key boot admission binds the unpublished reserv
     const ordinary = try std.json.parseFromSliceLeaky(sql_relation_boots.Observation, a, try store.sqlRelationBootJson(a, group, query), .{});
     try std.testing.expect(ordinary.uninitialized == null);
 
-    // A canceled reservation cannot be used as a permit even if a process
-    // retained the exact plan and its original enrolled boot is still live.
+    // An initializer can no longer use the permit once cancellation starts.
     const cancel: fk_generation_publication.InitialCommand = .{ .plan_id = plan.id, .child_table_id = child.table_id, .expected_revision = 1, .action = .cancel };
-    try store.applyStandaloneCommand(group, .{ .apply_fk_initial_create = try std.json.Stringify.valueAlloc(a, cancel, .{}) });
     query.creation_scope = scope;
-    const canceled = try std.json.parseFromSliceLeaky(sql_relation_boots.Observation, a, try store.sqlRelationBootJson(a, group, query), .{});
-    try std.testing.expect(canceled.uninitialized == null);
+    {
+        var cancelled = try store.store.beginWriteTxn();
+        defer cancelled.abort();
+        try store.applyFkInitialCreateTxn(&cancelled, group, try std.json.Stringify.valueAlloc(a, cancel, .{}), false);
+        try std.testing.expect((try store.sqlRelationUninitializedAdmissionTxn(a, &cancelled, group, query, boot)) == null);
+    }
+
+    const root: @import("antfly_local_sources").storage_db_root_signing_identity.State = .{ .root_incarnation = identity.root_incarnation, .seed = seed, .public_key = identity.public_key };
+    const Attestation = @import("../sql/relation_lifecycle/attestation.zig").SignedBinding;
+    const api = @import("../../api/relational_fk_generation_publication.zig");
+    const candidate = try plan.candidateIdentity(a);
+    const template: Attestation = .{
+        .kind = .initialized,
+        .metadata_group_id = group,
+        .boot_generation = boot.generation,
+        .identity = identity,
+        .reporter_incarnation = boot.reporter_incarnation,
+        .binding = .{
+            .descriptor = native,
+            .native_instance = boot.instance,
+            .table_id = child.table_id,
+            .shard_id = admission.shard_id,
+            .range_id = admission.range_id,
+            .physical_root_incarnation = 9,
+            .schema_version = candidate.schema_version,
+            .schema_digest = admission.schema_digest,
+            .catalog_generation = 1,
+            .catalog_fingerprint = @splat(6),
+        },
+        .creation_scope = scope,
+    };
+    const binding = try Attestation.sign(template, root);
+    var child_receipt: api.InitialChildReceipt = .{
+        .plan_id = plan.id,
+        .child_table_id = child.table_id,
+        .child_group_id = range.group_id,
+        .action = .provision,
+        .namespace = .{ .table_id = child.table_id, .shard_id = admission.shard_id, .range_id = admission.range_id },
+        .plan_digest = scope.plan_digest,
+        .schema_version = candidate.schema_version,
+        .schema_digest = candidate.schema_digest,
+        .public_schema_json_digest = candidate.public_schema_json_digest,
+        .catalog_digest = candidate.catalog_digest,
+        .row_count = 0,
+        .applied_term = 0,
+        .applied_index = 0,
+    };
+    var stale = template;
+    stale.reporter_incarnation += 1;
+    var ack: fk_generation_publication.InitialCommand = .{
+        .plan_id = plan.id,
+        .child_table_id = child.table_id,
+        .expected_revision = 1,
+        .action = .child_provisioned,
+        .child_receipt = try child_receipt.signNative(try Attestation.sign(stale, root), root),
+    };
+    const stale_bytes = try std.json.Stringify.valueAlloc(a, ack, .{});
+    try std.testing.expectError(error.InitialChildRootReceiptChanged, store.preflightFkInitialCreateCommand(group, stale_bytes));
+    try store.applyStandaloneCommand(group, .{ .apply_fk_initial_create = stale_bytes });
+
+    ack.child_receipt = try child_receipt.signNative(binding, root);
+    const ack_bytes = try std.json.Stringify.valueAlloc(a, ack, .{});
+    {
+        var older = try store.store.beginWriteTxn();
+        defer older.abort();
+        var old_activation = activation;
+        old_activation.version = topology_protocol.native_fk_loss_version;
+        var key: [320]u8 = undefined;
+        try older.put(try ApplyStore.topologyActivationKeyForGroup(&key, group), try std.json.Stringify.valueAlloc(a, old_activation, .{}));
+        try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, store.applyFkInitialCreateTxn(&older, group, ack_bytes, false));
+    }
+    try store.preflightFkInitialCreateCommand(group, ack_bytes);
+    try store.applyStandaloneCommand(group, .{ .apply_fk_initial_create = ack_bytes });
+    try store.applyStandaloneCommand(group, .{ .apply_fk_initial_create = ack_bytes });
+    const initialized = try std.json.parseFromSliceLeaky(sql_relation_boots.Observation, a, try store.sqlRelationBootJson(a, group, query), .{});
+    try std.testing.expectEqual(try binding.digest(), try initialized.initialized.?.digest());
+    try std.testing.expect(initialized.uninitialized == null);
+    try std.testing.expect((try store.getTable(a, group, child.table_id)) == null);
+
+    // Install a metadata checkpoint before accepting release, as a voter
+    // that missed the provision log entry would do during catch-up.
+    const checkpoint = try store.snapshotBuilder().buildSnapshot(a, group);
+    const restored_path = try std.fmt.allocPrint(a, "{s}-checkpoint", .{path});
+    var restored = try ApplyStore.init(backing, .{ .root_dir = restored_path });
+    defer restored.deinit();
+    try std.testing.expect(try restored.snapshotBuilder().installSnapshot(a, group, 100, checkpoint));
+    const recovered = try std.json.parseFromSliceLeaky(sql_relation_boots.Observation, a, try restored.sqlRelationBootJson(a, group, query), .{});
+    try std.testing.expectEqual(try binding.digest(), try recovered.initialized.?.digest());
+
+    var crossed_action = ack.child_receipt.?;
+    crossed_action.action = .release;
+    try std.testing.expectError(error.InvalidGenerationPublication, crossed_action.validate(.{
+        .plan_id = plan.id,
+        .child_table_id = child.table_id,
+        .child_table_name = child.name,
+        .child_group_id = range.group_id,
+        .action = .release,
+    }));
+    child_receipt.action = .release;
+    ack.action = .child_released;
+    ack.expected_revision = 2;
+    var replaced = template;
+    replaced.binding.physical_root_incarnation += 1;
+    ack.child_receipt = try child_receipt.signNative(try Attestation.sign(replaced, root), root);
+    const replacement_bytes = try std.json.Stringify.valueAlloc(a, ack, .{});
+    try std.testing.expectError(error.InitialChildRootReceiptChanged, restored.preflightFkInitialCreateCommand(group, replacement_bytes));
+    try restored.applyStandaloneCommand(group, .{ .apply_fk_initial_create = replacement_bytes });
+
+    ack.child_receipt = try child_receipt.signNative(binding, root);
+    const release_bytes = try std.json.Stringify.valueAlloc(a, ack, .{});
+    try restored.preflightFkInitialCreateCommand(group, release_bytes);
+    try restored.applyStandaloneCommand(group, .{ .apply_fk_initial_create = release_bytes });
+    const publish: fk_generation_publication.InitialCommand = .{
+        .plan_id = plan.id,
+        .child_table_id = child.table_id,
+        .expected_revision = 3,
+        .action = .publish_child,
+    };
+    const publish_bytes = try std.json.Stringify.valueAlloc(a, publish, .{});
+    try restored.preflightFkInitialCreateCommand(group, publish_bytes);
+    try restored.applyStandaloneCommand(group, .{ .apply_fk_initial_create = publish_bytes });
+    const visible = (try restored.getTable(a, group, child.table_id)) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings(child.name, visible.name);
+    query.creation_scope = null;
+    const published = try std.json.parseFromSliceLeaky(sql_relation_boots.Observation, a, try restored.sqlRelationBootJson(a, group, query), .{});
+    try std.testing.expectEqual(try binding.digest(), try published.initialized.?.digest());
 }
 
 test "SQL native image publication captures recovering hidden proof before creating its public lifetime" {

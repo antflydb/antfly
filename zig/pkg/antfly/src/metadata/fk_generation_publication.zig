@@ -1044,6 +1044,16 @@ pub const InitialCreatePlan = struct {
     }
 
     pub fn verifyChildReceipt(self: InitialCreatePlan, identity: CandidateIdentity, plan_digest: Digest, receipt: @import("../api/relational_fk_generation_publication.zig").InitialChildReceipt) !void {
+        if (receipt.native_attestation) |native| {
+            try receipt.validate(.{
+                .plan_id = self.id,
+                .child_table_id = self.child.table_id,
+                .child_table_name = self.child.name,
+                .child_group_id = receipt.child_group_id,
+                .action = receipt.action,
+            });
+            try self.requireNativeChildBinding(identity, plan_digest, native.binding);
+        } else if (receipt.applied_term == 0 or receipt.applied_index == 0) return error.InvalidGenerationPublication;
         if (!std.mem.eql(u8, &receipt.plan_id, &self.id) or
             receipt.child_table_id != self.child.table_id or
             !std.mem.eql(u8, &receipt.plan_digest, &plan_digest) or
@@ -1051,7 +1061,7 @@ pub const InitialCreatePlan = struct {
             !std.mem.eql(u8, &receipt.schema_digest, &identity.schema_digest) or
             !std.mem.eql(u8, &receipt.public_schema_json_digest, &identity.public_schema_json_digest) or
             !std.mem.eql(u8, &receipt.catalog_digest, &identity.catalog_digest) or
-            receipt.row_count != 0 or receipt.applied_term == 0 or receipt.applied_index == 0)
+            receipt.row_count != 0)
             return error.InvalidGenerationPublication;
         const range = for (self.child_ranges) |candidate| {
             if (candidate.group_id == receipt.child_group_id) break candidate;
@@ -1059,6 +1069,21 @@ pub const InitialCreatePlan = struct {
         if (receipt.namespace.table_id != self.child.table_id or
             receipt.namespace.shard_id != table_manager.rangeDocIdentityShardId(range) or
             receipt.namespace.range_id != table_manager.rangeDocIdentityRangeId(range))
+            return error.InvalidGenerationPublication;
+    }
+
+    fn requireNativeChildBinding(self: InitialCreatePlan, candidate: CandidateIdentity, digest_value: Digest, proof: @import("sql/relation_lifecycle/attestation.zig").SignedBinding) !void {
+        const descriptor = self.child.sql_persistence orelse return error.InvalidGenerationPublication;
+        const scope = proof.creation_scope orelse return error.InvalidGenerationPublication;
+        if (descriptor.kind != .unlogged or self.child_ranges.len != 1) return error.InvalidGenerationPublication;
+        const range = self.child_ranges[0];
+        const binding = proof.binding;
+        try proof.verify();
+        if (proof.kind != .initialized or !binding.descriptor.eql(descriptor) or binding.has_user_data or binding.has_transaction_state or
+            !std.mem.eql(u8, &binding.native_instance, &descriptor.generation_instance) or
+            binding.table_id != self.child.table_id or binding.shard_id != table_manager.rangeDocIdentityShardId(range) or
+            binding.range_id != table_manager.rangeDocIdentityRangeId(range) or binding.schema_version != candidate.schema_version or
+            !std.mem.eql(u8, &scope.plan_id, &self.id) or !std.mem.eql(u8, &scope.plan_digest, &digest_value))
             return error.InvalidGenerationPublication;
     }
 
@@ -1237,6 +1262,7 @@ pub const InitialPublication = struct {
     child_canceled: []const Receipt = &.{},
     parent_canceled: []const Receipt = &.{},
 
+    native_child_binding: ?@import("sql/relation_lifecycle/attestation.zig").SignedBinding = null,
     partition_journal: ?@import("schema_validation/read.zig").Lookup = null,
     partition_ready: bool = false,
     unpublished_cancellation: bool = false,
@@ -1244,7 +1270,7 @@ pub const InitialPublication = struct {
     pub fn jsonStringify(self: InitialPublication, writer: anytype) !void {
         try writer.beginObject();
         inline for (@typeInfo(InitialPublication).@"struct".field_names) |field| {
-            const include = if (comptime std.mem.eql(u8, field, "partition_journal")) self.partition_journal != null else if (comptime std.mem.eql(u8, field, "partition_ready")) self.partition_ready else if (comptime std.mem.eql(u8, field, "unpublished_cancellation")) self.unpublished_cancellation else true;
+            const include = if (comptime std.mem.eql(u8, field, "native_child_binding")) self.native_child_binding != null else if (comptime std.mem.eql(u8, field, "partition_journal")) self.partition_journal != null else if (comptime std.mem.eql(u8, field, "partition_ready")) self.partition_ready else if (comptime std.mem.eql(u8, field, "unpublished_cancellation")) self.unpublished_cancellation else true;
             if (include) {
                 try writer.objectField(field);
                 try writer.write(@field(self, field));
@@ -1391,12 +1417,18 @@ pub const InitialPublication = struct {
                 switch (command.action) {
                     .child_provisioned => {
                         if (self.phase != .provisioning_child) return error.GenerationPublicationChanged;
+                        if (receipt.native_attestation) |native| next.native_child_binding = native.binding;
                         next.child_provisioned = try appendReceipt(alloc, self.child_provisioned, compact);
                         if (next.child_provisioned.len == self.plan.child_ranges.len and self.plan.partition_birth == null)
                             next.phase = if (self.plan.parents.len == 0) .published_hidden else .staging_parents;
                     },
                     .child_released => {
                         if (self.phase != .published_hidden) return error.GenerationPublicationChanged;
+                        if (self.native_child_binding) |binding| {
+                            const released = receipt.native_attestation orelse return error.InvalidGenerationPublication;
+                            if (!std.mem.eql(u8, &try binding.digest(), &try released.binding.digest()))
+                                return error.InitialChildRootReceiptChanged;
+                        } else if (receipt.native_attestation != null) return error.InvalidGenerationPublication;
                         next.child_released = try appendReceipt(alloc, self.child_released, compact);
                         if (next.child_released.len == self.plan.child_ranges.len) next.phase = .publishing_child;
                     },
@@ -1474,6 +1506,10 @@ pub const InitialPublication = struct {
 
     pub fn validateState(self: InitialPublication, alloc: std.mem.Allocator) !void {
         if (self.revision == 0 or std.mem.allEqual(u8, &self.plan_digest, 0)) return error.InvalidGenerationPublication;
+        if (self.native_child_binding) |proof| {
+            try self.plan.requireNativeChildBinding(self.candidate, self.plan_digest, proof);
+            if (self.child_provisioned.len != 1) return error.InvalidGenerationPublication;
+        }
         if (self.partition_journal) |lookup| {
             const birth = self.plan.partition_birth orelse return error.InvalidGenerationPublication;
             if (lookup.table != birth.parent_before.table_id or self.child_provisioned.len != self.plan.child_ranges.len)

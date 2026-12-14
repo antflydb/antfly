@@ -294,6 +294,10 @@ pub fn requiresSqlCommandFence(bytes: []const u8) bool {
     return requiresMarker(bytes, "command_fence");
 }
 
+pub fn hasNativeInitialFkBinding(bytes: []const u8) bool {
+    return requiresMarker(bytes, "native_child_binding");
+}
+
 pub fn requiresSqlNativeIndex(bytes: []const u8) bool {
     return requiresMarker(bytes, "sql_native_index") or requiresMarker(bytes, "sql_native_indexes_json");
 }

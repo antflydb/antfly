@@ -96,7 +96,16 @@ pub const InitialChildRequest = struct {
     }
 };
 
+const native_binding = @import("../metadata/sql/relation_lifecycle/attestation.zig");
+const root_signing = @import("antfly_local_sources").storage_db_root_signing_identity;
+
 pub const InitialChildReceipt = struct {
+    pub const NativeAttestation = struct {
+        binding: native_binding.SignedBinding,
+        signature: [64]u8 = @splat(0),
+    };
+
+    native_attestation: ?NativeAttestation = null,
     root_attestation: ?@import("../metadata/initial_child_root_attestation.zig").Attestation = null,
     plan_id: [16]u8,
     child_table_id: u64,
@@ -112,8 +121,50 @@ pub const InitialChildReceipt = struct {
     applied_term: u64,
     applied_index: u64,
 
+    pub fn jsonStringify(self: InitialChildReceipt, writer: anytype) !void {
+        try writer.beginObject();
+        inline for (@typeInfo(InitialChildReceipt).@"struct".field_names) |field| {
+            const include = if (comptime std.mem.eql(u8, field, "native_attestation")) self.native_attestation != null else true;
+            if (include) {
+                try writer.objectField(field);
+                try writer.write(@field(self, field));
+            }
+        }
+        try writer.endObject();
+    }
+
+    pub fn signNative(self: InitialChildReceipt, binding: native_binding.SignedBinding, root: root_signing.State) !InitialChildReceipt {
+        if (self.native_attestation != null or self.root_attestation != null or
+            binding.identity.root_incarnation != root.root_incarnation or
+            !std.mem.eql(u8, &binding.identity.public_key, &root.public_key))
+            return error.InvalidGenerationPublication;
+        var signed = self;
+        signed.native_attestation = .{ .binding = binding };
+        try signed.validateNativeBinding(binding);
+        signed.native_attestation.?.signature = try root.sign(&signed.digest());
+        return signed;
+    }
+
+    fn validateNativeBinding(self: InitialChildReceipt, binding: native_binding.SignedBinding) !void {
+        try binding.verify();
+        const scope = binding.creation_scope orelse return error.InvalidGenerationPublication;
+        const image = binding.binding;
+        if (self.root_attestation != null or self.applied_term != 0 or self.applied_index != 0 or
+            self.action == .cancel or binding.kind != .initialized or image.descriptor.kind != .unlogged or
+            image.has_user_data or image.has_transaction_state or image.schema_version != self.schema_version or
+            image.table_id != self.namespace.table_id or image.shard_id != self.namespace.shard_id or image.range_id != self.namespace.range_id or
+            !std.mem.eql(u8, &scope.plan_id, &self.plan_id) or !std.mem.eql(u8, &scope.plan_digest, &self.plan_digest))
+            return error.InvalidGenerationPublication;
+    }
+
     pub fn validate(self: InitialChildReceipt, request: InitialChildRequest) !void {
-        if (self.root_attestation) |proof| try proof.verify(self.digest());
+        if (self.native_attestation) |native| {
+            try self.validateNativeBinding(native.binding);
+            root_signing.verify(native.binding.identity.public_key, &self.digest(), native.signature) catch return error.InvalidGenerationPublication;
+        } else {
+            if (self.applied_term == 0 or self.applied_index == 0) return error.InvalidGenerationPublication;
+            if (self.root_attestation) |proof| try proof.verify(self.digest());
+        }
         if (!std.mem.eql(u8, &self.plan_id, &request.plan_id) or
             self.child_table_id != request.child_table_id or
             self.child_group_id != request.child_group_id or
@@ -121,7 +172,6 @@ pub const InitialChildReceipt = struct {
             self.namespace.table_id != request.child_table_id or
             self.namespace.shard_id == 0 or self.namespace.range_id == 0 or
             self.row_count != 0 or
-            self.applied_term == 0 or self.applied_index == 0 or
             std.mem.allEqual(u8, &self.plan_digest, 0) or
             std.mem.allEqual(u8, &self.schema_digest, 0) or
             std.mem.allEqual(u8, &self.public_schema_json_digest, 0) or
@@ -144,6 +194,13 @@ pub const InitialChildReceipt = struct {
         hash.update(&self.schema_digest);
         hash.update(&self.public_schema_json_digest);
         hash.update(&self.catalog_digest);
+        if (self.native_attestation) |native| {
+            hash.update("native FK child boot binding v1");
+            // The verified binding signature commits the entire boot and
+            // physical image. The outer signature additionally binds the
+            // requested phase and group, which the boot proof does not name.
+            hash.update(&native.binding.signature);
+        }
         var result: integrity.Digest = undefined;
         hash.final(&result);
         return result;
