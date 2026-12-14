@@ -4023,6 +4023,15 @@ test "relation mutation admission requires guarded plan decoders only for incarn
     try std.testing.expect((try transitionRequiredCoordinatedDecoderVersion(std.testing.allocator, .{ .apply_fk_initial_create = "{\"plan\":{}}" })) < metadata_topology_protocol.guarded_generation_admission_version);
 }
 
+test "relation mutation admission requires the partition membership decoder for initial publication" {
+    for ([_][]const u8{
+        "{\"plan\":{\"partition_parent\":true}}",
+        "{\"plan\":{\"partition_birth\":{}}}",
+    }) |bytes| {
+        try std.testing.expectEqual(metadata_topology_protocol.sql_partition_membership_version, try transitionRequiredCoordinatedDecoderVersion(std.testing.allocator, .{ .apply_fk_initial_create = bytes }));
+    }
+}
+
 test "index alias decoder floor composes with table features and preserves CAS history" {
     const aliases: metadata_table_manager.TableRecord = .{ .table_id = 1, .name = "docs", .indexes_json = "{\"_index_aliases\":{},\"_privacy\":{}}", .storage = .{ .engine = .object }, .lake_index_catalog_json = "{}" };
     const plain: metadata_table_manager.TableRecord = .{ .table_id = 1, .name = "docs" };

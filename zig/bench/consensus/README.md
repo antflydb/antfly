@@ -179,6 +179,13 @@ It then drops the constraint and verifies the former parent can be deleted
 while the child row remains. The same workload and SQL assertions run with
 `--quepaxa-data` or `--metadata-backend raft`.
 
+Use `--sql-fk-partition zig-out/bin/antfly-cli` to exercise a partitioned
+table with a foreign key. Select `--data-backend raft` with either metadata
+engine to recover an admitted partition after a cold catalog restart, route
+writes to the leaf, and verify that the inherited foreign key survives a cold
+data majority restart. With `--quepaxa-data`, the scenario verifies that
+the partitioned table definition survives a cold catalog restart.
+
 Use `--sql-schema-validation zig-out/bin/antfly-cli` with `--data-binary` and
 Raft data shards to check distributed `ALTER COLUMN … SET NOT NULL` through
 QuePaxa metadata. The harness enrolls the signed store roots, submits the schema

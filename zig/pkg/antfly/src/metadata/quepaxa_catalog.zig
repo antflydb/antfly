@@ -59,6 +59,7 @@ const owner_key = @import("quepaxa_owner.zig").catalog_key;
 const restore_placement_key = "quepaxa/catalog-restore-placement-v1";
 const restore_cancel_placement_key = "quepaxa/catalog-restore-cancel-placement-v1";
 const raft_restore_placement_key = "quepaxa/catalog-raft-restore-placement-v1";
+const hidden_fk_placement_key = "quepaxa/catalog-hidden-fk-placement-v1";
 const split_cutover_decoder_key = "quepaxa/catalog-split-cutover-decoder-v1";
 const split_successor_cutover_decoder_key = "quepaxa/catalog-split-cutover-decoder-v2";
 const unpublished_fk_cancel_decoder_key = "quepaxa/catalog-unpublished-fk-cancel-v1";
@@ -78,7 +79,7 @@ fn reservedJobAuthorityKey(key: []const u8) bool {
         std.mem.eql(u8, key, split_successor_cutover_decoder_key) or
         std.mem.eql(u8, key, split_five_voter_decoder_key) or
         std.mem.eql(u8, key, online_merge_work_decoder_key) or
-        std.mem.eql(u8, key, unpublished_fk_cancel_decoder_key);
+        std.mem.eql(u8, key, unpublished_fk_cancel_decoder_key) or std.mem.eql(u8, key, hidden_fk_placement_key);
 }
 
 /// Selects a worker from the existing catalog membership. An unreachable
@@ -173,6 +174,7 @@ pub fn Group(comptime Peer: type) type {
         table_mutation_lanes: [32]std.Io.Mutex = @splat(.init),
         allow_online_merge_admissions: bool = false,
         allow_five_voter_shards: bool = false,
+        initial_placement_backend: ?placement.Backend = null,
         allow_reallocation: bool = false,
         query_population_jobs: ?@import("query_population_job.zig").Port = null,
         catalog_mutation_mutex: std.Io.Mutex = .init,
@@ -747,6 +749,22 @@ pub fn Group(comptime Peer: type) type {
             return self.enrollDecoderCapabilityAt(cut, raft_restore_placement_key, topology_protocol.quepaxa_raft_restore_placement_version);
         }
 
+        /// The hidden owner must be placeable after the admitting voter
+        /// stops. Persist the decoder cohort before reserving the child.
+        pub fn ensureHiddenFkPlacementReady(self: *Self) !void {
+            const backend = self.initial_placement_backend orelse return;
+            const version = hiddenFkPlacementVersion(backend);
+            if (try self.decoderCapabilityReady(hidden_fk_placement_key, version)) return;
+            _ = try self.enrollDecoderCapabilityAt(try self.readCut(), hidden_fk_placement_key, version);
+        }
+
+        fn hiddenFkPlacementVersion(backend: placement.Backend) u16 {
+            return switch (backend) {
+                .raft => topology_protocol.quepaxa_raft_fk_placement_version,
+                .quepaxa => hidden_placement_decoder_version,
+            };
+        }
+
         /// Enroll the voter set before starting irreversible source finalization.
         /// Publication can then proceed on the surviving decoder quorum.
         pub fn ensureSplitCutoverReady(self: *Self, source_epoch: ?u64, voters: usize) !void {
@@ -869,7 +887,13 @@ pub fn Group(comptime Peer: type) type {
                 }
                 if (decoded.value.fk_reservation != null) {
                     if (prefix == null) return error.WrongCatalogCut;
-                    try self.peer.requireDecoderVersion(hidden_placement_decoder_version);
+                    const backend: placement.Backend = if (decoded.value.placements[0].record.bootstrap_mode == .empty) .raft else .quepaxa;
+                    const version = hiddenFkPlacementVersion(backend);
+                    if (try self.decoderCapabilityReady(hidden_fk_placement_key, version)) {
+                        try self.peer.requireDecoderQuorum(version);
+                    } else {
+                        try self.peer.requireDecoderVersion(version);
+                    }
                 }
                 if (decoded.value.restore_reservation != null) {
                     if (prefix == null) return error.WrongCatalogCut;

@@ -236,7 +236,6 @@ pub const Command = struct {
         const mode = self.placements[0].record.bootstrap_mode;
         if (mode != .empty and mode != .quepaxa_genesis) return error.InvalidInitialPlacement;
         try validateReservation(self.table_id, self.fk_reservation);
-        if (self.fk_reservation != null and mode != .quepaxa_genesis) return error.InvalidInitialPlacement;
         if (self.canceling_restore and self.restore_reservation == null) return error.InvalidInitialPlacement;
         if (self.restore_reservation) |proof| {
             try proof.validate();

@@ -1576,6 +1576,10 @@ fn mountCatalog(comptime voters: usize, alloc: std.mem.Allocator, io: std.Io, su
     defer host.deinit();
     host.voter.catalog.allow_online_merge_admissions = options.allow_online_merge;
     host.voter.catalog.allow_five_voter_shards = options.profile.five_voter_shards;
+    host.voter.catalog.initial_placement_backend = if (options.profile.initial_placement)
+        options.profile.initial_placement_backend
+    else
+        null;
     host.voter.catalog.allow_reallocation = options.profile.repair_placements;
     const Restore = @import("quepaxa_restore_runtime.zig").Runtime(@TypeOf(host.voter.catalog));
     const restore = try Restore.open(alloc, &host.voter.catalog, options.root, options.api);

@@ -442,12 +442,12 @@ fn AdapterFor(comptime Group: type) type {
 
             fn ensureDecoderActivation(self: *@This(), required_version: u16) !u16 {
                 try self.request.ensureActive();
-                // Graph definition and registry admission may activate their
-                // own decoder.
+                // Graph and partition admission may activate their own decoder.
                 // The voter rechecks the live membership before publishing it.
                 if (required_version != topology_protocol.graph_definition_version and
                     required_version != Catalog.graph_topology_version and required_version != Catalog.graph_receipt_topology_version and
-                    required_version != topology_protocol.graph_unadmitted_abort_version)
+                    required_version != topology_protocol.graph_unadmitted_abort_version and
+                    required_version != topology_protocol.sql_partition_membership_version)
                     _ = try self.ensureTableTopologyProtocolReadyWithContext(self.request, required_version);
                 const cut = self.cut orelse return error.MetadataSnapshotUnavailable;
                 const current = try self.group.store.topologyActivation(cut.group);
@@ -480,7 +480,9 @@ fn AdapterFor(comptime Group: type) type {
                 const graph_receipt_admission = command == .apply_sql_prepared_transaction and
                     (required == Catalog.graph_receipt_topology_version or required == topology_protocol.graph_unadmitted_abort_version);
                 const graph_definition = command == .apply_system_catalog and required == topology_protocol.graph_definition_version;
-                if ((required > limit and !graph_receipt_admission and !graph_definition) or
+                const partition_membership = (command == .apply_fk_initial_create or command == .apply_schema_validation) and
+                    required == topology_protocol.sql_partition_membership_version;
+                if ((required > limit and !graph_receipt_admission and !graph_definition and !partition_membership) or
                     (activation != null and Catalog.topologyActivationDecoder(activation.?.version) == null)) return error.TableTopologyProtocolUpgradeRequired;
                 const entropy: std.Random.IoSource = .{ .io = self.group.peer.io };
                 const id = entropy.interface().int(u128) | 1;
@@ -753,12 +755,18 @@ fn AdapterFor(comptime Group: type) type {
             return @import("../system_catalog/operations.zig").storeRootMutation(session, a, request, input);
         }
 
+        fn prepareFkInitialCreate(session: *CatalogMutation, a: std.mem.Allocator, request: operation.RequestContext, prepare: @import("fk_generation_publication.zig").InitialCreatePrepareRequest) ![]u8 {
+            if (!request.fk_generation_publication_authority) return error.Forbidden;
+            if (prepare.partition_by != null or prepare.partition_of != null)
+                try session.ensureSubmissionDecoder(request, topology_protocol.sql_partition_membership_version);
+            return @import("../system_catalog/operations.zig").prepareFkInitialCreate(session, a, request, prepare);
+        }
+
         fn mutateFkInitialCreate(session: *CatalogMutation, a: std.mem.Allocator, request: operation.RequestContext, command: @import("fk_generation_publication.zig").InitialCommand) ![]u8 {
             if (!request.fk_generation_publication_authority) return error.Forbidden;
             try command.validateShape();
             if (command.plan) |plan| {
-                if (plan.retirement_scope != .hosted_store or plan.child.sql_persistence != null or
-                    plan.partition_parent or plan.partition_birth != null)
+                if (plan.retirement_scope != .hosted_store or plan.child.sql_persistence != null)
                     return error.UnsupportedOperation;
             }
             const bytes = try std.json.Stringify.valueAlloc(a, command, .{});
@@ -777,6 +785,17 @@ fn AdapterFor(comptime Group: type) type {
                     if (err != error.MetadataMutationNotApplied or attempt + 1 == max_attempts) return err;
                     continue;
                 };
+                if (command.action == .begin and session.group.initial_placement_backend != null) {
+                    runRequest(void, session.group, request, Group.ensureHiddenFkPlacementReady, .{session.group}) catch |err| switch (err) {
+                        error.ApplicationDecoderUnavailable => return error.TableTopologyProtocolUpgradeRequired,
+                        error.PrefixChanged => {
+                            if (attempt + 1 < max_attempts) continue;
+                            return error.MetadataMutationNotApplied;
+                        },
+                        else => return err,
+                    };
+                    session.cut = null;
+                }
                 var effective = command;
                 if (command.action == .begin or command.action == .cancel) {
                     const ready = ready: {
@@ -1126,7 +1145,7 @@ fn AdapterFor(comptime Group: type) type {
                     };
                     return std.json.Stringify.valueAlloc(a, active, .{});
                 },
-                .fk_initial_create_prepare => |prepare| return operations.prepareFkInitialCreate(&session, a, request, prepare),
+                .fk_initial_create_prepare => |prepare| return retryUnapplied(&session, request, prepareFkInitialCreate, .{ a, request, prepare }),
                 .fk_initial_create_begin => |plan| return mutateFkInitialCreate(&session, a, request, .{
                     .catalog_coverage = plan.catalog_coverage,
                     .plan_id = plan.id,

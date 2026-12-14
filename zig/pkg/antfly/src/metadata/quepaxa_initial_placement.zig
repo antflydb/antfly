@@ -82,7 +82,6 @@ const Capture = struct {
         // local to the planner and carry the exact hidden reservation.
         const private = try self.store.capturePrivateProvisioningCatalog(self.a, self.group);
         const initial_owners = owners: {
-            if (self.backend == .raft) break :owners private.initial_fk_owners[0..0];
             if (private.initial_fk_owners.len == 0) break :owners private.initial_fk_owners;
             const work = try self.store.fkInitialCreateWorkJson(self.a, self.group, 0);
             defer self.a.free(work);

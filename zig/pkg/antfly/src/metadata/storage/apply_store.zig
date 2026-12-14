@@ -23699,7 +23699,14 @@ pub const ApplyStore = struct {
         const ids = try self.indexedTableRangeIdsBoundedTxn(a, txn, group, parent.table_id, fk_generation_publication.max_owners);
         const ranges = try a.alloc(metadata.RangeRecord, ids.len);
         var key: [192]u8 = undefined;
-        for (ids, ranges) |id, *range| range.* = try decodeRangeRecord(a, try txn.get(try rangeKeyForGroup(&key, group, id)));
+        for (ids, ranges) |id, *range| {
+            // Membership installation currently signs a Raft or native owner
+            // cut. Reject a QuePaxa owner before reserving its new partition.
+            if (try stagingGet(txn, try placementGenesisKeyForGroup(&key, group, id)) != null and
+                try stagingGet(txn, try nativeReturnCutoverKey(&key, group, id)) == null)
+                return error.UnsupportedOperation;
+            range.* = try decodeRangeRecord(a, try txn.get(try rangeKeyForGroup(&key, group, id)));
+        }
         metadata_table_manager.sortKeyspaceRanges(metadata.RangeRecord, ranges);
         const intent: @import("../initial_partition.zig").Intent = .{ .transition = transition, .parent_guard = request.parent_guard, .parent_before = parent, .parent_after = successor, .parent_ranges = ranges };
         try intent.validate(a, child.*);

@@ -1600,8 +1600,10 @@ def assert_public_sql_recovery(
     start_data,
     *,
     metadata_backend="quepaxa",
+    placement_backend,
     sql_drop=False,
     sql_fk=False,
+    sql_fk_partition=False,
     sql_session=False,
     sql_validation_cli=None,
 ):
@@ -1618,9 +1620,6 @@ def assert_public_sql_recovery(
     peer_relation = f"{relation}_peer"
     ingress = 100
     api = apis[ingress] + "/db/v1/sql"
-    placement_backend = (
-        "raft" if sql_validation_cli or metadata_backend == "raft" else "quepaxa"
-    )
 
     def restart_metadata():
         restart_catalog_majority(
@@ -1694,17 +1693,20 @@ def assert_public_sql_recovery(
     table_id = table_ids[relation]
 
     def resolve(voter, table=relation):
-        return catalog_call(
-            cluster,
-            voter,
-            {
-                "resolve": {
-                    "database": logical_database,
-                    "namespace": namespace,
-                    "table": table,
-                }
-            },
-        )
+        query = {
+            "resolve": {
+                "database": logical_database,
+                "namespace": namespace,
+                "table": table,
+            }
+        }
+        deadline = time.monotonic() + 25
+        while True:
+            resolved = catalog_call(cluster, voter, query, retryable=True)
+            if resolved is not None:
+                return resolved
+            assert time.monotonic() < deadline, (voter, query)
+            time.sleep(0.25)
 
     def catalog_readers():
         if metadata_backend == "raft":
@@ -2119,39 +2121,110 @@ def assert_public_sql_recovery(
                 assert time.monotonic() < deadline, (receipt, installed)
                 time.sleep(0.4)
 
+        def wait_initial_fk(receipt, child):
+            child_id = int(receipt["table_id"])
+            publication_query = {"fk_initial_create_status": child_id}
+            deadline = time.monotonic() + 105
+            while True:
+                voter = catalog_readers()[0]
+                try:
+                    published = catalog_call(
+                        cluster, voter, {"resolve": {"table": child}}, retryable=True
+                    )
+                except urllib.error.URLError:
+                    if (
+                        cluster.processes[voter].poll() is not None
+                        or time.monotonic() >= deadline
+                    ):
+                        raise
+                    time.sleep(0.4)
+                    continue
+                if published is not None:
+                    assert published["table_id"] == child_id, published
+                    break
+                if time.monotonic() >= deadline:
+                    publication = catalog_call(cluster, voter, publication_query)
+                    diagnostic = {
+                        key: publication.get(key)
+                        for key in (
+                            "phase",
+                            "revision",
+                            "child_provisioned",
+                            "partition_journal",
+                            "partition_ready",
+                        )
+                    }
+                    raise AssertionError((receipt, diagnostic))
+                time.sleep(0.4)
+            assert all(
+                resolve(voter, child) == published for voter in catalog_readers()
+            )
+            return published, publication_query
+
+        def reject_fk(endpoint, statement, *, await_visibility=False):
+            status, reply = mutate(
+                endpoint, statement, await_visibility=await_visibility
+            )
+            assert status != 200 and reply.get("code") == "23503", (status, reply)
+
+        if sql_fk_partition:
+            peer = apis[102] + "/db/v1/sql"
+            partitioned = "sql_fk_partitioned_qualification"
+            leaf = f"{partitioned}_2026"
+            partition_receipt = submit_fk(
+                api,
+                f"CREATE TABLE {partitioned} (id TEXT, ts TIMESTAMPTZ, parent_id TEXT NOT NULL, "
+                f"PRIMARY KEY (id, ts), FOREIGN KEY (parent_id) REFERENCES {name}(id)) "
+                "PARTITION BY RANGE (ts)",
+            )
+            if placement_backend == "quepaxa":
+                cluster.stop(1)
+                restart_metadata()
+                wait_initial_fk(partition_receipt, partitioned)
+                return
+            wait_initial_fk(partition_receipt, partitioned)
+
+            leaf_receipt = submit_fk(
+                peer,
+                f"CREATE TABLE {leaf} PARTITION OF {partitioned} "
+                "FOR VALUES FROM ('2026-01-01') TO ('2027-01-01')",
+            )
+            cluster.stop(1)
+            restart_metadata()
+            wait_initial_fk(leaf_receipt, leaf)
+            select_leaf = f"SELECT id, parent_id FROM {leaf}"
+            select_family = f"SELECT id, parent_id FROM {partitioned}"
+            read_rows(peer, select_leaf, [], await_visibility=True)
+            write(
+                peer,
+                f"INSERT INTO {name} (id, score) VALUES ('partition-parent', 50)",
+            )
+            reject_fk(
+                peer,
+                f"INSERT INTO {partitioned} VALUES ('orphan', '2026-06-01', 'missing')",
+                await_visibility=True,
+            )
+            write(
+                survivor,
+                f"INSERT INTO {partitioned} VALUES ('partition-row', '2026-06-01', 'partition-parent')",
+                await_visibility=True,
+            )
+            expected = [["partition-row", "partition-parent"]]
+            read_rows(peer, select_leaf, expected)
+            survivor, peer = restart_data_majority((101, 102))
+            read_rows(survivor, select_family, expected, await_visibility=True)
+            read_rows(peer, select_leaf, expected, await_visibility=True)
+            reject_fk(survivor, f"DELETE FROM {name} WHERE id = 'partition-parent'")
+            print("Recovered partition birth and enforced the inherited foreign key.")
+            return
+
         child = "sql_fk_qualification"
         receipt = submit_fk(
             api,
             f"CREATE TABLE {child} (id TEXT PRIMARY KEY, parent_id TEXT NOT NULL, "
             f"CONSTRAINT qualification_parent FOREIGN KEY (parent_id) REFERENCES {name}(id))",
         )
-        child_id = int(receipt["table_id"])
-        publication_query = {"fk_initial_create_status": child_id}
-        deadline = time.monotonic() + 105
-        while True:
-            voter = catalog_readers()[0]
-            try:
-                published = catalog_call(
-                    cluster, voter, {"resolve": {"table": child}}, retryable=True
-                )
-            except urllib.error.URLError:
-                if (
-                    cluster.processes[voter].poll() is not None
-                    or time.monotonic() >= deadline
-                ):
-                    raise
-                time.sleep(0.4)
-                continue
-            if published is not None:
-                assert published["table_id"] == child_id, published
-                break
-            if time.monotonic() >= deadline:
-                publication = catalog_call(cluster, voter, publication_query)
-                raise AssertionError(
-                    (receipt, publication["phase"], publication["revision"])
-                )
-            time.sleep(0.4)
-        assert all(resolve(voter, child) == published for voter in catalog_readers())
+        published, publication_query = wait_initial_fk(receipt, child)
         peer = apis[102] + "/db/v1/sql"
 
         def read_child(endpoint, expected, *, await_visibility=False):
@@ -2161,12 +2234,6 @@ def assert_public_sql_recovery(
                 expected,
                 await_visibility=await_visibility,
             )
-
-        def reject_fk(endpoint, statement, *, await_visibility=False):
-            status, reply = mutate(
-                endpoint, statement, await_visibility=await_visibility
-            )
-            assert status != 200 and reply.get("code") == "23503", (status, reply)
 
         read_child(api, [], await_visibility=True)
         read_child(peer, [], await_visibility=True)
@@ -2306,6 +2373,7 @@ def assert_public_sql_recovery(
                 write(peer, f"DELETE FROM {child} WHERE id = '{key}'")
                 write(survivor, delete)
         read_child(survivor, [])
+
         return
     if sql_drop:
         views = ()
@@ -2748,6 +2816,7 @@ def assert_initial_placement(
     sql_ddl=False,
     sql_drop=False,
     sql_fk=False,
+    sql_fk_partition=False,
     sql_sequence=False,
     sql_session=False,
     sql_validation_cli=None,
@@ -3094,6 +3163,7 @@ def assert_initial_placement(
         if (
             mixed_catalog_creates
             or voter_replacement == "coordinator"
+            or sql_fk_partition
             or (metadata_backend == "raft" and (sql_ddl or sql_session or sql_drop))
         ):
             metadata_endpoints.extend(
@@ -6045,8 +6115,10 @@ def assert_initial_placement(
                                 {i: stores[i]["api_url"] for i in ids},
                                 start_data,
                                 metadata_backend=metadata_backend,
+                                placement_backend="quepaxa",
                                 sql_drop=sql_drop,
                                 sql_fk=sql_fk,
+                                sql_fk_partition=sql_fk_partition,
                                 sql_session=sql_session,
                             )
                             return intents
@@ -6246,8 +6318,10 @@ def assert_initial_placement(
                             {i: stores[i]["api_url"] for i in ids},
                             start_data,
                             metadata_backend=metadata_backend,
+                            placement_backend="raft",
                             sql_drop=sql_drop,
                             sql_fk=sql_fk,
+                            sql_fk_partition=sql_fk_partition,
                             sql_session=sql_session,
                             sql_validation_cli=sql_validation_cli,
                         )
@@ -7058,6 +7132,7 @@ def exercise_placed(
     sql_ddl=False,
     sql_drop=False,
     sql_fk=False,
+    sql_fk_partition=False,
     sql_session=False,
     voter_replacement=None,
     previous_replacement_metadata_binary=None,
@@ -7075,7 +7150,7 @@ def exercise_placed(
             ANTFLY_SETTING_AUTHORITY_SECRET=secrets.token_hex(32),
             ANTFLY_SETTING_AUTHORITY_ISSUER="placed-catalog-qualification",
         )
-        if sql_session or sql_drop in FORCED_DATABASE_RETIREMENT:
+        if sql_session or sql_fk_partition or sql_drop in FORCED_DATABASE_RETIREMENT:
             cluster.credentials.update(
                 ANTFLY_SQL_PREPARATION_SECRET=secrets.token_hex(32),
                 ANTFLY_SQL_PREPARATION_ISSUER="placed-catalog-qualification-sql",
@@ -7119,6 +7194,7 @@ def exercise_placed(
             sql_ddl=sql_ddl,
             sql_drop=sql_drop,
             sql_fk=sql_fk,
+            sql_fk_partition=sql_fk_partition,
             sql_session=sql_session,
             voter_replacement=voter_replacement,
             mixed_catalog_crash=crash_catalog_writer if mixed_metadata_crash else None,
@@ -7703,6 +7779,12 @@ if __name__ == "__main__":
         help="Enroll local roots using this CLI, then verify foreign-key publication, enforcement and cold recovery",
     )
     qualification.add_argument(
+        "--sql-fk-partition",
+        type=Path,
+        metavar="ANTFLY_CLI",
+        help="Verify partitioned foreign-key catalog publication and recovery",
+    )
+    qualification.add_argument(
         "--voter-rejoin",
         action="store_const",
         const="intact",
@@ -7982,6 +8064,7 @@ if __name__ == "__main__":
     if args.quepaxa_data and args.data_backend == "raft":
         parser.error("--quepaxa-data conflicts with --data-backend raft")
     args.quepaxa_data = args.quepaxa_data or args.data_backend == "quepaxa"
+    args.sql_fk = args.sql_fk or args.sql_fk_partition
     if args.voter_replacement and (
         not args.quepaxa_data or args.metadata_backend != "quepaxa"
     ):
@@ -8053,7 +8136,11 @@ if __name__ == "__main__":
         parser.error("--sql-sequence requires --quepaxa-data")
     if matching_backend_scenario and (
         args.data_binary is None
-        or (args.metadata_backend == "quepaxa" and not args.quepaxa_data)
+        or (
+            args.metadata_backend == "quepaxa"
+            and not args.quepaxa_data
+            and not args.sql_fk_partition
+        )
     ):
         parser.error(
             "The selected SQL or voter recovery scenario requires --data-binary and matching metadata and data engines"
@@ -8206,6 +8293,7 @@ if __name__ == "__main__":
                 sql_ddl=args.sql_ddl,
                 sql_drop=args.sql_drop,
                 sql_fk=args.sql_fk.resolve() if args.sql_fk else False,
+                sql_fk_partition=bool(args.sql_fk_partition),
                 sql_session=args.sql_session,
                 mixed_rows=args.mixed_rows,
                 mixed_profile=args.mixed_profile,
@@ -8311,6 +8399,9 @@ if __name__ == "__main__":
         print(
             "SQL sequence allocations and retirement survived cold metadata majority restarts."
         )
+        raise SystemExit(0)
+    if args.sql_fk_partition:
+        print(f"{args.metadata_backend} published the partitioned foreign-key table.")
         raise SystemExit(0)
     if args.sql_fk:
         print(
