@@ -165,11 +165,89 @@ pub fn Protocol(comptime voters: usize) type {
             /// Decision digest for the immediately preceding slot in this epoch.
             predecessor: ?u256 = null,
         };
-        const Kind = enum(u8) { record = 1, vote, learn, fetch, content, lookup, learned, ack, missing, undecided, read_probe, read_bound, candidate, prefix_needed, handoff_info, history_bound, history_lookup, history_entry, decoder_probe, decoder_version, successor_plan_probe, lookup_range, learned_range, candidate_range, handoff_snapshot, handoff_image, handoff_snapshot_unavailable, handoff_snapshot_chunk, handoff_snapshot_piece, history_range, history_entries, compacted_history_lookup, compacted_history_entry, voter_history_lookup, voter_snapshot_info, voter_snapshot_chunk, voter_snapshot_required, maintenance_probe };
+        const Kind = enum(u8) { record = 1, vote, learn, fetch, content, lookup, learned, ack, missing, undecided, read_probe, read_bound, candidate, prefix_needed, handoff_info, history_bound, history_lookup, history_entry, decoder_probe, decoder_version, successor_plan_probe, lookup_range, learned_range, candidate_range, handoff_snapshot, handoff_image, handoff_snapshot_unavailable, handoff_snapshot_chunk, handoff_snapshot_piece, history_range, history_entries, compacted_history_lookup, compacted_history_entry, voter_history_lookup, voter_snapshot_info, voter_snapshot_chunk, voter_snapshot_required, maintenance_probe, voter_history_range, voter_history_entries };
         pub const CompactedIdentity = union(enum(u8)) {
             unrecorded = 0,
             absent = 1,
             fingerprint: [32]u8 = 2,
+        };
+
+        pub const VoterHistoryEntry = struct {
+            epoch: u64,
+            value: u256,
+            request: u128,
+            payload: union(enum) { command: []const u8, compacted: CompactedIdentity },
+        };
+
+        /// Compact records still include the original request and fingerprint.
+        /// A page may cross the point at which command bodies were pruned.
+        pub const VoterHistoryRange = struct {
+            count: u8,
+            bytes: []const u8,
+
+            pub fn entrySize(entry: VoterHistoryEntry) !usize {
+                return switch (entry.payload) {
+                    .command => |body| blk: {
+                        if (body.len > std.math.maxInt(u32)) return error.FrameTooLarge;
+                        break :blk try std.math.add(usize, 61, body.len);
+                    },
+                    .compacted => |identity| 57 + @as(usize, if (identity == .fingerprint) 32 else 0),
+                };
+            }
+
+            pub fn writeEntry(w: *std.Io.Writer, entry: VoterHistoryEntry) !void {
+                _ = try entrySize(entry);
+                try w.writeInt(u64, entry.epoch, .little);
+                try w.writeInt(u256, entry.value, .big);
+                try w.writeInt(u128, entry.request, .little);
+                switch (entry.payload) {
+                    .command => |bytes| {
+                        try w.writeByte(3);
+                        try w.writeInt(u32, @intCast(bytes.len), .little);
+                        try w.writeAll(bytes);
+                    },
+                    .compacted => |identity| {
+                        try w.writeByte(@backingInt(identity));
+                        if (identity == .fingerprint) try w.writeAll(&identity.fingerprint);
+                    },
+                }
+            }
+
+            pub fn next(self: *VoterHistoryRange) !?VoterHistoryEntry {
+                if (self.count == 0) return null;
+                var reader: Reader = .{ .bytes = self.bytes };
+                const entry: VoterHistoryEntry = .{
+                    .epoch = try reader.int(u64),
+                    .value = try reader.int(u256),
+                    .request = try reader.int(u128),
+                    .payload = switch (try reader.int(u8)) {
+                        0 => .{ .compacted = .unrecorded },
+                        1 => .{ .compacted = .absent },
+                        2 => .{ .compacted = .{ .fingerprint = (try reader.take(32)).* } },
+                        3 => command: {
+                            const len = try reader.int(u32);
+                            if (reader.bytes.len < len) return error.InvalidFrame;
+                            const bytes = reader.bytes[0..len];
+                            reader.bytes = reader.bytes[len..];
+                            break :command .{ .command = bytes };
+                        },
+                        else => return error.InvalidFrame,
+                    },
+                };
+                self.count -= 1;
+                self.bytes = reader.bytes;
+                return entry;
+            }
+
+            fn validate(self: VoterHistoryRange, slot: qp.SlotId) !void {
+                if (self.count == 0 or self.count > max_range_entries or slot.index > std.math.maxInt(u64) - (@as(u64, self.count) - 1))
+                    return error.InvalidFrame;
+                var range = self;
+                while (try range.next()) |entry| {
+                    if (entry.epoch == 0 or entry.epoch > slot.configuration) return error.InvalidFrame;
+                }
+                if (range.bytes.len != 0) return error.InvalidFrame;
+            }
         };
 
         pub const Message = union(Kind) {
@@ -211,10 +289,12 @@ pub fn Protocol(comptime voters: usize) type {
             voter_snapshot_chunk: SnapshotChunk,
             voter_snapshot_required: u64,
             maintenance_probe: [32]u8,
+            voter_history_range: RangeRequest,
+            voter_history_entries: VoterHistoryRange,
 
             pub fn isRequest(self: Message) bool {
                 return switch (self) {
-                    .record, .learn, .fetch, .lookup, .read_probe, .candidate, .handoff_info, .history_lookup, .decoder_probe, .successor_plan_probe, .lookup_range, .candidate_range, .handoff_snapshot, .handoff_snapshot_chunk, .history_range, .compacted_history_lookup, .voter_history_lookup, .voter_snapshot_info, .voter_snapshot_chunk, .maintenance_probe => true,
+                    .record, .learn, .fetch, .lookup, .read_probe, .candidate, .handoff_info, .history_lookup, .decoder_probe, .successor_plan_probe, .lookup_range, .candidate_range, .handoff_snapshot, .handoff_snapshot_chunk, .history_range, .compacted_history_lookup, .voter_history_lookup, .voter_snapshot_info, .voter_snapshot_chunk, .maintenance_probe, .voter_history_range => true,
                     else => false,
                 };
             }
@@ -252,8 +332,9 @@ pub fn Protocol(comptime voters: usize) type {
                 .handoff_image => |bytes| bytes.len,
                 .handoff_snapshot_chunk, .voter_snapshot_chunk => |chunk| if (chunk.image_id == null) 20 else 52,
                 .handoff_snapshot_piece => |piece| try std.math.add(usize, 48, piece.bytes.len),
-                .lookup_range, .candidate_range, .history_range => 5,
+                .lookup_range, .candidate_range, .history_range, .voter_history_range => 5,
                 .learned_range => |range| try std.math.add(usize, 1, range.bytes.len),
+                .voter_history_entries => |range| try std.math.add(usize, 1, range.bytes.len),
                 .history_entries => |range| try std.math.add(usize, 1, range.bytes.len),
                 .read_bound, .prefix_needed, .voter_snapshot_required => 8,
                 .history_bound => |bound| blk: {
@@ -318,13 +399,18 @@ pub fn Protocol(comptime voters: usize) type {
                     if (bytes.len == 0) return error.InvalidFrame;
                     try w.writeAll(bytes);
                 },
-                .lookup_range, .candidate_range, .history_range => |range| {
+                .lookup_range, .candidate_range, .history_range, .voter_history_range => |range| {
                     try range.validate();
                     try w.writeByte(range.limit);
                     try w.writeInt(u32, range.max_bytes, .little);
                 },
                 .learned_range => |range| {
                     try range.validate(frame.slot.index);
+                    try w.writeByte(range.count);
+                    try w.writeAll(range.bytes);
+                },
+                .voter_history_entries => |range| {
+                    try range.validate(frame.slot);
                     try w.writeByte(range.count);
                     try w.writeAll(range.bytes);
                 },
@@ -431,13 +517,14 @@ pub fn Protocol(comptime voters: usize) type {
                 .fetch => .{ .fetch = try r.int(u256) },
                 .content => .{ .content = try r.readContent() },
                 .lookup => .lookup,
-                .lookup_range, .candidate_range, .history_range => blk: {
+                .lookup_range, .candidate_range, .history_range, .voter_history_range => blk: {
                     const range: RangeRequest = .{ .limit = try r.int(u8), .max_bytes = try r.int(u32) };
                     try range.validate();
                     break :blk switch (kind) {
                         .lookup_range => .{ .lookup_range = range },
                         .candidate_range => .{ .candidate_range = range },
                         .history_range => .{ .history_range = range },
+                        .voter_history_range => .{ .voter_history_range = range },
                         else => unreachable,
                     };
                 },
@@ -446,6 +533,12 @@ pub fn Protocol(comptime voters: usize) type {
                     try range.validate(slot.index);
                     r.bytes = &.{};
                     break :blk .{ .learned_range = range };
+                },
+                .voter_history_entries => blk: {
+                    const range: VoterHistoryRange = .{ .count = try r.int(u8), .bytes = r.bytes };
+                    try range.validate(slot);
+                    r.bytes = &.{};
+                    break :blk .{ .voter_history_entries = range };
                 },
                 .history_entries => blk: {
                     const range: HistoryRange = .{ .count = try r.int(u8), .bytes = r.bytes };
@@ -545,6 +638,9 @@ pub fn Protocol(comptime voters: usize) type {
                     (response.message == .history_bound and response.message.history_bound.index != 0),
                 .history_lookup => response.message == .history_entry,
                 .compacted_history_lookup, .voter_history_lookup => response.message == .history_entry or response.message == .compacted_history_entry,
+                .voter_history_range => |range| response.message == .voter_history_entries and
+                    response.message.voter_history_entries.count <= range.limit and
+                    response.message.voter_history_entries.bytes.len <= range.max_bytes -| range_frame_overhead,
                 .history_range => |range| response.message == .history_entries and
                     response.message.history_entries.count <= range.limit and
                     response.message.history_entries.bytes.len <= range.max_bytes -| range_frame_overhead,
@@ -741,6 +837,65 @@ test "authenticated lookup ranges bind the requested count and byte budget" {
     try W.verifyResponse(candidate, candidate_tag, response);
     request.message = .{ .lookup_range = .{ .limit = 2, .max_bytes = max_bytes } };
     try std.testing.expectError(error.UnexpectedPeerMessage, W.verifyResponse(request, candidate_tag, response));
+}
+
+test "authenticated voter history pages preserve compacted fingerprints and command bytes" {
+    const W = Protocol(3);
+    const a = std.testing.allocator;
+    const key: [32]u8 = @splat(41);
+    const compacted: W.VoterHistoryEntry = .{
+        .epoch = 1,
+        .value = qp.commandDigest(4, "old"),
+        .request = 4,
+        .payload = .{ .compacted = .{ .fingerprint = @splat(42) } },
+    };
+    const command: W.VoterHistoryEntry = .{
+        .epoch = 2,
+        .value = qp.commandDigest(5, "new"),
+        .request = 5,
+        .payload = .{ .command = "new" },
+    };
+    var bytes: std.Io.Writer.Allocating = .init(a);
+    defer bytes.deinit();
+    try W.VoterHistoryRange.writeEntry(&bytes.writer, compacted);
+    try W.VoterHistoryRange.writeEntry(&bytes.writer, command);
+
+    const budget = W.range_frame_overhead + bytes.written().len;
+    var request: W.Frame = .{
+        .from = 2,
+        .to = 1,
+        .slot = .{ .group = 7, .configuration = 2, .index = 13 },
+        .message = .{ .voter_history_range = .{ .limit = 2, .max_bytes = @intCast(budget) } },
+    };
+    const encoded = try W.encode(a, &key, budget, request);
+    defer a.free(encoded);
+    try std.testing.expectEqualDeep(request, try W.decode(&key, budget, encoded));
+    try std.testing.expect(W.transferReceiver(encoded) == null);
+    const request_mac = try W.tag(encoded);
+    var response: W.Frame = .{
+        .from = request.to,
+        .to = request.from,
+        .slot = request.slot,
+        .correlation = request_mac,
+        .message = .{ .voter_history_entries = .{ .count = 2, .bytes = bytes.written() } },
+    };
+    const page = try W.encode(a, &key, budget, response);
+    defer a.free(page);
+    const decoded = try W.decode(&key, budget, page);
+    try W.verifyResponse(request, request_mac, decoded);
+    var entries = decoded.message.voter_history_entries;
+    try std.testing.expectEqualDeep(compacted, (try entries.next()).?);
+    try std.testing.expectEqualDeep(command, (try entries.next()).?);
+    try std.testing.expect((try entries.next()) == null);
+
+    request.message.voter_history_range.max_bytes -= 1;
+    try std.testing.expectError(error.UnexpectedPeerMessage, W.verifyResponse(request, request_mac, decoded));
+    request.message.voter_history_range.max_bytes += 1;
+    request.message.voter_history_range.limit -= 1;
+    try std.testing.expectError(error.UnexpectedPeerMessage, W.verifyResponse(request, request_mac, decoded));
+
+    response.message.voter_history_entries.bytes = bytes.written()[0 .. bytes.written().len - 1];
+    try std.testing.expectError(error.InvalidFrame, W.encode(a, &key, budget, response));
 }
 
 test "snapshot pieces bind the transfer identity offset and advertised limits" {

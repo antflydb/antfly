@@ -57,10 +57,55 @@ pub fn Peer(comptime Log: type) type {
                 return self.transfer.voterHistoryEntry(a, index);
             }
 
+            /// Keep one bounded authenticated reply live while copying a WAL.
+            pub fn stream(self: VoterHistoryClient) VoterHistoryStream {
+                return .{ .client = self };
+            }
+
             /// Fill a fresh spool. The recipient verifies the native image and
             /// its outcomes against the independently staged consensus history.
             pub fn downloadSnapshot(self: *const VoterHistoryClient, a: std.mem.Allocator, io: std.Io, file: std.Io.File) !bool {
                 return self.transfer.downloadVoterSnapshot(a, io, file, self.upper);
+            }
+        };
+
+        pub const VoterHistoryStream = struct {
+            client: VoterHistoryClient,
+            page: ?HandoffClient.VoterHistoryPage = null,
+            next_index: u64 = 0,
+            ranges_enabled: bool = true,
+
+            pub fn deinit(self: *VoterHistoryStream, a: std.mem.Allocator) void {
+                if (self.page) |*page| page.deinit(a);
+            }
+
+            pub fn voterHistoryConfig(self: *const VoterHistoryStream) !Log.Config {
+                return self.client.voterHistoryConfig();
+            }
+
+            /// A command borrows the current page until the next stream call.
+            pub fn compactedVoterHistoryEntry(self: *VoterHistoryStream, a: std.mem.Allocator, index: u64) !HandoffClient.CompactedEntry {
+                if (index == 0 or index > self.client.upper) return error.WrongSlot;
+                if (self.page) |*page| {
+                    if (index == self.next_index and page.entries.count != 0) {
+                        self.next_index +|= 1;
+                        return page.next(self.client.config.group, index);
+                    }
+                    page.deinit(a);
+                    self.page = null;
+                }
+                if (self.ranges_enabled) {
+                    self.page = self.client.transfer.voterHistoryRange(a, index, self.client.upper) catch |err| switch (err) {
+                        error.VoterHistoryRangeUnsupported, error.HandoffHistoryEntryExceedsRange => {
+                            if (err == error.VoterHistoryRangeUnsupported) self.ranges_enabled = false;
+                            return self.client.compactedVoterHistoryEntry(a, index);
+                        },
+                        else => return err,
+                    };
+                    self.next_index = index +| 1;
+                    return self.page.?.next(self.client.config.group, index);
+                }
+                return self.client.compactedVoterHistoryEntry(a, index);
             }
         };
 
@@ -279,6 +324,7 @@ pub fn Peer(comptime Log: type) type {
                             return error.FrameTooLarge;
                         break :blk .{ .content = .{ .value = value, .request = owned.?.request, .bytes = payload } };
                     },
+                    .voter_history_range => |range| break :blk try self.voterHistoryRange(a, req.slot.index, range, &range_storage),
                     .history_range => |range| {
                         const upper = if (inherited) (try self.log.inheritedHistory()).anchor.index else self.log.committed;
                         break :blk try self.historyRange(a, req.slot.index, upper, range, &range_storage);
@@ -497,6 +543,36 @@ pub fn Peer(comptime Log: type) type {
                 index += 1;
             }
             return .{ .history_entries = .{ .count = count, .bytes = out.written() } };
+        }
+
+        fn voterHistoryRange(self: *Self, a: std.mem.Allocator, first: u64, range: Wire.RangeRequest, out: *std.Io.Writer.Allocating) !Wire.Message {
+            _ = try self.log.voterHistoryConfig();
+            if (first > self.log.committed) return error.WrongSlot;
+            const max_payload = @min(self.config.max_frame_bytes, range.max_bytes) -| Wire.range_frame_overhead;
+            var index = first;
+            var count: u8 = 0;
+            while (count < range.limit) {
+                const history = try self.log.compactedVoterHistoryEntry(a, index);
+                defer history.deinit(a);
+                const entry: Wire.VoterHistoryEntry = .{
+                    .epoch = history.slot.configuration,
+                    .value = history.value,
+                    .request = history.request,
+                    .payload = switch (history.payload) {
+                        .command => |command| .{ .command = command.bytes() },
+                        .compacted => |identity| .{ .compacted = identity },
+                    },
+                };
+                if (try Wire.VoterHistoryRange.entrySize(entry) > max_payload -| out.written().len) {
+                    if (count == 0) return error.FrameTooLarge;
+                    break;
+                }
+                try Wire.VoterHistoryRange.writeEntry(&out.writer, entry);
+                count += 1;
+                if (index == self.log.committed) break;
+                index += 1;
+            }
+            return .{ .voter_history_entries = .{ .count = count, .bytes = out.written() } };
         }
 
         fn lookupRange(self: *Self, a: std.mem.Allocator, first: Log.SlotId, range: Wire.RangeRequest, out: *std.Io.Writer.Allocating) !Wire.Message {

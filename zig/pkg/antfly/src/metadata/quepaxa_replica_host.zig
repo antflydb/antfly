@@ -383,7 +383,9 @@ pub fn Host(comptime voters: usize, comptime Application: type) type {
             defer self.a.free(path);
             var candidate = try wal.WAL.open(path.ptr, wal.WalOptions{ .backend = .lsm });
             defer candidate.close();
-            var replacement = try pinned.prepareCatchUp(self.a, &candidate, &donor.history, .{ .snapshot = anchor, .key = signing_key });
+            var history = donor.history.stream();
+            defer history.deinit(self.a);
+            var replacement = try pinned.prepareCatchUp(self.a, &candidate, &history, .{ .snapshot = anchor, .key = signing_key });
             defer replacement.deinit();
             try candidate.sync(true);
 
@@ -463,7 +465,9 @@ pub fn Host(comptime voters: usize, comptime Application: type) type {
                 var candidate = try wal.WAL.open(path.ptr, wal.WalOptions{ .backend = .lsm });
                 defer candidate.close();
                 if (donor) |source| {
-                    try self.log.writeCaughtUpVoter(self.a, &candidate, &source.history, compaction);
+                    var history = source.history.stream();
+                    defer history.deinit(self.a);
+                    try self.log.writeCaughtUpVoter(self.a, &candidate, &history, compaction);
                 } else {
                     const staged = try self.voter.catalog.stageCompactedWal(&candidate, snapshot);
                     if (!std.meta.eql(staged.cut, cut) or staged.source_lsn != self.journal.lastLsn()) return error.WrongApplicationHistory;

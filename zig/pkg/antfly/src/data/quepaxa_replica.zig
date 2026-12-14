@@ -485,7 +485,9 @@ pub fn Replica(comptime voters: usize) type {
             {
                 var journal = try wal.WAL.open(path, wal.WalOptions{ .backend = .lsm });
                 defer journal.close();
-                try self.log.writeCaughtUpVoter(a, &journal, &donor.history, compaction);
+                var history = donor.history.stream();
+                defer history.deinit(a);
+                try self.log.writeCaughtUpVoter(a, &journal, &history, compaction);
                 try journal.sync(true);
             }
             {

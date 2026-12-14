@@ -81,6 +81,8 @@ test "QuePaxa HTTP excludes voters preparing to drain from overlapping maintenan
 }
 
 test "QuePaxa HTTP streams compacted history to a voter in the same epoch" {
+    var phase: []const u8 = "fixture setup";
+    errdefer std.debug.print("voter history page test failed during {s}\n", .{phase});
     var cluster: Cluster = undefined;
     try cluster.initGroups(group_id, 31, true, members, null);
     defer cluster.deinit();
@@ -100,6 +102,14 @@ test "QuePaxa HTTP streams compacted history to a voter in the same epoch" {
     var compacted = try Log.recoverCompactedVoter(a, &compacted_wal, donor.log.config, cut, options);
     defer compacted.deinit();
     try compacted.confirmCompactedApplication(cut);
+    const tail_storage: [128]u8 = @splat('t');
+    const tail_body = tail_storage[0..];
+    const tail = Log.digest(102, tail_body);
+    try compacted.catchUp(members[2], try compacted.slot(3), tail, 102, tail_body);
+    for (4..34) |index| {
+        const id = 100 + index;
+        try compacted.catchUp(members[2], try compacted.slot(index), Log.digest(id, "after the snapshot"), id, "after the snapshot");
+    }
     const full_log = donor.log;
     donor.mutex.lockUncancelable(donor.io);
     donor.log = &compacted;
@@ -113,31 +123,105 @@ test "QuePaxa HTTP streams compacted history to a voter in the same epoch" {
     cluster.stop(0);
     const receiver = &cluster.peers[0];
     const client = try receiver.voterHistoryClient(members[1], cut.index, .{});
+    phase = "single-entry history";
     const archived = try client.compactedVoterHistoryEntry(a, 1);
     defer archived.deinit(a);
     try std.testing.expect(archived.payload == .compacted);
     try std.testing.expectEqual(chosen, archived.value);
     try std.testing.expectError(error.WrongSlot, client.compactedVoterHistoryEntry(a, cut.index + 1));
     const wire = Log.PeerProtocol;
+    phase = "mixed history page";
+    var mixed = try receiver.voterHistoryClient(members[1], 3, .{});
+    {
+        var page = try mixed.transfer.voterHistoryRange(a, 1, 3);
+        defer page.deinit(a);
+        try std.testing.expectEqual(3, page.entries.count);
+        const first = try page.next(group_id, 1);
+        const second = try page.next(group_id, 2);
+        const third = try page.next(group_id, 3);
+        try std.testing.expectEqual(chosen, first.value);
+        try std.testing.expectEqual(boundary, second.value);
+        try std.testing.expectEqual(tail, third.value);
+        try std.testing.expect(first.payload == .compacted);
+        try std.testing.expectEqualStrings("snapshot boundary", second.payload.command.bytes());
+        try std.testing.expectEqualStrings(tail_body, third.payload.command.bytes());
+    }
+    // This budget fits a single command but omits its range-entry framing.
+    phase = "byte-limited page and single-entry fallback";
+    mixed.transfer.max_bytes = wire.range_frame_overhead + 55 + tail_body.len;
+    try std.testing.expectError(error.HandoffHistoryEntryExceedsRange, mixed.transfer.voterHistoryRange(a, 3, 3));
+    {
+        var stream = mixed.stream();
+        defer stream.deinit(a);
+        try std.testing.expectEqual(chosen, (try stream.compactedVoterHistoryEntry(a, 1)).value);
+        try std.testing.expectEqual(boundary, (try stream.compactedVoterHistoryEntry(a, 2)).value);
+        const third = try stream.compactedVoterHistoryEntry(a, 3);
+        defer third.deinit(a);
+        try std.testing.expectEqual(tail, third.value);
+        try std.testing.expectEqualStrings(tail_body, third.payload.command.bytes());
+    }
+
     const key = donor.log.config.peerKey(donor.config.key);
+    const Trace = struct {
+        upstream: transport.http_common.RequestExecutor,
+        key: [32]u8,
+        legacy: bool,
+        pages: usize = 0,
+        singles: usize = 0,
+
+        fn execute(ptr: *anyopaque, alloc: std.mem.Allocator, req: transport.http_common.HttpRequest) !transport.http_common.HttpResponse {
+            const trace: *@This() = @ptrCast(@alignCast(ptr));
+            const frame = try wire.decode(&trace.key, 1 << 20, req.body);
+            switch (frame.message) {
+                .voter_history_range => {
+                    trace.pages += 1;
+                    if (trace.legacy) return .{ .status = 400 };
+                },
+                .voter_history_lookup => trace.singles += 1,
+                else => return error.UnexpectedPeerMessage,
+            }
+            return trace.upstream.execute(alloc, req);
+        }
+    };
+    phase = "paged request counts and older donor fallback";
+    for ([_]bool{ false, true }) |legacy| {
+        var traced = try receiver.voterHistoryClient(members[1], 33, .{});
+        var trace: Trace = .{ .upstream = traced.transfer.transport, .key = key, .legacy = legacy };
+        traced.transfer.transport = .{ .ptr = &trace, .vtable = &.{ .execute = Trace.execute } };
+        var stream = traced.stream();
+        defer stream.deinit(a);
+        for (1..34) |index| {
+            const entry = try stream.compactedVoterHistoryEntry(a, index);
+            defer entry.deinit(a);
+            try std.testing.expectEqual(@as(u64, index), entry.slot.index);
+            if (index >= 4) try std.testing.expectEqual(@as(u128, 100 + index), entry.request);
+        }
+        try std.testing.expectEqual(@as(usize, if (legacy) 1 else 3), trace.pages);
+        try std.testing.expectEqual(@as(usize, if (legacy) 33 else 0), trace.singles);
+    }
+
+    phase = "membership authorization";
     const request = try wire.encode(a, &key, 4096, .{
         .from = 999,
         .to = members[1],
         .slot = try donor.log.slot(1),
-        .message = .voter_history_lookup,
+        .message = .{ .voter_history_range = .{ .limit = 2, .max_bytes = 4096 } },
     });
     defer a.free(request);
     var rejected = try cluster.http.executor().execute(a, .{ .method = .POST, .uri = cluster.endpoints[1], .body = request });
     defer rejected.deinit(a);
     try std.testing.expectEqual(@as(u16, 403), rejected.status);
 
+    phase = "WAL recovery from a paged donor";
     var staged_dir = std.testing.tmpDir(.{});
     defer staged_dir.cleanup();
     const staged_path = try std.fmt.allocPrintSentinel(a, ".zig-cache/tmp/{s}/wal", .{staged_dir.sub_path}, 0);
     defer a.free(staged_path);
     var staged = try antfly.wal.WAL.open(staged_path, .{ .backend = .lsm });
     defer staged.close();
-    try receiver.log.writeCaughtUpVoter(a, &staged, &client, options);
+    var stream = client.stream();
+    defer stream.deinit(a);
+    try receiver.log.writeCaughtUpVoter(a, &staged, &stream, options);
     var recovered = try Log.recoverCompactedVoter(a, &staged, receiver.log.config, cut, options);
     defer recovered.deinit();
     try std.testing.expectError(error.SnapshotRequired, recovered.readUpperBound());

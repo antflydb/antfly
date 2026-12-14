@@ -55,6 +55,11 @@ pub fn Client(comptime Log: type) type {
             var response = try self.transport.execute(a, .{ .method = .POST, .uri = uri, .body = frame, .content_type = "application/octet-stream", .max_response_bytes = self.max_bytes, .timeout_ms = timeout, .cancellation = &cancellation });
             errdefer response.deinit(a);
             if (response.status != 200) {
+                if (message == .voter_history_range) switch (response.status) {
+                    400, 404 => return error.VoterHistoryRangeUnsupported,
+                    413 => return error.HandoffHistoryEntryExceedsRange,
+                    else => {},
+                };
                 if (message == .history_range) switch (response.status) {
                     400, 403, 404 => return error.HandoffHistoryRangeUnsupported,
                     413 => return error.HandoffHistoryEntryExceedsRange,
@@ -218,12 +223,12 @@ pub fn Client(comptime Log: type) type {
         const Content = struct {
             request: u128,
             data: []const u8,
-            owned: http.HttpResponse,
+            owned: ?http.HttpResponse = null,
             pub fn bytes(self: Content) []const u8 {
                 return self.data;
             }
             pub fn deinit(self: Content, a: std.mem.Allocator) void {
-                var owned = self.owned;
+                var owned = self.owned orelse return;
                 owned.deinit(a);
             }
         };
@@ -241,6 +246,44 @@ pub fn Client(comptime Log: type) type {
                 if (self.payload == .command) self.payload.command.deinit(a);
             }
         };
+
+        pub const VoterHistoryPage = struct {
+            entries: Wire.VoterHistoryRange,
+            response: http.HttpResponse,
+
+            pub fn deinit(self: *VoterHistoryPage, a: std.mem.Allocator) void {
+                self.response.deinit(a);
+            }
+
+            /// Command bytes borrow the page's one authenticated reply.
+            pub fn next(self: *VoterHistoryPage, group: u64, index: u64) !CompactedEntry {
+                const entry = (try self.entries.next()) orelse return error.InvalidHistoryRange;
+                return .{
+                    .slot = .{ .group = group, .configuration = entry.epoch, .index = index },
+                    .value = entry.value,
+                    .request = entry.request,
+                    .payload = switch (entry.payload) {
+                        .command => |bytes| .{ .command = .{ .request = entry.request, .data = bytes } },
+                        .compacted => |identity| .{ .compacted = identity },
+                    },
+                };
+            }
+        };
+
+        pub fn voterHistoryRange(self: *const Self, a: std.mem.Allocator, first: u64, upper: u64) !VoterHistoryPage {
+            if (first == 0 or first > upper) return error.InvalidHistoryRange;
+            const limit: u8 = @intCast(@min(upper - first + 1, Wire.max_range_entries));
+            const max_bytes: u32 = @intCast(@min(self.max_bytes, std.math.maxInt(u32)));
+            if (max_bytes < Wire.range_frame_overhead + 57) return error.VoterHistoryRangeUnsupported;
+            var reply = try self.call(a, first, .{ .voter_history_range = .{ .limit = limit, .max_bytes = max_bytes } });
+            errdefer reply.response.deinit(a);
+            const entries = reply.message.voter_history_entries;
+            var check = entries;
+            while (try check.next()) |entry| {
+                if (entry.payload == .command) _ = try Log.isControl(entry.value, entry.request, entry.payload.command);
+            }
+            return .{ .entries = entries, .response = reply.response };
+        }
 
         pub fn compactedHistoryEntry(self: *const Self, a: std.mem.Allocator, index: u64) !CompactedEntry {
             return self.compactedEntry(a, index, .compacted_history_lookup);
