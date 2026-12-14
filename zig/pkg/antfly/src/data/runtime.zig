@@ -36842,6 +36842,8 @@ const activation_admission_tests = if (@import("builtin").is_test and implementa
         const source_admit: antfly.db.types.BatchRequest = .{ .online_source = .{ .admit = .{ .scope = bound } } };
         try std.testing.expect(onlineMergeRaftBatchRequiresArtifactBarrier(source_admit));
         var server: DataServer = undefined;
+        server.quepaxa_shards = null;
+        server.write_source.catalog = antfly.public_api.table_catalog.emptyCatalogSource();
         try std.testing.expectError(error.OnlineMergeArtifactCatalogUncoordinated, server.proposeRaftBatchGroupWithLeaderWait(
             alloc,
             2,

@@ -3102,35 +3102,42 @@ fn hasOnlyPlainFullText(a: std.mem.Allocator, indexes_json: []const u8) bool {
     return true;
 }
 
-test "QuePaxa coalesces document writes with uncustomized full-text indexes" {
-    const a = std.testing.allocator;
-    try std.testing.expect(hasOnlyPlainFullText(a, "{}"));
-    try std.testing.expect(hasOnlyPlainFullText(a, local.api_local_tables.default_indexes_json));
-    try std.testing.expect(hasOnlyPlainFullText(a,
-        \\{"full_text_index_v0":{"name":"full_text_index_v0","type":"full_text","_index_incarnation":7},"another":{"name":"another","type":"full_text","_index_incarnation":8}}
-    ));
-    try std.testing.expect(!hasOnlyPlainFullText(a,
-        \\{"another":{"name":"another","type":"full_text","field":"label","_index_incarnation":7}}
-    ));
-    try std.testing.expect(!hasOnlyPlainFullText(a,
-        \\{"another":{"name":"another","type":"embeddings","_index_incarnation":7}}
-    ));
-    try std.testing.expect(!hasOnlyPlainFullText(a,
-        \\{"another":{"name":"other","type":"full_text","_index_incarnation":7}}
-    ));
-}
+// These checks use the catalog contract and queue logic without a physical DB.
+const consumer_tests = if (@hasDecl(@import("antfly_source_root"), "implementation_tests_only") and
+    @import("antfly_source_root").implementation_tests_only) struct {} else struct {
+    test "QuePaxa coalesces document writes with uncustomized full-text indexes" {
+        const a = std.testing.allocator;
+        try std.testing.expect(hasOnlyPlainFullText(a, "{}"));
+        try std.testing.expect(hasOnlyPlainFullText(a, local.api_local_tables.default_indexes_json));
+        try std.testing.expect(hasOnlyPlainFullText(a,
+            \\{"full_text_index_v0":{"name":"full_text_index_v0","type":"full_text","_index_incarnation":7},"another":{"name":"another","type":"full_text","_index_incarnation":8}}
+        ));
+        try std.testing.expect(!hasOnlyPlainFullText(a,
+            \\{"another":{"name":"another","type":"full_text","field":"label","_index_incarnation":7}}
+        ));
+        try std.testing.expect(!hasOnlyPlainFullText(a,
+            \\{"another":{"name":"another","type":"embeddings","_index_incarnation":7}}
+        ));
+        try std.testing.expect(!hasOnlyPlainFullText(a,
+            \\{"another":{"name":"other","type":"full_text","_index_incarnation":7}}
+        ));
+    }
 
-test "QuePaxa rechecks write coalescing after a catalog revision changes" {
-    var queue: WriteQueue = .{};
-    var table: table_manager.TableRecord = .{ .table_id = 1, .name = "docs" };
-    const a = std.testing.allocator;
-    try std.testing.expect(queue.supportsCoalescing(a, 7, &table));
-    table.indexes_json =
-        \\{"another":{"name":"another","type":"full_text","field":"label","_index_incarnation":7}}
-    ;
-    try std.testing.expect(!queue.supportsCoalescing(a, 8, &table));
-    table.indexes_json = "{}";
-    try std.testing.expect(queue.supportsCoalescing(a, 9, &table));
+    test "QuePaxa rechecks write coalescing after a catalog revision changes" {
+        var queue: WriteQueue = .{};
+        var table: table_manager.TableRecord = .{ .table_id = 1, .name = "docs" };
+        const a = std.testing.allocator;
+        try std.testing.expect(queue.supportsCoalescing(a, 7, &table));
+        table.indexes_json =
+            \\{"another":{"name":"another","type":"full_text","field":"label","_index_incarnation":7}}
+        ;
+        try std.testing.expect(!queue.supportsCoalescing(a, 8, &table));
+        table.indexes_json = "{}";
+        try std.testing.expect(queue.supportsCoalescing(a, 9, &table));
+    }
+};
+comptime {
+    if (@import("builtin").is_test) _ = consumer_tests;
 }
 
 /// Keep competing local callers out of the optimistic predecessor path until
