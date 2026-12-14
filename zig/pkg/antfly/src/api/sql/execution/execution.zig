@@ -722,6 +722,7 @@ pub const Adapter = struct {
     target: ?system_catalog.Target = null,
     managed_plaintext_projections: []const ast.Projection = &.{},
     managed_plaintext_order: []const ast.Order = &.{},
+    managed_distinct_keys: ?[]const *const ast.Scalar = null,
     managed_plaintext_predicate: ?*const ast.Predicate = null,
     managed_join: ?*const ast.Relation = null,
     managed_point_write: ?@import("managed_relation.zig").PointWrite = null,

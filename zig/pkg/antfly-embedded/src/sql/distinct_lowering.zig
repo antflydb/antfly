@@ -340,12 +340,28 @@ test "SQL DISTINCT ON preparation keeps wide cold schemas out of retained projec
         fn mutate(_: *anyopaque, _: A, _: A, _: catalog.Table, _: []const catalog.Mutation) !catalog.MutationOutcome {
             return error.PreparationMustNotMutate;
         }
+        const routines = @import("routine_bindings.zig");
+
+        fn function(_: *anyopaque, _: A, _: []const u8, _: []const routines.Argument) !*const routines.Resolved {
+            return error.Forbidden;
+        }
+
+        fn aggregate(_: *anyopaque, _: A, _: []const u8, _: []const routines.Argument) !?*const routines.Aggregate {
+            return error.Forbidden;
+        }
+
         fn checkpoint(_: *anyopaque) !void {}
     };
     const a = std.testing.allocator;
     for ([_]usize{ 8, 512 }) |width| {
         var fixture: Fixture = .{ .width = width };
-        const backend: catalog.Backend = .{ .ptr = &fixture, .vtable = &.{ .resolve = Fixture.resolve, .scan = Fixture.scan, .mutate = Fixture.mutate, .checkpoint = Fixture.checkpoint } };
+        // The caller may read this table without permission to resolve
+        // catalog routines. Lowering adds a built-in row_number() window.
+        const backend: catalog.Backend = .{
+            .ptr = &fixture,
+            .vtable = &.{ .resolve = Fixture.resolve, .scan = Fixture.scan, .mutate = Fixture.mutate, .checkpoint = Fixture.checkpoint },
+            .routine_resolver = .{ .ptr = &fixture, .resolve = Fixture.function, .resolve_aggregate = Fixture.aggregate },
+        };
         var compiled = try compiler.compile(a, "SELECT DISTINCT ON (g) id FROM wide ORDER BY g,priority DESC LIMIT 5", .{});
         defer compiled.deinit();
         var arena = std.heap.ArenaAllocator.init(a);

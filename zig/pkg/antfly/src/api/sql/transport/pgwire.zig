@@ -2660,7 +2660,7 @@ const OwnedRead = struct {
             .page_rows = 256,
             // Bound retained plaintext while amortizing authority checks on large binary reads.
             .page_bytes = if (managed_plaintext and self.native_adapter.managed_join == null) 1024 * 1024 else default_limits.page_bytes,
-            .spill_bytes = if (managed_plaintext and self.native_adapter.managed_join == null and self.native_adapter.managed_plaintext_order.len == 0) 0 else default_limits.spill_bytes,
+            .spill_bytes = if (@import("../execution/managed_relation.zig").requiresInMemoryRead(&self.native_adapter)) 0 else default_limits.spill_bytes,
             .parameter_cells = request.parameter_cells,
             .parameter_owner = request.parameter_owner,
         });
@@ -4086,10 +4086,10 @@ const Job = struct {
             // produces only a completion tag. No protected rows are retained.
             native_adapter.managed_point_write = managed_relation.pointWrite(compiled.statement);
         }
-        // A materialized join rechecks each table's permission before
+        // Materialized joins and DISTINCT reads recheck each grant before
         // delivering a page, including on resumed portals.
         if (self.request.session_id == null and self.request.capture_cursor_authority != .none)
-            _ = managed_relation.configureJoinedRead(&native_adapter, compiled.statement);
+            managed_relation.configureMaterializedRead(&native_adapter, compiled.statement);
         if (managed_write != null) native_adapter.managed_point_write = managed_relation.pointWrite(compiled.statement);
         defer native_adapter.releaseExecutionOwners();
         if (native_connection) |id| {
@@ -4249,7 +4249,7 @@ const Job = struct {
             }
         }
         const result_allocator = self.request.retained_result_allocator orelse self.request.scratch_allocator orelse self.alloc;
-        var result = native_adapter.execute(result_allocator, compiled, parameters, .{ .result_rows = self.request.limit, .native_result = true, .spill_bytes = if (native_adapter.managed_join == null and native_adapter.managed_plaintext_order.len == 0 and native_adapter.managed_plaintext_projections.len != 0) 0 else (@import("antfly_local_sources").sql_runtime.Limits{}).spill_bytes, .parameter_cells = self.request.parameter_cells, .parameter_owner = self.request.parameter_owner }, execution_backend) catch |err| {
+        var result = native_adapter.execute(result_allocator, compiled, parameters, .{ .result_rows = self.request.limit, .native_result = true, .spill_bytes = if (managed_relation.requiresInMemoryRead(&native_adapter)) 0 else (@import("antfly_local_sources").sql_runtime.Limits{}).spill_bytes, .parameter_cells = self.request.parameter_cells, .parameter_owner = self.request.parameter_owner }, execution_backend) catch |err| {
             if (self.request.diagnostics) |diagnostic| diagnostic.transaction_status = @fromBackingInt(@backingInt(native_adapter.transaction_status));
             if (err == error.SqlMutationOutcomeUnknown or err == error.SqlTransactionOutcomeUnknown or err == error.SessionLeaseLost) if (self.request.diagnostics) |diagnostic|
                 diagnostic.set("40003", if (managed_write != null)

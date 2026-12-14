@@ -45339,6 +45339,8 @@ test "HTTP managed table principal issues live document and typed SQL point gran
                 "SELECT l._id, r.visits FROM research.records l JOIN research.records r ON l.visits = r.visits AND r.notes = l.notes",
                 "SELECT l._id, r.visits FROM research.records l JOIN research.records r USING (visits, notes)",
                 "SELECT notes, r.visits FROM research.records l JOIN research.records r USING (notes) ORDER BY r.visits DESC",
+                "SELECT DISTINCT l.notes, r.visits FROM research.records l JOIN research.records r ON l._id = r._id ORDER BY r.visits DESC",
+                "SELECT DISTINCT ON (l.notes) l._id, r.visits FROM research.records l JOIN research.records r ON l._id = r._id",
             }, 0..) |statement, index| {
                 request.statement = statement;
                 self.route.sql_authority.?.roles = initial_roles;
@@ -45351,8 +45353,62 @@ test "HTTP managed table principal issues live document and typed SQL point gran
                 defer result.deinit();
                 try self.requireConfirmed();
                 try std.testing.expectEqual(@as(usize, 2), result.rowCount());
-                if (index == 2)
+                if (index == 2 or index == 3)
                     try std.testing.expectEqualStrings("trip\x00\xff", (try result.cell(alloc, 0, 0)).bytea.?);
+            }
+
+            self.beginRangeStatement(.protected_join, false);
+            request.statement = "SELECT DISTINCT ON (notes) l._id FROM research.records l JOIN research.records r ON l._id = r._id";
+            try std.testing.expectError(error.Forbidden, backend.vtable.execute(backend.context, alloc, login, request));
+            try std.testing.expectEqual(@as(u4, 0), self.capture_mask);
+
+            self.route.sql_authority.?.roles = initial_roles;
+            self.beginRangeStatement(.public, false);
+            request.statement = "SELECT DISTINCT ON (notes) visits AS notes FROM research.records ORDER BY notes";
+            {
+                var result = try backend.vtable.execute(backend.context, alloc, login, request);
+                defer result.deinit();
+                try self.requireConfirmed();
+                try std.testing.expectEqual(@as(usize, 2), result.rowCount());
+            }
+
+            for ([_][]const u8{
+                "SELECT DISTINCT notes FROM research.records ORDER BY 1",
+                "SELECT DISTINCT ON (notes) visits FROM research.records",
+                "SELECT DISTINCT ON (notes) visits FROM research.records ORDER BY notes, visits DESC",
+                "SELECT DISTINCT ON (1) notes AS payload FROM research.records ORDER BY payload",
+            }) |statement| {
+                request.statement = statement;
+                self.route.sql_authority.?.roles = initial_roles;
+                self.beginRangeStatement(.protected, false);
+                try std.testing.expectError(error.Forbidden, backend.vtable.execute(backend.context, alloc, login, request));
+                try std.testing.expectEqual(@as(u4, 0), self.capture_mask);
+                self.route.sql_authority.?.roles = &authorizing_roles;
+                self.beginRangeStatement(.protected, false);
+                var result = try backend.vtable.execute(backend.context, alloc, login, request);
+                defer result.deinit();
+                try self.requireConfirmed();
+                try std.testing.expectEqual(@as(usize, 2), result.rowCount());
+            }
+
+            // A prepared DISTINCT ON can decline pull execution. The
+            // buffered result must recheck the omitted partition key at
+            // delivery even when the only output is a public integer.
+            {
+                var buffered = request;
+                buffered.statement = "SELECT DISTINCT ON (notes) visits FROM research.records WHERE visits > 0 ORDER BY notes, visits DESC";
+                buffered.capture_cursor_authority = .require_select;
+                buffered.retained_result_allocator = alloc;
+                self.beginRangeStatement(.protected, false);
+                var result = try backend.vtable.execute(backend.context, alloc, login, buffered);
+                defer result.deinit();
+                try self.requireConfirmed();
+                try std.testing.expectEqual(@as(usize, 2), result.rowCount());
+                const buffered_authority = result.cursor_authority orelse return error.TestUnexpectedResult;
+                try buffered_authority.validate(buffered_authority.ptr, alloc, login, buffered, true);
+                self.route.sql_authority.?.roles = initial_roles;
+                try std.testing.expectError(error.Forbidden, buffered_authority.validate(buffered_authority.ptr, alloc, login, buffered, true));
+                self.route.sql_authority.?.roles = &authorizing_roles;
             }
 
             self.beginRangeStatement(.protected, false);

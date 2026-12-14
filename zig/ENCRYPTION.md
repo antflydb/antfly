@@ -3780,12 +3780,28 @@ The local executor compares plaintext within the statement memory
 budget. It disables distributed joins, prevents dynamic probe
 filters from passing keys to native scans, and clears allocations on
 release. Residual predicates must use public columns. Protected joins
-exclude held cursors, expressions, grouping and distinct results.
+exclude held cursors, expressions and grouping.
 Direct reads and joins support ordering by output position, output alias
 or a direct column. Qualify input columns in joins. Sorting on a protected
 column requires its decrypt grant even if the result omits it. An output
 alias takes precedence over a same-named input column. An encrypted
 column’s ciphertext is never an equality key.
+
+Managed reads and joins support `DISTINCT` on direct projections and
+`DISTINCT ON` with direct columns, output aliases or output positions.
+Rows with the same plaintext compare equal across shards even when their
+ciphertexts differ. A hidden protected key requires its own decrypt grant.
+Buffered results retain that requirement and recheck it at delivery.
+Qualify hidden join keys unless `USING` merges them. The built-in
+`row_number() OVER (...)` used for `DISTINCT ON` requires no user-defined
+routine grant.
+
+Stripped Debug CLI `a5a2e6ef2e7e` passed the clustered range test with
+the default workload and again on encrypted APFS with 256 extra rows
+and 15 MiB of protected values per side. Both runs checked deduplication
+across shards, denial after grant revocation, held cursor rejection and
+prepared reads after leader replacement. The larger join spilled to
+disk and left the spill directory empty after completion.
 
 On encrypted APFS, stripped Debug CLI `4ac15fb3913c` sorted rows from
 two shards by a hidden protected column and returned binary values with

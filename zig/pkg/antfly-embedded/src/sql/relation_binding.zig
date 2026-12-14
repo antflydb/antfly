@@ -1153,7 +1153,11 @@ const Builder = struct {
                     spec.order = order;
                 }
                 var aggregate = part.aggregate;
-                if (self.bind_catalog_calls and aggregate == null and !part.operator and !scalar.builtinFunction(part.name) and @import("aggregate_binding.zig").aggregateKind(part.name) == null and @import("aggregate_binding.zig").orderedKind(part.name) == null) {
+                // Window binding owns recognized built-ins, including the
+                // row_number() synthesized for DISTINCT ON. A user routine
+                // with the same name without OVER still needs catalog lookup.
+                const builtin_window = part.window != null and std.meta.stringToEnum(@import("window_binding.zig").Kind, part.name) != null;
+                if (self.bind_catalog_calls and aggregate == null and !part.operator and !builtin_window and !scalar.builtinFunction(part.name) and @import("aggregate_binding.zig").aggregateKind(part.name) == null and @import("aggregate_binding.zig").orderedKind(part.name) == null) {
                     const resolver = self.backend.routine_resolver orelse if (self.backend.parameter_invocation) |invocation| invocation.routine_resolver else null;
                     if (resolver) |provider| if (provider.resolve_aggregate) |lookup| {
                         const order_count = if (part.within_group) |clause| clause.orders.len else 0;
@@ -3613,14 +3617,28 @@ test "SQL user aggregate catalog routing includes ordinary ORDER BY FILTER and i
     const a = std.testing.allocator;
     const callbacks = struct {
         fn function(_: *anyopaque, _: std.mem.Allocator, _: []const u8, _: []const @import("routine_bindings.zig").Argument) anyerror!*const @import("routine_bindings.zig").Resolved {
-            unreachable;
+            return error.Forbidden;
         }
         fn aggregate(_: *anyopaque, _: std.mem.Allocator, _: []const u8, _: []const @import("routine_bindings.zig").Argument) anyerror!?*const @import("routine_bindings.zig").Aggregate {
-            unreachable;
+            return error.Forbidden;
         }
     };
     var context: u8 = 0;
     const resolver: @import("routine_bindings.zig").Resolver = .{ .ptr = &context, .resolve = callbacks.function, .resolve_aggregate = callbacks.aggregate };
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    var builder: Builder = .{
+        .alloc = arena.allocator(),
+        .backend = .{ .ptr = &context, .routine_resolver = resolver, .vtable = undefined },
+        .parameters = &.{},
+    };
+    _ = try builder.expression(&.{}, &.{ .call = .{ .name = "row_number", .args = &.{}, .window = .{} } }, &.{});
+    for ([_]ast.Scalar{
+        .{ .call = .{ .name = "row_number", .args = &.{} } },
+        .{ .call = .{ .name = "custom_aggregate", .args = &.{}, .window = .{} } },
+        .{ .call = .{ .name = "private\x00row_number", .args = &.{}, .window = .{} } },
+    }) |call| try std.testing.expectError(error.Forbidden, builder.expression(&.{}, &call, &.{}));
+
     const queries = [_][]const u8{
         "SELECT first_value_text(value ORDER BY sort_key) FROM aggregate_rows",
         "SELECT first_value_text(value) FILTER(WHERE id>1) FROM aggregate_rows",

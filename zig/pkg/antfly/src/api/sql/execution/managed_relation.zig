@@ -33,8 +33,38 @@ pub fn configurePlaintextRead(root: *Adapter, statement: local.sql_ast.Statement
     if (configureJoinedRead(root, statement)) return;
     const projections = plaintextProjections(statement);
     root.managed_plaintext_projections = projections;
+    root.managed_distinct_keys = if (projections.len != 0) statement.select.distinct else null;
     root.managed_plaintext_order = if (projections.len != 0) statement.select.order_by else &.{};
     root.managed_plaintext_predicate = if (projections.len != 0) statement.select.predicate else null;
+}
+
+/// Blocking plans may decline pull execution. Bind their managed inputs
+/// identically on the buffered path so the retained authority includes
+/// hidden partition keys as well as columns returned to the client.
+pub fn configureMaterializedRead(root: *Adapter, statement: local.sql_ast.Statement) void {
+    if (statement == .select and statement.select.distinct != null) {
+        configurePlaintextRead(root, statement);
+    } else {
+        _ = configureJoinedRead(root, statement);
+    }
+}
+
+// DISTINCT groups only the selected output slots. DISTINCT ON also
+// consumes input keys, which must be authorized before window lowering.
+fn directDistinct(select: local.sql_ast.Select) bool {
+    for (select.distinct orelse return true) |key| switch (key.*) {
+        .column => {},
+        .literal => |value| if (value != .integer) return false,
+        else => return false,
+    };
+    return true;
+}
+
+/// Direct streaming scans do not need disk. DISTINCT, ordering and joins
+/// may spill through the runtime's authenticated managed-page path.
+pub fn requiresInMemoryRead(root: *const Adapter) bool {
+    return root.managed_plaintext_projections.len != 0 and root.managed_join == null and
+        root.managed_plaintext_order.len == 0 and root.managed_distinct_keys == null;
 }
 
 fn directOrder(orders: []const local.sql_ast.Order) bool {
@@ -48,7 +78,7 @@ pub fn configureJoinedRead(root: *Adapter, statement: local.sql_ast.Statement) b
     if (statement != .select) return false;
     const select = statement.select;
     const source = select.source orelse return false;
-    if (source.* != .join or select.ctes.len != 0 or select.distinct != null or
+    if (source.* != .join or select.ctes.len != 0 or !directDistinct(select) or
         select.set_operation != null or select.values_arms.len != 0 or select.windows.len != 0 or
         select.count_all or select.group_by.len != 0 or select.having != null or !directOrder(select.order_by) or
         select.locking != null or select.columns.len == 0 or !directJoin(source, 32)) return false;
@@ -61,6 +91,7 @@ pub fn configureJoinedRead(root: *Adapter, statement: local.sql_ast.Statement) b
             (source.join.keys != .using or columnOrdinal(source.join.keys.using, column.field) == null)) return false;
     }
     root.managed_join = source;
+    root.managed_distinct_keys = select.distinct;
     root.managed_plaintext_order = select.order_by;
     root.managed_plaintext_projections = select.columns;
     root.managed_plaintext_predicate = select.predicate;
@@ -159,10 +190,29 @@ fn selectJoinKeys(source: *const local.sql_ast.Relation, target: domain.Target, 
     try selectJoinKeys(source.join.right, target, protected_names, selected);
 }
 
+// DISTINCT ON and ORDER BY both resolve a complete output alias before
+// looking up an input column. Projections already carry their own grants.
+fn selectReadKey(root: *const Adapter, target: domain.Target, names: []const []const u8, field: []const u8, selected: *PrivateColumns) !void {
+    for (root.managed_plaintext_projections) |projection| {
+        if (std.mem.eql(u8, projection.alias orelse projection.field, field)) return;
+    }
+    const ordinal = columnOrdinal(names, unqualified(field)) orelse return;
+    if (root.managed_join) |source| {
+        if (std.mem.indexOfScalar(u8, field, 0) == null) {
+            // Omitted private inputs must not make a bare key resolve to a
+            // different relation. Only USING explicitly merges both keys.
+            if (source.join.keys == .using and columnOrdinal(source.join.keys.using, field) != null) return;
+            return error.Forbidden;
+        }
+        if (!projectsFrom(source, target, field)) return;
+    }
+    selected.set(ordinal);
+}
+
 fn plaintextProjections(statement: local.sql_ast.Statement) []const local.sql_ast.Projection {
     if (statement != .select) return &.{};
     const select = statement.select;
-    if (select.table == null or select.source != null or select.ctes.len != 0 or select.distinct != null or
+    if (select.table == null or select.source != null or select.ctes.len != 0 or !directDistinct(select) or
         select.set_operation != null or select.values_arms.len != 0 or select.windows.len != 0 or
         select.count_all or select.group_by.len != 0 or select.having != null or !directOrder(select.order_by) or
         select.locking != null) return &.{};
@@ -519,17 +569,14 @@ pub fn bind(root: *Adapter, a: A, target: domain.Target, table: domain.ResolvedT
         const ordinal = columnOrdinal(protected_names, unqualified(projection.field)) orelse continue;
         selected.set(ordinal);
     };
-    // Match bindOrder's precedence. Output aliases and positions already
-    // have grants through the projection, even when an alias shadows a field.
-    if (action == .read) orders: for (root.managed_plaintext_order) |order| {
-        if (order.position != null) continue;
-        for (root.managed_plaintext_projections) |projection| {
-            if (std.mem.eql(u8, projection.alias orelse projection.field, order.field)) continue :orders;
+    if (action == .read) {
+        for (root.managed_distinct_keys orelse &.{}) |key| {
+            if (key.* == .column) try selectReadKey(root, target, protected_names, key.column, &selected);
         }
-        if (root.managed_join) |source| if (!projectsFrom(source, target, order.field)) continue;
-        const ordinal = columnOrdinal(protected_names, unqualified(order.field)) orelse continue;
-        selected.set(ordinal);
-    };
+        for (root.managed_plaintext_order) |order| {
+            if (order.position == null) try selectReadKey(root, target, protected_names, order.field, &selected);
+        }
+    }
     var required_decryptions = selected.iterator(.{});
     while (required_decryptions.next()) |ordinal| {
         if (root.context.forbid_managed_field_decryption) return error.Forbidden;

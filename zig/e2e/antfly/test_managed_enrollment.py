@@ -5273,6 +5273,13 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
             ("label-only", 9, b"public-code"),
         )
 
+        # DISTINCT must group identical plaintext encrypted independently
+        # on different shards.
+        writes.execute(
+            "INSERT INTO range_labels (_id, visits, notes) VALUES (%s, %s, %s)",
+            ("y-duplicate", 42, label_marker),
+        )
+
         def joined_rows():
             return reads.execute(
                 "SELECT r._id, l.visits FROM range_records r "
@@ -5373,6 +5380,48 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
             "JOIN range_labels l ON r.notes = l.notes"
         )
 
+        def distinct_values():
+            return sorted(
+                reads.execute(
+                    "SELECT DISTINCT notes FROM range_labels WHERE visits > 0",
+                    binary=True,
+                    prepare=True,
+                ).fetchall()
+            )
+
+        def distinct_visits():
+            return sorted(
+                reads.execute(
+                    "SELECT DISTINCT ON (notes) visits FROM range_labels WHERE visits > 0 "
+                    "ORDER BY notes, visits DESC",
+                    prepare=True,
+                ).fetchall()
+            )
+
+        def distinct_joined():
+            return sorted(
+                reads.execute(
+                    "SELECT DISTINCT ON (l.notes) r._id " + joined,
+                    prepare=True,
+                ).fetchall()
+            )
+
+        def ambiguous_key():
+            return reads.execute(
+                "SELECT DISTINCT ON (notes) n.score FROM range_native n "
+                "JOIN range_labels l ON n.id = l._id",
+                prepare=True,
+            ).fetchall()
+
+        def check_distinct():
+            with pytest.raises(psycopg.errors.InsufficientPrivilege):
+                ambiguous_key()
+            assert distinct_values() == sorted(
+                [(label_marker,), (rows[0][2],), (b"public-code",)]
+            )
+            assert distinct_visits() == [(9,), (15,), (42,)]
+            assert distinct_joined() == [("0-lower",), ("z-upper",)]
+
         def matched_ids():
             return sorted(reads.execute(hidden_keys, prepare=True).fetchall())
 
@@ -5405,7 +5454,15 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
             mixed_key_rows()
         with pytest.raises(psycopg.errors.InsufficientPrivilege):
             mixed_key_rows(composite=True)
-        for query in (matched_ids, using_rows, mixed_using):
+        for query in (
+            matched_ids,
+            using_rows,
+            mixed_using,
+            distinct_values,
+            distinct_visits,
+            distinct_joined,
+            ambiguous_key,
+        ):
             with pytest.raises(psycopg.errors.InsufficientPrivilege):
                 query()
         with pytest.raises(psycopg.errors.InsufficientPrivilege):
@@ -5419,6 +5476,7 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
             expected_private if label_marker > rows[0][2] else expected_private[::-1]
         )
         assert matched_ids() == expected_matches
+        check_distinct()
         assert using_rows() == [(rows[0][2], "0-lower", "z-upper")]
         assert mixed_using() == [(9, "label-only")]
         assert mixed_key_rows() == [(9, "label-only")]
@@ -5433,12 +5491,28 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
             pytest.raises(psycopg.errors.SyntaxError),
         ):
             cursor.execute(f"DECLARE held_keys CURSOR WITH HOLD FOR {hidden_keys}")
+        with (
+            psycopg.ClientCursor(reads) as cursor,
+            pytest.raises(psycopg.errors.SyntaxError),
+        ):
+            cursor.execute(
+                "DECLARE held_distinct CURSOR WITH HOLD FOR "
+                "SELECT DISTINCT ON (notes) visits FROM range_labels ORDER BY notes"
+            )
         control.execute(f"REVOKE {role_names[4]} FROM {reader[0]}")
         with pytest.raises(psycopg.errors.InsufficientPrivilege):
             mixed_key_rows()
         with pytest.raises(psycopg.errors.InsufficientPrivilege):
             mixed_key_rows(composite=True)
-        for query in (matched_ids, using_rows, mixed_using):
+        for query in (
+            matched_ids,
+            using_rows,
+            mixed_using,
+            distinct_values,
+            distinct_visits,
+            distinct_joined,
+            ambiguous_key,
+        ):
             with pytest.raises(psycopg.errors.InsufficientPrivilege):
                 query()
         with pytest.raises(psycopg.errors.InsufficientPrivilege):
@@ -5870,6 +5944,7 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
         assert joined_rows() == expected_join
         control.execute(f"GRANT {role_names[4]} TO {reader[0]}")
         assert matched_ids() == expected_matches
+        check_distinct()
         control.execute(f"REVOKE {role_names[2]} FROM {reader[0]}")
         with pytest.raises(psycopg.errors.InsufficientPrivilege):
             matched_ids()
