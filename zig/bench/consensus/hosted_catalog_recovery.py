@@ -2691,6 +2691,40 @@ def assert_public_sql_recovery(
                 write(survivor, delete)
         read_child(survivor, [])
 
+        retiring_key = "retiring-child-reference"
+        delete_parent = f"DELETE FROM {name} WHERE id = '{retiring_key}'"
+        write(peer, f"INSERT INTO {name} (id, score) VALUES ('{retiring_key}', 50)")
+        write(
+            survivor, f"INSERT INTO {child} VALUES ('{retiring_key}', '{retiring_key}')"
+        )
+        reject_fk(peer, delete_parent)
+        deadline = time.monotonic() + 30
+        while True:
+            status, reply = execute_sql(
+                peer, f"DROP TABLE {child}", 25, logical_database
+            )
+            if not ddl_not_admitted(status, reply) or time.monotonic() >= deadline:
+                break
+            time.sleep(0.4)
+        assert status in (200, 202), (status, reply)
+        retirement = reply["ddl_receipt"]
+        assert int(retirement["table_id"]) == int(published["table_id"]), retirement
+
+        restart_metadata()
+        # Retain the original retirement intent while the missing voter
+        # rejoins and the serving data processes recover from their roots.
+        survivor, peer, _ = restart_data_majority((101, 102, 100))
+        await_fk_publication(retirement)
+        assert all(resolve(voter, child) is None for voter in catalog_readers())
+        select_parent = f"SELECT id FROM {name} WHERE id = '{retiring_key}'"
+        read_rows(survivor, select_parent, [[retiring_key]])
+        write(survivor, delete_parent)
+        status, reply = mutate(peer, f"SELECT id FROM {child}")
+        assert status == 400 and reply.get("code") == "42P01", (status, reply)
+        print(
+            "Recovered foreign-key table retirement and released its parent reference."
+        )
+
         return
     if sql_drop:
         views = ()

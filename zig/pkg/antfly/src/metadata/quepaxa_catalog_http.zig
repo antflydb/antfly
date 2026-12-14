@@ -895,6 +895,25 @@ fn AdapterFor(comptime Group: type) type {
             unreachable;
         }
 
+        fn submitFkGenerationPublication(session: *CatalogMutation, a: std.mem.Allocator, request: operation.RequestContext, command: @import("fk_generation_publication.zig").Command) ![]u8 {
+            if (!request.fk_generation_publication_authority) return error.Forbidden;
+            if (command.action == .begin) {
+                const plan = command.plan orelse return error.InvalidGenerationPublication;
+                const bytes = try std.json.Stringify.valueAlloc(a, command, .{});
+                defer a.free(bytes);
+                if (bytes.len > @import("fk_generation_publication.zig").max_bytes) return error.CatalogCommandTooLarge;
+                const required = try service.transitionRequiredCoordinatedDecoderVersion(a, .{ .apply_fk_generation_publication = bytes });
+                const floor = if (plan.isDocumentSource() or plan.table_retirement != null)
+                    topology_protocol.sql_scope_retirement_version
+                else if (plan.sql_drop != null)
+                    topology_protocol.sql_drop_generation_version
+                else
+                    topology_protocol.fk_generation_column_addition_version;
+                try session.ensureSubmissionDecoder(request, @max(floor, required));
+            }
+            return @import("../system_catalog/operations.zig").mutateFkGenerationPublication(session, a, request, command);
+        }
+
         fn submitBackupRestore(session: *CatalogMutation, a: std.mem.Allocator, request: operation.RequestContext, input: @import("../system_catalog/server_call.zig").Call) ![]u8 {
             if (!request.setting_admin) return error.Forbidden;
             session.restore_control = input == .restore_coordinator_apply or input == .restore_coordinator_ack;
@@ -1224,31 +1243,17 @@ fn AdapterFor(comptime Group: type) type {
                     if (command.action == .begin or command.action == .cancel_unpublished) return error.UnsupportedOperation;
                     return mutateFkInitialCreate(&session, a, request, command);
                 },
-                .fk_generation_publication_begin => |plan| {
-                    if (!request.fk_generation_publication_authority) return error.Forbidden;
-                    const command: @import("fk_generation_publication.zig").Command = .{
-                        .plan_id = plan.id,
-                        .child_table_id = plan.child_before.table_id,
-                        .expected_revision = 0,
-                        .action = .begin,
-                        .plan = plan,
-                        .catalog_coverage = plan.catalog_coverage,
-                    };
-                    const bytes = try std.json.Stringify.valueAlloc(a, command, .{});
-                    defer a.free(bytes);
-                    const required = try service.transitionRequiredCoordinatedDecoderVersion(a, .{ .apply_fk_generation_publication = bytes });
-                    const floor = if (plan.isDocumentSource() or plan.table_retirement != null)
-                        topology_protocol.sql_scope_retirement_version
-                    else if (plan.sql_drop != null)
-                        topology_protocol.sql_drop_generation_version
-                    else
-                        topology_protocol.fk_generation_column_addition_version;
-                    try session.ensureSubmissionDecoder(request, @max(floor, required));
-                    return operations.mutateFkGenerationPublication(&session, a, request, command);
-                },
+                .fk_generation_publication_begin => |plan| return retryUnapplied(&session, request, submitFkGenerationPublication, .{ a, request, @import("fk_generation_publication.zig").Command{
+                    .plan_id = plan.id,
+                    .child_table_id = plan.child_before.table_id,
+                    .expected_revision = 0,
+                    .action = .begin,
+                    .plan = plan,
+                    .catalog_coverage = plan.catalog_coverage,
+                } }),
                 .fk_generation_publication_mutate => |command| {
                     if (command.action == .begin) return error.UnsupportedOperation;
-                    return operations.mutateFkGenerationPublication(&session, a, request, command);
+                    return retryUnapplied(&session, request, submitFkGenerationPublication, .{ a, request, command });
                 },
                 else => {},
             }
