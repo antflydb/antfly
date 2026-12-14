@@ -146,6 +146,30 @@ fn read(a: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, name: []const u8) !?M
     return parsed.value;
 }
 
+pub fn loadProvision(a: std.mem.Allocator, io: std.Io, root: []const u8, marker: Marker) !?SignedBinding {
+    const path = try std.fs.path.join(a, &.{ root, directory });
+    defer a.free(path);
+    var dir = std.Io.Dir.cwd().openDir(io, path, .{ .follow_symlinks = false }) catch |err| switch (err) {
+        error.FileNotFound => return null,
+        else => return err,
+    };
+    defer dir.close(io);
+    return readProvision(a, io, dir, marker);
+}
+
+fn readProvision(a: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, marker: Marker) !?SignedBinding {
+    var name: [24]u8 = undefined;
+    const bytes = dir.readFileAlloc(io, try provisionName(&name, marker.group_id), a, .limited(max_marker_bytes)) catch |err| switch (err) {
+        error.FileNotFound => return null,
+        else => return err,
+    };
+    defer a.free(bytes);
+    const parsed = try std.json.parseFromSlice(SignedBinding, a, bytes, .{});
+    defer parsed.deinit();
+    try requireProvision(marker, parsed.value);
+    return parsed.value;
+}
+
 pub const Cursor = struct {
     recovery: @import("fk_retirement_worker.zig").RecoveryCursor = .{},
 
@@ -167,16 +191,7 @@ pub const Cursor = struct {
 
     pub fn loadProvision(self: *Cursor, a: std.mem.Allocator, io: std.Io, marker: Marker) !?SignedBinding {
         const dir = self.recovery.dir orelse return error.InvalidInitialChildPublication;
-        var name: [24]u8 = undefined;
-        const bytes = dir.readFileAlloc(io, try provisionName(&name, marker.group_id), a, .limited(max_marker_bytes)) catch |err| switch (err) {
-            error.FileNotFound => return null,
-            else => return err,
-        };
-        defer a.free(bytes);
-        const parsed = try std.json.parseFromSlice(SignedBinding, a, bytes, .{});
-        defer parsed.deinit();
-        try requireProvision(marker, parsed.value);
-        return parsed.value;
+        return readProvision(a, io, dir, marker);
     }
 
     pub fn complete(self: *Cursor, io: std.Io, marker: Marker) !void {

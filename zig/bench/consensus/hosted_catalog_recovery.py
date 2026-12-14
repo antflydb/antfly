@@ -25,8 +25,9 @@ import urllib.request
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager, nullcontext
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from threading import Barrier, BoundedSemaphore, Event, Lock
+from threading import Barrier, BoundedSemaphore, Event, Lock, Thread
 from urllib.parse import quote, urlsplit
 
 from hosted_agent_recovery import MetadataCluster
@@ -1620,8 +1621,84 @@ def assert_public_sql_sequence_recovery(cluster, apis):
     assert status != 200 and reply.get("code") == "42P01", (status, reply)
 
 
+class NativeFkProvisionPause:
+    def __init__(self):
+        self.paused = Event()
+        self.proxies = {}
+
+    def proxy(self, endpoint):
+        if endpoint in self.proxies:
+            return self.proxies[endpoint][0]
+        target = urlsplit(endpoint)
+        paused = self.paused
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *_):
+                pass
+
+            def forward(self):
+                body = self.rfile.read(int(self.headers.get("Content-Length", "0")))
+                if paused.is_set() and b'"fk_initial_child_decision"' in body:
+                    call = json.loads(body).get("fk_initial_child_decision", {})
+                    if call.get("action") == "provision":
+                        self.send_error(503)
+                        return
+                headers = {
+                    key: value
+                    for key, value in self.headers.items()
+                    if key.lower() not in ("host", "connection")
+                }
+                try:
+                    with closing(
+                        http.client.HTTPConnection(
+                            target.hostname, target.port, timeout=15
+                        )
+                    ) as upstream:
+                        upstream.request(
+                            self.command, self.path, body=body, headers=headers
+                        )
+                        response = upstream.getresponse()
+                        payload = response.read()
+                        self.send_response(response.status)
+                        for key, value in response.getheaders():
+                            if key.lower() not in (
+                                "content-length",
+                                "transfer-encoding",
+                                "connection",
+                            ):
+                                self.send_header(key, value)
+                        self.send_header("Content-Length", str(len(payload)))
+                        self.end_headers()
+                        self.wfile.write(payload)
+                except (OSError, http.client.HTTPException):
+                    self.close_connection = True
+
+            do_GET = do_POST = do_PUT = do_PATCH = do_DELETE = forward
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        thread = Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        address = f"http://127.0.0.1:{server.server_port}"
+        self.proxies[endpoint] = (address, server, thread)
+        return address
+
+    def close(self):
+        self.paused.clear()
+        for _, server, thread in self.proxies.values():
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=5)
+
+
 def assert_native_owner_recovery(
-    cluster, processes, apis, start_data, metadata_backend, placement_backend, cli
+    cluster,
+    processes,
+    apis,
+    start_data,
+    metadata_backend,
+    placement_backend,
+    cli,
+    provision_pause,
 ):
     def catalog_voter():
         return await_raft_metadata_leader(cluster) if metadata_backend == "raft" else 2
@@ -2015,6 +2092,62 @@ def assert_native_owner_recovery(
         "Canceled hidden native FK creation and reclaimed its cold storage after owner loss."
     )
 
+    provision_pause.paused.set()
+    try:
+        gateway = current_sql_endpoint()
+        statement = (
+            "CREATE UNLOGGED TABLE unproven_fk "
+            "(id BIGINT PRIMARY KEY, parent_id BIGINT REFERENCES unproven_fk(id))"
+        )
+        deadline = time.monotonic() + 20
+        while True:
+            status, reply = native_sql(gateway, statement)
+            if status in (200, 202):
+                break
+            assert ddl_not_admitted(status, reply) and time.monotonic() < deadline, (
+                status,
+                reply,
+            )
+            time.sleep(0.15)
+        table_id = int(reply["ddl_receipt"]["table_id"])
+        query = {"fk_initial_create_status": table_id}
+        pending = catalog_call(cluster, catalog_voter(), query)
+        assert (
+            pending["phase"] == "provisioning_child"
+            and not pending["child_provisioned"]
+        ), pending
+        native_owner = pending["plan"]["child"]["sql_persistence"]["owner_node_id"]
+        group = pending["plan"]["child_ranges"][0]["group_id"]
+        replicas = cluster.root / f"data-{native_owner}" / "data" / "replicas"
+        marker = replicas / "native-initial-fk" / f"{group:016x}.json"
+        image = replicas / f"group-{group}" / "table-db"
+        assert not marker.exists() and not image.exists(), (marker, image)
+        processes[native_owner].terminate()
+        assert processes[native_owner].wait(timeout=30) == 0
+        status, body = read_catalog(
+            catalog_voter(), {"sql_relation_boot_read": {"node": native_owner}}
+        )
+        assert status == 200 and json.loads(body)["record"]["phase"] == "clean", (
+            status,
+            body,
+        )
+        start_data(native_owner)
+    finally:
+        provision_pause.paused.clear()
+
+    deadline = time.monotonic() + 45
+    while True:
+        publication = catalog_call(cluster, catalog_voter(), query, retryable=True)
+        if publication is not None and publication["phase"] == "canceled":
+            assert publication["native_unpublished_cancellation"], publication
+            break
+        assert time.monotonic() < deadline, publication
+        time.sleep(0.25)
+    while marker.exists() or image.exists():
+        assert time.monotonic() < deadline, (marker, image)
+        time.sleep(0.25)
+    print("Retired a hidden native FK after a clean restart before first provision.")
+
 
 def assert_grouped_source_publication(cluster, shards):
     def query(endpoint, group, value):
@@ -2170,6 +2303,7 @@ def assert_public_sql_recovery(
     sql_fk_partition=False,
     sql_session=False,
     sql_temp_cli=None,
+    native_fk_provision_pause=None,
     sql_validation_cli=None,
     sql_unique_index_cli=None,
 ):
@@ -2182,6 +2316,7 @@ def assert_public_sql_recovery(
             metadata_backend,
             placement_backend,
             sql_temp_cli,
+            native_fk_provision_pause,
         )
     scope_retirement = sql_drop in SCOPE_RETIREMENT
     retire_database = sql_drop in DATABASE_RETIREMENT
@@ -3691,6 +3826,7 @@ def assert_initial_placement(
     previous_replacement_data_binary=None,
 ):
     processes = {}
+    native_fk_provision_pause = NativeFkProvisionPause() if sql_temp_cli else None
     logs = {}
     ids = tuple(range(100, 100 + data_voters))
     # The retiring voter runs the new binary. The retained voters 102 and
@@ -4038,9 +4174,10 @@ def assert_initial_placement(
             "false",
         ]
         for voter in metadata_endpoints:
-            args.extend(
-                ("--metadata-api", cluster.cluster[str(voter)]["orchestration_url"])
-            )
+            endpoint = cluster.cluster[str(voter)]["orchestration_url"]
+            if native_fk_provision_pause is not None:
+                endpoint = native_fk_provision_pause.proxy(endpoint)
+            args.extend(("--metadata-api", endpoint))
         if quepaxa_data:
             args.append("--quepaxa-data")
         if compact_group is not None:
@@ -7450,6 +7587,7 @@ def assert_initial_placement(
                                 sql_fk_partition=sql_fk_partition,
                                 sql_session=sql_session,
                                 sql_temp_cli=sql_temp_cli,
+                                native_fk_provision_pause=native_fk_provision_pause,
                                 sql_validation_cli=sql_validation_cli,
                                 sql_unique_index_cli=sql_unique_index_cli,
                             )
@@ -7656,6 +7794,7 @@ def assert_initial_placement(
                             sql_fk_partition=sql_fk_partition,
                             sql_session=sql_session,
                             sql_temp_cli=sql_temp_cli,
+                            native_fk_provision_pause=native_fk_provision_pause,
                             sql_validation_cli=sql_validation_cli,
                             sql_unique_index_cli=sql_unique_index_cli,
                         )
@@ -7758,6 +7897,8 @@ def assert_initial_placement(
                 proc.kill()
         for proc in processes.values():
             proc.wait(timeout=15)
+        if native_fk_provision_pause is not None:
+            native_fk_provision_pause.close()
 
 
 def await_catalog_work_generation(cluster, node):

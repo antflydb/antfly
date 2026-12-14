@@ -16522,6 +16522,42 @@ pub const DataServer = struct {
         };
     }
 
+    fn retireUnprovenNativeFkChild(
+        self: *DataServer,
+        a: std.mem.Allocator,
+        io: std.Io,
+        source: *antfly.public_api.ProvisionedKernelOwnerSource,
+        marker: @import("native_initial_fk_retirement.zig").Marker,
+        decision: @import("../metadata/fk_generation_publication.zig").InitialChildDecision,
+        context: antfly.public_api.operation.RequestContext,
+    ) !void {
+        var exclusion = try source.snapshotSource().beginPublication(.{
+            .group_id = marker.group_id,
+            .table_name = decision.child.name,
+            .io = io,
+            .cancellation = context.cancellation,
+        });
+        defer exclusion.deinit();
+        const journal = @import("native_initial_fk_retirement.zig");
+        // The journal worker adopts an exact durable provision. Missing
+        // proof is eligible for retirement only while the catalog still
+        // has the same hidden reservation and the cold image is unused.
+        if (try journal.loadProvision(a, io, self.write_source.replica_root_dir, marker) != null) return;
+        const image = try source.inspectUnpublishedNativeImage(a, marker.group_id, null);
+        try marker.requireColdImage(image, null);
+        var authority = context;
+        authority.setting_admin = true;
+        authority.fk_generation_publication_authority = true;
+        const response = try self.status_source.systemCatalog(a, authority, .{ .fk_initial_create_mutate = .{
+            .catalog_coverage = decision.catalog_coverage,
+            .plan_id = decision.plan_id,
+            .child_table_id = decision.child.table_id,
+            .expected_revision = decision.revision,
+            .action = .cancel_native_unpublished,
+        } });
+        defer a.free(response);
+    }
+
     fn nativeFkInitialChildControl(
         self: *DataServer,
         scratch: std.mem.Allocator,
@@ -16563,6 +16599,15 @@ pub const DataServer = struct {
                     .descriptor_fingerprint = try native.fingerprint(),
                 };
                 try journal.persist(scratch, io, self.write_source.replica_root_dir, marker);
+                if (!std.mem.eql(u8, &boot.instance, &native.generation_instance)) {
+                    if (boot.unclean_restart or scoped.initialized != null or scoped.uninitialized != null or
+                        !std.mem.eql(u8, &boot.instance, &try source.nativeExecutionInstance()) or
+                        boot.identity.root_incarnation != root.root_incarnation or
+                        !std.mem.eql(u8, &boot.identity.public_key, &root.public_key))
+                        return error.SqlRelationOwnerChanged;
+                    try self.retireUnprovenNativeFkChild(scratch, io, source, marker, decision, context);
+                    return error.GenerationAdmissionPending;
+                }
                 const Provision = struct {
                     alloc: std.mem.Allocator,
                     io: std.Io,
