@@ -2046,6 +2046,76 @@ pub const ProvisionedKernelOwnerSource = struct {
     /// Hidden targets use the immutable already-admitted job descriptor; the
     /// metadata receipt receiver separately rejoins this exact plan and scope.
     pub fn initializedRelationBindingForDescriptorAtRoot(self: *ProvisionedKernelOwnerSource, alloc: std.mem.Allocator, metadata_group: u64, group: u64, table_name: []const u8, path: []const u8, descriptor: descriptor_contract.Descriptor, creation_scope: ?@import("../metadata/sql/relation_lifecycle/attestation.zig").CreationScope, boot: @import("../metadata/sql/relation_lifecycle/boots.zig").Record, root: @import("antfly_local_sources").storage_db_root_signing_identity.State, context: request_operation.RequestContext) !@import("../metadata/sql/relation_lifecycle/attestation.zig").SignedBinding {
+        return self.initializeRelationBindingForDescriptor(alloc, metadata_group, group, table_name, path, descriptor, creation_scope, boot, root, null, context);
+    }
+
+    /// Provision the reserved child through the native control while the
+    /// first-image lease is exclusive. Sign only the postimage observed after
+    /// the schema, self-FK admissions and private provision record commit.
+    pub fn provisionNativeInitialChildAtRoot(
+        self: *ProvisionedKernelOwnerSource,
+        alloc: std.mem.Allocator,
+        metadata_group: u64,
+        group: u64,
+        table_name: []const u8,
+        descriptor: descriptor_contract.Descriptor,
+        schema_json: []const u8,
+        boot: @import("../metadata/sql/relation_lifecycle/boots.zig").Record,
+        root: @import("antfly_local_sources").storage_db_root_signing_identity.State,
+        context: request_operation.RequestContext,
+    ) !@import("../metadata/sql/relation_lifecycle/attestation.zig").SignedBinding {
+        const local = @import("antfly_local_sources");
+        try context.ensureActive();
+        if (group == 0 or metadata_group == 0 or table_name.len == 0) return error.InvalidInitialChildPublication;
+        if (root.root_incarnation != boot.identity.root_incarnation or
+            !std.mem.eql(u8, &root.public_key, &boot.identity.public_key))
+            return error.SqlRelationOwnerChanged;
+        const native = descriptor.sql_persistence orelse return error.InvalidSqlRelationPersistence;
+        if (native.kind != .unlogged or boot.phase != .ready or
+            descriptor.initial_child_bootstrap_json.len == 0 or descriptor.restore_bootstrap_json.len != 0 or
+            descriptor.schema_json.len != 0 or descriptor.indexes_json.len != 0 or
+            !std.mem.eql(u8, &native.generation_instance, &boot.instance))
+            return error.InvalidInitialChildPublication;
+        var parsed = try std.json.parseFromSlice(local.storage_db_relational_initial_child_publication.Bootstrap, alloc, descriptor.initial_child_bootstrap_json, .{});
+        defer parsed.deinit();
+        const bootstrap = parsed.value;
+        try bootstrap.validate();
+        var schema_digest: [32]u8 = undefined;
+        std.crypto.hash.Blake3.hash(schema_json, &schema_digest, .{});
+        if (descriptor.identity.table_id != bootstrap.namespace.table_id or
+            descriptor.identity.shard_id != bootstrap.namespace.shard_id or
+            descriptor.identity.range_id != bootstrap.namespace.range_id or
+            !std.mem.eql(u8, &schema_digest, &bootstrap.public_schema_json_digest))
+            return error.InitialChildPublicationChanged;
+
+        const command: local.storage_db_relational_integrity_topology_contract.Command = .{
+            .action = .provision_initial_child,
+            .fence = .{
+                .role = .child_generation_source,
+                .transition_id = bootstrap.namespace.table_id,
+                .attempt = 1,
+                .admission_epoch = 1,
+                .peer_group_id = group,
+                .owner_group_id = group,
+                .namespace = bootstrap.namespace,
+                .catalog_digest = bootstrap.catalog_digest,
+            },
+            .initial_child_provision = .{
+                .schema_json = schema_json,
+                .child_table_name = table_name,
+                .plan_id = bootstrap.plan_id,
+                .plan_digest = bootstrap.plan_digest,
+                .schema_digest = bootstrap.schema_digest,
+                .public_schema_json_digest = bootstrap.public_schema_json_digest,
+                .catalog_digest = bootstrap.catalog_digest,
+            },
+        };
+        const path = try std.fmt.allocPrint(alloc, "{s}/group-{d}/table-db", .{ self.replica_root_dir, group });
+        defer alloc.free(path);
+        return self.initializeRelationBindingForDescriptor(alloc, metadata_group, group, table_name, path, descriptor, .{ .plan_id = bootstrap.plan_id, .plan_digest = bootstrap.plan_digest }, boot, root, command, context);
+    }
+
+    fn initializeRelationBindingForDescriptor(self: *ProvisionedKernelOwnerSource, alloc: std.mem.Allocator, metadata_group: u64, group: u64, table_name: []const u8, path: []const u8, descriptor: descriptor_contract.Descriptor, creation_scope: ?@import("../metadata/sql/relation_lifecycle/attestation.zig").CreationScope, boot: @import("../metadata/sql/relation_lifecycle/boots.zig").Record, root: @import("antfly_local_sources").storage_db_root_signing_identity.State, provision: ?@import("antfly_local_sources").storage_db_relational_integrity_topology_contract.Command, context: request_operation.RequestContext) !@import("../metadata/sql/relation_lifecycle/attestation.zig").SignedBinding {
         try context.ensureActive();
         try self.beginNativeInitialization(group, table_name);
         defer self.endNativeInitialization(group);
@@ -2056,6 +2126,9 @@ pub const ProvisionedKernelOwnerSource = struct {
         if (!no_ack_observed.registration_current or no_ack_observed.record == null or
             no_ack_observed.record.?.generation != boot.generation or
             !std.mem.eql(u8, &no_ack_observed.record.?.instance, &boot.instance)) return error.SqlRelationOwnerChanged;
+        if (provision != null and (!std.meta.eql(no_ack_observed.record.?.identity, boot.identity) or
+            no_ack_observed.record.?.reporter_incarnation != boot.reporter_incarnation))
+            return error.SqlRelationOwnerChanged;
         if (no_ack_observed.uninitialized) |permit| {
             const p = descriptor.sql_persistence orelse return error.InvalidSqlRelationPersistence;
             try permit.validateFor(p);
@@ -2067,7 +2140,12 @@ pub const ProvisionedKernelOwnerSource = struct {
                 .boot = .{ .instance = boot.instance, .unclean_restart = boot.unclean_restart, .initializing = true, .uninitialized = permit },
             } };
         }
-        if (boot.phase != .ready and uninitialized == null) return error.SqlRelationRecoveryIncomplete;
+        if ((boot.phase != .ready or provision != null) and uninitialized == null) return error.SqlRelationRecoveryIncomplete;
+        if (provision) |command| {
+            const allowed = uninitialized.?.native_uninitialized.?.boot.uninitialized.?;
+            const schema_digest = try @import("../metadata/restore_staging.zig").runtimeSchemaDigestForTable(alloc, command.initial_child_provision.?.schema_json);
+            if (!std.mem.eql(u8, &allowed.schema_digest, &schema_digest)) return error.SqlRelationOwnerChanged;
+        }
         const actual = try self.nativeExecutionInstance();
         if (!std.mem.eql(u8, &actual, &boot.instance)) return error.SqlRelationOwnerChanged;
         const lifetime = descriptor.sql_persistence orelse return error.InvalidSqlRelationPersistence;
@@ -2080,6 +2158,13 @@ pub const ProvisionedKernelOwnerSource = struct {
             .cancellation = normalized.cancellation,
         });
         defer lease.deinit();
+        if (provision) |command| {
+            try normalized.ensureActive();
+            const encoded = try table_writes.encodeStorageKernelBatchRequest(alloc, .{ .relational_topology = command });
+            defer alloc.free(encoded);
+            var response = try lease.owner().nativeInitialChildControlJson(table_name, encoded, 1);
+            response.deinit();
+        }
         const identity = lease.entry.identity;
         const binding = try lease.owner().nativeRelationBinding(alloc, table_name);
         try binding.validate();
@@ -17495,6 +17580,132 @@ test "row-policy coupled Source CAPI desired descriptor preserves predecessor un
     try std.testing.expect(std.mem.indexOf(u8, row.bytes(), "\"id\":\"a\"") != null);
     current.deinit();
     try std.testing.expectError(error.StorageKernelOwnerStaleDescriptor, source.acquireDescriptorOnce(group, "rows", path, before, .shared, .resident, .{}));
+}
+
+test "native initial FK provisions an empty physical owner before signing its binding" {
+    const local = @import("antfly_local_sources");
+    const boots = @import("../metadata/sql/relation_lifecycle/boots.zig");
+    const attestation = @import("../metadata/sql/relation_lifecycle/attestation.zig");
+    const services = @import("../storage/kernel_runtime_services.zig");
+    const a = std.testing.allocator;
+    const group = 72;
+    const table = "nodes";
+    const schema_json =
+        \\{"version":1,"storage_mode":"relational","default_type":"row","unique_constraints":[{"name":"pk","columns":["id"]}],"foreign_keys":[{"name":"self_fk","child_columns":["parent_id"],"parent_table":"nodes","parent_columns":["id"]}],"document_schemas":{"row":{"schema":{"type":"object","properties":{"id":{"type":"integer"},"parent_id":{"type":"integer"}},"required":["id"],"additionalProperties":false}}}}
+    ;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root_path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/native-initial-fk", .{tmp.sub_path});
+    defer a.free(root_path);
+    var io = std.testing.io;
+    const borrow = services.executor.Borrow.init(&io);
+    var context: client.Context = .{};
+    try std.testing.expectEqual(abi.Status.ok, services.antfly_storage_context_create_with_runtime(&.{ .io = &borrow }, &context.handle));
+    defer context.deinit();
+    const instance = (try context.metrics()).execution_instance;
+    const native: local.common_topology_records.RelationPersistence.Descriptor = .{
+        .kind = .unlogged,
+        .owner_node_id = 9,
+        .owner_store_id = 11,
+        .generation_instance = instance,
+        .data_generation = 1,
+    };
+    const root = try local.storage_db_root_signing_identity.loadOrCreate(a, io, root_path);
+    const identity: @import("../metadata/store_root_enrollment.zig").Identity = .{ .metadata_incarnation = @splat('b'), .node_id = 9, .store_id = 11, .root_incarnation = root.root_incarnation, .public_key = root.public_key };
+    const boot: boots.Record = .{ .node_id = 9, .identity = identity, .reporter_incarnation = 1, .generation = 2, .instance = instance, .claim_digest = @splat(8), .unclean_restart = false, .phase = .ready };
+    const scope: attestation.CreationScope = .{ .plan_id = @splat(1), .plan_digest = @splat(2) };
+    var parsed = try local.schema_mod.parseValidatedTableSchema(a, schema_json);
+    defer parsed.deinit(a);
+    var compiled = try @import("../metadata/fk_generation_publication.zig").compileCatalogWithCoverage(a, parsed, 7, null, .legacy);
+    defer compiled.deinit();
+    var bootstrap: local.storage_db_relational_initial_child_publication.Bootstrap = .{
+        .plan_id = scope.plan_id,
+        .plan_digest = scope.plan_digest,
+        .namespace = .{ .table_id = 7, .shard_id = 172, .range_id = 272 },
+        .schema_version = parsed.version,
+        .schema_digest = compiled.catalog.schema_digest,
+        .public_schema_json_digest = undefined,
+        .catalog_digest = undefined,
+    };
+    std.crypto.hash.Blake3.hash(schema_json, &bootstrap.public_schema_json_digest, .{});
+    std.crypto.hash.Blake3.hash(compiled.value, &bootstrap.catalog_digest, .{});
+    const encoded = try std.json.Stringify.valueAlloc(a, bootstrap, .{});
+    defer a.free(encoded);
+    const descriptor: descriptor_contract.Descriptor = .{
+        .lsm_root_generation = table_reads.backend_current_root_generation,
+        .identity = .{ .table_id = 7, .shard_id = 172, .range_id = 272 },
+        .sql_persistence = native,
+        .initial_range = .{ .start = "", .end = "" },
+        .initial_child_bootstrap_json = encoded,
+    };
+    const permit: local.common_topology_records.RelationPersistence.UninitializedAdmission = .{
+        .metadata_group_id = 1,
+        .boot_generation = boot.generation,
+        .table_id = 7,
+        .shard_id = 172,
+        .range_id = 272,
+        .descriptor_fingerprint = try native.fingerprint(),
+        .schema_digest = try @import("../metadata/restore_staging.zig").runtimeSchemaDigestForTable(a, schema_json),
+    };
+    const Fixture = struct {
+        expected: attestation.CreationScope,
+        observation: boots.Observation,
+        fn admin(_: *anyopaque) !metadata_api.AdminSnapshot {
+            return error.UnexpectedPublicCatalogRead;
+        }
+        fn free(_: *anyopaque, _: *metadata_api.AdminSnapshot) void {}
+        fn observe(raw: *anyopaque, _: std.mem.Allocator, query: boots.Query, _: ?u64) !boots.Observation {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            if (query.node != 9 or query.binding_table != 7 or
+                !std.meta.eql(query.creation_scope, @as(?attestation.CreationScope, self.expected)))
+                return error.SqlRelationOwnerChanged;
+            return self.observation;
+        }
+    };
+    var fixture: Fixture = .{ .expected = scope, .observation = .{ .record = boot, .registration_current = true } };
+    var before: ?attestation.SignedBinding = null;
+    for (0..2) |pass| {
+        var source = ProvisionedKernelOwnerSource.init(a, root_path, .{
+            .ptr = &fixture,
+            .vtable = &.{ .admin_snapshot = Fixture.admin, .free_admin_snapshot = Fixture.free, .sql_relation_boot = Fixture.observe },
+        }, read_gate.alreadyReadSafeBarrier());
+        defer source.deinit();
+        _ = source.withStorageContextHandle(context.handle.?);
+        try source.admitRelationHost(.{ .node_id = 9, .store_id = 11, .execution_instance = instance, .generation_instance = instance, .data_generation = 1 }, boot.boot());
+        if (pass == 0) {
+            try std.testing.expectError(error.SqlRelationRecoveryIncomplete, source.provisionNativeInitialChildAtRoot(a, 1, group, table, descriptor, schema_json, boot, root, .{}));
+            fixture.observation.uninitialized = permit;
+            fixture.observation.uninitialized.?.schema_digest[0] ^= 1;
+            try std.testing.expectError(error.SqlRelationOwnerChanged, source.provisionNativeInitialChildAtRoot(a, 1, group, table, descriptor, schema_json, boot, root, .{}));
+            fixture.observation.uninitialized = permit;
+            try std.testing.expectError(error.InitialChildPublicationChanged, source.provisionNativeInitialChildAtRoot(a, 1, group, table, descriptor, "{}", boot, root, .{}));
+        }
+        const proof = try source.provisionNativeInitialChildAtRoot(a, 1, group, table, descriptor, schema_json, boot, root, .{});
+        try proof.verify();
+        try permit.requireBinding(proof.binding);
+        try std.testing.expect(std.meta.eql(proof.creation_scope, @as(?attestation.CreationScope, scope)));
+        try std.testing.expectEqual(@as(usize, 0), source.entries.items.len);
+        if (pass == 0) {
+            const path = try std.fmt.allocPrint(a, "{s}/group-{d}/table-db", .{ root_path, group });
+            defer a.free(path);
+            var first_image = boot.boot();
+            first_image.initializing = true;
+            first_image.uninitialized = permit;
+            var lease = try source.acquireDescriptorWithMode(group, table, path, descriptor, true, .transient, .{
+                .native_initialization = true,
+                .native_uninitialized = .{
+                    .host = .{ .node_id = 9, .store_id = 11, .execution_instance = instance, .generation_instance = instance, .data_generation = 1 },
+                    .boot = first_image,
+                },
+            });
+            defer lease.deinit();
+            try std.testing.expectError(error.InvalidArgument, lease.owner().batchJson(table, "{}"));
+            try std.testing.expectError(error.SqlRelationRecoveryIncomplete, lease.owner().nativeInitialChildControlJson(table, "{}", 2));
+        }
+        if (before) |saved| {
+            try std.testing.expectEqual(try saved.digest(), try proof.digest());
+        } else before = proof;
+    }
 }
 
 test "SQL relation lifetime native retirement preparation captures only exact initialized image and catalog across cold owner reopen" {

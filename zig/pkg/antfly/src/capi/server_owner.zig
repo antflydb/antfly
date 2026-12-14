@@ -5239,6 +5239,8 @@ pub fn storageOwnerOpen(
         lifetime_context = std.json.parseFromSlice(persistence.Context, alloc, request.sql_persistence_context_json.slice(), .{}) catch |err| return storageOwnerStatusFromError(err);
         lifetime_boot = std.json.parseFromSlice(persistence.Boot, alloc, request.persistence_boot_json.slice(), .{}) catch |err| return storageOwnerStatusFromError(err);
         if (lifetime_recovery != (lifetime_boot.?.value.adoption != null)) return .invalid_argument;
+        if (initial_child_bootstrap != null and lifetime_boot.?.value.initializing and lifetime_boot.?.value.uninitialized == null)
+            return storageOwnerStatusFromError(error.SqlRelationRecoveryIncomplete);
         const native = owner_context orelse return storageOwnerStatusFromError(error.SqlRelationOwnerChanged);
         if (std.mem.allEqual(u8, &native.execution_instance, 0) or
             !std.mem.eql(u8, &native.execution_instance, &lifetime_context.?.value.execution_instance) or
@@ -7962,11 +7964,20 @@ pub fn storageOwnerNativeInitialChildControlJson(
     out_response.* = .{};
     if (request.version != kernel_owner_abi.abi_version) return .invalid_abi;
     const handle = asHandle(owner) orelse return .invalid_argument;
-    _ = storageOwnerTableName(handle, request.table_name) orelse return .invalid_argument;
+    _ = storageOwnerRawTableName(handle, request.table_name) orelse return .invalid_argument;
     if (request.operation_term != 1 or request.operation_index < 1 or request.operation_index > 3) return .invalid_argument;
+    if (handle.storage_owner_lifetime_recovery and
+        (handle.db.local_execution.initial_child_bootstrap == null or request.operation_index != 1))
+        return storageOwnerStatusFromError(error.SqlRelationRecoveryIncomplete);
     var owned = batch_api.parseInternalBatchRequest(handle.alloc, request.request_json.slice()) catch |err|
         return storageOwnerStatusFromError(err);
     defer owned.deinit(handle.alloc);
+    // Initializing owners may commit only the hidden provision operation.
+    // Release, cancellation and ordinary writes need their own authority.
+    if (handle.storage_owner_lifetime_recovery) {
+        const command = owned.req.relational_topology orelse return .invalid_argument;
+        if (command.action != .provision_initial_child) return .invalid_argument;
+    }
     @import("antfly_local_sources").sql_catalog.trigger_native_admission.requireOwnerGroup(owned.req, handle.storage_owner_group_id) catch |err|
         return storageOwnerStatusFromError(err);
     if (owned.req.sql_lock) |lock_command| if (lock_command.admission.binding.namespace.group != handle.storage_owner_group_id)
