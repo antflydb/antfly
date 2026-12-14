@@ -355,6 +355,7 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
 
             try target.writeHistoryManifest(archive);
             const key = archive.recordKey(self.config);
+            var compacted: CompactedWrites = .{ .log = target };
             while (target.committed < archive.cut.index) {
                 const index = target.committed + 1;
                 const value = self.decisions.get(index).?;
@@ -368,8 +369,9 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
                         try self.requestFingerprint(a, value, extract.?)
                     else
                         null;
-                    try target.copyCompactedDecision(.{ .index = index, .epoch = epoch, .value = value }, payload.request, &key.?, extract != null, fingerprint);
+                    try compacted.copyDecision(.{ .index = index, .epoch = epoch, .value = value }, payload.request, &key.?, extract != null, fingerprint);
                 } else {
+                    try compacted.flush();
                     const content = try self.fetch(a, value);
                     defer content.deinit(a);
                     if (target.activated) {
@@ -379,10 +381,12 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
                     }
                 }
                 if (!target.activated and target.committed == target.config.parent.?.index) {
+                    try compacted.flush();
                     try target.validateAnchor();
                     target.activate(try target.store.appendFrame("QPA1"));
                 }
             }
+            try compacted.flush();
         }
 
         /// Rewrite an ordered voter into a private WAL at the same identity.
@@ -614,6 +618,7 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
             defer target.deinit();
             try target.writeHistoryManifest(format);
             const key = format.recordKey(self.config).?;
+            var compacted: CompactedWrites = .{ .log = &target };
             while (target.committed < cut.index) {
                 const index = target.committed + 1;
                 const next_entry = try donor.compactedVoterHistoryEntry(a, index);
@@ -627,13 +632,15 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
                         self.payloads.get(local.value).?.request != next_entry.request)
                         return error.ConflictingDecision;
                 }
-                try target.copyTransferredDecision(entry, next_entry, compaction, &key);
+                try compacted.copyTransferredDecision(entry, next_entry, compaction, &key);
                 if (target.sealed != null) return error.ConfigurationSealed;
                 if (!target.activated and target.committed == self.config.parent.?.index) {
+                    try compacted.flush();
                     try target.validateAnchor();
                     target.activate(try target.store.appendFrame("QPA1"));
                 }
             }
+            try compacted.flush();
             try target.verifyArchiveSnapshot(cut, cut);
             try self.finishVoterRewrite(a, &target, format);
         }
@@ -703,44 +710,108 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
         const fingerprint_record_end = content_header + 1 + @sizeOf(RequestFingerprint);
         const compact_frame_len = fingerprint_record_end + Mac.mac_length;
 
-        fn copyCompactedDecision(self: *Self, entry: InheritedDecision, request: u128, key: *const [Mac.mac_length]u8, record_fingerprint: bool, fingerprint: ?RequestFingerprint) !void {
-            // A zero LSN identifies an authenticated digest and request ID
-            // whose command bytes are supplied only by snapshot recovery.
-            const payload: Payload = .{ .lsn = 0, .request = request, .successor_epoch = 0 };
-            const current = decisionFrame(entry.index, entry.value);
-            const inherited = entry.encode();
-            const decision_record: []const u8 = if (self.activated) &current else &inherited;
-            if (self.activated) {
-                try self.reserveDecision(request);
-            } else {
-                try self.reserveInheritedDecision(entry, payload);
-            }
-            if (self.payloads.contains(entry.value)) {
-                _ = try self.store.appendFrame(decision_record);
-            } else {
-                var frame: [compact_frame_len]u8 = undefined;
-                frame[0..4].* = if (record_fingerprint) "QPC2".* else "QPC1".*;
-                std.mem.writeInt(u256, frame[4..36], entry.value, .big);
-                std.mem.writeInt(u128, frame[36..content_header], request, .little);
-                if (record_fingerprint) {
-                    frame[content_header] = @intFromBool(fingerprint != null);
-                    frame[content_header + 1 .. fingerprint_record_end].* = fingerprint orelse @splat(0);
+        /// The candidate WAL stays private. Queue compact records and their
+        /// decisions in replay order, and sync before writing a full command,
+        /// changing epochs, or publishing the completed candidate.
+        const CompactedWrites = struct {
+            const max_decisions = 16;
+            const Record = struct {
+                content: [compact_frame_len]u8 = undefined,
+                content_len: usize = 0,
+                decision: [44]u8 = undefined,
+                inherited: [InheritedDecision.frame_len]u8 = undefined,
+            };
+
+            log: *Self,
+            records: [max_decisions]Record = undefined,
+            count: usize = 0,
+
+            fn flush(batch: *CompactedWrites) !void {
+                if (batch.count == 0) return;
+                var frames: [2 * max_decisions][]const u8 = undefined;
+                var n: usize = 0;
+                for (batch.records[0..batch.count]) |*queued| {
+                    if (queued.content_len != 0) {
+                        frames[n] = queued.content[0..queued.content_len];
+                        n += 1;
+                    }
+                    frames[n] = if (batch.log.activated) &queued.decision else &queued.inherited;
+                    n += 1;
                 }
-                const end: usize = if (record_fingerprint) fingerprint_record_end else content_header;
-                Mac.create(frame[end..][0..Mac.mac_length], frame[0..end], key);
-                try self.payloads.ensureUnusedCapacity(self.store.a, 1);
-                if (record_fingerprint) try self.compacted_fingerprints.ensureUnusedCapacity(self.store.a, 1);
-                _ = try self.store.appendFramePair(frame[0 .. end + Mac.mac_length], decision_record);
-                self.payloads.putAssumeCapacity(entry.value, payload);
-                if (record_fingerprint) self.compacted_fingerprints.putAssumeCapacity(entry.value, fingerprint);
+                try batch.log.store.appendHistoryFrames(frames[0..n]);
+                if (batch.log.activated) batch.log.recorder_scan_after = batch.log.store.last_lsn;
+                batch.count = 0;
             }
-            if (self.activated) {
-                self.recorder_scan_after = self.store.last_lsn;
-                self.installDecision(entry.index, entry.value, request, entry.epoch);
-            } else {
-                self.installInheritedDecision(entry, payload);
+
+            fn copyDecision(batch: *CompactedWrites, entry: InheritedDecision, request: u128, key: *const [Mac.mac_length]u8, record_fingerprint: bool, fingerprint: ?RequestFingerprint) !void {
+                if (batch.count == batch.records.len) try batch.flush();
+                const self = batch.log;
+                const queued = &batch.records[batch.count];
+                queued.content_len = 0;
+                // A zero LSN identifies an authenticated digest and request ID
+                // whose command bytes are supplied only by snapshot recovery.
+                const payload: Payload = .{ .lsn = 0, .request = request, .successor_epoch = 0 };
+                if (self.activated) {
+                    queued.decision = decisionFrame(entry.index, entry.value);
+                    try self.reserveDecision(request);
+                } else {
+                    queued.inherited = entry.encode();
+                    try self.reserveInheritedDecision(entry, payload);
+                }
+                if (!self.payloads.contains(entry.value)) {
+                    const frame = &queued.content;
+                    frame[0..4].* = if (record_fingerprint) "QPC2".* else "QPC1".*;
+                    std.mem.writeInt(u256, frame[4..36], entry.value, .big);
+                    std.mem.writeInt(u128, frame[36..content_header], request, .little);
+                    if (record_fingerprint) {
+                        frame[content_header] = @intFromBool(fingerprint != null);
+                        frame[content_header + 1 .. fingerprint_record_end].* = fingerprint orelse @splat(0);
+                    }
+                    const end: usize = if (record_fingerprint) fingerprint_record_end else content_header;
+                    Mac.create(frame[end..][0..Mac.mac_length], frame[0..end], key);
+                    try self.payloads.ensureUnusedCapacity(self.store.a, 1);
+                    if (record_fingerprint) try self.compacted_fingerprints.ensureUnusedCapacity(self.store.a, 1);
+                    queued.content_len = end + Mac.mac_length;
+                    self.payloads.putAssumeCapacity(entry.value, payload);
+                    if (record_fingerprint) self.compacted_fingerprints.putAssumeCapacity(entry.value, fingerprint);
+                }
+                if (self.activated) {
+                    self.installDecision(entry.index, entry.value, request, entry.epoch);
+                } else {
+                    self.installInheritedDecision(entry, payload);
+                }
+                batch.count += 1;
             }
-        }
+
+            fn copyTransferredDecision(batch: *CompactedWrites, entry: InheritedDecision, next_entry: anytype, compaction: Compaction, key: *const [Mac.mac_length]u8) !void {
+                const self = batch.log;
+                switch (next_entry.payload) {
+                    .command => |content| {
+                        const bytes = content.bytes();
+                        if (entry.index <= compaction.snapshot.index and !try isControl(entry.value, next_entry.request, bytes)) {
+                            const fingerprint = if (compaction.fingerprint) |extract| try extract(bytes) else null;
+                            try batch.copyDecision(entry, next_entry.request, key, compaction.fingerprint != null, fingerprint);
+                        } else {
+                            if (self.activated) return error.ConfigurationSealed;
+                            try batch.flush();
+                            try self.copyInheritedDecision(entry, next_entry.request, bytes);
+                        }
+                    },
+                    .compacted => |identity| {
+                        if (entry.index > compaction.snapshot.index) return error.SnapshotRequired;
+                        const recorded = identity != .unrecorded;
+                        if (recorded != (compaction.fingerprint != null)) return error.ArchiveFingerprintRequired;
+                        const fingerprint = if (identity == .fingerprint) identity.fingerprint else null;
+                        if (self.payloads.get(entry.value)) |payload| {
+                            if (payload.lsn != 0 or payload.request != next_entry.request or
+                                (recorded and !std.meta.eql(self.compacted_fingerprints.get(entry.value).?, fingerprint)))
+                                return error.ConflictingDecision;
+                        }
+                        try batch.copyDecision(entry, next_entry.request, key, recorded, fingerprint);
+                    },
+                }
+            }
+        };
 
         /// Open a private archive using its independently pinned sealed cut.
         /// A crash before that cut is durable leaves an unusable archive.
@@ -1617,45 +1688,19 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
                 try self.writeHistoryManifest(format);
             }
             const key = format.recordKey(cfg).?;
+            var compacted: CompactedWrites = .{ .log = &self };
             while (self.committed < parent.index) {
                 const index = self.committed + 1;
                 const next_entry = try donor.compactedHistoryEntry(a, index);
                 defer next_entry.deinit(a);
                 if (next_entry.slot.group != cfg.group or next_entry.slot.index != index) return error.WrongSlot;
                 const entry = InheritedDecision{ .index = index, .epoch = next_entry.slot.configuration, .value = next_entry.value };
-                try self.copyTransferredDecision(entry, next_entry, compaction, &key);
+                try compacted.copyTransferredDecision(entry, next_entry, compaction, &key);
             }
+            try compacted.flush();
             try self.validateAnchor();
             self.activate(try self.store.appendFrame("QPA1"));
             return self;
-        }
-
-        fn copyTransferredDecision(self: *Self, entry: InheritedDecision, next_entry: anytype, compaction: Compaction, key: *const [Mac.mac_length]u8) !void {
-            const index = entry.index;
-            switch (next_entry.payload) {
-                .command => |content| {
-                    const bytes = content.bytes();
-                    if (index <= compaction.snapshot.index and !try isControl(entry.value, next_entry.request, bytes)) {
-                        const fingerprint = if (compaction.fingerprint) |extract| try extract(bytes) else null;
-                        try self.copyCompactedDecision(entry, next_entry.request, key, compaction.fingerprint != null, fingerprint);
-                    } else {
-                        if (self.activated) return error.ConfigurationSealed;
-                        try self.copyInheritedDecision(entry, next_entry.request, bytes);
-                    }
-                },
-                .compacted => |identity| {
-                    if (index > compaction.snapshot.index) return error.SnapshotRequired;
-                    const recorded = identity != .unrecorded;
-                    if (recorded != (compaction.fingerprint != null)) return error.ArchiveFingerprintRequired;
-                    const fingerprint = if (identity == .fingerprint) identity.fingerprint else null;
-                    if (self.payloads.get(entry.value)) |payload| {
-                        if (payload.lsn != 0 or payload.request != next_entry.request or
-                            (recorded and !std.meta.eql(self.compacted_fingerprints.get(entry.value).?, fingerprint)))
-                            return error.ConflictingDecision;
-                    }
-                    try self.copyCompactedDecision(entry, next_entry.request, key, recorded, fingerprint);
-                },
-            }
         }
 
         /// Select a recovery format from the local WAL. The returned cut is

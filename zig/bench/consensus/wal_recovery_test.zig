@@ -172,6 +172,57 @@ test "QuePaxa compacted voter WAL preserves records across modeled power loss" {
     try std.testing.expectEqual(@as(?u64, 3), try voter.receipt(3, next));
 }
 
+test "QuePaxa batches compacted decisions during checkpoint rewrites and donor recovery" {
+    const a = std.testing.allocator;
+    const Log = qp.ReplicaLog(3, WAL);
+    const donor_config: Log.Config = .{ .group = 7, .node = 1, .epoch = 1, .members = .{ 1, 2, 3 }, .ordered_membership = true };
+    var recipient_config = donor_config;
+    recipient_config.node = 2;
+    var device = @import("wal").storage_sim.ModeledDevice.init(a);
+    defer device.deinit();
+    const options: @import("wal").WalOptions = .{ .backend = .lsm, .storage = device.storage(), .no_sync = true };
+    const count = 35;
+    const path = "/quepaxa/batched/recipient-replacement";
+    var compaction: Log.Compaction = undefined;
+    {
+        var original = try WAL.open("/quepaxa/batched/donor-original", options);
+        defer original.abandonAfterCrash();
+        var source = try Log.create(a, &original, donor_config);
+        defer source.deinit();
+        for (1..count + 1) |index| {
+            const value = Log.digest(index, "data");
+            try source.catchUp(3, try source.slot(index), value, index, "data");
+        }
+        compaction = .{ .snapshot = .{ .index = count, .hash = try source.prefixHash(count) }, .key = @splat(36) };
+        var archive = try WAL.open("/quepaxa/batched/donor-replacement", options);
+        defer archive.abandonAfterCrash();
+        const cut = try source.writeCompactedVoter(a, &archive, compaction);
+        // Three groups of compacted receipts and the full boundary command.
+        try std.testing.expectEqual(@as(u64, 4), archive.statsSnapshot().append_batch_calls);
+        var donor = try Log.recoverCompactedVoter(a, &archive, donor_config, cut, compaction);
+        defer donor.deinit();
+        try donor.confirmCompactedApplication(cut);
+
+        var old_wal = try WAL.open("/quepaxa/batched/recipient-original", options);
+        defer old_wal.abandonAfterCrash();
+        var recipient = try Log.create(a, &old_wal, recipient_config);
+        defer recipient.deinit();
+        var replacement = try WAL.open(path, options);
+        defer replacement.abandonAfterCrash();
+        try recipient.writeCaughtUpVoter(a, &replacement, &donor, compaction);
+        try std.testing.expectEqual(@as(u64, 3), replacement.statsSnapshot().append_batch_calls);
+        try device.device().crash();
+    }
+    var wal = try WAL.open(path, options);
+    defer wal.close();
+    var recovered = try Log.recoverCompactedVoter(a, &wal, recipient_config, compaction.snapshot, compaction);
+    defer recovered.deinit();
+    try recovered.confirmCompactedApplication(compaction.snapshot);
+    for (1..count + 1) |index| {
+        try std.testing.expectEqual(@as(?u64, index), try recovered.receipt(index, Log.digest(index, "data")));
+    }
+}
+
 test "QuePaxa voter WAL publication selects a complete generation" {
     const a = std.testing.allocator;
     const io = std.testing.io;

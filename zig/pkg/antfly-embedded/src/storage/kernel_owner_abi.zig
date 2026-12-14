@@ -133,15 +133,17 @@ pub const WalOpenResult = extern struct {
 
 /// Values 0 and 1 retain the original reposition flag encoding. Older
 /// owners reject unknown modes before appending.
-pub const WalAppendMode = enum(u8) { ordinary = 0, positioned = 1, synced = 2, synced_pair = 3, synced_triple = 4, _ };
+pub const WalAppendMode = enum(u8) { ordinary = 0, positioned = 1, synced = 2, synced_pair = 3, synced_triple = 4, synced_entries = 5, _ };
+pub const wal_append_max_entries = 64;
 
 pub const WalAppendRequest = extern struct {
     version: u32 = abi_version,
     mode: WalAppendMode = .ordinary,
     _reserved0: [3]u8 = @splat(0),
-    // For grouped appends, this is the first frame length in bytes.
-    // A synced_triple prefixes the concatenated frames with a little-endian
-    // u64 containing the second frame length.
+    // Pair and triple use the first frame length. Triple prefixes the
+    // concatenated frames with the second frame length as a little-endian u64.
+    // Synced entries use the frame count and prefix the bytes with one
+    // little-endian u64 length per frame.
     expected_next_lsn: u64 = 1,
     data: BorrowedBytes = .{},
 };

@@ -110,14 +110,35 @@ pub fn append(
             const second_end = first_end + @as(usize, @intCast(second_len));
             break :triple handle.wal.appendSyncedTriple(data[8..first_end], data[first_end..second_end], data[second_end..]);
         },
+        .synced_entries => entries: {
+            if (request.expected_next_lsn == 0 or request.expected_next_lsn > abi.wal_append_max_entries) return .invalid_argument;
+            const count: usize = @intCast(request.expected_next_lsn);
+            const lengths_len = count * @sizeOf(u64);
+            if (data.len < lengths_len) return .invalid_argument;
+            var entries: [abi.wal_append_max_entries][]const u8 = undefined;
+            var offset = lengths_len;
+            for (entries[0..count], 0..) |*entry, i| {
+                const size = std.mem.readInt(u64, data[i * @sizeOf(u64) ..][0..@sizeOf(u64)], .little);
+                if (size > data.len - offset) return .invalid_argument;
+                entry.* = data[offset..][0..@intCast(size)];
+                offset += @intCast(size);
+            }
+            if (offset != data.len) return .invalid_argument;
+            break :entries handle.wal.appendSyncedEntries(entries[0..count]);
+        },
         _ => return .invalid_argument,
     }) catch |err| {
         if (err == error.WalLsnMismatch) return .wal_lsn_mismatch;
+        // For this mode the control side treats invalid_argument as an old
+        // provider's pre-append rejection. Never report a write-path error
+        // with that status because its durability could be ambiguous.
+        if (request.mode == .synced_entries and err == error.InvalidArgument) return .internal;
         return statusFromError(err);
     };
     const count: u64 = switch (request.mode) {
         .synced_pair => 2,
         .synced_triple => 3,
+        .synced_entries => request.expected_next_lsn,
         else => 1,
     };
     const assigned_next_lsn = std.math.add(u64, assigned_lsn, count) catch return .arithmetic_overflow;

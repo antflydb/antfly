@@ -136,6 +136,33 @@ pub const WAL = struct {
         return result.assigned_lsn;
     }
 
+    pub fn appendSyncedEntries(self: *WAL, entries: []const []const u8) !u64 {
+        if (entries.len == 0 or entries.len > abi.wal_append_max_entries) return error.InvalidArgument;
+        const lengths_len = entries.len * @sizeOf(u64);
+        var total = lengths_len;
+        for (entries) |entry| total = try std.math.add(usize, total, entry.len);
+        const bytes = try std.heap.c_allocator.alloc(u8, total);
+        defer std.heap.c_allocator.free(bytes);
+        var offset = lengths_len;
+        for (entries, 0..) |entry, i| {
+            std.mem.writeInt(u64, bytes[i * @sizeOf(u64) ..][0..@sizeOf(u64)], @intCast(entry.len), .little);
+            @memcpy(bytes[offset..][0..entry.len], entry);
+            offset += entry.len;
+        }
+        var result = abi.WalAppendResult{};
+        const status = abi.antfly_storage_wal_append(self.handle, &.{
+            .mode = .synced_entries,
+            .expected_next_lsn = @intCast(entries.len),
+            .data = .fromSlice(bytes),
+        }, &result);
+        // Legacy owners reject this unknown mode before appending anything.
+        if (status == .invalid_argument) return error.SyncedBatchUnsupported;
+        try statusToError(status);
+        if (result.assigned_lsn == 0 or result.next_lsn != try std.math.add(u64, result.assigned_lsn, entries.len))
+            return error.StorageKernelFailure;
+        return result.assigned_lsn;
+    }
+
     fn appendWithMode(self: *WAL, data: []const u8, mode: abi.WalAppendMode) !u64 {
         var result = abi.WalAppendResult{};
         try statusToError(abi.antfly_storage_wal_append(self.handle, &.{
