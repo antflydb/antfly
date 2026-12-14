@@ -9629,10 +9629,10 @@ fn copyExactSplitSet(dims: usize, count: usize, value: *const hbc_runtime.Quanti
     }
 }
 
-// Test-only ceiling on split I/O savings. The prior rows keep their scoring
-// origin. Only the routing matrix contains decoded approximations.
+// Decode only for k-means routing. Keep the original scoring origin and all
+// code planes. Never put approximate coordinates in the exact vector store.
 fn prepareSplitReuse(self: anytype, leaf: *const types.Node, options: hbc_runtime.BatchInsertOptions, matrix: []f32) !?hbc_runtime.QuantizedSet {
-    if (!options.assume_absent_ids or !options.skip_vector_store or options.suppress_quantized_payload_persist or
+    if (!leaf.is_leaf or self.config.dims < 2 or !options.assume_absent_ids or !options.skip_vector_store or options.suppress_quantized_payload_persist or
         !self.config.use_quantization or self.config.quantization_bits != 4 or self.config.metric != .cosine or
         self.config.split_algo != .kmeans or self.config.experimental_emeans_leaf_splits or self.config.prefer_key_local_leaf_splits or
         leaf.parent == 0 or self.quantizer.ex_bits != 4 or
@@ -9640,10 +9640,10 @@ fn prepareSplitReuse(self: anytype, leaf: *const types.Node, options: hbc_runtim
     var arena = std.heap.ArenaAllocator.init(self.alloc);
     defer arena.deinit();
     const tmp = arena.allocator();
-    const prefix = try self.splitExperimentPrefix(tmp, leaf) orelse return null;
+    const batch = options.batch_vectors orelse return null;
+    const prefix = try self.splitAppendPrefix(tmp, leaf) orelse return null;
     const n = prefix.member_ids.len;
     if (n == 0 or n >= leaf.members.len or !std.mem.eql(u64, prefix.member_ids, leaf.members[0..n])) return null;
-    const batch = options.batch_vectors orelse return null;
     for (prefix.member_ids) |id| if (batch.get(id) != null) return null;
     const d: usize = self.config.dims;
     for (leaf.members[n..], n..) |id, i| {
@@ -9669,7 +9669,7 @@ fn prepareSplitReuse(self: anytype, leaf: *const types.Node, options: hbc_runtim
     errdefer result.deinit(self.alloc);
     try self.quantizer.quantizeWithSet(&result.rabit, matrix[n * d ..], leaf.members.len - n);
     try validateQuantizedSet(self, &result, leaf.members.len);
-    std.debug.print("split_reuse members={} decoded={} exact_suffix={}\n", .{ leaf.members.len, n, leaf.members.len - n });
+    if (builtin.is_test) std.debug.print("split_reuse members={} decoded={} exact_suffix={}\n", .{ leaf.members.len, n, leaf.members.len - n });
     return result;
 }
 
@@ -9709,7 +9709,7 @@ fn saveReusedSplitChild(self: anytype, txn: anytype, node: *types.Node, parent: 
     var child = try codes.selectRows(self.alloc, rows);
     defer child.deinit(self.alloc);
     node.covering_radius = inheritedCosineRadius(parent.centroid, parent.covering_radius, node.centroid);
-    std.debug.print("split_cap parent={d:.6} child={d:.6}\n", .{ parent.covering_radius, node.covering_radius });
+    if (builtin.is_test) std.debug.print("split_cap parent={d:.6} child={d:.6}\n", .{ parent.covering_radius, node.covering_radius });
     try savePackedNodeValue(self, txn, node);
     try saveQuantized(self, txn, node.id, &child, nowNsU64Fixed, elapsedSinceU64Fixed);
     clearDeferredQuantizedNode(self, node.id);
@@ -9756,10 +9756,10 @@ pub fn splitLeafWithOptions(
     if (auditing) self.beginSplitAudit();
     defer if (auditing) self.endSplitAudit();
     const vector_load_start = now_fn();
-    const can_experiment = comptime builtin.is_test and @hasDecl(childType(@TypeOf(self)), "splitExperimentPrefix") and @TypeOf(options) == hbc_runtime.BatchInsertOptions;
-    var reused = if (can_experiment) try prepareSplitReuse(self, leaf, options, vec_data) else @as(?hbc_runtime.QuantizedSet, null);
+    const can_reuse = comptime @hasDecl(childType(@TypeOf(self)), "splitAppendPrefix") and @TypeOf(options) == hbc_runtime.BatchInsertOptions;
+    var reused = if (can_reuse) try prepareSplitReuse(self, leaf, options, vec_data) else @as(?hbc_runtime.QuantizedSet, null);
     defer if (reused) |*set| set.deinit(self.alloc);
-    if (can_experiment) self.recordSplitExperiment(options, count, reused != null);
+    if (builtin.is_test and can_reuse) self.recordSplitExperiment(options, count, reused != null);
     if (reused == null and !try copyExactSplitVectors(self, txn, leaf, vec_data, options)) {
         try loadTransformedVectorIdsIntoMatrix(self, txn, leaf.members, vec_data, options);
     }
@@ -9891,7 +9891,7 @@ pub fn splitLeafWithOptions(
 
         for (right_node.members) |vid| try self.putVecLeaf(txn, vid, right_id);
     } else if (leaf_parent != 0) {
-        if (can_experiment and reused != null) {
+        if (can_reuse and reused != null) {
             try saveReusedSplitChild(self, txn, &left_node, leaf, &reused.?);
             try saveReusedSplitChild(self, txn, &right_node, leaf, &reused.?);
         } else if (publish_known_quantized_now) {
@@ -14394,7 +14394,7 @@ test "four bit split reuse preserves scoring origin and rejects non-append membe
         quantizer: quantizer_mod.RaBitQuantizer,
         prefix: hbc_runtime.NativeLeafScanView,
         update: bool = false,
-        pub fn splitExperimentPrefix(m: *@This(), _: std.mem.Allocator, _: *const types.Node) !?hbc_runtime.NativeLeafScanView {
+        pub fn splitAppendPrefix(m: *@This(), _: std.mem.Allocator, _: *const types.Node) !?hbc_runtime.NativeLeafScanView {
             return m.prefix;
         }
         fn get(ptr: *const anyopaque, id: u64) ?[]const f32 {

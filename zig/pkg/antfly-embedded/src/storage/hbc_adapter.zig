@@ -19050,18 +19050,33 @@ pub const HBCIndex = struct {
         return true;
     }
 
-    /// Test-only append experiment. Only use a clean checkpoint from the
-    /// pinned mutation base. A staged overlay alone proves no row freshness.
-    pub fn splitExperimentPrefix(self: *HBCIndex, arena: Allocator, leaf: *const Node) !?vectorindex_hbc_runtime.NativeLeafScanView {
-        if (!builtin.is_test or !platform.env.getenvBool("ANTFLY_BENCH_SPLIT_REUSE")) return null;
-        if (platform.env.getenvBool("ANTFLY_BENCH_SPLIT_CODES")) return error.InvalidBenchmarkCombination;
+    /// A split may reuse only the clean payload immediately preceding one
+    /// membership append. The caller verifies the ordered prefix and every
+    /// suffix row against the batch before it routes any reconstructed row.
+    pub fn splitAppendPrefix(self: *HBCIndex, arena: Allocator, leaf: *const Node) !?vectorindex_hbc_runtime.NativeLeafScanView {
+        if (!platform.env.getenvBoolDefault("ANTFLY_HBC_SPLIT_REUSE", true)) return null;
+        if (builtin.is_test) {
+            if (!platform.env.getenvBoolDefault("ANTFLY_BENCH_SPLIT_REUSE", true)) return null;
+            if (platform.env.getenvBool("ANTFLY_BENCH_SPLIT_CODES")) {
+                if (platform.env.getenvBool("ANTFLY_BENCH_SPLIT_REUSE")) return error.InvalidBenchmarkCombination;
+                return null;
+            }
+        }
+        if (!self.hasExternalVectorLoader() or !self.experimental_posting_capture_enabled or
+            self.experimental_posting_capture_owner != .source) return null;
         const generation = self.experimental_posting_mutation_base_generation orelse return null;
-        return traceResolvedSplitView(arena, generation, leaf.id);
+        if (generation.covered_source_sequence.load(.acquire) != self.experimental_posting_capture_base_source_sequence) return null;
+        // A previous edit in this capture can preserve the same IDs but
+        // replace their coordinates. Never cross that overlay.
+        for ([_]vectorindex_posting_wal.RecordKind{ .base, .posting_state, .quantized_checkpoint }) |kind| {
+            if (self.experimental_posting_captured_values.contains(experimentalPostingValueKey(leaf.id, kind))) return null;
+        }
+        return resolvedSplitView(arena, generation, leaf.id, leaf);
     }
 
-    // Diagnostic only. Resolve the paired membership and code plane from
-    // the same pinned generation when the native directory is shadowed.
-    fn traceResolvedSplitView(alloc: Allocator, generation: *ExperimentalPostingReadGeneration, id: u64) !?vectorindex_hbc_runtime.NativeLeafScanView {
+    // Resolve both planes from the same pinned generation. The exact-matrix
+    // audit may inspect a checkpoint without treating it as reusable.
+    fn resolvedSplitView(alloc: Allocator, generation: *ExperimentalPostingReadGeneration, id: u64, appended: ?*const Node) !?vectorindex_hbc_runtime.NativeLeafScanView {
         var base = try generation.resolveValueAlloc(alloc, id, .base) orelse return null;
         defer base.deinit(alloc);
         const packed_node = try vectorindex_hbc.decodePackedNodeValue(base.bytes);
@@ -19070,6 +19085,13 @@ pub const HBCIndex = struct {
         defer state_value.deinit(alloc);
         const state = try vectorindex_posting.decodeState(state_value.bytes);
         if (state.payload_dirty or state.payload_version != state.mutation_version) return null;
+        if (appended) |leaf| {
+            const current = leaf.posting_state;
+            if (packed_node.header.parent != leaf.parent or !current.payload_dirty or
+                state.mutation_version == std.math.maxInt(u64) or
+                current.mutation_version != state.mutation_version + 1 or
+                current.payload_version != state.payload_version) return null;
+        }
         var value = try generation.resolveValueAlloc(alloc, id, .quantized_checkpoint) orelse return null;
         defer value.deinit(alloc);
         const codes = try proto.RaBitQuantizedVectorSet.decode(alloc, value.bytes);
@@ -19102,7 +19124,7 @@ pub const HBCIndex = struct {
                         .quantized = .{ .rabit = .{} },
                         .row_snapshot = &rows.snapshot,
                     };
-                    if (try traceResolvedSplitView(resolved_arena.allocator(), generation, leaf.id)) |view| {
+                    if (try resolvedSplitView(resolved_arena.allocator(), generation, leaf.id, null)) |view| {
                         resolved = true;
                         break :prior view;
                     }
