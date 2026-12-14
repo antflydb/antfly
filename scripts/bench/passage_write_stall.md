@@ -5837,9 +5837,8 @@ unchanged ordered prefix with no current-batch IDs, and a complete
 batch suffix. The routing matrix uses normalized reconstructions for
 the prefix and original transformed values for the suffix. Children
 retain their original scoring origin, codes and factors for old rows.
-New rows are encoded at that same origin. The child covering radius
-uses the whole unit sphere, which can weaken pruning. This is a
-measurement of potential savings before implementing tighter bounds.
+New rows are encoded at that same origin. The runs below used the
+whole unit sphere for each child, which can weaken pruning.
 
 On the same v0.3.x Linux standalone binary (SHA-256
 `ec71d39f3bc4696ad501d9f185bd12f6e405353eb1dbf14fc3fd26c99b4a9f3c`),
@@ -5894,3 +5893,18 @@ a 16,384-ID restriction and mixes cold and warm queries (median 400
 and 257 ms). It cannot evaluate the separate warm latency gate.
 Use repeated serving waves and independent relevance judgments before
 changing production behavior.
+
+### Follow-up split bound (benchmark only)
+
+The next variant encloses each child in the original leaf's spherical
+cap translated to the new routing center. A lower bound on distance
+from the opposite direction gives an upper bound on distance from
+the child center. Invalid centers and unknown radii fall back to the
+whole sphere. No exact vector reads are needed for this bound.
+The standalone `four bit split` tests check 4,225 angle pairs and
+18,432 exact member distances across the routing treatments. Inspect
+`split_cap` for how often a useful bound survives repeated appends.
+The timing and recall results above predate this variant.
+The 1,024-row local restart check recovered 100 ordered hits on both
+branches but did not activate split reuse. It cannot establish the
+new bound's effect on pruning or recall.

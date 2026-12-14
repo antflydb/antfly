@@ -9524,7 +9524,30 @@ fn prepareSplitReuse(self: anytype, leaf: *const types.Node, options: hbc_runtim
     return result;
 }
 
-fn saveReusedSplitChild(self: anytype, txn: anytype, node: *types.Node, members: []const u64, codes: *const hbc_runtime.QuantizedSet) !void {
+/// Every child member was in the pre-split cap. A lower cosine-distance
+/// bound from the child's antipode gives an upper bound from the child,
+/// since d(-c,x) + d(c,x) = 2. No reconstruction error enters the bound.
+fn inheritedCosineRadius(parent: []const f32, radius: f32, child: []const f32) f32 {
+    const diameter = conservativeCosineRadius(2);
+    if (parent.len == 0 or parent.len != child.len or !std.math.isFinite(radius) or radius < 0 or radius >= 2) return diameter;
+    var pp: f64 = 0;
+    var cc: f64 = 0;
+    var pc: f64 = 0;
+    for (parent, child) |p, c| {
+        pp += @as(f64, p) * p;
+        cc += @as(f64, c) * c;
+        pc += @as(f64, p) * c;
+    }
+    if (!(pp > 0 and cc > 0) or !std.math.isFinite(pp) or !std.math.isFinite(cc) or !std.math.isFinite(pc)) return diameter;
+    // Avoid angular rounding slack when the center did not move.
+    if (std.mem.eql(f32, parent, child)) return radius;
+    const antipode_distance: f32 = @floatCast(1 + pc / @sqrt(pp * cc));
+    const lower = posting.cosineAngularLowerBound(antipode_distance, radius) orelse return diameter;
+    return conservativeCosineRadius(@floatCast(@sqrt(@max(0, 4 - 2 * @as(f64, lower)))));
+}
+
+fn saveReusedSplitChild(self: anytype, txn: anytype, node: *types.Node, parent: *const types.Node, codes: *const hbc_runtime.QuantizedSet) !void {
+    const members = parent.members;
     const rows = try self.alloc.alloc(usize, node.members.len);
     defer self.alloc.free(rows);
     var cursor: usize = 0;
@@ -9536,9 +9559,8 @@ fn saveReusedSplitChild(self: anytype, txn: anytype, node: *types.Node, members:
     }
     var child = try codes.selectRows(self.alloc, rows);
     defer child.deinit(self.alloc);
-    // The diameter of the unit sphere is safe for all cosine rows. Never
-    // publish a tight radius based on reconstructed points.
-    node.covering_radius = posting.conservativeCosineRadius(2);
+    node.covering_radius = inheritedCosineRadius(parent.centroid, parent.covering_radius, node.centroid);
+    std.debug.print("split_cap parent={d:.6} child={d:.6}\n", .{ parent.covering_radius, node.covering_radius });
     try savePackedNodeValue(self, txn, node);
     try saveQuantized(self, txn, node.id, &child, nowNsU64Fixed, elapsedSinceU64Fixed);
     clearDeferredQuantizedNode(self, node.id);
@@ -9721,8 +9743,8 @@ pub fn splitLeafWithOptions(
         for (right_node.members) |vid| try self.putVecLeaf(txn, vid, right_id);
     } else if (leaf_parent != 0) {
         if (can_experiment and reused != null) {
-            try saveReusedSplitChild(self, txn, &left_node, leaf.members, &reused.?);
-            try saveReusedSplitChild(self, txn, &right_node, leaf.members, &reused.?);
+            try saveReusedSplitChild(self, txn, &left_node, leaf, &reused.?);
+            try saveReusedSplitChild(self, txn, &right_node, leaf, &reused.?);
         } else if (publish_known_quantized_now) {
             try saveLeafNodeWithKnownVectors(self, txn, &left_node, left_vectors, now_fn, elapsed_fn);
             try saveLeafNodeWithKnownVectors(self, txn, &right_node, right_vectors, now_fn, elapsed_fn);
@@ -14193,6 +14215,28 @@ fn checkEmeansLeafSplit(alloc: Allocator, identical: bool) !void {
 // Diagnostic only. Isolate the routing loss of one split from ANN scoring.
 // A query visits one child and reranks its members exactly; the oracle
 // scores the entire unsplit leaf. All arms share data, queries and RNG.
+test "four bit split inherited cap encloses all parent directions and fails open on unknown radii" {
+    const parent = [_]f32{ 2, 0 };
+    const diameter = conservativeCosineRadius(2);
+    for ([_]f32{ -1, std.math.nan(f32), std.math.inf(f32), 2, 4 }) |r| {
+        try std.testing.expectEqual(diameter, inheritedCosineRadius(&parent, r, &parent));
+    }
+    try std.testing.expectEqual(diameter, inheritedCosineRadius(&parent, 0.1, &.{ 0, 0 }));
+    try std.testing.expectEqual(diameter, inheritedCosineRadius(&parent, 0.1, &.{ std.math.nan(f32), 0 }));
+    try std.testing.expectEqual(diameter, inheritedCosineRadius(&parent, 0.1, &.{ -1, 0 }));
+    try std.testing.expect(inheritedCosineRadius(&parent, 0.1, &parent) < 0.101);
+    for (0..65) |i| {
+        const alpha = @as(f64, @floatFromInt(i)) * std.math.pi / 64;
+        const child = [_]f32{ @floatCast(3 * @cos(alpha)), @floatCast(3 * @sin(alpha)) };
+        for (0..65) |j| {
+            const theta = @as(f64, @floatFromInt(j)) * std.math.pi / 64;
+            const inherited = inheritedCosineRadius(&parent, conservativeCosineRadius(@floatCast(2 * @sin(theta / 2))), &child);
+            const exact = 2 * @sin(@min(@as(f64, std.math.pi), alpha + theta) / 2);
+            try std.testing.expect(@as(f64, inherited) >= exact);
+        }
+    }
+}
+
 test "four bit split reuse preserves scoring origin and rejects non-append membership" {
     const a = std.testing.allocator;
     const Mock = struct {
@@ -14300,6 +14344,7 @@ test "four bit split routing against exhaustive cosine" {
             for (q, axis, origin) |*x, b, c| x.* = random.floatNorm(f32) * 0.036 + c + (if (i % 2 == 0) signal else -signal) * b;
             _ = vec.normalize(q);
         }
+        const parent_radius = coveringRadiusForMatrix(.cosine, &origin, original, n);
         for ([_]u64{ 17, 31, 83 }) |seed| {
             var control: [n]bool = undefined;
             var margin: [n]Item = undefined;
@@ -14368,6 +14413,7 @@ test "four bit split routing against exhaustive cosine" {
                         @memcpy(child[j * d ..][0..d], mixed[off..][0..d]);
                     }
                     const radius = coveringRadiusForMatrix(.cosine, center, child, group.len);
+                    const inherited = inheritedCosineRadius(&origin, parent_radius, center);
                     for (group) |id| {
                         const off = @as(usize, @intCast(id)) * d;
                         const row = original[off..][0..d];
@@ -14379,7 +14425,9 @@ test "four bit split routing against exhaustive cosine" {
                             xx += @as(f64, x) * x;
                             cc += @as(f64, c) * c;
                         }
-                        if (2 - 2 * dot / @sqrt(xx * cc) > @as(f64, radius) * radius) outside += 1;
+                        const squared = 2 - 2 * dot / @sqrt(xx * cc);
+                        try std.testing.expect(squared <= @as(f64, inherited) * inherited);
+                        if (squared > @as(f64, radius) * radius) outside += 1;
                     }
                 }
                 if (exact == n) try std.testing.expectEqual(0, outside);
