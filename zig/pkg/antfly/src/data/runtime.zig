@@ -5370,7 +5370,8 @@ pub const ManagedCohortMount = struct {
         if (!std.meta.eql(checked.value.file.entry.plan, self.plan) or checked.value.file.reporter != request.reporter)
             return error.StoreRootEnrollmentChanged;
         if (self.checkpoint_authority_supported.load(.acquire)) return error.CheckpointProofDowngrade;
-        return .{ .floor = try self.checkpoint_floor.observe(null) };
+        _ = try self.checkpoint_floor.observe(null);
+        return .{ .policy_revision = null };
     }
 
     fn resolveCheckpointAuthority(ptr: *anyopaque, group: u64, commitment: [32]u8, source: CheckpointIdentity, recipient: CheckpointIdentity) !cohort.CheckpointAuthority.Resolved {
@@ -5410,7 +5411,7 @@ pub const ManagedCohortMount = struct {
         self.checkpoint_authority_supported.store(true, .release);
         if (verified.local == null or verified.remote == null) {
             if (floor == .mldsa87_required) return error.InvalidCheckpointVerifier;
-            return .{ .floor = floor };
+            return .{ .policy_revision = null };
         }
         const from = if (sends) verified.local.? else verified.remote.?;
         const to = if (sends) verified.remote.? else verified.local.?;
@@ -5418,7 +5419,7 @@ pub const ManagedCohortMount = struct {
             !std.crypto.timing_safe.eql([32]u8, to.key_id, CheckpointProof.keyId(&to.public_key)))
             return error.InvalidCheckpointVerifier;
         return .{
-            .floor = floor,
+            .policy_revision = verified.policy_revision,
             .keys = .{ .sender_id = from.key_id, .sender_public = from.public_key, .recipient_id = to.key_id },
         };
     }

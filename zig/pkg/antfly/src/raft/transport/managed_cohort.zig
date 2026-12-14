@@ -181,11 +181,15 @@ pub const CheckpointAuthority = struct {
         recipient_id: checkpoint_proof.KeyId,
     };
     pub const Resolved = struct {
-        floor: checkpoint_proof.Floor,
+        policy_revision: ?u64,
         keys: ?Keys = null,
         /// A rolling-upgrade caller must prove peer support before emitting
         /// a hybrid offer while the durable floor still permits legacy peers.
         prefer_hybrid: bool = false,
+
+        fn floor(self: *const Resolved) checkpoint_proof.Floor {
+            return if (self.policy_revision != null) .mldsa87_required else .legacy_allowed;
+        }
     };
 
     ptr: *anyopaque,
@@ -612,12 +616,22 @@ pub const Link = struct {
         return peer.inbound.pending.?.channel;
     }
 
-    fn offerTranscript(self: *const Link, header: []const u8, payload: []const u8, classical: Signature, keys: *const CheckpointAuthority.Keys) checkpoint_proof.Transcript {
+    // A live offer or rotation vote must not cross an activation boundary,
+    // even if both physical roots and their verifier keys stay unchanged.
+    // Before activation keep the original three-field route for rolling upgrades.
+    fn policyTranscript(self: *const Link, purpose: checkpoint_proof.Purpose, header: []const u8, payload: []const u8, classical: Signature, resolved: *const CheckpointAuthority.Resolved) !checkpoint_proof.Transcript {
+        const keys = if (resolved.keys) |*keys| keys else return error.InvalidCheckpointVerifier;
+        const route = if (resolved.policy_revision) |revision| strict: {
+            if (revision == 0) return error.InvalidCheckpointProofPolicy;
+            var encoded: [8]u8 = undefined;
+            std.mem.writeInt(u64, &encoded, revision, .big);
+            break :strict checkpoint_proof.routeDigest(purpose, &.{ &self.commitment, header, payload, &encoded });
+        } else checkpoint_proof.routeDigest(purpose, &.{ &self.commitment, header, payload });
         return .{
-            .purpose = .checkpoint_offer,
+            .purpose = purpose,
             .sender_key_id = keys.sender_id,
             .recipient_key_id = keys.recipient_id,
-            .route_digest = checkpoint_proof.routeDigest(.checkpoint_offer, &.{ &self.commitment, header, payload }),
+            .route_digest = route,
             .classical_signature = classical,
         };
     }
@@ -678,33 +692,23 @@ pub const Link = struct {
         return activation_proof.Approval.decode(response_value.body);
     }
 
-    fn rotationTranscript(self: *const Link, purpose: checkpoint_proof.Purpose, header: []const u8, payload: []const u8, classical: Signature, keys: *const CheckpointAuthority.Keys) checkpoint_proof.Transcript {
-        return .{
-            .purpose = purpose,
-            .sender_key_id = keys.sender_id,
-            .recipient_key_id = keys.recipient_id,
-            .route_digest = checkpoint_proof.routeDigest(purpose, &.{ &self.commitment, header, payload }),
-            .classical_signature = classical,
-        };
-    }
-
     fn verifyRotationReadiness(self: *const Link, authority: CheckpointAuthority, source: Identity, destination: Identity, purpose: checkpoint_proof.Purpose, header: []const u8, payload: []const u8, classical: Signature, extension: []const u8) !void {
         const resolved = try authority.resolve(authority.ptr, self.group, self.commitment, source, destination);
         const enrolled: ?checkpoint_proof.Authority = if (resolved.keys) |*keys|
-            .{ .transcript = self.rotationTranscript(purpose, header, payload, classical, keys), .public = &keys.sender_public }
+            .{ .transcript = try self.policyTranscript(purpose, header, payload, classical, &resolved), .public = &keys.sender_public }
         else
             null;
-        const floor: checkpoint_proof.Floor = if (enrolled != null) .mldsa87_required else resolved.floor;
+        const floor: checkpoint_proof.Floor = if (enrolled != null) .mldsa87_required else resolved.floor();
         try checkpoint_proof.verifyExtension(extension, floor, enrolled);
     }
 
     fn signRotationReadiness(self: *const Link, authority: CheckpointAuthority, source: Identity, destination: Identity, purpose: checkpoint_proof.Purpose, header: []const u8, payload: []const u8, classical: Signature, extension: *[checkpoint_proof.hybrid_size]u8) !usize {
         const resolved = try authority.resolve(authority.ptr, self.group, self.commitment, source, destination);
-        const keys = if (resolved.keys) |*keys| keys else {
-            if (resolved.floor == .mldsa87_required) return error.InvalidCheckpointVerifier;
+        if (resolved.keys == null) {
+            if (resolved.floor() == .mldsa87_required) return error.InvalidCheckpointVerifier;
             return 0;
-        };
-        const signature = try authority.sign(authority.ptr, source, self.rotationTranscript(purpose, header, payload, classical, keys));
+        }
+        const signature = try authority.sign(authority.ptr, source, try self.policyTranscript(purpose, header, payload, classical, &resolved));
         checkpoint_proof.encodeHybrid(&signature, extension);
         return extension.len;
     }
@@ -794,19 +798,18 @@ pub const Link = struct {
             return checkpoint_proof.verifyExtension(extension, .legacy_allowed, null);
         const resolved = try authority.resolve(authority.ptr, self.group, self.commitment, source, try self.localIdentity());
         const proof_authority: ?checkpoint_proof.Authority = if (resolved.keys) |*keys|
-            .{ .transcript = self.offerTranscript(header, payload, classical, keys), .public = &keys.sender_public }
+            .{ .transcript = try self.policyTranscript(.checkpoint_offer, header, payload, classical, &resolved), .public = &keys.sender_public }
         else
             null;
-        try checkpoint_proof.verifyExtension(extension, resolved.floor, proof_authority);
+        try checkpoint_proof.verifyExtension(extension, resolved.floor(), proof_authority);
     }
 
     fn signCheckpointOffer(self: *const Link, recipient: Identity, header: []const u8, payload: []const u8, classical: Signature, output: *[checkpoint_proof.hybrid_size]u8) !usize {
         const authority = self.checkpoint_authority orelse return 0;
         const source = try self.localIdentity();
         const resolved = try authority.resolve(authority.ptr, self.group, self.commitment, source, recipient);
-        if (resolved.floor == .legacy_allowed and !resolved.prefer_hybrid) return 0;
-        const keys = if (resolved.keys) |*keys| keys else return error.InvalidCheckpointVerifier;
-        const signature = try authority.sign(authority.ptr, source, self.offerTranscript(header, payload, classical, keys));
+        if (resolved.floor() == .legacy_allowed and !resolved.prefer_hybrid) return 0;
+        const signature = try authority.sign(authority.ptr, source, try self.policyTranscript(.checkpoint_offer, header, payload, classical, &resolved));
         checkpoint_proof.encodeHybrid(&signature, output);
         return output.len;
     }
@@ -1469,7 +1472,7 @@ test "managed cohort checkpoint offers bind the enrolled sender channel and mess
     const PqAuthority = struct {
         sender: checkpoint_proof.MLDSA87.KeyPair,
         recipient: checkpoint_proof.KeyId,
-        floor: checkpoint_proof.Floor = .mldsa87_required,
+        revision: ?u64 = 17,
 
         fn resolve(ptr: *anyopaque, group: u64, commitment: [32]u8, sender: Identity, recipient: Identity) !CheckpointAuthority.Resolved {
             const self: *@This() = @ptrCast(@alignCast(ptr));
@@ -1478,7 +1481,11 @@ test "managed cohort checkpoint offers bind the enrolled sender channel and mess
             try std.testing.expectEqual(@as(u128, 3), sender.root_incarnation);
             try std.testing.expectEqual(@as(u128, 5), recipient.root_incarnation);
             const public = self.sender.public_key.toBytes();
-            return .{ .floor = self.floor, .keys = .{ .sender_id = checkpoint_proof.keyId(&public), .sender_public = public, .recipient_id = self.recipient } };
+            return .{ .policy_revision = self.revision, .prefer_hybrid = true, .keys = .{
+                .sender_id = checkpoint_proof.keyId(&public),
+                .sender_public = public,
+                .recipient_id = self.recipient,
+            } };
         }
 
         fn sign(ptr: *anyopaque, sender: Identity, transcript: checkpoint_proof.Transcript) !checkpoint_proof.Signature {
@@ -1616,6 +1623,16 @@ test "managed cohort checkpoint offers bind the enrolled sender channel and mess
     try std.testing.expect(capture.received == null);
 
     const hybrid = frame ++ extension;
+    pq.revision = 18;
+    try std.testing.expectError(error.SignatureVerificationFailed, follower.acceptEnvelope(&hybrid, true));
+    pq.revision = null;
+    var historical: [checkpoint_proof.hybrid_size]u8 = undefined;
+    _ = try leader.signCheckpointOffer(peers[1].identity, header, payload, classical, &historical);
+    try follower.verifyCheckpointOffer(peers[0].identity, header, payload, classical, &historical);
+    try follower.verifyCheckpointOffer(peers[0].identity, header, payload, classical, "");
+    pq.revision = 17;
+    try std.testing.expectError(error.SignatureVerificationFailed, follower.acceptEnvelope(&(frame ++ historical), true));
+    try std.testing.expect(capture.received == null);
     const expected_recipient = pq.recipient;
     pq.recipient[0] ^= 1;
     try std.testing.expectError(error.SignatureVerificationFailed, follower.acceptEnvelope(&hybrid, true));
@@ -1960,6 +1977,8 @@ test "managed rotation readiness requires a fresh authenticated quorum without t
         damage: bool = false,
         replay: bool = false,
         previous: ?[rotation_response_max_size]u8 = null,
+        revision: ?u64 = null,
+        activate_on_response: bool = false,
         approvals: usize = 0,
 
         fn accept(_: *anyopaque, _: Identity, _: raft.runtime.transport_iface.PeerBatch) !void {
@@ -1977,12 +1996,13 @@ test "managed rotation readiness requires a fresh authenticated quorum without t
             return checkpoint_proof.MLDSA87.KeyPair.generateDeterministic(@splat(@intCast(node)));
         }
 
-        fn resolve(_: *anyopaque, group: u64, commitment: [32]u8, from: Identity, to: Identity) !CheckpointAuthority.Resolved {
+        fn resolve(ptr: *anyopaque, group: u64, commitment: [32]u8, from: Identity, to: Identity) !CheckpointAuthority.Resolved {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
             try std.testing.expectEqual(@as(u64, 42), group);
             try std.testing.expectEqual(@as([32]u8, @splat(22)), commitment);
             const sender = (try key(from.node_id)).public_key.toBytes();
             const recipient = (try key(to.node_id)).public_key.toBytes();
-            return .{ .floor = .legacy_allowed, .keys = .{
+            return .{ .policy_revision = self.revision, .keys = .{
                 .sender_id = checkpoint_proof.keyId(&sender),
                 .sender_public = sender,
                 .recipient_id = checkpoint_proof.keyId(&recipient),
@@ -2003,6 +2023,7 @@ test "managed rotation readiness requires a fresh authenticated quorum without t
             incoming.uri = rotation_readiness_path;
             if (peer == 0 and self.downgrade) incoming.body = request.body[0..rotation_request_classical_end];
             const reply = try self.routers[peer].handle(alloc, incoming);
+            if (self.activate_on_response) self.revision = 17;
             if (peer == 1 and reply.status == 200) {
                 self.previous = reply.body[0..rotation_response_max_size].*;
                 if (self.damage) reply.body[reply.body.len - 1] ^= 1;
@@ -2056,6 +2077,10 @@ test "managed rotation readiness requires a fresh authenticated quorum without t
 
     try target.requireRotationQuorum(executor, &voters, claim, .{});
     try std.testing.expectEqual(@as(usize, 4), fixture.approvals);
+    fixture.activate_on_response = true;
+    try std.testing.expectError(error.SignatureVerificationFailed, target.requireRotationQuorum(executor, &voters, claim, .{}));
+    fixture.activate_on_response = false;
+    try target.requireRotationQuorum(executor, &voters, claim, .{});
     fixture.replay = true;
     try std.testing.expectError(error.ReadUnavailable, target.requireRotationQuorum(executor, &voters, claim, .{}));
     fixture.replay = false;
