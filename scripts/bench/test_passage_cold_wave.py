@@ -261,6 +261,30 @@ PASSAGE_PAGE callers=1 hits=100 wave_ns=102 warm=false
             self.assertEqual(stats["wave_s"], 102e-9)
             self.assertEqual(stats["slowest_service_s"], 80e-9)
             self.assertEqual(stats["completion_spread_s"], 0)
+            queued = (
+                "passage_wave_admission inflight=1 max_queue_ns=5 warm=false\n"
+                + event
+                + receipt.replace("db_ns=80", "queue_ns=5 db_ns=80")
+            )
+            path.write_text(queued)
+            _, times, stats = db_wave(path, scheduled, 1)
+            self.assertEqual(times, [90e-9])
+            self.assertEqual(stats["admission"], dict(inflight=1, max_queue_ns=5))
+            self.assertEqual(stats["caller_timings"][0]["queue_ns"], 5)
+            for sample in paths:
+                sample.write_text(queued)
+            paths[0].write_text(event + receipt)
+            with self.assertRaisesRegex(ValueError, "different admission limits"):
+                compare(paths[:2], paths[2:], width=1, db_plan=scheduled)
+            for bad in (
+                queued.replace("inflight=1", "inflight=2"),
+                queued.replace("max_queue_ns=5", "max_queue_ns=4"),
+                queued.replace("queue_ns=5", "queue_ns=6"),
+                queued.replace(" queue_ns=5 db_ns=", " db_ns="),
+            ):
+                path.write_text(bad)
+                with self.assertRaises(ValueError):
+                    db_wave(path, scheduled, 1)
             profile = 'passage_frozen_phases ordinal=288 warm=false profile={"artifact_ns":32}\n'
             path.write_text(profile + event + receipt)
             _, _, stats = db_wave(path, scheduled, 1)
