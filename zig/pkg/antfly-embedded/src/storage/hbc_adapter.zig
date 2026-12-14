@@ -19050,6 +19050,12 @@ pub const HBCIndex = struct {
         return true;
     }
 
+    fn splitFallback(comptime reason: []const u8) ?vectorindex_hbc_runtime.NativeLeafScanView {
+        if (builtin.is_test and platform.env.getenvBool("ANTFLY_BENCH_SPLIT_REUSE"))
+            std.debug.print("split_fallback reason={s}\n", .{reason});
+        return null;
+    }
+
     /// A split may reuse only the clean payload immediately preceding one
     /// membership append. The caller verifies the ordered prefix and every
     /// suffix row against the batch before it routes any reconstructed row.
@@ -19063,15 +19069,15 @@ pub const HBCIndex = struct {
             }
         }
         if (!self.hasExternalVectorLoader() or !self.experimental_posting_capture_enabled or
-            self.experimental_posting_capture_owner != .source) return null;
-        const generation = self.experimental_posting_mutation_base_generation orelse return null;
-        if (generation.covered_source_sequence.load(.acquire) != self.experimental_posting_capture_base_source_sequence) return null;
+            self.experimental_posting_capture_owner != .source) return splitFallback("capture");
+        const generation = self.experimental_posting_mutation_base_generation orelse return splitFallback("generation");
+        if (generation.covered_source_sequence.load(.acquire) != self.experimental_posting_capture_base_source_sequence) return splitFallback("sequence");
         // A previous edit in this capture can preserve the same IDs but
         // replace their coordinates. Never cross that overlay.
         for ([_]vectorindex_posting_wal.RecordKind{ .base, .posting_state, .quantized_checkpoint }) |kind| {
-            if (self.experimental_posting_captured_values.contains(experimentalPostingValueKey(leaf.id, kind))) return null;
+            if (self.experimental_posting_captured_values.contains(experimentalPostingValueKey(leaf.id, kind))) return splitFallback("overlay");
         }
-        return resolvedSplitView(arena, generation, leaf.id, leaf);
+        return try resolvedSplitView(arena, generation, leaf.id, leaf) orelse splitFallback("checkpoint");
     }
 
     // Resolve both planes from the same pinned generation. The exact-matrix
@@ -19090,7 +19096,7 @@ pub const HBCIndex = struct {
             if (packed_node.header.parent != leaf.parent or !current.payload_dirty or
                 state.mutation_version == std.math.maxInt(u64) or
                 current.mutation_version != state.mutation_version + 1 or
-                current.payload_version != state.payload_version) return null;
+                current.payload_version != state.payload_version) return splitFallback("revision");
         }
         var value = try generation.resolveValueAlloc(alloc, id, .quantized_checkpoint) orelse return null;
         defer value.deinit(alloc);
