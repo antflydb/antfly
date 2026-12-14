@@ -24795,6 +24795,25 @@ pub const DataServer = struct {
             break :capture try self.dataRaftProtocolProbePlanLocked(a, raft, group, status.conf_state, host.cfg.local_node_id);
         };
         defer plan.deinit(a);
+        // A cold replica may already have applied the decoder barrier even
+        // though this process has never proposed a write. Read that durable
+        // floor outside the Raft mutex. An unavailable marker cannot justify
+        // admission, and a pending proposal is not a committed floor.
+        try cancellation.check();
+        const durable = self.durableDataRaftBatchProtocolVersion(group) catch |err| switch (err) {
+            error.ApplyStoreGroupRetired,
+            error.SplitSourceProjectionNotReady,
+            error.ApplyStoreShuttingDown,
+            error.ApplyStoreOwnerCachePinned,
+            error.ResourceBudgetExceeded,
+            => return false,
+            else => return err,
+        };
+        try cancellation.check();
+        if (durable >= required) {
+            _ = active.protocol_version.fetchMax(durable, .acq_rel);
+            return true;
+        }
         var signal = antfly.raft.transport.http_common.RequestCancellation.fromToken(cancellation);
         const deadline = self.dataRaftMonotonicNs() +| std.time.ns_per_s;
         const result = self.dataRaftBatchProtocolPreflight(a, plan, required, deadline, &signal);

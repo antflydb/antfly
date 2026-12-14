@@ -6125,6 +6125,26 @@ voter recorded installation and served all 43 rows locally, including
 the write after restart. After another unclean stop, it reopened all
 43 rows with zero new checkpoint installations.
 
+After a cold restart, a Raft coordinator checks the protocol version
+already committed in each local apply store before probing all peers for
+cross-range write admission. A pending proposal cannot establish that
+version. An insufficient version still requires the normal membership
+check. Previously an empty process cache could cause repeated HTTP 503
+responses while a minority stayed offline.
+
+Stripped Debug CLI `700c6af07cb0` passed the encrypted APFS indexed
+split and merge drills with three and five voters using encrypted
+checkpoint transfer. Three-voter split and merge also passed with volume
+encryption alone and with directory keyrings. The five-voter drills
+tracked 35 distinct store identities. One majority replaced indexed values in both ranges in a
+single batch. A second majority deleted both rows and inserted their
+successors together. A third majority and then the full roster verified
+local rows, deletions and index results. The checkpoint drills also
+passed with one of three and two of five voters offline during compaction.
+Each returning voter installed a checkpoint, served the rows locally and
+reopened after an unclean stop without another installation.
+[Raft recovery tests](e2e/antfly/test_backup_restore.py)
+
 #### Replacing an encrypted QuePaxa data voter
 
 Provision the incoming voter with its local journal, data apply, and table

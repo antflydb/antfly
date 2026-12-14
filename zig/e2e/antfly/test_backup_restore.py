@@ -4229,7 +4229,7 @@ def _verify_cold_index_transition(cluster, session, table, version, topology, ro
             }
             for key in keys
         }
-        if cluster.backend == "quepaxa" and len(cluster.data_procs) == 5
+        if len(cluster.data_procs) == 5
         else {}
     )
     markers = []
@@ -4290,7 +4290,7 @@ def _verify_cold_index_transition(cluster, session, table, version, topology, ro
             assert (
                 len(observed)
                 == len(set(observed.values()))
-                == (21 if projection_ring else 12)
+                == len(cluster.data_node_ids) * (7 if projection_ring else 4)
             )
         else:
             observed = _assert_quepaxa_table_protection(cluster, topology[1], markers)
@@ -4300,7 +4300,7 @@ def _verify_cold_index_transition(cluster, session, table, version, topology, ro
             assert observed == stores
 
     count = len(cluster.data_procs)
-    first = (0, 1) if cluster.backend == "raft" else (0, 1, 2)
+    first = (0, 1) if cluster.backend == "raft" and count == 3 else (0, 1, 2)
     assert count in (3, 5)
     cluster.assert_processes_alive()
     cluster.restart_cold_majority(metadata=False, voters=first, inspect_stopped=audit)
@@ -4370,7 +4370,8 @@ def _verify_cold_index_transition(cluster, session, table, version, topology, ro
 
 
 @e2e_resource("antfly_process")
-def test_raft_encrypted_checkpoint_catches_up_offline_voter(monkeypatch):
+@pytest.mark.parametrize("data_voters", [3, 5])
+def test_raft_encrypted_checkpoint_catches_up_offline_voter(monkeypatch, data_voters):
     from encrypted_volumes import encrypted_image
 
     binary = resolve_binary_path(os.environ.get("ANTFLY_BIN", str(DEFAULT_ANTFLY_BIN)))
@@ -4384,6 +4385,7 @@ def test_raft_encrypted_checkpoint_catches_up_offline_voter(monkeypatch):
             protect_primary=True,
             protect_raft_transfer=True,
             data_health=True,
+            data_voters=data_voters,
         )
 
         def counter(index, name):
@@ -4414,10 +4416,14 @@ def test_raft_encrypted_checkpoint_catches_up_offline_voter(monkeypatch):
             docs.update(followup)
             _assert_group_local_rows(cluster, topology, docs)
             leader = int(cluster.wait_for_group_leader(group)["leader_store_id"]) - 4
-            lagger = next(i for i in (1, 2) if i != leader)
-            proc = cluster.data_procs[lagger]
-            proc.kill()
-            proc.wait(timeout=10)
+            # Leave the write endpoint and leader running on a bare majority.
+            laggards = tuple(i for i in range(1, data_voters) if i != leader)[
+                : data_voters // 2
+            ]
+            for i in laggards:
+                proc = cluster.data_procs[i]
+                proc.kill()
+                proc.wait(timeout=10)
             publications = "snapshot_compaction_completions"
             before = counter(leader, publications)
             for i in range(40):
@@ -4427,39 +4433,54 @@ def test_raft_encrypted_checkpoint_catches_up_offline_voter(monkeypatch):
                     session,
                     table,
                     inserts=batch,
-                    offline_data=(lagger,),
+                    offline_data=laggards,
                 )
                 docs.update(batch)
             assert wait_until(
                 lambda: counter(leader, publications) >= before + 2, timeout_s=45
             ), cluster.debug_logs()
-            cluster.restart_crashed_node(metadata=False, index=lagger)
-            # Generate a new append after the disconnected peer returns.
+            for i in laggards:
+                cluster.restart_crashed_node(metadata=False, index=i)
+            # Generate a new append after the disconnected peers return.
             final = {"tail": {"body": secrets.token_hex(32)}}
             _batch_cluster_docs_when_writable(cluster, session, table, inserts=final)
             docs.update(final)
             assert wait_until(
-                lambda: counter(lagger, "directory_checkpoint_installs") > 0,
+                lambda: all(
+                    counter(i, "directory_checkpoint_installs") > 0 for i in laggards
+                ),
                 timeout_s=90,
             ), cluster.debug_logs()
-            _assert_group_local_rows(cluster, topology, docs, voters=(lagger,))
+            _assert_group_local_rows(cluster, topology, docs, voters=laggards)
             # Reopen the newly installed generation after an unclean stop.
             # A second transfer would mask a failure to persist the cut.
-            recovered = cluster.data_procs[lagger]
-            recovered.kill()
-            recovered.wait(timeout=10)
-            cluster.restart_crashed_node(metadata=False, index=lagger)
-            _assert_group_local_rows(cluster, topology, docs, voters=(lagger,))
-            assert counter(lagger, "directory_checkpoint_installs") == 0
+            for i in laggards:
+                recovered = cluster.data_procs[i]
+                recovered.kill()
+                recovered.wait(timeout=10)
+            for i in laggards:
+                cluster.restart_crashed_node(metadata=False, index=i)
+            _assert_group_local_rows(cluster, topology, docs, voters=laggards)
+            assert all(
+                counter(i, "directory_checkpoint_installs") == 0 for i in laggards
+            )
         finally:
             cluster.stop()
 
 
 @e2e_resource("antfly_process")
 @pytest.mark.parametrize("transition", ["split", "merge"])
-@pytest.mark.parametrize("protection", ["volume", "directory", "transfer"])
+@pytest.mark.parametrize(
+    ("protection", "data_voters"),
+    [
+        pytest.param("volume", 3, id="volume"),
+        pytest.param("directory", 3, id="directory"),
+        pytest.param("transfer", 3, id="transfer"),
+        pytest.param("transfer", 5, id="transfer-five"),
+    ],
+)
 def test_encrypted_volume_raft_relational_index_cold_majorities(
-    monkeypatch, transition, protection
+    monkeypatch, transition, protection, data_voters
 ):
     from encrypted_volumes import encrypted_image
 
@@ -4472,6 +4493,7 @@ def test_encrypted_volume_raft_relational_index_cold_majorities(
             root_parent=work,
             protect_primary=protection != "volume",
             protect_raft_transfer=protection == "transfer",
+            data_voters=data_voters,
             automatic_split_bytes=32 * 1024 if transition == "split" else None,
         )
         try:
