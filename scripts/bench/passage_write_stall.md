@@ -4955,3 +4955,40 @@ and sequence accounting. To evaluate throughput, compare equal backlogs
 with the opt-in off and on. Use `ANTFLY_EXPERIMENT_CAPTURE_STAGES=1`
 in separate diagnostics to distinguish collection from apply and compare
 admitted items, checkpoint bytes, write p95 and shutdown time.
+
+### Reproducing large replay windows without building the server
+
+Run this from `zig/`. The default remains 32 batches of 32. The large
+fixture queues 128 batches of 128 supplied 768-dimensional vectors while
+the dense worker is paused. An active reader continues checking scoped
+projections. After the final acknowledgement, three probes independently
+check the targeted vector, applied sequence and broad rank one.
+
+```sh
+zig build install-passage-replacement-bench
+ANTFLY_BENCH_METRICS=1 \
+ANTFLY_BENCH_REPLACEMENT_LARGE=1 \
+ANTFLY_BENCH_REPLACEMENT_BACKLOG=1 \
+ANTFLY_BENCH_REPLACEMENT_SEED_ROWS=4096 \
+ANTFLY_EXPERIMENT_CAPTURE_STAGES=1 \
+./zig-out/bin/passage-replacement-bench --suite-filter 'passage replacement times final acknowledgement' --require-no-skips
+```
+
+With the default 25,000-item limit, 97 journal records contributed 24,832
+items and 12,416 vectors to one apply. The next window had 3,968 vectors.
+The fixture reproduces the window size. Its small tree and local disk
+do not recreate the retained corpus's cold I/O or checkpoint size.
+
+In four sequential local Debug runs on the release branch, the two default
+runs caught up in 12.18–13.31 s. A fixed limit of 2,048 items reduced
+the longest HBC batch from 5.18–5.87 s to 0.62–0.63 s but increased
+catch-up to 18.92–19.25 s. In a further traced pair, collection took
+61–63 ms in total. The two large applies took 9.90 s combined and the
+sixteen small applies took 11.28 s combined. The remaining time from
+acknowledgement to observed equality grew from 1.87 s to 7.91 s.
+That residual includes publication, scheduling and polling.
+
+Two additional runs combined the fixed 2,048-item limit with
+`ANTFLY_DERIVED_REPLAY_MAX_WINDOWS_PER_PUBLISH=4`. They caught up
+in 14.33 and 14.34 s. The fixed limits are diagnostic controls. These
+measurements do not establish a throughput gain from adaptive sizing.

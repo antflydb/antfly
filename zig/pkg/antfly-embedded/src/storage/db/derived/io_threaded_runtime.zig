@@ -1722,7 +1722,7 @@ fn catchUpWorker(runtime: *DerivedRuntime, worker: *Worker, window: WorkerReplay
     );
     if (adaptive) worker.dense_apply_budget.observe(policy.max_items_per_window, stats.applied_items, stats.apply_ns);
     if (worker.kind.kind == .dense_vector and @import("../../dense_perf_experiments.zig").enabled("ANTFLY_EXPERIMENT_CAPTURE_STAGES"))
-        std.log.info("dense replay collection token={} sequence={} records={} applied_windows={} deferred_capture={} capture_before_collection={} collect_ns={} apply_ns={} items={} limit={}", .{
+        index_manager_mod.IndexManager.logDenseBenchmark("dense replay collection token={} sequence={} records={} applied_windows={} deferred_capture={} capture_before_collection={} collect_ns={} apply_ns={} items={} limit={}", .{
             worker.catch_up_token.value, stats.last_sequence,     stats.scanned_entries, stats.applied_entries, deferred_capture,
             capture_before_collection,   stats.window_collect_ns, stats.apply_ns,        stats.applied_items,   item_limit,
         });
