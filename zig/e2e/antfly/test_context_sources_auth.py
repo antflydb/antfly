@@ -1525,6 +1525,30 @@ def test_context_sources_honor_auth_and_row_policies(
     # Background rebuilds read as the declarer: the silver org never reaches
     # the artifact, though the system itself could read it.
     _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
+    people_id = api.get("/tables/people")["table_id"]
+    owner_url = _artifact_owner_url(api, people_id, "person:1")
+    warmup_key = "person:warmup"
+    assert _artifact_owner_url(api, people_id, warmup_key) == owner_url
+    # Activate row evidence on the same shard before creating the publication
+    # whose retained history the row-filtered writer needs to read.
+    for attempt in range(1, 9):
+        body = f"writer proof warmup {attempt}"
+        api.batch_write(
+            "people",
+            {
+                "inserts": {warmup_key: {"org": "acme", "body": body}},
+                "sync_level": "enrichments",
+            },
+        )
+        assert _wait_until(
+            lambda: body in (_statement(api, "people", warmup_key, "brief") or ""),
+            timeout=30,
+        ), api._server.debug_logs()
+        if _artifact_row_manifest(owner_url, warmup_key, "brief") is not None:
+            break
+    else:
+        pytest.fail("row evidence was not activated on the people shard")
+
     api.batch_write(
         "people",
         {
@@ -1539,6 +1563,7 @@ def test_context_sources_honor_auth_and_row_policies(
 
     brief = _wait_until(gold_brief, timeout=60)
     assert brief is not None, _statement(api, "people", "person:1", "brief")
+    assert _artifact_row_manifest(owner_url, "person:1", "brief") is not None
     assert "Acme Silver" not in brief, brief
     assert not echo_generator.errors, echo_generator.errors
     assert not any("Acme Silver" in value for value in echo_generator.inputs)

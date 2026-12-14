@@ -2566,7 +2566,10 @@ access to fully evidenced filter-query results. Point projections,
 dependency reports, and reverse impact withheld graph results whose
 visible members did not cover the traversal. Ranked artifacts remained
 withheld from filtered readers after restart, both at the original output
-and at a downstream publication.
+and at a downstream publication. The same package passed the four
+remaining source-authorization cases, including vector search and a
+declarer's row-filtered context read. The context fixture activated row
+evidence before creating the artifact used for its historical check.
 
 A packaged-server test verified access after a cold
 restart, withholding from a reader whose filter excluded one matched row,
