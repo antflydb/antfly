@@ -25361,10 +25361,8 @@ pub const ApplyStore = struct {
         try self.requireSqlRelationInitializedBootTxn(txn, group, initialized);
         try requireSqlRelationInitializedTarget(initialized, selected.target.table, selected.target.ranges);
         try accepted.requireInitialized(initialized.binding, initialized.boot_generation, initialized.binding.native_instance, .{ .number = effective.number, .digest = effective.digest });
-        const proof = accepted.proof;
-        if (proof.reporter_incarnation != initialized.reporter_incarnation or proof.authority != .native or
-            !std.mem.eql(u8, &try proof.identity.digest(), &try initialized.identity.digest()) or
-            !std.mem.eql(u8, &proof.authority.native, &try @import("../sql/relation_lifecycle/attestation.zig").nativeAuthorityDigest(initialized.identity, proof.native_pin.?))) return error.InvalidGenerationPublication;
+        if (accepted.proof.reporter_incarnation != initialized.reporter_incarnation) return error.InvalidGenerationPublication;
+        try accepted.requireImageAuthority(initialized.identity);
         try self.requireNativeRestoreRootEvidenceTxn(txn, group, &accepted);
     }
 
@@ -46273,10 +46271,10 @@ pub const ApplyStore = struct {
                 const initialized = effective.initialized orelse return error.InvalidCatalogRecord;
                 const accepted = stored.native_empty_acceptance.?;
                 accepted.requireImage(initialized.binding, .{ .number = effective.number, .digest = effective.digest }) catch return error.InvalidCatalogRecord;
+                accepted.requireImageAuthority(initialized.identity) catch return error.InvalidCatalogRecord;
                 accepted.verifyRetainedPq(a, txn, group_id) catch |err| return if (err == error.OutOfMemory) err else error.InvalidCatalogRecord;
                 if (accepted.metadata_group_id != group_id or stored.group_id != range.group_id or stored.range_id != metadata_table_manager.rangeDocIdentityRangeId(range) or
-                    !std.mem.eql(u8, &stored.plan_digest, &digest) or !initialized.binding.descriptor.eql(descriptor) or
-                    !std.mem.eql(u8, &accepted.proof.identity.metadata_incarnation, &initialized.identity.metadata_incarnation)) return error.InvalidCatalogRecord;
+                    !std.mem.eql(u8, &stored.plan_digest, &digest) or !initialized.binding.descriptor.eql(descriptor)) return error.InvalidCatalogRecord;
             };
         };
         const progress_bytes = (try relationOptional(txn, try restore_staging.progressKey(&buf, group_id, id))) orelse return error.InvalidCatalogRecord;

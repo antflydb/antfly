@@ -8093,6 +8093,10 @@ digest, image, attempt and original verifier must agree before a retry
 or new reservation can proceed. Older attempts require a full directory
 audit. The 82 stripped Debug metadata tests included cold reopen,
 missing or substituted receipts and a missing original ML-DSA verifier.
+Admission, current reads and archived reads check the signing root and
+native authority against the initialized image. A separately signed
+receipt for the same store and image under a different root failed
+the archive test even after its enclosing digest was recomputed.
 
 The focused Debug suite checks hybrid admission, lost-reply retry,
 snapshot retention and cold recovery with missing or corrupted evidence.

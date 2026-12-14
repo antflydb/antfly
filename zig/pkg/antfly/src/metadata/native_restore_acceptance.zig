@@ -218,6 +218,17 @@ pub const Acceptance = struct {
         if (pin.data_generation != descriptor.data_generation or pin.table_id != namespace.table_id or pin.shard_id != namespace.shard_id or pin.range_id != namespace.range_id or
             self.proof.identity.node_id != descriptor.owner_node_id or self.proof.identity.store_id != descriptor.owner_store_id) return error.InvalidRestoreStaging;
     }
+    /// Adoption preserves the signing root and native authority even when
+    /// the reporter changes. Recheck both against the signed image on replay
+    /// without requiring a later enrollment or the original process.
+    pub fn requireImageAuthority(self: *const Acceptance, owner: enrollment.Identity) !void {
+        const pin = self.proof.native_pin orelse return error.InvalidGenerationPublication;
+        if (self.proof.authority != .native or
+            !std.mem.eql(u8, &try self.proof.identity.digest(), &try owner.digest()) or
+            !std.mem.eql(u8, &self.proof.authority.native, &try @import("sql/relation_lifecycle/attestation.zig").nativeAuthorityDigest(owner, pin)))
+            return error.InvalidGenerationPublication;
+    }
+
     /// Historical accepted evidence survives clean process adoption, but never
     /// an attempt/root replacement. The current PID is checked separately at
     /// admission; it is not a permanent restriction on an accepted receipt.

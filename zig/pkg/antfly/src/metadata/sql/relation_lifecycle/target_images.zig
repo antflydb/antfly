@@ -243,10 +243,10 @@ fn verifyPreviousAcceptance(a: A, reader: anytype, group: u64, bytes: []const u8
     const accepted = &(receipt.native_empty_acceptance orelse return error.InvalidSqlRelationPersistence);
     if (accepted.metadata_group_id != group or
         !std.mem.eql(u8, &accepted.plan_digest, &next.scope.plan_digest) or
-        !std.mem.eql(u8, &accepted.proof.identity.metadata_incarnation, &next.previous_initialized.identity.metadata_incarnation) or
         accepted.installed.origin_kind != next.origin.kind() or
         !std.mem.eql(u8, &accepted.installed.origin_digest, &try next.origin.digest())) return error.InvalidSqlRelationPersistence;
     try accepted.requireImage(next.previous_initialized.binding, .{ .number = next.number - 1, .digest = next.previous_attempt_digest });
+    try accepted.requireImageAuthority(next.previous_initialized.identity);
     accepted.verifyRetainedPq(a, reader, group) catch |err| return if (err == error.NotFound) error.InvalidSqlRelationPersistence else err;
 }
 
@@ -659,6 +659,22 @@ fn testArchiveAcceptance(a: A, store: anytype, before: attestation.SignedBinding
     var owner: staging.OwnerReceipt = .{ .group_id = receipt.group_id, .range_id = receipt.range_id, .plan_digest = receipt.plan_digest, .completion_digest = try receipt.completionDigest(), .native_empty_acceptance = receipt };
     const historical = try owner.encodeDurable(a);
     defer a.free(historical);
+    // A valid historical signature under a different root of the same
+    // store cannot attest the initialized image, even with an identical pin.
+    const other_seed: [32]u8 = @splat(77);
+    const other_pair = try std.crypto.sign.Ed25519.KeyPair.generateDeterministic(other_seed);
+    const other: signing.State = .{ .root_incarnation = root.root_incarnation + 1, .seed = other_seed, .public_key = other_pair.public_key.toBytes() };
+    var substituted = receipt;
+    substituted.proof.identity.root_incarnation = other.root_incarnation;
+    substituted.proof.identity.public_key = other.public_key;
+    substituted.proof.authority.native = try attestation.nativeAuthorityDigest(substituted.proof.identity, pin);
+    substituted.proof = try substituted.proof.sign(other, try substituted.digest());
+    try substituted.requireImage(binding, receipt.attempt);
+    var foreign = owner;
+    foreign.native_empty_acceptance = substituted;
+    foreign.completion_digest = try substituted.completionDigest();
+    const foreign_bytes = try foreign.encodeDurable(a);
+    defer a.free(foreign_bytes);
     const seed: [32]u8 = @splat(42);
     var pair = try signing.MLDSA87.KeyPair.generateDeterministic(seed);
     defer std.crypto.secureZero(u8, std.mem.asBytes(&pair.secret_key));
@@ -682,6 +698,7 @@ fn testArchiveAcceptance(a: A, store: anytype, before: attestation.SignedBinding
         try txn.put(try enrollment.nativeRestorePqRequiredKey(&key, 1, enrolled.store_id, enrolled.root_incarnation), &pq.key_id);
         try std.testing.expectError(error.InvalidSqlRelationPersistence, reserve(a, &txn, 1, scope, binding.table_id, boot, origin, hybrid));
         try txn.put(try enrollment.pqKey(&key, 1, enrolled.store_id, enrolled.root_incarnation), &public);
+        try std.testing.expectError(error.InvalidGenerationPublication, reserve(a, &txn, 1, scope, binding.table_id, boot, origin, foreign_bytes));
         // Recompute the enclosing completion digest. The inner ML-DSA
         // verification must independently reject the altered signature.
         var damaged = owner;
