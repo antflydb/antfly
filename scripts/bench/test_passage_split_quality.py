@@ -36,6 +36,21 @@ def make_log(seed, reuse):
 
 
 class SplitQuality(unittest.TestCase):
+    def test_diagnostic_is_separate_from_default(self):
+        normal = make_log(17, True)
+        marker = "split_diagnostic exact_route\n"
+        self.assertEqual(
+            receipts(marker + normal, 17, True, diagnostic="exact_route")[0], 1
+        )
+        for prefix, mode in [
+            ("", "exact_route"),
+            (marker, None),
+            (marker, "fresh_children"),
+            (marker * 2, "exact_route"),
+        ]:
+            with self.assertRaises(ValueError):
+                receipts(prefix + normal, 17, True, diagnostic=mode)
+
     def test_boundary_ties_include_both_sides_of_cutoff(self):
         ranked = [(0, 3), (1, 5), (1, 8), (1, 9), (2, 1)]
         for k in (1, 4, 5):
