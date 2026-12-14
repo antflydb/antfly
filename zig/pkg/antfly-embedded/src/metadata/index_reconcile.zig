@@ -243,30 +243,6 @@ pub fn reconcileDbIndexTargetWithOptions(
     const enrichment_summary = try ensureEnrichments(db, target_enrichments.items);
 
     if (target_value) |value| {
-        // A drop and immediate recreate can coalesce into a single targeted
-        // reconcile. Retire the old artifact projection before installing the
-        // new incarnation. An old replay snapshot or a same-generation DAG
-        // promotion must never retire a live graph.
-        if (!target_array_form and try parseIndexKind(value) == .graph and value.object.contains("artifact")) {
-            if (coverage_policy.incarnation(value)) |generation| {
-                if (findIndexConfig(current, index_name)) |installed| {
-                    if (installed.kind == .graph and installed.coverage_generation != generation) {
-                        const previous = try std.json.parseFromSlice(std.json.Value, alloc, installed.config_json, .{});
-                        defer previous.deinit();
-                        if (previous.value == .object and previous.value.object.contains("artifact")) {
-                            const removed = try db.deleteIndex(index_name);
-                            return .{
-                                .indexes_removed = @intFromBool(removed),
-                                .indexes_pending = 1,
-                                .missing_graph_index = true,
-                                .enrichments_added = enrichment_summary.added,
-                                .enrichments_updated = enrichment_summary.updated,
-                            };
-                        }
-                    }
-                }
-            }
-        }
         try ensureIndexDefinition(
             alloc,
             db,
@@ -493,6 +469,22 @@ fn ensureIndexDefinitionScoped(
     if (existing) |existing_cfg| {
         if (replica_local_only and !try index_manager.isReplicaLocalIndex(alloc, existing_cfg)) return;
         if (existing_cfg.kind == .graph and kind == .graph) {
+            // A drop and recreate may coalesce before either targeted
+            // activation or full catalog reconciliation. Only an explicit
+            // incarnation change authorizes retirement. Replay only calls
+            // this helper for absent indexes.
+            if (existing_cfg.coverage_generation != desired.coverage_generation and
+                coverage_policy.incarnation(config_value) != null and config_value.object.contains("artifact"))
+            {
+                const previous = try std.json.parseFromSlice(std.json.Value, alloc, existing_cfg.config_json, .{});
+                defer previous.deinit();
+                if (previous.value == .object and previous.value.object.contains("artifact")) {
+                    if (try db.retireGraphGeneration(name, existing_cfg.coverage_generation)) summary.removed += 1;
+                    summary.pending += 1;
+                    summary.missing_graph_index = true;
+                    return;
+                }
+            }
             if (existing_cfg.coverage_generation == desired.coverage_generation and
                 !std.mem.eql(u8, existing_cfg.config_json, desired.config_json) and
                 try @import("../api/index_metadata.zig").isDagPromotion(alloc, existing_cfg.config_json, desired.config_json))

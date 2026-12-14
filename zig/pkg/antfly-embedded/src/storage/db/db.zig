@@ -37057,7 +37057,7 @@ pub const DB = struct {
     }
     pub fn reconcileArtifactDeleteIndex(self: *DB, name: []const u8, context: @import("artifact_reconcile_intent.zig").Context) !bool {
         if (comptime storage_engine.enabled) return storage_engine.call("reconcileArtifactDeleteIndex", .{ self, name, context });
-        return self.deleteIndexForReconciliation(name, context, false);
+        return self.deleteIndexForReconciliation(name, context, false, null);
     }
     pub fn reconcileArtifactDeleteResolver(self: *DB, name: []const u8, context: @import("artifact_reconcile_intent.zig").Context) !bool {
         const removed = try self.removeResolverForReconciliation(name, context);
@@ -43516,14 +43516,20 @@ pub const DB = struct {
     pub fn deleteIndex(self: *DB, name: []const u8) !bool {
         if (comptime storage_engine.enabled) return storage_engine.call("deleteIndex", .{ self, name });
         if (self.core.index_manager.get(name) == null) return self.cancelReplacement(name);
-        return self.deleteIndexForReconciliation(name, null, false);
+        return self.deleteIndexForReconciliation(name, null, false, null);
     }
 
     pub fn deleteReplicaLocalIndex(self: *DB, name: []const u8) !bool {
-        return self.deleteIndexForReconciliation(name, null, true);
+        return self.deleteIndexForReconciliation(name, null, true, null);
     }
 
-    fn deleteIndexForReconciliation(self: *DB, name: []const u8, context: ?@import("artifact_reconcile_intent.zig").Context, replica_local_only: bool) !bool {
+    /// A listIndexes snapshot may have gone stale while the caller was
+    /// planning retirement. Recheck under the catalog mutation barrier.
+    pub fn retireGraphGeneration(self: *DB, name: []const u8, generation: u64) !bool {
+        return self.deleteIndexForReconciliation(name, null, false, generation);
+    }
+
+    fn deleteIndexForReconciliation(self: *DB, name: []const u8, context: ?@import("artifact_reconcile_intent.zig").Context, replica_local_only: bool, graph_generation: ?u64) !bool {
         // Match maintenance/cancellation ordering: replacement -> replication
         // -> resolver/structural -> apply. The marker and serving catalog are
         // removed by the same storage transaction below.
@@ -43540,6 +43546,10 @@ pub const DB = struct {
         defer resolver_activity.deinit();
         var structural_guard = self.beginIndexStructuralMutation("index deletion", name);
         defer structural_guard.deinit();
+        if (graph_generation) |generation| {
+            const cfg = self.core.index_manager.get(name) orelse return false;
+            if (cfg.kind != .graph or cfg.coverage_generation != generation) return false;
+        }
         if (replica_local_only) {
             const cfg = self.core.index_manager.get(name) orelse return false;
             if (!try index_manager_mod.isReplicaLocalIndex(self.alloc, cfg.*)) return false;
@@ -49324,6 +49334,7 @@ pub const DB = struct {
         repair_state_corrupt: bool,
         item: *types.DBIndexStats,
     ) !void {
+        self.overlayCapacityStatus(item, null);
         // Compatibility overlays can carry a retired intent. Replace the
         // complete durable lifecycle bundle, including the no-intent case.
         if (item.index_repair_last_error) |value| alloc.free(value);
@@ -49363,12 +49374,7 @@ pub const DB = struct {
         item.index_repair_applied_sequence = intent.candidate_applied_sequence;
         item.index_repair_target_sequence = intent.target_sequence;
         item.index_repair_next_retry_at_ms = intent.next_retry_at_ms;
-        if (intent.last_error) |reason| {
-            if (std.mem.eql(u8, reason, "disk_admission_unavailable") or std.mem.eql(u8, reason, "CapacityUnavailable")) {
-                item.capacity_blocked = true;
-                if (self.async_context.resource_manager) |manager| item.floor_shortfall_bytes = manager.singleDomainFloorShortfall();
-            }
-        }
+        self.overlayCapacityStatus(item, intent.last_error);
         item.index_repair_last_error = if (intent.last_error) |value| try alloc.dupe(u8, value) else null;
         item.index_repair_wait_reason = if (intent.automation == .paused)
             "paused"
@@ -49874,6 +49880,16 @@ pub const DB = struct {
 
     /// Apply lifecycle facts only when the caller also owns a consistent
     /// artifact/coverage refresh boundary.
+    fn overlayCapacityStatus(self: *DB, item: *types.DBIndexStats, repair_error: ?[]const u8) void {
+        const reason = repair_error orelse "";
+        item.capacity_blocked = self.executor.capacityBlocked(item.name) or
+            std.mem.eql(u8, reason, "disk_admission_unavailable") or std.mem.eql(u8, reason, "CapacityUnavailable");
+        item.floor_shortfall_bytes = if (item.capacity_blocked)
+            if (self.async_context.resource_manager) |manager| manager.singleDomainFloorShortfall() else null
+        else
+            null;
+    }
+
     fn overlayRuntimeStatusLifecycleFromSnapshot(self: *DB, runtime_stats: *types.DBStats) void {
         for (runtime_stats.indexes) |*item| {
             const dense_catch_up = denseCatchUpAffectsIndex(item.*, runtime_stats.async_indexing.dense_catch_up);
@@ -49895,10 +49911,7 @@ pub const DB = struct {
                 item.replay_applied_sequence = @max(item.replay_applied_sequence, live_applied);
                 item.replay_target_sequence = @max(item.replay_target_sequence, live_applied);
             };
-            item.capacity_blocked = self.executor.capacityBlocked(item.name) or std.mem.eql(u8, item.index_repair_last_error orelse "", "disk_admission_unavailable");
-            if (item.capacity_blocked) if (self.async_context.resource_manager) |manager| {
-                item.floor_shortfall_bytes = manager.singleDomainFloorShortfall();
-            };
+            self.overlayCapacityStatus(item, item.index_repair_last_error);
             item.catch_up_active = dense_catch_up;
             if (item.kind == .dense_vector) {
                 const progress = runtime_stats.async_indexing.dense_catch_up;
@@ -55045,12 +55058,7 @@ pub const DB = struct {
         }
         // A failed disk reservation is recoverable, but an incomplete text
         // index must not answer a search as though replay were current.
-        for (req.full_text_queries) |q| if (self.executor.capacityBlocked(q.index_name)) return error.CapacityUnavailable;
-        if (req.full_text != null or req.filter_text != null or req.exclusion_text != null or req.query == .match or req.query == .term or req.query == .match_phrase) {
-            if (self.core.index_manager.textIndexEntry(req.primary_text_index_name orelse req.index_name)) |entry| {
-                if (self.executor.capacityBlocked(entry.config.name)) return error.CapacityUnavailable;
-            }
-        }
+        try checkTextCapacity(self.core, self.executor, req);
         var snapshot_req = req;
         snapshot_req.identity_read_generation = try self.currentIdentityReadGenerationForRequest(snapshot_req.identity_read_generation);
         try self.validateResolvedDocFilterWireContext(snapshot_req);
@@ -183867,4 +183875,39 @@ test "frozen passage RaBitQ rebuild compares scoped top 100" {
             if (candidate.duration >= baseline.duration or (scheduled and (candidate.slowest >= baseline.slowest or candidate.reads >= baseline.reads))) return error.NoRepeatableSpeedup;
         }
     }
+}
+
+fn checkTextCapacity(core: anytype, executor: anytype, req: types.SearchRequest) !void {
+    for (req.full_text_queries) |q| {
+        const entry = core.textIndexEntry(q.index_name) orelse continue;
+        if (executor.capacityBlocked(entry.config.name)) return error.CapacityUnavailable;
+    }
+    if (db_query_search.requestBindsRootTextIndex(req)) {
+        if (core.textIndexEntry(req.index_name)) |entry| {
+            if (executor.capacityBlocked(entry.config.name)) return error.CapacityUnavailable;
+        }
+    }
+    if (db_query_search.requestBindsFilterTextIndex(req)) {
+        const primary = if (req.primary_text_index_name) |name| core.textIndexEntry(name) else null;
+        const entry = primary orelse core.textIndexEntry(req.index_name) orelse core.textIndexEntry(null) orelse return;
+        if (executor.capacityBlocked(entry.config.name)) return error.CapacityUnavailable;
+    }
+}
+
+test "capacity pressure follows named default root and filter text bindings" {
+    const Fake = struct {
+        const Entry = struct { config: struct { name: []const u8 } };
+        fn textIndexEntry(_: @This(), name: ?[]const u8) ?Entry {
+            if (std.mem.eql(u8, name orelse "", "vec")) return null;
+            return .{ .config = .{ .name = if (name == null or name.?.len == 0) "blocked" else name.? } };
+        }
+        fn capacityBlocked(_: @This(), name: []const u8) bool {
+            return std.mem.eql(u8, name, "blocked");
+        }
+    };
+    const fake = Fake{};
+    try checkTextCapacity(fake, fake, .{ .index_name = "ok", .full_text = .match_all, .primary_text_index_name = "blocked" });
+    try std.testing.expectError(error.CapacityUnavailable, checkTextCapacity(fake, fake, .{ .index_name = "blocked", .query = .{ .prefix = .{ .field = "body", .prefix = "abc" } }, .primary_text_index_name = "ok" }));
+    try std.testing.expectError(error.CapacityUnavailable, checkTextCapacity(fake, fake, .{ .index_name = "vec", .filter_text = .match_all }));
+    try std.testing.expectError(error.CapacityUnavailable, checkTextCapacity(fake, fake, .{ .full_text_queries = &.{.{ .name = "q", .index_name = "", .query = .match_all }} }));
 }

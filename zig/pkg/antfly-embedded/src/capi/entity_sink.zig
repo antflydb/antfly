@@ -670,7 +670,9 @@ fn candidateNearest(ptr: *anyopaque, a: std.mem.Allocator, name: []const u8, que
         for (result.hits) |hit| if (hit.stored_data) |json| try consume(ctx, hit.id, json);
         return;
     }
-    const dense = db.core.index_manager.denseIndex(query.index_name) orelse return error.IndexNotFound;
+    // Lexical-only hits need the same generated scorer vectors as ANN hits.
+    const vector_index = if (query.lexical) |l| l.vector_index else query.index_name;
+    const dense = db.core.index_manager.denseIndex(vector_index) orelse return error.IndexNotFound;
     var txn = try dense.index.beginReadTxn();
     defer txn.abort();
     const scratch = try a.alloc(f32, query.embedding.len);
@@ -679,7 +681,7 @@ fn candidateNearest(ptr: *anyopaque, a: std.mem.Allocator, name: []const u8, que
         // Generated vectors live in the index, not in the primary JSON.
         // Scorer-selected candidate fields receive the canonical vector that
         // ANN used, including after a reopen.
-        const vector_id = try db.core.index_manager.lookupDenseVectorId(db.core.store, query.index_name, hit.id) orelse {
+        const vector_id = try db.core.index_manager.lookupDenseVectorId(db.core.store, vector_index, hit.id) orelse {
             // A candidate may disappear between ANN and hydration. Keep the
             // remaining candidates and let missing-value scoring handle it.
             try consume(ctx, hit.id, json);
@@ -694,7 +696,7 @@ fn candidateNearest(ptr: *anyopaque, a: std.mem.Allocator, name: []const u8, que
         };
         const hydrated = try hydrateCandidate(a, json, query.vector_fields, vector);
         defer if (hydrated) |bytes| a.free(bytes);
-        const revision = if (query.cache_vectors) (try candidateRevisions(ptr, a, name, query.index_name, "")).candidates else null;
+        const revision = if (query.cache_vectors) (try candidateRevisions(ptr, a, name, vector_index, "")).candidates else null;
         if (revision) |epoch| {
             var parsed = try std.json.parseFromSlice(std.json.Value, a, hydrated orelse json, .{});
             defer parsed.deinit();
@@ -703,7 +705,7 @@ fn candidateNearest(ptr: *anyopaque, a: std.mem.Allocator, name: []const u8, que
             var refs: std.ArrayList(@import("antfly_resolver").VectorReference) = .empty;
             for (query.vector_fields) |field| if (parsed.value.object.get(field)) |value| {
                 if (value != .array) continue;
-                try refs.append(arena, .{ .field = field, .table = name, .index_name = query.index_name, .key = hit.id, .vector_id = if (original.object.contains(field)) null else vector_id, .index_revision = epoch, .dimensions = value.array.items.len });
+                try refs.append(arena, .{ .field = field, .table = name, .index_name = vector_index, .key = hit.id, .vector_id = if (original.object.contains(field)) null else vector_id, .index_revision = epoch, .dimensions = value.array.items.len });
             };
             const wire = try std.json.Stringify.valueAlloc(arena, refs.items, .{});
             try parsed.value.object.put(arena, "_resolution_vector_refs", try std.json.parseFromSliceLeaky(std.json.Value, arena, wire, .{}));

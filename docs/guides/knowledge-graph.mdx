@@ -383,7 +383,9 @@ When distinct canonical destinations share the top match probability,
 the resolver returns `review` with the document references in `alternatives`.
 Set `scorer.decision.ambiguity_margin` to include nearby probabilities.
 For example, `0.02` includes candidates within two percentage points of the
-winner. The default is zero. Aliases of the same survivor count once.
+winner. The default is zero. The review queue lists alternatives in descending
+probability order. Aliases of the same survivor count once, at their highest
+probability. Ties use table and key order.
 
 ## Recreate an index with a different resolver namespace
 

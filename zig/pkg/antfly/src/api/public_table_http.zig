@@ -899,6 +899,7 @@ pub const QueryTemporarilyUnavailableReason = enum {
     standby_read_unavailable,
     distributed_query_unavailable,
     storage_read_temporarily_unavailable,
+    capacity_unavailable,
     index_rebuilding,
     metric_not_ready,
     metric_stale,
@@ -917,6 +918,7 @@ pub fn queryTemporarilyUnavailableOwnedResponse(
         .standby_read_unavailable => "standby read unavailable",
         .distributed_query_unavailable => "distributed query unavailable",
         .storage_read_temporarily_unavailable => "storage read temporarily unavailable",
+        .capacity_unavailable => "Insufficient disk capacity for the storage reservation. Check available space and the disk safety floor.",
         .index_rebuilding => "required index is rebuilding",
         .metric_not_ready => "graph metric has no published generation",
         .metric_stale => "graph metric is awaiting a fresh generation",
@@ -927,9 +929,10 @@ pub fn queryTemporarilyUnavailableOwnedResponse(
         .status = 503,
         .body = try std.json.Stringify.valueAlloc(alloc, .{
             .code = @tagName(reason),
+            .@"error" = if (reason == .capacity_unavailable) "CapacityUnavailable" else null,
             .message = message,
             .retryable = true,
-        }, .{}),
+        }, .{ .emit_null_optional_fields = false }),
         .json = true,
         .retry_after_seconds = storage_read_temporarily_unavailable_retry_after_seconds,
     };
@@ -2233,9 +2236,7 @@ pub fn handleTableQueryRequest(
                 return .{ .status = 422, .body = try graphQueryCapabilityUnsupportedBody(alloc, body, "reverse_variable_path_not_supported"), .json = true };
             },
             error.ReadReceiptGenerationMismatch => return .{ .status = 409, .body = try alloc.dupe(u8, read_receipt_generation_mismatch_body), .json = true },
-            error.CapacityUnavailable => return .{ .status = 503, .json = true, .retry_after_seconds = 1, .body = try alloc.dupe(u8,
-                \\{"error":"CapacityUnavailable","message":"Insufficient disk capacity for the storage reservation. Check available space and the disk safety floor.","retryable":true}
-            ) },
+            error.CapacityUnavailable => return try queryTemporarilyUnavailableOwnedResponse(alloc, .capacity_unavailable),
             error.RetainedQuerySnapshotUnavailable => return .{ .status = 409, .body = try alloc.dupe(u8, retained_snapshot_unavailable_body), .json = true },
             error.HierarchyCursorStale => {
                 std.log.info("public hierarchy traversal cursor stale table={s}", .{table_name});
@@ -4766,6 +4767,7 @@ test "public table query handler preserves retryable failure status" {
         .{ .err = error.DistributedQueryUnavailable, .status = 503, .body = "", .json = true, .retry_after_seconds = 1, .unavailable_code = "distributed_query_unavailable", .unavailable_message = "distributed query unavailable" },
         .{ .err = error.DecisionLimitExceeded, .status = 422, .body = "{\"code\":\"decision_limit_exceeded\",\"message\":\"decision evaluation budget exceeded\",\"retryable\":false}", .json = true },
         .{ .err = error.EmbedUpstreamFailure, .status = 502, .body = "{\"code\":\"query_embedding_upstream_failure\",\"message\":\"query embedding provider failed\",\"retryable\":false}", .json = true },
+        .{ .err = error.CapacityUnavailable, .status = 503, .body = "", .json = true, .retry_after_seconds = 1, .unavailable_code = "capacity_unavailable", .unavailable_message = "Insufficient disk capacity for the storage reservation. Check available space and the disk safety floor." },
         .{ .err = error.IndexRebuilding, .status = 503, .body = "", .json = true, .retry_after_seconds = 1, .unavailable_code = "index_rebuilding", .unavailable_message = "required index is rebuilding" },
         .{ .err = error.StorageReadTemporarilyUnavailable, .status = 503, .body = "", .json = true, .retry_after_seconds = 1, .unavailable_code = "storage_read_temporarily_unavailable", .unavailable_message = "storage read temporarily unavailable" },
         .{ .err = error.RetainedQuerySnapshotUnavailable, .status = 409, .body = "{\"error\":\"retained_query_snapshot_unavailable\"}", .json = true },

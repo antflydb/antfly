@@ -108,6 +108,16 @@ fn nativePdfRegionsAlloc(a: A, analysis: pdf.reader.PageTextAnalysis, limit: usi
         const list = std.mem.startsWith(u8, text, "•") or std.mem.startsWith(u8, text, "- ");
         try regions.append(a, .{ .id = b.span[0], .text = text, .bbox = b.bbox, .origin = .native, .font_size = b.font_size, .bold = b.bold, .italic = b.italic, .label = if (heading) "heading" else if (list) "list_item" else "paragraph" });
     }
+    // Vertical text and degenerate advances have no layout box. Keep
+    // their emitted text just as for unpositioned semantic replacements.
+    for (analysis.runs, 0..) |run, index| {
+        if (index % 256 == 0) try control.check();
+        if (run.semantic_span_index != std.math.maxInt(usize) or run.bounds() != null) continue;
+        const span = run.output_span orelse continue;
+        if (span.start >= span.end or span.end > analysis.text.len) continue;
+        if (regions.items.len >= limit) return error.DocumentRegionLimitExceeded;
+        try regions.append(a, .{ .id = span.start, .text = analysis.text[span.start..span.end], .origin = .native });
+    }
     // Semantic replacements without geometry are absent from layout blocks.
     for (analysis.semantic_spans, 0..) |span, index| {
         if (index % 256 == 0) try control.check();
@@ -930,25 +940,26 @@ test "document PDF semantic regions retain replacement ordering geometry and lim
     const Check = struct {
         fn run(a: A) !void {
             const analysis = pdf.reader.PageTextAnalysis{
-                .text = @constCast("Before Label After Unknown"),
+                .text = @constCast("Before Label After Unknown Vertical"),
                 .runs = @constCast(&[_]pdf.reader.TextRun{
                     .{ .text = "before source", .x = 10, .y = 20, .font_size = 10, .advance_width = 20, .ascent = 8, .descent = 2, .output_span = .{ .start = 0, .end = 6 } },
                     .{ .text = "first glyph", .x = 30, .y = 20, .font_size = 10, .semantic_span_index = 0, .output_span = .{ .start = 7, .end = 12 } },
                     .{ .text = "second glyph", .x = 40, .y = 20, .font_size = 10, .semantic_span_index = 0, .output_span = .{ .start = 7, .end = 12 } },
                     .{ .text = "after source", .x = 60, .y = 20, .font_size = 10, .advance_width = 20, .ascent = 8, .descent = 2, .output_span = .{ .start = 13, .end = 18 } },
+                    .{ .text = "Vertical", .vertical = true, .x = 80, .y = 20, .font_size = 10, .output_span = .{ .start = 27, .end = 35 } },
                 }),
                 .semantic_spans = @constCast(&[_]pdf.reader.SemanticTextSpan{
                     .{ .text = "Label", .run_start = 1, .run_end = 3, .output_span = .{ .start = 7, .end = 12 }, .output_bounds = .{ .min_x = 30, .min_y = 18, .max_x = 60, .max_y = 28 } },
                     .{ .text = "Unknown", .run_start = 4, .run_end = 4, .output_span = .{ .start = 19, .end = 26 } },
                 }),
             };
-            const regions = try nativePdfRegionsAlloc(a, analysis, 4, .{});
+            const regions = try nativePdfRegionsAlloc(a, analysis, 5, .{});
             defer {
                 for (regions) |region| a.free(region.text);
                 a.free(regions);
             }
-            try std.testing.expectEqual(@as(usize, 4), regions.len);
-            for (regions, [_][]const u8{ "Before", "Label", "After", "Unknown" }, 0..) |region, expected, index| {
+            try std.testing.expectEqual(@as(usize, 5), regions.len);
+            for (regions, [_][]const u8{ "Before", "Label", "After", "Unknown", "Vertical" }, 0..) |region, expected, index| {
                 try std.testing.expectEqualStrings(expected, region.text);
                 try std.testing.expectEqual(index, region.id);
             }
@@ -968,10 +979,10 @@ test "document HTML native blocks retain text without script contents" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    var src = try Source.init(a, .{ .id = "html", .url = "", .media_type = "text/html; charset=utf-8" }, "<h1>A &amp; B</h1><script>ignore</script><p>Some <b>text</b>.</p>", .{}, .{});
+    var src = try Source.init(a, .{ .id = "html", .url = "", .media_type = "text/html; charset=utf-8" }, "<h1>A &amp; B</h1><script>if (a < b) ignore()</script><template><template></template>hidden</template><p>Some <b>text</b> 1 < 2.</p>", .{}, .{});
     defer src.deinit();
     const page = try src.analyze(a, 1, .{});
-    try std.testing.expectEqualStrings("A & B\nSome text.", page.native_text);
+    try std.testing.expectEqualStrings("A & B\nSome text 1 < 2.", page.native_text);
     try std.testing.expectEqualStrings("heading", page.regions[0].label.?);
     try std.testing.expectError(error.DocumentRegionLimitExceeded, src.analyzeWithRegionLimit(a, 1, 1, .{}));
 }

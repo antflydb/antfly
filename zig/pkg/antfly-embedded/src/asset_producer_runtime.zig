@@ -1801,6 +1801,9 @@ pub const Runtime = struct {
                 break :blk try self.generatorCapabilities(alloc, parsed.generator, requests);
             },
             .extractor => blk: {
+                // The route now includes splitting and optionally a second
+                // model. The extractor's native limits do not describe it.
+                if (try hasUnits(alloc, requests[0].config_json)) break :blk null;
                 if (try generated_extractor.isGenerated(alloc, requests[0].config_json)) {
                     var parsed = try generated_extractor.parse(alloc, requests[0].config_json);
                     defer parsed.deinit();
@@ -1898,6 +1901,7 @@ pub const Runtime = struct {
             // model, whose runs serialise on its execution gate.
             .transcriber => .serial_compatibility,
             .extractor => blk: {
+                if (try hasUnits(alloc, first.config_json)) break :blk .serial_compatibility;
                 if (try generated_extractor.isGenerated(alloc, requests[0].config_json)) break :blk .native;
                 break :blk try self.extractorBatchMode(alloc, requests);
             },
@@ -3082,11 +3086,7 @@ pub const Runtime = struct {
 
     fn tryExtractBatchReported(self: *Runtime, alloc: Allocator, requests: []const asset_producer.Request) !asset_producer.ProducedBatch {
         if (requests.len == 0 or !requestsShareRoute(requests)) return error.BatchIncompatible;
-        if (mayHaveUnits(requests[0].config_json)) {
-            const parsed = try std.json.parseFromSlice(std.json.Value, alloc, requests[0].config_json, .{});
-            defer parsed.deinit();
-            if (parsed.value == .object and parsed.value.object.contains("units")) return error.BatchIncompatible;
-        }
+        if (try hasUnits(alloc, requests[0].config_json)) return error.BatchIncompatible;
         if (try generated_extractor.isGenerated(alloc, requests[0].config_json)) return self.extractGenerated(alloc, requests);
         for (requests) |request| {
             if (request.producer_type != .extractor) return error.BatchIncompatible;
@@ -5266,6 +5266,13 @@ pub const Runtime = struct {
             initialized += 1;
         }
         return .{ .items = items, .execution = if (planned.windows.len == requests.len) constrainedExecution(generated.execution, requests.len) else inference_work.ExecutionReport.serial(requests.len) };
+    }
+
+    fn hasUnits(alloc: Allocator, raw: []const u8) !bool {
+        if (!mayHaveUnits(raw)) return false;
+        const parsed = try std.json.parseFromSlice(std.json.Value, alloc, raw, .{});
+        defer parsed.deinit();
+        return parsed.value == .object and parsed.value.object.contains("units");
     }
 
     fn mayHaveUnits(raw: []const u8) bool {
@@ -10190,9 +10197,19 @@ test "asset producer runtime routes antfly extractor without url to local provid
                 .owns_invocation_admission = true,
                 .embed_dense_texts = embedDense,
                 .embed_sparse_texts = embedSparse,
+                .decide_json = decide,
                 .extract = extract,
                 .model_capabilities = modelCapabilities,
             };
+        }
+
+        fn decide(_: *anyopaque, a: Allocator, raw: []const u8, _: ?RequestContext) ![]u8 {
+            if (std.mem.indexOf(u8, raw, "skip") != null) return a.dupe(u8,
+                \\{"model":"gate","answers":[{"name":"vote","type":"choice","decision_method":"typed","choice":"no","probabilities":[{"value":"yes","probability":0.1},{"value":"no","probability":0.9}]}],"usage":{"input_tokens":2,"output_tokens":0}}
+            );
+            return a.dupe(u8,
+                \\{"model":"gate","answers":[{"name":"vote","type":"choice","decision_method":"typed","choice":"no","probabilities":[{"value":"yes","probability":0.4},{"value":"no","probability":0.6}]}],"usage":{"input_tokens":2,"output_tokens":0}}
+            );
         }
 
         fn embedDense(_: *anyopaque, _: Allocator, _: []const u8, _: []const []const u8) ![][]f32 {
@@ -10261,6 +10278,21 @@ test "asset producer runtime routes antfly extractor without url to local provid
     defer alloc.free(split);
     try std.testing.expectEqual(3, local.extract_calls);
     try std.testing.expect(std.mem.indexOf(u8, split, "\"unit_start\":12") != null);
+
+    const gated: asset_producer.Request = .{
+        .producer_type = .extractor,
+        .config_json =
+        \\{"provider":"antfly","model":"local-extractor","schema":{"entities":["person"]},"units":{"split":"line","gate":{"model":"gate","question":{"type":"choice","name":"vote","instructions":"Vote?","choices":[{"value":"yes"},{"value":"no"}]},"value":"yes","min_probability":0.4}}}
+        ,
+        .source_text = "skip\nAda",
+        .content_type = "application/json",
+    };
+    try std.testing.expectEqual(inference_work.BatchMode.serial_compatibility, try Runtime.batchMode(&runtime, alloc, &.{ gated, gated }));
+    try std.testing.expect(try Runtime.capabilitiesForRequests(&runtime, alloc, &.{gated}) == null);
+    const kept = try producer.produce(alloc, gated);
+    defer alloc.free(kept);
+    try std.testing.expectEqual(4, local.extract_calls);
+    try std.testing.expect(std.mem.indexOf(u8, kept, "\"unit_start\":5") != null);
 
     const invalid = [_][]const u8{
         "{\"object\":\"extraction\",\"model\":\"wrong-model\",\"data\":[{}]}",

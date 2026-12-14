@@ -3163,6 +3163,8 @@ pub fn cloneRuntimeIndexStatusReport(alloc: std.mem.Allocator, record: RuntimeIn
         .backfill_progress_millis = record.backfill_progress_millis,
         .replay_applied_sequence = record.replay_applied_sequence,
         .replay_target_sequence = record.replay_target_sequence,
+        .capacity_blocked = record.capacity_blocked,
+        .floor_shortfall_bytes = record.floor_shortfall_bytes,
         .replay_catch_up_required = record.replay_catch_up_required,
         .dense_vector_projection_pending = record.dense_vector_projection_pending,
         .dense_native_storage_phase = record.dense_native_storage_phase,

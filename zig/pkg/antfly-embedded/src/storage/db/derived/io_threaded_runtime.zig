@@ -2959,6 +2959,11 @@ test "derived worker pause retains registration watermark and allocation-free re
     try std.testing.expectEqual(@as(u64, 1), runtime.computeMinPersistedLocked());
     runtime.notifyIndexes(1, &.{"paused"});
     try std.testing.expectError(error.EnrichmentWaitTimeout, runtime.waitForIndexesWithVisibilityWait(4, &.{"paused"}, .{ .deadline_ns = 0 }));
+    setCapacityBlocked(worker, true);
+    try std.testing.expect(runtime.capacityBlocked("paused"));
+    try std.testing.expect(!runtime.capacityBlocked("other"));
+    setCapacityBlocked(worker, false);
+    try std.testing.expect(!runtime.capacityBlocked("paused"));
     // The visibility wait retains its target. Reset it only because this unit
     // test has no replay source; the DB regressions exercise that pending debt.
     const io = runtime.ioContext();

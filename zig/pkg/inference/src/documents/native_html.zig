@@ -36,15 +36,36 @@ pub fn analyze(a: A, html: []const u8, page: *c.Page, limit: usize, control: c.C
     var text: std.ArrayList(u8) = .empty;
     var start: usize = 0;
     var label: []const u8 = "paragraph";
-    var hidden: ?[]const u8 = null;
+    var raw_text: ?[]const u8 = null;
+    var templates: usize = 0;
+    var in_head = false;
+    var checked: usize = 0;
+    try control.check();
     var i: usize = 0;
     var space = false;
     while (i <= html.len) {
-        if (i % 4096 == 0) try control.check();
-        if (i < html.len and html[i] != '<') {
+        if (i - checked >= 4096) {
+            try control.check();
+            checked = i;
+        }
+        // Script and style contents are raw text. A comparison or a quoted
+        // tag inside them cannot open a tag or consume the closing delimiter.
+        if (i < html.len) if (raw_text) |name| {
+            const end = i + 2 + name.len;
+            if (end >= html.len or !std.mem.startsWith(u8, html[i..], "</") or
+                !eq(html[i + 2 .. end], name) or std.mem.indexOfScalar(u8, " />\r\n\t", html[end]) == null)
+            {
+                i += 1;
+                continue;
+            }
+            raw_text = null;
+        };
+        if (i < html.len and (html[i] != '<' or i + 1 == html.len or
+            (!std.ascii.isAlphabetic(html[i + 1]) and std.mem.indexOfScalar(u8, "/!?", html[i + 1]) == null)))
+        {
             const ch = html[i];
             i += 1;
-            if (hidden != null) continue;
+            if (in_head or templates != 0) continue;
             if (std.ascii.isWhitespace(ch)) {
                 space = true;
                 continue;
@@ -52,7 +73,8 @@ pub fn analyze(a: A, html: []const u8, page: *c.Page, limit: usize, control: c.C
             if (text.items.len > start and space) try text.append(a, ' ');
             space = false;
             if (ch == '&') {
-                if (std.mem.indexOfScalar(u8, html[i..@min(i + 12, html.len)], ';')) |n| {
+                const tail = html[i..@min(i + 12, html.len)];
+                if (std.mem.indexOfAny(u8, tail, ";&< \t\n\r")) |n| if (tail[n] == ';') {
                     const entity = html[i - 1 .. i + n + 1];
                     const decoded = if (eq(entity, "&nbsp;")) " " else @import("antfly_documents").ooxml.decodedText(a, entity) catch |err| switch (err) {
                         error.OutOfMemory => return err,
@@ -61,7 +83,7 @@ pub fn analyze(a: A, html: []const u8, page: *c.Page, limit: usize, control: c.C
                     try text.appendSlice(a, decoded);
                     i += n + 1;
                     continue;
-                }
+                };
             }
             try text.append(a, ch);
             continue;
@@ -77,6 +99,7 @@ pub fn analyze(a: A, html: []const u8, page: *c.Page, limit: usize, control: c.C
             var quote: u8 = 0;
             i = from;
             while (i < html.len) : (i += 1) {
+                if (i % 4096 == 0) try control.check();
                 if (quote != 0) {
                     if (html[i] == quote) quote = 0;
                 } else if (html[i] == '"' or html[i] == 39) quote = html[i] else if (html[i] == '>') break;
@@ -86,14 +109,18 @@ pub fn analyze(a: A, html: []const u8, page: *c.Page, limit: usize, control: c.C
             const raw = html[from + @as(usize, @intFromBool(closing)) .. i];
             const tag = raw[0 .. std.mem.indexOfAny(u8, raw, " /\r\n\t") orelse raw.len];
             i += 1;
-            if (hidden) |name| {
-                if (closing and eq(name, tag)) hidden = null;
+            if (!closing and (eq(tag, "script") or eq(tag, "style"))) {
+                raw_text = tag;
                 continue;
             }
-            if (!closing and (eq(tag, "script") or eq(tag, "style") or eq(tag, "head") or eq(tag, "template"))) {
-                hidden = tag;
+            if (eq(tag, "template")) {
+                templates = if (closing) templates -| 1 else templates + 1;
                 continue;
             }
+            if (templates != 0) continue;
+            if (eq(tag, "head")) in_head = !closing;
+            if (eq(tag, "body")) in_head = false;
+            if (in_head) continue;
             const kind = block(tag) orelse continue;
             if (!closing) next = kind;
         }

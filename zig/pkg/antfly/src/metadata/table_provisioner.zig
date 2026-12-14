@@ -1718,6 +1718,29 @@ fn implementationTests() type {
             try std.testing.expect(findIndexConfig(configs, "full_text_index_v0").?.kind == .full_text);
         }
 
+        test "target index reconciliation and full activation fence recreated graph generations" {
+            const a = std.testing.allocator;
+            for ([_]bool{ true, false }) |targeted| {
+                var directory = try @import("antfly_local_sources").common_test_directory.TestDirectory.initFast("recreated-graph");
+                defer directory.cleanup();
+                var db = try db_mod.DB.open(a, directory.path(), .{ .start_index_workers = false, .ttl_cleanup = .{ .enabled = false } });
+                defer db.close();
+                const initial =
+                    \\{"g":{"type":"graph","_index_incarnation":42,"source":{"artifact":"kg","format":"extraction_graph"},"artifact":{"name":"kg","kind":"asset","source":{"type":"field","value":"kg"},"content_type":"application/json"}}}
+                ;
+                const replacement = try std.mem.replaceOwned(u8, a, initial, "42", "43");
+                defer a.free(replacement);
+                _ = try reconcileDbIndexesWithOptions(a, &db, initial, .{});
+                try std.testing.expect(!try db.retireGraphGeneration("g", 41));
+                try @import("antfly_local_sources").metadata_local_index_reconcile.ensureGraphReplayIndexes(a, &db, replacement);
+                try std.testing.expectEqual(42, db.core.index_manager.get("g").?.coverage_generation);
+                const result = if (targeted) try reconcileDbIndexTargetWithOptions(a, &db, replacement, "g", .{}) else try reconcileDbIndexesWithOptions(a, &db, replacement, .{});
+                try std.testing.expectEqual(1, result.indexes_removed);
+                try std.testing.expectEqual(1, result.indexes_pending);
+                try std.testing.expect(db.core.index_manager.get("g") == null);
+            }
+        }
+
         test "target index reconciliation installs inline resolvers without changing siblings" {
             const alloc = std.testing.allocator;
             var directory = try @import("antfly_local_sources").common_test_directory.TestDirectory.initFast("target-resolver");
