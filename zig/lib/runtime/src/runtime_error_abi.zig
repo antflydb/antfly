@@ -1344,6 +1344,7 @@ pub const Detail = enum(c_int) {
     sql_dependent_objects_exist = 1237,
     upstream_response_truncated = 1238,
     identified_graph_required = 1239,
+    foreign_key_generation_publication_required = 1240,
 };
 
 test "SQL relation persistence callback failures preserve exact identity and behavior" {
@@ -1576,6 +1577,7 @@ pub fn statusFromError(err: anyerror) Status {
         error.UnsupportedConstrainedSchema => status(.unsupported, .unsupported_constrained_schema),
         error.UnsupportedGeneratedExtractionSchema => status(.unsupported, .unsupported_generated_extraction_schema),
         error.SchemaVersionChanged => status(.conflict, .schema_version_changed),
+        error.ForeignKeyGenerationPublicationRequired => status(.conflict, .foreign_key_generation_publication_required),
         error.CypherWriteRequestAlreadyUsed => status(.conflict, .cypher_write_request_already_used),
         error.InvalidCypherParameters => status(.invalid_argument, .invalid_cypher_parameters),
         error.MissingCypherParameter => status(.invalid_argument, .missing_cypher_parameter),
@@ -2892,6 +2894,7 @@ fn detailErrorName(comptime detail: Detail) []const u8 {
         .invalid_connection_credentials => "InvalidConnectionCredentials",
 
         .schema_version_changed => "SchemaVersionChanged",
+        .foreign_key_generation_publication_required => "ForeignKeyGenerationPublicationRequired",
         .cypher_write_request_already_used => "CypherWriteRequestAlreadyUsed",
         .invalid_cypher_parameters => "InvalidCypherParameters",
         .missing_cypher_parameter => "MissingCypherParameter",
@@ -4936,4 +4939,13 @@ test "native lock recovery receives the external decision conflict across archiv
     const value = statusFromError(error.ExternalTransactionDecisionChanged);
     try std.testing.expectEqual(@backingInt(Code.conflict), value.code);
     try std.testing.expectEqual(error.ExternalTransactionDecisionChanged, errorFromStatus(value));
+}
+
+test "schema mutation callback preserves the foreign key publication preflight rejection" {
+    const err = error.ForeignKeyGenerationPublicationRequired;
+    const wire = statusFromError(err);
+    try std.testing.expectEqual(@backingInt(Code.conflict), wire.code);
+    try std.testing.expectEqual(@as(c_int, 1240), wire.detail);
+    try std.testing.expectEqual(err, errorFromStatus(wire));
+    try std.testing.expectEqual(err, errorFromStableName(@errorName(err)).?);
 }
