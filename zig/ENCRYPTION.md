@@ -1895,6 +1895,18 @@ can migrate with PR #2007.
 | Managed Raft peer and snapshot authorization | The sender proves its enrolled physical root identity at the application layer. Checkpoint offers, grants and receipts support an ML-DSA-87 countersignature. Qualify the activated checkpoint floor, cohort channel establishment, and live and pinned snapshot transfers independently of the TLS server certificate. [Cohort transport](pkg/antfly/src/raft/transport/managed_cohort.zig) · [Snapshot grants](pkg/antfly/src/raft/transport/managed_snapshot_peer.zig) |
 | SELinux relabel authorizations | The trusted ingress signs the catalog cut checked at consensus apply. Verify older commands during replay and the current verifier after rotation. [Relabel authorization](pkg/antfly-embedded/src/system_catalog/security_labels.zig) |
 
+Upgrade hot-standby readers before activating the ML-DSA-87 minimum
+for initial foreign-key child receipts. Metadata effects that install
+this requirement use `AFMT` through `AFMW`. Seed checkpoints carrying
+the requirement use `AFMCHK05` through `AFMCHK08`. The specific tag
+also records the native restore and replication bootstrap policies.
+Readers check the declared policies against the stored markers and reject
+an effect that deletes the child minimum. Earlier tags retain their
+original meanings. Stripped Debug tests covered all eight combinations,
+including replay with a downgraded tag and a recomputed digest, and
+recovery from a seed checkpoint.
+[Standby metadata format](pkg/antfly/src/storage/hot_standby/metadata_effects.zig)
+
 At decoder 338, new managed cohorts record each enrolled voter's
 verifier fingerprint. Each pinned voter countersigns its initial
 attestation. Term activation binds the request and each approval to the

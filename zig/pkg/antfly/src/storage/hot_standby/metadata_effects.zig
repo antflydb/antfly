@@ -28,30 +28,63 @@ pub const max_effect_bytes = 256 * 1024 * 1024;
 pub const max_row_bytes = 128 * 1024 * 1024;
 pub const legacy_magic = "AFMH";
 pub const native_restore_pq_magic = "AFMP";
-const replication_bootstrap_pq_magic = "AFMQ";
-const both_pq_magic = "AFMR";
+/// Wire order is fixed. A reader must understand every proof policy in
+/// an effect or checkpoint before it can replay or promote that state.
+pub const ProofPolicies = packed struct(u3) {
+    native_restore: bool = false,
+    replication_bootstrap: bool = false,
+    initial_child: bool = false,
+
+    const effects = [_]*const [4]u8{ legacy_magic, native_restore_pq_magic, "AFMQ", "AFMR", "AFMT", "AFMU", "AFMV", "AFMW" };
+    const checkpoints = [_]*const [8]u8{ "AFMCHK01", "AFMCHK02", "AFMCHK03", "AFMCHK04", "AFMCHK05", "AFMCHK06", "AFMCHK07", "AFMCHK08" };
+
+    fn effectMagic(self: ProofPolicies) *const [4]u8 {
+        return effects[@as(u3, @bitCast(self))];
+    }
+
+    fn fromEffect(magic: *const [4]u8) !ProofPolicies {
+        for (effects, 0..) |code, i| if (std.mem.eql(u8, code, magic)) return @bitCast(@as(u3, @intCast(i)));
+        return error.InvalidMetadataHAEffect;
+    }
+
+    pub fn checkpointMagic(self: ProofPolicies) *const [8]u8 {
+        return checkpoints[@as(u3, @bitCast(self))];
+    }
+
+    pub fn fromCheckpoint(magic: *const [8]u8) !ProofPolicies {
+        for (checkpoints, 0..) |code, i| if (std.mem.eql(u8, code, magic)) return @bitCast(@as(u3, @intCast(i)));
+        return error.InvalidMetadataHACheckpoint;
+    }
+};
+
+test "metadata HA proof policy wire combinations" {
+    for (0..8) |i| {
+        const flags: ProofPolicies = @bitCast(@as(u3, @intCast(i)));
+        try std.testing.expectEqual(flags, try ProofPolicies.fromEffect(flags.effectMagic()));
+        try std.testing.expectEqual(flags, try ProofPolicies.fromCheckpoint(flags.checkpointMagic()));
+    }
+    try std.testing.expectEqual(ProofPolicies{ .native_restore = true }, try ProofPolicies.fromEffect("AFMP"));
+    try std.testing.expectEqual(ProofPolicies{ .replication_bootstrap = true }, try ProofPolicies.fromCheckpoint("AFMCHK03"));
+    try std.testing.expectError(error.InvalidMetadataHAEffect, ProofPolicies.fromEffect("AFMS"));
+    try std.testing.expectError(error.InvalidMetadataHACheckpoint, ProofPolicies.fromCheckpoint("AFMCHK09"));
+}
+
 pub const Header = struct {
     source: [16]u8,
     sequence: u64,
     group_id: u64,
     count: u32,
-    native_restore_pq: bool = false,
-    replication_bootstrap_pq: bool = false,
+    policies: ProofPolicies = .{},
 };
 pub const Row = struct { key: []const u8, value: ?[]const u8 };
 
 pub fn decodeHeader(bytes: *const [40]u8) !Header {
-    const both_pq = std.mem.eql(u8, bytes[0..4], both_pq_magic);
-    const restore_pq = both_pq or std.mem.eql(u8, bytes[0..4], native_restore_pq_magic);
-    const replication_pq = both_pq or std.mem.eql(u8, bytes[0..4], replication_bootstrap_pq_magic);
-    if (!restore_pq and !replication_pq and !std.mem.eql(u8, bytes[0..4], legacy_magic)) return error.InvalidMetadataHAEffect;
     return .{
         .source = bytes[4..20].*,
         .sequence = std.mem.readInt(u64, bytes[20..28], .little),
         .group_id = std.mem.readInt(u64, bytes[28..36], .little),
         .count = std.mem.readInt(u32, bytes[36..40], .little),
-        .native_restore_pq = restore_pq,
-        .replication_bootstrap_pq = replication_pq,
+        .policies = try ProofPolicies.fromEffect(bytes[0..4]),
     };
 }
 
@@ -66,14 +99,16 @@ pub fn encode(alloc: std.mem.Allocator, capture: *capture_mod.Capture, txn: anyt
     defer alloc.free(keys);
     var iterator = capture.keys.keyIterator();
     var index: usize = 0;
-    var native_restore_pq = false;
-    var replication_bootstrap_pq = false;
+    var policies: ProofPolicies = .{};
+    var child_buf: [96]u8 = undefined;
+    const child_policy = try @import("../../metadata/initial_child_root_attestation.zig").pqRequiredKey(&child_buf, header.group_id);
     var key_buf: [96]u8 = undefined;
     const replication_policy = try replication_attest.pqRequiredKey(&key_buf, header.group_id);
     while (iterator.next()) |key| {
         if (@import("../../metadata/managed_table_file.zig").isWorkKey(key.*)) continue;
-        native_restore_pq = native_restore_pq or root_enrollment.nativeRestorePqRequiredParent(header.group_id, key.*) != null;
-        replication_bootstrap_pq = replication_bootstrap_pq or std.mem.eql(u8, key.*, replication_policy);
+        policies.native_restore = policies.native_restore or root_enrollment.nativeRestorePqRequiredParent(header.group_id, key.*) != null;
+        policies.initial_child = policies.initial_child or std.mem.eql(u8, key.*, child_policy);
+        policies.replication_bootstrap = policies.replication_bootstrap or std.mem.eql(u8, key.*, replication_policy);
         keys[index] = key.*;
         index += 1;
     }
@@ -85,9 +120,7 @@ pub fn encode(alloc: std.mem.Allocator, capture: *capture_mod.Capture, txn: anyt
     }.less);
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(alloc);
-    try out.appendSlice(alloc, if (replication_bootstrap_pq)
-        if (native_restore_pq) both_pq_magic else replication_bootstrap_pq_magic
-    else if (native_restore_pq) native_restore_pq_magic else legacy_magic);
+    try out.appendSlice(alloc, policies.effectMagic());
     try out.appendSlice(alloc, &header.source);
     try appendInt(alloc, &out, u64, header.sequence);
     try appendInt(alloc, &out, u64, header.group_id);
