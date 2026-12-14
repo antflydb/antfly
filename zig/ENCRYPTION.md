@@ -4097,6 +4097,15 @@ patterns remain visible. Continue to provision `ANTFLY_SQL_SPILL_DIR` on
 an encrypted volume for all SQL workers. Ordinary SQL and search scratch
 files do not inherit a managed join’s key.
 
+Stripped Debug CLI `b69f23745ee2` passed the expanded clustered
+Pgwire case on encrypted APFS with 256 additional protected rows per
+side. A prepared mixed-storage LEFT JOIN used a protected key without
+projecting it. Both absent native keys and matches rejected by the
+parameterized ON predicate preserved the managed row with a NULL score.
+The test rechecked results after leader replacement, exercised grant
+revocation, observed the wide managed join spill and verified cleanup.
+The cluster scan found none of the selected plaintext or base64 markers.
+
 Stripped Debug CLI `2b57ce57838f` passed the clustered Pgwire test on
 encrypted APFS with `ANTFLY_MANAGED_WIDE_JOIN=1` and
 `ANTFLY_MANAGED_RANGE_LOAD_ROWS=256`. Each input held 15 MiB of added
