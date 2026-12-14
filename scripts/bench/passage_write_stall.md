@@ -5393,9 +5393,11 @@ replacement still took 24.00 and 23.02 s. Both trials acknowledged all
 rank one took 84.24 and 103.34 s, so only one met the 90 s deadline.
 
 Use the isolated replacement suite filter above. Set
-`ANTFLY_BENCH_REPLACEMENT_VERIFY_REOPEN=1` in both arms. Only the
-control sets `ANTFLY_BENCH_FORCE_CLOSE_CHECKPOINT=1`. This forces the
-old close behavior, which intentionally fails the paused rewrite test
+`ANTFLY_BENCH_REPLACEMENT_VERIFY_REOPEN=1` in both arms. Production
+finishes the checkpoint. Set `ANTFLY_BENCH_DEFER_CLOSE_CHECKPOINT=1`
+only on the experimental arm. The control can explicitly set
+`ANTFLY_BENCH_FORCE_CLOSE_CHECKPOINT=1`, which overrides deferral
+and intentionally fails the paused rewrite test
 if run without the suite filter. Check the log for an actual deferred
 full checkpoint before attributing a difference to cancellation.
 
@@ -5453,3 +5455,31 @@ API readiness and the subsequent fixed-route HBC verification. Linux
 eviction does not clear host or device caches. Use
 `ANTFLY_BENCH_DENSE_IO_DEVICE` for the parent cgroup's timed reads and
 bytes through replacement. This sample ends before shutdown.
+
+The Linux restart probe also reports `passage_restart_stage` intervals.
+These are cgroup totals, including concurrent work. Do not add nested
+intervals to the parent DB or persistent-index totals. Missing counters
+are printed as null.
+
+The cold process pair on v0.3.x `f6a9522fe1` reversed the earlier order
+and ran deferral first. Both arms used the same 300-read/s device,
+verified eviction, 4-bit indexes and 16,384 acknowledged synthetic writes.
+Both recovered sequence 8,844, verified tenant and projection contents
+and reproduced the fixed-route top 100 in order.
+
+| Measurement | Forced | Deferred |
+| --- | ---: | ---: |
+| Write p95 | 230.8 ms | 224.7 ms |
+| First broad search during replay | 50.75 s | 49.66 s |
+| First broad rank one | 82.32 s | 79.97 s |
+| Closed DB | 16.735 s | 1.170 s |
+| Verified evicted pages | 1,570,497 | 1,800,776 |
+| Child DB open | 107.59 s | 204.28 s |
+| Full text within open | 82.70 s | 82.70 s |
+| Dense within open | 12.73 s | 109.06 s |
+| First broad search after open | 8.22 s | 33.71 s |
+
+Deferral moved substantial work into cold recovery. Keep it test-only.
+Embedded open includes all indexes and does not measure the HTTP server's
+early document-read path. This comparison isolates one shutdown policy
+on the instrumented fixture, not overall performance at release defaults.

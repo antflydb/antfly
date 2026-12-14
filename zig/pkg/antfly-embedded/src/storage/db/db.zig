@@ -122612,10 +122612,12 @@ test "passage replacement times final acknowledgement through autonomous dense c
         defer a.free(key);
         const marker = Fixture.vectorFor(0, true);
         const q: Fixture.Query = .{ .text_index = if (retained) "full_text_index_v0" else "text", .key = key, .page = key, .vector = &marker };
+        var restart_trace = @import("../benchmark_device_io.zig").RestartTrace.begin();
         const start = monotonicTimeNs();
         var recovered_db = try DB.open(a, path, opts);
         defer recovered_db.close();
         const opened = monotonicTimeNs();
+        if (restart_trace) |*trace| trace.mark("db_open");
         const bytes = try recovered_db.get(a, key) orelse return error.MissingAcknowledgedWrite;
         defer a.free(bytes);
         const parsed = try std.json.parseFromSlice(std.json.Value, a, bytes, .{});
@@ -122623,15 +122625,18 @@ test "passage replacement times final acknowledgement through autonomous dense c
         try std.testing.expectEqualStrings(q.page, try Fixture.projectedString(parsed.value, "page"));
         try std.testing.expectEqualStrings(q.tenant, try Fixture.projectedString(parsed.value, "tenant"));
         const primary = monotonicTimeNs();
+        if (restart_trace) |*trace| trace.mark("document");
         const entry = recovered_db.core.denseIndex("vec") orelse return error.IndexNotFound;
         try std.testing.expectEqual(@as(u8, 4), entry.index.config.quantization_bits);
         try std.testing.expect(try Fixture.lookup(&recovered_db, q, true, null));
         const targeted_end = monotonicTimeNs();
+        if (restart_trace) |*trace| trace.mark("targeted");
         var check_arena = std.heap.ArenaAllocator.init(a);
         defer check_arena.deinit();
         var normal: Fixture.ProjectionReceipt = .{ .alloc = check_arena.allocator() };
         try std.testing.expect(try Fixture.lookup(&recovered_db, q, false, &normal));
         const broad_end = monotonicTimeNs();
+        if (restart_trace) |*trace| trace.mark("broad");
         try normal.verify(&recovered_db);
         var ann: Fixture.ProjectionReceipt = .{ .alloc = check_arena.allocator() };
         try Fixture.verifyHbc(&recovered_db, q, &ann);
@@ -123058,7 +123063,7 @@ test "passage replacement times final acknowledgement through autonomous dense c
                 try env.put("ANTFLY_BENCH_REPLACEMENT_LARGE", if (large) "1" else "0");
                 var target_buf: [20]u8 = undefined;
                 try env.put("ANTFLY_BENCH_RESTART_TARGET", try std.fmt.bufPrint(&target_buf, "{d}", .{target}));
-                for ([_][:0]const u8{ "ANTFLY_BENCH_METRICS", "ANTFLY_BENCH_WRITE_STALL_TRACE", "ANTFLY_EXPERIMENT_VECTOR_METADATA", "ANTFLY_EXPERIMENT_SOURCE_SHARING", "ANTFLY_EXPERIMENT_SPLIT_REFERENCE_ADVICE" }) |name| {
+                for ([_][:0]const u8{ "ANTFLY_BENCH_DENSE_IO_DEVICE", "ANTFLY_BENCH_METRICS", "ANTFLY_BENCH_WRITE_STALL_TRACE", "ANTFLY_EXPERIMENT_VECTOR_METADATA", "ANTFLY_EXPERIMENT_SOURCE_SHARING", "ANTFLY_EXPERIMENT_SPLIT_REFERENCE_ADVICE" }) |name| {
                     if (platform.env.getenv(name)) |value| try env.put(name, value);
                 }
                 const io = std.testing.io;

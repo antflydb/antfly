@@ -15,6 +15,42 @@
 
 const std = @import("std");
 
+/// Consecutive intervals on one thread. Samples are cgroup totals, so
+/// overlapping workers contribute to the same interval. Nested scopes
+/// (e.g. opening an index and reading its manifest) are not additive.
+pub const RestartTrace = struct {
+    const platform = @import("antfly_platform");
+    start_ns: u64,
+    previous: ?Device,
+
+    pub fn begin() ?RestartTrace {
+        if (!@import("builtin").is_test or @import("builtin").os.tag != .linux) return null;
+        if (platform.env.getenv("ANTFLY_BENCH_RESTART_PATH") == null) return null;
+        const initial = Device.baseline() catch |err| {
+            std.debug.print("passage_restart_io_error phase=baseline err={s}\n", .{@errorName(err)});
+            return null;
+        };
+        return .{ .start_ns = platform.time.monotonicNs(), .previous = initial };
+    }
+
+    pub fn mark(self: *RestartTrace, comptime phase: []const u8) void {
+        if (!@import("builtin").is_test or @import("builtin").os.tag != .linux) return;
+        const elapsed = platform.time.monotonicNs() -| self.start_ns;
+        const current = Device.sample() catch |err| blk: {
+            std.debug.print("passage_restart_io_error phase={s} err={s}\n", .{ phase, @errorName(err) });
+            break :blk null;
+        };
+        const measured = current != null and self.previous != null and
+            current.?.reads >= self.previous.?.reads and current.?.bytes >= self.previous.?.bytes;
+        std.debug.print("passage_restart_stage phase={s} elapsed_ns={} reads={?} bytes={?}\n", .{
+            phase,                                                           elapsed,
+            if (measured) current.?.reads - self.previous.?.reads else null, if (measured) current.?.bytes - self.previous.?.bytes else null,
+        });
+        self.previous = current;
+        self.start_ns = platform.time.monotonicNs();
+    }
+};
+
 pub const Device = struct {
     reads: u64,
     bytes: u64,
