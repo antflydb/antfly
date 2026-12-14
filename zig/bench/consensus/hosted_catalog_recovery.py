@@ -5591,9 +5591,18 @@ def assert_initial_placement(
                 "GET",
             )
             assert status == 200 and json.loads(body)["count"] == 3, (status, body)
+            checkpoint_dir = assert_compacted_checkpoint(witness).parent
+            cursor = (checkpoint_dir / "quepaxa-applied.v1").read_bytes()
+            assert cursor[:4] == b"QPC7", (checkpoint_dir, cursor[:4])
+            applied = int.from_bytes(cursor[20:28], "little")
+            archived = int.from_bytes(cursor[60:68], "big")
+            archive = checkpoint_dir / "quepaxa-results-prefix.v1"
+            assert archive.stat().st_size == 100 + 84 * archived, archive
+            journal = checkpoint_dir / "quepaxa-results.v2"
+            assert journal.stat().st_size == 128 * (applied - archived), journal
             print(
-                "The cold quorum rebuilt the multi-chunk receipt journal "
-                "and replayed sampled increments without changing the counter",
+                f"The cold voter kept {archived} archived receipts and "
+                f"{applied - archived} journal receipts. Sampled retries preserved the counter.",
                 flush=True,
             )
 
