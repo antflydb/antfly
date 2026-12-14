@@ -192,6 +192,31 @@ For a one-hop traversal, set `include_paths` to true and `deduplicate_nodes` to 
 
 Read `path_edges[0]` on each returned node for its type, weight, edge ID, and owner document. Check `stats.truncated` before counting sources. A traversal is bounded by its result and work limits.
 
+### Write cross-table edges directly
+
+For a graph index named `links` on `tasks` with an `assigned` edge type, send this batch to `POST /db/v1/tables/tasks/batch`.
+
+```json
+{
+  "inserts": {
+    "task/paint": {
+      "title": "Order paint",
+      "_edges": {
+        "links": {
+          "assigned": [
+            {"target": {"table": "people", "key": "person/ada"}, "edge_id": "assignee"}
+          ]
+        }
+      }
+    }
+  }
+}
+```
+
+A string target such as `"target": "person/ada"` refers to a key in `tasks` by default. For a string target, you can specify the destination table in `target_table` or `metadata.target_table`. Choose one form per edge. Antfly stores the table in the edge metadata and rejects duplicate routing declarations.
+
+To find Ada's tasks, query the `links` index on `tasks` with `"direction": "in"` and `"start": {"identities": [{"table": "people", "key": "person/ada"}]}`. This excludes assignments to the same key in `tasks`. If an earlier version ignored a top-level `target_table`, rewrite those edges with the intended destination.
+
 ## Choose how mentions match entities
 
 Choose a resolver before creating the docs table. The following examples change `indexes.knowledge.resolvers[0]` in step 2. Keep the other properties unless the example replaces them.
