@@ -361,7 +361,7 @@ pub const Plan = struct {
         // Keep native changes that need historical coverage out of the log
         // until the publication worker can advance that coverage on the
         // current physical owner using its own authority.
-        if (self.command_fence != null and self.historical_reference_coverage and self.child_before.sql_persistence != null)
+        if (self.historical_reference_coverage and self.child_before.sql_persistence != null)
             return error.TableTopologyProtocolUpgradeRequired;
         if (self.catalog_coverage == .checks_v1) return;
         const Shape = struct { checks: ?[]const struct {} = null };
@@ -2235,7 +2235,7 @@ test "FK generation publication catalog rejects new CHECK blind admission withou
     try plan.requireAdmissionCoverage();
 }
 
-test "FK generation publication catalog keeps fenced native historical coverage gated" {
+test "FK generation publication catalog gates native historical coverage with or without a SQL fence" {
     var plan: Plan = .{
         .id = @splat(1),
         .child_before = .{ .table_id = 101, .name = "child" },
@@ -2262,6 +2262,8 @@ test "FK generation publication catalog keeps fenced native historical coverage 
         .generation_instance = @splat(6),
         .data_generation = 1,
     };
+    try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, plan.requireAdmissionCoverage());
+    plan.command_fence = null;
     try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, plan.requireAdmissionCoverage());
 }
 
