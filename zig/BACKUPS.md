@@ -724,7 +724,9 @@ The runner preserves completed source-shard measurements and the pending
 batch in JSON if source seeding stops before snapshot capture. A generic
 batch timeout has no pre-commit rejection evidence. The runner reads
 back every expected effect within the original batch deadline and never
-replays that write. Once the source snapshot passes its checks, the runner
+replays that write. The public batch API reports a timeout from the commit
+hook as HTTP 409 with an unknown write outcome. Once the source snapshot
+passes its checks, the runner
 also preserves source measurements and completed samples if a trial fails.
 Every entry in `failed_samples` identifies a restore CLI failure by
 archive and trial, with the exit code and the last observed state of the

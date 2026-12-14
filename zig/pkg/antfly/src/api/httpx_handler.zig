@@ -17204,7 +17204,12 @@ test "internal routed batch preserves typed validation across the HTTP forwardin
         var response = try handler.internalGroupRoutedBatch(&ctx);
         defer response.deinit();
         try std.testing.expectEqual(@as(usize, 1), writer.calls);
-        try std.testing.expectEqual(@as(u16, if (failure == error.RelationalExpressionOverflow) 400 else 409), response.status.code);
+        const expected_status: u16 = switch (failure) {
+            error.RelationalExpressionOverflow => 400,
+            error.RowPolicyDenied, error.RowPolicyAuthenticationRequired => 403,
+            else => 409,
+        };
+        try std.testing.expectEqual(expected_status, response.status.code);
         try std.testing.expectEqualStrings(@errorName(failure), response.body.?);
         try std.testing.expect(response.header(internal_batch_forwarding.outcome_header) == null);
 
