@@ -15853,6 +15853,16 @@ pub const DataServer = struct {
             !@import("../metadata/table_manager.zig").tableDefinitionsEqual(decision.child_before, decision.child_after) or
             !decision.fence.namespace.eql(.{ .table_id = request.child_table_id, .shard_id = @import("../metadata/table_manager.zig").rangeDocIdentityShardId(decision.child_range), .range_id = @import("../metadata/table_manager.zig").rangeDocIdentityRangeId(decision.child_range) }) or
             std.mem.allEqual(u8, &decision.plan_digest, 0)) return error.GenerationPublicationChanged;
+        var owner_context = context;
+        var work_token: @import("quepaxa_table.zig").WorkToken.Encoded = undefined;
+        if (target == .quepaxa and context.retirement_work_token == null) {
+            const owner = self.availableShardWork(target.quepaxa, group_id) catch |err| switch (err) {
+                error.NotLeader, error.ShardWorkChanged => return error.GenerationAdmissionPending,
+                else => return err,
+            };
+            work_token = owner.encode();
+            owner_context.retirement_work_token = &work_token;
+        }
         var schema = try local.schema_mod.parseValidatedTableSchema(scratch, if (decision.child_before.schema_json.len == 0) "{}" else decision.child_before.schema_json);
         defer schema.deinit(scratch);
         if (schema.storage_mode != .document) return error.IntegrityCatalogChanged;
@@ -15880,7 +15890,7 @@ pub const DataServer = struct {
         std.crypto.hash.Blake3.hash(decision.child_before.schema_json, &schema_digest, .{});
         // Replaying begin is idempotent and returns the original committed
         // receipt after a lost reply or process restart.
-        try self.applyFkGenerationControl(alloc, group_id, table_name, .{ .relational_topology = .{ .action = .begin, .fence = decision.fence, .sql_drop_control = true, .document_schema_digest = schema_digest } }, target, context);
+        try self.applyFkGenerationControl(alloc, group_id, table_name, .{ .relational_topology = .{ .action = .begin, .fence = decision.fence, .sql_drop_control = true, .document_schema_digest = schema_digest } }, target, owner_context);
         var drained_response = (try self.fkGenerationSourceLookup(scratch, group_id, table_name, native_lane, native_scope, if (native_lane) .retirement_status else .status, context)) orelse return error.GenerationAdmissionPending;
         defer drained_response.deinit(scratch);
         const drained = try std.json.parseFromSliceLeaky(local.storage_db_relational_integrity_topology_contract.Status, scratch, drained_response.json, .{});
