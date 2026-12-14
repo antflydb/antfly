@@ -285,6 +285,19 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     b.step("antfly-sql-pgcrypto-test", "Run OpenPGP codec and SQL scalar interoperability tests")
         .dependOn(&addFilteredTestRunArtifact(b, pgcrypto_tests).step);
 
+    const raw_aes_bench = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("pkg/antfly-embedded/src/pgcrypto_bench.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+        .filters = &.{"raw SQL AES decryption benchmark"},
+    });
+    const run_raw_aes = b.addRunArtifact(raw_aes_bench);
+    run_raw_aes.has_side_effects = true;
+    b.step("antfly-sql-raw-aes-bench", "Measure raw SQL AES decryption and output verification")
+        .dependOn(&run_raw_aes.step);
+
     const admission_api_root = b.createModule(.{
         .root_source_file = b.path("pkg/antfly/src/admission_api_test_root.zig"),
         .target = target,

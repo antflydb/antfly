@@ -101,11 +101,8 @@ fn s2kByteCount(code: u8) u32 {
 fn parseS2kCount(value: []const u8) !u8 {
     // pgcrypto parses a decimal prefix and rounds up to the first work
     // factor representable by an OpenPGP count octet.
-    const digits = if (value.len != 0 and value[0] == '+') value[1..] else value;
-    var end: usize = 0;
-    while (end < digits.len and std.ascii.isDigit(digits[end])) end += 1;
-    const count = std.fmt.parseInt(u32, digits[0..end], 10) catch return error.PgpInvalidOption;
-    if (count < s2kByteCount(0) or count > s2kByteCount(255)) return error.PgpInvalidOption;
+    const count = try boundedDecimal(value, s2kByteCount(255));
+    if (count < s2kByteCount(0)) return error.PgpInvalidOption;
     for (0..256) |i| {
         const code: u8 = @intCast(i);
         if (s2kByteCount(code) >= count) return code;
@@ -113,20 +110,20 @@ fn parseS2kCount(value: []const u8) !u8 {
     unreachable;
 }
 
-// pgcrypto reads the signed decimal prefix of a compression option,
-// defaulting to zero when there are no digits. Values are single tokens.
-// Bound each step before narrowing, even for an arbitrarily long prefix.
-fn compressionOption(value: []const u8, maximum: u4) !u4 {
-    if (std.mem.indexOfAny(u8, value, "= \t\r\n") != null) return error.PgpInvalidOption;
+// PostgreSQL consumes a signed decimal prefix, taking a missing prefix
+// as zero. Never wrap an excessive count into an accepted work factor.
+fn boundedDecimal(value: []const u8, maximum: u32) !u32 {
+    if (value.len == 0) return error.PgpInvalidOption;
     const negative = value[0] == '-';
     const digits = if (negative or value[0] == '+') value[1..] else value;
-    var result: u8 = 0;
+    var result: u32 = 0;
     for (digits) |digit| {
         if (!std.ascii.isDigit(digit)) break;
-        result = result * 10 + (digit - '0');
-        if (result > maximum or (negative and result != 0)) return error.PgpInvalidOption;
+        const next = @as(u64, result) * 10 + (digit - '0');
+        if (next > maximum or (negative and next != 0)) return error.PgpInvalidOption;
+        result = @intCast(next);
     }
-    return @intCast(result);
+    return result;
 }
 
 fn parseBoolOption(value: []const u8) bool {
@@ -154,7 +151,8 @@ pub fn parseOptionsFor(options: []const u8, operation: enum { encrypt, decrypt }
         const equals = std.mem.indexOfScalar(u8, pair, '=') orelse return error.PgpInvalidOption;
         const name = std.mem.trim(u8, pair[0..equals], spaces);
         const value = std.mem.trim(u8, pair[equals + 1 ..], spaces);
-        if (value.len == 0) return error.PgpInvalidOption;
+        // Numeric prefixes are permitted only inside a single token.
+        if (value.len == 0 or std.mem.indexOfAny(u8, value, "=" ++ spaces) != null) return error.PgpInvalidOption;
         if (std.ascii.eqlIgnoreCase(name, "cipher-algo")) {
             result.cipher = try Cipher.parse(value);
         } else if (std.ascii.eqlIgnoreCase(name, "sess-key")) {
@@ -168,23 +166,27 @@ pub fn parseOptionsFor(options: []const u8, operation: enum { encrypt, decrypt }
         } else if (std.ascii.eqlIgnoreCase(name, "s2k-mode")) {
             // PostgreSQL clients can supply the original profile on reads.
             // The packet determines the actual mode. Writers always use mode 3.
-            const mode = std.fmt.parseInt(u8, value, 10) catch return error.PgpInvalidOption;
+            const mode = try boundedDecimal(value, 3);
             switch (mode) {
                 3 => {},
                 0, 1 => if (operation == .encrypt) return error.PgpInvalidOption,
                 else => return error.PgpInvalidOption,
             }
         } else if (std.ascii.eqlIgnoreCase(name, "disable-mdc")) {
-            if ((std.fmt.parseInt(u8, value, 10) catch return error.PgpInvalidOption) != 0)
-                return error.PgpInvalidOption;
+            // A nonzero request would disable message integrity. Never
+            // honor it, even when the option has a trailing suffix.
+            _ = try boundedDecimal(value, 0);
+        } else if (std.ascii.eqlIgnoreCase(name, "debug")) {
+            // Permit explicit defaults without enabling diagnostic output.
+            _ = try boundedDecimal(value, 0);
         } else if (std.ascii.eqlIgnoreCase(name, "unicode-mode")) {
             result.unicode_mode = parseBoolOption(value);
         } else if (std.ascii.eqlIgnoreCase(name, "convert-crlf")) {
             result.convert_crlf = parseBoolOption(value);
         } else if (std.ascii.eqlIgnoreCase(name, "compress-algo")) {
-            result.compression = @fromBackingInt(@intCast(try compressionOption(value, 2)));
+            result.compression = @fromBackingInt(@intCast(try boundedDecimal(value, 2)));
         } else if (std.ascii.eqlIgnoreCase(name, "compress-level")) {
-            result.compression_level = try compressionOption(value, 9);
+            result.compression_level = @intCast(try boundedDecimal(value, 9));
         } else return error.PgpInvalidOption;
         remaining = if (comma == remaining.len) "" else remaining[comma + 1 ..];
     }
@@ -1325,11 +1327,13 @@ test "pgcrypto SQL cipher options accept the supported PostgreSQL spellings" {
     try std.testing.expectError(error.PgpInvalidOption, parseOptions("s2k-digest-algo="));
     try std.testing.expectError(error.PgpInvalidOption, parseOptions("cipher-algo="));
     try std.testing.expectEqual(Options{}, try parseOptions("s2k-mode=3,DISABLE-MDC = 0"));
+    for ([_][]const u8{ "s2k-mode=3x", "s2k-mode=+03_0", "disable-mdc=off", "disable-mdc=0junk", "debug=0" }) |option|
+        try std.testing.expectEqual(Options{}, try parseOptions(option));
     for ([_][]const u8{ "s2k-mode=0", "s2k-mode=1", "s2k-mode=3" }) |option|
         try std.testing.expectEqual(Options{}, try parseOptionsFor(option, .decrypt));
     for ([_][]const u8{ "s2k-mode=2", "s2k-mode=4", "s2k-mode=1,disable-mdc=1" }) |option|
         try std.testing.expectError(error.PgpInvalidOption, parseOptionsFor(option, .decrypt));
-    for ([_][]const u8{ "s2k-mode=0", "s2k-mode=1", "s2k-mode=4", "s2k-mode=3x", "disable-mdc=1", "disable-mdc=unknown" }) |option|
+    for ([_][]const u8{ "s2k-mode=0", "s2k-mode=1", "s2k-mode=4", "s2k-mode=3 0", "disable-mdc=1", "disable-mdc=1x", "disable-mdc=-1", "debug=1", "sess-key=1=0", "s2k-count=1024 rest", "s2k-count=4294968320", "unicode-mode=0 trailing", "convert-crlf=ok text" }) |option|
         try std.testing.expectError(error.PgpInvalidOption, parseOptions(option));
     for ([_][]const u8{ "unicode-mode=1", "unicode-mode=+2", "unicode-mode=-1", "unicode-mode=09", "unicode-mode=1x" }) |option|
         try std.testing.expect((try parseOptions(option)).unicode_mode);

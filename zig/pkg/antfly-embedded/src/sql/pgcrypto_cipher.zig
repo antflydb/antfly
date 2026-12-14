@@ -106,6 +106,29 @@ pub const Cipher = struct {
         if (self.decrypt) {
             var ctx = Aes.initDec(normalized);
             defer std.crypto.secureZero(u8, std.mem.asBytes(&ctx));
+            // Round the lane count up to divide each 4 KiB cancellation
+            // interval evenly. AES-128 stays scalar because its shorter
+            // schedule did not amortize grouping on arm64.
+            const lanes = comptime std.math.ceilPowerOfTwoAssert(usize, aes.Block.parallel.optimal_parallel_blocks);
+            const width = 16 * lanes;
+            while (Aes.key_bits > 128 and lanes > 1 and data.len - at >= width) : (at += width) {
+                if (at % 4096 == 0) try work.pollCheckpoint(@min(data.len - at, 4096));
+                const src = data[at..][0..width];
+                const dst = out[at..][0..width];
+                if (self.mode == .cbc) {
+                    // Save the preceding ciphertext for each lane before
+                    // overwriting any input during in-place decryption.
+                    var previous: [width]u8 = undefined;
+                    previous[0..16].* = feedback;
+                    @memcpy(previous[16..], src[0 .. width - 16]);
+                    feedback = src[width - 16 ..].*;
+                    ctx.decryptWide(lanes, dst, src);
+                    inline for (0..lanes) |i| {
+                        const block = dst[i * 16 ..][0..16];
+                        block.* = aes.Block.fromBytes(block).xorBytes(previous[i * 16 ..][0..16]);
+                    }
+                } else ctx.decryptWide(lanes, dst, src);
+            }
             while (at < data.len) : (at += 16) {
                 if (at % 4096 == 0) try work.pollCheckpoint(@min(data.len - at, 4096));
                 const input = data[at..][0..16];
@@ -174,4 +197,45 @@ test "pgcrypto raw AES rejects invalid padding and over-budget work" {
     try std.testing.expect(std.mem.allEqual(u8, &out, 0));
     work.remaining = 1;
     try std.testing.expectError(error.SqlProgramLimitExceeded, enc.transform(&out, "aaaaaaaaaaaaaaaa", "", "", &work));
+}
+
+test "pgcrypto raw AES CBC and ECB decrypt in-place across group and page boundaries" {
+    const Cancel = struct {
+        polls: u8 = 0,
+
+        fn check(ptr: ?*anyopaque) !void {
+            const self: *@This() = @ptrCast(@alignCast(ptr.?));
+            self.polls += 1;
+            if (self.polls == 3) return error.QueryCanceled;
+        }
+    };
+    var work: Context = .{ .alloc = std.testing.failing_allocator };
+    var plain: [8192]u8 = undefined;
+    for (&plain, 0..) |*v, i| v.* = @truncate(i ^ (i >> 8));
+    const key = plain[0..32];
+    const iv = plain[15..31];
+    var encrypted: [plain.len + 16]u8 = undefined;
+    for ([_][]const u8{ "aes-cbc", "aes-ecb", "aes-cbc/pad:none", "aes-ecb/pad:none" }) |name| {
+        const enc = try Cipher.parse(name, false, &work);
+        const dec = try Cipher.parse(name, true, &work);
+        for ([_]usize{ 16, 24, 32 }) |key_len| {
+            for ([_]usize{ 0, 15, 16, 32, 48, 63, 64, 65, 80, 112, 128, 144, 4080, 4095, 4096, 4097, 4112, 8192 }) |n| {
+                if (!enc.padded and n % 16 != 0) continue;
+                const buffer = encrypted[0..try enc.capacity(n)];
+                _ = try enc.transform(buffer, plain[0..n], key[0..key_len], iv, &work);
+                const len = try dec.transform(buffer, buffer, key[0..key_len], iv, &work);
+                try std.testing.expectEqual(n, len);
+                try std.testing.expectEqualSlices(u8, plain[0..n], buffer[0..n]);
+                try std.testing.expect(std.mem.allEqual(u8, buffer[len..], 0));
+            }
+            var cancel: Cancel = .{};
+            var limited: Context = .{ .alloc = std.testing.failing_allocator, .ptr = &cancel, .checkpoint = Cancel.check };
+            // Admission and the first page succeed. Cancellation at the
+            // second page must discard the entire output, including page one.
+            const buffer = encrypted[0..try enc.capacity(plain.len)];
+            _ = try enc.transform(buffer, &plain, key[0..key_len], iv, &work);
+            try std.testing.expectError(error.QueryCanceled, dec.transform(buffer, buffer, key[0..key_len], iv, &limited));
+            try std.testing.expect(std.mem.allEqual(u8, buffer, 0));
+        }
+    }
 }

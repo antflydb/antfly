@@ -64,6 +64,18 @@ pub fn decrypt(self: *const Self, dst: *[16]u8, src: *const [16]u8) void {
     dst.* = block.decryptLast(self.keys[0]).toBytes();
 }
 
+pub fn decryptWide(self: *const Self, comptime lanes: usize, dst: *[lanes * 16]u8, src: *const [lanes * 16]u8) void {
+    if (!std.crypto.core.aes.has_hardware_support) {
+        for (0..lanes) |i| self.decrypt(dst[i * 16 ..][0..16], src[i * 16 ..][0..16]);
+        return;
+    }
+    var blocks: [lanes]Block = undefined;
+    inline for (&blocks, 0..) |*block, i| block.* = Block.fromBytes(src[16 * i ..][0..16]).xorBlocks(self.keys[12]);
+    inline for (1..12) |i| blocks = Block.parallel.decryptWide(lanes, blocks, self.keys[12 - i]);
+    blocks = Block.parallel.decryptLastWide(lanes, blocks, self.keys[0]);
+    inline for (blocks, 0..) |block, i| dst[16 * i ..][0..16].* = block.toBytes();
+}
+
 pub fn xorWide(self: *const Self, comptime lanes: usize, dst: *[lanes * 16]u8, src: *const [lanes * 16]u8, feedback: [lanes * 16]u8) void {
     // Zig 0.17's software Block.parallel.encryptWide does not compile.
     // Apply the same rounds to each lane when AES instructions are absent.

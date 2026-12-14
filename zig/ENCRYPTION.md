@@ -5485,6 +5485,13 @@ and `disable-mdc=1`. Decryption accepts explicit `s2k-mode=0` and
 `s2k-mode=1` options for historical values. The message packet determines
 the actual derivation mode. Integrity protection remains mandatory.
 
+The option parser accepts a decimal prefix in a single token for
+`s2k-mode`, `s2k-count` and `disable-mdc`. A missing decimal prefix
+means zero. For example, `s2k-mode=3x,disable-mdc=off` retains iterated
+S2K and integrity protection. A second equals sign or a second token
+in one value is invalid. A count cannot overflow into a lower work
+factor. Explicit `debug=0` is accepted and diagnostics remain disabled.
+
 Symmetric decryption accepts legacy OpenPGP session headers with one,
 two or four length bytes and skips optional outer marker packets under
 the SQL work budget. A terminal literal or compressed packet can extend
@@ -5589,6 +5596,24 @@ Stripped Debug CLI `0bf7f1a16375` passed the expanded PostgreSQL 18.7
 comparison with 56 raw AES cases. It exchanged AES-192 OpenPGP text and
 binary values both ways with direct encryption, AES-192 session keys
 and AES-192 wrapping keys.
+
+For raw AES-192 and AES-256, Antfly decrypts independent CBC and ECB
+blocks together when the AES implementation supports multiple lanes.
+AES-128 retains the scalar loop. On macOS arm64, a stripped ReleaseFast
+codec comparison against the scalar loop measured CBC medians of
+2.34 ms and 2.78 ms, down from 2.60 ms and 3.13 ms. ECB medians were
+2.11 ms and 2.48 ms, down from 2.46 ms and 2.95 ms. Each trial decrypted
+and checked 64 values of 256 KiB. Nine alternating pairs followed warmup.
+These measurements exclude Pgwire and storage. Run the current codec
+with `zig build antfly-sql-raw-aes-bench -Doptimize=ReleaseFast -Dstrip=true`.
+The benchmark prints median nanoseconds for each mode and key width.
+
+Stripped Debug CLI `50092dc24119` passed the PostgreSQL 18.7 Pgwire
+comparison with 76 raw AES combinations, including inputs larger than
+8 KiB at every key width. Both servers accepted the tested numeric
+prefixes and rejected malformed multi-token options with SQLSTATE
+`39000`. The same CLI passed the fresh and migrated encrypted Lite
+Pgwire tests.
 
 The stripped macOS arm64 package at SHA-256 prefix `8b5d0e26392b`
 exchanged SHA-384 and SHA-512 S2K messages with PostgreSQL 18.7 through

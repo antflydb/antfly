@@ -227,6 +227,11 @@ def assert_raw_aes_interoperability(antfly, reference, psycopg):
         ("aes", 17, 1),
         ("aes-ecb/pad:none", 24, 48),
         ("aes-cfb", 20, 8193),
+        ("aes-ecb", 16, 8193),
+        ("aes-cbc", 24, 8193),
+        ("aes-ecb", 24, 8193),
+        ("aes-cbc", 16, 8193),
+        ("aes-ecb/pad:none", 32, 8192),
         ("aes-cbc/pad:none", 25, 32),
         ("rijndael-cbc", 32, 8193),
         ("AES-ECB", 16, 31),
@@ -508,10 +513,28 @@ def test_pgcrypto_symmetric_values_through_pgwire(monkeypatch):
                             params = (ciphertext, password, options)
                             for db in (reference, antfly):
                                 assert db.execute(decrypt, params).fetchone()[0] == data
+            for malformed in (
+                "sess-key=1=0",
+                "unicode-mode=0 trailing",
+                "convert-crlf=ok text",
+                "s2k-mode=3=2",
+                "s2k-count=1024 rest",
+            ):
+                for db in (reference, antfly):
+                    with pytest.raises(psycopg.Error) as invalid:
+                        db.execute(
+                            "SELECT pgp_sym_encrypt(%s, %s, %s)",
+                            (text, password, malformed),
+                            prepare=True,
+                        )
+                    assert invalid.value.sqlstate == "39000"
             for weaker in (
                 "s2k-mode=0",
                 "s2k-mode=1",
                 "disable-mdc=1",
+                "disable-mdc=1x",
+                "disable-mdc=-1",
+                "debug=1",
                 "s2k-digest-algo=md5",
                 "s2k-digest-algo=ripemd160",
             ):
@@ -550,6 +573,8 @@ def test_pgcrypto_symmetric_values_through_pgwire(monkeypatch):
                     )
                     for option, cipher_id, hash_id in (
                         ("s2k-mode=3,disable-mdc=0", 7, 2),
+                        ("s2k-mode=+03_0,disable-mdc=off,debug=0", 7, 2),
+                        ("s2k-mode=3x,s2k-count=1025extra,disable-mdc=0junk", 7, 2),
                         ("cipher-algo=aes", 7, 2),
                         ("cipher-algo=aes192", 8, 2),
                         ("CIPHER-ALGO = AES256 ", 9, 2),
