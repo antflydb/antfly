@@ -3526,9 +3526,10 @@ exclude foreground writes, partitioning, publication and HTTP.
 For new source checkpoints the optional writer collects byte matches
 from the float32 output page before flushing it, including during
 base rewrites, resharding and WAL delta merges. It retains up to 256
-initial distinct samples and allows eight more for each distinct
-sample that repeats. Further hits on the same sample add no growth
-credit. The limits are
+initial distinct samples. The first two distinct samples that repeat
+earn eight slots each. Starting at three distinct repeats, the limit
+becomes 256 plus 128 slots per distinct repeated sample. Further hits
+on the same sample add no growth credit. The limits are
 65,536 samples and 131,072 matches per builder. The process-wide 96 MiB
 scratch cap includes sample copies, hash buckets, sparse hit lists and
 overlapping allocations during growth. Each allocation is rounded up
@@ -5147,3 +5148,32 @@ completed response later than 90 s still fails the test, even when
 the request started earlier. The stricter freshness gates still
 apply when selected. This observation option was added after the
 populated run.
+
+Use `ANTFLY_BENCH_REPLACEMENT_WRITER_IMAGES=1` on Linux with the
+frozen shard, `ANTFLY_EXPERIMENT_VECTOR_METADATA=1` and
+`ANTFLY_EXPERIMENT_SOURCE_SHARING=1` to measure replay with the
+streaming collector's decisions. The fixture reconstructs images in
+physical writer order inside the test's private copy before opening
+the replacement DB. It checks eviction of the images and native
+payloads and reports reconstruction separately as
+`passage_replacement_images`. This isolates the effect on replay.
+Measure actual checkpoint costs with the incremental writer fixture.
+
+With the expanded sampling credit, the retained 76-load test used
+`ANTFLY_BENCH_SPLIT_PREFETCH=writer_lookup_series` and
+`ANTFLY_BENCH_SPLIT_NORMAL_REFS=1` at 300 reads/s. Reconstruction
+matched 616,536 of 1,109,120 live rows with peak charged scratch
+93,720,768 bytes. Offline construction took 82.86 s and produced
+146,275,056 bytes. Source open took 500 ms. Both arms used these
+images and differed only in following the shared payload locations.
+
+| Arm in execution order | Redirects | Cold reads | Cold bytes | Cold s | Warm ms |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Control | 0 | 13,861 | 235,835,392 | 46.21 | 33.25 |
+| Sharing | 6,751 | 7,100 | 187,912,192 | 23.61 | 30.65 |
+| Sharing | 6,751 | 7,098 | 187,912,192 | 23.61 | 32.47 |
+| Control | 0 | 13,861 | 235,835,392 | 46.22 | 32.47 |
+
+All 11,717 members matched the oracle on each pass. Warm passes
+issued zero device reads. These timings cover replay matrix loads
+in isolation. They exclude checkpoint ingestion and foreground search.
