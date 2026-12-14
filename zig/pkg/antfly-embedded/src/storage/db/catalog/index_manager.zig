@@ -2801,6 +2801,7 @@ pub const IndexManager = struct {
         raw_scalar_reads: u64 = 0,
         source_batch_reads: source_payload_mod.DenseReadStats = .{},
         matrix_location_ns: u64 = 0,
+        split_reference_advice: vector_block_store_mod.SplitReferenceAdvice = .{},
         matrix_payload_ns: u64 = 0,
         matrix_advised_windows: usize = 0,
         matrix_redirects: usize = 0,
@@ -2832,6 +2833,11 @@ pub const IndexManager = struct {
         pub fn deinit(self: *@This()) void {
             if (benchMetricsEnabled() and (self.matrix_generation_attempts != 0 or self.matrix_captured_vectors != 0)) {
                 const batch = self.source_batch_reads;
+                if (self.split_reference_advice.issued != 0) {
+                    logDenseBenchmark("antfly_bench_split_reference_advice cold_rows={d} advised_bytes={d}", .{
+                        self.split_reference_advice.cold_rows, self.split_reference_advice.issued,
+                    });
+                }
                 logDenseBenchmark("antfly_bench_dense_matrix_load index={s} generation_attempts={d} generation_rejections={d} generation_vectors={d} fallback_vectors={d} source_batches={d} source_vectors={d} source_bytes={d} source_lock_wait_ns={d} source_locked_ns={d} scratch_fallbacks={d} primary_lookup_ns={d} payload_consume_ns={d} positional_batches={d} positional_bytes={d} lease_fallbacks={d} captured_vectors={d} native_location_ns={d} native_payload_ns={d} native_advised_windows={d} native_redirects={d}", .{
                     self.context.index_name,        self.matrix_generation_attempts, self.matrix_generation_rejections,
                     self.matrix_generation_vectors, self.matrix_fallback_vectors,    batch.batches,
@@ -34759,6 +34765,7 @@ pub const IndexManager = struct {
             const LocatedRead = struct { artifact: DenseArtifactReadKey, located: vector_block_store_mod.LocatedValue };
             var wave: [64]LocatedRead = undefined;
             const timed = load_session != null and benchMetricsEnabled();
+            const advise_refs = load_session != null and @import("../../dense_perf_experiments.zig").enabled("ANTFLY_EXPERIMENT_SPLIT_REFERENCE_ADVICE");
             // Offline diagnostic only. Hash the sorted keys before consuming
             // them so the private oracle can recover each 64-row wave.
             if (timed and getenv("ANTFLY_BENCH_SPLIT_CAPTURE") != null) {
@@ -34774,7 +34781,8 @@ pub const IndexManager = struct {
             var offset: usize = 0;
             while (offset < key_count) {
                 const end = @min(key_count, offset + wave.len);
-                const location_start = if (timed) platform_time.monotonicNs() else 0;
+                const location_start = if (timed or advise_refs) platform_time.monotonicNs() else 0;
+                if (advise_refs) load_session.?.split_reference_advice.submit(&generation.opened);
                 var wave_count: usize = 0;
                 for (artifact_reads[offset..end]) |artifact_read| {
                     const found = generation.opened.locateMatrixPayload(artifact_read.key, artifact_read.block_hash, if (timed) &load_session.?.matrix_redirects else null) catch null;
@@ -34789,7 +34797,8 @@ pub const IndexManager = struct {
                 // The reference shard and the physical payload can be in
                 // different files. Resolve a bounded wave before paging in
                 // exact vectors, retaining the original matrix destination.
-                const payload_start = if (timed) platform_time.monotonicNs() else 0;
+                const payload_start = if (timed or advise_refs) platform_time.monotonicNs() else 0;
+                if (advise_refs) load_session.?.split_reference_advice.observe(end - offset, payload_start -| location_start);
                 if (timed) load_session.?.matrix_location_ns += payload_start -| location_start;
                 generation.opened.orderPayloadReadsByLocation(LocatedRead, wave[0..wave_count]);
                 var payload_window: vector_block_store_mod.MappedPayloadWindow = .{};
