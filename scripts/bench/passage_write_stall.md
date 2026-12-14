@@ -5222,3 +5222,38 @@ observations arrived at 106.19, 106.77 and 178.98 s. Both the 60.34 s
 and 75.26 s searches reported zero DB lock wait. This failed the
 deadline. The mixed-directory test and the diagnostic counter
 `passage_scan_discovery` were added after this run.
+
+On the same populated benchmark at `285e450843`, maintenance checked
+10,062 entries and requested 71 payload checks. Discovery took 604 ms,
+the delta worker took 46.58 s and close took 6.62 s. The 128 batches
+acknowledged 16,384 writes in 12.50 s, with 1,137 overlapping reads.
+Write p95/p99/max were 273/389/458 ms. Targeted visibility took
+102.02 s, applied sequence reached 8,844 in 103.83 s and broad rank
+one arrived at 217.05 s. All 100 projections and the tenant checks
+passed. The 90 s deadline failed. These are single observations with
+different overlap between checkpointing and close.
+
+`ANTFLY_BENCH_QUERY_PROFILE=1` profiles the outer DB calls but samples
+the detailed search profile every 100 requests by default. Set
+`ANTFLY_BENCH_QUERY_PROFILE_EVERY=1` for the diagnostic pass to include
+the first broad attempt even under frequent targeted probes.
+
+The every-request repeat on the same binary also observed 71 payload
+checks over 10,062 entries. Discovery took 1.06 s and close 5.97 s.
+Targeted, applied and broad observations took 115.90, 116.91 and
+222.72 s. The same 100 projection checks and tenant checks passed.
+This run also failed the 90 s deadline.
+
+| Broad request | DB wall s | HBC s | Native lookup s | Fallback scoring s | Artifact reads s |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| First | 82.48 | 73.72 | 37.63 | 33.35 | 33.55 |
+| Slowest | 109.09 | 109.05 | 0.003 | 105.63 | 108.91 |
+
+Timers nest. In particular, fallback scoring includes artifact reads.
+Both requests had zero measured DB lock wait, 678 native scan hits
+and 1,370 fallbacks over 2,048 leaves. Newer WAL state shadowed 1,300
+leaves and deltas shadowed 70. Both scored 4,674 exact vectors, including
+225 final reranks. The slowest call loaded 4,674 artifacts. The trace
+does not distinguish waiting for the device from synchronization inside
+the artifact reader. Reproduce the shadowed-leaf mix before changing
+search effort or admitting an older scan row.
