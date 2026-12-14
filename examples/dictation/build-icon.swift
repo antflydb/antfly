@@ -4,14 +4,13 @@
 import AppKit
 import Foundation
 
-// Render the original vector outline and native emoji. Intermediates stay local.
 let root = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
 let assets = root.appendingPathComponent("Assets")
 let iconset = root.appendingPathComponent(".build/AppIcon.iconset")
 try FileManager.default.createDirectory(at: iconset, withIntermediateDirectories: true)
-guard let outline = NSImage(contentsOf: assets.appendingPathComponent("AntflyOutline.svg")),
-  let font = NSFont(name: "Apple Color Emoji", size: 440)
-else { fatalError("Native SVG and Apple Color Emoji rendering are required.") }
+guard let icon = NSImage(contentsOf: assets.appendingPathComponent("AppIcon.svg")) else {
+  fatalError("Cannot load Assets/AppIcon.svg.")
+}
 
 func render(size: Int) throws -> Data {
   guard
@@ -24,15 +23,7 @@ func render(size: Int) throws -> Data {
   defer { NSGraphicsContext.restoreGraphicsState() }
   NSGraphicsContext.current = context
   context.imageInterpolation = .high
-  context.cgContext.scaleBy(x: CGFloat(size) / 1024, y: CGFloat(size) / 1024)
-  NSColor(calibratedRed: 0.97, green: 0.98, blue: 0.99, alpha: 1).setFill()
-  NSBezierPath(
-    roundedRect: NSRect(x: 44, y: 44, width: 936, height: 936), xRadius: 208, yRadius: 208
-  ).fill()
-  outline.draw(in: NSRect(x: 132, y: 132, width: 760, height: 760))
-  let whisper = NSAttributedString(string: "🤫", attributes: [.font: font])
-  let bounds = whisper.size()
-  whisper.draw(at: NSPoint(x: (1024 - bounds.width) / 2, y: (1024 - bounds.height) / 2))
+  icon.draw(in: NSRect(x: 0, y: 0, width: size, height: size))
   guard let png = bitmap.representation(using: .png, properties: [:]) else {
     fatalError("Cannot encode icon.")
   }
