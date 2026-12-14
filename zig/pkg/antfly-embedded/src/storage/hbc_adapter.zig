@@ -18302,6 +18302,9 @@ pub const HBCIndex = struct {
         }
         var value = try generation.resolveValueAlloc(alloc, id, .quantized_checkpoint) orelse return null;
         defer value.deinit(alloc);
+        // Row-delta checkpoints name independently stored chunks. They are
+        // valid postings, but do not supply a standalone RaBitQ prefix.
+        if (posting_rows.isManifest(value.bytes)) return null;
         const codes = try proto.RaBitQuantizedVectorSet.decode(alloc, value.bytes);
         if (packed_node.ids_bytes.len != codes.getCount() * 8 or codes.centroid_distances.len != codes.getCount()) return null;
         const ids = try alloc.alloc(u64, codes.getCount());
@@ -32656,6 +32659,10 @@ test "native posting row integration survives mutation checkpoint and reopen" {
             try std.testing.expect(try generation.hasValue(0, .row_chunk));
             var row_count: usize = 0;
             for (1..idx.metadata.node_count + 1) |id| if (try generation.rowView(id)) |rows| {
+                // A manifest must decline reuse before the protobuf decoder.
+                var split_arena = std.heap.ArenaAllocator.init(alloc);
+                defer split_arena.deinit();
+                try std.testing.expect(try HBCIndex.resolvedSplitView(split_arena.allocator(), generation, id, null) == null);
                 row_count += rows.members.len;
                 const origin = rows.snapshot.runs[0].chunk.origin;
                 for (rows.snapshot.runs) |run| try std.testing.expect(run.chunk.origin == origin);
