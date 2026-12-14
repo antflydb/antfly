@@ -400,6 +400,28 @@ managed audits with valid and invalid export receipts and verified that both
 paths reported the same classified and unclassified artifacts.
 [QuePaxa managed backup recovery](e2e/antfly/test_backup_restore.py)
 
+On a dedicated encrypted APFS volume, stripped ReleaseFast CLI
+`e80145ea31fc` restored a plaintext QuePaxa source into protected
+directories from both portable formats. The fixture used three shards
+and 3,072 documents with 16 KiB of random input each. Both restores
+first reached a non-owner and succeeded after one admission retry.
+After removing each archive and its recovery material and restarting
+the voters, each trial verified 9,216 replica rows and 30 directory
+stores. The test checked markers and store identities before and after
+restart. One trial per format ran with other jobs active on the host.
+
+| Format | Archive bytes | Export | Restore including handoff | Cold restart | Sampled server RSS peak |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| AFE | 67,810,001 | 1.43 s | 346.11 s | 1.06 s | 3.81 GiB |
+| AFB | 67,804,150 | 6.61 s | 223.27 s | 1.07 s | 1.76 GiB |
+
+An earlier run sharing a volume with the Lite benchmark passed AFB
+but failed to confirm one AFE replica row within 30 seconds after
+restart. The original check did not distinguish a timeout from a value
+mismatch. The rerun used AFE first and retained the same assertion
+deadline. The cause of the earlier failure remains unresolved.
+[Cluster benchmark](../scripts/bench/cluster_portable_backup.py)
+
 Stripped macOS arm64 CLI `d931fb94bf77` inspected fresh and migrated
 encrypted standalone Lite databases with the scratch path set to a regular
 file. The inventory included documents and SQL rows. Tables with

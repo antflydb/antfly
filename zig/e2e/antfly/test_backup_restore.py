@@ -3571,22 +3571,33 @@ def _assert_group_local_rows(cluster, topology, documents):
                     f"{quote(physical_name, safe='')}/documents/{quote(key, safe='')}"
                 )
 
-                def row_matches():
+                # Report availability and content failures separately.
+                # Keep row payloads out of recovery logs.
+                observations = {}
+
+                def row_matches(url=url, expected=expected, observations=observations):
                     try:
                         response = session.get(
                             url, params={"read_consistency": "stale"}, timeout=5
                         )
-                        if response.status_code != 200:
-                            return False
-                        row = response.json()
-                    except (requests.RequestException, ValueError):
-                        return False
-                    return all(
-                        row.get(field) == value for field, value in expected.items()
-                    )
+                        if response.status_code == 200:
+                            row = response.json()
+                            if isinstance(row, dict) and all(
+                                row.get(field) == value
+                                for field, value in expected.items()
+                            ):
+                                return True
+                            reason = "content mismatch"
+                        else:
+                            reason = f"HTTP {response.status_code}"
+                    except (requests.RequestException, ValueError) as exc:
+                        reason = type(exc).__name__
+                    observations[reason] = observations.get(reason, 0) + 1
+                    return False
 
                 assert wait_until(row_matches, timeout_s=30, interval_s=0.25), (
-                    f"group {group} row {key!r} unavailable locally at {data_url}\n"
+                    f"group {group} row {key!r} unavailable locally at {data_url}, "
+                    f"observations={observations}\n"
                     f"{cluster.debug_logs()}"
                 )
 
