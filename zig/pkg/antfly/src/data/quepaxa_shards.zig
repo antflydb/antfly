@@ -22,6 +22,7 @@ const transport = @import("../raft/transport/mod.zig");
 const resolver = @import("../replication/peer_resolver.zig");
 const history = @import("quepaxa_history_archives.zig");
 const CatalogIdentity = @import("../metadata/api.zig").CatalogIdentity;
+const Checkpoint = @import("../quepaxa/checkpoint.zig").CheckpointedApply;
 
 const operation = @import("antfly_local_sources").api_operation;
 const VoterWalGeneration = @import("../quepaxa/voter_wal.zig").Generation;
@@ -691,18 +692,49 @@ pub const Host = struct {
     /// read-only history route opens.
     pub fn retireWithHistory(self: *Host, group: u64, root: []const u8, catalog: CatalogIdentity) void {
         const replica_mount = self.takeReplica(group) orelse return;
+        self.archivePredecessor(replica_mount, root, catalog, .mounted);
+    }
+
+    pub const DetachedPredecessor = struct {
+        replica: MountedReplica,
+        snapshot: ?Checkpoint.NativeSnapshotPin,
+    };
+
+    /// Keep the predecessor peer available during publication of an already
+    /// staged local successor. Its application route has drained at the seal.
+    pub fn detachStagedPredecessor(self: *Host, group: u64, root: []const u8) !?DetachedPredecessor {
+        const mounted = self.mountedReplica(group) orelse return null;
+        const snapshot = switch (mounted) {
+            inline else => |opened| capture: {
+                if (!try opened.hasStagedLocalSuccessor(root)) return null;
+                try opened.peer.mutex.lock(self.io);
+                defer opened.peer.mutex.unlock(self.io);
+                // The old projection is still at the seal. Materialize only
+                // from its immutable pin after the successor can write.
+                break :capture try opened.pinRetiredSnapshot();
+            },
+        };
+        return .{ .replica = self.takeReplica(group).?, .snapshot = snapshot };
+    }
+
+    pub fn archiveDetachedPredecessor(self: *Host, predecessor: *const DetachedPredecessor, root: []const u8, catalog: CatalogIdentity) void {
+        self.archivePredecessor(predecessor.replica, root, catalog, .{ .pinned = if (predecessor.snapshot) |*pin| pin else null });
+    }
+
+    fn archivePredecessor(self: *Host, replica_mount: MountedReplica, root: []const u8, catalog: CatalogIdentity, capture: history.SnapshotSource) void {
         switch (replica_mount) {
-            inline else => |opened| self.retireReplicaWithHistory(@TypeOf(opened.*), opened, group, root, catalog),
+            inline else => |opened| self.retireReplicaWithHistory(@TypeOf(opened.*), opened, opened.log.config.group, root, catalog, capture),
         }
     }
 
-    fn retireReplicaWithHistory(self: *Host, comptime R: type, opened: *R, group: u64, root: []const u8, catalog: CatalogIdentity) void {
+    fn retireReplicaWithHistory(self: *Host, comptime R: type, opened: *R, group: u64, root: []const u8, catalog: CatalogIdentity, capture: history.SnapshotSource) void {
         var name_buf: [48]u8 = undefined;
         const node = opened.log.config.node;
-        const name = history.Archive(R).publish(self.alloc, self.io, root, opened, catalog, &name_buf) catch |err| blk: {
+        const name = history.Archive(R).publish(self.alloc, self.io, root, opened, catalog, &name_buf, capture) catch |err| blk: {
             std.log.warn("QuePaxa history archive publication failed group_id={d} err={s}", .{ group, @errorName(err) });
             break :blk null;
         };
+        if (capture == .pinned) if (capture.pinned) |pin| pin.deinit();
         opened.deinit();
         if (name) |entry| self.mountHistoryFor(R, root, entry, node, catalog) catch |err| {
             std.log.warn("QuePaxa history archive mount failed group_id={d} err={s}", .{ group, @errorName(err) });

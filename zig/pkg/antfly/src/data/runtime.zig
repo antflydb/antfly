@@ -30296,10 +30296,30 @@ pub const DataServer = struct {
             }
             return err;
         };
+        const DeferredArchive = struct {
+            predecessor: local_host.Host.DetachedPredecessor,
+            detached_ns: i96,
+        };
+        var deferred_archives: std.AutoHashMapUnmanaged(u64, DeferredArchive) = .empty;
+        defer {
+            var archives = deferred_archives.valueIterator();
+            while (archives.next()) |archive| host.archiveDetachedPredecessor(&archive.predecessor, root, catalog);
+            deferred_archives.deinit(a);
+        }
         for (mounted) |id| {
             if (desired.get(id)) |intent| {
                 if (host.mountedPlacementVersion(id) == @as(?u64, intent.record.metadata_version)) {
                     if (retained.get(id)) |transition| host.retainMerge(id, transition);
+                    continue;
+                }
+                try deferred_archives.ensureUnusedCapacity(a, 1);
+                const detached_ns = std.Io.Clock.now(.awake, host.io).nanoseconds;
+                const detached = host.detachStagedPredecessor(id, root) catch |err| blk: {
+                    std.log.warn("QuePaxa predecessor snapshot pin deferred group_id={d} err={s}", .{ id, @errorName(err) });
+                    break :blk null;
+                };
+                if (detached) |predecessor| {
+                    deferred_archives.putAssumeCapacity(id, .{ .predecessor = predecessor, .detached_ns = detached_ns });
                     continue;
                 }
             } else if (host.mountedReplica(id)) |replica| {
@@ -30554,11 +30574,15 @@ pub const DataServer = struct {
             }
             try host.scheduleFollowing(opened);
             host.publish(id.*, opened, retained_merge);
+            if (deferred_archives.get(id.*)) |archive| {
+                const elapsed = std.Io.Clock.now(.awake, host.io).nanoseconds - archive.detached_ns;
+                std.log.info("QuePaxa successor reopened group_id={d} cutover_ms={d}", .{ id.*, @divTrunc(elapsed, std.time.ns_per_ms) });
+            }
             if (compaction_started) |started| {
                 const elapsed = std.Io.Clock.now(.awake, host.io).nanoseconds - started;
                 std.log.info("QuePaxa compaction reopened group_id={d} cutover_ms={d}", .{ id.*, @divTrunc(elapsed, std.time.ns_per_ms) });
             }
-            if (authority == .linearizable) if (successor) |active| {
+            if (authority == .linearizable and !deferred_archives.contains(id.*)) if (successor) |active| {
                 switch (opened) {
                     inline else => |replica| recoverLocalRetiredHistory(@TypeOf(replica.*), a, host, root, predecessor_path.?, remote, catalog, placement_authority.local_root, active) catch |err|
                         std.log.warn("QuePaxa cold predecessor archive failed group_id={d} err={s}", .{ id.*, @errorName(err) }),

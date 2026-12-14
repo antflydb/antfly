@@ -1208,6 +1208,16 @@ longest gap between acknowledged increments that overlapped relocation was
 activation arrived in 1.08–1.32 s. Both cold survivors recovered the exact
 counter totals from all 177 acknowledged increments across the three runs.
 
+With a durably staged local successor, the data process pins the sealed
+predecessor checkpoint, publishes the successor routes, and then archives the
+old history. In three alternating pairs on arm64 macOS with `-Dstrip=true`,
+the longest acknowledgment gaps were 1.37, 1.31, and 6.33 s with the
+previous data binary and 1.28, 1.39, and 0.43 s with archival after publication. Both
+binaries used the same metadata binary and all six cold quorums recovered
+every acknowledged increment. The updated binary logged 10–15 ms from
+detaching the staged predecessors to reopening their successor routes. These
+trials are a comparison between two QuePaxa builds.
+
 The shared scaling test also drains one node in a five-shard table with three
 voters per shard. In a local run with stripped binaries, the previous QuePaxa
 worker took 16.0 seconds from an observed drain request to safe termination.

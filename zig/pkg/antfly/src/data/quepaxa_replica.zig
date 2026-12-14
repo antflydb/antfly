@@ -623,6 +623,39 @@ pub fn Replica(comptime voters: usize) type {
             return successor_plan.ReadyReceipt.sign(checkpoint.cut, checkpoint.member, root);
         }
 
+        /// Reconciliation serializes this check with successor staging. Only
+        /// a quiesced predecessor with a durable local successor can stay
+        /// mounted as a peer while the next application route opens.
+        pub fn hasStagedLocalSuccessor(self: *const Self, admission_root: []const u8) !bool {
+            if (!self.application_quiesced) return false;
+            const io = self.genesis.io;
+            const dir = try std.Io.Dir.cwd().openDir(io, admission_root, .{});
+            defer dir.close(io);
+            var name: [96]u8 = undefined;
+            const marker = try successorAdmissionMarker(&name, self.log.config.group, self.log.config.epoch + 1);
+            dir.access(io, marker, .{}) catch |err| switch (err) {
+                error.FileNotFound => return false,
+                else => return err,
+            };
+            return true;
+        }
+
+        fn successorAdmissionMarker(buffer: []u8, group: u64, epoch: u64) ![]const u8 {
+            return std.fmt.bufPrint(buffer, "quepaxa-data-admitted-{d}-epoch-{d}", .{ group, epoch });
+        }
+
+        /// The peer mutex is held while capturing the sealed projection.
+        pub fn pinRetiredSnapshot(self: *Self) !?Checkpoint.NativeSnapshotPin {
+            const io = self.genesis.io;
+            const source = self.peer.voter_snapshot_dir orelse self.genesis.dir;
+            const name = if (self.log.compacted_snapshot != null) Peer.compaction_snapshot_name else Peer.archive_name;
+            if (source.access(io, name, .{})) |_| return null else |err| switch (err) {
+                error.FileNotFound => {},
+                else => return err,
+            }
+            return self.peer.pinSealedApplication(self.alloc, staged_snapshot_limit);
+        }
+
         /// Called with the host's reconciliation lock held. Repeated calls
         /// recover the same terminal slot after lost replies.
         pub fn sealSuccessor(self: *Self, plan: successor_plan.Plan, known_seal: ?successor_plan.ReadyCut, context: operation.RequestContext) !successor_plan.ReadyCut {
@@ -796,7 +829,7 @@ pub fn Replica(comptime voters: usize) type {
             const marker = if (successor == null)
                 try std.fmt.bufPrint(&marker_buf, "quepaxa-data-admitted-{d}", .{config.group})
             else
-                try std.fmt.bufPrint(&marker_buf, "quepaxa-data-admitted-{d}-epoch-{d}", .{ config.group, config.epoch });
+                try successorAdmissionMarker(&marker_buf, config.group, config.epoch);
             const admitted = if (admission_dir) |dir| blk: {
                 dir.access(io, marker, .{}) catch |err| switch (err) {
                     error.FileNotFound => break :blk false,
