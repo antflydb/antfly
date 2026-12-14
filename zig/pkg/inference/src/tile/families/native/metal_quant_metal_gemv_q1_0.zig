@@ -38,10 +38,10 @@ pub const source_0 = @import("../../native_program.zig").join(&.{ scalar_source,
 
 pub const source_1 =
     \\           ANTFLY_MSL_ABI_QUANT_EXPERT_SIMD_GROUPS(antfly_q4_0_linear_id_a4b_gate_up) "\n"
-    \\           "    antfly_q4_0_a4b_projection_impl<88u, 1408u, false>(input, weight, output, expert_ids, p, lane, sgitg, tg, groups);\n"
+    \\           "    q4_0_routed_expert_gemv_impl<128u, 8u, 88u, 1408u, 16u, false>(input, weight, output, expert_ids, p, lane, sgitg, tg, groups);\n"
     \\           "}\n"
     \\           ANTFLY_MSL_ABI_QUANT_EXPERT_SIMD_GROUPS(antfly_q4_0_linear_id_a4b_down) "\n"
-    \\           "    antfly_q4_0_a4b_projection_impl<22u, 2816u, true>(input, weight, output, expert_ids, p, lane, sgitg, tg, groups);\n"
+    \\           "    q4_0_routed_expert_gemv_impl<128u, 8u, 22u, 2816u, 16u, true>(input, weight, output, expert_ids, p, lane, sgitg, tg, groups);\n"
     \\           "}\n"
     \\
 ;
