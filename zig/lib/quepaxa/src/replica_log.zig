@@ -432,8 +432,7 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
 
             /// Run off the replica lock. Replay exactly the pinned prefix,
             /// even if the live WAL has since grown.
-            fn openPinned(pinned: VoterRewrite, a: std.mem.Allocator, destination: *Wal) !Self {
-                if (destination == pinned.wal) return error.ExistingReplicaLog;
+            fn openPinned(pinned: VoterRewrite, a: std.mem.Allocator) !Self {
                 if (pinned.lsn > pinned.wal.lastLsn()) return error.WrongPredecessorHistory;
                 var view = try recoverHistoryPrefix(a, pinned.wal, pinned.config, pinned.prior, pinned.lsn);
                 errdefer view.deinit();
@@ -452,7 +451,8 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
             }
 
             pub fn prepare(pinned: VoterRewrite, a: std.mem.Allocator, destination: *Wal, compaction: Compaction) !PreparedVoterRewrite {
-                var view = try pinned.openPinned(a, destination);
+                if (destination == pinned.wal) return error.ExistingReplicaLog;
+                var view = try pinned.openPinned(a);
                 defer view.deinit();
                 const cut = try view.writeCompactedVoter(a, destination, compaction);
                 return .{ .pinned = pinned, .log = try recoverCompactedVoter(a, destination, pinned.config, cut, compaction) };
@@ -461,10 +461,38 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
             /// A donor checkpoint supersedes the pinned history. The host
             /// must still require matchesSource under its publication lock.
             pub fn prepareCatchUp(pinned: VoterRewrite, a: std.mem.Allocator, destination: *Wal, donor: anytype, compaction: Compaction) !Self {
-                var view = try pinned.openPinned(a, destination);
+                if (destination == pinned.wal) return error.ExistingReplicaLog;
+                var view = try pinned.openPinned(a);
                 defer view.deinit();
                 try view.writeCaughtUpVoter(a, destination, donor, compaction);
                 return recoverCompactedVoter(a, destination, pinned.config, compaction.snapshot, compaction);
+            }
+
+            /// Export an initial configuration's committed commands in slot
+            /// order. The format contains a request ID and length per command.
+            /// It carries neither promises nor votes. An application backup
+            /// must separately authenticate the history, scope and exact cut.
+            pub fn writeCommittedCommands(pinned: VoterRewrite, a: std.mem.Allocator, writer: *std.Io.Writer, limit: u64) !u64 {
+                if (pinned.config.epoch != 1 or pinned.config.snapshot_base != null or pinned.prior != null)
+                    return error.UnsupportedBackupHistory;
+                var view = try pinned.openPinned(a);
+                defer view.deinit();
+                var written: u64 = 0;
+                var cursor: u64 = 0;
+                while (try view.next(a, cursor)) |entry| {
+                    defer entry.content.deinit(a);
+                    if (entry.disposition == .reconfigure) return error.UnsupportedBackupHistory;
+                    const command = entry.content.bytes();
+                    var header: [20]u8 = undefined;
+                    std.mem.writeInt(u128, header[0..16], entry.content.request, .big);
+                    std.mem.writeInt(u32, header[16..20], std.math.cast(u32, command.len) orelse return error.SnapshotTooLarge, .big);
+                    written = try std.math.add(u64, written, header.len + @as(u64, command.len));
+                    if (written > limit) return error.SnapshotTooLarge;
+                    try writer.writeAll(&header);
+                    try writer.writeAll(command);
+                    cursor = entry.slot.index;
+                }
+                return written;
             }
 
             /// Compare the entire WAL cut, including newly recorded votes

@@ -256,17 +256,22 @@ pub fn Group(comptime Peer: type) type {
             if (!std.meta.eql(actual, grant)) return error.AgentPlacementMismatch;
         }
 
-        pub fn pinBackup(self: *Self, grant: SourceGrant) !metadata_snapshot.Pinned {
+        pub fn pinBackup(self: *Self, grant: SourceGrant) !@import("agent_backup.zig").JobPin {
+            const backup = @import("agent_backup.zig");
             try checkDestination(self.peer.log.config, grant);
             const Capture = struct {
                 group: *Self,
                 expected: SourceGrant,
-                pin: ?metadata_snapshot.Pinned = null,
+                pin: ?backup.JobPin = null,
 
                 pub fn open(c: *@This(), index: u64) !void {
                     const actual = c.group.source_grant orelse return error.MissingAgentSource;
                     if (!std.meta.eql(actual, c.expected)) return error.AgentPlacementMismatch;
-                    c.pin = try metadata_snapshot.pinSnapshotLocked(c.group, index);
+                    const history = try c.group.peer.log.pinVoterRewrite(null);
+                    if (history.cut.index != index) return error.WrongApplicationHistory;
+                    const projection = try metadata_snapshot.pinSnapshotLocked(c.group, index);
+                    errdefer projection.deinit();
+                    c.pin = .{ .projection = projection, .history = try backup.HistoryPin.init(c.group.peer.alloc, history) };
                 }
             };
             var capture = Capture{ .group = self, .expected = grant };

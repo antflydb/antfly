@@ -188,6 +188,28 @@ fn exerciseRaftAgentAuthority(scenario: enum { worker_handoff, external_placemen
         try std.testing.expectEqual(cut.catalog.term, package.catalog_term);
         try std.testing.expectEqual(cut.jobs.index, package.jobs.index);
         try std.testing.expectEqual(cut.jobs.prefix, package.jobs.prefix);
+        const job_history = package.job_history orelse return error.MissingAgentBackupHistory;
+        try std.testing.expectEqual(worker.voter.peer.log.config.members, job_history.members);
+        {
+            // Reconstruct a private WAL without copying files from the old
+            // owner or carrying any of its uncommitted votes into the image.
+            const Wal = @import("../storage/wal_runtime.zig").WAL;
+            const Log = @TypeOf(worker.log);
+            const wal_path = try std.fmt.allocPrintSentinel(a, ".zig-cache/tmp/{s}/portable-job-history", .{tmp.sub_path}, 0);
+            var journal = try Wal.open(wal_path.ptr, .{ .backend = .lsm });
+            defer journal.close();
+            var config = worker.log.config;
+            config.node = 3;
+            var log = try Log.create(alloc, &journal, config);
+            defer log.deinit();
+            var commands = job_history.commands;
+            while (try agent_backup.Package.JobHistory.next(&commands)) |command| {
+                const digest = @import("quepaxa").commandDigest(command.request, command.bytes);
+                try log.catchUp(config.node, try log.slot(log.committed + 1), digest, command.request, command.bytes);
+            }
+            try std.testing.expectEqual(package.jobs.index, log.committed);
+            try std.testing.expectEqual(package.jobs.prefix, try log.prefixHash(log.committed));
+        }
         try std.testing.expectError(error.AgentPlacementMismatch, agent_backup.Package.open(encoded_backup, mismatched, backup_key, limit));
         encoded_backup[encoded_backup.len - 35] ^= 1;
         try std.testing.expectError(error.InvalidAgentBackup, agent_backup.Package.open(encoded_backup, grant, backup_key, limit));
