@@ -57,16 +57,19 @@ fn commandRows(ctx: *fixture.Context, headers: []const http.RequestHeader, state
         defer parsed.deinit();
         try std.testing.expectEqualStrings(code, parsed.value.code);
     } else {
-        try std.testing.expectEqual(@as(u16, 200), response.status);
         var parsed = try std.json.parseFromSlice(wire.SQLResponse, ctx.alloc, response.body, .{});
         defer parsed.deinit();
         const tag = commandTag(statement) orelse return error.UnexpectedPolicyCommand;
         if (std.mem.eql(u8, parsed.value.command_tag, "DDL PENDING")) {
+            try std.testing.expectEqual(@as(u16, 202), response.status);
             // Public async DDL acknowledges a durable intent, not activation.
             // The campaign waits for exact owner ACKs before any row probe.
             try std.testing.expect(parsed.value.mutation_outcome == .committed_pending);
             try std.testing.expect(std.mem.eql(u8, tag, "ALTER TABLE") or std.mem.eql(u8, tag, "CREATE POLICY") or std.mem.eql(u8, tag, "ALTER POLICY") or std.mem.eql(u8, tag, "DROP POLICY"));
-        } else try std.testing.expectEqualStrings(tag, parsed.value.command_tag);
+        } else {
+            try std.testing.expectEqual(@as(u16, 200), response.status);
+            try std.testing.expectEqualStrings(tag, parsed.value.command_tag);
+        }
         if (expected_rows) |rows| try expectResult(parsed.value, rows) else {
             try std.testing.expectEqual(@as(usize, 0), parsed.value.columns.len);
             try std.testing.expectEqual(@as(usize, 0), parsed.value.rows.len);
@@ -118,28 +121,22 @@ pub fn waitPublication(ctx: *fixture.Context, table_id: u64, phase: policies.Pub
     const deadline = platform.time.monotonicNs() +| 30 * std.time.ns_per_s;
     while (platform.time.monotonicNs() < deadline) {
         try ctx.checkDrivers();
-        const bytes = try source.systemCatalog(ctx.alloc, .{ .setting_admin = true, .row_policy_install_authority = true, .deadline_ns = deadline }, .{ .policy_publication_status = table_id });
+        // Disabled is committed metadata-first. Until every owner has
+        // acknowledged it the status read fails closed; once they have, the
+        // historical stamp no longer governs reads and the status is absent.
+        const bytes = source.systemCatalog(ctx.alloc, .{ .setting_admin = true, .row_policy_install_authority = true, .deadline_ns = deadline }, .{ .policy_publication_status = table_id }) catch |err| switch (err) {
+            error.RowPolicyCatalogChanged => if (phase == .disabled) {
+                try ctx.io.sleep(.fromMilliseconds(20), .awake);
+                continue;
+            } else return err,
+            else => return err,
+        };
         defer ctx.alloc.free(bytes);
         var parsed = try std.json.parseFromSlice(?policies.PublicationStamp, ctx.alloc, bytes, .{});
         defer parsed.deinit();
-        if (parsed.value) |publication| if (publication.phase == phase and publication.generation > after_generation) {
-            // Disabled is committed metadata-first. The final owner ACK is
-            // still required before an unprotected request can be served.
-            if (phase == .disabled) {
-                const snapshot_bytes = try source.systemCatalog(ctx.alloc, .{ .setting_admin = true, .row_policy_install_authority = true, .deadline_ns = deadline }, .snapshot);
-                defer ctx.alloc.free(snapshot_bytes);
-                var state = try std.json.parseFromSlice(local.system_catalog_domain.State, ctx.alloc, snapshot_bytes, .{});
-                defer state.deinit();
-                const ready = for (state.value.policy_publications) |value| {
-                    if (value.table_id == table_id) break value.disabled_acknowledged_owners.len == value.required_owners.len;
-                } else false;
-                if (!ready) {
-                    try ctx.io.sleep(.fromMilliseconds(20), .awake);
-                    continue;
-                }
-            }
-            return publication.generation;
-        };
+        if (phase == .disabled) {
+            if (parsed.value == null) return after_generation;
+        } else if (parsed.value) |publication| if (publication.phase == phase and publication.generation > after_generation) return publication.generation;
         try ctx.io.sleep(.fromMilliseconds(20), .awake);
     }
     return error.PolicyPublicationTimeout;

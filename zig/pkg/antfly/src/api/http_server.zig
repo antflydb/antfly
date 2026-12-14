@@ -4411,6 +4411,9 @@ pub const ApiHttpServer = struct {
     fk_publication_test_control: if (builtin.is_test) struct {
         paused: std.atomic.Value(bool) = .init(false),
         in_flight: std.atomic.Value(u32) = .init(0),
+        /// Holds admitted scopes in their current phase without pausing
+        /// the FK publication work that shares this supervisor.
+        scope_retirement_paused: std.atomic.Value(bool) = .init(false),
     } else struct {} = .{},
     fk_initial_create_cursor: std.atomic.Value(u64) = .init(0),
     restore_cutover_test_paused: if (builtin.is_test) std.atomic.Value(bool) else void = if (builtin.is_test) .init(false) else {},
@@ -7238,7 +7241,7 @@ pub const ApiHttpServer = struct {
         if (builtin.is_test) {
             _ = self.fk_publication_test_control.in_flight.fetchAdd(1, .acq_rel);
             defer _ = self.fk_publication_test_control.in_flight.fetchSub(1, .acq_rel);
-            if (self.fk_publication_test_control.paused.load(.acquire)) return;
+            if (self.fk_publication_test_control.paused.load(.acquire) or self.fk_publication_test_control.scope_retirement_paused.load(.acquire)) return;
         }
         const context: api_operation.RequestContext = .{ .deadline_ns = platform_time.monotonicNs() +| 20 * std.time.ns_per_s, .setting_admin = true, .schema_validation_authority = true, .fk_generation_publication_authority = true };
         const next = try @import("scope_retirement_coordinator.zig").step(self, self.scope_retirement_cursor.load(.monotonic), context);
@@ -13451,6 +13454,7 @@ pub const ApiHttpServer = struct {
         var arena_impl = std.heap.ArenaAllocator.init(alloc);
         defer arena_impl.deinit();
         const arena = arena_impl.allocator();
+        if (self.table_reads) |source| source.observeOpeningGroups(table_name, table.table_id, &local_statuses);
         const body = (try indexes_api.encodeSingleIndex(
             arena,
             &snapshot,
@@ -17953,6 +17957,10 @@ pub const ApiHttpServer = struct {
                 => {
                     const terminal_error = if (err == error.StorageKernelOwnerStaleDescriptor) error.StorageReadTemporarilyUnavailable else err;
                     const now_ns = clock.nowNs();
+                    if ((!retrying or terminal_error != last_readiness_error) and db_mod.types.write_stall_trace.enabled())
+                        std.log.info("antfly_stall_lookup phase=readiness_retry consistency={s} err={s} elapsed_ns={d}", .{
+                            @tagName(consistency), @errorName(err), now_ns -| start_ns,
+                        });
                     if (retryDeadlineExpired(retry_deadline_ns, now_ns)) return error.DeadlineExceeded;
                     const sleep_ns = boundedRetrySleepNs(retry_deadline_ns, now_ns, start_ns, retry_timeout_ns, retry_poll_ns) orelse return terminal_error;
                     if (sleep_ns == 0) return error.DeadlineExceeded;
@@ -19797,6 +19805,7 @@ pub const ApiHttpServer = struct {
         var dag_arena = std.heap.ArenaAllocator.init(alloc);
         defer dag_arena.deinit();
         var dag_queries: indexes_api.DagStatusQueries = .{ .arena = dag_arena.allocator() };
+        if (self.table_reads) |source| source.observeOpeningGroups(table_name, table.table_id, &local_statuses);
         const physical = (indexes_api.encodeIndexListWithDagStatus(
             alloc,
             snapshot,
@@ -19954,6 +19963,7 @@ pub const ApiHttpServer = struct {
         defer if (!alias_admission) {
             if (local_statuses) |*status| status.deinit(self.alloc);
         };
+        if (self.table_reads) |source| source.observeOpeningGroups(table_name, table.table_id, &local_statuses);
         const body = indexes_api.encodeSingleIndexLookupForTable(
             alloc,
             snapshot,
@@ -24970,6 +24980,17 @@ pub const ApiHttpServer = struct {
     }
 
     pub fn executeRestoreOwner(self: *ApiHttpServer, alloc: std.mem.Allocator, table_name: []const u8, group_id: u64, request: @import("restore_owner.zig").Request, context: api_operation.RequestContext) anyerror!@import("restore_owner.zig").Response {
+        return self.dispatchRestoreOwner(alloc, table_name, group_id, request, context, .recover);
+    }
+
+    /// The SQL producer already captured the destination, including whether
+    /// it is native. A missing replicated route is a readiness delay. The
+    /// producer has no authority to fetch the staging plan for recovery.
+    pub fn executeCapturedRestoreOwner(self: *ApiHttpServer, alloc: std.mem.Allocator, table_name: []const u8, group_id: u64, request: @import("restore_owner.zig").Request, context: api_operation.RequestContext) anyerror!@import("restore_owner.zig").Response {
+        return self.dispatchRestoreOwner(alloc, table_name, group_id, request, context, .captured);
+    }
+
+    fn dispatchRestoreOwner(self: *ApiHttpServer, alloc: std.mem.Allocator, table_name: []const u8, group_id: u64, request: @import("restore_owner.zig").Request, context: api_operation.RequestContext, routing: enum { captured, recover }) anyerror!@import("restore_owner.zig").Response {
         try context.ensureActive();
         // Standalone has no replicated placement catalog. The local owner
         // receiver independently verifies the durable plan and exact scope.
@@ -24991,6 +25012,7 @@ pub const ApiHttpServer = struct {
         // No route means no owner request was sent. Preserve that readiness
         // classification instead of conflating it with an unknown owner write.
         var route = (try table_router.resolveGroupRoute(alloc, self.catalogSource(), router, group_id, .prefer_leader)) orelse {
+            if (routing == .captured) return error.GroupLeaderUnavailable;
             // Cold recovery may not retain the process-local routing hint.
             // Decode the existing immutable plan once, without invoking its
             // query producer or changing the captured target identity.
@@ -25009,7 +25031,7 @@ pub const ApiHttpServer = struct {
                     if (!std.mem.eql(u8, &bootstrap.scope.digest(), &request.scope.digest())) return error.RestoreStagingScopeChanged;
                     var captured = request;
                     captured.native_execution = native;
-                    return self.executeRestoreOwner(alloc, table_name, group_id, captured, context);
+                    return self.executeCapturedRestoreOwner(alloc, table_name, group_id, captured, context);
                 }
             }
             return error.GroupLeaderUnavailable;
@@ -68369,6 +68391,45 @@ test "SQL pgwire native schema rewrite pre-submission failure retires its prepar
     try metadata_store.applyStandaloneCommand(group, .{ .upsert_restore_job = .{ .key = canceled_key, .value = "{\"job_id\":11,\"phase\":\"cancelled\",\"staging_attempt_id\":1,\"staging_resolution\":\"canceled\"}" } });
     try std.testing.expect(try completion_mod.settled(&restarted, a, published_receipt, .{}));
     try std.testing.expect(try completion_mod.acknowledge(&restarted, a, published_receipt, .{}));
+}
+
+test "SQL scope retirement population waits for placement without reading the recovery plan" {
+    const a = std.testing.allocator;
+    const MissingRoute = struct {
+        fn node(_: *anyopaque) u64 {
+            return 1;
+        }
+        fn resolve(_: *anyopaque, _: std.mem.Allocator, _: []const u64, _: table_router.RoutePolicy, _: table_router.RouteBudget) !?[]table_router.GroupRoute {
+            return null;
+        }
+        fn plan(raw: *anyopaque, _: std.mem.Allocator, _: [16]u8, _: api_operation.RequestContext) !?[]u8 {
+            const reads: *usize = @ptrCast(@alignCast(raw));
+            reads.* += 1;
+            return null;
+        }
+    };
+    var reads: usize = 0;
+    var server = ApiHttpServer.init(a, .{
+        .session_router = .{ .ptr = &reads, .vtable = &.{
+            .local_node_id = MissingRoute.node,
+            .local_status = undefined,
+            .node_base_uri = undefined,
+            .resolve_group_routes = MissingRoute.resolve,
+        } },
+    }, .{ .ptr = &reads, .vtable = &.{ .status = undefined, .get_restore_staging = MissingRoute.plan } }, null, null);
+    defer server.deinit();
+    const request: @import("restore_owner.zig").Request = .{ .action = .status, .scope = .{
+        .plan_id = @splat(1),
+        .plan_digest = @splat(2),
+        .source_artifact_digest = @splat(3),
+        .source_namespace = .{ .table_id = 1, .shard_id = 2, .range_id = 3 },
+        .target_namespace = .{ .table_id = 4, .shard_id = 5, .range_id = 6 },
+        .target_schema_digest = @splat(4),
+    } };
+    try std.testing.expectError(error.GroupLeaderUnavailable, server.executeCapturedRestoreOwner(a, "rows", 5, request, .{}));
+    try std.testing.expectEqual(@as(usize, 0), reads);
+    try std.testing.expectError(error.RestoreStagingScopeChanged, server.executeRestoreOwner(a, "rows", 5, request, .{}));
+    try std.testing.expectEqual(@as(usize, 1), reads);
 }
 
 test "SQL scope retirement population forwarding preserves administrative read authority" {

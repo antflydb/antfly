@@ -1093,6 +1093,7 @@ pub const ManifestJournal = struct {
         handoff.deinit();
         handoff_held = false;
         backend.write_stats.manifest_bytes += 2 * manifest_set.header_len;
+        backend.publishManifestHint();
         backend.manifest_checkpoint_build_in_flight = true;
         defer backend.manifest_checkpoint_build_in_flight = false;
         backend.manifest_checkpoint_build_id = id;
@@ -1196,6 +1197,7 @@ pub const ManifestJournal = struct {
         backend.write_stats.manifest_checkpoints += 1;
         backend.write_stats.manifest_writes += 1;
         backend.write_stats.manifest_bytes += checkpoint_bytes + descriptor.encode().len;
+        backend.publishManifestHint();
         return true;
     }
 

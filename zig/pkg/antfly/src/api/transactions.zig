@@ -16884,6 +16884,7 @@ test "SQL generation intents frozen births survive key reuse cold reopen and sav
         defer registry.deinit(a);
         const begun = try registry.beginForPrincipal(a, .{ .sql = .{ .database = "app", .namespace = "public", .isolation = .repeatable_read, .mode = .read_write } }, 1, "alice");
         transaction = begun.txn_id;
+        const guard = try registry.mutation(a, transaction, begun.version.owner);
         const entry = try Helper.entry(a, transaction);
         defer a.free(entry.preparation);
         try registry.stageSqlGeneration(a, transaction, "alice", entry);
@@ -16892,7 +16893,7 @@ test "SQL generation intents frozen births survive key reuse cold reopen and sav
                 \\{"read_set":[],"tables":{"rows":{"inserts":{"a":{"n":1}}}}}
             , &.{.{ .key = "a", .document = "{\"n\":99}" }});
             defer forged.deinit(a);
-            try std.testing.expectError(error.InvalidTransactionSessionRecord, registry.stageSql(a, transaction, &forged));
+            try std.testing.expectError(error.InvalidTransactionSessionRecord, registry.stageSql(a, guard, &forged));
             var journal = @import("sql/session/command_mutations.zig").Journal.init(a);
             defer journal.deinit();
             try std.testing.expectError(error.InvalidTransactionSessionRecord, journal.append(&forged));
@@ -16900,33 +16901,33 @@ test "SQL generation intents frozen births survive key reuse cold reopen and sav
                 \\{"read_set":[],"tables":{"rows":{"deletes":["a"]}}}
             , &.{.{ .key = "a", .document = "{\"n\":1}" }});
             defer missing.deinit(a);
-            try std.testing.expectError(error.InvalidTransactionSessionRecord, registry.stageSql(a, transaction, &missing));
+            try std.testing.expectError(error.InvalidTransactionSessionRecord, registry.stageSql(a, guard, &missing));
         }
         var first = try Helper.statement(a, entry,
             \\{"read_set":[],"tables":{"rows":{"inserts":{"z":{"n":0},"a":{"n":1}}}}}
         , &.{ .{ .key = "z", .document = "{\"n\":0}" }, .{ .key = "a", .document = "{\"n\":1}" } });
         defer first.deinit(a);
-        _ = (try registry.stageSql(a, transaction, &first)).?;
-        _ = (try registry.createNamedSavepoint(a, transaction, "before_reinsert")).?;
+        _ = (try registry.stageSql(a, guard, &first)).?;
+        _ = (try registry.createNamedSavepoint(a, guard, "before_reinsert")).?;
         var retirement = try Helper.statement(a, entry,
             \\{"read_set":[],"tables":{"rows":{"deletes":["a"]}}}
         , &.{});
         defer retirement.deinit(a);
-        _ = (try registry.stageSql(a, transaction, &retirement)).?;
+        _ = (try registry.stageSql(a, guard, &retirement)).?;
         var second = try Helper.statement(a, entry,
             \\{"read_set":[],"tables":{"rows":{"inserts":{"a":{"n":2}}}}}
         , &.{.{ .key = "a", .document = "{\"n\":2}" }});
         defer second.deinit(a);
         // A generation born in the parent cannot FREEZE in this child.
-        try std.testing.expectError(error.SqlCopyFreezeGenerationRequired, registry.stageSql(a, transaction, &second));
-        _ = (try registry.releaseNamedSavepoint(a, transaction, "before_reinsert")).?;
-        _ = (try registry.stageSql(a, transaction, &second)).?;
-        _ = (try registry.createNamedSavepoint(a, transaction, "keep_two")).?;
+        try std.testing.expectError(error.SqlCopyFreezeGenerationRequired, registry.stageSql(a, guard, &second));
+        _ = (try registry.releaseNamedSavepoint(a, guard, "before_reinsert")).?;
+        _ = (try registry.stageSql(a, guard, &second)).?;
+        _ = (try registry.createNamedSavepoint(a, guard, "keep_two")).?;
         var ordinary = try Helper.statement(a, entry,
             \\{"read_set":[],"tables":{"rows":{"inserts":{"a":{"n":3}}}}}
         , &.{});
         defer ordinary.deinit(a);
-        _ = (try registry.stageSql(a, transaction, &ordinary)).?;
+        _ = (try registry.stageSql(a, guard, &ordinary)).?;
         // Public encoding/decoding can neither disclose nor mint private births.
         const public = try encodeCommitRequest(a, second);
         defer a.free(public);
@@ -16958,6 +16959,7 @@ test "SQL generation intents frozen births survive key reuse cold reopen and sav
         defer registry.deinit(a);
         var cold = (try store.loadInto(a, transaction)).?;
         defer cold.deinit(a);
+        const guard = try registry.mutation(a, transaction, cold.owner_node_id);
         try std.testing.expectEqual(@as(usize, 3), cold.staged.?.frozen_births.rows);
         const historical = cold.staged.?.frozen_births.groups.items[0].rows.items;
         try std.testing.expect(!historical[0].superseded);
@@ -17399,7 +17401,7 @@ test "SQL generation intents frozen births survive key reuse cold reopen and sav
         altered = sealed;
         altered.frozen_population.?.schema_json = "{}";
         try std.testing.expectError(error.InvalidCatalogMutation, pending.requireTargets(a, &.{altered}));
-        _ = (try registry.rollbackToNamedSavepoint(a, transaction, "keep_two")).?;
+        _ = (try registry.rollbackToNamedSavepoint(a, guard, "keep_two")).?;
         var rolled_back = try registry.cloneSqlStaged(a, transaction);
         defer rolled_back.deinit(a);
         try std.testing.expectEqual(@as(usize, 3), rolled_back.frozen_births.rows);
@@ -17410,7 +17412,7 @@ test "SQL generation intents frozen births survive key reuse cold reopen and sav
         try std.testing.expectEqualStrings("{\"n\":2}", row_a);
         var ordinary = try parseCommitRequest(a, "{\"read_set\":[],\"tables\":{\"ordinary\":{\"inserts\":{\"b\":{\"n\":4}}}}}");
         defer ordinary.deinit(a);
-        _ = (try registry.stageSql(a, transaction, &ordinary)).?;
+        _ = (try registry.stageSql(a, guard, &ordinary)).?;
         var wrong_scope = entry.birth;
         wrong_scope.backend.fence += 1;
         try std.testing.expectError(error.CatalogGenerationChanged, registry.cloneScopedSqlCommitRequest(a, transaction, .write, &wrong_scope));
