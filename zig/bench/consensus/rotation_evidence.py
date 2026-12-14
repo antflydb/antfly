@@ -12,14 +12,25 @@ SCRIPTS = Path(__file__).resolve().parents[3] / "scripts"
 UTC_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
 
 
-def audit_rotation(cli, root, incarnation, group, previous, current, live, retained):
+def audit_rotation(
+    cli,
+    root,
+    incarnation,
+    group,
+    previous,
+    current,
+    live,
+    retained,
+    *,
+    evidence_name="rotation-evidence",
+):
     """Pin original keys and all physical copies before restarting any voter."""
-    directory = root / "rotation-evidence"
+    directory = root / evidence_name
     directory.mkdir()
     profiles = {}
     copies = []
     roster = []
-    dependencies = {}
+    retained_keys = {}
     refs = {}
 
     def key_id(path):
@@ -62,7 +73,7 @@ def audit_rotation(cli, root, incarnation, group, previous, current, live, retai
             )
         )
     for path, owner, ring in retained:
-        dependencies[include(path, owner, ring)] = key_id(ring)
+        retained_keys[include(path, owner, ring)] = key_id(ring)
 
     inventory = directory / "inventory.json"
     inventory.write_text(json.dumps(dict(version=1, copies=copies)))
@@ -86,10 +97,19 @@ def audit_rotation(cli, root, incarnation, group, previous, current, live, retai
     audit = subprocess.run(command, capture_output=True, timeout=60)
     report = directory / "audit.json"
     report.write_bytes(audit.stdout)
-    if audit.returncode != 1:
+    retiring = set(targets)
+    dependencies = {ref: key for ref, key in retained_keys.items() if key in retiring}
+    expected_exit = int(bool(dependencies))
+    if audit.returncode != expected_exit:
         if not audit.stdout:
             raise AssertionError(audit.stderr)
         raise AssertionError(json.loads(audit.stdout)["directory_envelope_coverage"])
+    audited = json.loads(audit.stdout)
+    assert {
+        row["ref"]: row["wrapping_key_id"]
+        for row in audited["copies"]
+        if row["ref"] in retained_keys
+    } == retained_keys
     digest = hashlib.sha256(inventory.read_bytes()).hexdigest()
     scope = dict(
         id="data",
@@ -136,10 +156,13 @@ def audit_rotation(cli, root, incarnation, group, previous, current, live, retai
                     version=4,
                     scopes=[scope],
                     fleet_retiring_keys=targets,
-                    not_before=json.loads(audit.stdout)["started_at"],
+                    not_before=audited["started_at"],
                     valid_until=(now + timedelta(minutes=5)).strftime(UTC_FORMAT),
                     voter_recovery=dict(
                         roster=roster,
+                        retained_directories={"data": sorted(retained_keys)}
+                        if retained_keys
+                        else {},
                         path=recovery.name,
                         sha256=hashlib.sha256(recovery.read_bytes()).hexdigest(),
                     ),
@@ -151,13 +174,14 @@ def audit_rotation(cli, root, incarnation, group, previous, current, live, retai
             capture_output=True,
             timeout=30,
         )
-        assert result.returncode == 1, (result.stdout, result.stderr)
+        assert result.returncode == expected_exit, (result.stdout, result.stderr)
         fleet = json.loads(result.stdout)["fleet"]
         verified = fleet["voter_recovery"]
         assert verified["status"] == "verified" and verified["voter_count"] == len(
             roster
         )
         assert verified["store_count"] == len(refs)
+        assert verified["retained_directory_count"] == len(retained_keys)
         assert {row["key"] for row in fleet["keys"]} == set(targets)
         for row in fleet["keys"]:
             expected = sorted(
@@ -168,7 +192,8 @@ def audit_rotation(cli, root, incarnation, group, previous, current, live, retai
                 "retirement_dependency" if expected else "verified_clear"
             ), row
         print(
-            f"Verified {len(refs)} live stores and reconciled {len(dependencies)} retained dependencies across {len(roots)} data roots.",
+            f"Verified {len(refs)} live stores and {len(retained_keys)} retained copies "
+            f"across {len(roots)} data roots. Found {len(dependencies)} retirement dependencies.",
             flush=True,
         )
 

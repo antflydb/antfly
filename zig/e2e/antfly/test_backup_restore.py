@@ -5644,6 +5644,7 @@ def _check_voter_retirement(
         "fleet_retiring_keys": ["table-original", "inspection"],
         "voter_recovery": {
             "roster": roster,
+            "retained_directories": {"tables": ["retained-primary"]},
             "path": recovery.name,
             "sha256": hashlib.sha256(recovery.read_bytes()).hexdigest(),
         },
@@ -5666,6 +5667,7 @@ def _check_voter_retirement(
         fleet = json.loads(result.stdout)["fleet"]
         assert fleet["voter_recovery"]["status"] == "verified", fleet
         assert fleet["voter_recovery"]["store_count"] == 6
+        assert fleet["voter_recovery"]["retained_directory_count"] == 1
         decisions = {item["key"]: item for item in fleet["keys"]}
         assert decisions["inspection"]["dependencies"] == []
         assert [

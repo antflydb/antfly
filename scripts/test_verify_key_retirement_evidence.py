@@ -1439,7 +1439,14 @@ def voter_plan(inventories, tmp_path):
     for row in receipts:
         row["inventory_sha256"] = scope["inventory_sha256"]
     path = tmp_path / "recovery.json"
-    plan.update(version=4, voter_recovery=dict(path=path.name, roster=roster))
+    plan.update(
+        version=4,
+        voter_recovery=dict(
+            path=path.name,
+            roster=roster,
+            retained_directories={"local": ["generation"]},
+        ),
+    )
 
     def publish():
         path.write_text(json.dumps(dict(version=1, voters=receipts)))
@@ -1457,6 +1464,7 @@ def test_voter_recovery_and_retained_dependency(voter_plan, capsys):
         status="verified",
         voter_count=3,
         store_count=3,
+        retained_directory_count=1,
         sha256=plan["voter_recovery"]["sha256"],
     )
     reports["local"]["copies"][0].update(wrapping_key_id="old", status="requires_key")
@@ -1505,6 +1513,115 @@ def test_incomplete_voter_evidence(voter_plan, change):
         == result["fleet"]["voter_recovery"]["status"]
         == evidence.UNVERIFIED
     )
+
+
+def test_voter_missing_from_both_plan_and_cold_receipts(voter_plan):
+    plan, reports, receipts, _, publish, now = voter_plan
+    plan["voter_recovery"]["roster"].pop()
+    receipts.pop()
+    reports["local"]["copies"][0].update(wrapping_key_id="old", status="requires_key")
+    reports["local"]["status"] = evidence.DEPENDENCY
+    result = evidence.reconcile(publish(), lambda: now)
+    assert result["status"] == evidence.UNVERIFIED
+    assert result["fleet"]["voter_recovery"]["status"] == evidence.UNVERIFIED
+    assert all(row["status"] == evidence.UNVERIFIED for row in result["fleet"]["keys"])
+    assert any(
+        dep["ref"] == "generation"
+        for key in result["fleet"]["keys"]
+        for dep in key["dependencies"]
+    )
+
+
+@pytest.mark.parametrize(
+    "invalid",
+    [
+        None,
+        {},
+        ["generation"],
+        {"local": []},
+        {"local": ["generation", "generation"]},
+        {"local": ["generation", "live-1"]},
+        {"local": ["generation", "unknown"]},
+        {"local": ["generation"], "unknown": ["retained"]},
+        {"ebs": ["generation"]},
+    ],
+)
+def test_inexact_retained_directory_classification_blocks_retirement(
+    voter_plan, invalid
+):
+    plan, _, _, _, publish, now = voter_plan
+    plan["voter_recovery"]["retained_directories"] = invalid
+    outcome = evidence.reconcile(publish(), lambda: now)
+    assert outcome["status"] == evidence.UNVERIFIED
+    assert outcome["fleet"]["voter_recovery"]["status"] == evidence.UNVERIFIED
+
+
+def test_all_live_inventory_needs_no_retained_exceptions(voter_plan):
+    plan, reports, receipts, path, publish, now = voter_plan
+    scope = next(s for s in plan["scopes"] if s["id"] == "local")
+    inventory = path.parent / scope["inventory"]
+    docs = json.loads(inventory.read_bytes())
+    docs["copies"].pop(0)
+    inventory.write_text(json.dumps(docs))
+    reports["local"]["copies"].pop(0)
+    digest = hashlib.sha256(inventory.read_bytes()).hexdigest()
+    scope["inventory_sha256"] = reports["local"]["inventory_sha256"] = digest
+    for row in receipts:
+        row["inventory_sha256"] = digest
+    del plan["voter_recovery"]["retained_directories"]
+    result = evidence.reconcile(publish(), lambda: now)
+    assert result["status"] == evidence.CLEAR
+    assert result["fleet"]["voter_recovery"]["retained_directory_count"] == 0
+
+
+def test_retained_only_scope_requires_its_own_inventory_accounting(voter_plan):
+    plan, reports, _, path, publish, now = voter_plan
+    scope = deepcopy(next(s for s in plan["scopes"] if s["id"] == "local"))
+    scope.update(
+        id="offline", report="offline.json", inventory="offline.inventory.json"
+    )
+    scope["scope"]["directory_envelope_roots"] = [str(path.parent / "offline")]
+    inventory = path.parent / scope["inventory"]
+    item = dict(
+        ref="live-1",
+        format="directory_key",
+        path="offline/directory.key",
+        sha256="aa" * 32,
+        owner="node-offline",
+    )
+    inventory.write_text(json.dumps(dict(version=1, copies=[item])))
+    scope["inventory_sha256"] = hashlib.sha256(inventory.read_bytes()).hexdigest()
+    plan["scopes"].append(scope)
+    report = deepcopy(reports["local"])
+    reports["offline"] = report
+    report.update(
+        inventory_sha256=scope["inventory_sha256"],
+        copies=[
+            dict(
+                ref=item["ref"],
+                format=item["format"],
+                expected_sha256=item["sha256"],
+                object_id="ab" * 16,
+                wrapping_key_id="new",
+                status="verified_other_key",
+            )
+        ],
+        directory_envelope_coverage=[
+            dict(path=str(path.parent / "offline"), status="verified", envelope_count=1)
+        ],
+    )
+    # Reusing the same reference in the live scope cannot account for a
+    # different physical copy in a scope with no planned voters.
+    assert evidence.reconcile(publish(), lambda: now)["status"] == evidence.UNVERIFIED
+    plan["voter_recovery"]["retained_directories"]["offline"] = ["live-1"]
+    result = evidence.reconcile(publish(), lambda: now)
+    assert result["status"] == evidence.CLEAR
+    assert result["fleet"]["voter_recovery"]["retained_directory_count"] == 2
+    report["directory_envelope_coverage"][0]["envelope_count"] = 2
+    assert evidence.reconcile(publish(), lambda: now)["status"] == evidence.UNVERIFIED
+    report["directory_envelope_coverage"][0]["status"] = "unverified"
+    result = evidence.reconcile(publish(), lambda: now)
+    assert result["fleet"]["voter_recovery"]["status"] == evidence.UNVERIFIED
 
 
 def test_voter_store_cannot_be_reused(voter_plan):
@@ -2296,6 +2413,25 @@ def backup_plan(voter_plan, tmp_path):
         return write()
 
     return plan, reports, voters, report, path, publish, now
+
+
+def test_complete_backup_receipts_cannot_cover_missing_voter_store(backup_plan):
+    plan, _, voters, _, _, publish, now = backup_plan
+    roster = plan["voter_recovery"]["roster"]
+    roster[0]["stores"].update(roster.pop()["stores"])
+    voters[0]["stores"].update(voters.pop()["stores"])
+    assert evidence.reconcile(publish(), lambda: now)["status"] == evidence.CLEAR
+    # Both the roster and receipt retain the voter, but omit its other store.
+    del roster[0]["stores"]["live-3"]
+    del voters[0]["stores"]["live-3"]
+    result = evidence.reconcile(publish(), lambda: now)
+    assert result["status"] == evidence.UNVERIFIED
+    assert result["fleet"]["voter_recovery"]["status"] == evidence.UNVERIFIED
+    assert result["fleet"]["backup_recovery"]["status"] == "verified"
+    plan["voter_recovery"]["retained_directories"]["local"].append("live-3")
+    result = evidence.reconcile(publish(), lambda: now)
+    assert result["status"] == evidence.CLEAR
+    assert result["fleet"]["voter_recovery"]["retained_directory_count"] == 2
 
 
 def test_backup_recovery_binds_every_copy_without_clearing_retained_keys(

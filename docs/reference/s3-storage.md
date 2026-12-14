@@ -543,6 +543,7 @@ The following fragment shows one voter in a cluster.
   "voter_recovery": {
     "path": "operator-recovery.json",
     "sha256": "<SHA-256 of the exact operator report bytes>",
+    "retained_directories": {"data-local": ["archived-wal-4", "offline-primary-7"]},
     "roster": [
       {
         "cluster": "tenant-a-incarnation-9",
@@ -558,8 +559,23 @@ The following fragment shows one voter in a cluster.
 
 The keys in `stores` are local inventory references. Each must identify
 a live `directory_key` under a verified `directory_envelope_roots` path.
-The values are expected replacement wrapping key IDs. Retain other
-generations in the same inventory or a separate scope.
+The values are expected replacement wrapping key IDs.
+
+For versions 4 and 5, account for every surviving `directory_key` in
+every local inventory exactly once. Include live stores in the roster.
+Classify every other envelope in the trusted plan's `retained_directories`
+map, keyed by local scope ID. Each value is a nonempty list of inventory
+references for historical copies such as archived journals, offline disks
+and retained generations. Include scopes containing only retained copies.
+Omit the map when every directory envelope is live. A retained copy still
+counts toward key dependencies and must stay listed after rewrap until
+its destruction is independently confirmed.
+
+The verifier rejects missing, duplicate, unknown or overlapping classifications.
+It checks root coverage even in scopes without live voters. A successful
+`fleet.voter_recovery` reports the number of recovered live stores in
+`store_count` and the number of retained envelopes in
+`retained_directory_count`. Check each key's dependency list separately.
 
 After the local audit, the operator must cold-start each affected voter
 with the replacement keys, check a direct local read, and verify quorum
@@ -579,8 +595,9 @@ report path is relative to the plan. Inspect `fleet.voter_recovery` for
 the recovery verdict. Missing voters, duplicate store identities or
 mismatched keys make the result unverified. A retained dependency still
 blocks retirement after every voter recovers. The verifier relies on
-the operator for actual recovery and the plan owner for roster completeness.
-It cannot independently discover voters omitted from both inputs.
+the operator for actual recovery and the plan owner for correct classification.
+It cannot discover an entire storage location omitted from the trusted
+scope plan and all inventories.
 
 Use **version 5** when retiring keys for a fleet with live directory
 stores and retained local backups or S3 archives. Keep all version 4

@@ -24,7 +24,9 @@ For local inventories with destroyed copies, include destruction_records and
 destruction_records_sha256 on the version 3 scope. Preserve each receipt at
 the location specified in the independently pinned destruction registry.
 Version 4 also reconciles cold recovery of the planned live directory stores
-against an independently pinned operator report. Version 5 further requires
+against an independently pinned operator report. List every other retained
+directory_key under voter_recovery.retained_directories by scope ID.
+Version 5 further requires
 restore, cold reopen and read evidence for retained local backup payloads
 and every audited S3 object version. Use stable, unique key identifiers
 across the fleet for versions 2 through 5.
@@ -299,9 +301,16 @@ def read_plan(raw, base):
         if name not in plan:
             continue
         recovery = plan[name]
+        fields = {"path", "sha256", extra}
+        if (
+            name == "voter_recovery"
+            and isinstance(recovery, dict)
+            and "retained_directories" in recovery
+        ):
+            fields.add("retained_directories")
         if (
             not isinstance(recovery, dict)
-            or recovery.keys() != {"path", "sha256", extra}
+            or recovery.keys() != fields
             or not isinstance(recovery["path"], str)
             or not recovery["path"].strip()
             or not isinstance(recovery["sha256"], str)
@@ -1341,7 +1350,27 @@ def match_voter_recovery(recovery, raw, reports, targets, now):
     if planned.keys() != observed.keys():
         raise ValueError("voter recovery roster differs from plan")
 
-    indexes, store_ids = {}, set()
+    # Account for every directory envelope in the independent inventories.
+    # The operator's observations cannot declare an omitted store historical.
+    # Retained copies stay in the fleet-wide key dependency calculation.
+    retained = recovery.get("retained_directories", {})
+    if not isinstance(retained, dict):
+        raise ValueError("invalid retained directory classification")
+    remaining, indexes = {}, {}
+    for scope, (entry, report, scan) in reports.items():
+        if entry["audit"] != LOCAL:
+            continue
+        remaining[scope] = set(scan.directory_paths)
+        indexes[scope] = audited_directory_stores(entry, report, scan)
+    retained_count = 0
+    for scope, refs in retained.items():
+        selected = string_set(refs)
+        if scope not in remaining or not selected or not selected <= remaining[scope]:
+            raise ValueError("unexpected retained directory scope or reference")
+        remaining[scope] -= selected
+        retained_count += len(selected)
+
+    store_ids = set()
     for identity, member in planned.items():
         row = observed[identity]
         scope = member["scope_id"]
@@ -1362,12 +1391,11 @@ def match_voter_recovery(recovery, raw, reports, targets, now):
             or row["stores"].keys() != member["stores"].keys()
         ):
             raise ValueError("incomplete or stale voter recovery")
-        if scope not in indexes:
-            indexes[scope] = audited_directory_stores(entry, report, scan)
         for ref, key in member["stores"].items():
             copy = indexes[scope].get(ref)
             if (
                 copy is None
+                or ref not in remaining[scope]
                 or copy["object_id"] in store_ids
                 or key != copy["wrapping_key_id"]
                 or key in targets
@@ -1379,10 +1407,16 @@ def match_voter_recovery(recovery, raw, reports, targets, now):
                 }
             ):
                 raise ValueError("missing, reused or mismatched voter store")
+            remaining[scope].remove(ref)
             store_ids.add(copy["object_id"])
+    if any(remaining.values()):
+        raise ValueError(
+            "directory envelope missing from voter roster or retained directories"
+        )
     return {
         "status": "verified",
         "voter_count": len(planned),
+        "retained_directory_count": retained_count,
         "store_count": len(store_ids),
     }
 
@@ -1660,6 +1694,14 @@ def reconcile(plan_path, clock):
             recovery_sources.append(source)
             evidence = source[0].read_bytes()
             if name == "voter_recovery":
+                if any(
+                    entry["audit"] == LOCAL
+                    and results[entry["id"]]["status"] == UNVERIFIED
+                    for entry in entries
+                ):
+                    raise ValueError(
+                        "missing or inconsistent local audit for voter recovery"
+                    )
                 outcome = match_voter_recovery(
                     recovery, evidence, reports, targets, clock()
                 )
