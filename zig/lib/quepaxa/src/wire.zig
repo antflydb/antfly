@@ -166,6 +166,9 @@ pub fn Protocol(comptime voters: usize) type {
             predecessor: ?u256 = null,
         };
         const Kind = enum(u8) { record = 1, vote, learn, fetch, content, lookup, learned, ack, missing, undecided, read_probe, read_bound, candidate, prefix_needed, handoff_info, history_bound, history_lookup, history_entry, decoder_probe, decoder_version, successor_plan_probe, lookup_range, learned_range, candidate_range, handoff_snapshot, handoff_image, handoff_snapshot_unavailable, handoff_snapshot_chunk, handoff_snapshot_piece, history_range, history_entries, compacted_history_lookup, compacted_history_entry, voter_history_lookup, voter_snapshot_info, voter_snapshot_chunk, voter_snapshot_required, maintenance_probe, voter_history_range, voter_history_entries };
+        /// Handoff info is independent of the requested slot. This request
+        /// index opts into a reply that can report the compaction boundary.
+        pub const handoff_compaction_probe_index = 2;
         pub const CompactedIdentity = union(enum(u8)) {
             unrecorded = 0,
             absent = 1,
@@ -266,7 +269,7 @@ pub fn Protocol(comptime voters: usize) type {
             candidate,
             prefix_needed: u64,
             handoff_info,
-            history_bound: struct { index: u64, hash: [32]u8, application: u64, incarnation: ?[32]u8 = null, snapshot_base: ?qp.membership.Anchor = null },
+            history_bound: struct { index: u64, hash: [32]u8, application: u64, incarnation: ?[32]u8 = null, snapshot_base: ?qp.membership.Anchor = null, compacted_through: u64 = 0 },
             history_lookup,
             history_entry: HistoryEntry,
             decoder_probe: [32]u8,
@@ -339,7 +342,9 @@ pub fn Protocol(comptime voters: usize) type {
                 .read_bound, .prefix_needed, .voter_snapshot_required => 8,
                 .history_bound => |bound| blk: {
                     if (bound.snapshot_base != null and bound.incarnation == null) return error.InvalidFrame;
-                    break :blk @as(usize, if (bound.snapshot_base != null) 120 else if (bound.incarnation != null) 80 else 48);
+                    if (bound.compacted_through > bound.index) return error.InvalidFrame;
+                    const base: usize = if (bound.snapshot_base != null) 120 else if (bound.incarnation != null) 80 else 48;
+                    break :blk base + @as(usize, if (bound.compacted_through != 0) 8 else 0);
                 },
                 .history_entry => |v| try std.math.add(usize, 56, v.content.bytes.len),
                 .compacted_history_entry => |entry| 57 + @as(usize, if (entry.identity == .fingerprint) 32 else 0),
@@ -428,6 +433,7 @@ pub fn Protocol(comptime voters: usize) type {
                         try w.writeInt(u64, base.index, .little);
                         try w.writeAll(&base.hash);
                     }
+                    if (b.compacted_through != 0) try w.writeInt(u64, b.compacted_through, .little);
                 },
                 .history_entry => |e| {
                     try w.writeInt(u64, e.epoch, .little);
@@ -593,13 +599,22 @@ pub fn Protocol(comptime voters: usize) type {
                     break :blk .{ .handoff_snapshot_piece = piece };
                 },
                 .history_lookup => .history_lookup,
-                .history_bound => .{ .history_bound = .{
-                    .index = try r.int(u64),
-                    .hash = (try r.take(32)).*,
-                    .application = try r.int(u64),
-                    .incarnation = if (r.bytes.len != 0) (try r.take(32)).* else null,
-                    .snapshot_base = if (r.bytes.len != 0) .{ .index = try r.int(u64), .hash = (try r.take(32)).* } else null,
-                } },
+                .history_bound => blk: {
+                    const layout = r.bytes.len;
+                    if (layout != 48 and layout != 56 and layout != 80 and layout != 88 and layout != 120 and layout != 128)
+                        return error.InvalidFrame;
+                    const index = try r.int(u64);
+                    const hash = (try r.take(32)).*;
+                    const application = try r.int(u64);
+                    const incarnation = if (layout >= 80) (try r.take(32)).* else null;
+                    const snapshot_base: ?qp.membership.Anchor = if (layout >= 120) .{ .index = try r.int(u64), .hash = (try r.take(32)).* } else null;
+                    const compacted_through = if (r.bytes.len == 8) boundary: {
+                        const value = try r.int(u64);
+                        if (value == 0 or value > index) return error.InvalidFrame;
+                        break :boundary value;
+                    } else 0;
+                    break :blk .{ .history_bound = .{ .index = index, .hash = hash, .application = application, .incarnation = incarnation, .snapshot_base = snapshot_base, .compacted_through = compacted_through } };
+                },
                 .history_entry => .{ .history_entry = .{ .epoch = try r.int(u64), .content = try r.readContent() } },
                 .compacted_history_lookup => .compacted_history_lookup,
                 .voter_history_lookup => .voter_history_lookup,
@@ -752,6 +767,36 @@ test "read quorum replies are bound to the fresh challenge" {
     const fresh = try W.encode(std.testing.allocator, &key, 512, req);
     defer std.testing.allocator.free(fresh);
     try std.testing.expectError(error.MismatchedResponse, W.verifyResponse(req, try W.tag(fresh), decoded));
+}
+
+test "handoff history bounds preserve legacy layouts and authenticate compaction" {
+    const a = std.testing.allocator;
+    const W = Protocol(3);
+    const key: [32]u8 = @splat(19);
+    for ([_]?([32]u8){ null, @splat(21), @splat(21) }, 0..) |incarnation, layout| {
+        var reply: W.Frame = .{
+            .from = 17,
+            .to = 19,
+            .slot = .{ .group = 3, .configuration = 1, .index = W.handoff_compaction_probe_index },
+            .message = .{ .history_bound = .{
+                .index = 80,
+                .hash = @splat(37),
+                .application = 42,
+                .incarnation = incarnation,
+                .snapshot_base = if (layout == 2) .{ .index = 12, .hash = @splat(51) } else null,
+            } },
+        };
+        const legacy = try W.encode(a, &key, 4096, reply);
+        defer a.free(legacy);
+        try std.testing.expectEqualDeep(reply, try W.decode(&key, 4096, legacy));
+        reply.message.history_bound.compacted_through = 67;
+        const compacted = try W.encode(a, &key, 4096, reply);
+        defer a.free(compacted);
+        try std.testing.expectEqual(legacy.len + 8, compacted.len);
+        try std.testing.expectEqualDeep(reply, try W.decode(&key, 4096, compacted));
+        reply.message.history_bound.compacted_through = 81;
+        try std.testing.expectError(error.InvalidFrame, W.encode(a, &key, 4096, reply));
+    }
 }
 
 test "routing hints use authenticated wire identity across voter counts" {

@@ -3942,7 +3942,12 @@ def assert_initial_placement(
         split_after_replacement = voter_replacement == "split"
         outage_replacement = voter_replacement in ("outage", "split")
         cross_shard = voter_replacement == "cross-shard"
-        live_drain = voter_replacement in ("automatic", "cross-shard")
+        compacted_drain = voter_replacement == "automatic-compacted"
+        live_drain = voter_replacement in (
+            "automatic",
+            "automatic-compacted",
+            "cross-shard",
+        )
         automatic_replacement = live_drain or outage_replacement
         bootstrap_compacted = voter_replacement == "bootstrap-compacted"
         compacted = bootstrap_compacted or voter_replacement in (
@@ -4096,6 +4101,43 @@ def assert_initial_placement(
             )
 
         stores = register_data_root(replacement)
+        if compacted_drain:
+            for sequence in range(16):
+                status, body = json_request(
+                    stores[donor]["api_url"] + batch_path,
+                    "POST",
+                    {
+                        "sync_level": "write",
+                        "inserts": {
+                            f"before-compaction-{sequence}": {"count": sequence}
+                        },
+                    },
+                    headers={
+                        "Idempotency-Key": f"{group}:before-compaction-{sequence}"
+                    },
+                )
+                assert status == 201 and json.loads(body)["inserted"] == 1, (
+                    status,
+                    body,
+                )
+            for voter in predecessor:
+                processes[voter].kill()
+                processes[voter].wait(timeout=15)
+                start_data(voter, compact_group=group)
+                stores = await_data_restarts(stores, (voter,), read_path)
+                deadline = time.monotonic() + 60
+                while (
+                    f"QuePaxa compaction reopened group_id={group} cutover_ms="
+                    not in logs[voter].read_text()
+                ):
+                    assert (
+                        processes[voter].poll() is None and time.monotonic() < deadline
+                    ), logs[voter].read_text()
+                    time.sleep(0.1)
+            print(
+                "Every predecessor voter compacted its WAL before the drain",
+                flush=True,
+            )
         if bootstrap_compacted:
             stores = register_data_root(fresh_joiner)
             predecessor_api = stores[donor]["api_url"]
@@ -4341,7 +4383,9 @@ def assert_initial_placement(
                     await_activation(node, companion_group)
                 return first
 
-            if cross_shard:
+            if compacted_drain:
+                ready = request_live_drain()
+            elif cross_shard:
                 ready, relocation_transactions, relocation_read_set = (
                     exercise_cross_shard_relocation(
                         stores[donor]["api_url"],
@@ -4630,6 +4674,11 @@ def assert_initial_placement(
 
         restarted = cold_open_data_majority(stores, quorum, read_path)
         fresh = restarted[replacement]["api_url"]
+        if compacted_drain:
+            assert_compacted_checkpoint(replacement)
+            assert_mixed_document(
+                fresh, "before-compaction-15", 15, indexed=False, cold=True
+            )
         if relocation_counts:
             for voter in quorum:
                 for key, count in relocation_counts.items():
@@ -6918,7 +6967,8 @@ def exercise_placed(
                 placement_backend,
                 binary=previous_replacement_metadata_binary if node == 3 else None,
                 five_voter_shards=workload.get("data_voters") == 5,
-                repair_placements=voter_replacement in ("automatic", "cross-shard"),
+                repair_placements=voter_replacement
+                in ("automatic", "automatic-compacted", "cross-shard"),
                 repair_failed_stores=voter_replacement in ("outage", "split"),
             )
         await_ready(cluster, (1, 2, 3))
@@ -7610,6 +7660,13 @@ if __name__ == "__main__":
         action="store_const",
         const="automatic",
         help="Drain a node and let the metadata worker reserve and complete its replacement",
+    )
+    qualification.add_argument(
+        "--automatic-compacted-voter-replacement",
+        dest="voter_replacement",
+        action="store_const",
+        const="automatic-compacted",
+        help="Drain a node after every predecessor voter has compacted its WAL",
     )
     qualification.add_argument(
         "--five-voter-replacement",

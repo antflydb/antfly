@@ -1456,7 +1456,15 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
         pub fn handoffInfo(self: *const Self, _: std.mem.Allocator) !History {
             try self.checkReady();
             const cut = self.sealed orelse return error.ParentNotSealed;
-            return .{ .group = self.config.group, .epoch = self.config.epoch, .application = self.config.application, .incarnation = self.config.incarnation, .anchor = .{ .index = cut, .hash = self.prefix_hash }, .snapshot_base = self.config.snapshot_base };
+            return .{
+                .group = self.config.group,
+                .epoch = self.config.epoch,
+                .application = self.config.application,
+                .incarnation = self.config.incarnation,
+                .anchor = .{ .index = cut, .hash = self.prefix_hash },
+                .snapshot_base = self.config.snapshot_base,
+                .compacted_through = if (self.compacted_snapshot) |snapshot| snapshot.index else 0,
+            };
         }
 
         /// A mounted successor keeps the sealed cut of its predecessor.

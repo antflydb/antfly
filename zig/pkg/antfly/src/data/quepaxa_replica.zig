@@ -877,6 +877,15 @@ pub fn Replica(comptime voters: usize) type {
                 try self.validateProjection(options.projection);
             }
             if (compacted != null or generation != null) try self.checkpoint.confirmCompactedVoting(&self.log);
+            if (compacted != null and successor != null and
+                (successor.?.retained != null or successor.?.retained_root != null) and try self.hasStagedSnapshot())
+            {
+                // The retained projection already has its own verified cursor.
+                // Keep the package so this voter can donate its compacted history.
+                const dir = self.genesis.dir;
+                try std.Io.Dir.renamePreserve(dir, staged_snapshot_name, dir, Peer.compaction_snapshot_name, io);
+                try fs.syncDirectoryHandlePortable(io, dir);
+            }
             try self.genesis.finish(&self.log, &self.checkpoint);
             if (admission_dir) |dir| {
                 const file = try dir.createFile(io, marker, .{ .truncate = false });
@@ -934,14 +943,12 @@ pub fn Replica(comptime voters: usize) type {
 
         fn selectCompactedSuccessor(self: *Self, input: Successor, config: Log.Config, peer: Peer.Config, admitted: bool) !?Log.Compaction {
             if (try Log.compactedSuccessorSnapshot(self.alloc, &self.journal)) |anchor| {
-                if (input.retained != null or input.retained_root != null) return error.WrongReplicaPlacement;
                 return Peer.archiveCompaction(anchor, peer.key);
             }
             const donor = input.predecessor orelse {
                 if (input.compacted_history) return error.HandoffUnavailable;
                 return null;
             };
-            if (!input.compacted_history and donor.history_epoch == null) return null;
             if (comptime !linked_storage) {
                 if (input.compacted_history) return error.UnsupportedOperation;
                 return null;
@@ -950,14 +957,17 @@ pub fn Replica(comptime voters: usize) type {
                 if (input.compacted_history) return error.ExistingReplicaLog;
                 return null;
             }
-            if (input.retained != null or input.retained_root != null) {
-                if (input.compacted_history) return error.WrongReplicaPlacement;
-                return null;
-            }
             const a = self.alloc;
             const io = self.genesis.io;
             const dir = self.genesis.dir;
             const fs = @import("antfly_runtime_fs").fs_paths;
+            const history = try donor.handoffInfo(a);
+            if (history.epoch != input.plan.predecessor_epoch or history.application != config.application or
+                !std.meta.eql(history.anchor, input.cut) or !std.meta.eql(history.snapshot_base, config.snapshot_base))
+                return error.WrongPredecessorHistory;
+            const required = input.compacted_history or history.compacted_through != 0;
+            if (!required and (donor.history_epoch == null or input.retained != null or input.retained_root != null))
+                return null;
             if (input.compacted_history) {
                 const capability = try donor.compactedHistoryEntry(a, input.cut.index);
                 capability.deinit(a);
@@ -966,7 +976,10 @@ pub fn Replica(comptime voters: usize) type {
                 const file = try dir.openFile(io, staged_snapshot_name, .{ .follow_symlinks = false });
                 defer file.close(io);
                 const image = try Snapshot.openNativeFile(io, file, peer.key, config.incarnation, staged_snapshot_limit);
-                return Peer.archiveCompaction(try snapshotAnchor(image.cut, config, input.cut), peer.key);
+                const anchor = try snapshotAnchor(image.cut, config, input.cut, 0);
+                if (anchor.index >= history.compacted_through) return Peer.archiveCompaction(anchor, peer.key);
+                // No WAL has adopted this package yet. Another donor can
+                // supply a newer checkpoint for the same sealed prefix.
             }
             const partial = staged_snapshot_name ++ ".partial";
             const file = try dir.createFile(io, partial, .{ .read = true });
@@ -977,20 +990,20 @@ pub fn Replica(comptime voters: usize) type {
                     return error.SnapshotTooLarge;
                 try file.writeStreamingAll(io, provided.bytes);
             } else if (!try donor.downloadApplicationSnapshot(a, io, file, input.cut.index)) {
-                if (input.compacted_history) return error.ApplicationSnapshotRecoveryRequired;
+                if (required) return error.ApplicationSnapshotRecoveryRequired;
                 return null;
             }
             const image = try Snapshot.openNativeFile(io, file, peer.key, config.incarnation, staged_snapshot_limit);
-            const anchor = try snapshotAnchor(image.cut, config, input.cut);
+            const anchor = try snapshotAnchor(image.cut, config, input.cut, history.compacted_through);
             try input.context.ensureActive();
             try file.sync(io);
-            try std.Io.Dir.renamePreserve(dir, partial, dir, staged_snapshot_name, io);
+            try std.Io.Dir.rename(dir, partial, dir, staged_snapshot_name, io);
             try fs.syncDirectoryHandlePortable(io, dir);
             return Peer.archiveCompaction(anchor, peer.key);
         }
 
-        fn snapshotAnchor(cut: Snapshot.Cut, config: Log.Config, seal: qp.membership.Anchor) !qp.membership.Anchor {
-            if (cut.index > seal.index or cut.group != config.group or cut.application != config.application)
+        fn snapshotAnchor(cut: Snapshot.Cut, config: Log.Config, seal: qp.membership.Anchor, compacted_through: u64) !qp.membership.Anchor {
+            if (cut.index < compacted_through or cut.index > seal.index or cut.group != config.group or cut.application != config.application)
                 return error.InvalidApplicationSnapshot;
             return .{ .index = cut.index, .hash = cut.prefix };
         }

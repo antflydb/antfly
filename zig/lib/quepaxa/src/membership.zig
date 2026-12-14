@@ -28,6 +28,8 @@ pub const History = struct {
     incarnation: ?[32]u8 = null,
     anchor: Anchor,
     snapshot_base: ?Anchor = null,
+    /// Some application payloads through this index need a checkpoint.
+    compacted_through: u64 = 0,
 };
 
 /// The caller has already verified this canonical terminal entry.

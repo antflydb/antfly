@@ -244,7 +244,14 @@ pub fn Peer(comptime Log: type) type {
                 switch (req.message) {
                     .handoff_info => {
                         const h = if (inherited) try self.log.inheritedHistory() else try self.log.handoffInfo(a);
-                        break :blk .{ .history_bound = .{ .index = h.anchor.index, .hash = h.anchor.hash, .application = h.application, .incarnation = h.incarnation, .snapshot_base = h.snapshot_base } };
+                        break :blk .{ .history_bound = .{
+                            .index = h.anchor.index,
+                            .hash = h.anchor.hash,
+                            .application = h.application,
+                            .incarnation = h.incarnation,
+                            .snapshot_base = h.snapshot_base,
+                            .compacted_through = if (req.slot.index == Wire.handoff_compaction_probe_index) h.compacted_through else 0,
+                        } };
                     },
                     .voter_snapshot_info => {
                         if (req.slot.index != 1) return error.WrongSlot;

@@ -83,11 +83,19 @@ pub fn Client(comptime Log: type) type {
         }
 
         pub fn handoffInfo(self: *const Self, a: std.mem.Allocator) !Log.History {
-            var r = try self.call(a, 1, .handoff_info);
+            var r = try self.call(a, Wire.handoff_compaction_probe_index, .handoff_info);
             defer r.response.deinit(a);
             const b = r.message.history_bound;
             if (!std.meta.eql(b.incarnation, self.expected_incarnation)) return error.WrongPredecessorIncarnation;
-            return .{ .group = self.group, .epoch = self.history_epoch orelse self.epoch, .application = b.application, .incarnation = b.incarnation, .anchor = .{ .index = b.index, .hash = b.hash }, .snapshot_base = b.snapshot_base };
+            return .{
+                .group = self.group,
+                .epoch = self.history_epoch orelse self.epoch,
+                .application = b.application,
+                .incarnation = b.incarnation,
+                .anchor = .{ .index = b.index, .hash = b.hash },
+                .snapshot_base = b.snapshot_base,
+                .compacted_through = b.compacted_through,
+            };
         }
 
         pub const ApplicationImage = struct {
