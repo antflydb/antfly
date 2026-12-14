@@ -8107,6 +8107,15 @@ native authority against the initialized image. A separately signed
 receipt for the same store and image under a different root failed
 the archive test even after its enclosing digest was recomputed.
 
+Terminal restore evidence also binds the image at publication to the
+image recorded before irreversible loss. The signer and creation scope
+must agree. A clean adoption can advance the boot generation and proof
+version. A directly succeeding boot must name the published predecessor.
+The stripped Debug metadata suite reopened classical and hybrid images
+with a successor root enrolled. It rejected a different root's valid
+signature, a changed predecessor and a proof downgrade. The tests use
+durable enrollment records. Live voter rotation still needs a drill.
+
 The focused Debug suite checks hybrid admission, lost-reply retry,
 snapshot retention and cold recovery with missing or corrupted evidence.
 The stripped Debug CLI `89e2df812d54` also passed the four
