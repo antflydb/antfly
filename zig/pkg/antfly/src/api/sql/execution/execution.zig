@@ -727,6 +727,7 @@ pub const Adapter = struct {
     managed_distinct_keys: ?[]const *const ast.Scalar = null,
     managed_plaintext_predicate: ?*const ast.Predicate = null,
     managed_join: ?*const ast.Relation = null,
+    managed_natural_probe: bool = false,
     managed_point_write: ?@import("managed_relation.zig").PointWrite = null,
     managed_operation: ?@import("managed_relation.zig").TrackedExecution = null,
     managed_operation_affected: ?u8 = null,
@@ -2084,6 +2085,7 @@ pub const Adapter = struct {
         const definition = table.query_definition orelse return error.InvalidSqlBackendResponse;
         if (table.table_id == 0 or definition.table_id != table.table_id) return error.InvalidSqlBackendResponse;
         var binding = try self.server.sql_schema_cache.resolve(self.server.sqlPlanCacheIo(), alloc, definition.schema_json, table.table_id, table.name);
+        if (self.managed_natural_probe) return binding;
         if (binding.is_partition_parent and (action == .admin or self.copy_input)) return error.SqlPartitionRoutingRequired;
         binding.schema_json = definition.schema_json;
         binding.logical_relation_id = table.logical_relation_id;

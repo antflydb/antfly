@@ -2145,6 +2145,7 @@ const Builder = struct {
                 break :blk result;
             },
             .join => |join| blk: {
+                const first_scan = self.scans.items.len;
                 const left = try self.relation(join.left, scope, depth + 1);
                 const lateral = join.right.* == .unnest or (join.right.* == .derived and join.right.derived.lateral);
                 var apply_id: ?usize = null;
@@ -2175,6 +2176,16 @@ const Builder = struct {
                 for (left.columns) |a| for (right.columns) |b| if (a.qualifier.len != 0 and std.mem.eql(u8, a.qualifier, b.qualifier)) return error.DuplicateSqlAlias;
                 if (join.keys != .none) {
                     if (join.condition != null or join.membership != null or join.demand != null or join.single_row or join.kind == .cross) return error.InvalidSqlBackendResponse;
+                    // An omitted protected column must never silently weaken
+                    // NATURAL into a join on just the remaining public keys.
+                    if (join.keys == .natural) for (self.scans.items[first_scan..]) |scan| {
+                        if (scan.table.managed_relational == null) continue;
+                        const peer_id = scan.table.managed_natural_peer_id orelse return error.Forbidden;
+                        if (left.operation != .scan or right.operation != .scan) return error.Forbidden;
+                        const l = self.scans.items[left.operation.scan.index].table.id;
+                        const r = self.scans.items[right.operation.scan.index].table.id;
+                        if (peer_id != (if (scan.table.id == l) r else l)) return error.CatalogGenerationChanged;
+                    };
                     break :blk try self.keyJoin(left, right, join.kind, join.keys, join.using_alias, apply_id);
                 }
                 const columns = try self.joinColumns(left, right, join.kind);

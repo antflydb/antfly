@@ -4977,17 +4977,17 @@ def test_clustered_relational_column_replacement(
             assert reads.execute(
                 attachment_select, (row_key,), prepare=True
             ).fetchall() == [(attachment,)]
-            composite_prefix = (
-                "SELECT a._id, b._id FROM column_records a JOIN column_records b "
-            )
             composite_conditions = (
-                "ON a.attachment = b.attachment AND (b.notes = a.notes AND a.visits = b.visits)",
-                "USING (attachment, notes, visits)",
+                "JOIN column_records b ON a.attachment = b.attachment "
+                "AND (b.notes = a.notes AND a.visits = b.visits)",
+                "JOIN column_records b USING (attachment, notes, visits)",
+                "NATURAL JOIN column_records b",
             )
 
             def composite_rows(condition):
                 return reads.execute(
-                    composite_prefix + condition, prepare=True
+                    "SELECT a._id, b._id FROM column_records a " + condition,
+                    prepare=True,
                 ).fetchall()
 
             for condition in composite_conditions:
@@ -5259,7 +5259,10 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
     enroll(other, label_role, label_decrypt)
 
     native = {**target, "table": "range_native"}
+    counts = {**target, "table": "range_counts"}
     with connect(admin) as conn:
+        conn.execute("CREATE TABLE range_counts (id TEXT PRIMARY KEY, visits BIGINT)")
+        conn.execute("INSERT INTO range_counts VALUES ('three', 3)")
         conn.execute(
             "CREATE TABLE range_native (id TEXT PRIMARY KEY, score BIGINT, notes BYTEA)"
         )
@@ -5307,7 +5310,7 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
                 "password": credentials[1],
                 "initial_policies": [
                     {"resource_type": "table", "table_target": table, "type": access}
-                    for table in (target, other, native)
+                    for table in (target, other, native, counts)
                 ],
             },
             timeout=10,
@@ -5389,6 +5392,12 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
             return sorted(cursor.fetchall())
 
         assert public_rows() == [("z-upper", 5)]
+        # A nonshared protected column is never a NATURAL key. The reader
+        # has neither decrypt role at this point.
+        assert reads.execute(
+            "SELECT c.id, r._id FROM range_counts c NATURAL JOIN range_records r",
+            prepare=True,
+        ).fetchall() == [("three", "0-lower")]
         assert reads.execute(
             "SELECT visits AS notes FROM range_records ORDER BY notes DESC LIMIT 1",
             prepare=True,
@@ -5768,6 +5777,38 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
                 prepare=True,
             ).fetchall()
 
+        # Even count(*) must authorize every shared column, before the
+        # binder merges keys or drops an unused output. Here matching notes
+        # have different visits, so both implicit equalities are necessary.
+        def natural_count():
+            return reads.execute(
+                "SELECT count(*) FROM range_records r NATURAL JOIN range_labels l",
+                prepare=True,
+            ).fetchall()
+
+        def mixed_natural():
+            return reads.execute(
+                "SELECT n.score, l._id, notes FROM range_native n "
+                "NATURAL JOIN range_labels l",
+                binary=True,
+                prepare=True,
+            ).fetchall()
+
+        def mixed_natural_hidden():
+            return reads.execute(
+                "SELECT l._id, n.score FROM range_labels l "
+                "NATURAL LEFT JOIN range_native n",
+                prepare=True,
+            ).fetchall()
+
+        # Wildcard expansion is outside direct managed projection support.
+        # It cannot fall back to a product of the public columns.
+        with pytest.raises(psycopg.errors.InsufficientPrivilege):
+            reads.execute(
+                "SELECT * FROM range_labels l NATURAL JOIN range_native n",
+                prepare=True,
+            )
+
         def mixed_using():
             return reads.execute(
                 "SELECT n.score, l._id FROM range_native n "
@@ -5810,6 +5851,9 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
         for query in (
             matched_ids,
             using_rows,
+            natural_count,
+            mixed_natural,
+            mixed_natural_hidden,
             mixed_using,
             mixed_outer,
             distinct_values,
@@ -5856,6 +5900,14 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
         check_distinct()
         assert using_rows() == [(rows[0][2], "0-lower", "z-upper")]
         assert mixed_using() == [(9, "label-only")]
+        assert natural_count() == [(0,)]
+        assert mixed_natural() == [(9, "label-only", b"public-code")]
+        assert sorted(mixed_natural_hidden()) == [
+            ("0-lower", None),
+            ("label-only", 9),
+            ("y-duplicate", None),
+            ("z-upper", None),
+        ]
         check_mixed_outer()
         assert mixed_key_rows() == [(9, "label-only")]
         assert mixed_key_rows(composite=True) == [(9, "label-only")]
@@ -5885,6 +5937,9 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
         for query in (
             matched_ids,
             using_rows,
+            natural_count,
+            mixed_natural,
+            mixed_natural_hidden,
             mixed_using,
             mixed_outer,
             distinct_values,

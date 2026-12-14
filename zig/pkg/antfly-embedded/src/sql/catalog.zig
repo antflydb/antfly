@@ -548,6 +548,8 @@ pub const Table = struct {
     /// SQL identity is independent of the opaque physical generation id.
     /// Runtime-only identity for an unpublished relation in a SQL transaction.
     managed_relational: ?@import("../system_catalog/domain.zig").ManagedRelationalVersion = null,
+    /// The managed owner checked implicit NATURAL keys against the full peer schema.
+    managed_natural_peer_id: ?u64 = null,
     managed_private_projections: []const []const u8 = &.{},
     managed_private_columns: []const []const u8 = &.{},
     private_generation: ?struct { transaction: [16]u8, nonce: [16]u8 } = null,

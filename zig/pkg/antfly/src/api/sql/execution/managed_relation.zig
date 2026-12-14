@@ -198,9 +198,9 @@ pub fn configureJoinedRead(root: *Adapter, statement: local.sql_ast.Statement) b
             ScalarInputs.visitProjection(null, expr) catch return false;
             continue;
         }
-        // A USING output names the merged key. Both underlying columns
+        // A USING or NATURAL output can name a merged key. Both inputs
         // already participate in the same grant checks as hidden keys.
-        if (std.mem.indexOfScalar(u8, column.field, 0) == null and
+        if (source.join.keys != .natural and std.mem.indexOfScalar(u8, column.field, 0) == null and
             (source.join.keys != .using or columnOrdinal(source.join.keys.using, column.field) == null)) return false;
     }
     root.managed_join = source;
@@ -270,7 +270,12 @@ fn visitJoinKeys(source: *const local.sql_ast.Relation, selection: ?ScalarInputs
             // Resolve aliases against this join, not an enclosing USING.
             try ScalarInputs.visit(selection, on, false, 32);
         },
-        .natural => return error.UnsupportedSqlExecution,
+        .natural => {
+            if (join.condition != null or join.kind == .cross or join.left.* != .table or join.right.* != .table)
+                return error.UnsupportedSqlExecution;
+            // Only a root NATURAL join can use the direct peer schema lookup.
+            if (selection != null) return error.Forbidden;
+        },
         .using => |names| {
             if (names.len == 0 or join.condition != null or join.kind == .cross) return error.UnsupportedSqlExecution;
             const policy = selection orelse return;
@@ -283,6 +288,50 @@ fn visitJoinKeys(source: *const local.sql_ast.Relation, selection: ?ScalarInputs
             }
         },
     }
+}
+
+// Resolve the peer under the same prepared identities, search path and
+// catalog revision as the actual read. Probe only column names. No scan,
+// projection or decrypt grant is inherited from this temporary binding.
+fn selectNaturalKeys(root: *Adapter, a: A, source: *const local.sql_ast.Relation, target: domain.Target, id: u64, revision: u64, names: []const []const u8, selected: *PrivateColumns) !u64 {
+    const join = source.join;
+    const left = containsTable(join.left, target, null);
+    const right = containsTable(join.right, target, null);
+    if (!left and !right) return error.Forbidden;
+    if (left and right) {
+        // A partially qualified name can also match a different schema.
+        const l = join.left.table.name;
+        const r = join.right.table.name;
+        if ((l.database == null) != (r.database == null) or (l.namespace == null) != (r.namespace == null))
+            return error.UnsupportedSqlExecution;
+        for (0..names.len) |i| selected.set(i);
+        return id;
+    }
+    const other = if (left) join.right else join.left;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    var probe = root.*;
+    probe.revision = revision;
+    probe.collect_prepared_bindings = null;
+    probe.managed_natural_probe = true;
+    probe.managed_join = null;
+    probe.managed_plaintext_projections = &.{};
+    probe.managed_plaintext_order = &.{};
+    probe.managed_plaintext_predicate = null;
+    probe.managed_group_keys = &.{};
+    probe.managed_distinct_keys = null;
+    probe.managed_having = null;
+    const backend = probe.backend();
+    const peer = try backend.vtable.resolve(backend.ptr, arena.allocator(), other.table.name, .read);
+    if (peer.private_generation != null or peer.partition_family != null or peer.external_base_source != null)
+        return error.UnsupportedSqlExecution;
+    for (names, 0..) |name, i| {
+        if (columnOrdinal(peer.managed_private_columns, name) != null) selected.set(i);
+        for (peer.columns) |column| {
+            if (std.mem.eql(u8, column.name, name)) selected.set(i);
+        }
+    }
+    return peer.id;
 }
 
 fn selectJoinKeys(source: *const local.sql_ast.Relation, target: domain.Target, protected_names: []const []const u8, selected: *PrivateColumns) !void {
@@ -313,7 +362,11 @@ fn selectInputKey(join: ?*const local.sql_ast.Relation, target: domain.Target, n
     if (join) |source| {
         if (std.mem.indexOfScalar(u8, field, 0) == null) {
             // Omitted private inputs must not make a bare key resolve to a
-            // different relation. Only USING explicitly merges both keys.
+            // different relation. NATURAL also allows nonshared inputs.
+            if (source.join.keys == .natural) {
+                selected.set(ordinal);
+                return;
+            }
             if (source.join.keys == .using and columnOrdinal(source.join.keys.using, field) != null) return;
             return error.Forbidden;
         }
@@ -657,10 +710,19 @@ pub fn bind(root: *Adapter, a: A, target: domain.Target, table: domain.ResolvedT
     if (action == .read) if (root.managed_having) |having| try ScalarInputs.visit(inputs, having, true, 32);
     if (action == .read) if (root.managed_plaintext_predicate) |predicate|
         try ScalarInputs.visitFilter(inputs, predicate, 32);
-    if (action == .read) if (root.managed_join) |source| try selectJoinKeys(source, target, protected_names, &selected);
+    var natural_peer_id: ?u64 = null;
+    if (action == .read) if (root.managed_join) |source| {
+        if (source.join.keys == .natural) {
+            natural_peer_id = try selectNaturalKeys(root, a, source, target, table.table_id, revision, protected_names, &selected);
+        } else try selectJoinKeys(source, target, protected_names, &selected);
+    };
     if (action == .read) for (root.managed_plaintext_projections) |projection| {
         if (projection.expression) |expr| {
             try ScalarInputs.visitProjection(inputs, expr);
+            continue;
+        }
+        if (natural_peer_id != null) {
+            try selectInputKey(root.managed_join, target, protected_names, projection.field, &selected);
             continue;
         }
         if (root.managed_join) |source| if (!projectsFrom(source, target, projection.field)) continue;
@@ -716,7 +778,7 @@ pub fn bind(root: *Adapter, a: A, target: domain.Target, table: domain.ResolvedT
         columns[i] = .{ .name = field, .path = field, .type = column_type, .nullable = false };
         i += 1;
     }
-    const named_columns: [][]const u8 = if (definition.protected_columns != null) try a.alloc([]const u8, protected_names.len) else &.{};
+    const named_columns: [][]const u8 = if (definition.protected_columns != null or root.managed_natural_probe) try a.alloc([]const u8, protected_names.len) else &.{};
     for (named_columns, protected_names[0..named_columns.len]) |*slot, name| slot.* = try a.dupe(u8, name);
     const projections = try a.alloc([]const u8, selected.count());
     var selected_iter = selected.iterator(.{});
@@ -727,6 +789,7 @@ pub fn bind(root: *Adapter, a: A, target: domain.Target, table: domain.ResolvedT
     const binding: catalog.Table = .{
         .managed_relational = definition.version,
         .managed_private_projections = projections,
+        .managed_natural_peer_id = natural_peer_id,
         .managed_private_columns = named_columns,
         .id = table.table_id,
         .physical_name = table.name,
