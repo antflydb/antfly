@@ -5627,6 +5627,26 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
                 prepare=True,
             ).fetchall()
 
+        # The managed side must survive both an absent native key and a
+        # matching native key rejected by the parameterized ON predicate.
+        # Neither output column exposes the protected join key.
+        def mixed_outer(minimum=9):
+            return sorted(
+                reads.execute(
+                    "SELECT l._id, n.score FROM range_labels l "
+                    "LEFT JOIN range_native n ON l.notes = n.notes AND n.score >= %s",
+                    (minimum,),
+                    binary=True,
+                    prepare=True,
+                ).fetchall()
+            )
+
+        def check_mixed_outer(extra_keys=()):
+            unmatched = [("0-lower", None), ("y-duplicate", None), ("z-upper", None)]
+            unmatched.extend((key, None) for key in extra_keys)
+            assert mixed_outer() == sorted([*unmatched, ("label-only", 9)])
+            assert mixed_outer(10) == sorted([*unmatched, ("label-only", None)])
+
         def mixed_key_rows(composite=False):
             extra = " AND l.visits = n.score" if composite else ""
             return reads.execute(
@@ -5643,6 +5663,7 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
             matched_ids,
             using_rows,
             mixed_using,
+            mixed_outer,
             distinct_values,
             distinct_visits,
             distinct_joined,
@@ -5680,6 +5701,7 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
         check_distinct()
         assert using_rows() == [(rows[0][2], "0-lower", "z-upper")]
         assert mixed_using() == [(9, "label-only")]
+        check_mixed_outer()
         assert mixed_key_rows() == [(9, "label-only")]
         assert mixed_key_rows(composite=True) == [(9, "label-only")]
         # The only equal protected pair has different public IDs.
@@ -5709,6 +5731,7 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
             matched_ids,
             using_rows,
             mixed_using,
+            mixed_outer,
             distinct_values,
             distinct_visits,
             distinct_joined,
@@ -6078,6 +6101,8 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
                     [("0-lower", "z-upper"), (split_key, None), ("z-upper", None)]
                     + [(load_key(i), None) for i in range(load_rows)]
                 )
+                extra_keys = [load_key(i, other) for i in range(load_rows)]
+                check_mixed_outer(extra_keys)
                 assert wide_outer() == expected_outer
                 # Observe the private query directory while the server owns
                 # the unlinked files. A clean directory afterward is also
@@ -6145,6 +6170,8 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
                 with pytest.raises(psycopg.errors.InsufficientPrivilege):
                     wide_outer()
                 with pytest.raises(psycopg.errors.InsufficientPrivilege):
+                    mixed_outer()
+                with pytest.raises(psycopg.errors.InsufficientPrivilege):
                     wide_groups()
                 assert not list(spill_root.iterdir())
 
@@ -6200,6 +6227,7 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
         change_grant(f"GRANT {role_names[4]} TO {reader[0]}")
         assert matched_ids() == expected_matches
         check_distinct()
+        check_mixed_outer(extra_keys if wide_join else ())
         if wide_join:
             assert wide_outer() == expected_outer
             assert sorted(wide_groups()) == expected_groups
