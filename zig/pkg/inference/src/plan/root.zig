@@ -96,7 +96,7 @@ pub const Session = struct {
     /// wrapped backend instead of waiting.
     lock: std.atomic.Mutex = .unlocked,
     /// Forwards that found the plan busy and ran on the wrapped backend.
-    concurrent_eager: std.atomic.Value(u64) = .init(0),
+    concurrent_eager: std.atomic.Value(usize) = .init(0),
 
     /// `host_arena` is the arena `backend` allocates from, when it was
     /// built on one.
@@ -1041,7 +1041,7 @@ test "plan compute runs a forward that finds the plan busy on the wrapped backen
     try std.testing.expect(outer_planned);
     try std.testing.expectEqualSlices(f32, expected, outer);
     try std.testing.expectEqualSlices(f32, expected, inner.?);
-    try std.testing.expectEqual(@as(u64, 1), session.concurrent_eager.load(.monotonic));
+    try std.testing.expectEqual(@as(usize, 1), session.concurrent_eager.load(.monotonic));
     // Released: the next forward runs through the plan again.
     var next_planned = false;
     const next = try session.run(1, Forward, Forward{ .session = &session, .input = &input, .planned = &next_planned });

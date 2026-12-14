@@ -2771,6 +2771,8 @@ export class InferenceWeb {
    * @param {number} [options.eosTokenId]
    * @param {number} [options.repetitionPenalty=1.0]
    * @param {'f32'|'polar4'|'turbo3'} [options.cacheDtype='f32']
+   * @param {boolean} [options.planned] - run the steps through a plan (default where
+   *   the module has planned steps; WebGPU F32 caches only, others run as before)
    * @param {function} [options.onToken]
    * @returns {Promise<number[]>}
    */
@@ -2784,10 +2786,17 @@ export class InferenceWeb {
       eosTokenId,
       repetitionPenalty = 1.0,
       cacheDtype = 'f32',
+      planned = !!this.wasm.gpt_cache_set_planned,
       onToken,
     } = options;
 
     const cache = this.gptCreateKvCache(modelHandle, maxLen, { cacheDtype });
+    // Planned steps: the cache's F32 layers through a guided plan over the
+    // WebGPU cache attention (`gpt_cache_set_planned`).
+    if (planned) {
+      if (!this.wasm.gpt_cache_set_planned) throw new Error('This WASM module does not support planned GPT steps');
+      this.wasm.gpt_cache_set_planned(cache, 1);
+    }
     try {
       // Prefill: forward entire prompt
       const prefillLogits = this.gptForwardCached(
@@ -3860,6 +3869,7 @@ function _gpuStubs() {
     gpu_gelu: () => {},
     gpu_attention: () => {},
     gpu_attention_local: () => {},
+    gpu_flash_attention: () => {},
     gpu_matmul_transb_f16: () => {},
     gpu_kernel: () => {},
     gpu_flush: () => {},

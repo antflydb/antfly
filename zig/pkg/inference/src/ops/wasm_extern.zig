@@ -45,6 +45,12 @@ pub extern "webgpu" fn gpu_matmul_transb_f16(a: GpuBufferId, b: GpuBufferId, out
 /// FastConformer relative-position attention (generated `tile_relative_attention_*`).
 pub extern "webgpu" fn gpu_relative_attention(q_content: GpuBufferId, q_position: GpuBufferId, k: GpuBufferId, v: GpuBufferId, positions: GpuBufferId, out: GpuBufferId, seq_len: u32, heads: u32, head_dim: u32, scale: f32) void;
 pub extern "webgpu" fn gpu_conv1d_im2col(input: GpuBufferId, out: GpuBufferId, len: u32, channels: u32, time: u32, kernel: u32, stride: u32, padding: u32, out_time: u32, time_major: u32) void;
+/// The generated flash attention (`lib/tile/src/wgsl.zig`): q and out are
+/// [batch, q_len, heads, head_dim], k and v [batch, kv_len, kv_heads,
+/// head_dim] (more rows than `kv_len` are ignored). `causal` limits query i
+/// to keys up to kv_len - q_len + i, and a nonzero `window` to the last
+/// `window` of those.
+pub extern "webgpu" fn gpu_flash_attention(q: GpuBufferId, k: GpuBufferId, v: GpuBufferId, out: GpuBufferId, batch: u32, q_len: u32, kv_len: u32, heads: u32, kv_heads: u32, head_dim: u32, causal: u32, window: u32) void;
 pub extern "webgpu" fn gpu_attention_local(q: GpuBufferId, k: GpuBufferId, v: GpuBufferId, mask: GpuBufferId, out: GpuBufferId, batch: u32, seq: u32, heads: u32, dim: u32, window: u32) void;
 extern "webgpu" fn gpu_add(a: GpuBufferId, b: GpuBufferId, out: GpuBufferId, len: u32) void;
 extern "webgpu" fn gpu_add_broadcast(a: GpuBufferId, b: GpuBufferId, out: GpuBufferId, len: u32, a_len: u32, b_len: u32) void;

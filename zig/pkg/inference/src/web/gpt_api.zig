@@ -27,6 +27,7 @@ const safetensors = @import("../models/safetensors.zig");
 const wasm_compute = @import("../ops/wasm_compute.zig");
 const gemma3_multimodal_mod = @import("../pipelines/gemma3_multimodal.zig");
 const web_cache = @import("cache_state.zig");
+const plan_mod = @import("../plan/root.zig");
 const web_runtime = @import("runtime_state.zig");
 const web_weights = @import("weight_loader.zig");
 const tensor_types = gguf.tensor_types;
@@ -431,6 +432,71 @@ pub fn createKvCache(
     );
 }
 
+/// A step through the cache's plan: the GPU cache's F32 layers as plain
+/// caches the plan writes and attends with the cache ops. Null where the
+/// cache or model does not take one (compressed layers, layers of mixed
+/// widths, no GPU cache); the step then runs as before.
+fn plannedForward(
+    allocator: std.mem.Allocator,
+    caches: *web_cache.CacheState,
+    model: *web_runtime.Model,
+    config: gpt_arch.Config,
+    cache_handle: u32,
+    position: usize,
+    input_ids: []const i64,
+    seq_len: u32,
+) !?[]f32 {
+    const gpu_cache = caches.getGpuCache(cache_handle) orelse return null;
+    if (gpu_cache.key_format != .f32 or gpu_cache.value_format != .f32 or !gpt_arch.plainKvServes(&config)) return null;
+    const layers: usize = @intCast(config.num_hidden_layers);
+    const kv_width = @as(usize, gpu_cache.num_kv_heads) * gpu_cache.head_dim;
+    for (0..layers) |layer| {
+        if (@as(usize, config.effectiveKVHeadsForLayer(layer)) * config.effectiveHeadDimForLayer(layer) != kv_width) return null;
+    }
+    var cb = model.compute.computeBackend();
+    const planned = caches.planned[cache_handle - 1] orelse made: {
+        const k = try allocator.alloc(ops.CT, layers);
+        errdefer allocator.free(k);
+        const v = try allocator.alloc(ops.CT, layers);
+        errdefer allocator.free(v);
+        var count: usize = 0;
+        errdefer for (k[0..count], v[0..count]) |key, value| {
+            cb.free(key);
+            cb.free(value);
+        };
+        while (count < layers) : (count += 1) {
+            k[count] = try model.compute.borrowGpuBuffer(gpu_cache.k_gpu[count], gpu_cache.max_len, kv_width);
+            v[count] = model.compute.borrowGpuBuffer(gpu_cache.v_gpu[count], gpu_cache.max_len, kv_width) catch |err| {
+                cb.free(k[count]);
+                return err;
+            };
+        }
+        const made = try allocator.create(web_cache.Planned);
+        errdefer allocator.destroy(made);
+        var options = plan_mod.optionsFor(&cb);
+        options.adopt_foreign = true;
+        made.* = .{ .allocator = allocator, .backend = cb, .cache = gpt_arch.PlainKvCache.initBorrowed(allocator, k, v, gpu_cache.max_len, kv_width), .plan = try plan_mod.PlanCompute.create(allocator, cb, options) };
+        caches.planned[cache_handle - 1] = made;
+        break :made made;
+    };
+    planned.cache.positions = position;
+    const total = position + seq_len;
+    const dc = gpt_arch.DecodeContext{ .total_sequence_len = total, .query_sequence_len = seq_len, .kv_sequence_len = total, .plain_kv = &planned.cache };
+    const plan = planned.plan;
+    var forward_cb = plan.backend();
+    plan.beginStep(plan_mod.key("web-gpt-step", &.{seq_len}), position, total);
+    const result = gpt_arch.forward(&forward_cb, allocator, config, input_ids, 1, seq_len, &dc) catch |err| {
+        plan.abandon();
+        return err;
+    };
+    plan.end() catch |err| {
+        allocator.free(result);
+        return err;
+    };
+    planned.cache.positions = total;
+    return result;
+}
+
 pub fn forwardCached(
     allocator: std.mem.Allocator,
     caches: *web_cache.CacheState,
@@ -450,6 +516,16 @@ pub fn forwardCached(
 
     const total_seq = cache.cached_len + seq_len;
     if (total_seq > cache.max_len) return error.CacheFull;
+
+    if (batch == 1 and caches.planned_requested[cache_handle - 1]) {
+        if (try plannedForward(allocator, caches, model, config, cache_handle, cache.cached_len, input_ids, seq_len)) |result| {
+            defer allocator.free(result);
+            cache.cached_len = total_seq;
+            caches.syncGpuCachedLen(cache_handle, total_seq);
+            @memcpy(out_ptr[0..result.len], result);
+            return @intCast(result.len);
+        }
+    }
 
     cache.step_tokens = seq_len;
     model.compute.active_kv_cache = cache;

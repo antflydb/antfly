@@ -816,13 +816,39 @@ On host backends the gain is memory:
   cache attention, then checking it against the loop it replaces on release
   timing before the loop goes.
 - **Decode frames on CUDA.** Planned paged steps relaunch as graphs
-  (see Relaunching a decode step) with the same tokens. On a GB10 with
-  Qwen3-0.6B, back to back, they decode at 122.0 and 122.1 tokens per
-  second at 128 tokens, against 126.9 and 127.0 for the opt-in graph
-  replay and 107.7 and 108.5 for the default loop. At 512 tokens they
-  decode at 116.3 and 116.8, against 119.9 and 119.9 for the opt-in replay.
-  A relaunch is refused once every 16 steps, so `planned_decode` stays off
-  for CUDA until the step is at least as fast as the replay.
+  (see Relaunching a decode step) with the same tokens: on a GB10 with
+  Qwen3-0.6B, 123 of 127 steps are relaunched and none refused. Back to
+  back, they decode at 123.6 and 123.0 tokens per second at 128 tokens,
+  against 125.2 and 123.8 for the opt-in graph replay, and at 116.0 and
+  115.7 at 512, against 117.6 for the replay. `planned_decode` stays off for
+  CUDA until the step is at least as fast as the replay. A greedy step
+  picks its token on the backend and reads back one id.
+- **Gemma 4 on Metal.** The planned step serves Gemma 4 (sliding layers
+  through the cache ops' window, shared-KV layers through their donor's
+  view, each layer's head geometry and the sequence's SWA ring policy in
+  its views). It gives the live executor's token ids on E2B and E4B, and
+  E2B's greedy text matches llama.cpp. On an M4 Max, back to back, E4B
+  decodes at 79.1 to 80.1 tokens per second against 78.9 to 79.8 for the
+  executor; E2B at 139.4 and 139.1 against 146.5 and 148.1. Each E2B step
+  records about a thousand plan nodes and Metal does not relaunch frames,
+  so the executor keeps Gemma for now (`ANTFLY_METAL_LIVE_WHOLE_MODEL_EXECUTOR=0`
+  sends it to the pipeline).
+- **Resident models.** Qwen4's single-token decode runs through a plan
+  (`ANTFLY_QWEN4_PLANNED_DECODE=1`, GGUF weights on the F16 cache): the
+  request registers its step with `CudaCompute` and the plan calls its 42
+  stages through `residentStage`, launching the existing kernels on the
+  backend's stream. The kernels read position and token from device
+  state, so the step relaunches as one graph (631 of 633 steps). The
+  tokens are the same; on a GB10 128 tokens decode in 1.95 to 2.03 s
+  against 1.94 to 1.97 s on the request's own graph. Inkling 2 is next on
+  the same entry.
+- **WebGPU.** `WasmCompute` attends dense caches with the generated flash
+  attention (grouped heads, causal offset, window), and a web cache's F32
+  layers run planned steps (`gptGenerateCached({ planned })`, the default
+  where the module has them). SmolLM2-135M in Chrome gives the same tokens
+  at 31.3 to 31.6 tokens per second against 19.2 to 19.7. Paged views, the
+  native pipeline's planned step and layers of mixed widths are not wired
+  there.
 - **Generated cache attention beyond single-query decode.** A single query
   row runs a generated family on Metal (`attention.decode_wide`, over an F16
   paged cache) and on CUDA (`attention.gqa_decode_wide`, over the paged

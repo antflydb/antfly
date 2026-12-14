@@ -785,6 +785,8 @@ export class WebGPUOps {
       gpu_conv1d_im2col: (...args) => this._dispatchConv1dIm2col(...args),
       gpu_relative_attention: (...args) => this._dispatchRelativeAttention(...args),
       gpu_attention_local: (...args) => this._dispatchAttention(...args),
+      gpu_flash_attention: (q, k, v, out, batch, qLen, kvLen, heads, kvHeads, headDim, causal, window) =>
+        this._dispatchFlashAttention({ q, k, v, out, batch, qLen, kvLen, heads, kvHeads, headDim, causal: causal !== 0, window }),
 
       gpu_add: (aId, bId, outId, len) => {
         this._dispatchVectorBinary('add', aId, bId, outId, len);
@@ -1597,6 +1599,9 @@ export class WebGPUOps {
         break;
       case 'attention_local':
         this._dispatchAttention(msg.q, msg.k, msg.v, msg.mask, msg.out, msg.batch, msg.seqLen, msg.numHeads, msg.headDim, msg.window);
+        break;
+      case 'flash_attention':
+        this._dispatchFlashAttention({ q: msg.q, k: msg.k, v: msg.v, out: msg.out, batch: msg.batch, qLen: msg.qLen, kvLen: msg.kvLen, heads: msg.heads, kvHeads: msg.kvHeads, headDim: msg.headDim, causal: msg.causal !== 0, window: msg.window });
         break;
 
       case 'create_buffer': {

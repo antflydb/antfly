@@ -6251,6 +6251,9 @@ pub const NativeGenerationPipeline = struct {
             options.adopt_foreign = true;
             made.* = .{ .cache = cache, .plan = try plan_mod.PlanCompute.create(self.allocator, self.cb, options), .sequence_id = sequence_id };
             self.plain_kv = made;
+            if (plan_mod.stats_requested()) std.log.info("plain kv: sequence {d} at {d} tokens, reserving {d} ahead, {d} blocks with reservations", .{
+                sequence_id, decode_state.total_tokens, decode_state.kv_reserve_ahead_tokens, manager.logicalBlocksWithReservationsCount(sequence_id) catch 0,
+            });
             break :made made;
         };
         const start = ids.len - 1;

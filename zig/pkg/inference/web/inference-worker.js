@@ -239,6 +239,7 @@ function getGpuImports(memoryFn) {
     gpu_conv1d_im2col: (input, out, len, channels, time, kernel, stride, padding, outTime, timeMajor) => gpuAsync({ cmd: 'conv1d_im2col', input, out, len, channels, time, kernel, stride, padding, outTime, timeMajor }),
     gpu_relative_attention: (qContent, qPosition, k, v, positions, out, seqLen, heads, headDim, scale) => gpuAsync({ cmd: 'relative_attention', qContent, qPosition, k, v, positions, out, seqLen, heads, headDim, scale }),
     gpu_attention_local: (q, k, v, mask, out, batch, seqLen, numHeads, headDim, window) => gpuAsync({ cmd: 'attention_local', q, k, v, mask, out, batch, seqLen, numHeads, headDim, window }),
+    gpu_flash_attention: (q, k, v, out, batch, qLen, kvLen, heads, kvHeads, headDim, causal, window) => gpuAsync({ cmd: 'flash_attention', q, k, v, out, batch, qLen, kvLen, heads, kvHeads, headDim, causal, window }),
 
     gpu_add: (a, b, out, len) => {
       gpuAsync({ cmd: 'add', a, b, out, len });
@@ -628,6 +629,7 @@ self.onmessage = async (e) => {
             gpu_matmul_transb_iq3_s_mmv: () => {},
             gpu_attention: () => {},
             gpu_attention_local: () => {},
+            gpu_flash_attention: () => {},
             gpu_matmul_transb_f16: () => {},
             gpu_kernel: () => {},
             gpu_flush: () => {},

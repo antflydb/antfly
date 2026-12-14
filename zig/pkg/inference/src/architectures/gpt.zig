@@ -716,6 +716,13 @@ pub const PlainKvCache = struct {
         return .{ .allocator = allocator, .k = k, .v = v, .capacity = capacity, .kv_width = kv_width };
     }
 
+    /// The cache over key and value tensors the caller made (one per layer,
+    /// `capacity` rows of `kv_width`); the cache owns the slices and frees
+    /// the tensors with itself.
+    pub fn initBorrowed(allocator: std.mem.Allocator, k: []CT, v: []CT, capacity: usize, kv_width: usize) PlainKvCache {
+        return .{ .allocator = allocator, .k = k, .v = v, .capacity = capacity, .kv_width = kv_width };
+    }
+
     /// A sequence's ring policy for sliding layers, as its prefill set it.
     pub const Ring = struct { max_inflight_tokens: usize = 0, allow_swa_ring: bool = false };
 

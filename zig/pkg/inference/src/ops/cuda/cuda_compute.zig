@@ -5175,6 +5175,9 @@ pub const CudaCompute = struct {
     /// A plan segment is being recorded as a CUDA graph
     /// (`regions.plan_segment`, `plan_frame.zig`).
     plan_frame: @import("plan_frame.zig").State = .{},
+    /// Steps of resident models that run on this backend's stream
+    /// (`registerResidentStep`); an id is its index plus one.
+    resident_steps: std.ArrayListUnmanaged(?ResidentStep) = .empty,
     /// The device arena of plan forwards (`plan_arena.zig`).
     plan_arena: @import("plan_arena.zig").State = .{},
     debug_cuda_graph_capture_disabled: bool = false,
@@ -5524,6 +5527,40 @@ pub const CudaCompute = struct {
         const owned_shape = try self.allocator.dupe(i64, shape);
         errdefer self.allocator.free(owned_shape);
         return createTensorWithDType(self, device, owned_shape, count, dtype);
+    }
+
+    /// A resident model's step: `run(context, stage)` launches that stage's
+    /// kernels on this backend's stream.
+    pub const ResidentStep = struct {
+        context: *anyopaque,
+        run: *const fn (context: *anyopaque, stage: u32) anyerror!void,
+    };
+
+    pub fn registerResidentStep(self: *CudaCompute, step: ResidentStep) !u64 {
+        for (self.resident_steps.items, 0..) |*slot, index| if (slot.* == null) {
+            slot.* = step;
+            return index + 1;
+        };
+        try self.resident_steps.append(self.allocator, step);
+        return self.resident_steps.items.len;
+    }
+
+    pub fn unregisterResidentStep(self: *CudaCompute, id: u64) void {
+        if (id == 0 or id > self.resident_steps.items.len) return;
+        self.resident_steps.items[id - 1] = null;
+    }
+
+    /// A tensor over `bytes` of device memory this backend does not own,
+    /// such as a resident model's state; freeing it leaves the memory.
+    pub fn borrowDeviceBytes(self: *CudaCompute, ptr: u64, bytes: usize) !CT {
+        if (ptr == 0 or bytes < @sizeOf(f32)) return error.InvalidShape;
+        const count = bytes / @sizeOf(f32);
+        const shape = try self.allocator.alloc(i64, 1);
+        errdefer self.allocator.free(shape);
+        shape[0] = std.math.cast(i64, count) orelse return error.InvalidShape;
+        const tensor = try createTensorWithDType(self, .{ .ptr = ptr, .len = bytes, .borrowed = true }, shape, count, .f32);
+        tensorFromCt(tensor).owns_buffer = false;
+        return tensor;
     }
 
     pub fn borrowEmbeddingGemma2TrainingF32(self: *CudaCompute, device: buffer_mod.DeviceBuffer, element_count: usize) !CT {
@@ -7350,6 +7387,7 @@ pub const CudaCompute = struct {
     }
     fn deinitUsing(self: *CudaCompute, current: CacheCleanup, require_owner_empty: bool) void {
         @import("plan_frame.zig").deinit(self);
+        self.resident_steps.deinit(self.allocator);
         @import("plan_arena.zig").deinit(self);
         var packed_weights = self.offloaded_nf4.iterator();
         while (packed_weights.next()) |entry| {
@@ -23305,6 +23343,14 @@ fn cacheWriteOp(ctx: *anyopaque, cache: CT, values: CT, row: usize, rows: usize,
     if (!try copyRows2DOp(ctx, cache, row, values, 0, rows, cols)) return error.UnsupportedOperation;
 }
 
+fn residentStageOp(ctx: *anyopaque, model: u64, stage: u32, state: CT) anyerror!void {
+    const self: *CudaCompute = @ptrCast(@alignCast(ctx));
+    _ = state;
+    if (model == 0 or model > self.resident_steps.items.len) return error.InvalidExecutionPlan;
+    const step = self.resident_steps.items[model - 1] orelse return error.InvalidExecutionPlan;
+    try step.run(step.context, stage);
+}
+
 /// Several sequences' step rows as one entry, one sequence at a time over
 /// this backend (`ComputeBackend.cacheRowsEach`).
 fn cacheAppendAttentionRowsOp(ctx: *anyopaque, q: CT, k: CT, v: CT, k_caches: []const CT, v_caches: []const CT, rows: []const usize, heads: usize, kv_heads: usize, head_dim: usize, window: usize) anyerror!?CT {
@@ -36231,6 +36277,7 @@ pub const vtable: ops.ComputeBackend.VTable = .{
     .cacheAttention = &cacheAttentionOp,
     .cacheAppendAttentionRows = &cacheAppendAttentionRowsOp,
     .cacheAttentionRows = &cacheAttentionRowsOp,
+    .residentStage = &residentStageOp,
     .unmaskedAttentionTensorCore = &sdpaUnmaskedVisionTensorCore,
     .unmaskedAttentionF32 = &sdpaUnmaskedF32,
     .unmaskedAttentionReduced = &sdpaUnmaskedReduced,
