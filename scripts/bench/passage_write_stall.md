@@ -6016,7 +6016,10 @@ Point it at that output. Set `ANTFLY_BENCH_SPLIT_ORDER` to 17, 31 and
 `passage replacement times final acknowledgement` suite filter.
 Pass the logs as `{order: (exact_text, default_text)}` to
 `passage_split_quality.compare`. It rejects missing activations,
-unpaired scopes, partial runs and inconsistent reopens.
+unpaired scopes, partial runs and inconsistent reopens. Use the same
+quality JSON file for every run. The comparison checks its SHA-256
+digest across both arms and all orders. Earlier logs without the
+digest need a fresh run.
 
 Use Python seed 812 to reserve eight held-out pages per scope, excluding
 the query vectors. Sample 4,096 distinct byte vectors from the remaining

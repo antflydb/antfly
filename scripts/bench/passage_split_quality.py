@@ -233,6 +233,11 @@ def expand_questions(fixture, scoped, queries):
     return dict(rows=rows, probes=probes)
 
 
+def fixture_digest(text):
+    [digest] = re.findall(r"split_quality_fixture sha256=([0-9a-f]{64})$", text, re.M)
+    return digest
+
+
 ROUTE_MODES = ("batch_route", "guard_route", "representative_route", "all_groups")
 
 
@@ -289,7 +294,8 @@ def receipts(
     count = 72 if probes is None else len(probes)
     if count < 8:
         raise ValueError("incomplete probe plan")
-    if "1 passed; 0 skipped; 0 failed; 0 leaked." not in text or "FAIL (" in text:
+    summaries = re.findall(r"^\d+ passed; .*leaked\.$", text, re.M)
+    if summaries != ["1 passed; 0 skipped; 0 failed; 0 leaked."] or "FAIL (" in text:
         raise ValueError("failed benchmark")
     activations = text.count("split_reuse members=")
     if bool(activations) != reuse:
@@ -390,7 +396,13 @@ def paired_observations(pairs, mutations, probes, diagnostic, efforts=(None, Non
     if len(pairs) < 2:
         raise ValueError("need multiple insertion orders")
     baseline = None
+    fixture = None
     for seed, (exact, candidate) in pairs.items():
+        digest = fixture_digest(exact)
+        if fixture is None:
+            fixture = digest
+        if fixture != digest or fixture_digest(candidate) != fixture:
+            raise ValueError("unpaired quality fixtures")
         a = receipts(
             exact, seed, False, mutations=mutations, probes=probes, effort=efforts[0]
         )[1]
