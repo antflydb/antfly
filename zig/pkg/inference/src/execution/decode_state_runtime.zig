@@ -94,6 +94,9 @@ pub const NativeDecodeState = struct {
     pool_id: ?runtime.kv.block.KvPoolId = null,
     total_tokens: usize = 0,
     cuda_request_replay_capacity: ?usize = null,
+    /// Paged KV is reserved ahead of the live length, to the next multiple
+    /// of this many tokens (`BackendTraits.planned_step_reserve_tokens`).
+    kv_reserve_ahead_tokens: usize = 0,
     kv_view: ?KvView = null,
     kv_compacted: bool = false,
     kv_block_ids: view_metadata.Table = .empty,
@@ -177,6 +180,7 @@ pub const NativeDecodeState = struct {
     pub fn configureForGptConfig(self: *NativeDecodeState, config: gpt_mod.Config) void {
         self.force_full_recompute = false;
         self.cuda_request_replay_capacity = null;
+        self.kv_reserve_ahead_tokens = 0;
         if (self.total_tokens == 0) self.kv_max_inflight_tokens = 0;
         self.allow_swa_ring = config.supportsSplitSwaGlobalKvRing();
         if (config.family != .gemma) self.gemma4_layer_spec_cache.reset();
@@ -547,9 +551,23 @@ pub const NativeDecodeState = struct {
         return self.cuda_request_replay_capacity;
     }
 
+    /// The capacity an append to `total` tokens reserves: what a replay
+    /// asked for, or the planned step's reservation where that is more.
+    fn reserveCapacityTokens(self: *const NativeDecodeState, total: usize) usize {
+        const replay = self.cudaPagedKvReplayCapacityTokens() orelse 0;
+        const chunk = self.kv_reserve_ahead_tokens;
+        // A windowed pool keeps a bounded view: there is no growth to get
+        // ahead of, and its steps are not planned.
+        if (chunk == 0 or self.kvSlidingWindowTokens() != null) return replay;
+        // Past `total`, so the step that writes the next token finds its
+        // page already there.
+        return @max(replay, std.mem.alignForward(usize, total + 1, chunk));
+    }
+
     fn reservePagedKvReplayCapacity(self: *NativeDecodeState) !void {
         self.kv_block_ids_synchronized = false;
-        const token_capacity = self.cudaPagedKvReplayCapacityTokens() orelse return;
+        const token_capacity = self.reserveCapacityTokens(self.total_tokens);
+        if (token_capacity == 0) return;
         const sequence_id = self.sequence_id orelse return;
         const manager = self.kv_manager orelse return;
         try manager.reserveTokenCapacity(sequence_id, token_capacity);
@@ -847,7 +865,7 @@ pub const NativeDecodeState = struct {
             }
         }
         const total = if (replace_total) count else try std.math.add(usize, self.total_tokens, count);
-        const replay = self.cudaPagedKvReplayCapacityTokens() orelse 0;
+        const replay = self.reserveCapacityTokens(total);
         var attachment = if (self.sequence_id == null) try PairedAttachment.prepare(self) else null;
         defer if (attachment) |*pending| pending.abort();
         const sequence = if (attachment) |*pending| blk: {
@@ -1004,7 +1022,7 @@ pub const NativeDecodeState = struct {
             }
         }
         const total = try std.math.add(usize, self.total_tokens, count);
-        const replay_capacity = self.cudaPagedKvReplayCapacityTokens() orelse 0;
+        const replay_capacity = self.reserveCapacityTokens(total);
         var attachment = if (self.sequence_id == null) try PairedAttachment.prepare(self) else null;
         defer if (attachment) |*pending| pending.abort();
         const sequence = if (attachment) |*pending| blk: {
@@ -1482,6 +1500,33 @@ test "decode state runtime paged prefill and decode step" {
     const step = try ds.beginDecodeStepForMode(4, .paged_decode);
     try std.testing.expectEqual(@as(usize, 5), step.seq_len);
     try std.testing.expectEqual(@as(usize, 1), step.decode_context.query_sequence_len);
+}
+
+test "decode state reserves KV ahead in whole chunks for planned steps" {
+    const a = std.testing.allocator;
+    for ([_]bool{ false, true }) |paired| {
+        var manager = runtime.kv.manager.KvManager.init(a);
+        defer manager.deinit();
+        const config = runtime.kv.pool.KvPoolConfig{ .backend = .native, .dtype = .f32, .page_size_tokens = 16, .num_layers_packed = 1, .num_kv_heads = 1, .head_dim = 2 };
+        const pool = try manager.addPool(config);
+        var storage = try runtime.kv.storage_runtime.KvStorageRuntime.init(a, config);
+        defer storage.deinit();
+        var state = NativeDecodeState.initPaged(a, &manager, pool, null);
+        defer state.deinit();
+        if (paired) state.kv_storage = &storage;
+        state.kv_reserve_ahead_tokens = 64;
+        try state.notePrefill(5);
+        const sequence = state.sequence_id orelse return error.MissingActualKvSequence;
+        // A planned step's block table keeps its length, and so its kernels
+        // their arguments, until the tokens reach the next chunk.
+        while (state.total_tokens < 64) {
+            try std.testing.expectEqual(@as(usize, 4), try manager.logicalBlocksWithReservationsCount(sequence));
+            if (paired) try std.testing.expectEqual(@as(usize, 4), (try storage.logicalBlocksWithReservations(sequence)).len);
+            try state.appendGeneratedToken();
+        }
+        try std.testing.expectEqual(@as(usize, 8), try manager.logicalBlocksWithReservationsCount(sequence));
+        if (paired) try std.testing.expectEqual(@as(usize, 8), (try storage.logicalBlocksWithReservations(sequence)).len);
+    }
 }
 
 test "decode state runtime preserves Qwen3-VL text-only M-RoPE contract" {

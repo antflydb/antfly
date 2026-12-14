@@ -100,9 +100,15 @@ const Node = struct {
     rewrite: ?*const Rewritten = null,
     /// Index in its segment.
     position: u32 = 0,
-    /// Its signature took a dynamic scalar or host data: the call differs
-    /// between runs under one key.
-    varies: bool = false,
+    /// Its call signature.
+    sig: u64 = 0,
+    /// Its signature took one of the forward's dynamic scalars: the call
+    /// differs between runs under one key in that operand.
+    steps: bool = false,
+    /// Host data its signature holds by length only, hashed, and whether
+    /// some was too long to hash: the call may then differ between runs.
+    host_hash: u64 = 0,
+    opaque_host: bool = false,
 };
 
 /// A backend's rewrite of a small subgraph into one of its entries: the
@@ -160,7 +166,29 @@ pub const Match = struct {
     }
 };
 
-const CallRecord = struct { sig: u64, null_result: bool };
+const CallRecord = struct {
+    sig: u64,
+    null_result: bool,
+    /// Which of the call's plain scalars entered `sig` as dynamic slots
+    /// (`PlanCompute.beginDynamic`): three bits for each of the first
+    /// `max_slot_scalars`, 0 for its value and n for slot n - 1, under the
+    /// count of dynamic scalars in the top four bits. A guided call takes
+    /// its slots from here, so an operand that only happens to equal a
+    /// dynamic value keeps its value.
+    slots: u64 = 0,
+};
+
+const max_slot_scalars = 20;
+
+/// Host data up to this long is hashed into the key of a frame that may be
+/// relaunched; a call with more keeps its segment out of one.
+const max_host_hash_bytes = 1 << 16;
+
+/// A relaunchable frame whose host data changed this often under one place
+/// in its forward is recorded each time instead.
+const max_static_key_changes = 3;
+
+const StaticKey = struct { last: u64, changes: u8 = 0 };
 
 /// Recorded call sequences shared by every plan over one model, so plans
 /// made per request (`plan.runOnce`) are guided by what earlier requests
@@ -242,6 +270,9 @@ pub const Stats = struct {
     declined_frames: u64 = 0,
     /// Segments run by relaunching their recorded frame, without calls.
     relaunched: u64 = 0,
+    /// Segments whose host data kept changing between forwards: they stopped
+    /// being offered for relaunch.
+    unstable_frames: u64 = 0,
     /// Forwards that started from an imported plan.
     imported_plans: u64 = 0,
     /// Tensors freed before the segment's last node ran.
@@ -310,9 +341,9 @@ pub const Options = struct {
 };
 
 const plan_magic = "ANTPLAN\x00";
-const plan_version: u32 = 1;
+const plan_version: u32 = 2;
 const plan_header_len = 32;
-const plan_record_len = 9;
+const plan_record_len = 17;
 
 /// Names and order of the backend entries: call signatures are seeded with
 /// an entry's index, so a plan is only valid for the interface it was
@@ -380,6 +411,14 @@ pub const PlanCompute = struct {
     /// `max_frame_attempts` in a row the segment runs without a frame for
     /// good.
     no_frame: std.AutoHashMapUnmanaged(u64, u8) = .empty,
+    /// Segments whose frame just failed: the rerun runs each without a
+    /// frame once, so what the frame could not hold happens outside one.
+    skip_frame: std.AutoHashMapUnmanaged(u64, void) = .empty,
+    /// The last relaunchable frame key of each segment, and how often it
+    /// changed (`staticKey`).
+    static_keys: std.AutoHashMapUnmanaged(u64, StaticKey) = .empty,
+    /// The call that last kept a segment from being offered for relaunch.
+    relaunch_blocked: ?Op = null,
     /// A frame was declined since `takeFrameDeclined` last asked.
     frame_declined: bool = false,
     /// The call and error behind the last declined frame, for the stats line.
@@ -388,8 +427,19 @@ pub const PlanCompute = struct {
     /// Scalars of this forward that change under its key (`beginDynamic`).
     dynamic: [4]u64 = undefined,
     dynamic_len: u8 = 0,
-    /// The signature being hashed took a dynamic scalar or host data.
-    sig_varies: bool = false,
+    /// The forward is a decode step (`beginStep`).
+    step: ?ops.ComputeBackend.PlanStep = null,
+    /// Entries the backend runs from device scalars in a step's frame
+    /// (`PlanSegmentRegion.step_ops`).
+    step_ops: std.EnumSet(Op) = .empty,
+    /// Of the signature being hashed: it took a dynamic scalar, the host
+    /// data it holds by length (`noteHostData`), the plain scalars seen so
+    /// far, and their slots (`CallRecord.slots`).
+    sig_steps: bool = false,
+    sig_opaque: bool = false,
+    sig_host: u64 = 0,
+    sig_scalars: u8 = 0,
+    sig_slots: u64 = 0,
     /// Host slices are the forward's input (`beginDynamic`): they enter
     /// signatures by length.
     host_inputs: bool = false,
@@ -437,6 +487,9 @@ pub const PlanCompute = struct {
             .scratch = std.heap.ArenaAllocator.init(allocator),
         };
         if (options.regions == .fallback) self.vtable.regions = fallbackRegions(&inner.vtable.regions);
+        for (inner.vtable.regions.plan_segment.step_ops) |name| {
+            if (std.meta.stringToEnum(Op, name)) |op| self.step_ops.insert(op);
+        }
         return self;
     }
 
@@ -454,6 +507,8 @@ pub const PlanCompute = struct {
         while (it.next()) |trace| allocator.free(trace.*);
         self.plans.deinit(allocator);
         self.no_frame.deinit(allocator);
+        self.skip_frame.deinit(allocator);
+        self.static_keys.deinit(allocator);
         self.outcomes.deinit(allocator);
         var weight_it = self.weights.valueIterator();
         while (weight_it.next()) |handle| self.destroyHandle(handle.*);
@@ -496,8 +551,9 @@ pub const PlanCompute = struct {
     /// position and live length. A scalar operand equal to one of
     /// `dynamic` enters call signatures as that slot, not its value, and
     /// host slices (token and position ids) by their length, so one
-    /// recorded plan guides every step. A step where an unrelated operand
-    /// happens to equal a dynamic value only runs unguided.
+    /// recorded plan guides every step. The recording decides which
+    /// operands are slots: a forward recorded where an unrelated operand
+    /// happened to equal a dynamic value is recorded again by the next.
     pub fn beginDynamic(self: *PlanCompute, key: u64, dynamic: []const u64) void {
         self.begin(key);
         const count = @min(dynamic.len, self.dynamic.len);
@@ -506,24 +562,64 @@ pub const PlanCompute = struct {
         self.host_inputs = true;
     }
 
+    /// `beginDynamic` for a decode step that writes cache row `position`
+    /// and attends over `length` rows. A backend that reads both from the
+    /// device (`PlanSegmentRegion.step_ops`) runs every step by relaunching
+    /// one recording.
+    pub fn beginStep(self: *PlanCompute, key: u64, position: usize, length: usize) void {
+        self.beginDynamic(key, &.{ position, length });
+        self.step = .{ .position = position, .length = length };
+    }
+
     fn hashScalar(self: *PlanCompute, hasher: *std.hash.Wyhash, value: anytype) void {
-        if (comptime @typeInfo(@TypeOf(value)) == .int) {
+        const index = self.sig_scalars;
+        self.sig_scalars +|= 1;
+        if (self.dynamic_len != 0 and comptime @typeInfo(@TypeOf(value)) == .int) {
             if (std.math.cast(u64, value)) |unsigned| {
-                for (self.dynamic[0..self.dynamic_len], 0..) |dynamic, slot| {
-                    if (dynamic == unsigned) {
-                        self.sig_varies = true;
-                        hasher.update(&.{ 0xd7, @intCast(slot) });
-                        return;
-                    }
+                if (self.dynamicSlot(index, unsigned)) |slot| {
+                    self.sig_steps = true;
+                    if (index < max_slot_scalars) self.sig_slots |= @as(u64, slot + 1) << @intCast(@as(u32, index) * 3);
+                    hasher.update(&.{ 0xd7, slot });
+                    return;
                 }
             }
         }
         hashPlain(hasher, value);
     }
 
+    /// The dynamic slot the call's plain scalar `index` stands for. A
+    /// guided call asks its record; a call being recorded takes the first
+    /// dynamic scalar of the same value.
+    fn dynamicSlot(self: *const PlanCompute, index: u8, value: u64) ?u8 {
+        const dynamic = self.dynamic[0..self.dynamic_len];
+        if (self.guide) |guide| if (self.guide_ok and self.trace.items.len < guide.len and index < max_slot_scalars) {
+            const slots = guide[self.trace.items.len].slots;
+            if (slots >> 60 == dynamic.len) {
+                const code: u8 = @intCast((slots >> @intCast(@as(u32, index) * 3)) & 7);
+                if (code == 0) return null;
+                return if (code <= dynamic.len and dynamic[code - 1] == value) code - 1 else null;
+            }
+        };
+        for (dynamic, 0..) |candidate, slot| if (candidate == value) return @intCast(slot);
+        return null;
+    }
+
+    /// Host data a signature holds only by its length is still part of the
+    /// call: its hash goes into the key of a frame that may be relaunched
+    /// (`staticKey`), and data too long to hash keeps the call out of one.
+    fn noteHostData(self: *PlanCompute, bytes: []const u8) void {
+        if (!self.host_inputs and bytes.len <= 256) return;
+        if (bytes.len > max_host_hash_bytes) {
+            self.sig_opaque = true;
+            return;
+        }
+        self.sig_host = std.hash.Wyhash.hash(self.sig_host +% 1, bytes);
+    }
+
     pub fn begin(self: *PlanCompute, key: u64) void {
         self.dynamic_len = 0;
         self.host_inputs = false;
+        self.step = null;
         self.key = key;
         self.trace.clearRetainingCapacity();
         self.guide = self.getPlan(key);
@@ -663,8 +759,10 @@ pub const PlanCompute = struct {
         }
         defer if (self.options.executor.end_segment) |end_segment| end_segment(self.options.executor.ctx);
 
+        const place = if (self.key) |key| frameKey(key, ordinal) else 0;
+        const skip = self.key != null and self.skip_frame.remove(place);
         // Only a keyed forward can be rerun if its frame fails.
-        const may_frame = self.options.frames and self.key != null and self.frames_ready and self.options.executor.begin_segment == null and !self.frameRefused(ordinal);
+        const may_frame = self.options.frames and self.key != null and self.frames_ready and self.options.executor.begin_segment == null and !skip and !self.frameRefused(ordinal);
         // Uploads read only host data, so they can run before the frame
         // opens: a device recording (a CUDA graph) cannot hold host copies.
         if (may_frame) for (nodes) |node| {
@@ -676,10 +774,13 @@ pub const PlanCompute = struct {
             node.done = true;
             self.produced(node.out, true);
         };
-        var frame: ops.ComputeBackend.PlanSegmentFrame = .{ .key = if (self.key) |key| frameKey(key, ordinal) else 0 };
+        var frame: ops.ComputeBackend.PlanSegmentFrame = .{ .key = place };
         var survivors: []*Handle = &.{};
-        if (may_frame and self.inner.vtable.regions.plan_segment.relaunch != null and self.segmentStatic(nodes)) {
+        if (may_frame and self.inner.vtable.regions.plan_segment.relaunch != null and self.segmentStatic(nodes)) static: {
+            const key = self.staticKey(place, nodes) orelse break :static;
             if (try self.segmentBoundary(nodes, &frame, &survivors)) {
+                frame.key = key;
+                frame.step = self.step;
                 const relaunched = self.relaunch(nodes, &frame, survivors) catch |err| {
                     for (nodes) |other| if (!other.done) self.discard(other);
                     return err;
@@ -779,7 +880,7 @@ pub const PlanCompute = struct {
                 return err;
             };
             self.stats.frames += 1;
-            if (self.key) |key| _ = self.no_frame.remove(frameKey(key, ordinal));
+            if (self.key != null) _ = self.no_frame.remove(place);
         }
     }
 
@@ -804,17 +905,53 @@ pub const PlanCompute = struct {
     }
 
     /// A guided segment whose calls are the same in every run under its
-    /// key: none took a dynamic scalar or host data (uploads, which run
-    /// before the frame, may), and none is part of a rewrite.
-    fn segmentStatic(self: *const PlanCompute, nodes: []*Node) bool {
+    /// frame key (`staticKey`). A call that took one of the forward's
+    /// dynamic scalars must be one the backend runs from device scalars in
+    /// a decode step; uploads, which run before the frame, may take
+    /// anything. A rewrite runs the same way each time its calls do.
+    fn segmentStatic(self: *PlanCompute, nodes: []*Node) bool {
         if (self.guide == null or !self.guide_ok or !relaunchEnabled()) return false;
         var live: usize = 0;
         for (nodes) |node| {
             if (node.dead or node.done) continue;
-            if (node.varies or node.absorbed or node.rewrite != null) return false;
+            if (node.opaque_host or (node.steps and (self.step == null or !self.step_ops.contains(node.op)))) {
+                self.relaunch_blocked = node.op;
+                return false;
+            }
             live += 1;
         }
         return live >= 2;
+    }
+
+    /// The key of a relaunchable frame: the segment's place in its forward
+    /// and what its calls are, with the host data their signatures hold
+    /// only by length. A forward whose calls change so gets another frame
+    /// rather than a recording of the old ones. Null once that happened
+    /// more than `max_static_key_changes` times at one place.
+    fn staticKey(self: *PlanCompute, place: u64, nodes: []*Node) ?u64 {
+        var hasher = std.hash.Wyhash.init(place);
+        for (nodes) |node| {
+            if (node.dead or node.done) continue;
+            hasher.update(std.mem.asBytes(&node.sig));
+            hasher.update(std.mem.asBytes(&node.host_hash));
+        }
+        const key = hasher.final();
+        const entry = self.static_keys.getOrPut(self.allocator, place) catch return null;
+        if (!entry.found_existing) {
+            entry.value_ptr.* = .{ .last = key };
+            return key;
+        }
+        const known = entry.value_ptr;
+        if (known.changes > max_static_key_changes) return null;
+        if (known.last != key) {
+            known.last = key;
+            known.changes += 1;
+            if (known.changes > max_static_key_changes) {
+                self.stats.unstable_frames += 1;
+                return null;
+            }
+        }
+        return key;
     }
 
     /// The frame's inputs (tensors made before the segment, in first-use
@@ -906,6 +1043,7 @@ pub const PlanCompute = struct {
         const key = self.key orelse return false;
         const entry = self.no_frame.getOrPut(self.allocator, frameKey(key, ordinal)) catch return false;
         entry.value_ptr.* = if (entry.found_existing) entry.value_ptr.* +| 1 else 1;
+        self.skip_frame.put(self.allocator, frameKey(key, ordinal), {}) catch {};
         self.frame_declined = true;
         self.stats.declined_frames += 1;
         return true;
@@ -1025,6 +1163,7 @@ pub const PlanCompute = struct {
             const at = plan_header_len + i * plan_record_len;
             std.mem.writeInt(u64, out[at..][0..8], record.sig, .little);
             out[at + 8] = @intFromBool(record.null_result);
+            std.mem.writeInt(u64, out[at + 9 ..][0..8], record.slots, .little);
         }
         return out;
     }
@@ -1045,7 +1184,7 @@ pub const PlanCompute = struct {
         for (records, 0..) |*record, i| {
             const at = plan_header_len + i * plan_record_len;
             if (bytes[at + 8] > 1) return error.PlanFormat;
-            record.* = .{ .sig = std.mem.readInt(u64, bytes[at..][0..8], .little), .null_result = bytes[at + 8] == 1 };
+            record.* = .{ .sig = std.mem.readInt(u64, bytes[at..][0..8], .little), .null_result = bytes[at + 8] == 1, .slots = std.mem.readInt(u64, bytes[at + 9 ..][0..8], .little) };
         }
         if (self.options.guides) |guides| {
             defer self.allocator.free(records);
@@ -1514,14 +1653,14 @@ fn hashOperand(self: *PlanCompute, hasher: *std.hash.Wyhash, comptime T: type, v
         .plain => self.hashScalar(hasher, value),
         // In a forward with dynamic inputs, host data (a step's token and
         // position ids) is input too: only its length must match.
-        .slice => if (self.host_inputs) {
-            self.sig_varies = true;
-            hasher.update(std.mem.asBytes(&value.len));
-        } else hashSlice(hasher, value),
-        .opt_slice => if (value) |slice| (if (self.host_inputs) {
-            self.sig_varies = true;
-            hasher.update(std.mem.asBytes(&slice.len));
-        } else hashSlice(hasher, slice)) else hasher.update(&.{0}),
+        .slice => {
+            if (self.host_inputs) hasher.update(std.mem.asBytes(&value.len)) else hashSlice(hasher, value);
+            self.noteHostData(std.mem.sliceAsBytes(value));
+        },
+        .opt_slice => if (value) |slice| {
+            if (self.host_inputs) hasher.update(std.mem.asBytes(&slice.len)) else hashSlice(hasher, slice);
+            self.noteHostData(std.mem.sliceAsBytes(slice));
+        } else hasher.update(&.{0}),
         .request => {
             const S = @typeInfo(T).pointer.child;
             inline for (@typeInfo(S).@"struct".field_names, @typeInfo(S).@"struct".field_types) |field_name, field_type| try hashOperand(self, hasher, field_type, @field(value.*, field_name));
@@ -1978,7 +2117,11 @@ fn Wrapper(comptime op: Op) type {
 
         /// The call's signature: operator, plain operands, tensor identities.
         fn signature(self: *PlanCompute, args: *const Args) Error!u64 {
-            self.sig_varies = false;
+            self.sig_steps = false;
+            self.sig_opaque = false;
+            self.sig_host = 0;
+            self.sig_scalars = 0;
+            self.sig_slots = @as(u64, self.dynamic_len) << 60;
             var hasher = std.hash.Wyhash.init(@backingInt(op));
             inline for (1..info.param_types.len) |i| try hashOperand(self, &hasher, P(i), args[i]);
             return hasher.final();
@@ -2043,7 +2186,7 @@ fn Wrapper(comptime op: Op) type {
             };
             if (sig) |s| {
                 const null_result = if (comptime @typeInfo(Payload(R)) == .optional) wrapped == null else false;
-                self.trace.append(self.allocator, .{ .sig = s, .null_result = null_result }) catch |err| {
+                self.trace.append(self.allocator, .{ .sig = s, .null_result = null_result, .slots = self.sig_slots }) catch |err| {
                     if (fallible) return err;
                     self.deferred_error = err;
                 };
@@ -2150,9 +2293,9 @@ fn Wrapper(comptime op: Op) type {
             out.pending = true;
             out.freed = true;
             const node = try arena.create(Node);
-            node.* = .{ .op = op, .args = stored, .inputs = inputs, .out = out, .exec = exec, .pure = false, .varies = self.sig_varies };
+            node.* = .{ .op = op, .args = stored, .inputs = inputs, .out = out, .exec = exec, .pure = false, .sig = sig, .steps = self.sig_steps, .host_hash = self.sig_host, .opaque_host = self.sig_opaque };
             try self.nodes.append(self.allocator, node);
-            try self.trace.append(self.allocator, .{ .sig = sig, .null_result = false });
+            try self.trace.append(self.allocator, .{ .sig = sig, .null_result = false, .slots = self.sig_slots });
             for (inputs) |input| input.pending_uses += 1;
             self.stats.nodes += 1;
         }
@@ -2169,7 +2312,7 @@ fn Wrapper(comptime op: Op) type {
                 const null_result = self.expectNull(sig, shapeKey(args)) orelse return ask(self, args, sig);
                 if (null_result) {
                     self.stats.predicted_null += 1;
-                    try self.trace.append(self.allocator, .{ .sig = sig, .null_result = true });
+                    try self.trace.append(self.allocator, .{ .sig = sig, .null_result = true, .slots = self.sig_slots });
                     return null;
                 }
             }
@@ -2183,8 +2326,7 @@ fn Wrapper(comptime op: Op) type {
             errdefer self.destroyHandle(out);
             out.pending = true;
             const node = try arena.create(Node);
-            const varies = self.sig_varies;
-            node.* = .{ .op = op, .args = stored, .inputs = inputs, .out = out, .exec = exec, .fuse = if (has_fusion) fuse else null, .pure = comptime traits.isPure(name), .varies = varies };
+            node.* = .{ .op = op, .args = stored, .inputs = inputs, .out = out, .exec = exec, .fuse = if (has_fusion) fuse else null, .pure = comptime traits.isPure(name), .sig = sig, .steps = self.sig_steps, .host_hash = self.sig_host, .opaque_host = self.sig_opaque };
             const Value = Results(R);
             var value: Value = undefined;
             if (comptime Value == CT) {
@@ -2203,7 +2345,7 @@ fn Wrapper(comptime op: Op) type {
                 inline for (names, 0..) |field_name, i| @field(value, field_name) = @ptrCast(if (i == 0) out else extra[i - 1]);
             }
             try self.nodes.append(self.allocator, node);
-            try self.trace.append(self.allocator, .{ .sig = sig, .null_result = false });
+            try self.trace.append(self.allocator, .{ .sig = sig, .null_result = false, .slots = self.sig_slots });
             for (inputs) |input| input.pending_uses += 1;
             self.stats.nodes += 1;
             return value;
@@ -2241,7 +2383,7 @@ fn Wrapper(comptime op: Op) type {
                     if (comptime fallible and @typeInfo(Payload(R)) == .optional) {
                         if (self.expectNull(sig, shapeKey(&args)) orelse false) {
                             self.stats.predicted_null += 1;
-                            try self.trace.append(self.allocator, .{ .sig = sig, .null_result = true });
+                            try self.trace.append(self.allocator, .{ .sig = sig, .null_result = true, .slots = self.sig_slots });
                             return null;
                         }
                     }

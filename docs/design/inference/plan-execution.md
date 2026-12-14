@@ -408,6 +408,43 @@ tensors that each step overwrites with `cacheWrite`, and takes its token as
 an upload. Where the backend can relaunch, every step runs as one keyed
 forward under `beginDynamic(key, &.{})`, which hashes host slices by length.
 
+### Relaunching a decode step
+
+A decode step takes its position and length as call arguments, so its
+recording differs from the last step's in every call that uses them. A
+decode step's forward begins with `beginStep(key, position, length)`.
+Three plan-side mechanisms make its frame relaunchable:
+
+- **Guided slots.** The recorded guide notes, for each call, which plain
+  scalars held which dynamic input (`CallRecord.slots`, plan format 2).
+  A later forward takes the slots from the guide rather than from any
+  equal value, so a constant that happens to equal the position is not
+  mistaken for it.
+- **Step entries.** A backend lists the entries it runs from device-held
+  step values (`PlanSegmentRegion.step_ops`). A segment whose only calls
+  that take the step's values are such entries stays relaunchable; its
+  frame carries the step (`PlanSegmentFrame.step`).
+- **Host data in the key.** A relaunchable frame's key also hashes the
+  host data its calls took. A segment whose key keeps changing (more than
+  three times under one place) is no longer offered for relaunch.
+
+A frame that fails runs once more without a frame and is offered again on
+the next forward.
+
+On CUDA (`plan_frame.zig`), a step frame's rotary embeddings, its KV row
+write and its paged attention read position and length from five device
+words that are written before the graph is recorded or relaunched. Their
+arguments are then the same at every step. Any other launch that takes the
+step's values leaves the recording unreplayable. Before recording or
+relaunching, the step's KV writes are done for their bookkeeping only
+(`settleStep`), so a layer grows outside the graph. A hash of what the
+kernels take from each layer (addresses, table length, capacity) must
+match the recording, or the relaunch is refused and the step recorded
+again. While a step runs, a layer and its block table cover the
+sequence's reserved blocks. The decode state reserves KV 256 tokens ahead
+(`BackendTraits.planned_step_reserve_tokens`), so the table changes size
+only at those boundaries.
+
 ### Plans and backend contexts
 
 A plan reports the kind of the backend it wraps, so policy written against
@@ -765,8 +802,9 @@ On host backends the gain is memory:
   - Qwen4 and Inkling 2, which are resident sessions with their own decoders
     outside `ComputeBackend` (`architectures/qwen4_session.zig`,
     `architectures/inkling2_session.zig`). Inkling 2 Mini decodes at 39.9
-    tokens per second on a GB10 that a training job was sharing. No Qwen4
-    checkpoint was on a test host;
+    tokens per second on a GB10 that a training job was sharing. The GB10
+    test host also holds Qwen4-35B-A3B (Q4_K_M), so both can be measured
+    before and after a move;
   - models with expert routing, sliding windows, learned positions, or
     state between steps besides the cache;
   - server requests the scheduler batches across sequences, and any batch
@@ -777,13 +815,14 @@ On host backends the gain is memory:
   Moving one of these over means expressing its step as cache writes and
   cache attention, then checking it against the loop it replaces on release
   timing before the loop goes.
-- **Decode frames on CUDA.** A planned paged step runs unframed there: the
-  paged attention path allocates scratch while the step is being captured,
-  so the capture is declined (`CudaGraphCaptureUnsafeTempAlloc`). Dense
-  planned steps capture but are slower than the backend's decode loop. So
-  `planned_decode` is off for CUDA. Relaunching a decode step needs paged
-  attention that takes its scratch from the arena, and the step's position
-  and length held in device buffers rather than in call arguments.
+- **Decode frames on CUDA.** Planned paged steps relaunch as graphs
+  (see Relaunching a decode step) with the same tokens. On a GB10 with
+  Qwen3-0.6B, back to back, they decode at 122.0 and 122.1 tokens per
+  second at 128 tokens, against 126.9 and 127.0 for the opt-in graph
+  replay and 107.7 and 108.5 for the default loop. At 512 tokens they
+  decode at 116.3 and 116.8, against 119.9 and 119.9 for the opt-in replay.
+  A relaunch is refused once every 16 steps, so `planned_decode` stays off
+  for CUDA until the step is at least as fast as the replay.
 - **Generated cache attention beyond single-query decode.** A single query
   row runs a generated family on Metal (`attention.decode_wide`, over an F16
   paged cache) and on CUDA (`attention.gqa_decode_wide`, over the paged

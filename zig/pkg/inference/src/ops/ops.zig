@@ -122,12 +122,17 @@ pub const BackendTraits = struct {
     /// One sequence decodes faster as planned steps over its paged KV than
     /// through the backend's own decode loop.
     planned_decode: bool = false,
+    /// A planned decode reserves paged KV ahead of the live length, to the
+    /// next multiple of this many tokens: device KV then grows once per
+    /// multiple instead of once per page, and a step's recording
+    /// (`frames_are_recordings`) stays valid in between. 0 reserves nothing.
+    planned_step_reserve_tokens: usize = 0,
 
     pub fn forKind(backend_kind: BackendKind) BackendTraits {
         return switch (backend_kind) {
             .native => .{ .planned_decode = true },
             .metal => .{ .prefers_resident_inputs = true, .command_frames = true, .frames_hold_buffers = true, .batched_relative_attention = true, .cache_warm_rows = true, .cache_row_alignment = 64, .planned_decode = true },
-            .cuda => .{ .batched_relative_attention = true, .cache_warm_rows = true, .cache_row_alignment = 64, .frames_are_recordings = true },
+            .cuda => .{ .batched_relative_attention = true, .cache_warm_rows = true, .cache_row_alignment = 64, .frames_are_recordings = true, .planned_step_reserve_tokens = 256 },
             .wasm => .{ .command_frames = true, .cache_warm_rows = true },
             .webgpu => .{ .command_frames = true },
             else => .{},
@@ -2248,6 +2253,11 @@ pub const PagedKvViewRequest = struct {
     kv_storage: ?*runtime.kv.storage_runtime.KvStorageRuntime = null,
     kv_heads: usize = 0,
     head_dim: usize = 0,
+    /// The sequence's ring policy for sliding layers
+    /// (`KvCacheView.max_inflight_tokens`, `allow_swa_ring`): every write
+    /// must ask for the ring its prefill made.
+    max_inflight_tokens: usize = 0,
+    allow_swa_ring: bool = false,
 };
 
 pub const ComputeBackend = struct {
@@ -2700,14 +2710,25 @@ pub const ComputeBackend = struct {
     /// graph). Only the plan executor (`plan/compute.zig`) calls these: unlike
     /// `commands` frames, model code never opens one. `submit` failing means
     /// nothing of the segment ran, so it can run again without a frame.
+    /// A decode step's place in its sequence: the cache position it writes
+    /// and the live length it attends over (`PlanCompute.beginStep`).
+    pub const PlanStep = struct { position: usize, length: usize };
+
     /// A plan segment about to run as one frame.
     pub const PlanSegmentFrame = struct {
-        /// The forward's key and the segment's ordinal in it.
+        /// The forward's key and the segment's ordinal in it. A relaunchable
+        /// frame's key also covers what its calls are, so a forward whose
+        /// calls change gets other frames.
         key: u64,
-        /// Guided, and no call depends on the forward's dynamic scalars or
-        /// host data: every run under `key` makes the same calls on the
-        /// same operands. Only such a segment may be relaunched.
+        /// Guided, and every run under `key` makes the same calls on the
+        /// same operands, but for the step's position and length where
+        /// `step` is set. Only such a segment may be relaunched.
         relaunchable: bool = false,
+        /// The forward is a decode step. Calls of the segment that took its
+        /// position or length are all `PlanSegmentRegion.step_ops`; the
+        /// backend runs those so that one recording serves every step, and
+        /// leaves the frame unverified when it cannot.
+        step: ?PlanStep = null,
         /// Tensors the segment reads that exist before it, in first-use
         /// order, and whether the plan frees each one inside the segment.
         inputs: []const CT = &.{},
@@ -2726,6 +2747,9 @@ pub const ComputeBackend = struct {
         /// declines before anything happened; the segment then runs as
         /// usual.
         relaunch: ?*const fn (ctx: *anyopaque, frame: *const PlanSegmentFrame, outputs: []CT) anyerror!bool = null,
+        /// Entries, by name, whose position and length operands a recorded
+        /// frame reads from the device when its frame carries a `step`.
+        step_ops: []const []const u8 = &.{},
         /// Bracket a guided forward under `key`, as the host arena is: a
         /// backend can plan the forward's device allocations. `begin_forward`
         /// returns false while it records them; segments of that forward,
@@ -3598,11 +3622,12 @@ pub const ComputeBackend = struct {
         kvCacheWrite: ?*const fn (ctx: *anyopaque, k_cache: CT, v_cache: CT, k: CT, v: CT, row: usize, rows: usize, cols: usize) anyerror!void = null,
         /// Write a step's key and value rows `[row, row + rows)` into the
         /// caches and attend over the first `row + rows`, as one call:
-        /// what a backend's paged attention does in one pass. Not pure, so
-        /// a plan keeps it in order and never drops it. Null declines;
-        /// `ComputeBackend.cacheAppendAttention` then writes and attends
-        /// in two calls.
-        cacheAppendAttention: ?*const fn (ctx: *anyopaque, q: CT, k: CT, v: CT, k_cache: CT, v_cache: CT, row: usize, rows: usize, heads: usize, kv_heads: usize, head_dim: usize) anyerror!?CT = null,
+        /// what a backend's paged attention does in one pass. A nonzero
+        /// `window` lets each query see only its last `window` positions.
+        /// Not pure, so a plan keeps it in order and never drops it. Null
+        /// declines; `ComputeBackend.cacheAppendAttention` then writes and
+        /// attends in two calls.
+        cacheAppendAttention: ?*const fn (ctx: *anyopaque, q: CT, k: CT, v: CT, k_cache: CT, v_cache: CT, row: usize, rows: usize, heads: usize, kv_heads: usize, head_dim: usize, window: usize) anyerror!?CT = null,
         /// A tensor standing for one layer's keys or values of one sequence
         /// in the backend's paged KV storage. `kvCacheWrite` and
         /// `cacheAttention` read and write its pages through the sequence's
@@ -3614,9 +3639,23 @@ pub const ComputeBackend = struct {
         /// first `length` rows of `k_cache` and `v_cache` (rows of
         /// `kv_heads * head_dim`; each key head serves `heads / kv_heads`
         /// query heads). With `causal`, query row i sees cache rows up to
-        /// `length - q_rows + i`. Null declines;
-        /// `ComputeBackend.cacheAttention` then reads a slice.
-        cacheAttention: ?*const fn (ctx: *anyopaque, q: CT, k_cache: CT, v_cache: CT, length: usize, q_rows: usize, heads: usize, kv_heads: usize, head_dim: usize, causal: bool) anyerror!?CT = null,
+        /// `length - q_rows + i`, and a nonzero `window` keeps only its last
+        /// `window` of those. Null declines; `ComputeBackend.cacheAttention`
+        /// then reads a slice.
+        cacheAttention: ?*const fn (ctx: *anyopaque, q: CT, k_cache: CT, v_cache: CT, length: usize, q_rows: usize, heads: usize, kv_heads: usize, head_dim: usize, causal: bool, window: usize) anyerror!?CT = null,
+        /// One step row of each of several sequences at once: row b of `q`,
+        /// `k` and `v` is sequence b's, written into `k_caches[b]` and
+        /// `v_caches[b]` at row `rows[b]`, then attended over that cache's
+        /// first `rows[b] + 1` rows (or the last `window` of them). The
+        /// results come back as rows in the same order. The sequences'
+        /// positions are a slice, so a plan holds them as host data rather
+        /// than one scalar each. Null declines;
+        /// `ComputeBackend.cacheAppendAttentionRows` takes one sequence at a
+        /// time.
+        cacheAppendAttentionRows: ?*const fn (ctx: *anyopaque, q: CT, k: CT, v: CT, k_caches: []const CT, v_caches: []const CT, rows: []const usize, heads: usize, kv_heads: usize, head_dim: usize, window: usize) anyerror!?CT = null,
+        /// The same without the write: row b of `q` attends over the first
+        /// `lengths[b]` rows of its caches.
+        cacheAttentionRows: ?*const fn (ctx: *anyopaque, q: CT, k_caches: []const CT, v_caches: []const CT, lengths: []const usize, heads: usize, kv_heads: usize, head_dim: usize, window: usize) anyerror!?CT = null,
 
         /// Concatenate two rank-2 tensors along rows:
         /// a:[rows_a, cols], b:[rows_b, cols] -> [rows_a + rows_b, cols]
@@ -5218,15 +5257,64 @@ pub const ComputeBackend = struct {
         try self.cacheWrite(v_cache, v, row, rows, cols);
     }
 
+    /// One step row of each of several sequences, written and attended as
+    /// `VTable.cacheAppendAttentionRows` describes; else one sequence at a
+    /// time (`cacheRowsEach`).
+    pub fn cacheAppendAttentionRows(self: *const ComputeBackend, allocator: std.mem.Allocator, q: CT, k: CT, v: CT, k_caches: []const CT, v_caches: []const CT, rows: []const usize, heads: usize, kv_heads: usize, head_dim: usize, window: usize) !CT {
+        if (self.vtable.cacheAppendAttentionRows) |attend| {
+            if (try attend(self.ptr, q, k, v, k_caches, v_caches, rows, heads, kv_heads, head_dim, window)) |out| return out;
+        }
+        return self.cacheRowsEach(allocator, q, .{ .k = k, .v = v }, k_caches, v_caches, rows, heads, kv_heads, head_dim, window);
+    }
+
+    /// Rows of several sequences attending over caches another layer
+    /// wrote (`VTable.cacheAttentionRows`; else `cacheRowsEach`).
+    pub fn cacheAttentionRows(self: *const ComputeBackend, allocator: std.mem.Allocator, q: CT, k_caches: []const CT, v_caches: []const CT, lengths: []const usize, heads: usize, kv_heads: usize, head_dim: usize, window: usize) !CT {
+        if (self.vtable.cacheAttentionRows) |attend| {
+            if (try attend(self.ptr, q, k_caches, v_caches, lengths, heads, kv_heads, head_dim, window)) |out| return out;
+        }
+        return self.cacheRowsEach(allocator, q, null, k_caches, v_caches, lengths, heads, kv_heads, head_dim, window);
+    }
+
+    /// Each sequence's row on its own: with `written`, a
+    /// `cacheAppendAttention` at `positions[b]`; without, a `cacheAttention`
+    /// over the first `positions[b]` rows. The rows are joined in order.
+    /// A backend's `cacheAppendAttentionRows` can be this over itself.
+    pub fn cacheRowsEach(self: *const ComputeBackend, allocator: std.mem.Allocator, q: CT, written: ?struct { k: CT, v: CT }, k_caches: []const CT, v_caches: []const CT, positions: []const usize, heads: usize, kv_heads: usize, head_dim: usize, window: usize) !CT {
+        if (positions.len == 0 or k_caches.len != positions.len or v_caches.len != positions.len) return error.InvalidTensorShape;
+        const q_width = heads * head_dim;
+        const kv_width = kv_heads * head_dim;
+        var joined: ?CT = null;
+        errdefer if (joined) |tensor| self.free(tensor);
+        for (positions, 0..) |position, item| {
+            const q_row = try self.sliceRows2D(allocator, q, item, 1, q_width);
+            defer self.free(q_row);
+            const out = if (written) |rows| row: {
+                const k_row = try self.sliceRows2D(allocator, rows.k, item, 1, kv_width);
+                defer self.free(k_row);
+                const v_row = try self.sliceRows2D(allocator, rows.v, item, 1, kv_width);
+                defer self.free(v_row);
+                break :row try self.cacheAppendAttention(allocator, q_row, k_row, v_row, k_caches[item], v_caches[item], position, 1, heads, kv_heads, head_dim, window);
+            } else try self.cacheAttention(allocator, q_row, k_caches[item], v_caches[item], position, 1, heads, kv_heads, head_dim, true, window);
+            if (joined) |previous| {
+                defer self.free(out);
+                const both = try self.concatRows2D(allocator, previous, out, item, 1, q_width);
+                self.free(previous);
+                joined = both;
+            } else joined = out;
+        }
+        return joined.?;
+    }
+
     /// Write a step's keys and values, then attend causally over everything
     /// cached (`VTable.cacheAppendAttention`, else `kvCacheWrite` and
     /// `cacheAttention`).
-    pub fn cacheAppendAttention(self: *const ComputeBackend, allocator: std.mem.Allocator, q: CT, k: CT, v: CT, k_cache: CT, v_cache: CT, row: usize, rows: usize, heads: usize, kv_heads: usize, head_dim: usize) !CT {
+    pub fn cacheAppendAttention(self: *const ComputeBackend, allocator: std.mem.Allocator, q: CT, k: CT, v: CT, k_cache: CT, v_cache: CT, row: usize, rows: usize, heads: usize, kv_heads: usize, head_dim: usize, window: usize) !CT {
         if (self.vtable.cacheAppendAttention) |attend| {
-            if (try attend(self.ptr, q, k, v, k_cache, v_cache, row, rows, heads, kv_heads, head_dim)) |out| return out;
+            if (try attend(self.ptr, q, k, v, k_cache, v_cache, row, rows, heads, kv_heads, head_dim, window)) |out| return out;
         }
         try self.kvCacheWrite(k_cache, v_cache, k, v, row, rows, kv_heads * head_dim);
-        return self.cacheAttention(allocator, q, k_cache, v_cache, row + rows, rows, heads, kv_heads, head_dim, true);
+        return self.cacheAttention(allocator, q, k_cache, v_cache, row + rows, rows, heads, kv_heads, head_dim, true, window);
     }
 
     pub fn pagedKvView(self: *const ComputeBackend, request: *const PagedKvViewRequest) !?CT {
@@ -5247,11 +5335,11 @@ pub const ComputeBackend = struct {
     /// head, the live rows are sliced out and attended to: every query row
     /// sees them all, or, with `causal`, a prefill over the whole cache
     /// (`q_rows == length`) is causal.
-    pub fn cacheAttention(self: *const ComputeBackend, allocator: std.mem.Allocator, q: CT, k_cache: CT, v_cache: CT, length: usize, q_rows: usize, heads: usize, kv_heads: usize, head_dim: usize, causal: bool) !CT {
+    pub fn cacheAttention(self: *const ComputeBackend, allocator: std.mem.Allocator, q: CT, k_cache: CT, v_cache: CT, length: usize, q_rows: usize, heads: usize, kv_heads: usize, head_dim: usize, causal: bool, window: usize) !CT {
         if (self.vtable.cacheAttention) |attend| {
-            if (try attend(self.ptr, q, k_cache, v_cache, length, q_rows, heads, kv_heads, head_dim, causal)) |out| return out;
+            if (try attend(self.ptr, q, k_cache, v_cache, length, q_rows, heads, kv_heads, head_dim, causal, window)) |out| return out;
         }
-        if (kv_heads != heads) return error.UnsupportedOperation;
+        if (kv_heads != heads or (window != 0 and window < length)) return error.UnsupportedOperation;
         const width = heads * head_dim;
         const k = try self.sliceRows2D(allocator, k_cache, 0, length, width);
         defer self.free(k);

@@ -2589,6 +2589,9 @@ pub const NativeGenerationPipeline = struct {
     /// Batch-1 planned decode over views of the sequence's paged KV
     /// (`ANTFLY_GPT_PLAIN_KV`), made on the first step.
     plain_kv: ?*PlainKvDecode = null,
+    /// The scheduler's decode-only steps as planned forwards, made on the
+    /// first step that can take them.
+    planned_batch: ?*@import("../execution/planned_batch.zig").PlannedBatch = null,
     memory_trace_plan: ?runtime.tier.memory.AdmissionAmounts = null,
     session: ?backends.Session = null,
     pjrt_decoder_cache: ?bool = null,
@@ -3529,6 +3532,7 @@ pub const NativeGenerationPipeline = struct {
             .allow_default = gemma4DefaultReplayConfigEligible(config, false) and
                 (!self.gpt_config.usesMoe() or (!has_images and !has_audio and video_bytes == null)),
         }, prompt_token_count, max_tokens);
+        decode_state.kv_reserve_ahead_tokens = if (self.plainKvEnabled()) self.cb.traits().planned_step_reserve_tokens else 0;
         try decoder_storage.validateSelectedTokenBudget(config.kv_cache_mode == .select_v1, max_seq, config.kv_protected_spans);
         var token_ids = try allocator.alloc(i64, max_seq);
         defer allocator.free(token_ids);
@@ -5506,10 +5510,19 @@ pub const NativeGenerationPipeline = struct {
                     }
 
                     if (plain_kv and plainKvStepServes(decode_state, seq_len.*)) {
-                        owns_last_logits = true;
                         const phase_timer = @import("antfly_readers").pipeline_metrics.start(.decode);
                         defer phase_timer.finish();
-                        break :logits_blk try self.plainKvLogits(allocator, token_ids[0..seq_len.*], decode_state);
+                        // A greedy step picks its token on the device and reads
+                        // back one id rather than the vocabulary's logits.
+                        const greedy = isPureGreedyConfig(config) and config.kv_cache_mode != .select_v1 and config.grammar == null and
+                            token_table == null and json_grammar.* == null and gbnf_grammar == null;
+                        switch (try self.plainKvStep(allocator, token_ids[0..seq_len.*], decode_state, greedy)) {
+                            .token => |token| break :blk .{ .token = token, .grammar_complete = false },
+                            .logits => |logits| {
+                                owns_last_logits = true;
+                                break :logits_blk logits;
+                            },
+                        }
                     }
 
                     if (self.scheduler) |scheduler| {
@@ -6209,12 +6222,20 @@ pub const NativeGenerationPipeline = struct {
         return activation.cachedTargetEmbedding(self.physicalDecoder(), &draft_pipeline.gpt_config, token_id);
     }
 
+    const PlainKvOutput = union(enum) { logits: []f32, token: u32 };
+
     /// The logits for the last of `ids`, from a planned step over views of
-    /// the sequence's paged KV. The storage holds every earlier row, so the
-    /// step runs the newest token; its plan takes the cache position and
-    /// length as dynamic inputs.
+    /// the sequence's paged KV.
     fn plainKvLogits(self: *NativeGenerationPipeline, allocator: std.mem.Allocator, ids: []const i64, decode_state: *NativeDecodeState) ![]f32 {
-        const layers: usize = @intCast(self.gpt_config.num_hidden_layers);
+        return (try self.plainKvStep(allocator, ids, decode_state, false)).logits;
+    }
+
+    /// A planned step over views of the sequence's paged KV. The storage
+    /// holds every earlier row, so the step runs the newest token; its plan
+    /// takes the cache position and length as dynamic inputs. With `greedy`
+    /// the step picks the token on the backend where it can (the final
+    /// softcap keeps the order, so the choice is the logits' argmax).
+    fn plainKvStep(self: *NativeGenerationPipeline, allocator: std.mem.Allocator, ids: []const i64, decode_state: *NativeDecodeState, greedy: bool) !PlainKvOutput {
         const sequence_id = decode_state.sequence_id orelse return error.InvalidPagedKvState;
         // The prefill already filled this sequence's paged KV; a new
         // sequence makes new views.
@@ -6224,7 +6245,7 @@ pub const NativeGenerationPipeline = struct {
             errdefer self.allocator.destroy(made);
             const manager = decode_state.kv_manager orelse return error.InvalidPagedKvState;
             const pool_id = decode_state.pool_id orelse return error.InvalidPagedKvState;
-            var cache = (try gpt_arch.PlainKvCache.initPaged(&self.cb, self.allocator, layers, self.gpt_config.effectiveKVHeads(), self.gpt_config.headDim(), manager, decode_state.kv_storage, sequence_id, pool_id)) orelse return error.UnsupportedOperation;
+            var cache = (try gpt_arch.PlainKvCache.initPaged(&self.cb, self.allocator, &self.gpt_config, manager, decode_state.kv_storage, sequence_id, pool_id, if (decode_state.kv_view) |view| .{ .max_inflight_tokens = view.max_inflight_tokens, .allow_swa_ring = view.allow_swa_ring } else .{})) orelse return error.UnsupportedOperation;
             errdefer cache.deinit(&self.cb);
             var options = plan_mod.optionsFor(&self.cb);
             options.adopt_foreign = true;
@@ -6242,11 +6263,11 @@ pub const NativeGenerationPipeline = struct {
             // declined, runs again: it writes the same cache rows.
             var attempt: usize = 0;
             while (true) : (attempt += 1) {
-                plan.beginDynamic(plan_mod.key("gpt-plain-step", &.{1}), &.{ start, ids.len });
+                plan.beginStep(plan_mod.key("gpt-plain-step", &.{@intFromBool(greedy)}), start, ids.len);
                 const failure: anyerror = blk: {
-                    const out = gpt_arch.forward(&forward, allocator, self.gpt_config, ids[start..], 1, 1, &ctx) catch |err| break :blk err;
+                    const out = self.plainKvForward(&forward, allocator, ids[start..], &ctx, greedy) catch |err| break :blk err;
                     plan.end() catch |err| {
-                        allocator.free(out);
+                        if (out == .logits) allocator.free(out.logits);
                         break :blk err;
                     };
                     if (plan_mod.stats_requested() and plan.stats.forwards % 16 == 0) plan_mod.logStats(plan);
@@ -6260,6 +6281,21 @@ pub const NativeGenerationPipeline = struct {
         };
         plain.cache.positions = ids.len;
         return logits;
+    }
+
+    fn plainKvForward(self: *NativeGenerationPipeline, forward: *const ComputeBackend, allocator: std.mem.Allocator, ids: []const i64, ctx: *const gpt_arch.DecodeContext, greedy: bool) !PlainKvOutput {
+        if (!greedy) return .{ .logits = try gpt_arch.forward(forward, allocator, self.gpt_config, ids, 1, 1, ctx) };
+        const logits = try gpt_arch.forwardLogitsTensor(forward, allocator, self.gpt_config, ids, 1, 1, ctx);
+        defer forward.free(logits);
+        const vocab = self.gpt_config.vocab_size;
+        if (try forward.argmaxRowsSuppress(logits, 0, 1, vocab, self.gpt_config.suppressTokenIds(), allocator)) |picked| {
+            defer allocator.free(picked);
+            if (picked.len != 1) return error.UnexpectedOutputShape;
+            return .{ .token = picked[0] };
+        }
+        const values = try forward.toFloat32(logits, allocator);
+        gpt_arch.applyFinalLogitSoftcapInPlace(self.gpt_config, values);
+        return .{ .logits = values };
     }
 
     fn physicalDecoder(self: *NativeGenerationPipeline) decoder_forward.Runtime {
@@ -7737,6 +7773,8 @@ pub const NativeGenerationPipeline = struct {
 
     pub fn deinit(self: *NativeGenerationPipeline) void {
         self.releasePlainKv();
+        if (self.planned_batch) |batch| batch.destroy();
+        self.planned_batch = null;
         decoder_step_executor.endDecodeEpoch(&self.cb, self.lighton_cuda_execution_id, self.lighton_graph_attempts, self.lighton_graph_declines);
         // ComputeBackend and tokenizer are borrowed — caller manages their lifetime.
     }
@@ -8026,7 +8064,19 @@ pub const NativeGenerationPipeline = struct {
             .packed_prefill_items = self.packed_prefill_items,
             .packed_shared_frame = self.packed_shared_frame,
             .prepared_qwen_prefill_chunk_rows = self.prepared_qwen_prefill_chunk_rows,
+            .planned_batch = self.plannedBatch(),
         };
+    }
+
+    /// Scheduled steps take planned forwards where a planned step serves the
+    /// model and the backend's trait (or `ANTFLY_GPT_PLAIN_KV=1`) asks for
+    /// them; the scheduler shares the backend, so unlike `plainKvEnabled`
+    /// this does not ask for it alone.
+    fn plannedBatch(self: *NativeGenerationPipeline) ?*@import("../execution/planned_batch.zig").PlannedBatch {
+        if (self.planned_batch) |batch| return batch;
+        if (!PlainKvDecode.enabled(&self.cb, gpt_arch.plainKvServes(&self.gpt_config), true)) return null;
+        self.planned_batch = @import("../execution/planned_batch.zig").PlannedBatch.create(self.allocator, self.cb) catch return null;
+        return self.planned_batch;
     }
 
     fn completeClaimedStepBeforePublish(

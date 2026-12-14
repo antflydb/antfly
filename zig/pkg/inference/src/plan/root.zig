@@ -289,6 +289,9 @@ pub fn logStats(plan: *const PlanCompute) void {
     if (plan.declined_error) |err| {
         std.log.info("plan: last declined frame: {s} at {s}", .{ @errorName(err), if (plan.declined_op) |op| @tagName(op) else "submit" });
     }
+    if (plan.relaunch_blocked) |op| {
+        std.log.info("plan: last segment kept from relaunch by {s} ({d} with changing host data)", .{ @tagName(op), stats.unstable_frames });
+    }
 }
 
 pub fn key(tag: []const u8, dims: []const usize) u64 {
@@ -645,26 +648,38 @@ test "plan compute reruns a forward unframed where its frame failed" {
     Capable.frames_submitted = 0;
     Capable.frames_cancelled = 0;
     defer Capable.failing_submits = 0;
-    // One failed submit: the rerun frames the segment again and succeeds.
+    // One failed submit: the rerun runs the segment without a frame, and
+    // the next forward frames it again.
     Capable.failing_submits = 1;
     const first = try session.run(7, Forward, Forward{ .input = &input });
     defer a.free(first);
     try std.testing.expectEqualSlices(f32, expected, first);
     try std.testing.expectEqual(@as(u64, 1), plan.stats.declined_frames);
+    try std.testing.expectEqual(@as(usize, 1), Capable.frames_begun);
+    try std.testing.expectEqual(@as(usize, 0), Capable.frames_submitted);
+    const next = try session.run(7, Forward, Forward{ .input = &input });
+    defer a.free(next);
+    try std.testing.expectEqualSlices(f32, expected, next);
+    try std.testing.expectEqual(@as(u64, 1), plan.stats.declined_frames);
     try std.testing.expectEqual(@as(usize, 1), Capable.frames_submitted);
-    // Three failures in a row: the segment runs without a frame for good.
-    Capable.failing_submits = 3;
-    const second = try session.run(8, Forward, Forward{ .input = &input });
-    defer a.free(second);
-    try std.testing.expectEqualSlices(f32, expected, second);
+    // Three failures with no success between: the segment runs without a
+    // frame for good.
+    Capable.failing_submits = 1000;
+    for (0..3) |_| {
+        const result = try session.run(8, Forward, Forward{ .input = &input });
+        defer a.free(result);
+        try std.testing.expectEqualSlices(f32, expected, result);
+    }
     try std.testing.expect(session.active() != null);
     try std.testing.expectEqual(@as(u64, 4), plan.stats.declined_frames);
-    try std.testing.expectEqual(@as(usize, 0), Capable.failing_submits);
+    try std.testing.expectEqual(@as(usize, 997), Capable.failing_submits);
+    Capable.failing_submits = 0;
     const begun = Capable.frames_begun;
     const again = try session.run(8, Forward, Forward{ .input = &input });
     defer a.free(again);
     try std.testing.expectEqualSlices(f32, expected, again);
     try std.testing.expectEqual(begun, Capable.frames_begun);
+    try std.testing.expectEqual(@as(u64, 4), plan.stats.declined_frames);
     try std.testing.expect(!Capable.frame_open);
     std.debug.print("frame retry: {d} segments per forward, {d} framed on the guided rerun\n", .{ plan.stats.segments / plan.stats.forwards, Capable.frames_begun - begun });
 }
@@ -749,6 +764,7 @@ const Relaunching = struct {
     var open: ?u64 = null;
     var relaunches: usize = 0;
     var recorded_inputs: usize = 0;
+    var last_step: ?ops.ComputeBackend.PlanStep = null;
 
     fn begin(_: *anyopaque, frame: *const ops.ComputeBackend.PlanSegmentFrame) anyerror!bool {
         open = if (frame.relaunchable) frame.key else null;
@@ -781,6 +797,7 @@ const Relaunching = struct {
         if (values.len != outputs.len) return false;
         for (values, shapes, outputs) |value, shape, *slot| slot.* = try cb.fromFloat32Shape(value, shape);
         relaunches += 1;
+        last_step = frame.step;
         return true;
     }
 
@@ -796,6 +813,10 @@ const Relaunching = struct {
         var shapes = saved_shapes.valueIterator();
         while (shapes.next()) |list| freeAll(i32, list.*);
         saved_shapes.deinit(std.testing.allocator);
+        saved = .empty;
+        saved_shapes = .empty;
+        open = null;
+        last_step = null;
     }
 };
 
@@ -855,6 +876,130 @@ test "plan compute relaunches static segments and not dynamic ones" {
         try std.testing.expectEqualSlices(f32, expected, out);
     }
     try std.testing.expectEqual(before, Relaunching.relaunches);
+}
+
+test "plan compute relaunches decode steps on a backend that runs them from device scalars" {
+    const a = std.testing.allocator;
+    var native = try TestBackend.init(a);
+    defer native.deinit(a);
+    const input = [_]f32{ 0.5, -1, 2, 3, 0.25, -0.75 };
+    const expected = try tinyForward(&native.cb, a, &input, true);
+    defer a.free(expected);
+    var vtable: ops.ComputeBackend.VTable = undefined;
+    const capable = Capable.backend(native.cb, &vtable);
+    vtable.regions.plan_segment = .{
+        .begin = Relaunching.begin,
+        .submit = Relaunching.submit,
+        .cancel = Relaunching.cancel,
+        .relaunch = Relaunching.relaunch,
+        .step_ops = &.{"linear"},
+    };
+    Relaunching.cb = native.cb;
+    Relaunching.relaunches = 0;
+    Relaunching.last_step = null;
+    defer Relaunching.deinit();
+    const plan = try PlanCompute.create(a, capable, .{ .frames = true, .fuse = false });
+    defer plan.destroy();
+    const cb = plan.backend();
+    // The row count (2) is the step's position: `linear` is a step entry,
+    // so the segment is relaunched, and told which step it is.
+    for (0..4) |step| {
+        plan.beginStep(6, 2, 40 + step);
+        const out = try tinyForward(&cb, a, &input, true);
+        defer a.free(out);
+        try plan.end();
+        try std.testing.expectEqualSlices(f32, expected, out);
+    }
+    try std.testing.expect(Relaunching.relaunches >= 2);
+    try std.testing.expectEqual(ops.ComputeBackend.PlanStep{ .position = 2, .length = 43 }, Relaunching.last_step.?);
+    // The same calls under dynamic scalars that are no step record again.
+    const before = Relaunching.relaunches;
+    for (0..3) |_| {
+        plan.beginDynamic(7, &.{2});
+        const out = try tinyForward(&cb, a, &input, true);
+        defer a.free(out);
+        try plan.end();
+        try std.testing.expectEqualSlices(f32, expected, out);
+    }
+    try std.testing.expectEqual(before, Relaunching.relaunches);
+}
+
+test "plan compute keys a relaunchable frame by the host data its calls took" {
+    const a = std.testing.allocator;
+    var native = try TestBackend.init(a);
+    defer native.deinit(a);
+    var vtable: ops.ComputeBackend.VTable = undefined;
+    const capable = Capable.backend(native.cb, &vtable);
+    vtable.regions.plan_segment = .{
+        .begin = Relaunching.begin,
+        .submit = Relaunching.submit,
+        .cancel = Relaunching.cancel,
+        .relaunch = Relaunching.relaunch,
+    };
+    Relaunching.cb = native.cb;
+    Relaunching.relaunches = 0;
+    defer Relaunching.deinit();
+    const plan = try PlanCompute.create(a, capable, .{ .frames = true, .fuse = false });
+    defer plan.destroy();
+    const cb = plan.backend();
+    const Forward = struct {
+        // The ids reach `embeddingLookup` as host data the signature holds
+        // by length only.
+        fn run(backend: *const ops.ComputeBackend, allocator: std.mem.Allocator, ids: []const i64) ![]f32 {
+            const table = try backend.fromFloat32Shape(&.{ 1, -2, 3, 4, -5, 6, 7, 8 }, &.{ 4, 2 });
+            defer backend.free(table);
+            const rows = try backend.embeddingLookup(table, ids, 2, 2);
+            defer backend.free(rows);
+            const doubled = try backend.add(rows, rows);
+            defer backend.free(doubled);
+            const out = try backend.relu(doubled);
+            defer backend.free(out);
+            return backend.toFloat32(out, allocator);
+        }
+    };
+    const ids = [_][2]i64{ .{ 0, 1 }, .{ 0, 1 }, .{ 0, 1 }, .{ 0, 1 }, .{ 3, 2 }, .{ 3, 2 }, .{ 3, 2 } };
+    for (ids) |pair| {
+        const want = try Forward.run(&native.cb, a, &pair);
+        defer a.free(want);
+        plan.beginDynamic(11, &.{});
+        const got = try Forward.run(&cb, a, &pair);
+        defer a.free(got);
+        try plan.end();
+        try std.testing.expectEqualSlices(f32, want, got);
+    }
+    // Both sets of ids were relaunched, each from its own recording.
+    try std.testing.expect(Relaunching.relaunches >= 3);
+}
+
+test "plan compute takes dynamic slots from the guide once a forward is recorded" {
+    const a = std.testing.allocator;
+    var native = try TestBackend.init(a);
+    defer native.deinit(a);
+    const input = [_]f32{ 0.5, -1, 2, 3, 0.25, -0.75 };
+    const expected = try tinyForward(&native.cb, a, &input, false);
+    defer a.free(expected);
+    const plan = try PlanCompute.create(a, native.cb, .{});
+    defer plan.destroy();
+    const cb = plan.backend();
+    // `linear` takes 2, 3 and 4 as plain operands. Recorded where none is
+    // the dynamic value, the forward stays guided where one equals it.
+    for ([_]u64{ 10, 2, 3, 4, 11 }) |dynamic| {
+        plan.beginDynamic(9, &.{dynamic});
+        const out = try tinyForward(&cb, a, &input, false);
+        defer a.free(out);
+        try plan.end();
+        try std.testing.expectEqualSlices(f32, expected, out);
+    }
+    try std.testing.expectEqual(@as(u64, 0), plan.stats.divergences);
+    // Recorded where one does, the next forward records it again, once.
+    for ([_]u64{ 2, 10, 3, 4, 11 }) |dynamic| {
+        plan.beginDynamic(10, &.{dynamic});
+        const out = try tinyForward(&cb, a, &input, false);
+        defer a.free(out);
+        try plan.end();
+        try std.testing.expectEqualSlices(f32, expected, out);
+    }
+    try std.testing.expectEqual(@as(u64, 1), plan.stats.divergences);
 }
 
 test "plan compute runs a forward that finds the plan busy on the wrapped backend" {
@@ -1057,7 +1202,7 @@ fn decodeStep(cb: *const ops.ComputeBackend, a: std.mem.Allocator, k_cache: ops.
     try cb.cacheWrite(v_cache, v, step, 1, width);
     const q = try cb.fromFloat32Shape(&.{ 0.5, -0.25, 1, 0.75 }, &.{ 1, width });
     defer cb.free(q);
-    const out = try cb.cacheAttention(a, q, k_cache, v_cache, step + 1, 1, heads, heads, dim, true);
+    const out = try cb.cacheAttention(a, q, k_cache, v_cache, step + 1, 1, heads, heads, dim, true, 0);
     defer cb.free(out);
     return cb.toFloat32(out, a);
 }
@@ -1231,7 +1376,7 @@ test "plan compute cache attention with grouped key heads matches causal attenti
     const expected = try cb.toFloat32(reference, a);
     defer a.free(expected);
     // Prefill over the whole cache.
-    const prefill = try cb.cacheAttention(a, q, k, v, rows, rows, heads, kv_heads, dim, true);
+    const prefill = try cb.cacheAttention(a, q, k, v, rows, rows, heads, kv_heads, dim, true, 0);
     defer cb.free(prefill);
     const got = try cb.toFloat32(prefill, a);
     defer a.free(got);
@@ -1241,7 +1386,7 @@ test "plan compute cache attention with grouped key heads matches causal attenti
         const row = length - 1;
         const q_row = try cb.fromFloat32Shape(q_values[row * heads * dim ..][0 .. heads * dim], &.{ 1, heads * dim });
         defer cb.free(q_row);
-        const step = try cb.cacheAttention(a, q_row, k, v, length, 1, heads, kv_heads, dim, true);
+        const step = try cb.cacheAttention(a, q_row, k, v, length, 1, heads, kv_heads, dim, true, 0);
         defer cb.free(step);
         const step_values = try cb.toFloat32(step, a);
         defer a.free(step_values);

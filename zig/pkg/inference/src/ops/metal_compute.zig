@@ -28239,10 +28239,30 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
     /// Causal attention over the first `length` rows of dense device
     /// caches: zero-copy row views of the caches into the decoder runtime's
     /// f32 attention, with the queries at the last `q_rows` positions.
-    /// Paged views and host caches decline.
-    fn cacheAttentionOp(ctx: *anyopaque, q: CT, k_cache: CT, v_cache: CT, length: usize, q_rows: usize, heads: usize, kv_heads: usize, head_dim: usize, causal: bool) anyerror!?CT {
+    /// Paged views read the rows another layer wrote, through the paged
+    /// attention path; host caches decline.
+    fn cacheAttentionOp(ctx: *anyopaque, q: CT, k_cache: CT, v_cache: CT, length: usize, q_rows: usize, heads: usize, kv_heads: usize, head_dim: usize, causal: bool, window: usize) anyerror!?CT {
         const self: *MetalCompute = @ptrCast(@alignCast(ctx));
-        if (toBuf(k_cache).paged_kv != null or toBuf(v_cache).paged_kv != null) return null;
+        if (toBuf(k_cache).paged_kv) |keys| {
+            const values = toBuf(v_cache).paged_kv orelse return error.InvalidTensorShape;
+            if (!causal or q_rows == 0 or q_rows > length or keys.manager != values.manager or keys.sequence_id != values.sequence_id or keys.layer_index != values.layer_index) return error.InvalidTensorShape;
+            const attention: ops.AttentionContext = .{
+                .mode = if (q_rows == 1 and length > 1) .paged_decode else .paged_prefill,
+                .total_sequence_len = length,
+                .query_sequence_len = q_rows,
+                .kv_sequence_len = length,
+                .layer_index = keys.layer_index,
+                .kv_cache = .{ .sequence_id = keys.sequence_id, .pool_id = keys.pool_id, .logical_block_count = 0, .tail_tokens = 0, .kv_storage = keys.kv_storage, .max_inflight_tokens = keys.max_inflight_tokens, .allow_swa_ring = keys.allow_swa_ring },
+                .kv_manager = keys.manager,
+                .kv_storage = keys.kv_storage,
+                .skip_kv_write = true,
+                .sliding_window = window,
+            };
+            // A read without a write takes no key or value rows; the views
+            // hold none, so the queries stand in for the operands.
+            return try gqaPagedAttentionIntoOp(ctx, q, q, q, null, attention, 1, heads, kv_heads, head_dim, null, false, true);
+        }
+        if (toBuf(v_cache).paged_kv != null) return null;
         if (!causal or q_rows == 0 or q_rows > length) return null;
         var keys = self.ownedMetalTensorFromCt(k_cache) catch return null;
         defer self.retireTemporaryWorkspaceValue(&keys);
@@ -28268,10 +28288,24 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
             .head_dim = head_dim,
             .query_position_offset = length - q_rows,
             .kv_position_offset = @as(usize, 0),
-            .sliding_window = @as(usize, 0),
+            .sliding_window = window,
             .total_sequence_len = length,
         })) orelse return null;
         return try self.takeTensor(out);
+    }
+
+    /// Several sequences' step rows as one entry, one sequence at a time over
+    /// this backend (`ComputeBackend.cacheRowsEach`).
+    fn cacheAppendAttentionRowsOp(ctx: *anyopaque, q: CT, k: CT, v: CT, k_caches: []const CT, v_caches: []const CT, rows: []const usize, heads: usize, kv_heads: usize, head_dim: usize, window: usize) anyerror!?CT {
+        const self: *MetalCompute = @ptrCast(@alignCast(ctx));
+        const cb = self.computeBackend();
+        return try cb.cacheRowsEach(self.allocator, q, .{ .k = k, .v = v }, k_caches, v_caches, rows, heads, kv_heads, head_dim, window);
+    }
+
+    fn cacheAttentionRowsOp(ctx: *anyopaque, q: CT, k_caches: []const CT, v_caches: []const CT, lengths: []const usize, heads: usize, kv_heads: usize, head_dim: usize, window: usize) anyerror!?CT {
+        const self: *MetalCompute = @ptrCast(@alignCast(ctx));
+        const cb = self.computeBackend();
+        return try cb.cacheRowsEach(self.allocator, q, null, k_caches, v_caches, lengths, heads, kv_heads, head_dim, window);
     }
 
     fn pagedKvViewOp(ctx: *anyopaque, request: *const ops.PagedKvViewRequest) anyerror!?CT {
@@ -28284,7 +28318,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
     /// Paged views: the step's write and the attention are the paged
     /// attention path itself, from a decode context the view describes.
     /// Other caches decline, for the write-then-attend fallback.
-    fn cacheAppendAttentionOp(ctx: *anyopaque, q: CT, k: CT, v: CT, k_cache: CT, v_cache: CT, row: usize, rows: usize, heads: usize, kv_heads: usize, head_dim: usize) anyerror!?CT {
+    fn cacheAppendAttentionOp(ctx: *anyopaque, q: CT, k: CT, v: CT, k_cache: CT, v_cache: CT, row: usize, rows: usize, heads: usize, kv_heads: usize, head_dim: usize, window: usize) anyerror!?CT {
         const keys = toBuf(k_cache).paged_kv orelse return null;
         const values = toBuf(v_cache).paged_kv orelse return error.InvalidTensorShape;
         if (keys.manager != values.manager or keys.sequence_id != values.sequence_id or keys.layer_index != values.layer_index) return error.InvalidTensorShape;
@@ -28295,9 +28329,10 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
             .query_sequence_len = rows,
             .kv_sequence_len = length,
             .layer_index = keys.layer_index,
-            .kv_cache = .{ .sequence_id = keys.sequence_id, .pool_id = keys.pool_id, .logical_block_count = 0, .tail_tokens = 0, .kv_storage = keys.kv_storage },
+            .kv_cache = .{ .sequence_id = keys.sequence_id, .pool_id = keys.pool_id, .logical_block_count = 0, .tail_tokens = 0, .kv_storage = keys.kv_storage, .max_inflight_tokens = keys.max_inflight_tokens, .allow_swa_ring = keys.allow_swa_ring },
             .kv_manager = keys.manager,
             .kv_storage = keys.kv_storage,
+            .sliding_window = window,
         };
         // The result stays on this backend, so the attention joins an open
         // frame instead of submitting it.
@@ -28566,7 +28601,8 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         const stateful = attention.kv_cache != null and (attention.kv_manager != null or attention.kv_storage != null);
         const key_rows = if (stateful) attention.query_sequence_len else attention.kv_sequence_len;
         const kv_elements = try std.math.mul(usize, key_rows, h_kv);
-        if (bufElemCount(k_buf) != kv_elements or bufElemCount(v_buf) != kv_elements) return error.InvalidAttentionShape;
+        // Without a write the rows are another layer's, already stored.
+        if (!(stateful and attention.skip_kv_write) and (bufElemCount(k_buf) != kv_elements or bufElemCount(v_buf) != kv_elements)) return error.InvalidAttentionShape;
 
         const bias_buf = if (attn_bias) |tensor| toBuf(tensor) else null;
         const query_position_offset = attention.total_sequence_len - attention.query_sequence_len;
@@ -28606,8 +28642,10 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
                 @intCast(num_kv_heads),
                 @intCast(head_dim),
             );
-            if (device_written and !attention.skip_kv_write and attention.attn_or_mask == null) {
-                if (attn_bias == null and !has_attention_sink) if (try self.tryPreparedPagedDecode(q_mt, attention, num_heads, num_kv_heads, head_dim, destination)) |output| return output;
+            // Rows another layer of this runtime wrote (`skip_kv_write`)
+            // take the same slot attention as a step's own.
+            if (device_written and attention.attn_or_mask == null) {
+                if (!attention.skip_kv_write and attn_bias == null and !has_attention_sink) if (try self.tryPreparedPagedDecode(q_mt, attention, num_heads, num_kv_heads, head_dim, destination)) |output| return output;
                 if (try pagedKvLayerFromDeviceHook(attention, num_kv_heads, head_dim)) |paged_layer| {
                     const provider_runtime: ?*anyopaque = if (self.provider_impl.raw_decode_runtime) |runtime|
                         @ptrCast(runtime)
@@ -41478,6 +41516,8 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         vt.pagedKvView = pagedKvViewOp;
         vt.cacheAttention = cacheAttentionOp;
         vt.cacheAppendAttention = cacheAppendAttentionOp;
+        vt.cacheAppendAttentionRows = cacheAppendAttentionRowsOp;
+        vt.cacheAttentionRows = cacheAttentionRowsOp;
         vt.concatRows2D = concatRows2DOp;
         vt.sliceRows2D = sliceRows2DOp;
         vt.embeddingLookup = embeddingLookupOp;

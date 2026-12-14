@@ -38,11 +38,23 @@
 //! are relaunched: the arena events are replayed, result headers made at
 //! their places, and the executable launched, with no call run on the
 //! host. `ANTFLY_INFERENCE_PLAN_RELAUNCH=0` turns relaunching off.
+//!
+//! A decode step's frame (`PlanSegmentFrame.step`) is relaunched across
+//! steps. Its kernels that take the step's position or length read them
+//! from a small device buffer written before each launch, and get the same
+//! arguments every step: rotary embeddings at the step's position, the KV
+//! write of its one row and its attention. Any other launch with the step's
+//! values leaves the recording unreplayable. The step's KV writes are done
+//! for their bookkeeping before the graph is recorded or relaunched
+//! (`settleStep`), so a layer grows outside the graph, and while a step
+//! runs the layers cover their sequence's reserved blocks, so they keep
+//! their size and the kernels their arguments until the next reservation.
 
 const std = @import("std");
 const platform = @import("antfly_platform");
 const driver_mod = @import("driver.zig");
 const graph_mod = @import("graph.zig");
+const buffer_mod = @import("buffer.zig");
 const ops = @import("../ops.zig");
 const cuda_compute = @import("cuda_compute.zig");
 const plan_arena = @import("plan_arena.zig");
@@ -66,8 +78,10 @@ pub const Stats = struct {
     /// recordings agreed and so gained their own executable.
     relaunched: u64 = 0,
     verified: u64 = 0,
-    /// Verified frames whose arena replay no longer matched.
+    /// Verified frames whose arena replay or KV layers no longer matched.
     refused: u64 = 0,
+    /// Relaunchable recordings that did something a relaunch cannot repeat.
+    broken: u64 = 0,
 };
 
 /// What a relaunchable frame did to the planned arena, in order.
@@ -98,8 +112,15 @@ const Log = struct {
     /// `fingerprint` of the recorded graph.
     launches: u64 = 0,
     /// Something the frame did cannot be replayed (an allocation outside
-    /// the arena).
+    /// the arena, a launch with the step's own values).
     broken: bool = false,
+    /// A decode step's frame, and what its kernels take from the KV layers
+    /// it writes (`settleStep`).
+    step: bool = false,
+    settled: u64 = 0,
+    /// The first written layer's facts, to name what changed when a
+    /// relaunch is refused.
+    first_layer: [16]u64 = @splat(0),
 
     fn deinit(self: *Log, allocator: std.mem.Allocator) void {
         allocator.free(self.inputs);
@@ -111,7 +132,7 @@ const Log = struct {
     }
 
     fn same(self: *const Log, other: *const Log) bool {
-        if (self.launches != other.launches) return false;
+        if (self.launches != other.launches or self.step != other.step or self.settled != other.settled) return false;
         if (self.planner_state != other.planner_state or self.events.items.len != other.events.items.len or self.outputs.len != other.outputs.len) return false;
         if (!std.mem.eql(u64, self.inputs, other.inputs) or !std.mem.eql(bool, self.dying, other.dying)) return false;
         for (self.events.items, other.events.items) |a, b| if (!std.meta.eql(a, b)) return false;
@@ -143,6 +164,16 @@ pub const State = struct {
     /// The open frame's recording, when it is relaunchable.
     log: ?Log = null,
     relaunchable: std.AutoHashMapUnmanaged(u64, Relaunchable) = .empty,
+    /// The open frame's decode step, and the device words its kernels read
+    /// it from: position, position, length, length, 0.
+    step: ?ops.ComputeBackend.PlanStep = null,
+    step_bank: buffer_mod.DeviceBuffer = .{},
+    step_words: [5]u32 = @splat(0),
+    /// A step's KV writes running for their bookkeeping only.
+    settling: bool = false,
+    /// The first written layer's facts at the last settle.
+    settled_first: [16]u64 = @splat(0),
+    refusals_logged: u8 = 0,
 };
 
 fn relaunchEnabled() bool {
@@ -163,21 +194,108 @@ pub fn beginFrame(ctx: *anyopaque, frame: *const ops.ComputeBackend.PlanSegmentF
     const self = compute(ctx);
     if (!enabled() or self.plan_frame.active or self.debug_cuda_graph_capture_active) return false;
     if (try self.ctx.streamCaptureActive()) return false;
+    const relaunchable = frame.relaunchable and relaunchEnabled();
+    const step = if (relaunchable) frame.step else null;
+    var settled: u64 = 0;
+    if (step) |current| {
+        // Unframed, the segment does these writes itself.
+        settled = settleStep(self, frame, current) catch return false;
+        uploadStep(self, current) catch return false;
+    }
     try graph_mod.beginCapture(&self.ctx);
     self.debug_cuda_graph_capture_active = true;
     self.plan_frame.active = true;
-    if (frame.relaunchable and relaunchEnabled()) startLog(self, frame) catch dropLog(self);
+    self.plan_frame.step = step;
+    if (relaunchable) startLog(self, frame, step != null, settled) catch dropLog(self);
     return true;
 }
 
-fn startLog(self: *CudaCompute, frame: *const ops.ComputeBackend.PlanSegmentFrame) !void {
+fn startLog(self: *CudaCompute, frame: *const ops.ComputeBackend.PlanSegmentFrame, step: bool, settled: u64) !void {
     dropLog(self);
     const planner_state = plan_arena.plannerState(self) orelse return;
     const inputs = try self.allocator.alloc(u64, frame.inputs.len);
     errdefer self.allocator.free(inputs);
     for (frame.inputs, inputs) |tensor, *address| address.* = cuda_compute.tensorFromCt(tensor).buffer.ptr;
     const dying = try self.allocator.dupe(bool, frame.dying);
-    self.plan_frame.log = .{ .key = frame.key, .planner_state = planner_state, .inputs = inputs, .dying = dying };
+    self.plan_frame.log = .{ .key = frame.key, .planner_state = planner_state, .inputs = inputs, .dying = dying, .step = step, .settled = settled, .first_layer = self.plan_frame.settled_first };
+}
+
+/// The step's words, while a decode step's frame records.
+fn stepBank(self: *const CudaCompute) ?buffer_mod.DeviceBuffer {
+    const state = &self.plan_frame;
+    if (!state.active or state.step == null or state.step_bank.ptr == 0) return null;
+    return state.step_bank;
+}
+
+/// The step's words for a rotary embedding at `position_offset`, when that
+/// is the step's position; the launch then passes position 0.
+pub fn stepScalars(self: *CudaCompute, position_offset: usize) ?buffer_mod.DeviceBuffer {
+    const bank = stepBank(self) orelse return null;
+    const step = self.plan_frame.step.?;
+    if (position_offset == step.position) return bank;
+    if (position_offset == step.length) breakStep(self);
+    return null;
+}
+
+/// The step's words for a KV write of the step's one row; the launch then
+/// passes a total of one row.
+pub fn stepWriteScalars(self: *CudaCompute, total_tokens: usize, suffix_tokens: usize) ?buffer_mod.DeviceBuffer {
+    const bank = stepBank(self) orelse return null;
+    if (total_tokens == self.plan_frame.step.?.length and suffix_tokens == 1) return bank;
+    breakStep(self);
+    return null;
+}
+
+/// The step's words for attention over the step's whole sequence; the
+/// launch then passes one key at position 0.
+pub fn stepAttentionScalars(self: *CudaCompute, kv_tokens: usize, total_tokens: usize) ?buffer_mod.DeviceBuffer {
+    const bank = stepBank(self) orelse return null;
+    const length = self.plan_frame.step.?.length;
+    if (kv_tokens == length and total_tokens == length) return bank;
+    breakStep(self);
+    return null;
+}
+
+/// A launch inside a decode step's frame took the step's own values: the
+/// recording cannot run another step.
+pub fn breakStep(self: *CudaCompute) void {
+    if (self.plan_frame.step == null) return;
+    if (self.plan_frame.log) |*log| log.broken = true;
+}
+
+/// KV layers cover their sequence's reserved blocks while a step is
+/// settled or recorded.
+pub fn coverReserved(self: *const CudaCompute) bool {
+    const state = &self.plan_frame;
+    return state.settling or (state.active and state.step != null);
+}
+
+/// Do a decode step's KV writes for their bookkeeping, before its graph is
+/// recorded or relaunched: a layer grows here, outside the graph. Returns a
+/// hash of what the step's kernels take from the layers.
+fn settleStep(self: *CudaCompute, frame: *const ops.ComputeBackend.PlanSegmentFrame, step: ops.ComputeBackend.PlanStep) !u64 {
+    var hasher = std.hash.Wyhash.init(0);
+    self.plan_frame.settling = true;
+    defer self.plan_frame.settling = false;
+    var first = true;
+    for (frame.inputs) |ct| {
+        const binding = cuda_compute.tensorFromCt(ct).paged_kv orelse continue;
+        if (binding.request.plane != .keys) continue;
+        const facts = try cuda_compute.settlePlanStepKv(self, binding.request, step.length);
+        if (first) self.plan_frame.settled_first = facts;
+        first = false;
+        hasher.update(std.mem.sliceAsBytes(&facts));
+    }
+    return hasher.final();
+}
+
+fn uploadStep(self: *CudaCompute, step: ops.ComputeBackend.PlanStep) !void {
+    const state = &self.plan_frame;
+    if (state.step_bank.ptr == 0) state.step_bank = try buffer_mod.DeviceBuffer.alloc(&self.ctx, 5 * @sizeOf(u32));
+    const position = std.math.cast(u32, step.position) orelse return error.InvalidCudaState;
+    const length = std.math.cast(u32, step.length) orelse return error.InvalidCudaState;
+    state.step_words = .{ position, position, length, length, 0 };
+    try cuda_compute.uploadPlanStepScalars(self, state.step_bank, std.mem.sliceAsBytes(&state.step_words));
 }
 
 fn dropLog(self: *CudaCompute) void {
@@ -321,6 +439,16 @@ pub fn relaunchFrame(ctx: *anyopaque, frame: *const ops.ComputeBackend.PlanSegme
     for (frame.inputs, log.inputs) |tensor, address| if (cuda_compute.tensorFromCt(tensor).buffer.ptr != address) return false;
     if ((plan_arena.plannerState(self) orelse return false) != log.planner_state) return false;
     if (try self.ctx.streamCaptureActive()) return false;
+    if ((frame.step != null) != log.step) return false;
+    if (frame.step) |step| {
+        const settled = settleStep(self, frame, step) catch null;
+        if (settled == null or settled.? != log.settled or (plan_arena.plannerState(self) orelse 0) != log.planner_state) {
+            noteRefusal(self, log, settled, step);
+            refuse(self, entry);
+            return false;
+        }
+        try uploadStep(self, step);
+    }
 
     // The arena answers as it did for the recordings: its state is the
     // same. Should it not, the arena is put back and the frame recorded
@@ -336,9 +464,7 @@ pub fn relaunchFrame(ctx: *anyopaque, frame: *const ops.ComputeBackend.PlanSegme
         }
     } else true;
     if (!replayed) {
-        self.ctx.destroyGraphExec(entry.exec);
-        entry.exec = null;
-        state.stats.refused += 1;
+        refuse(self, entry);
         return false;
     }
     var made: usize = 0;
@@ -362,16 +488,44 @@ pub fn relaunchFrame(ctx: *anyopaque, frame: *const ops.ComputeBackend.PlanSegme
     return true;
 }
 
+/// Under `ANTFLY_INFERENCE_PLAN_STATS=1`, why the first few step relaunches
+/// were refused.
+fn noteRefusal(self: *CudaCompute, log: *const Log, settled: ?u64, step: ops.ComputeBackend.PlanStep) void {
+    const state = &self.plan_frame;
+    if (state.refusals_logged >= 8) return;
+    const value = platform.env.getenv("ANTFLY_INFERENCE_PLAN_STATS") orelse return;
+    if (!std.mem.eql(u8, value, "1")) return;
+    state.refusals_logged += 1;
+    if (settled == null) return std.log.info("cuda plan step {d}: refused, settling failed", .{step.length});
+    if (settled.? == log.settled) return std.log.info("cuda plan step {d}: refused, arena state changed", .{step.length});
+    var named = false;
+    for (log.first_layer, state.settled_first, 0..) |was, now, index| if (was != now) {
+        std.log.info("cuda plan step {d}: refused, first layer fact {d} was {d}, now {d}", .{ step.length, index, was, now });
+        named = true;
+    };
+    if (!named) std.log.info("cuda plan step {d}: refused, a later layer changed", .{step.length});
+}
+
+fn refuse(self: *CudaCompute, entry: *Relaunchable) void {
+    self.ctx.destroyGraphExec(entry.exec);
+    entry.exec = null;
+    self.plan_frame.stats.refused += 1;
+}
+
 /// End the recording and launch it. Nothing of the segment has run when
 /// this fails, so the caller may run it again without a frame.
 pub fn submitFrame(ctx: *anyopaque, outputs: ?[]const CT) anyerror!void {
     const self = compute(ctx);
     if (!self.plan_frame.active) return;
     self.plan_frame.active = false;
+    self.plan_frame.step = null;
     self.debug_cuda_graph_capture_active = false;
     var log = self.plan_frame.log;
     self.plan_frame.log = null;
     defer if (log) |*open| open.deinit(self.allocator);
+    if (log) |open| if (open.broken) {
+        self.plan_frame.stats.broken += 1;
+    };
     var graph = graph_mod.endRecording(&self.ctx) catch |err| {
         self.plan_frame.stats.failed += 1;
         return err;
@@ -403,6 +557,7 @@ pub fn cancelFrame(ctx: *anyopaque) anyerror!void {
     dropLog(self);
     if (!self.plan_frame.active) return;
     self.plan_frame.active = false;
+    self.plan_frame.step = null;
     self.debug_cuda_graph_capture_active = false;
     graph_mod.discardRecording(&self.ctx);
     self.plan_frame.stats.cancelled += 1;
@@ -522,7 +677,7 @@ pub fn deinit(self: *CudaCompute) void {
     dropLog(self);
     const stats = self.plan_frame.stats;
     if (stats.launched + stats.relaunched != 0) if (platform.env.getenv("ANTFLY_INFERENCE_PLAN_STATS")) |value| if (std.mem.eql(u8, value, "1")) {
-        std.log.info("cuda plan frames: {d} recorded ({d} updated, {d} instantiated), {d} verified, {d} relaunched, {d} refused, {d} cancelled, {d} failed", .{ stats.launched, stats.updated, stats.instantiated, stats.verified, stats.relaunched, stats.refused, stats.cancelled, stats.failed });
+        std.log.info("cuda plan frames: {d} recorded ({d} updated, {d} instantiated, {d} not replayable), {d} verified, {d} relaunched, {d} refused, {d} cancelled, {d} failed", .{ stats.launched, stats.updated, stats.instantiated, stats.broken, stats.verified, stats.relaunched, stats.refused, stats.cancelled, stats.failed });
     };
     var it = self.plan_frame.relaunchable.valueIterator();
     while (it.next()) |entry| {
@@ -534,4 +689,6 @@ pub fn deinit(self: *CudaCompute) void {
         if (cached.exec != null) self.ctx.destroyGraphExec(cached.exec);
         cached.* = .{};
     }
+    if (self.plan_frame.step_bank.ptr != 0) self.plan_frame.step_bank.free(&self.ctx);
+    self.plan_frame.step_bank = .{};
 }

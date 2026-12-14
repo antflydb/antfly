@@ -76,6 +76,7 @@ const ops = @import("../ops.zig");
 const kernel_geometry = ops.kernel_descriptor.kernel_geometry;
 const tensor_mod = @import("../../backends/tensor.zig");
 const buffer_mod = @import("buffer.zig");
+const plan_frame_mod = @import("plan_frame.zig");
 const plan_arena = @import("plan_arena.zig");
 const context_mod = @import("context.zig");
 const allocation_ledger = @import("allocation_ledger.zig");
@@ -10180,6 +10181,14 @@ pub const CudaKvDeviceStorage = struct {
         return true;
     }
 
+    /// Inside a planned decode step a layer and its table cover the
+    /// sequence's reserved blocks, so they keep their size, and the step's
+    /// kernels their arguments, until the next reservation.
+    fn forcedCapacityTokens(self: *const CudaKvDeviceStorage, logical_blocks: []const kv_block_mod.KvBlockId, page_size_tokens: u16) ?usize {
+        if (plan_frame_mod.coverReserved(self.compute)) return logical_blocks.len * page_size_tokens;
+        return cudaDebugGraphForcedKvReplayCapacityTokens(self.compute);
+    }
+
     fn ensureLayerBlockTable(
         self: *CudaKvDeviceStorage,
         layer: *CudaKvLayer,
@@ -10188,7 +10197,7 @@ pub const CudaKvDeviceStorage = struct {
         page_size_tokens: u16,
         reserved_capacity_tokens: usize,
     ) !void {
-        const upload_blocks = try plannedBlockTableUploadCount(@max(token_count, reserved_capacity_tokens), page_size_tokens, logical_blocks, cudaDebugGraphForcedKvReplayCapacityTokens(self.compute));
+        const upload_blocks = try plannedBlockTableUploadCount(@max(token_count, reserved_capacity_tokens), page_size_tokens, logical_blocks, self.forcedCapacityTokens(logical_blocks, page_size_tokens));
         if (upload_blocks == 0) return;
         const block_table_bytes = try checkedMul(upload_blocks, @sizeOf(kv_block_mod.KvBlockId));
         const signature = blockTableSignature(logical_blocks, upload_blocks, page_size_tokens);
@@ -10273,7 +10282,7 @@ pub const CudaKvDeviceStorage = struct {
 
         const required_capacity = if (compressed_format != null and write.logical_blocks != null and write.page_size_tokens != 0) blk: {
             const logical_blocks = write.logical_blocks.?;
-            const upload_blocks = try plannedBlockTableUploadCount(@max(write.total_token_count, write.device_capacity_tokens), write.page_size_tokens, logical_blocks, cudaDebugGraphForcedKvReplayCapacityTokens(self.compute));
+            const upload_blocks = try plannedBlockTableUploadCount(@max(write.total_token_count, write.device_capacity_tokens), write.page_size_tokens, logical_blocks, self.forcedCapacityTokens(logical_blocks, write.page_size_tokens));
             break :blk try physicalCapacityTokens(logical_blocks, upload_blocks, write.page_size_tokens);
             // F32 KV is contiguous and does not derive its device allocation from
             // reserved logical blocks, so honor the explicit replay reserve here.
@@ -10351,6 +10360,12 @@ pub const CudaKvDeviceStorage = struct {
         const suffix_bytes = try checkedMul(try checkedMul(write.suffix_token_count, row_width), @sizeOf(f32));
         if (k_ref.byte_len < suffix_bytes or v_ref.byte_len < suffix_bytes) return error.InvalidKvShape;
         const layer = try self.ensureLayer(write);
+        if (self.compute.plan_frame.settling) {
+            // A planned decode step's graph writes the rows.
+            layer.token_count = if (layer.compressed_format != null) @max(layer.token_count, write.total_token_count) else write.total_token_count;
+            layer.position_offset = write.position_offset;
+            return;
+        }
         const token_start = write.total_token_count - write.suffix_token_count;
         // Prefill KV-cache writes were previously unattributed. `suffix_token_count`
         // is the number of tokens written (>1 at prefill, 1 at decode), so this
@@ -10360,7 +10375,12 @@ pub const CudaKvDeviceStorage = struct {
         const k_src = buffer_mod.DeviceBuffer{ .ptr = @as(@TypeOf(layer.k.ptr), @intCast(@intFromPtr(k_ref.handle) + k_ref.byte_offset)), .len = suffix_bytes };
         const v_src = buffer_mod.DeviceBuffer{ .ptr = @as(@TypeOf(layer.v.ptr), @intCast(@intFromPtr(v_ref.handle) + v_ref.byte_offset)), .len = suffix_bytes };
         if (layer.compressed_format) |format| {
-            const decode_scalars = scalarKvProgress(self.compute);
+            var decode_scalars = scalarKvProgress(self.compute);
+            var fallback_total_tokens = write.total_token_count;
+            if (plan_frame_mod.stepWriteScalars(self.compute, write.total_token_count, write.suffix_token_count)) |bank| {
+                decode_scalars = bank;
+                fallback_total_tokens = write.suffix_token_count;
+            }
             try self.compute.kernels.launchKvWriteSuffixTurboquantF32(
                 &self.compute.ctx,
                 layer.k,
@@ -10376,7 +10396,7 @@ pub const CudaKvDeviceStorage = struct {
                 layer.key_row_bytes,
                 layer.base_key_row_bytes,
                 layer.value_row_bytes,
-                write.total_token_count,
+                fallback_total_tokens,
                 layer.block_table_len,
                 write.page_size_tokens,
                 format,
@@ -10392,6 +10412,7 @@ pub const CudaKvDeviceStorage = struct {
             }
             return;
         }
+        plan_frame_mod.breakStep(self.compute);
         const dst_offset = try checkedMul(token_start, layer.value_row_bytes);
         if (cudaDebugDecodeScalarsReady(self.compute)) {
             try self.compute.kernels.launchKvWriteSuffixDecodeScalarsF32(
@@ -23170,7 +23191,7 @@ const PagedKvBinding = struct {
     request: ops.PagedKvViewRequest,
 
     fn kvView(self: PagedKvBinding) ops.KvCacheView {
-        return .{ .sequence_id = self.request.sequence_id, .pool_id = self.request.pool_id, .logical_block_count = 0, .tail_tokens = 0, .kv_storage = self.request.kv_storage };
+        return .{ .sequence_id = self.request.sequence_id, .pool_id = self.request.pool_id, .logical_block_count = 0, .tail_tokens = 0, .kv_storage = self.request.kv_storage, .max_inflight_tokens = self.request.max_inflight_tokens, .allow_swa_ring = self.request.allow_swa_ring };
     }
 
     fn samePlace(self: PagedKvBinding, other: PagedKvBinding) bool {
@@ -23228,7 +23249,7 @@ fn cachePrefix(self: *CudaCompute, cache: CT, rows: usize, width: usize) !?CT {
 
 /// Attention over paged views, by the paged attention path after its write,
 /// or over the prefix of dense device caches.
-fn cacheAttentionOp(ctx: *anyopaque, q: CT, k_cache: CT, v_cache: CT, length: usize, q_rows: usize, heads: usize, kv_heads: usize, head_dim: usize, causal: bool) anyerror!?CT {
+fn cacheAttentionOp(ctx: *anyopaque, q: CT, k_cache: CT, v_cache: CT, length: usize, q_rows: usize, heads: usize, kv_heads: usize, head_dim: usize, causal: bool, window: usize) anyerror!?CT {
     const self: *CudaCompute = @ptrCast(@alignCast(ctx));
     const binding = tensorFromCt(k_cache).paged_kv orelse {
         if (!causal or q_rows > length or tensorFromCt(v_cache).paged_kv != null) return null;
@@ -23237,7 +23258,7 @@ fn cacheAttentionOp(ctx: *anyopaque, q: CT, k_cache: CT, v_cache: CT, length: us
         defer freeTensor(ctx, keys);
         const values = try cachePrefix(self, v_cache, length, width) orelse return null;
         defer freeTensor(ctx, values);
-        return try gqaDenseAttention(ctx, q, keys, values, null, null, 1, q_rows, length, heads, kv_heads, head_dim, length - q_rows, 0, 0, length);
+        return try gqaDenseAttention(ctx, q, keys, values, null, null, 1, q_rows, length, heads, kv_heads, head_dim, length - q_rows, 0, window, length);
     };
     const values = tensorFromCt(v_cache).paged_kv orelse return error.InvalidShape;
     if (!causal or !binding.samePlace(values)) return error.InvalidShape;
@@ -23252,6 +23273,7 @@ fn cacheAttentionOp(ctx: *anyopaque, q: CT, k_cache: CT, v_cache: CT, length: us
         .kv_manager = request.manager,
         .kv_storage = request.kv_storage,
         .skip_kv_write = true,
+        .sliding_window = window,
     };
     return try gqaPagedAttentionWithHostKv(ctx, q, k_cache, v_cache, null, attention, 1, heads, kv_heads, head_dim);
 }
@@ -23259,7 +23281,7 @@ fn cacheAttentionOp(ctx: *anyopaque, q: CT, k_cache: CT, v_cache: CT, length: us
 /// A step over paged views is the paged attention path itself: it writes
 /// the step's rows and attends, as `gqaPagedAttention` does. Dense caches
 /// decline, for the write-then-attend fallback.
-fn cacheAppendAttentionOp(ctx: *anyopaque, q: CT, k: CT, v: CT, k_cache: CT, v_cache: CT, row: usize, rows: usize, heads: usize, kv_heads: usize, head_dim: usize) anyerror!?CT {
+fn cacheAppendAttentionOp(ctx: *anyopaque, q: CT, k: CT, v: CT, k_cache: CT, v_cache: CT, row: usize, rows: usize, heads: usize, kv_heads: usize, head_dim: usize, window: usize) anyerror!?CT {
     const binding = tensorFromCt(k_cache).paged_kv orelse return null;
     const values = tensorFromCt(v_cache).paged_kv orelse return error.InvalidShape;
     if (!binding.samePlace(values)) return error.InvalidShape;
@@ -23274,12 +23296,27 @@ fn cacheAppendAttentionOp(ctx: *anyopaque, q: CT, k: CT, v: CT, k_cache: CT, v_c
         .kv_cache = binding.kvView(),
         .kv_manager = request.manager,
         .kv_storage = request.kv_storage,
+        .sliding_window = window,
     };
     return try gqaPagedAttentionWithHostKv(ctx, q, k, v, null, attention, 1, heads, kv_heads, head_dim);
 }
 
 fn cacheWriteOp(ctx: *anyopaque, cache: CT, values: CT, row: usize, rows: usize, cols: usize) anyerror!void {
     if (!try copyRows2DOp(ctx, cache, row, values, 0, rows, cols)) return error.UnsupportedOperation;
+}
+
+/// Several sequences' step rows as one entry, one sequence at a time over
+/// this backend (`ComputeBackend.cacheRowsEach`).
+fn cacheAppendAttentionRowsOp(ctx: *anyopaque, q: CT, k: CT, v: CT, k_caches: []const CT, v_caches: []const CT, rows: []const usize, heads: usize, kv_heads: usize, head_dim: usize, window: usize) anyerror!?CT {
+    const self: *CudaCompute = @ptrCast(@alignCast(ctx));
+    const cb = self.computeBackend();
+    return try cb.cacheRowsEach(self.allocator, q, .{ .k = k, .v = v }, k_caches, v_caches, rows, heads, kv_heads, head_dim, window);
+}
+
+fn cacheAttentionRowsOp(ctx: *anyopaque, q: CT, k_caches: []const CT, v_caches: []const CT, lengths: []const usize, heads: usize, kv_heads: usize, head_dim: usize, window: usize) anyerror!?CT {
+    const self: *CudaCompute = @ptrCast(@alignCast(ctx));
+    const cb = self.computeBackend();
+    return try cb.cacheRowsEach(self.allocator, q, null, k_caches, v_caches, lengths, heads, kv_heads, head_dim, window);
 }
 
 fn copyRows2DOp(
@@ -31428,11 +31465,24 @@ fn gqaPagedAttentionWithCompressedDeviceKv(
         self.ctx.info.compute_major,
         self.ctx.info.compute_minor,
     ) != null;
+    // A planned decode step's attention reads its length and position from
+    // the step's words, so its arguments are the same every step.
+    const step_scalars: ?buffer_mod.DeviceBuffer = if (plan_frame_mod.stepAttentionScalars(self, attention.kv_sequence_len, attention.total_sequence_len)) |bank|
+        if (batch == 1 and attention.query_sequence_len == 1 and bias_mode == 0 and mask_len == 0 and attention.sliding_window == 0 and
+            attention.kv_position_offset == 0 and !score_prework_selected and !scalar_graph and !self.kernels.gqaSplitkOnlineDecodeProfileSelected())
+            bank
+        else step: {
+            plan_frame_mod.breakStep(self);
+            break :step null;
+        }
+    else
+        null;
     const native_warp_decode = if (self.gemma4.native_plan) |plan|
         plan.warp_decode and self.kernels.f16WarpSplitSelected(num_heads, num_kv_heads, head_dim, paged.format, layer.value_format)
     else
         false;
-    if (!self.kernels.gqaSplitkOnlineDecodeProfileSelected() and
+    if (step_scalars == null and
+        !self.kernels.gqaSplitkOnlineDecodeProfileSelected() and
         !score_prework_selected and
         self.runtime_policy.splitAttentionEnabled(native_warp_decode or (self.capability_profile == .lightonocr3 and !self.resident_training_cache and self.lazy_host_store == null), self.ctx.info.compute_major) and
         batch == 1 and
@@ -31616,6 +31666,12 @@ fn gqaPagedAttentionWithCompressedDeviceKv(
         .physical_token_capacity = layer.capacity_tokens,
         .decode_scalars = decode_scalars,
     };
+    if (step_scalars) |bank| {
+        prefill_or_decode.kv_seq_len = 1;
+        prefill_or_decode.query_position_offset = 0;
+        prefill_or_decode.total_sequence_len = 1;
+        prefill_or_decode.decode_scalars = bank;
+    }
     var weight_scratch: buffer_mod.DeviceBuffer = .{};
     defer if (weight_scratch.ptr != 0) releaseDeviceBuffer(self, &weight_scratch);
     if (self.execution_scope == null and !self.debug_cuda_graph_capture_active and !self.ctx.debug_graph_capture_active) {
@@ -31630,6 +31686,8 @@ fn gqaPagedAttentionWithCompressedDeviceKv(
     }
     const launch_result = try self.kernels.launchGqaAttentionDecodeTurboquantF32(&self.ctx, &prefill_or_decode);
     const launch_kind = launch_result.kind;
+    // Only the wide decode kernel is known to take every value from the words.
+    if (step_scalars != null and launch_kind != .decode_wide) plan_frame_mod.breakStep(self);
     if (launch_result.splitk_online_fallback) |fallback| {
         noteGqaSplitkOnlineDecodeStats(&self.stats, fallback, head_dim);
     }
@@ -31640,6 +31698,43 @@ fn gqaPagedAttentionWithCompressedDeviceKv(
     }
     _ = kv_count;
     return output.intoTensor();
+}
+
+/// Settle a planned decode step's KV write for one layer before its graph
+/// runs: the storage path an eager write takes, with the kernel left to the
+/// graph. Returns what the step's kernels take from the layer.
+pub fn settlePlanStepKv(self: *CudaCompute, request: ops.PagedKvViewRequest, length: usize) ![16]u64 {
+    const storage = request.kv_storage orelse return error.CudaPagedKvUnsupported;
+    const hook = storage.device_write_hook orelse return error.DeviceWriteUnsupported;
+    if (hook.vtable != &CudaKvDeviceStorage.hook_vtable) return error.CudaPagedKvUnsupported;
+    const owner: *CudaKvDeviceStorage = @ptrCast(@alignCast(hook.ctx));
+    if (owner.compute != self) return error.CudaPagedKvUnsupported;
+    const bytes = try checkedMul(try checkedMul(request.kv_heads, request.head_dim), @sizeOf(f32));
+    // Never read: settling launches nothing.
+    var unused: u32 = 0;
+    const source: kv_storage_runtime.DeviceKvRef = .{ .handle = @ptrCast(&unused), .byte_offset = 0, .byte_len = bytes };
+    try storage.writeLayerKvSuffixDevice(.{
+        .sequence_id = request.sequence_id,
+        .layer_index = request.layer_index,
+        .total_token_count = length,
+        .suffix_token_count = 1,
+        .position_offset = 0,
+        .num_kv_heads = @intCast(request.kv_heads),
+        .head_dim = @intCast(request.head_dim),
+    }, source, source);
+    const layer = owner.layers.getPtr(try owner.layerKey(request.sequence_id, request.layer_index)) orelse return error.InvalidPagedKvState;
+    return .{
+        @intFromPtr(storage),                                          @intFromPtr(request.manager),             request.sequence_id,   request.pool_id,
+        request.layer_index,                                           layer.k.ptr,                              layer.v.ptr,           layer.block_table.ptr,
+        layer.block_table_len,                                         @intFromBool(layer.block_table_identity), layer.capacity_tokens, layer.page_size_tokens,
+        @as(u64, layer.compressed_format orelse std.math.maxInt(u32)), layer.value_format,                       layer.key_row_bytes,   layer.value_row_bytes,
+    };
+}
+
+/// Stream-ordered: a decode step's words change after the last step's
+/// kernels read them.
+pub fn uploadPlanStepScalars(self: *CudaCompute, bank: buffer_mod.DeviceBuffer, bytes: []const u8) !void {
+    if (!(try copyFromPinnedScalarUploadRing(self, bank, bytes))) try bank.copyFromHost(&self.ctx, bytes);
 }
 
 // The cache owner receives the complete new suffix even when only the last
@@ -33247,7 +33342,9 @@ fn conv2d(
     return output.intoTensor();
 }
 fn ropeInto(self: *CudaCompute, output: buffer_mod.DeviceBuffer, input: *CudaTensor, request: ops.kernel_descriptor.Rope) !void {
-    if (cudaDebugDecodeScalarsReady(self))
+    if (plan_frame_mod.stepScalars(self, request.position_offset)) |bank|
+        try self.kernels.launchRopeDecodeScalarsF32(&self.ctx, output, input.buffer, bank, request.total_chunks, request.head_dim, request.rope_dim, request.theta, request.freq_scale, 0, request.seq_len, request.chunks_per_token, request.consecutive_pairs)
+    else if (cudaDebugDecodeScalarsReady(self))
         try self.kernels.launchRopeDecodeScalarsF32(&self.ctx, output, input.buffer, self.debug_cuda_decode_scalars, request.total_chunks, request.head_dim, request.rope_dim, request.theta, request.freq_scale, request.position_offset, request.seq_len, request.chunks_per_token, request.consecutive_pairs)
     else
         try self.kernels.launchRopeF32(&self.ctx, output, input.buffer, request.total_chunks, request.head_dim, request.rope_dim, request.theta, request.freq_scale, request.position_offset, request.seq_len, request.chunks_per_token, request.consecutive_pairs);
@@ -33474,7 +33571,9 @@ fn rmsNormHeadsRope(ctx: *anyopaque, input: CT, weight: CT, rows: usize, total_d
     // standalone RMSNorm is timed separately under `.norm`.
     var rope_profile_scope = beginPrefillProfile(self, .rope, rows);
     defer if (rope_profile_scope) |*scope| scope.end();
-    const launch_result = if (cudaDebugDecodeScalarsReady(self))
+    const launch_result = if (plan_frame_mod.stepScalars(self, position_offset)) |bank|
+        self.kernels.launchRmsNormHeadsRopeDecodeScalarsF32(&self.ctx, device, input_tensor.buffer, weight_tensor.buffer, bank, rows, total_dim, head_dim, rope_dim, eps, theta, freq_scale, 0, seq_len, consecutive_pairs, scale)
+    else if (cudaDebugDecodeScalarsReady(self))
         self.kernels.launchRmsNormHeadsRopeDecodeScalarsF32(&self.ctx, device, input_tensor.buffer, weight_tensor.buffer, self.debug_cuda_decode_scalars, rows, total_dim, head_dim, rope_dim, eps, theta, freq_scale, position_offset, seq_len, consecutive_pairs, scale)
     else
         self.kernels.launchRmsNormHeadsRopeF32(&self.ctx, device, input_tensor.buffer, weight_tensor.buffer, rows, total_dim, head_dim, rope_dim, eps, theta, freq_scale, position_offset, seq_len, consecutive_pairs, scale);
@@ -33507,7 +33606,9 @@ fn ropeScaled(ctx: *anyopaque, input: CT, scale: f32, seq_len: usize, head_dim: 
     const device = output.buffer;
     var rope_profile_scope = beginPrefillProfile(self, .rope, seq_len);
     defer if (rope_profile_scope) |*scope| scope.end();
-    const launch_result = if (cudaDebugDecodeScalarsReady(self))
+    const launch_result = if (plan_frame_mod.stepScalars(self, position_offset)) |bank|
+        self.kernels.launchRopeScaledDecodeScalarsF32(&self.ctx, device, input_tensor.buffer, bank, total_chunks, head_dim, rope_dim, theta, freq_scale, 0, seq_len, chunks_per_position, consecutive_pairs, scale)
+    else if (cudaDebugDecodeScalarsReady(self))
         self.kernels.launchRopeScaledDecodeScalarsF32(&self.ctx, device, input_tensor.buffer, self.debug_cuda_decode_scalars, total_chunks, head_dim, rope_dim, theta, freq_scale, position_offset, seq_len, chunks_per_position, consecutive_pairs, scale)
     else
         self.kernels.launchRopeScaledF32(&self.ctx, device, input_tensor.buffer, total_chunks, head_dim, rope_dim, theta, freq_scale, position_offset, seq_len, chunks_per_position, consecutive_pairs, scale);
@@ -36008,6 +36109,7 @@ pub const vtable: ops.ComputeBackend.VTable = .{
             .submit = &@import("plan_frame.zig").submitFrame,
             .cancel = &@import("plan_frame.zig").cancelFrame,
             .relaunch = &@import("plan_frame.zig").relaunchFrame,
+            .step_ops = &.{ "rope", "ropeScaled", "rmsNormHeadsRope", "cacheAppendAttention", "cacheAttention", "kvCacheWrite" },
             .begin_forward = &@import("plan_arena.zig").beginForward,
             .end_forward = &@import("plan_arena.zig").endForward,
             .forget_forward = &@import("plan_arena.zig").forgetForward,
@@ -36127,6 +36229,8 @@ pub const vtable: ops.ComputeBackend.VTable = .{
     .cacheAppendAttention = &cacheAppendAttentionOp,
     .pagedKvView = &pagedKvViewOp,
     .cacheAttention = &cacheAttentionOp,
+    .cacheAppendAttentionRows = &cacheAppendAttentionRowsOp,
+    .cacheAttentionRows = &cacheAttentionRowsOp,
     .unmaskedAttentionTensorCore = &sdpaUnmaskedVisionTensorCore,
     .unmaskedAttentionF32 = &sdpaUnmaskedF32,
     .unmaskedAttentionReduced = &sdpaUnmaskedReduced,

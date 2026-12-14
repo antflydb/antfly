@@ -669,9 +669,12 @@ pub const PackedTerminalRows = struct {
 /// between steps besides the cache (expert routing, linear-attention or
 /// compressed caches, multimodal positions).
 pub fn plainKvServes(config: *const Config) bool {
-    if (config.position_encoding != .rope or config.sliding_window != 0 or config.usesMoe()) return false;
+    if (config.position_encoding != .rope or config.usesMoe()) return false;
     return switch (config.family) {
-        .llama, .mistral, .phi, .qwen2, .qwen3 => true,
+        .llama, .mistral, .phi, .qwen2, .qwen3 => config.sliding_window == 0,
+        // Sliding layers pass their window to the cache ops; layers that
+        // share another layer's KV read its view.
+        .gemma => config.usesGemma4Channels(),
         else => false,
     };
 }
@@ -679,7 +682,7 @@ pub fn plainKvServes(config: *const Config) bool {
 /// Per-layer key and value rows of one sequence in plain tensors, written
 /// with `cacheWrite` and read with `cacheAttention`: the cached decode a
 /// plan can hold, where paged KV goes through a `KvManager` it cannot.
-/// Batch 1, without sinks, sliding windows or masks.
+/// Batch 1, without sinks or masks.
 pub const PlainKvCache = struct {
     allocator: std.mem.Allocator,
     k: []CT,
@@ -713,11 +716,15 @@ pub const PlainKvCache = struct {
         return .{ .allocator = allocator, .k = k, .v = v, .capacity = capacity, .kv_width = kv_width };
     }
 
+    /// A sequence's ring policy for sliding layers, as its prefill set it.
+    pub const Ring = struct { max_inflight_tokens: usize = 0, allow_swa_ring: bool = false };
+
     /// The same cache over a sequence's paged KV storage: one paged view
     /// per layer for keys and for values (`ComputeBackend.pagedKvView`).
     /// Positions are the sequence's, and the storage owns the rows.
-    pub fn initPaged(cb: *const ComputeBackend, allocator: std.mem.Allocator, layers: usize, kv_heads: usize, head_dim: usize, manager: *runtime.kv.manager.KvManager, kv_storage: ?*runtime.kv.storage_runtime.KvStorageRuntime, sequence_id: runtime.kv.manager.SequenceId, pool_id: runtime.kv.block.KvPoolId) !?PlainKvCache {
-        const kv_width = kv_heads * head_dim;
+    pub fn initPaged(cb: *const ComputeBackend, allocator: std.mem.Allocator, config: *const Config, manager: *runtime.kv.manager.KvManager, kv_storage: ?*runtime.kv.storage_runtime.KvStorageRuntime, sequence_id: runtime.kv.manager.SequenceId, pool_id: runtime.kv.block.KvPoolId, ring: Ring) !?PlainKvCache {
+        const layers: usize = @intCast(config.num_hidden_layers);
+        const kv_width = @as(usize, config.effectiveKVHeads()) * config.headDim();
         const k = try allocator.alloc(CT, layers);
         errdefer allocator.free(k);
         const v = try allocator.alloc(CT, layers);
@@ -728,7 +735,10 @@ pub const PlainKvCache = struct {
             cb.free(value);
         };
         while (made < layers) : (made += 1) {
-            k[made] = (try cb.pagedKvView(&.{ .manager = manager, .sequence_id = sequence_id, .pool_id = pool_id, .layer_index = made, .plane = .keys, .kv_storage = kv_storage, .kv_heads = kv_heads, .head_dim = head_dim })) orelse {
+            // Layers differ in width where a model mixes head sizes.
+            const kv_heads: usize = config.effectiveKVHeadsForLayer(made);
+            const head_dim: usize = config.effectiveHeadDimForLayer(made);
+            k[made] = (try cb.pagedKvView(&.{ .manager = manager, .sequence_id = sequence_id, .pool_id = pool_id, .layer_index = made, .plane = .keys, .kv_storage = kv_storage, .kv_heads = kv_heads, .head_dim = head_dim, .max_inflight_tokens = ring.max_inflight_tokens, .allow_swa_ring = ring.allow_swa_ring })) orelse {
                 for (k[0..made], v[0..made]) |key, value| {
                     cb.free(key);
                     cb.free(value);
@@ -737,7 +747,7 @@ pub const PlainKvCache = struct {
                 allocator.free(v);
                 return null;
             };
-            v[made] = (cb.pagedKvView(&.{ .manager = manager, .sequence_id = sequence_id, .pool_id = pool_id, .layer_index = made, .plane = .values, .kv_storage = kv_storage, .kv_heads = kv_heads, .head_dim = head_dim }) catch |err| {
+            v[made] = (cb.pagedKvView(&.{ .manager = manager, .sequence_id = sequence_id, .pool_id = pool_id, .layer_index = made, .plane = .values, .kv_storage = kv_storage, .kv_heads = kv_heads, .head_dim = head_dim, .max_inflight_tokens = ring.max_inflight_tokens, .allow_swa_ring = ring.allow_swa_ring }) catch |err| {
                 cb.free(k[made]);
                 return err;
             }) orelse {
@@ -758,11 +768,12 @@ pub const PlainKvCache = struct {
     }
 
     /// Write this forward's rows of `layer` at `positions`, then attend over
-    /// everything cached so far.
-    fn attend(self: *const PlainKvCache, cb: *const ComputeBackend, layer: usize, q: CT, k: CT, v: CT, q_rows: usize, heads: usize, kv_heads: usize, head_dim: usize, skip_write: bool) !CT {
+    /// everything cached so far, or its last `window` positions. With
+    /// `skip_write`, `layer` is the layer whose rows are read.
+    fn attend(self: *const PlainKvCache, cb: *const ComputeBackend, layer: usize, q: CT, k: CT, v: CT, q_rows: usize, heads: usize, kv_heads: usize, head_dim: usize, skip_write: bool, window: usize) !CT {
         if (layer >= self.k.len or self.positions + q_rows > self.capacity) return error.SequenceTooLong;
-        if (!skip_write) return cb.cacheAppendAttention(self.allocator, q, k, v, self.k[layer], self.v[layer], self.positions, q_rows, heads, kv_heads, head_dim);
-        return cb.cacheAttention(self.allocator, q, self.k[layer], self.v[layer], self.positions + q_rows, q_rows, heads, kv_heads, head_dim, true);
+        if (!skip_write) return cb.cacheAppendAttention(self.allocator, q, k, v, self.k[layer], self.v[layer], self.positions, q_rows, heads, kv_heads, head_dim, window);
+        return cb.cacheAttention(self.allocator, q, self.k[layer], self.v[layer], self.positions + q_rows, q_rows, heads, kv_heads, head_dim, true, window);
     }
 };
 
@@ -806,6 +817,9 @@ pub const DecodeContext = struct {
     /// retained in a model, graph cache, KV cache or prepared numerical program.
     /// Plain per-layer KV for batch-1 cached decode (`PlainKvCache`).
     plain_kv: ?*const PlainKvCache = null,
+    /// One plain cache per sequence of a batched step: item b of the batch
+    /// is one query row of sequence b, at that cache's `positions`.
+    plain_kv_batch: ?[]const *const PlainKvCache = null,
     cleanup: @import("../execution/cleanup_context.zig").Context = .{},
 
     /// Set only by a reader whose admission includes retained decode plans.
@@ -920,6 +934,61 @@ fn checkPlainKvSteps(cb: ComputeBackend, reference: ComputeBackend) !void {
             try std.testing.expect(p.stats.guided_forwards >= 1);
             std.debug.print("gpt plain kv plan: {d} forwards ({d} guided), {d} segments, {d} nodes, {d} eager calls\n", .{ p.stats.forwards, p.stats.guided_forwards, p.stats.segments, p.stats.nodes, p.stats.eager_calls });
         }
+    }
+}
+
+test "GPT plain KV caches step several sequences as one batch" {
+    const helper = @import("../ops/media_residency_test.zig");
+    try helper.onNative(@import("../execution/testing/decoder.zig").populate, checkPlainKvBatchSteps);
+}
+
+fn checkPlainKvBatchSteps(cb: ComputeBackend, reference: ComputeBackend) !void {
+    _ = reference;
+    const a = std.testing.allocator;
+    const plan_mod = @import("../plan/root.zig");
+    const fixture = @import("../execution/testing/decoder.zig");
+    const cfg = fixture.config();
+    // Two sequences at different lengths: each prefills alone, then they
+    // step together.
+    const histories = [_][]const i64{ &.{ 1, 0, 0, 1, 1, 0, 1 }, &.{ 0, 1, 1, 0, 0, 1, 1, 0, 1, 0 } };
+    const prompts = [_]usize{ 2, 5 };
+    const kv_width = @as(usize, cfg.effectiveKVHeads()) * @as(usize, cfg.headDim());
+    for ([_]bool{ false, true }) |planned| {
+        var caches: [2]PlainKvCache = undefined;
+        var made: usize = 0;
+        defer for (caches[0..made]) |*cache| cache.deinit(&cb);
+        while (made < caches.len) : (made += 1) caches[made] = try PlainKvCache.init(&cb, a, @intCast(cfg.num_hidden_layers), 16, kv_width);
+        var options = plan_mod.optionsFor(&cb);
+        options.adopt_foreign = true;
+        const plan = if (planned) try plan_mod.PlanCompute.create(a, cb, options) else null;
+        defer if (plan) |p| p.destroy();
+        const forward_cb = if (plan) |p| p.backend() else cb;
+        for (&caches, histories, prompts) |*cache, history, rows| {
+            const ctx = DecodeContext{ .total_sequence_len = rows, .query_sequence_len = rows, .kv_sequence_len = rows, .plain_kv = cache };
+            const logits = try forward(&cb, a, cfg, history[0..rows], 1, rows, &ctx);
+            a.free(logits);
+            cache.positions = rows;
+        }
+        const steps = histories[0].len - prompts[0];
+        for (0..steps) |step| {
+            var ids: [2]i64 = undefined;
+            const views = [_]*const PlainKvCache{ &caches[0], &caches[1] };
+            for (&ids, histories, &caches) |*id, history, *cache| id.* = history[cache.positions];
+            _ = step;
+            const ctx = DecodeContext{ .total_sequence_len = 1, .query_sequence_len = 1, .kv_sequence_len = 1, .plain_kv_batch = &views };
+            if (plan) |p| p.beginDynamic(plan_mod.key("gpt-batch-step", &.{2}), &.{ caches[0].positions, caches[1].positions });
+            const logits = try forward(&forward_cb, a, cfg, &ids, 2, 1, &ctx);
+            defer a.free(logits);
+            if (plan) |p| try p.end();
+            for (histories, &caches, 0..) |history, *cache, item| {
+                const want = try fixture.eager(cb, cfg, history[0 .. cache.positions + 1]);
+                defer a.free(want);
+                const got = logits[item * cfg.vocab_size ..][0..cfg.vocab_size];
+                for (want, got) |x, y| try std.testing.expectApproxEqAbs(x, y, 1e-4);
+                cache.positions += 1;
+            }
+        }
+        if (plan) |p| try std.testing.expect(p.stats.guided_forwards >= 1);
     }
 }
 
@@ -3736,7 +3805,8 @@ pub fn forwardFinalHiddenWithSharedKvOutputAndFinalNorm(
     var forward_kv: ?@import("../execution/forward_kv_reuse.zig").Scope = null;
     defer if (forward_kv) |*scope| scope.deinit();
     var complete_context = if (provided_decode_context) |context| context.* else DecodeContext{ .total_sequence_len = seq_len, .query_sequence_len = seq_len, .kv_sequence_len = seq_len };
-    if (config.num_kv_shared_layers != 0 and !disableSharedKvDebug() and complete_context.attention_mode == .full_recompute and complete_context.forward_kv_reuse == null) {
+    // A plain cache reads a shared layer's rows from its donor's view.
+    if (config.num_kv_shared_layers != 0 and !disableSharedKvDebug() and complete_context.attention_mode == .full_recompute and complete_context.forward_kv_reuse == null and complete_context.plain_kv == null and complete_context.plain_kv_batch == null) {
         const ownership = decoderOverridesWithCleanup(provided_overrides, provided_decode_context);
         forward_kv = try @import("../execution/forward_kv_reuse.zig").Scope.init(allocator, cb, config.num_hidden_layers, ownership.cleanup);
         complete_context.forward_kv_reuse = forward_kv.?.context();
@@ -11162,6 +11232,12 @@ pub fn applyPreparedAttention(
     attention.skip_kv_write = skip_kv_write;
     setLayerAttentionWindow(&attention, config, layer, decode_context);
     if (disableSlidingAttentionDebug()) attention.sliding_window = 0;
+    if (decode_context) |dc| if (dc.plain_kv) |plain| {
+        // Heads already normalized and rotated (Gemma's fused head norm).
+        if (batch == 1 and attention.attn_or_mask == null)
+            return plain.attend(cb, kv_layer_index, Q, K, V, attention.query_sequence_len, num_heads, num_kv_heads, head_dim, skip_kv_write, attention.sliding_window);
+        return error.UnsupportedPlainKvAttention;
+    };
     if (config.hasQwen35VisionArchitectureContract() and attention.sliding_window == 0) {
         if (decode_context) |dc| if (dc.packed_query_lengths) |lengths| {
             if (batch != 1 or try packedQueryRowCount(lengths) != attention.query_sequence_len) return error.InvalidPackedQueryShape;
@@ -11510,6 +11586,12 @@ fn applyAttentionWithSinkWithCleanup(
     // Mixed batch: per-item RoPE with different position offsets.
     const is_mixed = if (decode_context) |dc| dc.isMixedBatch() else false;
 
+    if (decode_context) |dc| if (dc.plain_kv_batch) |caches| {
+        if (config.position_encoding != .rope or dc.plain_kv != null or sink_metadata.hasMetadata() or attention.attn_or_mask != null or
+            caches.len != batch or attention.query_sequence_len != 1) return error.UnsupportedPlainKvAttention;
+        return plainKvBatchAttention(cb, config, Q, K, V, caches, kv_layer_index, num_heads, num_kv_heads, head_dim, rope_dim, rope_theta, rope_consecutive_pairs, skip_kv_write, attention.sliding_window, cleanup);
+    };
+
     if (config.position_encoding == .rope) {
         if (config.isQwen3Vl() or (config.isQwen35() and decode_context != null and decode_context.?.mrope_positions != null)) {
             if (!config.hasQwen3VlArchitectureContract() and !config.hasQwen35VisionArchitectureContract()) return error.InvalidQwen3VlArchitectureContract;
@@ -11646,8 +11728,8 @@ fn applyAttentionWithSinkWithCleanup(
         if (!config.layerUsesSlidingAttention(layer))
             try captureSelectionQueries(cb, decode_context, Q_rope, kv_layer_index, layer, num_heads, head_dim);
         if (decode_context) |dc| if (dc.plain_kv) |plain| {
-            if (batch == 1 and !sink_metadata.hasMetadata() and attention.sliding_window == 0 and attention.attn_or_mask == null)
-                return plain.attend(cb, kv_layer_index, Q_rope, K_rope, V, attention.query_sequence_len, num_heads, num_kv_heads, head_dim, skip_kv_write);
+            if (batch == 1 and !sink_metadata.hasMetadata() and attention.attn_or_mask == null)
+                return plain.attend(cb, kv_layer_index, Q_rope, K_rope, V, attention.query_sequence_len, num_heads, num_kv_heads, head_dim, skip_kv_write, attention.sliding_window);
             return error.UnsupportedPlainKvAttention;
         };
         if (attention.forward_kv_reuse == null and !sink_metadata.hasMetadata() and attention.mode == .dense_causal and attention.sliding_window == 0 and attention.attn_or_mask == null) {
@@ -12013,6 +12095,62 @@ pub fn applyPreparedAttentionResidual(
 /// Input tensor is [batch * max_q_len, num_heads_dim]. Each item is padded to max_q_len.
 /// Returns a new tensor with RoPE applied per-item using each item's position offset.
 ///
+/// A batched step over plain caches: each sequence's one query row is
+/// rotated at that sequence's position, then attends over its own cache.
+/// The rows come back in batch order.
+fn plainKvBatchAttention(
+    cb: *const ComputeBackend,
+    config: Config,
+    Q: CT,
+    K: CT,
+    V: CT,
+    caches: []const *const PlainKvCache,
+    kv_layer_index: usize,
+    num_heads: u32,
+    num_kv_heads: u32,
+    head_dim: u32,
+    rope_dim: usize,
+    rope_theta: f32,
+    consecutive_pairs: bool,
+    skip_kv_write: bool,
+    window: usize,
+    cleanup: ?*const @import("../execution/cleanup_context.zig").Context,
+) !CT {
+    const allocator = caches[0].allocator;
+    const rows = try allocator.alloc(usize, caches.len * 2);
+    defer allocator.free(rows);
+    const lengths = rows[0..caches.len];
+    const positions = rows[caches.len..];
+    @memset(lengths, 1);
+    for (caches, positions) |cache, *position| position.* = cache.positions;
+    const q_rotated = try cb.ropePerItem(Q, caches.len, 1, head_dim, rope_dim, rope_theta, config.rope_freq_scale, lengths, positions, consecutive_pairs);
+    defer freeTensorWithCleanup(cb, q_rotated, cleanup);
+    const q_scaled: ?CT = if (attentionQueryRopeScale(config.global_head_dim, head_dim)) |scale| blk: {
+        if (try cb.multiplyScalar(q_rotated, scale)) |scaled| break :blk scaled;
+        const scale_ct = try cb.fromFloat32Shape(&[_]f32{scale}, &.{1});
+        defer freeTensorWithCleanup(cb, scale_ct, cleanup);
+        break :blk try cb.multiply(q_rotated, scale_ct);
+    } else null;
+    defer if (q_scaled) |scaled| freeTensorWithCleanup(cb, scaled, cleanup);
+    const queries = q_scaled orelse q_rotated;
+    // A layer reading another's rows has none of its own to rotate.
+    const keys: ?CT = if (skip_kv_write) null else try cb.ropePerItem(K, caches.len, 1, head_dim, rope_dim, rope_theta, config.rope_freq_scale, lengths, positions, consecutive_pairs);
+    defer if (keys) |rotated| freeTensorWithCleanup(cb, rotated, cleanup);
+    const views = try allocator.alloc(CT, caches.len * 2);
+    defer allocator.free(views);
+    const k_views = views[0..caches.len];
+    const v_views = views[caches.len..];
+    for (caches, k_views, v_views) |cache, *k_view, *v_view| {
+        if (kv_layer_index >= cache.k.len or cache.positions + 1 > cache.capacity) return error.SequenceTooLong;
+        k_view.* = cache.k[kv_layer_index];
+        v_view.* = cache.v[kv_layer_index];
+    }
+    if (keys) |rotated| return cb.cacheAppendAttentionRows(allocator, queries, rotated, V, k_views, v_views, positions, num_heads, num_kv_heads, head_dim, window);
+    // Each sequence reads through its own newest row.
+    for (positions) |*position| position.* += 1;
+    return cb.cacheAttentionRows(allocator, queries, k_views, v_views, positions, num_heads, num_kv_heads, head_dim, window);
+}
+
 fn applyPerItemRope(
     cb: *const ComputeBackend,
     input: CT,
