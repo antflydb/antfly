@@ -1161,6 +1161,14 @@ pub const Reader = struct {
         residual_checksum: u32,
     };
 
+    /// Admission established fixed-width keys, so sizing needs no second
+    /// walk and never touches the vector payload.
+    pub fn digestMetadataSize(self: Reader) ?usize {
+        if (self.count == 0 or self.encoding != .float32 or self.distinct_digest_vector_bytes == null) return null;
+        const size = header_size +| self.count *| (4 + 32) +| (self.data.len - self.index_offset);
+        return if (size <= std.math.maxInt(u32)) size else null;
+    }
+
     /// Append header, packed key offsets, keys and the unchanged native
     /// index/footer. The caller owns framing and publication of the image.
     pub fn appendMetadata(self: Reader, allocator: Allocator, out: *std.ArrayList(u8), limit: usize) !void {

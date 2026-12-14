@@ -136585,6 +136585,11 @@ test "passage replacement times final acknowledgement through autonomous dense c
         const target = replacement.core.nextDerivedSequence();
         try std.testing.expect(target > before);
         if (accumulate) try std.testing.expect(applied_at_ack < target);
+        // A read dispatched before the deadline can finish after it.
+        // Keep a separate diagnostic horizon so late visibility can be
+        // distinguished from progress that requires closing the DB.
+        const deadline_ns = 90 * std.time.ns_per_s;
+        const trace_late = platform.env.getenvBool("ANTFLY_BENCH_OBSERVE_LATE_REPLACEMENT");
         const Probe = struct {
             db: *DB,
             query: Fixture.Query,
@@ -136592,6 +136597,7 @@ test "passage replacement times final acknowledgement through autonomous dense c
             ack_ns: u64,
             target_sequence: u64,
             kind: enum { targeted_read, applied_sequence, broad_read },
+            observe_ns: u64 = deadline_ns,
             first_ns: ?u64 = null,
             attempts: usize = 0,
             first_dispatch_ns: u64 = 0,
@@ -136609,7 +136615,7 @@ test "passage replacement times final acknowledgement through autonomous dense c
             }
 
             fn run(self: *@This()) void {
-                while (monotonicTimeNs() - self.ack_ns < 90 * std.time.ns_per_s) {
+                while (monotonicTimeNs() - self.ack_ns < self.observe_ns) {
                     const dispatch = monotonicTimeNs();
                     self.attempts += 1;
                     if (self.attempts == 1) self.first_dispatch_ns = dispatch - self.ack_ns;
@@ -136643,6 +136649,7 @@ test "passage replacement times final acknowledgement through autonomous dense c
         {
             defer for (threads[0..spawned]) |worker| worker.join();
             for (&probes, &threads) |*probe, *worker| {
+                if (trace_late) probe.observe_ns = 300 * std.time.ns_per_s;
                 worker.* = try std.Thread.spawn(.{}, Probe.run, .{probe});
                 spawned += 1;
             }
@@ -136692,6 +136699,7 @@ test "passage replacement times final acknowledgement through autonomous dense c
         if (timing) std.debug.print("passage_replacement_verified projected_hits={d} projection_verify_ns={d} tenant_verify_ns={d}\n", .{
             projection.hits.len, projection_end - verify_start, monotonicTimeNs() - projection_end,
         });
+        for (probes) |probe| if (probe.first_ns.? > deadline_ns) return error.ReplacementObservationExceededDeadline;
         if (require_write_latency) {
             if (p95 > 500 * std.time.ns_per_ms) return error.BatchWriteP95ExceededHalfSecond;
             if (sorted[batch_count - 1] > 2 * std.time.ns_per_s) return error.BatchWriteMaximumExceededTwoSeconds;

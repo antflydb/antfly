@@ -6529,8 +6529,37 @@ fn validateCompact(bytes: []const u8, image: []const u8, d: vector_manifest.Segm
     return r;
 }
 
+// The validation lanes cannot share the store allocator. Each optional
+// image has a private page allocation and the same lifetime as its native
+// block. Charge both the image and the page holding its lease.
+fn retainDigestMetadata(block: RetainedBlock, reader: *vector_block.Reader, used: *std.atomic.Value(usize)) !void {
+    if (block.shared.directory != null or reader.compact.len != 0) return;
+    const size = reader.digestMetadataSize() orelse return;
+    if (size > image_limit) return;
+    const page = std.heap.pageSize();
+    const charge = std.mem.alignForward(usize, size, page) + std.mem.alignForward(usize, @sizeOf(RetainedBlock.Shared), page);
+    if (!reserveWithin(used, charge, catalog_limit)) return;
+    errdefer _ = used.fetchSub(charge, .acq_rel);
+    if (!reserveMetadata(&metadata_used, charge)) return error.MetadataBudgetExhausted;
+    errdefer _ = metadata_used.fetchSub(charge, .acq_rel);
+    const allocator = std.heap.page_allocator;
+    const bytes = try allocator.alloc(u8, size);
+    errdefer allocator.free(bytes);
+    var fixed = std.heap.FixedBufferAllocator.init(bytes);
+    var buf: std.ArrayList(u8) = .empty;
+    try buf.ensureTotalCapacityPrecise(fixed.allocator(), size);
+    try reader.appendMetadata(fixed.allocator(), &buf, size);
+    if (buf.items.len != size) return error.InvalidMetadataSize;
+    const compact = try vector_block.Reader.initWithMetadata(reader.data, bytes, reader.admissionChecksum());
+    const owner = try RetainedBlock.init(allocator, .{ .heap = bytes });
+    owner.shared.metadata_charge = charge;
+    block.shared.directory = owner;
+    block.shared.image = bytes;
+    reader.* = compact;
+}
+
 /// Map on the owning thread so storage and allocator lifetimes are unchanged.
-/// Workers only inspect pinned immutable bytes and write disjoint reader slots.
+/// Workers own disjoint reader slots and optional private digest images.
 /// A stale descriptor or unavailable mapping takes the normal refresh/read path.
 fn openColdMappedBlocks(store: *Store, blocks: []RetainedBlock, readers: []vector_block.Reader) !bool {
     var mapped: usize = 0;
@@ -6552,7 +6581,10 @@ fn openColdMappedBlocks(store: *Store, blocks: []RetainedBlock, readers: []vecto
         mapped += 1;
     }
     if (use_metadata) attachMetadata(store, blocks);
+    const resident = @import("dense_perf_experiments.zig").enabled("ANTFLY_EXPERIMENT_RESIDENT_DIGEST_METADATA");
     const Validation = struct {
+        resident: bool,
+        used: std.atomic.Value(usize) = .init(0),
         descriptors: []const vector_manifest.Segment,
         blocks: []const RetainedBlock,
         readers: []vector_block.Reader,
@@ -6574,10 +6606,18 @@ fn openColdMappedBlocks(store: *Store, blocks: []RetainedBlock, readers: []vecto
                     self.failed.store(true, .monotonic);
                     return;
                 };
+                if (self.resident) retainDigestMetadata(self.blocks[i], &self.readers[i], &self.used) catch {};
             }
         }
     };
-    var validation: Validation = .{ .descriptors = store.manifest_segments, .blocks = blocks, .readers = readers };
+    var validation: Validation = .{ .descriptors = store.manifest_segments, .blocks = blocks, .readers = readers, .resident = resident };
+    if (resident and use_metadata) {
+        var last: ?*RetainedBlock.Shared = null;
+        for (blocks) |block| if (block.shared.directory) |dir| {
+            if (last != dir.shared) _ = validation.used.fetchAdd(dir.shared.metadata_charge, .monotonic);
+            last = dir.shared;
+        };
+    }
     @import("cold_recovery.zig").run(&validation);
     admitted = !validation.failed.load(.monotonic);
     // Workers never free mappings through a caller-owned allocator.
@@ -6675,6 +6715,40 @@ test "vector block store remaps stale descriptors after cross-view replacement" 
     const vector = (try opened.get("artifact-a", 0, 1)).vector;
     var decoded: [2]f32 = undefined;
     try std.testing.expectEqualSlices(f32, &.{ 1.0, 2.0 }, try vector.decodeExactInto(&decoded));
+}
+
+test "cold mapped vector blocks retain digest metadata through an old lease and preserve payload checks" {
+    const a = std.testing.allocator;
+    const before = metadata_used.load(.acquire);
+    {
+        var writer = try vector_block.Writer.init(a, 1, 0, 1, 42);
+        defer writer.deinit();
+        const key: [32]u8 = @splat(37);
+        try writer.appendVector(&key, 42, 3, &.{ 1, 2 });
+        const bytes = try writer.build();
+        var native = try vector_block.Reader.init(bytes);
+        var block = try RetainedBlock.init(a, .{ .heap = bytes });
+        var owner = true;
+        defer if (owner) block.deinit(a);
+        var budget = std.atomic.Value(usize).init(catalog_limit);
+        try retainDigestMetadata(block, &native, &budget);
+        try std.testing.expectEqual(0, native.compact.len);
+        try std.testing.expect((try native.get(&key, 42, 3)) == .vector);
+        budget.store(0, .monotonic);
+        try retainDigestMetadata(block, &native, &budget);
+        try std.testing.expectEqual(native.digestMetadataSize().?, native.compact.len);
+        try std.testing.expectEqual(before + budget.load(.acquire), metadata_used.load(.acquire));
+        var lease = block.retain();
+        defer lease.deinit(a);
+        block.deinit(a);
+        owner = false;
+        try std.testing.expect((try native.get(&key, 41, null)) == .missing);
+        try std.testing.expect((try native.get(&key, 42, 3)) == .vector);
+        const offset = (try native.locationAt(0)).vector.vector_offset;
+        bytes[offset] ^= 1;
+        try std.testing.expectError(error.VectorBlockPayloadChecksumMismatch, native.get(&key, 42, 3));
+    }
+    try std.testing.expectEqual(before, metadata_used.load(.acquire));
 }
 
 test "cold mapped vector blocks validate every shard before admission" {
@@ -9401,16 +9475,34 @@ test "retained split matrix native lookup benchmark" {
         test_share_payloads = false;
         test_use_metadata = false;
     };
+    const open_before = try bench.Device.baseline();
     const opening = readWindowClock({});
     var source = try Store.openReadOnlyWithBlocks(alloc, disk.storage(), prepared orelse source_path);
     defer source.deinit();
+    const open_elapsed = readWindowClock({}) - opening;
+    if (open_before) |before| {
+        const after = try bench.Device.sample() orelse return error.MissingBenchmarkDevice;
+        std.debug.print("split_source_open ns={} reads={} bytes={}\n", .{ open_elapsed, after.reads - before.reads, after.bytes - before.bytes });
+    }
+    if (@import("dense_perf_experiments.zig").enabled("ANTFLY_EXPERIMENT_RESIDENT_DIGEST_METADATA")) {
+        if (checkpoint_series or metadataEnabled()) return error.InvalidBenchmarkCombination;
+        var covered: usize = 0;
+        var charged: usize = 0;
+        for (source.blocks, source.readers) |b, r| {
+            if (r.compact.len == 0) continue;
+            covered += 1;
+            charged += b.shared.directory.?.shared.metadata_charge;
+        }
+        if (covered == 0) return error.MissingResidentDirectory;
+        std.debug.print("split_resident_metadata open_ns={} blocks={} resident={} charged={}\n", .{ open_elapsed, source.blocks.len, covered, charged });
+    }
     refs.external_payloads = &source;
     if (checkpoint_series) {
         var admitted: usize = 0;
         for (source.blocks) |block| if (block.shared.representatives.len != 0) {
             admitted += 1;
         };
-        std.debug.print("split_checkpoint open_ns={} blocks={} admitted={}\n", .{ readWindowClock({}) - opening, source.blocks.len, admitted });
+        std.debug.print("split_checkpoint open_ns={} blocks={} admitted={}\n", .{ open_elapsed, source.blocks.len, admitted });
         if (admitted == 0) return error.ExpectedSharingDirectory;
     }
     const share_series = std.mem.eql(u8, prefetch_mode, "share_series");
