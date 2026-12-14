@@ -24103,7 +24103,7 @@ pub const ApplyStore = struct {
         var parsed = try std.json.parseFromSlice(fk_generation_publication.InitialPublication, a, txn.get(try fk_generation_publication.initialKey(&key_buf, group_id, request.child_table_id)) catch return error.GenerationPublicationNotFound, .{});
         defer parsed.deinit();
         const publication = parsed.value;
-        if (!std.mem.eql(u8, &publication.plan.id, &request.plan_id) or
+        if (publication.plan.child.table_id != request.child_table_id or !std.mem.eql(u8, &publication.plan.id, &request.plan_id) or
             publication.phase != switch (request.action) {
                 .provision => fk_generation_publication.InitialPhase.provisioning_child,
                 .release => fk_generation_publication.InitialPhase.published_hidden,
@@ -24112,16 +24112,7 @@ pub const ApplyStore = struct {
         const range = for (publication.plan.child_ranges) |candidate| {
             if (candidate.group_id == request.child_group_id) break candidate;
         } else return error.GenerationPublicationChanged;
-        var reservation_buf: [catalog_name_key_buffer_bytes]u8 = undefined;
-        const reserved = (try stagingGet(&txn, try fk_generation_publication.initialGroupKey(&reservation_buf, group_id, range.group_id))) orelse return error.GenerationPublicationChanged;
-        const reservation = try fk_generation_publication.InitialGroupReservation.decode(reserved);
-        if (reservation.child_table_id != request.child_table_id or
-            reservation.range_id != range.range_id or reservation.canceled or
-            !std.mem.eql(u8, &reservation.plan_id, &publication.plan.id) or
-            !std.mem.eql(u8, &reservation.plan_digest, &publication.plan_digest)) return error.GenerationPublicationChanged;
-        if (try stagingGet(&txn, try tableKeyForGroup(&key_buf, group_id, request.child_table_id)) != null or
-            try stagingGet(&txn, try rangeKeyForGroup(&key_buf, group_id, request.child_group_id)) != null)
-            return error.GenerationPublicationChanged;
+        try requireHiddenInitialChildReservationTxn(&txn, group_id, publication, range);
         var schema = try @import("antfly_local_sources").schema_mod.parseValidatedTableSchema(a, publication.plan.child.schema_json);
         defer schema.deinit(a);
         var catalog = try fk_generation_publication.compileCatalogWithCoverage(a, schema, publication.plan.child.table_id, null, publication.plan.catalog_coverage);
@@ -24153,6 +24144,23 @@ pub const ApplyStore = struct {
         };
         try decision.validate();
         return std.json.Stringify.valueAlloc(alloc, decision, .{});
+    }
+
+    fn requireHiddenInitialChildReservationTxn(txn: *docstore.DocStore.Txn, group: u64, publication: fk_generation_publication.InitialPublication, range: metadata.RangeRecord) !void {
+        const table = publication.plan.child.table_id;
+        if (range.table_id != table or !try metadataIncarnationMatchesTxn(txn, group, publication.plan.expected_incarnation))
+            return error.GenerationPublicationChanged;
+        var key: [catalog_name_key_buffer_bytes]u8 = undefined;
+        const raw = (try stagingGet(txn, try fk_generation_publication.initialGroupKey(&key, group, range.group_id))) orelse return error.GenerationPublicationChanged;
+        const reservation = try fk_generation_publication.InitialGroupReservation.decode(raw);
+        if (reservation.child_table_id != table or reservation.range_id != range.range_id or reservation.canceled or
+            reservation.retirement_scope != publication.plan.retirement_scope or
+            !std.mem.eql(u8, &reservation.plan_id, &publication.plan.id) or
+            !std.mem.eql(u8, &reservation.plan_digest, &publication.plan_digest))
+            return error.GenerationPublicationChanged;
+        if (try stagingGet(txn, try tableKeyForGroup(&key, group, table)) != null or
+            try stagingGet(txn, try rangeKeyForGroup(&key, group, range.group_id)) != null)
+            return error.GenerationPublicationChanged;
     }
 
     pub fn fkInitialCreateStatusJson(self: *ApplyStore, alloc: std.mem.Allocator, group_id: u64, child_table_id: u64) ![]u8 {
@@ -24503,6 +24511,19 @@ pub const ApplyStore = struct {
                 const table = (try self.getTableTxn(a, &txn, group, range.table_id)) orelse return error.InvalidCatalogRecord;
                 if (table.sql_persistence != null) return std.json.Stringify.valueAlloc(alloc, sql_relation_boots.Observation{ .record = null, .registration_current = false, .native_group_active = true }, .{});
             }
+            if (try stagingGet(&txn, try fk_generation_publication.initialGroupKey(&key, group, source_group))) |raw| {
+                const reservation = try fk_generation_publication.InitialGroupReservation.decode(raw);
+                const state_key = try fk_generation_publication.initialKey(&key, group, reservation.child_table_id);
+                const state = (try stagingGet(&txn, state_key)) orelse return error.GenerationPublicationChanged;
+                const initial = try std.json.parseFromSliceLeaky(fk_generation_publication.InitialPublication, a, state, .{ .allocate = .alloc_always });
+                if (initial.plan.child.sql_persistence != null and !reservation.canceled) {
+                    const range = for (initial.plan.child_ranges) |candidate| {
+                        if (candidate.group_id == source_group) break candidate;
+                    } else return error.GenerationPublicationChanged;
+                    try requireHiddenInitialChildReservationTxn(&txn, group, initial, range);
+                    return std.json.Stringify.valueAlloc(alloc, sql_relation_boots.Observation{ .record = null, .registration_current = false, .native_group_active = true }, .{});
+                }
+            }
             if (try stagingGet(&txn, try restore_staging.identityKey(&key, group, .group, source_group))) |id| {
                 if (id.len != 16) return error.InvalidRestoreStaging;
                 if (try stagingGet(&txn, try restore_staging.jobKey(&key, group, id[0..16].*))) |raw| {
@@ -24726,6 +24747,28 @@ pub const ApplyStore = struct {
                 break :source .{ .table = table, .range = range };
             }
             const scope = query.creation_scope orelse return null;
+            if (try stagingGet(txn, try fk_generation_publication.initialKey(&key, group, table_id))) |raw| {
+                const initial = try std.json.parseFromSliceLeaky(fk_generation_publication.InitialPublication, a, raw, .{ .allocate = .alloc_always });
+                if (std.mem.eql(u8, &initial.plan.id, &scope.plan_id)) {
+                    if (!std.mem.eql(u8, &initial.plan_digest, &scope.plan_digest) or initial.plan.child.table_id != table_id)
+                        return error.SqlRelationOwnerChanged;
+                    const native = initial.plan.child.sql_persistence orelse return null;
+                    if (native.kind != .unlogged) return null;
+                    if (native.data_generation != 1 or initial.plan.child_ranges.len != 1)
+                        return error.InvalidSqlRelationPersistence;
+                    // Starting a first image cannot substitute for recovery
+                    // of a child that already issued a provision receipt.
+                    if (initial.phase != .provisioning_child or initial.child_provisioned.len != 0 or boot.phase != .ready)
+                        return null;
+                    if (native.owner_node_id != boot.node_id or native.owner_store_id != boot.identity.store_id or
+                        !std.mem.eql(u8, &native.generation_instance, &boot.instance))
+                        return error.SqlRelationOwnerChanged;
+                    _ = try self.requireReadySqlRelationTxn(txn, group, native);
+                    const range = initial.plan.child_ranges[0];
+                    try requireHiddenInitialChildReservationTxn(txn, group, initial, range);
+                    break :source .{ .table = initial.plan.child, .range = range };
+                }
+            }
             if (try stagingGet(txn, try restore_staging.nativeBindingKey(&key, group, scope.plan_id, table_id)) != null) return null;
             const raw = (try stagingGet(txn, try restore_staging.jobKey(&key, group, scope.plan_id))) orelse return null;
             const job = try std.json.parseFromSliceLeaky(restore_staging.Job, a, raw, .{ .allocate = .alloc_always });
@@ -87731,6 +87774,140 @@ test "privacy retained capacity denies staging atomically and releases only on f
     var legacy = try std.json.parseFromSlice(keys.Header, a, "{\"length\":1,\"created_at_millis\":1}", .{});
     defer legacy.deinit();
     try std.testing.expect(!legacy.value.accounted);
+}
+
+test "SQL native initial foreign-key boot admission binds the unpublished reservation" {
+    const backing = std.testing.allocator;
+    var region = std.heap.ArenaAllocator.init(backing);
+    defer region.deinit();
+    const a = region.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const group = group_ids.main_metadata_group_id;
+    const path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/native-initial-fk", .{tmp.sub_path});
+    const incarnation = "07070707070707070707070707070707".*;
+    const seed: [32]u8 = @splat(7);
+    const pair = try std.crypto.sign.Ed25519.KeyPair.generateDeterministic(seed);
+    const identity: store_root_enrollment.Identity = .{
+        .metadata_incarnation = incarnation,
+        .node_id = 1,
+        .store_id = 1,
+        .root_incarnation = 11,
+        .public_key = pair.public_key.toBytes(),
+    };
+    const boot: sql_relation_boots.Record = .{
+        .node_id = identity.node_id,
+        .identity = identity,
+        .reporter_incarnation = 1,
+        .generation = 2,
+        .instance = @splat(8),
+        .claim_digest = @splat(9),
+        .unclean_restart = false,
+        .phase = .ready,
+    };
+    var store = try ApplyStore.init(backing, .{ .root_dir = path });
+    defer store.deinit();
+    try store.applyStandaloneCommand(group, .{ .initialize_metadata_incarnation = incarnation });
+    const activation: topology_protocol.Activation = .{ .version = topology_protocol.current_version, .incarnation = incarnation, .member_count = 1, .membership_fingerprint = @splat(7) };
+    try store.applyStandaloneCommand(group, .{ .activate_topology_protocol = try std.json.Stringify.valueAlloc(a, activation, .{}) });
+    {
+        const reporter: metadata.StoreRecord = .{
+            .store_id = identity.store_id,
+            .node_id = identity.node_id,
+            .reporter_incarnation = boot.reporter_incarnation,
+            .replica_root_incarnation = identity.root_incarnation,
+            .replica_root_public_key = identity.public_key,
+            .schema_reader = metadata_table_manager.SchemaReaderCapabilities.current,
+            .role = "data",
+            .live = true,
+            .relational_topology_protocol_version = metadata_table_manager.native_relation_protocol_version,
+        };
+        var write = try store.store.beginWriteTxn();
+        errdefer write.abort();
+        _ = try store.writeStoreComponentsTxn(&write, group, reporter.store_id, reporter, false, null, null);
+        var key: [320]u8 = undefined;
+        try write.put(try sql_relation_boots.key(&key, group, boot.node_id), try std.json.Stringify.valueAlloc(a, boot, .{}));
+        try write.commit();
+    }
+    try store.applyStandaloneCommand(group, .{ .apply_store_root_enrollment = try std.json.Stringify.valueAlloc(a, try store_root_enrollment.Request.sign(identity, seed), .{}) });
+
+    const logical_schema =
+        \\{"version":1,"storage_mode":"relational","default_type":"row","unique_constraints":[{"name":"pk","columns":["id"]}],"foreign_keys":[{"name":"self_fk","child_columns":["parent_id"],"parent_table":"nodes","parent_columns":["id"]}],"document_schemas":{"row":{"schema":{"type":"object","properties":{"id":{"type":"integer"},"parent_id":{"type":"integer"}},"required":["id"],"additionalProperties":false}}}}
+    ;
+    const native: @import("antfly_local_sources").common_topology_records.RelationPersistence.Descriptor = .{
+        .kind = .unlogged,
+        .owner_node_id = boot.node_id,
+        .owner_store_id = boot.identity.store_id,
+        .generation_instance = boot.instance,
+        .data_generation = 1,
+    };
+    const prepared_bytes = try store.fkInitialCreatePrepareJson(a, group, .{
+        .namespace_id = system_catalog.default_namespace_id,
+        .logical_name = "nodes",
+        .candidate = .{ .table_id = 0, .name = "", .schema_json = logical_schema, .desired_replica_count = 1, .sql_persistence = native },
+    });
+    const prepared = try std.json.parseFromSliceLeaky(fk_generation_publication.InitialCreatePrepare, a, prepared_bytes, .{ .allocate = .alloc_always });
+    var child = prepared.child;
+    child.schema_json = try std.mem.replaceOwned(u8, a, child.schema_json, "\"parent_table\":\"nodes\"", try std.fmt.allocPrint(a, "\"parent_table\":\"{s}\"", .{child.name}));
+    const transitions = try fk_generation_publication.deriveInitialTransitions(a, child.table_id, child.name, child.schema_json);
+    try std.testing.expectEqual(@as(usize, 1), transitions.len);
+    const plan: fk_generation_publication.InitialCreatePlan = .{
+        .id = @splat(11),
+        .expected_incarnation = incarnation,
+        .retirement_scope = .hosted_store,
+        .catalog_id = prepared.catalog_id,
+        .expected_catalog_revision = prepared.expected_catalog_revision,
+        .child = child,
+        .child_ranges = prepared.child_ranges,
+        .parents = &.{},
+        .self_transitions = &.{transitions[0].transition},
+        .logical_name = "nodes",
+        .namespace_id = system_catalog.default_namespace_id,
+    };
+    const begin: fk_generation_publication.InitialCommand = .{ .plan_id = plan.id, .child_table_id = child.table_id, .expected_revision = 0, .action = .begin, .plan = plan };
+    const encoded = try std.json.Stringify.valueAlloc(a, begin, .{});
+    try store.preflightFkInitialCreateCommand(group, encoded);
+    try store.applyStandaloneCommand(group, .{ .apply_fk_initial_create = encoded });
+
+    const range = plan.child_ranges[0];
+    const scope: @import("../sql/relation_lifecycle/attestation.zig").CreationScope = .{ .plan_id = plan.id, .plan_digest = try plan.digest(a) };
+    var query: sql_relation_boots.Query = .{ .node = boot.node_id, .binding_table = child.table_id, .creation_scope = scope };
+    const bytes = try store.sqlRelationBootJson(a, group, query);
+    const observed = try std.json.parseFromSliceLeaky(sql_relation_boots.Observation, a, bytes, .{});
+    try std.testing.expect(observed.registration_current);
+    try std.testing.expect(observed.initialized == null);
+    const admission = observed.uninitialized orelse return error.TestUnexpectedResult;
+    try admission.validateFor(native);
+    try std.testing.expectEqual(child.table_id, admission.table_id);
+    try std.testing.expectEqual(metadata_table_manager.rangeDocIdentityShardId(range), admission.shard_id);
+    try std.testing.expectEqual(metadata_table_manager.rangeDocIdentityRangeId(range), admission.range_id);
+    try std.testing.expectEqual(try restore_staging.runtimeSchemaDigestForTable(a, child.schema_json), admission.schema_digest);
+    try std.testing.expect((try store.getTable(a, group, child.table_id)) == null);
+    const retirement_query: sql_relation_boots.Query = .{ .retired_group = range.group_id };
+    const retirement = try std.json.parseFromSliceLeaky(sql_relation_boots.Observation, a, try store.sqlRelationBootJson(a, group, retirement_query), .{});
+    try std.testing.expect(retirement.native_group_active);
+    try std.testing.expect(retirement.native_retired_image == null);
+    {
+        var damaged = try store.store.beginWriteTxn();
+        defer damaged.abort();
+        var key: [320]u8 = undefined;
+        try damaged.delete(try fk_generation_publication.initialGroupKey(&key, group, range.group_id));
+        try std.testing.expectError(error.GenerationPublicationChanged, store.sqlRelationUninitializedAdmissionTxn(a, &damaged, group, query, boot));
+    }
+
+    query.creation_scope.?.plan_digest[0] ^= 1;
+    try std.testing.expectError(error.SqlRelationOwnerChanged, store.sqlRelationBootJson(a, group, query));
+    query.creation_scope = null;
+    const ordinary = try std.json.parseFromSliceLeaky(sql_relation_boots.Observation, a, try store.sqlRelationBootJson(a, group, query), .{});
+    try std.testing.expect(ordinary.uninitialized == null);
+
+    // A canceled reservation cannot be used as a permit even if a process
+    // retained the exact plan and its original enrolled boot is still live.
+    const cancel: fk_generation_publication.InitialCommand = .{ .plan_id = plan.id, .child_table_id = child.table_id, .expected_revision = 1, .action = .cancel };
+    try store.applyStandaloneCommand(group, .{ .apply_fk_initial_create = try std.json.Stringify.valueAlloc(a, cancel, .{}) });
+    query.creation_scope = scope;
+    const canceled = try std.json.parseFromSliceLeaky(sql_relation_boots.Observation, a, try store.sqlRelationBootJson(a, group, query), .{});
+    try std.testing.expect(canceled.uninitialized == null);
 }
 
 test "SQL native image publication captures recovering hidden proof before creating its public lifetime" {
