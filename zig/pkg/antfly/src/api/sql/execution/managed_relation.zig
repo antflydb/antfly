@@ -736,10 +736,17 @@ const Range = struct {
 
     fn close(raw: *anyopaque) void {
         const self: *Range = @ptrCast(@alignCast(raw));
+        self.release(cleanupContext());
+    }
+
+    fn cleanupContext() local.api_operation.RequestContext {
         // Cleanup is best effort under a shared deadline. The shard lease
         // expires even if the coordinator or network has already stopped.
         const time = @import("antfly_platform").time;
-        const cleanup: local.api_operation.RequestContext = .{ .deadline_ns = time.monotonicNs() +| 250 * std.time.ns_per_ms };
+        return .{ .deadline_ns = time.monotonicNs() +| 250 * std.time.ns_per_ms };
+    }
+
+    fn release(self: *Range, cleanup: local.api_operation.RequestContext) void {
         for (self.captures[self.shard..self.initialized], self.shard..) |capture, shard|
             self.admitted.closeShard(shard, capture, cleanup) catch {};
         if (self.admitted.input.lower) |bound| self.alloc.free(bound.key_hex);
@@ -814,7 +821,7 @@ fn encodePrimaryBound(a: A, maybe: ?catalog.Scan.ManagedPrimaryBounds.Bound) !?b
     return .{ .key_hex = hex, .inclusive = bound.inclusive };
 }
 
-fn openRange(root: *Adapter, a: A, identity: *const @import("../../http_server.zig").AuthenticatedIdentity, entry: catalog.StatementScan) !catalog.StatementRead {
+fn captureRange(root: *Adapter, a: A, identity: *const @import("../../http_server.zig").AuthenticatedIdentity, entry: catalog.StatementScan, expected_revision: ?u64) !*Range {
     if (entry.request.include_primary_digest or root.managed_point_write != null) return error.UnsupportedSqlExecution;
     const scope = entry.table.scope orelse return error.InvalidSqlBackendResponse;
     const expected = entry.table.managed_relational orelse return error.InvalidSqlBackendResponse;
@@ -849,6 +856,9 @@ fn openRange(root: *Adapter, a: A, identity: *const @import("../../http_server.z
         break :owned value;
     };
     errdefer Range.close(range);
+    if (expected_revision) |revision| {
+        if (range.admitted.plan().catalog_revision != revision) return error.CatalogGenerationChanged;
+    }
     range.captures = try alloc.alloc(range_wire.Client.Capture, range.admitted.plan().shards.len);
 
     const conditions = try alloc.alloc(range_wire.Request.Condition, entry.request.conditions.len);
@@ -875,13 +885,69 @@ fn openRange(root: *Adapter, a: A, identity: *const @import("../../http_server.z
         capture.* = try range.admitted.captureShard(i, conditions, root.context);
         range.initialized += 1;
     }
-    // Until each retained cut has been confirmed, no shard returns row data.
-    for (range.captures, 0..) |capture, i|
-        try range.admitted.confirmShard(i, capture.proof, root.context);
-    return .{ .ptr = range, .cursors = @as(*const [1]catalog.Cursor, &range.cursor), .close = Range.close };
+    return range;
 }
 
-pub fn open(root: *Adapter, a: A, entry: catalog.StatementScan) !catalog.StatementRead {
+fn confirmRange(range: *Range) !void {
+    for (range.captures, 0..) |capture, i|
+        try range.admitted.confirmShard(i, capture.proof, range.context);
+}
+
+const RangeSet = struct {
+    alloc: A,
+    cursors: []catalog.Cursor,
+    initialized: usize = 0,
+
+    fn close(raw: *anyopaque) void {
+        const self: *RangeSet = @ptrCast(@alignCast(raw));
+        const cleanup = Range.cleanupContext();
+        for (self.cursors[0..self.initialized]) |cursor| {
+            const range: *Range = @ptrCast(@alignCast(cursor.ptr));
+            range.release(cleanup);
+        }
+        self.alloc.free(self.cursors);
+        self.alloc.destroy(self);
+    }
+};
+
+/// Capture every participating shard before confirming any of them. The
+/// shared data cut lies between the last capture and first confirmation.
+/// A point lookup must also retain a snapshot until that barrier.
+pub fn openStatement(root: *Adapter, a: A, entries: []const catalog.StatementScan) !catalog.StatementRead {
+    if (entries.len == 1) return open(root, a, entries[0]);
+    if (entries.len == 0 or entries.len > 64) return error.SqlProgramLimitExceeded;
+    const identity = if (root.identity.*) |*value| value else return error.Forbidden;
+    if (root.managed_point_write != null) return error.UnsupportedSqlExecution;
+    const revision = (entries[0].table.scope orelse return error.SqlStatementSnapshotRequired).revision;
+    for (entries) |entry| {
+        if (entry.table.managed_relational == null) return error.SqlStatementSnapshotRequired;
+        if (entry.table.managed_private_projections.len != 0) return error.UnsupportedSqlExecution;
+        if ((entry.table.scope orelse return error.InvalidSqlBackendResponse).revision != revision) return error.CatalogGenerationChanged;
+        _ = try validateScan(root, entry);
+    }
+    const alloc = local.sql_memory_budget.reclaimingAllocator(a);
+    const set = try alloc.create(RangeSet);
+    set.* = .{ .alloc = alloc, .cursors = &.{} };
+    errdefer RangeSet.close(set);
+    set.cursors = try alloc.alloc(catalog.Cursor, entries.len);
+    for (entries, set.cursors) |entry, *cursor| {
+        var scan = entry;
+        if (scan.request.primary_key) |key| {
+            // Invalid exact keys cannot be widened into an unbounded scan.
+            if (key.len == 0 or key.len > PointRouteRequest.max_key_bytes or key[0] == 0) return error.UnsupportedSqlExecution;
+            const bound: catalog.Scan.ManagedPrimaryBounds.Bound = .{ .key = key, .inclusive = true };
+            scan.request.managed_primary_bounds = .{ .lower = bound, .upper = bound };
+            scan.request.primary_key = null;
+        }
+        const range = try captureRange(root, a, identity, scan, revision);
+        cursor.* = range.cursor;
+        set.initialized += 1;
+    }
+    for (set.cursors) |cursor| try confirmRange(@ptrCast(@alignCast(cursor.ptr)));
+    return .{ .ptr = set, .cursors = set.cursors, .close = RangeSet.close };
+}
+
+fn validateScan(root: *Adapter, entry: catalog.StatementScan) !bool {
     if (root.active_transaction != null or root.staged != null or root.read_requirements.after_write != null or entry.table.read_authority != null)
         return error.SqlStatementSnapshotRequired;
     const request = entry.request;
@@ -892,8 +958,19 @@ pub fn open(root: *Adapter, a: A, entry: catalog.StatementScan) !catalog.Stateme
         (request.include_primary_digest and !mutation_preimage) or request.include_document or request.row_refs != null or
         request.physical_selection != null or request.after != null or request.before != null)
         return error.UnsupportedSqlExecution;
+    return mutation_preimage;
+}
+
+fn open(root: *Adapter, a: A, entry: catalog.StatementScan) !catalog.StatementRead {
+    const mutation_preimage = try validateScan(root, entry);
+    const request = entry.request;
     const identity = if (root.identity.*) |*value| value else return error.Forbidden;
-    const key = request.primary_key orelse return openRange(root, a, identity, entry);
+    const key = request.primary_key orelse {
+        const range = try captureRange(root, a, identity, entry, null);
+        errdefer Range.close(range);
+        try confirmRange(range);
+        return .{ .ptr = range, .cursors = @as(*const [1]catalog.Cursor, &range.cursor), .close = Range.close };
+    };
     const scope = entry.table.scope orelse return error.InvalidSqlBackendResponse;
     const expected = entry.table.managed_relational orelse return error.InvalidSqlBackendResponse;
     var condition_arena = std.heap.ArenaAllocator.init(a);

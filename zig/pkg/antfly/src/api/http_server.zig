@@ -45178,16 +45178,18 @@ test "HTTP managed table principal issues live document and typed SQL point gran
         confirmed_ranges: usize = 0,
         advance_second_range: bool = false,
         range_statement: ?RangeStatement = null,
-        capture_mask: u2 = 0,
-        captured_matches: u2 = 0,
-        confirmation_mask: u2 = 0,
+        capture_mask: u4 = 0,
+        captured_matches: u4 = 0,
+        confirmation_mask: u4 = 0,
+        closed_mask: u4 = 0,
+        change_join_revision: bool = false,
         expected_decrypt_role: ?[]const u8 = null,
         managed_row_exists: bool = true,
         committed_operation: ?tracked_storage.Operation = null,
         tracked_outcome: tracked_storage.Outcome = .applied,
         write_result: enum { applied, version_conflict, lost_reply } = .applied,
 
-        const RangeStatement = enum { public, protected };
+        const RangeStatement = enum { public, protected, joined };
 
         fn beginRangeStatement(self: *@This(), statement: RangeStatement, advance_second_range: bool) void {
             self.range_statement = statement;
@@ -45195,11 +45197,17 @@ test "HTTP managed table principal issues live document and typed SQL point gran
             self.capture_mask = 0;
             self.captured_matches = 0;
             self.confirmation_mask = 0;
+            self.closed_mask = 0;
+            self.change_join_revision = false;
+        }
+
+        fn expectedMask(self: *const @This()) u4 {
+            return if (self.range_statement == .joined) 15 else 3;
         }
 
         fn requireConfirmed(self: *const @This()) !void {
-            try std.testing.expectEqual(@as(u2, 3), self.capture_mask);
-            try std.testing.expectEqual(@as(u2, 3), self.confirmation_mask);
+            try std.testing.expectEqual(self.expectedMask(), self.capture_mask);
+            try std.testing.expectEqual(self.expectedMask(), self.confirmation_mask);
         }
 
         fn checkRangeSql(self: *@This(), alloc: std.mem.Allocator, backend: @import("../pgwire/backend.zig").Backend, login: @import("../pgwire/backend.zig").Identity, base_request: @import("../pgwire/backend.zig").Request, reader: sql.Role, decryptor: sql.Role) !void {
@@ -45222,6 +45230,28 @@ test "HTTP managed table principal issues live document and typed SQL point gran
                 try std.testing.expectEqualStrings("trip", (try result.cell(alloc, 0, 0)).value.string);
                 try std.testing.expectEqual(@as(i64, 5), (try result.cell(alloc, 0, 1)).value.integer);
             }
+
+            self.beginRangeStatement(.joined, false);
+            request.statement = "SELECT l._id, r.visits FROM research.records l JOIN research.records r ON l._id = r._id ORDER BY r.visits";
+            {
+                var result = try backend.vtable.execute(backend.context, alloc, login, request);
+                defer result.deinit();
+                try self.requireConfirmed();
+                try std.testing.expectEqual(@as(usize, 2), result.rowCount());
+                try std.testing.expectEqualStrings("row", (try result.cell(alloc, 0, 0)).value.string);
+                try std.testing.expectEqual(@as(i64, 5), (try result.cell(alloc, 1, 1)).value.integer);
+            }
+
+            self.beginRangeStatement(.joined, true);
+            try std.testing.expectError(error.SqlStatementSnapshotRequired, backend.vtable.execute(backend.context, alloc, login, request));
+            try self.requireConfirmed();
+            try std.testing.expectEqual(self.expectedMask(), self.closed_mask);
+
+            self.beginRangeStatement(.joined, false);
+            self.change_join_revision = true;
+            try std.testing.expectError(error.CatalogGenerationChanged, backend.vtable.execute(backend.context, alloc, login, request));
+            try std.testing.expectEqual(@as(u4, 0), self.confirmation_mask);
+            try std.testing.expectEqual(self.capture_mask, self.closed_mask);
 
             self.route.sql_authority.?.roles = &authorizing_roles;
             self.beginRangeStatement(.protected, false);
@@ -45307,7 +45337,7 @@ test "HTTP managed table principal issues live document and typed SQL point gran
                 var publication = self.route.publication;
                 publication.ranges = 2;
                 const plan: birth.RangePlan = .{
-                    .catalog_revision = 23,
+                    .catalog_revision = if (self.change_join_revision and self.capture_mask != 0) 24 else 23,
                     .publication = publication,
                     .primary_policy = self.route.primary_policy,
                     .policy_digest = self.route.policy_digest,
@@ -45362,7 +45392,7 @@ test "HTTP managed table principal issues live document and typed SQL point gran
             const second = read.expected.group_id != self.route.range.group_id;
             try std.testing.expectEqualStrings(if (second) "73" else "01", read.lookup.key_hex);
             if (read.snapshot_only) try std.testing.expectEqual(@as(?usize, range.Prefix.complete_wire_len), request.max_response_bytes);
-            const decrypt = self.range_statement != .public;
+            const decrypt = self.range_statement == null or self.range_statement == .protected;
             if (self.range_statement != null) {
                 try std.testing.expect(read.lower == null and read.upper == null);
             } else {
@@ -45388,11 +45418,16 @@ test "HTTP managed table principal issues live document and typed SQL point gran
                 .mount_epoch = 1,
                 .term = 3,
                 .applied_index = if (read.snapshot_only) 9 else 8,
-                .primary_position = .{ .term = 3, .index = if (second and read.snapshot_only and self.advance_second_range) 9 else 7 },
+                .primary_position = .{ .term = 3, .index = if (second and read.snapshot_only and self.advance_second_range and (self.range_statement != .joined or self.confirmation_mask == 7)) 9 else 7 },
             };
-            const bit: u2 = if (second) 2 else 1;
+            const shard_bit: u4 = if (second) 2 else 1;
+            const bit: u4 = if (read.retained) |operation| switch (operation) {
+                .open => if (self.capture_mask & shard_bit != 0) shard_bit << 2 else shard_bit,
+                .page => |page| @intCast(page.token.slot),
+                .close => |token| @intCast(token.slot),
+            } else if (self.confirmation_mask & shard_bit != 0) shard_bit << 2 else shard_bit;
             if (read.snapshot_only and self.range_statement != null) {
-                try std.testing.expectEqual(@as(u2, 3), self.capture_mask);
+                try std.testing.expectEqual(self.expectedMask(), self.capture_mask);
                 try std.testing.expect(self.confirmation_mask & bit == 0);
                 self.confirmation_mask |= bit;
             }
@@ -45401,7 +45436,7 @@ test "HTTP managed table principal issues live document and typed SQL point gran
                 const token: range.Token = .{ .incarnation = proof.incarnation, .sequence = bit, .slot = bit };
                 switch (operation) {
                     .open => {
-                        try std.testing.expectEqual(@as(u2, 0), self.confirmation_mask);
+                        try std.testing.expectEqual(@as(u4, 0), self.confirmation_mask);
                         try std.testing.expect(self.capture_mask & bit == 0);
                         self.capture_mask |= bit;
                         proof.token = token;
@@ -45418,7 +45453,11 @@ test "HTTP managed table principal issues live document and typed SQL point gran
                         }
                         if (matches) self.captured_matches |= bit;
                     },
-                    .close => |closed| try std.testing.expectEqual(token, closed),
+                    .close => |closed| {
+                        try std.testing.expectEqual(token, closed);
+                        try std.testing.expect(self.closed_mask & bit == 0);
+                        self.closed_mask |= bit;
+                    },
                     .page => |page| {
                         try self.requireConfirmed();
                         try std.testing.expect(!self.advance_second_range);

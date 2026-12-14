@@ -4131,8 +4131,7 @@ pub const Adapter = struct {
     pub fn openStatement(ptr: *anyopaque, alloc: std.mem.Allocator, requests: []const catalog.StatementScan) anyerror!catalog.StatementRead {
         const self: *Adapter = @ptrCast(@alignCast(ptr));
         for (requests) |request| if (request.table.managed_relational != null) {
-            if (requests.len != 1) return error.SqlStatementSnapshotRequired;
-            return @import("managed_relation.zig").open(self, alloc, request);
+            return @import("managed_relation.zig").openStatement(self, alloc, requests);
         };
         if (try @import("private_relation.zig").openStatement(self, alloc, requests)) |read| return read;
         const has_family = for (requests) |request| {

@@ -5039,9 +5039,8 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
     writer = ("range_writer", secrets.token_hex(16))
     reader = ("range_reader", secrets.token_hex(16))
     target = {"database": "default", "namespace": "public", "table": "range_records"}
-    role_names = ["range_read", "range_write", "range_decrypt"]
-    policy_id = secrets.token_hex(16)
-    keyring_id = secrets.token_hex(16)
+    other = {**target, "table": "range_labels"}
+    role_names = ["range_read", "range_write", "range_decrypt", "label_read"]
 
     def connect(auth):
         return psycopg.connect(
@@ -5084,37 +5083,46 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
     )
     assert authority is not None, cluster.debug_logs()
     assert [role["name"] for role in authority["roles"]] == role_names
-    read_role, write_role, decrypt_role = (
+    read_role, write_role, decrypt_role, label_role = (
         _binary_hex(role["instance"]) for role in authority["roles"]
     )
-    grants = json.dumps(
-        {
-            "field": "notes",
-            "read_role": read_role,
-            "write_role": write_role,
-            "decrypt_role": decrypt_role,
+
+    def enroll(table, read_role):
+        policy_id = secrets.token_hex(16)
+        keyring_id = secrets.token_hex(16)
+        grants = json.dumps(
+            {
+                "field": "notes",
+                "read_role": read_role,
+                "write_role": write_role,
+                "decrypt_role": decrypt_role,
+            }
+        )
+        statement = (
+            f"CREATE TABLE {table['table']} (visits BIGINT NOT NULL, notes BYTEA NOT NULL) "
+            f"WITH (antfly.storage_mode='protected_relational', antfly.managed_encryption='{grants}', "
+            f"antfly.primary_key_policy='{keyring_id}', antfly.enrollment_id='{policy_id}')"
+        )
+        with connect(admin) as conn:
+            _reserve_enrollment_through_pgwire(conn, statement, policy_id)
+        _write_keyring(cluster.primary_keyrings / f"{keyring_id}.json")
+        enrollment = {
+            "managed_table_enrollment_status": {
+                "target": table,
+                "policy_id": list(bytes.fromhex(policy_id)),
+            }
         }
-    )
-    statement = (
-        "CREATE TABLE range_records (visits BIGINT NOT NULL, notes BYTEA NOT NULL) "
-        f"WITH (antfly.storage_mode='protected_relational', antfly.managed_encryption='{grants}', "
-        f"antfly.primary_key_policy='{keyring_id}', antfly.enrollment_id='{policy_id}')"
-    )
-    with connect(admin) as conn:
-        _reserve_enrollment_through_pgwire(conn, statement, policy_id)
-    _write_keyring(cluster.primary_keyrings / f"{keyring_id}.json")
-    enrollment = {
-        "managed_table_enrollment_status": {
-            "target": target,
-            "policy_id": list(bytes.fromhex(policy_id)),
-        }
-    }
-    published = wait_until(
-        lambda: cluster.catalog_read(enrollment),
-        ready_when=lambda value: value is not None and value["state"] == "published",
-        timeout_s=120,
-    )
-    assert published is not None, cluster.debug_logs()
+        published = wait_until(
+            lambda: cluster.catalog_read(enrollment),
+            ready_when=lambda value: (
+                value is not None and value["state"] == "published"
+            ),
+            timeout_s=120,
+        )
+        assert published is not None, cluster.debug_logs()
+
+    enroll(target, read_role)
+    enroll(other, label_role)
 
     split_key = "80"  # Initial midpoint of the two-shard byte keyspace.
     rows = [
@@ -5152,7 +5160,8 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
             json={
                 "password": credentials[1],
                 "initial_policies": [
-                    {"resource_type": "table", "table_target": target, "type": access}
+                    {"resource_type": "table", "table_target": table, "type": access}
+                    for table in (target, other)
                 ],
             },
             timeout=10,
@@ -5160,6 +5169,7 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
     with connect(admin) as conn:
         conn.execute(f"GRANT {role_names[0]} TO {writer[0]}")
         conn.execute(f"GRANT {role_names[1]} TO {writer[0]}")
+        conn.execute(f"GRANT {role_names[3]} TO {writer[0]}")
         conn.execute(f"GRANT {role_names[0]} TO {reader[0]}")
 
     public = "SELECT _id, visits FROM range_records WHERE visits >= %s ORDER BY visits DESC LIMIT 1"
@@ -5180,6 +5190,30 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
                 == "INSERT 0 1"
             )
 
+        label_marker = b"label-private-" + secrets.token_bytes(16)
+        for key, visits, _ in (rows[0], rows[-1]):
+            writes.execute(
+                "INSERT INTO range_labels (_id, visits, notes) VALUES (%s, %s, %s)",
+                (key, visits + 10, label_marker),
+            )
+
+        def joined_rows():
+            return reads.execute(
+                "SELECT r._id, l.visits FROM range_records r "
+                "JOIN range_labels l ON r._id = l._id ORDER BY l.visits",
+                prepare=True,
+            ).fetchall()
+
+        with pytest.raises(psycopg.errors.InsufficientPrivilege):
+            joined_rows()
+        control.execute(f"GRANT {role_names[3]} TO {reader[0]}")
+        expected_join = [("0-lower", 13), ("z-upper", 15)]
+        assert joined_rows() == expected_join
+        control.execute(f"REVOKE {role_names[3]} FROM {reader[0]}")
+        with pytest.raises(psycopg.errors.InsufficientPrivilege):
+            joined_rows()
+        control.execute(f"GRANT {role_names[3]} TO {reader[0]}")
+
         def public_rows():
             return reads.execute(public, (3,), prepare=True).fetchall()
 
@@ -5194,6 +5228,19 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
 
         control.execute(f"GRANT {role_names[2]} TO {reader[0]}")
         assert private_rows() == rows
+
+        joined = "FROM range_records r JOIN range_labels l ON r._id = l._id"
+        for key, expected in (("0-lower", [(13,)]), (split_key, [])):
+            assert (
+                reads.execute(
+                    f"SELECT l.visits {joined} WHERE r._id = %s", (key,), prepare=True
+                ).fetchall()
+                == expected
+            )
+        # Even an authorized point reader cannot project private cells
+        # into the join operator or its materialization buffers.
+        with pytest.raises(psycopg.errors.UndefinedColumn):
+            reads.execute(f"SELECT r.notes {joined}")
 
         # A decrypt grant permits streaming, but does not make protected
         # cells eligible for a held cursor's materialized result.
@@ -5506,12 +5553,13 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
         assert public_rows() == [("z-upper", 5)]
         assert private_rows() == rows
 
+        assert joined_rows() == expected_join
         control.execute(f"REVOKE {role_names[2]} FROM {reader[0]}")
         with pytest.raises(psycopg.errors.InsufficientPrivilege):
             private_rows()
         assert public_rows() == [("z-upper", 5)]
 
-    markers = tuple(notes for _, _, notes in rows)
+    markers = (label_marker, *(notes for _, _, notes in rows))
     if load_rows:
         markers += (load_marker,)
     for node in range(4, 7):

@@ -3163,7 +3163,7 @@ const RetainedRead = struct {
         for (tables.values(), policies) |table, *policy| {
             policy.* = try OwnedRead.Policy.capture(out, identity, table);
             if (policy.managed_relational != null) {
-                if (tables.count() != 1) return error.SqlStatementSnapshotRequired;
+                if (tables.count() != 1 and policy.managed_private_projections.len != 0) return error.SqlStatementSnapshotRequired;
                 continue;
             }
             const target = &bindings[binding_count];
@@ -3172,6 +3172,7 @@ const RetainedRead = struct {
             if (name == null and policy.graph_revision == null) return error.InvalidSqlBackendResponse;
             target.* = .{ .target = if (name) |n| .{ .database = n.database.?, .namespace = n.namespace.?, .table = n.table } else null, .physical = policy.resource, .id = policy.id, .version = policy.graph_revision orelse policy.schema_version };
         }
+        if (binding_count != 0 and binding_count != policies.len) return error.SqlStatementSnapshotRequired;
         var result: RetainedRead = .{ .adapter = adapter, .policies = policies, .bindings = bindings[0..binding_count], .validated = admitted, .cut = undefined };
         result.cut = try result.readCut(temp.allocator(), context, revision, null);
         if (result.cut.policies.protected) result.role_digest = try usermgr.UserManager.roleDigest(temp.allocator(), identity.roles);
