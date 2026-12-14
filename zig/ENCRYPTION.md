@@ -6253,8 +6253,12 @@ roster, all with distinct store IDs. Each rejected the other role's
 keyring even though both keyrings used the same key ID. Include retained
 outgoing disks in key retirement inventories after membership changes.
 
-Finalization after permanent node loss and multi-group movement remain
-unqualified.
+The same binary passed the drain and outage drills with two RF3 groups
+on four nodes. Both groups moved off a common outgoing voter. The cold
+majority included the replacement for each group and served a fresh write
+on each shard. The outage drill checked 28 distinct store IDs across four
+disks, including seven on the offline voter. Finalization after permanent
+node loss remains unqualified.
 [Encrypted replacement test](e2e/antfly/test_backup_restore.py)
 
 #### Replacing an encrypted QuePaxa data voter

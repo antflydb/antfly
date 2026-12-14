@@ -4381,7 +4381,8 @@ def _verify_cold_index_transition(cluster, session, table, version, topology, ro
 
 @e2e_resource("antfly_process")
 @pytest.mark.parametrize("outage", [False, True], ids=["drain", "outage"])
-def test_encrypted_raft_replacement_voter(monkeypatch, outage):
+@pytest.mark.parametrize("shards", [1, 2])
+def test_encrypted_raft_replacement_voter(monkeypatch, outage, shards):
     from encrypted_volumes import encrypted_image
     from test_scaling import (
         MultiNodeScalingCluster,
@@ -4415,11 +4416,18 @@ def test_encrypted_raft_replacement_voter(monkeypatch, outage):
         )
         try:
             table = f"encrypted_drain_{time.time_ns()}"
-            cluster.create_table(table, num_shards=1)
-            groups = _wait_for_group_count(cluster, table, min_count=1)
-            (group,) = groups
-            initial = {"seed": {"body": secrets.token_hex(32)}}
-            fresh = {"new": {"body": secrets.token_hex(32)}}
+            cluster.create_table(table, num_shards=shards)
+            groups = _wait_for_group_count(cluster, table, min_count=shards)
+            assert len(groups) == shards
+
+            def documents(stage):
+                return {
+                    f"{prefix}:{stage}": {"body": secrets.token_hex(32)}
+                    for prefix in ("0", "z")[:shards]
+                }
+
+            initial = documents("seed")
+            fresh = documents("new")
             _insert_docs(cluster, table, initial)
 
             def roster():
@@ -4428,29 +4436,34 @@ def test_encrypted_raft_replacement_voter(monkeypatch, outage):
                     return None
                 rosters = [
                     {
-                        item["record"]["local_node_id"]
-                        for item in snap["placement_intents"]
-                        if item["record"]["group_id"] == group
-                        and item["serving_state"] == "serving"
+                        group: {
+                            item["record"]["local_node_id"]
+                            for item in snap["placement_intents"]
+                            if item["record"]["group_id"] == group
+                            and item["serving_state"] == "serving"
+                        }
+                        for group in groups
                     }
                     for snap in snapshots
                 ]
-                return (
-                    rosters[0]
-                    if len(rosters[0]) == 3 and all(r == rosters[0] for r in rosters)
-                    else None
-                )
+                if all(len(v) == 3 for v in rosters[0].values()) and all(
+                    r == rosters[0] for r in rosters
+                ):
+                    return rosters[0]
+                return None
 
-            before = wait_until(roster, timeout_s=60)
-            assert before, cluster.debug_logs()
+            original = wait_until(roster, timeout_s=60)
+            assert original, cluster.debug_logs()
+            # Two RF3 groups on four nodes share at least two voters.
+            before = set.intersection(*original.values())
             outgoing = max(before)
             nodes = {node["id"]: node for node in cluster.data_nodes}
             after = nodes.keys() - {outgoing}
-            (incoming,) = after - before
+            expected = dict.fromkeys(groups, after)
             snapshot = cluster.metadata_snapshot()
-            (table_id,) = [
-                r["table_id"] for r in snapshot["ranges"] if r["group_id"] == group
-            ]
+            (table_id,) = {
+                r["table_id"] for r in snapshot["ranges"] if r["group_id"] in groups
+            }
 
             def check_local(voters, docs):
                 _assert_local_rows_at(
@@ -4467,7 +4480,7 @@ def test_encrypted_raft_replacement_voter(monkeypatch, outage):
                 proc = cluster.data_proc_by_node_id[outgoing]
                 proc.kill()
                 proc.wait(timeout=10)
-                missed = {"missed": {"body": secrets.token_hex(32)}}
+                missed = documents("missed")
                 _insert_docs(cluster, table, missed)
                 initial.update(missed)
                 check_local(before & after, initial)
@@ -4486,7 +4499,7 @@ def test_encrypted_raft_replacement_voter(monkeypatch, outage):
 
             if not outage:
                 finalize_shutdown()
-            assert wait_until(lambda: roster() == after, timeout_s=60), (
+            assert wait_until(lambda: roster() == expected, timeout_s=60), (
                 cluster.debug_logs()
             )
             _insert_docs(cluster, table, fresh)
@@ -4500,10 +4513,11 @@ def test_encrypted_raft_replacement_voter(monkeypatch, outage):
                 proc = cluster.data_proc_by_node_id[node]
                 proc.kill()
                 proc.wait(timeout=10)
-            majority = (incoming, min(before & after))
+            # Include each group's incoming voter and omit a common survivor.
+            majority = after - {max(before & after)}
             for node in majority:
                 cluster._start_data_node(nodes[node])
-            tail = {"cold": {"body": secrets.token_hex(32)}}
+            tail = documents("cold")
             _insert_docs(cluster, table, tail)
             check_local(majority, initial | fresh | tail)
             _assert_docs_readable(
@@ -4512,6 +4526,7 @@ def test_encrypted_raft_replacement_voter(monkeypatch, outage):
             markers = [v["body"].encode() for v in (initial | fresh | tail).values()]
             markers += [base64.b64encode(marker) for marker in markers]
             stores = set()
+            stores_per_node = 1 + 3 * shards
 
             def verify_replica(node):
                 replica = cluster.root / f"data-{node}-replicas"
@@ -4520,7 +4535,13 @@ def test_encrypted_raft_replacement_voter(monkeypatch, outage):
                     ("DATA", _raft_apply_directories(replica, groups, identity)),
                     (
                         "PRIMARY",
-                        _table_directory_stores(replica, group, identity, "raft"),
+                        (
+                            store
+                            for group in groups
+                            for store in _table_directory_stores(
+                                replica, group, identity, "raft"
+                            )
+                        ),
                     ),
                 ):
                     for path, owner in dirs:
@@ -4538,19 +4559,19 @@ def test_encrypted_raft_replacement_voter(monkeypatch, outage):
                 # A working replacement quorum does not release the old
                 # disk's key dependencies or reconcile its local voter report.
                 verify_replica(outgoing)
-                assert len(stores) == 4
+                assert len(stores) == stores_per_node
                 draining, status = _wait_node_shutdown_phase(
                     cluster, outgoing, "draining", timeout_s=15
                 )
                 assert draining and draining["safe_to_terminate"] is False, status
                 # Reconcile old local voter status only after the incoming
                 # majority has committed independently of the failed process.
-                for node in after - set(majority):
+                for node in after - majority:
                     cluster._start_data_node(nodes[node])
                 check_local(after, initial | fresh | tail)
                 cluster._start_data_node(nodes[outgoing])
                 finalize_shutdown()
-                assert wait_until(lambda: roster() == after, timeout_s=60), (
+                assert wait_until(lambda: roster() == expected, timeout_s=60), (
                     cluster.debug_logs()
                 )
                 check_local(after, initial | fresh | tail)
@@ -4558,7 +4579,7 @@ def test_encrypted_raft_replacement_voter(monkeypatch, outage):
                 cluster.stop_data_node(node)
             for node in after:
                 verify_replica(node)
-            assert len(stores) == (16 if outage else 12)
+            assert len(stores) == stores_per_node * (4 if outage else 3)
         finally:
             cluster.stop()
 
