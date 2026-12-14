@@ -4213,6 +4213,46 @@ def assert_initial_placement(
                 status,
                 body,
             )
+            from rotation_evidence import audit_rotation
+
+            for proc in processes.values():
+                proc.kill()
+                proc.wait(timeout=15)
+            retained = []
+            for voter in ids:
+                for manifest in (cluster.root / f"data-{voter}").rglob(archive_path):
+                    journal = manifest.parent / "wal"
+                    assert journal in archived
+                    owner = f"quepaxa-history-archive/{incarnation.encode().hex()}/{application}/{group}/1/{voter}"
+                    retained.append((journal, owner, previous[voter]["WAL"]))
+            assert len(retained) == len(archived)
+            # Draining archives the WAL but leaves both projections,
+            # the primary and its change journal on the retired disk.
+            for path, owner, kind in voter_directory_owners(
+                cluster.root, retired, group, 1, application, incarnation
+            ):
+                if live_drain and kind == "WAL":
+                    continue
+                assert (
+                    hashlib.sha256((path / "directory.key").read_bytes()).hexdigest()
+                    == predecessor_envelopes[path]["sha256"]
+                )
+                retained.append((path, owner, previous[retired][kind]))
+            reconcile = audit_rotation(
+                verify_encrypted_replacement,
+                cluster.root,
+                incarnation,
+                group,
+                previous,
+                replacement_keyrings,
+                {
+                    v: voter_directory_owners(
+                        cluster.root, v, group, 2, application, incarnation
+                    )
+                    for v in successor
+                },
+                retained,
+            )
             restarted = cold_open_data_majority(
                 restarted, successor, read_path, expected_count=4
             )
@@ -4245,6 +4285,7 @@ def assert_initial_placement(
                         )
                     )
             assert historical == archived
+            reconcile(final)
             if not live_drain:
                 # A failed voter's original disk remains a key dependency.
                 # Never infer that all copies are covered by the new roster.

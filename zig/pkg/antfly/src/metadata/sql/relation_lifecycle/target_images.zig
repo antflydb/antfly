@@ -181,7 +181,7 @@ fn requireImage(reader: anytype, group: u64, scope: attestation.CreationScope, p
 fn optional(reader: anytype, key: []const u8) !?[]const u8 {
     return reader.get(key) catch |err| return if (err == error.NotFound) null else err;
 }
-pub fn currentAttempt(reader: anytype, group: u64, scope: attestation.CreationScope, table: u64) !?Attempt {
+pub fn currentAttempt(a: A, reader: anytype, group: u64, scope: attestation.CreationScope, table: u64) !?Attempt {
     var key: [320]u8 = undefined;
     const head = (try readHead(reader, group, scope, table)) orelse return null;
     const raw = (try optional(reader, try attemptKey(&key, group, scope, table, head.number))) orelse return error.InvalidSqlRelationPersistence;
@@ -190,19 +190,44 @@ pub fn currentAttempt(reader: anytype, group: u64, scope: attestation.CreationSc
     if (attempt.number != head.number or !std.meta.eql(attempt.scope, scope) or attempt.previous_initialized.metadata_group_id != group or attempt.previous_initialized.binding.table_id != table or
         !std.mem.eql(u8, &try attempt.digest(), &head.digest)) return error.InvalidSqlRelationPersistence;
     try attempt.verifyRetainedPq(reader, group);
+    // A point read can authorize a retry or a new reservation before the
+    // next full history audit. Authenticate the immediate predecessor in
+    // the same read cut without walking older attempts.
+    if (attempt.previous_acceptance_digest) |expected| {
+        if (head.acceptance_records == 0) return error.InvalidSqlRelationPersistence;
+        const archived = (try optional(reader, try acceptanceHistoryKey(&key, group, scope, table, head.number - 1))) orelse return error.InvalidSqlRelationPersistence;
+        var actual: [32]u8 = undefined;
+        std.crypto.hash.Blake3.hash(archived, &actual, .{});
+        if (!std.mem.eql(u8, &expected, &actual)) return error.InvalidSqlRelationPersistence;
+        try verifyPreviousAcceptance(a, reader, group, archived, &attempt);
+    }
     if (attempt.image) |image| try requireImage(reader, group, scope, image, attempt.number, head.digest);
     return attempt;
 }
 pub fn effectiveAttempt(a: A, reader: anytype, group: u64, scope: attestation.CreationScope, table: u64) !?Effective {
-    if (try currentAttempt(reader, group, scope, table)) |attempt| return .{ .number = attempt.number, .digest = try attempt.digest(), .initialized = attempt.initialized };
+    return (try readAttempts(a, reader, group, scope, table)).effective;
+}
+
+pub const Attempts = struct {
+    effective: ?Effective = null,
+    current: ?Attempt = null,
+};
+
+// Use one authenticated read for callers that need both the effective
+// binding and its reservation. Original images have no reservation.
+pub fn readAttempts(a: A, reader: anytype, group: u64, scope: attestation.CreationScope, table: u64) !Attempts {
+    if (try currentAttempt(a, reader, group, scope, table)) |attempt| return .{
+        .effective = .{ .number = attempt.number, .digest = try attempt.digest(), .initialized = attempt.initialized },
+        .current = attempt,
+    };
     var key: [320]u8 = undefined;
-    const raw = (try optional(reader, try staging.nativeBindingKey(&key, group, scope.plan_id, table))) orelse return null;
+    const raw = (try optional(reader, try staging.nativeBindingKey(&key, group, scope.plan_id, table))) orelse return .{};
     const before = try std.json.parseFromSliceLeaky(attestation.SignedBinding, a, raw, .{});
     if (before.metadata_group_id != group or before.binding.table_id != table) return error.InvalidSqlRelationPersistence;
     const digest = try originalAttemptDigest(scope, before);
     try before.verifyRetainedPq(reader, group);
     try requireImage(reader, group, scope, before, 1, digest);
-    return .{ .number = 1, .digest = digest, .initialized = before };
+    return .{ .effective = .{ .number = 1, .digest = digest, .initialized = before } };
 }
 pub fn effectiveInitialized(a: A, reader: anytype, group: u64, scope: attestation.CreationScope, table: u64) !?attestation.SignedBinding {
     const value = (try effectiveAttempt(a, reader, group, scope, table)) orelse return null;
@@ -230,8 +255,9 @@ fn verifyPreviousAcceptance(a: A, reader: anytype, group: u64, bytes: []const u8
 /// in this same transaction before calling reserve. It atomically removes the
 /// old activating receipt/decrements its count after archival below.
 pub fn reserve(a: A, txn: anytype, group: u64, scope: attestation.CreationScope, table: u64, boot: boots.Record, origin: Origin, acceptance: ?[]const u8) !Attempt {
-    const current = (try effectiveAttempt(a, txn, group, scope, table)) orelse return error.SqlRelationRecoveryIncomplete;
-    const prior_attempt = try currentAttempt(txn, group, scope, table);
+    const attempts = try readAttempts(a, txn, group, scope, table);
+    const current = attempts.effective orelse return error.SqlRelationRecoveryIncomplete;
+    const prior_attempt = attempts.current;
     const before = current.initialized orelse if (prior_attempt) |prior| prior.previous_initialized else return error.SqlRelationRecoveryIncomplete;
     const prior_boot_generation = if (prior_attempt) |prior| @max(prior.boot.generation, before.boot_generation) else before.boot_generation;
     // An unacknowledged attempt has no physical Pin to synthesize. Its exact
@@ -262,8 +288,8 @@ pub fn reserve(a: A, txn: anytype, group: u64, scope: attestation.CreationScope,
     return next;
 }
 
-pub fn stageInitialized(txn: anytype, group: u64, scope: attestation.CreationScope, expected_number: u64, expected_digest: [32]u8, proof: attestation.SignedBinding) !void {
-    var attempt = (try currentAttempt(txn, group, scope, proof.binding.table_id)) orelse return error.SqlRelationRecoveryIncomplete;
+pub fn stageInitialized(a: A, txn: anytype, group: u64, scope: attestation.CreationScope, expected_number: u64, expected_digest: [32]u8, proof: attestation.SignedBinding) !void {
+    var attempt = (try currentAttempt(a, txn, group, scope, proof.binding.table_id)) orelse return error.SqlRelationRecoveryIncomplete;
     if (attempt.number != expected_number or !std.mem.eql(u8, &try attempt.digest(), &expected_digest)) return error.SqlRelationOwnerChanged;
     if (attempt.initialized) |before| {
         if (!std.mem.eql(u8, &try before.digest(), &try proof.digest())) return error.SqlRelationOwnerChanged;
@@ -286,8 +312,8 @@ pub fn stageInitialized(txn: anytype, group: u64, scope: attestation.CreationSco
 /// Registration/current Boot and exact job state are rejoined by the owning
 /// receiver. Clean adoption updates only this attempt's process receipt while
 /// retaining its first initialized image proof and immutable attempt digest.
-pub fn stageAdopted(txn: anytype, group: u64, scope: attestation.CreationScope, proof: attestation.SignedBinding) !bool {
-    var attempt = (try currentAttempt(txn, group, scope, proof.binding.table_id)) orelse return false;
+pub fn stageAdopted(a: A, txn: anytype, group: u64, scope: attestation.CreationScope, proof: attestation.SignedBinding) !bool {
+    var attempt = (try currentAttempt(a, txn, group, scope, proof.binding.table_id)) orelse return false;
     const before = attempt.initialized orelse return error.SqlRelationRecoveryIncomplete;
     if (std.mem.eql(u8, &try before.digest(), &try proof.digest())) return true;
     try @import("lifetimes.zig").requireAdoption(before, proof);
@@ -397,7 +423,7 @@ pub fn verifyDirectory(backing: A, reader: anytype, group: u64, rows: anytype, c
             if (original.?.metadata_group_id != group or original.?.binding.table_id != current_table or !original.?.binding.descriptor.eql(target.table.sql_persistence.?)) return error.InvalidSqlRelationPersistence;
             try requireImage(reader, group, scope, original.?, 1, try originalAttemptDigest(scope, original.?));
             if (current_head != null and ((try staging.nativeEmptyOriginForTarget(current_plan.?.plan, scope.plan_digest, target)) == null or !target.empty_generation)) return error.InvalidSqlRelationPersistence;
-            _ = try currentAttempt(reader, group, scope, current_table);
+            _ = try currentAttempt(row_alloc, reader, group, scope, current_table);
         }
         const a = row_alloc;
         switch (selected.kind) {
@@ -513,7 +539,7 @@ test "SQL native image attempts durably supersede an uninitialized reservation a
         const current = (try effectiveAttempt(a, &txn, 1, scope, before.binding.table_id)).?;
         try std.testing.expectEqual(@as(u64, 2), current.number);
         try std.testing.expect(current.initialized == null);
-        try std.testing.expectEqualDeep(second, (try currentAttempt(&txn, 1, scope, before.binding.table_id)).?);
+        try std.testing.expectEqualDeep(second, (try currentAttempt(a, &txn, 1, scope, before.binding.table_id)).?);
     }
     // Metadata committed attempt2, but no initializer replied. A genuinely
     // superseding process epoch must reserve attempt3 without inventing an
@@ -558,9 +584,9 @@ test "SQL native image attempts durably supersede an uninitialized reservation a
     {
         var txn = try store.beginWriteTxn();
         errdefer txn.abort();
-        try std.testing.expectError(error.SqlRelationOwnerChanged, stageInitialized(&txn, 1, scope, second.number, try second.digest(), successor));
-        try stageInitialized(&txn, 1, scope, third.number, try third.digest(), successor);
-        try stageInitialized(&txn, 1, scope, third.number, try third.digest(), successor);
+        try std.testing.expectError(error.SqlRelationOwnerChanged, stageInitialized(a, &txn, 1, scope, second.number, try second.digest(), successor));
+        try stageInitialized(a, &txn, 1, scope, third.number, try third.digest(), successor);
+        try stageInitialized(a, &txn, 1, scope, third.number, try third.digest(), successor);
         try txn.commit();
     }
     boot.generation = 4;
@@ -578,21 +604,35 @@ test "SQL native image attempts durably supersede an uninitialized reservation a
         reused = try attestation.SignedBinding.sign(reused, root);
         // The immediately prior UUID differs, so only the persistent inverse
         // image index catches accidental reuse of the older original image.
-        try std.testing.expectError(error.SqlRelationOwnerChanged, stageInitialized(&txn, 1, scope, next.number, try next.digest(), reused));
+        try std.testing.expectError(error.SqlRelationOwnerChanged, stageInitialized(a, &txn, 1, scope, next.number, try next.digest(), reused));
     }
     try store.sync(true);
     store.close();
     open = false;
     store = try docstore.DocStore.open(a, path.ptr, .{});
     open = true;
-    // After reopen, the predecessor may have been accepted classically or
-    // with a countersignature. Neither may be assigned to another attempt.
+    {
+        var txn = try store.beginReadTxn();
+        defer txn.abort();
+        const accepted = (try effectiveAttempt(a, &txn, 1, scope, before.binding.table_id)).?;
+        try std.testing.expectEqual(@as(u64, 3), accepted.number);
+        try std.testing.expectEqual(@as(u128, 123), accepted.initialized.?.binding.physical_root_incarnation);
+    }
+    // Try both historical policies and commit the countersigned variant.
     try testArchiveAcceptance(a, &store, successor, try third.digest(), boot, origin, root);
-    var txn = try store.beginReadTxn();
+    try store.sync(true);
+    store.close();
+    open = false;
+    store = try docstore.DocStore.open(a, path.ptr, .{});
+    open = true;
+    var txn = try store.beginWriteTxn();
     defer txn.abort();
-    const accepted = (try effectiveAttempt(a, &txn, 1, scope, before.binding.table_id)).?;
-    try std.testing.expectEqual(@as(u64, 3), accepted.number);
-    try std.testing.expectEqual(@as(u128, 123), accepted.initialized.?.binding.physical_root_incarnation);
+    const recovered = try readAttempts(a, &txn, 1, scope, before.binding.table_id);
+    try std.testing.expectEqual(@as(u64, 4), recovered.effective.?.number);
+    try std.testing.expectEqualDeep(successor, recovered.current.?.previous_initialized);
+    var buf: [320]u8 = undefined;
+    try txn.delete(try acceptanceHistoryKey(&buf, 1, scope, before.binding.table_id, 3));
+    try std.testing.expectError(error.InvalidSqlRelationPersistence, currentAttempt(a, &txn, 1, scope, before.binding.table_id));
 }
 
 fn testArchiveAcceptance(a: A, store: anytype, before: attestation.SignedBinding, digest: [32]u8, boot: boots.Record, origin: Origin, root: @import("antfly_local_sources").storage_db_root_signing_identity.State) !void {
@@ -634,9 +674,10 @@ fn testArchiveAcceptance(a: A, store: anytype, before: attestation.SignedBinding
     const record_bytes = try std.json.Stringify.valueAlloc(a, enrolled, .{});
     defer a.free(record_bytes);
     var key: [320]u8 = undefined;
-    for ([_][]const u8{ historical, hybrid }) |bytes| {
+    for ([_]bool{ false, true }) |countersigned| {
+        const bytes = if (countersigned) hybrid else historical;
         var txn = try store.beginWriteTxn();
-        defer txn.abort();
+        errdefer txn.abort();
         try txn.put(try enrollment.key(&key, 1, enrolled.store_id, enrolled.root_incarnation), record_bytes);
         try txn.put(try enrollment.nativeRestorePqRequiredKey(&key, 1, enrolled.store_id, enrolled.root_incarnation), &pq.key_id);
         try std.testing.expectError(error.InvalidSqlRelationPersistence, reserve(a, &txn, 1, scope, binding.table_id, boot, origin, hybrid));
@@ -650,10 +691,26 @@ fn testArchiveAcceptance(a: A, store: anytype, before: attestation.SignedBinding
         const corrupt = try damaged.encodeDurable(a);
         defer a.free(corrupt);
         try std.testing.expectError(error.InvalidGenerationPublication, reserve(a, &txn, 1, scope, binding.table_id, boot, origin, corrupt));
-        try std.testing.expectEqual(@as(u64, 3), (try currentAttempt(&txn, 1, scope, binding.table_id)).?.number);
+        try std.testing.expectEqual(@as(u64, 3), (try currentAttempt(a, &txn, 1, scope, binding.table_id)).?.number);
         try std.testing.expectEqual(null, try optional(&txn, try acceptanceHistoryKey(&key, 1, scope, binding.table_id, 3)));
         const next = try reserve(a, &txn, 1, scope, binding.table_id, boot, origin, bytes);
         try std.testing.expectEqual(@as(u64, 4), next.number);
-        try std.testing.expectEqualSlices(u8, bytes, try txn.get(try acceptanceHistoryKey(&key, 1, scope, binding.table_id, 3)));
+        const archived = try acceptanceHistoryKey(&key, 1, scope, binding.table_id, 3);
+        try std.testing.expectEqualSlices(u8, bytes, try txn.get(archived));
+        try std.testing.expectEqualDeep(next, (try currentAttempt(a, &txn, 1, scope, binding.table_id)).?);
+        try txn.delete(archived);
+        try std.testing.expectError(error.InvalidSqlRelationPersistence, effectiveAttempt(a, &txn, 1, scope, binding.table_id));
+        // A different, valid receipt cannot replace the committed bytes.
+        try txn.put(archived, if (countersigned) historical else hybrid);
+        try std.testing.expectError(error.InvalidSqlRelationPersistence, currentAttempt(a, &txn, 1, scope, binding.table_id));
+        try txn.put(archived, bytes);
+        try txn.delete(try enrollment.pqKey(&key, 1, enrolled.store_id, enrolled.root_incarnation));
+        if (countersigned) {
+            try std.testing.expectError(error.InvalidSqlRelationPersistence, currentAttempt(a, &txn, 1, scope, binding.table_id));
+            try std.testing.expectError(error.InvalidSqlRelationPersistence, reserve(a, &txn, 1, scope, binding.table_id, boot, origin, null));
+            try txn.put(try enrollment.pqKey(&key, 1, enrolled.store_id, enrolled.root_incarnation), &public);
+        }
+        try std.testing.expectEqualDeep(next, (try currentAttempt(a, &txn, 1, scope, binding.table_id)).?);
+        if (countersigned) try txn.commit() else txn.abort();
     }
 }

@@ -5848,12 +5848,18 @@ store IDs and rejected the old keys. With only the new local keyrings,
 the voters accepted a fresh indexed write and recovered it after a
 full restart and replay of the original receipt.
 
-The historical WAL key remained necessary for five predecessor archives
-after live drain and four after outage. In the outage case the original
-disk of the stopped voter retained all five of its old envelopes. Account
-for both archives and offline disks before retiring any key. This drill
-checks envelope authentication and live recovery. It does not restore a
-cluster from the predecessor archives or rotate the underlying data keys.
+Stripped Debug CLI `c00b0ab9c0b8` passed the same four drills with
+[retirement reconciliation](bench/consensus/rotation_evidence.py).
+Each run audited all six data directories while stopped, then matched
+25 authenticated envelopes to local reads and quorum recovery on the
+five successors. The version 4 retirement plan still reported nine
+historical dependencies. A live drain left five archived WALs and four
+envelopes on the retired disk for the root and group projections, primary
+and change journal. An outage left four archived WALs and all five
+original envelopes on the offline disk. Keep the historical projection
+and primary keys as well as the WAL key in both cases. The drill checks
+the data directories only. It does not restore a cluster from predecessor
+archives or rotate the underlying data keys.
 
 Stripped Debug CLI `446138dab685` passed all four five-voter replacement
 drills on encrypted APFS. After the replacement accepted an indexed write,
@@ -7757,6 +7763,13 @@ pins. The [restore terminal](pkg/antfly/src/metadata/sql/relation_lifecycle/rest
 checks the historical evidence on cold reads. Detached signatures currently
 accumulate with binding history. Qualify reclamation and mixed-version
 cluster recovery before depending on bounded retention.
+
+A point read of a SQL restore reservation checks the archived receipt
+for its immediate predecessor when the reservation references one. The
+digest, image, attempt and original verifier must agree before a retry
+or new reservation can proceed. Older attempts require a full directory
+audit. The 82 stripped Debug metadata tests included cold reopen,
+missing or substituted receipts and a missing original ML-DSA verifier.
 
 The focused Debug suite checks hybrid admission, lost-reply retry,
 snapshot retention and cold recovery with missing or corrupted evidence.

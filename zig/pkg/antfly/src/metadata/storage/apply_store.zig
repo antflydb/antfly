@@ -25789,8 +25789,10 @@ pub const ApplyStore = struct {
         const report_digest = try self.sqlRelationGroupReportDigestTxn(report_arena.allocator(), &txn, group, query);
         const uninitialized = if (initialized == null and current and value != null) try self.sqlRelationUninitializedAdmissionTxn(report_arena.allocator(), &txn, group, query, value.?) else null;
         const empty_target = if (current and value != null) try self.sqlRelationEmptyTargetTxn(report_arena.allocator(), &txn, group, query, value.?) else null;
-        const effective_attempt = if (query.creation_scope != null and query.binding_table != null) try @import("../sql/relation_lifecycle/target_images.zig").effectiveAttempt(report_arena.allocator(), &txn, group, query.creation_scope.?, query.binding_table.?) else null;
-        const image_attempt = if (query.creation_scope != null and query.binding_table != null) try @import("../sql/relation_lifecycle/target_images.zig").currentAttempt(&txn, group, query.creation_scope.?, query.binding_table.?) else null;
+        const images = @import("../sql/relation_lifecycle/target_images.zig");
+        const attempts: images.Attempts = if (query.creation_scope != null and query.binding_table != null) try images.readAttempts(report_arena.allocator(), &txn, group, query.creation_scope.?, query.binding_table.?) else .{};
+        const effective_attempt = attempts.effective;
+        const image_attempt = attempts.current;
         const publication = if (query.published_restore) |selected| try self.publishedRestoreDefinitionTxn(report_arena.allocator(), &txn, group, selected) else null;
         const native_restore_pq_key_id = if (empty_target != null and initialized != null and publication == null)
             try self.nativeRestoreMldsa87KeyIdTxn(&txn, group, value.?)
@@ -26016,7 +26018,7 @@ pub const ApplyStore = struct {
             return;
         }
         if (proof.creation_scope) |scope| {
-            if (try @import("../sql/relation_lifecycle/target_images.zig").stageAdopted(txn, group, scope, proof)) return;
+            if (try @import("../sql/relation_lifecycle/target_images.zig").stageAdopted(a, txn, group, scope, proof)) return;
             const raw = (try stagingGet(txn, try restore_staging.jobKey(&key, group, scope.plan_id))) orelse return error.SqlRelationOwnerChanged;
             const job = try std.json.parseFromSliceLeaky(restore_staging.Job, a, raw, .{ .allocate = .alloc_always });
             if (!std.mem.eql(u8, &job.plan_digest, &scope.plan_digest)) return error.SqlRelationOwnerChanged;
@@ -26114,9 +26116,10 @@ pub const ApplyStore = struct {
         try self.requireSqlRelationRegistrationTxn(txn, group, .{ .identity = current.identity, .reporter_incarnation = current.reporter_incarnation, .instance = current.instance });
         const query: sql_relation_boots.Query = .{ .node = current.node_id, .binding_table = request.table_id, .creation_scope = request.scope };
         const admission = (try self.sqlRelationEmptyTargetTxn(a, txn, group, query, current)) orelse return error.SqlRelationRecoveryIncomplete;
-        const effective = (try images.effectiveAttempt(a, txn, group, request.scope, request.table_id)) orelse return error.SqlRelationRecoveryIncomplete;
+        const attempts = try images.readAttempts(a, txn, group, request.scope, request.table_id);
+        const effective = attempts.effective orelse return error.SqlRelationRecoveryIncomplete;
         // A lost reserve reply is recognized without creating another image.
-        if (try images.currentAttempt(txn, group, request.scope, request.table_id)) |attempt| {
+        if (attempts.current) |attempt| {
             if (attempt.boot.generation == current.generation and std.mem.eql(u8, &attempt.boot.instance, &current.instance)) {
                 if (attempt.number != request.previous.number + 1 or !std.mem.eql(u8, &attempt.previous_attempt_digest, &request.previous.digest)) return error.SqlRelationOwnerChanged;
                 return;
@@ -26163,7 +26166,7 @@ pub const ApplyStore = struct {
         if (admission.attempt.number != request.attempt.number or !std.mem.eql(u8, &admission.attempt.digest, &request.attempt.digest) or
             !std.mem.eql(u8, &admission.descriptor_fingerprint, &try proof.binding.descriptor.fingerprint()) or !std.meta.eql(admission.namespace, @import("antfly_local_sources").storage_db_doc_identity_namespace.Namespace{ .table_id = proof.binding.table_id, .shard_id = proof.binding.shard_id, .range_id = proof.binding.range_id })) return error.SqlRelationOwnerChanged;
         if (!try self.activateDataTopologyFloorTxn(txn, group, metadata_table_manager.native_relation_protocol_version)) return error.TableTopologyProtocolUpgradeRequired;
-        try @import("../sql/relation_lifecycle/target_images.zig").stageInitialized(txn, group, scope, request.attempt.number, request.attempt.digest, proof);
+        try @import("../sql/relation_lifecycle/target_images.zig").stageInitialized(a, txn, group, scope, request.attempt.number, request.attempt.digest, proof);
     }
 
     fn sqlRelationGroupReportDigestTxn(self: *ApplyStore, a: std.mem.Allocator, txn: *docstore.DocStore.Txn, group: u64, query: sql_relation_boots.Query) !?[32]u8 {
@@ -26308,9 +26311,10 @@ pub const ApplyStore = struct {
         // positions are visible without publishing or opening a physical owner.
         if (query.creation_scope != null and query.binding_table != null) {
             const images = @import("../sql/relation_lifecycle/target_images.zig");
-            const effective = try images.effectiveAttempt(alloc, &txn, group, query.creation_scope.?, query.binding_table.?);
+            const attempts = try images.readAttempts(alloc, &txn, group, query.creation_scope.?, query.binding_table.?);
+            const effective = attempts.effective;
             observation.attempt = if (effective) |attempt| .{ .number = attempt.number, .digest = attempt.digest } else null;
-            observation.image_attempt = try images.currentAttempt(&txn, group, query.creation_scope.?, query.binding_table.?);
+            observation.image_attempt = attempts.current;
             if (value) |boot| observation.empty_target = try self.sqlRelationEmptyTargetTxn(alloc, &txn, group, query, boot);
         }
         if (query.unpublished_retirement) |target| {

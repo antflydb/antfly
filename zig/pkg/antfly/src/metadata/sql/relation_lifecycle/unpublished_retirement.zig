@@ -97,8 +97,9 @@ pub fn capture(a: A, reader: anytype, group: u64, scope: @import("attestation.zi
     if (target.ranges.len != 1 or target.native_reset != null or descriptor.owner_node_id != boot.node_id or descriptor.owner_store_id != boot.identity.store_id) return error.InvalidSqlRelationPersistence;
     // An irreversible reset is not a cancellable unpublished query target.
     const images = @import("target_images.zig");
-    const effective = try images.effectiveAttempt(a, reader, group, scope, target_id);
-    const reserved = if (effective != null and effective.?.initialized == null) try images.currentAttempt(reader, group, scope, target_id) else null;
+    const attempts = try images.readAttempts(a, reader, group, scope, target_id);
+    const effective = attempts.effective;
+    const reserved = if (effective != null and effective.?.initialized == null) attempts.current else null;
     const initialized = if (effective) |value| value.initialized orelse if (reserved) |attempt| attempt.previous_initialized else null else null;
     const range = target.ranges[0];
     if (initialized == null and (try optional(reader, try stages.receiptKey(&buffer, group, scope.plan_id, .importing, range.group_id)) != null or try optional(reader, try stages.receiptKey(&buffer, group, scope.plan_id, .validating, range.group_id)) != null)) return error.InvalidSqlRelationPersistence;
