@@ -835,7 +835,9 @@
     "producer": "block_scaled_weight_decode_bf16.cu",
     "exports": [
       "antfly_decode_e2m1_e4m3_bf16",
-      "antfly_decode_e4m3_e8m0_bf16"
+      "antfly_decode_e4m3_e8m0_bf16",
+      "antfly_decode_nf4_block64_f16",
+      "antfly_encode_bf16_nf4_block64"
     ],
     "nvcc_flags": [
       "--fmad=false",
@@ -864,6 +866,36 @@
       "antfly_causal_relative_gqa_d128_bf16_training_query_vjp",
       "antfly_causal_relative_gqa_d128_bf16_training_kv_vjp",
       "antfly_causal_relative_gqa_d128_bf16_training_tiled"
+    ],
+    "nvcc_flags": [
+      "--fmad=false",
+      "-std=c++17"
+    ],
+    "target": 80,
+    "threads": 0,
+    "shared": 0,
+    "hidden": 0,
+    "wide": 0,
+    "bf16": false
+  },
+  {
+    "family": "bidirectional_delta_training",
+    "file": "bidirectional_delta_training.ptx",
+    "entry": "row_norm_f32_vjp",
+    "producer": "bidirectional_delta_training.cu",
+    "exports": [
+      "row_norm_f32_vjp",
+      "activation_product_f32_vjp",
+      "add_low_rank_bf16",
+      "rotary_grouped_heads_f32",
+      "softmax_rows_scaled_f32_vjp",
+      "causal_depthwise4_l2_f32_vjp",
+      "causal_depthwise4_f32_adjoint",
+      "delta_gates_f32",
+      "delta128_innovation_f32",
+      "delta128_value_adjoint_f32",
+      "delta128_key_adjoint_f32",
+      "delta128_gate_adjoint_f32"
     ],
     "nvcc_flags": [
       "--fmad=false",

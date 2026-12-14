@@ -50,5 +50,6 @@ pub const images = struct {
     pub const @"softcapped_cross_entropy_f32.ptx" = @embedFile("../softcapped_cross_entropy_f32.ptx") ++ "\x00";
     pub const @"block_scaled_weight_decode_bf16.ptx" = @embedFile("../block_scaled_weight_decode_bf16.ptx") ++ "\x00";
     pub const @"causal_relative_gqa_training.ptx" = @embedFile("../causal_relative_gqa_training.ptx") ++ "\x00";
+    pub const @"bidirectional_delta_training.ptx" = @embedFile("../bidirectional_delta_training.ptx") ++ "\x00";
     pub const @"relative_score_softmax_f32.ptx" = @embedFile("../relative_score_softmax_f32.ptx") ++ "\x00";
 };

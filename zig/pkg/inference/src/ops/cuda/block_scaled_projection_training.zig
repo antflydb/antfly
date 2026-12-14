@@ -98,6 +98,29 @@ pub const Module = struct {
         self.program.deinit(ctx);
     }
 
+    pub const Nf4Conversion = enum { encode_bf16, decode_f16 };
+
+    pub fn convertNf4Block64(self: *Module, ctx: *Context, direction: Nf4Conversion, dense: Buffer, codes: Buffer, scales: Buffer, count: u32, levels: [16]f32) !void {
+        if (count == 0) return error.InvalidShape;
+        const pairs = (count - 1) / 2 + 1;
+        const blocks = (count - 1) / 64 + 1;
+        const dense_bytes = @as(usize, count) * 2;
+        const scale_bytes = @as(usize, blocks) * 4;
+        switch (direction) {
+            .encode_bf16 => try buffer.validateRegions(3, .{ dense, codes, scales }, .{ dense_bytes, pairs, scale_bytes }, .{ 2, 1, 4 }, 1),
+            .decode_f16 => try buffer.validateRegions(3, .{ codes, scales, dense }, .{ pairs, scale_bytes, dense_bytes }, .{ 1, 4, 4 }, 2),
+        }
+        try self.program.init(ctx);
+        var pointers: [3]u64 = switch (direction) {
+            .encode_bf16 => .{ codes.ptr, scales.ptr, dense.ptr },
+            .decode_f16 => .{ dense.ptr, codes.ptr, scales.ptr },
+        };
+        var elements = count;
+        var codebook = levels;
+        var args = [_]?*anyopaque{ &pointers[0], &pointers[1], &pointers[2], &elements, &codebook };
+        try self.program.launch(ctx, if (direction == .decode_f16) .nf4 else .encode_nf4, (pairs - 1) / threads + 1, 1, threads, &args);
+    }
+
     pub fn run(self: *Module, ctx: *Context, blas: *Blas, r: Request, direction: Direction) !void {
         _ = try self.expandAndRun(ctx, blas, r, direction);
     }

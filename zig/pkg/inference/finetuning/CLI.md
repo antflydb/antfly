@@ -111,7 +111,7 @@ Inkling 2 Mini has standalone Zig/CUDA and Zig/Metal LoRA trainers. On CUDA, the
 
 Qwen4-35B-A3B ModelOpt NVFP4 supports vocabulary-head LoRA on GB10 through a standalone Zig/CUDA trainer. The training command exports a PEFT adapter, and the merge command produces a checkpoint for native CUDA inference. [Qwen4 training and merge commands](../scripts/qwen4/README.md#fine-tune-the-vocabulary-head-on-gb10)
 
-The CUDA text decision trainer is available as `antfly inference finetune train glide job.json`. [GLiDE job format and hardware qualification](../scripts/glide/CUDA.md#cuda-decision-readout-fine-tuning)
+Train GLiDE with `antfly inference finetune train glide job.json` on CUDA. Export a standalone checkpoint with `antfly inference finetune adapter merge glide <base> <adapter-dir> <output>` on CPU. Both commands run in Zig. [GLiDE job format and hardware qualification](../scripts/glide/CUDA.md#cuda-decision-readout-fine-tuning)
 
 ## Production Support Matrix
 

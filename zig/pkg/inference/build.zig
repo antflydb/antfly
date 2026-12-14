@@ -1804,7 +1804,7 @@ pub fn build(b: *std.Build) void {
     glide_bench_step.dependOn(&run_glide_bench.step);
     const glide_cuda_tests = b.addTest(.{
         .name = "glide-cuda-tests",
-        .max_rss = 6 * 1024 * 1024 * 1024,
+        .max_rss = 8 * 1024 * 1024 * 1024,
         .filters = &.{"GLiDE CUDA"},
         .root_module = b.createModule(.{
             .root_source_file = b.path("src/test_glide_cuda.zig"),
@@ -1822,7 +1822,7 @@ pub fn build(b: *std.Build) void {
     // GLiDE config, prompt, token-wrap and public-contract tests without the
     // model runtime. ANTFLY_GLIDE_REFERENCE enables reference prompt/id parity.
     const glide_tests = b.addTest(.{
-        .filters = &.{ "models.glide.test.", "architectures.glide_residual.test.", "pipelines.glide_prompt.test.", "pipelines.glide_parity_test.test." },
+        .filters = &.{ "models.glide.test.", "finetune.glide_merge.test.", "architectures.glide_residual.test.", "pipelines.glide_prompt.test.", "pipelines.glide_parity_test.test." },
         .root_module = b.createModule(.{
             .root_source_file = b.path("src/test_glide.zig"),
             .target = target,
@@ -1833,6 +1833,8 @@ pub fn build(b: *std.Build) void {
     glide_tests.root_module.addImport("inference_tokenizer", inference_tokenizer_mod);
     glide_tests.root_module.addImport("inference_hf_tokenizer", inference_hf_tokenizer_mod);
     glide_tests.root_module.addImport("antfly_platform", configured_platform_mod);
+    glide_tests.root_module.addImport("antfly_runtime_abi", runtime_graph.runtime_abi_mod);
+    glide_tests.root_module.addImport("antfly_document_runs", runtime_graph.document_runs_mod);
     glide_tests.root_module.addImport("antfly_decisions", b.modules.get("antfly_decisions").?);
     b.step("test-glide", "Run GLiDE prompt/token parity and decision contract tests").dependOn(&b.addRunArtifact(glide_tests).step);
 

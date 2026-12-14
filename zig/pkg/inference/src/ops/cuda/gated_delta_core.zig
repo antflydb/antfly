@@ -476,7 +476,7 @@ pub fn gatedDeltaLinearCore(cb: *const ops.ComputeBackend, state: *@import("gate
     if (state.ctx) |ctx| {
         if (ctx != &self.ctx or state.key_heads != kh or state.value_heads != vh) return error.InvalidTensorShape;
     }
-    const glide_chunk = self.glide.cuda and !self.strict_f32_weights and !state.initialized and n >= 256 and kh == 16 and vh == 16 and
+    const glide_chunk = self.glide.cuda and !self.strict_f32_weights and !state.initialized and n >= 256 and kh == 16 and (vh == 16 or vh == 48) and
         !platform.env.getenvBool("ANTFLY_GLIDE_CUDA_DISABLE_CHUNK_CORE");
     const consume_mixed = if (@hasField(@TypeOf(request), "glide_consume_mixed")) request.glide_consume_mixed else false;
     if (glide_chunk and consume_mixed) {
@@ -539,7 +539,7 @@ pub fn gatedDeltaLinearCore(cb: *const ops.ComputeBackend, state: *@import("gate
         defer if (!reuse_mixed) releaseDeviceBuffer(self, &arena);
         var regions: [5]buffer_mod.DeviceBuffer = undefined;
         for (&regions, chunk_layout.offsets, chunk_layout.sizes) |*region, offset, size| region.* = try arena.borrowRange(offset, size);
-        try self.lighton.recurrent.prepareGlide(&self.ctx, pointers, n, vh);
+        try self.lighton.recurrent.prepareGlide(&self.ctx, pointers, n, kh, vh);
         try self.glide.delta.run(&self.ctx, .{
             .conv = pointers[4],
             .gates = pointers[13],
@@ -1087,70 +1087,73 @@ test "GLiDE CUDA chunked linear core matches recurrence and resets row history" 
     compute.glide.cuda = true;
     compute.lighton.cached_recurrent_gates = true;
     const cb = compute.computeBackend();
-    const State = @import("gated_delta.zig").State;
-    var weights: [4]CT = undefined;
-    var loaded: usize = 0;
-    defer for (weights[0..loaded]) |w| cb.free(w);
-    for (&weights, [_]usize{ 6144 * 4, 16, 16, 128 }, 0..) |*w, count, index| {
-        const values = try a.alloc(f32, count);
-        defer a.free(values);
-        for (values, 0..) |*value, i| value.* = switch (index) {
-            0 => @sin(@as(f32, @floatFromInt(i)) * 0.13) * 0.25,
-            1 => -1,
-            2 => -2,
-            else => 1,
-        };
-        w.* = try cb.fromFloat32Shape(values, &.{@intCast(count)});
-        loaded += 1;
-    }
-    var chunk_state: State = .{};
-    defer chunk_state.deinit();
-    // Reuse the same state across unequal rows, including the chunk boundary.
-    for ([_]usize{ 256, 257, 513 }) |n| {
-        var inputs: [4]CT = undefined;
-        var filled: usize = 0;
-        defer for (inputs[0..filled]) |input| cb.free(input);
-        for (&inputs, [_]usize{ 6144, 2048, 16, 16 }, 0..) |*input, width, index| {
-            const values = try a.alloc(f32, n * width);
+    for ([_]usize{ 16, 48 }) |vh| {
+        const channels = (2 * 16 + vh) * 128;
+        const State = @import("gated_delta.zig").State;
+        var weights: [4]CT = undefined;
+        var loaded: usize = 0;
+        defer for (weights[0..loaded]) |w| cb.free(w);
+        for (&weights, [_]usize{ channels * 4, vh, vh, 128 }, 0..) |*w, count, index| {
+            const values = try a.alloc(f32, count);
             defer a.free(values);
-            for (values, 0..) |*value, i| value.* = @sin(@as(f32, @floatFromInt(i + index * 17 + n)) * 0.031) * 0.3;
-            input.* = try cb.fromFloat32Shape(values, &.{ @intCast(n), @intCast(width) });
-            filled += 1;
+            for (values, 0..) |*value, i| value.* = switch (index) {
+                0 => @sin(@as(f32, @floatFromInt(i)) * 0.13) * 0.25,
+                1 => -1,
+                2 => -2,
+                else => 1,
+            };
+            w.* = try cb.fromFloat32Shape(values, &.{@intCast(count)});
+            loaded += 1;
         }
-        var consume_mixed: bool = false;
-        _ = &consume_mixed;
-        var request = .{ .mixed = inputs[0], .z = inputs[1], .beta = inputs[2], .a = inputs[3], .conv_weight = weights[0], .a_log = weights[1], .dt_bias = weights[2], .norm_weight = weights[3], .seq_len = n, .key_heads = @as(usize, 16), .value_heads = @as(usize, 16), .dim = @as(usize, 128), .value_dim = @as(usize, 128), .conv_kernel = @as(usize, 4), .eps = @as(f32, 1e-6), .destination = @as(?CT, null), .device_state_admitted = false, .glide_consume_mixed = consume_mixed };
-        var exact_state: State = .{};
-        defer exact_state.deinit();
-        compute.strict_f32_weights = true;
-        const exact = (try CudaCompute.gatedDeltaLinearCore(&cb, &exact_state, request)).?;
-        defer cb.free(exact);
-        compute.strict_f32_weights = false;
-        chunk_state.reset();
-        const output = (try CudaCompute.gatedDeltaLinearCore(&cb, &chunk_state, request)).?;
-        defer cb.free(output);
-        try std.testing.expect(compute.glide.delta.module != null);
-        const want = try cb.toFloat32(exact, a);
-        defer a.free(want);
-        const got = try cb.toFloat32(output, a);
-        defer a.free(got);
-        for (want, got) |expected, actual| {
-            try std.testing.expect(std.math.isFinite(actual));
-            try std.testing.expectApproxEqAbs(expected, actual, 2e-3);
+        var chunk_state: State = .{};
+        defer chunk_state.deinit();
+        // Reuse the same state across unequal rows, including the chunk boundary.
+        for ([_]usize{ 256, 257, 513 }) |n| {
+            var inputs: [4]CT = undefined;
+            var filled: usize = 0;
+            defer for (inputs[0..filled]) |input| cb.free(input);
+            for (&inputs, [_]usize{ channels, vh * 128, vh, vh }, 0..) |*input, width, index| {
+                const values = try a.alloc(f32, n * width);
+                defer a.free(values);
+                for (values, 0..) |*value, i| value.* = @sin(@as(f32, @floatFromInt(i + index * 17 + n)) * 0.031) * 0.3;
+                input.* = try cb.fromFloat32Shape(values, &.{ @intCast(n), @intCast(width) });
+                filled += 1;
+            }
+            var consume_mixed: bool = false;
+            _ = &consume_mixed;
+            var request = .{ .mixed = inputs[0], .z = inputs[1], .beta = inputs[2], .a = inputs[3], .conv_weight = weights[0], .a_log = weights[1], .dt_bias = weights[2], .norm_weight = weights[3], .seq_len = n, .key_heads = @as(usize, 16), .value_heads = vh, .dim = @as(usize, 128), .value_dim = @as(usize, 128), .conv_kernel = @as(usize, 4), .eps = @as(f32, 1e-6), .destination = @as(?CT, null), .device_state_admitted = false, .glide_consume_mixed = consume_mixed };
+            var exact_state: State = .{};
+            defer exact_state.deinit();
+            compute.strict_f32_weights = true;
+            const exact = (try CudaCompute.gatedDeltaLinearCore(&cb, &exact_state, request)).?;
+            defer cb.free(exact);
+            compute.strict_f32_weights = false;
+            chunk_state.reset();
+            const output = (try CudaCompute.gatedDeltaLinearCore(&cb, &chunk_state, request)).?;
+            defer cb.free(output);
+            try std.testing.expect(compute.glide.delta.module != null);
+            const want = try cb.toFloat32(exact, a);
+            defer a.free(want);
+            const got = try cb.toFloat32(output, a);
+            defer a.free(got);
+            for (want, got) |expected, actual| {
+                try std.testing.expect(std.math.isFinite(actual));
+                try std.testing.expectApproxEqAbs(expected, actual, 2e-3);
+            }
+            request.glide_consume_mixed = true;
+            chunk_state.reset();
+            const aliased_z = try cb.sliceRows2D(a, inputs[0], 0, n * vh, 128);
+            defer cb.free(aliased_z);
+            var invalid = request;
+            invalid.z = aliased_z;
+            const launches = compute.ctx.stats.kernel_launches;
+            try std.testing.expectError(error.InvalidTensorShape, CudaCompute.gatedDeltaLinearCore(&cb, &chunk_state, invalid));
+            try std.testing.expectEqual(launches, compute.ctx.stats.kernel_launches);
+            const consumed = (try CudaCompute.gatedDeltaLinearCore(&cb, &chunk_state, request)).?;
+            defer cb.free(consumed);
+            const reused_values = try cb.toFloat32(consumed, a);
+            defer a.free(reused_values);
+            for (got, reused_values) |original, reused| try std.testing.expectEqual(original, reused);
         }
-        request.glide_consume_mixed = true;
-        chunk_state.reset();
-        const aliased_z = try cb.sliceRows2D(a, inputs[0], 0, n, 2048);
-        defer cb.free(aliased_z);
-        var invalid = request;
-        invalid.z = aliased_z;
-        const launches = compute.ctx.stats.kernel_launches;
-        try std.testing.expectError(error.InvalidTensorShape, CudaCompute.gatedDeltaLinearCore(&cb, &chunk_state, invalid));
-        try std.testing.expectEqual(launches, compute.ctx.stats.kernel_launches);
-        const consumed = (try CudaCompute.gatedDeltaLinearCore(&cb, &chunk_state, request)).?;
-        defer cb.free(consumed);
-        const reused_values = try cb.toFloat32(consumed, a);
-        defer a.free(reused_values);
-        for (got, reused_values) |original, reused| try std.testing.expectEqual(original, reused);
     }
 }

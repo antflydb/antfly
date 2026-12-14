@@ -70,6 +70,10 @@ fn onlyKeys(map: std.json.ObjectMap, allowed: []const []const u8) !void {
 }
 
 pub fn parse(a: Allocator, json: []const u8) !Request {
+    return parseWithImageEvidence(a, json, false);
+}
+
+pub fn parseWithImageEvidence(a: Allocator, json: []const u8, has_images: bool) !Request {
     if (json.len > 16 * 1024 * 1024) return error.DecideRequestLimitExceeded;
     const parsed = std.json.parseFromSlice(Value, a, json, .{ .duplicate_field_behavior = .@"error" }) catch |err| switch (err) {
         error.OutOfMemory => return err,
@@ -89,7 +93,8 @@ pub fn parse(a: Allocator, json: []const u8) !Request {
         for (identity) |c| if (!std.ascii.isDigit(c) and (c < 'a' or c > 'f')) return error.InvalidDecideRequest;
         break :blk identity;
     } else null;
-    const state = try nonempty(root.get("state") orelse return error.InvalidDecideRequest);
+    const raw_state = root.get("state") orelse return error.InvalidDecideRequest;
+    const state = if (has_images and raw_state == .string and raw_state.string.len == 0) raw_state.string else try nonempty(raw_state);
     if (state.len > 1024 * 1024) return error.DecideRequestLimitExceeded;
     const questions = try object(root.get("questions") orelse return error.InvalidDecideRequest);
     if (questions.count() == 0 or questions.count() > 64) return error.DecideRequestLimitExceeded;

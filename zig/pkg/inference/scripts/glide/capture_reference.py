@@ -44,6 +44,7 @@ writes into `--out` (one decision capture per checkpoint passed):
     fix04_cpu_fp32.json  GLiDE-0.4B decision capture
     fix08_cpu_fp32.json  GLiDE-0.8B decision capture
     fix2b_cpu_fp32.json  GLiDE-2B decision capture
+    fix27b_cuda_bf16.json  GLiDE-27B with --glide-27b, --device cuda and --dtype bf16
     trunc04_tokens.json  over-long GLiDE-0.4B prompts (head/tail truncation;
                          text and ids only, no weights loaded)
 
@@ -300,6 +301,7 @@ def main() -> None:
     parser.add_argument(
         "--glide-08b", type=Path, help="GLiDE-0.8B checkpoint directory"
     )
+    parser.add_argument("--glide-27b", type=Path, help="GLiDE-27B checkpoint directory")
     parser.add_argument("--glide-2b", type=Path, help="GLiDE-2B checkpoint directory")
     parser.add_argument(
         "--out", type=Path, required=True, help="fixture output directory"
@@ -311,9 +313,10 @@ def main() -> None:
         ("04", args.glide_04b),
         ("08", args.glide_08b),
         ("2b", args.glide_2b),
+        ("27b", args.glide_27b),
     )
     if all(model_dir is None for _, model_dir in checkpoints):
-        parser.error("pass at least one of --glide-04b, --glide-08b and --glide-2b")
+        parser.error("pass at least one GLiDE checkpoint directory")
 
     args.out.mkdir(parents=True, exist_ok=True)
     suffix = f"{args.device}_{args.dtype}"

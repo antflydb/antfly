@@ -42,7 +42,7 @@ const Tail = struct {
     options: u32,
     frozen: std.StringHashMap(CT),
 
-    fn init(a: A, scratch: A, cb: *ops.ComputeBackend, head: *const glide.Head, shape: TailShape, options: u32, reduction: ReductionDevice) !Tail {
+    fn init(a: A, cb: *ops.ComputeBackend, head: *const glide.Head, shape: TailShape, options: u32, reduction: ReductionDevice) !Tail {
         const encoder = head.config.backbone == .encoder;
         const prefix = if (encoder) "model" else "model.language_model";
         const layer = try std.fmt.allocPrint(a, "{s}.layers.{d}", .{ prefix, shape.layer });
@@ -62,32 +62,20 @@ const Tail = struct {
         errdefer tail.deinit(cb);
         for (names, 0..) |name, i| {
             const dim = tail.dimensions(i);
-            try tail.bindFrozen(scratch, cb, name, &.{ @intCast(dim[1]), @intCast(dim[0]) }, false);
+            try tail.bindFrozen(cb, name, &.{ @intCast(dim[1]), @intCast(dim[0]) }, false);
         }
-        for ([_][]const u8{ tail.pre_norm, tail.final_norm }) |name| try tail.bindFrozen(scratch, cb, name, &.{@intCast(shape.hidden)}, !encoder);
+        for ([_][]const u8{ tail.pre_norm, tail.final_norm }) |name| try tail.bindFrozen(cb, name, &.{@intCast(shape.hidden)}, !encoder);
         const readout = try upload(cb, head.readout[0 .. options * shape.hidden], &.{ @intCast(options), @intCast(shape.hidden) });
         errdefer cb.free(readout);
         try tail.frozen.put("readout", readout);
         return tail;
     }
 
-    fn bindFrozen(self: *Tail, a: A, cb: *ops.ComputeBackend, name: []const u8, dims: []const i32, plus_one: bool) !void {
-        const weight = try cb.getWeight(name);
-        defer cb.free(weight);
-        const actual = try cb.tensorShape(weight, a);
-        defer a.free(actual);
-        if (actual.len != dims.len) return error.InvalidGlideAdapterShape;
-        for (actual, dims) |x, y| if (x != y) return error.InvalidGlideAdapterShape;
-        // Only the active block needs persistent FP32 operands for forward
-        // and transposed VJPs. All other packed projections stay offloaded.
-        const values = try cb.toFloat32(weight, a);
-        defer a.free(values);
-        if (plus_one) for (values) |*v| {
-            v.* += 1;
-        };
-        const result = try upload(cb, values, dims);
-        errdefer cb.free(result);
-        try self.frozen.put(name, result);
+    fn bindFrozen(self: *Tail, cb: *ops.ComputeBackend, name: []const u8, dims: []const i32, plus_one: bool) !void {
+        const compute: *@import("../ops/cuda/cuda_compute.zig").CudaCompute = @ptrCast(@alignCast(cb.ptr));
+        const value = try @import("../ops/cuda/resident_structured.zig").frozenWeightF32(compute, name, dims, plus_one);
+        errdefer cb.free(value);
+        try self.frozen.put(name, value);
     }
 
     fn deinit(self: *Tail, cb: *ops.ComputeBackend) void {
@@ -291,7 +279,7 @@ pub fn trainAdapters(a: A, io: std.Io, cfg: train.Config, cb: *ops.ComputeBacken
     const compute: *@import("../ops/cuda/cuda_compute.zig").CudaCompute = @ptrCast(@alignCast(cb.ptr));
     try compute.enableResidentTrainingBlas();
     try compute.enableResidentTrainingMath();
-    var tail = try Tail.init(tmp, a, cb, head, shape, @intCast(@max(training.optionCount(), eval.optionCount())), compute.training_math.?.reductionDevice());
+    var tail = try Tail.init(tmp, cb, head, shape, @intCast(@max(training.optionCount(), eval.optionCount())), compute.training_math.?.reductionDevice());
     defer tail.deinit(cb);
     var plans = Plans.init(a);
     defer {

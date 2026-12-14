@@ -173,6 +173,9 @@ pub fn loadPreprocessorLimits(allocator: std.mem.Allocator, model_dir: []const u
 }
 
 pub const Limits = struct {
+    /// Qwen rejects undersized/extreme-aspect inputs. GLiDE smart-resizes any
+    /// positive dimensions within the encoded, pixel and visual token caps.
+    resize_policy: enum { qwen, glide } = .qwen,
     max_encoded_image_bytes: usize = 64 * 1024 * 1024,
     max_decoded_pixels: usize = 100_000_000,
     max_images: usize = 8,
@@ -2376,6 +2379,10 @@ fn encodeSingleImage(
 
 /// Validate the already selected spatial grid without resizing it again.
 pub fn patchTensorGeometry(config: gpt_config.Config, grid: []const i64) !Geometry {
+    return patchTensorGeometryWithLimit(config, grid, 576);
+}
+
+pub fn patchTensorGeometryWithLimit(config: gpt_config.Config, grid: []const i64, max_tokens: usize) !Geometry {
     const cfg = try configFromResidentModel(config);
     if (cfg.deepstack_len != 0) return error.UnsupportedResidentQwenVision;
     if (grid.len != 2 or grid[0] <= 0 or grid[1] <= 0) return error.InvalidInputShape;
@@ -2383,7 +2390,7 @@ pub fn patchTensorGeometry(config: gpt_config.Config, grid: []const i64) !Geomet
     const x = std.math.cast(usize, grid[1]) orelse return error.InvalidInputShape;
     if (y % cfg.spatial_merge != 0 or x % cfg.spatial_merge != 0) return error.InvalidInputShape;
     const count = std.math.mul(usize, x, y) catch return error.VisionAdmissionExceeded;
-    if (count / (cfg.spatial_merge * cfg.spatial_merge) > 576) return error.VisionAdmissionExceeded;
+    if (count / (cfg.spatial_merge * cfg.spatial_merge) > max_tokens) return error.VisionAdmissionExceeded;
     return .{ .width = try std.math.mul(usize, x, cfg.patch_size), .height = try std.math.mul(usize, y, cfg.patch_size), .grid_x = x, .grid_y = y, .merged_x = x / cfg.spatial_merge, .merged_y = y / cfg.spatial_merge };
 }
 
@@ -2396,20 +2403,7 @@ pub fn encodeNamedPatchTensorResident(cb: *const ComputeBackend, a: std.mem.Allo
     var weights = WeightCache{ .allocator = a, .cb = cb, .source = .{ .resident = cfg } };
     defer weights.deinit();
     const count = geometry.patchCount();
-    const area = cfg.patch_size * cfg.patch_size;
-    const shaped = try cb.primReshape(patches, &.{ @intCast(count), 3, 1, @intCast(area) });
-    defer cb.free(shaped);
-    const temporal = try expandStillImageTemporalPatches(cb, shaped, count, area);
-    defer cb.free(temporal);
-    const raw = (try weights.fullResidentPatch()) orelse return error.MissingWeight;
-    const matrix = try cb.primReshape(raw, &.{ @intCast(cfg.vision_hidden), @intCast(6 * area) });
-    defer cb.free(matrix);
-    const bias = try weights.weight("v.patch_embd.bias");
-    const embedded = try cb.linear(temporal, matrix, bias, count, 6 * area, cfg.vision_hidden);
-    defer cb.free(embedded);
-    const offsets = try interpolatedPositionTensor(cb, a, &weights, cfg, geometry);
-    defer cb.free(offsets);
-    var hidden = try cb.add(embedded, offsets);
+    var hidden = try embedPatches(cb, a, &weights, cfg, patches, geometry);
     defer cb.free(hidden);
     const positions = try visionPositions(a, geometry, cfg.spatial_merge);
     defer a.free(positions);
@@ -2421,6 +2415,32 @@ pub fn encodeNamedPatchTensorResident(cb: *const ComputeBackend, a: std.mem.Allo
     const normalized = try layerNormNamed(cb, a, &weights, hidden, "v.post_ln", cfg.vision_hidden, cfg.layer_norm_eps);
     defer cb.free(normalized);
     return mergeProjectedNamed(cb, a, &weights, cfg, normalized, geometry, "mm.0", "mm.2");
+}
+
+/// Share the frozen patch stem and interpolated offsets with vision training.
+pub fn embedTrainingPatches(cb: *const ComputeBackend, a: std.mem.Allocator, config: gpt_config.Config, patches: CT, geometry: Geometry) !CT {
+    const cfg = try configFromResidentModel(config);
+    var weights = WeightCache{ .allocator = a, .cb = cb, .source = .{ .resident = cfg } };
+    defer weights.deinit();
+    return embedPatches(cb, a, &weights, cfg, patches, geometry);
+}
+
+fn embedPatches(cb: *const ComputeBackend, a: std.mem.Allocator, weights: *WeightCache, cfg: Config, patches: CT, geometry: Geometry) !CT {
+    const count = geometry.patchCount();
+    const area = cfg.patch_size * cfg.patch_size;
+    const shaped = try cb.primReshape(patches, &.{ @intCast(count), 3, 1, @intCast(area) });
+    defer cb.free(shaped);
+    const temporal = try expandStillImageTemporalPatches(cb, shaped, count, area);
+    defer cb.free(temporal);
+    const raw = (try weights.fullResidentPatch()) orelse return error.MissingWeight;
+    const matrix = try cb.primReshape(raw, &.{ @intCast(cfg.vision_hidden), @intCast(6 * area) });
+    defer cb.free(matrix);
+    const bias = try weights.weight("v.patch_embd.bias");
+    const embedded = try cb.linear(temporal, matrix, bias, count, 6 * area, cfg.vision_hidden);
+    defer cb.free(embedded);
+    const offsets = try interpolatedPositionTensor(cb, a, weights, cfg, geometry);
+    defer cb.free(offsets);
+    return cb.add(embedded, offsets);
 }
 
 fn interpolatedPositionTensor(cb: *const ComputeBackend, a: std.mem.Allocator, weights: *WeightCache, cfg: Config, geometry: Geometry) !CT {
@@ -2454,9 +2474,9 @@ fn interpolatedPositionTensor(cb: *const ComputeBackend, a: std.mem.Allocator, w
         defer cb.free(factors);
         const weighted = try cb.multiply(gathered, factors);
         if (output) |previous| {
-            defer cb.free(previous);
             defer cb.free(weighted);
             output = try cb.add(previous, weighted);
+            cb.free(previous);
         } else output = weighted;
     }
     return output orelse error.InvalidPositionEmbeddingShape;
@@ -3307,7 +3327,7 @@ fn expandStillImageTemporalPatches(cb: *const ComputeBackend, spatial: CT, count
     return cb.primReshape(duplicate, &.{ @intCast(count), @intCast(6 * area) });
 }
 
-fn visionPositions(allocator: std.mem.Allocator, geometry: Geometry, merge: usize) ![]u32 {
+pub fn visionPositions(allocator: std.mem.Allocator, geometry: Geometry, merge: usize) ![]u32 {
     const count = geometry.patchCount();
     const position_count = std.math.mul(usize, count, 2) catch return error.InvalidPositionEmbeddingShape;
     const positions = try allocator.alloc(u32, position_count);
@@ -3461,12 +3481,12 @@ fn targetGeometryForLayout(
 ) !Geometry {
     try limits.validate();
     if (width == 0 or height == 0) return error.InvalidImageDimensions;
-    const smaller = @min(width, height);
-    const larger = @max(width, height);
     const factor = std.math.mul(usize, patch_size, spatial_merge) catch return error.InvalidImageDimensions;
-    const max_aspect_extent = std.math.mul(usize, smaller, 200) catch return error.ImageAspectRatioExceeded;
-    if (larger > max_aspect_extent) return error.ImageAspectRatioExceeded;
-    if (width < factor or height < factor) return error.InvalidImageDimensions;
+    if (limits.resize_policy == .qwen) {
+        const max_aspect_extent = std.math.mul(usize, @min(width, height), 200) catch return error.ImageAspectRatioExceeded;
+        if (@max(width, height) > max_aspect_extent) return error.ImageAspectRatioExceeded;
+        if (width < factor or height < factor) return error.InvalidImageDimensions;
+    }
     const original_pixels = std.math.mul(usize, width, height) catch return error.InvalidImageDimensions;
     const max_tokens = @min(limits.max_merged_tokens, limits.hard_max_merged_tokens);
     const factor_area = std.math.mul(usize, factor, factor) catch return error.InvalidVisionLimits;

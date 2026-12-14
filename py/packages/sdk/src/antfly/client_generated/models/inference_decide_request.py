@@ -41,9 +41,11 @@ class InferenceDecideRequest:
             input_ (list[DecisionEvidenceMessage] | str | Unset): Text or ordered user messages containing text and images.
                 Named OpenAI and Jev deciders and constrained generators accept messages. Generated image decisions require a
                 model that supports both images and constrained output; native, Gemini, and Vertex generators require inline
-                images and automatic detail. Native trained and embedding deciders require text. At most 128 images and 1 MiB of
-                serialized evidence per call. Jev requires inline PNG/JPEG data URLs and detail auto; OpenAI also accepts public
-                HTTP(S) image URLs and WebP/GIF. Audio, files, tools, and non-user roles are unsupported.
+                images and automatic detail. Direct GLiDE-27B CUDA inference accepts text strings and ordered user messages with
+                text or up to eight inline still images per item. Other native trained and embedding deciders require text
+                strings. Evidence is limited to 1 MiB per item and 16 MiB across a batch. Hosted deciders accept at most 128
+                images per item. Jev requires inline PNG/JPEG data URLs and detail auto; OpenAI also accepts public HTTP(S)
+                image URLs and WebP/GIF. Audio, files, tools, and non-user roles are unsupported.
             inputs (list[DecisionInput] | Unset):
             long_document (InferenceDecideLongDocument | Unset): Explicit windowing for qualified boundary decision models.
                 Span and embedding decision models reject window mode. Omission preserves rejection of over-limit text.

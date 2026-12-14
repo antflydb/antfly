@@ -21,6 +21,7 @@ import errno
 import json
 import math
 import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -31,9 +32,56 @@ from safetensors.torch import load_file
 
 
 def records(path):
-    return [
-        json.loads(line) for line in Path(path).read_text().splitlines() if line.strip()
-    ]
+    # The trainers separate rows at CR and LF only.
+    lines = re.split(r"[\r\n]", Path(path).read_text(encoding="utf-8"))
+    return [json.loads(line) for line in lines if line.strip()]
+
+
+def publisher_request(row, split_file):
+    request = {
+        "state": row.get("text", ""),
+        "questions": {
+            "route": {
+                "type": "choice",
+                "instructions": row["instruction"],
+                "criteria": {
+                    option["key"]: option["description"] for option in row["options"]
+                },
+            }
+        },
+    }
+    if row.get("image_paths"):
+        root = Path(split_file).parent
+        request["images"] = [(root / name).read_bytes() for name in row["image_paths"]]
+    return request
+
+
+def decision_fixture(split_file, logits, temperature, path):
+    """Save public requests and expected probabilities for check_vision_training.py serve."""
+    from check_vision_training import requests_from
+
+    requests, answers = [], []
+    for (request, _), scores in zip(
+        requests_from(Path(split_file)), logits, strict=True
+    ):
+        keys = list(request["questions"]["route"]["criteria"])
+        probabilities = (
+            torch.as_tensor(scores[: len(keys)], dtype=torch.float64) / temperature
+        ).softmax(0)
+        mapping = dict(zip(keys, probabilities.tolist(), strict=True))
+        requests.append(request)
+        answers.append(
+            {
+                "answers": {
+                    "route": {
+                        "type": "choice",
+                        "choice": max(mapping, key=mapping.get),
+                        "probabilities": mapping,
+                    }
+                }
+            }
+        )
+    path.write_text(json.dumps({"requests": requests, "final": answers}) + "\n")
 
 
 def cross_entropy(scores, rows, temperature):
@@ -45,7 +93,7 @@ def cross_entropy(scores, rows, temperature):
     return torch.stack(losses).mean()
 
 
-def check(job):
+def check(job, local_replay=False):
     base, run = Path(job["model_dir"]), Path(job["output_dir"])
     temperature = json.loads((base / "decision_config.json").read_text()).get(
         "temperature", 1.0
@@ -89,8 +137,12 @@ def check(job):
             loss = cross_entropy(x @ weight.T, rows, temperature)
             optimizer.zero_grad(set_to_none=True)
             loss.backward()
-            optimizer.step()
             snapshot = load_file(run / f"step-{step + 1}.safetensors")
+            reference_gradient = weight.grad
+            if local_replay:
+                # Isolate optimizer arithmetic from independent trajectory drift.
+                weight.grad = snapshot["gradient"].clone()
+            optimizer.step()
             expected_loss = report["step_nll"][step]
             error = abs(float(loss.detach()) - expected_loss)
             if not math.isclose(
@@ -99,7 +151,7 @@ def check(job):
                 raise ValueError(f"loss mismatch at update {step + 1}: {error}")
             maxima["loss"] = max(maxima["loss"], error)
             for key, expected in (
-                ("gradient", weight.grad),
+                ("gradient", reference_gradient),
                 ("weight", weight.detach()),
             ):
                 actual = snapshot[key]
@@ -113,6 +165,9 @@ def check(job):
                 maxima[key] = max(maxima[key], float((actual - expected).abs().max()))
             if torch.count_nonzero(snapshot["gradient"][active:]):
                 raise ValueError("inactive options received a gradient")
+            if local_replay:
+                with torch.no_grad():
+                    weight.copy_(snapshot["weight"])
             step += 1
     exported = load_file(run / "readout.safetensors")["weight"]
     torch.testing.assert_close(exported, snapshot["weight"], atol=0, rtol=0)
@@ -124,11 +179,16 @@ def check(job):
     return {
         "steps": step,
         "max_absolute_error": maxima,
+        "replay": "local_vjp_and_adam" if local_replay else "independent_trajectory",
         "unchanged_option_rows": len(weight) - active,
     }
 
 
 def serving_prompts(base, rows, logits):
+    if any(row.get("image_paths") for row in rows):
+        raise ValueError(
+            "glide-bench accepts token-only fixtures. Use the CUDA decisions HTTP route to check image rows."
+        )
     from tokenizers import Tokenizer
 
     config = json.loads((base / "decision_config.json").read_text())
@@ -262,39 +322,34 @@ def serving_check(job, benchmark):
         verify("single", prompts)
 
 
-def publisher_check(job):
-    """Repeat the trajectory with independently rendered prompts and FP32 backbone states."""
+def publisher_check(job, publisher_dtype="float32", tolerance=0.01):
+    """Repeat the trajectory with independently rendered prompts and publisher backbone features."""
     from capture_reference import import_reference
 
     base = Path(job["model_dir"])
     run = Path(job["output_dir"])
     glide, _ = import_reference(base)
     torch.set_float32_matmul_precision("highest")
+    train, evaluation = records(job["train_file"]), records(job["eval_file"])
+    rows = train + evaluation
     model = glide.Glide.from_pretrained(
-        str(base), device="cuda", dtype=torch.float32, vision=False
+        str(base),
+        device="cuda",
+        dtype=getattr(torch, publisher_dtype),
+        vision=any(row.get("image_paths") for row in rows),
     )
     captured = []
 
     def readout_input(_module, inputs):
-        captured.append(inputs[0].detach().cpu())
+        captured.append(inputs[0].detach().float().cpu())
 
-    train, evaluation = records(job["train_file"]), records(job["eval_file"])
-    rows = train + evaluation
     with model.network.readout.register_forward_pre_hook(readout_input):
-        for row in rows:
-            options = {
-                option["key"]: option["description"] for option in row["options"]
-            }
-            model.decide(
-                row["text"],
-                {
-                    "route": {
-                        "type": "choice",
-                        "instructions": row["instruction"],
-                        "criteria": options,
-                    }
-                },
-            )
+        for split, examples in (
+            (job["train_file"], train),
+            (job["eval_file"], evaluation),
+        ):
+            for row in examples:
+                model.decide(**publisher_request(row, split))
     reference = torch.cat(captured)
     captured_features = load_file(run / "features.safetensors")
     native = torch.cat([captured_features["train"], captured_features["eval"]])
@@ -316,7 +371,7 @@ def publisher_check(job):
             loss.backward()
             optimizer.step()
     exported = load_file(run / "readout.safetensors")["weight"]
-    max_error = 0.0
+    max_error, near_ties = 0.0, 0
     for native_weight, ref_weight in [(initial, initial), (exported, weight.detach())]:
         native_scores, ref_scores = native @ native_weight.T, reference @ ref_weight.T
         for row, left, right in zip(rows, native_scores, ref_scores, strict=True):
@@ -325,18 +380,23 @@ def publisher_check(job):
                 (left[:n] / temperature).softmax(0),
                 (right[:n] / temperature).softmax(0),
             )
-            if (
-                not torch.isfinite(left).all()
-                or not torch.isfinite(right).all()
-                or left.argmax() != right.argmax()
-            ):
-                raise ValueError("decision differs from independent FP32 backbone")
+            if not torch.isfinite(left).all() or not torch.isfinite(right).all():
+                raise ValueError(
+                    "nonfinite decision from an independent publisher backbone"
+                )
+            # Within the probability tolerance, only options tied to twice
+            # that tolerance can trade places.
+            near_ties += int(left.argmax() != right.argmax())
             max_error = max(max_error, float((left - right).abs().max()))
-    if max_error > 0.01:  # Same probability tolerance as check_cuda_http.py.
+    if (
+        max_error > tolerance
+    ):  # The default is check_cuda_http.py's probability tolerance.
         raise ValueError(f"independent backbone probability error: {max_error}")
     return {
         "decisions": 2 * len(rows),
+        "publisher_dtype": publisher_dtype,
         "max_probability_error": max_error,
+        "near_tie_winner_changes": near_ties,
         "max_final_weight_error": float((exported - weight.detach()).abs().max()),
     }
 
@@ -354,15 +414,49 @@ if __name__ == "__main__":
         type=Path,
         help="also verify a fresh CUDA inference session",
     )
+    parser.add_argument(
+        "--publisher-dtype",
+        choices=("float32", "bfloat16"),
+        default="float32",
+        help="precision of the optional publisher CUDA backbone",
+    )
+    parser.add_argument(
+        "--decisions-fixture",
+        type=Path,
+        help="save held-out requests and trained probabilities for check_vision_training.py serve",
+    )
+    parser.add_argument(
+        "--max-dprob",
+        type=float,
+        default=0.01,
+        help="probability tolerance against the optional publisher CUDA backbone",
+    )
+    parser.add_argument(
+        "--local-replay",
+        action="store_true",
+        help="check each gradient at the exact native weights and AdamW with identical gradients",
+    )
     args = parser.parse_args()
     torch.set_num_threads(1)
     job = json.loads(args.job.read_text())
     if not job.get("capture_trajectory"):
         parser.error("the completed job must have capture_trajectory enabled")
-    result = check(job)
+    result = check(job, args.local_replay)
+    if args.decisions_fixture:
+        base, run = Path(job["model_dir"]), Path(job["output_dir"])
+        logits = (
+            load_file(run / "features.safetensors")["eval_single"]
+            @ load_file(run / "readout.safetensors")["weight"].T
+        )
+        temperature = json.loads((base / "decision_config.json").read_text()).get(
+            "temperature", 1.0
+        )
+        decision_fixture(job["eval_file"], logits, temperature, args.decisions_fixture)
     if args.serving_benchmark:
         serving_check(job, args.serving_benchmark.resolve())
         result["serving_reload"] = "passed"
     if args.publisher_backbone:
-        result["publisher_backbone"] = publisher_check(job)
+        result["publisher_backbone"] = publisher_check(
+            job, args.publisher_dtype, args.max_dprob
+        )
     print(json.dumps(result, indent=2))
