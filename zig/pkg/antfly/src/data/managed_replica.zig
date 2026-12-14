@@ -414,9 +414,19 @@ pub const Node = struct {
         if (bytes.len > cohort.max_attestation_bytes) return error.CatalogCommandTooLarge;
         const parsed = try std.json.parseFromSlice(cohort.Scope, a, bytes, .{});
         defer parsed.deinit();
-        if (!std.meta.eql(expected, parsed.value)) return error.StoreRootEnrollmentChanged;
+        var scope = parsed.value;
+        const key_id = scope.attestation_pq_key_id;
+        scope.attestation_pq_key_id = null;
+        if (!std.meta.eql(expected, scope)) return error.StoreRootEnrollmentChanged;
         try context.ensureActive();
-        return cohort.Replica.attest(a, io, self.registry, self.replica_root_dir, parsed.value, request.identity, reporter);
+        var result = try cohort.Replica.attest(a, io, self.registry, self.replica_root_dir, scope, request.identity, reporter);
+        if (key_id) |id| {
+            var pq = (try local.storage_db_root_signing_identity.loadPqIdentity(a, io, self.replica_root_dir, request.identity.root_incarnation)) orelse return error.StoreRootEnrollmentChanged;
+            defer std.crypto.secureZero(u8, &pq.seed);
+            if (!std.crypto.timing_safe.eql([32]u8, pq.key_id, id)) return error.StoreRootEnrollmentChanged;
+            try result.countersign(scope, &pq);
+        }
+        return result;
     }
 
     pub fn offerManagedFile(self: Node, a: std.mem.Allocator, io: std.Io, authority: Authority, reporter: u64, expected: managed_file.OfferRequest, secret: []const u8, catalog: ManagedFileCatalog, context: RequestContext) !managed_file.ReservationOffer {

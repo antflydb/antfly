@@ -23,15 +23,23 @@ const birth = @import("managed_table_birth.zig");
 const protocol = @import("topology_protocol.zig");
 const A = std.mem.Allocator;
 
-pub const max_attestation_bytes = 2048;
+const proofs = @import("managed_attestation.zig");
+
+pub const max_attestation_bytes = 10 * 1024;
 
 pub const AttestationPort = struct {
     ptr: *anyopaque,
     attest_fn: *const fn (*anyopaque, A, Scope, local.api_operation.RequestContext) anyerror!Replica,
 };
 
-pub const max_bytes = 256 * 1024;
+pub const max_bytes = 2 * 1024 * 1024;
 const max_replicas = 255;
+comptime {
+    // Preserve the historical envelope and accommodate every voter.
+    if (max_bytes < 256 * 1024 + max_replicas * (@sizeOf(proofs.EncodedSignature) + 24) or
+        max_bytes + 16 > protocol.max_transition_command_bytes)
+        @compileError("managed replica cohort exceeds the transition wire budget");
+}
 
 pub const AssemblyRequest = struct {
     range_group: u64,
@@ -47,6 +55,7 @@ pub const Candidate = struct {
     identity: enrollment.Identity,
     reporter: u64,
     api_url: []const u8,
+    verifier: ?signing.PqPublicKey = null,
 
     pub fn validUrl(url: []const u8) bool {
         if (url.len == 0 or url.len > birth.PointRoute.max_data_url_bytes) return false;
@@ -82,6 +91,9 @@ pub const Scope = struct {
     multiple_document_fields: bool = false,
     multiple_relational_columns: bool = false,
     independent_field_roles: bool = false,
+    /// Only returned to the individual store after its authenticated scope read.
+    /// It must be removed before signing the shared scope or persisting it.
+    attestation_pq_key_id: ?[32]u8 = null,
 
     pub fn requiredVersion(self: Scope) u16 {
         if (self.independent_field_roles) return protocol.managed_field_roles_version;
@@ -96,7 +108,8 @@ pub const Scope = struct {
             if ((!std.mem.eql(u8, field, "range_count") or self.range_count != null) and
                 (!std.mem.eql(u8, field, "multiple_document_fields") or self.multiple_document_fields) and
                 (!std.mem.eql(u8, field, "multiple_relational_columns") or self.multiple_relational_columns) and
-                (!std.mem.eql(u8, field, "independent_field_roles") or self.independent_field_roles))
+                (!std.mem.eql(u8, field, "independent_field_roles") or self.independent_field_roles) and
+                (!std.mem.eql(u8, field, "attestation_pq_key_id") or self.attestation_pq_key_id != null))
             {
                 try stream.objectField(field);
                 try stream.write(@field(self, field));
@@ -126,6 +139,7 @@ pub const Scope = struct {
     }
 
     fn digest(self: Scope) ![32]u8 {
+        if (self.attestation_pq_key_id != null) return error.StoreRootEnrollmentChanged;
         if (std.mem.allEqual(u8, &self.primary_policy, 0) or std.mem.allEqual(u8, &self.field_policy, 0) or
             std.mem.allEqual(u8, &self.definition_digest, 0)) return error.StoreRootEnrollmentChanged;
         if (self.multiple_document_fields and self.multiple_relational_columns) return error.StoreRootEnrollmentChanged;
@@ -163,6 +177,40 @@ pub const Replica = struct {
     identity: enrollment.Identity,
     reporter_incarnation: u64,
     signature: [64]u8,
+    mldsa87: ?proofs.EncodedSignature = null,
+
+    const context = "antfly/managed-table/initial-cohort/mldsa87/v1";
+
+    pub fn nativeJsonSkipField(self: *const Replica, comptime field: []const u8) bool {
+        return std.mem.eql(u8, field, "mldsa87") and self.mldsa87 == null;
+    }
+
+    pub fn jsonStringify(self: Replica, writer: anytype) @TypeOf(writer.*).Error!void {
+        try enrollment.writeFields(self, writer);
+    }
+
+    fn pqMessage(self: *const Replica, scope: Scope, key_id: [32]u8) ![168]u8 {
+        const message = try messageFor(try scope.digest(), scope.range.metadata_incarnation, self.identity, self.reporter_incarnation);
+        return message ++ self.signature ++ key_id;
+    }
+
+    pub fn countersign(self: *Replica, scope: Scope, pq: *const signing.PqIdentity) !void {
+        if (pq.root_incarnation != self.identity.root_incarnation) return error.StoreRootEnrollmentChanged;
+        try self.verify(try scope.digest(), scope.range.metadata_incarnation);
+        self.mldsa87 = proofs.encodeSignature(&try pq.sign(&try self.pqMessage(scope, pq.key_id), context));
+    }
+
+    /// Called after the classical proof has been validated. Fresh admission
+    /// requires exactly the algorithm pinned by the live registration.
+    pub fn verifyPq(self: *const Replica, scope: Scope, public: ?*const signing.PqPublicKey) !void {
+        const verifier = public orelse {
+            if (self.mldsa87 != null) return error.StoreRootEnrollmentChanged;
+            return;
+        };
+        const encoded = &(self.mldsa87 orelse return error.StoreRootEnrollmentChanged);
+        const message = try self.pqMessage(scope, signing.pqKeyId(verifier));
+        proofs.verifySignature(encoded, verifier, &message, context) catch return error.StoreRootEnrollmentChanged;
+    }
 
     /// Opening the local keyring precedes signing. Field-key installation is
     /// attested by the later file receipt with its own authority and file ID.
@@ -178,6 +226,7 @@ pub const Replica = struct {
         if (!std.meta.eql(self.identity, candidate.identity) or self.reporter_incarnation != candidate.reporter)
             return error.StoreRootEnrollmentChanged;
         try self.verify(try scope.digest(), scope.range.metadata_incarnation);
+        try self.verifyPq(scope, if (candidate.verifier) |*public| public else null);
     }
 
     fn verify(self: Replica, scoped: [32]u8, cluster: [32]u8) !void {
@@ -207,6 +256,15 @@ pub const Cohort = struct {
     scope: Scope,
     /// Ordered by node ID. The position plus one is the Raft replica ID.
     replicas: []const Replica,
+
+    pub fn hasHybridProofs(self: Cohort) bool {
+        for (self.replicas) |*replica| if (replica.mldsa87 != null) return true;
+        return false;
+    }
+
+    pub fn requiredVersion(self: Cohort) u16 {
+        return if (self.hasHybridProofs()) protocol.managed_file_installation_pq_version else self.scope.requiredVersion();
+    }
 
     pub fn validate(self: Cohort, a: A) !void {
         if (self.replicas.len == 0 or self.replicas.len > max_replicas) return error.StoreRootEnrollmentChanged;
@@ -274,4 +332,49 @@ pub fn checked(a: A, bytes: []const u8) !std.json.Parsed(Cohort) {
     errdefer parsed.deinit();
     try parsed.value.validate(a);
     return parsed;
+}
+
+test "managed table file initial cohort checks enrolled voter keys and preserves older memberships" {
+    const a = std.testing.allocator;
+    const seed: [32]u8 = @splat(3);
+    const public = (try std.crypto.sign.Ed25519.KeyPair.generateDeterministic(seed)).public_key.toBytes();
+    const root: signing.State = .{ .root_incarnation = 7, .seed = seed, .public_key = public };
+    const identity: enrollment.Identity = .{ .metadata_incarnation = "0123456789abcdef0123456789abcdef".*, .node_id = 3, .store_id = 5, .root_incarnation = 7, .public_key = public };
+    const scope: Scope = .{
+        .range = .{ .metadata_group_id = 1, .metadata_incarnation = identity.metadata_incarnation, .group_id = 401, .namespace = .{ .table_id = 7, .shard_id = 9, .range_id = 11 } },
+        .primary_policy = @splat(2),
+        .field_policy = @splat(3),
+        .definition_digest = @splat(4),
+        .transition_generation = 1,
+    };
+    const legacy = try Replica.sign(scope, identity, 9, root);
+    const original = try std.json.Stringify.valueAlloc(a, Cohort{ .scope = scope, .replicas = &.{legacy} }, .{});
+    defer a.free(original);
+    try std.testing.expect(std.mem.indexOf(u8, original, "mldsa87") == null);
+    try std.testing.expect(std.mem.indexOf(u8, original, "attestation_pq_key_id") == null);
+    const parsed = try checked(a, original);
+    defer parsed.deinit();
+    try std.testing.expectEqual(scope.requiredVersion(), parsed.value.requiredVersion());
+    const pq_seed: [32]u8 = @splat(38);
+    const verifier = (try signing.MLDSA87.KeyPair.generateDeterministic(pq_seed)).public_key.toBytes();
+    const pq: signing.PqIdentity = .{ .root_incarnation = 7, .seed = pq_seed, .key_id = signing.pqKeyId(&verifier) };
+    var candidate: Candidate = .{ .identity = identity, .reporter = 9, .api_url = "https://store.invalid", .verifier = verifier };
+    try std.testing.expectError(error.StoreRootEnrollmentChanged, legacy.requireCandidate(scope, candidate));
+    var hybrid = legacy;
+    try hybrid.countersign(scope, &pq);
+    try hybrid.requireCandidate(scope, candidate);
+    const wire = try std.json.Stringify.valueAlloc(a, Cohort{ .scope = scope, .replicas = &.{hybrid} }, .{});
+    defer a.free(wire);
+    try std.testing.expect(wire.len <= max_attestation_bytes);
+    const admitted = try checked(a, wire);
+    defer admitted.deinit();
+    try std.testing.expectEqual(protocol.managed_file_installation_pq_version, admitted.value.requiredVersion());
+    try admitted.value.replicas[0].verifyPq(scope, &verifier);
+    candidate.verifier = (try signing.MLDSA87.KeyPair.generateDeterministic(@splat(39))).public_key.toBytes();
+    try std.testing.expectError(error.StoreRootEnrollmentChanged, hybrid.requireCandidate(scope, candidate));
+    hybrid.mldsa87.?[0] ^= 1;
+    try std.testing.expectError(error.StoreRootEnrollmentChanged, hybrid.verifyPq(scope, &verifier));
+    const repeated = try std.json.Stringify.valueAlloc(a, parsed.value, .{});
+    defer a.free(repeated);
+    try std.testing.expectEqualSlices(u8, &durableDigest(original), &durableDigest(repeated));
 }

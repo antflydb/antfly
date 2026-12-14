@@ -59,10 +59,10 @@ pub const Coordinator = struct {
                         try self.catalog.prepare(self.catalog.ptr, context, plan.scope.requiredVersion());
                         try selected.ensureTotalCapacityPrecise(a, replicas);
                     }
-                    var batch: [cohort.AssemblyPage.store_page_size]cohort.Candidate = undefined;
-                    @memcpy(batch[0..plan.stores.len], plan.stores);
-                    std.mem.sort(cohort.Candidate, batch[0..plan.stores.len], request.range_group, preferCandidate);
-                    for (batch[0..plan.stores.len]) |candidate| {
+                    const batch = try a.dupe(cohort.Candidate, plan.stores);
+                    defer a.free(batch);
+                    std.mem.sort(cohort.Candidate, batch, request.range_group, preferCandidate);
+                    for (batch) |candidate| {
                         if (alreadySelected(selected.items, candidate)) continue;
                         const replica = self.attest(a, context, plan.scope, candidate) catch |err| switch (err) {
                             error.StoreRootEnrollmentChanged, error.ReadUnavailable => continue,

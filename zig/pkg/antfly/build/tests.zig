@@ -4053,6 +4053,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "managed table file acknowledgment",
             "managed table file journal",
             "managed table file authenticated reads",
+            "managed table file initial cohort",
             "managed checkpoint proof",
             "managed checkpoint route digest",
             "managed checkpoint activation",

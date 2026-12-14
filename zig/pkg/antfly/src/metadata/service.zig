@@ -4677,7 +4677,7 @@ fn baseRequiredCoordinatedDecoderVersion(a: std.mem.Allocator, command: metadata
                 else => return metadata_topology_protocol.managed_cohort_row_bounds_version,
             };
             defer parsed.deinit();
-            return parsed.value.scope.requiredVersion();
+            return parsed.value.requiredVersion();
         },
         .reserve_managed_table => |bytes| {
             const parsed = std.json.parseFromSlice(@import("managed_table_birth.zig").Pending, a, bytes, .{}) catch |err| switch (err) {
@@ -5275,6 +5275,7 @@ fn managedCohortHttpExecutor(service: anytype, local: *?CohortHttp) !@import("an
 
 pub fn assembleManagedReplicaCohort(service: anytype, a: std.mem.Allocator, context: api_operation.RequestContext, request: @import("managed_replica_cohort.zig").AssemblyRequest) ![]u8 {
     if (!context.setting_admin) return error.Forbidden;
+    try ensureDurableDecoderActivation(service, context, metadata_topology_protocol.managed_file_installation_pq_version);
     const cohort = @import("managed_replica_cohort.zig");
     const Catalog = struct {
         fn read(ptr: *anyopaque, alloc: std.mem.Allocator, input: api_operation.RequestContext, query: cohort.CandidateQuery) ![]u8 {
@@ -5360,7 +5361,7 @@ pub fn admitManagedReplicaCohort(service: anytype, a: std.mem.Allocator, context
     if (cohort.scope.range.metadata_group_id != group) return error.StoreRootEnrollmentChanged;
     const bytes = try std.json.Stringify.valueAlloc(a, cohort, .{});
     errdefer a.free(bytes);
-    try ensureDurableDecoderActivation(service, context, cohort.scope.requiredVersion());
+    try ensureDurableDecoderActivation(service, context, metadata_topology_protocol.managed_file_installation_pq_version);
     try service.ensureLinearizableReadWithContext(context);
     const store = service.projectedStore() orelse return error.MissingMetadataStore;
     service.lockCatalogMutation();

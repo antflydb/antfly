@@ -26621,8 +26621,11 @@ pub const ApplyStore = struct {
         const scope = try managed_cohort.Scope.fromAuthority(a, authority);
         const activation = try requireTopologyActivationWithAllocatorTxn(a, &txn, group, scope.requiredVersion());
         try self.requireManagedCohortCandidateTxn(&txn, group, authority.pending.placement.?.role, request.identity, request.reporter);
-        try request.verifyPq(.attest_cohort, try self.managedReadVerifierTxn(&txn, group, request.identity, activation));
-        return scope;
+        const verifier = try self.managedReadVerifierTxn(&txn, group, request.identity, activation);
+        try request.verifyPq(.attest_cohort, verifier);
+        var response = scope;
+        if (verifier) |public| response.attestation_pq_key_id = StoreRootSigning.pqKeyId(public);
+        return response;
     }
 
     fn requireManagedCohortCandidateTxn(self: *ApplyStore, txn: *docstore.DocStore.Txn, group: u64, role: []const u8, identity: store_root_enrollment.Identity, reporter: u64) !void {
@@ -26652,6 +26655,10 @@ pub const ApplyStore = struct {
             var parsed = try managed_cohort.checked(a, bytes);
             defer parsed.deinit();
             try parsed.value.requireScope(scope, placement.replicas);
+            if (parsed.value.hasHybridProofs()) {
+                _ = try requireTopologyActivationWithAllocatorTxn(a, &txn, group, parsed.value.requiredVersion());
+                try verifyRetainedCohortProofs(a, &txn, group, parsed.value);
+            }
             return std.json.Stringify.valueAlloc(alloc, managed_cohort.AssemblyPage{ .admitted = parsed.value }, .{});
         }
 
@@ -26663,7 +26670,8 @@ pub const ApplyStore = struct {
         if (query.after_store != null) if (row) |current| {
             if (std.mem.eql(u8, current.key, seek)) row = try cursor.next();
         };
-        var candidates: [managed_cohort.AssemblyPage.store_page_size]managed_cohort.Candidate = undefined;
+        const activation = try requireTopologyActivationWithAllocatorTxn(a, &txn, group, topology_protocol.managed_table_range_reservation_version);
+        const candidates = try a.alloc(managed_cohort.Candidate, managed_cohort.AssemblyPage.store_page_size);
         var count: usize = 0;
         var visited: usize = 0;
         var last: ?u64 = null;
@@ -26688,8 +26696,14 @@ pub const ApplyStore = struct {
                 .root_incarnation = store.replica_root_incarnation,
                 .public_key = store.replica_root_public_key,
             };
-            if (!try self.storeRootEnrollmentPresentTxn(&txn, group, identity)) continue;
-            candidates[count] = .{ .identity = identity, .reporter = store.reporter_incarnation, .api_url = try a.dupe(u8, store.api_url) };
+            const enrolled = (try self.storeRootEnrollmentTxn(&txn, group, identity)) orelse continue;
+            const verifier = try self.storeRootPqKeyTxn(&txn, group, enrolled);
+            candidates[count] = .{
+                .identity = identity,
+                .reporter = store.reporter_incarnation,
+                .api_url = try a.dupe(u8, store.api_url),
+                .verifier = if (activation.version >= topology_protocol.managed_file_installation_pq_version and verifier != null) verifier.?.* else null,
+            };
             count += 1;
         }
         const more = if (row) |entry| std.mem.startsWith(u8, entry.key, prefix) else false;
@@ -26712,7 +26726,7 @@ pub const ApplyStore = struct {
         defer parsed.deinit();
         const a = parsed.arena.allocator();
         const plan = parsed.value;
-        const activation = try self.requireTopologyActivationTxn(txn, group, plan.scope.requiredVersion());
+        const activation = try self.requireTopologyActivationTxn(txn, group, plan.requiredVersion());
         const range = plan.scope.range;
         if (range.metadata_group_id != group) return error.StoreRootEnrollmentChanged;
         try group_ids.requireDataGroupId(range.group_id);
@@ -26721,6 +26735,7 @@ pub const ApplyStore = struct {
         const key = try managed_cohort.key(&buf, group, range.group_id);
         if (try stagingGet(txn, key)) |prior| {
             if (!std.mem.eql(u8, prior, canonical)) return error.StoreRootEnrollmentChanged;
+            if (plan.hasHybridProofs()) try verifyRetainedCohortProofs(a, txn, group, plan);
             return;
         }
         if (observe) return error.MetadataMutationOutcomeUnknown;
@@ -26729,8 +26744,10 @@ pub const ApplyStore = struct {
         const placement = authority.pending.placement.?;
         if (activation.version >= topology_protocol.managed_cohort_row_bounds_version and placement.ranges > 1 and plan.scope.range_count == null)
             return error.StoreRootEnrollmentChanged;
-        for (plan.replicas) |replica|
+        for (plan.replicas) |*replica| {
             try self.requireManagedCohortCandidateTxn(txn, group, placement.role, replica.identity, replica.reporter_incarnation);
+            try replica.verifyPq(plan.scope, try self.managedReadVerifierTxn(txn, group, replica.identity, activation));
+        }
         try txn.put(key, canonical);
     }
 
@@ -26756,12 +26773,25 @@ pub const ApplyStore = struct {
         if (claim.shard >= table.min_ranges) return error.InvalidCatalogRecord;
         const range = try @import("../../api/tables.zig").deriveInitialRangeForShard(scratch, table, pending.placement.?.transition_generation, claim.shard);
         try plan.requireAuthority(scratch, .{ .pending = pending, .range = range, .ordinal = claim.shard });
-        for (plan.replicas) |replica| {
+        try verifyRetainedCohortProofs(scratch, reader, group, plan);
+        return plan.requiredVersion();
+    }
+
+    // A previously committed classical voter may have enrolled a verifier
+    // later. Hybrid evidence must always verify against the historical root.
+    fn verifyRetainedCohortProofs(a: std.mem.Allocator, reader: anytype, group: u64, plan: managed_cohort.Cohort) !void {
+        var key: [256]u8 = undefined;
+        for (plan.replicas) |*replica| {
             const authority = replica.identity;
             const enrolled = (try relationOptional(reader, try store_root_enrollment.key(&key, group, authority.store_id, authority.root_incarnation))) orelse return error.InvalidCatalogRecord;
-            try authority.requireEnrolled(scratch, enrolled);
+            try authority.requireEnrolled(a, enrolled);
+            if (replica.mldsa87 == null) continue;
+            const parsed = try std.json.parseFromSlice(store_root_enrollment.Identity, a, enrolled, .{});
+            defer parsed.deinit();
+            const id = parsed.value.pq_key_id orelse return error.InvalidCatalogRecord;
+            const raw = try relationOptional(reader, try store_root_enrollment.pqKey(&key, group, authority.store_id, authority.root_incarnation));
+            try replica.verifyPq(plan.scope, try storeRootPqVerifier(id, raw));
         }
-        return plan.scope.requiredVersion();
     }
 
     fn verifyManagedRangeClaims(reader: anytype, pending: managed_birth.Pending) !usize {
@@ -26808,7 +26838,8 @@ pub const ApplyStore = struct {
                 _ = try requireTopologyActivationWithAllocatorTxn(a, txn, group, summary.version);
                 if (change.value_ptr.*) |before| {
                     const prior = try managed_file.validateStored(a, group, key, before);
-                    if (!std.meta.eql(prior.plan, summary.entry.plan) or (prior.installed != null and summary.entry.installed == null))
+                    if (!std.meta.eql(prior.plan, summary.entry.plan) or (prior.installed != null and summary.entry.installed == null) or
+                        (prior.hasHybridInstallation() and !summary.entry.hasHybridInstallation()))
                         return error.InvalidCatalogRecord;
                     try summary.entry.requireRotationTransition(prior);
                 } else if (summary.entry.rotation != null) return error.InvalidCatalogRecord;
@@ -68855,6 +68886,8 @@ fn requireSnapshotRetainsPqEnrollments(alloc: std.mem.Allocator, group: u64, exi
     const prefix = try store_root_enrollment.prefix(&buf, group);
     var file_buf: [96]u8 = undefined;
     const file_prefix = try managed_file.prefix(&file_buf, group);
+    var cohort_buf: [128]u8 = undefined;
+    const cohort_prefix = try managed_cohort.prefix(&cohort_buf, group);
     var pins = std.StringHashMapUnmanaged([]const u8).empty;
     defer pins.deinit(alloc);
     var policy_key_buffers: [metadata_snapshot_group_policy_floors.len][96]u8 = undefined;
@@ -68863,6 +68896,12 @@ fn requireSnapshotRetainsPqEnrollments(alloc: std.mem.Allocator, group: u64, exi
         key.* = try policy.key(key_buf, group);
     }
     for (existing) |row| {
+        if (std.mem.startsWith(u8, row.key, cohort_prefix)) {
+            const parsed = try std.json.parseFromSlice(managed_cohort.Cohort, alloc, row.value, .{});
+            defer parsed.deinit();
+            if (parsed.value.hasHybridProofs()) try pins.put(alloc, row.key, row.value);
+            continue;
+        }
         if (std.mem.startsWith(u8, row.key, file_prefix)) {
             const parsed = try std.json.parseFromSlice(managed_file.Entry, alloc, row.value, .{});
             defer parsed.deinit();

@@ -45,21 +45,10 @@ pub const Placement = struct {
     }
 };
 
-const base64 = std.base64.standard_no_pad;
-const EncodedSignature = [base64.Encoder.calcSize(@sizeOf(signing.PqSignature))]u8;
-
-fn encodeSignature(signature: *const signing.PqSignature) EncodedSignature {
-    var encoded: EncodedSignature = undefined;
-    _ = base64.Encoder.encode(&encoded, signature);
-    return encoded;
-}
-
-fn verifySignature(encoded: *const EncodedSignature, public: *const signing.PqPublicKey, message: []const u8, domain: []const u8) !void {
-    var signature: signing.PqSignature = undefined;
-    base64.Decoder.decode(&signature, encoded) catch return error.Forbidden;
-    if (!std.mem.eql(u8, encoded, &encodeSignature(&signature))) return error.Forbidden;
-    signing.verifyPq(public, message, domain, &signature) catch return error.Forbidden;
-}
+const proofs = @import("managed_attestation.zig");
+const EncodedSignature = proofs.EncodedSignature;
+const encodeSignature = proofs.encodeSignature;
+const verifySignature = proofs.verifySignature;
 
 pub const Acknowledgment = struct {
     file: keys.ManagedFileProof,
