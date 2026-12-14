@@ -1215,6 +1215,13 @@ update and strong read after activation. The fixture checks that the old
 placement cannot claim work, finalizes removal only after the drain is
 complete, and verifies the exact counter totals on both cold survivors.
 
+Use `--automatic-compacted-voter-replacement` to exercise the retiring
+listener after the successor takes over. The fixture retries an identified
+write through the retiring listener, checks that a changed payload conflicts,
+and commits an ordinary document insert through the same listener. A cold
+successor quorum verifies the forwarded insert. Forwarding uses the current
+serving roster and preserves the original route fence and request identity.
+
 Three runs with `-Dstrip=true` on the arm64 macOS workstation measured a
 0.85–1.95 s interval from requesting the drain to observing activation. The
 longest gap between acknowledged increments that overlapped relocation was

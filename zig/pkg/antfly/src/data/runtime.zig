@@ -19426,7 +19426,10 @@ pub const DataServer = struct {
         }
         if (self.quepaxa_shards) |host| switch (host.route(fence.route.group_id)) {
             .mounted => |table_host| return table_host.batcher().batchGroupRoutedWithCancellation(alloc, fence, table_name, req, cancellation),
-            .unavailable => return error.PreDispatchDecisionAdmissionUnavailable,
+            .unavailable => {
+                if (try self.forwardQuePaxaPlacementBatch(alloc, fence, table_name, req, cancellation, null)) return;
+                return error.PreDispatchDecisionAdmissionUnavailable;
+            },
             .raft => {},
         };
         return self.proposeRoutedRaftBatch(alloc, fence, table_name, req, cancellation, null);
@@ -19466,8 +19469,20 @@ pub const DataServer = struct {
         const self: *DataServer = @ptrCast(@alignCast(ptr));
         if (fence.route.execution != .replicated) return error.IdentifiedBatchUnsupported;
         if (self.quepaxa_shards) |shards| switch (shards.route(fence.route.group_id)) {
-            .mounted => |table_host| return table_host.batchIdentified(alloc, fence, table_name, req, cancellation, id),
-            .unavailable => return error.PreDispatchDecisionAdmissionUnavailable,
+            .mounted => |table_host| {
+                table_host.batchIdentified(alloc, fence, table_name, req, cancellation, id) catch |err| switch (err) {
+                    error.TopologyChanged, error.StorageReadTemporarilyUnavailable, error.PreDispatchDecisionAdmissionUnavailable => {
+                        if (try self.forwardQuePaxaPlacementBatch(alloc, fence, table_name, req, cancellation, id)) return;
+                        return err;
+                    },
+                    else => return err,
+                };
+                return;
+            },
+            .unavailable => {
+                if (try self.forwardQuePaxaPlacementBatch(alloc, fence, table_name, req, cancellation, id)) return;
+                return error.PreDispatchDecisionAdmissionUnavailable;
+            },
             .raft => {},
         };
         return self.commitNativeReturnBatch(alloc, fence, table_name, req, cancellation, id);
@@ -23307,6 +23322,92 @@ pub const DataServer = struct {
         }
     }
 
+    fn forwardQuePaxaPlacementBatch(
+        self: *DataServer,
+        alloc: std.mem.Allocator,
+        fence: antfly.metadata_api.CatalogRouteFence,
+        table_name: []const u8,
+        req: antfly.db.types.BatchRequest,
+        cancellation: antfly.db.types.CancellationToken,
+        id: ?u128,
+    ) !bool {
+        if (self.api_server_cfg.internal_service_secret == null or
+            fence.protocol == antfly.metadata_api.CatalogRouteFence.decision_protocol or
+            fence.native_participant != null or fence.admission_relation_minter != null or fence.admission_trigger_minter != null or
+            fence.admission_body_digest != null or fence.admission_command_digest != null or
+            fence.admission_sql_relation_owner != null or fence.admission_relation_grant.len != 0 or
+            fence.admission_trigger_grant.len != 0) return false;
+        try fence.validate();
+        const remote = self.remote_metadata orelse return false;
+        var rows = req;
+        rows.seed_report = null;
+        if (!rows.hasOnlyOrdinaryDocumentEffects()) return false;
+
+        const local_node_id = if (self.store_registration) |registration| registration.node_id else 0;
+        const clock = antfly.public_api.table_catalog.RoutingBudget.initIo(null, self.dataRaftIo());
+        const deadline = @min(
+            clock.deadlineFrom(.{ .deadline_ns = fence.admission_deadline_ns, .io = fence.admission_deadline_io }) orelse std.math.maxInt(u64),
+            clock.nowNs() +| data_raft_batch_leader_wait_ns,
+        );
+        var signal = antfly.raft.transport.http_common.RequestCancellation.fromToken(
+            if (cancellation.ptr != null) cancellation else fence.admission_cancellation,
+        );
+        const route: DataRaftBatchRoute = .{
+            .discovery = .catalog,
+            .allow_remote_forward = true,
+            .campaign_allowed = false,
+            .forwards_remaining = 1,
+            .cancellation = &signal,
+            .write_route_fence = fence,
+        };
+        const group = fence.route.group_id;
+        const budget: antfly.public_api.table_router.RouteBudget = .{
+            .clock = antfly.public_api.table_catalog.RoutingBudget.initIo(deadline, self.dataRaftIo()),
+            .cancellation = signal.token(),
+        };
+        var peers = try remote.acquireControlReadGeneration(budget);
+        defer peers.release();
+        for (0..2) |attempt| {
+            if (peers.hasQuePaxaReadRoster(group)) {
+                const candidates = try peers.readingNodes(alloc, group);
+                defer alloc.free(candidates);
+                for (candidates) |target| {
+                    if (target == local_node_id) continue;
+                    if (clock.nowNs() >= deadline) return false;
+                    try cancellation.check();
+                    try fence.admission_cancellation.check();
+                    const uri = peers.nodes.get(target) orelse continue;
+                    const forwarded = self.forwardBatchToReplica(
+                        alloc,
+                        group,
+                        table_name,
+                        req,
+                        local_node_id,
+                        target,
+                        uri,
+                        deadline,
+                        route,
+                        false,
+                        id,
+                    ) catch |err| switch (err) {
+                        // A typed refusal proves that no proposal was dispatched.
+                        error.StorageReadTemporarilyUnavailable => continue,
+                        else => return err,
+                    };
+                    if (forwarded) return true;
+                }
+            }
+            if (attempt != 0 or clock.nowNs() >= deadline) break;
+            // A placement change can retire every cached target while this
+            // request is in flight. Refresh endpoint hints once, retaining
+            // the exact route fence and request identity.
+            const refreshed = try remote.refreshControlReadGenerationAfterMiss(peers, budget);
+            peers.release();
+            peers = refreshed;
+        }
+        return false;
+    }
+
     fn forwardRaftBatchToPlacementReplica(
         self: *DataServer,
         alloc: std.mem.Allocator,
@@ -23327,6 +23428,35 @@ pub const DataServer = struct {
         last_target_node_id.* = target_node_id;
         const base_uri = (try peers.forwardingUri(alloc, target_node_id)) orelse return false;
         defer alloc.free(base_uri);
+        return self.forwardBatchToReplica(
+            alloc,
+            group_id,
+            table_name,
+            req,
+            local_node_id,
+            target_node_id,
+            base_uri,
+            deadline_ns,
+            route,
+            request_campaign_consumed,
+            if (route.write_identity) |identity| identity.id else null,
+        );
+    }
+
+    fn forwardBatchToReplica(
+        self: *DataServer,
+        alloc: std.mem.Allocator,
+        group_id: u64,
+        table_name: []const u8,
+        req: antfly.db.types.BatchRequest,
+        local_node_id: u64,
+        target_node_id: u64,
+        base_uri: []const u8,
+        deadline_ns: u64,
+        route: DataRaftBatchRoute,
+        request_campaign_consumed: bool,
+        id: ?u128,
+    ) !bool {
         if (self.read_endpoint_backoff.coolingDown(base_uri, self.dataRaftMonotonicNs())) return false;
 
         var forward_lane = try self.acquireDataRaftForwardLaneUntil(group_id, deadline_ns, route);
@@ -23365,7 +23495,7 @@ pub const DataServer = struct {
             forwarding,
             route.cancellation,
             encoded_route_fence,
-            if (route.write_identity) |identity| identity.id else null,
+            id,
         ) catch |err| {
             switch (classifyDataRaftForwardError(err)) {
                 .safe_to_retry => {

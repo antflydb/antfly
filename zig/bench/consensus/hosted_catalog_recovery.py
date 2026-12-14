@@ -5001,6 +5001,41 @@ def assert_initial_placement(
                 status,
                 body,
             )
+            if compacted_drain:
+                # The public listener is still running, but this store has
+                # relinquished its local shard. Retry the exact original
+                # command and check that a changed body conflicts there too.
+                retired_url = stores[retired]["api_url"] + batch_path
+                status, body = json_request(
+                    retired_url, "POST", batch, headers=write_headers
+                )
+                assert status == 201 and json.loads(body)["status"] == "committed", (
+                    status,
+                    body,
+                )
+                status, body = json_request(
+                    retired_url,
+                    "POST",
+                    {"deletes": ["first"], "sync_level": "write"},
+                    headers=write_headers,
+                )
+                assert status == 409 and b"already used" in body, (status, body)
+                status, body = json_request(
+                    retired_url,
+                    "POST",
+                    {
+                        "inserts": {"through-retiring-voter": {"count": 1}},
+                        "sync_level": "write",
+                    },
+                )
+                assert status == 201 and json.loads(body)["inserted"] == 1, (
+                    status,
+                    body,
+                )
+                print(
+                    "The retiring listener forwarded public writes to the successor",
+                    flush=True,
+                )
             processes[retired].terminate()
             processes[retired].wait(timeout=15)
             status, body = request(cluster, node, "DELETE", retired_node)
@@ -5072,6 +5107,15 @@ def assert_initial_placement(
 
         restarted = cold_open_data_majority(stores, quorum, read_path)
         fresh = restarted[replacement]["api_url"]
+        if compacted_drain:
+            for voter in quorum:
+                assert_mixed_document(
+                    restarted[voter]["api_url"],
+                    "through-retiring-voter",
+                    1,
+                    indexed=False,
+                    cold=True,
+                )
         if compacted_drain or manual_learner:
             assert_compacted_checkpoint(replacement)
             adopted = (
