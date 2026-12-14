@@ -6182,3 +6182,36 @@ reuse lost 15/240 hits at 10 and 137/2,400 at 100. These eight
 synthetic queries expose sensitivity to repeated vectors and insertion
 order. They do not establish the cause or estimate the effect on
 OfficeQA. Keep the merge hold while investigating this regression.
+
+### Reusing distances inside a split
+
+Run `zig build lib-vectorindex-test --release=fast -Dtest-filter='duplicate partition distances'`
+from `zig/`. This test compares the same K-means partition with
+and without adaptive distance reuse. It alternates execution order
+over 40 seeds, checking both child ID sequences and centroid bytes.
+
+The splitter samples four coordinates to choose a scratch slot,
+then compares the full partition row byte for byte. A match allows
+reuse of the initial seed distance and each assignment margin.
+Centroid additions, balance decisions and random draws stay in input
+order with one contribution per document. A match between decoded
+rows never implies that the original float32 payloads are identical.
+The optional representative table takes four bytes per member when
+at least one eighth of the rows can reuse distances. Collisions
+and allocation failure can only reduce reuse.
+
+Local v0.3.x ReleaseFast results, 512 rows of 768 dimensions,
+total milliseconds over 40 partitions per setting
+
+| Inputs | Control | Adaptive |
+| --- | ---: | ---: |
+| 512 distinct | 37.75 | 38.19 |
+| 73 distinct | 21.06 | 17.46 |
+| 73 source vectors, 448 reconstructed and 64 fresh rows | 23.67 | 19.15 |
+| One vector | 64.45 | 33.19 |
+| 512 distinct with identical fingerprints | 20.39 | 20.51 |
+
+These timings cover partitioning only. They exclude storage reads
+and quantization. Because the assignments are unchanged for the
+same input matrix, this optimization cannot correct routing changes
+introduced by reconstructing the input matrix.
