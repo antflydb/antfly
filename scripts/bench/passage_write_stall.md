@@ -4951,3 +4951,36 @@ Two additional runs combined the fixed 2,048-item limit with
 `ANTFLY_DERIVED_REPLAY_MAX_WINDOWS_PER_PUBLISH=4`. They caught up
 in 14.33 and 14.34 s. The fixed limits are diagnostic controls. These
 measurements do not establish a throughput gain from adaptive sizing.
+
+The large fixture starts the resident maintenance scheduler by default.
+Set `ANTFLY_BENCH_REPLACEMENT_MAINTENANCE=0` for the unscheduled control.
+The short fixture keeps its previous default. For per-batch phase timing
+set `ANTFLY_BENCH_WRITE_STALL_TRACE=1`. Run traced trials separately.
+
+On Linux ARM64 with four vCPUs, 8 GiB and a 300-read-IOPS cap, the first
+four unscheduled ReleaseFast trials with 4,096 seed rows all stalled on
+batch 125 (one-based). The maximum was 2.15–3.01 s. Adding 1,024 seed
+rows moved the stall eight batches earlier. With 8,192 seed rows it
+occurred at batch 93. Each of those batches ended at 20,096 additional
+rows beyond the initial marker. The traced 4,096-seed control spent
+2.837 s of its 2.926 s maximum in a foreground source checkpoint, of
+which 2.798 s was staging.
+
+With maintenance enabled in the traced pair, checkpoint staging ran for
+3.510 s in the background. The slowest acknowledgement took 808 ms,
+including 360 ms for source WAL sync and 436 ms for primary WAL sync.
+Those barriers protect different state. The test preserves both.
+
+The first four trials reached equality in 2.15–3.28 s. The 97-record
+apply took 0.94–1.08 s, below the adaptive threshold. Both settings
+admitted identical window sizes. This fixture demonstrates a repeatable
+checkpoint boundary and a way to separate it from replay window sizing.
+The retained-corpus watchdog and write tail require their own traces.
+
+A final VM check verified schedule selection in the receipt. The large
+default had 738 overlapping reads, 1.79 s targeted visibility, 1.97 s
+catch-up and 1.98 s broad rank one. Acknowledgement p95 / maximum were
+270 / 764 ms. The unscheduled control reproduced the batch-125 stall
+with 149 / 2,627 ms. Scheduling improved the maximum in this pair while
+raising p95. Both verified 100 projected hits. One pair is insufficient
+to establish a distributional improvement.
