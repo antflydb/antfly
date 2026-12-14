@@ -219,11 +219,17 @@ pub fn Server(comptime voters: usize) type {
             return self.admin_listener.runtimeFailure() orelse self.peer_listener.listener.runtimeFailure();
         }
 
-        pub fn runCatalogCompaction(self: *Self, io: std.Io, root: []const u8, key: [32]u8, threshold: u64) void {
+        fn maintainCatalogCheckpoint(self: *Self, root: []const u8, key: [32]u8) !void {
+            if (try self.host.recoverLiveCatalog(root, key)) return;
+            if (self.host.profile.compact_after_entries) |threshold|
+                _ = try self.host.compactLiveCatalog(root, key, threshold);
+        }
+
+        pub fn runCatalogCheckpointMaintenance(self: *Self, io: std.Io, root: []const u8, key: [32]u8) void {
             var last_error: ?anyerror = null;
             while (true) {
-                std.Io.sleep(io, .fromSeconds(1), .awake) catch return;
-                _ = self.host.compactLiveCatalog(root, key, threshold) catch |err| {
+                std.Io.sleep(io, .fromSeconds(2), .awake) catch return;
+                self.maintainCatalogCheckpoint(root, key) catch |err| {
                     switch (err) {
                         error.Canceled => return,
                         error.CatalogWalSelectionUncertain => {
@@ -233,7 +239,7 @@ pub fn Server(comptime voters: usize) type {
                         else => {},
                     }
                     if (err != error.ApplicationDecoderUnavailable and (last_error == null or last_error.? != err))
-                        std.log.warn("QuePaxa catalog compaction deferred err={s}", .{@errorName(err)});
+                        std.log.warn("QuePaxa catalog checkpoint maintenance deferred err={s}", .{@errorName(err)});
                     last_error = err;
                     continue;
                 };

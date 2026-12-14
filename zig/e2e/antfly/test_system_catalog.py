@@ -18,6 +18,7 @@
 import hashlib
 import json
 import os
+import signal
 import subprocess
 import tempfile
 import threading
@@ -1641,8 +1642,9 @@ def test_distributed_sql_view_cascade_survives_cold_majority(
     [_quepaxa_backend(catalog_compact_after_entries=1)],
     indirect=True,
 )
+@pytest.mark.parametrize("recovery", ["restart", "live"])
 def test_quepaxa_catalog_compacts_and_recovers_a_lagging_voter(
-    three_by_three_backup_cluster,
+    three_by_three_backup_cluster, recovery
 ):
     cluster = three_by_three_backup_cluster
     original = f"before_checkpoint_{uuid.uuid4().hex[:8]}"
@@ -1694,27 +1696,59 @@ def test_quepaxa_catalog_compacts_and_recovers_a_lagging_voter(
         live_selection = wait_until(live_checkpoint, timeout_s=45)
         assert live_selection is not None, cluster.debug_logs()
         assert cluster.metadata_procs[0].pid == original_pid
-        cluster.metadata_procs[2].kill()
-        cluster.metadata_procs[2].wait(timeout=10)
-        recent = create_table(latest)
-        recent_snapshot = cluster.metadata_snapshot(0)
-        assert any(int(row["table_id"]) == recent for row in recent_snapshot["tables"])
-        recent_index = int(recent_snapshot["status"]["metadata_epoch"])
-        assert checkpoint_index(source_selector.read_bytes()) < recent_index
-        cluster.metadata_procs[0].kill()
-        cluster.metadata_procs[0].wait(timeout=10)
-        cluster.restart_crashed_node(metadata=True, index=0, startup_timeout_s=45)
-        cold_selection = source_selector.read_bytes()
-        assert checkpoint_index(cold_selection) >= recent_index
-
-        # Recover with only the compacted donor available. The missing
-        # voter cannot replay the pruned entries from another history.
-        cluster.metadata_procs[1].kill()
-        cluster.metadata_procs[1].wait(timeout=10)
-        cluster.restart_crashed_node(metadata=True, index=2, startup_timeout_s=45)
+        recipient = cluster.metadata_procs[2]
         receiver_selector = cluster.root / "metadata-3-replicas/quepaxa-voter-wal.v1"
-        assert receiver_selector.read_bytes()[:4] == b"QWG2"
-        snapshot = cluster.metadata_snapshot(2)
+        paused = recovery == "live"
+        if paused:
+            recipient.send_signal(signal.SIGSTOP)
+        else:
+            recipient.kill()
+            recipient.wait(timeout=10)
+        try:
+            recent = create_table(latest)
+            recent_snapshot = cluster.metadata_snapshot(0)
+            assert any(
+                int(row["table_id"]) == recent for row in recent_snapshot["tables"]
+            )
+            recent_index = int(recent_snapshot["status"]["metadata_epoch"])
+            assert checkpoint_index(source_selector.read_bytes()) < recent_index
+            cluster.metadata_procs[0].kill()
+            cluster.metadata_procs[0].wait(timeout=10)
+            cluster.restart_crashed_node(metadata=True, index=0, startup_timeout_s=45)
+            cold_selection = source_selector.read_bytes()
+            assert checkpoint_index(cold_selection) >= recent_index
+
+            # The recipient has only the compacted donor to fill its gap.
+            cluster.metadata_procs[1].kill()
+            cluster.metadata_procs[1].wait(timeout=10)
+            if paused:
+                recipient.send_signal(signal.SIGCONT)
+                paused = False
+
+                def donor_checkpoint_installed():
+                    assert recipient.poll() is None, cluster.debug_logs()
+                    try:
+                        selection = receiver_selector.read_bytes()
+                    except FileNotFoundError:
+                        return False
+                    return (
+                        selection[:4] == b"QWG2"
+                        and int.from_bytes(selection[60:68], "little") >= recent_index
+                    )
+
+                assert wait_until(donor_checkpoint_installed, timeout_s=45), (
+                    cluster.debug_logs()
+                )
+                assert cluster.metadata_procs[2] is recipient
+            else:
+                cluster.restart_crashed_node(
+                    metadata=True, index=2, startup_timeout_s=45
+                )
+                assert receiver_selector.read_bytes()[:4] == b"QWG2"
+        finally:
+            if paused and recipient.poll() is None:
+                recipient.send_signal(signal.SIGCONT)
+        snapshot = cluster.metadata_snapshot(2, request_timeout_s=10)
         assert {first, recent} <= {int(row["table_id"]) for row in snapshot["tables"]}
 
         later = create_table(f"recovered_catalog_{uuid.uuid4().hex[:8]}")

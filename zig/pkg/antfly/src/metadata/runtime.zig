@@ -1603,6 +1603,7 @@ fn runCatalog(server: anytype, io: std.Io, supervisor: *antfly.common.runtime_li
     var last_scope_retirement_error: ?anyerror = null;
     var workers: std.Io.Group = .init;
     defer workers.cancel(io);
+    try workers.concurrent(io, Runtime.runCatalogCheckpointMaintenance, .{ server, io, options.root, options.key });
     while (!supervisor.shouldStop(signals.cancellationRequested())) {
         if (server.runtimeFailure()) |err| return supervisor.fail("metadata", "quepaxa-catalog-http", err);
         if (!active) {
@@ -1615,8 +1616,6 @@ fn runCatalog(server: anytype, io: std.Io, supervisor: *antfly.common.runtime_li
             };
             try workers.concurrent(io, Runtime.runWorkOwnership, .{ server, io });
             try workers.concurrent(io, Runtime.runChangefeedPressure, .{ server, io });
-            if (server.host.profile.compact_after_entries) |threshold|
-                try workers.concurrent(io, Runtime.runCatalogCompaction, .{ server, io, options.root, options.key, threshold });
             if (server.host.profile.runsSuccessorWorker())
                 try workers.concurrent(io, Runtime.runSuccessorReconciliation, .{ server, io });
             if (server.host.profile.initial_placement_backend == .quepaxa) {

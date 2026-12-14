@@ -1487,6 +1487,25 @@ test "a lagging voter stages a donor snapshot with its own identity and custody"
     try compacted.confirmCompactedApplication(cut);
     try std.testing.expectError(error.SnapshotRequired, compacted.fetch(a, chosen));
 
+    // While a donor image is staged, another vote can change the WAL
+    // without changing the committed index. That image must not take over.
+    var live_wal: TestWal = .{ .allocator = a };
+    defer live_wal.deinit();
+    const pinned = try recipient.pinVoterRewrite(null);
+    var live = try pinned.prepareCatchUp(a, &live_wal, &compacted, options);
+    defer live.deinit();
+    try std.testing.expect(pinned.matchesSource(&recipient));
+    _ = try recipient.recordWithContent(.{
+        .slot = local_vote.slot,
+        .step = local_vote.step + 1,
+        .proposal = local_vote.proposal,
+    }, .{ .value = pending, .request = 2, .bytes = "retained only by the recipient" });
+    try std.testing.expectEqual(pinned.cut.index, recipient.committed);
+    try std.testing.expect(!pinned.matchesSource(&recipient));
+    try std.testing.expectError(error.SnapshotRequired, live.readUpperBound());
+    try live.confirmCompactedApplication(cut);
+    try std.testing.expectEqual(@as(?u64, 2), try live.receipt(3, chosen));
+
     var staged: TestWal = .{ .allocator = a };
     defer staged.deinit();
     try std.testing.expectError(error.WrongSnapshotDonor, recipient.writeCaughtUpVoter(a, &staged, &recipient, options));

@@ -428,11 +428,11 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
 
             /// Run off the replica lock. Replay exactly the pinned prefix,
             /// even if the live WAL has since grown.
-            pub fn prepare(pinned: VoterRewrite, a: std.mem.Allocator, destination: *Wal, compaction: Compaction) !PreparedVoterRewrite {
+            fn openPinned(pinned: VoterRewrite, a: std.mem.Allocator, destination: *Wal) !Self {
                 if (destination == pinned.wal) return error.ExistingReplicaLog;
                 if (pinned.lsn > pinned.wal.lastLsn()) return error.WrongPredecessorHistory;
                 var view = try recoverHistoryPrefix(a, pinned.wal, pinned.config, pinned.prior, pinned.lsn);
-                defer view.deinit();
+                errdefer view.deinit();
                 if (view.committed != pinned.cut.index or !std.meta.eql(view.prefix_hash, pinned.cut.hash))
                     return error.WrongPredecessorHistory;
                 if (pinned.prior) |prior| {
@@ -444,8 +444,32 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
                     const applied = @max(inherited, prior.compaction.?.snapshot.index);
                     try view.confirmCompactedApplication(.{ .index = applied, .hash = try view.prefixHash(applied) });
                 }
+                return view;
+            }
+
+            pub fn prepare(pinned: VoterRewrite, a: std.mem.Allocator, destination: *Wal, compaction: Compaction) !PreparedVoterRewrite {
+                var view = try pinned.openPinned(a, destination);
+                defer view.deinit();
                 const cut = try view.writeCompactedVoter(a, destination, compaction);
                 return .{ .pinned = pinned, .log = try recoverCompactedVoter(a, destination, pinned.config, cut, compaction) };
+            }
+
+            /// A donor checkpoint supersedes the pinned history. The host
+            /// must still require matchesSource under its publication lock.
+            pub fn prepareCatchUp(pinned: VoterRewrite, a: std.mem.Allocator, destination: *Wal, donor: anytype, compaction: Compaction) !Self {
+                var view = try pinned.openPinned(a, destination);
+                defer view.deinit();
+                try view.writeCaughtUpVoter(a, destination, donor, compaction);
+                return recoverCompactedVoter(a, destination, pinned.config, compaction.snapshot, compaction);
+            }
+
+            /// Compare the entire WAL cut, including newly recorded votes
+            /// and payload custody that do not advance the committed prefix.
+            pub fn matchesSource(pinned: VoterRewrite, source: *const Self) bool {
+                source.checkVoting() catch return false;
+                return pinned.wal == source.store.wal and std.meta.eql(pinned.config, source.config) and
+                    pinned.lsn == source.store.last_lsn and pinned.cut.index == source.committed and
+                    std.meta.eql(pinned.cut.hash, source.prefix_hash);
             }
         };
 

@@ -268,32 +268,133 @@ pub fn Host(comptime voters: usize, comptime Application: type) type {
             try peer.beginMaintenanceDrain();
             defer peer.endMaintenanceDrain();
 
-            const previous_dir = swap: {
+            try peer.mutex.lock(io);
+            defer peer.mutex.unlock(io);
+            try rewrite.finish(&self.log);
+            const applied = try self.voter.catalog.appliedIndex(cfg.group);
+            try rewrite.log.confirmCompactedApplication(.{ .index = applied, .hash = try self.log.prefixHash(applied) });
+            try candidate.sync(true);
+            publishing = true;
+            try self.publishLiveGenerationLocked(generation, dir, &candidate, &rewrite.log, null);
+            installed = true;
+            return true;
+        }
+
+        const ProjectionInstall = struct { bytes: []const u8, prior: ?[32]u8 };
+
+        fn publishLiveGenerationLocked(self: *Self, generation: voter_wal.Generation, dir: std.Io.Dir, candidate: *wal.WAL, replacement: *Log, projection: ?ProjectionInstall) !void {
+            const io = self.genesis.io;
+            // Rename or projection application may already be durable when
+            // an operation fails. Keep both generations and stop voting.
+            self.selectLiveGenerationLocked(generation, projection, replacement) catch |err| {
+                std.log.err("QuePaxa catalog WAL selection failed err={s}", .{@errorName(err)});
+                self.log.store.poisoned = true;
+                return error.CatalogWalSelectionUncertain;
+            };
+            std.mem.swap(wal.WAL, &self.journal, candidate);
+            self.log.exchangeVoterHistory(replacement);
+            self.log.store.wal = &self.journal;
+            replacement.store.wal = candidate;
+            if (self.snapshot_dir) |old| old.close(io);
+            self.snapshot_dir = dir;
+            self.voter.peer.voter_snapshot_dir = dir;
+        }
+
+        fn selectLiveGenerationLocked(self: *Self, generation: voter_wal.Generation, projection: ?ProjectionInstall, replacement: *Log) !void {
+            try generation.publish(self.genesis.io, self.genesis.dir);
+            if (projection) |input| {
+                const cfg = self.log.config;
+                try self.store.installQuePaxaSnapshot(self.a, cfg.group, generation.snapshot.index, input.bytes, input.prior, generation.snapshot.hash);
+                try self.store.requireMetadataIncarnation(cfg.group, cfg.incarnation);
+                const applied = try @import("quepaxa_catalog.zig").verifiedAppliedIndex(replacement, &self.store, cfg.group);
+                try replacement.confirmCompactedApplication(.{ .index = applied, .hash = try replacement.prefixHash(applied) });
+            }
+        }
+
+        /// Fetch a donor checkpoint while the existing voter remains live.
+        /// Publish only if the recipient's WAL still matches the pinned cut.
+        pub fn recoverLiveCatalog(self: *Self, root: []const u8, key: [32]u8) !bool {
+            const peer = &self.voter.peer;
+            const io = self.genesis.io;
+            const cfg = self.log.config;
+            const committed = cut: {
                 try peer.mutex.lock(io);
                 defer peer.mutex.unlock(io);
-                try rewrite.finish(&self.log);
-                const applied = try self.voter.catalog.appliedIndex(cfg.group);
-                try rewrite.log.confirmCompactedApplication(.{ .index = applied, .hash = try self.log.prefixHash(applied) });
-                try candidate.sync(true);
-                publishing = true;
-                generation.publish(io, root_dir) catch |err| {
-                    // Rename may have succeeded. Keep both generations and
-                    // stop voting until recovery opens the durable selection.
-                    std.log.err("QuePaxa catalog WAL selection failed err={s}", .{@errorName(err)});
-                    self.log.store.poisoned = true;
-                    return error.CatalogWalSelectionUncertain;
-                };
-                std.mem.swap(wal.WAL, &self.journal, &candidate);
-                self.log.exchangeVoterHistory(&rewrite.log);
-                self.log.store.wal = &self.journal;
-                rewrite.log.store.wal = &candidate;
-                const previous = self.snapshot_dir;
-                self.snapshot_dir = dir;
-                peer.voter_snapshot_dir = dir;
-                installed = true;
-                break :swap previous;
+                break :cut self.log.committed;
             };
-            if (previous_dir) |old| old.close(io);
+            for (cfg.members) |node| {
+                if (node == cfg.node) continue;
+                var donor = (peer.voterSnapshotDonor(self.a, node, .{
+                    .deadline_ns = @import("antfly_platform").time.monotonicNs() +| 2 * std.time.ns_per_s,
+                }) catch |err| switch (err) {
+                    error.Canceled, error.OutOfMemory => return err,
+                    else => continue,
+                }) orelse continue;
+                if (donor.snapshot.index <= committed) continue;
+                donor.history.transfer.context.deadline_ns = @import("antfly_platform").time.monotonicNs() +| 60 * std.time.ns_per_s;
+                if (self.installLiveDonor(root, key, donor)) |installed| {
+                    if (installed) return true;
+                } else |err| switch (err) {
+                    error.HandoffUnavailable, error.IncompleteApplicationSnapshot, error.ApplicationSnapshotUnavailable, error.ConnectionRefused, error.DeadlineExceeded, error.Timeout => continue,
+                    else => return err,
+                }
+            }
+            return false;
+        }
+
+        fn installLiveDonor(self: *Self, root: []const u8, key: [32]u8, donor: Peer.VoterSnapshotDonor) !bool {
+            const io = self.genesis.io;
+            const peer = &self.voter.peer;
+            const cfg = self.log.config;
+            const signing_key = cfg.peerKey(key);
+            const anchor = donor.snapshot;
+            const root_dir = self.genesis.dir;
+            const generation = try voter_wal.Generation.stageSnapshotInstall(io, root_dir, anchor);
+            var publishing = false;
+            var installed = false;
+            defer if (installed) {
+                voter_wal.Generation.reclaimSuperseded(generation, io, root_dir) catch |err|
+                    std.log.warn("QuePaxa catalog WAL cleanup deferred err={s}", .{@errorName(err)});
+            } else if (!publishing) {
+                root_dir.deleteTree(io, &generation.name()) catch {};
+            };
+            const dir = try generation.openDir(io, root_dir);
+            defer if (!installed) dir.close(io);
+            {
+                const file = try dir.createFile(io, voter_wal.snapshot_name, .{ .read = true, .exclusive = true });
+                defer file.close(io);
+                if (!try donor.history.downloadSnapshot(self.a, io, file)) return error.ApplicationSnapshotUnavailable;
+                try file.sync(io);
+            }
+            const snapshot = try self.loadCatalogCheckpoint(dir, generation, key);
+            defer self.a.free(snapshot);
+            const image = try metadata_snapshot.Snapshot.open(snapshot, cfg.group, signing_key);
+            const pinned = cut: {
+                try peer.mutex.lock(io);
+                defer peer.mutex.unlock(io);
+                if (anchor.index <= self.log.committed or anchor.index < self.log.highest_observed) return false;
+                const prior: ?Log.Compaction = if (self.log.compacted_snapshot) |selected|
+                    .{ .snapshot = selected, .key = signing_key }
+                else
+                    null;
+                break :cut try self.log.pinVoterRewrite(prior);
+            };
+            const path = try generation.walPath(self.a, root);
+            defer self.a.free(path);
+            var candidate = try wal.WAL.open(path.ptr, wal.WalOptions{ .backend = .lsm });
+            defer candidate.close();
+            var replacement = try pinned.prepareCatchUp(self.a, &candidate, &donor.history, .{ .snapshot = anchor, .key = signing_key });
+            defer replacement.deinit();
+            try candidate.sync(true);
+
+            try peer.mutex.lock(io);
+            defer peer.mutex.unlock(io);
+            if (!pinned.matchesSource(&self.log)) return false;
+            const applied = try self.voter.catalog.appliedIndex(cfg.group);
+            const prior = if (applied == 0) null else try self.log.prefixHash(applied);
+            publishing = true;
+            try self.publishLiveGenerationLocked(generation, dir, &candidate, &replacement, .{ .bytes = image.payload, .prior = prior });
+            installed = true;
             return true;
         }
 
