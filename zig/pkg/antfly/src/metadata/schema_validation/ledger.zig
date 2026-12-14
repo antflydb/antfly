@@ -50,6 +50,32 @@ pub fn requiresAdmissionAuthority(bytes: []const u8) bool {
     // carries immutable inputs. Keep permission classification with its codec.
     return std.mem.startsWith(u8, bytes, begin_magic);
 }
+/// Only the catalog coordinator decides when validated owners may install
+/// and when their installed generation may become visible. Read just the
+/// top-level command tag, including JSON escapes. The full decoder still
+/// validates the command before apply.
+pub fn requiresCoordinatorAuthority(alloc: A, bytes: []const u8) !bool {
+    if (requiresAdmissionAuthority(bytes)) return false;
+    if (bytes.len == 0 or bytes.len > max_control_command_bytes) return error.InvalidGenerationPublication;
+    var scanner = std.json.Scanner.initCompleteInput(alloc, bytes);
+    defer scanner.deinit();
+    const start = scanner.next() catch |err| return commandTagError(err);
+    if (start != .object_begin) return error.InvalidGenerationPublication;
+    const token = scanner.nextAllocMax(alloc, .alloc_if_needed, 32) catch |err| return commandTagError(err);
+    const name = switch (token) {
+        .string => |name| name,
+        .allocated_string => |name| name,
+        else => return error.InvalidGenerationPublication,
+    };
+    defer if (token == .allocated_string) alloc.free(name);
+    const tag = std.meta.stringToEnum(std.meta.Tag(Command), name) orelse return error.InvalidGenerationPublication;
+    return tag == .install or tag == .publish;
+}
+
+fn commandTagError(err: anyerror) error{ OutOfMemory, InvalidGenerationPublication } {
+    return if (err == error.OutOfMemory) error.OutOfMemory else error.InvalidGenerationPublication;
+}
+
 /// Project the manifest with fixed memory before decoding raw preparation
 /// inputs. Malformed binary headers conservatively require the newest decoder;
 /// parseCommand still rejects them before any mutation is staged.

@@ -3004,7 +3004,7 @@ test "QuePaxa HTTP catalog runtime serves signed requests with an exclusive engi
         .cursor = .{ .scan = 0 },
     } };
     _ = try previous_scope_source.systemCatalog(tmp, retirement_request, validation_work);
-    const schema_install = try std.json.Stringify.valueAlloc(tmp, .{ .install = .{
+    const schema_decision = try std.json.Stringify.valueAlloc(tmp, .{
         .lookup = .{
             .group = previous_scope_owner.group,
             .table = @as(u64, 1),
@@ -3013,7 +3013,18 @@ test "QuePaxa HTTP catalog runtime serves signed requests with an exclusive engi
             .plan_digest = @as([32]u8, @splat(1)),
         },
         .revision = @as(u64, 1),
-    } }, .{});
+    }, .{});
+    const schema_install = try std.fmt.allocPrint(tmp, "{{\"install\":{s}}}", .{schema_decision});
+    const schema_publish = try std.fmt.allocPrint(tmp, "{{\"pub\\u006cish\":{s}}}", .{schema_decision});
+    const before_decision = try survivor.readCut();
+    for ([_][]const u8{ schema_install, schema_publish }) |decision| {
+        const call: CatalogCall = .{ .schema_validation_submit = decision };
+        try std.testing.expectError(error.Forbidden, client.forwardSystemCatalog(follower_uri, call, forwarding, false));
+        const transition: antfly.metadata.TransitionCommand = .{ .apply_schema_validation = decision };
+        try std.testing.expectError(error.NotLeader, survivor.propose(59, transition));
+        try std.testing.expectError(error.NotLeader, survivor.proposeAfter(before_decision, 59, transition));
+    }
+    try std.testing.expectEqualDeep(before_decision, try survivor.readCut());
     const scope_peer = &hosts[2].?.voter.catalog;
     const scope_owner = try scope_peer.claimWork(previous_scope_owner.generation);
     try std.testing.expectError(error.NotLeader, previous_scope_source.systemCatalog(tmp, retirement_request, .{ .schema_validation_submit = schema_install }));

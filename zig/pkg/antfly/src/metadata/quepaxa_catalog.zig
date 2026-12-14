@@ -538,12 +538,16 @@ pub fn Group(comptime Peer: type) type {
         /// Commit the exact command after the catalog service's admission
         /// checks. The receipt also covers commands that apply as no-ops.
         pub fn propose(self: *Self, request_id: u128, command: storage.TransitionCommand) !CommittedReceipt {
-            return self.proposeUserAt(null, request_id, command);
+            return self.proposeUserAt(null, request_id, command, false);
         }
 
         /// Bind admission to the observed catalog cut. If another command
         /// advances the log, callers must observe and authorize work again.
         pub fn proposeAfter(self: *Self, cut: ReadCut, request_id: u128, command: storage.TransitionCommand) !CommittedReceipt {
+            return self.proposeAfterWithAuthority(cut, request_id, command, false);
+        }
+
+        fn proposeAfterWithAuthority(self: *Self, cut: ReadCut, request_id: u128, command: storage.TransitionCommand, owns_work: bool) !CommittedReceipt {
             const cfg = self.peer.log.config;
             if (cut.group != cfg.group or cut.index == 0 or
                 !std.mem.eql(u8, &cut.incarnation, &cfg.incarnation.?)) return error.WrongCatalogCut;
@@ -553,7 +557,7 @@ pub fn Group(comptime Peer: type) type {
                 if (cut.index > self.peer.log.committed) return error.PrefixChanged;
                 if (!std.mem.eql(u8, &cut.prefix, &(try self.peer.log.prefixHash(cut.index)))) return error.WrongCatalogCut;
             }
-            return self.proposeUserAt(cut.index, request_id, command);
+            return self.proposeUserAt(cut.index, request_id, command, owns_work);
         }
 
         const Ownership = struct {
@@ -704,20 +708,22 @@ pub fn Group(comptime Peer: type) type {
         pub fn publishWork(self: *Self, token: jobs.WorkToken, request_id: u128, command: storage.TransitionCommand) !CommittedReceipt {
             const observed = try self.readOwnership();
             if (!std.meta.eql(token, try self.requireWork(observed))) return error.NotLeader;
-            return self.proposeUserAt(observed.index, request_id, command);
+            return self.proposeUserAt(observed.index, request_id, command, true);
         }
 
         pub fn publishWorkAfter(self: *Self, token: jobs.WorkToken, cut: ReadCut, request_id: u128, command: storage.TransitionCommand) !CommittedReceipt {
             const observed = try self.readOwnership();
             if (!std.meta.eql(token, try self.requireWork(observed))) return error.NotLeader;
             if (cut.index != observed.index) return error.PrefixChanged;
-            return self.proposeAfter(cut, request_id, command);
+            return self.proposeAfterWithAuthority(cut, request_id, command, true);
         }
 
-        fn proposeUserAt(self: *Self, prefix: ?u64, request_id: u128, command: storage.TransitionCommand) !CommittedReceipt {
+        fn proposeUserAt(self: *Self, prefix: ?u64, request_id: u128, command: storage.TransitionCommand, owns_work: bool) !CommittedReceipt {
             switch (command) {
                 .compare_and_set_job_state => |mutation| if (reservedJobAuthorityKey(mutation.key)) return error.ReservedCatalogOwner,
                 .remove_job_state_if_matches => |mutation| if (reservedJobAuthorityKey(mutation.key)) return error.ReservedCatalogOwner,
+                .apply_schema_validation => |bytes| if (!owns_work and
+                    try @import("schema_validation/ledger.zig").requiresCoordinatorAuthority(self.peer.alloc, bytes)) return error.NotLeader,
                 else => {},
             }
             return self.proposeAt(prefix, request_id, command);

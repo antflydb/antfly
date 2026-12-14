@@ -773,6 +773,7 @@ fn AdapterFor(comptime Group: type) type {
             const ledger = @import("schema_validation/ledger.zig");
             if (!request.schema_validation_authority or (ledger.requiresAdmissionAuthority(command) and !request.setting_admin)) return error.Forbidden;
             if (command.len == 0 or command.len > ledger.max_command_bytes) return error.InvalidGenerationPublication;
+            if (session.catalog_worker == null and try ledger.requiresCoordinatorAuthority(a, command)) return error.Forbidden;
             const required = try service.transitionRequiredCoordinatedDecoderVersion(a, .{ .apply_schema_validation = command });
             try session.ensureSubmissionDecoder(request, required);
             return @import("../system_catalog/operations.zig").submitSchemaValidation(session, a, request, command);
