@@ -504,6 +504,13 @@ def ordered_posting_trial(path, plan, width, span, rounds=10, *, recovery_metere
         ):
             raise ValueError("different admission, recovery or projection treatment")
     log = path.read_text()
+    if cold["alias_preparation"] is not None or re.search(
+        r"passage_(?:filter_cover|cover|projection_served) ", log
+    ):
+        raise ValueError("posting trial includes an unrelated cache treatment")
+    builds = re.findall(r"passage_db_rebuild bits=4 rows=(\d+) ns=\d+$", log, re.M)
+    if len(builds) != log.count("passage_db_rebuild ") or len(builds) > 1:
+        raise ValueError("invalid posting rebuild receipt")
     traffic = posting_traffic(log, span)
     warm_runs = re.findall(
         r"^passage_sustained width=(\d+) samples=(\d+) p50_ns=(\d+) "
@@ -520,6 +527,7 @@ def ordered_posting_trial(path, plan, width, span, rounds=10, *, recovery_metere
         cold=cold,
         warm=warm,
         posting=traffic,
+        rebuilt_rows=int(builds[0]) if builds else None,
         warm_p95_ns=p95,
         recovery_metered=recovery_metered,
     )
@@ -535,6 +543,8 @@ def compare_posting_trials(paths, plan, width, oracle, *, recovery_metered=True)
         trial = ordered_posting_trial(
             path, plan, width, span, recovery_metered=recovery_metered
         )
+        if trials and trial["rebuilt_rows"] != trials[0]["rebuilt_rows"]:
+            raise ValueError("posting rebuild population changed")
         baseline = trials[0]["cold"] if trials else trial["cold"]
         for wave in (trial["cold"], trial["warm"]):
             if wave["ordered"] != expected:
