@@ -157,6 +157,70 @@ def assert_key_id_interoperability(antfly, reference, psycopg, text, password):
             assert failure.value.sqlstate == "39000"
 
 
+def assert_raw_aes_interoperability(antfly, reference, psycopg):
+    # Include short, exact and oversized keys and IVs. The default IV is
+    # all-zero in PostgreSQL, and ECB ignores an explicitly supplied IV.
+    for mode, key_len, payload_len in (
+        ("aes", 0, 0),
+        ("AES-CBC", 9, 1),
+        ("aes/pad:pkcs", 16, 16),
+        ("aes-cbc/pad:none", 25, 32),
+        ("rijndael-cbc", 32, 8193),
+        ("AES-ECB", 16, 31),
+        ("aes-ecb/PAD:NONE", 40, 0),
+        ("rijndael-ecb/pad:none", 32, 48),
+        ("aes-cfb", 32, 33),
+        ("rijndael-cfb/pad:none", 16, 15),
+        ("aes-cfb/pad:pkcs", 25, 0),
+    ):
+        key = bytes(range(key_len))
+        data = (bytes(range(256)) * 33)[:payload_len]
+        for iv in (None, b"ab", bytes(range(16)), bytes(range(33))):
+            suffix = "_iv" if iv is not None else ""
+            args = "%s::bytea,%s::bytea," + ("%s::bytea," if suffix else "") + "%s"
+            options = (key, iv, mode) if suffix else (key, mode)
+            encrypt = f"SELECT encrypt{suffix}({args})"
+            decrypt = f"SELECT decrypt{suffix}({args})"
+            expected = reference.execute(encrypt, (data, *options)).fetchone()[0]
+            actual = antfly.execute(encrypt, (data, *options), prepare=True).fetchone()[
+                0
+            ]
+            assert actual == expected
+            assert antfly.execute(
+                decrypt, (expected, *options), prepare=True
+            ).fetchone() == (data,)
+            assert reference.execute(decrypt, (actual, *options)).fetchone() == (data,)
+
+    for conn in (reference, antfly):
+        assert conn.execute(
+            "SELECT encrypt(NULL::bytea,'k','bad'), decrypt('x',NULL::bytea,'bad'), "
+            "encrypt_iv('v','k',NULL::bytea,'bad'), decrypt_iv('x','k','iv',NULL::text)"
+        ).fetchone() == (None, None, None, None)
+        for query, state in (
+            ("SELECT encrypt('abc','key','aes-ctr')", "22023"),
+            ("SELECT encrypt('abc','key','aes/pad:bad')", "22023"),
+            ("SELECT encrypt('abc','key','aes/pad:none')", "39000"),
+            ("SELECT decrypt('abc','key','aes')", "39000"),
+            ("SELECT decrypt('','key','aes')", "39000"),
+            (
+                "SELECT decrypt_iv('aaaaaaaaaaaaaaaa','bbbbbbbbbbbbbbbb','ccc','aes')",
+                "39000",
+            ),
+            ("SELECT encrypt('abc'::text,'key','aes')", "42883"),
+            ("SELECT decrypt_iv('abc','key','iv'::text,'aes')", "42883"),
+        ):
+            with pytest.raises(psycopg.Error) as failure:
+                conn.execute(query)
+            assert failure.value.sqlstate == state
+
+    for key_len in (17, 24):
+        with pytest.raises(psycopg.Error) as failure:
+            antfly.execute(
+                "SELECT encrypt('sample',%s,'aes')", (bytes(range(key_len)),)
+            )
+        assert failure.value.sqlstate == "22023"
+
+
 def assert_hash_and_random_interoperability(antfly, reference, psycopg, text, key):
     for data, hmac_key, kind in (
         (text, key * 8, "text"),
@@ -267,6 +331,7 @@ def test_pgcrypto_symmetric_values_through_pgwire(monkeypatch):
             text = "雪-" + secrets.token_hex(20)
             assert_armor_interoperability(antfly, reference, psycopg, text, password)
             assert_key_id_interoperability(antfly, reference, psycopg, text, password)
+            assert_raw_aes_interoperability(antfly, reference, psycopg)
             assert_hash_and_random_interoperability(
                 antfly, reference, psycopg, text, password
             )

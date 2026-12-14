@@ -579,10 +579,14 @@ fn crypt(comptime decrypting: bool, options: Options, bytes: []u8, password: []c
 }
 
 fn cryptCfb(comptime Aes: type, comptime decrypting: bool, bytes: []u8, key: *const [Aes.key_bits / 8]u8, work: *Context) !void {
+    return cryptCfbWithIv(Aes, decrypting, bytes, key, @splat(0), work);
+}
+
+pub fn cryptCfbWithIv(comptime Aes: type, comptime decrypting: bool, bytes: []u8, key: *const [Aes.key_bits / 8]u8, iv: [16]u8, work: *Context) !void {
     try work.charge(std.math.divCeil(usize, bytes.len, 16) catch unreachable);
     var cipher = Aes.initEnc(key.*);
     defer std.crypto.secureZero(u8, std.mem.asBytes(&cipher));
-    var feedback: [16]u8 = @splat(0);
+    var feedback = iv;
     defer std.crypto.secureZero(u8, &feedback);
     var keystream: [16]u8 = undefined;
     defer std.crypto.secureZero(u8, &keystream);

@@ -871,6 +871,10 @@ pub const Function = enum {
     hmac,
     gen_random_bytes,
     pgp_key_id,
+    encrypt,
+    decrypt,
+    encrypt_iv,
+    decrypt_iv,
 
     pub fn volatility(self: Function) Volatility {
         if (@import("advisory_effects.zig").function(@tagName(self)) != null) return .@"volatile";
@@ -887,6 +891,13 @@ const PgpSignature = struct {
     input: ast.ColumnType,
     result: ast.ColumnType,
 };
+
+fn rawCipher(function: Function) bool {
+    return switch (function) {
+        .encrypt, .decrypt, .encrypt_iv, .decrypt_iv => true,
+        else => false,
+    };
+}
 
 fn pgpSignature(function: Function) ?PgpSignature {
     return switch (function) {
@@ -3743,7 +3754,7 @@ fn functionId(name: []const u8) !Function {
     if (std.mem.eql(u8, name, "antfly\x00json_patch")) return .@"$document_patch";
     if (std.mem.startsWith(u8, name, "pg_catalog\x00")) {
         const builtin = try functionId(name[11..]);
-        if (pgpSignature(builtin) != null or builtin == .digest or builtin == .hmac or builtin == .gen_random_bytes or std.mem.startsWith(u8, @tagName(builtin), "$") or std.mem.startsWith(u8, @tagName(builtin), "ai_")) return error.UnsupportedSqlShape;
+        if (pgpSignature(builtin) != null or rawCipher(builtin) or builtin == .digest or builtin == .hmac or builtin == .gen_random_bytes or std.mem.startsWith(u8, @tagName(builtin), "$") or std.mem.startsWith(u8, @tagName(builtin), "ai_")) return error.UnsupportedSqlShape;
         return builtin;
     }
     if (std.mem.eql(u8, name, "$regex_operator")) return .regexp_like;
@@ -4205,7 +4216,8 @@ pub fn validateFunctionArity(function: Function, count: usize) !void {
     }
     const crypto_arity: ?usize = switch (function) {
         .digest => 2,
-        .hmac => 3,
+        .hmac, .encrypt, .decrypt => 3,
+        .encrypt_iv, .decrypt_iv => 4,
         .gen_random_bytes => 1,
         else => null,
     };
@@ -4214,7 +4226,7 @@ pub fn validateFunctionArity(function: Function, count: usize) !void {
         return;
     }
     const valid = switch (function) {
-        .digest, .hmac, .gen_random_bytes => unreachable,
+        .digest, .hmac, .gen_random_bytes, .encrypt, .decrypt, .encrypt_iv, .decrypt_iv => unreachable,
         .pgp_sym_encrypt, .pgp_sym_encrypt_bytea, .pgp_sym_decrypt, .pgp_sym_decrypt_bytea => unreachable,
         .pg_advisory_lock, .pg_advisory_lock_shared, .pg_try_advisory_lock, .pg_try_advisory_lock_shared, .pg_advisory_unlock, .pg_advisory_unlock_shared, .pg_advisory_unlock_all, .pg_advisory_xact_lock, .pg_advisory_xact_lock_shared, .pg_try_advisory_xact_lock, .pg_try_advisory_xact_lock_shared => unreachable,
         .@"$routine" => false,
@@ -4362,7 +4374,7 @@ const Binder = struct {
     // Unknown SQL literals and parameters take the type of a known HMAC
     // operand. PostgreSQL prefers text when neither operand has a known type.
     fn pgcryptoInput(self: *Binder, args: []const *const ast.Scalar, function: Function, depth: usize) !Type {
-        var kind: ?ast.ColumnType = null;
+        var kind: ?ast.ColumnType = if (rawCipher(function)) .bytea else null;
         var nullable = false;
         for (args, 0..) |arg, i| {
             const input = try self.infer(arg, depth + 1);
@@ -4683,7 +4695,7 @@ const Binder = struct {
                     // dates/unknowns alone cannot choose an exact timestamp.
                     break :blk .{ .kind = .datetime, .temporal_kind = stamp orelse .timestamp_tz, .nullable = nullable };
                 }
-                if (function == .digest or function == .hmac or function == .gen_random_bytes) {
+                if (rawCipher(function) or function == .digest or function == .hmac or function == .gen_random_bytes) {
                     const input = try self.pgcryptoInput(call.args, function, depth);
                     break :blk .{ .kind = .bytea, .nullable = input.nullable };
                 }
@@ -5502,7 +5514,7 @@ const Binder = struct {
                 }
                 break :blk .{ .call = .{ .function = function, .args = args } };
             }
-            if (function == .digest or function == .hmac or function == .gen_random_bytes) {
+            if (rawCipher(function) or function == .digest or function == .hmac or function == .gen_random_bytes) {
                 const input = try self.pgcryptoInput(call.args, function, depth);
                 for (call.args, args, 0..) |arg, *out, i| {
                     const desired: ast.ColumnType = if (function == .gen_random_bytes or i != call.args.len - 1) input.kind.? else .string;
@@ -6812,6 +6824,33 @@ const Evaluator = struct {
                     const owned = try self.alloc.create(temporal.Value);
                     owned.* = .{ .timestamp_tz = timestamp };
                     break :blk Datum.typedTemporal(owned);
+                }
+                if (rawCipher(call.function)) {
+                    const Cipher = @import("pgcrypto_cipher.zig").Cipher;
+                    var inputs: [4]Datum = undefined;
+                    var any_null = false;
+                    for (call.args, inputs[0..call.args.len]) |arg, *input| {
+                        input.* = try self.runDatum(arg, depth + 1);
+                        any_null = any_null or input.sql_null;
+                    }
+                    if (any_null) break :blk .{};
+                    const data = inputs[0].bytes() orelse return error.SqlTypeMismatch;
+                    const key = inputs[1].bytes() orelse return error.SqlTypeMismatch;
+                    const iv = if (call.args.len == 4) inputs[2].bytes() orelse return error.SqlTypeMismatch else "";
+                    const name = inputs[call.args.len - 1].value;
+                    if (name != .string) return error.SqlTypeMismatch;
+                    const decrypt = call.function == .decrypt or call.function == .decrypt_iv;
+                    const cipher = try Cipher.parse(name.string, decrypt, self.workOwner());
+                    const capacity = try cipher.capacity(data.len);
+                    try self.charge(@sizeOf(Bytea.Value));
+                    try self.charge(capacity);
+                    const owned = try self.alloc.create(Bytea.Value);
+                    errdefer self.alloc.destroy(owned);
+                    const bytes = try self.alloc.alloc(u8, capacity);
+                    errdefer self.alloc.free(bytes);
+                    const n = try cipher.transform(bytes, data, key, iv, self.workOwner());
+                    owned.* = .{ .bytes = bytes[0..n] };
+                    break :blk Datum.typedBytes(owned);
                 }
                 if (call.function == .digest or call.function == .hmac or call.function == .gen_random_bytes) {
                     const codec = @import("pgcrypto_hash.zig");
@@ -12072,6 +12111,26 @@ test "SQL document view deferred read failures obey CASE COALESCE and actual loa
     }
     // Allocation/cancellation/IO/authorization can never become row data.
     for ([_]anyerror{ error.OutOfMemory, error.QueryCanceled, error.Forbidden, error.StorageBusy }) |cause| try std.testing.expect(ReadFailure.fromError(cause) == null);
+}
+
+test "pgcrypto raw cipher binds bytea arguments and evaluates without entropy" {
+    const a = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    for ([_][]const u8{
+        "decrypt(encrypt($1::bytea,'key','aes'),'key','aes')",
+        "decrypt_iv(encrypt_iv($1::bytea,'key','iv','aes-cfb'),'key','iv','aes-cfb')",
+    }) |sql| {
+        var compiled = try @import("compiler.zig").compileScalar(a, sql, .{});
+        defer compiled.deinit();
+        var program = try bind(a, compiled.expression, &.{}, &.{}, .{});
+        defer program.deinit();
+        const params = [_]Json{.{ .string = "\\x00ff01" }};
+        const result = try program.evaluate(arena.allocator(), &.{}, &params, .{});
+        try std.testing.expectEqualSlices(u8, &.{ 0, 255, 1 }, result.bytes().?);
+        try std.testing.expect((try program.evaluate(arena.allocator(), &.{}, &.{.null}, .{})).sql_null);
+        try std.testing.expectError(error.SqlProgramLimitExceeded, program.evaluate(arena.allocator(), &.{}, &params, .{ .output_bytes = 1 }));
+    }
 }
 
 test "pgcrypto SQL functions bind typed values and require entropy only for non-null encryption" {
