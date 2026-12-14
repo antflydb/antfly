@@ -769,6 +769,21 @@ pub const Server = struct {
         try self.server.start();
     }
 
+    pub fn writeAgentBackup(self: *Server, dir: std.Io.Dir, name: []const u8, limit: u64, request: @import("antfly_local_sources").api_operation.RequestContext) !void {
+        const host = self.agent_host orelse return error.MissingAgentPlacement;
+        const peer = &host.voter.peer;
+        for (0..3) |_| {
+            try request.ensureActive();
+            const cut = @import("agent_backup.zig").capture(self.server.svc, &host.voter.jobs, request) catch |err| switch (err) {
+                error.AgentBackupCatalogChanged => continue,
+                else => return err,
+            };
+            defer cut.deinit();
+            return cut.write(self.alloc, peer.io, dir, name, peer.config.key, limit, request);
+        }
+        return error.AgentBackupCatalogChanged;
+    }
+
     pub fn adminListenerFailure(self: *const Server) ?anyerror {
         return self.server.adminListenerFailure();
     }

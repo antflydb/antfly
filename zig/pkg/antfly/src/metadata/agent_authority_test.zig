@@ -154,11 +154,57 @@ fn exerciseRaftAgentAuthority(scenario: enum { worker_handoff, external_placemen
         var response = try http.executor().execute(alloc, .{ .method = .GET, .uri = endpoint });
         defer response.deinit(alloc);
         try std.testing.expectEqual(200, response.status);
+
+        const agent_backup = @import("agent_backup.zig");
+        const cut = try agent_backup.capture(first, &worker.voter.jobs, .{});
+        defer cut.deinit();
+        const grant = cut.catalog.grant;
+        var mismatched = grant;
+        mismatched.metadata_incarnation = @splat('3');
+        try std.testing.expectError(error.AgentPlacementMismatch, worker.voter.jobs.pinBackup(mismatched));
+        const row_key = research.agent_research_prefix ++ key;
+        const at_cut = (try binding.persistence.get(a, row_key)) orelse return error.MissingJob;
+        const io = std.testing.io;
+        const limit = 4 * 1024 * 1024;
+        const backup_key = worker.voter.peer.config.key;
+        try std.testing.expectError(error.SnapshotTooLarge, servers[0].writeAgentBackup(tmp.dir, "agent-backup", 1, .{}));
+        try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "agent-backup", .{}));
+        try servers[0].writeAgentBackup(tmp.dir, "agent-backup", limit, .{});
+
         const cancel_endpoint = try std.fmt.allocPrint(a, "{s}/cancel", .{endpoint});
         var cancel = try http.executor().execute(alloc, .{ .method = .POST, .uri = cancel_endpoint });
         defer cancel.deinit(alloc);
         try std.testing.expectEqual(200, cancel.status);
         try std.testing.expect((try api.research_job_store.load(a, key, "")).?.cancel_requested);
+
+        _ = try first.proposeTransitionCommandAndWaitApplied(.{ .reserve_agent_placement = grant });
+        try std.testing.expectError(error.AgentBackupCatalogChanged, first.verifyAgentBackupCatalog(cut.catalog, .{}));
+
+        const encoded_backup = try tmp.dir.readFileAlloc(io, "agent-backup", a, .limited(limit));
+        const package = try agent_backup.Package.open(encoded_backup, grant, backup_key, limit);
+        try std.testing.expectEqual(cut.catalog.index, package.catalog_index);
+        try std.testing.expectEqual(cut.catalog.term, package.catalog_term);
+        try std.testing.expectEqual(cut.jobs.index, package.jobs.index);
+        try std.testing.expectEqual(cut.jobs.prefix, package.jobs.prefix);
+        try std.testing.expectError(error.AgentPlacementMismatch, agent_backup.Package.open(encoded_backup, mismatched, backup_key, limit));
+        encoded_backup[encoded_backup.len - 35] ^= 1;
+        try std.testing.expectError(error.InvalidAgentBackup, agent_backup.Package.open(encoded_backup, grant, backup_key, limit));
+        encoded_backup[encoded_backup.len - 35] ^= 1;
+        var restored_catalog = try metadata_storage.ApplyStore.init(alloc, .{
+            .root_dir = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/backup-catalog", .{tmp.sub_path}),
+        });
+        defer restored_catalog.deinit();
+        try std.testing.expect(try restored_catalog.snapshotBuilder().installSnapshot(a, group, package.catalog_index, package.catalog_payload));
+        const Grant = @import("agent_placement_record.zig").Grant;
+        try std.testing.expectEqual(grant, try Grant.decode((try restored_catalog.getJobState(a, group, Grant.key)).?));
+
+        var restored_jobs = try metadata_storage.ApplyStore.init(alloc, .{
+            .root_dir = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/backup-jobs", .{tmp.sub_path}),
+        });
+        defer restored_jobs.deinit();
+        try restored_jobs.enrollQuePaxaGroup(grant.agent_group);
+        try restored_jobs.installQuePaxaSnapshot(a, grant.agent_group, package.jobs.index, package.jobs.payload, null, package.jobs.prefix);
+        try std.testing.expectEqualSlices(u8, at_cut, (try restored_jobs.getJobState(a, grant.agent_group, row_key)).?);
         const successor = servers[2].agent_host.?;
         _ = try successor.voter.jobs.claim(started.lease_token.?.generation);
         try std.testing.expectError(error.JobOwnerChanged, worker.activate(other));

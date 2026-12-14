@@ -143,10 +143,14 @@ pub const Pinned = struct {
 /// Pin the exact application cut while consensus apply is excluded. Export
 /// after releasing the peer mutex so checkpoint I/O does not block proposals.
 pub fn pinSnapshot(group: anytype) !Pinned {
-    const cfg = group.peer.log.config;
     try group.peer.mutex.lock(group.peer.io);
     defer group.peer.mutex.unlock(group.peer.io);
-    const index = try group.appliedIndex(cfg.group);
+    return pinSnapshotLocked(group, try group.appliedIndex(group.peer.log.config.group));
+}
+
+/// The peer lock must cover the applied cursor and the storage pin.
+pub fn pinSnapshotLocked(group: anytype, index: u64) !Pinned {
+    const cfg = group.peer.log.config;
     if (index == 0) return error.MissingMetadataSnapshot;
     const prefix = try group.peer.log.prefixHash(index);
     const source = try group.store.snapshotBuilder().prepareSnapshot(cfg.group, index) orelse return error.MissingMetadataSnapshot;

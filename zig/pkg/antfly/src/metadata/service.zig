@@ -5684,7 +5684,7 @@ const LinearizableMetadataReadTracker = struct {
     metadata_group_id: raft_engine.core.types.GroupId,
     mutex: std.Io.Mutex = .init,
     next_request_id: std.atomic.Value(u64) = .init(1),
-    requests: std.AutoHashMapUnmanaged(u64, bool) = .empty,
+    requests: std.AutoHashMapUnmanaged(u64, ?u64) = .empty,
     downstream: ?raft_state_machine.ReadStateObserver = null,
 
     pub fn deinit(self: *@This()) void {
@@ -5705,20 +5705,26 @@ const LinearizableMetadataReadTracker = struct {
         const request_id = self.next_request_id.fetchAdd(1, .monotonic);
         self.mutex.lockUncancelable(std.Options.debug_io);
         defer self.mutex.unlock(std.Options.debug_io);
-        try self.requests.put(self.alloc, request_id, false);
+        try self.requests.put(self.alloc, request_id, null);
         return request_id;
     }
 
     fn isComplete(self: *@This(), request_id: u64) bool {
-        self.mutex.lockUncancelable(std.Options.debug_io);
-        defer self.mutex.unlock(std.Options.debug_io);
-        return if (self.requests.get(request_id)) |complete| complete else false;
+        return self.completedIndex(request_id) != null;
     }
 
-    fn markComplete(self: *@This(), request_id: u64) void {
+    fn completedIndex(self: *@This(), request_id: u64) ?u64 {
         self.mutex.lockUncancelable(std.Options.debug_io);
         defer self.mutex.unlock(std.Options.debug_io);
-        if (self.requests.getPtr(request_id)) |complete| complete.* = true;
+        return self.requests.get(request_id) orelse null;
+    }
+
+    fn markComplete(self: *@This(), request_id: u64, index: u64) void {
+        self.mutex.lockUncancelable(std.Options.debug_io);
+        defer self.mutex.unlock(std.Options.debug_io);
+        if (self.requests.getPtr(request_id)) |complete| {
+            if (complete.* == null) complete.* = index;
+        }
     }
 
     fn finishRequest(self: *@This(), request_id: u64) void {
@@ -5738,7 +5744,7 @@ const LinearizableMetadataReadTracker = struct {
                 if (!std.mem.startsWith(u8, read_state.request_ctx, linearizable_metadata_read_prefix)) continue;
                 const suffix = read_state.request_ctx[linearizable_metadata_read_prefix.len..];
                 const request_id = std.fmt.parseUnsigned(u64, suffix, 10) catch continue;
-                self.markComplete(request_id);
+                self.markComplete(request_id, read_state.index);
             }
         }
         if (self.downstream) |downstream| try downstream.onReadStates(group_id, read_states);
@@ -11176,6 +11182,42 @@ pub const MetadataHttpService = struct {
         return mount.resolve(grant);
     }
 
+    pub fn pinAgentBackupCatalog(self: *MetadataHttpService, request: api_operation.RequestContext) !@import("agent_backup.zig").CatalogPin {
+        const fence = try self.ensureLinearizableReadMode(request, hasRequestControl(request));
+        try self.lockRuntimeForRequest(request);
+        defer self.unlockRuntime();
+        const mount = self.agent_job_mount orelse return error.MissingAgentPlacement;
+        const scope = try mount.scope();
+        const store = self.projectedStore() orelse return error.MissingMetadataStore;
+        const group = self.metadata_group_id;
+        const grant = try self.agentPlacement() orelse return error.MissingAgentPlacement;
+        const id = try store.getMetadataIncarnation(group) orelse return error.MissingMetadataIncarnation;
+        if (!std.meta.eql(id, grant.metadata_incarnation) or grant.agent_group != scope.group or
+            !std.meta.eql(grant.agent_incarnation, scope.incarnation)) return error.AgentPlacementMismatch;
+
+        const cut = (try store.latestCheckpoint(group)) orelse return error.MissingMetadataSnapshot;
+        if (cut.commit_index < fence) return error.AgentBackupCatalogChanged;
+        const term = try self.raft.host.http_host.raftTermAt(group, cut.commit_index);
+        const pin = store.snapshotBuilder().prepareSnapshot(group, cut.commit_index) catch |err| switch (err) {
+            error.AppliedSnapshotIndexMismatch => return error.AgentBackupCatalogChanged,
+            else => return err,
+        };
+        return .{ .grant = grant, .index = cut.commit_index, .term = term, .source = pin orelse return error.MissingMetadataSnapshot };
+    }
+
+    pub fn verifyAgentBackupCatalog(self: *MetadataHttpService, pin: @import("agent_backup.zig").CatalogPin, request: api_operation.RequestContext) !void {
+        const fence = try self.ensureLinearizableReadMode(request, hasRequestControl(request));
+        if (fence != pin.index) return error.AgentBackupCatalogChanged;
+        try self.lockRuntimeForRequest(request);
+        defer self.unlockRuntime();
+        const store = self.projectedStore() orelse return error.MissingMetadataStore;
+        const grant = try self.agentPlacement() orelse return error.MissingAgentPlacement;
+        if (!std.meta.eql(grant, pin.grant)) return error.AgentPlacementMismatch;
+        const cut = (try store.latestCheckpoint(self.metadata_group_id)) orelse return error.MissingMetadataSnapshot;
+        if (cut.commit_index != pin.index or try self.raft.host.http_host.raftTermAt(self.metadata_group_id, pin.index) != pin.term)
+            return error.AgentBackupCatalogChanged;
+    }
+
     /// Supply the exact source and destination identities to the destination
     /// provisioner. Reading the request grants no authority on either group.
     pub fn requestedAgentPlacement(self: *MetadataHttpService) !AgentGrant {
@@ -14447,18 +14489,18 @@ pub const MetadataHttpService = struct {
         self: *MetadataHttpService,
         request: api_operation.RequestContext,
     ) !void {
-        return self.ensureLinearizableReadMode(request, false);
+        _ = try self.ensureLinearizableReadMode(request, false);
     }
 
     pub fn ensureSessionLinearizableRead(self: *MetadataHttpService, request: api_operation.RequestContext) !void {
-        return self.ensureLinearizableReadMode(request, hasRequestControl(request));
+        _ = try self.ensureLinearizableReadMode(request, hasRequestControl(request));
     }
 
     fn ensureLinearizableReadMode(
         self: *MetadataHttpService,
         request: api_operation.RequestContext,
         passive: bool,
-    ) !void {
+    ) !u64 {
         const deadline_ns = try linearizableMetadataReadDeadline(request);
         const request_id = try self.linearizable_read_tracker.registerRequest();
         defer self.linearizable_read_tracker.finishRequest(request_id);
@@ -14477,7 +14519,7 @@ pub const MetadataHttpService = struct {
         var latest_raft_diagnostics_snapshot: MetadataRaftDiagnosticsSnapshot = .{};
         while (platform_time.monotonicNs() < deadline_ns) {
             try request.ensureActive();
-            if (self.linearizable_read_tracker.isComplete(request_id)) return;
+            if (self.linearizable_read_tracker.completedIndex(request_id)) |index| return index;
             const now_ns = platform_time.monotonicNs();
             if (now_ns >= next_request_ns) {
                 try self.lockRuntimeForRequest(request);
@@ -14518,11 +14560,11 @@ pub const MetadataHttpService = struct {
                     logMetadataRaftRoundDiagnostics(round);
                 }
             }
-            if (self.linearizable_read_tracker.isComplete(request_id)) return;
+            if (self.linearizable_read_tracker.completedIndex(request_id)) |index| return index;
             try request.ensureActive();
             platform_clock.Clock.real().sleepMs(1);
         }
-        if (self.linearizable_read_tracker.isComplete(request_id)) return;
+        if (self.linearizable_read_tracker.completedIndex(request_id)) |index| return index;
         try request.ensureActive();
         self.logLinearizableReadTimeout(request_id, request_attempts, not_leader_count, raft_rounds, slowest_round, latest_raft_diagnostics_snapshot);
         return error.MetadataLinearizableReadTimeout;

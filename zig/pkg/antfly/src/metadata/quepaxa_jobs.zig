@@ -229,6 +229,26 @@ pub fn Group(comptime Peer: type) type {
             if (!std.meta.eql(actual, grant)) return error.AgentPlacementMismatch;
         }
 
+        pub fn pinBackup(self: *Self, grant: SourceGrant) !metadata_snapshot.Pinned {
+            try self.checkDestination(grant);
+            const Capture = struct {
+                group: *Self,
+                expected: SourceGrant,
+                pin: ?metadata_snapshot.Pinned = null,
+
+                pub fn open(c: *@This(), index: u64) !void {
+                    const actual = c.group.source_grant orelse return error.MissingAgentSource;
+                    if (!std.meta.eql(actual, c.expected)) return error.AgentPlacementMismatch;
+                    c.pin = try metadata_snapshot.pinSnapshotLocked(c.group, index);
+                }
+            };
+            var capture = Capture{ .group = self, .expected = grant };
+            errdefer if (capture.pin) |pin| pin.deinit();
+            const random: std.Random.IoSource = .{ .io = self.peer.io };
+            _ = try self.peer.readSnapshot(self, random.interface(), self.max_entries, self.max_rounds, &capture);
+            return capture.pin orelse error.MissingMetadataSnapshot;
+        }
+
         /// Capture a new generation for this member. Retry a lost response
         /// with the same expected generation. A handoff policy decides when
         /// to call this operation; clocks never authorize a mutation.

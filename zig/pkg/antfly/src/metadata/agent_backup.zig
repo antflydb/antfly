@@ -1,0 +1,152 @@
+// Copyright 2026 Antfly, Inc.
+// SPDX-License-Identifier: Apache-2.0
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Consistent checkpoint capture for co-located Raft catalog and QuePaxa job voters.
+const std = @import("std");
+const checkpoint = @import("replication_checkpoint");
+const metadata_snapshot = @import("quepaxa_snapshot.zig");
+const Grant = @import("agent_placement_record.zig").Grant;
+const RequestContext = @import("antfly_local_sources").api_operation.RequestContext;
+const Hmac = std.crypto.auth.hmac.sha2.HmacSha256;
+const magic = "AFAGBKP1";
+const header_size = 160;
+const tag_size = 32;
+
+fn startTag(key: [32]u8) Hmac {
+    var mac = Hmac.init(&key);
+    mac.update("Antfly paired agent backup v1");
+    return mac;
+}
+
+pub const CatalogPin = struct {
+    grant: Grant,
+    index: u64,
+    term: u64,
+    source: checkpoint.Pin,
+};
+
+pub const Cut = struct {
+    catalog: CatalogPin,
+    jobs: metadata_snapshot.Pinned,
+
+    pub fn deinit(self: Cut) void {
+        self.jobs.deinit();
+        self.catalog.source.deinit();
+    }
+
+    /// Publish both checkpoints together. The package binds their exact cuts,
+    /// source grant and payloads before the destination name becomes visible.
+    pub fn write(self: Cut, a: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, name: []const u8, key: [32]u8, limit: u64, request: RequestContext) !void {
+        if (name.len == 0 or std.mem.indexOfAny(u8, name, "/\\\x00") != null or std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, ".."))
+            return error.InvalidAgentBackupName;
+        try request.ensureActive();
+        var catalog = try self.catalog.source.materialize(a);
+        defer catalog.deinit(a);
+        var jobs = try self.jobs.source.materialize(a);
+        defer jobs.deinit(a);
+        const size = try packageSize(catalog.len(), jobs.len());
+        if (size > limit) return error.SnapshotTooLarge;
+
+        var header: [header_size]u8 = undefined;
+        header[0..8].* = magic.*;
+        header[8..88].* = try self.catalog.grant.encode();
+        std.mem.writeInt(u64, header[88..96], self.catalog.index, .big);
+        std.mem.writeInt(u64, header[96..104], self.catalog.term, .big);
+        std.mem.writeInt(u64, header[104..112], self.jobs.index, .big);
+        header[112..144].* = self.jobs.prefix;
+        std.mem.writeInt(u64, header[144..152], catalog.len(), .big);
+        std.mem.writeInt(u64, header[152..160], jobs.len(), .big);
+
+        var destination = try dir.createFileAtomic(io, name, .{ .replace = false, .permissions = .fromMode(0o600) });
+        defer destination.deinit(io);
+        var file_writer = destination.file.writerStreaming(io, &.{});
+        var buffer: [64 * 1024]u8 = undefined;
+        var authenticated = std.Io.Writer.Hashed(Hmac).initHasher(&file_writer.interface, startTag(key), &buffer);
+        const out = &authenticated.writer;
+        out.writeAll(&header) catch |err| return file_writer.err orelse err;
+        writeMaterialization(catalog, out) catch |err| return file_writer.err orelse err;
+        writeMaterialization(jobs, out) catch |err| return file_writer.err orelse err;
+        out.flush() catch |err| return file_writer.err orelse err;
+        file_writer.interface.writeAll(&authenticated.hasher.finalResult()) catch |err| return file_writer.err orelse err;
+        if (try destination.file.length(io) != size) return error.InvalidAgentBackup;
+        try destination.file.sync(io);
+        try request.ensureActive();
+        try destination.link(io);
+        try @import("antfly_runtime_fs").fs_paths.syncDirectoryHandlePortable(io, dir);
+    }
+};
+
+fn writeMaterialization(image: checkpoint.Materialization, out: *std.Io.Writer) !void {
+    switch (image) {
+        .bytes => |bytes| try out.writeAll(bytes),
+        .artifact => |artifact| try artifact.writeTo(out),
+    }
+}
+
+fn packageSize(catalog_len: u64, jobs_len: u64) !u64 {
+    if (catalog_len == 0 or jobs_len == 0) return error.InvalidAgentBackup;
+    return try std.math.add(u64, header_size + tag_size, try std.math.add(u64, catalog_len, jobs_len));
+}
+
+pub const Package = struct {
+    grant: Grant,
+    catalog_index: u64,
+    catalog_term: u64,
+    catalog_payload: []const u8,
+    jobs: metadata_snapshot.Snapshot,
+
+    /// Borrows the authenticated bytes. Callers must independently verify
+    /// each consensus history before installing either projection.
+    pub fn open(bytes: []const u8, expected: Grant, key: [32]u8, limit: u64) !Package {
+        if (bytes.len > limit) return error.SnapshotTooLarge;
+        if (bytes.len <= header_size + tag_size or !std.mem.eql(u8, bytes[0..8], magic)) return error.InvalidAgentBackup;
+        const catalog_len = std.mem.readInt(u64, bytes[144..152], .big);
+        const jobs_len = std.mem.readInt(u64, bytes[152..160], .big);
+        if ((packageSize(catalog_len, jobs_len) catch return error.InvalidAgentBackup) != bytes.len) return error.InvalidAgentBackup;
+        const payload_end = bytes.len - tag_size;
+        var mac = startTag(key);
+        mac.update(bytes[0..payload_end]);
+        const tag = mac.finalResult();
+        if (!std.crypto.timing_safe.eql([tag_size]u8, tag, bytes[payload_end..][0..tag_size].*)) return error.InvalidAgentBackup;
+
+        const grant = try Grant.decode(bytes[8..88]);
+        if (!std.meta.eql(grant, expected)) return error.AgentPlacementMismatch;
+        const catalog_index = std.mem.readInt(u64, bytes[88..96], .big);
+        const catalog_term = std.mem.readInt(u64, bytes[96..104], .big);
+        const jobs_index = std.mem.readInt(u64, bytes[104..112], .big);
+        if (catalog_index == 0 or catalog_term == 0 or jobs_index == 0) return error.InvalidAgentBackup;
+        const jobs_offset = header_size + @as(usize, @intCast(catalog_len));
+        return .{
+            .grant = grant,
+            .catalog_index = catalog_index,
+            .catalog_term = catalog_term,
+            .catalog_payload = bytes[header_size..jobs_offset],
+            .jobs = .{ .index = jobs_index, .prefix = bytes[112..144].*, .payload = bytes[jobs_offset..payload_end] },
+        };
+    }
+};
+
+/// The second catalog ReadIndex confirms the catalog had the same durable
+/// prefix when the job group pinned its quorum-certified projection. Neither
+/// group's consensus lock is held during an operation on the other group.
+pub fn capture(source: anytype, jobs: anytype, request: RequestContext) !Cut {
+    const catalog = try source.pinAgentBackupCatalog(request);
+    errdefer catalog.source.deinit();
+    try request.ensureActive();
+    const job_pin = try jobs.pinBackup(catalog.grant);
+    errdefer job_pin.deinit();
+    try source.verifyAgentBackupCatalog(catalog, request);
+    return .{ .catalog = catalog, .jobs = job_pin };
+}
