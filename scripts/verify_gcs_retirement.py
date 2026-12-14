@@ -40,7 +40,7 @@ KMS_KEY = re.compile(
     r"(?:/cryptoKeyVersions/[1-9][0-9]*)?"
 )
 NUMBER = re.compile(r"[1-9][0-9]*")
-COPY_FIELDS = "items(bucket,name,generation,timeDeleted,softDeleteTime,restoreToken,kmsKeyName),nextPageToken"
+COPY_FIELDS = "items(bucket,name,generation,metageneration,size,timeDeleted,softDeleteTime,restoreToken,kmsKeyName),nextPageToken"
 
 
 def key_dependencies(key, retiring, *, bucket_default=False):
@@ -165,6 +165,17 @@ def scan_objects(get, path, inventory, retiring, copies, soft_deleted):
             "restore_token": item.get("restoreToken"),
             "kms_key_name": item.get("kmsKeyName"),
         }
+        # Retain the metadata revision for independently pinned restore
+        # reports. A metadata-only audit can still account for a soft-deleted
+        # generation whose bytes are not available for a read-only restore.
+        if "metageneration" in item:
+            if not NUMBER.fullmatch(item["metageneration"]):
+                raise ValueError("invalid GCS object metageneration")
+            row["metageneration"] = item["metageneration"]
+        if "size" in item:
+            if not re.fullmatch("0|[1-9][0-9]*", item["size"]):
+                raise ValueError("invalid GCS object size")
+            row["size_bytes"] = int(item["size"])
         copy = identity(row)
         if copy in copies or not copy[0].startswith(inventory["prefix"]):
             raise ValueError("duplicate or out-of-scope GCS generation")
@@ -208,6 +219,8 @@ def audit(get, inventory, retiring, report):
                 return
 
     before = read_bucket()
+    report["bucket_created_at"] = before["timeCreated"]
+    report["bucket_metageneration"] = before["metageneration"]
     default_key = before.get("encryption", {}).get("defaultKmsKeyName")
     # The current default names a key resource for future writes. Exact
     # historical object versions have to come from the objects themselves.
@@ -299,7 +312,13 @@ def gcs_client(token=None):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("inventory", type=Path)
-    parser.add_argument("--retiring-key", required=True, action="append")
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--retiring-key", action="append", default=[])
+    mode.add_argument(
+        "--inventory-only",
+        action="store_true",
+        help="collect provider evidence for archive key reconciliation without selecting a Cloud KMS target",
+    )
     args = parser.parse_args(argv)
     report = {"audit": AUDIT, "started_at": audit_timestamp(), "incomplete_reasons": []}
     try:
@@ -318,6 +337,8 @@ def main(argv=None):
             retiring_keys=sorted(retiring),
         )
         report["status"] = audit(gcs_client(), inventory, retiring, report)
+        if args.inventory_only and report["status"] == "verified_clear":
+            report["status"] = "inventory_verified"
         if not current_generations([source]):
             raise ValueError("GCS retirement inventory changed during audit")
     except (
@@ -333,9 +354,12 @@ def main(argv=None):
         report["status"] = "unverified"
     report["completed_at"] = audit_timestamp()
     print(json.dumps(report, sort_keys=True))
-    return {"verified_clear": 0, "retirement_dependency": 1, "unverified": 2}[
-        report["status"]
-    ]
+    return {
+        "inventory_verified": 0,
+        "verified_clear": 0,
+        "retirement_dependency": 1,
+        "unverified": 2,
+    }[report["status"]]
 
 
 if __name__ == "__main__":

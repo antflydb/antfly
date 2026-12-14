@@ -807,7 +807,7 @@ python3 scripts/verify_gcs_backup_recovery.py \
   --archive-size "$ARCHIVE_SIZE" --archive-sha256 "$ARCHIVE_SHA256" \
   --archive-keyring "$ARCHIVE_KEYS" --file-keyring "$LITE_KEYS" \
   --document-key "$CANARY_KEY" --document-sha256 "$CANARY_SHA256" \
-  --scratch-dir "$ENCRYPTED_SCRATCH"
+  --scratch-dir "$ENCRYPTED_SCRATCH" > gcs-restore.json
 ```
 
 The drill streams the pinned generation to private scratch, verifies the
@@ -818,6 +818,72 @@ an unverified result. Retain the recovery workload's identity evidence
 alongside the report. The Cloud Storage media API reads live and noncurrent
 generations. Recovering a soft-deleted generation requires a separate
 provider restore and a new pinned generation. [Cloud Storage object reads](https://docs.cloud.google.com/storage/docs/json_api/v1/objects/get)
+
+### Reconcile GCS archive recoveries with fleet keys
+
+For a dedicated prefix of portable AFE backups, version 3 through 5
+retirement plans can check the Antfly archive wrapping keys alongside
+the Cloud KMS keys. Run the generation audit first, then the restore
+drill above for each live and noncurrent generation. Keep the prefix
+stable throughout. Use the expected archive size, ciphertext digest
+and known document digest from independent retention records. Pin the
+exact bytes of each successful JSON report in the trusted plan.
+
+When only the Antfly wrapping key is being retired, collect bucket and
+generation evidence without selecting a Cloud KMS target.
+
+```sh
+python3 scripts/verify_gcs_retirement.py "$TRUSTED_GCS_INVENTORY" \
+  --inventory-only > gcs-evidence.json
+```
+
+A successful listing in this mode returns `inventory_verified`. The
+fleet verifier decides whether the wrapping key is clear. In the plan
+set the GCS scope's `retiring_keys` to an empty array for inventory-only
+mode. For a simultaneous provider retirement, use `--retiring-key`
+instead and list each selected Cloud KMS resource in `retiring_keys`.
+
+Add these fields to the `gcs-retirement` scope, alongside `scope`,
+`inventory`, `report` and the other required fields. Include the selected
+wrapping IDs in the plan's `fleet_retiring_keys`. The report path is
+relative to the plan. The example assumes one retained generation.
+
+```json
+{
+  "retiring_archive_keys": ["archive-2025"],
+  "archive_recoveries": [
+    {
+      "name": "tenant-a/backup.afe",
+      "generation": "1746201600000000",
+      "archive_size": 1048576,
+      "archive_sha256": "<SHA-256 of the encrypted archive>",
+      "document_sha256": "<SHA-256 of the expected canonical document>",
+      "report": "gcs-restore.json",
+      "report_sha256": "<SHA-256 of the exact report bytes>"
+    }
+  ]
+}
+```
+
+The verifier matches the bucket creation time, bucket and object
+metagenerations, project, name, generation, Cloud KMS resource, size,
+ciphertext digest and restored document digest. The report must show
+that the recovery file required its own key. It checks the authenticated
+archive wrapping key against every fleet target and compares stream IDs,
+ciphers and wrapping keys across byte-identical archives. Inspect
+`archive_recovery_count` and the status of the scope. A missing,
+duplicate, stale or inconsistent report blocks clearance. A soft-deleted
+generation leaves this check unverified even if a readable copy exists.
+Retain its keys pending separate recovery and disposition.
+
+Use this check for archives that restore directly to encrypted Lite.
+The CLI can report `other` for a portable Lite payload. The restore
+and known-document read are still required. Managed embedded payloads,
+native repository objects and downloadable ZIP files need their own
+recovery workflows. Omitting `archive_recoveries` retains the provider-only
+check. An Application Default Credentials report does not independently
+establish which workload ran the drill. Keep the deployment identity
+evidence with the plan.
 
 ## Report version 1
 

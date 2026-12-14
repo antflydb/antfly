@@ -224,3 +224,236 @@ def test_provider_requests_metadata_without_following_redirects(monkeypatch):
         ("GET", BUCKET + "/o?softDeleted=true&prefix=tenant%2Fa"),
         "closed",
     ]
+
+
+@pytest.fixture
+def archive_plan(provider, tmp_path, capsys):
+    inventory, versions, soft, *_ = provider
+    soft.clear()
+    inventory["copies"].pop()
+    for version in versions:
+        version.update(size="1024", metageneration="7")
+    status, audit = run_audit(tmp_path, capsys, inventory, OLD)
+    assert status == 0
+    now = datetime.now(UTC)
+    utc = "%Y-%m-%dT%H:%M:%SZ"
+    pins, reports = [], []
+    for index, copy in enumerate(audit["copies"]):
+        generation = copy["generation"]
+        pin = {
+            "name": NAME,
+            "generation": generation,
+            "archive_sha256": f"{index + 1:02x}" * 32,
+            "archive_size": 1024,
+            "document_sha256": "ef" * 32,
+            "report": f"restore-{generation}.json",
+        }
+        pins.append(pin)
+        reports.append(
+            {
+                "audit": "gcs-restore",
+                "status": "verified",
+                "started_at": audit["completed_at"],
+                "completed_at": audit["completed_at"],
+                "project_number": audit["project_number"],
+                "bucket": audit["bucket"],
+                "bucket_created_at": audit["bucket_created_at"],
+                "bucket_metageneration": audit["bucket_metageneration"],
+                "credential_source": "google_application_default",
+                "object": NAME,
+                "generation": generation,
+                "metageneration": copy["metageneration"],
+                "kms_key_name": NEXT,
+                "archive": {
+                    "size_bytes": 1024,
+                    "sha256": pin["archive_sha256"],
+                    "stream_id": f"{index + 1:02x}" * 16,
+                    "cipher": "aes256-gcm",
+                    "payload_format": "other",
+                    "wrapping_key_id": "prior" if index == 0 else "current",
+                },
+                "lite_restore": {
+                    "file_key_required": True,
+                    "document_sha256": pin["document_sha256"],
+                },
+            }
+        )
+    scope = {
+        "id": "gcs",
+        "audit": gcs.AUDIT,
+        "scope": {field: inventory[field] for field in gcs.SCOPE},
+        "report": "audit.json",
+        "inventory": "inventory.json",
+        "inventory_sha256": audit["inventory_sha256"],
+        "retiring_keys": [OLD],
+        "retiring_archive_keys": ["prior"],
+        "retiring_archive_ciphers": [],
+        "archive_recoveries": pins,
+    }
+    plan = {
+        "version": 3,
+        "fleet_retiring_keys": [OLD, "prior"],
+        "not_before": (now - timedelta(minutes=1)).strftime(utc),
+        "valid_until": (now + timedelta(minutes=1)).strftime(utc),
+        "scopes": [scope],
+    }
+
+    def publish():
+        (tmp_path / scope["report"]).write_text(json.dumps(audit))
+        for pin, report in zip(pins, reports, strict=False):
+            raw = json.dumps(report).encode()
+            (tmp_path / pin["report"]).write_bytes(raw)
+            pin["report_sha256"] = hashlib.sha256(raw).hexdigest()
+        path = tmp_path / "plan.json"
+        path.write_text(json.dumps(plan))
+        return path
+
+    return plan, audit, reports, publish, now
+
+
+def test_gcs_archive_recovery_checks_noncurrent_wrapping_keys(archive_plan):
+    plan, _, reports, publish, now = archive_plan
+    result = evidence.reconcile(publish(), lambda: now)
+    assert result["status"] == evidence.DEPENDENCY
+    assert result["scopes"][0]["archive_recovery_count"] == 2
+    keys = {r["key"]: r for r in result["fleet"]["keys"]}
+    assert keys[OLD]["status"] == evidence.CLEAR
+    assert keys["prior"]["dependencies"] == [
+        {
+            "scope_id": "gcs",
+            "name": NAME,
+            "generation": "1",
+            "state": "noncurrent",
+            "format": "afe",
+        }
+    ]
+    reports[0]["archive"]["wrapping_key_id"] = "current"
+    assert evidence.reconcile(publish(), lambda: now)["status"] == evidence.CLEAR
+    plan["scopes"][0]["archive_recoveries"].pop()
+    assert evidence.reconcile(publish(), lambda: now)["status"] == evidence.UNVERIFIED
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        lambda r: r.update(status="unverified"),
+        lambda r: r.update(project_number="54321"),
+        lambda r: r.update(bucket="another"),
+        lambda r: r.update(bucket_created_at="2026-05-02T09:00:00Z"),
+        lambda r: r.update(bucket_metageneration="5"),
+        lambda r: r.update(generation="1"),
+        lambda r: r.update(metageneration="8"),
+        lambda r: r.update(object="tenant/other"),
+        lambda r: r.update(kms_key_name=OLD),
+        lambda r: r.update(started_at="2001-01-01T00:00:00Z"),
+        lambda r: r.update(completed_at="2999-01-01T00:00:00Z"),
+        lambda r: r["archive"].update(size_bytes=1025),
+        lambda r: r["archive"].update(sha256="aa" * 32),
+        lambda r: r["archive"].update(payload_format="managed_embedded"),
+        lambda r: r["archive"].update(payload_format="unknown_embedded"),
+        lambda r: r["archive"].update(stream_id="abc"),
+        lambda r: r["archive"].update(wrapping_key_id=" "),
+        lambda r: r["archive"].update(cipher="none"),
+        lambda r: r["lite_restore"].update(file_key_required=1),
+        lambda r: r["lite_restore"].update(document_sha256="ab" * 32),
+    ],
+)
+def test_gcs_restore_mismatch_preserves_other_dependencies(archive_plan, change):
+    _, _, reports, publish, now = archive_plan
+    change(reports[1])
+    result = evidence.reconcile(publish(), lambda: now)
+    assert result["status"] == evidence.UNVERIFIED
+    assert result["scopes"][0]["archive_recovery_count"] == 1
+    assert result["fleet"]["unverified_scopes"] == ["gcs"]
+    assert all(r["status"] == evidence.UNVERIFIED for r in result["fleet"]["keys"])
+    assert any(
+        r["dependencies"] for r in result["fleet"]["keys"] if r["key"] == "prior"
+    )
+
+
+def test_gcs_restore_report_is_pinned_and_rechecked(archive_plan, monkeypatch):
+    _, _, _, publish, now = archive_plan
+    path = publish()
+    report = path.parent / "restore-2.json"
+    report.write_bytes(report.read_bytes() + b" ")
+    assert evidence.reconcile(path, lambda: now)["status"] == evidence.UNVERIFIED
+    original = evidence.fleet_status
+
+    def replace(*args):
+        result = original(*args)
+        report.write_text("{}")
+        return result
+
+    monkeypatch.setattr(evidence, "fleet_status", replace)
+    with pytest.raises(ValueError, match="evidence changed"):
+        evidence.reconcile(publish(), lambda: now)
+
+
+def test_gcs_soft_deleted_cannot_be_covered_by_a_readable_generation(archive_plan):
+    plan, audit, _, publish, now = archive_plan
+    path = publish().parent / "inventory.json"
+    inventory = json.loads(path.read_bytes())
+    inventory["copies"][1]["state"] = audit["copies"][1]["state"] = "soft_deleted"
+    path.write_text(json.dumps(inventory))
+    plan["scopes"][0]["inventory_sha256"] = audit["inventory_sha256"] = hashlib.sha256(
+        path.read_bytes()
+    ).hexdigest()
+    result = evidence.reconcile(publish(), lambda: now)
+    assert result["status"] == evidence.UNVERIFIED
+    assert "soft-deleted" in result["scopes"][0]["reason"]
+
+
+def test_gcs_copies_of_identical_ciphertext_must_agree(archive_plan):
+    plan, _, reports, publish, now = archive_plan
+    pins = plan["scopes"][0]["archive_recoveries"]
+    reports[1]["archive"]["sha256"] = pins[1]["archive_sha256"] = pins[0][
+        "archive_sha256"
+    ]
+    result = evidence.reconcile(publish(), lambda: now)
+    assert result["status"] == evidence.UNVERIFIED
+    assert "conflicting fleet" in result["scopes"][0]["reason"]
+
+
+def test_archive_key_only_inventory_is_not_provider_clearance(
+    archive_plan, tmp_path, capsys
+):
+    plan, audit, reports, publish, _ = archive_plan
+    assert gcs.main([str(tmp_path / "inventory.json"), "--inventory-only"]) == 0
+    audit.update(json.loads(capsys.readouterr().out))
+    assert audit["status"] == "inventory_verified"
+    assert audit["retiring_keys"] == []
+    for report in reports:
+        report.update(
+            started_at=audit["completed_at"], completed_at=audit["completed_at"]
+        )
+    plan["fleet_retiring_keys"] = ["prior"]
+    plan["scopes"][0]["retiring_keys"] = []
+    assert evidence.main([str(publish())]) == 1
+    result = json.loads(capsys.readouterr().out)
+    assert result["fleet"]["keys"][0]["key"] == "prior"
+    assert result["scopes"][0]["audit_status"] == "inventory_verified"
+    audit["status"] = "verified_clear"
+    assert evidence.main([str(publish())]) == 2
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        lambda p: p["scopes"][0].pop("archive_recoveries"),
+        lambda p: p["scopes"][0].update(archive_recoveries=[]),
+        lambda p: p["scopes"][0]["archive_recoveries"][0].update(archive_size=True),
+        lambda p: p["scopes"][0]["archive_recoveries"][0].update(archive_sha256="00"),
+        lambda p: p["scopes"][0]["archive_recoveries"][0].update(report_sha256="00"),
+        lambda p: p["scopes"][0]["archive_recoveries"][0].update(document_sha256="00"),
+        lambda p: p["scopes"][0]["archive_recoveries"][0].update(generation=1),
+        lambda p: p.update(fleet_retiring_keys=[OLD]),
+    ],
+)
+def test_invalid_archive_plan_fails_before_clearance(archive_plan, change):
+    _, _, _, publish, now = archive_plan
+    path = publish()
+    plan = json.loads(path.read_bytes())
+    change(plan)
+    path.write_text(json.dumps(plan))
+    with pytest.raises(ValueError):
+        evidence.reconcile(path, lambda: now)

@@ -39,6 +39,8 @@ from verify_gcs_retirement import (
     gcs_response,
 )
 from verify_retained_backup_keys import (
+    ARCHIVE_CIPHERS,
+    PLAIN_AFE_PAYLOADS,
     audit_timestamp,
     current_generations,
     recovery_generation,
@@ -91,7 +93,8 @@ def verify(args):
     if (
         bucket["name"] != args.bucket
         or bucket["projectNumber"] != args.project_number
-        or not bucket["timeCreated"]
+        or not isinstance(bucket["timeCreated"], str)
+        or not bucket["timeCreated"].strip()
         or not NUMBER.fullmatch(bucket["metageneration"])
     ):
         raise VerificationError(
@@ -148,6 +151,19 @@ def verify(args):
         protection = verify_recovery_archive(
             antfly, archive, archive_keyring, args.archive_size, args.archive_sha256
         )
+        # Lite backups can be classified as "other" by the archive reader.
+        # Require the actual encrypted Lite restore and known document read
+        # below before attesting any such payload.
+        if (
+            protection.get("payload_format") not in PLAIN_AFE_PAYLOADS
+            or protection.get("cipher") not in ARCHIVE_CIPHERS
+            or not isinstance(protection.get("wrapping_key_id"), str)
+            or not protection["wrapping_key_id"].strip()
+            or not isinstance(protection.get("stream_id"), str)
+            or not re.fullmatch("[0-9a-f]{32}", protection["stream_id"])
+            or type(protection["size_bytes"]) is not int
+        ):
+            raise VerificationError("expected an authenticated plain AFE archive")
         restore_lite_document(
             antfly,
             archive,
@@ -162,6 +178,8 @@ def verify(args):
     return {
         "project_number": args.project_number,
         "bucket": args.bucket,
+        "bucket_created_at": bucket["timeCreated"],
+        "bucket_metageneration": bucket["metageneration"],
         "object": args.object,
         "generation": args.generation,
         "metageneration": obj["metageneration"],
@@ -171,6 +189,8 @@ def verify(args):
             "sha256": protection["sha256"],
             "size_bytes": protection["size_bytes"],
             "cipher": protection["cipher"],
+            "stream_id": protection["stream_id"],
+            "payload_format": protection["payload_format"],
             "wrapping_key_id": protection["wrapping_key_id"],
         },
         "lite_restore": {

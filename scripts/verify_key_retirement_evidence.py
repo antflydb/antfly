@@ -47,6 +47,7 @@ from verify_gcs_retirement import (
     AUDIT as GCS,
     KMS_KEY as GCS_KMS_KEY,
     SCOPE as GCS_SCOPE,
+    NUMBER as GCS_NUMBER,
     identity as gcs_identity,
     inventory_copies as gcs_inventory,
     key_dependencies as gcs_key_dependencies,
@@ -57,6 +58,7 @@ from verify_retained_backup_keys import (
     MANIFEST_CIPHERS,
     NATIVE_PRIMARY_AFE_FORMAT,
     ORDINARY_STATE_FORMAT,
+    PLAIN_AFE_PAYLOADS,
     RAFT_ARTIFACT_FIELDS,
     RAFT_COHORT_ROLES,
     RAFT_DIRECTORY_FORMATS,
@@ -155,6 +157,47 @@ def read_plan(raw, base):
         expected = required
         if (
             plan["version"] >= 3
+            and entry.get("audit") == GCS
+            and "archive_recoveries" in entry
+        ):
+            expected = required | {"archive_recoveries"}
+            if "retiring_archive_keys" in entry:
+                expected.add("retiring_archive_keys")
+                if not string_set(entry["retiring_archive_keys"]):
+                    raise ValueError("expected GCS archive wrapping keys")
+            pins = evidence_rows(entry["archive_recoveries"])
+            if not pins:
+                raise ValueError("expected GCS archive recovery pins")
+            for pin in pins:
+                if (
+                    pin.keys()
+                    != {
+                        "name",
+                        "generation",
+                        "archive_sha256",
+                        "archive_size",
+                        "document_sha256",
+                        "report",
+                        "report_sha256",
+                    }
+                    or not isinstance(pin["name"], str)
+                    or not pin["name"]
+                    or not isinstance(pin["generation"], str)
+                    or not GCS_NUMBER.fullmatch(pin["generation"])
+                    or type(pin["archive_size"]) is not int
+                    or pin["archive_size"] <= 0
+                    or not isinstance(pin["report"], str)
+                    or not pin["report"].strip()
+                    or any(
+                        not isinstance(pin[k], str)
+                        or not re.fullmatch("[0-9a-f]{64}", pin[k])
+                        for k in ("archive_sha256", "document_sha256", "report_sha256")
+                    )
+                ):
+                    raise ValueError("invalid GCS archive recovery pin")
+                pin["report"] = (base / pin["report"]).absolute()
+        if (
+            plan["version"] >= 3
             and entry.get("audit") == LOCAL
             and "destruction_records" in entry
         ):
@@ -223,7 +266,7 @@ def read_plan(raw, base):
         keys = string_set(entry["retiring_keys"])
         ciphers = string_set(entry["retiring_archive_ciphers"])
         if (
-            not (keys or ciphers)
+            not (keys or ciphers or entry.get("retiring_archive_keys"))
             or ciphers.difference(
                 RETIREMENT_CIPHERS if mode == LOCAL else ARCHIVE_CIPHERS
             )
@@ -238,7 +281,14 @@ def read_plan(raw, base):
     fleet = set()
     if plan["version"] in (2, 3, 4, 5):
         fleet = string_set(plan["fleet_retiring_keys"])
-        selected = {key for entry in plan["scopes"] for key in entry["retiring_keys"]}
+        selected = {
+            key
+            for entry in plan["scopes"]
+            for key in (
+                *entry["retiring_keys"],
+                *entry.get("retiring_archive_keys", ()),
+            )
+        }
         if not fleet or fleet != selected:
             raise ValueError("fleet keys must exactly cover selected retirement keys")
     recoveries = {}
@@ -540,7 +590,7 @@ def fleet_status(targets, reports, results):
         # Keep the original target-specific verdict when the wider check
         # changes it. An unresolved Cloud KMS alias cannot clear a key.
         if scan.unresolved or (scan.matches and result["status"] == CLEAR):
-            result["audit_status"] = result["status"]
+            result["audit_status"] = reports[identity][1]["status"]
             result["status"] = UNVERIFIED if scan.unresolved else DEPENDENCY
     for row in by_key.values():
         row["status"] = (
@@ -812,7 +862,8 @@ def match_report(entry, report, start, end, now, fleet):
         if any(report.get(field) != value for field, value in scope.items()):
             raise ValueError("cloud scope or audit identity differs from plan")
         status = cloud_status(mode, report, keys, ciphers, fleet)
-    if report["status"] != status:
+    expected_status = "inventory_verified" if mode == GCS and not keys else status
+    if report["status"] != expected_status:
         raise ValueError("audit status differs from its evidence")
     return status
 
@@ -1269,6 +1320,107 @@ def match_voter_recovery(recovery, raw, reports, targets, now):
     }
 
 
+def match_gcs_restore(pin, audit, copy, sources, now):
+    """Bind a trusted CLI restore to the exact generation in the KMS audit."""
+    source = recovery_generation(pin["report"])
+    sources.append(source)
+    raw = source[0].read_bytes()
+    if hashlib.sha256(raw).hexdigest() != pin["report_sha256"]:
+        raise ValueError("GCS restore report digest differs from plan")
+    report = json.loads(raw, object_pairs_hook=unique_fields)
+    if not isinstance(report, dict) or report.get("status") != "verified":
+        raise ValueError("missing successful GCS restore")
+    archive = report["archive"]
+    lite = report["lite_restore"]
+    if (
+        report["audit"] != "gcs-restore"
+        or report["credential_source"] != "google_application_default"
+        or not timestamp(audit["completed_at"])
+        <= timestamp(report["started_at"])
+        <= timestamp(report["completed_at"])
+        <= now
+        or any(
+            report[k] != audit[k]
+            for k in (
+                "project_number",
+                "bucket",
+                "bucket_created_at",
+                "bucket_metageneration",
+            )
+        )
+        or not isinstance(report["bucket_created_at"], str)
+        or not report["bucket_created_at"]
+        or not GCS_NUMBER.fullmatch(report["bucket_metageneration"])
+        or report["object"] != copy["name"]
+        or report["generation"] != copy["generation"]
+        or report["metageneration"] != copy["metageneration"]
+        or not GCS_NUMBER.fullmatch(report["metageneration"])
+        or report["kms_key_name"] != copy["kms_key_name"]
+        or not GCS_KMS_KEY.fullmatch(report["kms_key_name"])
+        or type(archive["size_bytes"]) is not int
+        or type(copy["size_bytes"]) is not int
+        or not archive["size_bytes"] == copy["size_bytes"] == pin["archive_size"]
+        or archive["sha256"] != pin["archive_sha256"]
+        or archive["payload_format"] not in PLAIN_AFE_PAYLOADS
+        or archive["cipher"] not in ARCHIVE_CIPHERS
+        or not re.fullmatch("[0-9a-f]{32}", archive["stream_id"])
+        or not isinstance(archive["wrapping_key_id"], str)
+        or not archive["wrapping_key_id"].strip()
+        or lite["file_key_required"] is not True
+        or lite["document_sha256"] != pin["document_sha256"]
+    ):
+        raise ValueError("GCS recovery differs from inventory, audit or pinned data")
+    return archive
+
+
+def match_gcs_archives(entry, audit, scan, sources, result, now):
+    # Never let a failed recovery erase known provider or archive dependencies.
+    # Restoring a soft-deleted generation requires a distinct provider operation.
+    required = {
+        (copy["name"], copy["generation"]): copy
+        for copy in audit["copies"]
+        if copy["state"] != "soft_deleted"
+    }
+    pins = entry["archive_recoveries"]
+    errors = []
+    if len(required) != len(audit["copies"]):
+        errors.append("soft-deleted GCS generation needs separate recovery")
+    count = 0
+    for pin in pins:
+        copy = required.pop((pin["name"], pin["generation"]), None)
+        if copy is None:
+            errors.append("unexpected or duplicate GCS restore")
+            continue
+        try:
+            archive = match_gcs_restore(pin, audit, copy, sources, now)
+        except (OSError, ValueError, TypeError, KeyError) as error:
+            errors.append(str(error))
+            continue
+        count += 1
+        key = archive["wrapping_key_id"]
+        scan.record(
+            [key],
+            name=copy["name"],
+            generation=copy["generation"],
+            state=copy["state"],
+            format="afe",
+        )
+        digest = archive["sha256"]
+        scan.envelope_bindings.extend(
+            (
+                (digest, ("afe", key, ())),
+                (("stream", digest), archive["stream_id"]),
+                (("cipher", digest), archive["cipher"]),
+                (("payload_format", digest), archive["payload_format"]),
+            )
+        )
+    if required:
+        errors.append("missing GCS generation restore")
+    result["archive_recovery_count"] = count
+    if errors:
+        result.update(status=UNVERIFIED, reason=errors[0])
+
+
 def match_backup_recovery(recovery, raw, reports, now):
     """Require a restore for every audited backup, even byte-identical copies."""
     if hashlib.sha256(raw).hexdigest() != recovery["sha256"]:
@@ -1378,6 +1530,9 @@ def reconcile(plan_path, clock):
                 if entry["audit"] == LOCAL:
                     match_destruction_records(entry, report, sources, result)
             result["status"] = status
+            if "archive_recoveries" in entry:
+                result["audit_status"] = report["status"]
+                match_gcs_archives(entry, report, fleet, sources, result, clock())
             reports[identity] = (entry, report, fleet)
             observed[identity] = sources
         except (OSError, ValueError, TypeError, KeyError, VerificationError) as error:
@@ -1388,7 +1543,9 @@ def reconcile(plan_path, clock):
                 continue
         except OSError:
             pass
-        if len(sources) > 2:
+        if "archive_recoveries" in reports[identity][0]:
+            reason = "GCS audit, inventory or recovery report changed"
+        elif len(sources) > 2:
             reason = (
                 "evidence report, inventory, destruction registry or receipt changed"
             )

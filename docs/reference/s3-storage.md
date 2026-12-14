@@ -472,8 +472,8 @@ not apply to that scope. Record the key identifiers used by that storage
 scope, including exact KMS ARNs and historical Antfly key IDs as applicable.
 
 Set the top-level `fleet_retiring_keys` array to the exact union of all
-scopes’ `retiring_keys`. Include at least one key. Use stable, unique IDs
-across the fleet and the same ID wherever a key is reused. The verifier
+scopes’ `retiring_keys` and any GCS `retiring_archive_keys`. Include at
+least one key. Use stable, unique IDs across the fleet and the same ID wherever a key is reused. The verifier
 checks every listed key against every verified inventory. For example,
 a local replica that still references a key selected only in an S3 scope
 blocks retirement even if both individual audits were clear.
@@ -641,9 +641,11 @@ in force. Keep the key until every dependent copy has been replaced or
 retired and the inventories and recovery evidence have been refreshed.
 
 The verifier trusts the operator to attest the identity, restore and
-read checks. It does not contact the provider. GCS generations, EBS,
-AWS Backup, Raft generations and individual directory artifacts remain
-in the dependency audit and require separate recovery drills. Version 5
+read checks. It does not contact the provider. For dedicated GCS
+prefixes, use the
+[per-generation archive report checks](backup-preflight.md#reconcile-gcs-archive-recoveries-with-fleet-keys)
+in the GCS scope. EBS, AWS Backup, Raft generations and individual
+directory artifacts remain in the dependency audit and require separate recovery drills. Version 5
 does not require individual restore receipts for those resources.
 
 Version 2 plans omit the `inventory` path. They retain the fleet key check

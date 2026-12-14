@@ -7761,6 +7761,16 @@ ciphertext before restoring a document to encrypted Lite. It passed with
 simulated GCS responses and stripped macOS arm64 CLI `689aea8fdf26`,
 including rejection of changed ciphertext and a wrong recovery key. Hosted GCS
 identity and restore qualification remain deployment gates.
+For dedicated portable AFE prefixes, version 3 through 5 fleet plans can
+pin a restore report for every GCS generation. Reconciliation checks
+provider metadata, the known document digest and the authenticated
+archive key against the fleet targets. Missing reports and soft-deleted
+generations block clearance in this mode. Stripped Debug CLI `ac6659a51c14`
+restored a retained archive to encrypted Lite on encrypted APFS using
+simulated GCS responses. The fleet verifier cleared an unrelated Cloud
+KMS version and blocked the archive wrapping key. Production recovery
+identity and mixed native repository prefixes need separate evidence.
+[GCS archive key reconciliation](../docs/reference/backup-preflight.md#reconcile-gcs-archive-recoveries-with-fleet-keys) ·
 [GCS recovery drill](../docs/reference/backup-preflight.md#recover-a-retained-gcs-generation-to-encrypted-lite) ·
 [GCS key retirement](../docs/reference/backup-preflight.md#audit-retained-gcs-generations-before-retiring-a-cloud-kms-key) ·
 [Retirement evidence reconciliation](../docs/reference/s3-storage.md#reconciling-retirement-evidence-across-storage-scopes)
