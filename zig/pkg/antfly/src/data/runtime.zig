@@ -12335,6 +12335,7 @@ pub const DataServer = struct {
         if (self.hotStandbyWriteGate()) |gate| try gate.check();
         const req: antfly.db.types.BatchRequest = .{ .context_dependency = command, .sync_level = .write };
         if (self.data_raft == null) {
+            try self.requireArtifactJournalStandbys(req);
             const applied = try self.write_source.source().batchGroupLocal(alloc, group_id, table_name, req);
             if (applied == null) return error.StorageKernelOwnerUnavailable;
             return;
@@ -12356,10 +12357,19 @@ pub const DataServer = struct {
         return leadership.isLocalLeader(group_id);
     }
 
+    // A local standalone owner has no Raft protocol to activate. Its only
+    // external readers of committed context effects are its standby slots.
+    // Other non-Raft owners need their own negotiated activation barrier.
+    fn standaloneContextReady(self: *DataServer, format: u32) bool {
+        return self.api_server_cfg.deployment_mode == .standalone and
+            self.remote_metadata == null and self.quepaxa_shards == null and
+            self.artifactJournalStandbysSupport(format);
+    }
+
     fn contextArtifactInputsReady(ptr: *anyopaque, group_id: u64) anyerror!bool {
         const self: *DataServer = @ptrCast(@alignCast(ptr));
         if (comptime !linked_storage) return false;
-        if (self.data_raft == null) return false;
+        if (self.data_raft == null) return self.standaloneContextReady(@import("../replication/hot_standby/replication_api.zig").artifact_upload_journal_reader);
         const protocol = @import("../common/data_raft_protocol.zig");
         return try self.durableDataRaftBatchProtocolVersion(group_id) >= protocol.batch_inherited_context_audience_protocol_version;
     }
@@ -12367,7 +12377,7 @@ pub const DataServer = struct {
     fn contextRowEvidenceReady(ptr: *anyopaque, group_id: u64) anyerror!bool {
         const self: *DataServer = @ptrCast(@alignCast(ptr));
         if (comptime !linked_storage) return false;
-        if (self.data_raft == null) return false;
+        if (self.data_raft == null) return self.standaloneContextReady(@import("../replication/hot_standby/replication_api.zig").context_row_evidence_reader);
         const protocol = @import("../common/data_raft_protocol.zig");
         if (!self.artifactJournalStandbysSupport(@import("../replication/hot_standby/replication_api.zig").context_row_evidence_reader)) return false;
         return try self.durableDataRaftBatchProtocolVersion(group_id) >= protocol.batch_context_row_evidence_protocol_version;
@@ -12376,7 +12386,7 @@ pub const DataServer = struct {
     fn contextInheritedRowsReady(ptr: *anyopaque, group_id: u64) anyerror!bool {
         const self: *DataServer = @ptrCast(@alignCast(ptr));
         if (comptime !linked_storage) return false;
-        if (self.data_raft == null) return false;
+        if (self.data_raft == null) return self.standaloneContextReady(@import("../replication/hot_standby/replication_api.zig").context_inherited_rows_reader);
         const protocol = @import("../common/data_raft_protocol.zig");
         if (!self.artifactJournalStandbysSupport(@import("../replication/hot_standby/replication_api.zig").context_inherited_rows_reader)) return false;
         return try self.durableDataRaftBatchProtocolVersion(group_id) >= protocol.batch_context_inherited_rows_protocol_version;
@@ -50078,7 +50088,7 @@ pub fn runFromIterator(
             kernel_auth_casbin_store = try process_storage_kernel_context.?.systemStore(alloc, "system/auth-casbin");
             kernel_auth_users_runtime = try kernel_owner_client.singleNamespaceStore(alloc, &kernel_auth_users_store.?, "usermgr_users");
             kernel_auth_casbin_runtime = try kernel_owner_client.singleNamespaceStore(alloc, &kernel_auth_casbin_store.?, "usermgr_casbin");
-            auth_user_store = antfly.usermgr.StorageUserStore.init(alloc, kernel_auth_users_runtime.?);
+            auth_user_store = antfly.usermgr.StorageUserStore.initWithPolicyStore(alloc, kernel_auth_users_runtime.?, kernel_auth_casbin_runtime.?);
             auth_casbin_store = antfly.usermgr.StorageCasbinAdapter.init(alloc, kernel_auth_casbin_runtime.?);
         } else {
             auth_backend = try antfly.lsm_backend.BackendHandle.open(alloc, resolved.auth_store_root_dir, .{});

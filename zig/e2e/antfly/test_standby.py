@@ -52,6 +52,20 @@ from replication_recovery_workload import (
     assert_workload_state,
     create_recovery_index,
 )
+from test_auth import (
+    AUTH_BOOTSTRAP_PASSWORD,
+    AuthApi,
+    _wait_for_admin_auth,
+    _wait_until,
+)
+from test_context_sources import (
+    _enrichment,
+    _statement,
+    echo_generator as echo_generator_fixture,
+)
+from test_context_sources_auth import _as, _create_user
+
+echo_generator = echo_generator_fixture
 
 HA_ADMIN_ROOT = "/admin/v1/standby"
 # Served as an alias for one minor release; see zig/HOT_STANDBY.md "Naming".
@@ -192,7 +206,9 @@ class HAStandaloneNode:
         )
         return topology["catalog"]
 
-    def start(self, *, enable_replication: bool = True) -> None:
+    def start(
+        self, *, enable_replication: bool = True, standalone_setup: bool = False
+    ) -> None:
         self.node_root.mkdir(parents=True, exist_ok=True)
         extension_root = self.node_root / "extensions"
         extension_root.mkdir(exist_ok=True)
@@ -201,6 +217,9 @@ class HAStandaloneNode:
         )
         command.extend(["--health", "true", "--health-port", str(self.health_port)])
         command.extend(["--extension-package-store", str(extension_root)])
+        if standalone_setup:
+            self._launch(command)
+            return
         command.extend(
             ["--hot-standby-seed-capture-root", str(self.ha_root / "captures")]
         )
@@ -272,6 +291,9 @@ class HAStandaloneNode:
                 str(self.epoch),
             ]
         )
+        self._launch(command)
+
+    def _launch(self, command):
         command.extend(self.extra_runtime_args)
         env = os.environ.copy()
         if self.admin_token_env is not None:
@@ -2212,6 +2234,191 @@ def test_standby_streams_public_writes_restarts_and_rejects_writes(
         ha_cluster.primary.lookup_key(table_name, "doc:promoted", consistency="stale")
     assert missing_former_primary_copy.value.response is not None
     assert missing_former_primary_copy.value.response.status_code == 404
+
+
+def _start_captured_standby(cluster: HACluster, capture, generation, binding):
+    activated, target = cluster.materialize_captured_seed(
+        capture, generation, "standby-a", binding
+    )
+    # Repeating activation must reuse the exact published generation.
+    repeated = cluster.activate_captured_seed(
+        capture, generation, "standby-a", binding, target
+    )
+    assert repeated["generation_path"] == activated["generation_path"]
+
+    # The startup gate validates the receipt. Route the standalone process to
+    # the activated catalog and replica data rather than an empty directory.
+    live = target / activated["generation_path"]
+    (cluster.standby.node_root / "metadata").symlink_to(
+        live / "metadata", target_is_directory=True
+    )
+    cluster.standby.extra_runtime_args += [
+        "--replica-root-dir",
+        str(live / "data/replicas"),
+        "--replica-catalog-path",
+        str(live / "data/catalog.txt"),
+    ]
+    startup = {
+        "target_root": target,
+        "generation": generation,
+        "slot_name": "standby-a",
+        "timeline_id": 1,
+        "epoch": 1,
+        **{key: value for key, value in binding.items() if key != "node_id"},
+        **{
+            key: activated[key]
+            for key in (
+                "capture_receipt_sha256",
+                "materialized_receipt_sha256",
+                "materialized_aggregate_sha256",
+                "target_local_node_id",
+                "target_replica_id",
+            )
+        },
+    }
+    cluster.standby.extra_runtime_args += cluster.cli_flags(
+        {"hot_standby_startup_" + key: value for key, value in startup.items()}
+    )
+    cluster.primary.admin_post(
+        "/base-backups/activate",
+        {
+            key: activated[key]
+            for key in (
+                "slot_name",
+                "generation",
+                "manifest_id",
+                "timeline_id",
+                "checkpoint_lsn",
+                "seed_receipt_sha256",
+                "capture_receipt_sha256",
+                "manifest_sha256",
+                "aggregate_sha256",
+            )
+        },
+    )
+    cluster.standby.start()
+    _wait_for_standby_applied(
+        cluster, _primary_lsn(cluster), require_live_replication=True
+    )
+
+
+def test_standby_promotion_preserves_artifact_source_access(
+    ha_cluster, monkeypatch, echo_generator
+):
+    cluster = ha_cluster
+    monkeypatch.setenv("ANTFLY_BOOTSTRAP_ADMIN_PASSWORD", AUTH_BOOTSTRAP_PASSWORD)
+    for node in (cluster.primary, cluster.standby):
+        node.extra_runtime_args += ["--auth", "true"]
+    # Native auth and enrichment declarations must be provisioned before HA.
+    # Seed the accepted publications, then change the inputs through the WAL.
+    cluster.primary.start(standalone_setup=True)
+    api = AuthApi(cluster.primary.url + DB_API_ROOT, cluster.primary)
+    assert _wait_for_admin_auth(api.auth_url)
+    _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
+    for table in ("inputs", "outputs"):
+        api.create_table(
+            table, {"num_shards": 1, "storage": {"dense_embeddings": "primary_lsm"}}
+        )
+    api.put(
+        "/tables/outputs/artifacts/brief/enrichment",
+        _enrichment(
+            echo_generator,
+            {
+                "source": {
+                    "document": {"table": "inputs", "key_from": "/source"},
+                    "fields": ["title"],
+                },
+            },
+        ),
+    )
+    _create_user(api, "filtered", [("inputs", "read"), ("outputs", "read")])
+    _create_user(api, "owner_only", [("outputs", "read")])
+    api.put(
+        "/auth/v1/users/filtered/row-filters/inputs", {"term": {"org": "permitted"}}
+    )
+    source = {"org": "permitted", "title": "protected title", "layout": 1}
+    documents = ("current", "stale", "denied")
+    api.batch_write(
+        "inputs",
+        {"inserts": {key: source for key in documents}, "sync_level": "write"},
+    )
+    api.batch_write(
+        "outputs",
+        {
+            "inserts": {key: {"source": key, "body": key} for key in documents},
+            "sync_level": "enrichments",
+        },
+    )
+
+    def projection(client, key):
+        return client.get(f"/tables/outputs/documents/{key}?fields=body,_artifacts")
+
+    def verify(client):
+        _as(client, "admin", AUTH_BOOTSTRAP_PASSWORD)
+        for key in documents:
+            assert "protected title" in json.dumps(projection(client, key))
+        _as(client, "filtered", "filtered")
+        assert "protected title" in json.dumps(projection(client, "current"))
+        for key in ("stale", "denied"):
+            assert projection(client, key) == {"body": key}
+        _as(client, "owner_only", "owner_only")
+        for key in documents:
+            assert projection(client, key) == {"body": key}
+
+    for key in documents:
+        assert _wait_until(lambda: _statement(api, "outputs", key, "brief"), timeout=30)
+    _as(api, "filtered", "filtered")
+    for key in documents:
+        assert "protected title" in json.dumps(projection(api, key))
+    initial_calls = len(echo_generator.inputs)
+    assert initial_calls > 0
+    cluster.primary.stop()
+    monkeypatch.delenv("ANTFLY_BOOTSTRAP_ADMIN_PASSWORD")
+    cluster.configure_table_identity(shard_id=0, table_id=0)
+    cluster.primary.start()
+    assert _wait_for_admin_auth(api.auth_url)
+    binding = {
+        "topology_id": "auth-cluster",
+        "topology_generation": 1,
+        "node_id": cluster.standby.node_id,
+        "target_pvc_name": "standby-data",
+        "target_pvc_uid": "standby-data-incarnation-1",
+    }
+    generation = "auth-seed-1"
+    capture = cluster.primary.admin_post(
+        "/base-backups/capture",
+        {"slot_name": "standby-a", "generation": generation, **binding},
+    )
+    _start_captured_standby(cluster, capture, generation, binding)
+
+    # The selected title and row predicate still match. Only the recorded
+    # source image distinguishes the stale output after replay.
+    _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
+    mutation = api.request_raw(
+        "POST",
+        "/tables/inputs/batch",
+        json={
+            "inserts": {
+                "stale": {**source, "layout": 2},
+                "denied": {**source, "org": "restricted"},
+            },
+            "sync_level": "write",
+        },
+        timeout=60,
+    )
+    lsn, _ = _wait_for_batch_durability(cluster, mutation)
+    verify(api)
+    cluster.standby.restart()
+    _wait_for_standby_applied(cluster, lsn, require_live_replication=True)
+    fence = _promotion_fence_request(cluster, lsn)
+    cluster.primary.admin_post("/fence", fence)
+    cluster.standby.admin_post("/fence", fence)
+    promotion = cluster.standby.admin_post("/promotion/current-fence", {})
+    assert promotion["promotion"]["data_loss_possible"] is False
+    promoted = AuthApi(cluster.standby.url + DB_API_ROOT, cluster.standby)
+    assert _wait_for_admin_auth(promoted.auth_url)
+    verify(promoted)
+    assert len(echo_generator.inputs) == initial_calls
 
 
 def test_standby_promotion_retains_applied_prefix_with_unacknowledged_tail(

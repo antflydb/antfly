@@ -2628,6 +2628,17 @@ on encrypted APFS. The remaining context fixture passed on its second
 isolated rerun after two Raft write preflight timeouts.
 [Source authorization tests](e2e/antfly/test_context_sources_auth.py)
 
+The standby promotion test on stripped Debug CLI `790008af0fd5` carried
+users, policies and generated artifacts in a portable seed. The primary
+then changed a source field outside the projection and moved a second
+source row outside the reader's filter. After WAL replay, restart and
+fenced promotion, the filtered reader saw only the unchanged artifact.
+An unrestricted reader saw all three. A reader without source access
+still saw the public document bodies. The test covers seeded artifacts
+with subsequent source mutations. Publication of new generated effects
+after seeding requires separate qualification.
+[Standby authorization](e2e/antfly/test_standby.py)
+
 Stripped package `6c024f89c4bc` passed ranked alias cutover and vector
 source-authorization cases on both directory storage and encrypted APFS.
 A row-filtered reader first queried an alias backed by a public index.
