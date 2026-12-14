@@ -6321,6 +6321,42 @@ Use `clustered_recall(..., diagnostic="all_groups")` when pairing
 that mode with an exact control. The verifier rejects diagnostic
 receipts passed as defaults.
 
+### Larger split sample with natural duplicates
+
+The v0.3.x standalone Linux arm64 ReleaseFast binary
+`870189dc28ca11b85e56c80d6662f34699333b86a33e1ddba00074361c693574`
+ran the 16,384-member sample on the matched VM with
+`--duplicate-sample --questions` and no mutations. This binary
+predates the independent K-means distance reuse change. Of 15,507
+distinct float32 payloads, 473 occurred more than once. All 473
+groups spanned tenants. The largest group had 184 members. The six
+predicate masks included 2,348 to 3,328 eligible members each, with
+53 to 79 repeated rows beyond the first occurrence in a mask.
+None of the 408 exhaustive rankings tied across cutoff 10 or 100.
+
+| Order | Eligible splits reused | Exact @10 | Default @10 | Exact @100 | Default @100 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 17 | 139 | 4,038 | 4,020 | 38,595 | 38,786 |
+| 31 | 141 | 4,034 | 4,022 | 38,915 | 38,724 |
+| 83 | 143 | 4,020 | 4,012 | 38,847 | 38,662 |
+
+Each build checked 408 scoped queries and their clean reopen.
+All 2,448 ordered reopen comparisons passed, including tenant and
+projection checks. Counts above include each query only once.
+Using the same paired question bootstrap as the smaller trial
+
+| Cutoff | Exact | Default | Difference (pp) | Paired 95% interval (pp) |
+| --- | ---: | ---: | ---: | ---: |
+| 10 | 12,092/12,240 (98.79%) | 12,054/12,240 (98.48%) | −0.31 | −0.63 to −0.02 |
+| 100 | 116,357/122,400 (95.06%) | 116,172/122,400 (94.91%) | −0.15 | −0.32 to +0.02 |
+
+At 10, 38 of 90 questions lost hits across assignments and orders.
+At 100, 50 lost hits. The two tenants lost 27 and 11 hits at 10,
+and 67 and 118 at 100. The sample changes both population size and
+duplicate prevalence relative to the earlier 4,096-member sample.
+It establishes a top-ten regression on this workload without
+identifying duplicates as its cause. Keep the merge hold.
+
 ### Admission limits on the four-bit cold wave
 
 On the matched 4-vCPU, 8-GiB VM use the same frozen eight arrivals
