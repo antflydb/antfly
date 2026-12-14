@@ -164,6 +164,9 @@ def assert_raw_aes_interoperability(antfly, reference, psycopg):
         ("aes", 0, 0),
         ("AES-CBC", 9, 1),
         ("aes/pad:pkcs", 16, 16),
+        ("aes", 17, 1),
+        ("aes-ecb/pad:none", 24, 48),
+        ("aes-cfb", 20, 8193),
         ("aes-cbc/pad:none", 25, 32),
         ("rijndael-cbc", 32, 8193),
         ("AES-ECB", 16, 31),
@@ -212,13 +215,6 @@ def assert_raw_aes_interoperability(antfly, reference, psycopg):
             with pytest.raises(psycopg.Error) as failure:
                 conn.execute(query)
             assert failure.value.sqlstate == state
-
-    for key_len in (17, 24):
-        with pytest.raises(psycopg.Error) as failure:
-            antfly.execute(
-                "SELECT encrypt('sample',%s,'aes')", (bytes(range(key_len)),)
-            )
-        assert failure.value.sqlstate == "22023"
 
 
 def assert_bcrypt_interoperability(antfly, reference, psycopg):
@@ -442,6 +438,7 @@ def test_pgcrypto_symmetric_values_through_pgwire(monkeypatch):
                     for option, cipher_id, hash_id in (
                         ("s2k-mode=3,disable-mdc=0", 7, 2),
                         ("cipher-algo=aes", 7, 2),
+                        ("cipher-algo=aes192", 8, 2),
                         ("CIPHER-ALGO = AES256 ", 9, 2),
                         ("cipher-algo=aes128,s2k-digest-algo=sha256", 7, 8),
                         ("cipher-algo=aes256,s2k-digest-algo=sha256", 9, 8),
@@ -461,6 +458,8 @@ def test_pgcrypto_symmetric_values_through_pgwire(monkeypatch):
                         )
                     for payload_cipher, wrapping_cipher, packet_size, digest in (
                         ("aes128", "aes256", 30, "sha1"),
+                        ("aes192", "aes256", 38, "sha1"),
+                        ("aes128", "aes192", 30, "sha1"),
                         ("aes256", "aes128", 46, "sha1"),
                         ("aes256", "aes128", 46, "sha512"),
                     ):

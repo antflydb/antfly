@@ -152,7 +152,6 @@ pub fn describe(err: anyerror) Diagnostic {
     return switch (err) {
         error.InvalidPgcryptoSalt => .{ .code = "22023", .message = "Invalid or unsupported salt or work factor." },
         error.InvalidPgcryptoCipher => .{ .code = "22023", .message = "Unsupported cipher, mode, or padding." },
-        error.UnsupportedPgcryptoKeySize => .{ .code = "22023", .message = "AES-192 keys are unsupported." },
         error.PgcryptoCipherFailure => .{ .code = "39000", .message = "Raw cipher operation failed." },
         error.InvalidPgcryptoHash => .{ .code = "22023", .message = "Unsupported digest algorithm." },
         error.PgcryptoRandomByteCount => .{ .code = "39000", .message = "Random byte count must be between 1 and 1024." },

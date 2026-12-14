@@ -27,17 +27,26 @@ const s2k_packet_len = 13;
 
 pub const Cipher = enum(u8) {
     aes128 = 7,
+    aes192 = 8,
     aes256 = 9,
+
+    fn provider(comptime self: Cipher) type {
+        return switch (self) {
+            .aes128 => std.crypto.core.aes.Aes128,
+            .aes192 => @import("pgcrypto_aes192.zig"),
+            .aes256 => std.crypto.core.aes.Aes256,
+        };
+    }
 
     fn keyLen(self: Cipher) usize {
         return switch (self) {
-            .aes128 => 16,
-            .aes256 => 32,
+            inline else => |which| which.provider().key_bits / 8,
         };
     }
 
     fn parse(value: []const u8) !Cipher {
         if (std.ascii.eqlIgnoreCase(value, "aes") or std.ascii.eqlIgnoreCase(value, "aes128")) return .aes128;
+        if (std.ascii.eqlIgnoreCase(value, "aes192")) return .aes192;
         if (std.ascii.eqlIgnoreCase(value, "aes256")) return .aes256;
         return error.PgpUnsupportedCipher;
     }
@@ -550,7 +559,7 @@ fn s2kDigest(comptime Hash: type, password: []const u8, salt: []const u8, code: 
 fn crypt(comptime decrypting: bool, options: Options, bytes: []u8, password: []const u8, salt: []const u8, code: ?u8, work: *Context) !void {
     switch (options.cipher) {
         inline else => |which| {
-            const Aes = if (which == .aes128) std.crypto.core.aes.Aes128 else std.crypto.core.aes.Aes256;
+            const Aes = which.provider();
             var key: [Aes.key_bits / 8]u8 = undefined;
             defer std.crypto.secureZero(u8, &key);
             switch (options.s2k_hash) {
@@ -621,8 +630,7 @@ pub fn cryptCfbWithIv(comptime Aes: type, comptime decrypting: bool, bytes: []u8
 
 fn cryptWithSessionKey(comptime decrypting: bool, cipher: Cipher, bytes: []u8, key: []const u8, work: *Context) !void {
     switch (cipher) {
-        .aes128 => try cryptCfb(std.crypto.core.aes.Aes128, decrypting, bytes, key[0..16], work),
-        .aes256 => try cryptCfb(std.crypto.core.aes.Aes256, decrypting, bytes, key[0..32], work),
+        inline else => |which| try cryptCfb(which.provider(), decrypting, bytes, key[0..comptime which.keyLen()], work),
     }
 }
 
@@ -808,7 +816,7 @@ pub fn decryptWithOptions(alloc: Allocator, decode_options: Options, requested: 
     if (wrapped_key.len == 0) {
         try crypt(true, options, plain, password, salt, code, work);
     } else {
-        if (wrapped_key.len != 17 and wrapped_key.len != 33) return error.InvalidPgpMessage;
+        if (wrapped_key.len != 17 and wrapped_key.len != 25 and wrapped_key.len != 33) return error.InvalidPgpMessage;
         var session_key: [33]u8 = undefined;
         defer std.crypto.secureZero(u8, &session_key);
         @memcpy(session_key[0..wrapped_key.len], wrapped_key);
@@ -956,10 +964,13 @@ test "pgcrypto CFB decryption preserves partial blocks and the cancellation boun
     for (&plain, 0..) |*v, i| v.* = @truncate(i);
     var work: Context = .{ .alloc = std.testing.allocator };
     for ([_]usize{ 15, 16, 17, 31, 32, 33, 63, 64, 65, 127, 128, 129, 4095, 4096, 4097 }) |n| {
-        var data = plain;
-        try cryptCfb(Aes, false, data[0..n], &key, &work);
-        try cryptCfb(Aes, true, data[0..n], &key, &work);
-        try std.testing.expectEqualSlices(u8, &plain, &data);
+        inline for (.{ Cipher.aes128, Cipher.aes192, Cipher.aes256 }) |cipher| {
+            var data = plain;
+            const k = key[0..comptime cipher.keyLen()];
+            try cryptCfb(cipher.provider(), false, data[0..n], k, &work);
+            try cryptCfb(cipher.provider(), true, data[0..n], k, &work);
+            try std.testing.expectEqualSlices(u8, &plain, &data);
+        }
     }
     var data = plain;
     try cryptCfb(Aes, false, &data, &key, &work);
@@ -1024,6 +1035,14 @@ test "pgcrypto decrypts PostgreSQL messages with independent AES session keys" {
     const entropy: [entropy_size]u8 = @splat(7);
     const password = "fixture pass";
     const cases = [_]struct { options: []const u8, encrypted: []const u8 }{
+        .{
+            .options = "cipher-algo=aes192,s2k-cipher-algo=aes256,sess-key=1,s2k-count=1024",
+            .encrypted = "c326040903022677365120e92dac00a552378f6defcc2d115633f55f7682ef80d1d613ad43db343fd23c010b3e26b34c0483a5e22d3b055ae36f124896f4e51f6d6ce5f577343133091924cd340cf1ec4e68d57d9c0fb89640ca5bb200eebdbd97f2aee4950e",
+        },
+        .{
+            .options = "cipher-algo=aes128,s2k-cipher-algo=aes192,sess-key=1,s2k-count=1024",
+            .encrypted = "c31e04080302ec82b166194306cd00e0eddda427db9c875913c84d6a79798b19d23c0190b7ab9901f0a1e10312a3de8a9cbf8ca5efef1ad1bd7fd995966fb3bd13c9297961c9d72a65af9318495d6536cc8e3927c22e6ba328ab02eaebb0",
+        },
         .{
             .options = "cipher-algo=aes128,s2k-cipher-algo=aes256,sess-key=1,s2k-count=1024",
             .encrypted = "c31e04090302944bd118dfd736df005efc5613668026b0f3cc5160b95a3bd4a7d23c012333732611d1784f92311086ad6e3c48f7930c454da9e59d7e5b5a4cb60d11993b15d2a9d8bdf0fcc1d4b86a36e44a7653f16e74e2abf7e987cc8d",

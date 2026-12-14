@@ -65,9 +65,7 @@ pub const Cipher = struct {
         // short keys and truncates excess bytes at 256 bits.
         switch (key.len) {
             0...16 => try self.blocks(aes.Aes128, out, data, key, iv, work),
-            // Zig's AES provider has no 192-bit key schedule. Never
-            // reinterpret this key as either adjacent AES variant.
-            17...24 => return error.UnsupportedPgcryptoKeySize,
+            17...24 => try self.blocks(@import("pgcrypto_aes192.zig"), out, data, key, iv, work),
             else => try self.blocks(aes.Aes256, out, data, key, iv, work),
         }
         if (!self.decrypt or !self.padded) return out.len;
@@ -143,6 +141,9 @@ test "pgcrypto raw AES interoperates with PostgreSQL 18.7 without storage keys" 
     var plaintext: [64]u8 = undefined;
     var expected: [64]u8 = undefined;
     for ([_]struct { []const u8, []const u8, []const u8, []const u8 }{
+        .{ "aes", "a", "bbbbbbbbbbbbbbbbb", "1042a2ea593dae3c50bda0d9e16e29cb" },
+        .{ "aes-ecb", "aaaaaaaaaaaaaaa", "bbbbbbbbbbbbbbbbbbbbbbbb", "b056f92a3af8edec3de6cf1f811fd8b5" },
+        .{ "aes-cfb", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "bbbbbbbbbbbbbbbbbbbb", "1c664c064785a306cc05beb46b6a50a6e11f2426d731a0f65841113a9a7e5fa2c9" },
         .{ "aes", "", "bbbbbbbbbbbbbbbb", "a1e1d5997925c165c6649173249c7e2c" },
         .{ "rijndael-cbc", "a", "bbbbbbbb", "c852895ef2c36998be5b5cb3c8502d29" },
         .{ "aes-cbc/pad:none", "aaaaaaaaaaaaaaaa", "bbbbbbbbbbbbbbbb", "4739ded7284b0059d257b940a9893946" },
@@ -160,7 +161,7 @@ test "pgcrypto raw AES interoperates with PostgreSQL 18.7 without storage keys" 
     }
 }
 
-test "pgcrypto raw AES rejects unsupported keys, invalid padding and over-budget work" {
+test "pgcrypto raw AES rejects invalid padding and over-budget work" {
     var work: Context = .{ .alloc = std.testing.failing_allocator };
     var out: Block = @splat(1);
     const dec = try Cipher.parse("aes", true, &work);
@@ -169,7 +170,6 @@ test "pgcrypto raw AES rejects unsupported keys, invalid padding and over-budget
     try std.testing.expectError(error.InvalidPgcryptoCipher, Cipher.parse("aes/pad:bad", false, &work));
     try std.testing.expectError(error.PgcryptoCipherFailure, enc.capacity(15));
     try std.testing.expectError(error.PgcryptoCipherFailure, dec.capacity(0));
-    try std.testing.expectError(error.UnsupportedPgcryptoKeySize, dec.transform(&out, "aaaaaaaaaaaaaaaa", "bbbbbbbbbbbbbbbbbbbbbbbb", "", &work));
     try std.testing.expectError(error.PgcryptoCipherFailure, dec.transform(&out, "aaaaaaaaaaaaaaaa", "bbbbbbbbbbbbbbbb", "ccc", &work));
     try std.testing.expect(std.mem.allEqual(u8, &out, 0));
     work.remaining = 1;
