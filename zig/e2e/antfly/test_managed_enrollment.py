@@ -5718,6 +5718,19 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
                 prepare=True,
             ).fetchall()
 
+        def projected_truth_tests():
+            # Both operands need grants even when the result reveals only
+            # whether the right side matched an outer join.
+            return reads.execute(
+                "SELECT (l.notes = %s) IS TRUE, (l.notes = %s) IS NOT TRUE, "
+                "(l.notes = %s) IS FALSE, (l.notes = %s) IS NOT FALSE, "
+                "(r.notes = l.notes) IS UNKNOWN, (r.notes = l.notes) IS NOT UNKNOWN "
+                "FROM range_records r LEFT JOIN range_labels l ON r._id = l._id "
+                "WHERE r.visits > 0 ORDER BY r.visits",
+                (label_marker,) * 4,
+                prepare=True,
+            ).fetchall()
+
         def projected_branch():
             # A public true branch does not exempt either protected input.
             return reads.execute(
@@ -5965,6 +5978,11 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
                 (split_key, None, None),
                 ("z-upper", False, False),
             ]
+            assert projected_truth_tests() == [
+                (True, False, False, True, False, True),
+                (False, True, False, True, True, False),
+                (False, True, True, False, False, True),
+            ]
             assert projected_branch() == [(True,), (True,)]
             assert projected_label() == [
                 (9, False),
@@ -6132,6 +6150,7 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
             filtered_count,
             filtered_join,
             projected_comparisons,
+            projected_truth_tests,
             projected_branch,
             projected_label,
             boolean_join_filter,
@@ -6232,6 +6251,7 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
             filtered_count,
             filtered_join,
             projected_comparisons,
+            projected_truth_tests,
             projected_branch,
             projected_label,
             boolean_join_filter,
@@ -6773,6 +6793,8 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
             both_residual()
         with pytest.raises(psycopg.errors.InsufficientPrivilege):
             projected_comparisons()
+        with pytest.raises(psycopg.errors.InsufficientPrivilege):
+            projected_truth_tests()
         with pytest.raises(psycopg.errors.InsufficientPrivilege):
             projected_branch()
         assert projected_label() == [(9, False), (13, True), (15, False), (42, True)]

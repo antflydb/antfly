@@ -116,7 +116,16 @@ const ScalarInputs = struct {
                 else => return error.Forbidden,
             },
             .unary => |term| switch (term.op) {
-                .not, .is_null, .is_not_null => try visit(inputs, term.operand, allow_aggregate, depth - 1),
+                .not,
+                .is_null,
+                .is_not_null,
+                .is_true,
+                .is_not_true,
+                .is_false,
+                .is_not_false,
+                .is_unknown,
+                .is_not_unknown,
+                => try visit(inputs, term.operand, allow_aggregate, depth - 1),
                 else => return error.Forbidden,
             },
             .call => |call| {
