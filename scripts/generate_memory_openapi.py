@@ -84,6 +84,10 @@ def main():
     exported = json.loads(native)
     mcp_tools = exported.pop("_memory_mcp_tools")
     schemas = convert(exported)
+    # A null (unavailable) index must remain distinct from pending backfill
+    # with zero queued items in the generated Go inspection response.
+    state = schemas["MemoryInspection"]["properties"]["state"]
+    state["properties"]["recall_index"]["x-go-type-skip-optional-pointer"] = False
 
     def pin_integer_contract(value):
         if isinstance(value, list):
@@ -127,6 +131,53 @@ def main():
         "MemoryAssertion"
     )
     schemas["MemoryConfigureRequest"]["properties"]["config"] = ref("MemorySpaceConfig")
+    schemas["MemoryJoinRequest"] = {
+        "type": "object",
+        "additionalProperties": False,
+        "required": ["table", "query"],
+        "properties": {
+            "table": {"type": "string"},
+            "query": {"type": "object", "additionalProperties": True},
+            "graph": {
+                "type": "string",
+                "description": "Traversal name to join on node keys instead of hit IDs.",
+            },
+            "claims": ref("MemoryRecallRequest"),
+        },
+    }
+    schemas["MemoryJoinResult"] = {
+        "type": "object",
+        "required": ["claims", "result", "matches"],
+        "properties": {
+            "claims": ref("MemoryRecordPage"),
+            "result": {"type": "object", "additionalProperties": True},
+            "matches": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "required": ["row", "claim"],
+                    "properties": {
+                        key: {"type": "integer", "minimum": 0}
+                        for key in ("row", "claim")
+                    },
+                },
+            },
+        },
+    }
+    schemas["MemoryDeleteSpaceRequest"] = {
+        "type": "object",
+        "additionalProperties": False,
+        "required": ["expected_revision", "table_id"],
+        "properties": {
+            key: {"type": "integer", "format": "uint64", "minimum": 1}
+            for key in ("expected_revision", "table_id")
+        },
+    }
+    schemas["MemoryDeleteSpaceResult"] = {
+        "type": "object",
+        "required": ["deleted"],
+        "properties": {"deleted": {"type": "boolean"}},
+    }
     schemas["MemoryCreateSpaceRequest"] = {
         "type": "object",
         "additionalProperties": False,
@@ -148,6 +199,8 @@ def main():
             "code": {"type": "string"},
             "error": {"type": "string"},
             "retryable": {"type": "boolean"},
+            "evidence_id": {"type": "string"},
+            "detector": {"type": "string"},
         },
     }
     schemas["MemoryEntityRecord"]["properties"]["entity"] = ref("MemoryEntity")
@@ -354,6 +407,10 @@ def main():
                     "include_provisional": {"type": "boolean"},
                 }
             if name == "listMemories":
+                fields["lifecycle"] = {
+                    "type": "string",
+                    "enum": ["active", "disputed", "superseded", "retracted"],
+                }
                 fields.update(
                     {
                         key: {"type": "string"}
@@ -424,6 +481,13 @@ def main():
 
     prefix = "/memory/v1/spaces"
     operation(
+        prefix + "/{space}/join",
+        "post",
+        "joinMemoryClaims",
+        "MemoryJoinRequest",
+        "MemoryJoinResult",
+    )
+    operation(
         prefix, "post", "createMemorySpace", "MemoryCreateSpaceRequest", mutation=True
     )
     operation(
@@ -431,6 +495,14 @@ def main():
         "put",
         "putMemorySpace",
         "MemorySpaceConfig",
+        mutation=True,
+    )
+    operation(
+        prefix + "/{space}",
+        "delete",
+        "deleteMemorySpace",
+        "MemoryDeleteSpaceRequest",
+        response="MemoryDeleteSpaceResult",
         mutation=True,
     )
     operation(prefix + "/{space}", "get", "getMemorySpace", response="MemoryInspection")

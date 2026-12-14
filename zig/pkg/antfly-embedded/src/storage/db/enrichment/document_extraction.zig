@@ -969,6 +969,8 @@ pub const OcrReaderRegion = struct {
     coordinate_space: OcrRegionCoordinateSpace = .unknown,
 };
 
+const speaker_mask = @import("../../../chunking/speaker_mask.zig");
+
 /// One transcript phrase: the byte range it occupies in the unit text and
 /// its offsets in the recording, so chunks cut from the text can carry the
 /// moment they came from.
@@ -984,7 +986,17 @@ pub const TranscriptSpan = struct {
     /// and `speakerLabel` renders it; keeping the span free of owned text
     /// also keeps every caller that copies or frees spans unchanged.
     speaker_index: ?u8 = null,
+    speakers: u8 = 0,
+    extra_speakers: ?speaker_mask.Extra = null,
+
+    pub fn speakerBits(self: *const TranscriptSpan) u256 {
+        return speaker_mask.bits(self.speakers, self.extra_speakers);
+    }
 };
+
+fn speakerBit(index: ?u8) u256 {
+    return @as(u256, 1) << (index orelse return 0);
+}
 
 /// The stable label for a speaker index: `SPEAKER_00`, `SPEAKER_01`, ...
 /// The buffer must hold at least 11 bytes.
@@ -997,6 +1009,8 @@ pub fn transcriptSpeakerCount(spans: []const TranscriptSpan) u8 {
     var count: u8 = 0;
     for (spans) |span| {
         if (span.speaker_index) |index| count = @max(count, index +| 1);
+        const mask = span.speakerBits();
+        if (mask != 0) count = @max(count, @as(u8, @intCast(@min(255, 256 - @clz(mask)))));
     }
     return count;
 }
@@ -1017,6 +1031,9 @@ pub const TranscriptSegmentInput = struct {
     words: []const TranscriptWordInput = &.{},
     /// The provider's speaker label for this phrase, if it diarized.
     speaker: ?[]const u8 = null,
+    /// Every speaker label heard during the phrase, for overlapping speech.
+    /// `speaker`'s label need not be repeated here.
+    speakers: []const []const u8 = &.{},
 };
 
 /// Locates each phrase inside the transcript text, in order, and returns the
@@ -1060,13 +1077,17 @@ pub fn transcriptSpansFromSegmentsAlloc(alloc: Allocator, text: []const u8, segm
         const end = start + phrase.len;
         const segment_end_ms = @max(segment.end_ms, segment.start_ms);
         const speaker_index = speakers.indexOf(segment.speaker);
-        if (!try appendWordSentenceSpans(alloc, &spans, text[0..end], start, segment, segment_end_ms, speaker_index)) {
+        var speaker_bits = speakerBit(speaker_index);
+        for (segment.speakers) |label| speaker_bits |= speakerBit(speakers.indexOf(label));
+        if (!try appendWordSentenceSpans(alloc, &spans, text[0..end], start, segment, segment_end_ms, speaker_index, speaker_bits)) {
             try spans.append(alloc, .{
                 .char_start = std.math.cast(u32, start) orelse break,
                 .char_end = std.math.cast(u32, end) orelse break,
                 .start_ms = segment.start_ms,
                 .end_ms = segment_end_ms,
                 .speaker_index = speaker_index,
+                .speakers = @truncate(speaker_bits),
+                .extra_speakers = speaker_mask.extra(speaker_bits),
             });
         }
         cursor = end;
@@ -1111,6 +1132,7 @@ fn appendWordSentenceSpans(
     segment: TranscriptSegmentInput,
     segment_end_ms: u64,
     speaker_index: ?u8,
+    speaker_bits: u256,
 ) !bool {
     if (segment.words.len == 0) return false;
     const first_len = spans.items.len;
@@ -1142,6 +1164,8 @@ fn appendWordSentenceSpans(
                 .start_ms = group_start_ms,
                 .end_ms = group_end_ms,
                 .speaker_index = speaker_index,
+                .speakers = @truncate(speaker_bits),
+                .extra_speakers = speaker_mask.extra(speaker_bits),
             });
             group_start = null;
         }
@@ -1153,6 +1177,8 @@ fn appendWordSentenceSpans(
             .start_ms = group_start_ms,
             .end_ms = group_end_ms,
             .speaker_index = speaker_index,
+            .speakers = @truncate(speaker_bits),
+            .extra_speakers = speaker_mask.extra(speaker_bits),
         });
     }
     if (located == 0) {
@@ -1178,7 +1204,7 @@ fn endsSentence(word: []const u8) bool {
 /// the phrases it overlaps: the start of the first overlapping phrase and
 /// the end of the last. Chunks without byte offsets, and units without
 /// spans, are left untouched.
-pub fn applyTranscriptTiming(unit: Unit, chunks: anytype) void {
+pub fn applyTranscriptTiming(alloc: Allocator, unit: Unit, chunks: anytype) !void {
     if (unit.transcript_spans.len == 0) return;
     for (chunks) |*chunk| {
         const start = chunk.start_offset orelse continue;
@@ -1186,12 +1212,15 @@ pub fn applyTranscriptTiming(unit: Unit, chunks: anytype) void {
         if (end <= start) continue;
         var first: ?u64 = null;
         var last: ?u64 = null;
-        var speaker: ?u8 = null;
-        var one_speaker = true;
-        // Text this chunk contains that no span accounts for is speech by
-        // somebody: a phrase the provider worded differently is skipped
-        // when spans are built, and crediting the chunk to the speakers on
-        // either side of it would put words in their mouths.
+        // Every speaker heard in a span the chunk overlaps, dense index bits.
+        var heard: @import("speaker_times.zig").Times = .{};
+        // False when the chunk straddles a turn (more than one speaker
+        // heard), or holds speech no span claims: a phrase the provider
+        // worded differently is skipped when spans are built, and crediting
+        // the chunk to the speakers on either side of it would put words in
+        // their mouths. `_speakers` is unaffected by either: everyone heard
+        // in a span the chunk covers is listed, coverage gaps or not.
+        var coverage_ok = true;
         var covered_to = start;
         // Spans are disjoint and ordered in text coordinates. Seek directly
         // to this chunk so long recordings do not scan every phrase per chunk.
@@ -1207,27 +1236,19 @@ pub fn applyTranscriptTiming(unit: Unit, chunks: anytype) void {
             if (first == null) first = span.start_ms;
             last = span.end_ms;
             if (span.char_start > covered_to and
-                !isBlankRange(unit.text, covered_to, span.char_start)) one_speaker = false;
+                !isBlankRange(unit.text, covered_to, span.char_start)) coverage_ok = false;
             covered_to = @max(covered_to, span.char_end);
-            if (span.speaker_index) |index| {
-                if (speaker) |known| {
-                    if (known != index) one_speaker = false;
-                } else {
-                    speaker = index;
-                }
+            const span_bits = speakerBit(span.speaker_index) | span.speakerBits();
+            if (span_bits == 0) {
+                coverage_ok = false;
             } else {
-                one_speaker = false;
+                heard.add(span_bits, span.end_ms -| span.start_ms);
             }
         }
-        if (covered_to < end and !isBlankRange(unit.text, covered_to, end)) one_speaker = false;
+        if (covered_to < end and !isBlankRange(unit.text, covered_to, end)) coverage_ok = false;
         if (first) |value| chunk.start_time_ms = @floatFromInt(value);
         if (last) |value| chunk.end_time_ms = @floatFromInt(value);
-        // A chunk that straddles a turn, or holds speech no span claims,
-        // belongs to no single speaker: it is left unattributed rather than
-        // credited to whoever spoke around it.
-        if (one_speaker) {
-            if (speaker) |index| chunk.speaker_index = index;
-        }
+        try heard.stamp(alloc, chunk, coverage_ok);
     }
 }
 
@@ -7084,6 +7105,7 @@ test "speech no span claims blocks chunk attribution" {
         start_time_ms: ?f32 = null,
         end_time_ms: ?f32 = null,
         speaker_index: ?u8 = null,
+        speakers: u8 = 0,
     };
     const unit = Unit{
         .unit_id = @constCast("audio:000001"),
@@ -7100,7 +7122,7 @@ test "speech no span claims blocks chunk attribution" {
         // The closing, reached across the unclaimed middle.
         .{ .start_offset = 12, .end_offset = 16 },
     };
-    applyTranscriptTiming(unit, &chunks);
+    try applyTranscriptTiming(std.testing.allocator, unit, &chunks);
 
     try std.testing.expectEqual(@as(?u8, null), chunks[0].speaker_index);
     // Timing still brackets what is known, which is a true range.
@@ -7128,6 +7150,7 @@ test "whitespace between phrases does not block attribution" {
         start_time_ms: ?f32 = null,
         end_time_ms: ?f32 = null,
         speaker_index: ?u8 = null,
+        speakers: u8 = 0,
     };
     const unit = Unit{
         .unit_id = @constCast("audio:000001"),
@@ -7137,7 +7160,7 @@ test "whitespace between phrases does not block attribution" {
         .transcript_spans = spans,
     };
     var chunks = [_]TestChunk{.{ .start_offset = 0, .end_offset = @intCast(text.len) }};
-    applyTranscriptTiming(unit, &chunks);
+    try applyTranscriptTiming(std.testing.allocator, unit, &chunks);
     try std.testing.expectEqual(@as(?u8, 0), chunks[0].speaker_index);
 }
 
@@ -7237,6 +7260,7 @@ test "diarized phrases carry their speaker into spans and chunks" {
         start_time_ms: ?f32 = null,
         end_time_ms: ?f32 = null,
         speaker_index: ?u8 = null,
+        speakers: u8 = 0,
     };
     const unit = Unit{
         .unit_id = @constCast("audio:000001"),
@@ -7251,7 +7275,7 @@ test "diarized phrases carry their speaker into spans and chunks" {
         // Straddles the turn, so it belongs to neither speaker.
         .{ .start_offset = 0, .end_offset = 33 },
     };
-    applyTranscriptTiming(unit, &chunks);
+    try applyTranscriptTiming(std.testing.allocator, unit, &chunks);
     try std.testing.expectEqual(@as(?u8, 0), chunks[0].speaker_index);
     try std.testing.expectEqual(@as(?u8, 1), chunks[1].speaker_index);
     try std.testing.expectEqual(@as(?u8, null), chunks[2].speaker_index);
@@ -7273,6 +7297,7 @@ test "transcript timing stamps chunks with the phrases they overlap" {
         start_time_ms: ?f32 = null,
         end_time_ms: ?f32 = null,
         speaker_index: ?u8 = null,
+        speakers: u8 = 0,
     };
     var spans = [_]TranscriptSpan{
         .{ .char_start = 0, .char_end = 12, .start_ms = 0, .end_ms = 900 },
@@ -7292,7 +7317,7 @@ test "transcript timing stamps chunks with the phrases they overlap" {
         .{ .start_offset = 12, .end_offset = 13 },
         .{},
     };
-    applyTranscriptTiming(unit, &chunks);
+    try applyTranscriptTiming(std.testing.allocator, unit, &chunks);
     try std.testing.expectEqual(@as(?f32, 0), chunks[0].start_time_ms);
     try std.testing.expectEqual(@as(?f32, 1800), chunks[0].end_time_ms);
     try std.testing.expectEqual(@as(?f32, 900), chunks[1].start_time_ms);
@@ -7308,7 +7333,7 @@ test "transcript timing stamps chunks with the phrases they overlap" {
         .method = @constCast("text"),
     };
     var plain = [_]TestChunk{.{ .start_offset = 0, .end_offset = 5 }};
-    applyTranscriptTiming(untimed, &plain);
+    try applyTranscriptTiming(std.testing.allocator, untimed, &plain);
     try std.testing.expectEqual(@as(?f32, null), plain[0].start_time_ms);
 }
 

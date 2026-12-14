@@ -36,6 +36,7 @@ pub const checked_region = @import("checked_region.zig");
 pub const posting_segment = @import("posting_segment.zig");
 pub const posting_row_delta = @import("posting_row_delta.zig");
 pub const centroid_directory = @import("centroid_directory.zig");
+pub const mapped_checksum_read = @import("mapped_checksum_read.zig");
 pub const quantized_directory = @import("quantized_directory.zig");
 pub const posting_subgroups = @import("posting_subgroups.zig");
 pub const compact_subgroups = @import("compact_subgroups.zig");

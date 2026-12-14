@@ -3340,11 +3340,14 @@ const LocalStandaloneMetadata = struct {
 
     fn systemCatalogAdmitted(ptr: *anyopaque, alloc: std.mem.Allocator, context: antfly.public_api.operation.RequestContext, unbound: @import("../system_catalog/server_call.zig").Call, receiving_context: antfly.public_api.operation.RequestContext) anyerror![]u8 {
         const call = try unbound.requireCommandFence(context.sql_command_fence);
-        if (call == .native_memory_create) {
-            if (!context.setting_admin or context.native_service != .memory) return error.Forbidden;
-            var request = call.native_memory_create;
-            request.mutation.native_service = .memory;
-            return systemCatalogAdmitted(ptr, alloc, context, .{ .mutate = request }, receiving_context);
+        if (call == .native_memory_create or call == .native_memory_drop) {
+            if (!context.setting_admin) return error.Forbidden;
+            try call.validateNativeMemoryMutation(context.native_service);
+            if (call == .native_memory_create or !call.native_memory_drop.prepare) {
+                var request = if (call == .native_memory_create) call.native_memory_create else call.native_memory_drop.request;
+                request.mutation.native_service = .memory;
+                return systemCatalogAdmitted(ptr, alloc, context, .{ .mutate = request }, receiving_context);
+            }
         }
         const self: *LocalStandaloneMetadata = @ptrCast(@alignCast(ptr));
         try context.ensureActive();
@@ -4897,6 +4900,13 @@ const LocalStandaloneMetadata = struct {
             },
             .relation_replace => |request| return self.replaceRelationLocked(alloc, context, request),
             .native_memory_create => unreachable,
+            .native_memory_drop => |drop| {
+                const mutation = drop.request.mutation;
+                const table = (try self.resolveSystemCatalogLocked(.{ .database = mutation.database, .namespace = mutation.namespace, .table = mutation.name })) orelse return error.TableNotFound;
+                const identity = self.ownedTableIdentity(table);
+                if (identity.table_id != mutation.expected_resource_id.? or identity.native_service != .memory) return error.MemorySpaceBindingChanged;
+                return alloc.dupe(u8, "null");
+            },
             .mutate, .sql_catalog_prepare => {
                 if (call == .sql_catalog_prepare and (call.sql_catalog_prepare.request.mutation.kind == .collation or call.sql_catalog_prepare.security_label != null)) {
                     if (!context.setting_admin) return error.Forbidden;
@@ -20110,6 +20120,15 @@ test "system catalog native memory ownership provisions privately and survives s
     try std.testing.expectEqual(system_catalog.ServiceOwner.memory, definitions.value.tables[0].?.query_definition.?.native_service.?);
     try std.testing.expectError(error.Forbidden, source.systemCatalog(a, .{}, .{ .resolve_many = .{ .targets = &.{.{ .table = "memory_team" }}, .include_query_definitions = true } }));
     try std.testing.expectError(error.Forbidden, source.systemCatalog(a, .{}, .{ .mutate = .{ .mutation = .{ .action = .rename, .kind = .table, .name = "memory_team", .new_name = "public_copy" } } }));
+    const drop: @import("../system_catalog/server_call.zig").Call = .{ .native_memory_drop = .{ .request = .{ .mutation = .{ .action = .drop, .kind = .table, .name = "memory_team", .expected_resource_id = parsed.value.table_id } } } };
+    try std.testing.expectError(error.Forbidden, source.systemCatalog(a, .{}, drop));
+    var prepare = drop;
+    prepare.native_memory_drop.prepare = true;
+    const prepared = try source.systemCatalog(a, .{ .setting_admin = true, .native_service = .memory }, prepare);
+    defer a.free(prepared);
+    try std.testing.expectEqualStrings("null", prepared);
+    const dropped = try source.systemCatalog(a, .{ .setting_admin = true, .native_service = .memory }, drop);
+    defer a.free(dropped);
 }
 
 test "system catalog resolver curation standalone record commits retain large destination definitions" {

@@ -788,16 +788,22 @@ def test_anthropic_config_and_signed_assistant_history_roundtrip() -> None:
 
 @pytest.mark.parametrize("duration_ms", [90000, None])
 def test_audio_read_preserves_options_and_temporal_evidence(duration_ms):
-    from antfly.client_generated.models import InferenceAudioReadOptions, InferenceReadRequest
+    from antfly.client_generated.models import (
+        AudioDiarizationOptions,
+        InferenceAudioReadOptions,
+        InferenceReadRequest,
+    )
 
     request = InferenceReadRequest(
         model="transcribers/meeting",
         audio="AAAA",
-        audio_options=InferenceAudioReadOptions(language="en", timestamps=True, diarization=False),
+        audio_options=InferenceAudioReadOptions(
+            language="en", timestamps=True, diarization=AudioDiarizationOptions(max_speakers=4)
+        ),
     )
     wire = request.to_dict()
     assert "max_tokens" not in wire
-    assert wire["audio_options"]["diarization"] is False
+    assert wire["audio_options"]["diarization"] == {"max_speakers": 4}
     payload = {
         "object": "list",
         "model": "transcribers/meeting",

@@ -35,6 +35,9 @@ const platform = @import("antfly_platform");
 const Allocator = std.mem.Allocator;
 const AtomicU64 = platform.atomic.Value(u64);
 
+// The standalone test can export its ANN shortlist for independent source scoring.
+pub threadlocal var test_rerank_capture_ordinal: ?usize = null;
+
 fn atomicLoadU64(value: *const u64, comptime order: std.builtin.AtomicOrder) u64 {
     if (comptime builtin.cpu.arch == .wasm32) return value.*;
     return @atomicLoad(u64, value, order);
@@ -2652,6 +2655,7 @@ const ExperimentalPostingSequentialReclaimer = struct {
 };
 
 const ExperimentalPostingReadState = struct {
+    const DeltaMembership = @import("vector_segment_membership.zig").Membership;
     const CompactSubgroups = @import("antfly_vectorindex").compact_subgroups;
     const DeltaScanBlock = struct {
         segment_index: usize,
@@ -2666,6 +2670,7 @@ const ExperimentalPostingReadState = struct {
     /// Readers search deltas newest-first and then the mmap-friendly base.
     retained_segments: []posting_segment_store_mod.RetainedSegment,
     segments: []vectorindex_posting_segment.VerifiedReader,
+    delta_metadata_membership: ?DeltaMembership = null,
     vector_directory: ?vectorindex_hbc_vector_directory.Reader = null,
     quantized_directory: ?vectorindex_quantized_directory.VerifiedReader = null,
     delta_scan_blocks: std.AutoHashMapUnmanaged(u64, DeltaScanBlock) = .empty,
@@ -2710,6 +2715,7 @@ const ExperimentalPostingReadState = struct {
             budget.deinit();
         }
         if (self.patch_cache_manager) |manager| manager.unregisterReclaimer(self.patch_cache_reclaimer);
+        if (self.delta_metadata_membership) |*m| m.deinit(self.alloc);
         self.deinitMaterialized();
         self.leaf_scan_bytes.deinit(self.alloc);
         self.row_debts.deinit(self.alloc);
@@ -2994,6 +3000,15 @@ const ExperimentalPostingReadState = struct {
     /// interpret it still comes from the same immutable checkpoint. A delta
     /// to membership, posting flags, or the quantized payload forces the
     /// ordinary resolver path until the next flatten.
+    // Only the winning immutable directory can discharge acceleration debt.
+    // Resolve WAL and delta shadows exactly as a search would. This does not
+    // expose scores or members and never marks payloads as verified.
+    fn hasCurrentScan(self: *ExperimentalPostingReadState, id: u64, require_projection: bool) !bool {
+        var reason: vectorindex_search_types.NativeLeafMiss = .no_row;
+        const directory = try self.resolveLeafScanDirectory(id, &reason) orelse return false;
+        return directory.hasScanMembers(id, require_projection);
+    }
+
     fn leafScanViewIfUnmodified(self: *ExperimentalPostingReadState, posting_id: u64) !?vectorindex_quantized_directory.View {
         var reason: vectorindex_search_types.NativeLeafMiss = .no_row;
         return self.leafScanViewDiagnosed(posting_id, &reason);
@@ -3059,6 +3074,18 @@ const ExperimentalPostingReadState = struct {
     }
 
     fn loadDeltaScanBlocks(self: *ExperimentalPostingReadState, dims: usize, metric: u8) !void {
+        if (self.delta_metadata_membership) |*m| m.deinit(self.alloc);
+        self.delta_metadata_membership = null;
+        var filters: ?DeltaMembership = null;
+        defer if (filters) |*m| m.deinit(self.alloc);
+        if (builtin.is_test and platform.env.getenvBool("ANTFLY_BENCH_DELTA_METADATA_FILTER") and self.segments.len > 1) {
+            const deltas = self.segments[1..];
+            var sizes: [managedPostingMaxDeltaSegments]struct { count: usize } = undefined;
+            if (deltas.len <= sizes.len) {
+                for (deltas, sizes[0..deltas.len]) |seg, *size| size.count = seg.reader.entry_count;
+                filters = DeltaMembership.initEmpty(self.alloc, sizes[0..deltas.len], 1024 * 1024) catch null;
+            }
+        }
         self.leaf_scan_shadows_ready = false;
         self.latest_leaf_delta.clearRetainingCapacity();
         var old_blocks = self.delta_scan_blocks.valueIterator();
@@ -3083,6 +3110,10 @@ const ExperimentalPostingReadState = struct {
                 var mutation: ?u64 = null;
                 while (next) |key| {
                     if (key.id != first.id) break;
+                    if (filters) |m| switch (key.kind) {
+                        .vector_metadata, .vector_metadata_tombstone => m.add(index - 1, DeltaMembership.hashMemberId(key.id)),
+                        else => {},
+                    };
                     switch (key.kind) {
                         .base,
                         .base_patch,
@@ -3128,6 +3159,9 @@ const ExperimentalPostingReadState = struct {
         var segment_bytes: u64 = 0;
         for (self.retained_segments) |segment| segment_bytes +|= segment.bytes().len;
         self.compact_obsolete_scans = shouldCompactObsoletePostingScans(segment_bytes, self.obsolete_delta_scan_bytes);
+        self.delta_metadata_membership = filters;
+        filters = null;
+        if (self.delta_metadata_membership) |m| std.debug.print("passage_delta_metadata_filter layers={d} bytes={d}\n", .{ self.segments.len - 1, m.bytes() });
         self.leaf_scan_shadows_ready = true;
     }
 
@@ -3210,7 +3244,7 @@ const ExperimentalPostingReadState = struct {
         }
     }
 
-    fn rebuildScanAdmission(self: *ExperimentalPostingReadState, dims: usize, use_quantization: bool) !void {
+    fn rebuildScanAdmission(self: *ExperimentalPostingReadState, dims: usize, bits: u8) !void {
         var admission = if (self.quantized_directory) |*directory|
             directory.admissionStats()
         else
@@ -3270,7 +3304,7 @@ const ExperimentalPostingReadState = struct {
                     continue;
                 }
             }
-            const cost = try resolvedExperimentalPostingLeafScan(self, posting_id.*, dims, use_quantization);
+            const cost = try resolvedExperimentalPostingLeafScan(self, posting_id.*, dims, bits);
             try self.leaf_scan_bytes.put(self.alloc, posting_id.*, cost.bytes);
             admission.observeLeaf(cost.vector_count, cost.bytes);
         }
@@ -3617,6 +3651,17 @@ fn experimentalPostingKindAffectsLeafScan(kind: vectorindex_posting_wal.RecordKi
     };
 }
 
+fn scanQuantizationBits(metadata: IndexMetadata) u8 {
+    return if (metadata.use_quantization) metadata.quantization_bits else 0;
+}
+
+fn quantizedScanBytesPerVector(dims: usize, bits: u8) u64 {
+    const base = @as(u64, @intCast(rabitq.codeWidth(dims))) * @sizeOf(u64);
+    if (bits <= 1) return base;
+    const words = proto.RaBitQuantizedVectorSet.exWordsPerRow(dims, bits);
+    return base + @as(u64, @intCast(words)) * @sizeOf(u64) + 2 * @sizeOf(f32);
+}
+
 /// Derive the physical scan plane used by a delta posting from its small node
 /// and state records. The quantized payload itself is only checked for
 /// presence; it is neither decoded nor copied before bandwidth admission.
@@ -3624,7 +3669,7 @@ fn resolvedExperimentalPostingLeafScan(
     owner: anytype,
     posting_id: u64,
     dims: usize,
-    use_quantization: bool,
+    bits: u8,
 ) !ExperimentalPostingLeafScan {
     var packed_node = (try owner.resolveValueAlloc(owner.alloc, posting_id, .base)) orelse return .{};
     defer packed_node.deinit(owner.alloc);
@@ -3639,10 +3684,10 @@ fn resolvedExperimentalPostingLeafScan(
     else
         vectorindex_types.PostingState{};
     const has_quantized_payload = try owner.hasValue(posting_id, .quantized_checkpoint);
-    const quantized = use_quantization and node.header.parent != 0 and
+    const quantized = bits != 0 and node.header.parent != 0 and
         !state.payload_dirty and has_quantized_payload;
     const bytes_per_vector: u64 = if (quantized)
-        @as(u64, @intCast(rabitq.codeWidth(dims))) *| @sizeOf(u64)
+        quantizedScanBytesPerVector(dims, bits)
     else
         @as(u64, @intCast(dims)) *| @sizeOf(f32);
     const scan_bytes = @as(u64, @intCast(vector_count)) *| bytes_per_vector;
@@ -4298,7 +4343,7 @@ const ExperimentalPostingReadGeneration = struct {
         self: *ExperimentalPostingReadGeneration,
         suffix: *const posting_segment_store_mod.RecoveredWal,
         dims: usize,
-        use_quantization: bool,
+        bits: u8,
     ) !void {
         for (suffix.replay.records.items) |record| try ExperimentalPostingReadState.materializeWalRecord(self, record);
         var changed = std.AutoHashMapUnmanaged(u64, void).empty;
@@ -4309,16 +4354,16 @@ const ExperimentalPostingReadGeneration = struct {
                 try changed.put(self.alloc, experimentalPostingValueKeyId(key.*), {});
         }
         var leaves = changed.keyIterator();
-        while (leaves.next()) |id| try self.observeChangedLeafAdmission(id.*, dims, use_quantization);
+        while (leaves.next()) |id| try self.observeChangedLeafAdmission(id.*, dims, bits);
     }
 
     fn observeChangedLeafAdmission(
         self: *ExperimentalPostingReadGeneration,
         posting_id: u64,
         dims: usize,
-        use_quantization: bool,
+        bits: u8,
     ) !void {
-        const cost = try resolvedExperimentalPostingLeafScan(self, posting_id, dims, use_quantization);
+        const cost = try resolvedExperimentalPostingLeafScan(self, posting_id, dims, bits);
         try self.leaf_scan_bytes.put(self.alloc, posting_id, cost.bytes);
         self.scan_admission.observeLeaf(cost.vector_count, cost.bytes);
         if (self.values.get(experimentalPostingValueKey(posting_id, .quantized_checkpoint))) |stored| {
@@ -4402,9 +4447,9 @@ const ExperimentalPostingReadGeneration = struct {
         wal_generation: u64,
         wal_bytes: u64,
         dims: usize,
-        use_quantization: bool,
+        bits: u8,
     ) !*ExperimentalPostingReadGeneration {
-        return self.rebaseOntoAlloc(self.alloc, captured, base, sequence, wal_generation, wal_bytes, dims, use_quantization);
+        return self.rebaseOntoAlloc(self.alloc, captured, base, sequence, wal_generation, wal_bytes, dims, bits);
     }
 
     fn rebaseOntoAlloc(
@@ -4416,7 +4461,7 @@ const ExperimentalPostingReadGeneration = struct {
         wal_generation: u64,
         wal_bytes: u64,
         dims: usize,
-        use_quantization: bool,
+        bits: u8,
     ) !*ExperimentalPostingReadGeneration {
         const old_root = experimentalPostingRootState(self) orelse return error.Corrupted;
         if (old_root != experimentalPostingRootState(captured)) return error.PostingCheckpointSourceBoundaryMismatch;
@@ -4449,7 +4494,7 @@ const ExperimentalPostingReadGeneration = struct {
             }
         }
         var leaves = changed_leaves.keyIterator();
-        while (leaves.next()) |id| try rebased.observeChangedLeafAdmission(id.*, dims, use_quantization);
+        while (leaves.next()) |id| try rebased.observeChangedLeafAdmission(id.*, dims, bits);
         if (rebased.values.count() == 0) {
             rebased.release();
             base.advanceDurableBoundary(sequence, wal_generation, wal_bytes);
@@ -4953,6 +4998,10 @@ const ExperimentalPostingCheckpointBuildResult = struct {
 /// containing only an empty centroid directory must not be mistaken for a
 /// rebuilt scan plane when its inputs are still dirty or unavailable.
 const ExperimentalPostingScanBuildStats = struct {
+    discovery_ns: u64 = 0,
+    source_begin_ns: u64 = 0,
+    rebuild_ns: u64 = 0,
+    pending_checked: u64 = 0,
     changed_leaves: u64 = 0,
     written_rows: u64 = 0,
     deferred_dirty: u64 = 0,
@@ -5056,6 +5105,9 @@ const ExperimentalPostingCheckpointBuild = struct {
     staged: ?posting_segment_store_mod.StagedCheckpointSegment = null,
     staged_readers: ?*ExperimentalPostingReadGeneration = null,
     readers_stage_ns: u64 = 0,
+    delta_open_ns: u64 = 0,
+    delta_append_ns: u64 = 0,
+    delta_finish_ns: u64 = 0,
     // Captured by the writer at a committed boundary, then read only by the
     // worker. Keeping this ancestor in the live chain bounds final rebase work
     // to mutations arriving during preparation, not the complete WAL overlay.
@@ -5076,15 +5128,17 @@ const ExperimentalPostingCheckpointBuild = struct {
         const started_ns = nowNs();
         var admitted_ns = started_ns;
         var cpu_start: ?u64 = null;
+        var admission_pause_ns: u64 = 0;
         defer {
             self.completed_ns = nowNs();
             const cpu_end = platform.time.threadCpuNs();
             const cpu_ns: ?u64 = if (cpu_start != null and cpu_end != null and cpu_end.? >= cpu_start.?) cpu_end.? - cpu_start.? else null;
-            std.log.info("dense checkpoint worker generation={} sequence={} kind={s} queue_ns={} admission_ns={} build_wall_ns={} build_thread_cpu_ns={?} readers_stage_ns={} success={} readers_staged={}", .{
-                self.segment_generation,      self.covered_source_sequence, @tagName(self.kind),
-                started_ns -| self.queued_ns, admitted_ns -| started_ns,    self.completed_ns -| admitted_ns,
-                cpu_ns,                       self.readers_stage_ns,        self.build_error == null,
-                self.staged_readers != null,
+            std.log.info("dense checkpoint worker generation={} sequence={} kind={s} queue_ns={} admission_ns={} build_wall_ns={} build_thread_cpu_ns={?} readers_stage_ns={} success={} readers_staged={} build_pause_ns={} delta_open_ns={} delta_append_ns={} delta_finish_ns={}", .{
+                self.segment_generation,      self.covered_source_sequence,                @tagName(self.kind),
+                started_ns -| self.queued_ns, admitted_ns -| started_ns,                   self.completed_ns -| admitted_ns,
+                cpu_ns,                       self.readers_stage_ns,                       self.build_error == null,
+                self.staged_readers != null,  self.pacing.waited_ns -| admission_pause_ns, self.delta_open_ns,
+                self.delta_append_ns,         self.delta_finish_ns,
             });
             self.completed.store(true, .release);
             if (self.resource_manager) |manager| manager.dense_checkpoint_ready.notify();
@@ -5094,6 +5148,7 @@ const ExperimentalPostingCheckpointBuild = struct {
             return;
         };
         admitted_ns = nowNs();
+        admission_pause_ns = self.pacing.waited_ns;
         cpu_start = platform.time.threadCpuNs();
         var budget = if (self.resource_manager) |manager|
             resource_manager_mod.BudgetedAllocator.initReclaiming(manager, .lsm_compaction_work, allocator(), 1)
@@ -5209,7 +5264,7 @@ const ExperimentalPostingCheckpointBuild = struct {
             self.wal_generation,
             self.rebase_wal_bytes,
             self.metadata.dims,
-            self.metadata.use_quantization,
+            scanQuantizationBits(self.metadata),
         ) catch |err| {
             self.build_error = err;
             return;
@@ -5236,7 +5291,9 @@ const ExperimentalPostingCheckpointBuild = struct {
     }
 
     fn buildAndStageDelta(self: *ExperimentalPostingCheckpointBuild, build_alloc: Allocator) !?StagedExperimentalPostingCheckpoint {
+        const open_start = nowNs();
         var staged_writer = try self.staging_store.beginStagedCheckpointSegment(self.segment_generation);
+        self.delta_open_ns = elapsedSince(open_start);
         defer staged_writer.deinit();
         var writer: StreamingPostingDeltaWriter = .{
             .alloc = build_alloc,
@@ -5244,6 +5301,7 @@ const ExperimentalPostingCheckpointBuild = struct {
             .writer = vectorindex_posting_segment.StreamingWriter.init(build_alloc),
         };
         defer writer.writer.deinit();
+        const append_start = nowNs();
         var result = try HBCIndex.appendExperimentalPostingDeltaFromGenerationMode(
             build_alloc,
             self.source_generation,
@@ -5256,14 +5314,26 @@ const ExperimentalPostingCheckpointBuild = struct {
             self.kind == .compact_deltas,
             .{ .generation = self.segment_generation },
         );
+        self.delta_append_ns = elapsedSince(append_start);
+        // Report completed scan work even when no rows can be published.
+        // Keep logging outside the measured append and finish intervals.
+        const scan = result.scan_build;
+        std.log.info("dense checkpoint delta scan generation={} sequence={} captured_wal_bytes={} source_values={} pending_checked={} changed_leaves={} written_rows={} deferred_dirty={} deferred_quantized={} deferred_projection={} discovery_ns={} source_begin_ns={} rebuild_ns={}", .{
+            self.segment_generation, self.covered_source_sequence, self.flattened_wal_bytes, result.source_value_count,
+            scan.pending_checked,    scan.changed_leaves,          scan.written_rows,        scan.deferred_dirty,
+            scan.deferred_quantized, scan.deferred_projection,     scan.discovery_ns,        scan.source_begin_ns,
+            scan.rebuild_ns,
+        });
         if (self.kind == .delta and self.flattened_wal_bytes == 0 and result.source_value_count == 0 and result.scan_build.written_rows == 0) {
             // Abort the temporary writer before fsync/rename. Neither a new
             // immutable filename nor CURRENT/chain depth changes on no-op.
             self.result = result;
             return null;
         }
+        const finish_start = nowNs();
         const finish = try writer.writer.finish(writer.sink);
         const staged = try staged_writer.finish(finish.admission_checksum);
+        self.delta_finish_ns = elapsedSince(finish_start);
         if (staged.bytes != finish.bytes) return error.InvalidStagedPostingSegment;
         result.segment_len = staged.bytes;
         return .{ .result = result, .staged = staged };
@@ -5299,6 +5369,11 @@ const PostingCheckpointPacing = struct {
     serving_debt: std.atomic.Value(bool) = .init(false),
     yield_after_ns: u64 = 0,
     foreground_pause_ns: u64 = work_slice_ns,
+    waited_ns: u64 = 0,
+    // A small delta can own the only build slot long before the WAL
+    // reaches a debt threshold. Give it the compaction quiet-window
+    // budget, then allow one work slice even under continuous traffic.
+    const optional_pause_ns = 50 * std.time.ns_per_ms;
     const work_slice_ns = 4 * std.time.ns_per_ms;
 };
 
@@ -5321,21 +5396,27 @@ fn yieldExperimentalCheckpointForForeground(
     pacing: ?*PostingCheckpointPacing,
 ) !void {
     const manager = resource_manager orelse return;
+    const worker = pacing orelse {
+        // Synchronous callers retain their existing admission policy.
+        while (manager.shouldDeferOptionalMaintenanceForForegroundTraffic()) platform.time.yieldBriefly();
+        return;
+    };
+    if (manager.physical_maintenance_stopping.load(.acquire)) return error.Canceled;
+    if (!manager.shouldDeferOptionalMaintenanceForForegroundTraffic() or worker.forced.load(.acquire)) return;
+    const start = nowNs();
+    if (start < worker.yield_after_ns) return;
+    defer worker.waited_ns +|= elapsedSince(start);
     while (true) {
-        if (pacing != null and manager.physical_maintenance_stopping.load(.acquire)) return error.Canceled;
-        if (!manager.shouldDeferOptionalMaintenanceForForegroundTraffic()) return;
-        if (pacing) |worker| {
-            if (worker.forced.load(.acquire)) return;
-            if (worker.serving_debt.load(.acquire)) {
-                if (nowNs() < worker.yield_after_ns) return;
-                platform.time.sleepNs(worker.foreground_pause_ns);
-                if (manager.physical_maintenance_stopping.load(.acquire)) return error.Canceled;
-                worker.yield_after_ns = nowNs() +| PostingCheckpointPacing.work_slice_ns;
-                return;
-            }
-        }
-        platform.time.yieldBriefly();
+        // Recheck promotion and cancellation while waiting. A newly
+        // overdue build gets credit for time it has already yielded.
+        const budget = if (worker.serving_debt.load(.acquire)) worker.foreground_pause_ns else PostingCheckpointPacing.optional_pause_ns;
+        const elapsed = elapsedSince(start);
+        if (elapsed >= budget) break;
+        platform.time.sleepNs(@min(std.time.ns_per_ms, budget - elapsed));
+        if (manager.physical_maintenance_stopping.load(.acquire)) return error.Canceled;
+        if (worker.forced.load(.acquire) or !manager.shouldDeferOptionalMaintenanceForForegroundTraffic()) return;
     }
+    worker.yield_after_ns = nowNs() +| PostingCheckpointPacing.work_slice_ns;
 }
 
 pub const PostingWalAppendStats = struct {
@@ -5648,6 +5729,7 @@ pub const HBCIndex = struct {
     // racing the mutation owner's scan cursor. Reopen starts uncertified.
     posting_refresh_clean_epoch: @import("antfly_platform").atomic.Value(u64) = .init(std.math.maxInt(u64)),
     posting_refresh_scan_changed: bool = false,
+    posting_repair_batch: @import("posting_refresh_progress.zig").RepairBatch = .{},
     /// Publication commits may include durable I/O. Readers of an odd
     /// generation retain the active flight and sleep on its runtime event
     /// instead of occupying an OS thread with an unbounded seqlock spin.
@@ -6797,6 +6879,8 @@ pub const HBCIndex = struct {
             const loaded = meta_blk: {
                 const existing = txn.get(.meta, meta_key) catch |err| switch (err) {
                     error.NotFound => {
+                        var fresh_config = config;
+                        try fresh_config.applyStoredBits(config.newIndexBits());
                         const meta = IndexMetadata{
                             .dims = config.dims,
                             .branching_factor = config.branching_factor,
@@ -6804,7 +6888,7 @@ pub const HBCIndex = struct {
                             .use_quantization = config.use_quantization,
                             .quantizer_seed = config.quantizer_seed,
                             .metric = @as(u8, @intCast(@backingInt(config.metric))),
-                            .quantization_bits = config.quantization_bits,
+                            .quantization_bits = fresh_config.quantization_bits,
                         };
 
                         var meta_buf: [IndexMetadata.encoded_size]u8 = undefined;
@@ -6909,16 +6993,7 @@ pub const HBCIndex = struct {
         effective_config.use_quantization = metadata.use_quantization;
         effective_config.quantizer_seed = metadata.quantizer_seed;
         // The stored bit count wins, like the other quantizer settings.
-        effective_config.quantization_bits = metadata.quantization_bits;
-        if (effective_config.quantization_bits == 0 or effective_config.quantization_bits > 8) return error.Corrupted;
-        // Extended codes assume randomly rotated vectors.
-        if (effective_config.quantization_bits > 1 and !effective_config.use_random_ortho_trans)
-            return error.QuantizationBitsRequireRotation;
-        // Extended codes need at least two dimensions. Root postings are
-        // unquantized, so without this check the first split would fail on
-        // writes that were already accepted.
-        if (effective_config.quantization_bits > 1 and effective_config.dims < 2)
-            return error.InvalidIndexConfig;
+        try effective_config.applyStoredBits(metadata.quantization_bits);
 
         var quantizer = try quantizer_mod.RaBitQuantizer.init(
             alloc,
@@ -8286,8 +8361,7 @@ pub const HBCIndex = struct {
             @sizeOf(u64) + @sizeOf(usize) * 2;
         // Leave headroom for hash-table and ArrayList capacity growth so the
         // resource-accounted allocation remains below the advertised bound.
-        const bounded: usize = @intCast(@max(1, (self.bulkSplitVectorWorkspaceBudgetBytes() / 2) / bytes_per_entry));
-        return if (builtin.is_test) @min(bounded, 8) else bounded;
+        return @intCast(@max(1, (self.bulkSplitVectorWorkspaceBudgetBytes() / 2) / bytes_per_entry));
     }
 
     fn bulkSplitVectorWorkspaceRebuildInterval(workspace: *const SplitVectorWorkspace) usize {
@@ -9716,7 +9790,7 @@ pub const HBCIndex = struct {
             try generation.observeChangedLeafAdmission(
                 posting_id.*,
                 self.metadata.dims,
-                self.metadata.use_quantization,
+                scanQuantizationBits(self.metadata),
             );
         }
 
@@ -9877,7 +9951,7 @@ pub const HBCIndex = struct {
         );
         errdefer next.release();
         next.peer_last_batch.store(suffix.replay.last_committed_batch orelse 0, .release);
-        try next.replaySuffix(&suffix, self.metadata.dims, self.metadata.use_quantization);
+        try next.replaySuffix(&suffix, self.metadata.dims, scanQuantizationBits(self.metadata));
         return .{
             .index = self,
             .parent = parent,
@@ -10546,7 +10620,7 @@ pub const HBCIndex = struct {
         const readers_finished_ns = nowNs();
         defer base.release();
         const generation = if (captured) |source|
-            try previous.?.rebaseOnto(source, staged_rebase orelse base, prepared.next.covered_source_sequence, prepared.next.wal_generation, prepared.next.wal_committed_bytes, self.metadata.dims, self.metadata.use_quantization)
+            try previous.?.rebaseOnto(source, staged_rebase orelse base, prepared.next.covered_source_sequence, prepared.next.wal_generation, prepared.next.wal_committed_bytes, self.metadata.dims, scanQuantizationBits(self.metadata))
         else keep: {
             base.retain();
             break :keep base;
@@ -12115,7 +12189,7 @@ pub const HBCIndex = struct {
             const packed_node = packed_node_value.bytes;
             const decoded_node = try vectorindex_hbc.decodePackedNodeValue(packed_node);
             if (row_leaves.contains(node_id)) {
-                const cost = try resolvedExperimentalPostingLeafScan(generation, node_id, metadata.dims, metadata.use_quantization);
+                const cost = try resolvedExperimentalPostingLeafScan(generation, node_id, metadata.dims, scanQuantizationBits(metadata));
                 quantized_directory.admission_stats.observeLeaf(cost.vector_count, cost.bytes);
                 base_reclaimer.observe(packed_node);
                 continue;
@@ -12378,6 +12452,8 @@ pub const HBCIndex = struct {
         projection_source: ?vectorindex_hbc_runtime.NativeProjectionBuildSource,
         reuse_delta_rows: bool,
     ) !ExperimentalPostingScanBuildStats {
+        const discovery_start = nowNs();
+        var pending_checked: u64 = 0;
         var changed = std.AutoHashMapUnmanaged(u64, void).empty;
         defer changed.deinit(alloc);
         var scan: PostingCheckpointScan = .{ .manager = manager, .pacing = pacing };
@@ -12404,20 +12480,29 @@ pub const HBCIndex = struct {
             while (pending.next()) |leaf| {
                 try scan.visit();
                 if (leaf.value_ptr.unfiltered == 0) continue;
-                const view = try generation.leafScanViewIfUnmodified(leaf.key_ptr.*);
-                if (view == null or (projection_source != null and projection_source.?.required and view.?.projections == null))
-                    try changed.put(alloc, leaf.key_ptr.*, {});
+                pending_checked += 1;
+                const id = leaf.key_ptr.*;
+                if (changed.contains(id)) continue;
+                const required = projection_source != null and projection_source.?.required;
+                if (try generation.leafScanEntryUnmodified(id) and try root.hasCurrentScan(id, required)) continue;
+                try changed.put(alloc, id, {});
             }
         }
-        var scan_stats: ExperimentalPostingScanBuildStats = .{ .changed_leaves = changed.count() };
+        var scan_stats: ExperimentalPostingScanBuildStats = .{
+            .changed_leaves = changed.count(),
+            .pending_checked = pending_checked,
+            .discovery_ns = elapsedSince(discovery_start),
+        };
         if (changed.count() == 0) return scan_stats;
         var source = projection_source;
         var source_started = false;
         if (source) |value| if (value.begin) |begin| {
+            const begin_start = nowNs();
             begin(value.ctx, sequence) catch |err| switch (err) {
                 error.Unsupported => source = null,
                 else => return err,
             };
+            scan_stats.source_begin_ns = elapsedSince(begin_start);
             source_started = source != null;
         };
         defer if (source_started) if (source.?.end) |end| end(source.?.ctx);
@@ -12429,6 +12514,7 @@ pub const HBCIndex = struct {
         defer projections.deinit(alloc);
         var payload = std.ArrayListUnmanaged(u8).empty;
         defer payload.deinit(alloc);
+        const rebuild_start = nowNs();
         var ids = changed.keyIterator();
         while (ids.next()) |id| {
             try yieldExperimentalCheckpointForForeground(manager, pacing);
@@ -12526,6 +12612,7 @@ pub const HBCIndex = struct {
                 scan_stats.written_rows += 1;
             }
         }
+        scan_stats.rebuild_ns = elapsedSince(rebuild_start);
         return scan_stats;
     }
 
@@ -13400,13 +13487,31 @@ pub const HBCIndex = struct {
             null;
         var vector_directory_owned = vector_directory != null;
         errdefer if (vector_directory_owned) if (vector_directory) |*directory| directory.deinit();
+        if (builtin.is_test and builtin.os.tag == .linux and opened.segments[0].isMapped() and
+            platform.env.getenvBool("ANTFLY_BENCH_PRIME_VECTOR_DIRECTORY"))
+        {
+            if (vector_directory) |directory| {
+                const start = platform_time.monotonicNs();
+                try @import("dense_perf_experiments.zig").primeFrozenDirectory(directory.data);
+                std.debug.print("passage_directory_prime bytes={d} wall_ns={d}\n", .{ directory.data.len, platform_time.monotonicNs() - start });
+            }
+        }
         var quantized_directory = if (try segments[0].getNestedContainer(0, .quantized_directory)) |bytes|
             try vectorindex_quantized_directory.VerifiedReader.init(alloc, bytes)
         else
             null;
         if (opened.segments[0].isMapped()) {
             if (vector_directory) |*directory| directory.mapped_checksum_reads = true;
-            if (quantized_directory) |*directory| directory.mapped_checksum_reads = true;
+            if (quantized_directory) |*directory| {
+                directory.mapped_checksum_reads = true;
+                if (builtin.os.tag == .linux and @import("dense_perf_experiments.zig").enabledDefault("ANTFLY_EXPERIMENT_ORDERED_POSTING_READS", true)) {
+                    // Only reserve claims for mappings that support positional reads.
+                    // Optional acceleration must never fail generation open.
+                    if (opened.segments[0].borrowMapping()) |mapping| {
+                        if (mapping.try_read_into != null) directory.enableOrderedReads() catch {};
+                    }
+                }
+            }
         }
         var quantized_directory_owned = quantized_directory != null;
         errdefer if (quantized_directory_owned) if (quantized_directory) |*directory| directory.deinit();
@@ -13437,7 +13542,7 @@ pub const HBCIndex = struct {
         const wal_end = if (profile_open) nowNs() else 0;
         try state.loadDeltaScanBlocks(metadata_config.dims, metadata_config.metric);
         const blocks_end = if (profile_open) nowNs() else 0;
-        try state.rebuildScanAdmission(metadata_config.dims, metadata_config.use_quantization);
+        try state.rebuildScanAdmission(metadata_config.dims, scanQuantizationBits(metadata_config));
         const admission_end = if (profile_open) nowNs() else 0;
         try state.rebuildRowDebt();
         if (profile_open) std.log.info("dense_posting_activation_profile segments={} immutable_changed={} wal_ns={} scan_blocks_ns={} admission_ns={} row_debt_ns={}", .{
@@ -13465,6 +13570,52 @@ pub const HBCIndex = struct {
             return snapshot;
         }
         return self.openExperimentalPostingStoreWithSegment(authoritative);
+    }
+
+    /// The scratch owner has no DB resource manager. Only enable the
+    /// selected-leaf planner, without changing unrelated admission settings.
+    pub fn benchmarkPostingGroups(self: *HBCIndex, setup: ?usize) !usize {
+        if (!builtin.is_test) @compileError("fixture only");
+        const gen = self.retainCurrentExperimentalPostingReadGeneration() orelse return error.NoNativeGeneration;
+        defer gen.release();
+        const root = experimentalPostingRootState(gen) orelse return error.NoNativeGeneration;
+        const directory = if (root.quantized_directory) |*q| q else return error.MissingQuantizedDirectory;
+        if (setup) |limit| {
+            if (!directory.mapped_checksum_reads or (limit != 131072 and limit != 262144)) return error.InvalidPostingGroupLimit;
+            if (@import("antfly_platform").env.getenvBool("ANTFLY_BENCH_DB_ORDERED_READS")) {
+                if (directory.pending.len == 0) try directory.enableOrderedReads();
+            } else directory.benchmark_span = limit;
+        }
+        return directory.benchmark_groups.swap(0, .monotonic);
+    }
+
+    /// Linux frozen-fixture residency. Install before query threads start.
+    pub fn benchmarkPinServingMetadata(self: *HBCIndex, limit: usize) !void {
+        if (!builtin.is_test) @compileError("fixture only");
+        const gen = self.retainCurrentExperimentalPostingReadGeneration() orelse return error.NoNativeGeneration;
+        defer gen.release();
+        const root = experimentalPostingRootState(gen) orelse return error.NoNativeGeneration;
+        if (!root.retained_segments[0].isMapped()) return error.NoMappedBase;
+        const directory = if (root.quantized_directory) |*q| q else return error.MissingQuantizedDirectory;
+        if (directory.residency != null) return error.AlreadyPinned;
+        const Budget = @typeInfo(@TypeOf(directory.residency)).optional.child;
+        directory.residency = try Budget.init(directory.alloc, directory.reader.posting_count, limit);
+        const budget = &directory.residency.?;
+        const centroids = try root.segments[0].getValue(0, .centroid_directory) orelse return error.MissingCentroids;
+        try budget.pin(0, centroids);
+        try budget.pin(1, directory.reader.data[directory.reader.index_offset..]);
+        if (budget.ranges[0] == null or budget.ranges[1] == null) return error.InsufficientMetadataBudget;
+        std.debug.print("passage_metadata_pin budget={d} resident_charge={d} centroid_bytes={d} posting_index_bytes={d}\n", .{ limit, budget.used, centroids.len, budget.ranges[1].?.len });
+    }
+
+    pub fn benchmarkPinnedBytes(self: *HBCIndex) !usize {
+        if (!builtin.is_test) @compileError("fixture only");
+        const gen = self.retainCurrentExperimentalPostingReadGeneration() orelse return error.NoNativeGeneration;
+        defer gen.release();
+        const root = experimentalPostingRootState(gen) orelse return error.NoNativeGeneration;
+        const budget = &root.quantized_directory.?.residency.?;
+        if (budget.failures != 0) return error.PinFailed;
+        return budget.used;
     }
 
     /// Activates a previously published segment plus its committed WAL tail
@@ -13654,6 +13805,8 @@ pub const HBCIndex = struct {
                 var pending = root.leaf_scan_bytes.iterator();
                 while (pending.next()) |leaf| {
                     if (leaf.value_ptr.unfiltered == 0) continue;
+                    if ((generation.leafScanEntryUnmodified(leaf.key_ptr.*) catch return true) and
+                        (root.hasCurrentScan(leaf.key_ptr.*, self.external_vector_projection_build_required) catch return true)) continue;
                     if ((generation.rowView(leaf.key_ptr.*) catch return true) != null) continue;
                     var value = (root.resolveValueAlloc(self.alloc, leaf.key_ptr.*, .base) catch return true) orelse continue;
                     defer value.deinit(self.alloc);
@@ -13669,10 +13822,19 @@ pub const HBCIndex = struct {
 
     pub fn requestNativePostingAcceleration(self: *HBCIndex) !bool {
         if (!self.nativePostingBaseHasVectors()) return try self.requestInitialNativePostingBase();
-        if (!self.nativePostingAccelerationPending() or self.write_session_depth != 0 or self.experimental_posting_capture_enabled)
-            return false;
-        if (self.experimentalPostingCheckpointBuildPresent()) return false;
+        if (self.write_session_depth != 0 or self.experimental_posting_capture_enabled or
+            self.experimentalPostingCheckpointBuildPresent()) return false;
+        if (!self.nativePostingAccelerationPending()) return false;
         if (self.experimental_posting_write_store == null) self.experimental_posting_write_store = try self.openExperimentalPostingStore();
+        const store = &self.experimental_posting_write_store.?;
+        if (store.wal_committed_bytes < managedPostingIdleCheckpointWalBytes and self.posting_repair_batch.count != 0) {
+            const pressure = if (self.resource_manager) |manager|
+                manager.shouldDeferSoftCompactionForDerivedReplay() or manager.shouldDeferOptionalMaintenanceForForegroundTraffic()
+            else
+                false;
+            if (self.posting_repair_batch.shouldWait(store.covered_source_sequence, store.latestSegmentGeneration() orelse 0, nowNs(), pressure))
+                return false;
+        }
         const requested = try self.startExperimentalPostingCheckpointBuild(&self.experimental_posting_write_store.?, null);
         // The current base is already searchable. Let acceleration catch up
         // in bounded slices during foreground traffic; WAL capacity recovery
@@ -13990,39 +14152,38 @@ pub const HBCIndex = struct {
     ) !void {
         if (keys.len != values.len) return error.InvalidArgument;
         const Child = comptime txnLikeChild(@TypeOf(txn));
-        if (comptime Child == vectorindex_store.NamespaceReadTxn) {
-            if (txn.read_lease) |lease| {
-                if (namespace == .vecs and keys.len >= 2 and keys.len <= 256) {
-                    // Native rerank supplies sorted m: keys. Batch against this
-                    // transaction's posting generation, including delta deletes.
-                    var ids: [256]u64 = undefined;
-                    for (keys, 0..) |key, i| {
-                        const decoded = decodeVectorDerivedKey(key) orelse break;
-                        if (decoded.kind != .vector_metadata or (i != 0 and decoded.vector_id < ids[i - 1])) break;
-                        ids[i] = decoded.vector_id;
-                    } else {
-                        const generation: *ExperimentalPostingReadGeneration = @ptrCast(@alignCast(lease.ptr));
-                        return PostingMetadataSnapshot.readGenerationManySorted(generation, ids[0..keys.len], values, &txn.value_lease);
-                    }
+        const read = comptime Child == vectorindex_store.NamespaceReadTxn;
+        const generation: *ExperimentalPostingReadGeneration = if (read) blk: {
+            const lease = txn.read_lease orelse return txn.getManySorted(namespace, keys, values);
+            break :blk @ptrCast(@alignCast(lease.ptr));
+        } else self.experimental_posting_mutation_base_generation orelse return txn.getManySorted(namespace, keys, values);
+        // Standalone control keeps the historical point lookups while
+        // retaining the same generation, workspace, and write scheduler.
+        const scalar_control = builtin.is_test and !read and platform.env.getenvBool("ANTFLY_BENCH_SCALAR_MUTATION_METADATA");
+        var start: usize = 0;
+        while (start < keys.len) {
+            const len = @min(256, keys.len - start);
+            const window = keys[start..][0..len];
+            const out = values[start..][0..len];
+            start += len;
+            if (namespace == .vecs and len >= 2 and !scalar_control) {
+                var ids: [256]u64 = undefined;
+                for (window, 0..) |key, i| {
+                    const decoded = decodeVectorDerivedKey(key) orelse break;
+                    if (decoded.kind != .vector_metadata or (i != 0 and decoded.vector_id < ids[i - 1])) break;
+                    ids[i] = decoded.vector_id;
+                } else {
+                    try PostingMetadataSnapshot.readGenerationManySorted(generation, ids[0..len], out, if (read) &txn.value_lease else &self.experimental_posting_mutation_value_lease, if (read) null else self);
+                    continue;
                 }
-                for (keys, values) |key, *value| {
-                    value.* = self.getNamespaced(txn, namespace, key) catch |err| switch (err) {
-                        error.NotFound => null,
-                        else => return err,
-                    };
-                }
-                return;
             }
-        } else if (self.experimental_posting_mutation_base_generation != null) {
-            for (keys, values) |key, *value| {
+            for (window, out) |key, *value| {
                 value.* = self.getNamespaced(txn, namespace, key) catch |err| switch (err) {
                     error.NotFound => null,
                     else => return err,
                 };
             }
-            return;
         }
-        try txn.getManySorted(namespace, keys, values);
     }
 
     pub fn getNamespaced(self: *HBCIndex, txn: anytype, comptime namespace: Namespace, key: []const u8) ![]const u8 {
@@ -17841,6 +18002,16 @@ pub const HBCIndex = struct {
             @memset(bounds[0..rerank_positions.len], 0);
         }
         if (rerank_positions.len == 0) return true;
+        if (builtin.is_test) if (test_rerank_capture_ordinal) |ordinal| {
+            var ids: [128]u64 = undefined;
+            var start: usize = 0;
+            while (start < rerank_positions.len) {
+                const count = @min(ids.len, rerank_positions.len - start);
+                for (rerank_positions[start..][0..count], ids[0..count]) |index, *id| id.* = ranked_items[index].vector_id;
+                std.debug.print("passage_shortlist ordinal={d} ids={f}\n", .{ ordinal, std.json.fmt(ids[0..count], .{}) });
+                start += count;
+            }
+        };
 
         // Probe governed decoded residency before loading vector-to-document
         // metadata. External storage only needs that metadata to construct an
@@ -18874,11 +19045,37 @@ pub const HBCIndex = struct {
         return null;
     }
 
+    pub fn adviseNativeLeafProbe(self: *HBCIndex, txn: anytype, probe: vectorindex_search_types.FlatCentroidProbe) @import("antfly_vectorindex").quantized_directory.ReadHint {
+        _ = self;
+        if ((!builtin.is_test or !probe.shared_hint) and probe.adjacent_span.before == 0 and probe.adjacent_span.after == 0) return .{};
+        const handle = probe.native_scan_handle orelse return .{};
+        const generation = experimentalPostingGenerationFromTxn(txn) orelse return .{};
+        if (handle.generation != @as(*const anyopaque, generation)) return .{};
+        const directory: *vectorindex_quantized_directory.VerifiedReader = @ptrCast(@alignCast(handle.directory));
+        const hint = if (builtin.is_test and probe.shared_hint)
+            directory.benchmark_hints.advise(std.testing.io, directory, handle.entry_index)
+        else
+            directory.adviseAdjacent(handle.entry_index, probe.adjacent_span);
+        if (builtin.is_test and directory.benchmark_span != 0 and hint.bytes != 0)
+            _ = directory.benchmark_groups.fetchAdd(1, .monotonic);
+        return hint;
+    }
+
     pub fn loadNativeLeafScanViewFromHandle(self: *HBCIndex, txn: anytype, node_id: u64, handle: vectorindex_search_types.NativeLeafScanHandle) !?vectorindex_hbc_runtime.NativeLeafScanView {
         const generation = experimentalPostingGenerationFromTxn(txn) orelse return error.Corrupted;
         if (handle.generation != @as(*const anyopaque, generation)) return error.StalePublishedSnapshot;
         const directory: *vectorindex_quantized_directory.VerifiedReader = @ptrCast(@alignCast(handle.directory));
-        return try self.nativeLeafScanView(try directory.getAt(handle.entry_index, node_id));
+        const view = try self.nativeLeafScanView(try directory.getAt(handle.entry_index, node_id));
+        if (builtin.is_test) if (test_rerank_capture_ordinal) |ordinal| {
+            if (@import("antfly_vectorindex").hbc_index.refinement_trace_ordinal != null) {
+                const set = &view.quantized.rabit;
+                std.debug.print("passage_plane ordinal={d} posting={d} rows={d} bits={d} code_bytes={d} factor_bytes={d}\n", .{
+                    ordinal, node_id, set.getCount(), set.ex_bits, std.mem.sliceAsBytes(set.ex_codes).len, std.mem.sliceAsBytes(set.ex_factors).len,
+                });
+            }
+            std.debug.print("passage_leaf ordinal={d} slot={d} posting={d} directory_rows={d}\n", .{ ordinal, handle.entry_index, node_id, directory.reader.posting_count });
+        };
+        return view;
     }
 
     pub fn nativeCompactSubgroups(self: *HBCIndex, txn: anytype, plan: @import("antfly_vectorindex").posting_subgroups.View) ?@import("antfly_vectorindex").compact_subgroups.View {
@@ -19319,6 +19516,17 @@ pub const HBCIndex = struct {
         return try vectorindex_hbc_transfer.streamSplitMembers(self, split_key, batch_size, ctx, consume);
     }
 
+    pub fn streamSplitMembersTo(
+        self: *HBCIndex,
+        dest: *HBCIndex,
+        split_key: []const u8,
+        batch_size: usize,
+        ctx: anytype,
+        comptime consume: fn (@TypeOf(ctx), []const BatchInsertItem) anyerror!void,
+    ) !usize {
+        return try vectorindex_hbc_transfer.streamSplitMembersTo(self, dest, split_key, batch_size, ctx, consume);
+    }
+
     fn insertWithMetadataTxn(
         self: *HBCIndex,
         txn: anytype,
@@ -19394,15 +19602,21 @@ pub const HBCIndex = struct {
         scratch: *RoutingScratch,
     ) !u64 {
         try self.bindTxnLike(txn);
-        var node = try self.loadNode(txn, node_id);
-        defer node.deinit(self.alloc);
-        if (node.is_leaf) return node_id;
-
-        const n_children = node.children.len;
-        try scratch.ensureCapacity(self.alloc, n_children);
-        @memcpy(scratch.child_ids[0..n_children], node.children);
-        const child_ids = scratch.child_ids[0..n_children];
-
+        var is_root: bool = undefined;
+        const child_ids = children: {
+            // Copy the route before releasing the cache lease. The next step
+            // may invalidate or replace nodes in the same cache.
+            var handle = try vectorindex_hbc_index.loadMutationNodeReadHandle(self, txn, node_id);
+            defer handle.deinit(self.alloc);
+            const node = handle.ptr();
+            if (node.is_leaf) return node_id;
+            is_root = node.parent == 0;
+            try scratch.ensureCapacity(self.alloc, node.children.len);
+            const ids = scratch.child_ids[0..node.children.len];
+            @memcpy(ids, node.children);
+            break :children ids;
+        };
+        const n_children = child_ids.len;
         const query_measure: f32 = switch (self.config.metric) {
             .l2_squared => vec.dot(query, query),
             .cosine => vec.norm(query),
@@ -19421,7 +19635,7 @@ pub const HBCIndex = struct {
             const quantized: *const QuantizedSet = if (borrowed_quantized) |*borrowed|
                 borrowed.ptr()
             else blk: {
-                owned_quantized = self.loadQuantized(txn, node_id, node.parent == 0, n_children) catch |err| {
+                owned_quantized = self.loadQuantized(txn, node_id, is_root, n_children) catch |err| {
                     if (isNotFound(err) or err == error.Corrupted) break :quantized_route;
                     return err;
                 };
@@ -19452,9 +19666,9 @@ pub const HBCIndex = struct {
         }
 
         for (child_ids) |child_id| {
-            var child = self.loadNode(txn, child_id) catch continue;
+            var child = vectorindex_hbc_index.loadMutationNodeReadHandle(self, txn, child_id) catch continue;
             defer child.deinit(self.alloc);
-            const dist = vec.distanceToQuery(query, query_measure, child.centroid, self.config.metric);
+            const dist = vec.distanceToQuery(query, query_measure, child.ptr().centroid, self.config.metric);
             if (dist < best_dist) {
                 best_dist = dist;
                 best_child = child_id;
@@ -19628,15 +19842,25 @@ pub const HBCIndex = struct {
         }
 
         pub fn getManySorted(self: *@This(), ids: []const u64, values: []?[]const u8) !void {
-            return readGenerationManySorted(self.generation, ids, values, null);
+            return readGenerationManySorted(self.generation, ids, values, null, null);
         }
 
-        fn readGenerationManySorted(first: *ExperimentalPostingReadGeneration, ids: []const u64, values: []?[]const u8, value_lease: ?*?vectorindex_store.NamespaceReadTxn.ReadLease) !void {
+        fn readGenerationManySorted(first: *ExperimentalPostingReadGeneration, ids: []const u64, values: []?[]const u8, value_lease: ?*?vectorindex_store.NamespaceReadTxn.ReadLease, mutation: ?*const HBCIndex) !void {
             if (ids.len != values.len or ids.len > 256) return error.InvalidArgument;
             for (ids, 0..) |id, i| if (i != 0 and ids[i - 1] > id) return error.InvalidArgument;
             @memset(values, null);
             if (ids.len == 0) return;
             var resolved: [256]bool = @splat(false);
+            // A writer sees staged replacements and tombstones ahead of its
+            // pinned generation. Read transactions never consult this map.
+            if (mutation) |owner| {
+                for (ids, 0..) |id, i| {
+                    if (owner.experimental_posting_captured_values.get(experimentalPostingValueKey(id, .vector_metadata))) |captured| {
+                        values[i] = if (captured) |blob| blob.bytes() else null;
+                        resolved[i] = true;
+                    }
+                }
+            }
             var generation: ?*ExperimentalPostingReadGeneration = first;
             while (generation) |current| : (generation = current.parent) {
                 for (ids, 0..) |id, i| {
@@ -19655,7 +19879,12 @@ pub const HBCIndex = struct {
                         }
                     }
                     if (state.vector_directory) |directory| {
-                        try vectorindex_posting_segment.resolveMetadataDeltas(state.segments[@min(1, state.segments.len)..], ids, values, resolved[0..ids.len]);
+                        const deltas = state.segments[@min(1, state.segments.len)..];
+                        if (state.delta_metadata_membership) |m| {
+                            var hashes: [256]u64 = undefined;
+                            for (ids, 0..) |id, i| hashes[i] = ExperimentalPostingReadState.DeltaMembership.hashMemberId(id);
+                            try vectorindex_posting_segment.resolveMetadataDeltasFiltered(deltas, ids, values, resolved[0..ids.len], hashes[0..ids.len], m);
+                        } else try vectorindex_posting_segment.resolveMetadataDeltas(deltas, ids, values, resolved[0..ids.len]);
                         var missing_ids: [256]u64 = undefined;
                         var positions: [256]usize = undefined;
                         var output: [256]?[]const u8 = undefined;
@@ -19799,6 +20028,10 @@ pub const HBCIndex = struct {
     }
 
     pub const SearchAdmissionLease = struct {
+        posting_hints: if (builtin.is_test) ?struct {
+            registration: *vectorindex_quantized_directory.WavePostingHints.Registration,
+            pinned: *ExperimentalPostingReadGeneration,
+        } else void = if (builtin.is_test) null else {},
         bandwidth: resource_manager_mod.DenseSearchAdmissionLease = .{},
         rerank: resource_manager_mod.DenseWorkAdmission.Queue.Lease = .{},
         driver: resource_manager_mod.DenseWorkAdmission.Queue.Lease = .{},
@@ -19813,12 +20046,14 @@ pub const HBCIndex = struct {
         /// Its immutable generation is pinned first and bandwidth is acquired
         /// only after routing, before candidate payloads are scanned.
         deferred_flat_bandwidth: bool = false,
+        ordered_flat_reads: bool = false,
         /// Tree routing interleaves selection and scoring. Reserve cumulative
         /// selected work progressively without changing that traversal order.
         progressive_tree_bandwidth: bool = false,
         estimated_scan_bytes: u64 = 0,
         selected_scan_bytes: u64 = 0,
         scan_credit_bytes: u64 = 0,
+        scan_bandwidth_queue_ns: u64 = 0,
         peak_reserved_scan_bytes: u64 = 0,
         scan_reservations: u64 = 0,
         fallback_scan_leaves: u64 = 0,
@@ -19830,6 +20065,10 @@ pub const HBCIndex = struct {
         }
 
         fn release(self: *@This()) void {
+            if (builtin.is_test) if (self.posting_hints) |hints| {
+                hints.registration.retire(std.testing.io);
+                hints.pinned.release();
+            };
             if (self.generation) |generation| generation.release();
             self.bandwidth.release();
             self.rerank.release();
@@ -19879,14 +20118,15 @@ pub const HBCIndex = struct {
         );
         const candidate_count = @min(active_count, search_width *| admitted_leaf_occupancy);
         const dimensions: u64 = @intCast(@max(self.config.dims, 1));
-        // RaBitQ scans one bit per transformed dimension. Non-quantized
-        // indexes scan their resident f32 plane. Directory and heap metadata
-        // are deliberately excluded: this permit models the shared bandwidth
-        // plane, while their owned bytes remain normal ResourceManager usage.
-        const bytes_per_candidate = if (self.config.use_quantization)
+        // Reserve the base scan and the extended codes a candidate may read
+        // during refinement. The persisted layout can require more bytes.
+        const exact_bytes_per_candidate = dimensions *| @sizeOf(f32);
+        const bytes_per_candidate = if (!self.config.use_quantization)
+            exact_bytes_per_candidate
+        else if (self.config.quantization_bits <= 1)
             std.math.divCeil(u64, dimensions, 8) catch unreachable
         else
-            dimensions *| @sizeOf(f32);
+            quantizedScanBytesPerVector(self.config.dims, self.config.quantization_bits);
         const baseline_scan_bytes = candidate_count *| bytes_per_candidate;
         const needs_projection_scan = req.filter_prefix.len != 0 or
             req.filter_ids.len != 0 or req.exclude_ids.len != 0 or
@@ -19902,7 +20142,7 @@ pub const HBCIndex = struct {
         else
             0;
         const layout_scan_bytes = search_width *| @max(persisted_leaf_bytes, learned_leaf_bytes);
-        const max_possible_scan_bytes = active_count *| dimensions *| @sizeOf(f32);
+        const max_possible_scan_bytes = active_count *| @max(exact_bytes_per_candidate, bytes_per_candidate);
         return @max(@min(@max(baseline_scan_bytes, layout_scan_bytes), max_possible_scan_bytes), 1);
     }
 
@@ -20075,6 +20315,8 @@ pub const HBCIndex = struct {
         filtered: bool,
         lease: *SearchAdmissionLease,
     ) !u64 {
+        if (builtin.is_test) probe.shared_hint = false;
+        probe.adjacent_span = .{};
         probe.native_scan_handle = try generation.resolveLeafScanHandle(probe.posting_id);
         probe.native_scan_resolved = true;
         const exact = if (probe.native_scan_handle) |handle| blk: {
@@ -20102,6 +20344,7 @@ pub const HBCIndex = struct {
             null;
         if (self.resource_manager) |manager| {
             lease.bandwidth = try manager.acquireDenseSearchBandwidth(bytes, cancellation, self.runtimeIo());
+            lease.scan_bandwidth_queue_ns +|= lease.bandwidth.queue_ns;
         }
         lease.scan_credit_bytes = bytes;
         lease.peak_reserved_scan_bytes = @max(lease.peak_reserved_scan_bytes, lease.bandwidth.bytes);
@@ -20153,6 +20396,7 @@ pub const HBCIndex = struct {
         _ = self;
         profile.admission_estimated_scan_bytes = lease.estimated_scan_bytes;
         profile.admission_selected_scan_bytes = lease.selected_scan_bytes;
+        profile.scan_bandwidth_queue_ns = lease.scan_bandwidth_queue_ns;
         profile.admission_peak_reserved_bytes = lease.peak_reserved_scan_bytes;
         profile.admission_reservations = lease.scan_reservations;
         profile.admission_fallback_leaves = lease.fallback_scan_leaves;
@@ -20211,6 +20455,86 @@ pub const HBCIndex = struct {
         return experimentalPostingGenerationFromTxn(txn);
     }
 
+    /// Called only after exact selected-byte admission, while the transaction
+    /// pins both the selected handles and their immutable backing mapping.
+    pub fn readAdmittedFlatPostings(self: *HBCIndex, lease: *const SearchAdmissionLease, txn: anytype, probes: []const vectorindex_search_types.FlatCentroidProbe, req: SearchRequest) !void {
+        if (builtin.os.tag != .linux or !lease.ordered_flat_reads) return;
+        const generation = experimentalPostingGenerationFromTxn(txn) orelse return error.PostingWalMutationStoreUnavailable;
+        if (lease.deferred_flat_bandwidth or lease.generation_identity != generation) return error.StalePublishedSnapshot;
+        const root = experimentalPostingRootState(generation) orelse return;
+        const dir = if (root.quantized_directory) |*q| q else return;
+        const count = dir.pending.len;
+        if (count == 0 or probes.len < 2 or count > probes.len *| 8 or root.retained_segments.len == 0) return;
+        var selected: ?std.DynamicBitSetUnmanaged = null;
+        defer if (selected) |*bits| bits.deinit(self.alloc);
+        for (probes) |probe| {
+            const handle = probe.native_scan_handle orelse continue;
+            if (handle.directory != @as(*anyopaque, @ptrCast(dir)) or handle.generation != @as(*const anyopaque, generation) or !dir.canGroupColdEntry(handle.entry_index)) continue;
+            if (selected == null) selected = std.DynamicBitSetUnmanaged.initEmpty(self.alloc, count) catch return;
+            selected.?.set(handle.entry_index);
+        }
+        if (selected == null) return;
+        const mapping = root.retained_segments[0].borrowMapping() orelse return;
+        if (mapping.try_read_into == null) return;
+        const base = @intFromPtr(dir.reader.data.ptr);
+        const origin = @intFromPtr(mapping.bytes.ptr);
+        if (base < origin or base - origin > mapping.bytes.len or dir.reader.data.len > mapping.bytes.len - (base - origin)) return error.InvalidQuantizedDirectory;
+        const Source = struct {
+            artifact: @import("../segment_source.zig").MappedArtifact,
+            start: usize,
+            request: *const SearchRequest,
+            pub fn check(s: @This()) !void {
+                try vectorindex_search_types.checkCancelled(s.request.*);
+            }
+            pub fn read(s: @This(), offset: usize, out: []u8) !void {
+                try s.artifact.readAllAt(out, s.start + offset);
+            }
+        };
+        const span: usize = if (builtin.is_test and @import("antfly_platform").env.getenvBool("ANTFLY_BENCH_WIDE_POSTINGS")) 1024 * 1024 else @TypeOf(dir.*).ordered_limit;
+        const ordered = try dir.readOrderedBounded(self.alloc, self.runtimeIo(), &selected.?, Source{ .artifact = mapping, .start = base - origin, .request = &req }, span);
+        if (builtin.is_test) std.debug.print("passage_ordered_reads calls={d} bytes={d} span={d}\n", .{ ordered.calls, ordered.bytes, span });
+    }
+
+    fn planAdjacentLeafReads(self: *HBCIndex, lease: *SearchAdmissionLease, generation: *ExperimentalPostingReadGeneration, probes: []vectorindex_search_types.FlatCentroidProbe) void {
+        if (builtin.os.tag != .linux) return;
+        if (probes.len < 2) return;
+        const enabled = if (self.resource_manager) |manager| manager.dense_adjacent_leaf_reads else false;
+        if (!builtin.is_test and !enabled) return;
+        const root = experimentalPostingRootState(generation) orelse return;
+        const directory = if (root.quantized_directory) |*dir| dir else return;
+        if (directory.pending.len != 0) return;
+        if (builtin.is_test and !enabled and directory.benchmark_span == 0) return;
+        const count = directory.reader.posting_count;
+        // At most one byte of auxiliary bitmap per selected probe. Sparse
+        // frontiers and overlays retain their ordinary lookup paths.
+        if (count > probes.len *| 8) return;
+        var selected: ?std.DynamicBitSetUnmanaged = null;
+        defer if (selected) |*bits| bits.deinit(self.alloc);
+        for (probes) |probe| {
+            const handle = probe.native_scan_handle orelse continue;
+            if (handle.directory != @as(*anyopaque, @ptrCast(directory)) or !directory.canGroupColdEntry(handle.entry_index)) continue;
+            if (selected == null) selected = std.DynamicBitSetUnmanaged.initEmpty(self.alloc, count) catch return;
+            selected.?.set(handle.entry_index);
+        }
+        if (builtin.is_test and selected != null and @import("antfly_platform").env.getenv("ANTFLY_BENCH_SHARED_POSTING_HINTS") != null) {
+            std.debug.assert(lease.posting_hints == null);
+            if (directory.benchmark_hints.register(self.alloc, std.testing.io, selected.?)) |registration| {
+                std.debug.print("passage_shared_posting_registered leaves={d} directory_entries={d}\n", .{ selected.?.count(), count });
+                generation.retain();
+                lease.posting_hints = .{ .registration = registration, .pinned = generation };
+                for (probes) |*probe| {
+                    const handle = probe.native_scan_handle orelse continue;
+                    probe.shared_hint = handle.directory == @as(*anyopaque, @ptrCast(directory)) and selected.?.isSet(handle.entry_index);
+                }
+                return;
+            } else |_| {}
+        }
+        if (selected) |*bits| for (probes) |*probe| {
+            const handle = probe.native_scan_handle orelse continue;
+            if (handle.directory == @as(*anyopaque, @ptrCast(directory))) probe.adjacent_span = directory.planAdjacentSpan(bits, handle.entry_index);
+        };
+    }
+
     /// Complete the second phase of native flat-search admission. The routing
     /// frontier and generation are already immutable, so this sums the exact
     /// authenticated per-posting costs. MVCC deltas publish their own costs;
@@ -20246,8 +20570,14 @@ pub const HBCIndex = struct {
             selected_bytes = @max(selected_bytes, 1);
         }
         if (vectorindex_search_types.requiresExhaustiveCoverage(req)) selected_bytes = @max(selected_bytes, lease.estimated_scan_bytes);
+        self.planAdjacentLeafReads(lease, generation, probes);
         lease.selected_scan_bytes = selected_bytes;
         try self.reserveSelectedScanBandwidth(lease, selected_bytes, req);
+        if (builtin.os.tag == .linux) {
+            if (experimentalPostingRootState(generation)) |root| {
+                if (root.quantized_directory) |*dir| lease.ordered_flat_reads = dir.pending.len != 0;
+            }
+        }
         lease.deferred_flat_bandwidth = false;
     }
 
@@ -21151,6 +21481,12 @@ pub const HBCIndex = struct {
         return result;
     }
 
+    fn noteCommittedPostingRepair(self: *HBCIndex) void {
+        const store = if (self.experimental_posting_write_store) |*value| value else return;
+        if (store.wal_committed_bytes == 0) return;
+        self.posting_repair_batch.record(store.covered_source_sequence, store.latestSegmentGeneration() orelse 0, nowNs());
+    }
+
     /// Only the immutable outputs are installed here. Source loading, centroid
     /// reconstruction, quantization and encoding have already completed.
     pub fn publishPreparedPostingRefresh(self: *HBCIndex, prepared: *PreparedPostingRefresh) !bool {
@@ -21182,6 +21518,7 @@ pub const HBCIndex = struct {
         try commitTxn(&txn);
         self.noteExperimentalPostingWalAuthorityCommit();
         if (capture) |value| try self.finishExperimentalPostingMaintenanceCapture(value);
+        if (capture != null) self.noteCommittedPostingRepair();
         prepared.published = true;
         self.posting_refresh_next_node = prepared.leaf_id + 1;
         self.posting_refresh_scan_changed = true;
@@ -21317,6 +21654,7 @@ pub const HBCIndex = struct {
         self.noteExperimentalPostingWalAuthorityCommit();
         self.write_profile.insert_commit_ns += elapsedSince(commit_start);
         if (posting_capture) |capture| try self.finishExperimentalPostingMaintenanceCapture(capture);
+        if (posting_capture != null and result.repaired_postings != 0) self.noteCommittedPostingRepair();
         return result;
     }
 
@@ -24476,6 +24814,45 @@ test "hbc old snapshot metadata cannot poison the current cache generation" {
     try expectCachedMetadata(&idx, 1, "snapshot:new");
 }
 
+test "flat routed search leaves the unrelated upper tree cold" {
+    var allocator_state: @import("test_allocator.zig").TestAllocator = .{};
+    defer allocator_state.deinit();
+    const alloc = allocator_state.allocator();
+    var tp: TestPath = .{};
+    const path = tp.init();
+    defer tp.cleanup();
+
+    var idx = try HBCIndex.open(alloc, path, .{
+        .dims = 2,
+        .metric = .l2_squared,
+        .leaf_size = 2,
+        .branching_factor = 2,
+        .use_quantization = true,
+        .centroid_directory_mode = .flat_exact,
+        .max_pinned_tree_nodes = 8,
+        .pinned_tree_depth = 2,
+    });
+    defer idx.close();
+    for (1..17) |i| try idx.insert(i, &.{ @floatFromInt(i), 1 });
+    try std.testing.expect(idx.metadata.node_count > 1);
+    idx.clearNodeCache();
+    idx.clearQuantizedCache();
+
+    // Exercise the normal cached search entry point. Count only upper-tree
+    // pins; the selected postings may legitimately populate other caches.
+    var flat = try idx.searchWithRequest(.{ .query = &.{ 8, 1 }, .k = 1, .search_effort = 0.5 });
+    defer flat.deinit();
+    try std.testing.expectEqual(@as(u64, 8), flat.items.items[0].vector_id);
+    try std.testing.expectEqual(@as(usize, 0), idx.pinned_node_cache.count());
+    try std.testing.expectEqual(@as(usize, 0), idx.pinned_quantized_cache.count());
+
+    idx.config.centroid_directory_mode = .hbc;
+    var tree = try idx.searchWithRequest(.{ .query = &.{ 8, 1 }, .k = 1, .search_effort = 0.5 });
+    defer tree.deinit();
+    try std.testing.expectEqual(@as(u64, 8), tree.items.items[0].vector_id);
+    try std.testing.expect(idx.pinnedNodeCached(idx.publishedRootNode()));
+}
+
 test "hbc old snapshot cannot repopulate pinned upper tree after publication" {
     var allocator_state: @import("test_allocator.zig").TestAllocator = .{};
     defer allocator_state.deinit();
@@ -25269,7 +25646,7 @@ test "hbc search charges estimated quantized scan bytes to node admission" {
     defer tp.cleanup();
 
     var resource_manager = resource_manager_mod.ResourceManager.init(.{
-        .dense_search_bandwidth_capacity_bytes = 256,
+        .dense_search_bandwidth_capacity_bytes = 512,
     });
     defer resource_manager.deinit(alloc);
     var idx = try HBCIndex.open(alloc, path, .{
@@ -25289,13 +25666,15 @@ test "hbc search charges estimated quantized scan bytes to node admission" {
 
     const stats = resource_manager.denseSearchAdmissionStats();
     try std.testing.expectEqual(@as(u64, 1), stats.admissions);
-    try std.testing.expectEqual(@as(u64, 16), stats.peak_active_bytes);
+    // Each 64-dimensional row can read 8 base bytes, 32 extended code bytes
+    // and two f32 factors even before there are persisted leaf statistics.
+    try std.testing.expectEqual(@as(u64, 96), stats.peak_active_bytes);
     try std.testing.expectEqual(@as(u64, 1), stats.peak_active_queries);
     try std.testing.expectEqual(@as(u64, 0), stats.active_queries);
 
     var complete = try idx.searchWithRequest(.{ .query = &first, .k = 1, .search_effort = 1 });
     defer complete.deinit();
-    try std.testing.expectEqual(@as(u64, 256), resource_manager.denseSearchAdmissionStats().peak_active_bytes);
+    try std.testing.expectEqual(@as(u64, 512), resource_manager.denseSearchAdmissionStats().peak_active_bytes);
     try std.testing.expectEqual(@as(u64, 0), resource_manager.denseSearchAdmissionStats().active_queries);
 
     // A real oversized posting immediately raises subsequent admission. The
@@ -25305,15 +25684,15 @@ test "hbc search charges estimated quantized scan bytes to node admission" {
         .approx_leaves_scored = 1,
         .approx_vectors_scored = 7,
         .max_leaf_vectors_considered = 7,
-        .max_leaf_scan_bytes = 56,
+        .max_leaf_scan_bytes = 352,
     });
     var skew_lease = try idx.acquireSearchAdmission(100, 51, .{
         .query = &first,
         .k = 1,
-        .search_width = 2,
+        .search_width = 1,
     });
     defer idx.releaseSearchAdmission(&skew_lease);
-    try std.testing.expectEqual(@as(u64, 112), skew_lease.bandwidth.bytes);
+    try std.testing.expectEqual(@as(u64, 352), skew_lease.bandwidth.bytes);
 }
 
 test "missing optional projections preserve immutable scan admission and shadow fallback" {
@@ -25364,7 +25743,7 @@ test "missing optional projections preserve immutable scan admission and shadow 
         defer state.deinit();
         state.quantized_directory = try vectorindex_quantized_directory.VerifiedReader.init(alloc, directory_bytes);
         try state.loadDeltaScanBlocks(64, @backingInt(vec.DistanceMetric.l2_squared));
-        try state.rebuildScanAdmission(64, true);
+        try state.rebuildScanAdmission(64, 1);
         try std.testing.expectEqual(@as(usize, if (immutable_shadow) 2 else 1), state.leafSegmentLimit(11, .base));
         try std.testing.expectEqualStrings("metadata", (try state.value(11, .vector_metadata)).?);
         const expected: u64 = if (immutable_shadow) 512 else 16;
@@ -25376,7 +25755,7 @@ test "missing optional projections preserve immutable scan admission and shadow 
         try std.testing.expect(state.leaf_scan_bytes.contains(11));
         if (!immutable_shadow) {
             try state.set(11, .base, base);
-            try state.rebuildScanAdmission(64, true);
+            try state.rebuildScanAdmission(64, 1);
             try std.testing.expectEqual(@as(u64, 512), state.scan_admission.max_unfiltered_scan_bytes);
             try std.testing.expectEqual(@as(?u64, 512), try state.leafScanBytes(11, false));
             try std.testing.expect((try state.leafScanViewIfUnmodified(11)) == null);
@@ -25402,6 +25781,7 @@ test "native flat admission sums authenticated selected leaf costs" {
         .branching_factor = 2,
         .search_width = 2,
         .use_quantization = true,
+        .quantization_bits = 1,
         .centroid_directory_mode = .flat_exact,
     });
     defer idx.close();
@@ -25565,7 +25945,7 @@ test "native flat admission sums authenticated selected leaf costs" {
     );
     try overlay.set(11, .base, dirty_base);
     try overlay.set(11, .quantized_checkpoint, &.{1});
-    try overlay.observeChangedLeafAdmission(11, 2, true);
+    try overlay.observeChangedLeafAdmission(11, 2, 1);
     idx.installExperimentalPostingReadGeneration(overlay);
     // A newer publication must not invalidate a handle under the old lease.
     const old_scan = (try idx.loadNativeLeafScanViewFromHandle(&old_txn, 11, old_handle)).?;
@@ -25729,6 +26109,7 @@ test "hbc admission follows and pins the current immutable generation" {
         .leaf_size = 2,
         .branching_factor = 2,
         .search_width = 2,
+        .quantization_bits = 1,
     });
     defer idx.close();
     idx.attachResourceManager(&resource_manager);
@@ -26812,7 +27193,7 @@ test "posting WAL suffix replaces values without modifying retained readers" {
             },
         };
         defer suffix.deinit();
-        try next.replaySuffix(&suffix, 2, false);
+        try next.replaySuffix(&suffix, 2, 0);
     }
     try std.testing.expectEqualStrings("old", (try parent.value(41, .vector_metadata)).?);
     try std.testing.expectEqualStrings("second", (try next.value(41, .vector_metadata)).?);
@@ -28418,7 +28799,7 @@ fn testPostingRebaseOwnership(alloc: Allocator) !void {
     try live.set(4, .vector_metadata, null);
     const new_base = try Fixture.root(alloc);
     defer new_base.release();
-    const rebased = try live.rebaseOnto(captured, new_base, 5, 2, 100, 2, false);
+    const rebased = try live.rebaseOnto(captured, new_base, 5, 2, 100, 2, 0);
     defer rebased.release();
     try std.testing.expectEqual(@as(u32, 3), rebased.values.count());
     try std.testing.expectEqual(live.overlayValue(experimentalPostingValueKey(1, .vector_metadata)).?.*, rebased.overlayValue(experimentalPostingValueKey(1, .vector_metadata)).?.*);
@@ -28427,20 +28808,20 @@ fn testPostingRebaseOwnership(alloc: Allocator) !void {
     try std.testing.expect(rebased.values.get(experimentalPostingValueKey(4, .vector_metadata)).? == null);
     try std.testing.expect(!rebased.values.contains(experimentalPostingValueKey(3, .vector_metadata)));
     try std.testing.expectEqualStrings("before", (try captured.value(1, .vector_metadata)).?);
-    try std.testing.expectError(error.PostingCheckpointSourceBoundaryMismatch, live.rebaseOnto(new_base, new_base, 5, 2, 100, 2, false));
+    try std.testing.expectError(error.PostingCheckpointSourceBoundaryMismatch, live.rebaseOnto(new_base, new_base, 5, 2, 100, 2, 0));
     // A second stage handles only the new tail, preserving all worker-owned
     // blobs and same-sequence maintenance/tombstone semantics.
     const tail = try ExperimentalPostingReadGeneration.createOverlay(alloc, live, 5, 1, 300);
     defer tail.release();
     try tail.set(2, .vector_metadata, null);
-    const final = try tail.rebaseOnto(live, rebased, 5, 2, 200, 2, false);
+    const final = try tail.rebaseOnto(live, rebased, 5, 2, 200, 2, 0);
     defer final.release();
     try std.testing.expectEqual(@as(u32, 1), final.values.count());
     try std.testing.expectEqual(rebased, final.parent.?);
     try std.testing.expectEqualStrings("after", (try final.value(1, .vector_metadata)).?);
     try std.testing.expect(final.values.get(experimentalPostingValueKey(2, .vector_metadata)).? == null);
     try std.testing.expectEqualStrings("resurrected", (try live.value(2, .vector_metadata)).?);
-    const coverage_only = try captured.rebaseOnto(captured, new_base, 6, 2, 20, 2, false);
+    const coverage_only = try captured.rebaseOnto(captured, new_base, 6, 2, 20, 2, 0);
     defer coverage_only.release();
     try std.testing.expectEqual(new_base, coverage_only);
     try std.testing.expectEqual(@as(u64, 6), coverage_only.covered_source_sequence.load(.acquire));
@@ -28459,6 +28840,44 @@ test "shutdown cancels an optional posting checkpoint even when WAL pressure for
     try std.testing.expectError(error.Canceled, yieldExperimentalCheckpointForForeground(&manager, &forced));
     // A synchronous publication retains the caller's own cancellation policy.
     try yieldExperimentalCheckpointForForeground(&manager, null);
+}
+
+test "independent maintenance keeps a small posting checkpoint moving after foreground traffic resumes" {
+    const Probe = struct {
+        manager: *resource_manager_mod.ResourceManager,
+        pacing: PostingCheckpointPacing = .{},
+        done: std.Io.Event = .unset,
+        completed: bool = false,
+
+        fn run(self: *@This()) void {
+            defer self.done.set(std.testing.io);
+            var scan: PostingCheckpointScan = .{ .manager = self.manager, .pacing = &self.pacing };
+            for (0..1024) |_| scan.visit() catch return;
+            self.completed = true;
+        }
+    };
+    var manager = resource_manager_mod.ResourceManager.init(.{});
+    defer manager.deinit(std.testing.allocator);
+    var probe: Probe = .{ .manager = &manager };
+    // An idle worker already passed admission. A small delta has no
+    // serving debt and no hard WAL pressure to force its progress.
+    try yieldExperimentalCheckpointForForeground(&manager, &probe.pacing);
+    manager.foreground_query_sessions.store(1, .release);
+    defer manager.foreground_query_sessions.store(0, .release);
+    {
+        const thread = try std.Thread.spawn(.{}, Probe.run, .{&probe});
+        defer {
+            manager.physical_maintenance_stopping.store(true, .release);
+            thread.join();
+        }
+        try probe.done.waitTimeout(std.testing.io, .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(2) } });
+    }
+    try std.testing.expect(probe.completed);
+    try std.testing.expect(probe.pacing.waited_ns >= PostingCheckpointPacing.optional_pause_ns);
+    try std.testing.expect(probe.pacing.yield_after_ns > 0);
+    try std.testing.expect(!probe.pacing.forced.load(.acquire));
+    try std.testing.expect(!probe.pacing.serving_debt.load(.acquire));
+    try std.testing.expectError(error.Canceled, yieldExperimentalCheckpointForForeground(&manager, &probe.pacing));
 }
 
 test "overdue serving checkpoint can progress throughout a foreground query" {
@@ -29134,6 +29553,13 @@ test "native posting initial acceleration is distinct from later consolidation" 
         try std.testing.expect(idx.experimental_posting_write_store == null);
         try std.testing.expect(idx.experimental_posting_checkpoint_build == null);
     }
+    // Simulate optional maintenance debt on an already searchable base.
+    // Deferral must keep the acceleration obligation live and the slot free.
+    idx.noteCommittedPostingRepair();
+    try std.testing.expect(!try idx.requestNativePostingAcceleration());
+    try std.testing.expect(idx.experimental_posting_checkpoint_build == null);
+    try std.testing.expect(idx.nativePostingAccelerationPending());
+    idx.posting_repair_batch.first_ns -|= 5 * std.time.ns_per_s;
     try std.testing.expect(try idx.requestNativePostingAcceleration());
     try std.testing.expect(idx.experimental_posting_checkpoint_build.?.pacing.serving_debt.load(.acquire));
     try std.testing.expect(!idx.experimental_posting_checkpoint_build.?.pacing.forced.load(.acquire));
@@ -29224,7 +29650,32 @@ test "native posting initial acceleration is distinct from later consolidation" 
     try std.testing.expect(available_result.scan_build.written_rows > 0);
     try std.testing.expectEqual(@as(u64, 0), available_result.scan_build.deferred_projection);
     try std.testing.expect(try idx.publishReadyExperimentalPostingCheckpointForRecovery());
+    // An ordinary empty delta must discover that published projected rows
+    // are current without verifying their cold payloads. Actual reads still
+    // have to authenticate the entry before exposing its member IDs.
+    const pinned = idx.retainCurrentExperimentalPostingReadGeneration().?;
+    defer pinned.release();
+    const root = experimentalPostingRootState(pinned).?;
+    var blocks = root.delta_scan_blocks.iterator();
+    const entry = blocks.next() orelse return error.TestUnexpectedResult;
+    const leaf_id = entry.key_ptr.*;
+    const directory = &entry.value_ptr.directory;
+    try std.testing.expect(directory.needsVerificationAt(0));
+    try std.testing.expect(try idx.startExperimentalPostingCheckpointBuild(&idx.experimental_posting_write_store.?, .delta));
+    {
+        defer idx.discardExperimentalPostingCheckpointBuild();
+        const worker = idx.experimental_posting_checkpoint_build.?;
+        worker.awaitCompletion();
+        const result = worker.result orelse return error.TestUnexpectedResult;
+        try std.testing.expect(result.scan_build.pending_checked > 0);
+        try std.testing.expectEqual(@as(u64, 0), result.scan_build.written_rows);
+        try std.testing.expect(worker.staged == null);
+    }
+    try std.testing.expect(directory.needsVerificationAt(0));
     try std.testing.expect(!idx.nativePostingAccelerationPending());
+    try std.testing.expect(directory.needsVerificationAt(0));
+    try std.testing.expect((try pinned.leafScanViewIfUnmodified(leaf_id)).?.projections != null);
+    try std.testing.expect(!directory.needsVerificationAt(0));
 }
 
 test "posting WAL mutations provide read your writes without derived LSM persistence" {
@@ -32986,7 +33437,8 @@ test "native posting row integration survives mutation checkpoint and reopen" {
                 const serving = idx.retainCurrentExperimentalPostingReadGeneration().?;
                 defer serving.release();
                 const stats = serving.scan_admission;
-                try std.testing.expect(stats.max_unfiltered_scan_bytes <= stats.max_leaf_vectors * rabitq.codeWidth(config.dims) * @sizeOf(u64));
+                const row_bytes = quantizedScanBytesPerVector(config.dims, idx.config.quantization_bits);
+                try std.testing.expectEqual(stats.max_leaf_vectors * row_bytes, stats.max_unfiltered_scan_bytes);
             }
             try idx.beginExperimentalPostingMutationCapture();
             try idx.batchApplyOptions(&.{}, &.{ 1, 2, 3, 4 }, .{ .preserve_delete_rows = true, .skip_vector_store = true });
@@ -33563,6 +34015,8 @@ test "coalesced batch insert keeps routed child nodes stable across cache evicti
     });
 
     const profile = idx.getWriteProfile();
+    try std.testing.expect(profile.batch_route_child_handle_loads > 0);
+    try std.testing.expect(profile.batch_route_child_handle_loads <= profile.batch_route_exact_child_scores);
     try std.testing.expectEqual(@as(u64, base_count + insert_count), idx.stats().active_count);
     try std.testing.expectEqual(@as(u64, 1), profile.batch_route_calls);
     try std.testing.expect(profile.batch_route_internal_nodes > 0);
@@ -33632,9 +34086,13 @@ test "coalesced batch insert routes writes with quantized child scores" {
     const path = tp.init();
     defer tp.cleanup();
 
-    const dims = 16;
-    const base_count = 32;
-    const insert_count = 8;
+    const scaled = platform.env.getenvBool("ANTFLY_BENCH_HBC_INSERT_ROUTE");
+    const dims: usize = if (scaled) 768 else 16;
+    const base_count: usize = if (scaled) 8192 else 32;
+    const scattered = scaled and platform.env.getenvBool("ANTFLY_BENCH_HBC_SCATTERED_INSERTS");
+    const insert_count: usize = if (scattered) 128 else if (scaled) 1024 else 8;
+    var prng = std.Random.DefaultPrng.init(2077);
+    const random = prng.random();
     var vectors = try alloc.alloc(f32, (base_count + insert_count) * dims);
     defer alloc.free(vectors);
     var base_items = try alloc.alloc(BatchInsertItem, base_count);
@@ -33645,7 +34103,7 @@ test "coalesced batch insert routes writes with quantized child scores" {
     for (0..base_count + insert_count) |i| {
         const vector = vectors[i * dims ..][0..dims];
         for (vector, 0..) |*value, d| {
-            value.* = @as(f32, @floatFromInt(((i + 1) * 17 + (d + 3) * 11) % 97)) / 97.0;
+            value.* = if (scaled) random.float(f32) * 2 - 1 else @as(f32, @floatFromInt(((i + 1) * 17 + (d + 3) * 11) % 97)) / 97.0;
         }
         if (i < base_count) {
             base_items[i] = .{
@@ -33662,30 +34120,83 @@ test "coalesced batch insert routes writes with quantized child scores" {
         }
     }
 
-    var idx = try HBCIndex.open(alloc, path, .{
-        .dims = dims,
-        .leaf_size = 4,
-        .branching_factor = 2,
+    const config: HBCConfig = .{
+        .dims = @intCast(dims),
+        .leaf_size = if (scaled) 32 else 4,
+        .branching_factor = if (scaled) 16 else 2,
         .search_width = 8,
         .use_quantization = true,
-    });
+    };
+    var idx = try HBCIndex.open(alloc, path, config);
+    {
+        errdefer idx.close();
+        try idx.bulkBuildWithMetadata(base_items);
+    }
+    const reopened = scaled and platform.env.getenvBool("ANTFLY_BENCH_HBC_INSERT_REOPEN");
+    if (reopened) {
+        idx.close();
+        idx = try HBCIndex.open(alloc, path, config);
+    }
     defer idx.close();
-
-    try idx.bulkBuildWithMetadata(base_items);
     try std.testing.expect(idx.stats().node_count > 1);
 
     idx.resetWriteProfile();
+    const started = platform.time.monotonicNs();
     try idx.batchInsertWithMetadataOptions(insert_items, .{
         .assume_absent_ids = true,
         .coalesce_leaf_writes = true,
         .allow_quantized_routing = true,
     });
 
+    const insert_ns = platform.time.monotonicNs() - started;
     const profile = idx.getWriteProfile();
+
+    if (scaled) {
+        std.debug.print("hbc_insert_groups routed_leaves={d} grouped_items={d} fallback_items={d} scalar_find_calls={d} insert_ns={d}\n", .{ profile.batch_route_leaf_groups, profile.grouped_items, profile.grouped_fallback_items, profile.insert_find_leaf_calls, insert_ns });
+        if (scattered) try std.testing.expect(profile.batch_route_leaf_groups >= insert_count / 2);
+        var digest = std.crypto.hash.sha2.Sha256.init(.{});
+        {
+            var txn = try idx.beginReadTxn();
+            defer txn.abort();
+            for (insert_items) |item| {
+                var leaf: [8]u8 = undefined;
+                std.mem.writeInt(u64, &leaf, try idx.getVecLeaf(&txn, item.vector_id), .little);
+                digest.update(&leaf);
+            }
+        }
+        for (0..8) |q| {
+            var result = try idx.search(insert_items[q * (insert_count / 8 - 1)].vector, 20);
+            defer result.deinit();
+            try std.testing.expectEqual(@as(usize, 20), result.getHits().len);
+            for (result.getHits()) |hit| {
+                var id: [8]u8 = undefined;
+                std.mem.writeInt(u64, &id, hit.vector_id, .little);
+                digest.update(&id);
+            }
+        }
+        std.debug.print("hbc_insert_route base={d} inserted={d} dims={d} reopened={} find_leaf_ns={d} quantized={d} exact={d} child_handles={d} quantized_handles={d} placement_and_ranking={x}\n", .{ base_count, insert_count, dims, reopened, profile.insert_find_leaf_ns, profile.batch_route_quantized_nodes, profile.batch_route_exact_child_scores, profile.batch_route_child_handle_loads, profile.batch_route_quantized_handle_loads, &digest.finalResult() });
+    }
+    try std.testing.expectEqual(@as(u64, 0), profile.batch_route_exact_child_scores);
+    try std.testing.expectEqual(@as(u64, 0), profile.batch_route_child_handle_loads);
+    try std.testing.expectEqual(profile.batch_route_internal_nodes, profile.batch_route_quantized_handle_loads);
     try std.testing.expectEqual(@as(u64, 1), profile.batch_route_calls);
     try std.testing.expect(profile.batch_route_internal_nodes > 0);
     try std.testing.expect(profile.batch_route_quantized_nodes > 0);
     try std.testing.expectEqual(@as(u64, insert_items.len), profile.batch_route_items);
+    if (!scaled) {
+        var txn = try idx.beginReadTxn();
+        defer txn.abort();
+        var scratch = try idx.acquireRoutingScratch();
+        defer idx.releaseRoutingScratch(&scratch);
+        // Warm the exact centroid route, including its leaf, on the same txn.
+        const expected = try idx.findLeafWithOptionsScratch(&txn, idx.metadata.root_node, insert_items[0].vector, false, &scratch.scratch);
+        var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = 0 });
+        idx.alloc = failing.allocator();
+        defer idx.alloc = alloc;
+        const actual = try idx.findLeafWithOptionsScratch(&txn, idx.metadata.root_node, insert_items[0].vector, false, &scratch.scratch);
+        try std.testing.expectEqual(expected, actual);
+        try std.testing.expect(!failing.has_induced_failure);
+    }
 }
 
 test "coalesced batch insert splits one-overflow leaf group once" {
@@ -33859,6 +34370,47 @@ test "split reuse plan finds right-only subtree roots" {
     }
     for (plan.mixed_leaves) |node_id| {
         try std.testing.expectEqual(NodeSplitClass.mixed, try idx.classifyNodeForSplit(node_id, "doc:m"));
+    }
+}
+
+test "hbc transfers use the destination rotation when a legacy parent splits" {
+    const a = std.testing.allocator;
+    var parent_path: TestPath = .{};
+    var parent = try HBCIndex.open(a, parent_path.init(), .{ .dims = 2, .quantization_bits = 1 });
+    defer parent_path.cleanup();
+    defer parent.close();
+    try parent.insertWithMetadata(1, &.{ 1, 2 }, "doc:a");
+    try parent.insertWithMetadata(2, &.{ 5, 6 }, "doc:y");
+    try parent.insertWithMetadata(3, &.{ 7, 8 }, "doc:z");
+
+    for ([_]bool{ false, true }) |bulk| {
+        var child_path: TestPath = .{};
+        const path = child_path.init();
+        defer child_path.cleanup();
+        var child = try HBCIndex.open(a, path, .{ .dims = 2 });
+        defer child.close();
+        try std.testing.expect(child.config.use_random_ortho_trans);
+        const Check = struct {
+            fn consume(dest: *HBCIndex, items: []const BatchInsertItem) !void {
+                for (items) |item| {
+                    var expected: [2]f32 = undefined;
+                    try std.testing.expectEqualSlices(f32, dest.transformVector(item.vector, &expected), item.transformed.?);
+                }
+            }
+        };
+        try std.testing.expectEqual(@as(usize, 2), try parent.streamSplitMembersTo(&child, "doc:m", 1, &child, Check.consume));
+        if (bulk) {
+            try child.bulkBuildMembersFrom(&parent, &.{ 2, 3 });
+        } else {
+            try child.ingestMembersFrom(&parent, &.{ 2, 3 }, 1);
+        }
+        var txn = try child.beginRuntimeReadTxn();
+        defer txn.abort();
+        var root = try child.loadNode(&txn, child.metadata.root_node);
+        defer root.deinit(a);
+        var expected: [2]f32 = undefined;
+        _ = child.transformVector(&.{ 6, 7 }, &expected);
+        for (root.centroid, expected) |actual, want| try std.testing.expectApproxEqAbs(want, actual, 0.00001);
     }
 }
 
@@ -36750,6 +37302,10 @@ test "streaming split vector workspace survives retirement and ring churn" {
 
     try idx.beginStreamingReplaySession();
     errdefer idx.abortStreamingReplaySession();
+    // Force eviction in this ring test without shrinking production-path
+    // benchmarks that link the same index through the Zig test runner.
+    try std.testing.expect(idx.bulk_split_vector_workspace.max_entries > 8);
+    idx.bulk_split_vector_workspace.max_entries = 8;
     for (1..65) |raw_id| {
         const vector_id: u64 = @intCast(raw_id);
         const transformed = [_]f32{ @floatFromInt(raw_id), @floatFromInt(raw_id + 1) };
@@ -37941,6 +38497,7 @@ test "detached posting metadata batch survives mutations tombstones and index de
     try idx.batchInsertWithMetadataOptions(&.{
         .{ .vector_id = 1, .metadata = "original-a", .vector = &.{ 1, 2 } },
         .{ .vector_id = 2, .metadata = "original-b", .vector = &.{ 3, 4 } },
+        .{ .vector_id = 4, .metadata = "inherited", .vector = &.{ 3, 4 } },
     }, .{});
     const Loader = struct {
         fn load(_: *anyopaque, a: Allocator, id: u64, _: []const u8) ![]f32 {
@@ -37959,6 +38516,28 @@ test "detached posting metadata batch survives mutations tombstones and index de
         try std.testing.expect(pinned.read_lease != null);
         try idx.beginExperimentalPostingMutationCapture();
         try idx.batchApply(&.{.{ .vector_id = 1, .metadata = "replacement-a", .vector = &.{ 5, 6 } }}, &.{ 1, 2 });
+        {
+            var pending = try idx.beginRuntimeWriteTxn();
+            defer pending.abort();
+            var ids: [521]u64 = undefined;
+            var batch_values: [ids.len]?[]const u8 = undefined;
+            // Cross two bounded windows with repeated present, deleted and
+            // missing IDs. Verify both sides of the unpublished transaction.
+            for (&ids, 0..) |*id, i| id.* = 1 + i % 4;
+            try idx.getMetadataManySortedInTxnUncached(&pending, &ids, &batch_values);
+            for (ids, batch_values) |id, value| switch (id) {
+                1 => try std.testing.expectEqualStrings("replacement-a", value.?),
+                4 => try std.testing.expectEqualStrings("inherited", value.?),
+                else => try std.testing.expect(value == null),
+            };
+            try idx.getMetadataManySortedInTxnUncached(&pinned, &ids, &batch_values);
+            for (ids, batch_values) |id, value| switch (id) {
+                1 => try std.testing.expectEqualStrings("original-a", value.?),
+                2 => try std.testing.expectEqualStrings("original-b", value.?),
+                4 => try std.testing.expectEqualStrings("inherited", value.?),
+                else => try std.testing.expect(value == null),
+            };
+        }
         try idx.persistExperimentalPostingSidecarAtAppliedSequence(2, .{});
         const ids = [_]u64{ 3, 2, 1, 2 };
         var values: [ids.len]?[]const u8 = undefined;
@@ -38031,6 +38610,40 @@ fn multiBitRecall(alloc: Allocator, idx: *HBCIndex, data: []const f32, queries: 
     }
     _ = alloc;
     return @as(f64, @floatFromInt(hits)) / @as(f64, @floatFromInt(nq * k));
+}
+
+test "hbc defaults to four bits and reopens one-bit indexes without rotation" {
+    for ([_]u8{ 0, 1 }) |requested| {
+        var tp: TestPath = .{};
+        const path = tp.init();
+        defer tp.cleanup();
+        const expected: u8 = if (requested == 0) 4 else 1;
+        {
+            var index = try HBCIndex.open(std.testing.allocator, path, .{ .dims = 8, .leaf_size = 4, .quantization_bits = requested });
+            defer index.close();
+            try std.testing.expectEqual(expected, index.config.quantization_bits);
+            for (1..17) |id| try index.insert(id, &.{ @floatFromInt(id), 0, 0, 0, 0, 0, 0, 0 });
+        }
+        var reopened = try HBCIndex.open(std.testing.allocator, path, .{ .dims = 8 });
+        defer reopened.close();
+        try std.testing.expectEqual(expected, reopened.config.quantization_bits);
+        try std.testing.expectEqual(expected > 1, reopened.config.use_random_ortho_trans);
+        try std.testing.expectEqual(@as(u64, if (expected == 4) 24 else 1), reopened.estimateSearchAdmissionBytes(1, 1, .{ .query = &.{ 8, 0, 0, 0, 0, 0, 0, 0 }, .k = 1 }, null));
+        var hits = try reopened.search(&.{ 8, 0, 0, 0, 0, 0, 0, 0 }, 1);
+        defer hits.deinit();
+        try std.testing.expectEqual(@as(u64, 8), hits.getHits()[0].vector_id);
+    }
+}
+
+test "hbc invalid codec creation leaves the index available for retry" {
+    var tp: TestPath = .{};
+    const path = tp.init();
+    defer tp.cleanup();
+    try std.testing.expectError(error.QuantizationBitsRequireRotation, HBCIndex.open(std.testing.allocator, path, .{ .dims = 8, .quantization_bits = 4 }));
+    var index = try HBCIndex.open(std.testing.allocator, path, .{ .dims = 8, .quantization_bits = 1 });
+    defer index.close();
+    try std.testing.expectEqual(@as(u8, 1), index.config.quantization_bits);
+    try std.testing.expect(!index.config.use_random_ortho_trans);
 }
 
 test "hbc multi-bit codes refine leaf admission and survive reopen" {
@@ -38713,7 +39326,7 @@ test "spooled bulk private projection stays bounded across many immutable batche
     try std.Io.Dir.cwd().createDir(io, scratch_path, .fromMode(0o700));
     const dir = try std.Io.Dir.cwd().openDir(io, scratch_path, .{ .iterate = true });
     defer dir.close(io);
-    var index = try HBCIndex.openWithLsmOptions(ba, path, .{ .dims = 768, .leaf_size = 32, .branching_factor = 4, .max_cached_nodes = 4, .max_cached_vectors = 0, .max_cached_metadata = 0, .use_quantization = true, .use_random_ortho_trans = false }, .{ .cache = &cache, .backend_options = .{ .compact_threshold_runs = std.math.maxInt(usize), .l0_soft_limit_runs = std.math.maxInt(usize), .l0_hard_limit_runs = std.math.maxInt(usize) } });
+    var index = try HBCIndex.openWithLsmOptions(ba, path, .{ .dims = 768, .leaf_size = 32, .branching_factor = 4, .max_cached_nodes = 4, .max_cached_vectors = 0, .max_cached_metadata = 0, .use_quantization = true }, .{ .cache = &cache, .backend_options = .{ .compact_threshold_runs = std.math.maxInt(usize), .l0_soft_limit_runs = std.math.maxInt(usize), .l0_hard_limit_runs = std.math.maxInt(usize) } });
     defer index.close();
     index.setIo(io);
     var spool: HBCIndex.BulkSpool = .{ .dir = dir, .io = io, .dims = 768 };
@@ -38723,12 +39336,13 @@ test "spooled bulk private projection stays bounded across many immutable batche
     defer if (output_open) output.abort(spool);
     try output.enableIdentityCensus(ba, .{ .rows = 1024 });
     const count = 65536;
+    var transformed: [768]f32 = undefined;
     for (0..count) |row| {
         var vector: [768]f32 = undefined;
         for (&vector, 0..) |*value, column| value.* = @floatFromInt((row * (column + 3)) % 1009);
         var metadata: [96]u8 = @splat(0);
         std.mem.writeInt(u64, metadata[0..8], row, .little);
-        try output.append(@as(u64, row) *% 0x9e3779b97f4a7c15, &metadata, &vector);
+        try output.append(@as(u64, row) *% 0x9e3779b97f4a7c15, &metadata, index.transformVector(&vector, &transformed));
     }
     const partition = try output.finish(io);
     output_open = false;

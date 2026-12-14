@@ -19,6 +19,9 @@ if TYPE_CHECKING:
     from ..models.memory_relationship_proposal_assertion_evidence_item import (
         MemoryRelationshipProposalAssertionEvidenceItem,
     )
+    from ..models.memory_relationship_proposal_assertion_metadata_type_0 import (
+        MemoryRelationshipProposalAssertionMetadataType0,
+    )
     from ..models.memory_relationship_proposal_assertion_support_sets_item import (
         MemoryRelationshipProposalAssertionSupportSetsItem,
     )
@@ -64,6 +67,8 @@ class MemoryRelationshipProposalAssertion:
         embedding (list[float] | None | Unset):
         embedding_model (MemoryRelationshipProposalAssertionEmbeddingModelType0 | None | Unset):
         reconciliation_reason (None | str | Unset):
+        metadata (MemoryRelationshipProposalAssertionMetadataType0 | None | Unset): Application metadata. String, number
+            and boolean values only, up to 4096 encoded bytes per object.
     """
 
     id: str
@@ -98,10 +103,14 @@ class MemoryRelationshipProposalAssertion:
     embedding: list[float] | None | Unset = UNSET
     embedding_model: MemoryRelationshipProposalAssertionEmbeddingModelType0 | None | Unset = UNSET
     reconciliation_reason: None | str | Unset = UNSET
+    metadata: MemoryRelationshipProposalAssertionMetadataType0 | None | Unset = UNSET
 
     def to_dict(self) -> dict[str, Any]:
         from ..models.memory_relationship_proposal_assertion_embedding_model_type_0 import (
             MemoryRelationshipProposalAssertionEmbeddingModelType0,
+        )
+        from ..models.memory_relationship_proposal_assertion_metadata_type_0 import (
+            MemoryRelationshipProposalAssertionMetadataType0,
         )
 
         id = self.id
@@ -227,6 +236,14 @@ class MemoryRelationshipProposalAssertion:
         else:
             reconciliation_reason = self.reconciliation_reason
 
+        metadata: dict[str, Any] | None | Unset
+        if isinstance(self.metadata, Unset):
+            metadata = UNSET
+        elif isinstance(self.metadata, MemoryRelationshipProposalAssertionMetadataType0):
+            metadata = self.metadata.to_dict()
+        else:
+            metadata = self.metadata
+
         field_dict: dict[str, Any] = {}
 
         field_dict.update(
@@ -283,6 +300,8 @@ class MemoryRelationshipProposalAssertion:
             field_dict["embedding_model"] = embedding_model
         if reconciliation_reason is not UNSET:
             field_dict["reconciliation_reason"] = reconciliation_reason
+        if metadata is not UNSET:
+            field_dict["metadata"] = metadata
 
         return field_dict
 
@@ -293,6 +312,9 @@ class MemoryRelationshipProposalAssertion:
         )
         from ..models.memory_relationship_proposal_assertion_evidence_item import (
             MemoryRelationshipProposalAssertionEvidenceItem,
+        )
+        from ..models.memory_relationship_proposal_assertion_metadata_type_0 import (
+            MemoryRelationshipProposalAssertionMetadataType0,
         )
         from ..models.memory_relationship_proposal_assertion_support_sets_item import (
             MemoryRelationshipProposalAssertionSupportSetsItem,
@@ -466,6 +488,23 @@ class MemoryRelationshipProposalAssertion:
 
         reconciliation_reason = _parse_reconciliation_reason(d.pop("reconciliation_reason", UNSET))
 
+        def _parse_metadata(data: object) -> MemoryRelationshipProposalAssertionMetadataType0 | None | Unset:
+            if data is None:
+                return data
+            if isinstance(data, Unset):
+                return data
+            try:
+                if not isinstance(data, dict):
+                    raise TypeError()
+                metadata_type_0 = MemoryRelationshipProposalAssertionMetadataType0.from_dict(data)
+
+                return metadata_type_0
+            except (TypeError, ValueError, AttributeError, KeyError):
+                pass
+            return cast(MemoryRelationshipProposalAssertionMetadataType0 | None | Unset, data)
+
+        metadata = _parse_metadata(d.pop("metadata", UNSET))
+
         memory_relationship_proposal_assertion = cls(
             id=id,
             subject=subject,
@@ -495,6 +534,7 @@ class MemoryRelationshipProposalAssertion:
             embedding=embedding,
             embedding_model=embedding_model,
             reconciliation_reason=reconciliation_reason,
+            metadata=metadata,
         )
 
         return memory_relationship_proposal_assertion

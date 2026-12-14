@@ -3,6 +3,7 @@
 import { RadioGroup as RadioGroupPrimitive } from "radix-ui";
 import type * as React from "react";
 
+import { TARGET_AREA } from "@/lib/target-area";
 import { cn } from "@/lib/utils";
 
 function RadioGroup({
@@ -28,6 +29,7 @@ function RadioGroupItem({
       className={cn(
         // round — radio convention. token-width border, no shadow.
         "aspect-square size-4 shrink-0 rounded-full border-(length:--border-width) border-input bg-transparent",
+        TARGET_AREA,
         "text-foreground",
         // focus
         "outline-none transition-[color,box-shadow]",

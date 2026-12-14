@@ -70,9 +70,10 @@ Ontology and reconciliation-policy transitions validate retained assertions and
 rebuild their belief projection in the configuration transaction. Raw subject and
 value reverse indexes exist independently of whether the current ontology types
 a value, so enabling object typing does not lose old facts during later merges.
-These semantic transitions admit at most 256 retained assertions; larger or
-incompatible changes reject atomically before publishing a configuration or
-starting a vector build. Vector-only changes use bounded asynchronous backfill.
+Predicate-only changes skip unchanged predicates during the scan. A semantic
+transition admits up to 256 affected retained assertions per canonical group
+and 4,096 in total, subject to the normal work budget. Larger or incompatible
+changes reject atomically before publication or a vector build. Vector-only changes use bounded asynchronous backfill.
 Belief projection dispatches the admitted reconciliation strategy on both ingestion
 and rebuild: explicit mode preserves client decisions without automatic disputes;
 deterministic mode applies its temporal/authority rules; model mode invokes the
@@ -989,6 +990,12 @@ production-latency claims. The fixture exporter produces 248 reproducible labell
 judge tasks; a new judge's precision/recall still requires its actual predictions.
 
 ### Intake credential screening
+
+An evidence reference's optional `span` uses half-open UTF-8 byte offsets into
+`evidence.text`. Both `start` (inclusive) and `end` (exclusive) must fall on
+code point boundaries. In `Zoë: the café pilot is live.`, `{"start":6,"end":29}`
+cites `the café pilot is live`. Character indices may select a different valid
+substring without triggering `InvalidMemorySpan`.
 
 `intake_screening` is versioned native configuration. Its default `reject` mode
 refuses recognizable credentials before writing evidence, claims or a receipt.

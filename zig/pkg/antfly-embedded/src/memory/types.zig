@@ -55,6 +55,7 @@ pub const Features = struct {
     assertion_distillation: bool = false,
     summaries: bool = false,
     reconciliation: Reconciliation = .explicit,
+    prefer_authority: bool = false,
 };
 pub const SourceRule = struct { source_id: []const u8, principal: ?[]const u8 = null, producer: ?[]const u8 = null, authority: u16 = 0 };
 pub const SemanticDiscovery = struct {
@@ -101,7 +102,7 @@ pub const RecallProjection = struct {
     embedding: ?[]const f32 = null,
 };
 pub const recall_index_version: u32 = 3;
-pub const RecallIndex = struct { version: u32 = recall_index_version, generation: u64 = 0, cursor: ?[]const u8 = null, backfill_complete: bool = false, complete: bool = false, next_retry_at: i64 = 0, yield_to_semantic: bool = false };
+pub const RecallIndex = struct { last_progress_at: ?i64 = null, version: u32 = recall_index_version, generation: u64 = 0, cursor: ?[]const u8 = null, backfill_complete: bool = false, complete: bool = false, next_retry_at: i64 = 0, yield_to_semantic: bool = false };
 pub const IntakeScreening = @import("secret_screening.zig").Config;
 pub const IntakeScreeningReport = @import("secret_screening.zig").Report;
 pub const Config = struct {
@@ -166,7 +167,28 @@ pub const Config = struct {
     }
 };
 pub const Span = struct { start: u32, end: u32 };
+// Preserve the serialized form used by pre-metadata assertion and evidence hashes.
+fn writeWithMetadata(value: anytype, stream: anytype) !void {
+    try stream.beginObject();
+    inline for (@typeInfo(@TypeOf(value)).@"struct".field_names) |name| {
+        if (comptime std.mem.eql(u8, name, "metadata")) {
+            if (value.metadata) |metadata| {
+                try stream.objectField(name);
+                try stream.write(metadata);
+            }
+        } else {
+            try stream.objectField(name);
+            try stream.write(@field(value, name));
+        }
+    }
+    try stream.endObject();
+}
+
 pub const Evidence = struct {
+    pub fn jsonStringify(self: @This(), stream: anytype) !void {
+        try writeWithMetadata(self, stream);
+    }
+
     id: []const u8,
     source_id: []const u8 = "",
     source_version: []const u8 = "",
@@ -184,10 +206,15 @@ pub const Evidence = struct {
     managed: bool = false,
     visibility: Visibility = .private,
     expires_at: ?i64 = null,
+    metadata: ?std.json.Value = null,
 };
 pub const EvidenceRef = struct { id: []const u8, span: ?Span = null };
 pub const Support = struct { evidence: []const EvidenceRef, depends_on: []const []const u8 = &.{} };
 pub const Assertion = struct {
+    pub fn jsonStringify(self: @This(), stream: anytype) !void {
+        try writeWithMetadata(self, stream);
+    }
+
     id: []const u8,
     subject: []const u8,
     predicate: []const u8,
@@ -216,9 +243,11 @@ pub const Assertion = struct {
     embedding: ?[]const f32 = null,
     embedding_model: ?Model = null,
     reconciliation_reason: ?[]const u8 = null,
+    metadata: ?std.json.Value = null,
 };
-pub const ObservationRequest = struct { scoped_evidence_ids: bool = false, origin: ?provenance.Origin = null, context_evidence_ids: []const []const u8 = &.{}, evidence: []const Evidence, assertions: []const Assertion = &.{}, entities: []const Entity = &.{}, mentions: []const EntityMention = &.{} };
-pub const AssertionRequest = struct { assertions: []const Assertion };
+pub const ObservationRequest = struct { recorded_at: ?i64 = null, scoped_evidence_ids: bool = false, origin: ?provenance.Origin = null, context_evidence_ids: []const []const u8 = &.{}, evidence: []const Evidence, assertions: []const Assertion = &.{}, entities: []const Entity = &.{}, mentions: []const EntityMention = &.{} };
+pub const AppendSupport = struct { id: []const u8, expected_revision: u64, evidence: []const EvidenceRef };
+pub const AssertionRequest = struct { assertions: []const Assertion = &.{}, append_support: ?AppendSupport = null };
 pub const Correction = struct {
     id: []const u8,
     expected_revision: u64,
@@ -322,6 +351,7 @@ pub const Consolidation = struct {
 };
 pub const Relationship = enum { depends_on, supersedes, motivates, rejected_in_favor_of };
 pub const Recall = struct {
+    lifecycle: ?Lifecycle = null,
     graph: ?GraphRecall = null,
     query: []const u8 = "",
     relationship: ?Relationship = null,
@@ -359,6 +389,7 @@ pub const Recall = struct {
     }
 };
 pub const State = struct {
+    deleting: bool = false,
     /// Omitted for legacy spaces. Indexed identity publication sets this fence;
     /// older strict control-row readers then refuse to write a legacy blob.
     identity_format: u8 = 0,
@@ -552,7 +583,8 @@ pub const OperationStatus = struct {
     error_code: ?[]const u8,
     next_retry_at: ?i64,
 };
-pub const RecallHit = struct { memory: StoredAssertion, score: f64, historical: bool, citations: []const EvidenceRef };
+pub const EvidenceMetadata = struct { id: []const u8, metadata: std.json.Value };
+pub const RecallHit = struct { evidence_metadata: []const EvidenceMetadata = &.{}, memory: StoredAssertion, score: f64, historical: bool, citations: []const EvidenceRef };
 pub const RecallResult = struct {
     items: []const RecallHit,
     next_cursor: ?[]const u8,
@@ -573,6 +605,14 @@ pub const EntityRecord = struct { entity: Entity, owner: []const u8, revision: u
 pub const EntityPage = struct { items: []const EntityRecord, next_cursor: ?[]const u8, complete: bool };
 /// Canonical resolution of an entity id. Names and aliases are not identity.
 pub const ResolvedEntity = struct { entity: Entity, resource_ref: provenance.Resource, canonical_id: []const u8, requested_id: []const u8, revision: u64, identity: []const u8, uncertainty: []const u8 };
+pub const RecallProgress = struct {
+    ready: bool,
+    backfill_complete: bool,
+    pending_items: usize,
+    blocked_items: usize,
+    counts_truncated: bool,
+    last_progress_at: ?i64,
+};
 pub const SpaceInfo = struct {
     table_id: u64 = 0,
     database: []const u8,
@@ -583,6 +623,7 @@ pub const SpaceInfo = struct {
     revision: u64,
     owner: []const u8,
     created_at: i64,
+    recall_index: ?RecallProgress = null,
 };
 pub const Statistics = struct { stats: SpaceStats = .{}, next_cursor: ?[]const u8 = null, complete: bool = true, scanned: usize = 0 };
 pub const Inspection = struct {

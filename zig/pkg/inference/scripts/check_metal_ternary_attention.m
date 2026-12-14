@@ -118,15 +118,40 @@ static int prepare_attention(AttentionCase *c, antfly_metal_decode_runtime *runt
 static int attention_failures(AttentionCase *c, antfly_metal_decode_runtime *runtime, size_t *checked) {
     c->span=false;
     for(unsigned norms=0;norms<4;++norms) {
-        const size_t pre=!!(norms&1),post=!!(norms&2),allocations=8+pre+post,encoders=2+pre+post;
+        const size_t pre=!!(norms&1),post=!!(norms&2),scratch=1+pre+post,encoders=2+pre+post;
+        // Weights are prepared once. A cold call reserves projection and
+        // optional norm slots before acquiring the three host buffers.
+        if (antfly_metal_decode_runtime_trim_embedding_workspace(runtime) != 0) return 8;
+        // Exact-size reservations have no speculative growth retry.
+        if (antfly_metal_decode_runtime_begin_embedding_workspace(runtime,SIZE_MAX)!=0) return 8;
+        for (size_t n=1; n<=scratch; ++n) {
+            for (size_t i=0; i<c->out; ++i) c->output[i]=-12345;
+            int rc;
+            HostFfnTrace *trace=attention_trace(c,runtime,false,false,norms,1e-5f,true,n,0,false,false,&rc);
+            if (rc!=-8 || trace.allocations!=n || trace.encoders!=0) {
+                fprintf(stderr,"scratch codec=%u norms=%u n=%zu rc=%d allocations=%lu\n",c->tl2,norms,n,rc,(unsigned long)trace.allocations);
+                return 8;
+            }
+            for (size_t i=0; i<c->out; ++i) if (c->output[i]!=-12345) return 9;
+            ++*checked;
+        }
+        // Normal growth retries the failed first allocation at exact size.
+        // The proxy forces copies of input, residual and output during injection.
+        if (antfly_metal_decode_runtime_end_embedding_workspace(runtime)<0) return 8;
+        int retry_rc;
+        HostFfnTrace *retry=attention_trace(c,runtime,false,false,norms,1e-5f,true,1,0,false,false,&retry_rc);
+        if (retry_rc!=0 || retry.allocations!=1+scratch+3 || retry.encoders!=encoders) return 8;
+        ++*checked;
+        // Warm calls reuse the published slots.
+        const size_t allocations=3;
         for(unsigned mode=0;mode<4;++mode)for(size_t n=1;n<=(mode==0?allocations:mode==1?encoders:1);++n) {
             int expected;
-            if(mode==0) expected=n<=3?-2:n<=6?-8:pre&&n==7?-9:n==7+pre?-11:post&&n==8+pre?-13:-15;
+            if(mode==0) expected=-2;
             else if(mode==1)expected=pre&&n==1?-10:n==1+pre?-12:post&&n==2+pre?-14:-16;
             else expected=mode==2?-3:-4;
             for(size_t i=0;i<c->out;++i)c->output[i]=-12345;
             int rc;HostFfnTrace *trace=attention_trace(c,runtime,false,false,norms,1e-5f,true,mode==0?n:0,mode==1?n:0,mode==2,mode==3,&rc);
-            if(rc!=expected){fprintf(stderr,"failure codec=%u norms=%u mode=%u n=%zu actual=%d expected=%d allocations=%lu encoders=%lu\n",c->tl2,norms,mode,n,rc,expected,(unsigned long)trace.allocations,(unsigned long)trace.encoders);return 8;}
+            if(rc!=expected || (mode==0 && trace.allocations!=allocations)){fprintf(stderr,"failure codec=%u norms=%u mode=%u n=%zu actual=%d expected=%d allocations=%lu encoders=%lu\n",c->tl2,norms,mode,n,rc,expected,(unsigned long)trace.allocations,(unsigned long)trace.encoders);return 8;}
             for(size_t i=0;i<c->out;++i)if(c->output[i]!=-12345)return 9;
             ++*checked;
         }

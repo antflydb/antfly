@@ -2363,6 +2363,7 @@ pub const MetadataHttpServer = struct {
         ) catch return ctx.status(400).text("invalid forwarding context")) orelse return ctx.status(400).text("missing forwarding context");
         var context = systemCatalogRequestContext(ctx, forwarding.remaining_ms);
         context.setting_admin = admin_grant;
+        if (input == .native_memory_create or input == .native_memory_drop) context.native_service = .memory;
         context.row_policy_install_authority = cursor_read or input == .policy_install_snapshot or input == .policy_publication_status or input == .policy_publication_work or input == .policy_publication_mutate or input == .policy_publication_begin;
         context.fk_generation_publication_authority = fk_publication_read or input == .sql_completion_reference_mutate or input == .fk_generation_publication_begin or input == .fk_generation_publication_mutate or input == .fk_initial_create_begin or input == .fk_initial_create_mutate;
         context.index_publication_authority = input.isRelationalIndexOwnerCall();
@@ -4756,6 +4757,7 @@ const ParsedRuntimeIndexStatus = struct {
     term_count: ?u64 = null,
     edge_count: ?u64 = null,
     graph_counts_pending: ?bool = null,
+    graph_relation_drops: ?@import("antfly_local_sources").common_index_repair_status.GraphRelationDrops = null,
     node_count: ?u64 = null,
     root_node: ?u64 = null,
     publication_target_count: ?u64 = null,
@@ -5237,6 +5239,7 @@ fn cloneParsedRuntimeIndexStatus(
         .term_count = parsed.term_count orelse 0,
         .edge_count = parsed.edge_count orelse 0,
         .graph_counts_pending = parsed.graph_counts_pending orelse false,
+        .graph_relation_drops = parsed.graph_relation_drops orelse .{},
         .node_count = parsed.node_count orelse 0,
         .root_node = parsed.root_node orelse 0,
         .publication_target_count = parsed.publication_target_count orelse 0,

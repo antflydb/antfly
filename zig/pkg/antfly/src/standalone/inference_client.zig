@@ -503,6 +503,7 @@ fn cloneTranscriptionResponse(
         .text = if (response.text) |value| try alloc.dupe(u8, value) else null,
         .language = null,
         .duration_ms = response.duration_ms,
+        .speakers_saturated = response.speakers_saturated,
         .segments = null,
         .speakers = null,
     };
@@ -522,10 +523,12 @@ fn cloneTranscriptionResponse(
                 .start_ms = segment.start_ms,
                 .end_ms = segment.end_ms,
                 .speaker = null,
+                .speakers = null,
                 .words = null,
             };
             errdefer freeTranscriptionSegment(alloc, &item);
             item.speaker = if (segment.speaker) |value| try alloc.dupe(u8, value) else null;
+            item.speakers = if (segment.speakers) |labels| try transcribing.dupLabels(alloc, labels) else null;
             item.words = try cloneTranscriptionWords(alloc, segment.words);
             owned[i] = item;
             initialized += 1;
@@ -560,6 +563,10 @@ fn cloneTranscriptionResponse(
 fn freeTranscriptionSegment(alloc: std.mem.Allocator, segment: *transcribing.Segment) void {
     if (segment.text) |value| alloc.free(@constCast(value));
     if (segment.speaker) |value| alloc.free(@constCast(value));
+    if (segment.speakers) |labels| {
+        for (labels) |label| alloc.free(@constCast(label));
+        alloc.free(@constCast(labels));
+    }
     if (segment.words) |words| {
         for (words) |word| if (word.word) |value| alloc.free(@constCast(value));
         alloc.free(@constCast(words));
@@ -894,8 +901,10 @@ test "media ABI clones consumer-owned result identities" {
         .duration_ms = 10,
         .segments = &segments,
         .speakers = &speakers,
+        .speakers_saturated = true,
     });
     defer transcribing.deinitResponse(std.testing.allocator, &transcription);
+    try std.testing.expect(transcription.speakers_saturated.?);
     try std.testing.expectEqualStrings("hello", transcription.text.?);
     try std.testing.expectEqualStrings("speaker-1", transcription.segments.?[0].speaker.?);
     try std.testing.expectEqualStrings("hello", transcription.segments.?[0].words.?[0].word.?);

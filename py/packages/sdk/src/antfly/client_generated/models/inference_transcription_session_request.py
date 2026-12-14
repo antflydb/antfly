@@ -10,6 +10,7 @@ from ..models.inference_audio_context import InferenceAudioContext
 from ..types import UNSET, Unset
 
 if TYPE_CHECKING:
+    from ..models.diarization_config import DiarizationConfig
     from ..models.inference_vad_config import InferenceVadConfig
 
 
@@ -39,6 +40,11 @@ class InferenceTranscriptionSessionRequest:
         partial_interval_ms (int | Unset): Minimum new audio before the open segment is decoded again for a partial.
             Each partial is a full Whisper pass, so lower values raise decoder load. Default 2000.
         max_segment_ms (int | Unset): Continuous speech that forces a segment boundary. Default 25000.
+        diarization (DiarizationConfig | Unset): Speaker diarization with a local end-to-end diarizer (default
+            nvidia/Nemotron-3-Diarization). Its presence enables diarization; an empty object uses the defaults. Speakers
+            are numbered SPEAKER_00, SPEAKER_01, ... in order of first appearance and are stable for the whole source.
+            Overlapping speech is reported. The diarizer separates at most 8 speakers; a recording with more gets merged
+            labels and speakers_saturated=true.
         emit_partials (bool | Unset): Emit partial hypotheses for the open segment. Default: True.
         dictionary (list[str] | Unset): Preferred spellings for names and terms; joined into the recognizer's preceding-
             context prompt.
@@ -52,6 +58,7 @@ class InferenceTranscriptionSessionRequest:
     audio_context: InferenceAudioContext | Unset = UNSET
     partial_interval_ms: int | Unset = UNSET
     max_segment_ms: int | Unset = UNSET
+    diarization: DiarizationConfig | Unset = UNSET
     emit_partials: bool | Unset = True
     dictionary: list[str] | Unset = UNSET
     transcript_prompt: str | Unset = UNSET
@@ -74,6 +81,10 @@ class InferenceTranscriptionSessionRequest:
         partial_interval_ms = self.partial_interval_ms
 
         max_segment_ms = self.max_segment_ms
+
+        diarization: dict[str, Any] | Unset = UNSET
+        if not isinstance(self.diarization, Unset):
+            diarization = self.diarization.to_dict()
 
         emit_partials = self.emit_partials
 
@@ -102,6 +113,8 @@ class InferenceTranscriptionSessionRequest:
             field_dict["partial_interval_ms"] = partial_interval_ms
         if max_segment_ms is not UNSET:
             field_dict["max_segment_ms"] = max_segment_ms
+        if diarization is not UNSET:
+            field_dict["diarization"] = diarization
         if emit_partials is not UNSET:
             field_dict["emit_partials"] = emit_partials
         if dictionary is not UNSET:
@@ -115,6 +128,7 @@ class InferenceTranscriptionSessionRequest:
 
     @classmethod
     def from_dict(cls: type[T], src_dict: Mapping[str, Any]) -> T:
+        from ..models.diarization_config import DiarizationConfig
         from ..models.inference_vad_config import InferenceVadConfig
 
         d = dict(src_dict)
@@ -140,6 +154,13 @@ class InferenceTranscriptionSessionRequest:
 
         max_segment_ms = d.pop("max_segment_ms", UNSET)
 
+        _diarization = d.pop("diarization", UNSET)
+        diarization: DiarizationConfig | Unset
+        if isinstance(_diarization, Unset):
+            diarization = UNSET
+        else:
+            diarization = DiarizationConfig.from_dict(_diarization)
+
         emit_partials = d.pop("emit_partials", UNSET)
 
         dictionary = cast(list[str], d.pop("dictionary", UNSET))
@@ -155,6 +176,7 @@ class InferenceTranscriptionSessionRequest:
             audio_context=audio_context,
             partial_interval_ms=partial_interval_ms,
             max_segment_ms=max_segment_ms,
+            diarization=diarization,
             emit_partials=emit_partials,
             dictionary=dictionary,
             transcript_prompt=transcript_prompt,

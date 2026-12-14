@@ -281,6 +281,8 @@ fn nativeImage(
         break :object object;
     };
     const image = native.nativeExecutableLink(b, object, artifact.name);
+    if (artifact.stack_size) |bytes|
+        image.link.addArgs(&.{ "-stack_size", b.fmt("0x{x}", .{bytes}) });
     native.addNativeExecutableLinks(b, image, object, artifact.root_module);
     images.put(artifact, image) catch @panic("OOM");
     return image;

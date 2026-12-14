@@ -855,8 +855,18 @@ fn decodeModelChunks(a: Allocator, response: inference_api.ChunkEmbeddingRespons
         if (!std.mem.eql(u8, item.descriptor.id, (inference_chunker.planning.Identity{ .plan = plan, .source = source }).cursor(ordinal, &cursor))) return error.InvalidChunkerResponse;
         const raw = item.descriptor.coordinates;
         var coordinates = inference_chunker.planning.Coordinates{ .kind = std.meta.stringToEnum(inference_chunker.planning.Kind, raw.kind) orelse return error.InvalidChunkerResponse };
-        inline for (.{ "start_byte", "end_byte", "page", "start_ns", "end_ns", "first_picture", "picture_count", "start_sample", "end_sample", "sample_rate", "start_tick", "end_tick", "timescale", "page_rotation", "speaker_index", "raster_width", "raster_height" }) |name| {
+        inline for (.{ "start_byte", "end_byte", "page", "start_ns", "end_ns", "first_picture", "picture_count", "start_sample", "end_sample", "sample_rate", "start_tick", "end_tick", "timescale", "page_rotation", "raster_width", "raster_height" }) |name| {
             if (@field(raw, name)) |number| @field(coordinates, name) = std.math.cast(@typeInfo(@TypeOf(@field(coordinates, name))).optional.child, number) orelse return error.InvalidChunkerResponse;
+        }
+        if (raw.speaker) |label| coordinates.speaker = inference_chunker.diarization.SpeakerId.parse(label) catch return error.InvalidChunkerResponse;
+        if (raw.speakers) |labels| {
+            var set: inference_chunker.diarization.SpeakerSet = .{};
+            for (labels) |label| {
+                const id = inference_chunker.diarization.SpeakerId.parse(label) catch return error.InvalidChunkerResponse;
+                if (id.index >= inference_chunker.diarization.max_speakers) return error.InvalidChunkerResponse;
+                set.add(@intCast(id.index));
+            }
+            coordinates.speakers = set;
         }
         var owned_pictures: ?[]u64 = null;
         defer if (owned_pictures) |pictures| a.free(pictures);

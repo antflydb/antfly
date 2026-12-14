@@ -1,13 +1,17 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from typing import Any, TypeVar
+from typing import TYPE_CHECKING, Any, TypeVar
 
 from attrs import define as _attrs_define
 from attrs import field as _attrs_field
 
 from ..models.stt_provider import STTProvider
 from ..types import UNSET, Unset
+
+if TYPE_CHECKING:
+    from ..models.transcriber_diarization_config import TranscriberDiarizationConfig
+
 
 T = TypeVar("T", bound="TranscriberEnrichmentConfig")
 
@@ -48,8 +52,8 @@ class TranscriberEnrichmentConfig:
                 provider supports it.
             timestamps (bool | Unset): Request timestamped transcript segments so chunks carry recording offsets. Providers
                 without segment timing return plain text. Default: True.
-            diarization (bool | Unset): Request speaker labels on transcript segments where the provider supports them.
-                Default: False.
+            diarization (TranscriberDiarizationConfig | Unset): Speaker diarization of a recording: SPEAKER_00, ... in order
+                of first appearance, at most 8, with overlapping speech reported. Present (even empty) enables it.
             max_download_bytes (int | Unset): Largest recording fetched from a URL, in bytes. Defaults to 128 MiB, which
                 covers a one hour voice memo or podcast.
             download_assets (bool | Unset): For Apple transcription, explicitly permit preparing and installing the selected
@@ -66,7 +70,7 @@ class TranscriberEnrichmentConfig:
     credentials_path: str | Unset = UNSET
     language_code: str | Unset = UNSET
     timestamps: bool | Unset = True
-    diarization: bool | Unset = False
+    diarization: TranscriberDiarizationConfig | Unset = UNSET
     max_download_bytes: int | Unset = UNSET
     download_assets: bool | Unset = False
     additional_properties: dict[str, Any] = _attrs_field(init=False, factory=dict)
@@ -92,7 +96,9 @@ class TranscriberEnrichmentConfig:
 
         timestamps = self.timestamps
 
-        diarization = self.diarization
+        diarization: dict[str, Any] | Unset = UNSET
+        if not isinstance(self.diarization, Unset):
+            diarization = self.diarization.to_dict()
 
         max_download_bytes = self.max_download_bytes
 
@@ -134,6 +140,8 @@ class TranscriberEnrichmentConfig:
 
     @classmethod
     def from_dict(cls: type[T], src_dict: Mapping[str, Any]) -> T:
+        from ..models.transcriber_diarization_config import TranscriberDiarizationConfig
+
         d = dict(src_dict)
         provider = STTProvider(d.pop("provider"))
 
@@ -155,7 +163,12 @@ class TranscriberEnrichmentConfig:
 
         timestamps = d.pop("timestamps", UNSET)
 
-        diarization = d.pop("diarization", UNSET)
+        _diarization = d.pop("diarization", UNSET)
+        diarization: TranscriberDiarizationConfig | Unset
+        if isinstance(_diarization, Unset):
+            diarization = UNSET
+        else:
+            diarization = TranscriberDiarizationConfig.from_dict(_diarization)
 
         max_download_bytes = d.pop("max_download_bytes", UNSET)
 

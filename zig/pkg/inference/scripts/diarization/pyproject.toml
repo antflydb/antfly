@@ -1,0 +1,30 @@
+[project]
+name = "antfly-diarization-harness"
+version = "0.1.0"
+description = "Speaker diarization qualification harness: DER/JER scoring, corpus prep, system runners, and post-processing tuning"
+requires-python = ">=3.11"
+dependencies = [
+    "numpy>=1.26",
+    "scipy>=1.11",
+    "requests>=2.31",
+]
+
+[project.optional-dependencies]
+transformers = [
+    "transformers>=5.27",
+    "torch>=2.2",
+    "soundfile>=0.12",
+    "librosa>=0.10",
+]
+multilingual = [
+    "textgrid>=1.6",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["."]
+python_files = ["test_*.py"]
+
+[dependency-groups]
+dev = [
+    "pytest>=9.2.0",
+]

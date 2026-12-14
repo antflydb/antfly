@@ -1213,6 +1213,7 @@ fn AdapterFor(comptime Group: type) type {
                     .metadata_epoch = index,
                     .table_topology_protocol_version = Catalog.table_topology_version,
                     .runtime_status_protocol_ready_version = runtime_status_protocol.current_record_version,
+                    .runtime_status_graph_relation_drops_supported = true,
                     .metrics = .{},
                 },
             };

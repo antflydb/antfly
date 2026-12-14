@@ -16,8 +16,8 @@
 const Direct = @import("antfly_tile").native_convolution.Direct;
 pub const cuda = .{ .direct2d = (Direct{ .rank = .two }).native(.{ .integer = "unsigned int", .index = "idx", .output = "dst" }) };
 pub const metal = .{
-    .direct2d = (Direct{ .rank = .two }).native(.{ .integer = "uint", .index = "gid", .output = "output", .prefix = "p.", .optional_bias = true, .guard_groups = true, .unsigned_bounds = true }),
-    .direct1d = (Direct{ .rank = .one }).native(.{ .integer = "uint", .index = "gid", .output = "output", .prefix = "p.", .optional_bias = true, .unsigned_bounds = true }),
+    .direct2d = (Direct{ .rank = .two }).native(.{ .integer = "uint", .index = "gid", .output = "output", .prefix = "p.", .optional_bias = true, .guard_groups = true, .unsigned_bounds = true, .dilated = true }),
+    .direct1d = (Direct{ .rank = .one }).native(.{ .integer = "uint", .index = "gid", .output = "output", .prefix = "p.", .optional_bias = true, .guard_groups = true, .unsigned_bounds = true, .dilated = true }),
 };
 
 const tile = @import("antfly_tile");

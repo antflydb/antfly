@@ -34,10 +34,10 @@ test "model aware media transcript assets retain UTF8 offsets source clocks and 
     defer arena.deinit();
     const base = Result{ .name = "speech", .kind = .transcribe, .required = true, .model = "whisper", .model_identity = "identity", .model_revision = "revision", .recipe_id = "recipe", .status = .complete };
     var first = base;
-    first.spans = &.{.{ .text = "世界", .start_ns = 10, .end_ns = 20, .speaker_index = 0 }};
+    first.spans = &.{.{ .text = "世界", .start_ns = 10, .end_ns = 20, .speaker = .{ .index = 0 } }};
     var second = base;
     second.sub_index = 1;
-    second.spans = &.{.{ .text = "hello", .start_ns = 30, .end_ns = 40, .speaker_index = 0 }};
+    second.spans = &.{.{ .text = "hello", .start_ns = 30, .end_ns = 40, .speaker = .{ .index = 0 } }};
     var optional = base;
     optional.required = false;
     optional.status = .failed;
@@ -103,6 +103,27 @@ fn stampTranscriptChunksImpl(a: std.mem.Allocator, chunks: []@import("../../../c
             chunk.start_time_ms = @as(f32, @floatFromInt(begin)) / std.time.ns_per_ms;
             chunk.end_time_ms = @as(f32, @floatFromInt(end)) / std.time.ns_per_ms;
             chunk.media_spans_json = try std.json.Stringify.valueAlloc(a, .{ .source_artifact_name = source_name, .media_chunk_artifact_name = asset.value.source_artifact_name, .start_ns = begin, .end_ns = end, .transcript_spans = spans.items }, .{ .emit_null_optional_fields = false });
+            // A gap containing text or an unlabelled phrase prevents
+            // attributing the entire chunk to a single speaker.
+            var heard: @import("speaker_times.zig").Times = .{};
+            var covered: usize = 0;
+            var complete = true;
+            if (!ordered) std.mem.sort(TranscriptSpan, spans.items, {}, struct {
+                fn before(_: void, left: TranscriptSpan, right: TranscriptSpan) bool {
+                    return left.char_start < right.char_start;
+                }
+            }.before);
+            const text = asset.value.text[first..last];
+            for (spans.items) |span| {
+                if (span.char_start > covered and std.mem.trim(u8, text[covered..span.char_start], " \r\n\t").len != 0) complete = false;
+                covered = @max(covered, span.char_end);
+                var bits: u8 = if (span.speakers) |set| set.bits else 0;
+                if (span.speaker) |id| bits |= @as(u8, 1) << @intCast(id.index);
+                if (bits == 0) complete = false;
+                heard.add(bits, @intCast(span.end_ns - span.start_ns));
+            }
+            if (std.mem.trim(u8, text[covered..], " \r\n\t").len != 0) complete = false;
+            try heard.stamp(a, chunk, complete);
         }
     }
 }
@@ -112,7 +133,7 @@ test "model aware media transcript rechunking preserves exact phrase clocks and 
     const a = std.testing.allocator;
     const chunks = try chunker.chunkText(a, "hello 世界", 7, 0);
     defer chunker.freeChunks(a, chunks);
-    try stampTranscriptChunks(a, chunks, "{\"text\":\"hello 世界\",\"source_artifact_name\":\"clips\",\"transcript_spans\":[{\"char_start\":0,\"char_end\":12,\"start_ns\":123,\"end_ns\":999,\"parent_ordinal\":4,\"sub_index\":1,\"speaker_index\":0}]}", "transcript");
+    try stampTranscriptChunks(a, chunks, "{\"text\":\"hello 世界\",\"source_artifact_name\":\"clips\",\"transcript_spans\":[{\"char_start\":0,\"char_end\":12,\"start_ns\":123,\"end_ns\":999,\"parent_ordinal\":4,\"sub_index\":1,\"speaker\":\"SPEAKER_00\"}]}", "transcript");
     try std.testing.expectEqual(@as(usize, 2), chunks.len);
     for (chunks) |chunk| {
         var media = try std.json.parseFromSlice(struct { start_ns: i64, end_ns: i64, transcript_spans: []const TranscriptSpan }, a, chunk.media_spans_json.?, .{ .ignore_unknown_fields = true });
@@ -207,8 +228,8 @@ test "model aware media transcript stamping preserves overlaps and unordered UTF
     const Chunk = @import("../../../chunking/chunk.zig").Chunk;
     for (0..4) |mode| {
         var spans = [_]TranscriptSpan{
-            .{ .char_start = 0, .char_end = 5, .start_ns = 10, .end_ns = 20, .parent_ordinal = 0, .sub_index = 0, .speaker_index = 1 },
-            .{ .char_start = 6, .char_end = 12, .start_ns = 30, .end_ns = 40, .parent_ordinal = 1, .sub_index = 1, .speaker_index = 0 },
+            .{ .char_start = 0, .char_end = 5, .start_ns = 10, .end_ns = 20, .parent_ordinal = 0, .sub_index = 0, .speaker = .{ .index = 1 } },
+            .{ .char_start = 6, .char_end = 12, .start_ns = 30, .end_ns = 40, .parent_ordinal = 1, .sub_index = 1, .speaker = .{ .index = 0 } },
         };
         if (mode & 1 != 0) std.mem.swap(TranscriptSpan, &spans[0], &spans[1]);
         const raw = try std.json.Stringify.valueAlloc(a, .{ .text = "hello 世界", .transcript_spans = spans }, .{});
@@ -232,7 +253,7 @@ test "model aware media transcript stamping preserves overlaps and unordered UTF
                 } else {
                     try std.testing.expectEqual(@as(u32, 0), span.char_start);
                     try std.testing.expectEqual(@as(u32, if (chunk.chunk_id == 0) 5 else 2), span.char_end);
-                    try std.testing.expectEqual(@as(?u32, 1), span.speaker_index);
+                    try std.testing.expectEqual(@as(u8, 1), span.speaker.?.index);
                 }
             }
         }
@@ -248,7 +269,7 @@ test "benchmark transcript span stamping full scan and ordered sweep" {
     @memset(text, 'a');
     const spans = try a.alloc(TranscriptSpan, n);
     defer a.free(spans);
-    for (spans, 0..) |*span, i| span.* = .{ .char_start = @intCast(i * 2), .char_end = @intCast(i * 2 + 1), .start_ns = @intCast(i * 100), .end_ns = @intCast(i * 100 + 50), .parent_ordinal = @intCast(i), .sub_index = 0, .speaker_index = null };
+    for (spans, 0..) |*span, i| span.* = .{ .char_start = @intCast(i * 2), .char_end = @intCast(i * 2 + 1), .start_ns = @intCast(i * 100), .end_ns = @intCast(i * 100 + 50), .parent_ordinal = @intCast(i), .sub_index = 0 };
     const raw = try std.json.Stringify.valueAlloc(a, .{ .text = text, .transcript_spans = spans }, .{});
     defer a.free(raw);
     var times: [2]i128 = undefined;
@@ -270,4 +291,15 @@ test "benchmark transcript span stamping full scan and ordered sweep" {
         if (mode == 0) previous = chunks else for (previous.?, chunks) |old, new| try std.testing.expectEqualStrings(old.media_spans_json.?, new.media_spans_json.?);
     }
     std.debug.print("transcript chunks={d} spans={d} full_scan_ns={d} sweep_ns={d} equal_outputs=true\n", .{ n, n, times[0], times[1] });
+}
+
+test "model aware media transcript gaps prevent exclusive speaker attribution" {
+    const a = std.testing.allocator;
+    var chunks = [_]@import("../../../chunking/chunk.zig").Chunk{.{ .chunk_id = 0, .start_offset = 0, .end_offset = 7 }};
+    defer chunks[0].deinit(a);
+    try stampTranscriptChunks(a, &chunks,
+        \\{"text":"one two","transcript_spans":[{"char_start":0,"char_end":3,"start_ns":0,"end_ns":100,"parent_ordinal":0,"sub_index":0,"speaker":"SPEAKER_02"}]}
+    , "transcript");
+    try std.testing.expectEqual(4, chunks[0].speakers);
+    try std.testing.expect(chunks[0].speaker_index == null);
 }

@@ -1839,13 +1839,18 @@ pub const DocStore = struct {
             if (self.columnar_owner) |owner| _ = owner.query_generation_revision.fetchAdd(1, .release);
             errdefer self.retained.poisoned = true;
             errdefer if (self.columnar_owner) |owner| owner.committed_replay_next_cached.store(0, .release);
+            @import("db/write_stall_trace.zig").sourcePhase("primary_retained_stage");
             try self.retained.stage(self.alloc, self.asTxn());
             {
                 self.retained.staging = true;
                 defer self.retained.staging = false;
+                @import("db/write_stall_trace.zig").sourcePhase("primary_inputs_stage");
                 try self.artifact_inputs.stage(self.asTxn(), self.retained.staged);
+                @import("db/write_stall_trace.zig").sourcePhase("primary_footprint_stage");
                 try self.artifact_footprint.stage(self.asTxn());
+                @import("db/write_stall_trace.zig").sourcePhase("primary_revisions_stage");
                 try self.document_revisions.stage(self.asTxn());
+                @import("db/write_stall_trace.zig").sourcePhase("primary_history_stage");
                 try self.history.stage(self.alloc, self.asTxn());
             }
             // NOT an `errdefer` deinit of these three here, matching
@@ -1861,12 +1866,15 @@ pub const DocStore = struct {
             // already exists, where that inert-vtable swap has already
             // happened and nothing else will ever call `abort()` again --
             // owns cleanup for a failure after staging.
+            @import("db/write_stall_trace.zig").sourcePhase("primary_certificate_begin");
             const bump_columnar_revision = if (self.columnar_mutation != null or self.columns_invalidated) self.columnar_owner else null;
             const source_owner = self.columnar_owner;
             const payload_session = self.payload_session;
             if (source_owner) |owner| owner.source_certificates.begin(&self.document_revisions.documents);
             errdefer self.releaseSourceCertificateOnce(source_owner);
+            @import("db/write_stall_trace.zig").sourcePhase("primary_reference_epoch");
             if (payload_session) |session| try session.stageReferenceEpoch(self);
+            @import("db/write_stall_trace.zig").sourcePhase("source_session_prepare");
             if (payload_session) |session| try session.prepareCommitWithAdmission(deferred_source);
             if (payload_session) |session| session.primary_commit_attempted = true;
             @import("db/write_stall_trace.zig").sourcePhase("primary_backend_submit");
@@ -3520,9 +3528,11 @@ pub const DocStore = struct {
         // The retirement mask reads candidate markers from this same writer
         // transaction. It remains authoritative during directory migration,
         // so bulk ingestion never needs a foreground whole-store backfill.
+        @import("db/write_stall_trace.zig").sourcePhase("primary_batch_open");
         var batch = try self.beginWriteBatchWithOptions(options);
         errdefer batch.abort();
         batch.history.history_commit_time_ns = history_commit_time_ns;
+        @import("db/write_stall_trace.zig").sourcePhase("primary_batch_stage");
         if (participant) |observer| try batch.setCommitParticipant(observer);
         var txn = batch.asTxn();
         const graph_bulk = bulk_candidate and !try graphBulkIncomingNeedsDelete(self.alloc, txn, writes);
@@ -3553,6 +3563,7 @@ pub const DocStore = struct {
                 try txn.put(kv.key, kv.value);
             }
         }
+        @import("db/write_stall_trace.zig").sourcePhase("primary_replay_stage");
         if (replay) |entry| {
             try batch.setReplayOpaque(entry.sequence, entry.payload);
         }

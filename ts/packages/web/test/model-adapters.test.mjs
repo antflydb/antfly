@@ -315,6 +315,9 @@ test("Whisper reports unsupported geometry during inspection and verifies receip
 test("unloading Whisper cancels transcription awaiting browser audio decoding", async () => {
   const { InferenceWeb } = await import("../dist/runtime-assets/inference-web.js");
   const runtime = new InferenceWeb();
+  // A loaded Whisper bundle, without decoding real weights.
+  runtime._transcriptionArchitecture = "whisper";
+  runtime._whisperLoaded = true;
   let finish;
   runtime._decodeAudioSource = () =>
     new Promise((resolve) => {

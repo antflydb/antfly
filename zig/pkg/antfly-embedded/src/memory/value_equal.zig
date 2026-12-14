@@ -13,9 +13,26 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+const std = @import("std");
+
 /// Value equality for immutable memory contracts, including nested owned slices.
 /// No serialization, allocation, or pointer-identity assumptions.
 pub fn equal(comptime T: type, left: T, right: T) bool {
+    if (T == std.json.Value) {
+        if (std.meta.activeTag(left) != std.meta.activeTag(right)) return false;
+        switch (left) {
+            .object => |obj| {
+                if (obj.count() != right.object.count()) return false;
+                for (obj.keys(), obj.values()) |name, v| {
+                    if (!equal(T, v, right.object.get(name) orelse return false)) return false;
+                }
+                return true;
+            },
+            .array => return equal([]const T, left.array.items, right.array.items),
+            .null => return true,
+            inline else => |v, tag| return equal(@TypeOf(v), v, @field(right, @tagName(tag))),
+        }
+    }
     return switch (@typeInfo(T)) {
         .pointer => |pointer| if (pointer.size == .slice) blk: {
             if (left.len != right.len) break :blk false;

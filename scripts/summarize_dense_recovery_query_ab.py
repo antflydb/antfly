@@ -76,6 +76,7 @@ def summarize(root):
                     "hbc_admission_wait_ns",
                     "hbc_rerank_artifact_read_ns",
                     "hbc_scan_admission_wait_ns",
+                    "hbc_scan_bandwidth_queue_ns",
                     "hbc_rerank_admission_wait_ns",
                     "hbc_leaf_score_ns",
                     "hbc_child_expand_ns",

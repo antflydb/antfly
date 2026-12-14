@@ -48,15 +48,16 @@ Use '-' for stdin; '--' ends option parsing.
       --engine ENGINE       default, pcre2, auto
   -z, --search-zip           Native streaming compressed-file search
       --dictionary PATH     Brotli/LZ4/Zstandard external dictionary
-      --source-endpoint URL Discover sources from an ordinary Antfly catalog table
-      --source-table TABLE  Catalog table (default: antfly_sources)
+      --url URL Discover sources from an ordinary Antfly catalog table
+      --catalog-table TABLE  Catalog table (default: antfly_sources)
       --artifact NAME       Select a source text/artifact stream (repeatable)
       --all-artifacts       Search every configured text/artifact stream
       --source-principal ID Additional local reader identity (repeatable)
-      --source-catalog FILE Portable source profile (no Cloud dependency)
-      --source-list        List catalog source IDs, aliases and status (also --json)
+      --catalog FILE Portable source profile
+      sources                 List connected sources (also --json)
+      doctor                  Check the connection and source readiness
       --source NAME        Select by alias/ID (repeatable); use --source all for every source
-      --cloud-cli PATH     Cloud CLI executable (default antfly-cloud)
+      --profile NAME          Select an Antfly connection profile
       --table-config PATH  Versioned Antfly table connection JSON
       --table NAME         Select a configured table (repeatable)
       --table-filter JSON  Server-side structured filter
@@ -117,7 +118,7 @@ Use '-' for stdin; '--' ends option parsing.
 Exit: 0 matches, 1 no matches, 2 errors/incomplete search.
 ask QUERY uses jevgrep-style option meanings: -n result files, -T file
 threshold, -t region threshold, -f policy, -b broad, -q suppress progress.
-auth, doctor, skill, files, and cache clear provide setup and inspection.
+auth, decision-doctor, skill, files, and cache clear provide setup and inspection.
 Line and region probabilities have distinct scopes in semantic output.
 
 .fi
@@ -177,10 +178,13 @@ See grepaf --help and the package README for semantics.
 .B --case-sensitive
 See grepaf --help and the package README for semantics.
 .TP
-.B --chunk-lines
+.B --catalog
 See grepaf --help and the package README for semantics.
 .TP
-.B --cloud-cli
+.B --catalog-table
+See grepaf --help and the package README for semantics.
+.TP
+.B --chunk-lines
 See grepaf --help and the package README for semantics.
 .TP
 .B --color
@@ -582,6 +586,9 @@ See grepaf --help and the package README for semantics.
 .B --pretty
 See grepaf --help and the package README for semantics.
 .TP
+.B --profile
+See grepaf --help and the package README for semantics.
+.TP
 .B --provider
 See grepaf --help and the package README for semantics.
 .TP
@@ -630,19 +637,7 @@ See grepaf --help and the package README for semantics.
 .B --source
 See grepaf --help and the package README for semantics.
 .TP
-.B --source-catalog
-See grepaf --help and the package README for semantics.
-.TP
-.B --source-endpoint
-See grepaf --help and the package README for semantics.
-.TP
-.B --source-list
-See grepaf --help and the package README for semantics.
-.TP
 .B --source-principal
-See grepaf --help and the package README for semantics.
-.TP
-.B --source-table
 See grepaf --help and the package README for semantics.
 .TP
 .B --stats
@@ -706,6 +701,9 @@ See grepaf --help and the package README for semantics.
 See grepaf --help and the package README for semantics.
 .TP
 .B --unrestricted
+See grepaf --help and the package README for semantics.
+.TP
+.B --url
 See grepaf --help and the package README for semantics.
 .TP
 .B --version

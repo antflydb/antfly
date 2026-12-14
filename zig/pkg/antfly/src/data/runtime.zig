@@ -7165,6 +7165,20 @@ pub const DataServer = struct {
                 _ = owner_source.withSchemaEntryStore(if (self.data_raft_apply) |apply_sm| apply_sm.topology_apply_store else null);
                 try owner_source.startApplyControl(control_lease.io());
                 self.owner_apply_control_lease = control_lease;
+            } else if (owner_source.online_source_authority == .native) {
+                // Standalone has no Raft apply loop. Give its two cold-open
+                // slots a server-owned executor so the initiating document
+                // request can use the same primary window as later arrivals.
+                const runtime = try self.ensureBackendRuntime();
+                const capacity = antfly.public_api.ProvisionedKernelOwnerSource.point_open_capacity;
+                if (runtime.acquireWorkers(.{ .capacity = capacity })) |lease| {
+                    self.owner_apply_control_lease = lease;
+                    owner_source.configureStandalonePointOpens(lease.io());
+                } else |err| switch (err) {
+                    // Preserve compatibility with deliberately tiny runtimes.
+                    error.WorkerCapacityExceeded => if (runtime.io()) |io| owner_source.configureStandalonePointOpens(io),
+                    else => return err,
+                }
             }
         }
         _ = self.read_source.withLocalReadSource(owner_source.readSource());
@@ -28632,6 +28646,11 @@ pub const DataServer = struct {
         // Metadata rechecks that barrier before proposing its first V19 report;
         // requiring prior activation here would prevent that first report.
         metadata_runtime_status_protocol.projectSourceAuthority(runtime_statuses, snapshot.status.runtime_status_protocol_ready_version);
+        metadata_runtime_status_protocol.projectGraphRelationDrops(
+            runtime_statuses,
+            snapshot.status.runtime_status_graph_relation_drops_supported,
+            snapshot.status.runtime_status_protocol_ready_version,
+        );
         overlayLiveRuntimeGroupFacts(group_statuses, runtime_statuses);
         try self.annotateLocalPlacementStatus(
             group_statuses,
@@ -29343,7 +29362,9 @@ pub const DataServer = struct {
     }
 
     fn publishQuePaxaSplitDestination(self: *DataServer, a: std.mem.Allocator, replica: *@import("quepaxa_shards.zig").Host.Replica, owner: @import("../metadata/initial_placement.zig").SplitOwner, table: antfly.metadata.table_manager.TableRecord) !void {
-        replica.mount.publishSplitDestination(a, owner, table) catch |err| switch (err) {
+        // Control-only builds compile the mount down to a single unavailable
+        // error. Keep the linked-storage retry cases valid in both builds.
+        replica.mount.publishSplitDestination(a, owner, table) catch |err| switch (@as(anyerror, err)) {
             error.SplitBootstrapIncomplete, error.StorageKernelOwnerRegistryContended, error.StorageKernelColdSlotBusy, error.RaftApplyWriterUnavailable, error.StorageOwnerAdmissionPending => return,
             else => return err,
         };
@@ -41118,6 +41139,7 @@ fn runtimeIndexStatusReportFromLocalIndex(
         .term_count = index.term_count,
         .edge_count = index.edge_count,
         .graph_counts_pending = index.graph_counts_pending,
+        .graph_relation_drops = index.graph_relation_drops,
         .node_count = index.node_count,
         .root_node = index.root_node,
         .publication_target_count = index.publication_target_count,

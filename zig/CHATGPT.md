@@ -10,7 +10,7 @@ Colony deployment configuration and hosted identity integration remain follow-up
 ## Decision
 
 Start with a personal ChatGPT inference connection in locally hosted Antfly,
-configured through Antfarm or the CLI. A user connects an eligible ChatGPT plan and selects
+connected with the CLI and shown in Antfarm. A user connects an eligible ChatGPT plan and selects
 it as the generator for interactive chat and retrieval answers. Antfarm supplies
 the interface; the Antfly runtime owns OAuth, credentials, model discovery, and
 Responses API execution.
@@ -193,10 +193,10 @@ Paths below are relative to the repository root.
 
 | Existing code | Planned change |
 | --- | --- |
-| `ts/apps/antfarm/src/pages/ConnectionsPage.tsx` | Personal ChatGPT connection controls and account selection |
+| `ts/apps/antfarm/src/pages/connections/` | Personal ChatGPT connection controls and account selection |
 | `ts/apps/antfarm/src/components/generator-preference-provider.tsx` | Persist model and opaque connection selection |
-| `ts/apps/antfarm/src/pages/ChatPlaygroundPage.tsx` | Select the connection and display usage/error state |
-| `ts/apps/antfarm/src/pages/RagPlaygroundPage.tsx` | Carry the same selection through retrieval and answer generation |
+| `ts/apps/antfarm/src/pages/ask/AskPage.tsx` | Select the connection and display usage/error state |
+| `ts/apps/antfarm/src/pages/ask/AnswerPipelinePage.tsx` | Carry the same selection through retrieval and answer generation |
 | `zig/pkg/antfly/src/api/connections.zig` | Reuse connection presentation while adding personal ownership |
 | `zig/lib/generating/src/mod.zig` | Add a ChatGPT generator mode and connection reference |
 | `zig/pkg/antfly/src/generating/mod.zig` | Resolve authorized credentials and instantiate the adapter |
@@ -531,8 +531,8 @@ or cancellation preserves the saved grant rather than treating it as revoked.
 
 Authorization, reconnect and disconnect are CLI-only in this PR. Antfarm
 Connections shows safe account summaries and CLI instructions, with no sign-in
-popup, authorization polling or account mutation actions. Chat and RAG selectors
-can use eligible CLI-connected accounts and catalog model slugs. Reload Antfarm
+popup, authorization polling or account mutation actions. The generator selectors
+of Ask and the answer pipeline can use eligible CLI-connected accounts and catalog model slugs. Reload Antfarm
 after CLI login, reconnect or logout to refresh account and model discovery.
 Browser state contains safe summaries, models and opaque references. Switching
 the application user or API endpoint aborts previous reads and clears

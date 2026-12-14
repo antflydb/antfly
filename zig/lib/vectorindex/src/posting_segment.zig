@@ -662,12 +662,18 @@ pub fn admissionChecksum(data: []const u8) !u32 {
 /// Resolve immutable metadata newest first. Already resolved positions belong
 /// to a newer generation. A deletion resolves its position to null.
 pub fn resolveMetadataDeltas(deltas: []VerifiedReader, ids: []const u64, values: []?[]const u8, resolved: []bool) !void {
+    return resolveMetadataDeltasFiltered(deltas, ids, values, resolved, &.{}, null);
+}
+
+pub fn resolveMetadataDeltasFiltered(deltas: []VerifiedReader, ids: []const u64, values: []?[]const u8, resolved: []bool, hashes: []const u64, filter: anytype) !void {
+    if (@TypeOf(filter) != @TypeOf(null)) std.debug.assert(ids.len == hashes.len);
     std.debug.assert(ids.len == values.len and ids.len == resolved.len);
     var remaining = deltas.len;
     while (remaining > 0) {
         remaining -= 1;
         for (ids, 0..) |id, i| {
             if (resolved[i]) continue;
+            if (@TypeOf(filter) != @TypeOf(null) and !filter.mayContain(remaining, hashes[i])) continue;
             if (try deltas[remaining].getValue(id, .vector_metadata)) |value| {
                 values[i] = value;
             } else if (try deltas[remaining].getValue(id, .vector_metadata_tombstone)) |_| {
@@ -1256,12 +1262,26 @@ test "immutable metadata overlays preserve deletion, resurrection and newer pinn
     defer readers[0].deinit();
     readers[1] = try VerifiedReader.init(alloc, newer);
     defer readers[1].deinit();
-    const ids = [_]u64{ 1, 2, 2, 3, 4 };
-    var values = [_]?[]const u8{ null, null, "wal", null, null };
-    var resolved = [_]bool{ false, false, true, false, true };
+    const ids = [_]u64{ 1, 2, 2, 3, 4, 5 };
+    var values = [_]?[]const u8{ null, null, "wal", null, null, null };
+    var resolved = [_]bool{ false, false, true, false, true, false };
+    const original_values = values;
+    const original_resolved = resolved;
     try resolveMetadataDeltas(&readers, &ids, &values, &resolved);
-    try std.testing.expectEqualSlices(bool, &.{ true, true, true, false, true }, &resolved);
+    try std.testing.expectEqualSlices(bool, &.{ true, true, true, false, true, false }, &resolved);
     try std.testing.expect(values[0] == null and values[3] == null and values[4] == null);
     try std.testing.expectEqualStrings("new", values[1].?);
     try std.testing.expectEqualStrings("wal", values[2].?);
+    const Filter = struct {
+        pub fn mayContain(_: @This(), _: usize, id: u64) bool {
+            return id != 5; // Also reports a possible hit for missing ID 3.
+        }
+    };
+    var filtered_values = original_values;
+    var filtered_resolved = original_resolved;
+    try resolveMetadataDeltasFiltered(&readers, &ids, &filtered_values, &filtered_resolved, &ids, Filter{});
+    try std.testing.expectEqualSlices(bool, &resolved, &filtered_resolved);
+    for (values, filtered_values) |expected, actual| {
+        if (expected) |value| try std.testing.expectEqualStrings(value, actual.?) else try std.testing.expect(actual == null);
+    }
 }

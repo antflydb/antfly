@@ -19,23 +19,49 @@ function SidebarSwitcher({ children }: { children: React.ReactNode }) {
 function SidebarSwitcherTrigger({
   icon,
   label,
+  size = "lg",
+  iconBox = size === "lg" ? "fixed" : "content",
   className,
 }: {
   icon?: React.ReactNode;
   label: string;
+  /**
+   * The height of the trigger. "lg" is the tall row at the top of a sidebar.
+   * "default" is the height of a sidebar item, for a switcher that sits among
+   * items.
+   */
+  size?: "default" | "lg";
+  /**
+   * How much room the icon is given. "fixed" is a square the width of a
+   * sidebar icon, so the label lines up with a collapsed rail. "content" is
+   * the icon's own size, so a small mark such as a status dot sits beside the
+   * label as an item's icon would. Defaults to "fixed" for "lg" and "content"
+   * for "default".
+   */
+  iconBox?: "fixed" | "content";
   className?: string;
 }) {
   return (
     <DropdownMenuTrigger asChild>
       <SidebarMenuButton
-        size="lg"
+        size={size}
         data-slot="sidebar-switcher-trigger"
         className={cn(
           "data-[state=open]:bg-sidebar-accent data-[state=open]:text-sidebar-accent-foreground",
           className
         )}
       >
-        {icon && <div className="flex items-center justify-center min-w-8 h-8">{icon}</div>}
+        {icon && (
+          <div
+            data-slot="sidebar-switcher-icon"
+            className={cn(
+              "flex items-center justify-center",
+              iconBox === "fixed" ? "min-w-8 h-8" : "shrink-0"
+            )}
+          >
+            {icon}
+          </div>
+        )}
         <div className="flex flex-1 items-center text-left text-sm leading-tight">
           <span className="truncate font-semibold">{label}</span>
         </div>
