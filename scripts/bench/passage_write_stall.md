@@ -6485,6 +6485,47 @@ to `clustered_recall` for exact balanced versus tuned reuse, and
 `efforts=(0.55, 0.55)` for equal-effort comparison. The scorer rejects
 a marked diagnostic when asked to score shipping defaults.
 
+### Adaptive exact routing for repetitive leaves
+
+For eligible four-bit append splits, count repeated extended codes
+within the same scoring origin. If at least one sixth of the rows
+repeat an earlier code, load the original vectors for K-means routing
+and retain the validated scoring columns for the children. Each
+document contributes its own original vector. Equal codes trigger a
+fallback and never establish float32 identity. Classification also
+falls back to exact routing above 8,192 rows or on scratch allocation
+failure. The existing `ANTFLY_HBC_SPLIT_REUSE=0` control still forces
+the complete exact split.
+
+The one-sixth rule is a heuristic. The old 25% diagnostic missed
+one split per order on the original seven-copy workload. In the
+exact-matching representative runs the least repetitive leaves had
+20.2%, 23.8% and 21.8% repeated codes. The threshold was chosen
+after examining this failure. Validate it on other distributions.
+
+Use the seven-copy procedure above with three fresh builds per
+order. Compare exact splits, the default and the test-only negative
+control `ANTFLY_BENCH_SPLIT_DIAGNOSTIC=unguarded_route`. Pass
+`diagnostic="unguarded_route"` only for that control. Use
+`guarded_routing(log)` to count fallbacks and requested prefix rows.
+
+| Local Debug fixture | Unguarded hits at 10 / 100 | Adaptive | Exact | Exact routes / eligible splits |
+| --- | ---: | ---: | ---: | ---: |
+| Original seven-copy, both branches | 146 / 1,423 | 161 / 1,560 | 161 / 1,560 | 99 / 99 |
+| Public seven-copy, main | 157 / 1,543 | 164 / 1,483 | 164 / 1,483 | 100 / 100 |
+| Every eighth row copied, main | 139 / 1,382 | 139 / 1,382 | — | 0 / 96 |
+
+The first two fixtures matched exact hit counts on every query and
+order. Each row covers eight queries in three orders with 240 and
+2,400 possible hits. Each build verified scope, projections and
+its own ordering on reopen. The original fixture recovered 6.25 pp
+at 10 and 5.71 pp at 100. The public fixture lost the unguarded
+improvement at 100. The fallback requested all 15,821 prefix vectors
+on the original fixture and all 16,049 on the public fixture. The
+lower-duplication fixture requested none of 15,455 prefix vectors.
+These are logical requests. Prior measured replay savings cannot
+be attributed to this revision until its device traffic is measured.
+
 ### Admission limits on the four-bit cold wave
 
 On the matched 4-vCPU, 8-GiB VM use the same frozen eight arrivals
