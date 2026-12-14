@@ -60,6 +60,11 @@ pub fn Client(comptime Log: type) type {
                     413 => return error.HandoffHistoryEntryExceedsRange,
                     else => {},
                 };
+                if (message == .compacted_history_range) switch (response.status) {
+                    400, 403, 404 => return error.HandoffCompactedHistoryRangeUnsupported,
+                    413 => return error.HandoffHistoryEntryExceedsRange,
+                    else => {},
+                };
                 if (message == .history_range) switch (response.status) {
                     400, 403, 404 => return error.HandoffHistoryRangeUnsupported,
                     413 => return error.HandoffHistoryEntryExceedsRange,
@@ -279,11 +284,19 @@ pub fn Client(comptime Log: type) type {
         };
 
         pub fn voterHistoryRange(self: *const Self, a: std.mem.Allocator, first: u64, upper: u64) !VoterHistoryPage {
+            return self.readCompactedHistoryRange(a, first, upper, .voter_history_range, error.VoterHistoryRangeUnsupported);
+        }
+
+        pub fn compactedHistoryRange(self: *const Self, a: std.mem.Allocator, first: u64, upper: u64) !VoterHistoryPage {
+            return self.readCompactedHistoryRange(a, first, upper, .compacted_history_range, error.HandoffCompactedHistoryRangeUnsupported);
+        }
+
+        fn readCompactedHistoryRange(self: *const Self, a: std.mem.Allocator, first: u64, upper: u64, comptime kind: std.meta.Tag(Wire.Message), comptime unsupported: anyerror) !VoterHistoryPage {
             if (first == 0 or first > upper) return error.InvalidHistoryRange;
             const limit: u8 = @intCast(@min(upper - first + 1, Wire.max_range_entries));
             const max_bytes: u32 = @intCast(@min(self.max_bytes, std.math.maxInt(u32)));
-            if (max_bytes < Wire.range_frame_overhead + 57) return error.VoterHistoryRangeUnsupported;
-            var reply = try self.call(a, first, .{ .voter_history_range = .{ .limit = limit, .max_bytes = max_bytes } });
+            if (max_bytes < Wire.range_frame_overhead + 57) return unsupported;
+            var reply = try self.call(a, first, @unionInit(Wire.Message, @tagName(kind), Wire.RangeRequest{ .limit = limit, .max_bytes = max_bytes }));
             errdefer reply.response.deinit(a);
             const entries = reply.message.voter_history_entries;
             var check = entries;

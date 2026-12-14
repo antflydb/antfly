@@ -165,7 +165,7 @@ pub fn Protocol(comptime voters: usize) type {
             /// Decision digest for the immediately preceding slot in this epoch.
             predecessor: ?u256 = null,
         };
-        const Kind = enum(u8) { record = 1, vote, learn, fetch, content, lookup, learned, ack, missing, undecided, read_probe, read_bound, candidate, prefix_needed, handoff_info, history_bound, history_lookup, history_entry, decoder_probe, decoder_version, successor_plan_probe, lookup_range, learned_range, candidate_range, handoff_snapshot, handoff_image, handoff_snapshot_unavailable, handoff_snapshot_chunk, handoff_snapshot_piece, history_range, history_entries, compacted_history_lookup, compacted_history_entry, voter_history_lookup, voter_snapshot_info, voter_snapshot_chunk, voter_snapshot_required, maintenance_probe, voter_history_range, voter_history_entries };
+        const Kind = enum(u8) { record = 1, vote, learn, fetch, content, lookup, learned, ack, missing, undecided, read_probe, read_bound, candidate, prefix_needed, handoff_info, history_bound, history_lookup, history_entry, decoder_probe, decoder_version, successor_plan_probe, lookup_range, learned_range, candidate_range, handoff_snapshot, handoff_image, handoff_snapshot_unavailable, handoff_snapshot_chunk, handoff_snapshot_piece, history_range, history_entries, compacted_history_lookup, compacted_history_entry, voter_history_lookup, voter_snapshot_info, voter_snapshot_chunk, voter_snapshot_required, maintenance_probe, voter_history_range, voter_history_entries, compacted_history_range };
         /// Handoff info is independent of the requested slot. This request
         /// index opts into a reply that can report the compaction boundary.
         pub const handoff_compaction_probe_index = 2;
@@ -294,10 +294,11 @@ pub fn Protocol(comptime voters: usize) type {
             maintenance_probe: [32]u8,
             voter_history_range: RangeRequest,
             voter_history_entries: VoterHistoryRange,
+            compacted_history_range: RangeRequest,
 
             pub fn isRequest(self: Message) bool {
                 return switch (self) {
-                    .record, .learn, .fetch, .lookup, .read_probe, .candidate, .handoff_info, .history_lookup, .decoder_probe, .successor_plan_probe, .lookup_range, .candidate_range, .handoff_snapshot, .handoff_snapshot_chunk, .history_range, .compacted_history_lookup, .voter_history_lookup, .voter_snapshot_info, .voter_snapshot_chunk, .maintenance_probe, .voter_history_range => true,
+                    .record, .learn, .fetch, .lookup, .read_probe, .candidate, .handoff_info, .history_lookup, .decoder_probe, .successor_plan_probe, .lookup_range, .candidate_range, .handoff_snapshot, .handoff_snapshot_chunk, .history_range, .compacted_history_lookup, .voter_history_lookup, .voter_snapshot_info, .voter_snapshot_chunk, .maintenance_probe, .voter_history_range, .compacted_history_range => true,
                     else => false,
                 };
             }
@@ -335,7 +336,7 @@ pub fn Protocol(comptime voters: usize) type {
                 .handoff_image => |bytes| bytes.len,
                 .handoff_snapshot_chunk, .voter_snapshot_chunk => |chunk| if (chunk.image_id == null) 20 else 52,
                 .handoff_snapshot_piece => |piece| try std.math.add(usize, 48, piece.bytes.len),
-                .lookup_range, .candidate_range, .history_range, .voter_history_range => 5,
+                .lookup_range, .candidate_range, .history_range, .voter_history_range, .compacted_history_range => 5,
                 .learned_range => |range| try std.math.add(usize, 1, range.bytes.len),
                 .voter_history_entries => |range| try std.math.add(usize, 1, range.bytes.len),
                 .history_entries => |range| try std.math.add(usize, 1, range.bytes.len),
@@ -404,7 +405,7 @@ pub fn Protocol(comptime voters: usize) type {
                     if (bytes.len == 0) return error.InvalidFrame;
                     try w.writeAll(bytes);
                 },
-                .lookup_range, .candidate_range, .history_range, .voter_history_range => |range| {
+                .lookup_range, .candidate_range, .history_range, .voter_history_range, .compacted_history_range => |range| {
                     try range.validate();
                     try w.writeByte(range.limit);
                     try w.writeInt(u32, range.max_bytes, .little);
@@ -484,7 +485,7 @@ pub fn Protocol(comptime voters: usize) type {
             if (bytes.len < 13) return null;
             const kind = std.enums.fromInt(Kind, bytes[4]) orelse return null;
             return switch (kind) {
-                .handoff_info, .history_lookup, .handoff_snapshot, .handoff_snapshot_chunk, .history_range, .compacted_history_lookup => std.mem.readInt(u64, bytes[5..13], .little),
+                .handoff_info, .history_lookup, .handoff_snapshot, .handoff_snapshot_chunk, .history_range, .compacted_history_lookup, .compacted_history_range => std.mem.readInt(u64, bytes[5..13], .little),
                 else => null,
             };
         }
@@ -523,7 +524,7 @@ pub fn Protocol(comptime voters: usize) type {
                 .fetch => .{ .fetch = try r.int(u256) },
                 .content => .{ .content = try r.readContent() },
                 .lookup => .lookup,
-                .lookup_range, .candidate_range, .history_range, .voter_history_range => blk: {
+                .lookup_range, .candidate_range, .history_range, .voter_history_range, .compacted_history_range => blk: {
                     const range: RangeRequest = .{ .limit = try r.int(u8), .max_bytes = try r.int(u32) };
                     try range.validate();
                     break :blk switch (kind) {
@@ -531,6 +532,7 @@ pub fn Protocol(comptime voters: usize) type {
                         .candidate_range => .{ .candidate_range = range },
                         .history_range => .{ .history_range = range },
                         .voter_history_range => .{ .voter_history_range = range },
+                        .compacted_history_range => .{ .compacted_history_range = range },
                         else => unreachable,
                     };
                 },
@@ -653,7 +655,7 @@ pub fn Protocol(comptime voters: usize) type {
                     (response.message == .history_bound and response.message.history_bound.index != 0),
                 .history_lookup => response.message == .history_entry,
                 .compacted_history_lookup, .voter_history_lookup => response.message == .history_entry or response.message == .compacted_history_entry,
-                .voter_history_range => |range| response.message == .voter_history_entries and
+                .voter_history_range, .compacted_history_range => |range| response.message == .voter_history_entries and
                     response.message.voter_history_entries.count <= range.limit and
                     response.message.voter_history_entries.bytes.len <= range.max_bytes -| range_frame_overhead,
                 .history_range => |range| response.message == .history_entries and
@@ -932,6 +934,19 @@ test "authenticated voter history pages preserve compacted fingerprints and comm
     try std.testing.expectEqualDeep(compacted, (try entries.next()).?);
     try std.testing.expectEqualDeep(command, (try entries.next()).?);
     try std.testing.expect((try entries.next()) == null);
+
+    var handoff = request;
+    handoff.message = .{ .compacted_history_range = request.message.voter_history_range };
+    const handoff_key: [32]u8 = @splat(35);
+    const handoff_request = try W.encode(a, &handoff_key, budget, handoff);
+    defer a.free(handoff_request);
+    try std.testing.expectEqual(handoff.from, W.transferReceiver(handoff_request).?);
+    try std.testing.expectEqualDeep(handoff, try W.decode(&handoff_key, budget, handoff_request));
+    try std.testing.expectError(error.UnauthenticatedPeer, W.decode(&key, budget, handoff_request));
+    const handoff_mac = try W.tag(handoff_request);
+    try std.testing.expectError(error.MismatchedResponse, W.verifyResponse(handoff, handoff_mac, decoded));
+    response.correlation = handoff_mac;
+    try W.verifyResponse(handoff, handoff_mac, response);
 
     request.message.voter_history_range.max_bytes -= 1;
     try std.testing.expectError(error.UnexpectedPeerMessage, W.verifyResponse(request, request_mac, decoded));

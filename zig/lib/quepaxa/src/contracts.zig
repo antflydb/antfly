@@ -1191,6 +1191,26 @@ test "snapshot-compacted history authenticates receipts and retains replay after
     const Link = struct {
         log: *Log,
         fail: bool = true,
+        singles: usize = 0,
+        pages: usize = 0,
+
+        const Page = struct {
+            entries: struct { count: u8 } = .{ .count = 0 },
+            batch: [2]Log.CompactedHistoryEntry = undefined,
+            cursor: usize = 0,
+
+            pub fn next(self: *Page, group: u64, index: u64) !Log.CompactedHistoryEntry {
+                const entry = self.batch[self.cursor];
+                self.cursor += 1;
+                try std.testing.expectEqual(group, entry.slot.group);
+                try std.testing.expectEqual(index, entry.slot.index);
+                return entry;
+            }
+
+            pub fn deinit(self: *Page, alloc: std.mem.Allocator) void {
+                for (self.batch[0..self.entries.count]) |entry| entry.deinit(alloc);
+            }
+        };
 
         pub fn handoffInfo(self: *@This(), alloc: std.mem.Allocator) !Log.History {
             return self.log.handoffInfo(alloc);
@@ -1201,8 +1221,23 @@ test "snapshot-compacted history authenticates receipts and retains replay after
         }
 
         pub fn compactedHistoryEntry(self: *@This(), alloc: std.mem.Allocator, index: u64) !Log.CompactedHistoryEntry {
-            if (self.fail and index == 3) return error.Disconnected;
+            self.singles += 1;
             return self.log.compactedHistoryEntry(alloc, index);
+        }
+
+        pub fn compactedHistoryRange(self: *@This(), alloc: std.mem.Allocator, start: u64, upper: u64) !Page {
+            if (start == 3) return error.HandoffHistoryEntryExceedsRange;
+            if (start == 4 and self.fail) return error.Disconnected;
+            if (start == 6) return error.HandoffCompactedHistoryRangeUnsupported;
+            var page: Page = .{};
+            errdefer page.deinit(alloc);
+            while (page.entries.count < page.batch.len and start + page.entries.count <= upper) {
+                const i = page.entries.count;
+                page.batch[i] = try self.log.compactedHistoryEntry(alloc, start + i);
+                page.entries.count += 1;
+            }
+            self.pages += 1;
+            return page;
         }
     };
     var link: Link = .{ .log = &fingerprint_archive };
@@ -1215,10 +1250,14 @@ test "snapshot-compacted history authenticates receipts and retains replay after
     config3.parent = sealed;
     try std.testing.expectError(error.Disconnected, Log.installCompactedSuccessor(a, &successor_wal, &link, config3, plan, richer));
     try std.testing.expectError(error.IncompleteHandoff, Log.recoverCompactedSuccessor(a, &successor_wal, config3, plan, richer));
+    try std.testing.expectEqual(1, link.pages);
+    try std.testing.expectEqual(1, link.singles);
     link.fail = false;
     {
         var successor = try Log.installCompactedSuccessor(a, &successor_wal, &link, config3, plan, richer);
         defer successor.deinit();
+        try std.testing.expectEqual(2, link.pages);
+        try std.testing.expectEqual(2, link.singles);
         try std.testing.expectError(error.SnapshotRequired, successor.readUpperBound());
         try std.testing.expectError(error.SnapshotRequired, successor.confirmCompactedApplication(richer.snapshot));
         var invalid = sealed;

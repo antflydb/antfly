@@ -783,6 +783,12 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
                 batch.count += 1;
             }
 
+            fn copyHandoffEntry(batch: *CompactedWrites, next_entry: anytype, index: u64, compaction: Compaction, key: *const [Mac.mac_length]u8) !void {
+                if (next_entry.slot.group != batch.log.config.group or next_entry.slot.index != index) return error.WrongSlot;
+                const entry: InheritedDecision = .{ .index = index, .epoch = next_entry.slot.configuration, .value = next_entry.value };
+                try batch.copyTransferredDecision(entry, next_entry, compaction, key);
+            }
+
             fn copyTransferredDecision(batch: *CompactedWrites, entry: InheritedDecision, next_entry: anytype, compaction: Compaction, key: *const [Mac.mac_length]u8) !void {
                 const self = batch.log;
                 switch (next_entry.payload) {
@@ -1697,13 +1703,36 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
             }
             const key = format.recordKey(cfg).?;
             var compacted: CompactedWrites = .{ .log = &self };
+            const Donor = switch (@typeInfo(@TypeOf(donor))) {
+                .pointer => |pointer| pointer.child,
+                else => @TypeOf(donor),
+            };
+            var use_ranges = true;
             while (self.committed < parent.index) {
                 const index = self.committed + 1;
+                if (comptime @hasDecl(Donor, "compactedHistoryRange")) {
+                    if (use_ranges) {
+                        if (donor.compactedHistoryRange(a, index, parent.index)) |response| {
+                            var page = response;
+                            defer page.deinit(a);
+                            const count = page.entries.count;
+                            if (count == 0 or count > parent.index - self.committed) return error.InvalidHistoryRange;
+                            for (0..count) |_| {
+                                const next_index = self.committed + 1;
+                                const entry = try page.next(cfg.group, next_index);
+                                try compacted.copyHandoffEntry(entry, next_index, compaction, &key);
+                            }
+                            continue;
+                        } else |err| switch (@as(anyerror, err)) {
+                            error.HandoffCompactedHistoryRangeUnsupported => use_ranges = false,
+                            error.HandoffHistoryEntryExceedsRange => {},
+                            else => return err,
+                        }
+                    }
+                }
                 const next_entry = try donor.compactedHistoryEntry(a, index);
                 defer next_entry.deinit(a);
-                if (next_entry.slot.group != cfg.group or next_entry.slot.index != index) return error.WrongSlot;
-                const entry = InheritedDecision{ .index = index, .epoch = next_entry.slot.configuration, .value = next_entry.value };
-                try compacted.copyTransferredDecision(entry, next_entry, compaction, &key);
+                try compacted.copyHandoffEntry(next_entry, index, compaction, &key);
             }
             try compacted.flush();
             try self.validateAnchor();
