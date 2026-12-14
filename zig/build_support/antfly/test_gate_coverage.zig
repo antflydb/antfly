@@ -72,7 +72,7 @@ pub const Exemption = struct { step: []const u8, reason: []const u8 };
 pub const aggregate_name = "antfly-gated-selections-test";
 
 /// Walks the configured graph once. Call after every other step is defined.
-pub fn add(b: *std.Build, exemptions: []const Exemption) *std.Build.Step {
+pub fn add(b: *std.Build, unit_baseline: *std.Build.Step, exemptions: []const Exemption) *std.Build.Step {
     const aggregate = b.step(aggregate_name, "Run every selection of a CI-built test binary that no other gate runs");
     // Graph indexes are needed only during configuration. Share the visited
     // set across roots so aliases and shared compile DAGs are scanned once.
@@ -86,6 +86,10 @@ pub fn add(b: *std.Build, exemptions: []const Exemption) *std.Build.Step {
         const top = b.top_level_steps.get(name) orelse continue;
         collect(alloc, &top.step, &visited, &gated);
     }
+    // unit-test-inventory compares the named test union before and after
+    // ownership exclusions, failing CI on any lost test. The original runs
+    // therefore need no replay, even when a different shard owns some names.
+    collect(alloc, unit_baseline, &visited, &gated);
     var report: std.ArrayList(u8) = .empty;
     var absorbed: usize = 0;
     var manual_binaries = std.AutoHashMap(*std.Build.Step.Compile, void).init(alloc);

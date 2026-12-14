@@ -3829,10 +3829,15 @@ fn consumerTests() type {
                         service_headers += 1;
                         try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, header.value, "."));
                     }
-                    if (internal_service_auth.requestTargetsInternalApi(req.uri)) {
+                    // Derive expectations from the route contract independently
+                    // of the client's own classification.
+                    if (std.mem.endsWith(u8, req.uri, routes.Routes.head) or
+                        std.mem.endsWith(u8, req.uri, routes.Routes.internal_linearizable_head))
+                    {
                         self.internal_calls += 1;
                         try std.testing.expectEqual(@as(usize, 1), service_headers);
                     } else {
+                        try std.testing.expect(std.mem.endsWith(u8, req.uri, routes.Routes.health));
                         self.public_calls += 1;
                         try std.testing.expectEqual(@as(usize, 0), service_headers);
                     }
@@ -3851,8 +3856,13 @@ fn consumerTests() type {
             _ = client.withInternalServiceAuth("metadata-client-test-service-secret", "cluster-a");
             _ = try client.fetchHead("http://127.0.0.1:9000");
             _ = try client.fetchLinearizableHead("http://127.0.0.1:9000");
+            var health = try client.executeWithRetryBudget(.{
+                .method = .GET,
+                .uri = "http://127.0.0.1:9000" ++ routes.Routes.health,
+            }, null);
+            defer health.deinit(std.testing.allocator);
             try std.testing.expectEqual(@as(usize, 1), executor.public_calls);
-            try std.testing.expectEqual(@as(usize, 1), executor.internal_calls);
+            try std.testing.expectEqual(@as(usize, 2), executor.internal_calls);
         }
 
         test "metadata http client v0.2 snapshot fallback preserves proof budget and cancellation" {

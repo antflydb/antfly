@@ -1466,7 +1466,7 @@ pub fn create(b: *std.Build) ?Artifacts {
     @import("pkg/antfly/build/linked_tests.zig").finalizeNativeLinks(b);
     @import("build_support/antfly/test_cache_lifetime.zig").add(b, unit_gate);
     // Runs last so it sees every test step the build defines.
-    const selections = @import("build_support/antfly/test_gate_coverage.zig").add(b, &.{
+    const selections = @import("build_support/antfly/test_gate_coverage.zig").add(b, unit_ownership_baseline, &.{
         .{ .step = "antfly-api-sql-connected-subscription-test", .reason = "requires the disposable PostgreSQL publisher in generate_sql_connected_subscription_reference.py --mounted-antfly" },
         .{ .step = "lite-write-amplification", .reason = "on-demand physical sync measurement, capi-test runs the correctness gates" },
         .{ .step = "lite-write-amplification-cpu", .reason = "on-demand CPU cost measurement" },
