@@ -4060,6 +4060,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "managed checkpoint activation",
             "managed checkpoint snapshot retention",
             "managed checkpoint read capability",
+            "managed checkpoint grant binds",
             "managed checkpoint snapshot routes negotiate",
             "hosted checkpoint signer",
             "hosted checkpoint floor",

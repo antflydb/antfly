@@ -2023,8 +2023,13 @@ loop. Keep the capability issuer's authentication key local to the
 donor process so restart, expiry and authority changes force a fresh
 grant. Under the strict policy the donor issues the 76-byte
 capability during the hybrid exchange. Manifest and chunk requests
-carry the capability. The recipient keeps the larger signed receipt
-locally for cutover.
+carry the capability. The recipient countersigns the donor’s exact
+receipt with its enrolled ML-DSA-87 key. This adds 4,628 bytes to local
+staging evidence. Cutover verifies both signatures against the current
+enrolled roots. The focused tests reject a missing or altered recipient
+proof, a changed verifier and a classical grant under strict policy.
+Historical policy retains the classical grant format. Non-cohort
+transfers without verifier pins still use Ed25519.
 [Checkpoint read capability](pkg/antfly/src/raft/transport/managed_checkpoint_read_capability.zig)
 
 Authorize strict mode with an approval from every voter in the

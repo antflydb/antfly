@@ -38,6 +38,19 @@ pub const Context = struct {
         return self.transcript(.snapshot_receipt, &.{}, classical);
     }
 
+    /// The recipient authorizes publication of this exact donor receipt.
+    /// Both proofs remain local evidence for rechecking the cut at activation.
+    pub fn publication(self: Context, classical: proof.ClassicalSignature, donor_receipt: *const proof.ClassicalSignature, donor_extension: *const [proof.hybrid_size]u8) proof.Transcript {
+        return self.transcript(.snapshot_publication, &.{ donor_receipt, donor_extension }, classical);
+    }
+
+    pub fn verifyPublication(self: Context, classical: proof.ClassicalSignature, donor_receipt: *const proof.ClassicalSignature, donor_extension: *const [proof.hybrid_size]u8, extension: []const u8) !void {
+        try proof.verifyExtension(extension, .mldsa87_required, .{
+            .transcript = self.publication(classical, donor_receipt, donor_extension),
+            .public = self.recipient_public,
+        });
+    }
+
     pub fn probeRequest(self: Context, capsule: []const u8, classical: proof.ClassicalSignature) proof.Transcript {
         return self.transcript(.capability_request, &.{capsule}, classical);
     }
@@ -58,7 +71,7 @@ pub const Context = struct {
     fn transcript(self: Context, purpose: proof.Purpose, fields: []const []const u8, classical: proof.ClassicalSignature) proof.Transcript {
         const scope_digest = self.scope.digest();
         const details = proof.routeDigest(purpose, fields);
-        const requesting = purpose == .snapshot_request or purpose == .capability_response;
+        const requesting = purpose == .snapshot_request or purpose == .snapshot_publication or purpose == .capability_response;
         return .{
             .purpose = purpose,
             .sender_key_id = if (requesting) self.scope.recipient.key_id else self.scope.donor.key_id,
@@ -135,6 +148,15 @@ test "managed checkpoint grant binds the request, token, and final receipt" {
     var changed = ctx;
     changed.scope.policy_revision += 1;
     try t.expectError(error.SignatureVerificationFailed, changed.verifyReceipt(classical, &encoded_receipt, .mldsa87_required));
+    const publication = ctx.publication(classical, &classical, &encoded_receipt);
+    const publication_signature = (try recipient.signWithContext(&publication.digest(), null, publication.purpose.context())).toBytes();
+    var encoded_publication: [proof.hybrid_size]u8 = undefined;
+    proof.encodeHybrid(&publication_signature, &encoded_publication);
+    try ctx.verifyPublication(classical, &classical, &encoded_receipt, &encoded_publication);
+    try t.expectError(error.CheckpointProofDowngrade, ctx.verifyPublication(classical, &classical, &encoded_receipt, ""));
+    try t.expectError(error.SignatureVerificationFailed, ctx.verifyPublication(classical, &classical, &encoded_grant, &encoded_publication));
+    try t.expectError(error.SignatureVerificationFailed, ctx.verifyPublication(classical, &classical, &encoded_receipt, &encoded_request));
+    try t.expectError(error.SignatureVerificationFailed, changed.verifyPublication(classical, &classical, &encoded_receipt, &encoded_publication));
     const probe_request = ctx.probeRequest(capsule, classical);
     const probe_response = ctx.probeResponse(&challenge, classical);
     const donor_signature = (try donor.signWithContext(&probe_request.digest(), null, probe_request.purpose.context())).toBytes();
