@@ -2366,6 +2366,17 @@ test "self-FK generation plan binds both roles to one exact dual owner fence" {
     try std.testing.expectEqual(@as(usize, 0), canceled.child_canceled.len);
     try std.testing.expectEqual(@as(usize, 0), canceled.parent_canceled.len);
     try canceled.validate(alloc);
+    const encoded_cancellation = try std.json.Stringify.valueAlloc(alloc, canceled, .{});
+    const recovered_cancellation = try std.json.parseFromSliceLeaky(Publication, alloc, encoded_cancellation, .{ .allocate = .alloc_always });
+    try recovered_cancellation.validate(alloc);
+    try std.testing.expectEqual(reset_id, recovered_cancellation.native_loss_reset.?);
+    try std.testing.expectError(error.GenerationPublicationChanged, recovered_cancellation.apply(alloc, .{
+        .plan_id = active.plan.id,
+        .child_table_id = active.plan.child_before.table_id,
+        .expected_revision = active.revision,
+        .action = .cancel,
+        .catalog_coverage = active.plan.catalog_coverage,
+    }));
     try std.testing.expect((try canceled.cancelForNativeLoss(alloc, reset_id)) == null);
     active.phase = .installing_child;
     try std.testing.expect((try active.cancelForNativeLoss(alloc, reset_id)) == null);

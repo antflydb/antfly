@@ -44376,9 +44376,7 @@ pub const ApplyStore = struct {
 
     /// Called only after the reset's signed predecessor and recovering Boot
     /// have been rejoined by requireSqlRelationResetPlanTxn on this transaction.
-    fn prepareNativeFkLossCancellationTxn(self: *ApplyStore, a: std.mem.Allocator, txn: *docstore.DocStore.Txn, group: u64, plan: restore_staging.Plan) !?fk_generation_publication.Publication {
-        if (plan.targets.len != 1) return null;
-        const target = plan.targets[0];
+    fn prepareNativeFkLossCancellationTxn(self: *ApplyStore, a: std.mem.Allocator, txn: *docstore.DocStore.Txn, group: u64, target: restore_staging.Target, reset_id: restore_staging.Id) !?fk_generation_publication.Publication {
         const loss = target.native_reset orelse return null;
         const old = target.replace orelse return null;
         const lifecycle = @import("../table_lifecycle_lock.zig");
@@ -44395,7 +44393,7 @@ pub const ApplyStore = struct {
             !metadata_table_manager.tableDefinitionsEqual(prior.plan.child_before, old.table) or prior.plan.child_ranges.len != 1 or
             !metadata_table_manager.rangeRecordsEqual(prior.plan.child_ranges[0], old.ranges[0])) return null;
         try prior.validate(a);
-        return prior.cancelForNativeLoss(a, plan.id);
+        return prior.cancelForNativeLoss(a, reset_id);
     }
 
     fn stageNativeFkLossCancellationTxn(self: *ApplyStore, a: std.mem.Allocator, txn: *docstore.DocStore.Txn, group: u64, publication: fk_generation_publication.Publication) !void {
@@ -45117,10 +45115,12 @@ pub const ApplyStore = struct {
             const native_loss_reservation = for (plan.targets) |target| {
                 if (target.native_reset != null) break true;
             } else false;
-            const lost_fk = try self.prepareNativeFkLossCancellationTxn(catalog_arena.allocator(), txn, group_id, plan);
+            var lost_publications: std.ArrayList(fk_generation_publication.Publication) = .empty;
             // Check every collision before writing anything. All names and
             // fresh IDs are reserved together, including interdependent FKs.
             for (plan.targets) |target| {
+                const cancellation = try self.prepareNativeFkLossCancellationTxn(catalog_arena.allocator(), txn, group_id, target, plan.id);
+                if (cancellation) |publication| try lost_publications.append(catalog_arena.allocator(), publication);
                 if (!try self.committedTopologyMutationAllowedTxn(txn, group_id, target.table.table_id)) return;
                 if (target.replace) |old| {
                     const admitted = self.relationTopologyMutationAllowedTxnMode(txn, group_id, old.table.table_id, native_loss_reservation, replacement_owner) catch |err| switch (err) {
@@ -45134,7 +45134,7 @@ pub const ApplyStore = struct {
                     try stagingGet(txn, try restore_staging.nameKey(&key_buf, group_id, target.table.name)) != null or
                     try stagingGet(txn, try fk_generation_publication.initialPhysicalNameKey(&key_buf, group_id, target.table.name)) != null or
                     try stagingGet(txn, try restore_staging.identityKey(&key_buf, group_id, .table, target.table.table_id)) != null) return;
-                if (!try self.restoreReplacementMatchesWithLossTxn(txn, group_id, target, lost_fk)) return;
+                if (!try self.restoreReplacementMatchesWithLossTxn(txn, group_id, target, cancellation)) return;
                 if (target.replace) |old| if (try restoreStagingLocksTableTxn(txn, group_id, old.table.table_id)) return;
                 const fence = try self.loadTableTransitionFenceTxn(txn, group_id, target.table.table_id);
                 if (fence.generation != 0 or fence.active() or fence.range_membership.count != 0) return;
@@ -45192,7 +45192,7 @@ pub const ApplyStore = struct {
             // owner drainage. It breaks prepared cross-owner recovery cycles
             // without claiming the empty successor is already published.
             try stageSqlRelationResetFencesTxn(catalog_arena.allocator(), txn, group_id, plan, job.plan_digest);
-            if (lost_fk) |publication| try self.stageNativeFkLossCancellationTxn(catalog_arena.allocator(), txn, group_id, publication);
+            for (lost_publications.items) |publication| try self.stageNativeFkLossCancellationTxn(catalog_arena.allocator(), txn, group_id, publication);
             var active_key_buf: [256]u8 = undefined;
             try txn.put(try restore_staging.activeKey(&active_key_buf, group_id, command.id), &command.id);
             for (plan.targets) |target| {
