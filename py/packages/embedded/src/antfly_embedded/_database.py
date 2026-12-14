@@ -381,20 +381,37 @@ class Database:
                 raise ValueError("authorization revisions must be positive uint64 values")
         protected_call(self, "set_protected_table_revisions", auth_revision, catalog_epoch)
 
+    def pending_plaintext_migrations(self, *, operator_secret: bytes) -> list[dict[str, Any]]:
+        """Discover authenticated reservations without opening pending files."""
+        if not isinstance(operator_secret, bytes):
+            raise TypeError("operator_secret must be bytes")
+        (result,) = protected_call(self, "protected_pending_migrations", operator_secret, outputs=1)
+        return decode_json_response(result, False)
+
     def migrate_plaintext_table(
-        self, name: str, schema: JSONInput, *, source: str, source_sha256: str, operator_secret: bytes
+        self,
+        name: str,
+        schema: JSONInput,
+        *,
+        source: str,
+        source_sha256: str,
+        operator_secret: bytes,
+        stage_only: bool = False,
     ) -> dict[str, Any]:
         """Import a single-table Lite file or .afb export into a new protected table.
 
         Supply the trusted SHA-256 hex digest of the closed source file.
         The source is retained. The returned receipt identifies the installed
-        file, verified row count and source digest.
+        file, verified row count and source digest. With stage_only=True
+        the catalog reserves the name without serving it. Repeat with the
+        same schema and digest to publish after an interruption. A staged
+        import can finish even when the original source has been unmounted.
         """
         if not isinstance(operator_secret, bytes):
             raise TypeError("operator_secret must be bytes")
         (receipt,) = protected_call(
             self,
-            "protected_migrate_plaintext",
+            "protected_stage_plaintext" if stage_only else "protected_migrate_plaintext",
             encode_text(name),
             operator_secret,
             encode_json_input(schema),

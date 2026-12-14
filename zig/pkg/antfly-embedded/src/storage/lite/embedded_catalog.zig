@@ -172,9 +172,39 @@ pub const Record = struct {
         return writer.write(.{ .name = self.name, .id = self.id });
     }
 };
+pub const Migration = struct {
+    stage: [16]u8,
+    source_sha256: [32]u8,
+    file_sha256: [32]u8,
+    rows: u64,
+};
+
 pub const Reservation = struct {
     protection: Protection,
     reservation: @import("protected_documents.zig").EnrollmentReservation,
+
+    migration: ?Migration = null,
+
+    pub fn jsonStringify(self: Reservation, writer: anytype) !void {
+        if (self.migration) |job| return writer.write(.{ .protection = self.protection, .reservation = self.reservation, .migration = job });
+        return writer.write(.{ .protection = self.protection, .reservation = self.reservation });
+    }
+
+    /// Replace the ordinary provision tag, so stripping the migration record
+    /// can never turn a verified copy into an empty create authorization.
+    pub fn migrationTag(self: Reservation, a: A, secret: []const u8) ![32]u8 {
+        if (self.migration == null or self.reservation.installed_digest == null) return error.InvalidEmbeddedTableCatalog;
+        var unsigned = self;
+        unsigned.reservation.tag = @splat(0);
+        const body = try std.json.Stringify.valueAlloc(a, unsigned, .{});
+        defer a.free(body);
+        var mac = std.crypto.auth.hmac.sha2.HmacSha256.init(secret);
+        mac.update("antfly/embedded/verified-migration/v1\x00");
+        mac.update(body);
+        var result: [32]u8 = undefined;
+        mac.final(&result);
+        return result;
+    }
 
     pub fn clone(self: Reservation, a: A) !std.json.Parsed(Reservation) {
         const bytes = try std.json.Stringify.valueAlloc(a, self, .{});
@@ -192,6 +222,16 @@ pub const Reservation = struct {
         }
         inline for (.{ "database", "table", "field", "read_role", "write_role", "decrypt_role" }) |field_name| {
             if (!std.mem.eql(u8, @field(previous.policy, field_name), @field(desired.policy, field_name))) return false;
+        }
+        inline for (.{ "fields", "decrypt_roles" }) |field_name| {
+            const left = @field(previous.policy, field_name);
+            const right = @field(desired.policy, field_name);
+            if (left.len != right.len) return false;
+            for (left, right) |x, y| if (!std.mem.eql(u8, x, y)) return false;
+        }
+        if (previous.policy.index_read_roles.len != desired.policy.index_read_roles.len) return false;
+        for (previous.policy.index_read_roles, desired.policy.index_read_roles) |x, y| {
+            if (!std.mem.eql(u8, x.index, y.index) or !std.mem.eql(u8, x.role, y.role)) return false;
         }
         return previous.policy.catalog_epoch <= desired.policy.catalog_epoch;
     }

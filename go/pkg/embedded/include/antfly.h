@@ -758,6 +758,10 @@ antfly_error_code antfly_db_protected_rekey_field(antfly_db *db, antfly_slice ta
 /* Offline import from a detached single-table Lite file. Requires the operator
  * secret, a new protected table name and the source SHA-256 in hexadecimal. */
 antfly_error_code antfly_db_protected_migrate_plaintext(antfly_db *db, antfly_slice table_name, antfly_slice operator_secret, antfly_slice schema_json, antfly_slice source_path, antfly_slice source_sha256, antfly_buffer *out_receipt_json);
+/* Verify and reserve the same import without publishing it. */
+antfly_error_code antfly_db_protected_stage_plaintext(antfly_db *db, antfly_slice table_name, antfly_slice operator_secret, antfly_slice schema_json, antfly_slice source_path, antfly_slice source_sha256, antfly_buffer *out_receipt_json);
+/* Authenticated migration reservations, including entries awaiting keys. */
+antfly_error_code antfly_db_protected_pending_migrations(antfly_db *db, antfly_slice operator_secret, antfly_buffer *out_json);
 antfly_error_code antfly_db_create_table_json(antfly_db *db, antfly_slice table_name, antfly_slice schema_json);
 /* A table handle supports the document/schema/index/enrichment APIs. Close it
  * with antfly_db_close. Database close invalidates all its table handles. DROP

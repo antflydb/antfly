@@ -255,7 +255,7 @@ fn verifiedRetiredPath(a: A, io: std.Io, path: []const u8, base: values.Config, 
     return observed;
 }
 
-fn openRecordedFile(a: A, io: std.Io, path: []const u8, cfg: values.Config, schema: ?[]const u8) !Owner {
+pub fn openRecordedFile(a: A, io: std.Io, path: []const u8, cfg: values.Config, schema: ?[]const u8) !Owner {
     if (schema) |definition| return .{ .relational = try values.ColumnTable.open(a, io, path, cfg, definition, true) };
     return .{ .document = try values.Table.open(a, io, path, cfg, true) };
 }
@@ -272,6 +272,14 @@ fn generationEntry(a: A, seen: *ObservedGenerations, version: GenerationVersion,
 /// Reconcile the writer's catalog with directory entry types. No historical
 /// wrapping key, file open or filesystem mutation is needed for this report.
 pub fn inventoryGenerations(handle: *h.Handle, id: u64, protection: catalog.Protection) ![]u8 {
+    return inventory(handle, id, protection, null);
+}
+
+pub fn inventoryPendingMigration(handle: *h.Handle, verified: VerifiedMigration) ![]u8 {
+    return inventory(handle, verified.confirmed.policy.table_id, verified.confirmed, verified.installed);
+}
+
+fn inventory(handle: *h.Handle, id: u64, protection: catalog.Protection, migration_installed: ?bool) ![]u8 {
     const authority = handle.protected_authority orelse return error.Forbidden;
     try authority.verifyCatalogEnrollment(protection);
     var arena = std.heap.ArenaAllocator.init(handle.alloc);
@@ -296,7 +304,13 @@ pub fn inventoryGenerations(handle: *h.Handle, id: u64, protection: catalog.Prot
     }
     var files: std.ArrayList(GenerationEntry) = .empty;
     const active = if (protection.file_rotation) |rotation| rotation.version else unsuffixed_generation;
-    try files.append(a, try generationEntry(a, &seen, active, .active));
+    if (migration_installed) |installed| {
+        if (installed) {
+            try files.append(a, try generationEntry(a, &seen, active, .pending));
+        } else {
+            try files.append(a, .{ .version = null, .role = .pending, .presence = .file });
+        }
+    } else try files.append(a, try generationEntry(a, &seen, active, .active));
     if (protection.retired_generations) |history| {
         for (history.files) |retired|
             try files.append(a, try generationEntry(a, &seen, retired.version orelse unsuffixed_generation, if (retired.cancelled_rekey != null or retired.cancelled_rewrap) .cancelled else .retired));
@@ -320,6 +334,49 @@ pub fn inventoryGenerations(handle: *h.Handle, id: u64, protection: catalog.Prot
         }
     }.less);
     return std.json.Stringify.valueAlloc(std.heap.c_allocator, .{ .table_id = id, .file_generations = files.items }, .{});
+}
+
+pub const VerifiedMigration = struct {
+    confirmed: catalog.Protection,
+    receipt: values.EnrollmentReceipt,
+    stage_dir: []const u8,
+    path: []const u8,
+    installed: bool,
+};
+
+/// Only use paths derived from the authenticated identity. The catalog
+/// contains no caller-supplied source or destination path.
+pub fn verifyMigration(handle: *h.Handle, a: A, entry: catalog.Reservation) !VerifiedMigration {
+    const authority = handle.protected_authority orelse return error.Forbidden;
+    const job = entry.migration orelse return error.InvalidEmbeddedTableCatalog;
+    const expected = try entry.migrationTag(a, authority.secret);
+    if (!std.crypto.timing_safe.eql([32]u8, expected, entry.reservation.tag)) return error.Forbidden;
+    var confirmed = entry.protection;
+    const receipt = try values.EnrollmentReceipt.expectedForEmbedded(a, confirmed.policy, confirmed.issuer, confirmed.relational_schema, authority.secret, entry.reservation.file_id);
+    try entry.reservation.confirm(receipt);
+    confirmed.enrolled_file_id = receipt.file_id;
+    confirmed.enrollment_tag = receipt.tag;
+    const cfg = try authority.config(confirmed);
+    const io = authority.io.io();
+    const final = try pathAlloc(a, handle.embedded_path orelse return error.InvalidArgument, .{ .id = confirmed.policy.table_id, .name = confirmed.policy.table, .protection = confirmed });
+    const dir = try std.fmt.allocPrint(a, "{s}/.antfly-protected-{x}", .{ std.fs.path.dirname(final).?, &job.stage });
+    const installed = if (std.Io.Dir.cwd().statFile(io, final, .{ .follow_symlinks = false })) |stat| blk: {
+        if (stat.kind != .file) return error.SourceFileChanged;
+        break :blk true;
+    } else |err| switch (err) {
+        error.FileNotFound => false,
+        else => return err,
+    };
+    if (!installed and (try std.Io.Dir.cwd().statFile(io, dir, .{ .follow_symlinks = false })).kind != .directory) return error.SourceFileChanged;
+    const path = if (installed) final else try std.fs.path.join(a, &.{ dir, "table.aflite" });
+    const digest = try values.Table.migrationDigest(io, path);
+    if (!std.mem.eql(u8, &job.file_sha256, &digest)) return error.SourceFileChanged;
+    const owner = try openRecordedFile(handle.alloc, io, path, cfg, confirmed.relational_schema);
+    defer owner.close();
+    switch (owner) {
+        inline else => |t| _ = try t.confirmEnrollment(authority.secret),
+    }
+    return .{ .confirmed = confirmed, .receipt = receipt, .stage_dir = dir, .path = path, .installed = installed };
 }
 
 pub fn reserve(handle: *h.Handle, protection: catalog.Protection) !catalog.Reservation {

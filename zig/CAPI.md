@@ -714,12 +714,30 @@ no reservation to cancel. Release the response with `antfly_buffer_free`.
 
 `antfly_db_protected_migrate_plaintext` imports a closed, single-table
 plaintext Lite image or portable `.afb` export into a new protected table
-on a writable directory root. Supply the operator secret, the protected create schema, source
-path and trusted 64-character hexadecimal SHA-256 digest of the file.
+on a writable directory root. Supply the operator secret, the protected
+create schema, source path and trusted hexadecimal SHA-256 digest of
+the file (64 characters).
 The response contains `rows`, `source_sha256` and `file_id`. Free it with
 `antfly_buffer_free`. The operation holds the exclusive root guard.
 If the result is uncertain, reopen the root and check the table policy
 and key dependencies before retrying. The original file remains intact.
+
+`antfly_db_protected_stage_plaintext` takes the same arguments and returns
+the same receipt, leaving the candidate hidden. Repeat the stage call
+to recheck the pending copy. Call `antfly_db_protected_migrate_plaintext`
+with the original schema and digest to publish. Once staging has committed,
+recovery needs the digest and both wrapping keys. The source path argument
+must be nonempty but the source file may be offline.
+
+`antfly_db_protected_pending_migrations` takes the operator secret and
+an output buffer. It returns a JSON array of authenticated catalog
+reservations ordered by table ID. Each item contains `table`, `table_id`,
+`rows`, `source_sha256`, `file_sha256` and `file_id`. Discovery works
+without opening the candidates. For each name use
+`antfly_db_protected_inventory_files` and
+`antfly_db_protected_key_dependencies` to check the pending copy and
+its providers. Treat a failed check as an unresolved key dependency.
+Release each response with `antfly_buffer_free`.
 [Offline field conversion](ENCRYPTION.md#converting-a-plaintext-lite-table)
 
 `antfly_db_protected_rekey_field` advances a managed field data-key replacement

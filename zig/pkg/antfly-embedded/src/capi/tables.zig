@@ -316,6 +316,7 @@ pub fn create(handle: *h.Handle, name: []const u8, schema: []const u8, if_not_ex
     try loadCatalog(handle);
     const declaration = try protected.declaration(enrollment.allocator(), handle, name, handle.embedded_next_table_id, schema);
     if (handle.pending_enrollments.get(name)) |pending| {
+        if (pending.value.migration != null) return error.TableAlreadyExists;
         if (!pending.value.matches(declaration orelse return error.TableAlreadyExists)) return error.TableAlreadyExists;
         return finishProtected(handle, pending.value);
     }
@@ -367,7 +368,7 @@ pub fn create(handle: *h.Handle, name: []const u8, schema: []const u8, if_not_ex
     } else try persist(handle);
 }
 
-pub fn migratePlaintext(handle: *h.Handle, name: []const u8, secret: []const u8, schema: []const u8, source: []const u8, digest: [32]u8) !@import("../storage/lite/protected_documents.zig").Table.MigrationReceipt {
+pub fn migratePlaintext(handle: *h.Handle, name: []const u8, secret: []const u8, schema: []const u8, source: []const u8, digest: [32]u8, stage_only: bool) !@import("../storage/lite/protected_documents.zig").Table.MigrationReceipt {
     const values = @import("../storage/lite/protected_documents.zig");
     const authority = handle.protected_authority orelse return error.Forbidden;
     try values.requireOperator(authority.secret, secret);
@@ -377,48 +378,77 @@ pub fn migratePlaintext(handle: *h.Handle, name: []const u8, secret: []const u8,
     if (name.len == 0 or name.len > 1024 or std.mem.indexOfScalar(u8, name, 0) != null or !std.unicode.utf8ValidateSlice(name) or
         source.len == 0 or std.mem.indexOfScalar(u8, source, 0) != null) return error.InvalidArgument;
     try loadCatalog(handle);
-    if (std.mem.eql(u8, name, "default") or handle.embedded_table_records.contains(name) or handle.pending_enrollments.contains(name))
-        return error.TableAlreadyExists;
+    if (std.mem.eql(u8, name, "default") or handle.embedded_table_records.contains(name)) return error.TableAlreadyExists;
     var arena = std.heap.ArenaAllocator.init(handle.alloc);
     defer arena.deinit();
     const a = arena.allocator();
-    const id = handle.embedded_next_table_id;
+    const pending = handle.pending_enrollments.get(name);
+    const id = if (pending) |entry| entry.value.protection.policy.table_id else handle.embedded_next_table_id;
     const desc = (try protected.declaration(a, handle, name, id, schema)) orelse return error.InvalidProtectedFieldPolicy;
-    const reservation = try protected.reserve(handle, desc);
-    var cfg = try authority.config(desc);
-    cfg.enrollment = .{ .reserved = reservation.reservation };
     const base = handle.embedded_path orelse return error.InvalidArgument;
     const path = try protected.pathAlloc(a, base, .{ .id = id, .name = name, .protection = desc });
     const io = authority.io.io();
-    try protected.ensureTableDirectory(io, base, path);
-    // Burn the ID before installing the file. Do not leave a pending create
-    // that an ordinary retry could complete by provisioning an empty table.
     @import("sql_ddl.zig").invalidate(handle);
-    handle.embedded_next_table_id = try std.math.add(u64, id, 1);
-    try persist(handle);
-    const result = try values.Table.migratePlaintext(handle.alloc, io, source, path, digest, cfg, desc.relational_schema);
-    var confirmed = desc;
-    confirmed.enrolled_file_id = result.enrollment.file_id;
-    confirmed.enrollment_tag = result.enrollment.tag;
-    const owner = try protected.mountNamed(handle, .{ .id = id, .name = name, .protection = confirmed }, .open);
-    errdefer owner.close();
-    try publishProtected(handle, confirmed, owner, false);
+    if (pending) |entry| {
+        const job = entry.value.migration orelse return error.TableAlreadyExists;
+        if (!entry.value.matches(desc) or !std.mem.eql(u8, &job.source_sha256, &digest)) return error.SourceFileChanged;
+    } else {
+        var reservation = try protected.reserve(handle, desc);
+        var cfg = try authority.config(desc);
+        cfg.enrollment = .{ .reserved = reservation.reservation };
+        try protected.ensureTableDirectory(io, base, path);
+        const candidate = try values.Table.preparePlaintext(handle.alloc, io, source, path, digest, cfg, desc.relational_schema);
+        var retained = false;
+        defer if (retained) candidate.retain() else candidate.deinit();
+        reservation.migration = try candidate.checkpoint();
+        reservation.reservation.tag = try reservation.migrationTag(a, secret);
+        reserveProtected(handle, reservation) catch |err| {
+            retained = err == error.SqlMutationOutcomeUnknown;
+            return err;
+        };
+        retained = true;
+        if (stage_only) return candidate.receipt;
+    }
+
+    const entry = handle.pending_enrollments.get(name).?.value;
+    const job = entry.migration.?;
+    const verified = try protected.verifyMigration(handle, a, entry);
+    const result: values.Table.MigrationReceipt = .{ .enrollment = verified.receipt, .rows = job.rows, .source_sha256 = job.source_sha256 };
+    if (stage_only) return result;
+    // A failed catalog commit can leave the exact verified file at either
+    // location. Never replace another installation or open a writer until
+    // the name and its authenticated policy have committed together.
+    if (!verified.installed) try std.Io.Dir.cwd().renamePreserve(verified.path, .cwd(), path, io);
+    const fs = @import("antfly_runtime_fs").fs_paths;
+    try fs.syncDirPortable(io, std.fs.path.dirname(path).?);
+    // Only discard the private lock sidecars. A recovery after rename
+    // must never recursively remove unexpected entries left at that path.
+    if (std.Io.Dir.cwd().openDir(io, verified.stage_dir, .{ .follow_symlinks = false })) |dir| {
+        dir.deleteFile(io, "table.aflite.lock") catch {};
+        dir.deleteFile(io, "table.aflite.aflite-lock") catch {};
+        dir.deleteFile(io, ".aflite-lease-publication.lock") catch {};
+        dir.close(io);
+        std.Io.Dir.cwd().deleteDir(io, verified.stage_dir) catch {};
+    } else |_| {}
+    try publishProtected(handle, verified.confirmed, null);
     return result;
+}
+
+fn reserveProtected(handle: *h.Handle, reservation: catalog.Reservation) !void {
+    const description = reservation.protection;
+    const owned = try reservation.clone(handle.alloc);
+    errdefer owned.deinit();
+    try handle.pending_enrollments.putNoClobber(handle.alloc, owned.value.protection.policy.table, owned);
+    errdefer _ = handle.pending_enrollments.remove(description.policy.table);
+    handle.embedded_next_table_id = std.math.add(u64, description.policy.table_id, 1) catch return error.SqlProgramLimitExceeded;
+    errdefer handle.embedded_next_table_id = description.policy.table_id;
+    // Pending names stay outside the map used to list and open tables.
+    try persist(handle);
 }
 
 fn createProtected(handle: *h.Handle, description: catalog.Protection) !void {
     const reservation = try protected.reserve(handle, description);
-    {
-        const owned = try reservation.clone(handle.alloc);
-        errdefer owned.deinit();
-        try handle.pending_enrollments.putNoClobber(handle.alloc, owned.value.protection.policy.table, owned);
-        errdefer _ = handle.pending_enrollments.remove(description.policy.table);
-        handle.embedded_next_table_id = std.math.add(u64, description.policy.table_id, 1) catch return error.SqlProgramLimitExceeded;
-        errdefer handle.embedded_next_table_id = description.policy.table_id;
-        // The name, both identities and exact policy become durable together.
-        // Pending names stay outside the map used to list and open tables.
-        try persist(handle);
-    }
+    try reserveProtected(handle, reservation);
     return finishProtected(handle, reservation);
 }
 
@@ -436,23 +466,24 @@ fn finishProtected(handle: *h.Handle, reservation: catalog.Reservation) !void {
     try reservation.reservation.confirm(receipt);
     confirmed.enrolled_file_id = receipt.file_id;
     confirmed.enrollment_tag = receipt.tag;
-    try publishProtected(handle, confirmed, owner, true);
+    try publishProtected(handle, confirmed, owner);
 }
 
-fn publishProtected(handle: *h.Handle, confirmed: catalog.Protection, owner: protected.Owner, pending_create: bool) !void {
+fn publishProtected(handle: *h.Handle, confirmed: catalog.Protection, owner: ?protected.Owner) !void {
     const id = confirmed.policy.table_id;
     try handle.protected_authority.?.verifyCatalogEnrollment(confirmed);
     const owned = try confirmed.clone(handle.alloc);
     errdefer owned.deinit();
     const name = try handle.alloc.dupe(u8, confirmed.policy.table);
     errdefer handle.alloc.free(name);
-    try handle.protected_owners.putNoClobber(handle.alloc, id, owner);
-    errdefer _ = handle.protected_owners.remove(id);
+    if (owner) |live| try handle.protected_owners.putNoClobber(handle.alloc, id, live);
+    errdefer if (owner != null) {
+        _ = handle.protected_owners.remove(id);
+    };
     try handle.protected_records.putNoClobber(handle.alloc, id, owned);
     errdefer _ = handle.protected_records.remove(id);
     try handle.embedded_table_records.putNoClobber(handle.alloc, name, id);
     errdefer _ = handle.embedded_table_records.remove(name);
-    if (!pending_create) return persist(handle);
     const pending = handle.pending_enrollments.fetchRemove(name).?;
     errdefer handle.pending_enrollments.putAssumeCapacity(pending.key, pending.value);
     try persist(handle);

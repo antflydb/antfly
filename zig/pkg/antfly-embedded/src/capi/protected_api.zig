@@ -205,6 +205,20 @@ pub fn antfly_db_protected_key_dependencies(ptr: ?*anyopaque, name: Slice, opera
 fn keyDependencies(root: *h.Handle, name: []const u8, secret: []const u8, out: *Buffer) !void {
     const authority = root.protected_authority orelse return error.Forbidden;
     try @import("../storage/lite/protected_documents.zig").requireOperator(authority.secret, secret);
+    try catalog.loadCatalog(root);
+    if (root.pending_enrollments.get(name)) |entry| {
+        if (entry.value.migration == null or root.open_mode == .status_only) return error.Forbidden;
+        var arena = std.heap.ArenaAllocator.init(root.alloc);
+        defer arena.deinit();
+        const verified = try protected.verifyMigration(root, arena.allocator(), entry.value);
+        const owner = try protected.openRecordedFile(root.alloc, authority.io.io(), verified.path, try authority.config(verified.confirmed), verified.confirmed.relational_schema);
+        defer owner.close();
+        const dependencies = switch (owner) {
+            inline else => |t| try t.keyDependenciesJson(std.heap.c_allocator, secret),
+        };
+        out.* = .{ .ptr = dependencies.ptr, .len = dependencies.len };
+        return;
+    }
     const bytes = switch (try catalog.getProtected(root, name)) {
         inline else => |t| try t.keyDependenciesJson(std.heap.c_allocator, secret),
     };
@@ -224,6 +238,15 @@ fn inventoryFiles(root: *h.Handle, name: []const u8, secret: []const u8, out: *B
     const authority = root.protected_authority orelse return error.Forbidden;
     try @import("../storage/lite/protected_documents.zig").requireOperator(authority.secret, secret);
     try catalog.loadCatalog(root);
+    if (root.pending_enrollments.get(name)) |entry| {
+        if (entry.value.migration == null) return error.Forbidden;
+        var arena = std.heap.ArenaAllocator.init(root.alloc);
+        defer arena.deinit();
+        const verified = try protected.verifyMigration(root, arena.allocator(), entry.value);
+        const bytes = try protected.inventoryPendingMigration(root, verified);
+        out.* = .{ .ptr = bytes.ptr, .len = bytes.len };
+        return;
+    }
     const id = root.embedded_table_records.get(name) orelse return error.UndefinedTable;
     const record = root.protected_records.get(id) orelse return error.InvalidProtectedFieldPolicy;
     const bytes = try protected.inventoryGenerations(root, id, record.value);
@@ -285,19 +308,76 @@ fn rewrap(root: *h.Handle, name: []const u8, secret: []const u8, request: []cons
     out.* = try api.stringifyJson(changed);
 }
 
+pub fn antfly_db_protected_pending_migrations(ptr: ?*anyopaque, operator_secret: Slice, out_ptr: ?*Buffer) callconv(.c) Code {
+    if (comptime @import("../storage/engine_selection.zig").enabled)
+        return @call(.auto, @extern(*const @TypeOf(antfly_db_protected_pending_migrations), .{ .name = "antfly_db_protected_pending_migrations" }), .{ ptr, operator_secret, out_ptr });
+    const out = out_ptr orelse return h.capi.mapError(error.InvalidArgument);
+    out.* = .{};
+    return call(ptr, false, .{ operator_secret.bytes(), out }, pendingMigrations);
+}
+
+fn pendingMigrations(root: *h.Handle, secret: []const u8, out: *Buffer) !void {
+    const authority = root.protected_authority orelse return error.Forbidden;
+    try @import("../storage/lite/protected_documents.zig").requireOperator(authority.secret, secret);
+    try catalog.loadCatalog(root);
+    // Discovery must work even if a key provider is temporarily unavailable.
+    // Authenticate the catalog receipt without claiming the file is readable.
+    const Item = struct {
+        table: []const u8,
+        table_id: u64,
+        rows: u64,
+        source_sha256: []const u8,
+        file_sha256: []const u8,
+        file_id: []const u8,
+
+        fn less(_: void, x: @This(), y: @This()) bool {
+            return x.table_id < y.table_id;
+        }
+    };
+    var arena = std.heap.ArenaAllocator.init(root.alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var items: std.ArrayList(Item) = .empty;
+    var pending = root.pending_enrollments.valueIterator();
+    while (pending.next()) |entry| {
+        const job = entry.value.migration orelse continue;
+        const expected = try entry.value.migrationTag(root.alloc, secret);
+        if (!std.crypto.timing_safe.eql([32]u8, expected, entry.value.reservation.tag)) return error.Forbidden;
+        try authority.verifyCatalogEnrollment(entry.value.protection);
+        try items.append(a, .{
+            .table = entry.value.protection.policy.table,
+            .table_id = entry.value.protection.policy.table_id,
+            .rows = job.rows,
+            .source_sha256 = try std.fmt.allocPrint(a, "{x}", .{&job.source_sha256}),
+            .file_sha256 = try std.fmt.allocPrint(a, "{x}", .{&job.file_sha256}),
+            .file_id = try std.fmt.allocPrint(a, "{x}", .{&entry.value.reservation.file_id}),
+        });
+    }
+    std.mem.sort(Item, items.items, {}, Item.less);
+    out.* = try api.stringifyJson(items.items);
+}
+
 pub fn antfly_db_protected_migrate_plaintext(ptr: ?*anyopaque, name: Slice, operator_secret: Slice, schema: Slice, source: Slice, source_sha256: Slice, out_ptr: ?*Buffer) callconv(.c) Code {
     if (comptime @import("../storage/engine_selection.zig").enabled)
         return @call(.auto, @extern(*const @TypeOf(antfly_db_protected_migrate_plaintext), .{ .name = "antfly_db_protected_migrate_plaintext" }), .{ ptr, name, operator_secret, schema, source, source_sha256, out_ptr });
     const out = out_ptr orelse return h.capi.mapError(error.InvalidArgument);
     out.* = .{};
-    return call(ptr, true, .{ name.bytes(), operator_secret.bytes(), schema.bytes(), source.bytes(), source_sha256.bytes(), out }, migratePlaintext);
+    return call(ptr, true, .{ name.bytes(), operator_secret.bytes(), schema.bytes(), source.bytes(), source_sha256.bytes(), false, out }, migratePlaintext);
 }
 
-fn migratePlaintext(root: *h.Handle, name: []const u8, secret: []const u8, schema: []const u8, source: []const u8, sha256: []const u8, out: *Buffer) !void {
+pub fn antfly_db_protected_stage_plaintext(ptr: ?*anyopaque, name: Slice, operator_secret: Slice, schema: Slice, source: Slice, source_sha256: Slice, out_ptr: ?*Buffer) callconv(.c) Code {
+    if (comptime @import("../storage/engine_selection.zig").enabled)
+        return @call(.auto, @extern(*const @TypeOf(antfly_db_protected_stage_plaintext), .{ .name = "antfly_db_protected_stage_plaintext" }), .{ ptr, name, operator_secret, schema, source, source_sha256, out_ptr });
+    const out = out_ptr orelse return h.capi.mapError(error.InvalidArgument);
+    out.* = .{};
+    return call(ptr, true, .{ name.bytes(), operator_secret.bytes(), schema.bytes(), source.bytes(), source_sha256.bytes(), true, out }, migratePlaintext);
+}
+
+fn migratePlaintext(root: *h.Handle, name: []const u8, secret: []const u8, schema: []const u8, source: []const u8, sha256: []const u8, stage_only: bool, out: *Buffer) !void {
     if (sha256.len != 64) return error.InvalidArgument;
     var digest: [32]u8 = undefined;
     _ = std.fmt.hexToBytes(&digest, sha256) catch return error.InvalidArgument;
-    const result = try catalog.migratePlaintext(root, name, secret, schema, source, digest);
+    const result = try catalog.migratePlaintext(root, name, secret, schema, source, digest, stage_only);
     out.* = try api.stringifyJson(.{ .rows = result.rows, .source_sha256 = std.fmt.bytesToHex(result.source_sha256, .lower)[0..], .file_id = std.fmt.bytesToHex(result.enrollment.file_id, .lower)[0..] });
 }
 
@@ -318,7 +398,7 @@ fn rekey(root: *h.Handle, name: []const u8, secret: []const u8, request: []const
 }
 
 comptime {
-    @import("exports.zig").publish(@This(), &.{ "antfly_db_set_protected_table_authority", "antfly_db_set_protected_table_revisions", "antfly_db_protected_table_policy", "antfly_db_protected_put", "antfly_db_protected_document_batch", "antfly_db_protected_document_patch", "antfly_db_protected_document_get_versioned", "antfly_db_protected_get", "antfly_db_protected_delete", "antfly_db_protected_select_json", "antfly_db_protected_key_dependencies", "antfly_db_protected_inventory_files", "antfly_db_protected_verify_retired_file", "antfly_db_protected_reclaim_retired_file", "antfly_db_protected_rewrap_key", "antfly_db_protected_rekey_field", "antfly_db_protected_migrate_plaintext" });
+    @import("exports.zig").publish(@This(), &.{ "antfly_db_set_protected_table_authority", "antfly_db_set_protected_table_revisions", "antfly_db_protected_table_policy", "antfly_db_protected_put", "antfly_db_protected_document_batch", "antfly_db_protected_document_patch", "antfly_db_protected_document_get_versioned", "antfly_db_protected_get", "antfly_db_protected_delete", "antfly_db_protected_select_json", "antfly_db_protected_key_dependencies", "antfly_db_protected_inventory_files", "antfly_db_protected_verify_retired_file", "antfly_db_protected_reclaim_retired_file", "antfly_db_protected_rewrap_key", "antfly_db_protected_rekey_field", "antfly_db_protected_migrate_plaintext", "antfly_db_protected_stage_plaintext", "antfly_db_protected_pending_migrations" });
 }
 
 test "capi named protected table enrollment guards ordinary access and database backups across reopen" {

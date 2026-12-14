@@ -84,6 +84,149 @@ def _migration_config(tmp_path):
     return secret, options, schema
 
 
+@pytest.mark.parametrize("installed", [False, True], ids=["staged", "installed-before-publication"])
+def test_resume_verified_field_migration(require_native, tmp_path, installed):
+    source = tmp_path / "input.aflite"
+    path = tmp_path / "main"
+    secret, options, _ = _migration_config(tmp_path)
+    grants = {
+        "fields": ["patient.notes", "patient.diagnosis"],
+        "read_role": "reader",
+        "write_role": "writer",
+        "decrypt_roles": ["notes", "diagnosis"],
+    }
+    schema = {"storage_mode": "protected_document", "managed_encryption": grants}
+    row = {"patient": {"notes": "treatment", "diagnosis": "condition", "visits": 2}}
+    with af.create(source, storage=af.Storage.LITE) as writer:
+        writer.batch_json({"inserts": {"entry": row}})
+    digest = hashlib.sha256(source.read_bytes()).hexdigest()
+    request = dict(source=str(source), source_sha256=digest, operator_secret=secret)
+    with af.open(path, storage=af.Storage.DIRECTORY) as db:
+        db.configure_protected_tables(options, signing_secret=secret)
+        assert db.pending_plaintext_migrations(operator_secret=secret) == []
+        receipt = db.migrate_plaintext_table("reports", schema, stage_only=True, **request)
+        assert receipt["rows"] == 1
+        with pytest.raises(af.errors.AntflyError):
+            db.pending_plaintext_migrations(operator_secret=secrets.token_bytes(32))
+        (job,) = db.pending_plaintext_migrations(operator_secret=secret)
+        assert job["table"] == "reports"
+        assert job["source_sha256"] == digest
+        assert job["file_id"] == receipt["file_id"]
+        assert job["rows"] == receipt["rows"]
+        assert "reports" not in db.list_tables()
+        table = db.protected_table("reports")
+        assert table.key_dependencies(operator_secret=secret)["file_id"] == receipt["file_id"]
+        inventory = table.file_inventory(operator_secret=secret)
+        assert inventory["file_generations"] == [{"role": "pending", "presence": "file", "version": None}]
+        with pytest.raises(af.errors.AntflyError):
+            db.backup()
+    # Simulate a crash on either side of rename. The original media is
+    # unavailable when the operator authenticates the pending copy.
+    source.rename(tmp_path / "offline.aflite")
+    tables = path / "embedded" / "tables"
+    (candidate,) = tables.glob(".antfly-protected-*/table.aflite")
+    if installed:
+        candidate = candidate.rename(tables / f"{inventory['table_id']}.aflite")
+    original = candidate.read_bytes()
+    assert hashlib.sha256(original).hexdigest() == job["file_sha256"]
+    offline = dict(options, field_keyring=str(tmp_path / "offline.keyring"))
+    with af.open(path, storage=af.Storage.DIRECTORY) as db:
+        db.configure_protected_tables(offline, signing_secret=secret)
+        assert db.pending_plaintext_migrations(operator_secret=secret) == [job]
+        with pytest.raises(af.errors.AntflyError):
+            db.protected_table("reports").key_dependencies(operator_secret=secret)
+        with pytest.raises(af.errors.AntflyError):
+            db.migrate_plaintext_table("reports", schema, **request)
+        assert "reports" not in db.list_tables()
+    candidate.write_bytes(original[:-1] + bytes([original[-1] ^ 1]))
+    with af.open(path, storage=af.Storage.DIRECTORY) as db:
+        db.configure_protected_tables(options, signing_secret=secret)
+        with pytest.raises(af.errors.AntflyError):
+            db.migrate_plaintext_table("reports", schema, **request)
+        assert "reports" not in db.list_tables()
+    candidate.write_bytes(original)
+    with af.open(path, storage=af.Storage.DIRECTORY) as db:
+        db.configure_protected_tables(options, signing_secret=secret)
+        with pytest.raises(af.errors.AntflyError):
+            db.create_table("reports", schema)
+        with pytest.raises(af.errors.AntflyError):
+            db.migrate_plaintext_table("reports", schema, **dict(request, source_sha256="0" * 64))
+        for changed in (
+            dict(grants, fields=list(reversed(grants["fields"]))),
+            dict(grants, decrypt_roles=list(reversed(grants["decrypt_roles"]))),
+        ):
+            with pytest.raises(af.errors.AntflyError):
+                db.migrate_plaintext_table("reports", dict(schema, managed_encryption=changed), **request)
+        assert "reports" not in db.list_tables()
+        assert db.migrate_plaintext_table("reports", schema, stage_only=True, **request) == receipt
+        assert db.migrate_plaintext_table("reports", schema, **request) == receipt
+    assert not list(tables.glob(".antfly-protected-*"))
+    with af.open(path, storage=af.Storage.DIRECTORY) as db:
+        db.configure_protected_tables(options, signing_secret=secret)
+        table = db.protected_table("reports")
+        assert db.pending_plaintext_migrations(operator_secret=secret) == []
+        assert table.file_inventory(operator_secret=secret)["file_generations"][0]["role"] == "active"
+        assert table.key_dependencies(operator_secret=secret)["file_id"] == receipt["file_id"]
+        policy = table.policy()["policy"]
+        notes = _proof(secret, policy, ["notes", "reader"], "read", relational=False)
+        both = _proof(secret, policy, ["diagnosis", "notes", "reader"], "read", relational=False)
+        assert table.get(notes, "entry", decrypt=True) == ({"patient": {"notes": "treatment", "visits": 2}}, None)
+        assert table.get(both, "entry", decrypt=True) == (row, None)
+
+
+def test_pending_migration_inventory_survives_independent_publication(require_native, tmp_path):
+    source = tmp_path / "input.aflite"
+    path = tmp_path / "main"
+    secret, options, schema = _migration_config(tmp_path)
+    with af.create(source, storage=af.Storage.LITE) as writer:
+        writer.batch_json({"inserts": {"entry": {"notes": "private-value"}}})
+    digest = hashlib.sha256(source.read_bytes()).hexdigest()
+    request = dict(source=str(source), source_sha256=digest, operator_secret=secret)
+    with af.open(path, storage=af.Storage.DIRECTORY) as db:
+        db.configure_protected_tables(options, signing_secret=secret)
+        first = db.migrate_plaintext_table("first", schema, stage_only=True, **request)
+        second = db.migrate_plaintext_table("second", schema, stage_only=True, **request)
+        assert first["file_id"] != second["file_id"]
+        jobs = db.pending_plaintext_migrations(operator_secret=secret)
+        assert [job["table"] for job in jobs] == ["first", "second"]
+    wrong = secrets.token_bytes(32)
+    with af.open(path, storage=af.Storage.DIRECTORY) as db:
+        db.configure_protected_tables(options, signing_secret=wrong)
+        with pytest.raises(af.errors.AntflyError):
+            db.pending_plaintext_migrations(operator_secret=wrong)
+    tables = path / "embedded" / "tables"
+    staged = {
+        hashlib.sha256(file.read_bytes()).hexdigest(): file for file in tables.glob(".antfly-protected-*/table.aflite")
+    }
+    first_path, second_path = (staged[job["file_sha256"]] for job in jobs)
+    spare = tmp_path / "spare"
+    first_path.rename(spare)
+    second_path.rename(first_path)
+    spare.rename(second_path)
+    with af.open(path, storage=af.Storage.DIRECTORY) as db:
+        db.configure_protected_tables(options, signing_secret=secret)
+        for name in ("first", "second"):
+            with pytest.raises(af.errors.AntflyError):
+                db.migrate_plaintext_table(name, schema, **request)
+        assert db.pending_plaintext_migrations(operator_secret=secret) == jobs
+    first_path.rename(spare)
+    second_path.rename(first_path)
+    spare.rename(second_path)
+    unexpected = second_path.parent / "unrelated"
+    unexpected.write_bytes(b"preserve")
+    with af.open(path, storage=af.Storage.DIRECTORY) as db:
+        db.configure_protected_tables(options, signing_secret=secret)
+        assert db.migrate_plaintext_table("second", schema, **request) == second
+        assert db.pending_plaintext_migrations(operator_secret=secret) == jobs[:1]
+        assert "first" not in db.list_tables()
+        assert "second" in db.list_tables()
+        assert unexpected.read_bytes() == b"preserve"
+    with af.open(path, storage=af.Storage.DIRECTORY) as db:
+        db.configure_protected_tables(options, signing_secret=secret)
+        assert db.migrate_plaintext_table("first", schema, **request) == first
+        assert db.pending_plaintext_migrations(operator_secret=secret) == []
+
+
 def test_released_plaintext_field_migration(require_native, tmp_path):
     # Unmodified v0.3.10 arm64 CLI (158465942293) wrote a v7 Lite file
     # using lite init and lite batch, then ran lite export on the closed file.
@@ -147,6 +290,7 @@ def test_plaintext_column_migration(require_native, tmp_path):
             "read_role": roles[0],
             "write_role": roles[1],
             "decrypt_role": roles[2],
+            "index_read_roles": [{"index": "by_visits", "role": "4" * 32}],
         },
     }
     with af.open(path, storage=af.Storage.DIRECTORY) as db:
@@ -160,9 +304,16 @@ def test_plaintext_column_migration(require_native, tmp_path):
                 operator_secret=secret,
             )
         assert "reports" not in db.list_tables()
-        receipt = db.migrate_plaintext_table(
-            "reports", schema, source=str(source), source_sha256=digest, operator_secret=secret
-        )
+        request = dict(source=str(source), source_sha256=digest, operator_secret=secret)
+        staged = db.migrate_plaintext_table("reports", schema, stage_only=True, **request)
+    with af.open(path, storage=af.Storage.DIRECTORY) as db:
+        db.configure_protected_tables(options, signing_secret=secret)
+        changed = dict(schema["managed_encryption"], index_read_roles=[{"index": "by_visits", "role": "5" * 32}])
+        with pytest.raises(af.errors.AntflyError):
+            db.migrate_plaintext_table("reports", dict(schema, managed_encryption=changed), **request)
+        assert "reports" not in db.list_tables()
+        receipt = db.migrate_plaintext_table("reports", schema, **request)
+        assert staged == receipt
         assert receipt["rows"] == 1
     with af.open(path, storage=af.Storage.DIRECTORY) as db:
         db.configure_protected_tables(options, signing_secret=secret)

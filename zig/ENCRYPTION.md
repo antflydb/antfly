@@ -4941,13 +4941,48 @@ private field on the second page, a changed index definition and a source
 with a named child table all failed before publication.
 
 Keep the source offline during conversion. This is a full copy under the
-exclusive directory guard. A failed conversion can consume a table ID.
-If interrupted between file installation and catalog publication, an
-unreferenced encrypted child may remain. Reconcile the directory before
-retiring either key. Reopen and check the name and policy after an
-uncertain result. Preserve the plaintext source and its backups under
-the original access and retention controls until cutover is verified.
-A clustered rolling conversion requires separate orchestration.
+exclusive directory guard. For a separate review step, supply
+`stage_only=True` to `migrate_plaintext_table`. The same checkpoint
+is used automatically before installation in a single-call migration.
+The operator can discover pending names after restarting the process.
+
+```python
+for job in db.pending_plaintext_migrations(operator_secret=issuer_secret):
+    pending = db.protected_table(job["table"])
+    inventory = pending.file_inventory(operator_secret=issuer_secret)
+    dependencies = pending.key_dependencies(operator_secret=issuer_secret)
+    assert dependencies["file_id"] == job["file_id"]
+```
+
+The checkpoint authenticates the policy, file identity, staging directory
+identifier, row count, source digest and encrypted file digest. It does
+not store the source path. Ordinary table creation cannot consume the
+reservation. The table stays out of listings and generic backups are
+blocked. Discovery authenticates the catalog even if a provider is offline.
+Count both key versions as required until the file checks succeed and
+the normal retirement inventory accounts for the published table.
+
+Repeat the original migration call with the same name, schema and trusted
+source digest to publish. If the reservation exists, the engine verifies
+the entire encrypted file and opens both envelopes at the staged or
+installed location. Recovery can finish after the original media have
+been unmounted. Check the policy and file ID first after an uncertain
+commit because publication may already have succeeded. Before the
+checkpoint commits, an interrupted copy must restart from the source.
+A process crash during that copy may leave private staging directories.
+Preserve the plaintext source and its backups under the original access
+and retention controls until cutover is verified. A clustered rolling
+conversion requires separate orchestration.
+
+Stripped Debug library `f6c0c7ced561` passed all 28 protected-table
+and patch cases. The [recovery tests](../py/packages/embedded/tests/test_protected_tables.py)
+closed the database, took the source offline and exercised both sides of
+the installation rename by moving the verified file before reopen in one
+case. They rejected a missing field key, a changed file, swapped candidates,
+a different digest, changed field paths and changed decrypt or index grants.
+Two independent reservations published in reverse order. The tests cover
+recovery from these disk states. Power loss during sync and partial copies
+before verification remain unqualified.
 
 #### Rotating a named table’s wrapping keys
 

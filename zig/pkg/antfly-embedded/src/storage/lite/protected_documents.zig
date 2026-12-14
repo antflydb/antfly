@@ -783,6 +783,7 @@ const StagedFile = struct {
     io: std.Io,
     dir: []u8,
     path: []u8,
+    token: [16]u8,
 
     fn init(a: A, io: std.Io, parent: []const u8) !StagedFile {
         var random: [16]u8 = undefined;
@@ -791,11 +792,15 @@ const StagedFile = struct {
         errdefer a.free(dir);
         try std.Io.Dir.cwd().createDir(io, dir, .fromMode(0o700));
         errdefer std.Io.Dir.cwd().deleteTree(io, dir) catch {};
-        return .{ .allocator = a, .io = io, .dir = dir, .path = try std.fs.path.join(a, &.{ dir, "table.aflite" }) };
+        return .{ .allocator = a, .io = io, .dir = dir, .token = random, .path = try std.fs.path.join(a, &.{ dir, "table.aflite" }) };
     }
 
     fn deinit(self: StagedFile) void {
         std.Io.Dir.cwd().deleteTree(self.io, self.dir) catch {};
+        self.release();
+    }
+
+    fn release(self: StagedFile) void {
         self.allocator.free(self.path);
         self.allocator.free(self.dir);
     }
@@ -822,6 +827,47 @@ pub const Table = opaque {
     /// supplies its trusted SHA-256 and a reservation for a new file. Nothing
     /// is installed until the closed candidate passes a full read-only scan.
     pub fn migratePlaintext(a: A, io: std.Io, source_path: []const u8, destination: []const u8, expected_sha256: [32]u8, config: Config, schema: ?[]const u8) !MigrationReceipt {
+        const candidate = try preparePlaintext(a, io, source_path, destination, expected_sha256, config, schema);
+        defer candidate.deinit();
+        try std.Io.Dir.cwd().renamePreserve(candidate.stage.path, .cwd(), destination, io);
+        try fs.syncDirPortable(io, std.fs.path.dirname(destination) orelse ".");
+        return candidate.receipt;
+    }
+
+    pub const Candidate = struct {
+        stage: StagedFile,
+        receipt: MigrationReceipt,
+
+        pub fn deinit(self: Candidate) void {
+            self.stage.deinit();
+        }
+
+        /// The durable catalog now owns the staged file, including when
+        /// publication returned an uncertain commit outcome.
+        pub fn retain(self: Candidate) void {
+            self.stage.release();
+        }
+
+        pub fn checkpoint(self: Candidate) !@import("embedded_catalog.zig").Migration {
+            const io = self.stage.io;
+            const digest = try migrationDigest(io, self.stage.path);
+            try fs.syncDirPortable(io, self.stage.dir);
+            try fs.syncDirPortable(io, std.fs.path.dirname(self.stage.dir) orelse ".");
+            return .{ .stage = self.stage.token, .source_sha256 = self.receipt.source_sha256, .file_sha256 = digest, .rows = self.receipt.rows };
+        }
+    };
+
+    pub fn migrationDigest(io: std.Io, path: []const u8) ![32]u8 {
+        const file = try std.Io.Dir.cwd().openFile(io, path, .{ .follow_symlinks = false });
+        defer file.close(io);
+        const stat = try file.stat(io);
+        if (stat.kind != .file) return error.SourceFileChanged;
+        var hash = std.crypto.hash.sha2.Sha256.init(.{});
+        try @import("../../api/backups.zig").hashFileContents(io, file, stat, &hash);
+        return hash.finalResult();
+    }
+
+    pub fn preparePlaintext(a: A, io: std.Io, source_path: []const u8, destination: []const u8, expected_sha256: [32]u8, config: Config, schema: ?[]const u8) !Candidate {
         if (config.replica != null or config.enrollment != .reserved or config.enrolled_file_id != null)
             return error.InvalidProtectedFieldPolicy;
         // Older released Lite file layouts require the matching writer's
@@ -857,7 +903,7 @@ pub const Table = opaque {
         return migrateSource(a, io, &source, file, stat, destination, expected_sha256, config, schema);
     }
 
-    fn migrateSource(a: A, io: std.Io, source: *db.Connection, file: std.Io.File, stat: std.Io.File.Stat, destination: []const u8, expected_sha256: [32]u8, config: Config, schema: ?[]const u8) !MigrationReceipt {
+    fn migrateSource(a: A, io: std.Io, source: *db.Connection, file: std.Io.File, stat: std.Io.File.Stat, destination: []const u8, expected_sha256: [32]u8, config: Config, schema: ?[]const u8) !Candidate {
         // A root with named tables cannot be flattened into one policy.
         {
             var txn = try source.db.core.store.beginReadTxn();
@@ -887,7 +933,7 @@ pub const Table = opaque {
         }
         const parent = std.fs.path.dirname(destination) orelse ".";
         const stage = try StagedFile.init(a, io, parent);
-        defer stage.deinit();
+        errdefer stage.deinit();
         const receipt: MigrationReceipt = blk: {
             const writer = try createWithSchema(a, io, stage.path, config, schema);
             defer writer.close();
@@ -909,9 +955,7 @@ pub const Table = opaque {
             if (schema == null) try migrateDocumentFloor(source, reader.state(), true);
         }
         try verifySource(io, file, stat, expected_sha256);
-        try std.Io.Dir.cwd().renamePreserve(stage.path, .cwd(), destination, io);
-        try fs.syncDirPortable(io, parent);
-        return receipt;
+        return .{ .stage = stage, .receipt = receipt };
     }
 
     fn verifySource(io: std.Io, file: std.Io.File, stat: std.Io.File.Stat, expected: [32]u8) !void {
