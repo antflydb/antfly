@@ -18,10 +18,76 @@ import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from passage_cold_wave import compare, db_wave, load_db_plan, opening_control_signature
+from passage_cold_wave import (
+    compare,
+    db_wave,
+    load_db_plan,
+    opening_control_signature,
+    ordered_posting_trial,
+    posting_traffic,
+)
 
 
 class ColdWaveTest(unittest.TestCase):
+    def test_ordered_trial_requires_verified_cold_and_warm_ranking(self):
+        plan = [dict(ordinal=0, eligible=150)]
+        cold = f"""passage_page_io reads=5 bytes=65536 warm=false
+passage_frozen_query ordinal=0 eligible=150 candidates=107 db_ns=80 queue_ns=10 from_release_ns=100 warm=false outcome=ok
+passage_db_recall bits=4 ordinal=0 overlap=97 digest={"c" * 64} warm=false
+passage_wave_memory process_peak_rss_kib=44 warm=false
+passage_wave_admission inflight=1 max_queue_ns=10 warm=false
+PASSAGE_PAGE callers=1 hits=100 wave_ns=102 warm=false
+"""
+        warm = cold.replace("warm=false", "warm=true").replace(
+            "reads=5 bytes=65536", "reads=0 bytes=0"
+        )
+        log = (
+            "passage_page_eviction pages=105\n"
+            "passage_ordered_reads calls=2 bytes=512000 span=262144\n"
+            + cold
+            + warm
+            + "passage_sustained width=1 samples=10 p50_ns=8 p95_ns=10 p99_ns=11 max_ns=11 reads=0 bytes=0\n"
+            + "1 passed; 0 skipped; 0 failed; 0 leaked.\n"
+        )
+        with TemporaryDirectory() as temp:
+            path = Path(temp) / "trial.log"
+            path.write_text(log)
+            with self.assertRaisesRegex(ValueError, "recovery"):
+                ordered_posting_trial(path, plan, 1, 262144)
+            result = ordered_posting_trial(
+                path, plan, 1, 262144, recovery_metered=False
+            )
+            self.assertEqual(result["warm_p95_ns"], 10)
+            self.assertFalse(result["recovery_metered"])
+            for bad in (
+                log.replace(warm, warm.replace("c" * 64, "d" * 64)),
+                log.replace("samples=10", "samples=9"),
+                log.replace("max_ns=11 reads=0", "max_ns=11 reads=5"),
+                log.replace("p95_ns=10", "p95_ns=13"),
+            ):
+                path.write_text(bad)
+                with self.assertRaises(ValueError):
+                    ordered_posting_trial(path, plan, 1, 262144, recovery_metered=False)
+
+    def test_posting_span_must_activate_before_the_cold_boundary(self):
+        record = "passage_ordered_reads calls=2 bytes=512000 span=262144\n"
+        empty = "passage_ordered_reads calls=0 bytes=0 span=262144\n"
+        boundary = "passage_page_io reads=9 bytes=900000 warm=false\n"
+        self.assertEqual(
+            posting_traffic(record + empty + boundary, 262144),
+            dict(calls=2, bytes=512000, span=262144),
+        )
+        for bad in (
+            record,
+            empty + boundary,
+            record + boundary + empty,
+            record.replace("calls=2", "calls=1") + boundary,
+            record + empty.replace("262144", "1048576") + boundary,
+            record + empty.replace("bytes=0", "bytes=bad") + boundary,
+        ):
+            with self.assertRaises(ValueError):
+                posting_traffic(bad, 262144)
+
     def test_opening_control_requires_same_slow_caller_and_rerank_stages(self):
         profile = dict(metadata_ns=19_910_000_000, artifact_ns=8_520_000_000)
         caller = dict(ordinal=0, service_ns=61_970_000_000, profile=profile)

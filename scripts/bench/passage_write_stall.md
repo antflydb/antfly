@@ -6382,3 +6382,21 @@ Queue and service maxima may come from different requests. Limiting
 admission to two improved the slowest caller in both trials, but the
 wave and physical read ranges overlap the control. No arm reached
 12 seconds. Keep this as a diagnostic, without a production cap.
+
+### Comparing contiguous posting reads
+
+Run the standalone four-bit fixture at widths one and eight in
+control, candidate, candidate, control order. Use 256 KiB as the
+control and set `ANTFLY_BENCH_WIDE_POSTINGS=1` for 1 MiB. Keep
+the frozen schedule and the same generation inputs. Collect ten
+sustained warm rounds after each cold and warm wave.
+
+Use `passage_cold_wave.ordered_posting_trial(path, plan, width, span)`
+with the span in bytes. For isolated fixtures without recovery
+counters, explicitly set `recovery_metered=False`. This checks that
+the counters are absent. It cannot establish zero recovery traffic.
+Compare ordered digests and overlap across treatments at each width.
+Report requested posting bytes and calls separately from device
+bytes and reads. Require both candidate runs to improve cold wave
+and slowest caller times over both controls without changing results.
+Check warm p95 and peak memory separately.
