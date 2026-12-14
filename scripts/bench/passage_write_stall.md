@@ -6441,3 +6441,14 @@ Report requested posting bytes and calls separately from device
 bytes and reads. Require both candidate runs to improve cold wave
 and slowest caller times over both controls without changing results.
 Check warm p95 and peak memory separately.
+
+Pass the four receipt paths in execution order to
+`compare_posting_trials(paths, plan, width, oracle)`. Supply the
+independent four-bit shortlist digests from `passage_scope_oracle.py`.
+The comparison requires primary eviction, unchanged profiled queries
+and candidate counts, identical ordered results and the same requested
+posting bytes. A tie or overlap between timing ranges does not count
+as an improvement. The wider allocator starts with 256 KiB for short
+ranges and releases that buffer before requesting 1 MiB for a longer
+range. Run `zig build lib-vectorindex-test -Dtest-filter='ordered posting reads'`
+to exercise the allocation failure and retry paths.

@@ -20,6 +20,7 @@ from tempfile import TemporaryDirectory
 
 from passage_cold_wave import (
     compare,
+    compare_posting_trials,
     db_wave,
     load_db_plan,
     opening_control_signature,
@@ -43,6 +44,7 @@ PASSAGE_PAGE callers=1 hits=100 wave_ns=102 warm=false
         )
         log = (
             "passage_page_eviction pages=105\n"
+            "passage_primary_eviction pages=15\n"
             "passage_ordered_reads calls=2 bytes=512000 span=262144\n"
             + cold
             + warm
@@ -59,6 +61,31 @@ PASSAGE_PAGE callers=1 hits=100 wave_ns=102 warm=false
             )
             self.assertEqual(result["warm_p95_ns"], 10)
             self.assertFalse(result["recovery_metered"])
+            paths = [Path(temp) / f"trial{i}.log" for i in range(4)]
+            wide = log.replace("span=262144", "span=1048576").replace(
+                "reads=5", "reads=4"
+            )
+            for receipt, content in zip(paths, [log, wide, wide, log]):
+                receipt.write_text(content)
+
+            def compare_spans():
+                return compare_posting_trials(
+                    paths, plan, 1, {"0": "c" * 64}, recovery_metered=False
+                )
+
+            self.assertEqual(
+                compare_spans()["improvements"],
+                {"physical_reads": True, "wave_s": False, "slowest_s": False},
+            )
+            for bad, message in (
+                (wide.replace("c" * 64, "d" * 64), "oracle"),
+                (wide.replace("overlap=97", "overlap=96"), "workload"),
+                (wide.replace("bytes=512000", "bytes=511999"), "byte count"),
+                (log, "treatment"),
+            ):
+                paths[1].write_text(bad)
+                with self.assertRaisesRegex(ValueError, message):
+                    compare_spans()
             for bad in (
                 log.replace(warm, warm.replace("c" * 64, "d" * 64)),
                 log.replace("samples=10", "samples=9"),

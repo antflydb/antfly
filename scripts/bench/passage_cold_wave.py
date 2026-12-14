@@ -525,6 +525,37 @@ def ordered_posting_trial(path, plan, width, span, rounds=10, *, recovery_metere
     )
 
 
+def compare_posting_trials(paths, plan, width, oracle, *, recovery_metered=True):
+    """Compare two span sizes in ABBA order against independent shortlist digests."""
+    if len(paths) != 4 or len({p.resolve() for p in paths}) != 4:
+        raise ValueError("four distinct posting receipts required")
+    expected = [oracle.get(str(q["ordinal"])) for q in plan[:width]]
+    trials = []
+    for path, span in zip(paths, (262144, 1048576, 1048576, 262144)):
+        trial = ordered_posting_trial(
+            path, plan, width, span, recovery_metered=recovery_metered
+        )
+        baseline = trials[0]["cold"] if trials else trial["cold"]
+        for wave in (trial["cold"], trial["warm"]):
+            if wave["ordered"] != expected:
+                raise ValueError("posting ranking differs from scoped oracle")
+            if any(
+                wave[k] != baseline[k]
+                for k in ("profiled_ordinals", "profiled_candidates", "overlap")
+            ):
+                raise ValueError("posting workload changed")
+        if not trial["cold"]["primary_pages_evicted_by_fixture"]:
+            raise ValueError("missing primary eviction")
+        if trials and trial["posting"]["bytes"] != trials[0]["posting"]["bytes"]:
+            raise ValueError("ordered posting byte count changed")
+        trials.append(trial)
+    improvements = {}
+    for metric in ("wave_s", "slowest_s", "physical_reads"):
+        a, b, c, d = [trial["cold"][metric] for trial in trials]
+        improvements[metric] = max(b, c) < min(a, d)
+    return {"trials": trials, "improvements": improvements}
+
+
 def posting_traffic(log, span):
     """Logical ordered read calls are distinct from physical device operations."""
     if span not in (256 * 1024, 1024 * 1024):
