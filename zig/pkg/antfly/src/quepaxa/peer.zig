@@ -1022,9 +1022,22 @@ pub fn Peer(comptime Log: type) type {
             return self.commandResultByDigest(index, Log.digest(request_id, bytes), sink);
         }
 
+        /// A timed-out caller may still have a completed application receipt.
+        /// Do not queue behind an active apply or attempt to advance the log.
+        pub fn tryCommandResult(self: *Self, index: u64, request_id: u128, bytes: []const u8, sink: anytype) !replicated.CommandResult {
+            const value = Log.digest(request_id, bytes);
+            if (!self.mutex.tryLock()) return error.ReadUnavailable;
+            defer self.mutex.unlock(self.io);
+            return self.commandResultLocked(index, value, sink);
+        }
+
         pub fn commandResultByDigest(self: *Self, index: u64, value: u256, sink: anytype) !replicated.CommandResult {
             try self.mutex.lock(self.io);
             defer self.mutex.unlock(self.io);
+            return self.commandResultLocked(index, value, sink);
+        }
+
+        fn commandResultLocked(self: *Self, index: u64, value: u256, sink: anytype) !replicated.CommandResult {
             return sink.commandResult(self.log.config.group, index, value, try self.log.prefixHash(index));
         }
 

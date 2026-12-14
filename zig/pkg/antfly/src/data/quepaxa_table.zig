@@ -1606,13 +1606,17 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             quorum.write_position = .{ .group = binding.target.shard_id, .slot = predecessor +| 1 };
             const index = quorum.run(.row, Peer.submitAfter, .{ self.peer, predecessor, request_id, encoded, random, self.max_rounds }) catch |err| switch (err) {
                 error.PrefixChanged => return error.RestoreStagingProgressChanged,
+                error.RaftBatchWriteOutcomeUnknown => return reconcileRestoreResult(self.peer, self.sink, predecessor +| 1, request_id, encoded, context),
                 else => return err,
             };
             // The page is committed. A busy writer can retry the same slot
             // locally while the caller's deadline still permits it.
             var applying = self.restoreConsensusWait(context);
             applying.write_position = .{ .group = binding.target.shard_id, .slot = index };
-            return applying.run(.row, finishRestoreMutation, .{ self.peer, self.sink, index, request_id, encoded, self.max_entries });
+            return applying.run(.row, finishRestoreMutation, .{ self.peer, self.sink, index, request_id, encoded, self.max_entries }) catch |err| switch (err) {
+                error.RaftBatchWriteOutcomeUnknown => return reconcileRestoreResult(self.peer, self.sink, index, request_id, encoded, context),
+                else => return err,
+            };
         }
 
         fn restoreConsensusWait(self: *@This(), context: operation.RequestContext) ConsensusWait {
@@ -3218,6 +3222,42 @@ test "QuePaxa orders scoped restore controls after retryable read barrier failur
     try std.testing.expectEqual(error.GroupLeaderUnavailable, restoreReadError(error.CatalogRoutingSnapshotTimeout));
     try std.testing.expectEqual(error.Canceled, restoreReadError(error.Canceled));
     try std.testing.expectEqual(error.RaftBatchWriteOutcomeUnknown, restoreReadError(error.RaftBatchWriteOutcomeUnknown));
+}
+
+// ConsensusWait joins the peer task before returning. If the wait raced
+// durable application, accept only the exact command's checkpointed result.
+// An absent, busy, mismatched or unreadable receipt leaves the outcome unknown.
+fn reconcileRestoreResult(peer: anytype, sink: anytype, index: u64, request_id: u128, encoded: []const u8, context: operation.RequestContext) anyerror!u64 {
+    context.ensureActive() catch return error.RaftBatchWriteOutcomeUnknown;
+    const result = peer.tryCommandResult(index, request_id, encoded, sink) catch return error.RaftBatchWriteOutcomeUnknown;
+    if (result.applied_index != index) return error.RaftBatchWriteOutcomeUnknown;
+    return result.requireSuccess();
+}
+
+test "QuePaxa orders scoped restore controls only with exact late receipts" {
+    const Fixture = struct {
+        failure: ?anyerror = null,
+        result: @import("../common/replicated_write.zig").CommandResult = .{ .applied_index = 17 },
+
+        fn tryCommandResult(self: *@This(), index: u64, id: u128, bytes: []const u8, _: void) !@TypeOf(self.result) {
+            if (self.failure) |err| return err;
+            if (index != 17 or id != 42 or !std.mem.eql(u8, bytes, "page")) return error.WrongApplicationResult;
+            return self.result;
+        }
+    };
+    var fixture: Fixture = .{};
+    try std.testing.expectEqual(@as(u64, 17), try reconcileRestoreResult(&fixture, {}, 17, 42, "page", .{}));
+    try std.testing.expectError(error.RaftBatchWriteOutcomeUnknown, reconcileRestoreResult(&fixture, {}, 17, 43, "page", .{}));
+    try std.testing.expectError(error.RaftBatchWriteOutcomeUnknown, reconcileRestoreResult(&fixture, {}, 17, 42, "other", .{}));
+    fixture.result.rejection = error.RestoreStagingProgressChanged;
+    try std.testing.expectError(error.RestoreStagingProgressChanged, reconcileRestoreResult(&fixture, {}, 17, 42, "page", .{}));
+    fixture.result.applied_index = 18;
+    try std.testing.expectError(error.RaftBatchWriteOutcomeUnknown, reconcileRestoreResult(&fixture, {}, 17, 42, "page", .{}));
+    fixture.result = .{ .applied_index = 17 };
+    for ([_]anyerror{ error.ReadUnavailable, error.ApplicationResultPending, error.WrongApplicationHistory }) |failure| {
+        fixture.failure = failure;
+        try std.testing.expectError(error.RaftBatchWriteOutcomeUnknown, reconcileRestoreResult(&fixture, {}, 17, 42, "page", .{}));
+    }
 }
 
 fn finishRestoreMutation(peer: anytype, sink: anytype, index: u64, request_id: u128, encoded: []const u8, max_entries: usize) anyerror!u64 {

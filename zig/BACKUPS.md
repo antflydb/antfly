@@ -1209,7 +1209,28 @@ formats then restored and verified all 108 cold replica reads each.
 
 The next 3,072-document run on the same stripped ReleaseFast CLI
 completed all three shards in 505.68, 760.59 and 747.74 seconds with
-22, 33 and 36 identified batch retries. Snapshot capture succeeded.
+22, 33 and 36 identified batch retries. All 9,216 source replica reads
+passed in 54.74 seconds. Snapshot capture took 38.15 seconds.
+Exporting the 269,182,100-byte AES-256-GCM AFE took 7.31 seconds.
+Restore took 1,400.02 seconds, with a peak CLI RSS of 37.8 MiB and a
+sampled aggregate server RSS peak of 4.31 GiB. After removing the
+archive, archive key and recovery repository, the three data voters
+rejoined in 1.09 seconds and served all 9,216 group-local document
+reads. This was a single run on a shared host with concurrent builds.
+Metadata quorum interruptions and ambiguous import writes occurred
+during restore. The paired 269,159,929-byte plaintext AFB exported in
+10.99 seconds. Its restore returned HTTP 503 before job admission when
+the selected metadata owner lost authority. The CLI emitted no job
+receipt. This trial provides no paired restore timing.
+
+The next implementation checks for a late application receipt when
+a QuePaxa restore proposal or apply wait expires. Once the peer task
+has joined, a caller with remaining time can check the local journal
+without waiting for the replica lock. The result must match the slot,
+request ID, command bytes and prefix hash. A recorded rejection remains
+a rejection. Unavailable or mismatched evidence preserves the unknown
+outcome for durable reconciliation. The timing above predates this
+change.
 
 A separate 36-document verification run on `514f09a803d6` checked 30
 directory store IDs on each of the source, AFE restore and AFB restore
