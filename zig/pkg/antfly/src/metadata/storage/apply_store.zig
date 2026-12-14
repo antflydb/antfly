@@ -89712,7 +89712,8 @@ test "SQL logical replication native catalog snapshot preserves the subscription
     try lookup.put(a, try ApplyStore.topologyActivationKeyForGroup(&activation_key, 21), activation);
     const head = try journal.key(a, .{ .group_id = 21, .incarnation = incarnation, .database_id = 1 }, "slot_control_head");
     defer a.free(head);
-    try validateSchemaReaderSnapshotCut(a, 21, &.{.{ .key = @constCast(head), .value = @constCast("1") }}, &lookup, null);
+    const head_row = [_]docstore.OwnedKVPair{.{ .key = @constCast(head), .value = @constCast("1") }};
+    try validateSchemaReaderSnapshotCut(a, 21, &head_row, &lookup, null);
 
     const rows = [_]docstore.OwnedKVPair{
         .{ .key = @constCast(key), .value = @constCast("{\"provider_export\":{\"checkpoint\":32}}") },
@@ -89761,7 +89762,8 @@ test "SQL prepared graph request snapshot requires the receipt decoder after han
     }
     var rejected = rows[1];
     rejected.value = @constCast("{\"participant_count\":0}");
-    try std.testing.expectError(error.InvalidMetadataSnapshot, validateSchemaReaderSnapshotCut(a, group, &.{rejected}, &values, null));
+    const rejected_rows = [_]docstore.OwnedKVPair{rejected};
+    try std.testing.expectError(error.InvalidMetadataSnapshot, validateSchemaReaderSnapshotCut(a, group, &rejected_rows, &values, null));
 }
 
 test "SQL prepared graph request without admission is rejected only after index removal" {
