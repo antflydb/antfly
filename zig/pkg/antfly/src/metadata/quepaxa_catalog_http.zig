@@ -73,6 +73,7 @@ pub const TestDriver = if (@import("builtin").is_test) struct {
     pub const notificationCursor = notification_maintenance.Cursor;
     pub const sqlLocks = @import("../system_catalog/lock_authority.zig");
     pub const workerSource = catalogWorkerSource;
+    pub const indexPublication = @import("relational_index/publication.zig");
     pub const catalogCall = @import("../system_catalog/server_call.zig").Call;
     pub const abandonedNamespaceStep = abandoned_temporary.stepCatalog;
     pub const temporaryNamespace = @import("retirement/scope/temporary_namespace_fixture.zig");
@@ -473,6 +474,7 @@ fn AdapterFor(comptime Group: type) type {
                 if (required_version != topology_protocol.graph_definition_version and
                     required_version != Catalog.graph_topology_version and required_version != Catalog.graph_receipt_topology_version and
                     required_version != topology_protocol.graph_unadmitted_abort_version and
+                    required_version != topology_protocol.index_delivery_version and
                     required_version != topology_protocol.sql_partition_membership_version and
                     required_version != topology_protocol.quepaxa_schema_prefix_version and
                     required_version != topology_protocol.quepaxa_schema_replay_version)
@@ -512,7 +514,8 @@ fn AdapterFor(comptime Group: type) type {
                     required == topology_protocol.sql_partition_membership_version;
                 const schema_prefix = command == .apply_schema_validation and
                     (required == topology_protocol.quepaxa_schema_prefix_version or required == topology_protocol.quepaxa_schema_replay_version);
-                if ((required > limit and !graph_receipt_admission and !graph_definition and !partition_membership and !schema_prefix) or
+                const index_delivery = Catalog.isRelationalIndexDelivery(command) and required == topology_protocol.index_delivery_version;
+                if ((required > limit and !graph_receipt_admission and !graph_definition and !partition_membership and !schema_prefix and !index_delivery) or
                     (activation != null and Catalog.topologyActivationDecoder(activation.?.version) == null)) return error.TableTopologyProtocolUpgradeRequired;
                 const entropy: std.Random.IoSource = .{ .io = self.group.peer.io };
                 const id = entropy.interface().int(u128) | 1;
@@ -761,6 +764,19 @@ fn AdapterFor(comptime Group: type) type {
                 // verified dependency closure.
                 .drop => true,
             };
+        }
+
+        fn submitRelationalIndex(session: *CatalogMutation, a: std.mem.Allocator, request: operation.RequestContext, input: @import("../system_catalog/server_call.zig").Call) ![]u8 {
+            if (!request.index_publication_authority) return error.Forbidden;
+            if ((input == .relational_index_prepare or input == .relational_index_begin) and !request.setting_admin) return error.Forbidden;
+            const required = switch (input) {
+                .relational_index_source_accept, .relational_index_source_complete => topology_protocol.index_delivery_version,
+                .relational_index_publish_decide => topology_protocol.index_publication_decision_version,
+                .relational_index_prepare, .relational_index_begin, .relational_index_owner_ack, .relational_index_cancel => topology_protocol.index_publication_head_version,
+                else => unreachable,
+            };
+            try session.ensureSubmissionDecoder(request, required);
+            return @import("../system_catalog/operations.zig").callRelationalIndex(session, a, request, input);
         }
 
         fn submitTableRetirement(session: *CatalogMutation, a: std.mem.Allocator, request: operation.RequestContext, command: []const u8) ![]u8 {
@@ -1107,6 +1123,22 @@ fn AdapterFor(comptime Group: type) type {
                     if (!supportsOrdinaryCatalogMutation(mutation.mutation)) return error.UnsupportedOperation;
                     return retryUnapplied(&session, request, mutateOrdinaryCatalog, .{ a, request, mutation });
                 },
+                .relational_index_status,
+                .relational_index_admission_status,
+                .relational_index_owner_decision,
+                .relational_index_owner_ack_status,
+                .relational_index_publish_status,
+                .relational_index_cancel_status,
+                .relational_index_source_accept_status,
+                => return operations.callRelationalIndex(&session, a, request, input),
+                .relational_index_prepare,
+                .relational_index_begin,
+                .relational_index_owner_ack,
+                .relational_index_publish_decide,
+                .relational_index_cancel,
+                .relational_index_source_accept,
+                .relational_index_source_complete,
+                => return retryUnapplied(&session, request, submitRelationalIndex, .{ a, request, input }),
                 .constraint_name_prepare, .constraint_name_check => return operations.readConstraintNames(&session, a, request, input),
                 .relation_schema_mutate, .relation_description_mutate, .relation_replace => return retryUnapplied(&session, request, operations.callRelationMutation, .{ a, request, input }),
                 .sql_catalog_prepare => |prepare| {

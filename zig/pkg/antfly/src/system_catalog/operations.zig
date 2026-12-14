@@ -3177,6 +3177,26 @@ pub fn callSqlTypeCatalog(svc: anytype, alloc: std.mem.Allocator, context: opera
     };
 }
 
+pub fn callRelationalIndex(svc: anytype, alloc: std.mem.Allocator, context: operation.RequestContext, input: @import("server_call.zig").Call) ![]u8 {
+    return switch (input) {
+        .relational_index_status => |request| relationalIndexStatusJson(svc, alloc, context, request),
+        .relational_index_prepare => |request| prepareRelationalIndexPublication(svc, alloc, context, request),
+        .relational_index_begin => |request| beginRelationalIndexPublication(svc, alloc, context, request),
+        .relational_index_admission_status => |request| relationalIndexAdmissionStatusJson(svc, alloc, context, request),
+        .relational_index_owner_decision => |request| relationalIndexOwnerDecisionJson(svc, alloc, context, request),
+        .relational_index_owner_ack => |request| acknowledgeRelationalIndexOwner(svc, alloc, context, request),
+        .relational_index_owner_ack_status => |request| relationalIndexOwnerAckStatusJson(svc, alloc, context, request),
+        .relational_index_publish_decide => |request| decideRelationalIndexPublication(svc, alloc, context, request),
+        .relational_index_publish_status => |request| relationalIndexPublicationDecisionStatusJson(svc, alloc, context, request),
+        .relational_index_cancel => |request| cancelRelationalIndexPublication(svc, alloc, context, request),
+        .relational_index_cancel_status => |request| relationalIndexCancellationStatusJson(svc, alloc, context, request),
+        .relational_index_source_accept => |request| acceptRelationalIndexSource(svc, alloc, context, request),
+        .relational_index_source_complete => |request| completeRelationalIndexSource(svc, alloc, context, request),
+        .relational_index_source_accept_status => |request| relationalIndexSourceAcceptanceStatusJson(svc, alloc, context, request),
+        else => unreachable,
+    };
+}
+
 pub fn readConstraintNames(svc: anytype, alloc: std.mem.Allocator, context: operation.RequestContext, input: @import("server_call.zig").Call) ![]u8 {
     if (!context.setting_admin) return error.Forbidden;
     _ = try svc.ensureTableTopologyProtocolReadyWithContext(context, protocol.constraint_occupancy_version);
@@ -3365,11 +3385,21 @@ pub fn call(svc: anytype, alloc: std.mem.Allocator, context: operation.RequestCo
         .fk_generation_publication_work => |after_child_table_id| fkGenerationPublicationWorkJson(svc, alloc, context, after_child_table_id),
         .fk_generation_publication_decision => |request| fkGenerationPublicationDecisionJson(svc, alloc, context, request),
         .fk_generation_publication_source_decision => |request| fkGenerationPublicationSourceDecisionJson(svc, alloc, context, request),
-        .relational_index_status => |request| relationalIndexStatusJson(svc, alloc, context, request),
-        .relational_index_prepare => |request| prepareRelationalIndexPublication(svc, alloc, context, request),
-        .relational_index_begin => |request| beginRelationalIndexPublication(svc, alloc, context, request),
-        .relational_index_admission_status => |request| relationalIndexAdmissionStatusJson(svc, alloc, context, request),
-        .relational_index_owner_decision => |request| relationalIndexOwnerDecisionJson(svc, alloc, context, request),
+        .relational_index_status,
+        .relational_index_prepare,
+        .relational_index_begin,
+        .relational_index_admission_status,
+        .relational_index_owner_decision,
+        .relational_index_owner_ack,
+        .relational_index_owner_ack_status,
+        .relational_index_publish_decide,
+        .relational_index_publish_status,
+        .relational_index_cancel,
+        .relational_index_cancel_status,
+        .relational_index_source_accept,
+        .relational_index_source_complete,
+        .relational_index_source_accept_status,
+        => callRelationalIndex(svc, alloc, context, input),
         .schema_validation_owner_read,
         .schema_validation_discover,
         .schema_validation_work,
@@ -3378,15 +3408,6 @@ pub fn call(svc: anytype, alloc: std.mem.Allocator, context: operation.RequestCo
         .schema_validation_receipt_read,
         .schema_validation_submit,
         => callSchemaValidation(svc, alloc, context, input),
-        .relational_index_owner_ack => |request| acknowledgeRelationalIndexOwner(svc, alloc, context, request),
-        .relational_index_owner_ack_status => |request| relationalIndexOwnerAckStatusJson(svc, alloc, context, request),
-        .relational_index_publish_decide => |request| decideRelationalIndexPublication(svc, alloc, context, request),
-        .relational_index_publish_status => |request| relationalIndexPublicationDecisionStatusJson(svc, alloc, context, request),
-        .relational_index_cancel => |request| cancelRelationalIndexPublication(svc, alloc, context, request),
-        .relational_index_cancel_status => |request| relationalIndexCancellationStatusJson(svc, alloc, context, request),
-        .relational_index_source_accept => |request| acceptRelationalIndexSource(svc, alloc, context, request),
-        .relational_index_source_complete => |request| completeRelationalIndexSource(svc, alloc, context, request),
-        .relational_index_source_accept_status => |request| relationalIndexSourceAcceptanceStatusJson(svc, alloc, context, request),
         .query_population_job => |request| callQueryPopulationJob(svc, alloc, context, request, svc.query_population_jobs),
         .query_population_prepare => |request| prepareQueryPopulation(svc, alloc, context, request),
         .fk_initial_create_prepare => |request| prepareFkInitialCreate(svc, alloc, context, request),

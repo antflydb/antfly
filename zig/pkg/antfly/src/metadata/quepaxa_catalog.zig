@@ -37,6 +37,13 @@ pub const restore_topology_version = topology_protocol.source_restore_guard_vers
 pub const graph_topology_version = topology_protocol.graph_external_commit_version;
 pub const graph_receipt_topology_version = topology_protocol.graph_request_receipt_version;
 
+pub fn isRelationalIndexDelivery(command: storage.TransitionCommand) bool {
+    return switch (command) {
+        .accept_relational_index_delivery, .complete_relational_index_source => true,
+        else => false,
+    };
+}
+
 pub fn topologyActivationDecoder(version: u16) ?u16 {
     return if (version <= table_topology_version)
         0
@@ -859,6 +866,11 @@ pub fn Group(comptime Peer: type) type {
                     if (prefix == null or !std.meta.eql(activation, self.topologyActivation(activation.version))) return error.WrongCatalogCut;
                     try self.peer.requireDecoderVersion(decoder);
                 }
+            }
+            if (isRelationalIndexDelivery(command)) {
+                if (prefix == null) return error.WrongCatalogCut;
+                const active = (try self.store.topologyActivation(cfg.group)) orelse return error.ApplicationDecoderUnavailable;
+                if (!active.satisfies(self.topologyActivation(topology_protocol.index_delivery_version))) return error.ApplicationDecoderUnavailable;
             }
             if (command == .apply_sql_prepared_transaction) {
                 const wire = @import("schema_reader_wire.zig");

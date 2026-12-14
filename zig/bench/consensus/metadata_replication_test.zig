@@ -54,12 +54,13 @@ test "QuePaxa HTTP catalog retries only proven non-application with the original
     }
 }
 
-test "QuePaxa HTTP catalog applies bound relation mutations and rejects a stale schema guard" {
+test "QuePaxa HTTP catalog recovers guarded relation changes and index publication decisions" {
     const fixture = @import("http_cluster.zig");
     const catalog = antfly.metadata.quepaxa_catalog;
     const Catalog = catalog.Group(fixture.Group);
     const adapter = antfly.metadata.quepaxa_catalog_http;
     const Call = adapter.TestDriver.catalogCall;
+    const publication = adapter.TestDriver.indexPublication;
     const group = 41;
     const table: antfly.metadata.TableRecord = .{ .table_id = 7, .name = "docs", .schema_json = "{}" };
     var cluster: Cluster = undefined;
@@ -78,10 +79,12 @@ test "QuePaxa HTTP catalog applies bound relation mutations and rejects a stale 
     var second = try Catalog.open(&cluster.peers[1], &second_store, .enroll);
     try first.activate();
     const cut = try first.readCut();
+    try std.testing.expectError(error.WrongCatalogCut, first.propose(3, .{ .complete_relational_index_source = "{}" }));
+    try std.testing.expectError(error.ApplicationDecoderUnavailable, first.proposeAfter(cut, 3, .{ .complete_relational_index_source = "{}" }));
     const created = try first.proposeAfter(cut, 1, .{ .apply_table_topology = .{ .create = .{
         .expected_transition_generation = 0,
         .table = table,
-        .ranges = &.{.{ .group_id = 301, .range_id = 301, .table_id = table.table_id, .start_key = "" }},
+        .ranges = &.{.{ .group_id = 302, .range_id = 302, .table_id = table.table_id, .start_key = "" }},
     } } });
     _ = try first.waitForApplied(created);
     var schema_digest: [32]u8 = undefined;
@@ -116,6 +119,16 @@ test "QuePaxa HTTP catalog applies bound relation mutations and rejects a stale 
     try std.testing.expectEqual(@as(u32, 1), changed.schema_version);
     try std.testing.expect(changed.stamp.?.index > described.stamp.?.index);
     try std.testing.expectError(error.CatalogGenerationChanged, call(source.ptr, tmp, context, change));
+
+    var index_plan = try publication.testing.plan(tmp);
+    index_plan.before.name = "items";
+    index_plan.after.name = "items";
+    const indexed = try first.proposeAfter(try first.readCut(), 2, .{ .apply_table_topology = .{ .create = .{
+        .expected_transition_generation = 0,
+        .table = index_plan.before,
+        .ranges = &.{index_plan.owners[0].range},
+    } } });
+    _ = try first.waitForApplied(indexed);
 
     var prefer_gc = false;
     for (0..32) |_| {
@@ -153,6 +166,26 @@ test "QuePaxa HTTP catalog applies bound relation mutations and rejects a stale 
     };
     const check: Call = .{ .constraint_name_check = .{ .guard = named_guard, .schema_json = occupied } };
     try std.testing.expectEqualStrings("true", try call(source.ptr, tmp, context, check));
+    const index_owners = try first_store.resolveSystemCatalogIdentities(tmp, group, .{ .relations = &.{.{ .name = "items" }} });
+    index_plan.table_guard.owner = (index_owners.relations[0] orelse return error.TestMissingRelation).owner;
+    index_plan.table_guard.incarnation = index_owners.relation_epoch.?.incarnation;
+    const prepare_index: Call = .{ .relational_index_prepare = .{ .guard = index_plan.table_guard, .index_name = index_plan.index_name } };
+    try std.testing.expectError(error.Forbidden, call(source.ptr, tmp, context, prepare_index));
+    const index_context: antfly.public_api.operation.RequestContext = .{ .setting_admin = true, .index_publication_authority = true };
+    const prepared_bytes = try call(source.ptr, tmp, index_context, prepare_index);
+    const prepared = try std.json.parseFromSliceLeaky(publication.PrepareCut, tmp, prepared_bytes, .{});
+    try prepared.requireRequest(tmp, prepare_index.relational_index_prepare);
+    try std.testing.expectEqual(.raft, prepared.authority);
+    const begin: Call = .{ .relational_index_begin = .{
+        .metadata_incarnation = prepared.metadata_incarnation,
+        .begin = .{ .plan = index_plan, .expected_head = prepared.expected_head },
+    } };
+    var prepared_plan = try index_plan.prepare(tmp);
+    defer prepared_plan.deinit();
+    const admission = try begin.relational_index_begin.observation(&prepared_plan);
+    const began_bytes = try call(source.ptr, tmp, index_context, begin);
+    const began = try std.json.parseFromSliceLeaky(publication.AdmissionStatus, tmp, began_bytes, .{});
+    try std.testing.expect(try began.isAdmitted(admission));
     const final_cut = try first.readCut();
 
     cluster.stop(0);
@@ -166,6 +199,23 @@ test "QuePaxa HTTP catalog applies bound relation mutations and rejects a stale 
         return error.TestRelationCatalogDidNotSettle;
     };
     try std.testing.expectEqualDeep(final_cut, recovered);
+    const survivor = adapter.adminSource(&second);
+    const survivor_call = survivor.vtable.system_catalog.?;
+    const seen = try survivor_call(survivor.ptr, tmp, index_context, .{ .relational_index_admission_status = admission });
+    const persisted = try std.json.parseFromSliceLeaky(publication.AdmissionStatus, tmp, seen, .{});
+    try std.testing.expect(try persisted.isAdmitted(admission));
+    const cancel: publication.CancelDecision = .{
+        .table_id = admission.table_id,
+        .id = admission.id,
+        .expected_revision = persisted.head.?.revision,
+        .failure = .requested,
+        .expected = .{ .metadata_incarnation = admission.metadata_incarnation, .plan_digest = admission.plan_digest },
+    };
+    const canceled_bytes = try survivor_call(survivor.ptr, tmp, index_context, .{ .relational_index_cancel = cancel });
+    const canceled = try std.json.parseFromSliceLeaky(publication.CancellationStatus, tmp, canceled_bytes, .{});
+    try std.testing.expect(try canceled.isCanceled(cancel));
+    const canceled_status = try survivor_call(survivor.ptr, tmp, index_context, .{ .relational_index_cancel_status = cancel });
+    try std.testing.expectEqualStrings(canceled_bytes, canceled_status);
     const stored = (try second_store.getTable(tmp, group, table.table_id)).?;
     try std.testing.expectEqualStrings(describe.relation_description_mutate.description, stored.description);
     try std.testing.expect(std.mem.indexOf(u8, stored.schema_json, "\"document_schemas\"") != null);

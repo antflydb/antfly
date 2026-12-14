@@ -29149,7 +29149,10 @@ pub const ApplyStore = struct {
         const ids = try self.indexedTableRangeIdsBoundedTxn(a, &txn, group_id, before.table_id, index_progress.max_owners);
         if (ids.len == 0) return error.GenerationPublicationChanged;
         const ranges = try a.alloc(metadata.RangeRecord, ids.len);
-        for (ids, ranges) |id, *range| range.* = try decodeRangeRecord(a, try txn.get(try rangeKeyForGroup(&buf, group_id, id)));
+        for (ids, ranges) |id, *range| {
+            if (authority == .raft and try usesQuePaxaPlacementTxn(&txn, group_id, id)) return error.UnsupportedNativeIndexOwner;
+            range.* = try decodeRangeRecord(a, try txn.get(try rangeKeyForGroup(&buf, group_id, id)));
+        }
         metadata_table_manager.sortKeyspaceRanges(metadata.RangeRecord, ranges);
         try self.validateFkGenerationTableTxn(&txn, group_id, before, ranges);
         var expected_head: ?[index_progress.Head.encoded_len]u8 = null;
@@ -29198,7 +29201,13 @@ pub const ApplyStore = struct {
         if (!try self.relationTopologyMutationAllowedTxn(txn, group_id, plan.before.table_id)) return error.RowPolicyUnsupported;
         const ranges = try self.alloc.alloc(metadata.RangeRecord, plan.owners.len);
         defer self.alloc.free(ranges);
-        for (plan.owners, ranges) |owner, *range| range.* = owner.range;
+        for (plan.owners, ranges) |owner, *range| {
+            // A Raft owner plan cannot reserve a QuePaxa range. Treat a
+            // placement change after preflight as a losing catalog CAS.
+            if (owner.receipt_authority == .raft and try usesQuePaxaPlacementTxn(txn, group_id, owner.range.group_id))
+                return error.GenerationPublicationChanged;
+            range.* = owner.range;
+        }
         try self.validateFkGenerationTableTxn(txn, group_id, plan.before, ranges);
         if (request.expected_head != null) _ = try index_publication.verifyJob(self.alloc, txn, group_id, plan.before.table_id);
     }
@@ -56091,6 +56100,12 @@ pub const ApplyStore = struct {
         var txn = try self.store.beginReadTxn();
         defer txn.abort();
         return loadQuePaxaPlacementGenesisTxn(a, &txn, metadata_group, group);
+    }
+
+    fn usesQuePaxaPlacementTxn(txn: *docstore.DocStore.Txn, metadata_group: u64, group: u64) !bool {
+        var key: [256]u8 = undefined;
+        if (try stagingGet(txn, try placementGenesisKeyForGroup(&key, metadata_group, group)) == null) return false;
+        return try stagingGet(txn, try nativeReturnCutoverKey(&key, metadata_group, group)) == null;
     }
 
     fn loadQuePaxaPlacementGenesisTxn(a: std.mem.Allocator, txn: *docstore.DocStore.Txn, metadata_group: u64, group: u64) !?std.json.Parsed(initial_placement.Genesis) {
