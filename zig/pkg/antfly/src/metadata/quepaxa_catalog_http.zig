@@ -1730,6 +1730,11 @@ fn AdapterFor(comptime Group: type) type {
             return api.nativeOwnerDataUri(a, view.stores, node, store);
         }
 
+        fn sqlRelationBoot(raw: *anyopaque, a: std.mem.Allocator, query: @import("sql/relation_lifecycle/boots.zig").Query, deadline: ?u64) !@import("sql/relation_lifecycle/boots.zig").Observation {
+            const group: *Group = @ptrCast(@alignCast(raw));
+            return @import("../api/table_catalog.zig").readSqlRelationBoot(restoreStatusSource(group), a, query, deadline);
+        }
+
         fn optionalAdminSnapshot(raw: *anyopaque, request: operation.RequestContext) !?api.AdminSnapshot {
             return try linearizableAdminSnapshot(raw, request);
         }
@@ -2088,6 +2093,7 @@ pub fn catalogSource(group: anytype) @import("../api/table_catalog.zig").Catalog
         .admin_snapshot = Adapter.adminSnapshot,
         .free_admin_snapshot = Adapter.freeAdminSnapshot,
         .catalog_identity = Adapter.catalogIdentity,
+        .sql_relation_boot = Adapter.sqlRelationBoot,
         .routing_snapshot = Adapter.observedRoutingSnapshot,
         .linearizable_routing_snapshot = Adapter.deadlineRoutingSnapshot,
         .table_routing_snapshot = Adapter.observedTableSnapshot,

@@ -23585,7 +23585,11 @@ pub const ProvisionedTableWriteSource = struct {
         const self: *ProvisionedTableWriteSource = @ptrCast(@alignCast(ptr));
         if (self.replicated_batcher) |batcher| {
             try enforceReplicationWriteGateOptional(self.replication_write_gate);
-            try batcher.batchGroupLocal(alloc, group_id, table_name, req);
+            if (req.transaction != null and req.restore_staging_scope != null) {
+                // Resolve and acknowledge share private descriptor admission
+                // with begin and prepare, including local native targets.
+                try batcher.batchGroupLocalWithPreDecisionContext(alloc, group_id, table_name, req, .{});
+            } else try batcher.batchGroupLocal(alloc, group_id, table_name, req);
             return {};
         }
         if (comptime control_only_storage_sources) {

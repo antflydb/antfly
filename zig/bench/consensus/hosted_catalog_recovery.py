@@ -1620,7 +1620,7 @@ def assert_public_sql_sequence_recovery(cluster, apis):
     assert status != 200 and reply.get("code") == "42P01", (status, reply)
 
 
-def assert_native_temporary_recovery(
+def assert_native_owner_recovery(
     cluster, processes, apis, start_data, metadata_backend, placement_backend, cli
 ):
     def catalog_voter():
@@ -1678,8 +1678,8 @@ def assert_native_temporary_recovery(
     boot_query = {"sql_relation_boot_read": {"node": node}}
     lifetimes = {"sql_relation_lifetime_page": {"selection": {"node": node}}}
 
-    def ready_boot(voter, previous=0):
-        deadline = time.monotonic() + 35
+    def ready_boot(voter, previous=0, *, temporary_retired=False):
+        deadline = time.monotonic() + 65
         while True:
             status, body = read_catalog(voter, boot_query)
             if status == 200:
@@ -1691,7 +1691,7 @@ def assert_native_temporary_recovery(
                     and boot["generation"] > previous
                     and boot["phase"] == "ready"
                 ):
-                    if previous:
+                    if temporary_retired:
                         status, page = read_catalog(voter, lifetimes)
                         if status == 200 and not json.loads(page)["entries"]:
                             return boot
@@ -1739,8 +1739,63 @@ def assert_native_temporary_recovery(
         cluster, placement_backend, metadata_backend=metadata_backend
     )
     start_data(node)
-    after = ready_boot(catalog_voter(), before["generation"])
+    after = ready_boot(catalog_voter(), before["generation"], temporary_retired=True)
     assert after["unclean_restart"], after
+
+    def current_sql_endpoint():
+        status, payload = request(
+            cluster,
+            catalog_voter(),
+            "POST",
+            "/internal/v1/catalog/linearizable-snapshot",
+            {},
+        )
+        assert status == 200, (status, payload)
+        return next(
+            store["api_url"] + "/db/v1/sql"
+            for store in json.loads(payload)["stores"]
+            if store["node_id"] == node and store["store_id"] == node
+        )
+
+    def native_sql(endpoint, statement):
+        status, payload = json_request(
+            endpoint, "POST", {"statement": statement}, timeout=20
+        )
+        return status, json.loads(payload)
+
+    endpoint = current_sql_endpoint()
+    create = (
+        "CREATE UNLOGGED TABLE unlogged_recovery "
+        "(id BIGINT PRIMARY KEY, score BIGINT, "
+        "CONSTRAINT positive_score CHECK (score > 0))"
+    )
+    deadline = time.monotonic() + 25
+    while True:
+        status, result = native_sql(endpoint, create)
+        if status == 200:
+            break
+        assert ddl_not_admitted(status, result) and time.monotonic() < deadline, (
+            status,
+            result,
+        )
+        time.sleep(0.25)
+    status, result = native_sql(endpoint, "INSERT INTO unlogged_recovery VALUES (1, 5)")
+    assert status == 200 and result["rows_affected"] == 1, (status, result)
+
+    processes[node].kill()
+    assert processes[node].wait(timeout=15) == -signal.SIGKILL
+    start_data(node)
+    recovered = ready_boot(catalog_voter(), after["generation"])
+    assert recovered["unclean_restart"], recovered
+    endpoint = current_sql_endpoint()
+    status, result = native_sql(endpoint, "SELECT id FROM unlogged_recovery")
+    assert status == 200 and result["rows"] == [], (status, result)
+    status, result = native_sql(
+        endpoint, "INSERT INTO unlogged_recovery VALUES (2, -1)"
+    )
+    assert status != 200 and result["code"] == "23514", (status, result)
+    status, result = native_sql(endpoint, "INSERT INTO unlogged_recovery VALUES (2, 5)")
+    assert status == 200 and result["rows_affected"] == 1, (status, result)
 
 
 def assert_public_sql_recovery(
@@ -1760,7 +1815,7 @@ def assert_public_sql_recovery(
     sql_unique_index_cli=None,
 ):
     if sql_temp_cli:
-        return assert_native_temporary_recovery(
+        return assert_native_owner_recovery(
             cluster,
             processes,
             apis,
@@ -3601,6 +3656,7 @@ def assert_initial_placement(
             mixed_catalog_creates
             or voter_replacement == "coordinator"
             or sql_fk_partition
+            or sql_temp_cli
             or sql_unique_index_cli
             or (metadata_backend == "raft" and (sql_ddl or sql_session or sql_drop))
         ):
@@ -8779,7 +8835,7 @@ if __name__ == "__main__":
         "--sql-temp",
         type=Path,
         metavar="ANTFLY_CLI",
-        help="Enroll data roots and verify temporary table retirement after owner and catalog restart",
+        help="Enroll data roots and verify temporary retirement and unlogged recovery after owner restart",
     )
     qualification.add_argument(
         "--sql-schema-validation",
@@ -9264,7 +9320,8 @@ if __name__ == "__main__":
     if args.sql_temp:
         print(
             f"{args.metadata_backend} catalog and data recovered the restarted native owner "
-            "and retired its former temporary table."
+            "and retired its former temporary table. The unlogged table recovered empty "
+            "and enforced its CHECK constraint."
         )
         raise SystemExit(0)
     if args.sql_session:
