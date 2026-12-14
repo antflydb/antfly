@@ -104,6 +104,13 @@ pub const transaction_protocol = protocol.batch_nonhistory_producer_protocol_ver
 pub const retirement_protocol = protocol.batch_sql_drop_control_protocol_version;
 pub const five_voter_successor_decoder_version: u16 = 84;
 pub const decoder_version = protocol.batch_active_graph_merge_protocol_version;
+// The first hosted release includes schema controls and exact distributed
+// transactions. A cold majority can activate those baseline formats.
+const baseline_transaction_decoder = protocol.batch_external_transaction_protocol_version;
+comptime {
+    std.debug.assert(decoder_version >= baseline_transaction_decoder);
+    std.debug.assert(baseline_transaction_decoder >= protocol.batch_schema_owner_control_protocol_version);
+}
 const restore_protocol = protocol.batch_document_retirement_protocol_version;
 const restore = local.storage_db_restore_staging_contract;
 
@@ -911,7 +918,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                 const prefix = try quorum.run(.admission, ownedPredecessor, .{ self, token, random });
                 const active = try projection.raftBatchProtocolVersionForRequest(group);
                 if (active < schema_log.protocol_version) {
-                    quorum.run(.admission, Peer.requireDecoderVersion, .{ self.peer, schema_log.protocol_version }) catch |err| switch (err) {
+                    quorum.run(.admission, Peer.requireDecoderQuorum, .{ self.peer, schema_log.protocol_version }) catch |err| switch (err) {
                         error.ApplicationDecoderUnavailable => return error.TableTopologyProtocolUpgradeRequired,
                         else => return err,
                     };
@@ -2432,7 +2439,13 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                         }
                     }
                     if (active < required) {
-                        try quorum.run(.admission, Peer.requireDecoderVersion, .{ self.peer, required });
+                        // A previously idle participant can see its first
+                        // transaction after a voter stops. Post-baseline
+                        // transaction formats still require all decoders.
+                        if (req.transaction != null and required <= baseline_transaction_decoder)
+                            try quorum.run(.admission, Peer.requireDecoderQuorum, .{ self.peer, required })
+                        else
+                            try quorum.run(.admission, Peer.requireDecoderVersion, .{ self.peer, required });
                         const activation = try @import("raft_batch.zig").encodeProtocolBarrier(a, table, required);
                         defer a.free(activation);
                         _ = quorum.run(.admission, Peer.submitAfter, .{ self.peer, prefix, random.int(u128) | 1, activation, random, self.max_rounds }) catch |err| switch (err) {

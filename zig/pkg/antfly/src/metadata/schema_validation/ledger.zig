@@ -56,7 +56,12 @@ pub fn requiresAdmissionAuthority(bytes: []const u8) bool {
 pub fn requiredDecoderVersion(bytes: []const u8) u16 {
     const protocol = @import("../topology_protocol.zig");
     const manifest = decoderJson(bytes) orelse return protocol.sql_sequence_retirement_version;
-    if (@import("../schema_reader_wire.zig").requiresQuePaxaSchemaPrefix(manifest)) return protocol.quepaxa_schema_prefix_version;
+    const wire = @import("../schema_reader_wire.zig");
+    if (wire.requiresQuePaxaSchemaReplay(manifest)) return protocol.quepaxa_schema_replay_version;
+    if (wire.requiresQuePaxaSchemaPrefix(manifest)) return if (requiresAdmissionAuthority(bytes))
+        protocol.quepaxa_schema_replay_version
+    else
+        protocol.quepaxa_schema_prefix_version;
     if (!requiresAdmissionAuthority(bytes)) return protocol.schema_validation_publication_version;
     if (@import("../schema_reader_wire.zig").requiresPartitionMembership(manifest)) return protocol.sql_partition_membership_version;
     if (@import("../schema_reader_wire.zig").requiresRetirementCohort(manifest)) return protocol.table_retirement_survivors_version;
@@ -917,7 +922,7 @@ pub fn readRootEpoch(txn: anytype, head: barriers.Head, owner: barriers.Owner, e
     const result = try readRawEpoch(txn, lookup, owner.ordinal, epoch);
     const retained: ?parent.Request = switch (result.request.lineage) {
         .retained_parent => |grant| (try readRawParent(txn, lookup, owner.ordinal, grant)) orelse return error.InvalidCatalogRecord,
-        .raft_replay => null,
+        .raft_replay, .quepaxa_replay => null,
         .native_recovery => null,
     };
     try result.validate(head, retained);
@@ -928,11 +933,13 @@ pub fn readRootEpoch(txn: anytype, head: barriers.Head, owner: barriers.Owner, e
         try preparation.verifyFor(owner.binding, result.source_owner.physical_root_incarnation);
         if (!std.mem.eql(u8, &preparation.proof.identity.metadata_incarnation, &head.metadata_incarnation)) return error.MetadataIncarnationMismatch;
         if (result.source_owner.root_epoch != 0) return error.InvalidCatalogRecord;
+        try requireInitialReplayProtocol(result.request, preparation);
     } else {
         const previous = try readRawEpoch(txn, lookup, owner.ordinal, epoch - 1);
         if (result.source_owner.root_epoch != epoch - 1 or result.request.revision <= previous.request.revision or
             result.source_owner.physical_root_incarnation != previous.request.physicalRoot() or
             !std.mem.eql(u8, &result.source_owner.root_digest, &try previous.digest())) return error.InvalidCatalogRecord;
+        try result.request.requireLaterQuePaxaWork(previous.request);
     }
     const digest = try result.digest();
     if (epoch == owner.root_epoch) {
@@ -1171,6 +1178,11 @@ pub const PreparedRootAdoption = struct {
 /// Exact retries observe the immutable accepted record without requiring the
 /// old source or a currently live destination. A stale missing epoch remains
 /// unknown; it cannot allocate a new epoch or reset the accepted phase counts.
+fn requireInitialReplayProtocol(request: roots.Request, preparation: evidence.SignedPreparation) !void {
+    const quepaxa = if (preparation.completed) |cut| cut.quepaxa != null else false;
+    if ((request.lineage == .quepaxa_replay) != quepaxa) return error.InvalidGenerationPublication;
+}
+
 pub fn prepareRootAdoption(txn: anytype, request: roots.Request, context: anytype) !PreparedRootAdoption {
     try request.validateShape();
     const head = try readHead(txn, request.lookup);
@@ -1189,10 +1201,18 @@ pub fn prepareRootAdoption(txn: anytype, request: roots.Request, context: anytyp
         !std.mem.eql(u8, &request.owner_digest, &try parent.ownerDigest(owner, head))) return error.GenerationPublicationChanged;
     const retained: ?parent.Request = switch (request.lineage) {
         .retained_parent => |grant| (try readParentAuthorization(txn, request.lookup, request.ordinal, grant)) orelse return error.GenerationPublicationChanged,
-        .raft_replay => null,
+        .raft_replay, .quepaxa_replay => null,
         .native_recovery => null,
     };
     try request.requireDestination(head, owner, retained);
+    if (owner.root_epoch == 0) {
+        var buffer: [192]u8 = undefined;
+        const key = try storageKey(request.lookup, .preparation, owner.ordinal, .ready).encode(&buffer);
+        try requireInitialReplayProtocol(request, try PreparationRecord.decode(try txn.get(key)));
+    } else {
+        const previous = try readRootEpoch(txn, head, owner, owner.root_epoch);
+        try request.requireLaterQuePaxaWork(previous.request);
+    }
     switch (request.proposal) {
         .audited => |value| {
             const checked = try context.verifyAdoption(txn, head, owner, evidence.SignedObservation{ .raft = value.observation });
@@ -1884,7 +1904,10 @@ const TestContext = struct {
     pub fn verifyBootstrap(self: *@This(), _: anytype, head: barriers.Head, owner: barriers.Owner, signed: @import("bootstrap.zig").CertifiedPreparation) !void {
         self.verifies += 1;
         if (self.reject) return error.StoreRootEnrollmentChanged;
-        _ = try signed.attestedScope(owner.binding, head.metadata_incarnation);
+        if (signed.completed.quepaxa != null)
+            try signed.verifyQuePaxa(owner.binding, head.metadata_incarnation)
+        else
+            _ = try signed.attestedScope(owner.binding, head.metadata_incarnation);
     }
     pub fn verifyNativeBootstrap(self: *@This(), _: anytype, head: barriers.Head, owner: barriers.Owner, signed: evidence.SignedPreparation) !void {
         self.verifies += 1;
@@ -2496,6 +2519,91 @@ fn testBootstrapRootRecovery(kind: local.storage_source_authority.Kind) !void {
     defer recovered.deinit();
     try std.testing.expect(recovered.head.install_revision > request.revision);
     try verifyGroup(a, &read, lookup.group, &context);
+}
+
+test "schema validation publication QuePaxa bootstrap binds the assignment and rejects older work after adoption" {
+    const a = std.testing.allocator;
+    const reads = @import("read.zig");
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.fmt.allocPrintSentinel(a, ".zig-cache/tmp/{s}/quepaxa-replay", .{tmp.sub_path}, 0);
+    defer a.free(path);
+    var fixture = try plan_mod.test_support.PlanFixture.init(a);
+    defer fixture.deinit();
+    const input = try contract.encodeInputs(a, .{ fixture.plan().before.schema_json, fixture.plan().after.schema_json, "fixture-catalog", "[\"id\"]" });
+    defer a.free(input);
+    for (&fixture.intents) |*intent| {
+        intent.binding.authority = .raft;
+        intent.binding.inputs = contract.hash(input);
+        intent.binding.fence.catalog_digest = contract.hash("fixture-catalog");
+    }
+    var prepared = try plan_mod.Prepared.init(a, fixture.plan());
+    defer prepared.deinit();
+    const owner = prepared.owners[0];
+    const root = try TestProofs.root();
+    const signer = try TestProofs.identity(prepared.head);
+    const completed_prefix: local.storage_read_consistency.ReadSafetyBarrier.FrozenProof = .{
+        .applied_index = 6,
+        .quepaxa = .{ .incarnation = prepared.head.metadata_incarnation, .configuration = 2, .prefix = @splat(74) },
+    };
+    var preparations: [2]evidence.SignedPreparation = undefined;
+    for (&preparations, prepared.owners) |*result, source| {
+        result.* = try evidence.SignedPreparation.sign(.{
+            .binding = source.binding,
+            .physical_root_incarnation = source.physical_root_incarnation,
+            .position = TestProofs.position(source, 1),
+        }, signer, 4, .{ .raft = 42 }, 6, completed_prefix, root);
+    }
+    var store = try local.storage_docstore.DocStore.open(a, path, .{});
+    defer store.close();
+    try store.put(TestContext.table_key, fixture.plan().before.schema_json);
+    var context: TestContext = .{};
+    var write = try store.beginWriteTxn();
+    errdefer write.abort();
+    try begin(a, &write, &prepared, &preparations, &.{input}, &context);
+
+    var work: @import("../../replication/shard_work_routing.zig").Token = .{
+        .group = owner.binding.fence.owner_group_id,
+        .application = 12,
+        .incarnation = prepared.head.metadata_incarnation,
+        .configuration = 2,
+        .node = signer.node_id,
+        .generation = 4,
+        .decision = 79,
+    };
+    const original: reads.ReplayControl = .{ .head = prepared.head, .owner = owner };
+    var destination = preparations[0].value;
+    destination.physical_root_incarnation = 87;
+    var replacement = try evidence.SignedPreparation.sign(destination, signer, 4, .{ .raft = 42 }, 6, completed_prefix, root);
+    const first = try original.prepareQuePaxaAdoption(.{ .bootstrap = try @import("bootstrap.zig").CertifiedPreparation.signQuePaxa(replacement, root) }, work, root);
+    var forged = first;
+    work.generation -= 1;
+    forged.lineage.quepaxa_replay.work = work.encode();
+    try std.testing.expectError(error.InvalidGenerationPublication, prepareRootAdoption(&write, forged, &context));
+    const head = try adoptRoot(&write, first, &context);
+    const adopted = try readOwner(&write, head, owner.ordinal);
+    try std.testing.expectEqual(@as(u64, 1), adopted.root_epoch);
+    try std.testing.expectEqual(@as(u16, 0), head.ready);
+
+    destination.physical_root_incarnation = 88;
+    replacement = try evidence.SignedPreparation.sign(destination, signer, 4, .{ .raft = 42 }, 6, completed_prefix, root);
+    const control: reads.ReplayControl = .{ .head = head, .owner = adopted };
+    const proposal: @FieldType(roots.Request, "proposal") = .{ .bootstrap = try @import("bootstrap.zig").CertifiedPreparation.signQuePaxa(replacement, root) };
+    const stale = try control.prepareQuePaxaAdoption(proposal, work, root);
+    try std.testing.expectError(error.GenerationPublicationChanged, prepareRootAdoption(&write, stale, &context));
+    work.generation = 5;
+    const second = try control.prepareQuePaxaAdoption(proposal, work, root);
+    _ = try adoptRoot(&write, second, &context);
+    try write.commit();
+
+    var read = try store.beginReadTxn();
+    defer read.abort();
+    const lookup = Lookup.fromHead(head);
+    try verifyGroup(a, &read, lookup.group, &context);
+    const before_close = try readHead(&read, lookup);
+    const newest = try readOwner(&read, before_close, owner.ordinal);
+    try std.testing.expectEqual(@as(u64, 2), newest.root_epoch);
+    try std.testing.expectEqual(@as(u128, 88), newest.physical_root_incarnation);
 }
 
 test "schema validation publication sparse recovery discovery bounds live locks and never loads plans" {
@@ -4703,7 +4811,7 @@ test "schema validation publication partition manifests require the partition de
         .{ .manifest = "{\"begin\":{\"plan\":{\"selection\":{\"partition_membership\":{}}}}}", .version = protocol.sql_partition_membership_version },
         .{ .manifest = "{\"begin\":{\"plan\":{\"partition_guar\\u0064s\":{}}}}", .version = protocol.sql_partition_membership_version },
         .{ .manifest = "{\"annotation\":\"partition_membership\",\"partition_guards\":null}", .version = protocol.schema_validation_publication_version },
-        .{ .manifest = "{\"begin\":{\"preparations\":[{\"completed\":{\"quepaxa\":{}}}]}}", .version = protocol.quepaxa_schema_prefix_version },
+        .{ .manifest = "{\"begin\":{\"preparations\":[{\"completed\":{\"quepaxa\":{}}}]}}", .version = protocol.quepaxa_schema_replay_version },
     };
     for (fixtures) |fixture| {
         var frame: [512]u8 = @splat(0);
@@ -4715,4 +4823,5 @@ test "schema validation publication partition manifests require the partition de
     }
     try std.testing.expectEqual(protocol.quepaxa_schema_prefix_version, requiredDecoderVersion("{\"ack\":{\"signed\":{\"raft\":{\"rooted\":{\"completed\":{\"que\\u0070axa\":{}}}}}}}"));
     try std.testing.expectEqual(protocol.schema_validation_publication_version, requiredDecoderVersion("{\"ack\":{\"annotation\":\"quepaxa\",\"completed\":{\"quepaxa\":null}}}"));
+    try std.testing.expectEqual(protocol.quepaxa_schema_replay_version, requiredDecoderVersion("{\"adopt_root\":{\"lineage\":{\"quepaxa_replay\":{}}}}"));
 }

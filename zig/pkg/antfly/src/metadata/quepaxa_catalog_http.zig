@@ -448,7 +448,8 @@ fn AdapterFor(comptime Group: type) type {
                     required_version != Catalog.graph_topology_version and required_version != Catalog.graph_receipt_topology_version and
                     required_version != topology_protocol.graph_unadmitted_abort_version and
                     required_version != topology_protocol.sql_partition_membership_version and
-                    required_version != topology_protocol.quepaxa_schema_prefix_version)
+                    required_version != topology_protocol.quepaxa_schema_prefix_version and
+                    required_version != topology_protocol.quepaxa_schema_replay_version)
                     _ = try self.ensureTableTopologyProtocolReadyWithContext(self.request, required_version);
                 const cut = self.cut orelse return error.MetadataSnapshotUnavailable;
                 const current = try self.group.store.topologyActivation(cut.group);
@@ -483,7 +484,8 @@ fn AdapterFor(comptime Group: type) type {
                 const graph_definition = command == .apply_system_catalog and required == topology_protocol.graph_definition_version;
                 const partition_membership = (command == .apply_fk_initial_create or command == .apply_schema_validation) and
                     required == topology_protocol.sql_partition_membership_version;
-                const schema_prefix = command == .apply_schema_validation and required == topology_protocol.quepaxa_schema_prefix_version;
+                const schema_prefix = command == .apply_schema_validation and
+                    (required == topology_protocol.quepaxa_schema_prefix_version or required == topology_protocol.quepaxa_schema_replay_version);
                 if ((required > limit and !graph_receipt_admission and !graph_definition and !partition_membership and !schema_prefix) or
                     (activation != null and Catalog.topologyActivationDecoder(activation.?.version) == null)) return error.TableTopologyProtocolUpgradeRequired;
                 const entropy: std.Random.IoSource = .{ .io = self.group.peer.io };
@@ -781,7 +783,7 @@ fn AdapterFor(comptime Group: type) type {
             const requires_quepaxa_prefix = session.group.initial_placement_backend == .quepaxa and
                 command.action == .begin and command.plan.?.partition_birth != null;
             const required = if (requires_quepaxa_prefix)
-                @max(command_decoder, topology_protocol.quepaxa_schema_prefix_version)
+                @max(command_decoder, topology_protocol.quepaxa_schema_replay_version)
             else
                 command_decoder;
             const operations = @import("../system_catalog/operations.zig");

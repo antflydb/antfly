@@ -29291,7 +29291,10 @@ pub const ApplyStore = struct {
                 }
                 if (epoch.request.proposal == .bootstrap) {
                     const signed = epoch.request.proposal.bootstrap;
-                    _ = try signed.attestedScope(owner.binding, head.metadata_incarnation);
+                    if (epoch.request.lineage == .quepaxa_replay)
+                        try signed.verifyQuePaxa(owner.binding, head.metadata_incarnation)
+                    else
+                        _ = try signed.attestedScope(owner.binding, head.metadata_incarnation);
                     if (signed.preparation.value.physical_root_incarnation != owner.physical_root_incarnation) return error.SchemaValidationJobChanged;
                     try self.store.requireOwnerRootProofTxn(txn, self.group, .{
                         .group_id = owner.binding.fence.owner_group_id,
@@ -29300,6 +29303,7 @@ pub const ApplyStore = struct {
                     }, signed.preparation.value.position, signed.proof, head.reader_requirements, .{
                         .cleanup = action == .cancel,
                         .require_source_authority = true,
+                        .allow_quepaxa_prefix = epoch.request.lineage == .quepaxa_replay,
                         .allow_empty_preparation = true,
                         .allow_empty_data_cut = signed.preparation.value.position == null,
                         .completed = signed.completed,
@@ -29314,7 +29318,7 @@ pub const ApplyStore = struct {
                     .group_id = owner.binding.fence.owner_group_id,
                     .namespace = owner.binding.fence.namespace,
                     .authority = owner.binding.authority,
-                }, cut, signed.proof, head.reader_requirements, .{ .cleanup = action == .cancel, .require_source_authority = true, .completed = signed.rooted.completed });
+                }, cut, signed.proof, head.reader_requirements, .{ .cleanup = action == .cancel, .require_source_authority = true, .allow_quepaxa_prefix = epoch.request.lineage == .quepaxa_replay, .completed = signed.rooted.completed });
                 return;
             }
             // Neither a signed historical receipt nor this body's requested
@@ -30006,7 +30010,11 @@ pub const ApplyStore = struct {
             if (head.metadata_group_id != self.group) return error.InvalidGenerationPublication;
             try owner.validate(head);
             for (std.meta.tags(@import("../schema_validation/publication.zig").Stage)) |stage| if (owner.has(stage)) return error.SchemaValidationRuntimeRecoveryRequired;
-            _ = try signed.attestedScope(owner.binding, head.metadata_incarnation);
+            const quepaxa = signed.completed.quepaxa != null;
+            if (quepaxa)
+                try signed.verifyQuePaxa(owner.binding, head.metadata_incarnation)
+            else
+                _ = try signed.attestedScope(owner.binding, head.metadata_incarnation);
             try self.store.requireOwnerRootProofTxn(txn, self.group, .{
                 .group_id = owner.binding.fence.owner_group_id,
                 .namespace = owner.binding.fence.namespace,
@@ -30014,6 +30022,7 @@ pub const ApplyStore = struct {
             }, signed.preparation.value.position, signed.proof, head.reader_requirements, .{
                 .cleanup = head.phase == .canceling and head.install_revision == 0,
                 .require_source_authority = true,
+                .allow_quepaxa_prefix = quepaxa,
                 .allow_empty_preparation = true,
                 .allow_empty_data_cut = signed.preparation.value.position == null,
                 .completed = signed.completed,

@@ -446,7 +446,8 @@ pub const graph_unadmitted_abort_version: u16 = 289;
 pub const quepaxa_raft_fk_placement_version: u16 = 290;
 /// Schema-owner receipts can bind a signed QuePaxa configuration and prefix.
 pub const quepaxa_schema_prefix_version: u16 = 291;
-pub const current_version: u16 = quepaxa_schema_prefix_version;
+pub const quepaxa_schema_replay_version: u16 = 292;
+pub const current_version: u16 = quepaxa_schema_replay_version;
 pub const pg_publication_version: u16 = @import("pg_publication.zig").protocol_version;
 pub const changefeed_control_version: u16 = @import("changefeed_control.zig").protocol_version;
 pub const source_control_version: u16 = @import("source_control.zig").protocol_version;

@@ -8566,7 +8566,15 @@ pub const DataServer = struct {
             job.continue_audit = true;
             return self.stepSchemaOwner(job, a, control, discovered, root, context);
         }
-        if (!native and try self.schemaQuePaxaHost(group) != null) return error.SchemaValidationRuntimeRecoveryRequired;
+        const quepaxa = if (native) null else try self.schemaQuePaxaHost(group);
+        const replay_work = if (quepaxa) |host| work: {
+            const token = try self.availableShardWork(host, group);
+            // Reading the assignment drives committed apply. Discover again
+            // before deciding whether this owner has a job header to audit.
+            discovered = try source.schemaOwnerStateAtRoot(group, table, context);
+            if (control.owner.physical_root_incarnation == discovered.state.physical_root_incarnation) return true;
+            break :work token;
+        } else null;
         // A canceled job publishes no candidate schema. Finish physical cleanup
         // before asking metadata to adopt this root; accepted ready/failed ACKs
         // remain immutable history and are replay-qualified by the later audit.
@@ -8601,6 +8609,13 @@ pub const DataServer = struct {
                     if (self.hotStandbyWriteGate()) |gate| try gate.check();
                     _ = self.schema_recovery_proposal_reuses.fetchAdd(1, .monotonic);
                     break :adoption rebased;
+                }
+                if (replay_work) |work| {
+                    if (pending.lineage != .quepaxa_replay or !std.mem.eql(u8, &pending.lineage.quepaxa_replay.work, &work.encode()) or
+                        pending.revision != control.head.revision or pending.expected_epoch != control.owner.root_epoch) break :cached;
+                    try pending.requireDestination(control.head, control.owner, null);
+                    _ = self.schema_recovery_proposal_reuses.fetchAdd(1, .monotonic);
+                    break :adoption pending;
                 }
                 if (pending.lineage != .raft_replay and pending.lineage != .retained_parent) break :cached;
                 const current = try self.schemaRecoveryRaftScope(control.owner.binding, discovered.root_generation, discovered.state.physical_root_incarnation, lookup.metadata_incarnation, root, context);
@@ -8641,6 +8656,21 @@ pub const DataServer = struct {
                     const prepared = try source.attestSchemaPreparationAtRoot(group, table, .{ .id = control.owner.binding.id, .provisional_plan = control.owner.binding.plan_digest, .fence = control.owner.binding.fence, .purpose = control.owner.binding.purpose, .authority = .native }, input, .{ .identity = scope.signing.identity, .reporter_incarnation = scope.signing.reporter_incarnation, .authority = .{ .native = scope.signing.binding_digest }, .native_pin = scope.signing.native_pin }, root, context);
                     break :adoption (try reads.prepareNativeAdoption(control, .{ .native_bootstrap = prepared })) orelse return false;
                 }
+                if (quepaxa) |host| {
+                    const binding = control.owner.binding;
+                    const signer = try self.schemaQuePaxaSigner(host, group, table, table_id, lookup.metadata_incarnation, root);
+                    const prepared = try source.attestSchemaPreparationAtRoot(group, table, .{
+                        .id = binding.id,
+                        .provisional_plan = binding.plan_digest,
+                        .fence = binding.fence,
+                        .purpose = binding.purpose,
+                        .authority = .raft,
+                    }, input, signer, root, context);
+                    if (prepared.value.physical_root_incarnation != discovered.state.physical_root_incarnation or
+                        prepared.proof.root_generation != discovered.root_generation) return error.SchemaValidationRuntimeRecoveryRequired;
+                    const certified = try @import("../metadata/schema_validation/bootstrap.zig").CertifiedPreparation.signQuePaxa(prepared, root);
+                    break :adoption try control.prepareQuePaxaAdoption(.{ .bootstrap = certified }, replay_work.?, root);
+                }
                 const scope = try self.schemaRecoveryRaftScope(control.owner.binding, discovered.root_generation, discovered.state.physical_root_incarnation, lookup.metadata_incarnation, root, context);
                 const certified = try source.attestSchemaBootstrapAtRoot(group, table, .{
                     .id = control.owner.binding.id,
@@ -8674,6 +8704,12 @@ pub const DataServer = struct {
                 if (observed == .pending) return true;
                 break :adoption (try reads.prepareNativeAdoption(control, .{ .audited_native = .{ .destination = audited.result.complete, .observation = observed.signed } })) orelse return false;
             }
+            if (quepaxa) |host| {
+                const signer = try self.schemaQuePaxaSigner(host, group, table, table_id, lookup.metadata_incarnation, root);
+                const observed = try source.attestQuePaxaSchemaOwnerAtRoot(group, table, header.binding, signer, root, context);
+                if (observed.rooted.root_generation != discovered.root_generation) return error.SchemaValidationRuntimeRecoveryRequired;
+                break :adoption try control.prepareQuePaxaAdoption(.{ .audited = .{ .destination = audited.result.complete, .observation = observed } }, replay_work.?, root);
+            }
             const scope = try self.schemaRecoveryRaftScope(header.binding, discovered.root_generation, discovered.state.physical_root_incarnation, lookup.metadata_incarnation, root, context);
             var session = try source.acquireRaftSchemaOwnerSession(group, table, header.binding, context);
             const observation = session.attestCompleted(scope, root) catch |err| {
@@ -8685,6 +8721,12 @@ pub const DataServer = struct {
                 break :adoption (try restored.prepareAdoptionOrReplay(audited.result.complete, observation)) orelse return false;
             break :adoption (try control.prepareAdoption(audited.result.complete, observation)) orelse return false;
         };
+        if (quepaxa) |host| {
+            const current = try host.acquireWork(group, context.cancellation);
+            if (!current.equals(replay_work.?)) return error.ShardWorkChanged;
+            if (!std.meta.eql(discovered, try source.schemaOwnerStateAtRoot(group, table, context)))
+                return error.SchemaValidationRuntimeRecoveryRequired;
+        }
         job.pending_adoption = request;
         job.pending_state = discovered;
         try context.ensureActive();

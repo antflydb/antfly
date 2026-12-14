@@ -1356,6 +1356,7 @@ def catalog_call(cluster, voter, query, *, retryable=False, expected_status=200)
         "fk_initial_create_status" in query
         or "fk_generation_publication_status" in query
         or "schema_validation_receipt_read" in query
+        or "schema_validation_owner_read" in query
     ):
         purpose = "read"
     elif any(
@@ -2086,6 +2087,86 @@ def assert_public_sql_recovery(
         assert status != 200 and reply.get("code") == "23502", (status, reply)
         return
 
+    def partition_owner(table):
+        voter = catalog_readers()[0]
+        status, body = request(
+            cluster, voter, "POST", "/internal/v1/catalog/linearizable-snapshot", {}
+        )
+        assert status == 200, (status, body)
+        snapshot = json.loads(body)
+        (row,) = (item for item in snapshot["ranges"] if item["table_id"] == table)
+        group = row["group_id"]
+        namespace = b"".join(
+            int(value).to_bytes(8, "big")
+            for value in (
+                table,
+                row.get("doc_identity_shard_id") or group,
+                row.get("doc_identity_range_id") or row.get("range_id") or group,
+            )
+        )
+        deadline = time.monotonic() + 20
+        while time.monotonic() < deadline:
+            for placement in snapshot["placement_intents"]:
+                record = placement["record"]
+                if record["group_id"] != group:
+                    continue
+                node = record["local_node_id"]
+                status, body = json_request(
+                    apis[node] + f"/internal/v1/groups/{group}/quepaxa/work-owner",
+                    "POST",
+                    {
+                        "metadata_group": snapshot["status"]["metadata_group_id"],
+                        "metadata_incarnation": snapshot["status"][
+                            "metadata_incarnation"
+                        ],
+                        "table_id": table,
+                        "node": node,
+                        "placement_version": record["metadata_version"],
+                    },
+                    headers={
+                        "X-Antfly-Trusted-Principal": service_token(
+                            cluster.credentials
+                        ),
+                    },
+                    timeout=4,
+                )
+                if status == 200:
+                    return node, {"group_id": group, "namespace": list(namespace)}
+                assert status in (503, 504), (node, status, body)
+            time.sleep(0.2)
+        raise AssertionError("No committed QuePaxa assignment for partition parent")
+
+    def stop_partition_owner(receipt, node, address):
+        voter = catalog_readers()[0]
+        deadline = time.monotonic() + 45
+        while time.monotonic() < deadline:
+            publication = catalog_call(
+                cluster,
+                voter,
+                {"fk_initial_create_status": int(receipt["table_id"])},
+                retryable=True,
+            )
+            lookup = (publication or {}).get("partition_journal")
+            if lookup:
+                query = {
+                    "schema_validation_owner_read": {
+                        "lookup": lookup,
+                        "ordinal": 0,
+                        "projection": "replay",
+                        "source_owner": address,
+                    }
+                }
+                replay = catalog_call(cluster, voter, query, retryable=True)
+                if replay and replay["head"]["ready"]:
+                    assert replay["head"]["released"] == 0, replay["head"]
+                    owner = replay["owner"]
+                    assert owner["root_epoch"] == 0, owner
+                    processes[node].kill()
+                    processes[node].wait(timeout=15)
+                    return query, owner["physical_root_incarnation"]
+            time.sleep(0.05)
+        raise AssertionError("Partition parent never acknowledged ready")
+
     if sql_fk:
 
         def submit_fk(endpoint, statement):
@@ -2195,13 +2276,23 @@ def assert_public_sql_recovery(
                 f"PRIMARY KEY (id, ts), FOREIGN KEY (parent_id) REFERENCES {name}(id)) "
                 "PARTITION BY RANGE (ts)",
             )
-            wait_initial_fk(partition_receipt, partitioned)
+            parent, _ = wait_initial_fk(partition_receipt, partitioned)
+            data_majority = (101, 102)
+            owner_after_loss = None
+            if sql_fk_partition == "owner-loss":
+                assigned, address = partition_owner(parent["table_id"])
+                data_majority = tuple(
+                    node for node in (100, 101, 102) if node != assigned
+                )
+                survivor, peer = (apis[node] + "/db/v1/sql" for node in data_majority)
 
             leaf_receipt = submit_fk(
                 peer,
                 f"CREATE TABLE {leaf} PARTITION OF {partitioned} "
                 "FOR VALUES FROM ('2026-01-01') TO ('2027-01-01')",
             )
+            if sql_fk_partition == "owner-loss":
+                owner_after_loss = stop_partition_owner(leaf_receipt, assigned, address)
             cluster.stop(1)
             restart_metadata()
             _, leaf_query = wait_initial_fk(leaf_receipt, leaf)
@@ -2221,6 +2312,17 @@ def assert_public_sql_recovery(
                     break
                 assert time.monotonic() < deadline, parent
                 time.sleep(0.4)
+            if owner_after_loss:
+                replay_query, original_root = owner_after_loss
+                adopted = catalog_call(cluster, voter, replay_query)["owner"]
+                assert (
+                    adopted["root_epoch"] > 0
+                    and adopted["root_origin"] == original_root
+                ), adopted
+                assert adopted["physical_root_incarnation"] != original_root, adopted
+                print(
+                    "Recovered the accepted schema progress on a replacement physical root."
+                )
             next_receipt = submit_fk(
                 survivor,
                 f"CREATE TABLE {next_leaf} PARTITION OF {partitioned} "
@@ -2252,7 +2354,7 @@ def assert_public_sql_recovery(
             expected = [["partition-row", "partition-parent"]]
             second = [["second-row", "partition-parent"]]
             read_rows(peer, select_leaf, expected)
-            survivor, peer = restart_data_majority((101, 102))
+            survivor, peer = restart_data_majority(data_majority)
             read_rows(
                 survivor,
                 select_family + " ORDER BY id",
@@ -8091,6 +8193,11 @@ if __name__ == "__main__":
         default=3,
         help="Select the data-shard voter count for --restore-voter-mount",
     )
+    parser.add_argument(
+        "--sql-fk-partition-owner-loss",
+        action="store_true",
+        help="Kill the assigned QuePaxa partition parent voter after its ready receipt",
+    )
     args = parser.parse_args()
     previous_replacement = (
         args.replacement_previous_metadata_binary,
@@ -8121,6 +8228,14 @@ if __name__ == "__main__":
         not args.quepaxa_data or args.metadata_backend != "quepaxa"
     ):
         parser.error("--voter-replacement requires QuePaxa metadata and data")
+    if args.sql_fk_partition_owner_loss and not (
+        args.sql_fk_partition
+        and args.quepaxa_data
+        and args.metadata_backend == "quepaxa"
+    ):
+        parser.error(
+            "--sql-fk-partition-owner-loss requires --sql-fk-partition with QuePaxa metadata and data"
+        )
     matching_backend_scenario = bool(
         args.sql_ddl
         or args.sql_drop
@@ -8345,7 +8460,11 @@ if __name__ == "__main__":
                 sql_ddl=args.sql_ddl,
                 sql_drop=args.sql_drop,
                 sql_fk=args.sql_fk.resolve() if args.sql_fk else False,
-                sql_fk_partition=bool(args.sql_fk_partition),
+                sql_fk_partition=(
+                    "owner-loss"
+                    if args.sql_fk_partition_owner_loss
+                    else bool(args.sql_fk_partition)
+                ),
                 sql_session=args.sql_session,
                 mixed_rows=args.mixed_rows,
                 mixed_profile=args.mixed_profile,

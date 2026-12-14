@@ -230,6 +230,24 @@ pub const ReplayControl = struct {
         if (!std.meta.eql(address, OwnerAddress.fromBinding(self.owner.binding))) return error.SchemaValidationJobChanged;
     }
 
+    pub fn prepareQuePaxaAdoption(self: @This(), proposal: @FieldType(@import("root_epoch.zig").Request, "proposal"), work: @import("../../replication/shard_work_routing.zig").Token, key: local.storage_db_root_signing_identity.State) !@import("root_epoch.zig").Request {
+        const lookup = Lookup.fromHead(self.head);
+        try self.requireFor(lookup, .fromBinding(self.owner.binding));
+        if (self.head.phase == .succeeded or self.head.phase == .canceled) return error.GenerationPublicationChanged;
+        var request: @import("root_epoch.zig").Request = .{
+            .lookup = lookup,
+            .ordinal = self.owner.ordinal,
+            .revision = self.head.revision,
+            .owner_digest = try @import("parent.zig").ownerDigest(self.owner, self.head),
+            .expected_epoch = self.owner.root_epoch,
+            .lineage = .{ .quepaxa_replay = .{ .work = work.encode(), .signature = @splat(0) } },
+            .proposal = proposal,
+        };
+        try request.signQuePaxaReplay(key);
+        try request.requireDestination(self.head, self.owner, null);
+        return request;
+    }
+
     pub fn prepareAdoption(self: @This(), destination: local.storage_db_relational_schema_root_contract.Evidence, observation: @import("attestation.zig").SignedRaftObservation) !?@import("root_epoch.zig").Request {
         try self.requireFor(.fromHead(self.head), .fromBinding(destination.value.rows.header.binding));
         const request: @import("root_epoch.zig").Request = .{
