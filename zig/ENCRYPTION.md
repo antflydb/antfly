@@ -6269,6 +6269,21 @@ majority included the replacement for each group and served a fresh write
 on each shard. The outage drill checked 28 distinct store IDs across four
 disks, including seven on the offline voter. Finalization after permanent
 node loss remains unqualified.
+
+The two-group outage drill also passed a rolling rewrap on that binary.
+With the outgoing disk offline, each successor stopped in turn while the
+other two committed writes on both shards. Retrying each rewrap left the
+new envelope unchanged. The 21 live stores retained their IDs and rejected
+the old keys. After a full cold restart, every successor served the rows
+locally and a quorum read confirmed a new write. The version 4 retirement
+plan still blocked both old keys on seven retained envelopes. After the
+offline disk was rewrapped, a second inventory and cold recovery cleared
+those keys for the four audited replica directories. The returning voter
+then reconciled shutdown using the replacement keys.
+
+This drill rotates the directory wrapping keys for apply stores, table
+primaries and change journals. It leaves data keys and checkpoint transfer
+keys unchanged. Audit external copies separately before retiring any key.
 [Encrypted replacement test](e2e/antfly/test_backup_restore.py)
 
 #### Replacing an encrypted QuePaxa data voter

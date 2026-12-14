@@ -4397,15 +4397,18 @@ def test_encrypted_raft_replacement_voter(monkeypatch, outage, shards):
     with encrypted_image("raft-drain") as work:
         monkeypatch.setenv("TMPDIR", str(work))
         monkeypatch.setenv("ANTFLY_RAFT_DATA_SNAPSHOT_SCOPE", secrets.token_hex(16))
+        rotate = outage and shards == 2
         rings = {}
+        ids = {}
         for role in ("PRIMARY", "DATA", "DATA_SNAPSHOT"):
+            ids[role] = f"old-{role}" if rotate else "test"
             ring = work / f"{role}.json"
             ring.touch(mode=0o600)
             ring.write_text(
                 json.dumps(
                     {
-                        "active": "test",
-                        "keys": [{"id": "test", "key": secrets.token_hex(32)}],
+                        "active": ids[role],
+                        "keys": [{"id": ids[role], "key": secrets.token_hex(32)}],
                     }
                 )
             )
@@ -4528,7 +4531,11 @@ def test_encrypted_raft_replacement_voter(monkeypatch, outage, shards):
             stores = set()
             stores_per_node = 1 + 3 * shards
 
+            inventory = {}
+            original_keys = {}
+
             def verify_replica(node):
+                inventory[node] = []
                 replica = cluster.root / f"data-{node}-replicas"
                 identity = (replica / "root_identity.checkpoint").read_bytes()
                 for role, dirs in (
@@ -4547,10 +4554,12 @@ def test_encrypted_raft_replacement_voter(monkeypatch, outage, shards):
                     for path, owner in dirs:
                         assert path.stat().st_dev == work.stat().st_dev
                         report = _verify_directory_key(
-                            binary, path, owner, rings[role], "test"
+                            binary, path, owner, rings[role], ids[role]
                         )
                         assert report["store_id"] not in stores
                         stores.add(report["store_id"])
+                        inventory[node].append((path, owner, role))
+                        original_keys[path] = report
                         other = "PRIMARY" if role == "DATA" else "DATA"
                         _verify_directory_key(binary, path, owner, rings[other], None)
                         _assert_markers_absent(path, markers)
@@ -4569,6 +4578,130 @@ def test_encrypted_raft_replacement_voter(monkeypatch, outage, shards):
                 for node in after - majority:
                     cluster._start_data_node(nodes[node])
                 check_local(after, initial | fresh | tail)
+                if rotate:
+                    # Keep the old disk offline throughout rollover and audit.
+                    monkeypatch.syspath_prepend(str(REPO_ROOT / "bench" / "consensus"))
+                    from rotation_evidence import audit_rotation
+
+                    roles = ("PRIMARY", "DATA")
+                    previous = {role: rings[role] for role in roles}
+                    current = {}
+                    rotated = {}
+                    for role in roles:
+                        ring = work / f"next-{role}.json"
+                        ring.touch(mode=0o600)
+                        kid = f"next-{role}"
+                        ring.write_text(
+                            json.dumps(
+                                {
+                                    "active": kid,
+                                    "keys": [{"id": kid, "key": secrets.token_hex(32)}],
+                                }
+                            )
+                        )
+                        current[role] = ring
+                        cluster.process_env[f"ANTFLY_RAFT_{role}_KEYRING"] = str(ring)
+
+                    def rotate_stopped(node):
+                        for path, owner, role in inventory[node]:
+                            command = [
+                                binary,
+                                "storage",
+                                "rewrap-directory-primary",
+                                path,
+                                owner,
+                                previous[role],
+                                current[role],
+                            ]
+                            subprocess.run(
+                                command, check=True, capture_output=True, timeout=15
+                            )
+                            envelope = path / "directory.key"
+                            updated = envelope.read_bytes()
+                            subprocess.run(
+                                command, check=True, capture_output=True, timeout=15
+                            )
+                            assert updated == envelope.read_bytes()
+                            report = _verify_directory_key(
+                                binary, path, owner, current[role], f"next-{role}"
+                            )
+                            assert report["store_id"] == original_keys[path]["store_id"]
+                            assert report["sha256"] != original_keys[path]["sha256"]
+                            _verify_directory_key(
+                                binary, path, owner, previous[role], None
+                            )
+                            rotated[path] = report
+
+                    rows = initial | fresh | tail
+                    for node in sorted(after):
+                        cluster.stop_data_node(node)
+                        verify_replica(node)
+                        rotate_stopped(node)
+                        # Commit under the other two voters before rejoining.
+                        batch = documents(f"rolling-{node}")
+                        _insert_docs(cluster, table, batch)
+                        rows.update(batch)
+                        cluster._start_data_node(nodes[node])
+                        check_local(after, rows)
+                    assert len(stores) == stores_per_node * 4
+                    for node in after:
+                        cluster.stop_data_node(node)
+
+                    def audit_stopped(retained_rings, name):
+                        return audit_rotation(
+                            binary,
+                            cluster.root,
+                            table,
+                            table_id,
+                            dict.fromkeys(nodes, previous),
+                            dict.fromkeys(after, current),
+                            {node: inventory[node] for node in after},
+                            [
+                                (path, owner, retained_rings[role])
+                                for path, owner, role in inventory[outgoing]
+                            ],
+                            {},
+                            evidence_name=name,
+                            replica_roots={
+                                node: cluster.root / f"data-{node}-replicas"
+                                for node in nodes
+                            },
+                        )
+
+                    def recover(reconcile, stage):
+                        for node in after:
+                            cluster._start_data_node(nodes[node])
+                        batch = documents(stage)
+                        _insert_docs(cluster, table, batch)
+                        rows.update(batch)
+                        check_local(after, rows)
+                        _assert_docs_readable(
+                            cluster, table, rows, consistency="read_index"
+                        )
+                        samples = [v["body"].encode() for v in rows.values()]
+                        samples += [base64.b64encode(value) for value in samples]
+                        reopened = {}
+                        for node in after:
+                            cluster.stop_data_node(node)
+                            for path, owner, role in inventory[node]:
+                                report = _verify_directory_key(
+                                    binary, path, owner, current[role], f"next-{role}"
+                                )
+                                assert report["sha256"] == rotated[path]["sha256"]
+                                _assert_markers_absent(path, samples)
+                                reopened[path] = report
+                        reconcile(reopened)
+
+                    # The seven retained envelopes block clearance despite
+                    # successful quorum recovery with 21 replacement envelopes.
+                    recover(audit_stopped(previous, "retained-old"), "post-rotation")
+                    rotate_stopped(outgoing)
+                    # Re-audit all four disks. Clearance is limited to these
+                    # directory keys, excluding transfer keys and external copies.
+                    recover(audit_stopped(current, "retained-new"), "post-retained")
+                    for node in after:
+                        cluster._start_data_node(nodes[node])
+                    check_local(after, rows)
                 cluster._start_data_node(nodes[outgoing])
                 finalize_shutdown()
                 assert wait_until(lambda: roster() == expected, timeout_s=60), (
@@ -4577,8 +4710,9 @@ def test_encrypted_raft_replacement_voter(monkeypatch, outage, shards):
                 check_local(after, initial | fresh | tail)
             for node in after:
                 cluster.stop_data_node(node)
-            for node in after:
-                verify_replica(node)
+            if not rotate:
+                for node in after:
+                    verify_replica(node)
             assert len(stores) == stores_per_node * (4 if outage else 3)
         finally:
             cluster.stop()

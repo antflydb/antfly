@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Reconcile a stopped QuePaxa rollout with subsequent cold recovery."""
+"""Reconcile a stopped consensus rollout with subsequent cold recovery."""
 
 import hashlib
 import json
@@ -24,6 +24,7 @@ def audit_rotation(
     histories,
     *,
     evidence_name="rotation-evidence",
+    replica_roots=None,
 ):
     """Pin original keys and all physical copies before restarting any voter."""
     directory = root / evidence_name
@@ -82,7 +83,10 @@ def audit_rotation(
     inventory.write_text(json.dumps(dict(version=1, copies=copies)))
     rings = directory / "profiles.json"
     rings.write_text(json.dumps(profiles))
-    roots = [str((root / f"data-{v}").resolve(strict=True)) for v in previous]
+    if replica_roots is None:
+        replica_roots = {v: root / f"data-{v}" for v in previous}
+    assert set(replica_roots) == set(previous)
+    roots = [str(path.resolve(strict=True)) for path in replica_roots.values()]
     command = [
         sys.executable,
         "-B",
