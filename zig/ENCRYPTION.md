@@ -8422,7 +8422,12 @@ records in one extent and leaves unreferenced WAL files unclassified. The
 HBC posting `AUTHORITY` marker counts as a control without a payload
 cipher only after its MAC verifies against the enrolled posting scope. A
 native bundle with unclassified files can still prove a known dependency. A scan with no matches leaves
-the copy unverified while those files remain unclassified.
+the copy unverified while those files remain unclassified. Cipher
+clearance also requires complete projection, control, WAL extent and
+record counts for every shard, including zero counts. Independent audits
+of identical native archives must agree on their per-shard cipher
+inventories. Identical checkpoints must agree on manifest and run
+ciphers. A mismatch blocks fleet clearance.
 [Native primary retirement evidence](../docs/reference/backup-preflight.md#check-a-retention-inventory-before-retiring-a-wrapping-key)
 Use the provisioned volume and snapshot identities to check the effective
 KMS policy. The Colony CRD declares `ebsEncrypted` and `ebsKmsKeyId` and

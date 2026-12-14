@@ -1599,67 +1599,65 @@ def verify_physical_generation(
 
 
 def native_primary_ciphers(primaries, unclassified):
+    """Require every inspector counter for clearance, even when it is zero."""
     ciphers = set()
     complete = type(unclassified) is int and unclassified == 0
+
+    def component(primary, name, fields):
+        nonlocal complete
+        row = primary.get(name)
+        if not isinstance(row, dict):
+            complete = False
+            return {}
+        if row.keys() != fields:
+            complete = False
+        # A partial scan can still prove a dependency on a known suite.
+        return row
+
+    def count(row, name):
+        nonlocal complete
+        value = row.get(name)
+        if type(value) is not int or not 0 <= value < 2**64:
+            complete = False
+            return 0
+        return value
+
     for primary in primaries:
         envelope = primary.get("envelope_cipher")
-        checkpoint = primary.get("checkpoint_ciphers")
         if envelope in ARCHIVE_CIPHERS:
             ciphers.add(envelope)
         else:
             complete = False
-        if not isinstance(checkpoint, dict):
-            complete = False
-            continue
+        checkpoint = component(
+            primary, "checkpoint_ciphers", RUN_CIPHERS.keys() | {"manifest_cipher"}
+        )
         manifest = checkpoint.get("manifest_cipher")
         if manifest in ARCHIVE_CIPHERS:
             ciphers.add(manifest)
         else:
             complete = False
         for field, suite in RUN_CIPHERS.items():
-            count = checkpoint.get(field)
-            if type(count) is not int or count < 0:
-                complete = False
-            elif count:
+            if count(checkpoint, field):
                 ciphers.add(suite)
-        if "projection_ciphers" in primary:
-            projection = primary["projection_ciphers"]
-            if not isinstance(projection, dict) or projection.keys() not in (
-                PROJECTION_CIPHERS.keys(),
-                PROJECTION_CIPHERS.keys() | {"wal_extents", "wal_ciphers"},
-                PROJECTION_CIPHERS.keys()
-                | {"wal_extents", "wal_ciphers", "cipher_free_controls"},
-            ):
-                complete = False
-                continue
-            for field, suite in PROJECTION_CIPHERS.items():
-                count = projection[field]
-                if type(count) is not int or count < 0:
+        projection = component(
+            primary,
+            "projection_ciphers",
+            PROJECTION_CIPHERS.keys()
+            | {"wal_extents", "wal_ciphers", "cipher_free_controls"},
+        )
+        for field, suite in PROJECTION_CIPHERS.items():
+            if count(projection, field):
+                ciphers.add(suite)
+        count(projection, "cipher_free_controls")
+        extents = count(projection, "wal_extents")
+        records = component(projection, "wal_ciphers", WAL_CIPHERS.keys())
+        for field, suite in WAL_CIPHERS.items():
+            if count(records, field):
+                # Missing or inconsistent extents cannot clear other suites.
+                # Preserve the positive WAL dependency independently.
+                ciphers.add(suite)
+                if not extents:
                     complete = False
-                elif count:
-                    ciphers.add(suite)
-            controls = projection.get("cipher_free_controls", 0)
-            if type(controls) is not int or controls < 0:
-                complete = False
-            if "wal_ciphers" in projection:
-                extents, records = (
-                    projection["wal_extents"],
-                    projection["wal_ciphers"],
-                )
-                if (
-                    type(extents) is not int
-                    or extents < 0
-                    or not isinstance(records, dict)
-                    or records.keys() != WAL_CIPHERS.keys()
-                ):
-                    complete = False
-                    continue
-                for field, suite in WAL_CIPHERS.items():
-                    count = records[field]
-                    if type(count) is not int or count < 0 or (count and not extents):
-                        complete = False
-                    elif count:
-                        ciphers.add(suite)
     return ciphers, complete
 
 

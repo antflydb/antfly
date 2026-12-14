@@ -1805,7 +1805,10 @@ def test_local_and_s3_archive_bindings(inventories, tmp_path, change):
         ]
 
 
-@pytest.mark.parametrize("change", ["group", "digest"])
+@pytest.mark.parametrize(
+    "change",
+    ["group", "digest", "envelope", "manifest", "projection", "wal", "unclassified"],
+)
 def test_same_scope_native_archive_requires_consistent_group_keys(
     inventories, tmp_path, change
 ):
@@ -1828,12 +1831,30 @@ def test_same_scope_native_archive_requires_consistent_group_keys(
                 **identity,
                 expected_sha256="ef" * 32,
                 status="verified_other_key",
+                native_unclassified_artifacts=0,
                 wrapping_key_id="outer",
                 object_id="ea" * 16,
                 native_primaries=[
                     dict(
                         group_id=g,
                         wrapping_key_id=f"inner-{g}",
+                        envelope_cipher="aes256-gcm",
+                        checkpoint_ciphers={
+                            "manifest_cipher": "aes256-gcm",
+                            "aes256_gcm_runs": g,
+                            "chacha20_poly1305_runs": 0,
+                        },
+                        projection_ciphers={
+                            "aes256_gcm_artifacts": g,
+                            "chacha20_poly1305_artifacts": 0,
+                            "xchacha20_poly1305_artifacts": 0,
+                            "wal_extents": 1,
+                            "wal_ciphers": {
+                                "aes256_gcm_records": g,
+                                "xchacha20_poly1305_records": 0,
+                            },
+                            "cipher_free_controls": 0,
+                        },
                         envelope_sha256=f"{g:02x}" * 32,
                     )
                     for g in (1, 2)
@@ -1850,6 +1871,16 @@ def test_same_scope_native_archive_requires_consistent_group_keys(
     if change == "group":
         # The same set of key IDs with swapped group assignments is inconsistent.
         mirror[0]["group_id"], mirror[1]["group_id"] = 1, 2
+    elif change == "envelope":
+        mirror[0]["envelope_cipher"] = "xchacha20-poly1305"
+    elif change == "manifest":
+        mirror[0]["checkpoint_ciphers"]["manifest_cipher"] = "xchacha20-poly1305"
+    elif change == "projection":
+        mirror[0]["projection_ciphers"]["aes256_gcm_artifacts"] += 1
+    elif change == "wal":
+        mirror[0]["projection_ciphers"]["wal_ciphers"]["aes256_gcm_records"] += 1
+    elif change == "unclassified":
+        reports["local"]["copies"][-1]["native_unclassified_artifacts"] = 1
     else:
         mirror[0]["envelope_sha256"] = "44" * 32
     result = evidence.reconcile(write(), lambda: now)
@@ -2125,7 +2156,9 @@ def test_native_repository_blobs_reconcile_with_independent_afe(
         assert previous["dependencies"] == [dict(scope_id="local", **blob)]
 
 
-@pytest.mark.parametrize("change", ["owner", "key", "digest", "missing", "independent"])
+@pytest.mark.parametrize(
+    "change", ["owner", "key", "digest", "missing", "independent", "envelope-cipher"]
+)
 def test_native_primary_binding_survives_archive_reencryption(
     inventories, tmp_path, change
 ):
@@ -2161,7 +2194,16 @@ def test_native_primary_binding_survives_archive_reencryption(
                 status="verified_other_key",
                 native_primaries=[
                     dict(
-                        group_id=7, wrapping_key_id="current", envelope_sha256="cc" * 32
+                        group_id=7,
+                        wrapping_key_id="current",
+                        envelope_sha256="cc" * 32,
+                        envelope_cipher="aes256-gcm",
+                        # Different cuts may reuse this envelope, with different runs.
+                        checkpoint_ciphers={
+                            "manifest_cipher": "aes256-gcm",
+                            "aes256_gcm_runs": len(copies),
+                            "chacha20_poly1305_runs": 0,
+                        },
                     )
                 ],
             )
@@ -2185,6 +2227,8 @@ def test_native_primary_binding_survives_archive_reencryption(
         inner["envelope_sha256"] = "xx" * 32
     elif change == "missing":
         del inner["envelope_sha256"]
+    elif change == "envelope-cipher":
+        inner["envelope_cipher"] = "xchacha20-poly1305"
     else:
         inner.update(envelope_sha256="cd" * 32, wrapping_key_id="new")
         assert reconcile()["status"] == evidence.CLEAR
@@ -2201,7 +2245,8 @@ def test_native_primary_binding_survives_archive_reencryption(
 
 
 @pytest.mark.parametrize(
-    "change", ["missing", "malformed", "store", "key", "owner", "mirror"]
+    "change",
+    ["missing", "malformed", "store", "key", "owner", "mirror", "manifest", "runs"],
 )
 @pytest.mark.parametrize("index", [False, True])
 def test_checkpoint_reconciles_directory_envelope(inventories, tmp_path, change, index):
@@ -2228,6 +2273,8 @@ def test_checkpoint_reconciles_directory_envelope(inventories, tmp_path, change,
             expected_sha256=item["sha256"],
             object_id=live["object_id"],
             envelope_sha256=live["expected_sha256"],
+            manifest_cipher="aes256-gcm",
+            run_cipher_counts={"aes256-gcm": 1, "chacha20-poly1305": 0},
             wrapping_key_id=live["wrapping_key_id"],
             status="verified_other_key",
         )
@@ -2259,6 +2306,10 @@ def test_checkpoint_reconciles_directory_envelope(inventories, tmp_path, change,
         row["wrapping_key_id"] = "previous"
     elif change == "owner":
         item["owner"] = "another-owner"
+    elif change == "manifest":
+        row["manifest_cipher"] = "xchacha20-poly1305"
+    elif change == "runs":
+        row["run_cipher_counts"]["aes256-gcm"] += 1
     elif change == "mirror":
         row["envelope_sha256"] = "fa" * 32
         if index:

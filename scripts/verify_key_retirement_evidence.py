@@ -601,6 +601,16 @@ def retained_bindings(entry, report, scan):
         fmt = copy.get("format", "afe")
         if local and copy["status"] == "destruction_confirmed":
             continue
+        if local and fmt in (
+            "directory_primary_checkpoint",
+            "directory_index_checkpoint",
+        ):
+            # The checkpoint digest covers both the manifest and all run
+            # files, even when an audit requested only key dependencies.
+            for field in ("manifest_cipher", "run_cipher_counts"):
+                if field in copy:
+                    yield (field, copy["expected_sha256"]), copy[field]
+            continue
         if local and fmt == "native_repository":
             # A manifest fixes its logical paths and blob identities. The
             # same encrypted blob can also appear under another manifest,
@@ -648,6 +658,21 @@ def retained_bindings(entry, report, scan):
         cipher_field = "archive_cipher" if local else "cipher"
         if cipher_field in copy:
             yield ("cipher", digest), copy[cipher_field]
+        if fmt == NATIVE_PRIMARY_AFE_FORMAT:
+            # Match projections and WAL counts by physical shard, independent
+            # of report order. Only the envelope cipher is fixed across
+            # distinct archives that reuse the same directory envelope.
+            if "native_unclassified_artifacts" in copy:
+                yield ("unclassified", digest), copy["native_unclassified_artifacts"]
+            for primary in copy["native_primaries"]:
+                if "envelope_cipher" in primary:
+                    yield (
+                        ("envelope_cipher", primary["envelope_sha256"]),
+                        primary["envelope_cipher"],
+                    )
+                for field in ("checkpoint_ciphers", "projection_ciphers"):
+                    if field in primary:
+                        yield (field, digest, primary["group_id"]), primary[field]
         if fmt == "managed_afe":
             for table in tables:
                 if "file_cipher" in table:

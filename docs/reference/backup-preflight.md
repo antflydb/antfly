@@ -336,6 +336,15 @@ separate indexes, artifacts, and copies with their corresponding verifiers.
 Use independent evidence for field and column policies and for the
 cryptography inside external key providers.
 
+For cipher retirement, rerun any native primary audit that omits a
+checkpoint, projection or WAL counter. Retain explicit zeros, including
+`cipher_free_controls`, `wal_extents` and both counts under `wal_ciphers`.
+A positive WAL record count still identifies a dependency when the extent
+count is missing or inconsistent. For identical archives, compare the
+envelope cipher, per-shard checkpoint and projection summaries, and total
+unclassified artifacts across mirrors. Correct any conflicting evidence
+before retirement. A key-only audit cannot substitute for cipher coverage.
+
 For a signed `native_repository` copy, set `path` to the local repository
 directory and `sha256` to the retained manifest digest. Set `policy` and
 `signature_set` to the paths of the independently trusted verifier policy

@@ -2672,13 +2672,21 @@ def test_ordinary_raft_retirement_checks_wal_apply_and_snapshots(
         ("cipher_run", 1, "uses_retiring_archive_cipher", None),
         ("cipher_projection", 1, "uses_retiring_archive_cipher", None),
         ("cipher_wal", 1, "uses_retiring_archive_cipher", None),
-        ("cipher_invalid_wal", 2, "unverified", "archive_cipher_unverified"),
+        ("cipher_zero_extents", 1, "uses_retiring_archive_cipher", None),
+        ("cipher_missing_extents", 1, "uses_retiring_archive_cipher", None),
+        ("cipher_invalid_extents", 1, "uses_retiring_archive_cipher", None),
+        ("cipher_wal_no_match", 2, "unverified", "archive_cipher_unverified"),
         ("cipher_invalid_projection", 2, "unverified", "archive_cipher_unverified"),
         ("cipher_complete", 0, "verified_other_key", None),
         ("cipher_control", 0, "verified_other_key", None),
         ("cipher_invalid_control", 2, "unverified", "archive_cipher_unverified"),
         ("cipher_unclassified", 2, "unverified", "archive_cipher_unverified"),
         ("cipher_missing_run", 2, "unverified", "archive_cipher_unverified"),
+        ("cipher_missing_projection", 2, "unverified", "archive_cipher_unverified"),
+        ("cipher_missing_wal", 2, "unverified", "archive_cipher_unverified"),
+        ("cipher_missing_controls", 2, "unverified", "archive_cipher_unverified"),
+        ("cipher_future_run", 2, "unverified", "archive_cipher_unverified"),
+        ("cipher_partial_dependency", 1, "uses_retiring_archive_cipher", None),
         ("changed_keyring", 2, "unverified", "source_changed"),
         ("unrelated_key", 0, "verified_other_key", None),
     ],
@@ -2733,6 +2741,12 @@ def test_native_primary_archive_checks_inner_keys(
         protection = {
             "envelope_cipher": "aes256-gcm",
             "projection_ciphers": {
+                "wal_extents": 0,
+                "wal_ciphers": {
+                    "aes256_gcm_records": 0,
+                    "xchacha20_poly1305_records": 0,
+                },
+                "cipher_free_controls": 0,
                 "aes256_gcm_artifacts": 2,
                 "chacha20_poly1305_artifacts": int(
                     receipt_change == "cipher_projection"
@@ -2749,11 +2763,34 @@ def test_native_primary_archive_checks_inner_keys(
             if receipt_change != "cipher_missing_run"
             else None,
         }
-        if receipt_change in ("cipher_wal", "cipher_invalid_wal"):
-            protection["projection_ciphers"].update(
-                wal_extents=int(receipt_change == "cipher_wal"),
-                wal_ciphers={"aes256_gcm_records": 1, "xchacha20_poly1305_records": 1},
-            )
+        if receipt_change == "cipher_missing_projection":
+            del protection["projection_ciphers"]
+        if receipt_change == "cipher_missing_wal":
+            del protection["projection_ciphers"]["wal_extents"]
+            del protection["projection_ciphers"]["wal_ciphers"]
+            del protection["projection_ciphers"]["cipher_free_controls"]
+        if receipt_change == "cipher_missing_controls":
+            del protection["projection_ciphers"]["cipher_free_controls"]
+        if receipt_change == "cipher_future_run":
+            protection["checkpoint_ciphers"]["future_cipher_runs"] = 1
+        if receipt_change == "cipher_partial_dependency":
+            del protection["checkpoint_ciphers"]
+            protection["projection_ciphers"]["chacha20_poly1305_artifacts"] = 1
+        if receipt_change in (
+            "cipher_wal",
+            "cipher_wal_no_match",
+            "cipher_zero_extents",
+            "cipher_missing_extents",
+            "cipher_invalid_extents",
+        ):
+            projection = protection["projection_ciphers"]
+            projection["wal_ciphers"]["xchacha20_poly1305_records"] = 1
+            if receipt_change == "cipher_missing_extents":
+                del projection["wal_extents"]
+            elif receipt_change == "cipher_invalid_extents":
+                projection["wal_extents"] = True
+            elif receipt_change == "cipher_wal":
+                projection["wal_extents"] = 1
         if receipt_change in ("cipher_control", "cipher_invalid_control"):
             protection["projection_ciphers"].update(
                 wal_extents=0,
@@ -2817,7 +2854,13 @@ def test_native_primary_archive_checks_inner_keys(
     if cipher_audit:
         target = (
             "xchacha20-poly1305"
-            if receipt_change in ("cipher_wal", "cipher_invalid_wal")
+            if receipt_change
+            in (
+                "cipher_wal",
+                "cipher_zero_extents",
+                "cipher_missing_extents",
+                "cipher_invalid_extents",
+            )
             else "chacha20-poly1305"
         )
         flags.extend(("--retiring-archive-cipher", target))
@@ -2832,9 +2875,7 @@ def test_native_primary_archive_checks_inner_keys(
             in ("cipher_complete", "cipher_projection", "cipher_wal", "cipher_control")
         )
         assert copy["matched_archive_ciphers"] == (
-            [target]
-            if receipt_change in ("cipher_run", "cipher_projection", "cipher_wal")
-            else []
+            [target] if status == "uses_retiring_archive_cipher" else []
         )
     if status == "requires_key":
         assert copy["wrapping_key_id"] == "outer"
