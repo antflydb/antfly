@@ -311,7 +311,7 @@ pub fn Replica(comptime voters: usize) type {
 
         fn verifyCompactedCheckpoint(self: *Self, dir: std.Io.Dir, log: *Log, generation: voter_wal.Generation) !void {
             if (generation.checkpoint == .copied) {
-                try self.checkpoint.copyForCompaction(dir, log);
+                try self.checkpoint.stageCompactedCursor(dir, log);
                 var checkpoint = try Checkpoint.openWithResults(self.genesis.io, dir, log, self.machine.stateMachine(), .recover, self.results.observer());
                 defer checkpoint.deinit();
                 try checkpoint.confirmCompactedVoting(log);

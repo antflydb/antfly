@@ -225,7 +225,12 @@ On recovery, the authenticated package and the retained committed log
 reconstruct the local result journal. Readers also accept earlier native
 snapshots containing full receipt frames. The local journal still retains
 one frame per outcome. The application snapshot package is capped at 1 GiB.
-The server logs the time from drain to reopen as `cutover_ms`.
+For a subsequent WAL compaction on the same voter root, the selected
+generation can reuse the drained voter's result journal through a hard
+link. The new cursor is durable before the selector changes, and only the
+selected generation reopens for writes. A partial unpublished result
+uses an independent copy of the complete prefix. The server logs the time
+from drain to reopen as `cutover_ms`.
 
 The [maintenance model](../../specs/tla/QuePaxaMaintenance.tla) explores
 delayed probes, deferral, unmount, and reopen on fixed three- and five-voter

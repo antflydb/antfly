@@ -146,7 +146,7 @@ pub const CheckpointedApply = struct {
             } else if (!std.mem.eql(u8, bytes[0..4], if (observer != null) "QPC2" else "QPC1")) return error.InvalidApplicationCheckpoint;
             if (!std.meta.eql(self.hash, try log.prefixHash(self.index))) return error.WrongApplicationHistory;
             if (observer) |obs| {
-                const file = try dir.openFile(io, results_mod.Results.filename, .{ .mode = .read_write });
+                const file = try dir.openFile(io, results_mod.Results.filename, .{ .mode = .read_write, .follow_symlinks = false });
                 self.results = .{ .io = io, .file = file, .observer = obs, .group = self.group, .application = self.application, .base_index = base_index };
                 if (self.snapshot_state != .pending) self.resume_result = try self.results.?.recover(log, self.index, self.hash);
             }
@@ -472,10 +472,12 @@ pub const CheckpointedApply = struct {
         try self.copyCursor(target, index, context);
     }
 
-    /// Copy the durable apply cursor and outcomes to a private WAL generation
-    /// that will use the same physical projection. Startup revalidates the
-    /// copy against that WAL before it admits votes.
-    pub fn copyForCompaction(self: *const CheckpointedApply, target: std.Io.Dir, log: anytype) !void {
+    /// Stage the cursor in a private WAL generation of this same voter root.
+    /// The root remains exclusively owned. The caller must drain the source
+    /// before staging and close it after publication, before reopening the
+    /// selected generation. Both generations refer to the same projection
+    /// and may also share the result journal.
+    pub fn stageCompactedCursor(self: *const CheckpointedApply, target: std.Io.Dir, log: anytype) !void {
         const index = try self.appliedIndex(log.config.group);
         const base = if (log.config.snapshot_base) |anchor| anchor.index else 0;
         if (self.application != log.config.application or !std.meta.eql(self.incarnation, log.config.incarnation) or
@@ -484,6 +486,18 @@ pub const CheckpointedApply = struct {
             !std.meta.eql(self.hash, try log.prefixHash(index)))
             return error.WrongApplicationHistory;
         if (try exists(self.io, target)) return error.PathAlreadyExists;
+        const results = self.results orelse return error.ApplicationResultsUnavailable;
+        const length = try results.prefixBytes(try std.math.add(u64, index, @intFromBool(self.resume_result)));
+        if (try results.file.length(self.io) == length) reuse: {
+            try results.file.sync(self.io);
+            std.Io.Dir.hardLink(self.dir, results_mod.Results.filename, target, results_mod.Results.filename, self.io, .{}) catch |err| switch (err) {
+                error.AccessDenied, error.PermissionDenied, error.OperationUnsupported, error.CrossDevice, error.LinkQuotaExceeded => break :reuse,
+                else => return err,
+            };
+            return self.publishStagedCursor(target, index);
+        }
+        // A partial unpublished frame is excluded when a separate file is
+        // needed. Successor roots always use this private-copy path.
         try self.copyCursor(target, index, .{});
     }
 
@@ -504,6 +518,10 @@ pub const CheckpointedApply = struct {
         }
         try file.file.sync(self.io);
         try file.replace(self.io);
+        try self.publishStagedCursor(target, index);
+    }
+
+    fn publishStagedCursor(self: *const CheckpointedApply, target: std.Io.Dir, index: u64) !void {
         try fs.syncDirectoryHandlePortable(self.io, target);
         var seeded = self.*;
         seeded.dir = target;

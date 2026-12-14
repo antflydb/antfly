@@ -2832,12 +2832,13 @@ const QuePaxaWorkHandoff = struct {
 
             // The pin must fail if its previously validated prefix changes,
             // even if the file retains its original length.
+            const verified = try pin.results.validate();
             const journal = lagging.replica.checkpoint.results.?.file;
             var byte: [1]u8 = undefined;
             try std.testing.expectEqual(byte.len, try journal.readPositionalAll(io, &byte, 64));
             try journal.writePositionalAll(io, &.{byte[0] ^ 1}, 64);
             var discarded = std.Io.Writer.Discarding.init(&.{});
-            try std.testing.expectError(error.InvalidApplicationResult, pin.results.writeTo(&discarded.writer));
+            try std.testing.expectError(error.InvalidApplicationResult, verified.writePackedTo(&discarded.writer));
             try journal.writePositionalAll(io, &byte, 64);
             try journal.sync(io);
         }
@@ -2849,6 +2850,7 @@ const QuePaxaWorkHandoff = struct {
         donor.host.publish(group, .{ .three = donor.replica }, null);
         const stage = prepared.?;
         prepared = null;
+        const old_receipts = try lagging.replica.checkpoint.results.?.file.stat(io);
         try lagging.host.publishMountedCompaction(stage, reopened_options.authority);
         const compacted = (try voter_wal.Generation.read(io, replica_dir)) orelse return error.MissingVoterWalGeneration;
         try std.testing.expect(compacted.checkpoint == .copied);
@@ -2856,6 +2858,8 @@ const QuePaxaWorkHandoff = struct {
         try std.testing.expectEqual(staged_cut, compacted.cut.index);
         const compacted_dir = try compacted.openDir(io, replica_dir);
         defer compacted_dir.close(io);
+        const new_receipts = try compacted_dir.statFile(io, @import("quepaxa/results.zig").Results.filename, .{});
+        try std.testing.expectEqual(old_receipts.inode, new_receipts.inode);
         {
             // Reopen must authenticate the full file even though local
             // compaction reuses the already installed application image.
