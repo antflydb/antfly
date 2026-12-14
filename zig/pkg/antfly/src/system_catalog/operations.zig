@@ -2723,7 +2723,8 @@ pub fn mutateFkGenerationPublication(svc: anytype, alloc: std.mem.Allocator, con
         protocol.sql_drop_generation_version
     else
         protocol.fk_generation_column_addition_version;
-    const readiness = try svc.ensureTableTopologyProtocolReadyWithContext(context, required);
+    const historical = if (command.plan) |plan| plan.historicalCoverageAdmissionVersion() else 0;
+    const readiness = try svc.ensureTableTopologyProtocolReadyWithContext(context, @max(required, historical));
     try svc.ensureLinearizableReadWithContext(context);
     svc.lockCatalogMutation();
     var gate_held = true;

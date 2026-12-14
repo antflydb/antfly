@@ -3838,6 +3838,8 @@ test "relation mutation admission projects naming capability without materializi
 /// Allocation failure aborts admission instead of selecting another floor.
 pub fn transitionRequiredCoordinatedDecoderVersion(a: std.mem.Allocator, encoded: metadata_storage.TransitionCommand) std.mem.Allocator.Error!u16 {
     const wire = @import("schema_reader_wire.zig");
+    if (encoded == .apply_fk_generation_publication and wire.requiresHistoricalReferences(encoded.apply_fk_generation_publication) and
+        wire.requiresSqlRelationPersistence(encoded.apply_fk_generation_publication)) return metadata_topology_protocol.native_fk_loss_version;
     const ledger = @import("schema_validation/ledger.zig");
     const schema_validation_floor = if (encoded == .apply_schema_validation) ledger.requiredDecoderVersion(encoded.apply_schema_validation) else 0;
     const command: metadata_storage.TransitionCommand = switch (encoded) {
@@ -6025,6 +6027,36 @@ const ChangefeedExpiry = struct {
         self.after = page_result.next;
     }
 };
+
+fn finalizeOneNativeSchemaMigration(service: anytype) !void {
+    const term = service.localMetadataLeadershipTerm() orelse return;
+    const store = service.projectedStore() orelse return;
+    const group = service.metadata_group_id;
+    const activation = (try store.topologyActivation(group)) orelse return;
+    if (activation.version < metadata_topology_protocol.native_schema_migration_version) return;
+
+    var arena = std.heap.ArenaAllocator.init(service.alloc);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    for (try store.listTables(alloc, group)) |table| {
+        if (table.sql_persistence == null or table.read_schema_json.len == 0) continue;
+        if (!try store.nativeSchemaMigrationReady(group, table.table_id)) continue;
+        if ((try store.getTableTransitionFence(group, table.table_id)).active()) continue;
+        var replacement = try metadata_table_manager.cloneTable(alloc, table);
+        try @import("schema_migration_finalization.zig").apply(alloc, &replacement);
+        const command: metadata_storage.TransitionCommand = .{ .compare_and_replace_table = .{
+            .expected = table,
+            .replacement = replacement,
+        } };
+        const request: api_operation.RequestContext = .{ .deadline_ns = platform_time.monotonicNs() +| 2 * std.time.ns_per_s };
+        const receipt = if (comptime @TypeOf(service.*) == MetadataHttpService)
+            try service.proposeTransitionCommandWithReceiptInContext(command, term, null, null, request, true, null)
+        else
+            try service.proposeTransitionCommandWithReceiptInContext(command, term, null, null, request);
+        try service.waitForTransitionAppliedWithContext(receipt, request);
+        return;
+    }
+}
 
 fn runRelationReconciliationRound(service: anytype) !void {
     const store = service.projectedStore() orelse {
@@ -9154,6 +9186,7 @@ pub const MetadataService = struct {
             self.lifecycle_reconcile_requested.store(true, .release);
             return null;
         }
+        try finalizeOneNativeSchemaMigration(self);
         return try loop.reconcileSeededFromProjected(self);
     }
 
@@ -14219,6 +14252,7 @@ pub const MetadataHttpService = struct {
             self.lifecycle_reconcile_requested.store(true, .release);
             return null;
         }
+        try finalizeOneNativeSchemaMigration(self);
         return try loop.reconcileSeededFromProjected(self);
     }
 
@@ -26954,6 +26988,8 @@ test "FK historical reference decoder protects new writers without widening lega
     try std.testing.expectEqual(metadata_topology_protocol.fk_generation_column_addition_version, (try transitionRequiredCoordinatedDecoderVersion(std.heap.page_allocator, .{ .apply_fk_generation_publication = "{\"plan\":{}}" })));
     try std.testing.expectEqual(metadata_topology_protocol.fk_historical_references_version, (try transitionRequiredCoordinatedDecoderVersion(std.heap.page_allocator, .{ .apply_fk_generation_publication = "{\"plan\":{\"historical_reference_coverage\":true}}" })));
     try std.testing.expectEqual(metadata_topology_protocol.fk_historical_references_version, (try transitionRequiredCoordinatedDecoderVersion(std.heap.page_allocator, .{ .apply_fk_initial_create = "{\"plan\":{\"historical_reference_coverage\":true}}" })));
+    const native = "{\"plan\":{\"historical_reference_coverage\":true,\"child_before\":{\"sql_persistence\":{\"kind\":\"unlogged\"}}}}";
+    try std.testing.expectEqual(metadata_topology_protocol.native_fk_loss_version, try transitionRequiredCoordinatedDecoderVersion(std.testing.allocator, .{ .apply_fk_generation_publication = native }));
 }
 
 test "FK historical reference and fenced generation publications retain distinct decoder floors" {

@@ -358,11 +358,13 @@ pub const Plan = struct {
     /// identities, but an old producer must not admit a new CHECK-blind job.
     /// New producers take the zero-allocation fast path.
     pub fn requireAdmissionCoverage(self: Plan) !void {
-        // Keep native changes that need historical coverage out of the log
-        // until the publication worker can advance that coverage on the
-        // current physical owner using its own authority.
-        if (self.historical_reference_coverage and self.child_before.sql_persistence != null)
-            return error.TableTopologyProtocolUpgradeRequired;
+        if (self.historical_reference_coverage and self.child_before.sql_persistence != null) {
+            // A lost native root must be able to retire the whole publication.
+            // Only a self-FK within that exact UNLOGGED image has this proof.
+            if (self.catalog_coverage != .checks_v1 or self.parents.len != 1 or
+                !std.meta.eql(self.child_before.sql_persistence, self.child_after.sql_persistence) or
+                !Publication.confinedToUnloggedRoot(self)) return error.TableTopologyProtocolUpgradeRequired;
+        }
         if (self.catalog_coverage == .checks_v1) return;
         const Shape = struct { checks: ?[]const struct {} = null };
         for ([_][]const u8{ self.child_before.schema_json, self.child_after.schema_json }) |bytes| {
@@ -371,6 +373,12 @@ pub const Plan = struct {
             const schema = std.json.parseFromSliceLeaky(Shape, fixed.allocator(), bytes, .{ .ignore_unknown_fields = true }) catch return error.InvalidGenerationPublication;
             if (schema.checks) |checks| if (checks.len != 0) return error.TableTopologyProtocolUpgradeRequired;
         }
+    }
+
+    pub fn historicalCoverageAdmissionVersion(self: Plan) u16 {
+        const protocol = @import("topology_protocol.zig");
+        if (!self.historical_reference_coverage) return 0;
+        return if (self.child_before.sql_persistence != null) protocol.native_fk_loss_version else protocol.fk_historical_references_version;
     }
 
     pub fn jsonStringify(self: Plan, writer: anytype) !void {
@@ -2355,6 +2363,10 @@ test "self-FK generation plan binds both roles to one exact dual owner fence" {
     native_parent.table.sql_persistence = persistence;
     native.parents = &.{native_parent};
     try native.validate(alloc);
+    var historical = native;
+    historical.historical_reference_coverage = true;
+    try historical.requireAdmissionCoverage();
+    try std.testing.expectEqual(@import("topology_protocol.zig").native_fk_loss_version, historical.historicalCoverageAdmissionVersion());
     var active: Publication = .{ .plan = native, .plan_digest = try native.digest(alloc), .child_identity = try native.childIdentity(alloc), .revision = 1, .phase = .fencing_child };
     const absent_marker = try std.json.Stringify.valueAlloc(alloc, active, .{});
     try std.testing.expect(std.mem.indexOf(u8, absent_marker, "native_loss_reset") == null);
@@ -2384,6 +2396,8 @@ test "self-FK generation plan binds both roles to one exact dual owner fence" {
     native_parent.table.table_id += 1;
     active.plan.parents = &.{native_parent};
     try std.testing.expect((try active.cancelForNativeLoss(alloc, reset_id)) == null);
+    historical.parents = active.plan.parents;
+    try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, historical.requireAdmissionCoverage());
 
     var forged_images = checked;
     forged_images.child_after.description = "unrelated metadata mutation";

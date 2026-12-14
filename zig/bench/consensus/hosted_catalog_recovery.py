@@ -1763,10 +1763,31 @@ def assert_native_owner_recovery(
         )
         return status, json.loads(payload)
 
+    def recover_empty(previous):
+        processes[node].kill()
+        assert processes[node].wait(timeout=15) == -signal.SIGKILL
+        start_data(node)
+        boot = ready_boot(catalog_voter(), previous)
+        assert boot["unclean_restart"], boot
+        endpoint = current_sql_endpoint()
+        deadline = time.monotonic() + 20
+        while True:
+            status, result = native_sql(endpoint, "SELECT id FROM unlogged_recovery")
+            if status == 200:
+                assert result["rows"] == [], result
+                return boot["generation"], endpoint
+            assert (
+                status == 503 and result["retryable"] and time.monotonic() < deadline
+            ), (
+                status,
+                result,
+            )
+            time.sleep(0.25)
+
     endpoint = current_sql_endpoint()
     create = (
         "CREATE UNLOGGED TABLE unlogged_recovery "
-        "(id BIGINT PRIMARY KEY, score BIGINT, "
+        "(id BIGINT PRIMARY KEY, score BIGINT, parent_id BIGINT, "
         "CONSTRAINT positive_score CHECK (score > 0))"
     )
     deadline = time.monotonic() + 25
@@ -1779,31 +1800,19 @@ def assert_native_owner_recovery(
             result,
         )
         time.sleep(0.25)
-    status, result = native_sql(endpoint, "INSERT INTO unlogged_recovery VALUES (1, 5)")
+    status, result = native_sql(
+        endpoint, "INSERT INTO unlogged_recovery (id, score) VALUES (1, 5)"
+    )
     assert status == 200 and result["rows_affected"] == 1, (status, result)
 
-    processes[node].kill()
-    assert processes[node].wait(timeout=15) == -signal.SIGKILL
-    start_data(node)
-    recovered = ready_boot(catalog_voter(), after["generation"])
-    assert recovered["unclean_restart"], recovered
-    endpoint = current_sql_endpoint()
-    deadline = time.monotonic() + 20
-    while True:
-        status, result = native_sql(endpoint, "SELECT id FROM unlogged_recovery")
-        if status == 200:
-            break
-        assert status == 503 and result["retryable"] and time.monotonic() < deadline, (
-            status,
-            result,
-        )
-        time.sleep(0.25)
-    assert status == 200 and result["rows"] == [], (status, result)
+    recovered_generation, endpoint = recover_empty(after["generation"])
     status, result = native_sql(
-        endpoint, "INSERT INTO unlogged_recovery VALUES (2, -1)"
+        endpoint, "INSERT INTO unlogged_recovery (id, score) VALUES (2, -1)"
     )
     assert status != 200 and result["code"] == "23514", (status, result)
-    status, result = native_sql(endpoint, "INSERT INTO unlogged_recovery VALUES (2, 5)")
+    status, result = native_sql(
+        endpoint, "INSERT INTO unlogged_recovery (id, score) VALUES (2, 5)"
+    )
     assert status == 200 and result["rows_affected"] == 1, (status, result)
     status, result = native_sql(
         endpoint,
@@ -1819,6 +1828,84 @@ def assert_native_owner_recovery(
         status,
         result,
     )
+    status, result = native_sql(
+        endpoint, "UPDATE unlogged_recovery SET parent_id = 2 WHERE id = 3"
+    )
+    assert status == 200 and result["rows_affected"] == 1, (status, result)
+    add_fk = (
+        "ALTER TABLE unlogged_recovery ADD CONSTRAINT same_owner_parent "
+        "FOREIGN KEY (parent_id) REFERENCES unlogged_recovery(id) NOT VALID"
+    )
+    deadline = time.monotonic() + 35
+    while True:
+        status, result = native_sql(endpoint, add_fk)
+        ddl = result.get("ddl_receipt") or {}
+        if ddl.get("fk_generation_publication_id"):
+            break
+        assert ddl_not_admitted(status, result) and time.monotonic() < deadline, (
+            status,
+            result,
+        )
+        time.sleep(0.25)
+    table_id = int(ddl["table_id"])
+    admission = (status, result)
+    deadline = time.monotonic() + 65
+    while True:
+        record = catalog_call(
+            cluster,
+            catalog_voter(),
+            {"fk_generation_publication_status": table_id},
+            retryable=True,
+            expected_status=(200, 409),
+        )
+        if isinstance(record, bytes):
+            assert record == b"GenerationPublicationNotFound", record
+            record = None
+        if record and record["phase"] == "published":
+            status, payload = request(
+                cluster,
+                catalog_voter(),
+                "POST",
+                "/internal/v1/catalog/linearizable-snapshot",
+                {},
+            )
+            if status == 200:
+                table = next(
+                    table
+                    for table in json.loads(payload)["tables"]
+                    if int(table["table_id"]) == table_id
+                )
+                if not table.get("read_schema_json"):
+                    break
+        assert time.monotonic() < deadline, (admission, record and record["phase"])
+        time.sleep(0.25)
+    for statement in (
+        "DELETE FROM unlogged_recovery WHERE id = 2",
+        "INSERT INTO unlogged_recovery VALUES (4, 5, 999)",
+    ):
+        status, result = native_sql(endpoint, statement)
+        assert status != 200 and result["code"] == "23503", (statement, status, result)
+    status, result = native_sql(
+        endpoint, "INSERT INTO unlogged_recovery VALUES (4, 5, 2)"
+    )
+    assert status == 200 and result["rows_affected"] == 1, (status, result)
+    _, endpoint = recover_empty(recovered_generation)
+    status, result = native_sql(
+        endpoint, "INSERT INTO unlogged_recovery VALUES (4, 5, 999)"
+    )
+    assert status != 200 and result["code"] == "23503", (status, result)
+    for statement in (
+        "INSERT INTO unlogged_recovery VALUES (2, 7, NULL)",
+        "INSERT INTO unlogged_recovery VALUES (4, 5, 2)",
+    ):
+        status, result = native_sql(endpoint, statement)
+        assert status == 200 and result["rows_affected"] == 1, (
+            statement,
+            status,
+            result,
+        )
+    status, result = native_sql(endpoint, "DELETE FROM unlogged_recovery WHERE id = 2")
+    assert status != 200 and result["code"] == "23503", (status, result)
 
 
 def assert_public_sql_recovery(
@@ -9344,7 +9431,8 @@ if __name__ == "__main__":
         print(
             f"{args.metadata_backend} catalog and data recovered the restarted native owner "
             "and retired its former temporary table. The unlogged table recovered empty "
-            "and enforced its CHECK constraint."
+            "and enforced its CHECK and self-referencing foreign key constraints. "
+            "Stateless MERGE and FK writes committed."
         )
         raise SystemExit(0)
     if args.sql_session:
