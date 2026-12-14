@@ -18,11 +18,13 @@
 const std = @import("std");
 const checkpoint_storage = @import("replication_checkpoint");
 const ReceiptPrefix = @import("results.zig").Results.SnapshotPrefix;
+const ReceiptEncoding = @import("results.zig").SnapshotEncoding;
 const Mac = std.crypto.auth.hmac.sha2.HmacSha256;
 
 pub const Snapshot = struct {
     const magic = "AFQASNP1";
     const native_magic = "AFQASNP2";
+    const packed_native_magic = "AFQASNP3";
     const header_len = 88;
     const tag_len = 32;
 
@@ -43,6 +45,7 @@ pub const Snapshot = struct {
     cut: Cut,
     images: Images,
     results: []const u8,
+    results_encoding: ReceiptEncoding,
     tag: [32]u8,
 
     pub fn encodedSize(projection: usize, native: usize, results: usize) !usize {
@@ -66,14 +69,15 @@ pub const Snapshot = struct {
         if (manifest.len > checkpoint_storage.Artifact.max_application_manifest_bytes)
             return error.InvalidApplicationSnapshot;
         const size = std.math.cast(usize, image.len()) orelse return error.SnapshotTooLarge;
-        const parts = try encode(a, native_magic, cut, manifest, size, results.len, limit);
+        const parts = try encode(a, packed_native_magic, cut, manifest, size, results.packed_len, limit);
         errdefer a.free(parts.all);
         var writer = std.Io.Writer.fixed(parts.native);
         try image.writeTo(&writer);
         if (writer.buffered().len != size or !@import("../replication/native_snapshot_delegate.zig").isNative(parts.native))
             return error.InvalidApplicationSnapshot;
         var receipts = std.Io.Writer.fixed(parts.results);
-        try results.writeTo(&receipts);
+        try results.writePackedTo(&receipts);
+        if (receipts.buffered().len != results.packed_len) return error.InvalidApplicationSnapshot;
         return parts.finish(key, incarnation);
     }
 
@@ -84,16 +88,16 @@ pub const Snapshot = struct {
         if (manifest.len > checkpoint_storage.Artifact.max_application_manifest_bytes)
             return error.InvalidApplicationSnapshot;
         const size = std.math.cast(usize, image.len()) orelse return error.SnapshotTooLarge;
-        const total = try encodedSize(manifest.len, size, results.len);
+        const total = try encodedSize(manifest.len, size, results.packed_len);
         if (total > limit) return error.SnapshotTooLarge;
-        const header = try encodeHeader(native_magic, cut, manifest.len, size, results.len);
+        const header = try encodeHeader(packed_native_magic, cut, manifest.len, size, results.packed_len);
         var buffer: [64 * 1024]u8 = undefined;
         var writer = file.writer(io, &.{});
         var hashing = std.Io.Writer.Hashed(Mac).initHasher(&writer.interface, snapshotMac(key, incarnation), &buffer);
         try hashing.writer.writeAll(&header);
         try hashing.writer.writeAll(manifest);
         try image.writeTo(&hashing.writer);
-        try results.writeTo(&hashing.writer);
+        try results.writePackedTo(&hashing.writer);
         try hashing.writer.flush();
         try writer.interface.flush();
 
@@ -148,13 +152,15 @@ pub const Snapshot = struct {
     const Layout = struct {
         cut: Cut,
         combined: bool,
+        results_encoding: ReceiptEncoding,
         native_at: usize,
         results_at: usize,
         tag_at: usize,
     };
 
     fn decodeHeader(header: *const [header_len]u8, length: usize) !Layout {
-        const combined = std.mem.eql(u8, header[0..8], native_magic);
+        const packed_receipts = std.mem.eql(u8, header[0..8], packed_native_magic);
+        const combined = packed_receipts or std.mem.eql(u8, header[0..8], native_magic);
         if (!combined and !std.mem.eql(u8, header[0..8], magic)) return error.InvalidApplicationSnapshot;
         const index = std.mem.readInt(u64, header[24..32], .big);
         const first_len = try sizeFrom(header[64..72]);
@@ -174,6 +180,7 @@ pub const Snapshot = struct {
                 .prefix = header[32..64].*,
             },
             .combined = combined,
+            .results_encoding = if (packed_receipts) .outcomes else .frames,
             .native_at = native_at,
             .results_at = native_at + native_len,
             .tag_at = total - tag_len,
@@ -199,6 +206,7 @@ pub const Snapshot = struct {
                 .native_manifest = if (layout.combined) bytes[header_len..layout.native_at] else null,
             },
             .results = bytes[layout.results_at..layout.tag_at],
+            .results_encoding = layout.results_encoding,
             .tag = tag,
         };
     }
@@ -209,6 +217,7 @@ pub const Snapshot = struct {
         length: usize,
         results_offset: usize,
         results_len: usize,
+        results_encoding: ReceiptEncoding,
     };
 
     /// Authenticate an immutable native package without loading its image.
@@ -237,6 +246,7 @@ pub const Snapshot = struct {
             .length = @intCast(length),
             .results_offset = layout.results_at,
             .results_len = layout.tag_at - layout.results_at,
+            .results_encoding = layout.results_encoding,
         };
     }
 

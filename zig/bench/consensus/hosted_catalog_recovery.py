@@ -263,8 +263,11 @@ def increment_cutover_counter(key):
 def snapshot_receipt_bytes(path):
     with path.open("rb") as file:
         header = file.read(88)
-    assert len(header) == 88 and header[:8] == b"AFQASNP2", (path, header[:8])
-    return int.from_bytes(header[80:88], "big")
+    assert len(header) == 88 and header[:8] == b"AFQASNP3", (path, header[:8])
+    packed = int.from_bytes(header[80:88], "big")
+    original = int.from_bytes(header[24:32], "big") * 256
+    assert original > 64 * 1024 and 0 < packed < original, (path, packed, original)
+    return packed, original
 
 
 def exercise_public_cutover_traffic(
@@ -4176,12 +4179,17 @@ def assert_initial_placement(
             (selector,) = selectors(local)
             generation = selector.read_bytes()
             snapshot_dir = selector.parent / f"quepaxa-wal-{generation[4:20].hex()}"
-            receipt_bytes = snapshot_receipt_bytes(
+            receipt_bytes, original_bytes = snapshot_receipt_bytes(
                 snapshot_dir / "quepaxa-compaction-snapshot.v1"
             )
-            assert receipt_bytes > 64 * 1024, receipt_bytes
             print(
-                json.dumps({"phase": "receipt_prefix", "receipt_bytes": receipt_bytes}),
+                json.dumps(
+                    {
+                        "phase": "receipt_prefix",
+                        "receipt_bytes": receipt_bytes,
+                        "unpacked_receipt_bytes": original_bytes,
+                    }
+                ),
                 flush=True,
             )
         status, body = json_request(
@@ -5493,7 +5501,7 @@ def assert_initial_placement(
             )
         if bootstrap_compacted:
             inherited_image = assert_compacted_checkpoint(witness)
-            assert snapshot_receipt_bytes(inherited_image) > 64 * 1024, inherited_image
+            snapshot_receipt_bytes(inherited_image)
             assert_original_receipt(current_stores[witness]["api_url"])
             print(
                 "A fresh voter bootstrapped from the only online compacted donor",
@@ -5550,7 +5558,7 @@ def assert_initial_placement(
             )
             assert status == 200 and json.loads(body)["count"] == 3, (status, body)
             print(
-                "The cold quorum recovered the multi-chunk receipt prefix "
+                "The cold quorum rebuilt the multi-chunk receipt journal "
                 "and replayed sampled increments without changing the counter",
                 flush=True,
             )
@@ -5618,7 +5626,7 @@ def assert_initial_placement(
                         )
                         package = path.parent / "quepaxa-handoff-archive.v1"
                         with package.open("rb") as image:
-                            assert image.read(8) == b"AFQASNP2", package
+                            assert image.read(8) == b"AFQASNP3", package
                         (checkpoint,) = (
                             cursor
                             for cursor in retired_root.rglob("quepaxa-applied.v1")

@@ -226,11 +226,12 @@ pub const CheckpointedApply = struct {
         if (index != try self.appliedIndex(log.config.group)) return error.InvalidApplicationSnapshot;
         const cut = try self.snapshotCut(log, index);
         const journal = self.results orelse return error.ApplicationResultsUnavailable;
-        const count = try journal.prefixBytes(index);
-        if (count == 0) return error.InvalidApplicationSnapshot;
-        if (try Snapshot.encodedSize(0, 0, count) > limit) return error.SnapshotTooLarge;
+        if (index <= journal.base_index) return error.InvalidApplicationSnapshot;
+        const slots = std.math.cast(usize, index - journal.base_index) orelse return error.SnapshotTooLarge;
+        if (try Snapshot.encodedSize(0, 0, slots) > limit) return error.SnapshotTooLarge;
         const receipts = try journal.pinSnapshotPrefix(self.dir, log, index);
         errdefer receipts.deinit();
+        if (try Snapshot.encodedSize(0, 0, receipts.packed_len) > limit) return error.SnapshotTooLarge;
         const source = (try self.machine.prepareSnapshot(cut.group, index)) orelse return error.ApplicationSnapshotUnavailable;
         return .{ .alloc = alloc, .cut = cut, .incarnation = self.incarnation, .results = receipts, .source = source };
     }
@@ -304,7 +305,7 @@ pub const CheckpointedApply = struct {
         var self = try openInternal(io, dir, log, machine, .recover, observer, claim, null);
         errdefer self.deinit();
         if (self.snapshot_state == .restored) {
-            try results_mod.Results.verifySnapshotFile(log, claim.index, io, file, verified.results_offset, verified.results_len, observer.rejection);
+            try results_mod.Results.verifySnapshotFile(log, claim.index, io, file, verified.results_offset, verified.results_len, verified.results_encoding, observer.rejection);
             return self;
         }
         if (try file.length(io) != verified.length) return error.InvalidApplicationSnapshot;
@@ -379,7 +380,7 @@ pub const CheckpointedApply = struct {
         const claim = snapshotClaim(snapshot.cut, snapshot.tag);
         const io = self.io;
         const results = self.results.?;
-        try results.validatePrefix(log, index, snapshot.results);
+        try results.validateEncodedPrefix(log, index, snapshot.results, snapshot.results_encoding);
         switch (self.snapshot_state) {
             .restored => return,
             .pending => {},
@@ -394,9 +395,7 @@ pub const CheckpointedApply = struct {
         // The installer can resume a partially published image of this cut.
         // Do not make the result journal or shared cursor visible first.
         try installer.install(installer.ptr, snapshot.images);
-        try results.file.writePositionalAll(io, snapshot.results, 0);
-        try results.file.setLength(io, snapshot.results.len);
-        try results.file.sync(io);
+        try results.installSnapshotPrefix(log, index, snapshot.results, snapshot.results_encoding);
         self.snapshot_state = .{ .restored = claim };
         try self.publish(index, snapshot.cut.prefix, true);
         self.index = index;

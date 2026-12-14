@@ -215,10 +215,15 @@ retain its staged WAL. Live compaction writes the pinned native image
 directly to the staging file. Stage verification and local reopen
 authenticate the complete file in 64 KiB chunks and check its cut against
 the WAL. A native snapshot owns a read handle to the validated receipt
-prefix. It streams only the bytes through the pinned cut and checks their
-digest before signing the package, even if later writes have advanced the
-journal. The application snapshot package is capped at 1 GiB. The server
-logs the time from drain to reopen as `cutover_ms`.
+prefix. It streams only the outcomes through the pinned cut and checks
+the original journal digest before signing the package, even if later
+writes have advanced the journal. Native snapshots write one byte per
+successful outcome and preserve each rejection tag and its effect flag.
+On recovery, the authenticated package and the retained committed log
+reconstruct the local result journal. Readers also accept earlier native
+snapshots containing full receipt frames. The local journal still retains
+one frame per outcome. The application snapshot package is capped at 1 GiB.
+The server logs the time from drain to reopen as `cutover_ms`.
 
 The [maintenance model](../../specs/tla/QuePaxaMaintenance.tla) explores
 delayed probes, deferral, unmount, and reopen on fixed three- and five-voter

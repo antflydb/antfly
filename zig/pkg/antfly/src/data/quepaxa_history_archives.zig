@@ -281,7 +281,7 @@ pub fn Archive(comptime Replica: type) type {
             defer file.close(io);
             const image = try Snapshot.openNativeFile(io, file, key, log.config.incarnation, limit);
             try Checkpoint.verifySnapshotCut(log, image.cut, seal.index);
-            try Results.verifySnapshotFile(log, image.cut.index, io, file, image.results_offset, image.results_len, rejection);
+            try Results.verifySnapshotFile(log, image.cut.index, io, file, image.results_offset, image.results_len, image.results_encoding, rejection);
             return .{ .index = image.cut.index, .hash = image.cut.prefix };
         }
 

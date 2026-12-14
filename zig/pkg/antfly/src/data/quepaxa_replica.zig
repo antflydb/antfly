@@ -579,7 +579,7 @@ pub fn Replica(comptime voters: usize) type {
                 defer file.close(io);
                 const image = try checkedVoterSnapshot(io, file, &log, generation, key);
                 const Results = @import("../quepaxa/results.zig").Results;
-                try Results.verifySnapshotFile(&log, image.cut.index, io, file, image.results_offset, image.results_len, TableApply.QuePaxaResults.rejection);
+                try Results.verifySnapshotFile(&log, image.cut.index, io, file, image.results_offset, image.results_len, image.results_encoding, TableApply.QuePaxaResults.rejection);
                 // The application checkpoint and outcomes start in the private
                 // generation. The existing physical projection is untouched
                 // until the selector has become durable.
