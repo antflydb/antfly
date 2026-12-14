@@ -514,7 +514,11 @@ class ManagedEnrollmentCluster(ThreeByThreeBackupCluster):
 
         def status():
             nonlocal last
-            response = self.request_checkpoint_rollout(request)
+            # Observe the same activation nonce across leader changes.
+            try:
+                response = self.request_checkpoint_rollout(request)
+            except (requests.Timeout, requests.ConnectionError):
+                return None
             if response is None:
                 return None
             last = (response.status_code, response.text)
@@ -1369,8 +1373,17 @@ class ManagedEnrollmentCluster(ThreeByThreeBackupCluster):
                 self.cold_restart_data_voters(before_start=checkpoint_audit)
 
                 def reopened_document():
-                    result = session.get(document, timeout=5)
-                    return result if result.status_code == 200 else None
+                    # A cold quorum can take longer than a single HTTP read.
+                    # Retry only this idempotent probe inside the restart deadline.
+                    try:
+                        result = session.get(document, timeout=5)
+                    except (requests.Timeout, requests.ConnectionError):
+                        return None
+                    if result.status_code == 503:
+                        return None
+                    result.raise_for_status()
+                    assert result.status_code == 200
+                    return result
 
                 reopened = wait_until(reopened_document, timeout_s=45)
                 assert reopened is not None, self.debug_logs()
@@ -5040,7 +5053,13 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
     reader = ("range_reader", secrets.token_hex(16))
     target = {"database": "default", "namespace": "public", "table": "range_records"}
     other = {**target, "table": "range_labels"}
-    role_names = ["range_read", "range_write", "range_decrypt", "label_read"]
+    role_names = [
+        "range_read",
+        "range_write",
+        "range_decrypt",
+        "label_read",
+        "label_decrypt",
+    ]
 
     def connect(auth):
         return psycopg.connect(
@@ -5083,11 +5102,11 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
     )
     assert authority is not None, cluster.debug_logs()
     assert [role["name"] for role in authority["roles"]] == role_names
-    read_role, write_role, decrypt_role, label_role = (
+    read_role, write_role, decrypt_role, label_role, label_decrypt = (
         _binary_hex(role["instance"]) for role in authority["roles"]
     )
 
-    def enroll(table, read_role):
+    def enroll(table, read_role, decrypt_role):
         policy_id = secrets.token_hex(16)
         keyring_id = secrets.token_hex(16)
         grants = json.dumps(
@@ -5121,8 +5140,13 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
         )
         assert published is not None, cluster.debug_logs()
 
-    enroll(target, read_role)
-    enroll(other, label_role)
+    enroll(target, read_role, decrypt_role)
+    enroll(other, label_role, label_decrypt)
+
+    native = {**target, "table": "range_native"}
+    with connect(admin) as conn:
+        conn.execute("CREATE TABLE range_native (id TEXT PRIMARY KEY, score BIGINT)")
+        conn.execute("INSERT INTO range_native VALUES ('0-lower', 9), ('z-upper', 11)")
 
     split_key = "80"  # Initial midpoint of the two-shard byte keyspace.
     rows = [
@@ -5161,7 +5185,7 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
                 "password": credentials[1],
                 "initial_policies": [
                     {"resource_type": "table", "table_target": table, "type": access}
-                    for table in (target, other)
+                    for table in (target, other, native)
                 ],
             },
             timeout=10,
@@ -5237,14 +5261,52 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
                 ).fetchall()
                 == expected
             )
-        # Even an authorized point reader cannot project private cells
-        # into the join operator or its materialization buffers.
-        with pytest.raises(psycopg.errors.UndefinedColumn):
-            reads.execute(f"SELECT r.notes {joined}")
+
+        def joined_private(both=False):
+            fields = "r._id, r.notes" + (", l.notes" if both else "")
+            return sorted(
+                reads.execute(
+                    f"SELECT {fields} {joined}", binary=True, prepare=True
+                ).fetchall()
+            )
+
+        expected_private = [(key, notes) for key, _, notes in (rows[0], rows[-1])]
+
+        def mixed_rows():
+            return sorted(
+                reads.execute(
+                    "SELECT n.score, r.notes FROM range_native n "
+                    "JOIN range_records r ON n.id = r._id",
+                    binary=True,
+                    prepare=True,
+                ).fetchall()
+            )
+
+        expected_mixed = [(9, rows[0][2]), (11, rows[-1][2])]
+        assert mixed_rows() == expected_mixed
+        assert joined_private() == expected_private
+        with pytest.raises(psycopg.errors.InsufficientPrivilege):
+            joined_private(both=True)
+        control.execute(f"GRANT {role_names[4]} TO {reader[0]}")
+        assert joined_private(both=True) == [
+            (*row, label_marker) for row in expected_private
+        ]
+        with pytest.raises(psycopg.errors.InsufficientPrivilege):
+            reads.execute(
+                "SELECT r.notes FROM range_records r JOIN range_labels l ON r.notes = l.notes"
+            )
+        control.execute(f"REVOKE {role_names[4]} FROM {reader[0]}")
+        with pytest.raises(psycopg.errors.InsufficientPrivilege):
+            joined_private(both=True)
+        assert joined_private() == expected_private
 
         # A decrypt grant permits streaming, but does not make protected
         # cells eligible for a held cursor's materialized result.
         with psycopg.ClientCursor(reads) as cursor:
+            with pytest.raises(psycopg.errors.SyntaxError):
+                cursor.execute(
+                    f"DECLARE held_join CURSOR WITH HOLD FOR SELECT r.notes {joined}"
+                )
             with pytest.raises(psycopg.errors.SyntaxError):
                 cursor.execute(
                     "DECLARE held_private CURSOR WITH HOLD FOR "
@@ -5553,8 +5615,14 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
         assert public_rows() == [("z-upper", 5)]
         assert private_rows() == rows
 
+        assert mixed_rows() == expected_mixed
+        assert joined_private() == expected_private
         assert joined_rows() == expected_join
         control.execute(f"REVOKE {role_names[2]} FROM {reader[0]}")
+        with pytest.raises(psycopg.errors.InsufficientPrivilege):
+            mixed_rows()
+        with pytest.raises(psycopg.errors.InsufficientPrivilege):
+            joined_private()
         with pytest.raises(psycopg.errors.InsufficientPrivilege):
             private_rows()
         assert public_rows() == [("z-upper", 5)]

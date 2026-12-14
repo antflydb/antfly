@@ -361,6 +361,13 @@ fn runWithBinding(alloc: std.mem.Allocator, arena: std.mem.Allocator, backend: c
     var statement_backend = backend;
     statement_backend.execution_binding_validator = null;
     statement_backend.parameter_invocation = binding.parameter_invocation;
+    const protected_join = binding.relation != null and binding.projectsManagedPlaintext();
+    if (protected_join) {
+        const budget = limits.memory_accounting orelse return error.UnsupportedSqlExecution;
+        budget.erase_on_free = true;
+        statement_backend.distributed_join = null;
+        statement_backend.spill_manager = null;
+    }
     var owns_frame = false;
     if (binding.parameter_invocation) |invocation| if (invocation.phase == .binding) {
         try invocation.prepareNativeOrJson(alloc, parameters, limits.parameter_cells, .{ .bytes = limits.retained_bytes, .wire_bytes = limits.retained_bytes, .error_context = backend.error_context, .payload_owner = limits.parameter_owner });
@@ -371,13 +378,13 @@ fn runWithBinding(alloc: std.mem.Allocator, arena: std.mem.Allocator, backend: c
     const prepared_parameters = if (binding.parameter_invocation) |invocation| try invocation.compatibilityValues(arena) else parameters;
     var manager: ?@import("spill.zig").Manager = null;
     defer if (manager) |*owned| owned.deinit();
-    if (backend.spill_manager == null and limits.spill_bytes != 0) if (backend.execution_io) |io| {
+    if (!protected_join and backend.spill_manager == null and limits.spill_bytes != 0) if (backend.execution_io) |io| {
         manager = .{ .alloc = alloc, .io = io, .context = backend.ptr, .checkpoint = backend.vtable.checkpoint, .root = limits.spill_root, .max_bytes = limits.spill_bytes, .buffer_bytes = @min(4096, @max(128, limits.retained_bytes / 512)), .max_record_bytes = limits.retained_bytes };
     };
     var attribution = try IndexAttribution.init(arena, binding);
     if (backend.index_attribution) |host| host.bind(host.ptr, attribution.observer());
     defer if (backend.index_attribution) |host| host.bind(host.ptr, null);
-    const context = Context{ .alloc = alloc, .arena = arena, .backend = statement_backend, .binding = binding, .parameters = prepared_parameters, .limits = limits, .spill = backend.spill_manager orelse if (manager) |*owned| owned else null, .sink = sink, .typed_output = sink != null };
+    const context = Context{ .alloc = alloc, .arena = arena, .backend = statement_backend, .binding = binding, .parameters = prepared_parameters, .limits = limits, .spill = statement_backend.spill_manager orelse if (manager) |*owned| owned else null, .sink = sink, .typed_output = sink != null };
     const stage = if (limits.profile) |profile| try profile.registerStage(@tagName(compiled.statement), if (binding.table) |table| table.physical_name else null) else null;
     const started = if (limits.profile) |profile| profile.now() else null;
     const rows_before = if (limits.profile) |profile| profile.result_rows else 0;

@@ -143,6 +143,14 @@ pub fn scanOrder(a: std.mem.Allocator, binding: BoundStatement, statement: ast.S
     return result;
 }
 pub const BoundStatement = struct {
+    pub fn projectsManagedPlaintext(self: *const BoundStatement) bool {
+        if (self.table) |table| if (table.managed_private_projections.len != 0) return true;
+        if (self.relation) |relation| for (relation.scans) |scan| {
+            if (scan.table.managed_private_projections.len != 0) return true;
+        };
+        return false;
+    }
+
     locking: ?*const @import("locking.zig").Plan = null,
     effect_graph: ?*const @import("statement_effects.zig").Bound = null,
     copy_filter: ?bound_scalars.Bound = null,

@@ -2750,7 +2750,7 @@ const OwnedRead = struct {
         self.plan = plan;
         self.admission = admission;
         moved = true;
-        const plaintext = if (binding.table) |table| table.managed_private_projections.len != 0 else false;
+        const plaintext = binding.projectsManagedPlaintext();
         return .{ .context = self, .columns = columns, .next = next, .close = close, .detach = if (plaintext) null else detach, .validate = validate, .copy_out = if (plan.compiled().statement == .copy_to) plan.compiled().statement.copy_to.options else null };
     }
 
@@ -3163,7 +3163,7 @@ const RetainedRead = struct {
         for (tables.values(), policies) |table, *policy| {
             policy.* = try OwnedRead.Policy.capture(out, identity, table);
             if (policy.managed_relational != null) {
-                if (tables.count() != 1 and policy.managed_private_projections.len != 0) return error.SqlStatementSnapshotRequired;
+                if (tables.count() != 1 and policy.managed_private_projections.len != 0 and binding.relation == null) return error.SqlStatementSnapshotRequired;
                 continue;
             }
             const target = &bindings[binding_count];
@@ -3172,7 +3172,11 @@ const RetainedRead = struct {
             if (name == null and policy.graph_revision == null) return error.InvalidSqlBackendResponse;
             target.* = .{ .target = if (name) |n| .{ .database = n.database.?, .namespace = n.namespace.?, .table = n.table } else null, .physical = policy.resource, .id = policy.id, .version = policy.graph_revision orelse policy.schema_version };
         }
-        if (binding_count != 0 and binding_count != policies.len) return error.SqlStatementSnapshotRequired;
+        // For a joined statement, readCut pins the native subset while
+        // validateManaged re-resolves each managed input on every delivery.
+        // The execution adapter captures both under one retention barrier.
+        if (binding_count != 0 and binding_count != policies.len and binding.relation == null)
+            return error.SqlStatementSnapshotRequired;
         var result: RetainedRead = .{ .adapter = adapter, .policies = policies, .bindings = bindings[0..binding_count], .validated = admitted, .cut = undefined };
         result.cut = try result.readCut(temp.allocator(), context, revision, null);
         if (result.cut.policies.protected) result.role_digest = try usermgr.UserManager.roleDigest(temp.allocator(), identity.roles);
@@ -4082,6 +4086,10 @@ const Job = struct {
             // produces only a completion tag. No protected rows are retained.
             native_adapter.managed_point_write = managed_relation.pointWrite(compiled.statement);
         }
+        // A materialized join rechecks each table's permission before
+        // delivering a page, including on resumed portals.
+        if (self.request.session_id == null and self.request.capture_cursor_authority != .none)
+            _ = managed_relation.configureJoinedRead(&native_adapter, compiled.statement);
         if (managed_write != null) native_adapter.managed_point_write = managed_relation.pointWrite(compiled.statement);
         defer native_adapter.releaseExecutionOwners();
         if (native_connection) |id| {
@@ -4200,7 +4208,7 @@ const Job = struct {
             self.description = .{
                 .is_select = compiled.statement == .select,
                 .stamp = if (probe.sampled and probe.catalog == null) null else .{ .catalog = probe.catalog, .authority = authority_revision, .reusable = !compiled.uses_current_setting and !describe_freeze },
-                .cursor_readable = compiled.statement == .select and (description.binding.table == null or description.binding.table.?.managed_private_projections.len == 0),
+                .cursor_readable = compiled.statement == .select and !description.binding.projectsManagedPlaintext(),
                 .copy_out = if (compiled.statement == .copy_to and compiled.statement.copy_to.target == null) try compiled.statement.copy_to.options.clone(self.alloc) else null,
                 .copy_in = if (copy_columns != null and compiled.statement.copy_from.target == null) .{ .freeze_admitted = describe_freeze and self.request.copy_freeze_admission, .source_statement = if (compiled.statement.copy_from.predicate != null or describe_freeze) try self.alloc.dupe(u8, self.request.statement) else null, .table = try cloneName(self.alloc, compiled.statement.copy_from.table), .columns = copy_columns.?, .options = try compiled.statement.copy_from.options.clone(self.alloc) } else null,
                 .columns = if (managed_write != null and managed_write.?.returnsReceipt())
@@ -4241,7 +4249,7 @@ const Job = struct {
             }
         }
         const result_allocator = self.request.retained_result_allocator orelse self.request.scratch_allocator orelse self.alloc;
-        var result = native_adapter.execute(result_allocator, compiled, parameters, .{ .result_rows = self.request.limit, .native_result = true, .spill_bytes = if (native_adapter.managed_plaintext_projections.len != 0) 0 else (@import("antfly_local_sources").sql_runtime.Limits{}).spill_bytes, .parameter_cells = self.request.parameter_cells, .parameter_owner = self.request.parameter_owner }, execution_backend) catch |err| {
+        var result = native_adapter.execute(result_allocator, compiled, parameters, .{ .result_rows = self.request.limit, .native_result = true, .spill_bytes = if (native_adapter.managed_join == null and native_adapter.managed_plaintext_projections.len != 0) 0 else (@import("antfly_local_sources").sql_runtime.Limits{}).spill_bytes, .parameter_cells = self.request.parameter_cells, .parameter_owner = self.request.parameter_owner }, execution_backend) catch |err| {
             if (self.request.diagnostics) |diagnostic| diagnostic.transaction_status = @fromBackingInt(@backingInt(native_adapter.transaction_status));
             if (err == error.SqlMutationOutcomeUnknown or err == error.SqlTransactionOutcomeUnknown or err == error.SessionLeaseLost) if (self.request.diagnostics) |diagnostic|
                 diagnostic.set("40003", if (managed_write != null)

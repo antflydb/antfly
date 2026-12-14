@@ -339,9 +339,9 @@ path with its deployed clients and identities.
 | Embedded clients | C, Go, Rust, Python and Node clients can create and reopen an encrypted Lite file with a keyring. Each new handle authenticates the file, including a handle that shares a process with a mounted writer. A Python integration test hands writes between two live processes and reads document and SQL records from a physical snapshot in a fresh process. Clients can stream full or table-scoped database archives to an independent keyring and import them into an empty database. The Python recovery test checks named documents and SQL rows after removing the source file and writer key. The stripped macOS arm64 ReleaseFast library `cd21254a503c` passed encrypted Lite and managed directory tests through the source-tree Go, Rust, Python and Node bindings on macOS 27.0.1. [Client API](CAPI.md#encrypted-lite-connections) · [Recovery test](../py/packages/embedded/tests/test_file_encryption.py) | Qualify released language packages on each supported platform. |
 | Lite snapshots, restores and indexes | Snapshot readers, integrity checks and index artifact readers authenticate their file with the mounted key. A portable import into a mounted encrypted database creates its temporary database under the destination key before writing restored data. Index builders encrypt spill files in 64 KiB blocks under a disposable key. Readers access encrypted index pages by range. A cold snapshot or restored database requires recovery credentials. [Restore](pkg/antfly-embedded/src/storage/lite/portable_restore.zig) · [Index storage](pkg/antfly-embedded/src/storage/lite/index_storage.zig) | Measure large index builds and queries, including memory for text build and merge paths that ordinarily use filesystem scratch. Qualify temporary storage across other engines and backup entry points. |
 | Transparent tables | A Lite file key covers resident document and relational tables. Directory primaries protect the WAL, changefeed, runs and live manifests through flush, ingest, compaction and split. Fresh embedded directory keyring owners also encrypt their full-text WAL, catalog and immutable segments, their sparse WAL, manifests and sorted runs, each LEANN graph store, the shared exact-vector blocks, WAL, generation manifest and build spills, and bounded HBC posting segments. Root and named owners can have independent keys. Explicitly enrolled Raft peers have recovered encrypted consensus logs, apply state and transferred checkpoints. Three HTTP voters recovered a committed row after one voter was offline. The native public document path covers policy-selected CREATE, point lookup, single-range batch and DELETE in the default namespace. A six-process packaged test exercised cold recovery, voter outage during deletion, and background reclamation alongside a same-name successor. [Managed directory primaries](#managed-directory-primaries) QuePaxa replacement recovered document and relational tables and their qualified indexes after coordinator takeover. [Replacement drill](#replacing-an-encrypted-quepaxa-data-voter) | Repeat packaged cold recovery and reclamation across platforms and larger fleets. Extend qualification to the remaining membership, retained history, secondary index, artifact and temporary storage paths. |
-| Values and derivatives | PostgreSQL 18.7 and Antfly exchange encrypted text and binary values. Pgwire tests recovered ciphertext from a relational `bytea` column after restart. The embedded owner supports up to 16 document string leaves or 16 binary relational columns under one policy. The Python SDK was verified against the native library with multiple nested paths and a public patch after reopening without the field key. Six-process tests verified multi-path document enrollment after a rolling metadata upgrade and leader failover. Signed grants authorize reads, writes and decryption. Embedded and six-process tests verified independent decryption roles for nested document fields and binary columns. They exercised archive restore, prepared SQL reads after grant revocation, and mixed-version enrollment. A six-process cluster test commits a binary value through the managed Raft owner, then reads the public projection and protected `bytea` through pgwire. Granting and revoking the decrypt role changes access in the same session. The cluster also supports multiple protected relational columns under one shared policy. Tests verified selective writes and receipt recovery across data-leader failover after upgrading an older metadata voter and data replica. The tests scan each enrolled data replica for the raw and base64-encoded private values. [Managed relational enrollment](e2e/antfly/test_managed_enrollment.py) Named tables support atomic document batches and read-only SQL over public relational columns and equality indexes. An embedded public equality index can require its own read role. Whole or selected encrypted directory archives recover both kinds of managed table. [Named enrollments and recovery](#named-managed-tables-in-an-embedded-directory) · [Pgcrypto interoperability](e2e/antfly/test_pgcrypto.py) Packaged cluster tests checked source grants and row images on artifact projections, dependency reports and reverse impact. [Context source authorization](e2e/antfly/test_context_sources_auth.py) | Qualify larger managed SQL range results and joins. Extend coordinated reads to mixed storage backends and protected projections across tables. Extend inherited row authorization qualification across remaining graph traversal, search and embedding paths. |
+| Values and derivatives | PostgreSQL 18.7 and Antfly exchange encrypted text and binary values. Pgwire tests recovered ciphertext from a relational `bytea` column after restart. The embedded owner supports up to 16 document string leaves or 16 binary relational columns under one policy. The Python SDK was verified against the native library with multiple nested paths and a public patch after reopening without the field key. Six-process tests verified multi-path document enrollment after a rolling metadata upgrade and leader failover. Signed grants authorize reads, writes and decryption. Embedded and six-process tests verified independent decryption roles for nested document fields and binary columns. They exercised archive restore, prepared SQL reads after grant revocation, and mixed-version enrollment. A six-process cluster test commits a binary value through the managed Raft owner, then reads the public projection and protected `bytea` through pgwire. Granting and revoking the decrypt role changes access in the same session. The cluster also supports multiple protected relational columns under one shared policy. Tests verified selective writes and receipt recovery across data-leader failover after upgrading an older metadata voter and data replica. The tests scan each enrolled data replica for the raw and base64-encoded private values. [Managed relational enrollment](e2e/antfly/test_managed_enrollment.py) Named tables support atomic document batches and read-only SQL over public relational columns and equality indexes. An embedded public equality index can require its own read role. Whole or selected encrypted directory archives recover both kinds of managed table. [Named enrollments and recovery](#named-managed-tables-in-an-embedded-directory) · [Pgcrypto interoperability](e2e/antfly/test_pgcrypto.py) Packaged cluster tests checked source grants and row images on artifact projections, dependency reports and reverse impact. [Context source authorization](e2e/antfly/test_context_sources_auth.py) | Qualify larger managed SQL range results and joins. Extend coordinated reads to additional storage backends and more complex protected query plans. Extend inherited row authorization qualification across remaining graph traversal, search and embedding paths. |
 | Post-quantum migration | The strict TLS profile requires hybrid ML-KEM-1024 key establishment and ML-DSA-87 server authentication. Packaged-server tests cover HTTPS and PostgreSQL ingress, Raft traffic and checkpoint recovery for protected documents and relational rows, QuePaxa catalog, agent, and data peer traffic, and standby WAL replication across an ML-DSA-87 CA rollover. Signed backup recovery passed across a verifier rotation with independent ML-DSA-87 and SLH-DSA trust roots. S3 and KMS have explicit hybrid key-exchange policies and deployment evidence checks. [Post-quantum migration](#post-quantum-migration) | Qualify the deployed clients, proxies, storage and KMS connections. Finish migrating Ed25519 proof families. |
-| Key lifecycle | Lite files and archives accept independent offline or AWS KMS wrapping keys. A stopped directory primary supports in-place rewrap. The Lite CLI can rewrap a copy or rewrite its pages under a fresh file ID and data key. Named protected tables can rewrap their field key in one metadata write or switch their file wrapping key by publishing a verified successor generation. Named embedded tables can replace both data keys in resumable pages and recover the resulting encrypted backup with the successor keys. Retained archives preserve the historical envelopes they need for recovery. A QuePaxa native restore with overwrite replaces the primary and change-journal data keys on all three voters while retaining the table name. [Named table rotation](#rotating-a-named-tables-wrapping-keys) · [QuePaxa table rotation](#rotating-quepaxa-table-data-keys) | Qualify live IAM recovery and fleet-wide rotation. Qualify large managed-field migrations, extend migration to clustered owners and reconcile retained copies before retiring a key. |
+| Key lifecycle | Lite files and archives accept independent offline or AWS KMS wrapping keys. A stopped directory primary supports in-place rewrap. The Lite CLI can rewrap a copy or rewrite its pages under a fresh file ID and data key. Named protected tables can rewrap their field key in one metadata write or switch their file wrapping key by publishing a verified successor generation. Named embedded tables can replace both data keys in resumable pages and recover the resulting encrypted backup with the successor keys. Retained archives preserve the historical envelopes they need for recovery. A QuePaxa native restore with overwrite replaces the primary and change-journal data keys on all three voters while retaining the table name. [Named table rotation](#rotating-a-named-tables-wrapping-keys) · [QuePaxa table rotation](#rotating-quepaxa-table-data-keys) | Qualify live IAM recovery and fleet-wide rotation. Extend managed-field migration to larger datasets and clustered owners and reconcile retained copies before retiring a key. |
 
 Three packaged cold-recovery cases passed with the complete-image
 validation reuse in `b08a904199` and with the borrowed batch payloads
@@ -1832,7 +1832,7 @@ can migrate with PR #2007.
 | Native empty-target restore acceptance | Metadata decoder 288 and owner capability 4 require a countersignature for a root with an enrolled ML-DSA-87 verifier. The first verified hybrid receipt makes the requirement durable for that store. Any replacement physical root for the same store must enroll its own verifier before it can acknowledge a restore. Previously admitted receipts retain their format, and hybrid receipts can be reverified against the historical root after rotation. [Restore acceptance](pkg/antfly/src/metadata/native_restore_acceptance.zig) |
 | Managed relational index and foreign-key generation | Owners sign index receipts and foreign-key generation publication evidence. Resume a retained build across verifier rotation and require the new proof algorithm for fresh publication and claim delivery. [Index proof](pkg/antfly/src/metadata/relational_index/root_attestation.zig) · [Foreign-key generation](pkg/antfly/src/api/relational_fk_generation_publication.zig) |
 | Replication source-apply and acknowledgement | The source signs evidence used during logical replication and prepared-transaction reconciliation. Replay an in-flight decision with a retained verifier and check that a newly submitted classical acknowledgement cannot advance it. [Source proofs](pkg/antfly/src/api/replication_source_apply_attestation.zig) · [Prepared transactions](pkg/antfly/src/system_catalog/prepared_transactions.zig) |
-| Managed table-file offers, work requests and acknowledgments | The physical owner signs requests and proofs that metadata accepts. Replay reservation and handoff across an owner replacement with keys from both generations. [Managed table files](pkg/antfly/src/metadata/managed_table_file.zig) |
+| Managed table-file offers, work requests and acknowledgments | At topology protocol 338, an enrolled store root must countersign fresh installation acknowledgments with ML-DSA-87. Metadata permits an exact observation of retained classical evidence, and rejects stale classical proposals racing enrollment. The cold journal test covers activation and reissue. The same protocol checks work-page and ticket signatures, including checkpoint authority. A store retries a refused read once with its staged countersigner and keeps using it after successful negotiation. The coordinator verifies the offer against its assigned verifier. Metadata rechecks enrollment on commit. Replay reservation and handoff across an owner replacement with keys from both generations. [Managed table files](pkg/antfly/src/metadata/managed_table_file.zig) |
 | Managed Raft capability proofs | Each enrolled voter signs its contribution in the current term. Recover a cohort whose log or snapshots retain a proof issued before rotation. [Managed row log](pkg/antfly/src/data/managed_row_log.zig) |
 | Managed Raft peer and snapshot authorization | The sender proves its enrolled physical root identity at the application layer. Checkpoint offers, grants and receipts support an ML-DSA-87 countersignature. Qualify the activated checkpoint floor, cohort channel establishment, and live and pinned snapshot transfers independently of the TLS server certificate. [Cohort transport](pkg/antfly/src/raft/transport/managed_cohort.zig) · [Snapshot grants](pkg/antfly/src/raft/transport/managed_snapshot_peer.zig) |
 | SELinux relabel authorizations | The trusted ingress signs the catalog cut checked at consensus apply. Verify older commands during replay and the current verifier after rotation. [Relabel authorization](pkg/antfly-embedded/src/system_catalog/security_labels.zig) |
@@ -2606,6 +2606,16 @@ query inputs, ranked snapshots and vector search. Its pgwire pgcrypto
 interoperability test against PostgreSQL 18.7 also passed with the Antfly
 fixture on encrypted APFS.
 
+The stripped Debug CLI `bbe06f2fe546` also checked direct document
+lookups of generated chunks, embedding metadata and exported seed
+vectors. Without a bound row image, the reader needs unfiltered access
+to each upstream table under the recorded and current producer policies.
+A mixed projection retains independently public vectors when it withholds
+a protected producer. The suite passed 11 cases together, including five
+on encrypted APFS. The remaining context fixture passed on its second
+isolated rerun after two Raft write preflight timeouts.
+[Source authorization tests](e2e/antfly/test_context_sources_auth.py)
+
 Stripped package `6c024f89c4bc` passed ranked alias cutover and vector
 source-authorization cases on both directory storage and encrypted APFS.
 A row-filtered reader first queried an alias backed by a public index.
@@ -3191,6 +3201,15 @@ public_row, private_columns = reports.get_columns(
 )
 ```
 
+The embedded SDK recovery test accepts `ANTFLY_FIELD_REKEY_ROWS` to
+scale the migration. With native library `7f96ae34c2d9` on encrypted
+APFS, all five configurations passed at 4,096 rows each. They cover
+nested documents, one or two relational binary columns and both file
+cipher suites. Each case cancelled and resumed work, rejected an older
+source image, finished in pages of at most 128 rows, then restored the
+successor with the new keys alone and checked every recovered value.
+The predecessor archive still required its original keys.
+
 The C ABI uses the same binary frame as the Zig owner.
 A native storage test swapped ciphertext between columns and verified
 that the owner rejected it. The packaged SDK recovered both values from
@@ -3476,7 +3495,7 @@ confirmation succeeds after all captures finish, the captures share the
 data cut between capture and confirmation. The SQL executor uses this
 check for managed range reads before it requests rows.
 
-A join over public columns of managed relational tables uses one capture
+A join over managed relational tables uses one capture
 and confirmation sequence across all participating scans. Each table
 requires its own read authorization and its range plan must match the
 catalog revision used to bind the query. The coordinator captures every
@@ -3484,9 +3503,31 @@ shard of every input before confirming the first shard. It converts an
 exact primary key into a closed interval so even a point read participates
 in the same snapshot. A failed confirmation or a catalog change stops
 the statement before row delivery. Cleanup shares a deadline across the
-open cursors. Mixed managed and ordinary storage scans still require a
-common snapshot protocol. Protected columns remain unavailable to joins,
-including when the reader can decrypt them in a single-table query.
+open cursors.
+
+A direct equijoin can return qualified protected columns when the join
+keys and predicates are public. Each table needs its own read grant and
+each projected protected column requires its table's decrypt grant. The
+local executor disables spill and distributed joins for these results
+and clears allocations released through its statement memory budget.
+Protected projections exclude held cursors, expressions, ordering,
+grouping and distinct results.
+
+On encrypted APFS, the stripped Debug CLI `bbe06f2fe546` joined two
+independently enrolled tables with different decrypt roles. The test
+projected one side, granted access to the other, read both binary values,
+then revoked the second grant and confirmed that only the first projection
+still worked. It rejected a protected join key and a held cursor and
+repeated the authorized read after data leader replacement.
+
+For ordinary relational tables joined to managed tables, the coordinator
+captures the native statement snapshot after every managed capture and
+before any managed confirmation. It keeps both sets of cursors alive
+and validates native policies and managed grants independently. Mixed
+graph, lake, partition-family and dynamic snapshot scans remain excluded.
+On encrypted APFS, CLI `006902cef94f` joined ordinary scores to protected
+binary values before and after replacing a data leader and denied the
+same prepared query after revocation.
 
 The focused Pgwire test joined two scans of one managed table with two
 shards. It checked that all four captures preceded the confirmations and
@@ -4762,8 +4803,17 @@ or damaged checksum and invalid header arrays.
 [PostgreSQL armor functions](https://www.postgresql.org/docs/18/pgcrypto.html)
 
 `digest` and `hmac` return `bytea` for text and binary inputs. Their
-supported algorithms are MD5, SHA-1, SHA-224, SHA-256, SHA-384, and
-SHA-512. HMAC takes a key of the same SQL type as the input.
+supported algorithms are MD5, SHA-1, SHA-224, SHA-256, SHA-384, SHA-512,
+SHA-512/224, SHA-512/256, SHA3-224/256/384/512, BLAKE2b512 and BLAKE2s256.
+HMAC takes a key of the same SQL type as the input.
+
+The stripped Debug CLI `bbe06f2fe546` matched PostgreSQL 18.7 over pgwire
+for all 14 algorithms. The same test covers `pgp_key_id(bytea)` for old
+and new packet headers and symmetric messages, and prepared and lateral
+queries against `pgp_armor_headers(text)`. Header extraction preserves
+duplicate names and their order. It reads metadata even if the payload
+checksum is invalid. Use `dearmor` for checksum validation.
+
 `gen_random_bytes(integer)` returns 1 to 1,024 bytes per call from the
 execution environment's secure random source. These functions return
 SQL `NULL` when any argument is `NULL` and charge the SQL execution
@@ -4774,6 +4824,15 @@ values and HMAC keys longer than the algorithm's block size. It also
 matched the random byte count boundaries and SQL errors. This package
 passed both the fresh and migrated encrypted Lite pgwire cases on APFS.
 [PostgreSQL pgcrypto functions](https://www.postgresql.org/docs/18/pgcrypto.html)
+
+For compatibility with existing PostgreSQL values, `encrypt`, `decrypt`,
+`encrypt_iv` and `decrypt_iv` accept binary inputs with AES-128 or
+AES-256 and CBC, ECB or CFB mode. These raw operations provide no
+authentication. They have no role in managed storage encryption.
+Keys of 17–24 bytes require AES-192 in PostgreSQL. The current provider
+does not implement that variant, so Antfly returns SQLSTATE `22023`.
+Stripped Debug CLI `006902cef94f` passed the PostgreSQL 18.7 comparison
+for 44 combinations of mode, data, key and initialization vector.
 
 The stripped macOS arm64 package at SHA-256 prefix `8b5d0e26392b`
 exchanged SHA-384 and SHA-512 S2K messages with PostgreSQL 18.7 through

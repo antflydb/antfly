@@ -30,9 +30,67 @@ const range_wire = @import("../../managed_range_operations.zig");
 /// Direct projections in a top-level SELECT can request plaintext.
 /// Public scalar predicates can narrow the retained read.
 pub fn configurePlaintextRead(root: *Adapter, statement: local.sql_ast.Statement) void {
+    if (configureJoinedRead(root, statement)) return;
     const projections = plaintextProjections(statement);
     root.managed_plaintext_projections = projections;
     root.managed_plaintext_predicate = if (projections.len != 0) statement.select.predicate else null;
+}
+
+/// Restrict decryption to named output columns. In a join, both operands
+/// of each equality must be public columns of a direct table input.
+pub fn configureJoinedRead(root: *Adapter, statement: local.sql_ast.Statement) bool {
+    if (statement != .select) return false;
+    const select = statement.select;
+    const source = select.source orelse return false;
+    if (source.* != .join or select.ctes.len != 0 or select.distinct != null or
+        select.set_operation != null or select.values_arms.len != 0 or select.windows.len != 0 or
+        select.count_all or select.group_by.len != 0 or select.having != null or select.order_by.len != 0 or
+        select.locking != null or select.columns.len == 0 or !directJoin(source, 32)) return false;
+    if (select.predicate) |predicate| if (!isManagedScalarFilter(predicate, 32)) return false;
+    for (select.columns) |column| {
+        if (column.wildcard or column.expression != null or std.mem.indexOfScalar(u8, column.field, 0) == null) return false;
+    }
+    root.managed_join = source;
+    root.managed_plaintext_projections = select.columns;
+    root.managed_plaintext_predicate = select.predicate;
+    return true;
+}
+
+fn directJoin(source: *const local.sql_ast.Relation, depth: usize) bool {
+    if (depth == 0) return false;
+    switch (source.*) {
+        .table => |t| return t.search == null and t.graph == null and t.graph_search == null and !t.prepared_rows and !t.mutation_target,
+        .join => |join| {
+            if (join.keys != .none or join.membership != null or join.demand != null or join.single_row) return false;
+            const on = join.condition orelse return false;
+            return on.* == .binary and on.binary.op == .eq and on.binary.left.* == .column and on.binary.right.* == .column and
+                directJoin(join.left, depth - 1) and directJoin(join.right, depth - 1);
+        },
+        else => return false,
+    }
+}
+
+fn projectsFrom(source: *const local.sql_ast.Relation, target: domain.Target, field: []const u8) bool {
+    const end = std.mem.lastIndexOfScalar(u8, field, 0) orelse return false;
+    switch (source.*) {
+        .table => |t| {
+            if (!std.mem.eql(u8, t.name.table, target.table)) return false;
+            if (t.name.namespace) |ns| if (!std.mem.eql(u8, ns, target.namespace)) return false;
+            if (t.name.database) |db| if (!std.mem.eql(u8, db, target.database)) return false;
+            return std.mem.eql(u8, field[0..end], t.alias orelse t.name.table);
+        },
+        .join => |join| return projectsFrom(join.left, target, field) or projectsFrom(join.right, target, field),
+        else => return false,
+    }
+}
+
+fn requirePublicJoin(source: *const local.sql_ast.Relation, protected_names: []const []const u8) !void {
+    if (source.* != .join) return;
+    const on = source.join.condition.?.binary;
+    if (columnOrdinal(protected_names, unqualified(on.left.column)) != null or
+        columnOrdinal(protected_names, unqualified(on.right.column)) != null) return error.Forbidden;
+    try requirePublicJoin(source.join.left, protected_names);
+    try requirePublicJoin(source.join.right, protected_names);
 }
 
 fn plaintextProjections(statement: local.sql_ast.Statement) []const local.sql_ast.Projection {
@@ -383,6 +441,7 @@ pub fn bind(root: *Adapter, a: A, target: domain.Target, table: domain.ResolvedT
     // table's policy before making any private projection available to SQL.
     if (action == .read) if (root.managed_plaintext_predicate) |predicate|
         try requirePublicPredicate(predicate, protected_names);
+    if (root.managed_join) |source| try requirePublicJoin(source, protected_names);
     const separate_roles = definition.column_decryptors;
     if (separate_roles) |roles| {
         if (definition.protected_columns == null or definition.decryptor != null or roles.len != protected_names.len)
@@ -390,6 +449,7 @@ pub fn bind(root: *Adapter, a: A, target: domain.Target, table: domain.ResolvedT
     }
     var selected: std.StaticBitSet(protected.definition.max_protected_fields) = .empty;
     if (action == .read) for (root.managed_plaintext_projections) |projection| {
+        if (root.managed_join) |source| if (!projectsFrom(source, target, projection.field)) continue;
         const ordinal = columnOrdinal(protected_names, unqualified(projection.field)) orelse continue;
         if (root.context.forbid_managed_field_decryption) return error.Forbidden;
         if (selected.isSet(ordinal)) continue;
@@ -896,15 +956,15 @@ fn confirmRange(range: *Range) !void {
 const RangeSet = struct {
     alloc: A,
     cursors: []catalog.Cursor,
+    managed: [64]*Range = undefined,
     initialized: usize = 0,
+    native: ?catalog.StatementRead = null,
 
     fn close(raw: *anyopaque) void {
         const self: *RangeSet = @ptrCast(@alignCast(raw));
+        if (self.native) |native| native.close(native.ptr);
         const cleanup = Range.cleanupContext();
-        for (self.cursors[0..self.initialized]) |cursor| {
-            const range: *Range = @ptrCast(@alignCast(cursor.ptr));
-            range.release(cleanup);
-        }
+        for (self.managed[0..self.initialized]) |range| range.release(cleanup);
         self.alloc.free(self.cursors);
         self.alloc.destroy(self);
     }
@@ -919,9 +979,19 @@ pub fn openStatement(root: *Adapter, a: A, entries: []const catalog.StatementSca
     const identity = if (root.identity.*) |*value| value else return error.Forbidden;
     if (root.managed_point_write != null) return error.UnsupportedSqlExecution;
     const revision = (entries[0].table.scope orelse return error.SqlStatementSnapshotRequired).revision;
+    var native_count: usize = 0;
     for (entries) |entry| {
-        if (entry.table.managed_relational == null) return error.SqlStatementSnapshotRequired;
-        if (entry.table.managed_private_projections.len != 0) return error.UnsupportedSqlExecution;
+        if (entry.table.managed_relational == null) {
+            const t = entry.table;
+            if (root.dynamic_snapshot != null or t.scope == null or t.private_generation != null or
+                t.graph != null or t.external_base_source != null or t.partition_family != null or
+                entry.request.search != null or entry.request.graph != null)
+                return error.SqlStatementSnapshotRequired;
+            if (t.scope.?.revision != revision) return error.CatalogGenerationChanged;
+            native_count += 1;
+            continue;
+        }
+        if (entry.table.managed_private_projections.len != 0 and root.managed_join == null) return error.UnsupportedSqlExecution;
         if ((entry.table.scope orelse return error.InvalidSqlBackendResponse).revision != revision) return error.CatalogGenerationChanged;
         _ = try validateScan(root, entry);
     }
@@ -930,7 +1000,15 @@ pub fn openStatement(root: *Adapter, a: A, entries: []const catalog.StatementSca
     set.* = .{ .alloc = alloc, .cursors = &.{} };
     errdefer RangeSet.close(set);
     set.cursors = try alloc.alloc(catalog.Cursor, entries.len);
+    const natives = try alloc.alloc(catalog.StatementScan, native_count);
+    defer alloc.free(natives);
+    var n: usize = 0;
     for (entries, set.cursors) |entry, *cursor| {
+        if (entry.table.managed_relational == null) {
+            natives[n] = entry;
+            n += 1;
+            continue;
+        }
         var scan = entry;
         if (scan.request.primary_key) |key| {
             // Invalid exact keys cannot be widened into an unbounded scan.
@@ -941,9 +1019,24 @@ pub fn openStatement(root: *Adapter, a: A, entries: []const catalog.StatementSca
         }
         const range = try captureRange(root, a, identity, scan, revision);
         cursor.* = range.cursor;
+        set.managed[set.initialized] = range;
         set.initialized += 1;
     }
-    for (set.cursors) |cursor| try confirmRange(@ptrCast(@alignCast(cursor.ptr)));
+    // The native owner takes a single coordinated snapshot inside the
+    // overlap of all managed retention intervals. Keep its cursors borrowed
+    // until both confirmation and consumption have finished.
+    if (natives.len != 0) {
+        set.native = try Adapter.openStatement(root, a, natives);
+        const borrowed = set.native.?.cursors;
+        if (borrowed.len != natives.len) return error.InvalidSqlBackendResponse;
+        n = 0;
+        for (entries, set.cursors) |entry, *cursor| {
+            if (entry.table.managed_relational != null) continue;
+            cursor.* = borrowed[n];
+            n += 1;
+        }
+    }
+    for (set.managed[0..set.initialized]) |range| try confirmRange(range);
     return .{ .ptr = set, .cursors = set.cursors, .close = RangeSet.close };
 }
 
