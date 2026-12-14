@@ -85,6 +85,16 @@ def assert_armor_interoperability(antfly, reference, psycopg, plaintext, passwor
     body = armored.splitlines()
     body[-2] = "=AAAA" if body[-2] != "=AAAA" else "=AAAB"
     header_query = "SELECT * FROM pgp_armor_headers(%s::text) WITH ORDINALITY"
+    # dearmor skips mail headers, but pgp_armor_headers parses each one.
+    folded = imported.replace("Comment: ", "Comment: mail\r\n continuation ")
+    spaced = imported.replace("\r\n=", "\r\n \t=").replace(
+        "\r\n-----END", " \r\n\r\n-----END"
+    )
+    for message in (folded, spaced):
+        for conn in (reference, antfly):
+            assert conn.execute(
+                "SELECT dearmor(%s)", (message,), prepare=True
+            ).fetchone() == (ciphertext,)
     for message in (armored, imported, "\n".join(body), None):
         expected_rows = reference.execute(header_query, (message,)).fetchall()
         cursor = antfly.execute(header_query, (message,), prepare=True)
@@ -107,6 +117,7 @@ def assert_armor_interoperability(antfly, reference, psycopg, plaintext, passwor
         == reference.execute(lateral, inputs).fetchall()
     )
     for query, params, state in (
+        (header_query, (folded,), "39000"),
         (header_query, (armored.replace("Comment: ", "Comment:"),), "39000"),
         ("SELECT dearmor(%s)", ("\n".join(body),), "39000"),
         (

@@ -5311,6 +5311,10 @@ and new packet headers and symmetric messages, and prepared and lateral
 queries against `pgp_armor_headers(text)`. Header extraction preserves
 duplicate names and their order. It reads metadata even if the payload
 checksum is invalid. Use `dearmor` for checksum validation.
+The stripped Debug CLI `76acb4249e4e` matched PostgreSQL 18.7 over pgwire
+when decoding folded mail headers and whitespace around the checksum.
+`pgp_armor_headers` still rejects folded headers. Antfly rejects duplicate
+checksums and nonblank lines between the checksum and the footer.
 
 `gen_random_bytes(integer)` returns 1 to 1,024 bytes per call from the
 execution environment's secure random source. These functions return

@@ -181,10 +181,11 @@ pub fn decode(a: Alloc, armored: []const u8, max_bytes: usize, work: *Context) !
         try work.pollCheckpoint(line.len + 1);
         if (delimiter(line, "-----BEGIN ")) break;
     } else return error.InvalidPgpArmor;
+    // PostgreSQL dearmor skips the envelope up to the blank line.
+    // Only pgp_armor_headers interprets and validates individual labels.
     while (nextLine(&lines)) |line| {
         try work.pollCheckpoint(line.len + 1);
         if (line.len == 0) break;
-        if (std.mem.indexOfScalar(u8, line, ':') == null) return error.InvalidPgpArmor;
     } else return error.InvalidPgpArmor;
 
     const body = lines.rest();
@@ -195,9 +196,11 @@ pub fn decode(a: Alloc, armored: []const u8, max_bytes: usize, work: *Context) !
     while (true) {
         end_offset = body.len - lines.rest().len;
         const line = nextLine(&lines) orelse return error.InvalidPgpArmor;
-        if (line.len != 0 and line[0] == '=') {
-            if (line.len != 5) return error.InvalidPgpArmor;
-            b64.Decoder.decode(&digest, line[1..]) catch return error.InvalidPgpArmor;
+        const trimmed = std.mem.trim(u8, line, whitespace);
+        if (trimmed.len != 0 and trimmed[0] == '=') {
+            try work.pollCheckpoint(line.len + 1);
+            if (trimmed.len != 5) return error.InvalidPgpArmor;
+            b64.Decoder.decode(&digest, trimmed[1..]) catch return error.InvalidPgpArmor;
             break;
         }
         for (line, 0..) |byte, i| {
@@ -208,8 +211,12 @@ pub fn decode(a: Alloc, armored: []const u8, max_bytes: usize, work: *Context) !
         }
         try work.pollCheckpoint(1);
     }
-    const footer = nextLine(&lines) orelse return error.InvalidPgpArmor;
-    if (!delimiter(footer, "-----END ") or chars % 4 != 0 or padding > 2)
+    while (nextLine(&lines)) |line| {
+        try work.pollCheckpoint(line.len + 1);
+        if (delimiter(line, "-----END ")) break;
+        if (std.mem.trim(u8, line, whitespace).len != 0) return error.InvalidPgpArmor;
+    } else return error.InvalidPgpArmor;
+    if (chars % 4 != 0 or padding > 2)
         return error.InvalidPgpArmor;
     const size = std.math.sub(usize, chars / 4 * 3, padding) catch return error.InvalidPgpArmor;
     if (size > max_bytes) return error.SqlProgramLimitExceeded;
@@ -251,4 +258,19 @@ test "pgcrypto ASCII armor matches PostgreSQL and checks the checksum" {
     try std.testing.expectError(error.InvalidPgpArmor, decode(a, begin ++ "\nYWJj\n" ++ end, 10, &work));
     try std.testing.expectError(error.SqlProgramLimitExceeded, decode(a, armored, 2, &work));
     try std.testing.expectError(error.SqlProgramLimitExceeded, encode(a, "abc", null, 8, &work));
+}
+
+test "pgcrypto dearmor skips opaque header lines and accepts whitespace around the CRC" {
+    const a = std.testing.allocator;
+    var work: Context = .{ .alloc = a };
+    const folded = begin ++ "Comment: mail\r\n continuation\r\n\r\nYWJj\r\n \t=uhx7 \r\n\r\n" ++ end;
+    const bytes = try decode(a, folded, 3, &work);
+    defer a.free(bytes);
+    try std.testing.expectEqualStrings("abc", bytes);
+    try std.testing.expectError(error.InvalidPgpArmor, HeaderIterator.init(folded, &work));
+    for ([_][]const u8{ " =AAAA ", "=uhx7\n=uhx7", "=u hx7" }) |bad| {
+        const input = try std.mem.concat(a, u8, &.{ begin, "\nYWJj\n", bad, "\n", end });
+        defer a.free(input);
+        try std.testing.expectError(error.InvalidPgpArmor, decode(a, input, 3, &work));
+    }
 }
