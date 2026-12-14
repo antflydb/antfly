@@ -908,6 +908,7 @@ pub const storage_db_query_member_identity = @import("storage/db/query/member_id
 pub const storage_rowsource_logical = @import("storage/rowsource/logical.zig");
 pub const storage_conditional_source = @import("storage/conditional_source.zig");
 pub const storage_logical_source = @import("storage/logical_source.zig");
+pub const storage_control_field_defaults = @import("storage/control_field_defaults.zig");
 pub const storage_document_projection = @import("storage/document_projection.zig");
 pub const storage_document_mutation_revision = @import("storage/document_mutation_revision.zig");
 pub const api_table_drop_contract = @import("api/table_drop_contract.zig");

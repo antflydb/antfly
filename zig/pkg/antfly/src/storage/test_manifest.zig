@@ -26,6 +26,7 @@ comptime {
     _ = @import("antfly_local_sources").storage_db_relational_schema_apply_outcome;
     _ = @import("antfly_local_sources").storage_db_relational_schema_audit_cache;
     _ = @import("antfly_local_sources").storage_db_relational_schema_owner_contract;
+    _ = @import("antfly_local_sources").storage_control_field_defaults;
     _ = @import("antfly_local_sources").storage_document_projection;
     _ = @import("antfly_local_sources").storage_db_mutation_commit_disposition_test;
     _ = @import("antfly_local_sources").storage_db_commit_requirements;

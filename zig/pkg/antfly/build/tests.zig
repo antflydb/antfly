@@ -9902,6 +9902,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "storage.maintenance_signal.",
             "storage.projection_page_cache.",
             "storage.projection_read_trace.",
+            "storage.control_field_defaults.",
             "storage.range_protection.",
             "storage.relational_read_set.",
             "storage.retained_read_registry.",
