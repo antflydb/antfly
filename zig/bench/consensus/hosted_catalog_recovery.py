@@ -4209,8 +4209,11 @@ def assert_initial_placement(
                 journal_bytes
                 == (quepaxa_applied_index(cursor_path) - archive_cut) * 128
             )
-            archive_bytes = (journal_dir / "quepaxa-results-prefix.v1").stat().st_size
-            assert archive_bytes == 100 + archive_cut * 84
+            archive = journal_dir / "quepaxa-results-prefix.v1"
+            with archive.open("rb") as file:
+                assert file.read(4) == b"QRA2", archive
+            archive_bytes = archive.stat().st_size
+            assert archive_bytes == 100 + archive_cut * 52
             assert not (selector.parent / "quepaxa-results.v2").exists()
             print(
                 json.dumps(
@@ -5597,7 +5600,9 @@ def assert_initial_placement(
             applied = int.from_bytes(cursor[20:28], "little")
             archived = int.from_bytes(cursor[60:68], "big")
             archive = checkpoint_dir / "quepaxa-results-prefix.v1"
-            assert archive.stat().st_size == 100 + 84 * archived, archive
+            with archive.open("rb") as file:
+                assert file.read(4) == b"QRA2", archive
+            assert archive.stat().st_size == 100 + 52 * archived, archive
             journal = checkpoint_dir / "quepaxa-results.v2"
             assert journal.stat().st_size == 128 * (applied - archived), journal
             print(

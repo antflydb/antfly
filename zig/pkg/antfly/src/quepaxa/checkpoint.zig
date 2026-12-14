@@ -198,7 +198,7 @@ pub const CheckpointedApply = struct {
         const results = self.results orelse return error.ApplicationResultsUnavailable;
         const overhead = try Snapshot.encodedSize(image_bytes, 0, 0);
         if (overhead > limit) return error.SnapshotTooLarge;
-        const bytes = try results.readLegacyPrefix(alloc, cut.index, limit - overhead);
+        const bytes = try results.readLegacyPrefix(alloc, log, cut.index, limit - overhead);
         errdefer alloc.free(bytes);
         try results.validatePrefix(log, cut.index, bytes);
         return bytes;

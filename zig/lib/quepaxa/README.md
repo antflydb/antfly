@@ -233,7 +233,9 @@ local frames with stable rejection IDs, full decision and prefix digests,
 and a checksum. A cursor records the journal format, and existing voter
 roots keep reading their recorded journal format. Compaction of a
 compact-format voter stages the snapshot's receipt prefix as an immutable
-archive with 84-byte records. The writable journal starts at the archive
+archive with 52-byte records. Each record checksum covers the original
+prefix hash, which readers reconstruct from the certified consensus history.
+Older 84-byte archives remain readable. The writable journal starts at the archive
 cut and retains the applied suffix. Recovery verifies the archive anchor
 against the retained WAL and checks archived records when serving a
 retry. Receipt history remains available across later compactions.
