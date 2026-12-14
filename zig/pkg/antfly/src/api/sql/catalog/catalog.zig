@@ -258,15 +258,81 @@ fn validatesDeferredConstraint(schema: std.json.Value, ddl: @import("antfly_loca
     return false;
 }
 
+const RelationLookupPath = struct {
+    path: ?*const SearchPath,
+    temporary: ?[]const u8,
+    prepend_temporary: bool,
+
+    fn init(a: std.mem.Allocator, context: operation.RequestContext, path: ?*const SearchPath) !RelationLookupPath {
+        if (path) |value| if (value.len > SearchPath.max_namespaces) return error.InvalidParameter;
+        const temporary = if (@import("../../../metadata/topology_protocol.zig").current_version >= @import("../../../metadata/topology_protocol.zig").sql_relation_persistence_version and context.sql_relation_owner != null)
+            try context.sql_relation_owner.?.namespace(try a.create([72]u8))
+        else
+            null;
+        const explicit = if (temporary) |private| if (path) |value| for (value.entries[0..value.len]) |*entry| {
+            if (std.mem.eql(u8, entry.slice(), "pg_temp") or std.mem.eql(u8, entry.slice(), private)) break true;
+        } else false else false else false;
+        return .{ .path = path, .temporary = temporary, .prepend_temporary = temporary != null and !explicit };
+    }
+
+    fn count(self: RelationLookupPath) usize {
+        const ordinary: usize = if (self.path) |path| path.len else 1;
+        return ordinary + @intFromBool(self.prepend_temporary);
+    }
+
+    fn resolveAlias(self: RelationLookupPath, namespace: []const u8) []const u8 {
+        if (self.temporary) |private| if (std.mem.eql(u8, namespace, "pg_temp")) return private;
+        return namespace;
+    }
+
+    fn at(self: RelationLookupPath, index: usize, default: []const u8) []const u8 {
+        const offset: usize = @intFromBool(self.prepend_temporary);
+        if (index < offset) return self.temporary.?;
+        return self.resolveAlias(if (self.path) |path| path.entries[index - offset].slice() else default);
+    }
+};
+
+test "DDL relation lookup respects implicit and explicit temporary namespace order" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const owner: @FieldType(operation.RequestContext, "sql_relation_owner") = .{
+        .issuer_node_id = 3,
+        .connection_id = @splat(1),
+        .wire_epoch = @splat(2),
+        .execution_instance = @splat(3),
+        .connection_generation = 1,
+        .principal_digest = @splat(4),
+    };
+    var buffer: [72]u8 = undefined;
+    const temporary = try owner.?.namespace(&buffer);
+    const implicit = try RelationLookupPath.init(alloc, .{ .sql_relation_owner = owner }, null);
+    try std.testing.expectEqual(@as(usize, 2), implicit.count());
+    try std.testing.expectEqualStrings(temporary, implicit.at(0, "public"));
+    try std.testing.expectEqualStrings("public", implicit.at(1, "public"));
+
+    const Namespace = @import("../../../pgwire/search_path.zig").Namespace;
+    var path: SearchPath = .{};
+    try path.append(try Namespace.init("public"));
+    try path.append(try Namespace.init("pg_temp"));
+    const explicit = try RelationLookupPath.init(alloc, .{ .sql_relation_owner = owner }, &path);
+    try std.testing.expectEqual(@as(usize, 2), explicit.count());
+    try std.testing.expectEqualStrings("public", explicit.at(0, "public"));
+    try std.testing.expectEqualStrings(temporary, explicit.at(1, "public"));
+    try std.testing.expectEqualStrings(temporary, explicit.resolveAlias("pg_temp"));
+    const no_owner = try RelationLookupPath.init(alloc, .{}, null);
+    try std.testing.expectEqual(@as(usize, 1), no_owner.count());
+    try std.testing.expectEqualStrings("public", no_owner.at(0, "public"));
+}
+
 pub fn captureTableAdmission(server: *server_mod.ApiHttpServer, identity: ?server_mod.AuthenticatedIdentity, context: operation.RequestContext, a: std.mem.Allocator, requested_target: domain.Target, qualified: bool, path: ?*const SearchPath) !?RelationAdmission {
-    const use_path = !qualified and path != null;
-    const namespaces = if (use_path) path.?.len else 1;
+    const lookup_path = try RelationLookupPath.init(a, context, if (qualified) null else path);
+    const namespaces = if (qualified) 1 else lookup_path.count();
     if (namespaces == 0) return null;
-    if (namespaces > SearchPath.max_namespaces) return error.InvalidParameter;
-    var candidates: [SearchPath.max_namespaces]domain.RelationTarget = undefined;
+    var candidates: [SearchPath.max_namespaces + 1]domain.RelationTarget = undefined;
     for (0..namespaces) |i| candidates[i] = .{
         .database = requested_target.database,
-        .namespace = if (use_path) path.?.entries[i].slice() else requested_target.namespace,
+        .namespace = if (qualified) lookup_path.resolveAlias(requested_target.namespace) else lookup_path.at(i, requested_target.namespace),
         .name = requested_target.table,
     };
     const lookup: domain.ResolveMany = .{ .relations = candidates[0..namespaces], .include_query_definitions = true };
@@ -1244,24 +1310,31 @@ const TableCut = struct {
 // Resolve only remaining names at each search-path position. All point reads
 // share a revision. Authorize the selected owner before returning its identity.
 fn resolveTables(server: *server_mod.ApiHttpServer, identity: ?server_mod.AuthenticatedIdentity, context: operation.RequestContext, a: std.mem.Allocator, database: []const u8, namespace: []const u8, names: []const ast.Name, path: ?*const SearchPath, definitions: bool, expected_revision: ?u64) !TableCut {
+    return resolveRelationTables(server, identity, context, a, database, namespace, names, path, definitions, expected_revision, false);
+}
+
+fn resolveRelationTables(server: *server_mod.ApiHttpServer, identity: ?server_mod.AuthenticatedIdentity, context: operation.RequestContext, a: std.mem.Allocator, database: []const u8, namespace: []const u8, names: []const ast.Name, path: ?*const SearchPath, definitions: bool, expected_revision: ?u64, use_temporary: bool) !TableCut {
     if (names.len == 0 or names.len > 128) return error.InvalidSqlSyntax;
     const objects = try a.alloc(DdlGuard.Table, names.len);
     const rows = try a.alloc(?domain.ResolvedTable, names.len);
     @memset(rows, null);
     const targets = try a.alloc(domain.Target, names.len);
     const positions = try a.alloc(usize, names.len);
+    var lookup_context = context;
+    if (!use_temporary) lookup_context.sql_relation_owner = null;
+    const lookup_path = try RelationLookupPath.init(a, lookup_context, path);
     var revision = expected_revision;
-    for (0..if (path) |p| p.len else @as(usize, 1)) |depth| {
+    for (0..lookup_path.count()) |depth| {
         var count: usize = 0;
         for (names, 0..) |name, i| {
             if (rows[i] != null) continue;
-            const on_path = name.database == null and name.namespace == null and path != null;
+            const on_path = name.database == null and name.namespace == null and (path != null or lookup_path.prepend_temporary);
             if (depth != 0 and !on_path) continue;
-            const ns = if (on_path) path.?.entries[depth].slice() else name.namespace orelse namespace;
+            const ns = if (on_path) lookup_path.at(depth, namespace) else lookup_path.resolveAlias(name.namespace orelse namespace);
             if (depth == 0) objects[i] = .{ .namespace = ns, .id = 0 };
             targets[count] = .{ .database = name.database orelse database, .namespace = ns, .table = name.table };
             try targets[count].validate();
-            if (!on_path or path.?.len == 1) try authorizeTable(identity, a, targets[count]);
+            if (!on_path or lookup_path.count() == 1) try authorizeTable(identity, a, targets[count]);
             positions[count] = i;
             count += 1;
         }
@@ -1273,13 +1346,13 @@ fn resolveTables(server: *server_mod.ApiHttpServer, identity: ?server_mod.Authen
         if (revision) |r| if (cut.revision != r) return error.CatalogGenerationChanged;
         revision = cut.revision;
         for (cut.tables, positions[0..count], targets[0..count]) |table, i, target| if (table) |t| {
-            if (path != null and path.?.len > 1 and names[i].namespace == null and names[i].database == null)
+            if (lookup_path.count() > 1 and names[i].namespace == null and names[i].database == null)
                 try authorizeTable(identity, a, target);
             objects[i] = .{ .namespace = target.namespace, .id = t.table_id };
             rows[i] = t;
         };
     }
-    if (path != null and path.?.len > 1) for (names, rows, objects) |name, row, object| {
+    if (lookup_path.count() > 1) for (names, rows, objects) |name, row, object| {
         if (row == null and name.namespace == null and name.database == null)
             try authorizeTable(identity, a, .{ .database = database, .namespace = object.namespace, .table = name.table });
     };
@@ -1417,7 +1490,7 @@ pub fn describeGuard(server: *server_mod.ApiHttpServer, identity: ?server_mod.Au
         } } else if (ddl.action == .truncate) ddl.truncate_tables else &.{ddl.name},
         else => unreachable,
     };
-    const cut = try resolveTables(server, identity, context, a, database, namespace, names, path, pinsSchemaVersion(statement), null);
+    const cut = try resolveRelationTables(server, identity, context, a, database, namespace, names, path, pinsSchemaVersion(statement), null, statement == .catalog_ddl and statement.catalog_ddl.action == .alter_schema);
     if (statement == .catalog_ddl and statement.catalog_ddl.partition != null) {
         for (cut.objects, cut.definitions) |*bound, definition| {
             const table = definition orelse return error.TableNotFound;
@@ -1560,7 +1633,7 @@ pub fn executeBound(server: *server_mod.ApiHttpServer, identity: ?server_mod.Aut
     const table_path_mutation = kind == .table and path != null and name.namespace == null and name.database == null and
         (input == .drop_table or (input == .catalog_ddl and (input.catalog_ddl.action == .rename or input.catalog_ddl.action == .set_tablespace)));
     const alter_path_lookup = input == .catalog_ddl and input.catalog_ddl.action == .alter_schema and
-        path != null and name.namespace == null and name.database == null;
+        (path != null or context.sql_relation_owner != null) and name.namespace == null and name.database == null;
     if (!alter_path_lookup and !table_path_mutation) if (identity) |authenticated| if (!server_mod.permissionsAllow(authenticated.permissions, permission_kind, resource, .admin)) return error.Forbidden;
     // Capture the native host only after authorizing the requested logical
     // scope. Metadata independently rejoins this boot during publication.

@@ -7379,6 +7379,7 @@ pub const ApiHttpServer = struct {
             .deadline_ns = platform_time.monotonicNs() +| 20 * std.time.ns_per_s,
             .setting_admin = true,
             .fk_generation_publication_authority = true,
+            .schema_validation_authority = true,
         };
         const cursor = self.fk_generation_publication_cursor.load(.monotonic);
         const bytes = try self.source.systemCatalog(self.alloc, context, .{ .fk_generation_publication_work = cursor });
@@ -7408,10 +7409,10 @@ pub const ApiHttpServer = struct {
                     .plan_id = value.plan.id,
                     .child_table_id = value.plan.child_before.table_id,
                     .child_table_name = value.plan.child_before.name,
-                    .child_group_id = child.group_id,
+                    .child_group_id = child.owner.range.group_id,
                     .action = child.action,
                 };
-                const receipt = try self.executeFkGenerationSource(alloc, child.table_name, child.group_id, request, context);
+                const receipt = try self.executeCapturedFkGenerationSource(alloc, child.owner, request, context);
                 try receipt.validate(request);
                 command.action = switch (child.action) {
                     .fence => .child_fenced,
@@ -7423,13 +7424,13 @@ pub const ApiHttpServer = struct {
             .parent => |parent| {
                 const request: control.Request = .{
                     .plan_id = value.plan.id,
-                    .parent_table_id = parent.table_id,
-                    .parent_group_id = parent.group_id,
+                    .parent_table_id = parent.owner.table.table_id,
+                    .parent_group_id = parent.owner.range.group_id,
                     .child_table_id = value.plan.child_before.table_id,
                     .child_table_name = value.plan.child_before.name,
                     .action = parent.action,
                 };
-                const receipt = try self.executeFkGenerationParent(alloc, parent.table_name, parent.group_id, request, context);
+                const receipt = try self.executeCapturedFkGenerationParent(alloc, parent.owner, request, context);
                 try receipt.validate(request);
                 command.action = switch (parent.action) {
                     .stage => .parent_staged,

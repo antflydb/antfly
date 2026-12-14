@@ -20,8 +20,8 @@ const publication = @import("../metadata/fk_generation_publication.zig");
 const owner = @import("relational_fk_generation_publication.zig");
 
 pub const Target = union(enum) {
-    child: struct { table_name: []const u8, group_id: u64, action: owner.SourceAction },
-    parent: struct { table_name: []const u8, table_id: u64, group_id: u64, action: owner.Action },
+    child: struct { owner: @import("table_retirement_preparation.zig").Selection, action: owner.SourceAction },
+    parent: struct { owner: @import("table_retirement_preparation.zig").Selection, action: owner.Action },
     publish_child,
 };
 
@@ -40,8 +40,7 @@ fn childWithoutReceipt(value: publication.Publication, receipts: []const publica
     for (0..ranges.len) |index| {
         const range = ranges[(offset % ranges.len + index) % ranges.len];
         if (!contains(receipts, range.group_id)) return .{ .child = .{
-            .table_name = value.plan.child_before.name,
-            .group_id = range.group_id,
+            .owner = .{ .table = value.plan.child_before, .range = range },
             .action = action,
         } };
     }
@@ -53,9 +52,7 @@ fn parentWithoutReceipt(value: publication.Publication, receipts: []const public
         if (value.phase == .acknowledging_reference_coverage and !value.plan.needsParentCoverage(parent)) continue;
         for (parent.ranges) |range| {
             if (!contains(receipts, range.group_id)) return .{ .parent = .{
-                .table_name = parent.table.name,
-                .table_id = parent.table.table_id,
-                .group_id = range.group_id,
+                .owner = .{ .table = parent.table, .range = range },
                 .action = action,
             } };
         }
@@ -116,11 +113,11 @@ test "FK generation publication coordinator resumes from durable owner receipts"
     var second_range = child_range;
     second_range.group_id = 12;
     value.plan.child_ranges = &.{ child_range, second_range };
-    try std.testing.expectEqual(@as(u64, 11), (try nextWithInstallOffset(value, 0)).?.child.group_id);
-    try std.testing.expectEqual(@as(u64, 12), (try nextWithInstallOffset(value, 1)).?.child.group_id);
-    try std.testing.expectEqual(@as(u64, 11), (try nextWithInstallOffset(value, 2)).?.child.group_id);
+    try std.testing.expectEqual(@as(u64, 11), (try nextWithInstallOffset(value, 0)).?.child.owner.range.group_id);
+    try std.testing.expectEqual(@as(u64, 12), (try nextWithInstallOffset(value, 1)).?.child.owner.range.group_id);
+    try std.testing.expectEqual(@as(u64, 11), (try nextWithInstallOffset(value, 2)).?.child.owner.range.group_id);
     value.child_installed = &.{.{ .group_id = 12, .digest = @splat(4) }};
-    try std.testing.expectEqual(@as(u64, 11), (try nextWithInstallOffset(value, 1)).?.child.group_id);
+    try std.testing.expectEqual(@as(u64, 11), (try nextWithInstallOffset(value, 1)).?.child.owner.range.group_id);
     value.phase = .canceling;
     try std.testing.expectEqual(owner.Action.cancel, (try next(value)).?.parent.action);
     value.parent_canceled = &.{.{ .group_id = 13, .digest = @splat(3) }};
