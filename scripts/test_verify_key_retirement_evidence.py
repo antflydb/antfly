@@ -776,6 +776,42 @@ def test_version_three_matches_independent_inventories(inventories, capsys):
     assert result["fleet"]["keys"][0]["dependencies"][0]["scope_id"] == "s3"
 
 
+@pytest.mark.parametrize("provider", ["s3", "gcs"])
+@pytest.mark.parametrize("same_bucket", [True, False])
+def test_disjoint_prefixes_reconcile_bucket_defaults(
+    inventories, tmp_path, provider, same_bucket
+):
+    plan, reports, write, now = inventories
+    scope = deepcopy(next(s for s in plan["scopes"] if s["id"] == provider))
+    inventory = json.loads((tmp_path / scope["inventory"]).read_bytes())
+    report = reports["empty"] = deepcopy(reports[provider])
+    scope.update(id="empty", report="empty.json", inventory="empty.inventory")
+    plan["scopes"].append(scope)
+    inventory["prefix"] = scope["scope"]["prefix"] = report["prefix"] = "empty/"
+    if not same_bucket:
+        inventory["bucket"] = scope["scope"]["bucket"] = report["bucket"] = "other"
+    inventory["copies"] = report["copies"] = []
+    raw = json.dumps(inventory).encode()
+    (tmp_path / scope["inventory"]).write_bytes(raw)
+    scope["inventory_sha256"] = report["inventory_sha256"] = hashlib.sha256(
+        raw
+    ).hexdigest()
+    assert evidence.reconcile(write(), lambda: now)["status"] == evidence.CLEAR
+    if provider == "s3":
+        report["bucket_key_arn"] = "arn:aws:kms:us-west-2:111111111111:key/other"
+    else:
+        report["bucket_default_kms_key_name"] = (
+            "projects/123/locations/us/keyRings/r/cryptoKeys/other"
+        )
+    result = evidence.reconcile(write(), lambda: now)
+    expected = evidence.UNVERIFIED if same_bucket else evidence.CLEAR
+    assert result["status"] == expected
+    assert all(row["status"] == expected for row in result["fleet"]["keys"])
+    assert result["fleet"]["unverified_scopes"] == (
+        [provider, "empty"] if same_bucket else []
+    )
+
+
 @pytest.mark.parametrize(
     "provider,change,conflict",
     [

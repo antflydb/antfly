@@ -493,6 +493,19 @@ def raft_binding(copy):
 def retained_bindings(entry, report, scan):
     """Compare independently pinned versions as well as identical bytes."""
     yield from scan.envelope_bindings
+    # A bucket's owner, location and default key apply across prefixes,
+    # even when no retained objects overlap. After a default-key change
+    # require a consistent set of new audits before clearing the fleet.
+    if "inventory" in entry and entry["audit"] in (S3, GCS):
+        fields = (
+            ("bucket_owner", "region", "bucket_key_arn")
+            if entry["audit"] == S3
+            else ("project_number", "bucket_default_kms_key_name")
+        )
+        yield (
+            ("bucket", entry["audit"], report["bucket"]),
+            tuple(report[field] for field in fields),
+        )
     # Overlapping prefixes may audit the same object under different roles.
     # Bind storage keys to provider versions, never to ciphertext shared by
     # distinct versions. GCS restore tokens distinguish soft-deleted copies.
