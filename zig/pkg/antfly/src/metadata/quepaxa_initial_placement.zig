@@ -30,146 +30,149 @@ const RestorePlacement = struct {
     canceling: bool,
 };
 
-const Capture = struct {
-    a: std.mem.Allocator,
-    store: *storage.ApplyStore,
-    group: u64,
-    previous: ?u64,
-    backend: initial.Backend,
-    hidden: std.AutoHashMapUnmanaged(u64, fk.InitialPlacementProof) = .empty,
-    restoring: std.AutoHashMapUnmanaged(u64, RestorePlacement) = .empty,
-    splitting: std.AutoHashMapUnmanaged(u64, initial.SplitReservation) = .empty,
-    private_tables: []const manager.TableRecord = &.{},
-    private_ranges: []const manager.RangeRecord = &.{},
-    tables: []manager.TableRecord = &.{},
-    ranges: []manager.RangeRecord = &.{},
-    stores: []manager.StoreRecord = &.{},
-    nodes: []manager.NodeRecord = &.{},
-    placements: []PlacementIntent = &.{},
-    foreign_keys: ?relations.ForeignKeyBackfill = null,
+fn CaptureFor(comptime Store: type) type {
+    return struct {
+        const Capture = @This();
+        a: std.mem.Allocator,
+        store: Store,
+        group: u64,
+        previous: ?u64,
+        backend: initial.Backend,
+        hidden: std.AutoHashMapUnmanaged(u64, fk.InitialPlacementProof) = .empty,
+        restoring: std.AutoHashMapUnmanaged(u64, RestorePlacement) = .empty,
+        splitting: std.AutoHashMapUnmanaged(u64, initial.SplitReservation) = .empty,
+        private_tables: []const manager.TableRecord = &.{},
+        private_ranges: []const manager.RangeRecord = &.{},
+        tables: []manager.TableRecord = &.{},
+        ranges: []manager.RangeRecord = &.{},
+        stores: []manager.StoreRecord = &.{},
+        nodes: []manager.NodeRecord = &.{},
+        placements: []PlacementIntent = &.{},
+        foreign_keys: ?relations.ForeignKeyBackfill = null,
 
-    pub fn open(self: *Capture, index: u64) !void {
-        if (index == self.previous) return;
-        self.foreign_keys = (try self.store.relationReconciliationWork(self.group)).foreign_key_backfill;
-        if (self.foreign_keys != null) return;
-        self.tables = try self.store.listTables(self.a, self.group);
-        self.ranges = try self.store.listRanges(self.a, self.group);
-        self.placements = try self.store.listPlacementIntents(self.a, self.group);
-        const fences = try self.store.listPlacementVersionFences(self.a, self.group);
-        var used: std.AutoHashMapUnmanaged(u64, void) = .empty;
-        for (fences) |fence| try used.put(self.a, fence.group_id, {});
-        for (self.placements) |row| try used.put(self.a, row.record.group_id, {});
-        try self.captureHiddenOwners(&used);
-        var eligible_count: usize = 0;
-        for (self.ranges) |range| {
-            if (used.contains(range.group_id)) continue;
-            const table = for (self.tables) |table| {
-                if (table.table_id == range.table_id) break table;
-            } else continue;
-            if (!initial.eligible(table, range) or (try self.store.getTableTransitionFence(self.group, table.table_id)).active() or
-                try self.store.initialGroupReservation(self.group, range.group_id) != null) continue;
-            self.ranges[eligible_count] = range;
-            eligible_count += 1;
+        pub fn open(self: *Capture, index: u64) !void {
+            if (index == self.previous) return;
+            self.foreign_keys = (try self.store.relationReconciliationWork(self.group)).foreign_key_backfill;
+            if (self.foreign_keys != null) return;
+            self.tables = try self.store.listTables(self.a, self.group);
+            self.ranges = try self.store.listRanges(self.a, self.group);
+            self.placements = try self.store.listPlacementIntents(self.a, self.group);
+            const fences = try self.store.listPlacementVersionFences(self.a, self.group);
+            var used: std.AutoHashMapUnmanaged(u64, void) = .empty;
+            for (fences) |fence| try used.put(self.a, fence.group_id, {});
+            for (self.placements) |row| try used.put(self.a, row.record.group_id, {});
+            try self.captureHiddenOwners(&used);
+            var eligible_count: usize = 0;
+            for (self.ranges) |range| {
+                if (used.contains(range.group_id)) continue;
+                const table = for (self.tables) |table| {
+                    if (table.table_id == range.table_id) break table;
+                } else continue;
+                if (!initial.eligible(table, range) or (try self.store.getTableTransitionFence(self.group, table.table_id)).active() or
+                    try self.store.initialGroupReservation(self.group, range.group_id) != null) continue;
+                self.ranges[eligible_count] = range;
+                eligible_count += 1;
+            }
+            self.ranges = self.ranges[0..eligible_count];
+            if (self.ranges.len == 0 and self.private_ranges.len == 0) return;
+            self.stores = try self.store.listStores(self.a, self.group);
+            self.nodes = try self.store.listNodes(self.a, self.group);
         }
-        self.ranges = self.ranges[0..eligible_count];
-        if (self.ranges.len == 0 and self.private_ranges.len == 0) return;
-        self.stores = try self.store.listStores(self.a, self.group);
-        self.nodes = try self.store.listNodes(self.a, self.group);
-    }
 
-    fn captureHiddenOwners(self: *Capture, used: *const std.AutoHashMapUnmanaged(u64, void)) !void {
-        // Keep the ordinary topology projection public. These records are
-        // local to the planner and carry the exact hidden reservation.
-        const private = try self.store.capturePrivateProvisioningCatalog(self.a, self.group);
-        const initial_owners = owners: {
-            if (private.initial_fk_owners.len == 0) break :owners private.initial_fk_owners;
-            const work = try self.store.fkInitialCreateWorkJson(self.a, self.group, 0);
-            defer self.a.free(work);
-            if (std.mem.eql(u8, work, "null")) break :owners private.initial_fk_owners[0..0];
-            break :owners private.initial_fk_owners;
-        };
-        var tables: std.ArrayList(manager.TableRecord) = .empty;
-        var ranges: std.ArrayList(manager.RangeRecord) = .empty;
-        var collected_tables: std.AutoHashMapUnmanaged(u64, void) = .empty;
-        for (initial_owners) |owner| {
-            if (used.contains(owner.child_group_id)) continue;
-            const reservation = (try self.store.initialGroupReservation(self.group, owner.child_group_id)) orelse continue;
-            const proof = fk.InitialPlacementProof.fromReservation(reservation);
-            if (!proof.activeMatches(reservation) or proof.child_table_id != owner.child_table_id or
-                !std.mem.eql(u8, &proof.plan_id, &owner.plan_id) or
-                !std.mem.eql(u8, &proof.plan_digest, &owner.plan_digest)) continue;
-            const table = for (private.tables) |table| {
-                if (table.table_id == owner.child_table_id) break table;
-            } else return error.InvalidGenerationPublication;
-            const range = for (private.ranges) |range| {
-                if (range.group_id == owner.child_group_id and range.table_id == owner.child_table_id and range.range_id == proof.range_id)
-                    break range;
-            } else return error.InvalidGenerationPublication;
-            if (!initial.eligible(table, range) or table.desired_replica_count != 3) continue;
-            const decision = self.store.fkInitialChildDecisionJson(self.a, self.group, .{
-                .plan_id = proof.plan_id,
-                .child_table_id = proof.child_table_id,
-                .child_group_id = owner.child_group_id,
-                .action = .provision,
-            }) catch |err| switch (err) {
-                error.GenerationPublicationChanged, error.GenerationPublicationNotFound => continue,
-                else => return err,
+        fn captureHiddenOwners(self: *Capture, used: *const std.AutoHashMapUnmanaged(u64, void)) !void {
+            // Keep the ordinary topology projection public. These records are
+            // local to the planner and carry the exact hidden reservation.
+            const private = try self.store.capturePrivateProvisioningCatalog(self.a, self.group);
+            const initial_owners = owners: {
+                if (private.initial_fk_owners.len == 0) break :owners private.initial_fk_owners;
+                const work = try self.store.fkInitialCreateWorkJson(self.a, self.group, 0);
+                defer self.a.free(work);
+                if (std.mem.eql(u8, work, "null")) break :owners private.initial_fk_owners[0..0];
+                break :owners private.initial_fk_owners;
             };
-            self.a.free(decision);
-            const collected = try collected_tables.getOrPut(self.a, table.table_id);
-            if (!collected.found_existing) try tables.append(self.a, table);
-            try ranges.append(self.a, range);
-            try self.hidden.put(self.a, range.group_id, proof);
-        }
-        for (private.jobs_json) |bytes| {
-            const job = try std.json.parseFromSliceLeaky(restore_staging.Job, self.a, bytes, .{});
-            if (!job.state.allowsInitialRestorePlacement()) continue;
-            for (job.plan.targets) |target| {
-                if (!initial.eligibleRestore(target.table, self.backend)) continue;
+            var tables: std.ArrayList(manager.TableRecord) = .empty;
+            var ranges: std.ArrayList(manager.RangeRecord) = .empty;
+            var collected_tables: std.AutoHashMapUnmanaged(u64, void) = .empty;
+            for (initial_owners) |owner| {
+                if (used.contains(owner.child_group_id)) continue;
+                const reservation = (try self.store.initialGroupReservation(self.group, owner.child_group_id)) orelse continue;
+                const proof = fk.InitialPlacementProof.fromReservation(reservation);
+                if (!proof.activeMatches(reservation) or proof.child_table_id != owner.child_table_id or
+                    !std.mem.eql(u8, &proof.plan_id, &owner.plan_id) or
+                    !std.mem.eql(u8, &proof.plan_digest, &owner.plan_digest)) continue;
                 const table = for (private.tables) |table| {
-                    if (table.table_id == target.table.table_id) break table;
-                } else return error.InvalidRestoreStaging;
-                for (target.ranges) |reserved| {
-                    if (used.contains(reserved.group_id)) continue;
-                    const range = for (private.ranges) |range| {
-                        if (range.group_id == reserved.group_id and range.table_id == table.table_id) break range;
+                    if (table.table_id == owner.child_table_id) break table;
+                } else return error.InvalidGenerationPublication;
+                const range = for (private.ranges) |range| {
+                    if (range.group_id == owner.child_group_id and range.table_id == owner.child_table_id and range.range_id == proof.range_id)
+                        break range;
+                } else return error.InvalidGenerationPublication;
+                if (!initial.eligible(table, range) or table.desired_replica_count != 3) continue;
+                const decision = self.store.fkInitialChildDecisionJson(self.a, self.group, .{
+                    .plan_id = proof.plan_id,
+                    .child_table_id = proof.child_table_id,
+                    .child_group_id = owner.child_group_id,
+                    .action = .provision,
+                }) catch |err| switch (err) {
+                    error.GenerationPublicationChanged, error.GenerationPublicationNotFound => continue,
+                    else => return err,
+                };
+                self.a.free(decision);
+                const collected = try collected_tables.getOrPut(self.a, table.table_id);
+                if (!collected.found_existing) try tables.append(self.a, table);
+                try ranges.append(self.a, range);
+                try self.hidden.put(self.a, range.group_id, proof);
+            }
+            for (private.jobs_json) |bytes| {
+                const job = try std.json.parseFromSliceLeaky(restore_staging.Job, self.a, bytes, .{});
+                if (!job.state.allowsInitialRestorePlacement()) continue;
+                for (job.plan.targets) |target| {
+                    if (!initial.eligibleRestore(target.table, self.backend)) continue;
+                    const table = for (private.tables) |table| {
+                        if (table.table_id == target.table.table_id) break table;
                     } else return error.InvalidRestoreStaging;
-                    const collected = try collected_tables.getOrPut(self.a, table.table_id);
-                    if (!collected.found_existing) try tables.append(self.a, table);
-                    try ranges.append(self.a, range);
-                    try self.restoring.put(self.a, range.group_id, .{
-                        .proof = .{ .plan_id = job.plan.id, .plan_digest = job.plan_digest },
-                        .canceling = job.state == .canceling,
-                    });
+                    for (target.ranges) |reserved| {
+                        if (used.contains(reserved.group_id)) continue;
+                        const range = for (private.ranges) |range| {
+                            if (range.group_id == reserved.group_id and range.table_id == table.table_id) break range;
+                        } else return error.InvalidRestoreStaging;
+                        const collected = try collected_tables.getOrPut(self.a, table.table_id);
+                        if (!collected.found_existing) try tables.append(self.a, table);
+                        try ranges.append(self.a, range);
+                        try self.restoring.put(self.a, range.group_id, .{
+                            .proof = .{ .plan_id = job.plan.id, .plan_digest = job.plan_digest },
+                            .canceling = job.state == .canceling,
+                        });
+                    }
                 }
             }
+            const splits = if (self.backend == .quepaxa) try self.store.listSplitTransitions(self.a, self.group) else &.{};
+            for (splits) |record| {
+                if (record.phase != .bootstrap_peer or record.rollback_reason != null or
+                    record.table_contract.integrity_protocol != .none or used.contains(record.destination_group_id)) continue;
+                const destination = initial.splitDestination(record) orelse continue;
+                const source = for (self.ranges) |range| {
+                    if (range.group_id == record.source_group_id) break range;
+                } else continue;
+                if (source.table_id != destination.table_id or source.split_attempt_epoch != record.attempt_epoch) continue;
+                const table = for (self.tables) |table| {
+                    if (table.table_id == destination.table_id) break table;
+                } else continue;
+                if (!initial.splitEligible(table, source)) continue;
+                const source_is_quepaxa = for (self.placements) |current| {
+                    if (current.record.group_id == source.group_id and current.record.bootstrap_mode == .quepaxa_genesis) break true;
+                } else false;
+                if (!source_is_quepaxa) continue;
+                const collected = try collected_tables.getOrPut(self.a, table.table_id);
+                if (!collected.found_existing) try tables.append(self.a, table);
+                try ranges.append(self.a, destination);
+                try self.splitting.put(self.a, destination.group_id, initial.SplitReservation.fromRecord(record));
+            }
+            self.private_tables = tables.items;
+            self.private_ranges = ranges.items;
         }
-        const splits = if (self.backend == .quepaxa) try self.store.listSplitTransitions(self.a, self.group) else &.{};
-        for (splits) |record| {
-            if (record.phase != .bootstrap_peer or record.rollback_reason != null or
-                record.table_contract.integrity_protocol != .none or used.contains(record.destination_group_id)) continue;
-            const destination = initial.splitDestination(record) orelse continue;
-            const source = for (self.ranges) |range| {
-                if (range.group_id == record.source_group_id) break range;
-            } else continue;
-            if (source.table_id != destination.table_id or source.split_attempt_epoch != record.attempt_epoch) continue;
-            const table = for (self.tables) |table| {
-                if (table.table_id == destination.table_id) break table;
-            } else continue;
-            if (!initial.splitEligible(table, source)) continue;
-            const source_is_quepaxa = for (self.placements) |current| {
-                if (current.record.group_id == source.group_id and current.record.bootstrap_mode == .quepaxa_genesis) break true;
-            } else false;
-            if (!source_is_quepaxa) continue;
-            const collected = try collected_tables.getOrPut(self.a, table.table_id);
-            if (!collected.found_existing) try tables.append(self.a, table);
-            try ranges.append(self.a, destination);
-            try self.splitting.put(self.a, destination.group_id, initial.SplitReservation.fromRecord(record));
-        }
-        self.private_tables = tables.items;
-        self.private_ranges = ranges.items;
-    }
-};
+    };
+}
 
 /// Replicas may compute the same pure plan. Only the proposer whose complete
 /// observed prefix remains current may publish. Any loss of authority leaves
@@ -179,7 +182,7 @@ pub fn run(group: anytype, previous: ?u64, backend: initial.Backend) !?u64 {
     var arena = std.heap.ArenaAllocator.init(group.peer.alloc);
     defer arena.deinit();
     const a = arena.allocator();
-    var capture: Capture = .{ .a = a, .store = group.store, .group = cfg.group, .previous = previous, .backend = backend };
+    var capture: CaptureFor(@TypeOf(group.store)) = .{ .a = a, .store = group.store, .group = cfg.group, .previous = previous, .backend = backend };
     const cut = try group.captureReadCut(&capture);
     if (capture.foreign_keys) |expected| {
         const bytes = try (relation_command.Command{ .foreign_keys = expected }).encodeAlloc(a);

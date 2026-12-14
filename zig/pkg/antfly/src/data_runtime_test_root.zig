@@ -2144,7 +2144,7 @@ test "QuePaxa routed rows survive a linked owner restart" {
             const Archive = archives.Archive(Replica);
             const catalog_identity = options.authority.catalog;
             var live_name: [48]u8 = undefined;
-            const live = (try Archive.publish(a, std.testing.io, root, second_replica, catalog_identity, &live_name)) orelse return error.MissingHistoryArchive;
+            const live = (try Archive.publish(a, std.testing.io, root, second_replica, catalog_identity, &live_name, .mounted)) orelse return error.MissingHistoryArchive;
             {
                 const archive = (try Archive.open(a, std.testing.io, root, live, config.node, catalog_identity, peer_config, options.executor)) orelse return error.MissingHistoryArchive;
                 defer archive.deinit(a);
@@ -3763,6 +3763,7 @@ const QuePaxaWorkHandoff = struct {
     fn runRewriteDonor(io: std.Io, dir: std.Io.Dir, root: []const u8) !void {
         const wire = @import("replication/online_merge_write.zig");
         const merge_io = @import("api/online_merge_io.zig").contract;
+        const Scope = @import("antfly_local_sources").storage_db_online_source_contract.Scope;
         const staging = @import("metadata/restore_staging.zig");
         const operation = app.public_api.operation;
         const Fixtures = struct {
@@ -3777,7 +3778,7 @@ const QuePaxaWorkHandoff = struct {
                 .engine = .quepaxa,
             };
             const Authority = struct {
-                scope: @FieldType(wire.Rewrite, "scope"),
+                scope: Scope,
                 state: staging.State = .preparing_sources,
                 calls: usize = 0,
 
@@ -3790,7 +3791,7 @@ const QuePaxaWorkHandoff = struct {
                     try context.ensureActive();
                     self.calls += 1;
                     const proof = input.rewrite_donor orelse return error.TestUnexpectedResult;
-                    try std.testing.expectEqual(self.scope, proof.scope);
+                    try std.testing.expectEqual(self.scope, proof.scope orelse return error.TestUnexpectedResult);
                     try std.testing.expectEqual(1, proof.placement_version);
                     try std.testing.expectEqual(try staging.idForAttempt(transition, 1), input.plan_id);
                     try std.testing.expectEqual(group, input.owner_group);
@@ -3865,7 +3866,7 @@ const QuePaxaWorkHandoff = struct {
         try voters[0].table_host.batcher().batchGroupRoutedWithCancellation(a, fence, binding.table, .{
             .writes = &.{.{ .key = "doc:a", .value = "{}" }},
         }, .none);
-        var scope: @FieldType(wire.Rewrite, "scope") = .{
+        var scope: Scope = .{
             .fence = .{
                 .role = .rewrite_source,
                 .transition_id = Fixtures.transition,
