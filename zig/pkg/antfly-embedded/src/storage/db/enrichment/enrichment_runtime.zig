@@ -22451,18 +22451,19 @@ fn applyAssetProducerBatchOutput(
     // producing them again.
     const recorded = try submittedOutputKey(item);
     if (comptime builtin.os.tag != .freestanding) if (recorded) |key| try runtime.submitted_outputs.put(runtime.alloc, key, produced);
-    const published = publishLocalAsset(runtime, writes.items, .{ .doc_key = item.request.doc_key, .digest = sourceRecordDigest(item.raw_doc), .artifact_key = item.artifact_key, .artifact_fence = item.artifact_fence, .upstream_name = item.request.upstream_artifact_name, .upstream_digest = item.upstream_digest, .producer_name = requestArtifactName(item.request), .producer_recipe = producer_recipe, .dependency = if (item.context_publish) |publish| .{ .artifact = requestArtifactName(item.request), .publish = publish, .new_version = true, .producer_recipe = producer_recipe, .output_digest = local.outputDigest(&receipt) } else null }) catch |err| return FailureScope.assetPublicationFailure(scope, err);
-    if (comptime builtin.os.tag != .freestanding) if (recorded) |key| runtime.submitted_outputs.remove(runtime.alloc, key);
-
-    if (!published) try appendUniqueIndexedRuntimeKey(runtime.alloc, &window.changed_artifact_keys, &window.changed_artifact_key_index, item.artifact_key);
-
     const artifact_name = requestArtifactName(item.request);
     const text_indexes = try runtime.index_manager.textIndexesForChunk(runtime.alloc, artifact_name, item.request.full_text_index);
     defer {
         for (text_indexes) |name| runtime.alloc.free(name);
         runtime.alloc.free(text_indexes);
     }
-    try appendInlineFullTextDocumentToWindow(runtime, window, item.artifact_key, validated, text_indexes);
+    const published = publishLocalAsset(runtime, writes.items, validated, text_indexes, .{ .doc_key = item.request.doc_key, .digest = sourceRecordDigest(item.raw_doc), .artifact_key = item.artifact_key, .artifact_fence = item.artifact_fence, .upstream_name = item.request.upstream_artifact_name, .upstream_digest = item.upstream_digest, .producer_name = requestArtifactName(item.request), .producer_recipe = producer_recipe, .dependency = if (item.context_publish) |publish| .{ .artifact = requestArtifactName(item.request), .publish = publish, .new_version = true, .producer_recipe = producer_recipe, .output_digest = local.outputDigest(&receipt) } else null }) catch |err| return FailureScope.assetPublicationFailure(scope, err);
+    if (comptime builtin.os.tag != .freestanding) if (recorded) |key| runtime.submitted_outputs.remove(runtime.alloc, key);
+
+    if (!published) {
+        try appendUniqueIndexedRuntimeKey(runtime.alloc, &window.changed_artifact_keys, &window.changed_artifact_key_index, item.artifact_key);
+        try appendInlineFullTextDocumentToWindow(runtime, window, item.artifact_key, validated, text_indexes);
+    }
     try materializeGraphAssetForRuntime(runtime, item.request, validated, item.raw_doc, window, scope);
     recordArtifactBytes(runtime, .asset, validated.len);
     try queueArtifactCoverageOutcomeForRequest(runtime, window, item.request, .produced);
@@ -46504,6 +46505,7 @@ fn storePutBatchGuardedWithRetry(runtime: *EnrichmentRuntime, writes: []const KV
 /// Borrowed only for the duration of the live owner's commit. The primary
 /// and its standby must see the exact same producer output and source image.
 pub const LocalContextAsset = struct {
+    text_documents: []const derived_types.DerivedDocument,
     runtime: *EnrichmentRuntime,
     source: LocalSourceFence,
     writes: []const KVPair,
@@ -46530,7 +46532,7 @@ pub const LocalContextAsset = struct {
     }
 };
 
-fn publishLocalAsset(runtime: *EnrichmentRuntime, writes: []const KVPair, source: LocalSourceFence) !bool {
+fn publishLocalAsset(runtime: *EnrichmentRuntime, writes: []const KVPair, validated: []const u8, text_indexes: []const []const u8, source: LocalSourceFence) !bool {
     if (source.dependency) |dependency| if (runtime.publish_context_asset) |commit| {
         const reader = runtime.config.context_source_reader orelse return error.ContextSourceTableUnavailable;
         const ready = reader.row_evidence_ready_fn orelse return error.TableTopologyProtocolUpgradeRequired;
@@ -46539,7 +46541,18 @@ fn publishLocalAsset(runtime: *EnrichmentRuntime, writes: []const KVPair, source
             const inherited = reader.inherited_rows_ready_fn orelse return error.TableTopologyProtocolUpgradeRequired;
             if (!try inherited(reader.ptr, runtime.alloc)) return error.TableTopologyProtocolUpgradeRequired;
         }
+        // Journal the text document with the accepted bytes. A later local
+        // replay window is invisible to the standby, and regeneration may
+        // be unavailable after promotion. Only the key enters the journal.
+        const targets = try runtime.alloc.alloc(derived_types.DerivedTargetRef, text_indexes.len);
+        defer runtime.alloc.free(targets);
+        for (targets, text_indexes) |*target, name| target.* = .{ .kind = .full_text, .index_name = name };
         try commit(runtime.write_ctx, .{
+            .text_documents = if (targets.len == 0) &.{} else &.{.{
+                .key = source.artifact_key,
+                .cleaned_value = validated,
+                .targets = targets,
+            }},
             .runtime = runtime,
             .writes = writes,
             .source = source,

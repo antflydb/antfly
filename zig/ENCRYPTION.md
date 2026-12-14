@@ -2908,14 +2908,21 @@ replaced artifact and one for each other artifact. A query for the new
 term must find exactly the replaced artifact and highlight the term
 before and after promotion.
 
-A separate drill with the generator offline changed two source rows.
-The admin saw four hits on the primary and two after promotion over
-45 polls per server. Both indexes reported failed regeneration for
-the changed rows after six attempts. Traversal still returned their
-edges. A control that wrote unrelated rows recovered all four hits.
-A caught-up replay counter alone does not establish that projections
-agree. Convergence during generator outages and embedding promotion
-remain unqualified.
+Context publication now journals the text document key in the same
+commit as the accepted artifact, source evidence and standby delivery
+record. The index reads the stored artifact on replay. This avoids
+copying the generated text into the journal or requiring a second
+provider call to recover its postings.
+
+The generator outage test changes two source rows after stopping the
+provider. On CLI `1de398663fad`, the primary returned four hits and
+the promoted node returned two despite a caught-up replay counter.
+Stripped Debug CLI `f839e9c04d80` recovered all four hits, highlights
+and the three non-self graph edges on encrypted APFS. The test waits
+for both indexes to report failed regeneration for both changed rows.
+An unrestricted reader can still inspect the last accepted publications.
+The row-filtered reader loses direct access to those two outputs. Both
+restricted readers are denied ranked search and traversal.
 [Standby authorization](e2e/antfly/test_standby.py)
 
 Stripped package `6c024f89c4bc` passed ranked alias cutover and vector

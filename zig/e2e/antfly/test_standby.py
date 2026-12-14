@@ -2303,10 +2303,7 @@ def _start_captured_standby(cluster: HACluster, capture, generation, binding):
     )
 
 
-def test_standby_promotion_preserves_artifact_source_access(
-    ha_cluster, monkeypatch, echo_generator
-):
-    cluster = ha_cluster
+def _setup_context_standby(cluster, monkeypatch, echo_generator):
     monkeypatch.setenv("ANTFLY_BOOTSTRAP_ADMIN_PASSWORD", AUTH_BOOTSTRAP_PASSWORD)
     for node in (cluster.primary, cluster.standby):
         node.extra_runtime_args += ["--auth", "true"]
@@ -2332,6 +2329,53 @@ def test_standby_promotion_preserves_artifact_source_access(
             },
         ),
     )
+    _create_user(api, "filtered", [("inputs", "read"), ("outputs", "read")])
+    _create_user(api, "owner_only", [("outputs", "read")])
+    api.put(
+        "/auth/v1/users/filtered/row-filters/inputs", {"term": {"org": "permitted"}}
+    )
+    return api
+
+
+def _seed_context_standby(cluster, monkeypatch, api):
+    cluster.primary.stop()
+    monkeypatch.delenv("ANTFLY_BOOTSTRAP_ADMIN_PASSWORD")
+    cluster.configure_table_identity(shard_id=0, table_id=0)
+    cluster.primary.start()
+    assert _wait_for_admin_auth(api.auth_url)
+    binding = {
+        "topology_id": "auth-cluster",
+        "topology_generation": 1,
+        "node_id": cluster.standby.node_id,
+        "target_pvc_name": "standby-data",
+        "target_pvc_uid": "standby-data-incarnation-1",
+    }
+    generation = "auth-seed-1"
+    capture = cluster.primary.admin_post(
+        "/base-backups/capture",
+        {"slot_name": "standby-a", "generation": generation, **binding},
+    )
+    _start_captured_standby(cluster, capture, generation, binding)
+
+
+def _promote_context_standby(cluster, lsn):
+    cluster.standby.restart()
+    _wait_for_standby_applied(cluster, lsn, require_live_replication=True)
+    fence = _promotion_fence_request(cluster, lsn)
+    cluster.primary.admin_post("/fence", fence)
+    cluster.standby.admin_post("/fence", fence)
+    promotion = cluster.standby.admin_post("/promotion/current-fence", {})
+    assert promotion["promotion"]["data_loss_possible"] is False
+    promoted = AuthApi(cluster.standby.url + DB_API_ROOT, cluster.standby)
+    assert _wait_for_admin_auth(promoted.auth_url)
+    return promoted
+
+
+def test_standby_promotion_preserves_artifact_source_access(
+    ha_cluster, monkeypatch, echo_generator
+):
+    cluster = ha_cluster
+    api = _setup_context_standby(cluster, monkeypatch, echo_generator)
     api.post(
         "/tables/outputs/indexes/brief_search",
         {"type": "full_text", "sources": [{"artifact": "brief", "field": "statement"}]},
@@ -2349,29 +2393,12 @@ def test_standby_promotion_preserves_artifact_source_access(
             },
         },
     )
-    _create_user(api, "filtered", [("inputs", "read"), ("outputs", "read")])
-    _create_user(api, "owner_only", [("outputs", "read")])
-    api.put(
-        "/auth/v1/users/filtered/row-filters/inputs", {"term": {"org": "permitted"}}
-    )
     source = {"org": "permitted", "title": "protected title", "layout": 1}
     documents = ("seeded", "current", "stale", "denied")
 
-    # These publications have current sources throughout the outage.
-    # The other two sources will change after the generator stops.
-    searchable = ("seeded", "current")
-
     def publish(keys, *, replicated):
         for table, rows in (
-            (
-                "inputs",
-                {
-                    key: {**source, "title": "protected title evergreen"}
-                    if key in searchable
-                    else source
-                    for key in keys
-                },
-            ),
+            ("inputs", {key: source for key in keys}),
             ("outputs", {key: {"source": key, "body": key} for key in keys}),
         ):
             payload = {
@@ -2395,23 +2422,27 @@ def test_standby_promotion_preserves_artifact_source_access(
 
     ranked = {
         "full_text_index": "brief_search",
-        "full_text_search": {"field": "statement", "match": "evergreen"},
+        "full_text_search": {"field": "statement", "match": "protected"},
         "highlight": {"fields": ["statement"]},
         "limit": 10,
     }
-    traversal = {
-        "graph_queries": {
-            "walk": {
-                "index": "relations",
-                "traverse": {
-                    "start": {"keys": ["current"]},
-                    "edge_types": ["cites"],
-                    "max_depth": 1,
-                },
-            }
-        },
-        "limit": 10,
-    }
+
+    def traversal(key):
+        return {
+            "graph_queries": {
+                "walk": {
+                    "index": "relations",
+                    "traverse": {
+                        "start": {"keys": [key]},
+                        "edge_types": ["cites"],
+                        "max_depth": 1,
+                    },
+                }
+            },
+            "limit": 10,
+        }
+
+    walks = [traversal(key) for key in ("current", "stale", "denied")]
 
     refreshed = {
         **ranked,
@@ -2424,17 +2455,17 @@ def test_standby_promotion_preserves_artifact_source_access(
             return False
         assert response.status_code == 200, response.text
         hits = response.json()["responses"][0]["hits"]["hits"]
-        if len(hits) != len(searchable):
+        if len(hits) != len(documents):
             return False
 
         def part(value):
             return base64.urlsafe_b64encode(value.encode()).rstrip(b"=").decode()
 
-        ids = {key: f"af1:asset:{part(key)}:{part('brief')}" for key in searchable}
+        ids = {key: f"af1:asset:{part(key)}:{part('brief')}" for key in documents}
         assert {hit["_id"] for hit in hits} == set(ids.values())
         for hit in hits:
             assert any(
-                "evergreen" in fragment["text"].lower()
+                "protected" in fragment["text"].lower()
                 for fragment in hit["_highlights"]["statement"]
             )
         # Query the replacement term itself. Hydrating a stale posting from
@@ -2451,15 +2482,18 @@ def test_standby_promotion_preserves_artifact_source_access(
             "refreshed" in fragment["text"].lower()
             for fragment in replacements[0]["_highlights"]["statement"]
         )
-        response = client.request_raw("POST", "/tables/outputs/query", json=traversal)
-        if response.status_code == 503:
-            return False
-        assert response.status_code == 200, response.text
-        walk = response.json()["responses"][0]["graph_results"]["walk"]
-        return {node["key"] for node in walk["nodes"]} == {"seeded"}
+        for query in walks:
+            response = client.request_raw("POST", "/tables/outputs/query", json=query)
+            if response.status_code == 503:
+                return False
+            assert response.status_code == 200, response.text
+            walk = response.json()["responses"][0]["graph_results"]["walk"]
+            if {node["key"] for node in walk["nodes"]} != {"seeded"}:
+                return False
+        return True
 
     def denied_derived(client):
-        for query in (ranked, refreshed, traversal):
+        for query in (ranked, refreshed, *walks):
             response = client.request_raw("POST", "/tables/outputs/query", json=query)
             assert response.status_code == 403, response.text
             assert "protected" not in response.text and '"seeded"' not in response.text
@@ -2486,24 +2520,7 @@ def test_standby_promotion_preserves_artifact_source_access(
             assert projection(client, key) == {"body": key}
 
     publish(documents[:1], replicated=False)
-    cluster.primary.stop()
-    monkeypatch.delenv("ANTFLY_BOOTSTRAP_ADMIN_PASSWORD")
-    cluster.configure_table_identity(shard_id=0, table_id=0)
-    cluster.primary.start()
-    assert _wait_for_admin_auth(api.auth_url)
-    binding = {
-        "topology_id": "auth-cluster",
-        "topology_generation": 1,
-        "node_id": cluster.standby.node_id,
-        "target_pvc_name": "standby-data",
-        "target_pvc_uid": "standby-data-incarnation-1",
-    }
-    generation = "auth-seed-1"
-    capture = cluster.primary.admin_post(
-        "/base-backups/capture",
-        {"slot_name": "standby-a", "generation": generation, **binding},
-    )
-    _start_captured_standby(cluster, capture, generation, binding)
+    _seed_context_standby(cluster, monkeypatch, api)
     publish(documents[1:], replicated=True)
     accepted = {key: projection(api, key) for key in documents}
     _as(api, "filtered", "filtered")
@@ -2514,7 +2531,7 @@ def test_standby_promotion_preserves_artifact_source_access(
     # Replace one streamed publication before the outage. The artifact ID
     # stays the same, so also check the indexed contents after promotion.
     _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
-    updated = {**source, "title": "protected title evergreen refreshed"}
+    updated = {**source, "title": "protected title refreshed"}
     update = api.request_raw(
         "POST",
         "/tables/inputs/batch",
@@ -2552,15 +2569,26 @@ def test_standby_promotion_preserves_artifact_source_access(
     )
     lsn, _ = _wait_for_batch_durability(cluster, mutation)
     verify(api)
-    cluster.standby.restart()
-    _wait_for_standby_applied(cluster, lsn, require_live_replication=True)
-    fence = _promotion_fence_request(cluster, lsn)
-    cluster.primary.admin_post("/fence", fence)
-    cluster.standby.admin_post("/fence", fence)
-    promotion = cluster.standby.admin_post("/promotion/current-fence", {})
-    assert promotion["promotion"]["data_loss_possible"] is False
-    promoted = AuthApi(cluster.standby.url + DB_API_ROOT, cluster.standby)
-    assert _wait_for_admin_auth(promoted.auth_url)
+    promoted = _promote_context_standby(cluster, lsn)
+    # Wait for failed regeneration to settle before checking retained
+    # results. Replay must work without producing the missing data anew.
+    _as(promoted, "admin", AUTH_BOOTSTRAP_PASSWORD)
+
+    def recorded_failures():
+        issues = promoted.post(
+            "/tables/outputs/repair/issues", {"kind": "asset", "limit": 50}
+        )["issues"]
+        return {
+            (issue["doc_key"], issue["index_name"])
+            for issue in issues
+            if issue["reason"] == "enrichment_failed"
+        } == {
+            (key, index)
+            for key in ("stale", "denied")
+            for index in ("brief_search", "relations")
+        }
+
+    assert _wait_until(recorded_failures, timeout=30)
     verify(promoted)
 
 

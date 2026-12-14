@@ -73130,7 +73130,10 @@ fn publishContextAssetFromEnrichment(ptr: *anyopaque, asset: enrichment_runtime_
     var batch_ctx = ctx.batchContext();
     if (ctx.context_replication.mirror) |mirror| batch_ctx.replication_async_effect_mirror = mirror;
     if (ctx.context_replication.gate) |gate| batch_ctx.replication_write_gate = gate;
-    const batch: derived_types.DerivedBatch = .{ .changed_artifact_keys = &.{asset.source.artifact_key} };
+    const batch: derived_types.DerivedBatch = .{
+        .documents = asset.text_documents,
+        .changed_artifact_keys = &.{asset.source.artifact_key},
+    };
     const sequence = try appendDerivedBatchWithPublication(&batch_ctx, batch, true, null, null, asset);
     _ = try finishEnrichmentAppend(ctx, &batch_ctx, batch, sequence);
 }
