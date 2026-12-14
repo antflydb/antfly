@@ -1908,6 +1908,95 @@ def assert_native_owner_recovery(
     assert status != 200 and result["code"] == "23503", (status, result)
 
 
+def assert_grouped_source_publication(cluster, writer, reader, group):
+    path = f"/internal/v1/groups/{group}/tables/placed/documents/%00relational_control"
+
+    def query(endpoint, value):
+        return json_request(
+            endpoint
+            + path
+            + "?consistency=read_index&_group_source="
+            + quote(json.dumps(value), safe=""),
+            "GET",
+            headers={"X-Antfly-Trusted-Principal": service_token(cluster.credentials)},
+        )
+
+    status, body = json_request(
+        writer + "/db/v1/tables/placed/artifacts/turns/enrichment",
+        "PUT",
+        {
+            "kind": "group",
+            "source": {
+                "group_by": "thread_id",
+                "order_by": "ordinal",
+                "segment_by": "turn_id",
+                "field": "text",
+            },
+        },
+    )
+    assert status in (200, 201, 204), (status, body)
+    deadline = time.monotonic() + 45
+    while True:
+        status, body = query(writer, {"action": "definitions"})
+        if status == 200:
+            definition = next(
+                (
+                    entry["definition"]
+                    for entry in json.loads(body)
+                    if entry["artifact"] == "turns"
+                ),
+                None,
+            )
+            if definition is not None:
+                status, body = query(
+                    writer,
+                    {
+                        "action": "activation",
+                        "artifact": "turns",
+                        "definition": definition,
+                    },
+                )
+                if status == 200 and json.loads(body) is True:
+                    break
+        assert time.monotonic() < deadline, ("grouped source activation", status, body)
+        time.sleep(0.2)
+
+    batch = writer + "/db/v1/tables/placed/batch"
+    inserts = {
+        f"grouped-{ordinal}": {
+            "count": ordinal,
+            "thread_id": "thread",
+            "turn_id": "a",
+            "ordinal": ordinal,
+            "text": text,
+        }
+        for ordinal, text in enumerate(("alpha", "beta"), start=1)
+    }
+    status, body = json_request(
+        batch, "POST", {"inserts": inserts, "sync_level": "write"}, timeout=20
+    )
+    assert status == 201 and json.loads(body)["inserted"] == 2, (status, body)
+
+    status_query = {
+        "action": "status",
+        "artifact": "turns",
+        "definition": definition,
+        "group": "thread",
+        "segment": "a",
+        "cell": 0,
+    }
+    deadline = time.monotonic() + 45
+    while True:
+        status, body = query(reader, status_query)
+        if status == 200:
+            publication = json.loads(body).get("snapshot")
+            if publication and publication["units"]:
+                assert len(publication["units"]) == 1, publication
+                return
+        assert time.monotonic() < deadline, ("grouped source publication", status, body)
+        time.sleep(0.2)
+
+
 def assert_public_sql_recovery(
     cluster,
     processes,
@@ -3413,6 +3502,7 @@ def assert_initial_placement(
     worker_probe=None,
     *,
     metadata_backend="quepaxa",
+    grouped_source=False,
     sql_ddl=False,
     sql_drop=False,
     sql_fk=False,
@@ -3763,7 +3853,8 @@ def assert_initial_placement(
         # Keep the other endpoints available across metadata failure.
         metadata_endpoints = [metadata_seed]
         if (
-            mixed_catalog_creates
+            grouped_source
+            or mixed_catalog_creates
             or voter_replacement == "coordinator"
             or sql_fk_partition
             or sql_temp_cli
@@ -7066,6 +7157,14 @@ def assert_initial_placement(
                     if all(
                         any((cluster.root / f"data-{i}").rglob(marker)) for i in ids
                     ):
+                        if grouped_source:
+                            assert_grouped_source_publication(
+                                cluster,
+                                stores[100]["api_url"],
+                                stores[101]["api_url"],
+                                next(iter(groups)),
+                            )
+                            return intents
                         if data_voters == 5:
                             shard = next(iter(groups))
                             if not all(
@@ -7296,6 +7395,16 @@ def assert_initial_placement(
                     if report and report["local_leader"]
                 ]
                 if all(members.values()) and len(leaders) == 1:
+                    if grouped_source:
+                        leader = leaders[0]
+                        follower = next(i for i in ids if i != leader)
+                        assert_grouped_source_publication(
+                            cluster,
+                            stores[leader]["api_url"],
+                            stores[follower]["api_url"],
+                            next(iter(groups)),
+                        )
+                        return intents
                     if voter_rejoin:
                         assert_voter_rejoin(stores, next(iter(groups)), leaders[0])
                         return intents
@@ -8948,6 +9057,11 @@ if __name__ == "__main__":
         help="Enroll data roots and verify temporary retirement and unlogged recovery after owner restart",
     )
     qualification.add_argument(
+        "--grouped-source",
+        action="store_true",
+        help="Verify grouped-source activation and publication through the hosted shard workers",
+    )
+    qualification.add_argument(
         "--sql-schema-validation",
         type=Path,
         metavar="ANTFLY_CLI",
@@ -9106,7 +9220,8 @@ if __name__ == "__main__":
             "--sql-fk-partition-owner-loss requires --sql-fk-partition with QuePaxa metadata and data"
         )
     matching_backend_scenario = bool(
-        args.sql_ddl
+        args.grouped_source
+        or args.sql_ddl
         or args.sql_drop
         or args.sql_fk
         or args.sql_session
@@ -9179,7 +9294,7 @@ if __name__ == "__main__":
         )
     ):
         parser.error(
-            "The selected SQL or voter recovery scenario requires --data-binary and matching metadata and data engines"
+            "The selected hosted scenario requires --data-binary and matching metadata and data engines"
         )
     if args.quepaxa_data and args.data_binary is None:
         parser.error("--quepaxa-data requires --data-binary")
@@ -9330,6 +9445,7 @@ if __name__ == "__main__":
                 args.data_binary.resolve(),
                 args.metadata_backend,
                 args.quepaxa_data,
+                grouped_source=args.grouped_source,
                 sql_ddl=args.sql_ddl,
                 sql_drop=args.sql_drop,
                 sql_fk=args.sql_fk.resolve() if args.sql_fk else False,
@@ -9419,7 +9535,8 @@ if __name__ == "__main__":
                 else None,
             )
         if not (
-            args.sql_ddl
+            args.grouped_source
+            or args.sql_ddl
             or args.sql_drop
             or args.sql_fk
             or args.sql_sequence
@@ -9427,6 +9544,11 @@ if __name__ == "__main__":
             or args.sql_schema_validation
         ):
             exercise_raft_definitions(args.binary.resolve(), Path(root) / "raft")
+    if args.grouped_source:
+        print(
+            f"{args.metadata_backend} published a grouped source unit visible from a second data voter."
+        )
+        raise SystemExit(0)
     if args.sql_temp:
         print(
             f"{args.metadata_backend} catalog and data recovered the restarted native owner "

@@ -7509,6 +7509,7 @@ pub const DataServer = struct {
         group_id: u64,
         route: []const u8,
         budget: antfly.public_api.table_catalog.RoutingBudget = .{},
+        authority: ?ShardWork = null,
         definition: ?@import("antfly_local_sources").storage_db_group_source_worker.Definition = null,
     };
     /// One bounded background slice per server. The control/Raft loops retain
@@ -7527,12 +7528,7 @@ pub const DataServer = struct {
                 return;
             };
             const table = visit.table orelse continue;
-            if (self.data_raft) |raft| {
-                lockAtomic(&self.data_raft_mutex);
-                const leader = raft.host.http_host.host.isLocalLeader(visit.range.group_id);
-                self.data_raft_mutex.unlock();
-                if (!leader) continue;
-            }
+            if (!self.mayScheduleGroupSource(visit.range.group_id)) continue;
             const job = try self.alloc.create(GroupSourceJob);
             errdefer self.alloc.destroy(job);
             const name = try self.alloc.dupe(u8, table.name);
@@ -7545,6 +7541,19 @@ pub const DataServer = struct {
             return;
         }
     }
+
+    fn mayScheduleGroupSource(self: *DataServer, group: u64) bool {
+        if (self.quepaxa_shards) |host| switch (host.route(group)) {
+            .mounted => return true,
+            .unavailable => return false,
+            .raft => {},
+        };
+        if (self.data_raft == null) return true;
+        lockAtomic(&self.data_raft_mutex);
+        defer self.data_raft_mutex.unlock();
+        return self.localRaftWorkLocked(group) != null;
+    }
+
     fn deinitGroupSourceJob(ptr: *anyopaque) void {
         const job: *GroupSourceJob = @ptrCast(@alignCast(ptr));
         const server = job.server;
@@ -7558,7 +7567,6 @@ pub const DataServer = struct {
         if (server.background_jobs_shutdown.load(.acquire)) return error.Canceled;
         if (job.budget.nowNs() >= job.budget.deadline_ns.?) return error.Timeout;
         if (server.hotStandbyWriteGate()) |gate| try gate.check();
-        if (server.group_leadership_source) |leadership| if (!leadership.isLocalLeader(job.group_id)) return error.NotLeader;
     }
     fn runGroupSourceJob(ptr: *anyopaque) !void {
         const job: *GroupSourceJob = @ptrCast(@alignCast(ptr));
@@ -7573,7 +7581,8 @@ pub const DataServer = struct {
         defer arena.deinit();
         const a = arena.allocator();
         const work = @import("antfly_local_sources").storage_db_group_source_worker;
-        const raw = groupSourceQuery(job, a, job.route, "{\"action\":\"definitions\"}") catch |err| {
+        const definitions_query = "{\"action\":\"definitions\"}";
+        const raw = groupSourceQuery(job, a, job.route, definitions_query) catch |err| {
             if (server.background_jobs_shutdown.load(.acquire)) return;
             // This discovery read precedes worker creation and every source
             // proposal. Defer only this abort-only boundary, never an unknown
@@ -7584,8 +7593,30 @@ pub const DataServer = struct {
             }
             return err;
         };
-        const definitions = try std.json.parseFromSliceLeaky([]work.Definition, a, raw, .{ .allocate = .alloc_always });
+        var definitions = try std.json.parseFromSliceLeaky([]work.Definition, a, raw, .{ .allocate = .alloc_always });
         if (definitions.len == 0) return;
+        if (definitions.len == 1 and definitions[0].retirement and
+            server.quepaxa_shards != null and server.quepaxa_shards.?.route(job.group_id) == .mounted)
+        {
+            const definition = definitions[0];
+            const retirement = try std.json.Stringify.valueAlloc(a, .{
+                .action = "retirement",
+                .artifact = definition.artifact,
+                .definition = definition.definition,
+            }, .{});
+            const progress = try groupSourceQuery(job, a, job.route, retirement);
+            const State = struct { done: bool };
+            if ((try std.json.parseFromSliceLeaky(State, a, progress, .{ .ignore_unknown_fields = true })).done) return;
+        }
+        job.authority = server.shardWork(job.group_id) catch |err| switch (err) {
+            error.NotLeader => return,
+            else => return err,
+        };
+        if (job.authority.? == .quepaxa) {
+            const confirmed = try groupSourceQuery(job, a, job.route, definitions_query);
+            definitions = try std.json.parseFromSliceLeaky([]work.Definition, a, confirmed, .{ .allocate = .alloc_always });
+            if (definitions.len == 0) return;
+        }
         if (definitions.len > 33) return error.ResourceBudgetExceeded;
         if (server.group_source_worker == null) server.group_source_worker = .{ .allocator = server.alloc, .identity = @import("antfly_local_sources").storage_db_group_sources.digest(try std.json.Stringify.valueAlloc(a, .{ definitions[0].source_owner, server.backgroundRealtimeMs() }, .{})) };
         const worker = &server.group_source_worker.?;
@@ -7604,7 +7635,11 @@ pub const DataServer = struct {
         const selected = route.route orelse return error.TopologyChanged;
         var source = job.server.read_source.source();
         source.route_fence = route.fence();
-        var response = (try source.lookupGroupLocal(a, selected.group_id, job.table, logical, .{ .group_source_query_json = request, .execution_deadline_ns = job.budget.deadline_ns, .execution_io = job.budget.io, .cancellation = .fromAtomic(&job.server.background_jobs_shutdown) }, .read_index)) orelse return error.NotFound;
+        // First discovery is a local hint on QuePaxa. Confirm definitions
+        // at a safe read cut once the shard has work and an assigned owner.
+        const consistency: antfly.raft.ReadConsistency = if (job.authority == null and job.server.quepaxa_shards != null and
+            job.server.quepaxa_shards.?.route(selected.group_id) == .mounted) .stale else .read_index;
+        var response = (try source.lookupGroupLocal(a, selected.group_id, job.table, logical, .{ .group_source_query_json = request, .execution_deadline_ns = job.budget.deadline_ns, .execution_io = job.budget.io, .cancellation = .fromAtomic(&job.server.background_jobs_shutdown) }, consistency)) orelse return error.NotFound;
         defer response.deinit(a);
         if (response.json.len > 8 * 1024 * 1024) return error.ResourceBudgetExceeded;
         return a.dupe(u8, response.json);
@@ -7625,13 +7660,50 @@ pub const DataServer = struct {
         std.mem.writeInt(u64, namespace[16..24], selected.identity_namespace.range_id, .big);
         if (!std.mem.eql(u8, &namespace, &command.namespace) or command.definition.table_incarnation != selected.identity_namespace.table_id) return error.TopologyChanged;
         if (command.publish) |publication| if (publication.topology_epoch != route.topology_epoch) return error.TopologyChanged;
-        if (job.server.data_raft == null) {
-            const applied = try job.server.write_source.source().batchGroupLocal(a, selected.group_id, job.table, .{ .group_source = command, .sync_level = .write });
+        const server = job.server;
+        const req: antfly.db.types.BatchRequest = .{ .group_source = command, .sync_level = .write };
+        const cancellation: antfly.db.types.CancellationToken = .fromAtomic(&server.background_jobs_shutdown);
+        const remaining_ns = job.budget.deadline_ns.? -| job.budget.nowNs();
+        // The remote coordinator deduplicates invalidations by source and revision.
+        // All source acknowledgements and coordinator state transitions are local.
+        const authority: ?ShardWork = if (selected.group_id == job.group_id)
+            job.authority orelse return error.NotLeader
+        else if (command.action == .invalidate)
+            null
+        else
+            return error.TopologyChanged;
+        if (server.quepaxa_shards) |host| {
+            const target = host.route(selected.group_id);
+            if (target != .raft) {
+                var fence = route.fence() orelse return error.TopologyChanged;
+                catalog.narrowRouteFenceBudget(&fence, job.budget);
+                if (authority) |owner| {
+                    if (target != .mounted or owner != .quepaxa) return error.NotLeader;
+                    return target.mounted.batchOwned(a, fence, job.table, req, cancellation, owner.quepaxa);
+                }
+                _ = (try writeRoutedParticipantBatch(server, a, .{ .catalog = fence }, selected.group_id, job.table, req, .{
+                    .remaining_ms = @intCast(remaining_ns / std.time.ns_per_ms),
+                    .forwards_remaining = 2,
+                    .campaign_allowed = false,
+                }, .{ .deadline_ns = job.budget.deadline_ns, .deadline_io = job.budget.io, .cancellation = cancellation })) orelse return error.GroupLeaderUnavailable;
+                return;
+            }
+        }
+        if (server.data_raft == null) {
+            if (authority) |owner| if (owner != .standalone) return error.NotLeader;
+            const applied = try server.write_source.source().batchGroupLocal(a, selected.group_id, job.table, req);
             if (applied == null) return error.StorageKernelOwnerUnavailable;
             return;
         }
-        const remaining_ns = job.budget.deadline_ns.? -| job.budget.nowNs();
-        try job.server.proposeRaftBatchGroupWithLeaderWait(a, selected.group_id, job.table, .{ .group_source = command, .sync_level = .write }, .{ .discovery = .cached, .allow_remote_forward = true, .admission_deadline_ns = job.server.dataRaftMonotonicNs() +| remaining_ns, .write_route_fence = route.fence(), .visibility_cancellation = .fromAtomic(&job.server.background_jobs_shutdown) }, remaining_ns);
+        if (authority) |owner| if (owner != .raft) return error.NotLeader;
+        try server.proposeRaftBatchGroupWithLeaderWait(a, selected.group_id, job.table, req, .{
+            .discovery = .cached,
+            .allow_remote_forward = authority == null,
+            .required_local_work = if (authority) |owner| owner.raft else null,
+            .admission_deadline_ns = server.dataRaftMonotonicNs() +| remaining_ns,
+            .write_route_fence = route.fence(),
+            .visibility_cancellation = cancellation,
+        }, remaining_ns);
     }
     fn groupSourceFanIn(ptr: *anyopaque, a: std.mem.Allocator, definition: @import("antfly_local_sources").storage_db_group_source_worker.Definition, partition: @import("antfly_local_sources").storage_db_group_source_index.Partition, ordinal: i64) !@import("antfly_local_sources").storage_db_group_source_worker.FanIn {
         const job: *GroupSourceJob = @ptrCast(@alignCast(ptr));
@@ -9166,13 +9238,13 @@ pub const DataServer = struct {
     /// only, like graph endpoint cleanup.
     // ---- Context-source host primitives (#1634) ----
 
-    const ContextWork = union(enum) {
+    const ShardWork = union(enum) {
         standalone,
         raft: RaftLocalWork,
         quepaxa: @import("quepaxa_table.zig").WorkToken,
     };
 
-    fn contextWork(self: *DataServer, group: u64) !ContextWork {
+    fn shardWork(self: *DataServer, group: u64) !ShardWork {
         if (self.quepaxa_shards) |host| switch (host.route(group)) {
             .mounted => |mounted| return .{ .quepaxa = try self.availableShardWork(mounted, group) },
             .unavailable => return error.NotLeader,
@@ -9186,12 +9258,12 @@ pub const DataServer = struct {
 
     fn beginContextWork(ptr: *anyopaque, alloc: std.mem.Allocator, group: u64) ![]u8 {
         const self: *DataServer = @ptrCast(@alignCast(ptr));
-        return std.json.Stringify.valueAlloc(alloc, try self.contextWork(group), .{});
+        return std.json.Stringify.valueAlloc(alloc, try self.shardWork(group), .{});
     }
 
     fn proposeContextWork(ptr: *anyopaque, alloc: std.mem.Allocator, group: u64, table: []const u8, scope: []const u8, command: @import("antfly_local_sources").storage_db_enrichment_context_dependency_command.Command) !void {
         const self: *DataServer = @ptrCast(@alignCast(ptr));
-        var parsed = try std.json.parseFromSlice(ContextWork, alloc, scope, .{});
+        var parsed = try std.json.parseFromSlice(ShardWork, alloc, scope, .{});
         defer parsed.deinit();
         if (command.isInbox()) return error.InvalidBatchRequest;
         return self.submitContextCommand(alloc, group, table, command, parsed.value);
@@ -9203,11 +9275,11 @@ pub const DataServer = struct {
         // Hosted planning collects effects and returns them to the worker.
         // The callback delivers inbox notices only on replicated QuePaxa.
         if (!remote and self.quepaxa_shards != null and self.quepaxa_shards.?.route(group_id) != .raft) return error.NotLeader;
-        const work = if (remote) null else try self.contextWork(group_id);
+        const work = if (remote) null else try self.shardWork(group_id);
         return self.submitContextCommand(alloc, group_id, table_name, command, work);
     }
 
-    fn submitContextCommand(self: *DataServer, alloc: std.mem.Allocator, group_id: u64, table_name: []const u8, command: @import("antfly_local_sources").storage_db_enrichment_context_dependency_command.Command, work: ?ContextWork) !void {
+    fn submitContextCommand(self: *DataServer, alloc: std.mem.Allocator, group_id: u64, table_name: []const u8, command: @import("antfly_local_sources").storage_db_enrichment_context_dependency_command.Command, work: ?ShardWork) !void {
         if (self.background_jobs_shutdown.load(.acquire)) return error.Canceled;
         if (self.hotStandbyWriteGate()) |gate| try gate.check();
         const req: antfly.db.types.BatchRequest = .{ .context_dependency = command, .sync_level = .write };
@@ -9389,7 +9461,7 @@ pub const DataServer = struct {
     fn runContextMaintenanceJob(ptr: *anyopaque) !void {
         const job: *ContextMaintenanceJob = @ptrCast(@alignCast(ptr));
         const server = job.server;
-        const work = server.contextWork(job.group_id) catch |err| switch (err) {
+        const work = server.shardWork(job.group_id) catch |err| switch (err) {
             error.NotLeader => return,
             else => return err,
         };
@@ -76276,15 +76348,19 @@ test "scalar window retirement ordered catalog requires the all-member protocol"
     try std.testing.expectEqual(protocol.batch_scalar_window_retirement_protocol_version, try DataServer.requiredRaftBatchProtocolVersion(std.testing.allocator, request));
 }
 
-test "grouped source protocol dominates coexisting graph envelope features" {
+test "grouped source protocol negotiates coexisting graph envelope features" {
     const protocol = @import("../common/data_raft_protocol.zig");
     var request: antfly.db.types.BatchRequest = .{ .artifact_catalog = .{
         .namespace = @splat(1),
         .catalogs = .{},
         .binding = .{ .epoch = 1, .digest = @splat(2), .semantic_digest = @splat(3), .effect_protocol = 16 },
-    }, .graph_endpoint_cleanup = true };
+    } };
     try std.testing.expectEqual(protocol.batch_group_source_protocol_version, try DataServer.requiredRaftBatchProtocolVersion(std.testing.allocator, request));
+    request.graph_endpoint_cleanup = true;
+    try std.testing.expectEqual(protocol.batch_graph_cleanup_neutral_protocol_version, try DataServer.requiredRaftBatchProtocolVersion(std.testing.allocator, request));
     request.artifact_catalog.?.binding.effect_protocol = 17;
+    try std.testing.expectEqual(protocol.batch_graph_cleanup_neutral_protocol_version, try DataServer.requiredRaftBatchProtocolVersion(std.testing.allocator, request));
+    request.graph_endpoint_cleanup = false;
     try std.testing.expectEqual(protocol.batch_execution_identity_protocol_version, try DataServer.requiredRaftBatchProtocolVersion(std.testing.allocator, request));
     // Independently added SQL and execution payloads share one batch. Even a
     // malformed private command must not lower the decoder chosen before

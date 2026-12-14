@@ -2061,6 +2061,18 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                     return error.UnsupportedTableCommand;
                 try types.validateContextDependencyCommand(req);
                 if (!command.isInbox() and work_token == null) return error.ShardWorkChanged;
+            } else if (req.group_source) |command| {
+                if (self.binding.native_first or req.sync_level != .write or identity != null or
+                    fence.protocol == metadata.CatalogRouteFence.decision_protocol) return error.UnsupportedTableCommand;
+                try local.storage_db_group_source_contract.validateRequest(req);
+                if (command.action != .invalidate and work_token == null) return error.ShardWorkChanged;
+                const namespace = local.storage_db_artifact_publication.namespaceFromBytes(command.namespace);
+                const expected = fence.route.identity_namespace;
+                if (command.definition.table_incarnation != fence.table_id or !namespace.eql(.{
+                    .table_id = expected.table_id,
+                    .shard_id = expected.shard_id,
+                    .range_id = expected.range_id,
+                })) return error.IdentityNamespaceMismatch;
             } else if (req.graph_endpoint_cleanup) {
                 if (work_token == null) return error.ShardWorkChanged;
                 if (self.binding.native_first or !req.graph_endpoint_cleanup_planned or req.sync_level != .write or
@@ -2368,6 +2380,11 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                     }
                     const online_merge = if (work.control) |private| private.* == .merge else false;
                     const record = try self.checkRouting(table, fence, &routing, req, work.control, work.history_control != null);
+                    if (req.group_source) |command| {
+                        const key = try command.routeAlloc(a);
+                        defer a.free(key);
+                        try checkKey(&routing, fence, key);
+                    }
                     if (self.binding.native_first) {
                         if (!plainDocumentProfile(record, true) or !std.mem.eql(u8, record.indexes_json, "{}"))
                             return error.UnsupportedTableCommand;
@@ -3679,7 +3696,7 @@ fn writeProtocol(req: types.BatchRequest, minimum: u16) u16 {
     // preparation does not leave the surviving quorum unable to roll it back.
     if (req.split_transition != null or req.split_checkpoint != null) return protocol.batch_split_cancel_protocol_version;
     if (req.row_policy_publication != null) return @max(row_protocol, forwarding.graphTransactionProtocol(req) orelse 0);
-    if (req.context_dependency != null or req.graph_endpoint_cleanup or isDagActivationCommand(req) or req.relational_index_owner_control != null) return @max(row_protocol, minimum);
+    if (req.context_dependency != null or req.group_source != null or req.graph_endpoint_cleanup or isDagActivationCommand(req) or req.relational_index_owner_control != null) return @max(row_protocol, minimum);
     if (forwarding.retirementControlProtocol(req)) |floor| return floor;
     if (req.relational_topology != null or req.relational_generation_gc != null) return @max(retirement_protocol, minimum);
     if (local.api_internal_batch.requiresCompletionProtocol(req))
