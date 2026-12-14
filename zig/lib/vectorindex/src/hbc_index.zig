@@ -9504,11 +9504,17 @@ fn rebuildOversizedLeafAsSubtree(
         releaseApplyWorkspaceBytes(self, @intCast(matrix_bytes));
     }
 
+    const auditing = comptime builtin.is_test and @hasDecl(childType(@TypeOf(self)), "traceSplitCodes");
+    if (auditing) self.beginSplitAudit();
+    defer if (auditing) self.endSplitAudit();
     const vector_load_start = now_fn();
     if (!try loadAppendedLeafVectorsFromNonQuantizedPayload(self, txn, leaf, matrix, options)) {
         try loadTransformedVectorIdsIntoMatrix(self, txn, leaf.members, matrix, options);
     }
     self.write_profile.split_leaf_vector_load_ns += elapsed_fn(vector_load_start);
+    if (auditing) {
+        try self.traceSplitCodes(txn, leaf, matrix, "subtree");
+    }
 
     const metadata = try self.alloc.alloc(?[]const u8, count);
     defer self.alloc.free(metadata);
@@ -9658,11 +9664,17 @@ pub fn splitLeafWithOptions(
 
     const vec_data = try self.alloc.alloc(f32, matrix_floats);
     defer self.alloc.free(vec_data);
+    const auditing = comptime builtin.is_test and @hasDecl(childType(@TypeOf(self)), "traceSplitCodes");
+    if (auditing) self.beginSplitAudit();
+    defer if (auditing) self.endSplitAudit();
     const vector_load_start = now_fn();
     if (!try copyExactSplitVectors(self, txn, leaf, vec_data, options)) {
         try loadTransformedVectorIdsIntoMatrix(self, txn, leaf.members, vec_data, options);
     }
     self.write_profile.split_leaf_vector_load_ns += elapsed_fn(vector_load_start);
+    if (auditing) {
+        try self.traceSplitCodes(txn, leaf, vec_data, "binary");
+    }
 
     var vector_set = vec.Set{
         .dims = dims,
@@ -9855,6 +9867,9 @@ pub fn rebuildOversizedLeafKmeansWithOptions(
     defer self.alloc.free(points);
     const inputs = try self.alloc.alloc(bulk_build.PreparedBulkBuildInput, leaf.members.len);
     defer self.alloc.free(inputs);
+    const auditing = comptime builtin.is_test and @hasDecl(childType(@TypeOf(self)), "traceSplitCodes");
+    if (auditing) self.beginSplitAudit();
+    defer if (auditing) self.endSplitAudit();
     const vector_load_start = now_fn();
     if (!try copyExactSplitVectors(self, txn, leaf, dense_vectors, options)) {
         // Bound temporary lookup and raw-vector storage for large rebuilds.
@@ -9881,6 +9896,9 @@ pub fn rebuildOversizedLeafKmeansWithOptions(
         };
     }
     self.write_profile.split_leaf_vector_load_ns += elapsed_fn(vector_load_start);
+    if (auditing) {
+        try self.traceSplitCodes(txn, leaf, dense_vectors, "kmeans");
+    }
 
     const assignments = try self.alloc.alloc(usize, leaf.members.len);
     defer self.alloc.free(assignments);

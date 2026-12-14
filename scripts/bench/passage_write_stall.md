@@ -5669,6 +5669,29 @@ For timing, repeat the default and resident arms with no writer image,
 compare the first open and child reopen separately and verify both
 roles report four bits.
 
+On v0.3.x `0e81d9d1ec`, both resident runs admitted 2,688 blocks and
+79,856,640 bytes of rows. Both controls admitted zero. Each run used
+the same retained source, 4-bit indexes, 128 batches of 128 supplied
+vectors, paused replay until acknowledgement, one separate active
+reader, 4 vCPUs, 8 GiB and a 300-read/s cap. No writer images or
+payload redirects were used. Runs are in execution order.
+
+| Arm | Location s | Payload s | Replay reads | Replay MB | Write p95 ms | Catch-up s | Rank one s | Child open s |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Resident | 0.051 | 74.28 | 20,101 | 300.50 | 239.6 | 101.84 | 103.01 | 74.59 |
+| Default | 49.639 | 72.08 | 29,571 | 335.45 | 447.6 | 144.65 | 145.86 | 100.40 |
+| Default | 39.050 | 71.26 | 29,781 | 349.30 | 379.9 | 133.60 | 134.82 | 92.16 |
+| Resident | 0.051 | 79.61 | 18,701 | 294.07 | 192.7 | 103.50 | 104.87 | 91.50 |
+
+Both resident runs beat both controls on read count and catch-up.
+Payload loads were slower. All four exceeded 90 seconds, caught up
+in-process, verified 100 projected hits and tenant scope, then recovered
+100 ordered hits in a separate process. The active reader reported no
+errors in 10,647, 15,540, 14,784 and 10,853 completions respectively.
+Its separate small index does not measure read pressure on the
+replacement shard. Child open is embedded DB open after eviction,
+distinct from public document readiness. Keep residency opt-in.
+
 ### Four-bit leaf split routing diagnostic
 
 From `zig/`, run the production two-way k-means partitioner and the
@@ -5719,3 +5742,41 @@ on retained leaves before considering a production change.
 interval without observed advancement and successful continuing reads
 through the last observed change. Sampling can combine multiple commits.
 The benchmark still reports missed deadlines independently of catch-up.
+
+Set `ANTFLY_BENCH_SPLIT_CODES=1` only in a separate diagnostic trial.
+The splitter first constructs its normal exact matrix. For each
+available four-bit posting it then joins member IDs to scoring rows,
+re-encodes the exact vectors and compares codes, both factors, residual
+norm and centroid dot product. A staged overlay permits inspection of
+the pinned predecessor for this diagnostic only (`prior=true`).
+Missing members and disagreements require further investigation.
+Even perfect agreement cannot replace production mutation fences.
+`split_external` counts distinct IDs per split submitted to the external
+matrix loader after workspace hits. `matched_external` counts the
+intersection of those IDs with the validated codes. In contrast,
+`split_codes` covers the whole leaf, including newly appended rows.
+Neither counts physical reads. Exclude these timings from comparisons.
+
+In the retained 4-bit diagnostic with resident digest rows on both
+open and restart, 95 binary splits requested 14,677 external rows.
+The audit first tried the native view and then resolved paired
+membership and quantization through the pinned generation, requiring
+clean posting state and matching payload and mutation versions for
+the latter path.
+
+| Source | Splits | External rows | Matching external codes |
+| --- | ---: | ---: | ---: |
+| Native directory or row snapshot | 31 | 4,614 | 4,614 |
+| Resolved generation values | 62 | 9,823 | 9,823 |
+| Unavailable after WAL or overlay changes | 2 | 240 | 0 |
+
+The 14,437 matches (98.4%) are a coverage measurement. Production
+would need to establish freshness without loading originals. Repeated
+IDs in different splits count separately. The experiment loaded all
+exact rows and made no change to partitioning or pruning.
+The replay acknowledged 16,384 writes and advanced twice from 8715
+to 8844, with an 83.39 s longest observed plateau and 9,518 successes
+on the separate active reader through the last advance. Catch-up at
+100.60 s and rank one at 101.93 s exceeded the 90 s deadline. Tenant
+and projection checks passed. The child recovered the same sequence
+and 100 ordered HBC hits.

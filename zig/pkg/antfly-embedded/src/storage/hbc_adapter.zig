@@ -5616,6 +5616,20 @@ pub const ExperimentalPostingCaptureLease = struct {
 };
 
 pub const HBCIndex = struct {
+    const SplitAudit = std.AutoHashMapUnmanaged(u64, void);
+    threadlocal var split_audit: ?SplitAudit = null;
+
+    pub fn beginSplitAudit(_: *HBCIndex) void {
+        if (!builtin.is_test or !platform.env.getenvBool("ANTFLY_BENCH_SPLIT_CODES")) return;
+        std.debug.assert(split_audit == null);
+        split_audit = .empty;
+    }
+
+    pub fn endSplitAudit(self: *HBCIndex) void {
+        if (split_audit) |*audit| audit.deinit(self.alloc);
+        split_audit = null;
+    }
+
     /// Identity of this resident instance, independent of a newer durable
     /// active-root pointer. The owner keeps the returned storage path alive.
     pub fn storageRootPath(self: *const HBCIndex) ?[]const u8 {
@@ -17719,6 +17733,9 @@ pub const HBCIndex = struct {
             else => return err,
         };
         self.write_profile.matrix_external_load_ns += platform_time.monotonicNs() -| external_started;
+        if (builtin.is_test) if (split_audit) |*audit| {
+            for (workspace.load_ids.items[0..missing_count]) |id| try audit.put(self.alloc, id, {});
+        };
         for (workspace.load_ids.items[0..missing_count], workspace.load_positions.items[0..missing_count]) |vector_id, matrix_position| {
             const transformed = matrix[matrix_position * self.config.dims ..][0..self.config.dims];
             self.bulkSplitVectorWorkspaceAdmit(vector_id, transformed);
@@ -19024,6 +19041,120 @@ pub const HBCIndex = struct {
         try self.captureNativeRowValue(identity.serial, .row_chunk, chunk.bytes);
         try self.stagePostingRows(leaf.id, next);
         return true;
+    }
+
+    // Diagnostic only. Resolve the paired membership and code plane from
+    // the same pinned generation when the native directory is shadowed.
+    fn traceResolvedSplitView(alloc: Allocator, generation: *ExperimentalPostingReadGeneration, id: u64) !?vectorindex_hbc_runtime.NativeLeafScanView {
+        var base = try generation.resolveValueAlloc(alloc, id, .base) orelse return null;
+        defer base.deinit(alloc);
+        const packed_node = try vectorindex_hbc.decodePackedNodeValue(base.bytes);
+        if (!packed_node.header.is_leaf or packed_node.header.parent == 0 or packed_node.ids_bytes.len == 0) return null;
+        var state_value = try generation.resolveValueAlloc(alloc, id, .posting_state) orelse return null;
+        defer state_value.deinit(alloc);
+        const state = try vectorindex_posting.decodeState(state_value.bytes);
+        if (state.payload_dirty or state.payload_version != state.mutation_version) return null;
+        var value = try generation.resolveValueAlloc(alloc, id, .quantized_checkpoint) orelse return null;
+        defer value.deinit(alloc);
+        const codes = try proto.RaBitQuantizedVectorSet.decode(alloc, value.bytes);
+        if (packed_node.ids_bytes.len != codes.getCount() * 8 or codes.centroid_distances.len != codes.getCount()) return null;
+        const ids = try alloc.alloc(u64, codes.getCount());
+        for (ids, 0..) |*member, i| member.* = std.mem.readInt(u64, packed_node.ids_bytes[i * 8 ..][0..8], .little);
+        return .{ .member_ids = ids, .quantized = .{ .rabit = codes } };
+    }
+
+    /// Read-only diagnostic after exact matrix construction. This deliberately
+    /// pays for both paths and never writes reconstructed values to the tree.
+    pub fn traceSplitCodes(self: *HBCIndex, txn: anytype, leaf: *const Node, matrix: []const f32, kind: []const u8) !void {
+        const audit = split_audit orelse return;
+        defer self.endSplitAudit();
+        std.debug.print("split_external members={} loaded={}\n", .{ leaf.members.len, audit.count() });
+        var reason: vectorindex_search_types.NativeLeafMiss = .no_row;
+        const current = try self.loadNativeLeafScanViewDiagnosed(txn, leaf.id, &reason);
+        var resolved_arena = std.heap.ArenaAllocator.init(self.alloc);
+        defer resolved_arena.deinit();
+        var resolved = false;
+        // A staged append can shadow an entire posting. Count the prior
+        // generation separately. ID and code agreement are observations,
+        // never permission to serve stale rows.
+        const scan = current orelse prior: {
+            if (reason == .overlay or reason == .wal or reason == .delta) {
+                if (self.experimental_posting_mutation_base_generation) |generation| {
+                    if (try generation.leafScanViewDiagnosed(leaf.id, &reason)) |view| break :prior try self.nativeLeafScanView(view);
+                    if (try generation.rowView(leaf.id)) |rows| break :prior vectorindex_hbc_runtime.NativeLeafScanView{
+                        .member_ids = rows.members,
+                        .quantized = .{ .rabit = .{} },
+                        .row_snapshot = &rows.snapshot,
+                    };
+                    if (try traceResolvedSplitView(resolved_arena.allocator(), generation, leaf.id)) |view| {
+                        resolved = true;
+                        break :prior view;
+                    }
+                }
+            }
+            std.debug.print("split_codes kind={s} members={} miss={s}\n", .{ kind, leaf.members.len, @tagName(reason) });
+            return;
+        };
+        const a = self.alloc;
+        var owned = if (scan.row_snapshot) |s| try s.materialize(a) else null;
+        defer if (owned) |*set| set.deinit(a);
+        const codes = if (owned) |set| set else switch (scan.quantized) {
+            .rabit => |set| set,
+            .nonquant => {
+                std.debug.print("split_codes kind={s} members={} miss=nonquant\n", .{ kind, leaf.members.len });
+                return;
+            },
+        };
+        const d = self.config.dims;
+        if (codes.ex_bits != 4 or !codes.hasEx() or codes.metric != .cosine or codes.centroid.len != d or
+            codes.getCount() != scan.member_ids.len or codes.centroid_dot_products.len != codes.getCount())
+        {
+            std.debug.print("split_codes kind={s} members={} miss=unsupported bits={}\n", .{ kind, leaf.members.len, codes.ex_bits });
+            return;
+        }
+        var positions: std.AutoHashMapUnmanaged(u64, usize) = .empty;
+        defer positions.deinit(a);
+        for (scan.member_ids, 0..) |id, i| {
+            const gop = try positions.getOrPut(a, id);
+            if (gop.found_existing) return error.DuplicatePostingMember;
+            gop.value_ptr.* = i;
+        }
+        const codec = try @import("antfly_vector").rabitq_ex.Codec.init(d, 4, .cosine);
+        const scratch = try a.alloc(f32, d);
+        defer a.free(scratch);
+        const row = try a.alloc(u8, codec.rowBytes());
+        defer a.free(row);
+        var missing: usize = 0;
+        var mismatch: usize = 0;
+        var matched_external: usize = 0;
+        var worst: f32 = 0;
+        for (leaf.members, 0..) |id, i| {
+            const pos = positions.get(id) orelse {
+                missing += 1;
+                continue;
+            };
+            const original = matrix[i * d ..][0..d];
+            vec.subTo(scratch, original, codes.centroid);
+            const norm = vec.norm(scratch);
+            if (norm != 0) vec.scale(1.0 / norm, scratch);
+            const bits = row[0..codec.codeBytes()];
+            const factors = try codec.encodeUnit(a, scratch, bits);
+            if (!std.mem.eql(u8, bits, codes.exCode(pos)) or
+                norm != codes.centroid_distances[pos] or vec.dot(original, codes.centroid) != codes.centroid_dot_products[pos] or
+                factors.inv != codes.ex_factors[pos * 2] or factors.cos != codes.ex_factors[pos * 2 + 1])
+            {
+                mismatch += 1;
+                continue;
+            }
+            for ([_]f32{ norm, factors.inv, factors.cos, codes.centroid_dot_products[pos] }, 0..) |value, j|
+                std.mem.writeInt(u32, row[codec.codeBytes() + j * 4 ..][0..4], @bitCast(value), .little);
+            codec.decode(codes.centroid, row, scratch);
+            matched_external += @intFromBool(audit.contains(id));
+            worst = @max(worst, vec.l2SquaredDistance(original, scratch));
+        }
+        std.debug.print("split_codes kind={s} members={} stored={} missing={} mismatch={} matched={} max_l2={d:.6} prior={} resolved={} matched_external={}\n", .{
+            kind, leaf.members.len, scan.member_ids.len, missing, mismatch, leaf.members.len - missing - mismatch, @sqrt(worst), current == null, resolved, matched_external,
+        });
     }
 
     /// Borrows an aligned RaBitQ view from the immutable native base. The
