@@ -638,7 +638,10 @@ pub fn beginObserved(store: *transactions.DurableSessionStore, a: A, principal: 
     try ticket.validate();
     var observed = try port.snapshot(a, prior);
     defer observed.deinit();
-    const scope = observed.value.scope orelse return error.SqlConnectionBusy;
+    // The replicated lock scope can retire before the API owner has drained
+    // its local connection record. Report the authoritative closed state.
+    const scope = observed.value.scope orelse return error.SqlConnectionNotFound;
+    if (scope.state == .retired) return error.SqlConnectionNotFound;
     const owner = observed.value.owner orelse return error.InvalidSqlBackendResponse;
     if (scope.state != .active or scope.command != null or scope.releasing or scope.next_command != prior.next_command or
         owner.state != .active or owner.waiting != null or owner.job != null) return error.SqlConnectionBusy;

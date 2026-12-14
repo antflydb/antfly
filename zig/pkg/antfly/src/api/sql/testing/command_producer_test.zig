@@ -513,12 +513,32 @@ test "SQL command producer native idle facade handoff stages one command and can
     try native.until(&source, .idle, 2);
     var completed = (try producer.load(&source, a, connection)).?;
     defer completed.deinit();
-    _ = try producer.beginObserved(&source, a, "alice", completed.value, instance, .{ .sequence = 2, .nonce = id(700), .executor = id(701) }, @splat(8), native.nonce(), 2, native.port());
+    const next_ticket = try producer.beginObserved(&source, a, "alice", completed.value, instance, .{ .sequence = 2, .nonce = id(700), .executor = id(701) }, @splat(8), native.nonce(), 2, native.port());
     try native.until(&source, .ready, 2);
     var next = (try producer.load(&source, a, connection)).?;
     defer next.deinit();
     try std.testing.expectEqual(@as(u64, 2), next.value.next_command);
     try std.testing.expectEqualDeep(instance, next.value.instance);
+    _ = try producer.take(&source, "alice", next.value, instance, next_ticket, 2);
+    var active = (try producer.load(&source, a, connection)).?;
+    defer active.deinit();
+    try producer.finish(&source, "alice", active.value, instance, next_ticket, try native.head(), native.nonce());
+    try native.until(&source, .idle, 2);
+    var local_idle = (try producer.load(&source, a, connection)).?;
+    defer local_idle.deinit();
+    try native.submit(local_idle.value, .{ .fence = .close });
+    for (0..8) |_| {
+        var observed = try native.port().snapshot(a, local_idle.value);
+        defer observed.deinit();
+        if (observed.value.scope.?.state == .retired) break;
+        try native.submit(local_idle.value, .close_step);
+    } else return error.TestUnexpectedResult;
+    try std.testing.expectError(error.SqlConnectionNotFound, producer.beginObserved(&source, a, "alice", local_idle.value, instance, .{
+        .sequence = local_idle.value.next_command,
+        .nonce = id(800),
+        .executor = id(801),
+    }, @splat(8), native.nonce(), 2, native.port()));
+    try std.testing.expectEqual(.idle, try phase(&source));
 }
 
 test "SQL command producer native orphaned connections retire through native fences without evaluating SQL" {
