@@ -1742,6 +1742,10 @@ def assert_native_owner_recovery(
     after = ready_boot(catalog_voter(), before["generation"], temporary_retired=True)
     assert after["unclean_restart"], after
 
+    # Restore the full voter set before new DDL activates additional decoders.
+    start_catalog_voter(cluster, 1, metadata_backend, "recover", placement_backend)
+    await_ready(cluster, (1, 2, 3))
+
     def current_sql_endpoint(data_node=node):
         status, payload = request(
             cluster,
@@ -1907,111 +1911,109 @@ def assert_native_owner_recovery(
     status, result = native_sql(endpoint, "DELETE FROM unlogged_recovery WHERE id = 2")
     assert status != 200 and result["code"] == "23503", (status, result)
 
-    # Native FK creation is currently admitted by the Raft catalog.
-    if metadata_backend == "raft":
-        status, body = read_catalog(catalog_voter(), {"sql_relation_boot_read": {}})
-        assert status == 200, (status, body)
-        owner = json.loads(body)["record"]
-        owner_node = owner["node_id"]
-        gateway = current_sql_endpoint(
-            next(node for node in processes if node != owner_node)
+    status, body = read_catalog(catalog_voter(), {"sql_relation_boot_read": {}})
+    assert status == 200, (status, body)
+    owner = json.loads(body)["record"]
+    owner_node = owner["node_id"]
+    gateway = current_sql_endpoint(
+        next(node for node in processes if node != owner_node)
+    )
+    stopped = processes[owner_node]
+    stopped.send_signal(signal.SIGSTOP)
+    try:
+        create_lost = (
+            "CREATE UNLOGGED TABLE lost_fk "
+            "(id BIGINT PRIMARY KEY, parent_id BIGINT REFERENCES lost_fk(id))"
         )
-        stopped = processes[owner_node]
-        stopped.send_signal(signal.SIGSTOP)
-        try:
-            create_lost = (
-                "CREATE UNLOGGED TABLE lost_fk "
-                "(id BIGINT PRIMARY KEY, parent_id BIGINT REFERENCES lost_fk(id))"
-            )
-            deadline = time.monotonic() + 10
-            while True:
-                status, outcome = native_sql(gateway, create_lost)
-                if status in (200, 202):
-                    break
-                assert (
-                    ddl_not_admitted(status, outcome) and time.monotonic() < deadline
-                ), (
-                    status,
-                    outcome,
-                )
-                time.sleep(0.15)
-            lost_id = int(outcome["ddl_receipt"]["table_id"])
-            status_query = {"fk_initial_create_status": lost_id}
-            pending = catalog_call(
-                cluster, catalog_voter(), status_query, retryable=True
-            )
-            assert pending["phase"] == "provisioning_child", pending
-            assert (
-                pending["plan"]["child"]["sql_persistence"]["owner_node_id"]
-                == owner_node
-            ), pending
-            retired_group = int(pending["plan"]["child_ranges"][0]["group_id"])
-        finally:
-            stopped.send_signal(signal.SIGCONT)
-
-        replica_root = cluster.root / f"data-{owner_node}" / "data" / "replicas"
-        image = replica_root / f"group-{retired_group}" / "table-db"
-        marker = replica_root / "native-initial-fk" / f"{retired_group:016x}.json"
         deadline = time.monotonic() + 10
-        # Opening the DB means the owner has already read its scoped permit.
-        # Withhold the catalog quorum before the newly written image can
-        # complete publication, then lose that data process.
-        while not image.is_dir():
-            assert time.monotonic() < deadline, image
-            time.sleep(0.001)
-        paused = []
-        try:
-            for voter in cluster.processes.values():
-                if voter.poll() is None:
-                    voter.send_signal(signal.SIGSTOP)
-                    paused.append(voter)
-            assert marker.is_file(), marker
-            # With no catalog quorum, the owner can finish its local image
-            # and flush it while the release remains pending.
-            deadline = time.monotonic() + 8
-            physical_stamp = image / "root_identity.checkpoint"
-            while not physical_stamp.is_file():
-                assert time.monotonic() < deadline, physical_stamp
-                time.sleep(0.025)
-            time.sleep(0.5)
-            stopped.kill()
-            assert stopped.wait(timeout=15) == -signal.SIGKILL
-        finally:
-            for voter in paused:
-                voter.send_signal(signal.SIGCONT)
-        start_data(owner_node)
-        deadline = time.monotonic() + 45
         while True:
-            publication = catalog_call(
-                cluster, catalog_voter(), status_query, retryable=True
-            )
-            if publication["phase"] == "canceled":
-                assert publication["native_unpublished_cancellation"], publication
+            status, outcome = native_sql(gateway, create_lost)
+            if status in (200, 202):
                 break
-            assert publication["phase"] != "published", publication
-            assert time.monotonic() < deadline, publication
-            time.sleep(0.25)
-        status, body = read_catalog(
-            catalog_voter(),
-            {"sql_relation_boot_read": {"retired_group": retired_group}},
-        )
-        proof = json.loads(body)
+            assert ddl_not_admitted(status, outcome) and time.monotonic() < deadline, (
+                status,
+                outcome,
+            )
+            time.sleep(0.15)
+        lost_id = int(outcome["ddl_receipt"]["table_id"])
+        status_query = {"fk_initial_create_status": lost_id}
+        pending = catalog_call(cluster, catalog_voter(), status_query, retryable=True)
+        assert pending["phase"] == "provisioning_child", pending
         assert (
-            status == 200
-            and proof["native_retired_image"]["namespace"]["table_id"] == lost_id
-        ), (
-            status,
-            proof,
+            pending["plan"]["child"]["sql_persistence"]["owner_node_id"] == owner_node
+        ), pending
+        retired_group = int(pending["plan"]["child_ranges"][0]["group_id"])
+    finally:
+        stopped.send_signal(signal.SIGCONT)
+
+    replica_root = cluster.root / f"data-{owner_node}" / "data" / "replicas"
+    image = replica_root / f"group-{retired_group}" / "table-db"
+    marker = replica_root / "native-initial-fk" / f"{retired_group:016x}.json"
+    deadline = time.monotonic() + 10
+    # Opening the DB means the owner has already read its scoped permit.
+    # Withhold the catalog quorum before the newly written image can
+    # complete publication, then lose that data process.
+    while not image.is_dir():
+        assert time.monotonic() < deadline, image
+        time.sleep(0.001)
+    paused = []
+    try:
+        for voter in cluster.processes.values():
+            if voter.poll() is None:
+                voter.send_signal(signal.SIGSTOP)
+                paused.append(voter)
+        assert marker.is_file(), marker
+        # With no catalog quorum, the owner can finish its local image
+        # and flush it while the release remains pending.
+        deadline = time.monotonic() + 8
+        physical_stamp = image / "root_identity.checkpoint"
+        while not physical_stamp.is_file():
+            assert time.monotonic() < deadline, physical_stamp
+            time.sleep(0.025)
+        time.sleep(0.5)
+        stopped.kill()
+        assert stopped.wait(timeout=15) == -signal.SIGKILL
+    finally:
+        for voter in paused:
+            voter.send_signal(signal.SIGCONT)
+    start_data(owner_node)
+    deadline = time.monotonic() + 45
+    while True:
+        publication = catalog_call(
+            cluster, catalog_voter(), status_query, retryable=True
         )
-        status, outcome = native_sql(gateway, "SELECT id FROM lost_fk")
-        assert status != 200 and outcome["code"] == "42P01", (status, outcome)
-        deadline = time.monotonic() + 45
-        while image.exists() or marker.exists():
-            assert time.monotonic() < deadline, (image, marker)
+        if publication is None:
+            assert time.monotonic() < deadline
             time.sleep(0.25)
-        print(
-            "Canceled hidden native FK creation and reclaimed its cold storage after owner loss."
-        )
+            continue
+        if publication["phase"] == "canceled":
+            assert publication["native_unpublished_cancellation"], publication
+            break
+        assert publication["phase"] != "published", publication
+        assert time.monotonic() < deadline, publication
+        time.sleep(0.25)
+    status, body = read_catalog(
+        catalog_voter(),
+        {"sql_relation_boot_read": {"retired_group": retired_group}},
+    )
+    proof = json.loads(body)
+    assert (
+        status == 200
+        and proof["native_retired_image"]["namespace"]["table_id"] == lost_id
+    ), (
+        status,
+        proof,
+    )
+    status, outcome = native_sql(gateway, "SELECT id FROM lost_fk")
+    assert status != 200 and outcome["code"] == "42P01", (status, outcome)
+    deadline = time.monotonic() + 45
+    provision = marker.with_suffix(".binding")
+    while image.exists() or marker.exists() or provision.exists():
+        assert time.monotonic() < deadline, (image, marker, provision)
+        time.sleep(0.25)
+    print(
+        "Canceled hidden native FK creation and reclaimed its cold storage after owner loss."
+    )
 
 
 def assert_grouped_source_publication(cluster, shards):
