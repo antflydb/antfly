@@ -18,11 +18,13 @@
 
 import argparse
 import json
+import multiprocessing
 import random
 import resource
 import sys
 import tempfile
 import time
+from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 
 import antfly_embedded as af
@@ -33,27 +35,60 @@ def document(index, size):
     return {"payload": random.Random(index).randbytes(size).hex()}
 
 
-def prepare(root, rows, size):
+def peak_rss_bytes():
+    peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    return peak if sys.platform == "darwin" else peak * 1024
+
+
+def measure_export(source, source_key, archive, archive_key):
+    started = time.monotonic()
+    with af.open_readonly(source, file_keyring=source_key) as db:
+        db.backup_to_file(archive, keyring=archive_key)
+    elapsed = time.monotonic() - started
+    peak = peak_rss_bytes()
+    return {
+        "archive_bytes": archive.stat().st_size,
+        "export_seconds": elapsed,
+        "peak_rss_bytes": peak,
+    }
+
+
+def prepare(root, rows, size, *, encrypted_source=False):
     root.mkdir(mode=0o700, parents=True)
     archive_key = write_keyring(root / "archive-key.json", "archive")
     write_keyring(root / "restore-key.json", "destination")
-    with (
-        tempfile.TemporaryDirectory(dir=root) as tmp,
-        af.create(Path(tmp) / "source.aflite") as db,
-    ):
-        db.create_table("named", {})
-        with db.open_table("named") as named:
-            for parity, table in enumerate((db, named)):
-                for start in range(parity, rows, 64):
-                    table.batch_json(
-                        {
-                            "inserts": {
-                                str(i): document(i, size)
-                                for i in range(start, min(rows, start + 64), 2)
+    with tempfile.TemporaryDirectory(dir=root) as tmp:
+        source = Path(tmp) / "source.aflite"
+        source_key = (
+            write_keyring(Path(tmp) / "source.json", "source")
+            if encrypted_source
+            else None
+        )
+        with af.create(source, file_keyring=source_key) as db:
+            db.create_table("named", {})
+            with db.open_table("named") as named:
+                for parity, table in enumerate((db, named)):
+                    for start in range(parity, rows, 64):
+                        table.batch_json(
+                            {
+                                "inserts": {
+                                    str(i): document(i, size)
+                                    for i in range(start, min(rows, start + 64), 2)
+                                }
                             }
-                        }
-                    )
-        db.backup_to_file(root / "backup.afe", keyring=archive_key)
+                        )
+            if not encrypted_source:
+                db.backup_to_file(root / "backup.afe", keyring=archive_key)
+        if encrypted_source:
+            # Start fresh after closing the writer. The export high-water
+            # mark excludes seeding, and restore never gets the source key.
+            with ProcessPoolExecutor(
+                max_workers=1, mp_context=multiprocessing.get_context("spawn")
+            ) as pool:
+                cost = pool.submit(
+                    measure_export, source, source_key, root / "backup.afe", archive_key
+                ).result()
+            print(json.dumps({"rows": rows, "value_bytes": size, **cost}))
     (root / "fixture.json").write_text(json.dumps({"rows": rows, "value_bytes": size}))
 
 
@@ -65,11 +100,14 @@ def restore(root):
         path = Path(tmp) / "target.aflite"
         start = time.monotonic()
         with af.create(path, file_keyring=recovery) as db:
+            ready = time.monotonic()
             db.import_encrypted_file(
                 archive, keyring=root / "archive-key.json", staging_dir=tmp
             )
-        elapsed = time.monotonic() - start
-        peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+            imported = time.monotonic()
+            import_peak = peak_rss_bytes()
+        closed = time.monotonic()
+        peak = peak_rss_bytes()
         with (
             af.open_readonly(path, file_keyring=recovery) as db,
             db.open_table("named") as named,
@@ -83,8 +121,13 @@ def restore(root):
                 {
                     **info,
                     "archive_bytes": archive.stat().st_size,
-                    "restore_seconds": elapsed,
-                    "peak_rss_bytes": peak if sys.platform == "darwin" else peak * 1024,
+                    "restore_seconds": closed - start,
+                    "create_seconds": ready - start,
+                    "import_seconds": imported - ready,
+                    "close_seconds": closed - imported,
+                    "peak_through_import_bytes": import_peak,
+                    "restored_file_bytes": path.stat().st_size,
+                    "peak_rss_bytes": peak,
                 }
             )
         )
@@ -95,6 +138,11 @@ def main():
     commands = parser.add_subparsers(dest="command", required=True)
     create = commands.add_parser("prepare", help="create a new fixture directory")
     create.add_argument("directory", type=Path)
+    create.add_argument(
+        "--encrypted-source",
+        action="store_true",
+        help="seed with a temporary file key and measure export in a new process",
+    )
     create.add_argument("--rows", type=int, default=512)
     create.add_argument("--value-bytes", type=int, default=32768)
     commands.add_parser("restore", help="measure one restore").add_argument(
@@ -104,7 +152,12 @@ def main():
     if args.command == "prepare":
         if args.rows < 2 or args.value_bytes < 1:
             parser.error("prepare requires at least two rows and one byte per value")
-        prepare(args.directory, args.rows, args.value_bytes)
+        prepare(
+            args.directory,
+            args.rows,
+            args.value_bytes,
+            encrypted_source=args.encrypted_source,
+        )
     else:
         restore(args.directory)
 

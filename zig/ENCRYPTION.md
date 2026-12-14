@@ -717,6 +717,50 @@ row in both tables after a read-only reopen. Other builds shared the host.
 The timing ranges overlapped on both fixtures. Direct staging removed the
 per-table database opens, while the highest observed RSS increased.
 
+### Encrypted Lite export and restore measurements
+
+On macOS arm64 with encrypted APFS, stripped ReleaseFast library
+`f9304ebdfd11` exported two Lite tables to a 64.4 MiB AFE and restored
+them under a new file key. Each trial used 1,024 documents with 32 KiB
+of deterministic random input per document, encoded as hex. Export ran
+in a new process after the writer closed. Restore ran in another process
+after deletion of the source file and its key. Each restore verified all
+values in both tables after a read-only reopen, outside the timed region.
+
+| Three trials | Median time | Range | Median archive MiB/s | Highest process RSS |
+| --- | ---: | ---: | ---: | ---: |
+| Open, export and close | 1.49 s | 0.53–1.60 s | 43.2 | 192 MiB |
+| Create, import and close | 38.92 s | 13.26–72.10 s | 1.65 | 1,733 MiB |
+
+A separate size sweep sampled each restore process's peak RSS immediately
+after import and again after close. The readings matched at both points.
+The final column gives the logical file size after verification.
+
+| Rows | AFE | Import time | Close time | Peak RSS | Restored Lite file |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 128 | 8.0 MiB | 0.66 s | 0.04 s | 267 MiB | 42.4 MiB |
+| 256 | 16.1 MiB | 1.53 s | 0.09 s | 383 MiB | 84.6 MiB |
+| 512 | 32.2 MiB | 45.27 s | 0.36 s | 1,079 MiB | 209.3 MiB |
+| 1,024 | 64.4 MiB | 21.69 s | 0.94 s | 1,929 MiB | 428.5 MiB |
+
+The shared host showed substantial timing variability. Each sweep point
+is a single observation. The high-water marks include Python and native
+memory. Restore memory and file growth need profiling within import before
+setting deployment limits. Streaming archive input alone does not bound
+the cost of rebuilding the database.
+
+To reproduce, set `PYTHONPATH=py/packages/embedded/src` and point
+`ANTFLY_LIBRARY` to the library built with
+`zig build capi -Doptimize=ReleaseFast -Dstrip=true -Dcpu=baseline -Dmetal=false -Dcuda=false`
+from `zig/`. Run the following from the repository root with a new
+fixture path on an encrypted test volume. The fixture retains test keys.
+
+```sh
+python3 scripts/bench/embedded_archive_restore.py prepare "$FIXTURE" \
+  --encrypted-source --rows 1024 --value-bytes 32768
+python3 scripts/bench/embedded_archive_restore.py restore "$FIXTURE"
+```
+
 ### Native Lite writer recovery
 
 A native Zig application using short writer leases passes its file-key provider
@@ -7287,6 +7331,41 @@ managed and 1.18 s plain. Each trial used a fresh directory, 32-row batches
 and a seeded 512-byte value per document. The filesystem cache was warm and
 other builds were active. Reproduce with `--rows 2048 --value-bytes 512
 --lookups 64 --searches 128 --trials 5`. [Benchmark](../scripts/bench/directory_primary_encryption.py)
+
+Stripped ReleaseFast library `f9304ebdfd11` ran four paired trials
+on encrypted APFS on macOS arm64. Both modes used the same SDK and
+filesystem. The managed mode also encrypted the database directory.
+Each trial streamed 65,536 rows in 32-row batches. Each row had a
+unique term and 512 deterministic random bytes encoded as hex. The
+reader ran in a new process, checked the full index count and replay
+position, then verified 256 point reads and two passes of 512 unique
+term queries. Each query returned exactly the expected row ID.
+
+| Median across trials | Volume only | Volume and directory |
+| --- | ---: | ---: |
+| Index creation, input generation, writes and close | 56.65 s | 86.48 s |
+| Writer peak RSS | 234.4 MiB | 241.1 MiB |
+| Directory size | 95.9 MiB | 96.2 MiB |
+| Reader peak RSS | 71.3 MiB | 104.1 MiB |
+| First search pass | 179.5 ms | 629.3 ms |
+| Repeat search pass | 29.5 ms | 195.0 ms |
+| First pass p99 per search | 2.08 ms | 5.31 ms |
+| Repeat pass p99 per search | 0.10 ms | 0.49 ms |
+
+The trials alternated order. Filesystem caches were warm. Peak RSS
+includes Python and native allocations. Percentiles use nearest rank
+within each pass, then the median across trials. Build times ranged
+from 54.27 to 109.25 s for volume only and 59.19 to 99.79 s with
+directory protection. The host was shared and segment counts varied.
+The repeat search cost warrants profiling before setting performance
+targets. To repeat, set `ANTFLY_LIBRARY` to the stripped ReleaseFast
+library and `PYTHONPATH=py/packages/embedded/src` at the repository root.
+
+```sh
+python3 scripts/bench/directory_primary_encryption.py --isolate \
+  --work-dir "$ENCRYPTED_VOLUME" --rows 65536 --value-bytes 512 \
+  --lookups 256 --searches 512 --trials 4
+```
 
 A full-text query that returns a document first checks that its primary row
 is visible, then loads the row for the response. On encrypted directory runs,

@@ -19,6 +19,8 @@
 import argparse
 import hashlib
 import json
+import math
+import multiprocessing
 import random
 import secrets
 import statistics
@@ -26,9 +28,8 @@ import subprocess
 import sys
 import tempfile
 import time
+from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
-
-import antfly_embedded as af
 
 
 def write_keyring(path, key_id):
@@ -58,29 +59,40 @@ def verify_lookups(db, probes):
             raise ValueError(f"lookup failed for {key}")
 
 
-def verify_searches(db, probes):
+def verify_searches(db, probes, latencies=None):
     for key, term in probes:
+        if latencies is not None:
+            start = time.monotonic_ns()
         result = db.search(
             {"full_text_search": {"match": term, "field": "term"}, "limit": 2}
         )
+        if latencies is not None:
+            latencies.append(time.monotonic_ns() - start)
         hits = result["responses"][0]["hits"]["hits"]
         if [hit["_id"] for hit in hits] != [key]:
             raise ValueError(f"full-text search failed for {key}")
 
 
-def trial(root, managed, batches, probes, binary, repeat_reads, search_probes):
-    db_path = root / "db"
+def storage_options(root, managed, *, create):
+    import antfly_embedded as af
+
     options = {"storage": af.Storage.DIRECTORY}
-    owner = "perf-fixture-1"
     if managed:
+        ring = root / "writer.json"
         options.update(
-            directory_keyring=write_keyring(root / "writer.json", "writer"),
-            directory_owner=owner,
+            directory_keyring=write_keyring(ring, "writer") if create else ring,
+            directory_owner="perf-fixture-1",
         )
+    return options
+
+
+def build(db_path, options, batches, indexed):
+    import antfly_embedded as af
+
     start = time.monotonic_ns()
     with af.open(db_path, **options) as db:
         opened = time.monotonic_ns()
-        if search_probes:
+        if indexed:
             db.add_index(
                 {
                     "name": "full_text_index_v0",
@@ -92,9 +104,45 @@ def trial(root, managed, batches, probes, binary, repeat_reads, search_probes):
             db.batch_json({"inserts": batch})
     closed = time.monotonic_ns()
     size = sum(p.stat().st_size for p in db_path.rglob("*") if p.is_file())
+    return {
+        "create_ms": (opened - start) / 1e6,
+        "write_close_ms": (closed - opened) / 1e6,
+        "bytes": size,
+    }
+
+
+def verified_segments(db, rows):
+    # SDK status omits null fields. A complete count alone is insufficient
+    # while replay is pending or the index has entered repair.
+    indexes = db.status()["stats"]["indexes"]
+    (index,) = (item for item in indexes if item["name"] == "full_text_index_v0")
+    if (
+        index["kind"] != "full_text"
+        or index["doc_count"] != rows
+        or index["replay_catch_up_required"]
+        or index["catch_up_active"]
+        or index["replay_applied_sequence"] != index["replay_target_sequence"]
+        or index["repair_degraded"]
+        or index.get("load_error") is not None
+        or index.get("index_repair_id") is not None
+        or index["text_active_segments"] < 1
+    ):
+        raise ValueError(f"incomplete reopened text index: {index}")
+    return index["text_active_segments"]
+
+
+def read(db_path, options, probes, repeat_reads, search_probes, *, profile_rows=None):
+    import antfly_embedded as af
+
+    profile = profile_rows is not None
+    first = [] if profile else None
+    repeat = [] if profile else None
     read_start = time.monotonic_ns()
     with af.open(db_path, mode=af.OpenMode.READONLY, **options) as db:
         reader_ready = time.monotonic_ns()
+        if profile and search_probes:
+            segments = verified_segments(db, profile_rows)
+        lookup_start = time.monotonic_ns()
         verify_lookups(db, probes)
         read_end = time.monotonic_ns()
         if repeat_reads:
@@ -103,16 +151,13 @@ def trial(root, managed, batches, probes, binary, repeat_reads, search_probes):
             repeat_end = time.monotonic_ns()
         if search_probes:
             search_start = time.monotonic_ns()
-            verify_searches(db, search_probes)
+            verify_searches(db, search_probes, first)
             search_end = time.monotonic_ns()
-            verify_searches(db, search_probes)
+            verify_searches(db, search_probes, repeat)
             search_repeat_end = time.monotonic_ns()
     result = {
-        "create_ms": (opened - start) / 1e6,
-        "write_close_ms": (closed - opened) / 1e6,
         "reopen_ms": (reader_ready - read_start) / 1e6,
-        "lookup_ms": (read_end - reader_ready) / 1e6,
-        "bytes": size,
+        "lookup_ms": (read_end - lookup_start) / 1e6,
     }
     if search_probes:
         result["first_searches_ms"] = (search_end - search_start) / 1e6
@@ -121,6 +166,21 @@ def trial(root, managed, batches, probes, binary, repeat_reads, search_probes):
         result["repeat_lookup_ms_per_pass"] = (
             (repeat_end - read_end) / 1e6 / repeat_reads
         )
+    if search_probes and profile:
+        result["reopened_segments"] = segments
+        for phase, values in (("first", first), ("repeat", repeat)):
+            values.sort()
+            for percentile in (50, 95, 99):
+                rank = math.ceil(len(values) * percentile / 100)
+                result[f"{phase}_search_p{percentile}_ms"] = values[rank - 1] / 1e6
+    return result
+
+
+def finish_trial(root, managed, binary, probes, result):
+    import antfly_embedded as af
+
+    db_path = root / "db"
+    options = storage_options(root, managed, create=False)
     if binary and managed:
         before = inventory(db_path)
         recovery = write_keyring(root / "recovery.json", "recovery")
@@ -131,7 +191,7 @@ def trial(root, managed, batches, probes, binary, repeat_reads, search_probes):
                 "storage",
                 "rewrap-directory-primary",
                 db_path,
-                owner,
+                options["directory_owner"],
                 options["directory_keyring"],
                 recovery,
             ],
@@ -152,8 +212,86 @@ def trial(root, managed, batches, probes, binary, repeat_reads, search_probes):
     return result
 
 
+def trial(root, managed, batches, probes, binary, repeat_reads, search_probes):
+    options = storage_options(root, managed, create=True)
+    db_path = root / "db"
+    result = build(db_path, options, batches, bool(search_probes))
+    result.update(read(db_path, options, probes, repeat_reads, search_probes))
+    return finish_trial(root, managed, binary, probes, result)
+
+
+def isolated_worker(root, managed, args, phase):
+    # Each worker has its own RSS high-water mark. Stream batches and
+    # reconstruct sampled values in the reader.
+    import resource
+
+    options = storage_options(root, managed, create=phase == "build")
+    if phase == "build":
+        result = build(root / "db", options, stream_batches(args), bool(args.searches))
+    else:
+        probes, searches = sample_probes(args)
+        result = read(
+            root / "db",
+            options,
+            probes,
+            args.repeat_reads,
+            searches,
+            profile_rows=args.rows,
+        )
+    rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    result[f"{phase}_peak_rss_bytes"] = rss if sys.platform == "darwin" else rss * 1024
+    return result
+
+
+def fixture_value(index, size):
+    return random.Random(2008 + index).randbytes(size).hex()
+
+
+def stream_batches(args):
+    for offset in range(0, args.rows, 32):
+        batch = {}
+        for i in range(offset, min(offset + 32, args.rows)):
+            doc = {"value": fixture_value(i, args.value_bytes)}
+            if args.searches:
+                doc["term"] = f"uniquesearchterm{i:06d}"
+            batch[f"key-{i:05}"] = doc
+        yield batch
+
+
+def sample_probes(args):
+    rng = random.Random(2008)
+    return (
+        [
+            (f"key-{i:05}", fixture_value(i, args.value_bytes))
+            for i in rng.sample(range(args.rows), args.lookups)
+        ],
+        [
+            (f"key-{i:05}", f"uniquesearchterm{i:06d}")
+            for i in rng.sample(range(args.rows), args.searches)
+        ],
+    )
+
+
+def isolated_trial(root, managed, args):
+    result = {}
+    for phase in ("build", "read"):
+        with ProcessPoolExecutor(
+            max_workers=1, mp_context=multiprocessing.get_context("spawn")
+        ) as pool:
+            result.update(
+                pool.submit(isolated_worker, root, managed, args, phase).result()
+            )
+    probes = sample_probes(args)[0] if args.binary and managed else []
+    return finish_trial(root, managed, args.binary, probes, result)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--isolate",
+        action="store_true",
+        help="stream input during writes, reopen in a fresh process, and report peak RSS and search latency percentiles (macOS/Linux)",
+    )
     parser.add_argument("--rows", type=int, default=512)
     parser.add_argument("--value-bytes", type=int, default=512)
     parser.add_argument("--lookups", type=int, default=128)
@@ -186,26 +324,38 @@ def main():
         parser.error("sizes must be positive and lookups must fit the row count")
     if not 0 <= args.searches <= args.rows:
         parser.error("searches must be between zero and the row count")
-    rng = random.Random(2008)
-    items = [
-        (f"key-{i:05}", {"value": rng.randbytes(args.value_bytes).hex()})
-        for i in range(args.rows)
-    ]
-    search_probes = []
-    if args.searches:
-        for i, (_, doc) in enumerate(items):
-            doc["term"] = f"uniquesearchterm{i:06d}"
-        search_probes = [
-            (key, doc["term"]) for key, doc in rng.sample(items, args.searches)
+    if args.isolate and not (
+        sys.platform == "darwin" or sys.platform.startswith("linux")
+    ):
+        parser.error("--isolate requires macOS or Linux")
+    if not args.isolate:
+        rng = random.Random(2008)
+        items = [
+            (f"key-{i:05}", {"value": rng.randbytes(args.value_bytes).hex()})
+            for i in range(args.rows)
         ]
-    batches = [dict(items[i : i + 32]) for i in range(0, len(items), 32)]
-    probes = [(key, doc["value"]) for key, doc in rng.sample(items, args.lookups)]
+        search_probes = []
+        if args.searches:
+            for i, (_, doc) in enumerate(items):
+                doc["term"] = f"uniquesearchterm{i:06d}"
+            search_probes = [
+                (key, doc["term"]) for key, doc in rng.sample(items, args.searches)
+            ]
+        batches = [dict(items[i : i + 32]) for i in range(0, len(items), 32)]
+        probes = [(key, doc["value"]) for key, doc in rng.sample(items, args.lookups)]
     results = {"plain": [], "managed": []}
     for repetition in range(args.trials):
         for mode in (
             ("plain", "managed") if repetition % 2 == 0 else ("managed", "plain")
         ):
             with tempfile.TemporaryDirectory(dir=args.work_dir) as directory:
+                if args.isolate:
+                    results[mode].append(
+                        isolated_trial(
+                            Path(directory).resolve(), mode == "managed", args
+                        )
+                    )
+                    continue
                 results[mode].append(
                     trial(
                         Path(directory).resolve(),
