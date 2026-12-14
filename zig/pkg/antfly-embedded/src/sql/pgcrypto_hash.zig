@@ -36,7 +36,30 @@ pub const Algorithm = enum {
     blake2s256,
     blake2b512,
 
+    // PostgreSQL's OpenSSL provider also resolves exact ASN.1 digest
+    // identifiers. Keep the supported set independent of host providers.
+    const digest_oids = std.StaticStringMap(Algorithm).initComptime(.{
+        .{ "1.2.840.113549.2.5", .md5 },
+        .{ "1.3.14.3.2.26", .sha1 },
+        .{ "1.3.36.3.2.1", .ripemd160 },
+        .{ "1.2.156.10197.1.401", .sm3 },
+        .{ "1.3.6.1.4.1.1722.12.2.2.8", .blake2s256 },
+        .{ "1.3.6.1.4.1.1722.12.2.1.16", .blake2b512 },
+        .{ "2.16.840.1.101.3.4.2.1", .sha256 },
+        .{ "2.16.840.1.101.3.4.2.2", .sha384 },
+        .{ "2.16.840.1.101.3.4.2.3", .sha512 },
+        .{ "2.16.840.1.101.3.4.2.4", .sha224 },
+        .{ "2.16.840.1.101.3.4.2.5", .@"sha512-224" },
+        .{ "2.16.840.1.101.3.4.2.6", .@"sha512-256" },
+        .{ "2.16.840.1.101.3.4.2.7", .@"sha3-224" },
+        .{ "2.16.840.1.101.3.4.2.8", .@"sha3-256" },
+        .{ "2.16.840.1.101.3.4.2.9", .@"sha3-384" },
+        .{ "2.16.840.1.101.3.4.2.10", .@"sha3-512" },
+    });
+
     pub fn parse(name: []const u8) !Algorithm {
+        if (name.len != 0 and std.ascii.isDigit(name[0]))
+            return digest_oids.get(name) orelse error.InvalidPgcryptoHash;
         if (std.ascii.eqlIgnoreCase(name, "rmd160") or std.ascii.eqlIgnoreCase(name, "ripemd")) return .ripemd160;
         inline for (std.enums.values(Algorithm)) |algorithm| {
             const tag = @tagName(algorithm);
@@ -217,4 +240,17 @@ test "pgcrypto SHA2 aliases follow PostgreSQL 18.7" {
         try std.testing.expectEqual(expected, try Algorithm.parse(alias));
     try std.testing.expectError(error.InvalidPgcryptoHash, Algorithm.parse("sha2-512-224"));
     try std.testing.expectError(error.InvalidPgcryptoHash, Algorithm.parse("sm-3"));
+}
+
+test "pgcrypto digest object identifiers select exact PostgreSQL 18.7 algorithms" {
+    const nist = "2.16.840.1.101.3.4.2.";
+    for ([_]Algorithm{ .sha256, .sha384, .sha512, .sha224, .@"sha512-224", .@"sha512-256", .@"sha3-224", .@"sha3-256", .@"sha3-384", .@"sha3-512" }, 1..) |expected, suffix| {
+        var buffer: [32]u8 = undefined;
+        const oid = try std.fmt.bufPrint(&buffer, nist ++ "{d}", .{suffix});
+        try std.testing.expectEqual(expected, try Algorithm.parse(oid));
+    }
+    // The digest identifier also selects the hash used by HMAC. Its
+    // distinct HMAC algorithm identifier is not a digest identifier.
+    for ([_][]const u8{ "1.2.840.113549.2.9", "OID." ++ nist ++ "1", nist ++ "01", nist ++ "1 ", nist ++ "1.1", nist ++ "15" }) |invalid|
+        try std.testing.expectError(error.InvalidPgcryptoHash, Algorithm.parse(invalid));
 }

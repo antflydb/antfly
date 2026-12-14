@@ -293,6 +293,15 @@ def assert_hash_and_random_interoperability(antfly, reference, psycopg, text, ke
             "sha3-512",
             "blake2s256",
             "BLAKE2b-512",
+            # Canonical ASN.1 digest identifiers accepted by PostgreSQL's
+            # OpenSSL provider for both digest and HMAC.
+            "1.2.840.113549.2.5",
+            "1.3.14.3.2.26",
+            "1.3.36.3.2.1",
+            "1.2.156.10197.1.401",
+            "1.3.6.1.4.1.1722.12.2.2.8",
+            "1.3.6.1.4.1.1722.12.2.1.16",
+            *(f"2.16.840.1.101.3.4.2.{suffix}" for suffix in range(1, 11)),
         ):
             statement = (
                 f"SELECT digest(%s::{kind}, %s), hmac(%s::{kind}, %s::{kind}, %s)"
@@ -325,6 +334,8 @@ def assert_hash_and_random_interoperability(antfly, reference, psycopg, text, ke
         assert first != second
         for query, state in (
             ("SELECT digest('value', 'unsupported')", "22023"),
+            ("SELECT digest('abc', '2.16.840.1.101.3.4.2.01')", "22023"),
+            ("SELECT hmac('abc', 'key', '1.2.840.113549.2.9')", "22023"),
             ("SELECT hmac('value'::text, 'key'::bytea, 'sha256')", "42883"),
             ("SELECT gen_random_bytes(0)", "39000"),
             ("SELECT gen_random_bytes(-1)", "39000"),
