@@ -45,7 +45,7 @@ pub fn configurePlaintextRead(root: *Adapter, statement: local.sql_ast.Statement
 /// identically on the buffered path so the retained authority includes
 /// hidden partition keys as well as columns returned to the client.
 pub fn configureMaterializedRead(root: *Adapter, statement: local.sql_ast.Statement) void {
-    if (statement == .select and (statement.select.count_all or statement.select.having != null or statement.select.distinct != null or statement.select.group_by.len != 0 or hasAggregate(statement.select.columns) or hasAggregateOrder(statement.select.order_by))) {
+    if (statement == .select and (statement.select.count_all or statement.select.having != null or statement.select.distinct != null or statement.select.group_by.len != 0 or hasAggregate(statement.select.columns) or hasExpressionOrder(statement.select.order_by))) {
         configurePlaintextRead(root, statement);
     } else {
         _ = configureJoinedRead(root, statement);
@@ -53,11 +53,12 @@ pub fn configureMaterializedRead(root: *Adapter, statement: local.sql_ast.Statem
 }
 
 // GROUP BY and DISTINCT ON can consume hidden input keys. Admit direct
-// references and positions only, before aggregate and window lowering.
+// references, positions and bounded predicates before aggregate lowering.
 fn directKeys(keys: []const *const local.sql_ast.Scalar) bool {
     for (keys) |key| switch (key.*) {
         .column => {},
         .literal => |value| if (value != .integer) return false,
+        .binary, .unary => ScalarInputs.visit(null, key, false, 32) catch return false,
         else => return false,
     };
     return true;
@@ -169,16 +170,15 @@ pub fn requiresInMemoryRead(root: *const Adapter) bool {
         root.managed_having == null and root.managed_group_keys.len == 0 and !hasAggregate(root.managed_plaintext_projections);
 }
 
-fn hasAggregateOrder(orders: []const local.sql_ast.Order) bool {
-    for (orders) |order| if (order.expression) |expr| {
-        if (directAggregate(expr)) return true;
-    };
+fn hasExpressionOrder(orders: []const local.sql_ast.Order) bool {
+    for (orders) |order| if (order.expression != null) return true;
     return false;
 }
 
 fn directOrder(orders: []const local.sql_ast.Order) bool {
     for (orders) |order| if (order.expression) |expr| {
-        if (order.position != null or !directAggregate(expr)) return false;
+        if (order.position != null) return false;
+        ScalarInputs.visitProjection(null, expr) catch return false;
     };
     return true;
 }
@@ -737,17 +737,18 @@ pub fn bind(root: *Adapter, a: A, target: domain.Target, table: domain.ResolvedT
     };
     if (action == .read) {
         for (root.managed_group_keys) |key| {
-            if (key.* == .column) try selectInputKey(root.managed_join, target, protected_names, key.column, &selected);
+            try ScalarInputs.visit(inputs, key, false, 32);
         }
         for (root.managed_distinct_keys orelse &.{}) |key| {
-            if (key.* == .column) try selectReadKey(root, target, protected_names, key.column, &selected);
+            if (key.* == .column) {
+                try selectReadKey(root, target, protected_names, key.column, &selected);
+            } else try ScalarInputs.visit(inputs, key, false, 32);
         }
         for (root.managed_plaintext_order) |order| {
-            // An aggregate sort key can disclose private values through rank
-            // alone. Its argument and FILTER bind to input columns even if
-            // an output alias shadows one of their names.
+            // An expression can disclose private values through rank alone.
+            // Only a complete bare key can resolve to an output alias.
             if (order.expression) |expr| {
-                try ScalarInputs.visit(inputs, expr, true, 32);
+                try ScalarInputs.visitProjection(inputs, expr);
             } else if (order.position == null) {
                 try selectReadKey(root, target, protected_names, order.field, &selected);
             }

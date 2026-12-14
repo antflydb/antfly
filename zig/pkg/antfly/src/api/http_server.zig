@@ -45381,6 +45381,9 @@ test "HTTP managed table principal issues live document and typed SQL point gran
                 "SELECT count(*) FROM research.records l JOIN research.records r ON l._id = r._id GROUP BY l.notes",
                 "SELECT DISTINCT ON (l.notes) l._id, r.visits FROM research.records l JOIN research.records r ON l._id = r._id",
                 "SELECT l._id, r.visits FROM research.records l JOIN research.records r ON l._id = r._id WHERE l.visits = 5 OR NOT (r.notes IS NULL OR l.notes <> r.notes)",
+                "SELECT l._id FROM research.records l JOIN research.records r ON l._id = r._id ORDER BY l.notes = r.notes, l._id",
+                "SELECT count(*) FROM research.records l JOIN research.records r ON l._id = r._id GROUP BY l.notes = r.notes AND r.visits = 5",
+                "SELECT DISTINCT ON (l.notes = r.notes AND r.visits = 5) l._id FROM research.records l JOIN research.records r ON l._id = r._id",
             }, 0..) |statement, index| {
                 request.statement = statement;
                 self.route.sql_authority.?.roles = initial_roles;
@@ -45475,6 +45478,9 @@ test "HTTP managed table principal issues live document and typed SQL point gran
             // buffered result must recheck the omitted partition key at
             // delivery even when the only output is a public integer.
             for ([_][]const u8{
+                "SELECT visits AS notes FROM research.records WHERE visits > 0 ORDER BY notes IS NULL, visits",
+                "SELECT count(*) FROM research.records GROUP BY notes IS NOT NULL AND visits = 5",
+                "SELECT DISTINCT ON (notes IS NOT NULL AND visits = 5) visits FROM research.records WHERE visits > 0",
                 "SELECT DISTINCT ON (notes) visits FROM research.records WHERE visits > 0 ORDER BY notes, visits DESC",
                 "SELECT count(*) FROM research.records GROUP BY notes",
             }) |statement| {
