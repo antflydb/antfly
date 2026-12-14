@@ -123,11 +123,12 @@ pub const WorkCostPort = struct {
 };
 
 pub const Worker = struct {
-    artifact_source: ?struct {
+    const ArtifactSource = struct {
         table: []const u8,
         index: []const u8,
         scope: GraphEdgesRequest.ArtifactScope,
-    } = null,
+    };
+    artifact_source: ?ArtifactSource = null,
     ptr: *anyopaque,
     vtable: *const VTable,
     /// Absolute deadline in the worker's fanout clock (native when absent).
@@ -1974,23 +1975,34 @@ pub fn executeCrossRangeWithMatchAnchors(
     );
 }
 
-/// Only outgoing traversal uses the scoped edge RPC for every adjacency
-/// read. Incoming probes, noncanonical expansion and metric hydration have their own
-/// contracts and must not implicitly inherit an unfenced read.
+/// Protected traversals must use scoped edge RPCs for every adjacency read.
+/// Noncanonical expansion and metric hydration have separate contracts.
 pub fn requireArtifactTraversal(req: db_mod.types.SearchRequest) !void {
     const audience = req.recorded_context_audience orelse return;
     try audience.validate();
-    if (req.graph_queries.len != 1 or req.graph_metric_queries.len != 0 or req.graph_metric_rerank != null)
+    if (req.graph_queries.len == 0 or req.graph_metric_queries.len != 0 or req.graph_metric_rerank != null)
         return error.UnsupportedQueryRequest;
-    const query = req.graph_queries[0].query;
-    if ((query.query_type != .traverse and query.query_type != .neighbors) or
-        query.params.direction != .out or query.start_nodes == .result_ref or
-        query.metrics.len != 0 or graphMetricPostProcessingNeedsFullCandidateSet(query))
-        return error.UnsupportedQueryRequest;
-    if (query.start_nodes == .identities) {
-        for (query.start_nodes.identities) |node| if (node.table != null) return error.UnsupportedQueryRequest;
+    for (req.graph_queries) |named| {
+        const query = named.query;
+        if ((query.query_type != .traverse and query.query_type != .neighbors) or
+            query.start_nodes == .result_ref or
+            query.metrics.len != 0 or graphMetricPostProcessingNeedsFullCandidateSet(query))
+            return error.UnsupportedQueryRequest;
+        if (query.start_nodes == .identities) {
+            for (query.start_nodes.identities) |node| if (node.table != null) return error.UnsupportedQueryRequest;
+        }
+        _ = try artifactIndexIncarnation(req, query.index_name);
     }
-    _ = try artifactIndexIncarnation(req, query.index_name);
+}
+
+// Admission checks the whole batch before the first expansion. Each operation
+// borrows the union of required source grants, but its own physical index fence.
+fn artifactSourceForQuery(req: db_mod.types.SearchRequest, table: []const u8, index: []const u8) !Worker.ArtifactSource {
+    return .{
+        .table = table,
+        .index = index,
+        .scope = .{ .audience = req.recorded_context_audience.?, .incarnation = try artifactIndexIncarnation(req, index) },
+    };
 }
 
 fn artifactIndexIncarnation(req: db_mod.types.SearchRequest, index: []const u8) !u64 {
@@ -2028,15 +2040,7 @@ fn executeCrossRangeWithMatchAnchorsLifecycle(
     };
 
     var request_worker = worker;
-    if (req.recorded_context_audience) |audience| {
-        try requireArtifactTraversal(req);
-        const index = req.graph_queries[0].query.index_name;
-        request_worker.artifact_source = .{
-            .table = table_name,
-            .index = index,
-            .scope = .{ .audience = audience, .incarnation = try artifactIndexIncarnation(req, index) },
-        };
-    }
+    try requireArtifactTraversal(req);
     request_worker.execution_deadline_ns = worker.budget().deadlineFrom(.{ .deadline_ns = req.execution_deadline_ns });
     request_worker.cancellation = req.cancellation;
     try request_worker.ensureActive();
@@ -2109,10 +2113,13 @@ fn executeCrossRangeOnce(
 
     for (sorted_query_indexes, 0..) |query_index, i| {
         const graph_query = req.graph_queries[query_index];
+        var query_worker = worker;
+        if (req.recorded_context_audience != null)
+            query_worker.artifact_source = try artifactSourceForQuery(req, table_name, graph_query.query.index_name);
         results[i] = executeSingleCrossRange(
             alloc,
             catalog,
-            worker,
+            query_worker,
             table_name,
             req,
             base_result,
@@ -4218,7 +4225,11 @@ const DistributedEdgeReader = struct {
         var positive = GraphExpandBatches.empty;
         defer freeFrontierBatches(a, &positive);
         var probe_budget = graph_pattern_mod.WorkBudget.init(graph_pattern_mod.default_max_explored_nodes, remaining_physical_rows);
-        if (direction == .in) try appendIncomingProbeBatches(
+        // Incoming route probes and their cached negative answers carry no
+        // artifact audience. Ask every pinned owner directly for protected
+        // reverse edges, charging scans to the same request budget.
+        const probe_incoming = direction == .in and self.worker.artifact_source == null;
+        if (probe_incoming) try appendIncomingProbeBatches(
             a,
             self.worker,
             &positive,
@@ -4244,7 +4255,7 @@ const DistributedEdgeReader = struct {
             });
             // Entity-owned outgoing rows follow the producing owner's shard,
             // which need not be the source node's shard after a split.
-            if (direction != .in or has_incoming)
+            if (!probe_incoming or has_incoming)
                 try candidate_group_ids.append(a, group_id);
         }
         if (candidate_group_ids.items.len == 0) return .{ .edges = try a.alloc(graph_mod.Edge, 0) };
@@ -14700,6 +14711,64 @@ test "distributed graph expansion charges physical rows with no visible nodes" {
     try std.testing.expectEqual(@as(usize, 0), legacy_budget.remaining_physical_edges);
 }
 
+test "artifact graph expansion scopes every named traversal before fanout" {
+    const alloc = std.testing.allocator;
+    const H = ShortestPathTestHarness;
+    const Probe = struct {
+        seen: [2]bool = .{ false, false },
+
+        fn expand(_: *anyopaque, _: std.mem.Allocator, _: u64, _: []const u8, _: GraphExpandRequest, _: raft_mod.ReadConsistency) !GraphExpandResponse {
+            return error.UnexpectedTestCall;
+        }
+        fn hydrate(_: *anyopaque, _: std.mem.Allocator, _: u64, _: []const u8, _: GraphHydrateRequest, _: raft_mod.ReadConsistency) !GraphHydrateResponse {
+            return error.UnexpectedTestCall;
+        }
+
+        fn edges(ptr: *anyopaque, _: std.mem.Allocator, _: u64, table: []const u8, request: GraphEdgesRequest, _: raft_mod.ReadConsistency) !GraphEdgesResponse {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            const scope = request.artifact_scope orelse return error.MissingArtifactScope;
+            try std.testing.expectEqualStrings("docs", table);
+            try std.testing.expectEqualStrings("canonical", request.index_name);
+            try std.testing.expectEqual(47, scope.incarnation);
+            try std.testing.expectEqualStrings("facts", scope.audience.artifacts[0]);
+            try std.testing.expectEqualStrings("t:1", scope.audience.allowed_source_ids[0]);
+            try std.testing.expect(!request.allow_legacy_wire_fallback);
+            self.seen[if (std.mem.eql(u8, request.key, "a")) @as(usize, 0) else 1] = true;
+            return .{ .edges = &.{} };
+        }
+    };
+    var probe: Probe = .{};
+    const worker = Worker{ .ptr = &probe, .vtable = &.{
+        .execute_graph_expand = Probe.expand,
+        .execute_graph_hydrate = Probe.hydrate,
+        .execute_graph_get_edges = Probe.edges,
+    } };
+    var queries = [_]db_mod.types.NamedGraphQuery{
+        .{ .name = "first", .query = .{ .query_type = .traverse, .index_name = "canonical", .start_nodes = .{ .keys = &.{"a"} } } },
+        .{ .name = "second", .query = .{ .query_type = .traverse, .index_name = "canonical", .start_nodes = .{ .keys = &.{"b"} } } },
+    };
+    const request = db_mod.types.SearchRequest{
+        .identity_read_generation = 9,
+        .graph_queries = &queries,
+        .index_alias_fences = &.{.{ .name = "canonical", .incarnation = 47 }},
+        .recorded_context_audience = .{ .artifacts = &.{"facts"}, .allowed_source_ids = &.{"t:1"} },
+    };
+    const base = db_mod.types.SearchResult{ .alloc = alloc, .hits = &.{}, .total_hits = 0 };
+    queries[1].query.index_name = "unfenced";
+    try std.testing.expectError(error.UnsupportedQueryRequest, executeCrossRange(alloc, H.FakeCatalog.iface(), worker, "docs", request, base, .read_index));
+    try std.testing.expect(!probe.seen[0] and !probe.seen[1]);
+    queries[1].query.index_name = "canonical";
+    queries[0].query.params.direction = .both;
+    queries[1].query.params.direction = .in;
+    const results = try executeCrossRange(alloc, H.FakeCatalog.iface(), worker, "docs", request, base, .read_index);
+    defer {
+        for (results) |*result| result.deinit(alloc);
+        alloc.free(results);
+    }
+    try std.testing.expectEqual(2, results.len);
+    try std.testing.expect(probe.seen[0] and probe.seen[1]);
+}
+
 test "artifact graph expansion binds audience and incarnation through the worker wire" {
     const alloc = std.testing.allocator;
     const named: db_mod.types.NamedGraphQuery = .{
@@ -14716,6 +14785,23 @@ test "artifact graph expansion binds audience and incarnation through the worker
     try std.testing.expectError(error.UnsupportedQueryRequest, requireArtifactTraversal(source));
     source.index_alias_fences = &.{.{ .name = "relations", .incarnation = 47 }};
     try requireArtifactTraversal(source);
+
+    var second = named;
+    second.name = "another";
+    second.query.index_name = "other";
+    source.graph_queries = &.{ named, second };
+    try std.testing.expectError(error.UnsupportedQueryRequest, requireArtifactTraversal(source));
+    source.index_alias_fences = &.{ .{ .name = "relations", .incarnation = 47 }, .{ .name = "other", .incarnation = 91 } };
+    try requireArtifactTraversal(source);
+    const first_scope = try artifactSourceForQuery(source, "docs", named.query.index_name);
+    const second_scope = try artifactSourceForQuery(source, "docs", second.query.index_name);
+    try std.testing.expectEqual(47, first_scope.scope.incarnation);
+    try std.testing.expectEqual(91, second_scope.scope.incarnation);
+    try std.testing.expectEqualDeep(audience, second_scope.scope.audience);
+    second.query.query_type = .shortest_path;
+    source.graph_queries = &.{ named, second };
+    try std.testing.expectError(error.UnsupportedQueryRequest, requireArtifactTraversal(source));
+
     var req = GraphEdgesRequest{
         .index_name = try alloc.dupe(u8, "relations"),
         .key = try alloc.dupe(u8, "origin"),
@@ -20144,7 +20230,7 @@ const ShortestPathTestHarness = struct {
             .description = "docs table",
             .schema_json = "",
             .read_schema_json = "",
-            .indexes_json = "{\"graph_idx\":{\"type\":\"graph\"},\"canonical\":{\"type\":\"graph\",\"source\":{\"artifact\":\"facts\",\"nodes\":{\"source\":\"{{ _item.source }}\"},\"edge\":{\"edge_id\":\"{{ _doc.key }}\"}}}}",
+            .indexes_json = "{\"graph_idx\":{\"type\":\"graph\"},\"canonical\":{\"type\":\"graph\",\"_index_incarnation\":47,\"source\":{\"artifact\":\"facts\",\"nodes\":{\"source\":\"{{ _item.source }}\"},\"edge\":{\"edge_id\":\"{{ _doc.key }}\"}}}}",
             .replication_sources_json = "[]",
             .placement_role = "data",
         }, .{

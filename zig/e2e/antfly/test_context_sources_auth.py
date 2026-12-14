@@ -1902,6 +1902,21 @@ def test_generated_graph_and_ranked_index_recheck_source_grants(
         },
         "limit": 10,
     }
+    reverse = {
+        "graph_queries": {
+            direction: {
+                "index": "relations",
+                "traverse": {
+                    "start": {"keys": ["fact"]},
+                    "edge_types": ["cites"],
+                    "max_depth": 1,
+                    "direction": direction,
+                },
+            }
+            for direction in ("in", "both")
+        },
+        "limit": 10,
+    }
     search = {
         "full_text_index": "brief_search",
         "full_text_search": {"field": "statement", "match": "comet"},
@@ -1960,6 +1975,11 @@ def test_generated_graph_and_ranked_index_recheck_source_grants(
         assert hits and {hit["_id"] for hit in hits} == {"fact"}, hits
         walk = api.post(query_path, graph)["responses"][0]["graph_results"]["walk"]
         assert {node["key"] for node in walk["nodes"]} == {"fact"}, walk
+        results = api.post(query_path, reverse)["responses"][0]["graph_results"]
+        for direction in ("in", "both"):
+            assert "origin" in {node["key"] for node in results[direction]["nodes"]}, (
+                results
+            )
         result = api.post(query_path, fused)["responses"][0]
         assert {hit["_id"] for hit in result["hits"]["hits"]} == {"origin", "fact"}, (
             result
@@ -1972,7 +1992,7 @@ def test_generated_graph_and_ranked_index_recheck_source_grants(
 
     def denied():
         _as(api, reader, reader)
-        for query in (graph, search, count, reachable, fused):
+        for query in (graph, reverse, search, count, reachable, fused):
             response = api.request_raw("POST", query_path, json=query)
             assert response.status_code == 403, (query, response.text)
             assert "classified" not in response.text and '"fact"' not in response.text
