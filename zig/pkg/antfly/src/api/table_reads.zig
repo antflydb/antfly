@@ -5652,10 +5652,7 @@ pub const ProvisionedTableReadSource = struct {
         }
 
         if (requiresDistributedGraphCoordinator(group_ids.len, req)) {
-            if (req.recorded_context_audience != null) {
-                if (graphRequestHasRetrievalLane(req)) return error.UnsupportedQueryRequest;
-                try distributed_graph.requireArtifactTraversal(req);
-            }
+            try distributed_graph.requireArtifactTraversal(req);
             const base_req = graphCoordinatorBaseRequest(req);
             // Several ranked lists fuse once, globally, before graph operations
             // read the result.
@@ -8480,10 +8477,7 @@ pub const HostedProvisionedTableReadSource = struct {
         }
 
         if (requiresDistributedGraphCoordinator(group_ids.len, req)) {
-            if (req.recorded_context_audience != null) {
-                if (graphRequestHasRetrievalLane(req)) return error.UnsupportedQueryRequest;
-                try distributed_graph.requireArtifactTraversal(req);
-            }
+            try distributed_graph.requireArtifactTraversal(req);
             const base_req = graphCoordinatorBaseRequest(req);
             // Several ranked lists fuse once, globally, before graph operations
             // read the result.
@@ -29593,6 +29587,33 @@ fn consumerTests() type {
                 .graph_queries = &graph_queries,
             });
             try std.testing.expect(retrieval.full_text.? == .match);
+        }
+
+        test "graph coordinator base request retains the ranked and edge audience on the shard wire" {
+            const alloc = std.testing.allocator;
+            var public = try query_contract.parsePublicQueryRequest(alloc, null, "docs",
+                \\{"full_text_index":"brief_search","full_text_search":{"field":"body","match":"hello"},
+                \\ "graph_queries":{"links":{"index":"graph_v1","traverse":{"start":{"result_ref":"$query_results","limit":1},"max_depth":1}}}}
+            );
+            defer public.deinit(alloc);
+            var req = public.req;
+            req.recorded_context_audience = .{ .artifacts = &.{ "brief", "edges" }, .allowed_source_ids = &.{ "t:1", "t:2" } };
+            req.index_alias_fences = &.{ .{ .name = "graph_v1", .incarnation = 47 }, .{ .name = "brief_search", .incarnation = 91 } };
+            try distributed_graph.requireArtifactTraversal(req);
+            const encoded = try encodeQueryRequest(alloc, graphCoordinatorBaseRequest(req));
+            defer alloc.free(encoded);
+            var round_trip = try query_contract.parseQueryRequest(alloc, null, "docs", encoded);
+            defer round_trip.deinit(alloc);
+            try std.testing.expectEqualDeep(req.recorded_context_audience, round_trip.req.recorded_context_audience);
+            try std.testing.expectEqualDeep(req.index_alias_fences, round_trip.req.index_alias_fences);
+            try std.testing.expectEqualStrings("brief_search", round_trip.req.full_text_queries[0].index_name);
+            try std.testing.expectEqual(0, round_trip.req.graph_queries.len);
+            req.dense_queries = &.{.{ .name = "dense", .index_name = "vectors", .query = .{ .vector = &.{1} } }};
+            try std.testing.expectError(error.UnsupportedQueryRequest, distributed_graph.requireArtifactTraversal(req));
+            req.index_alias_fences = &.{ .{ .name = "graph_v1", .incarnation = 47 }, .{ .name = "brief_search", .incarnation = 91 }, .{ .name = "vectors", .incarnation = 92 } };
+            try distributed_graph.requireArtifactTraversal(req);
+            req.sparse_queries = &.{.{ .name = "sparse", .index_name = "other", .query = .{ .indices = &.{1}, .values = &.{1} } }};
+            try std.testing.expectError(error.UnsupportedQueryRequest, distributed_graph.requireArtifactTraversal(req));
         }
 
         test "unsupported graph query modes fail closed" {

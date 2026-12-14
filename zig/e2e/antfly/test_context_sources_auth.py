@@ -1970,6 +1970,7 @@ def test_generated_graph_and_ranked_index_recheck_source_grants(
         "highlight": {"fields": ["statement"]},
         "limit": 10,
     }
+    ranked_walk = {**search, **graph}
     count = {**search, "count": True, "limit": 0}
 
     reachable = {
@@ -2041,6 +2042,10 @@ def test_generated_graph_and_ranked_index_recheck_source_grants(
             assert sorted((row["a"]["key"], row["b"]["key"]) for row in rows) == sorted(
                 [expected, ("fact", "fact")]
             ), rows
+        combined = api.post(query_path, ranked_walk)
+        _assert_artifact_highlight(combined, "origin", "brief", "classified")
+        walk = combined["responses"][0]["graph_results"]["walk"]
+        assert {node["key"] for node in walk["nodes"]} == {"fact"}, walk
         result = api.post(query_path, fused)["responses"][0]
         assert {hit["_id"] for hit in result["hits"]["hits"]} == {"origin", "fact"}, (
             result
@@ -2053,7 +2058,17 @@ def test_generated_graph_and_ranked_index_recheck_source_grants(
 
     def denied():
         _as(api, reader, reader)
-        for query in (graph, reverse, paths, patterns, search, count, reachable, fused):
+        for query in (
+            graph,
+            reverse,
+            paths,
+            patterns,
+            search,
+            ranked_walk,
+            count,
+            reachable,
+            fused,
+        ):
             response = api.request_raw("POST", query_path, json=query)
             assert response.status_code == 403, (query, response.text)
             assert "classified" not in response.text and '"fact"' not in response.text
