@@ -191,6 +191,67 @@ def sample_server_rss(cluster):
     cluster.assert_processes_alive()
 
 
+def seed_identified_batch(cluster, session, table, group, offset, documents):
+    """Retry a single QuePaxa shard write under its original durable identity."""
+    url = f"{cluster.data_api_urls[0]}/tables/{table}/batch"
+    headers = {"Idempotency-Key": f"{group}:portable-benchmark-seed-{offset}"}
+    body = {"sync_level": "write", "inserts": documents}
+    deadline = time.monotonic() + 120
+    attempts = 0
+    last_error = "no reply"
+    while (remaining := deadline - time.monotonic()) > 0:
+        cluster.assert_processes_alive()
+        attempts += 1
+        try:
+            response = session.post(
+                url, headers=headers, json=body, timeout=min(30, remaining)
+            )
+        except (requests.ConnectionError, requests.Timeout) as exc:
+            last_error = type(exc).__name__
+        else:
+            if response.status_code == 201:
+                receipt = response.json()
+                if receipt.get("status") != "committed" or receipt.get(
+                    "inserted"
+                ) != len(documents):
+                    raise ValueError(f"unexpected identified seed receipt: {receipt}")
+                return attempts - 1
+
+            message = response.text.strip()
+            last_error = f"HTTP {response.status_code}: {message}"
+            try:
+                detail = response.json()
+            except ValueError:
+                detail = None
+            retryable = (
+                response.status_code in (202, 408, 429, 503, 504)
+                or (
+                    response.status_code == 409
+                    and (
+                        message
+                        in ("write outcome unknown", "batch transaction conflicted")
+                        or (
+                            isinstance(detail, dict)
+                            and detail.get("code") == "transaction_outcome_unknown"
+                        )
+                    )
+                )
+                or (
+                    response.status_code == 500
+                    and detail == {"error": "Timeout", "message": "batch failed"}
+                )
+            )
+            if not retryable:
+                raise RuntimeError(
+                    f"identified seed batch {group}/{offset} failed: {last_error}"
+                )
+        time.sleep(min(0.25, max(0, deadline - time.monotonic())))
+
+    raise TimeoutError(
+        f"identified seed batch {group}/{offset} unresolved after {attempts} attempts: {last_error}"
+    )
+
+
 def run(args, root, report):
     source = "source"
     restored = "restored"
@@ -223,6 +284,8 @@ def run(args, root, report):
         shards=3,
         source_seed=seed_report,
     )
+    if args.identified_seed:
+        seed_report["identified_batches"] = True
 
     def replicated(cluster, table):
         topology = wait_until(
@@ -281,6 +344,7 @@ def run(args, root, report):
                 api_url = cluster.data_api_urls[leader_store - 4]
             shard_started = time.monotonic()
             verified_uncertain_batches = 0
+            identified_retries = 0
             batch_times = []
             for offset in range(0, len(keys), batch_rows):
                 batch = {
@@ -293,14 +357,24 @@ def run(args, root, report):
                     "rows": len(batch),
                 }
                 try:
-                    result = _seed_cluster_docs_when_writable(
-                        cluster, session, source, batch, timeout_s=120, api_url=api_url
-                    )
+                    if args.identified_seed:
+                        identified_retries += seed_identified_batch(
+                            cluster, session, source, group, offset, batch
+                        )
+                    else:
+                        result = _seed_cluster_docs_when_writable(
+                            cluster,
+                            session,
+                            source,
+                            batch,
+                            timeout_s=120,
+                            api_url=api_url,
+                        )
+                        verified_uncertain_batches += result is None
                 finally:
                     seed_report["seconds"] = time.monotonic() - seed_started
                 del seed_report["pending_batch"]
                 batch_times.append(time.monotonic() - batch_started)
-                verified_uncertain_batches += result is None
             ordered_times = sorted(batch_times)
             shard_result = {
                 "rows": len(keys),
@@ -313,6 +387,8 @@ def run(args, root, report):
                 },
                 "verified_uncertain_batches": verified_uncertain_batches,
             }
+            if args.identified_seed:
+                shard_result["identified_batch_retries"] = identified_retries
             seed_shards.append(shard_result)
             print(
                 json.dumps({"seeded_shard": len(seed_shards), **shard_result}),
@@ -507,6 +583,11 @@ def main():
     parser.add_argument("--restore-wait-seconds", type=int, default=300)
     parser.add_argument("--backup-deadline-seconds", type=int)
     parser.add_argument(
+        "--identified-seed",
+        action="store_true",
+        help="Use durable single-shard write identities for QuePaxa fixture batches",
+    )
+    parser.add_argument(
         "--protect-quepaxa-replicas",
         action="store_true",
         help="Enroll and audit engine-level encryption on source and restore voters",
@@ -531,6 +612,8 @@ def main():
         )
     if args.protect_quepaxa_replicas and args.backend != "quepaxa":
         parser.error("--protect-quepaxa-replicas requires --backend quepaxa")
+    if args.identified_seed and args.backend != "quepaxa":
+        parser.error("--identified-seed requires --backend quepaxa")
     if args.protect_quepaxa_restore_replicas and args.backend != "quepaxa":
         parser.error("--protect-quepaxa-restore-replicas requires --backend quepaxa")
     if (
