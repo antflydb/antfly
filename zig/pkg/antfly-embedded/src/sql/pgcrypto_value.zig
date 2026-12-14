@@ -55,6 +55,7 @@ pub const Cipher = enum(u8) {
 pub const S2kHash = enum(u8) {
     md5 = 1,
     sha1 = 2,
+    ripemd160 = 3,
     sha256 = 8,
     sha384 = 9,
     sha512 = 10,
@@ -567,6 +568,7 @@ fn crypt(comptime decrypting: bool, options: Options, bytes: []u8, password: []c
                     const Hash = switch (hash) {
                         .md5 => std.crypto.hash.Md5,
                         .sha1 => Sha1,
+                        .ripemd160 => @import("pgcrypto_ripemd160.zig"),
                         .sha256 => std.crypto.hash.sha2.Sha256,
                         .sha384 => std.crypto.hash.sha2.Sha384,
                         .sha512 => std.crypto.hash.sha2.Sha512,
@@ -695,8 +697,8 @@ fn deflateLiteral(alloc: Allocator, output: *SecretWriter, options: Options, kin
 pub fn encrypt(alloc: Allocator, options: Options, kind: Kind, data: []const u8, password: []const u8, entropy: *const [entropy_size]u8, max_bytes: usize, work: *Context) ![]u8 {
     try work.charge(0);
     if (password.len == 0) return error.PgpEmptyPassphrase;
-    // MD5 S2K is accepted only when recovering an existing authenticated message.
-    if (options.s2k_hash == .md5) return error.PgpUnsupportedDigest;
+    // Accept legacy MD5 and RIPEMD-160 S2K only for authenticated recovery.
+    if (options.s2k_hash == .md5 or options.s2k_hash == .ripemd160) return error.PgpUnsupportedDigest;
     if (data.len > std.math.maxInt(u32) - 128 or data.len > max_bytes or password.len > max_bytes) return error.PgpValueTooLarge;
     const newlines = if (kind == .text and options.convert_crlf) try lineEndingCount(true, data, work) else 0;
     const payload_len = std.math.add(usize, data.len, newlines) catch return error.PgpValueTooLarge;
@@ -1005,6 +1007,22 @@ test "pgcrypto AES symmetric messages from PostgreSQL 18.7" {
         encrypted[encrypted.len - 1] ^= 1;
         try std.testing.expectError(error.InvalidPgpMessage, decrypt(std.testing.allocator, case.kind, encrypted, "pgcrypto-fixture", 1024, &work));
     }
+}
+
+test "pgcrypto reads PostgreSQL RIPEMD-160 S2K values without enabling new writes" {
+    const a = std.testing.allocator;
+    var work: Context = .{ .alloc = a };
+    const profile = try parseOptions("cipher-algo=aes256,s2k-digest-algo=ripemd160,s2k-count=1024");
+    const entropy: [entropy_size]u8 = @splat(7);
+    try std.testing.expectError(error.PgpUnsupportedDigest, encrypt(a, profile, .text, "sample", "test", &entropy, 1024, &work));
+    var buffer: [128]u8 = undefined;
+    // PostgreSQL 18.7 AES-256 requires two derivation rounds for a 20-byte digest.
+    const data = try std.fmt.hexToBytes(&buffer, "c30d04090303e363fd65b9800bb600d23701763ae9b52ae9444e5be4ebf258b819d2bbe0fce82ff7c25197a8052f7f6ccf8c815df10e09a2feb73dc760db4c579d987208ec8fd143");
+    const recovered = try decrypt(a, .text, data, "test", 1024, &work);
+    defer a.free(recovered);
+    try std.testing.expectEqualStrings("sample", recovered);
+    data[data.len - 1] ^= 1;
+    try std.testing.expectError(error.InvalidPgpMessage, decrypt(a, .text, data, "test", 1024, &work));
 }
 
 test "pgcrypto reads PostgreSQL 18.7 values with simple and salted S2K" {

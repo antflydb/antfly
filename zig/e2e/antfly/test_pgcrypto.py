@@ -269,6 +269,10 @@ def assert_hash_and_random_interoperability(antfly, reference, psycopg, text, ke
         for algorithm in (
             "md5",
             "sha1",
+            "ripemd160",
+            "RIPEMD-160",
+            "rmd160",
+            "ripemd",
             "SHA-224",
             "SHA-256",
             "sha384",
@@ -375,7 +379,11 @@ def test_pgcrypto_symmetric_values_through_pgwire(monkeypatch):
             assert_hash_and_random_interoperability(
                 antfly, reference, psycopg, text, password
             )
-            for digest, modes in (("sha1", (0, 1)), ("md5", (0, 1, 3))):
+            for digest, modes in (
+                ("sha1", (0, 1)),
+                ("md5", (0, 1, 3)),
+                ("ripemd160", (0, 1, 3)),
+            ):
                 for mode in modes:
                     for session_key in (0, 1):
                         options = (
@@ -401,6 +409,7 @@ def test_pgcrypto_symmetric_values_through_pgwire(monkeypatch):
                 "s2k-mode=1",
                 "disable-mdc=1",
                 "s2k-digest-algo=md5",
+                "s2k-digest-algo=ripemd160",
             ):
                 with pytest.raises(psycopg.Error) as rejected:
                     antfly.execute(
