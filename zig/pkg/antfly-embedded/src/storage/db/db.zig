@@ -136208,42 +136208,7 @@ test "passage replacement times final acknowledgement through autonomous dense c
         .table_storage = .{ .dense_embeddings = .vector_store },
         .ttl_cleanup = .{ .enabled = false },
     };
-    var active = try DB.open(a, active_dir.path(), options);
-    defer active.close();
-    const frozen_shard = platform.env.getenv("ANTFLY_BENCH_REPLACEMENT_FROZEN_SHARD");
-    const prepare_images = platform.env.getenvBool("ANTFLY_BENCH_REPLACEMENT_WRITER_IMAGES");
-    if (prepare_images and (frozen_shard == null or builtin.os.tag != .linux or
-        !platform.env.getenvBool("ANTFLY_EXPERIMENT_VECTOR_METADATA") or
-        !platform.env.getenvBool("ANTFLY_EXPERIMENT_SOURCE_SHARING"))) return error.RequiresFrozenSharingFixture;
-    var replacement_options = options;
-    if (frozen_shard) |path| {
-        try copyFrozenPassageShard(a, path, replacement_dir.path());
-        if (prepare_images) {
-            const blocks = @import("../vector_block_store.zig");
-            const started_images = monotonicTimeNs();
-            const root = try std.fs.path.join(a, &.{ replacement_dir.path(), "source-vectors" });
-            defer a.free(root);
-            var disk = try lsm_backend_mod.NativeStorage.init(a, .threaded);
-            defer disk.deinit();
-            var source = try blocks.Store.openReadOnlyWithBlocks(a, disk.storage(), root);
-            defer source.deinit();
-            // Write only into the isolated scratch copy. Keep this entire
-            // offline reconstruction outside DB open and replay timing.
-            const bytes = try blocks.buildSplitBenchmarkImages(&source, &source.store, true);
-            std.debug.print("passage_replacement_images bytes={} ns={}\n", .{ bytes, monotonicTimeNs() - started_images });
-        }
-        replacement_options.prefer_existing_identity_namespace = true;
-        replacement_options.table_storage = null;
-    }
-    const replacement_text_index = if (frozen_shard != null) "full_text_index_v0" else "text";
-    var replacement = try DB.open(a, replacement_dir.path(), replacement_options);
-    var replacement_open = true;
-    defer if (replacement_open) {
-        const closing = monotonicTimeNs();
-        if (timing) std.debug.print("passage_replacement_close begin\n", .{});
-        replacement.close();
-        if (timing) std.debug.print("passage_replacement_close elapsed_ns={d}\n", .{monotonicTimeNs() - closing});
-    };
+    const bench_io = @import("../benchmark_device_io.zig");
     const dimensions = 768;
     const Fixture = struct {
         // The retained trial supplies normalized uniform vectors, including a
@@ -136283,11 +136248,45 @@ test "passage replacement times final acknowledgement through autonomous dense c
             if (value != .string) return error.InvalidProjectedField;
             return value.string;
         }
+        fn evict(alloc: Allocator, path: []const u8) !usize {
+            if (builtin.os.tag != .linux) return error.RequiresLinux;
+            var dir = try std.Io.Dir.cwd().openDir(std.testing.io, path, .{ .iterate = true });
+            defer dir.close(std.testing.io);
+            var walker = try dir.walk(alloc);
+            defer walker.deinit();
+            var pages: usize = 0;
+            while (try walker.next(std.testing.io)) |entry| {
+                if (entry.kind != .file) continue;
+                const file = try dir.openFile(std.testing.io, entry.path, .{});
+                defer file.close(std.testing.io);
+                const size = std.math.cast(usize, try file.length(std.testing.io)) orelse return error.FileTooBig;
+                if (size == 0) continue;
+                try file.sync(std.testing.io);
+                const map = try std.posix.mmap(null, size, .{ .READ = true }, .{ .TYPE = .PRIVATE }, file.handle, 0);
+                defer std.posix.munmap(map);
+                pages += try bench_io.evictMappedFile(alloc, file, map);
+            }
+            try std.testing.expect(pages > 0);
+            return pages;
+        }
         const ProjectionReceipt = struct {
             const Hit = struct { id: []const u8, page: []const u8 };
             alloc: Allocator,
             tenant: []const u8 = "archive",
             hits: []Hit = &.{},
+
+            fn digest(self: @This()) [64]u8 {
+                var hash = std.crypto.hash.sha2.Sha256.init(.{});
+                for (self.hits) |hit| {
+                    for ([_][]const u8{ hit.id, hit.page }) |field| {
+                        var length: [8]u8 = undefined;
+                        std.mem.writeInt(u64, &length, field.len, .little);
+                        hash.update(&length);
+                        hash.update(field);
+                    }
+                }
+                return std.fmt.bytesToHex(hash.finalResult(), .lower);
+            }
 
             fn verify(self: @This(), db: *DB) !void {
                 try std.testing.expect(self.hits.len != 0);
@@ -136379,6 +136378,85 @@ test "passage replacement times final acknowledgement through autonomous dense c
             }
             return matched;
         }
+    };
+    if (platform.env.getenv("ANTFLY_BENCH_RESTART_PATH")) |path| {
+        const expected = platform.env.getenv("ANTFLY_BENCH_RESTART_DIGEST") orelse return error.MissingRestartOracle;
+        if (!std.mem.endsWith(u8, path, "/passage-replacement") or expected.len != 64) return error.InvalidRestartFixture;
+        var opts = options;
+        const retained = platform.env.getenvBool("ANTFLY_BENCH_RESTART_RETAINED");
+        if (retained) {
+            opts.prefer_existing_identity_namespace = true;
+            opts.table_storage = null;
+        }
+        const key = try std.fmt.allocPrint(a, "row-{d}", .{row_count});
+        defer a.free(key);
+        const marker = Fixture.vectorFor(0, true);
+        const q: Fixture.Query = .{ .text_index = if (retained) "full_text_index_v0" else "text", .key = key, .page = key, .vector = &marker };
+        const start = monotonicTimeNs();
+        var recovered_db = try DB.open(a, path, opts);
+        defer recovered_db.close();
+        const opened = monotonicTimeNs();
+        const bytes = try recovered_db.get(a, key) orelse return error.MissingAcknowledgedWrite;
+        defer a.free(bytes);
+        const parsed = try std.json.parseFromSlice(std.json.Value, a, bytes, .{});
+        defer parsed.deinit();
+        try std.testing.expectEqualStrings(q.page, try Fixture.projectedString(parsed.value, "page"));
+        try std.testing.expectEqualStrings(q.tenant, try Fixture.projectedString(parsed.value, "tenant"));
+        const primary = monotonicTimeNs();
+        const entry = recovered_db.core.denseIndex("vec") orelse return error.IndexNotFound;
+        try std.testing.expectEqual(@as(u8, 4), entry.index.config.quantization_bits);
+        try std.testing.expect(try Fixture.lookup(&recovered_db, q, true, null));
+        const targeted_end = monotonicTimeNs();
+        var check_arena = std.heap.ArenaAllocator.init(a);
+        defer check_arena.deinit();
+        var normal: Fixture.ProjectionReceipt = .{ .alloc = check_arena.allocator() };
+        try std.testing.expect(try Fixture.lookup(&recovered_db, q, false, &normal));
+        const broad_end = monotonicTimeNs();
+        try normal.verify(&recovered_db);
+        var ann: Fixture.ProjectionReceipt = .{ .alloc = check_arena.allocator() };
+        try Fixture.verifyHbc(&recovered_db, q, &ann);
+        if (!std.mem.eql(u8, &ann.digest(), expected)) return error.ChangedReopenedHbcRanking;
+        const applied = recovered_db.executor.appliedSequence("vec") orelse return error.MissingReplacementWorker;
+        const target_seq = try std.fmt.parseInt(u64, platform.env.getenv("ANTFLY_BENCH_RESTART_TARGET") orelse return error.MissingRestartOracle, 10);
+        if (applied < target_seq) return error.RecoveredBeforeAcknowledgedCut;
+        std.debug.print("passage_process_reopen open_ns={d} document_ns={d} targeted_ns={d} broad_ns={d} applied={d} ordered_hbc_hits={d} default_hits={d}\n", .{ opened - start, primary - opened, targeted_end - primary, broad_end - targeted_end, applied, ann.hits.len, normal.hits.len });
+        return;
+    }
+    var active = try DB.open(a, active_dir.path(), options);
+    defer active.close();
+    const frozen_shard = platform.env.getenv("ANTFLY_BENCH_REPLACEMENT_FROZEN_SHARD");
+    const prepare_images = platform.env.getenvBool("ANTFLY_BENCH_REPLACEMENT_WRITER_IMAGES");
+    if (prepare_images and (frozen_shard == null or builtin.os.tag != .linux or
+        !platform.env.getenvBool("ANTFLY_EXPERIMENT_VECTOR_METADATA") or
+        !platform.env.getenvBool("ANTFLY_EXPERIMENT_SOURCE_SHARING"))) return error.RequiresFrozenSharingFixture;
+    var replacement_options = options;
+    if (frozen_shard) |path| {
+        try copyFrozenPassageShard(a, path, replacement_dir.path());
+        if (prepare_images) {
+            const blocks = @import("../vector_block_store.zig");
+            const started_images = monotonicTimeNs();
+            const root = try std.fs.path.join(a, &.{ replacement_dir.path(), "source-vectors" });
+            defer a.free(root);
+            var disk = try lsm_backend_mod.NativeStorage.init(a, .threaded);
+            defer disk.deinit();
+            var source = try blocks.Store.openReadOnlyWithBlocks(a, disk.storage(), root);
+            defer source.deinit();
+            // Write only into the isolated scratch copy. Keep this entire
+            // offline reconstruction outside DB open and replay timing.
+            const bytes = try blocks.buildSplitBenchmarkImages(&source, &source.store, true);
+            std.debug.print("passage_replacement_images bytes={} ns={}\n", .{ bytes, monotonicTimeNs() - started_images });
+        }
+        replacement_options.prefer_existing_identity_namespace = true;
+        replacement_options.table_storage = null;
+    }
+    const replacement_text_index = if (frozen_shard != null) "full_text_index_v0" else "text";
+    var replacement = try DB.open(a, replacement_dir.path(), replacement_options);
+    var replacement_open = true;
+    defer if (replacement_open) {
+        const closing = monotonicTimeNs();
+        if (timing) std.debug.print("passage_replacement_close begin\n", .{});
+        replacement.close();
+        if (timing) std.debug.print("passage_replacement_close elapsed_ns={d}\n", .{monotonicTimeNs() - closing});
     };
     const marker_vector = Fixture.vectorFor(0, true);
     var arena = std.heap.ArenaAllocator.init(a);
@@ -136498,29 +136576,12 @@ test "passage replacement times final acknowledgement through autonomous dense c
         for (writes, 1..) |*write, id| write.* = try Fixture.writeRow(allocator, id, id == writes.len, &marker_vector);
     }
     try std.testing.expect(!try Fixture.lookup(&replacement, query, true, null));
-    const bench_io = @import("../benchmark_device_io.zig");
     const cold = platform.env.getenvBool("ANTFLY_BENCH_REPLACEMENT_COLD_REOPEN");
     if (cold) {
         if (builtin.os.tag != .linux) return error.RequiresLinux;
         replacement.close();
         replacement_open = false;
-        var dir = try std.Io.Dir.cwd().openDir(std.testing.io, replacement_dir.path(), .{ .iterate = true });
-        defer dir.close(std.testing.io);
-        var walker = try dir.walk(a);
-        defer walker.deinit();
-        var pages: usize = 0;
-        while (try walker.next(std.testing.io)) |entry| {
-            if (entry.kind != .file) continue;
-            const file = try dir.openFile(std.testing.io, entry.path, .{});
-            defer file.close(std.testing.io);
-            const size = std.math.cast(usize, try file.length(std.testing.io)) orelse return error.FileTooBig;
-            if (size == 0) continue;
-            try file.sync(std.testing.io);
-            const map = try std.posix.mmap(null, size, .{ .READ = true }, .{ .TYPE = .PRIVATE }, file.handle, 0);
-            defer std.posix.munmap(map);
-            pages += try bench_io.evictMappedFile(a, file, map);
-        }
-        try std.testing.expect(pages > 0);
+        const pages = try Fixture.evict(a, replacement_dir.path());
         const opened = monotonicTimeNs();
         replacement = try DB.open(a, replacement_dir.path(), replacement_options);
         replacement_open = true;
@@ -136756,7 +136817,9 @@ test "passage replacement times final acknowledgement through autonomous dense c
         if (timing) std.debug.print("passage_replacement_verified projected_hits={d} projection_verify_ns={d} tenant_verify_ns={d}\n", .{
             projection.hits.len, projection_end - verify_start, monotonicTimeNs() - projection_end,
         });
-        if (platform.env.getenvBool("ANTFLY_BENCH_REPLACEMENT_VERIFY_REOPEN")) {
+        const restart = platform.env.getenvBool("ANTFLY_BENCH_REPLACEMENT_PROCESS_RESTART");
+        if (restart and (plan_path != null or expected_bits != 4)) return error.UnsupportedRestartFixture;
+        if (restart or platform.env.getenvBool("ANTFLY_BENCH_REPLACEMENT_VERIFY_REOPEN")) {
             // Keep the original observation deadline. Joining maintenance,
             // recovery and a fresh search are measured separately below.
             var original_hbc: Fixture.ProjectionReceipt = .{ .alloc = projection_arena.allocator(), .tenant = query.tenant };
@@ -136764,33 +136827,55 @@ test "passage replacement times final acknowledgement through autonomous dense c
             const closing = monotonicTimeNs();
             replacement.close();
             replacement_open = false;
-            const opening = monotonicTimeNs();
-            replacement = try DB.open(a, replacement_dir.path(), replacement_options);
-            replacement_open = true;
-            const ready = monotonicTimeNs();
-            const reopened_index = replacement.core.denseIndex("vec") orelse return error.IndexNotFound;
-            try std.testing.expectEqual(expected_bits, reopened_index.index.config.quantization_bits);
-            try std.testing.expect(try Fixture.lookup(&replacement, query, true, null));
-            const targeted_end = monotonicTimeNs();
-            var recovered: Fixture.ProjectionReceipt = .{ .alloc = projection_arena.allocator(), .tenant = query.tenant };
-            try std.testing.expect(try Fixture.lookup(&replacement, query, false, &recovered));
-            const broad_end = monotonicTimeNs();
-            try recovered.verify(&replacement);
-            try std.testing.expectEqual(projection.hits.len, recovered.hits.len);
-            var default_matches: usize = 0;
-            for (projection.hits, recovered.hits) |old, new| {
-                if (std.mem.eql(u8, old.id, new.id)) {
-                    default_matches += 1;
-                    try std.testing.expectEqualStrings(old.page, new.page);
+            if (restart) {
+                const closed = monotonicTimeNs();
+                const pages = if (builtin.os.tag == .linux) try Fixture.evict(a, replacement_dir.path()) else 0;
+                var env = std.process.Environ.Map.init(a);
+                defer env.deinit();
+                try env.put("ANTFLY_BENCH_RESTART_PATH", replacement_dir.path());
+                try env.put("ANTFLY_BENCH_RESTART_DIGEST", &original_hbc.digest());
+                try env.put("ANTFLY_BENCH_RESTART_RETAINED", if (frozen_shard != null) "1" else "0");
+                try env.put("ANTFLY_BENCH_REPLACEMENT_LARGE", if (large) "1" else "0");
+                var target_buf: [20]u8 = undefined;
+                try env.put("ANTFLY_BENCH_RESTART_TARGET", try std.fmt.bufPrint(&target_buf, "{d}", .{target}));
+                for ([_][:0]const u8{ "ANTFLY_BENCH_METRICS", "ANTFLY_BENCH_WRITE_STALL_TRACE", "ANTFLY_EXPERIMENT_VECTOR_METADATA", "ANTFLY_EXPERIMENT_SOURCE_SHARING", "ANTFLY_EXPERIMENT_SPLIT_REFERENCE_ADVICE" }) |name| {
+                    if (platform.env.getenv(name)) |value| try env.put(name, value);
                 }
+                const io = std.testing.io;
+                const exe = try std.process.executablePathAlloc(io, a);
+                defer a.free(exe);
+                std.debug.print("passage_process_close close_ns={d} evicted_pages={d}\n", .{ closed - closing, pages });
+                var child = try std.process.spawn(io, .{ .argv = &.{ exe, "--suite-filter", "passage replacement times final acknowledgement", "--require-no-skips" }, .environ_map = &env });
+                try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, try child.wait(io));
+            } else {
+                const opening = monotonicTimeNs();
+                replacement = try DB.open(a, replacement_dir.path(), replacement_options);
+                replacement_open = true;
+                const ready = monotonicTimeNs();
+                const reopened_index = replacement.core.denseIndex("vec") orelse return error.IndexNotFound;
+                try std.testing.expectEqual(expected_bits, reopened_index.index.config.quantization_bits);
+                try std.testing.expect(try Fixture.lookup(&replacement, query, true, null));
+                const targeted_end = monotonicTimeNs();
+                var recovered: Fixture.ProjectionReceipt = .{ .alloc = projection_arena.allocator(), .tenant = query.tenant };
+                try std.testing.expect(try Fixture.lookup(&replacement, query, false, &recovered));
+                const broad_end = monotonicTimeNs();
+                try recovered.verify(&replacement);
+                try std.testing.expectEqual(projection.hits.len, recovered.hits.len);
+                var default_matches: usize = 0;
+                for (projection.hits, recovered.hits) |old, new| {
+                    if (std.mem.eql(u8, old.id, new.id)) {
+                        default_matches += 1;
+                        try std.testing.expectEqualStrings(old.page, new.page);
+                    }
+                }
+                var reopened_hbc: Fixture.ProjectionReceipt = .{ .alloc = projection_arena.allocator(), .tenant = query.tenant };
+                try Fixture.verifyHbc(&replacement, query, &reopened_hbc);
+                try std.testing.expectEqual(original_hbc.hits.len, reopened_hbc.hits.len);
+                for (original_hbc.hits, reopened_hbc.hits) |old, new| {
+                    if (!std.mem.eql(u8, old.id, new.id) or !std.mem.eql(u8, old.page, new.page)) return error.ChangedReopenedHbcRanking;
+                }
+                std.debug.print("passage_verified_reopen close_ns={d} open_ns={d} targeted_ns={d} broad_ns={d} ordered_hbc_hits={d} default_same_rank={d} default_hits={d}\n", .{ opening - closing, ready - opening, targeted_end - ready, broad_end - targeted_end, reopened_hbc.hits.len, default_matches, recovered.hits.len });
             }
-            var reopened_hbc: Fixture.ProjectionReceipt = .{ .alloc = projection_arena.allocator(), .tenant = query.tenant };
-            try Fixture.verifyHbc(&replacement, query, &reopened_hbc);
-            try std.testing.expectEqual(original_hbc.hits.len, reopened_hbc.hits.len);
-            for (original_hbc.hits, reopened_hbc.hits) |old, new| {
-                if (!std.mem.eql(u8, old.id, new.id) or !std.mem.eql(u8, old.page, new.page)) return error.ChangedReopenedHbcRanking;
-            }
-            std.debug.print("passage_verified_reopen close_ns={d} open_ns={d} targeted_ns={d} broad_ns={d} ordered_hbc_hits={d} default_same_rank={d} default_hits={d}\n", .{ opening - closing, ready - opening, targeted_end - ready, broad_end - targeted_end, reopened_hbc.hits.len, default_matches, recovered.hits.len });
         }
         for (probes) |probe| if (probe.first_ns.? > deadline_ns) return error.ReplacementObservationExceededDeadline;
         if (require_write_latency) {

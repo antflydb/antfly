@@ -5392,3 +5392,23 @@ Both failed the 90 s observation gate. Close occurs after that gate's
 measurements. The same-process reopen may benefit from retained pages
 and leaves compaction work outstanding. Measure a cold process restart
 and subsequent maintenance before extrapolating this pair.
+
+For a fresh process, replace `ANTFLY_BENCH_REPLACEMENT_VERIFY_REOPEN`
+with `ANTFLY_BENCH_REPLACEMENT_PROCESS_RESTART=1` on the isolated
+4-bit replacement benchmark. Use the deterministic synthetic writes,
+with or without a retained shard. On Linux the parent closes its scratch
+database, syncs files, evicts only those files and checks their residency
+with mincore. Other platforms report zero evicted pages and exercise
+process recovery only. The child runs the same executable. It checks
+the marker document, tenant, page, vector width, applied sequence,
+targeted and broad rank one, and compares a length-prefixed SHA-256
+digest of ordered HBC IDs and projected pages against the pre-close
+result. Both HBC runs verify the projections against primary storage.
+
+Record `passage_process_close` and `passage_process_reopen`. The child
+reports DB open time separately from the first primary lookup, targeted
+query and default broad query. These intervals exclude process launch,
+API readiness and the subsequent fixed-route HBC verification. Linux
+eviction does not clear host or device caches. Use
+`ANTFLY_BENCH_DENSE_IO_DEVICE` for the parent cgroup's timed reads and
+bytes through replacement. This sample ends before shutdown.
