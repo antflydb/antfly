@@ -668,6 +668,74 @@ def test_initial_not_valid_fk_enforces_new_rows_after_cold_restart(
 
 
 @backups._replication_backends(auth_enabled=True)
+def test_initial_partial_fk_builds_parent_support_before_publishing(
+    three_by_three_backup_cluster,
+):
+    cluster = three_by_three_backup_cluster
+    if cluster.backend == "quepaxa":
+        cluster._enroll_store_roots()
+    parent, child = "initial_partial_fk_parent", "initial_partial_fk_child"
+    parent_schema = _schema()
+    parent_columns = parent_schema["document_schemas"]["row"]["schema"]
+    parent_columns["properties"]["zone"] = {"type": "integer"}
+    parent_columns["required"].append("zone")
+    parent_schema["unique_constraints"] = [
+        {"name": "parent_pk", "columns": ["id", "zone"]}
+    ]
+    child_schema = _schema(parent)
+    child_schema["document_schemas"]["row"]["schema"]["properties"]["zone"] = {
+        "type": "integer",
+        "nullable": True,
+    }
+    child_schema["foreign_keys"][0].update(
+        child_columns=["id", "zone"],
+        parent_columns=["id", "zone"],
+        match="partial",
+    )
+
+    with requests.Session() as session:
+        session.auth = ("admin", backups.AUTH_BOOTSTRAP_PASSWORD)
+        backups._create_cluster_table_when_admitted(
+            cluster, session, parent, {"num_shards": 3, "schema": parent_schema}
+        )
+        assert wait_until(
+            lambda: cluster.fully_replicated_topology(parent), timeout_s=90
+        ), cluster.debug_logs()
+        backups._seed_cluster_docs_when_writable(
+            cluster, session, parent, {"8:parent": {"id": 17, "zone": 4}}
+        )
+
+        backups._create_cluster_table_when_admitted(
+            cluster, session, child, {"num_shards": 3, "schema": child_schema}
+        )
+        assert wait_until(
+            lambda: cluster.fully_replicated_topology(child), timeout_s=90
+        ), cluster.debug_logs()
+        child_path = f"{cluster.data_api_urls[0]}/tables/{child}"
+
+        def child_published():
+            response = session.get(child_path, timeout=5)
+            if response.status_code in (404, 503, 504):
+                return False
+            schema = backups._check_response(response)["schema"]
+            return any(
+                fk.get("match") == "partial" for fk in schema.get("foreign_keys", [])
+            )
+
+        assert wait_until(child_published, timeout_s=90), cluster.debug_logs()
+        backups._seed_cluster_docs_when_writable(
+            cluster, session, child, {"z:partial-child": {"id": 17}}
+        )
+        backups._assert_constraint_rejected(
+            cluster,
+            session,
+            child,
+            {"0:orphan": {"id": 999}},
+            "ForeignKeyParentMissing",
+        )
+
+
+@backups._replication_backends(auth_enabled=True)
 @pytest.mark.parametrize("ingress", ["rest", "sql"])
 def test_publish_not_valid_fk_with_existing_rows(
     three_by_three_backup_cluster, ingress
