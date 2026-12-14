@@ -2024,7 +2024,13 @@ pub fn requireArtifactTraversal(req: db_mod.types.SearchRequest) !void {
                             return error.UnsupportedQueryRequest,
                         else => try requireArtifactSelector(query.start_nodes, false),
                     }
-                    if (query.include_documents or pattern.edges.len == 0) return error.UnsupportedQueryRequest;
+                    if (pattern.edges.len == 0) return error.UnsupportedQueryRequest;
+                    // MATCH hydration uses the pinned document generation
+                    // and row admission, but cannot carry a producer audience
+                    // for generated fields.
+                    if (query.include_documents and (query.include_all_fields or query.fields.len == 0 or
+                        query.defer_document_projection or @import("context_index_access.zig").projectsGenerated(query.fields)))
+                        return error.UnsupportedQueryRequest;
                     try requireArtifactPatternNodes(pattern.nodes);
                     for (pattern.optional) |optional| try requireArtifactPatternNodes(optional.nodes);
                 } else {
@@ -14977,7 +14983,17 @@ test "artifact graph expansion scopes every named traversal before fanout" {
     queries[1].query.start_nodes = .{ .result_ref = .{ .ref = "$query_results" } };
     queries[1].query.include_documents = true;
     try std.testing.expectError(error.UnsupportedQueryRequest, requireArtifactTraversal(request));
-    queries[1].query.include_documents = false;
+    queries[1].query.include_all_fields = false;
+    queries[1].query.fields = &.{"body"};
+    try requireArtifactTraversal(request);
+    queries[1].query.defer_document_projection = true;
+    try std.testing.expectError(error.UnsupportedQueryRequest, requireArtifactTraversal(request));
+    queries[1].query.defer_document_projection = false;
+    for ([_][]const u8{ "_artifacts.summary", "_embeddings.dense", "_chunks" }) |field| {
+        queries[1].query.fields = &.{ "body", field };
+        try std.testing.expectError(error.UnsupportedQueryRequest, requireArtifactTraversal(request));
+    }
+    queries[1].query.fields = &.{"body"};
     const matches = try executeCrossRange(alloc, H.FakeCatalog.iface(), paged_worker, "docs", request, anchors, .read_index);
     defer {
         for (matches) |*result| result.deinit(alloc);

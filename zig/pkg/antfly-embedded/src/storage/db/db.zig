@@ -37639,9 +37639,10 @@ pub const DB = struct {
                             try stream.write(capture.capture);
                     },
                     .artifact_projection_evidence => try self.writeArtifactProjectionEvidence(alloc, read, &stream),
-                    .artifact_publication_audience => {
+                    .artifact_publication_audience, .all_artifact_publication_audiences => {
+                        const all = read.op == .all_artifact_publication_audiences;
                         const max_names = @import("context_host_wire.zig").max_artifact_publication_audience_names;
-                        if (read.key.len != 0 or read.names.len == 0 or read.names.len > max_names) return error.InvalidArgument;
+                        if (read.key.len != 0 or all != (read.names.len == 0) or read.names.len > max_names) return error.InvalidArgument;
                         for (read.names, 0..) |name, i| {
                             if (name.len == 0) return error.InvalidArgument;
                             for (read.names[0..i]) |previous| {
@@ -37651,7 +37652,7 @@ pub const DB = struct {
                         var read_txn = try self.core.store.beginReadTxnWithBlockCacheAdmission(.transient);
                         defer read_txn.abort();
                         var txn_reader: context_dependency_store.TxnReader(@TypeOf(read_txn)) = .{ .txn = &read_txn };
-                        const audience = try context_dependency_store.publicationAudienceAlloc(alloc, txn_reader.reader(), read.names);
+                        const audience = try context_dependency_store.publicationAudienceAlloc(alloc, txn_reader.reader(), if (all) null else read.names);
                         defer {
                             for (audience) |identity| alloc.free(identity);
                             alloc.free(audience);
@@ -57008,7 +57009,7 @@ pub const DB = struct {
         var txn = try self.core.store.beginReadTxnWithBlockCacheAdmission(.transient);
         defer txn.abort();
         var reader: context_dependency_store.TxnReader(@TypeOf(txn)) = .{ .txn = &txn };
-        try context_dependency_store.requirePublicationAudience(self.alloc, reader.reader(), audience.artifacts, audience.allowed_source_ids);
+        try context_dependency_store.requirePublicationAudience(self.alloc, reader.reader(), if (audience.all_artifacts) null else audience.artifacts, audience.allowed_source_ids);
     }
 
     fn validateResolvedDocFilterWireContext(self: *DB, req: types.SearchRequest) !void {
@@ -182255,6 +182256,13 @@ test "db context sources evaluate antfly filter trees with storage row filters" 
     var recorded_tables = try std.json.parseFromSlice([]const []const u8, alloc, recorded.json, .{});
     defer recorded_tables.deinit();
     try std.testing.expectEqual(@as(usize, 1), recorded_tables.value.len);
+    const all_control = "{\"mode\":\"context_read\",\"context\":{\"op\":\"all_artifact_publication_audiences\",\"key\":\"\"}}";
+    try std.testing.expect(try wire.isPrivateArtifactEvidenceRead(alloc, all_control));
+    var historical = (try db.lookupRelationalTopology(alloc, all_control, .{})).?;
+    defer historical.deinit(alloc);
+    try std.testing.expectEqualStrings(recorded.json, historical.json);
+    const wildcard: types.SearchRequest = .{ .recorded_context_audience = .{ .all_artifacts = true, .artifacts = &.{}, .allowed_source_ids = &.{} } };
+    try std.testing.expectError(error.Forbidden, db.search(alloc, wildcard));
     const duplicate_names = "{\"mode\":\"context_read\",\"context\":{\"op\":\"artifact_publication_audience\",\"key\":\"\",\"names\":[\"summary\",\"summary\"]}}";
     try std.testing.expectError(error.InvalidArgument, db.lookupRelationalTopology(alloc, duplicate_names, .{}));
 

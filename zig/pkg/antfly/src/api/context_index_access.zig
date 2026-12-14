@@ -105,6 +105,7 @@ fn collectMembershipNode(a: Allocator, selected: *FilterIndexes, value: std.json
 }
 
 pub const Selection = struct {
+    all_artifacts: bool = false,
     roots: []const []const u8 = &.{},
     index_fences: []const db.IndexAliasFence = &.{},
 };
@@ -114,14 +115,40 @@ pub fn projectsGenerated(fields: []const []const u8) bool {
     return projection.all_artifacts or projection.all_chunks or projection.all_embeddings;
 }
 
-fn projectsGeneratedDocuments(request: db.SearchRequest) bool {
-    // Graph hydration has its own projection, even when the top-level hit
-    // selects only public fields and the edges are manually maintained.
-    if (request.query == .graph and projectsGenerated(request.query.graph.fields)) return true;
-    for (request.graph_queries) |entry| if (projectsGenerated(entry.query.fields)) return true;
-    for (request.graph_retrievers) |entry| if (projectsGenerated(entry.query.fields)) return true;
-    return projectsGenerated(request.fields) or projectsGenerated(request.hierarchy_match_fields) or
-        projectsGenerated(request.hierarchy_source_fields) or projectsGenerated(request.hierarchy_unit_fields);
+const GeneratedProjections = struct {
+    roots: *std.StringArrayHashMapUnmanaged(void),
+    requested: bool = false,
+    wildcard: bool = false,
+
+    fn collect(self: *@This(), a: Allocator, fields: []const []const u8) !void {
+        // Retain explicit names for historical audience checks even when
+        // declarations have disappeared. Wildcards require all declarations.
+        for (fields) |field| {
+            if (!projectsGenerated(&.{field})) continue;
+            self.requested = true;
+            const dot = std.mem.indexOfScalar(u8, field, '.') orelse {
+                self.wildcard = true;
+                continue;
+            };
+            const name = std.mem.sliceTo(field[dot + 1 ..], '.');
+            if (name.len == 0 or std.mem.indexOfScalar(u8, name, '*') != null) self.wildcard = true else try self.roots.put(a, name, {});
+        }
+    }
+};
+
+fn collectGeneratedDocuments(a: Allocator, roots: *std.StringArrayHashMapUnmanaged(void), request: db.SearchRequest) !GeneratedProjections {
+    var projections: GeneratedProjections = .{ .roots = roots };
+    try projections.collect(a, request.fields);
+    // Highlights can read unprojected documents independently of hit fields.
+    if (request.highlight) |highlight| try projections.collect(a, highlight.fields);
+    try projections.collect(a, request.hierarchy_source_fields);
+    try projections.collect(a, request.hierarchy_match_fields);
+    try projections.collect(a, request.hierarchy_unit_fields);
+    // Every traversal has its own projection, including manually maintained edges.
+    if (request.query == .graph) try projections.collect(a, request.query.graph.fields);
+    for (request.graph_queries) |entry| try projections.collect(a, entry.query.fields);
+    for (request.graph_retrievers) |entry| try projections.collect(a, entry.query.fields);
+    return projections;
 }
 
 /// Root producers selected by the already bound public search request. The
@@ -137,7 +164,9 @@ pub fn selectAlloc(a: Allocator, indexes_json: []const u8, request: db.SearchReq
             try roots.put(a, name, {});
         } else scans_all_children = true;
     }
-    if (indexes_json.len == 0) return .{ .roots = roots.keys() };
+    const generated = try collectGeneratedDocuments(a, &roots, request);
+    const all_artifacts = scans_all_children or generated.wildcard;
+    if (indexes_json.len == 0) return .{ .roots = roots.keys(), .all_artifacts = all_artifacts };
     const catalog = try std.json.parseFromSliceLeaky(std.json.Value, a, indexes_json, .{});
     if (catalog != .object) return error.InvalidTableIndexMetadata;
     var fences: std.ArrayListUnmanaged(db.IndexAliasFence) = .empty;
@@ -146,14 +175,14 @@ pub fn selectAlloc(a: Allocator, indexes_json: []const u8, request: db.SearchReq
     try collectMembershipIndexes(a, &membership, request.exclusion_query_json);
     for (request.doc_filter_bindings) |binding| try collectMembershipIndexes(a, &membership, binding.filter_query_json);
     for (request.list_filters) |entry| try collectMembershipIndexes(a, &membership, entry.filter_query_json);
-    if (scans_all_children or projectsGeneratedDocuments(request)) {
+    if (scans_all_children or generated.requested) {
         const declarations = try indexes.collectArtifactEnrichmentsFromTableIndexesJson(a, indexes_json);
         for (declarations) |config| try roots.put(a, config.name, {});
     }
     // A distributed traversal rechecks the same producer audience on
     // every edge read and ranked list, including manually maintained
     // indexes when the document projection itself uses a producer.
-    const pin_traversal = roots.count() != 0 and request.graph_queries.len != 0;
+    const pin_traversal = (all_artifacts or roots.count() != 0) and request.graph_queries.len != 0;
     var configs = catalog.object.iterator();
     while (configs.next()) |entry| {
         const name = entry.key_ptr.*;
@@ -172,7 +201,7 @@ pub fn selectAlloc(a: Allocator, indexes_json: []const u8, request: db.SearchReq
         } else try fences.append(a, .{ .name = name, .incarnation = incarnation });
     }
 
-    return .{ .roots = roots.keys(), .index_fences = fences.items };
+    return .{ .roots = roots.keys(), .index_fences = fences.items, .all_artifacts = all_artifacts };
 }
 
 const Visit = struct { table: u64, name: []const u8 };
@@ -417,12 +446,29 @@ test "auth row filter search scopes follow generated fields on grouped matches, 
         .{ .query = .{ .graph = graph } },
         .{ .graph_retrievers = &.{.{ .name = "walk", .start_set = "text", .query = graph }} },
         .{ .hierarchy_unit_fields = &.{"_artifacts.summary"} },
-    }) |request| {
+    }, 0..) |request, i| {
         const selected = try selectAlloc(a, owner.indexes_json, request);
         const scope = try producerScopeAlloc(a, &.{ owner, peer }, owner, selected.roots);
-        try std.testing.expectEqualDeep(@as([]const []const u8, &.{"summary"}), scope.owner_artifacts);
+        const expected: []const []const u8 = switch (i) {
+            0 => &.{ "body", "summary" },
+            1 => &.{ "dense", "summary" },
+            else => &.{"summary"},
+        };
+        try std.testing.expectEqualDeep(expected, scope.owner_artifacts);
         try std.testing.expectEqualDeep(@as([]const []const u8, &.{"peers"}), scope.source_tables);
     }
+    var retriever = graph;
+    retriever.fields = &.{"_artifacts.retired.statement"};
+    var direct = graph;
+    direct.fields = &.{"_chunks.legacy"};
+    const historical = try selectAlloc(a, "{}", .{
+        .fields = &.{"_embeddings.dense"},
+        .query = .{ .graph = direct },
+        .graph_queries = traversal.req.graph_queries,
+        .graph_retrievers = &.{.{ .name = "follow", .start_set = "text", .query = retriever }},
+    });
+    try std.testing.expectEqualDeep(@as([]const []const u8, &.{ "dense", "legacy", "summary", "retired" }), historical.roots);
+
     var public_graph = graph;
     public_graph.fields = &.{ "body", "-_artifacts" };
     const ordinary = try selectAlloc(a, owner.indexes_json, .{
@@ -432,6 +478,35 @@ test "auth row filter search scopes follow generated fields on grouped matches, 
         .hierarchy_unit_fields = &.{"page"},
     });
     try std.testing.expectEqual(0, ordinary.roots.len);
+}
+
+test "auth row filter search scopes cover snippets and retained named projections" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var ranked = try local.api_query_contract.parsePublicQueryRequest(a, null, "docs",
+        \\{"full_text_search":{"match":"example","field":"body"},"fields":["body"],"highlight":{"fields":["_artifacts.brief.statement"]}}
+    );
+    defer ranked.deinit(a);
+    const catalog =
+        \\{"enrichments":[{"name":"summary","kind":"asset","field":"body"}]}
+    ;
+    const selected = try selectAlloc(a, catalog, ranked.req);
+    try std.testing.expectEqualDeep(@as([]const []const u8, &.{ "brief", "summary" }), selected.roots);
+    const ordinary = try selectAlloc(a, catalog, .{ .fields = &.{"body"}, .highlight = .{ .fields = &.{"body"} } });
+    try std.testing.expectEqual(0, ordinary.roots.len);
+
+    // Removing declarations must not bypass the recorded producer audience.
+    for ([_][]const u8{ "", "{}" }) |empty| {
+        const historical = try selectAlloc(a, empty, .{
+            .fields = &.{ "_artifacts.brief", "-_chunks.private" },
+            .highlight = ranked.req.highlight,
+            .hierarchy_source_fields = &.{"_chunks.body.text"},
+            .hierarchy_match_fields = &.{"_embeddings.dense"},
+            .hierarchy_unit_fields = &.{"_artifacts.*"},
+        });
+        try std.testing.expectEqualDeep(@as([]const []const u8, &.{ "brief", "body", "dense" }), historical.roots);
+    }
 }
 
 test "auth row filter search scopes pin member hint indexes and keep historical producers" {
@@ -457,4 +532,18 @@ test "auth row filter search scopes pin member hint indexes and keep historical 
         const historical = try selectAlloc(a, empty, request);
         try std.testing.expectEqualDeep(@as([]const []const u8, &.{"chunks"}), historical.roots);
     }
+}
+
+test "auth row filter wildcard reads cover historical producers without declarations" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_][]const u8{ "_artifacts", "_chunks.*", "_embeddings", "_artifacts.*.text" }) |field| {
+        const selection = try selectAlloc(a, "{}", .{ .fields = &.{field} });
+        try std.testing.expect(selection.all_artifacts);
+        try std.testing.expectEqual(0, selection.roots.len);
+    }
+    const named = try selectAlloc(a, "", .{ .fields = &.{ "-_chunks", "_artifacts.summary.*" } });
+    try std.testing.expect(!named.all_artifacts);
+    try std.testing.expectEqualStrings("summary", named.roots[0]);
 }

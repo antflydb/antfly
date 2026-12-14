@@ -2925,8 +2925,9 @@ fn planAudienceIdentity(alloc: Allocator, reader: Reader, plan: *Plan, prefix: [
 }
 
 /// Read the union of recorded source identities for these artifacts. The
-/// caller supplies a single snapshot for all prefixes.
-pub fn publicationAudienceAlloc(alloc: Allocator, reader: Reader, artifacts: []const []const u8) ![][]const u8 {
+/// caller supplies a single snapshot for all prefixes. A null selection
+/// includes historical producers no longer present in the catalog.
+pub fn publicationAudienceAlloc(alloc: Allocator, reader: Reader, artifacts: ?[]const []const u8) ![][]const u8 {
     const Collect = struct {
         alloc: Allocator,
         tables: std.StringArrayHashMapUnmanaged(void) = .empty,
@@ -2952,7 +2953,7 @@ pub fn publicationAudienceAlloc(alloc: Allocator, reader: Reader, artifacts: []c
 pub fn requirePublicationAudience(
     alloc: Allocator,
     reader: Reader,
-    artifacts: []const []const u8,
+    artifacts: ?[]const []const u8,
     allowed_source_ids: []const []const u8,
 ) !void {
     const Check = struct {
@@ -2975,7 +2976,7 @@ pub fn requirePublicationAudience(
 fn visitPublicationAudience(
     alloc: Allocator,
     reader: Reader,
-    artifacts: []const []const u8,
+    artifacts: ?[]const []const u8,
     ctx_ptr: *anyopaque,
     visit_fn: *const fn (*anyopaque, []const u8) anyerror!void,
 ) !void {
@@ -2987,12 +2988,14 @@ fn visitPublicationAudience(
         fn visit(ptr: *anyopaque, key: []const u8, value: []const u8) anyerror!bool {
             const self: *@This() = @ptrCast(@alignCast(ptr));
             if (key.len < self.prefix_len or value.len != 0) return error.InvalidDependencyState;
-            try self.visit_fn(self.ctx_ptr, key[self.prefix_len..]);
+            const offset = if (self.prefix_len == 0) try publicationAudienceIdentityOffset(key) else self.prefix_len;
+            try self.visit_fn(self.ctx_ptr, key[offset..]);
             return true;
         }
     };
     var scan: Scan = .{ .ctx_ptr = ctx_ptr, .visit_fn = visit_fn };
-    for (artifacts) |artifact| {
+    const names = artifacts orelse return reader.scanPrefix(alloc, &publication_audience_prefix, .{ .ptr = &scan, .visit_fn = Scan.visit });
+    for (names) |artifact| {
         const prefix = try publicationAudiencePrefixAlloc(alloc, artifact);
         defer alloc.free(prefix);
         scan.prefix_len = prefix.len;
@@ -3728,6 +3731,14 @@ test "publication audience survives replacement and split without recording reje
         for (audience) |table| alloc.free(table);
         alloc.free(audience);
     }
+    const all = try publicationAudienceAlloc(alloc, child.reader(), null);
+    defer {
+        for (all) |table| alloc.free(table);
+        alloc.free(all);
+    }
+    try testing.expectEqual(@as(usize, 5), all.len);
+    try testing.expectError(error.Forbidden, requirePublicationAudience(alloc, child.reader(), null, audience));
+    try requirePublicationAudience(alloc, child.reader(), null, &.{ "t:1", "t:2", "t:3", "t:4", "t:5" });
     try testing.expectEqual(@as(usize, 4), audience.len);
     for (audience, &[_][]const u8{ "t:1", "t:2", "t:3", "t:4" }) |actual, expected| try testing.expectEqualStrings(expected, actual);
     try requirePublicationAudience(alloc, child.reader(), &.{ "summary", "second" }, audience);

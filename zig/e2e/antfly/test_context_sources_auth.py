@@ -1503,7 +1503,9 @@ def test_artifact_vector_search_requires_source_access(
         }
 
     ordinary = ranked({"ancestors": {"source": {"fields": ["body"]}}})
+    ordinary["highlight"] = {"fields": ["text"]}
     nested = (
+        {**ordinary, "highlight": {"fields": ["_artifacts.brief.statement"]}},
         ranked({"ancestors": {"source": {"fields": ["body", "_chunks.chunks"]}}}),
         ranked({"ancestors": {"unit": {"fields": ["text", "_artifacts.brief"]}}}),
         ranked(
@@ -2069,6 +2071,7 @@ def test_generated_graph_and_ranked_index_recheck_source_grants(
 
     manual_public = manual_projection(["body"])
     manual_generated = manual_projection(["body", "_artifacts.brief"])
+    manual_all = manual_projection(["body", "_artifacts"])
     reverse = {
         "graph_queries": {
             direction: {
@@ -2125,7 +2128,12 @@ def test_generated_graph_and_ranked_index_recheck_source_grants(
                         }
                     ],
                 },
-                "return": {"bindings": ["a", "b"], "limit": 10},
+                "return": {
+                    "bindings": ["a", "b"],
+                    "limit": 10,
+                    "include_documents": True,
+                    "fields": ["body"],
+                },
             }
             for direction in ("in", "out")
         },
@@ -2190,7 +2198,7 @@ def test_generated_graph_and_ranked_index_recheck_source_grants(
         assert hits and {hit["_id"] for hit in hits} == {"fact"}, hits
         walk = api.post(query_path, graph)["responses"][0]["graph_results"]["walk"]
         assert {node["key"] for node in walk["nodes"]} == {"fact"}, walk
-        for projection in (manual_public, manual_generated):
+        for projection in (manual_public, manual_generated, manual_all):
             manual = api.post(query_path, projection)["responses"][0]["graph_results"][
                 "walk"
             ]
@@ -2214,6 +2222,13 @@ def test_generated_graph_and_ranked_index_recheck_source_grants(
             assert sorted((row["a"]["key"], row["b"]["key"]) for row in rows) == sorted(
                 [expected, ("fact", "fact")]
             ), rows
+            for row in rows:
+                for binding in row.values():
+                    assert binding["document"] == {
+                        "body": "public document"
+                        if binding["key"] == "origin"
+                        else "public target"
+                    }
         combined = api.post(query_path, ranked_walk)
         _assert_artifact_highlight(combined, "origin", "brief", "classified")
         walk = combined["responses"][0]["graph_results"]["walk"]
@@ -2236,6 +2251,7 @@ def test_generated_graph_and_ranked_index_recheck_source_grants(
         assert {node["key"] for node in public["nodes"]} == {"fact"}, public
         for query in (
             manual_generated,
+            manual_all,
             graph,
             reverse,
             paths,

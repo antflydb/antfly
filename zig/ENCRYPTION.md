@@ -171,6 +171,13 @@ The journal check binds the key to the configured incarnation, group,
 epoch and voter, and checks that the application in the applied cursor
 agrees across replicas. The five-voter full-text merge, document split
 and cluster restore also passed with this check enabled.
+Stripped Debug CLI `e9889d44f781` passed the three- and five-voter
+full-text merge after extending the drill to write across the merged
+and untouched ranges. With five voters, the test brought both lagging
+voters back with one member of the committing majority. Each returning
+voter recovered both rows and the new terms. The old terms stayed absent
+after the full roster restarted, and the stopped-store audit found the
+same encrypted store identities throughout.
 [Topology drills](e2e/antfly/test_backup_restore.py)
 
 Storage owners can use a caller-provided allocator for database work.
@@ -1935,6 +1942,17 @@ previous meanings. Standby replay requires a matching intent for each
 pending approval and rejects removal or replacement of a committed
 minimum. Seed import checks that the declared policies match the records.
 
+The signed native manifest requirement adds a fifth policy bit.
+Effects carrying this requirement use `AFR0` through `AFR9` and `AFRa`
+through `AFRf`. Checkpoints use `AFMCHK17` through `AFMCHK32`. Upgrade
+standby readers before activating it. Standby replay preserves progress
+for previously admitted unsigned jobs and enforces the new requirement
+on fresh jobs. Native restore records must match the admitted voter
+enrollment and archive binding during snapshot recovery, seed import
+and replay. Historical snapshots retain verifier and plan digests.
+Recovery can cross-check those references but cannot verify discarded
+signatures again.
+
 Standby seed export and import validate every store-root enrollment
 against the same historical verifier rules as Raft snapshots, including
 roots without a native restore marker. During ordered replay the standby
@@ -2746,8 +2764,9 @@ that admitted the query. The stripped macOS arm64 CLI `3a8d76f1fbb7`
 passed the five projection, row-image and ranked cases in one run.
 The remaining context-source case hit a Raft readiness timeout during
 a write in that run and passed when rerun in isolation.
-Ranked search checks generated fields requested on grouped matches and
-on source and unit ancestors independently of the top-level field list.
+Ranked search checks generated fields requested for highlights, grouped
+matches and source and unit ancestors independently of the top-level
+field list.
 The same check covers document fields requested by a graph query or
 graph retriever on the owning table. Even a manually maintained edge
 can lead to a generated document field. When a named traversal requests
@@ -2767,9 +2786,22 @@ Public target fields and explicit exclusions still work. The 41 focused
 stripped Debug tests included mixed-table and same-table projections.
 Supporting generated fields on cross-table targets remains open.
 Requests for chunks, artifacts or embeddings require access to all
-declared producers. A named member scan checks the producer name even
-when its declaration has been removed. A literal hint also pins the
-requested text index to the query catalog.
+declared producers. Named fields and member scans also check the
+producer name when its declaration has been removed. A wildcard reads
+the union of recorded source identities across the owner's publication
+history, including retired producers. Shards repeat the check against
+the membership at read time. They scan the membership keys without
+reading individual documents. Upgrade workers first. Older workers reject
+the all-producer operation and named requests retain their wire format.
+A literal hint also pins the requested text index to the query catalog.
+
+Stripped Debug CLI `446138dab685` passed six packaged graph and vector
+search cases in directories and on encrypted APFS. Tests covered explicit
+and wildcard graph fields, public MATCH documents in both directions,
+and highlight fields omitted from the returned document. The graph cases
+used one and three shards with revocation, restart and regrant. Focused
+tests checked the full historical membership after a split and rejected a
+worker read when its authorized source set was incomplete.
 
 Stripped Debug CLI `99310c5178bd` passed nested projection tests in
 ordinary directories and on encrypted APFS. A reader with restricted
@@ -2878,8 +2910,10 @@ encrypted APFS. The tests denied reads through revocation and restart
 and recovered the paths after regrant.
 
 Protected graph indexes support same-table edge patterns and MATCH with
-snapshot-pinned identities. MATCH excludes document hydration, document
-predicates and cross-table aliases, including optional aliases. Legacy
+snapshot-pinned identities. MATCH can return explicitly selected public
+document fields on the same table. It excludes unbounded, generated and
+deferred document projections, document predicates and cross-table
+aliases, including optional aliases. Legacy
 patterns exclude document predicates. Stripped Debug CLI `4ac15fb3913c`
 verified incoming and outgoing MATCH bindings on one and three shards in
 directories and on encrypted APFS. Revoking source access denied both

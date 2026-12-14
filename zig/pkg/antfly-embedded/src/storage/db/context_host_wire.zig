@@ -66,7 +66,8 @@ pub const Op = enum(u32) {
 /// `impact`: this group's reverse lineage rows for input `key` of
 /// `input_table_id`, reported under `own_table_id`.
 /// `artifact_publication_audience`: the union of recorded source table
-/// identities for `names` in a single read transaction.
+/// identities for `names` in a single read transaction. The all-producer
+/// variant also covers retired producers and requires empty names.
 /// `artifact_inputs`: the requested values and their inherited source
 /// audience from one owner snapshot.
 /// `artifact_input_row_evidence`: the same snapshot with exact consumed rows
@@ -74,7 +75,7 @@ pub const Op = enum(u32) {
 /// `artifact_dependency_evidence`: service-only report with retained row-image evidence.
 /// `artifact_impact_evidence`: service-only reverse lineage with the exact retained manifest for each edge.
 pub const ReadRequest = struct {
-    op: enum { edges, artifacts, dependencies, artifact_dependency_evidence, outbox_pending, impact, artifact_impact_evidence, artifact_projection_evidence, artifact_publication_audience, artifact_inputs, artifact_input_row_evidence },
+    op: enum { edges, artifacts, dependencies, artifact_dependency_evidence, outbox_pending, impact, artifact_impact_evidence, artifact_projection_evidence, artifact_publication_audience, all_artifact_publication_audiences, artifact_inputs, artifact_input_row_evidence },
     key: []const u8,
     graph_index: []const u8 = "",
     edge_types: []const []const u8 = &.{},
@@ -176,7 +177,7 @@ pub fn isPrivateArtifactEvidenceRead(alloc: Allocator, raw: []const u8) !bool {
     const context = header.value.context orelse return false;
     const op = context.op orelse return false;
     return std.mem.eql(u8, mode, "context_read") and
-        (std.mem.eql(u8, op, "artifact_projection_evidence") or std.mem.eql(u8, op, "artifact_publication_audience") or
+        (std.mem.eql(u8, op, "artifact_projection_evidence") or std.mem.eql(u8, op, "artifact_publication_audience") or std.mem.eql(u8, op, "all_artifact_publication_audiences") or
             std.mem.eql(u8, op, "artifact_inputs") or std.mem.eql(u8, op, "artifact_dependency_evidence") or
             std.mem.eql(u8, op, "artifact_impact_evidence") or std.mem.eql(u8, op, "artifact_input_row_evidence"));
 }

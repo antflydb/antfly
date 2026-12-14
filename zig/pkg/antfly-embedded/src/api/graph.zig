@@ -267,6 +267,7 @@ pub const GraphEdgesRequest = struct {
             const artifacts = try dupConstStrings(alloc, self.audience.artifacts);
             errdefer freeConstStrings(alloc, artifacts);
             return .{ .incarnation = self.incarnation, .audience = .{
+                .all_artifacts = self.audience.all_artifacts,
                 .artifacts = artifacts,
                 .allowed_source_ids = try dupConstStrings(alloc, self.audience.allowed_source_ids),
             } };

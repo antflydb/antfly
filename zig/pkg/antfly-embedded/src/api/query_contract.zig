@@ -3620,6 +3620,23 @@ test "api query contract recorded context audience survives private worker trans
     const scope = worker.req.recorded_context_audience.?;
     try std.testing.expectEqualDeep(request.recorded_context_audience.?.artifacts, scope.artifacts);
     try std.testing.expectEqualDeep(request.recorded_context_audience.?.allowed_source_ids, scope.allowed_source_ids);
+    try std.testing.expect(std.mem.indexOf(u8, wire, "all_artifacts") == null);
+    const wildcard: db_mod.types.SearchRequest = .{ .recorded_context_audience = .{
+        .all_artifacts = true,
+        .artifacts = &.{},
+        .allowed_source_ids = scope.allowed_source_ids,
+    } };
+    const all_wire = try @import("query_execution_contract.zig").encodeQueryRequest(a, wildcard);
+    defer a.free(all_wire);
+    var all_worker = try parseQueryRequest(a, null, "docs", all_wire);
+    defer all_worker.deinit(a);
+    try std.testing.expectEqualDeep(wildcard.recorded_context_audience, all_worker.req.recorded_context_audience);
+    try std.testing.expectError(error.InvalidQueryRequest, parsePublicQueryRequest(a, null, "docs", all_wire));
+    try std.testing.expectError(error.InvalidQueryRequest, (db_mod.types.RecordedContextAudience{
+        .all_artifacts = true,
+        .artifacts = &.{"summary"},
+        .allowed_source_ids = &.{},
+    }).validate());
     try std.testing.expectError(error.InvalidQueryRequest, parsePublicQueryRequest(a, null, "docs", wire));
     try std.testing.expectError(error.InvalidQueryRequest, parsePublicQueryRequest(a, null, "docs",
         \\{"\u005frecorded_context_audience":{"artifacts":["summary"],"allowed_source_ids":["t:1"]}}

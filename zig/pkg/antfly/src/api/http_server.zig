@@ -19951,7 +19951,7 @@ pub const ApiHttpServer = struct {
         };
         const table = (try self.queryTableDefinition(a, resolver, table_name, request)) orelse return;
         const selected = try scope.selectAlloc(a, table.indexes_json, query.*);
-        if (selected.roots.len == 0) return;
+        if (selected.roots.len == 0 and !selected.all_artifacts) return;
         if (selected.index_fences.len != 0) {
             // Reuse the owner-side incarnation check for direct index names
             // as well as aliases. A replacement needs a new audience check.
@@ -19970,7 +19970,8 @@ pub const ApiHttpServer = struct {
         var allowed: std.StringArrayHashMapUnmanaged(void) = .empty;
         var audience_request = try request.platformDeadline();
         audience_request.deadline_ns = @min(audience_request.deadline_ns orelse std.math.maxInt(u64), platform_time.monotonicNs() +| 5 * std.time.ns_per_s);
-        try self.collectRecordedContextAudience(a, audience_request, reads, owner, producers.owner_artifacts, &lineage, &allowed);
+        const owner_names = if (selected.all_artifacts) null else producers.owner_artifacts;
+        try self.collectRecordedContextAudience(a, audience_request, reads, owner, owner_names, &lineage, &allowed);
         for (producers.upstream) |upstream| {
             try self.collectRecordedContextAudience(a, audience_request, reads, upstream.table, upstream.artifacts, &lineage, &allowed);
         }
@@ -19995,7 +19996,8 @@ pub const ApiHttpServer = struct {
         if (lineage.sources.contains(owner.name)) try allowed.put(a, "", {});
         std.mem.sort([]const u8, allowed.keys(), {}, scope.lessThan);
         query.recorded_context_audience = .{
-            .artifacts = producers.owner_artifacts,
+            .all_artifacts = selected.all_artifacts,
+            .artifacts = owner_names orelse &.{},
             .allowed_source_ids = allowed.keys(),
         };
     }
@@ -20006,7 +20008,7 @@ pub const ApiHttpServer = struct {
         request: api_operation.RequestContext,
         reads: table_reads.TableReadSource,
         owner: @import("context_host.zig").TableInfo,
-        artifacts: []const []const u8,
+        artifacts: ?[]const []const u8,
         lineage: *ArtifactLineage,
         allowed: *std.StringArrayHashMapUnmanaged(void),
     ) !void {
@@ -20016,11 +20018,15 @@ pub const ApiHttpServer = struct {
         defer span.deinit(a);
         if (span.table_id != owner.table_id or span.group_ids.len == 0) return error.CatalogGenerationChanged;
         const max_names = @import("antfly_local_sources").storage_db_context_host_wire.max_artifact_publication_audience_names;
-        var batches = std.mem.window([]const u8, artifacts, max_names, max_names);
-        while (batches.next()) |batch| {
+        // One full membership scan covers every retained producer, even
+        // when the catalog has no current declarations. Named reads stay bounded.
+        var batches = std.mem.window([]const u8, artifacts orelse &.{}, max_names, max_names);
+        const op: []const u8 = if (artifacts == null) "all_artifact_publication_audiences" else "artifact_publication_audience";
+        while (true) {
+            const batch: []const []const u8 = if (artifacts == null) &.{} else batches.next() orelse break;
             const control = try std.json.Stringify.valueAlloc(a, .{
                 .mode = "context_read",
-                .context = .{ .op = "artifact_publication_audience", .key = "", .names = batch },
+                .context = .{ .op = op, .key = "", .names = batch },
             }, .{});
             defer a.free(control);
             for (span.group_ids) |group| {
@@ -20050,6 +20056,7 @@ pub const ApiHttpServer = struct {
                     try allowed.put(a, id, {});
                 }
             }
+            if (artifacts == null) break;
         }
     }
 
