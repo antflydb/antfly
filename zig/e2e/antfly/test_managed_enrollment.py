@@ -45,6 +45,7 @@ from conftest import (
     DEFAULT_ANTFLY_BIN,
     internal_service_headers,
     resolve_binary_path,
+    setting_authority_header,
 )
 from e2e_scheduler import e2e_resource
 from helpers import wait_until
@@ -557,7 +558,7 @@ class ManagedEnrollmentCluster(ThreeByThreeBackupCluster):
         self.restart_crashed_node(metadata=True, index=index)
         assert self.metadata_stable_leader_id(timeout_s=30) == origin
 
-    def catalog_read(self, call: dict) -> dict | None:
+    def catalog_read(self, call: dict, *, purpose: str = "admin") -> dict | None:
         leader = self.metadata_leader_id_once(request_timeout_s=2)
         if leader is None:
             return None
@@ -567,7 +568,9 @@ class ManagedEnrollmentCluster(ThreeByThreeBackupCluster):
                 self.metadata_admin_urls[leader - 1] + "/internal/v1/system-catalog",
                 data=body,
                 headers={
-                    **_setting_admin_headers(body),
+                    **internal_service_headers(),
+                    **setting_authority_header(body, purpose),
+                    "Content-Type": "application/json",
                     "X-Antfly-Raft-Mutation-Remaining-Ms": "3000",
                     "X-Antfly-Raft-Mutation-Forwards-Remaining": "0",
                     "X-Antfly-Raft-Mutation-Campaign-Allowed": "false",
@@ -4351,6 +4354,135 @@ def _audit_retained_rotation(cluster, replica, group, target, policy):
         (wrapper["role"], wrapper["wrapping_key_id"])
         for wrapper in capture_result["wrappers"]
     ] == [("manifest", "test"), ("projection", "test"), ("primary", "test")]
+
+
+def test_initial_child_pq_floor_survives_metadata_quorum_restart(
+    managed_enrollment_cluster,
+):
+    cluster = managed_enrollment_cluster
+    cluster._enroll_store_roots(prepare_pq=True)
+    rollout = "ANTFLY_REQUIRE_PQ_INITIAL_CHILD"
+    cluster.process_env[rollout] = "1"
+    cluster.cold_restart_metadata_voters()
+    admin = ("admin", AUTH_BOOTSTRAP_PASSWORD)
+    api = cluster.data_api_urls[0]
+
+    def create(name, columns, **constraints):
+        return requests.post(
+            f"{api}/tables/{name}",
+            auth=admin,
+            json={
+                "num_shards": 1,
+                "schema": {
+                    "storage_mode": "relational",
+                    "default_type": "row",
+                    "document_schemas": {
+                        "row": {
+                            "schema": {
+                                "type": "object",
+                                "properties": {
+                                    column: {"type": "integer"} for column in columns
+                                },
+                                "required": list(columns),
+                                "additionalProperties": False,
+                            }
+                        }
+                    },
+                    **constraints,
+                },
+            },
+            timeout=30,
+        )
+
+    def status(name):
+        try:
+            response = requests.get(
+                f"{api}/tables/{name}/constraints/status", auth=admin, timeout=5
+            )
+        except (requests.ConnectionError, requests.Timeout):
+            return None
+        if response.status_code in (404, 409, 503, 504):
+            return None
+        response.raise_for_status()
+        result = response.json()
+        return result if result["state"] == "enforced" and result["ranges"] else None
+
+    parent = "pq_parent"
+    child = "pq_child"
+    replacement = "pq_child_after_restart"
+    parent_response = create(
+        parent, ("id",), unique_constraints=[{"name": "parent_key", "columns": ["id"]}]
+    )
+    assert parent_response.status_code == 200, parent_response.text
+    assert wait_until(lambda: status(parent), timeout_s=45), cluster.debug_logs()
+
+    def begin_child(name):
+        response = create(
+            name,
+            ("id", "parent_id"),
+            foreign_keys=[
+                {
+                    "name": "parent_reference",
+                    "child_columns": ["parent_id"],
+                    "parent_table": parent,
+                    "parent_columns": ["id"],
+                }
+            ],
+        )
+        assert response.status_code == 202, response.text
+        accepted = response.json()
+        assert accepted["state"] == "pending", accepted
+        return int(accepted["table_id"])
+
+    checkpoints = [
+        root / f"data-{node_id}-replicas" / "root_signing_identity.v2.checkpoint"
+        for root, node_id in zip(
+            cluster.data_volumes, cluster.data_node_ids, strict=True
+        )
+    ]
+
+    def publish_with_recovered_signers(name):
+        with ExitStack() as held_keys:
+            for key in checkpoints:
+                held = key.with_suffix(".held")
+                key.rename(held)
+                held_keys.callback(held.rename, key)
+
+            table_id = begin_child(name)
+
+            def child_work():
+                work = cluster.catalog_read(
+                    {"fk_initial_create_work": 0}, purpose="read"
+                )
+                if (
+                    work
+                    and work["child_table_id"] == table_id
+                    and "child" in work["target"]
+                ):
+                    return work
+                return None
+
+            pending = wait_until(child_work, timeout_s=75)
+            assert pending is not None, cluster.debug_logs()
+            assert pending["target"]["child"]["action"] == "provision", pending
+            assert pending.get("request_mldsa87") is True, pending
+            assert status(name) is None
+            assert all(not key.exists() for key in checkpoints)
+
+        assert wait_until(lambda: status(name), timeout_s=90), cluster.debug_logs()
+
+    publish_with_recovered_signers(child)
+    cluster.process_env.pop(rollout)
+    cluster.cold_restart_metadata_voters()
+    assert wait_until(lambda: status(child), timeout_s=45), cluster.debug_logs()
+    publish_with_recovered_signers(replacement)
+    orphan = requests.post(
+        f"{api}/tables/{replacement}/batch",
+        auth=admin,
+        json={"inserts": {"orphan": {"id": 1, "parent_id": 99}}},
+        timeout=15,
+    )
+    assert orphan.status_code == 409, orphan.text
 
 
 def test_live_replica_rotation_waits_for_quorum(managed_enrollment_cluster):

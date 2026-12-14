@@ -232,6 +232,7 @@ pub const MetadataServer = struct {
         const setting_authority = cfg.api_server_cfg.effectiveSettingAuthority();
         service_cfg.setting_authority_secret = if (setting_authority) |authority| authority.secret else null;
         service_cfg.setting_authority_issuer = if (setting_authority) |authority| authority.issuer else null;
+        service_cfg.require_initial_child_mldsa87 = cfg.api_server_cfg.require_initial_child_mldsa87;
         service_cfg.destination_authorizer = .{
             .manager = cfg.api_server_cfg.user_manager,
             .auth_enabled = cfg.api_server_cfg.auth_enabled,

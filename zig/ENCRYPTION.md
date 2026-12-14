@@ -1840,11 +1840,12 @@ can migrate with PR #2007.
 Upgrade metadata members and hosted relational data owners and enroll the
 physical roots' ML-DSA-87 verifiers before setting
 `ANTFLY_REQUIRE_PQ_INITIAL_CHILD=1` on the metadata voters. The publication
-coordinator requests the countersignature on provision and release. Metadata
-verifies it against the enrolled key of the current replica root and records
-the group minimum with the first accepted hybrid receipt. After that commit,
+work returned by Raft metadata requires the countersignature on provision
+and release, including work fetched by data coordinators. Metadata verifies
+it against the enrolled key of the current replica root and records the
+group minimum with the first accepted hybrid receipt. After that commit,
 work discovery requests the signature even if the environment setting is
-removed. Qualify the activation and replacement-root recovery in a hosted
+removed. Qualify activation and replacement-root recovery on the deployed
 cluster before enabling the flag.
 
 The native owner regression exercises empty-target restore with a real
@@ -5803,7 +5804,8 @@ rows/s with the legacy WAL and 55,834 rows/s with protection. Median time in
 WAL append increased from 41.2 ms to 83.8 ms per trial. This comparison
 measures one local writer on the native filesystem.
 
-From `zig/`, build with `zig build lsm-write-bench -Doptimize=ReleaseFast`.
+From `zig/`, build with
+`zig build lsm-write-bench -Doptimize=ReleaseFast -Dstrip=true`.
 Run the following command with and without `--wal-protected` and compare
 the `overwrite_hotset` result. The `native_direct` mode uses the production
 filesystem append and sync operations.
@@ -6275,7 +6277,7 @@ with the following command.
 [Benchmark](pkg/antfly/src/storage_contention_benchmark.zig)
 
 ```sh
-zig build lite-native-test -Doptimize=ReleaseFast \
+zig build lite-native-test -Doptimize=ReleaseFast -Dstrip=true \
   '-Dtest-filter=storage contention benchmark protected sorted runs'
 ```
 
@@ -6355,6 +6357,11 @@ ranges overlapped, at 14,135–28,516 rows/s with the earlier build and
 12,700–27,172 rows/s with the new build.
 
 ## Delivery and acceptance
+
+Measure production performance with the packaged ReleaseFast build and
+`-Dstrip=true`. Use Debug builds or focused tests for authorization,
+recovery, and failover. Repeat a correctness test on ReleaseFast when it
+exercises optimization-sensitive behavior or release packaging.
 
 Antfly owns the durable formats, authenticated reads and writes, grant
 enforcement, peer protocol minimums, and the resumable migration and recovery

@@ -5934,8 +5934,15 @@ test "initial child ML-DSA policy survives Raft snapshots and refuses rollback" 
     {
         var txn = try source.store.beginWriteTxn();
         errdefer txn.abort();
+        var journal = @import("command_journal.zig").Journal.init(alloc, &txn);
+        defer journal.deinit();
+        try journal.attach();
         var buf: [96]u8 = undefined;
-        try txn.put(try attest.pqRequiredKey(&buf, group), attest.pq_required_marker);
+        const key = try attest.pqRequiredKey(&buf, group);
+        try std.testing.expectError(error.MetadataCommandMutationScope, journal.capture.touch("metadata:800000000000000g:initial-child-mldsa87"));
+        try txn.put(key, attest.pq_required_marker);
+        try std.testing.expect(journal.originals.contains(key));
+        try journal.accept();
         try txn.commit();
     }
     const current = try source.snapshotBuilder().buildSnapshot(a, group);

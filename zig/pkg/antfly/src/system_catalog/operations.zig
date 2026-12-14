@@ -2672,6 +2672,12 @@ pub fn prepareFkInitialCreate(svc: anytype, a: std.mem.Allocator, context: opera
 pub fn mutateFkInitialCreate(svc: anytype, alloc: std.mem.Allocator, context: operation.RequestContext, command: fk_publication.InitialCommand) ![]u8 {
     if (!context.fk_generation_publication_authority) return error.Forbidden;
     try command.validateShape();
+    if (initialChildRequiresPq(svc)) {
+        if (command.child_receipt) |receipt| {
+            if (receipt.action != .cancel and receipt.root_attestation != null and !command.hasHybridChildProof())
+                return error.InitialChildRootReceiptChanged;
+        }
+    }
     try context.ensureActive();
     const naming = if (command.plan) |plan| plan.constraint_name_admission != null else false;
     const ordinary_minimum = if (command.catalog_coverage == .checks_v1) protocol.initial_fk_checks_catalog_version else if (naming) @max(protocol.fk_initial_create_version, protocol.constraint_occupancy_version) else protocol.fk_initial_create_version;
@@ -2709,6 +2715,37 @@ pub fn mutateFkInitialCreate(svc: anytype, alloc: std.mem.Allocator, context: op
     if (!std.mem.eql(u8, &parsed.value.plan.id, &command.plan_id) or parsed.value.revision != command.expected_revision + 1)
         return error.MetadataMutationOutcomeUnknown;
     return observed;
+}
+
+fn initialChildRequiresPq(svc: anytype) bool {
+    return if (@hasField(@TypeOf(svc.*), "require_initial_child_mldsa87")) svc.require_initial_child_mldsa87 else false;
+}
+
+fn projectInitialChildWork(svc: anytype, alloc: std.mem.Allocator, context: operation.RequestContext, after: u64) ![]u8 {
+    try @import("replicated_reads.zig").authorize(context, .{ .fk_initial_create_work = after });
+    try svc.ensureLinearizableReadWithContext(context);
+    const store = svc.projectedStore() orelse return error.MissingMetadataStore;
+    const encoded = try store.fkInitialCreateWorkJson(alloc, svc.metadata_group_id, after);
+    errdefer alloc.free(encoded);
+    if (!initialChildRequiresPq(svc)) return encoded;
+    const parsed = try std.json.parseFromSlice(?fk_publication.InitialWork, alloc, encoded, .{});
+    defer parsed.deinit();
+    var work = parsed.value orelse return encoded;
+    if (work.target != .child or work.target.child.action == .cancel or work.request_mldsa87) return encoded;
+    const status_json = try store.fkInitialCreateStatusJson(alloc, svc.metadata_group_id, work.child_table_id);
+    defer alloc.free(status_json);
+    const Status = struct {
+        revision: u64,
+        plan: struct { retirement_scope: fk_publication.InitialRetirementScope },
+    };
+    const status = try std.json.parseFromSlice(Status, alloc, status_json, .{ .ignore_unknown_fields = true });
+    defer status.deinit();
+    if (status.value.revision != work.revision) return error.GenerationPublicationChanged;
+    if (status.value.plan.retirement_scope != .hosted_store) return encoded;
+    work.request_mldsa87 = true;
+    const required = try std.json.Stringify.valueAlloc(alloc, work, .{});
+    alloc.free(encoded);
+    return required;
 }
 
 pub fn requirePolicyCapacity(store: anytype, group: u64, command: @import("antfly_local_sources").system_catalog_policies.Command) !void {
@@ -3340,6 +3377,7 @@ pub fn call(svc: anytype, alloc: std.mem.Allocator, context: operation.RequestCo
         },
         .fk_initial_create_begin => |plan| mutateFkInitialCreate(svc, alloc, context, .{ .catalog_coverage = plan.catalog_coverage, .plan_id = plan.id, .child_table_id = plan.child.table_id, .expected_revision = 0, .action = .begin, .plan = plan }),
         .fk_initial_create_mutate => |command| mutateFkInitialCreate(svc, alloc, context, command),
+        .fk_initial_create_work => |after| projectInitialChildWork(svc, alloc, context, after),
         // A shared internal catalog read capability cannot attest to the
         // requested physical store. Leave the durable projection available to
         // a future store-bound transport, but never serve it through this
@@ -3620,7 +3658,7 @@ pub fn call(svc: anytype, alloc: std.mem.Allocator, context: operation.RequestCo
         .reserve_quepaxa_successor, .quepaxa_replacement_candidate, .quepaxa_successor_plan, .record_quepaxa_successor_readiness, .quepaxa_successor_ready_cut, .activate_quepaxa_successor => error.UnsupportedOperation,
         .fk_initial_retirement_signed_page => |request| storeRootPage(svc, alloc, context, request),
         .setting_mutate => |request| mutateSetting(svc, alloc, context, request),
-        .store_report_basis, .write_validation_revision, .write_validation, .query_definition, .table_record_read, .resolve, .resolve_many, .sql_trigger_snapshot, .sql_index_annotations, .policy_publication_status, .quepaxa_replica_admission, .table_status, .list_tables, .fk_initial_child_decision, .fk_initial_create_status, .fk_generation_table_locked, .fk_initial_create_work, .fk_initial_parent_decision, .read => blk: {
+        .store_report_basis, .write_validation_revision, .write_validation, .query_definition, .table_record_read, .resolve, .resolve_many, .sql_trigger_snapshot, .sql_index_annotations, .policy_publication_status, .quepaxa_replica_admission, .table_status, .list_tables, .fk_initial_child_decision, .fk_initial_create_status, .fk_generation_table_locked, .fk_initial_parent_decision, .read => blk: {
             const reads = @import("replicated_reads.zig");
             try reads.authorize(context, input);
             try svc.ensureLinearizableReadWithContext(context);
