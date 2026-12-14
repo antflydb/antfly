@@ -1459,6 +1459,13 @@ antfly backup verify-manifest --manifest manifest.json \
   --slhdsa-signature manifest.slhdsa --out manifest.sigset
 ```
 
+The offline CLI test rotated both signers from policy generation 42 to
+43 for one unchanged manifest. Each installed signature set verified
+under its own policy after rotation. Mixing signatures across generations
+failed before installation and left the historical set intact. Substituting
+the repository ID, generation, or either trusted public key also failed.
+This verifies historical manifest authentication only.
+
 Run a recovery drill from a fresh destination using the packaged recovery
 reader and independently provisioned trust roots. Restore a valid backup,
 then repeat with each signature removed, each key substituted, and a

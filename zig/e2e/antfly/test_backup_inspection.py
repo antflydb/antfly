@@ -430,17 +430,21 @@ def test_offline_repository_manifest_signatures(tmp_path):
             env={**os.environ, "ANTFLY_URL": "://invalid-server-url"},
         )
 
-    policy = {"version": 1, "repository_id": "a4" * 32, "generation": 42}
     schemes = (
         ("mldsa", "ML-DSA-87", 2592),
         ("slhdsa", "SLH-DSA-SHA2-256s", 64),
     )
-    for name, algorithm, public_bytes in schemes:
-        key = tmp_path / f"{name}.pem"
-        crypto("genpkey", "-algorithm", algorithm, "-out", key)
-        der = crypto("pkey", "-in", key, "-pubout", "-outform", "DER")
-        policy[f"{name}_public_key"] = der[-public_bytes:].hex()
 
+    def generate_policy(directory, generation):
+        policy = {"version": 1, "repository_id": "a4" * 32, "generation": generation}
+        for name, algorithm, public_bytes in schemes:
+            key = directory / f"{name}.pem"
+            crypto("genpkey", "-algorithm", algorithm, "-out", key)
+            der = crypto("pkey", "-in", key, "-pubout", "-outform", "DER")
+            policy[f"{name}_public_key"] = der[-public_bytes:].hex()
+        return policy
+
+    policy = generate_policy(tmp_path, 42)
     object_digest = hashlib.sha256(b"inventory test").hexdigest()
     manifest = tmp_path / "manifest.json"
     manifest.write_text(
@@ -498,33 +502,47 @@ def test_offline_repository_manifest_signatures(tmp_path):
     manifest_digest = hashlib.sha256(manifest.read_bytes()).hexdigest()
     trusted_policy = tmp_path / "trusted-policy.json"
     trusted_policy.write_text(json.dumps(policy))
-    common = (
-        "--manifest",
-        manifest,
-        "--policy",
-        trusted_policy,
-        "--manifest-sha256",
-        manifest_digest,
-    )
-    statement = tmp_path / "statement"
-    cli("manifest-statement", *common, "--out", statement)
-    for name, _, _ in schemes:
-        crypto(
-            "pkeyutl",
-            "-sign",
-            "-rawin",
-            "-inkey",
-            tmp_path / f"{name}.pem",
-            "-in",
-            statement,
-            "-out",
-            tmp_path / f"{name}.sig",
-            "-pkeyopt",
-            "context-string:antfly-backup-manifest-v1",
-        )
-        (tmp_path / f"{name}.pem").unlink()
 
-    verify = ("verify-manifest", *common, "--openssl-library", openssl_library)
+    def arguments(policy_path, digest=manifest_digest):
+        return (
+            "--manifest",
+            manifest,
+            "--policy",
+            policy_path,
+            "--manifest-sha256",
+            digest,
+        )
+
+    def verify_command(policy_path, digest=manifest_digest):
+        return (
+            "verify-manifest",
+            *arguments(policy_path, digest),
+            "--openssl-library",
+            openssl_library,
+        )
+
+    def sign(directory, policy_path):
+        statement = directory / "statement"
+        cli("manifest-statement", *arguments(policy_path), "--out", statement)
+        for name, _, _ in schemes:
+            key = directory / f"{name}.pem"
+            crypto(
+                "pkeyutl",
+                "-sign",
+                "-rawin",
+                "-inkey",
+                key,
+                "-in",
+                statement,
+                "-out",
+                directory / f"{name}.sig",
+                "-pkeyopt",
+                "context-string:antfly-backup-manifest-v1",
+            )
+            key.unlink()
+
+    sign(tmp_path, trusted_policy)
+    verify = verify_command(trusted_policy)
     signature_set = tmp_path / "manifest.sigset"
     mldsa_signature = tmp_path / "mldsa.sig"
     slhdsa_signature = tmp_path / "slhdsa.sig"
@@ -592,8 +610,71 @@ def test_offline_repository_manifest_signatures(tmp_path):
     assert installed.read_bytes() == raw
     assert cli(*install).stdout == result.stdout
 
-    trusted_policy.write_text(json.dumps({**policy, "generation": 43}))
-    assert cli(*verify, "--signature-set", signature_set, check=False).returncode
-    trusted_policy.write_text(json.dumps(policy))
+    # Rotate both signers for the same sealed manifest. Historical verification
+    # must succeed offline under the original trust roots after rotation.
+    rotated = tmp_path / "rotated"
+    rotated.mkdir()
+    successor = generate_policy(rotated, 43)
+    successor_path = rotated / "policy.json"
+    successor_path.write_text(json.dumps(successor))
+    sign(rotated, successor_path)
+    verify_next = verify_command(successor_path)
+    installed_next = installed.parent.parent / "2b" / manifest_digest
+    install_next = (*verify_next, "--install-repository", repository)
+    for ml, slh in ((tmp_path, rotated), (rotated, tmp_path)):
+        rejected = cli(
+            *install_next,
+            "--mldsa-signature",
+            ml / "mldsa.sig",
+            "--slhdsa-signature",
+            slh / "slhdsa.sig",
+            check=False,
+        )
+        assert rejected.returncode and not rejected.stdout
+        assert not installed_next.exists()
+        assert installed.read_bytes() == raw
+
+    next_result = cli(
+        *install_next,
+        "--mldsa-signature",
+        rotated / "mldsa.sig",
+        "--slhdsa-signature",
+        rotated / "slhdsa.sig",
+    )
+    assert json.loads(next_result.stdout) == {
+        **json.loads(result.stdout),
+        "policy_generation": 43,
+    }
+    assert installed_next.read_bytes() != raw
+    for command, wrong_set in ((verify, installed_next), (verify_next, installed)):
+        assert cli(*command, "--signature-set", wrong_set, check=False).returncode
+
+    # Isolate each trust input independently of key rotation.
+    substituted = tmp_path / "substituted-policy.json"
+    for field, value in (
+        ("generation", 43),
+        ("repository_id", "b5" * 32),
+        ("mldsa_public_key", successor["mldsa_public_key"]),
+        ("slhdsa_public_key", successor["slhdsa_public_key"]),
+    ):
+        substituted.write_text(json.dumps({**policy, field: value}))
+        rejected = cli(
+            *verify_command(substituted), "--signature-set", installed, check=False
+        )
+        assert rejected.returncode and not rejected.stdout, field
+
+    assert (
+        cli(*verify_next, "--signature-set", installed_next).stdout
+        == next_result.stdout
+    )
+    assert cli(*verify, "--signature-set", installed).stdout == result.stdout
+    assert installed.read_bytes() == raw
     manifest.write_bytes(manifest.read_bytes().replace(b"patients", b"subjects"))
     assert cli(*verify, "--signature-set", signature_set, check=False).returncode
+    changed_digest = hashlib.sha256(manifest.read_bytes()).hexdigest()
+    assert cli(
+        *verify_command(trusted_policy, changed_digest),
+        "--signature-set",
+        installed,
+        check=False,
+    ).returncode
