@@ -122484,7 +122484,7 @@ test "passage replacement times final acknowledgement through autonomous dense c
                 try file.sync(std.testing.io);
                 const map = try std.posix.mmap(null, size, .{ .READ = true }, .{ .TYPE = .PRIVATE }, file.handle, 0);
                 defer std.posix.munmap(map);
-                pages += try bench_io.evictMappedFile(alloc, file, map);
+                pages += try bench_io.evictSyncedFixture(alloc, file, map);
             }
             try std.testing.expect(pages > 0);
             return pages;
