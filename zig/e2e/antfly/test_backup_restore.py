@@ -5065,6 +5065,58 @@ def test_quepaxa_encrypted_replica_survives_cold_restart(
             assert original_store_ids.isdisjoint(replacement_store_ids)
             if replace_live:
                 inventory = tmp_path / "directory-retention.json"
+                # Rotate only the outer wrapping key. Re-open and inspect
+                # the candidate before replacing the disposable archive.
+                replacement = write_keyring("inspection-next.json", "inspection-next")
+                candidate = exported.with_suffix(".rewrapped.afe")
+                subprocess.run(
+                    [
+                        binary,
+                        "backup",
+                        "rewrap",
+                        "--input",
+                        exported,
+                        "--out",
+                        candidate,
+                        "--keyring",
+                        transport_key,
+                        "--new-keyring",
+                        replacement,
+                    ],
+                    cwd=cluster.root,
+                    capture_output=True,
+                    check=True,
+                    timeout=30,
+                )
+                successor = json.loads(
+                    subprocess.check_output(
+                        [
+                            binary,
+                            "backup",
+                            "inspect",
+                            "--input",
+                            candidate,
+                            "--keyring",
+                            replacement,
+                            "--native-primary-owners",
+                            owners,
+                            "--native-primary-keyring",
+                            primary_ring,
+                            "--staging-dir",
+                            cluster.root,
+                        ],
+                        cwd=cluster.root,
+                        timeout=30,
+                    )
+                )
+                assert successor["completeness"]["scan_complete"], successor
+                assert successor["source"]["native_primary_protection"] == [primary]
+                outer = successor["source"]["archive_protection"]
+                assert outer["wrapping_key_id"] == "inspection-next"
+                assert outer["stream_id"] == wrapping["stream_id"]
+                assert outer["ciphertext_sha256"] != ciphertext_sha256
+                candidate.replace(exported)
+                ciphertext_sha256 = outer["ciphertext_sha256"]
                 # The exported archive and the retained directory contain
                 # the same historical envelope. Count both retained copies.
                 retirement_copies.insert(
@@ -5085,7 +5137,7 @@ def test_quepaxa_encrypted_replica_survives_cold_restart(
                 profiles.write_text(
                     json.dumps(
                         {
-                            "transport": {"keyring": str(transport_key)},
+                            "transport": {"keyring": str(replacement)},
                             "historical": {"keyring": str(primary_ring)},
                             "successor": {"keyring": str(next_primary_ring)},
                         }
@@ -5100,6 +5152,8 @@ def test_quepaxa_encrypted_replica_survives_cold_restart(
                     binary,
                     "--retiring-key",
                     "table-original",
+                    "--retiring-key",
+                    "inspection",
                     "--keyring-profiles",
                     profiles,
                     "--staging-dir",
@@ -5233,7 +5287,7 @@ def _check_voter_retirement(
         inventory=inventory.name,
         inventory_sha256=digest,
         report=audit.name,
-        retiring_keys=["table-original"],
+        retiring_keys=["table-original", "inspection"],
         retiring_archive_ciphers=[],
     )
     plan = directory / "retirement-plan.json"
@@ -5244,7 +5298,7 @@ def _check_voter_retirement(
                 not_before=report["started_at"],
                 valid_until=(datetime.now(UTC) + timedelta(minutes=5)).strftime(utc),
                 scopes=[scope],
-                fleet_retiring_keys=["table-original"],
+                fleet_retiring_keys=["table-original", "inspection"],
                 voter_recovery=dict(
                     roster=roster,
                     path=recovery.name,
@@ -5267,7 +5321,11 @@ def _check_voter_retirement(
     fleet = json.loads(result.stdout)["fleet"]
     assert fleet["voter_recovery"]["status"] == "verified", fleet
     assert fleet["voter_recovery"]["store_count"] == 6
-    assert [item["ref"] for item in fleet["keys"][0]["dependencies"]] == [
+    decisions = {item["key"]: item for item in fleet["keys"]}
+    assert decisions["inspection"]["status"] == "verified_clear", fleet
+    assert decisions["inspection"]["dependencies"] == []
+    assert decisions["table-original"]["status"] == "retirement_dependency", fleet
+    assert [item["ref"] for item in decisions["table-original"]["dependencies"]] == [
         "retained-primary",
         "retained-native:1",
     ]

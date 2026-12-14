@@ -7339,7 +7339,12 @@ same inventory. Both retained copies blocked retirement of the original
 table key after all six live envelopes moved to the replacement. The
 verifier checks the owner and key for each identical primary envelope
 across standalone copies and archives, even when the outer wrapping
-keys differ.
+keys differ. Both drills then exercised independent retirement decisions.
+Rewrapping the archive preserved its stream ID and inner primary
+evidence. After replacing the test copy and cold-opening all three
+voters, version 4 reconciliation cleared the old transport key in that
+inventory and still blocked the table key. A clear result applies only
+to the inventoried copies and cannot cover unreported cloud versions.
 The verifier preserves known dependencies when another scope is unverified and
 requires the source-vault audit for restore-access views. Local reconciliation
 recomputes key and cipher dependencies from the reported components.
