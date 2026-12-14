@@ -764,6 +764,25 @@ fn rsaPublicParts(body: []const u8) ![]const u8 {
     return modulus;
 }
 
+// A DSA public packet can identify a signing primary or signing subkey
+// in an externally trusted certificate. Validate its four MPI boundaries
+// without ever selecting it for encryption or attempting DSA verification.
+fn signingOnlyDsa(body: []const u8) !bool {
+    var rest = body;
+    const prefix = try consume(&rest, 6);
+    if (prefix[5] != 17) return false;
+    if (prefix[0] != 4) return error.UnsupportedPgpProfile;
+    for (0..4) |i| {
+        const bits: usize = std.mem.readInt(u16, (try consume(&rest, 2))[0..2], .big);
+        if ((i == 0 and bits != 3072) or (i == 1 and bits != 256)) return error.UnsupportedPgpProfile;
+        if (bits == 0 or bits > 3072) return error.InvalidPgpMessage;
+        const mpi = try consume(&rest, (bits + 7) / 8);
+        if (mpi.len * 8 - @clz(mpi[0]) != bits) return error.InvalidPgpMessage;
+    }
+    if (rest.len != 0) return error.InvalidPgpMessage;
+    return true;
+}
+
 fn publicRecipient(key: []const u8, work: *Context) !Recipient {
     var input = key;
     var primary = false;
@@ -779,10 +798,11 @@ fn publicRecipient(key: []const u8, work: *Context) !Recipient {
         switch (tag) {
             6 => {
                 if (primary) return error.InvalidPgpMessage;
-                _ = try rsaPublicParts(body);
+                if (!try signingOnlyDsa(body)) _ = try rsaPublicParts(body);
                 primary = true;
             },
             14 => {
+                if (try signingOnlyDsa(body)) continue;
                 const modulus = try rsaPublicParts(body);
                 if (body[5] == 3) continue;
                 if (result != null) return error.InvalidPgpMessage;
@@ -1531,6 +1551,20 @@ test "pgcrypto public sessions require one canonical encryption subkey and bound
     var expected: [16]u8 = undefined;
     var actual: [16]u8 = undefined;
     try std.testing.expectEqualStrings(try keyId(&cert, &expected, &work), try keyId(encrypted, &actual, &work));
+    const dsa = [_]u8{ 4, 0, 0, 0, 1, 17, 12, 0 } ++ @as([384]u8, @splat(255)) ++
+        [_]u8{ 1, 0 } ++ @as([32]u8, @splat(255)) ++ [_]u8{ 0, 2, 2, 0, 3, 4 };
+    const signing = [_]u8{ 0x99, 1, 176 } ++ dsa;
+    const signing_subkey = [_]u8{ 0xb9, 1, 176 } ++ dsa;
+    const rsa = try publicRecipient(&cert, &work);
+    try std.testing.expectEqual(rsa.id, (try publicRecipient(&(signing ++ subkey), &work)).id);
+    try std.testing.expectEqual(rsa.id, (try publicRecipient(&(cert ++ signing_subkey), &work)).id);
+    try std.testing.expectError(error.InvalidPgpMessage, publicRecipient(&(signing ++ signing_subkey), &work));
+    var malformed = signing;
+    malformed[signing.len - 1] = 1; // noncanonical MPI
+    try std.testing.expectError(error.InvalidPgpMessage, publicRecipient(&(malformed ++ subkey), &work));
+    malformed[signing.len - 2] = 16; // truncated MPI
+    try std.testing.expectError(error.InvalidPgpMessage, publicRecipient(&(malformed ++ subkey), &work));
+    try std.testing.expectError(error.InvalidPgpMessage, signingOnlyDsa(&(dsa ++ [_]u8{0})));
     try std.testing.expectError(error.InvalidPgpMessage, publicRecipient(&primary, &work));
     try std.testing.expectError(error.InvalidPgpMessage, publicRecipient(&subkey, &work));
     try std.testing.expectError(error.InvalidPgpMessage, publicRecipient(&(cert ++ subkey), &work));

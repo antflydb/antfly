@@ -869,14 +869,14 @@ def test_pgcrypto_symmetric_values_through_pgwire(monkeypatch):
         server.stop(test_failed=not success)
 
 
-def _recipient_keys(width):
+def _recipient_keys(primary, width):
     with tempfile.TemporaryDirectory(prefix="afpg-") as home:
         command = ["gpg", "--homedir", home, "--no-options", "--batch", "--rfc4880"]
         try:
             subprocess.run(
                 [*command, "--generate-key"],
                 input=f"""%no-protection
-Key-Type: RSA
+Key-Type: {primary}
 Key-Usage: sign
 Key-Length: {width}
 Subkey-Type: RSA
@@ -906,8 +906,8 @@ Expire-Date: 0
 
 @pytest.mark.postgres_integration
 @pytest.mark.e2e_resource("antfly_process")
-@pytest.mark.parametrize("width", [3072, 4096])
-def test_pgcrypto_public_recipient_through_pgwire(monkeypatch, width):
+@pytest.mark.parametrize("primary,width", [("RSA", 3072), ("RSA", 4096), ("DSA", 3072)])
+def test_pgcrypto_public_recipient_through_pgwire(monkeypatch, primary, width):
     """Use a disposable GnuPG certificate. Only PostgreSQL sees the private key."""
     psycopg = pytest.importorskip("psycopg")
     if not shutil.which("gpg") or not shutil.which("gpgconf"):
@@ -917,7 +917,7 @@ def test_pgcrypto_public_recipient_through_pgwire(monkeypatch, width):
     binary = harness.resolve_binary_path(
         os.environ.get("ANTFLY_BIN", str(harness.DEFAULT_ANTFLY_BIN))
     )
-    public, private = _recipient_keys(width)
+    public, private = _recipient_keys(primary, width)
     server = harness.StandaloneAntflyServer(binary, "127.0.0.1", 0, pgwire=True)
     success = False
     try:
