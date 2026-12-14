@@ -380,6 +380,21 @@ def db_wave(path, plan, width, *, warm=False, precision=None):
     ):
         raise ValueError(f"{path}: invalid request or wave clock")
     offsets = [row.get("arrival_offset_ns", 0) for row in expected]
+    admission = None
+    if records("passage_wave_admission") or any("queue_ns" in r for r in rows):
+        gate_row = only("passage_wave_admission")
+        limit = int(gate_row["inflight"])
+        queues = [int(r.get("queue_ns", -1)) for r in rows]
+        if (
+            not 1 <= limit <= width
+            or min(queues) < 0
+            or max(queues) != int(gate_row["max_queue_ns"])
+            or any(
+                int(r["db_ns"]) + q > end for r, q, end in zip(rows, queues, elapsed)
+            )
+        ):
+            raise ValueError(f"{path}: invalid admission receipt")
+        admission = dict(inflight=limit, max_queue_ns=max(queues))
     arrivals = records("passage_arrival")
     max_lateness = None
     if arrivals or any("arrival_offset_ns" in row for row in expected):
@@ -391,7 +406,7 @@ def db_wave(path, plan, width, *, warm=False, precision=None):
             if (
                 type(offset) is not int
                 or not 0 <= offset == int(event["planned_ns"]) <= actual
-                or actual + int(row["db_ns"]) > end
+                or actual + int(row.get("queue_ns", 0)) + int(row["db_ns"]) > end
                 or event["ordinal"] != row["ordinal"]
             ):
                 raise ValueError(f"{path}: invalid arrival receipt")
@@ -428,6 +443,7 @@ def db_wave(path, plan, width, *, warm=False, precision=None):
             dict(
                 ordinal=int(row["ordinal"]),
                 service_ns=int(row["db_ns"]),
+                **(dict(queue_ns=int(row["queue_ns"])) if admission else {}),
                 profile=profile,
             )
         )
@@ -453,6 +469,7 @@ def db_wave(path, plan, width, *, warm=False, precision=None):
                 else {}
             ),
             caller_timings=caller_timings,
+            **(dict(admission=admission) if admission else {}),
             arrival_offsets_s=[offset / 1e9 for offset in offsets],
             completion_spread_s=(max(elapsed) - min(elapsed)) / 1e9,
             profiled_ordinals=profiled_ids,
@@ -531,8 +548,15 @@ def compare(
                 raise ValueError("cold waves used different profile mixes")
             if metrics.get("arrival_offsets_s") != schedule:
                 raise ValueError("cold waves used different arrival schedules")
+            limit = metrics.get("admission", {}).get("inflight")
+            if waves and waves[0].get("admission", {}).get("inflight") != limit:
+                raise ValueError("different admission limits within a trial arm")
             if check_warm:
                 warm_ids, _, repeat = sample(path, warm=True)
+                if repeat.get("admission", {}).get("inflight") != limit:
+                    raise ValueError(
+                        "cold and warm waves used different admission limits"
+                    )
                 if repeat.get("profiled_ordinals") != profile_mix:
                     raise ValueError("cold and warm waves used different profile mixes")
                 if warm_ids != ids:

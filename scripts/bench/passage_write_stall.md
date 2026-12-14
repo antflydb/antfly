@@ -6241,3 +6241,29 @@ as performance measurements. Across successive splits, changing
 child codes also changes the input to later reconstructions. These
 checks implicate approximate partitioning on this synthetic fixture,
 without isolating a single split or proving a general recall effect.
+
+### Admission limits on the four-bit cold wave
+
+On the matched 4-vCPU, 8-GiB VM use the same frozen eight arrivals
+and set `ANTFLY_BENCH_PASSAGE_INFLIGHT` to 8, 2, 1, 4, 4, 1, 2, 8
+in that order, with recovery paused. Use the same standalone
+filtered-passage binary throughout (SHA-256
+`9ea37fa2bb7a80638fde21313d80527b25058bc5ef7f3183b1422f4377718202`).
+Each process rebuilds the 290,936-row index before eviction and
+timing. The 300 read IOPS setting is a ceiling. The observed rate
+varied across the wave. Use `db_wave(..., precision=4)` on each
+cold and warm receipt and require the same ordered digests across
+all arms. Every one of the 64 cold and 64 warm responses matched.
+
+| Limit | Slowest from scheduled arrival (s) | Wave (s) | Max queue (s) | Device reads | MB read | Sustained warm p95 (ms) |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 8 | 13.44–14.38 | 13.89–14.38 | <0.001 | 3,171–3,187 | 168.38–168.80 | 34.10–41.18 |
+| 4 | 11.57–12.02 | 13.82–14.30 | 6.47–6.91 | 3,185–3,191 | 168.25–169.03 | 33.79–33.81 |
+| 2 | 10.32–10.65 | 13.83–14.11 | 8.06–8.35 | 3,149–3,176 | 168.95–169.53 | 33.55–33.74 |
+| 1 | 10.49–10.55 | 14.50–14.56 | 8.95–9.13 | 3,142–3,149 | 173.42 | 37.66–37.98 |
+
+Peak process RSS across trials was 2.76–4.01 GiB including preparation.
+Queue and service maxima may come from different requests. Limiting
+admission to two improved the slowest caller in both trials, but the
+wave and physical read ranges overlap the control. No arm reached
+12 seconds. Keep this as a diagnostic, without a production cap.
