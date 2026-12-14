@@ -887,6 +887,15 @@ pub const RotationState = struct {
         cancel_recovered: RotationCancellation,
     } = .none,
 
+    fn requireHybridProofs(self: *const RotationState) !void {
+        if (self.cutover) |proof| if (proof.hybrid == null) return error.Forbidden;
+        switch (self.completion) {
+            .none => {},
+            .selected => |proof| if (proof.hybrid == null) return error.Forbidden,
+            .cancel_recovered => |proof| if (proof.hybrid == null) return error.Forbidden,
+        }
+    }
+
     pub fn selectionDigest(self: RotationState, a: std.mem.Allocator) ![32]u8 {
         if (self.completion != .selected) return error.StoreRootEnrollmentChanged;
         const encoded = try std.json.Stringify.valueAlloc(a, self, .{});
@@ -1068,11 +1077,7 @@ pub const Entry = struct {
                     (rotation.request.cut_term != previous.request.cut_term or
                         !std.crypto.timing_safe.eql([32]u8, rotation.request.manifest_sha256, previous.request.manifest_sha256))))
                 return error.StoreRootEnrollmentChanged;
-            if (previous.completion.selected.hybrid != null) {
-                if (rotation.cutover) |proof| if (proof.hybrid == null) return error.Forbidden;
-                if (rotation.completion == .selected and rotation.completion.selected.hybrid == null) return error.Forbidden;
-                if (rotation.completion == .cancel_recovered and rotation.completion.cancel_recovered.hybrid == null) return error.Forbidden;
-            }
+            if (previous.completion.selected.hybrid != null) try rotation.requireHybridProofs();
             break :digest try previous.selectionDigest(a);
         } else digest: {
             if (rotation.request.previous_selected_sequence != null) return error.StoreRootEnrollmentChanged;
@@ -1086,6 +1091,9 @@ pub const Entry = struct {
     fn verifyRotationState(self: Entry, a: std.mem.Allocator, rotation: RotationState, public: ?*const signing.PqPublicKey) !void {
         try rotation.request.validate(self.plan);
         const installed = self.installed orelse return error.StoreRootEnrollmentChanged;
+        // A hybrid installation proves enrollment preceded both retained rotations.
+        // A classical installation may predate enrollment, even on a PQ-enabled restore.
+        if (installed.mldsa87 != null) try rotation.requireHybridProofs();
         if (rotation.cancel_recovery_requested and (!rotation.cancelled or !rotation.request.live))
             return error.StoreRootEnrollmentChanged;
         if (rotation.completion == .cancel_recovered) {
@@ -1558,6 +1566,58 @@ test "managed table file acknowledgment authenticates the physical owner and cur
         try parsed.installed.?.verifyEnrollment(&public, .retained);
         const downgraded: Entry = .{ .plan = plan, .installed = ack };
         try std.testing.expectError(error.InvalidMetadataSnapshot, downgraded.requireSnapshotRetainsRotation(parsed));
+
+        // Reconstruct the first rotation from cold storage with no prior snapshot.
+        var cohort_plan = plan;
+        cohort_plan.cohort_digest = assignment.cohort_digest;
+        const address = try cohort_plan.key(&key_buf);
+        const group = cohort_plan.group.metadata_group_id;
+        const reporter = hybrid.root.reporter_incarnation;
+        const generation = hybrid.root.root_generation;
+        for ([_]Acknowledgment{ ack, hybrid }) |installation| {
+            const intent: RotationCommand = .{ .plan = cohort_plan, .rotation = .{
+                .sequence = 1,
+                .predecessor_sha256 = installation.rotationPredecessorDigest(),
+                .cut_term = 2,
+                .cut_index = 3,
+                .manifest_sha256 = @splat(4),
+                .wrapping_sha256 = @splat(5),
+                .resume_cutover = true,
+                .confirm_selection = true,
+                .live = true,
+            } };
+            var entry: Entry = .{ .plan = cohort_plan, .installed = installation, .rotation = .{
+                .request = intent.rotation,
+                .cutover = try RotationCutover.sign(a, intent, reporter, owner_root),
+            } };
+            const classical = try std.json.Stringify.valueAlloc(scratch, entry, .{});
+            if (installation.mldsa87 == null) {
+                _ = try validateStored(a, group, address, classical);
+            } else {
+                try std.testing.expectError(error.Forbidden, validateStored(a, group, address, classical));
+                entry.rotation.?.cutover = try RotationCutover.signHybrid(a, intent, reporter, generation, owner_root, &pq);
+            }
+            entry.rotation.?.completion = .{ .selected = try RotationSelection.signHybrid(a, intent, reporter, generation, owner_root, &pq) };
+            const selected = try validateStored(a, group, address, try std.json.Stringify.valueAlloc(scratch, entry, .{}));
+            try selected.verifyHybridRotationProofs(a, &public);
+            try std.testing.expectError(error.Forbidden, selected.verifyHybridRotationProofs(a, &other));
+
+            entry.rotation = .{
+                .request = intent.rotation,
+                .cancelled = true,
+                .cancel_recovery_requested = true,
+                .completion = .{ .cancel_recovered = try RotationCancellation.sign(a, intent, reporter, owner_root) },
+            };
+            const cancelled = try std.json.Stringify.valueAlloc(scratch, entry, .{});
+            if (installation.mldsa87 == null) {
+                _ = try validateStored(a, group, address, cancelled);
+            } else {
+                try std.testing.expectError(error.Forbidden, validateStored(a, group, address, cancelled));
+                entry.rotation.?.completion = .{ .cancel_recovered = try RotationCancellation.signHybrid(a, intent, reporter, generation, owner_root, &pq) };
+                const recovered = try validateStored(a, group, address, try std.json.Stringify.valueAlloc(scratch, entry, .{}));
+                try recovered.verifyHybridRotationProofs(a, &public);
+            }
+        }
         hybrid.mldsa87.?[0] ^= 1;
         try std.testing.expectError(error.Forbidden, hybrid.verifyEnrollment(&public, .retained));
     }
