@@ -1374,3 +1374,106 @@ def test_voter_requires_complete_audited_root(voter_plan):
         )
     }
     assert evidence.reconcile(publish(), lambda: now)["status"] == evidence.UNVERIFIED
+
+
+@pytest.mark.parametrize(
+    "change", ["outer", "file", "field", "missing-layer", "different-bytes"]
+)
+def test_local_and_s3_archive_bindings(inventories, tmp_path, change):
+    plan, reports, write, now = inventories
+    scope = next(s for s in plan["scopes"] if s["id"] == "local")
+    inventory = tmp_path / scope["inventory"]
+    document = json.loads(inventory.read_bytes())
+    remote = reports["s3"]["copies"][0]
+    local = dict(
+        ref="offline",
+        format="managed_afe",
+        expected_sha256=remote["sha256"],
+        wrapping_key_id=remote["wrapping_key_id"],
+        ordinary_tables=remote["ordinary_tables"],
+        tables=[dict(t) for t in reversed(remote["managed_tables"])],
+        status="verified_other_key",
+    )
+    reports["local"]["copies"].append(local)
+    item = dict(
+        ref="offline",
+        format="managed_afe",
+        path="offline.afe",
+        sha256=remote["sha256"],
+        tables=remote["tables"],
+        ordinary_tables=remote["ordinary_tables"],
+    )
+    document["copies"].append(item)
+
+    def reconcile():
+        inventory.write_text(json.dumps(document))
+        scope["inventory_sha256"] = reports["local"]["inventory_sha256"] = (
+            hashlib.sha256(inventory.read_bytes()).hexdigest()
+        )
+        return evidence.reconcile(write(), lambda: now)
+
+    # S3 storage encryption is independent of the archive's wrapping keys.
+    assert reconcile()["status"] == evidence.CLEAR
+    if change == "missing-layer":
+        for row in (local, item):
+            row.update(format="afe")
+            del row["tables"], row["ordinary_tables"]
+    elif change in ("outer", "different-bytes"):
+        local["wrapping_key_id"] = "another"
+        if change == "different-bytes":
+            item["sha256"] = local["expected_sha256"] = "fa" * 32
+            assert reconcile()["status"] == evidence.CLEAR
+            return
+    else:
+        local["tables"][0][change + "_wrapping_key_id"] = "previous"
+    result = reconcile()
+    assert result["status"] == evidence.UNVERIFIED
+    assert set(result["fleet"]["unverified_scopes"]) == {"local", "s3"}
+    assert all(k["status"] == evidence.UNVERIFIED for k in result["fleet"]["keys"])
+    if change in ("field", "file"):
+        previous = next(k for k in result["fleet"]["keys"] if k["key"] == "previous")
+        assert previous["dependencies"] == [
+            dict(scope_id="local", ref="offline", format="managed_afe")
+        ]
+
+
+def test_same_scope_native_archive_requires_consistent_group_keys(
+    inventories, tmp_path
+):
+    plan, reports, write, now = inventories
+    scope = next(s for s in plan["scopes"] if s["id"] == "local")
+    inventory = tmp_path / scope["inventory"]
+    document = json.loads(inventory.read_bytes())
+    for ref in ("first", "mirror"):
+        identity = dict(ref=ref, format="native_primary_afe")
+        document["copies"].append(
+            dict(
+                **identity,
+                path=ref + ".afe",
+                sha256="ef" * 32,
+                native_primary_owners=[dict(group_id=g, owner="node") for g in (1, 2)],
+            )
+        )
+        reports["local"]["copies"].append(
+            dict(
+                **identity,
+                expected_sha256="ef" * 32,
+                status="verified_other_key",
+                wrapping_key_id="outer",
+                native_primaries=[
+                    dict(group_id=g, wrapping_key_id=f"inner-{g}") for g in (1, 2)
+                ],
+            )
+        )
+    inventory.write_text(json.dumps(document))
+    scope["inventory_sha256"] = reports["local"]["inventory_sha256"] = hashlib.sha256(
+        inventory.read_bytes()
+    ).hexdigest()
+    mirror = reports["local"]["copies"][-1]["native_primaries"]
+    mirror.reverse()
+    assert evidence.reconcile(write(), lambda: now)["status"] == evidence.CLEAR
+    # The same set of key IDs with swapped group assignments is inconsistent.
+    mirror[0]["group_id"], mirror[1]["group_id"] = 1, 2
+    result = evidence.reconcile(write(), lambda: now)
+    assert result["status"] == evidence.UNVERIFIED
+    assert result["fleet"]["unverified_scopes"] == ["local"]

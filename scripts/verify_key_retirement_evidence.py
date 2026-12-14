@@ -405,6 +405,39 @@ class FleetEvidence:
         self.unresolved.extend((key, resource) for key in unresolved)
 
 
+def retained_bindings(entry, report, scan):
+    """Compare only identities bound to the same independently pinned bytes."""
+    for digest, binding in scan.envelopes.items():
+        yield digest, ("directory_key", *binding)
+    if "inventory" not in entry or entry["audit"] not in (S3, LOCAL):
+        return
+    local = entry["audit"] == LOCAL
+    for copy in report["copies"]:
+        fmt = copy.get("format", "afe")
+        if fmt not in ("afe", "managed_afe", NATIVE_PRIMARY_AFE_FORMAT):
+            continue
+        if local and copy["status"] == "destruction_confirmed":
+            continue
+        # S3's storage key, recovery profiles and table enumeration order
+        # may differ across copies. Inner keys and their roles cannot.
+        inner = ()
+        if fmt == "managed_afe":
+            tables = copy["tables" if local else "managed_tables"]
+            inner = (
+                sorted(copy.get("ordinary_tables", [])),
+                sorted(
+                    (t["table"], t["file_wrapping_key_id"], t["field_wrapping_key_id"])
+                    for t in tables
+                ),
+            )
+        elif fmt == NATIVE_PRIMARY_AFE_FORMAT:
+            inner = sorted(
+                (p["group_id"], p["wrapping_key_id"]) for p in copy["native_primaries"]
+            )
+        digest = copy["expected_sha256" if local else "sha256"]
+        yield digest, (fmt, copy["wrapping_key_id"], inner)
+
+
 def fleet_status(targets, reports, results):
     by_key = {
         key: {"key": key, "dependencies": [], "unresolved": []}
@@ -413,13 +446,13 @@ def fleet_status(targets, reports, results):
     # Copies on different voters or retained volumes can share the exact
     # envelope bytes. Their independently authenticated identities must agree.
     bindings, conflicts = {}, set()
-    for _, _, scan in reports.values():
-        for digest, binding in scan.envelopes.items():
+    for scope in reports.values():
+        for digest, binding in retained_bindings(*scope):
             if bindings.setdefault(digest, binding) != binding:
                 conflicts.add(digest)
     if conflicts:
-        for scope_id, (_, _, scan) in reports.items():
-            if not conflicts.isdisjoint(scan.envelopes):
+        for scope_id, scope in reports.items():
+            if any(digest in conflicts for digest, _ in retained_bindings(*scope)):
                 results[scope_id].update(
                     status=UNVERIFIED, reason="conflicting fleet envelope bindings"
                 )
@@ -427,7 +460,8 @@ def fleet_status(targets, reports, results):
     for identity, result in results.items():
         if result["status"] == UNVERIFIED:
             missing.append(identity)
-            continue
+            if identity not in reports:
+                continue
         scan = reports[identity][2]
         for kind, findings in (
             ("dependencies", scan.matches),
@@ -435,6 +469,9 @@ def fleet_status(targets, reports, results):
         ):
             for key, resource in findings:
                 by_key[key][kind].append({"scope_id": identity, **resource})
+        # Preserve reported dependencies when otherwise valid audits disagree.
+        if result["status"] == UNVERIFIED:
+            continue
         # Keep the original target-specific verdict when the wider check
         # changes it. An unresolved Cloud KMS alias cannot clear a key.
         if scan.unresolved or (scan.matches and result["status"] == CLEAR):

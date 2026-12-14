@@ -7204,7 +7204,12 @@ For fleet retirement use a version 3 or 4 plan with independent inventory files
 for local, EBS, AWS Backup, S3 and GCS scopes. The verifier hashes each
 inventory and reconciles its retained resources against the report within
 the audit window. An omitted copy fails reconciliation even when the report
-repeats the expected digest. Version 2 checks fleet keys but relies on
+repeats the expected digest. For byte-identical local and S3 archives,
+the format, outer wrapping key and managed table key assignments must
+agree. Local native primary archives must also agree on each group's
+wrapping key. Conflicting evidence blocks clearance across the fleet
+while preserving reported dependencies. S3 storage keys can differ
+between copies. Version 2 checks fleet keys but relies on
 the auditor for inventory coverage. Version 4 additionally checks an
 independently pinned operator report against the planned voter roster.
 It binds each cold reopen, local read and quorum result to the rollout
