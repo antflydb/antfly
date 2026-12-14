@@ -165,19 +165,13 @@ pub fn Host(comptime voters: usize, comptime Application: type) type {
             self.journal.close();
         }
 
-        fn loadCatalogCheckpoint(self: *Self, dir: std.Io.Dir, generation: voter_wal.Generation, key: [32]u8) ![]u8 {
-            const io = self.genesis.io;
-            const file = try dir.openFile(io, voter_wal.snapshot_name, .{ .follow_symlinks = false });
-            defer file.close(io);
-            const size = try file.length(io);
-            if (size > Log.PeerProtocol.max_handoff_snapshot_bytes) return error.SnapshotTooLarge;
-            const bytes = try self.a.alloc(u8, @intCast(size));
-            errdefer self.a.free(bytes);
-            if (try file.readPositionalAll(io, bytes, 0) != bytes.len) return error.InvalidMetadataSnapshot;
+        fn loadCatalogCheckpoint(self: *Self, dir: std.Io.Dir, generation: voter_wal.Generation, key: [32]u8) !metadata_snapshot.Snapshot.FileImage {
             const cfg = self.genesis.config;
-            const proof = try metadata_snapshot.Snapshot.open(bytes, cfg.group, cfg.peerKey(key));
-            if (proof.index != generation.snapshot.index or !std.meta.eql(proof.prefix, generation.snapshot.hash)) return error.InvalidMetadataSnapshot;
-            return bytes;
+            var image = try metadata_snapshot.Snapshot.openFile(self.genesis.io, dir, voter_wal.snapshot_name, cfg.group, cfg.peerKey(key), Log.PeerProtocol.max_handoff_snapshot_bytes);
+            errdefer image.deinit();
+            if (image.snapshot.index != generation.snapshot.index or !std.meta.eql(image.snapshot.prefix, generation.snapshot.hash))
+                return error.InvalidMetadataSnapshot;
+            return image;
         }
 
         /// The selector is synced before replacing the projection. A crash
@@ -185,10 +179,11 @@ pub fn Host(comptime voters: usize, comptime Application: type) type {
         fn recoverCatalogCheckpoint(self: *Self, generation: voter_wal.Generation, key: [32]u8) !void {
             const dir = try generation.openDir(self.genesis.io, self.genesis.dir);
             defer dir.close(self.genesis.io);
-            const snapshot = try self.loadCatalogCheckpoint(dir, generation, key);
-            defer self.a.free(snapshot);
+            var image = try self.loadCatalogCheckpoint(dir, generation, key);
+            defer image.deinit();
             const group = self.log.config.group;
-            if (try self.voter.catalog.appliedIndex(group) < generation.snapshot.index) try self.voter.catalog.installSnapshot(snapshot);
+            if (try self.voter.catalog.appliedIndex(group) < generation.snapshot.index)
+                try metadata_snapshot.installVerifiedSnapshot(&self.voter.catalog, image.snapshot);
             try self.store.requireMetadataIncarnation(group, self.log.config.incarnation);
             const applied = try self.voter.catalog.appliedIndex(group);
             try self.log.confirmCompactedApplication(.{ .index = applied, .hash = try self.log.prefixHash(applied) });
@@ -209,12 +204,10 @@ pub fn Host(comptime voters: usize, comptime Application: type) type {
                 if (applied -| previous < threshold) return false;
             }
             try peer.checkMaintenanceQuorum();
-            const snapshot = try self.voter.catalog.exportSnapshot(self.a);
-            defer self.a.free(snapshot);
-            if (snapshot.len > Log.PeerProtocol.max_handoff_snapshot_bytes) return error.SnapshotTooLarge;
+            var captured: ?metadata_snapshot.Pinned = try metadata_snapshot.pinSnapshot(&self.voter.catalog);
+            defer if (captured) |pin| pin.deinit();
             const signing_key = cfg.peerKey(key);
-            const image = try metadata_snapshot.Snapshot.open(snapshot, cfg.group, signing_key);
-            const anchor: @FieldType(Log.Compaction, "snapshot") = .{ .index = image.index, .hash = image.prefix };
+            const anchor: @FieldType(Log.Compaction, "snapshot") = .{ .index = captured.?.index, .hash = captured.?.prefix };
             const pinned, const value = cut: {
                 try peer.mutex.lock(io);
                 defer peer.mutex.unlock(io);
@@ -254,11 +247,14 @@ pub fn Host(comptime voters: usize, comptime Application: type) type {
             {
                 const file = try dir.createFile(io, voter_wal.snapshot_name, .{ .exclusive = true });
                 defer file.close(io);
-                try file.writeStreamingAll(io, snapshot);
+                try captured.?.writeFile(self.a, io, file, signing_key, Log.PeerProtocol.max_handoff_snapshot_bytes);
+                captured.?.deinit();
+                captured = null;
                 try file.sync(io);
             }
             // Verify the staged file before it can replace the recovery root.
-            self.a.free(try self.loadCatalogCheckpoint(dir, generation, key));
+            var verified = try self.loadCatalogCheckpoint(dir, generation, key);
+            verified.deinit();
             const path = try generation.walPath(self.a, root);
             defer self.a.free(path);
             var candidate = try wal.WAL.open(path.ptr, wal.WalOptions{ .backend = .lsm });
@@ -366,9 +362,8 @@ pub fn Host(comptime voters: usize, comptime Application: type) type {
                 if (!try donor.history.downloadSnapshot(self.a, io, file)) return error.ApplicationSnapshotUnavailable;
                 try file.sync(io);
             }
-            const snapshot = try self.loadCatalogCheckpoint(dir, generation, key);
-            defer self.a.free(snapshot);
-            const image = try metadata_snapshot.Snapshot.open(snapshot, cfg.group, signing_key);
+            var image = try self.loadCatalogCheckpoint(dir, generation, key);
+            defer image.deinit();
             const pinned = cut: {
                 try peer.mutex.lock(io);
                 defer peer.mutex.unlock(io);
@@ -395,7 +390,7 @@ pub fn Host(comptime voters: usize, comptime Application: type) type {
             const applied = try self.voter.catalog.appliedIndex(cfg.group);
             const prior = if (applied == 0) null else try self.log.prefixHash(applied);
             publishing = true;
-            try self.publishLiveGenerationLocked(generation, dir, &candidate, &replacement, .{ .bytes = image.payload, .prior = prior });
+            try self.publishLiveGenerationLocked(generation, dir, &candidate, &replacement, .{ .bytes = image.snapshot.payload, .prior = prior });
             installed = true;
             return true;
         }
@@ -450,14 +445,13 @@ pub fn Host(comptime voters: usize, comptime Application: type) type {
             if (donor) |source| {
                 if (!try source.history.downloadSnapshot(self.a, io, file)) return error.ApplicationSnapshotUnavailable;
             } else {
-                const bytes = try self.voter.catalog.exportSnapshot(self.a);
-                defer self.a.free(bytes);
-                if (bytes.len > Log.PeerProtocol.max_handoff_snapshot_bytes) return error.SnapshotTooLarge;
-                try file.writeStreamingAll(io, bytes);
+                const captured = try metadata_snapshot.pinSnapshot(&self.voter.catalog);
+                defer captured.deinit();
+                try captured.writeFile(self.a, io, file, cfg.peerKey(key), Log.PeerProtocol.max_handoff_snapshot_bytes);
             }
             try file.sync(io);
-            const snapshot = try self.loadCatalogCheckpoint(dir, generation, key);
-            defer self.a.free(snapshot);
+            var snapshot = try self.loadCatalogCheckpoint(dir, generation, key);
+            defer snapshot.deinit();
             const path = try generation.walPath(self.a, root);
             defer self.a.free(path);
             const compaction: Log.Compaction = .{ .snapshot = anchor, .key = cfg.peerKey(key) };
@@ -469,7 +463,7 @@ pub fn Host(comptime voters: usize, comptime Application: type) type {
                     defer history.deinit(self.a);
                     try self.log.writeCaughtUpVoter(self.a, &candidate, &history, compaction);
                 } else {
-                    const staged = try self.voter.catalog.stageCompactedWal(&candidate, snapshot);
+                    const staged = try self.voter.catalog.stageCompactedWal(&candidate, snapshot.encoded());
                     if (!std.meta.eql(staged.cut, cut) or staged.source_lsn != self.journal.lastLsn()) return error.WrongApplicationHistory;
                 }
                 try candidate.sync(true);

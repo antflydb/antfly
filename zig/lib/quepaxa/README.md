@@ -116,7 +116,7 @@ application replay through the inherited cut before mounting the peer and
 table routes together. The data-server root retains an epoch-specific
 admission marker so a later lost WAL cannot trigger another predecessor import.
 
-This protocol pauses new writes between the terminal decision and activation of a successor majority. A fresh data voter can install the full sealed history or use an authenticated native application snapshot. Snapshot-backed staging retains decision identities, request fingerprints, and the replay suffix. The voter stays fenced until the installed application checkpoint matches the snapshot's prefix. Peer transfer bounds each chunk by the frame budget and caps the complete handoff package at 256 MiB.
+This protocol pauses new writes between the terminal decision and activation of a successor majority. A fresh data voter can install the full sealed history or use an authenticated native application snapshot. Snapshot-backed staging retains decision identities, request fingerprints, and the replay suffix. The voter stays fenced until the installed application checkpoint matches the snapshot's prefix. Peer transfer bounds each chunk by the frame budget and caps the complete handoff package at 1 GiB.
 
 When a compacted voter retires, the data host publishes a sealed read-only archive before reclaiming its replica WAL. A fresh voter can also recover inherited history from an active successor that retains the snapshot. Keep a donor for the sealed cut available until a successor majority has installed it durably. A surviving old majority can recover a chosen terminal entry whose proposer crashed before announcing it. [Hosted replacement trials](../../bench/consensus/README.md#quepaxa-voter-replacement) measure the public write interruption during automatic replacement and verify cold recovery after restoring an admitted voter's original WAL. A compacted predecessor advertises its checkpoint boundary, and successor staging requests bounded pages of authenticated history through the sealed cut. For a reserved placement change, the metadata worker can copy a checkpoint to a new voter root while the predecessor serves writes. The copy stays outside the voter WAL until the destination checks its prefix against the sealed history. If pre-copy is unavailable, staging can still use a sealed donor.
 
@@ -217,7 +217,7 @@ authenticate the complete file in 64 KiB chunks and check its cut against
 the WAL. A native snapshot owns a read handle to the validated receipt
 prefix. It streams only the bytes through the pinned cut and checks their
 digest before signing the package, even if later writes have advanced the
-journal. The application snapshot package is capped at 256 MiB. The server
+journal. The application snapshot package is capped at 1 GiB. The server
 logs the time from drain to reopen as `cutover_ms`.
 
 The [maintenance model](../../specs/tla/QuePaxaMaintenance.tla) explores
@@ -457,6 +457,8 @@ The adapter can also condition a write on the prefix used to authorize it. It ch
 Catalog worker assignment uses a dedicated row in the same ordered projection. The controller supplies the expected predecessor generation, and the assignment's committed index becomes the new generation. A worker token identifies its engine, group, incarnation, node and generation. The destination reads the assignment at an applied quorum cut and conditions publication on the next slot. An inherited assignment expires when a new configuration activates. The HTTP test transfers work away and back and checks that the first token cannot publish even after its node regains the assignment. The public service still needs to connect this authority to its worker scheduler and mutation admission.
 
 The managed catalog voter uses the shared replica directory claim and serving marker. It verifies the catalog checkpoint against its WAL before it registers the peer. Recovery requires the enrolled projection and can finish applying a receipt that committed before shutdown.
+
+Hosted catalog compaction writes the authenticated checkpoint to a staged generation file from a pinned projection. A lagging voter verifies the file and its WAL anchor before selecting the generation. On hosts with file mapping, restart and live catch-up borrow the authenticated checkpoint bytes while applying rows in the metadata store's installation transaction. Catalog checkpoint capture still materializes the storage projection, and the transfer is capped at 1 GiB.
 
 The catalog and hosted agent voters share the replica host for opening the WAL, metadata projection and peer registration. The host can borrow a listener's router and drains only its own registration on shutdown. The hosted catalog test uses three existing HTTP listeners, stops a catalog voter without stopping the other group on that listener, and reopens the voter to recover its committed receipt and worker assignment.
 

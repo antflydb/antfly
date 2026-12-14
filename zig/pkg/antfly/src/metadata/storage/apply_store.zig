@@ -38514,8 +38514,8 @@ pub const ApplyStore = struct {
             defer read.abort();
             if (try snapshotInstallAlreadyAppliedTxn(&read, group_id, install_cut, history)) return;
         }
-        const rows = try decodeMetadataSnapshotAlloc(alloc, encoded);
-        defer freeMetadataSnapshotRows(alloc, rows);
+        const rows = try decodeMetadataSnapshotRows(false, alloc, encoded);
+        defer alloc.free(rows);
         try validateMetadataSnapshotRows(alloc, group_id, rows);
 
         var placement_buf: [256]u8 = undefined;
@@ -63351,6 +63351,10 @@ fn encodeMetadataSnapshot(alloc: std.mem.Allocator, rows: []const docstore.Owned
 }
 
 fn decodeMetadataSnapshotAlloc(alloc: std.mem.Allocator, encoded: []const u8) ![]docstore.OwnedKVPair {
+    return decodeMetadataSnapshotRows(true, alloc, encoded);
+}
+
+fn decodeMetadataSnapshotRows(comptime owned: bool, alloc: std.mem.Allocator, encoded: []const u8) ![]if (owned) docstore.OwnedKVPair else docstore.KVPair {
     if (encoded.len < ApplyStore.metadata_snapshot_magic.len + 1 + @sizeOf(u32) or
         !std.mem.eql(u8, encoded[0..ApplyStore.metadata_snapshot_magic.len], ApplyStore.metadata_snapshot_magic))
     {
@@ -63362,27 +63366,32 @@ fn decodeMetadataSnapshotAlloc(alloc: std.mem.Allocator, encoded: []const u8) ![
     var pos: usize = ApplyStore.metadata_snapshot_magic.len + 1;
     const count = readInt(encoded, &pos, u32) catch return error.InvalidMetadataSnapshot;
     if (count > (encoded.len - pos) / 8) return error.InvalidMetadataSnapshot;
-    const rows = try alloc.alloc(docstore.OwnedKVPair, count);
+    const rows = try alloc.alloc(if (owned) docstore.OwnedKVPair else docstore.KVPair, count);
     var initialized: usize = 0;
     errdefer {
-        for (rows[0..initialized]) |row| {
+        if (owned) for (rows[0..initialized]) |row| {
             alloc.free(row.key);
             alloc.free(row.value);
-        }
+        };
         alloc.free(rows);
     }
     while (initialized < rows.len) : (initialized += 1) {
         const key_len = readInt(encoded, &pos, u32) catch return error.InvalidMetadataSnapshot;
         if (key_len > encoded.len - pos) return error.InvalidMetadataSnapshot;
-        const key = try alloc.dupe(u8, encoded[pos .. pos + key_len]);
+        const key = encoded[pos .. pos + key_len];
         pos += key_len;
-        errdefer alloc.free(key);
         const value_len = readInt(encoded, &pos, u32) catch return error.InvalidMetadataSnapshot;
         if (value_len > encoded.len - pos) return error.InvalidMetadataSnapshot;
-        const value = try alloc.dupe(u8, encoded[pos .. pos + value_len]);
+        const value = encoded[pos .. pos + value_len];
         pos += value_len;
         has_placement = has_placement or isAgentPlacementSnapshotKey(key);
-        rows[initialized] = .{ .key = key, .value = value };
+        if (owned) {
+            const owned_key = try alloc.dupe(u8, key);
+            errdefer alloc.free(owned_key);
+            rows[initialized] = .{ .key = owned_key, .value = try alloc.dupe(u8, value) };
+        } else {
+            rows[initialized] = .{ .key = key, .value = value };
+        }
     }
     if (pos != encoded.len) return error.InvalidMetadataSnapshot;
     if (has_placement != (version == ApplyStore.agent_placement_snapshot_version)) return error.InvalidMetadataSnapshot;
@@ -63400,12 +63409,12 @@ fn freeMetadataSnapshotRows(alloc: std.mem.Allocator, rows: []const docstore.Own
 fn validateMetadataSnapshotRows(
     alloc: std.mem.Allocator,
     group_id: u64,
-    rows: []const docstore.OwnedKVPair,
+    rows: anytype,
 ) !void {
     return validateMetadataSnapshotRowsCancelable(alloc, group_id, rows, null);
 }
 
-fn validateMetadataSnapshotRowsCancelable(alloc: std.mem.Allocator, group_id: u64, rows: []const docstore.OwnedKVPair, cancelled: ?*const std.atomic.Value(bool)) !void {
+fn validateMetadataSnapshotRowsCancelable(alloc: std.mem.Allocator, group_id: u64, rows: anytype, cancelled: ?*const std.atomic.Value(bool)) !void {
     if (cancelled) |flag| if (flag.load(.acquire)) return error.SnapshotBuildCancelled;
     var seen = std.StringHashMapUnmanaged([]const u8).empty;
     defer seen.deinit(alloc);
@@ -63528,7 +63537,7 @@ fn validateMetadataSnapshotRowsCancelable(alloc: std.mem.Allocator, group_id: u6
 fn validateQuePaxaPlacementSnapshot(
     a: std.mem.Allocator,
     metadata_group: u64,
-    rows: []const docstore.OwnedKVPair,
+    rows: anytype,
     row_values: *const std.StringHashMapUnmanaged([]const u8),
     cancelled: ?*const std.atomic.Value(bool),
 ) !void {
@@ -63914,7 +63923,7 @@ fn verifySequenceDefaultDirectory(backing: std.mem.Allocator, group: u64, reader
     if (summary_count != total_count) return error.InvalidSequenceDefaultReferences;
 }
 
-fn validateSqlSequenceSnapshotCut(backing: std.mem.Allocator, group: u64, rows: []const docstore.OwnedKVPair, values: *const std.StringHashMapUnmanaged([]const u8), cancelled: ?*const std.atomic.Value(bool)) !void {
+fn validateSqlSequenceSnapshotCut(backing: std.mem.Allocator, group: u64, rows: anytype, values: *const std.StringHashMapUnmanaged([]const u8), cancelled: ?*const std.atomic.Value(bool)) !void {
     const Reader = struct {
         values: *const std.StringHashMapUnmanaged([]const u8),
         pub fn get(self: *@This(), key: []const u8) anyerror![]const u8 {
@@ -63922,7 +63931,7 @@ fn validateSqlSequenceSnapshotCut(backing: std.mem.Allocator, group: u64, rows: 
         }
     };
     const Rows = struct {
-        values: []const docstore.OwnedKVPair,
+        values: @TypeOf(rows),
         index: usize = 0,
         pub fn reset(self: *@This()) !void {
             self.index = 0;
@@ -64771,7 +64780,7 @@ fn verifySqlViewRecord(backing: std.mem.Allocator, reader: anytype, group: u64, 
     return dependencies.len;
 }
 
-fn validateSqlViewSnapshotCut(alloc: std.mem.Allocator, group: u64, rows: []const docstore.OwnedKVPair, values: *const std.StringHashMapUnmanaged([]const u8), cancelled: ?*const std.atomic.Value(bool)) !void {
+fn validateSqlViewSnapshotCut(alloc: std.mem.Allocator, group: u64, rows: anytype, values: *const std.StringHashMapUnmanaged([]const u8), cancelled: ?*const std.atomic.Value(bool)) !void {
     const Reader = struct {
         values: *const std.StringHashMapUnmanaged([]const u8),
         pub fn get(self: *@This(), key: []const u8) anyerror![]const u8 {
@@ -64952,7 +64961,7 @@ fn validateNativeRestartSnapshot(alloc: std.mem.Allocator, group_id: u64, values
     return request;
 }
 
-fn validateSchemaReaderSnapshotCut(alloc: std.mem.Allocator, group_id: u64, rows: []const docstore.OwnedKVPair, values: *const std.StringHashMapUnmanaged([]const u8), cancelled: ?*const std.atomic.Value(bool)) !void {
+fn validateSchemaReaderSnapshotCut(alloc: std.mem.Allocator, group_id: u64, rows: anytype, values: *const std.StringHashMapUnmanaged([]const u8), cancelled: ?*const std.atomic.Value(bool)) !void {
     var buf: [160]u8 = undefined;
     var setting_buf: [160]u8 = undefined;
     const settings_prefix = try std.fmt.bufPrint(&setting_buf, "\x00\x00__metadata__:system_catalog:{d}:setting:", .{group_id});
@@ -65379,7 +65388,7 @@ fn RestoreOwnerProjectionVerifier(comptime Reader: type) type {
     };
 }
 
-fn validateRestoreOwnerProjection(alloc: std.mem.Allocator, group: u64, rows: []const docstore.OwnedKVPair, values: *const std.StringHashMapUnmanaged([]const u8), cancelled: ?*const std.atomic.Value(bool)) !void {
+fn validateRestoreOwnerProjection(alloc: std.mem.Allocator, group: u64, rows: anytype, values: *const std.StringHashMapUnmanaged([]const u8), cancelled: ?*const std.atomic.Value(bool)) !void {
     const Reader = struct {
         values: *const std.StringHashMapUnmanaged([]const u8),
 
@@ -65420,7 +65429,7 @@ fn verifyRestoreOwnerCheckpointTxn(alloc: std.mem.Allocator, txn: *docstore.DocS
     try verifier.finish();
 }
 
-fn validateRelationSnapshotCut(alloc: std.mem.Allocator, group_id: u64, rows: []const docstore.OwnedKVPair, values: *const std.StringHashMapUnmanaged([]const u8), cancelled: ?*const std.atomic.Value(bool)) !void {
+fn validateRelationSnapshotCut(alloc: std.mem.Allocator, group_id: u64, rows: anytype, values: *const std.StringHashMapUnmanaged([]const u8), cancelled: ?*const std.atomic.Value(bool)) !void {
     const Reader = struct {
         values: *const std.StringHashMapUnmanaged([]const u8),
         pub fn get(self: *@This(), key: []const u8) anyerror![]const u8 {
