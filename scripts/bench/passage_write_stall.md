@@ -5786,6 +5786,22 @@ and 100 ordered HBC hits.
 The review branches enable reuse by default for eligible append-only
 splits. Set `ANTFLY_HBC_SPLIT_REUSE=0` to force exact splits for
 subsequent writes. This does not change existing partitions.
+
+From `zig/`, run the synthetic activation and restart regression with
+no server or retained data.
+
+```sh
+zig build install-passage-replacement-bench
+python3 ../scripts/bench/passage_split_reopen.py zig-out/bin/passage-replacement-bench
+```
+
+Each arm seeds 512 rows and appends 1,024 with a 16-row leaf limit.
+The default must reuse at least one prefix. The exact arm must reuse
+none. Each arm must reproduce its own ordered top 100 after restart.
+Before both eager paths persisted the clean child posting state, the
+exact arm failed with `ChangedReopenedHbcRanking`. Comparing the two
+arms against each other would conflate recovery with ANN routing.
+
 The standalone benchmark also accepts `ANTFLY_BENCH_SPLIT_REUSE=1`
 for diagnostics. Leave `ANTFLY_BENCH_SPLIT_CODES` unset. Require
 nonzero `split_reuse` counts on the default arm and zero on the

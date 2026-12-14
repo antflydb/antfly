@@ -9716,12 +9716,6 @@ fn saveReusedSplitChild(self: anytype, txn: anytype, node: *types.Node, parent: 
     if (builtin.is_test) std.debug.print("split_cap parent={d:.6} child={d:.6}\n", .{ parent.covering_radius, node.covering_radius });
     try savePackedNodeValue(self, txn, node);
     try saveQuantized(self, txn, node.id, &child, nowNsU64Fixed, elapsedSinceU64Fixed);
-    // The left child reuses its parent's ID. Overwrite any dirty state
-    // staged before the split in the same transaction as the new payload.
-    node.posting_state = parent.posting_state;
-    posting.PostingStore.noteCentroidRefreshed(node);
-    posting.PostingStore.notePayloadRefreshed(node);
-    try posting.PostingStore.saveState(self, txn, node.id, node.posting_state);
     clearDeferredQuantizedNode(self, node.id);
     try self.cacheNode(node);
     try saveNodeSplitRange(self, txn, node, isNotFoundGeneric);
@@ -9857,6 +9851,18 @@ pub fn splitLeafWithOptions(
     if (reused == null and self.config.metric != .inner_product) {
         left_node.covering_radius = coveringRadiusForMatrix(self.config.metric, left_node.centroid, left_vectors, left_node.members.len);
         right_node.covering_radius = coveringRadiusForMatrix(self.config.metric, right_node.centroid, right_vectors, right_node.members.len);
+    }
+
+    // Deferred splits can leave a dirty posting at the original leaf ID.
+    // Commit the same clean revision to the cache and disk with both eager
+    // payloads, whether they were freshly encoded or selected from the base.
+    if (publish_known_quantized_now and self.config.use_quantization and self.config.quantization_bits == 4 and self.config.metric == .cosine) {
+        for ([_]*types.Node{ &left_node, &right_node }) |child| {
+            child.posting_state = leaf.posting_state;
+            posting.PostingStore.noteCentroidRefreshed(child);
+            posting.PostingStore.notePayloadRefreshed(child);
+            try posting.PostingStore.saveState(self, txn, child.id, child.posting_state);
+        }
     }
 
     if (splitting_root) {
