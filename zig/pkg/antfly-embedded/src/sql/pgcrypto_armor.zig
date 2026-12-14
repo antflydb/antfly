@@ -193,23 +193,31 @@ pub fn decode(a: Alloc, armored: []const u8, max_bytes: usize, work: *Context) !
     var digest: [3]u8 = undefined;
     var chars: usize = 0;
     var padding: usize = 0;
-    while (true) {
-        end_offset = body.len - lines.rest().len;
+    // Mail reflow can split Base64 padding across lines or put the CRC
+    // on the last payload line. Only a whitespace-separated '=' after
+    // a complete quartet can begin the checksum. Keep the original body
+    // slice for the bounded decoder so reflow needs no temporary copy.
+    payload: while (true) {
+        const start = body.len - lines.rest().len;
         const line = nextLine(&lines) orelse return error.InvalidPgpArmor;
-        const trimmed = std.mem.trim(u8, line, whitespace);
-        if (trimmed.len != 0 and trimmed[0] == '=') {
-            try work.pollCheckpoint(line.len + 1);
-            if (trimmed.len != 5) return error.InvalidPgpArmor;
-            b64.Decoder.decode(&digest, trimmed[1..]) catch return error.InvalidPgpArmor;
-            break;
-        }
+        try work.pollCheckpoint(1);
         for (line, 0..) |byte, i| {
             if (i % 4096 == 0) try work.pollCheckpoint(@min(line.len - i, 4096));
             if (std.mem.indexOfScalar(u8, whitespace, byte) != null) continue;
+            if (byte == '=' and chars % 4 == 0 and (i == 0 or std.mem.indexOfScalar(u8, whitespace, line[i - 1]) != null)) {
+                const checksum = line[i + 1 ..];
+                if (checksum.len < 4) return error.InvalidPgpArmor;
+                b64.Decoder.decode(&digest, checksum[0..4]) catch return error.InvalidPgpArmor;
+                for (checksum[4..], 0..) |tail, j| {
+                    if (j % 4096 == 0) try work.pollCheckpoint(@min(checksum.len - 4 - j, 4096));
+                    if (std.mem.indexOfScalar(u8, whitespace, tail) == null) return error.InvalidPgpArmor;
+                }
+                end_offset = start + i;
+                break :payload;
+            }
             chars += 1;
             if (byte == '=') padding += 1;
         }
-        try work.pollCheckpoint(1);
     }
     while (nextLine(&lines)) |line| {
         try work.pollCheckpoint(line.len + 1);
@@ -270,6 +278,32 @@ test "pgcrypto dearmor skips opaque header lines and accepts whitespace around t
     try std.testing.expectError(error.InvalidPgpArmor, HeaderIterator.init(folded, &work));
     for ([_][]const u8{ " =AAAA ", "=uhx7\n=uhx7", "=u hx7" }) |bad| {
         const input = try std.mem.concat(a, u8, &.{ begin, "\nYWJj\n", bad, "\n", end });
+        defer a.free(input);
+        try std.testing.expectError(error.InvalidPgpArmor, decode(a, input, 3, &work));
+    }
+}
+
+test "pgcrypto dearmor accepts PostgreSQL reflowed payload padding and checksums" {
+    const a = std.testing.allocator;
+    var work: Context = .{ .alloc = a };
+    for ([_]struct { []const u8, []const u8 }{
+        .{ "YQ== =8lcT", "a" },
+        .{ "YQ== =8lcT" ++ @as([8192]u8, @splat(' ')), "a" },
+        .{ "YQ\n==\n=8lcT", "a" },
+        .{ "YQ=\n=\n=8lcT", "a" },
+        .{ "YQ = = =8lcT", "a" },
+        .{ "YWI=\t=oRot", "ab" },
+        .{ "YWJj \r\t=uhx7\t", "abc" },
+    }) |case| {
+        const input = try std.mem.concat(a, u8, &.{ begin, "\n", case[0], "\n", end });
+        defer a.free(input);
+        const decoded = try decode(a, input, case[1].len, &work);
+        defer a.free(decoded);
+        try std.testing.expectEqualStrings(case[1], decoded);
+        try std.testing.expectError(error.SqlProgramLimitExceeded, decode(a, input, case[1].len - 1, &work));
+    }
+    for ([_][]const u8{ "YWJj=uhx7", "YQ===8lcT", "YWJj =uhx8", "YWJj =uhx7\n=uhx7", "YWJj = uhx7", "YQ =8lcT" }) |bad| {
+        const input = try std.mem.concat(a, u8, &.{ begin, "\n", bad, "\n", end });
         defer a.free(input);
         try std.testing.expectError(error.InvalidPgpArmor, decode(a, input, 3, &work));
     }

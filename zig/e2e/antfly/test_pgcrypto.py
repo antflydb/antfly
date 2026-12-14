@@ -57,6 +57,22 @@ def assert_armor_interoperability(antfly, reference, psycopg, plaintext, passwor
             == value
         )
 
+    # Mail reflow can separate the final padding characters or move
+    # the checksum onto the same line as the final Base64 quartet.
+    envelope = "-----BEGIN PGP MESSAGE-----\n\n{}\n-----END PGP MESSAGE-----\n"
+    for body, value in (
+        ("YQ== =8lcT", b"a"),
+        ("YQ\n==\n=8lcT", b"a"),
+        ("YQ=\n=\n=8lcT", b"a"),
+        ("YQ = = =8lcT", b"a"),
+        ("YWI=\t=oRot", b"ab"),
+        ("YWJj \r\t=uhx7\t", b"abc"),
+    ):
+        for conn in (reference, antfly):
+            assert conn.execute(
+                "SELECT dearmor(%s)", (envelope.format(body),), prepare=True
+            ).fetchone() == (value,)
+
     headers = ["Version", "Comment", "Comment"]
     values = ["Application 1", "", "second header"]
     statement = "SELECT armor(%s, %s::text[], %s::text[])"
@@ -92,7 +108,8 @@ def assert_armor_interoperability(antfly, reference, psycopg, plaintext, passwor
     spaced = imported.replace("\r\n=", "\r\n \t=").replace(
         "\r\n-----END", " \r\n\r\n-----END"
     )
-    for message in (folded, spaced):
+    reflowed = imported.replace("\r\n=", " =")
+    for message in (folded, spaced, reflowed):
         for conn in (reference, antfly):
             assert conn.execute(
                 "SELECT dearmor(%s)", (message,), prepare=True
@@ -122,6 +139,9 @@ def assert_armor_interoperability(antfly, reference, psycopg, plaintext, passwor
         (header_query, (folded,), "39000"),
         (header_query, (armored.replace("Comment: ", "Comment:"),), "39000"),
         ("SELECT dearmor(%s)", ("\n".join(body),), "39000"),
+        ("SELECT dearmor(%s)", (envelope.format("YWJj=uhx7"),), "39000"),
+        ("SELECT dearmor(%s)", (envelope.format("YWJj =uhx8"),), "39000"),
+        ("SELECT dearmor(%s)", (envelope.format("YWJj =uhx7\n=uhx7"),), "39000"),
         (
             "SELECT dearmor(%s)",
             (armored[: armored.rindex("\n=")] + "\n-----END PGP MESSAGE-----",),

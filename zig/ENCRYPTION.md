@@ -6002,6 +6002,12 @@ The stripped Debug CLI `76acb4249e4e` matched PostgreSQL 18.7 over pgwire
 when decoding folded mail headers and whitespace around the checksum.
 `pgp_armor_headers` still rejects folded headers. Antfly rejects duplicate
 checksums and nonblank lines between the checksum and the footer.
+Stripped Debug CLI `25179adec5a0` matched PostgreSQL 18.7 on prepared
+Pgwire calls to `dearmor` with split Base64 padding and a checksum on
+the same line as the final quartet. Whitespace must separate that
+checksum from the payload. CRC validation and decoded size limits still
+apply. The decoder scans the original input without allocating an
+unwrapped copy.
 
 `gen_random_bytes(integer)` returns 1 to 1,024 bytes per call from the
 execution environment's secure random source. These functions return
