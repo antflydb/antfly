@@ -135,6 +135,13 @@ the in-memory fingerprint index while the command body remains pruned.
 Readers accept the earlier zero-filled absence records. Exact request IDs
 and their original decisions remain available through the compacted history.
 
+Ordinary data batches without a caller-provided idempotency key can use a
+slot-bound command. The command digest includes the position and an invocation
+nonce, so independent identical batches remain distinct. Voters reject the same
+scoped command in another slot and compaction preserves its original position
+and outcome without adding a reusable request key to the lookup index.
+Identified API requests continue to use their durable logical keys.
+
 The data host can stage and verify a WAL and native snapshot for an offline
 single voter under its replica-root lock. It syncs both before replacing the
 generation pointer. Restart verifies the selected generation and its application

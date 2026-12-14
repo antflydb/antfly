@@ -86,10 +86,11 @@ test "QuePaxa HTTP streams compacted history to a voter in the same epoch" {
     var cluster: Cluster = undefined;
     try cluster.initGroups(group_id, 31, true, members, null);
     defer cluster.deinit();
-    const chosen = Log.digest(100, "prunable command");
+    const bound = Log.slotBoundRequest(1, 100);
+    const chosen = Log.slotBoundDigest(bound, "prunable command");
     const boundary = Log.digest(101, "snapshot boundary");
     const donor = &cluster.peers[1];
-    try donor.log.catchUp(members[2], try donor.log.slot(1), chosen, 100, "prunable command");
+    try donor.log.catchUp(members[2], try donor.log.slot(1), chosen, bound, "prunable command");
     try donor.log.catchUp(members[2], try donor.log.slot(2), boundary, 101, "snapshot boundary");
     const options: Log.Compaction = .{ .snapshot = .{ .index = 2, .hash = try donor.log.prefixHash(2) }, .key = @splat(29) };
     var compacted_dir = std.testing.tmpDir(.{});
@@ -126,7 +127,7 @@ test "QuePaxa HTTP streams compacted history to a voter in the same epoch" {
     phase = "single-entry history";
     const archived = try client.compactedVoterHistoryEntry(a, 1);
     defer archived.deinit(a);
-    try std.testing.expect(archived.payload == .compacted);
+    try std.testing.expectEqual(.slot_bound, archived.payload.compacted);
     try std.testing.expectEqual(chosen, archived.value);
     try std.testing.expectError(error.WrongSlot, client.compactedVoterHistoryEntry(a, cut.index + 1));
     const wire = Log.PeerProtocol;
@@ -142,7 +143,7 @@ test "QuePaxa HTTP streams compacted history to a voter in the same epoch" {
         try std.testing.expectEqual(chosen, first.value);
         try std.testing.expectEqual(boundary, second.value);
         try std.testing.expectEqual(tail, third.value);
-        try std.testing.expect(first.payload == .compacted);
+        try std.testing.expectEqual(.slot_bound, first.payload.compacted);
         try std.testing.expectEqualStrings("snapshot boundary", second.payload.command.bytes());
         try std.testing.expectEqualStrings(tail_body, third.payload.command.bytes());
     }
@@ -226,7 +227,8 @@ test "QuePaxa HTTP streams compacted history to a voter in the same epoch" {
     defer recovered.deinit();
     try std.testing.expectError(error.SnapshotRequired, recovered.readUpperBound());
     try recovered.confirmCompactedApplication(cut);
-    try std.testing.expectEqual(@as(?u64, 1), try recovered.receipt(100, chosen));
+    try std.testing.expectEqual(null, try recovered.committedRequest(bound));
+    try std.testing.expectEqual(chosen, (try recovered.executedCommand(1, "prunable command")).?.value);
     try std.testing.expectEqual(@as(?u64, 2), try recovered.receipt(101, boundary));
     try std.testing.expectEqual(cut.index, try recovered.readUpperBound());
 }
@@ -401,6 +403,27 @@ test "QuePaxa HTTP retransmits a conditional proposal after losing its vote repl
     try std.testing.expect(link.initial[2] != null);
     try std.testing.expect(link.repeated[0] or link.repeated[2]);
     try std.testing.expectEqual(Log.digest(5, "conditional update"), (try proposer.log.decision(try proposer.log.slot(1))).?);
+}
+
+test "QuePaxa HTTP slot-bound retries recover by position and distinguish identical commands" {
+    var cluster: Cluster = undefined;
+    try cluster.initGroups(group_id, 0, true, members, null);
+    defer cluster.deinit();
+    const first = &cluster.peers[0];
+    const second = &cluster.peers[1];
+    var rng = std.Random.DefaultPrng.init(27);
+    const random = rng.random();
+    const command = "identical update";
+    cluster.stop(1);
+    try std.testing.expectEqual(1, try first.submitSlotBoundAfter(0, 11, command, random, 32));
+    try cluster.recover(1);
+    try std.testing.expect(try second.catchUp(0, 1));
+    cluster.stop(0);
+    try std.testing.expectEqual(1, try second.submitSlotBoundAfter(0, 11, command, random, 32));
+    try std.testing.expectError(error.PrefixChanged, second.submitSlotBoundAfter(0, 12, command, random, 32));
+    try std.testing.expectEqual(2, try second.submitSlotBoundAfter(1, 12, command, random, 32));
+    try std.testing.expectEqual(0, second.log.first_requests.count());
+    try std.testing.expectEqual(Log.slotBoundDigest(Log.slotBoundRequest(2, 12), command), (try second.log.committedPosition(2)).value);
 }
 
 test "QuePaxa HTTP sends a predecessor hint with the next vote and retries without it on frame limits" {

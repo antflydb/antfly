@@ -2202,6 +2202,10 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                 while (random_id == 0) try self.peer.io.randomSecure(std.mem.asBytes(&random_id));
                 break :blk random_id;
             };
+            const slot_bound = work.identity == null and work.work_token == null and work.control == null and
+                work.history_control == null and work.proposal_receipt == null and (if (merge_write.validateFields(work.req, &.{
+                "writes", "deletes", "transforms", "sync_level", "timestamp_ns", "source_producer", "document_version_scheme",
+            })) |_| true else |_| false);
             const barrier = try self.binding.activation(a);
             defer a.free(barrier);
             // An identified retry may have committed on another voter. Repair
@@ -2478,7 +2482,11 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                     proposal_wait.write_position = .{ .group = group, .slot = prefix +| 1 };
                     var dispatched = false;
                     const dispatch_flag = if (work.proposal_receipt != null) &dispatched else may_have_effects;
-                    break :blk proposal_wait.runTracked(.row, Peer.submitAfter, .{ self.peer, prefix, id, encoded, random, self.max_rounds }, dispatch_flag) catch |err| {
+                    const proposed = if (slot_bound)
+                        proposal_wait.runTracked(.row, Peer.submitSlotBoundAfter, .{ self.peer, prefix, @as(u64, @truncate(id)), encoded, random, self.max_rounds }, dispatch_flag)
+                    else
+                        proposal_wait.runTracked(.row, Peer.submitAfter, .{ self.peer, prefix, id, encoded, random, self.max_rounds }, dispatch_flag);
+                    break :blk proposed catch |err| {
                         a.free(encoded);
                         switch (err) {
                             error.PrefixChanged => {
@@ -2523,7 +2531,10 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                 // The owner retains the typed control outcome, including a
                 // durable rejection, under this exact command and position.
                 if (work.history_control != null) return;
-                const result = self.peer.commandResult(index, id, encoded, self.sink) catch |err| return unknownWriteOutcome(group, index, .result, err);
+                const result = (if (slot_bound)
+                    self.peer.slotBoundCommandResult(index, @truncate(id), encoded, self.sink)
+                else
+                    self.peer.commandResult(index, id, encoded, self.sink)) catch |err| return unknownWriteOutcome(group, index, .result, err);
                 if (result.rejection) |rejection| {
                     if (result.primary_effect_absent and (self.binding.native_first or
                         (req.writes.len == 0 and req.deletes.len == 0 and rejection == error.IntentConflict)))

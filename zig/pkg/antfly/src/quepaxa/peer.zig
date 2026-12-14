@@ -1019,6 +1019,31 @@ pub fn Peer(comptime Log: type) type {
             return self.submitValueAfter(prefix, request_id, bytes, random, max_rounds, false);
         }
 
+        /// Propose an internal command identified by its exact position and
+        /// a distinct invocation nonce. A retry never moves to a newer slot.
+        pub fn submitSlotBoundAfter(self: *Self, prefix: u64, nonce: u64, bytes: []const u8, random: std.Random, max_rounds: usize) !u64 {
+            try self.validateProposalSize(bytes.len);
+            const index = try std.math.add(u64, prefix, 1);
+            const request = Log.slotBoundRequest(index, nonce);
+            const value = Log.slotBoundDigest(request, bytes);
+            const started: Start = started: {
+                const protection = try self.lockForMutation();
+                defer self.unlockAfterMutation(protection);
+                if (self.log.committed >= index) {
+                    const committed = self.log.committedPosition(index) catch |err| switch (err) {
+                        error.SnapshotRequired => return error.PrefixChanged,
+                        else => return err,
+                    };
+                    if (committed.value != value) return error.PrefixChanged;
+                    break :started .{ .committed = index };
+                }
+                if (self.log.committed != prefix) return error.PrefixChanged;
+                if (self.log.sealed != null) return error.ConfigurationSealed;
+                break :started .{ .proposal = try self.log.proposeWithPayload(index, value, request, bytes) };
+            };
+            return self.finishAfter(started, value, random, max_rounds);
+        }
+
         /// Seal only the prefix covered by the host's authorized return plan.
         /// A competing command advances the prefix and invalidates that plan.
         pub fn sealForRaft(self: *Self, plan: Log.RaftReturn, random: std.Random, max_rounds: usize) !u64 {
@@ -1153,6 +1178,11 @@ pub fn Peer(comptime Log: type) type {
         /// same lock used to publish and validate the application checkpoint.
         pub fn commandResult(self: *Self, index: u64, request_id: u128, bytes: []const u8, sink: anytype) !replicated.CommandResult {
             return self.commandResultByDigest(index, Log.digest(request_id, bytes), sink);
+        }
+
+        pub fn slotBoundCommandResult(self: *Self, index: u64, nonce: u64, bytes: []const u8, sink: anytype) !replicated.CommandResult {
+            const request = Log.slotBoundRequest(index, nonce);
+            return self.commandResultByDigest(index, Log.slotBoundDigest(request, bytes), sink);
         }
 
         pub fn commandResultByDigest(self: *Self, index: u64, value: u256, sink: anytype) !replicated.CommandResult {

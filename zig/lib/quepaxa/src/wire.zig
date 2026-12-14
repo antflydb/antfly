@@ -173,6 +173,7 @@ pub fn Protocol(comptime voters: usize) type {
             unrecorded = 0,
             absent = 1,
             fingerprint: [32]u8 = 2,
+            slot_bound = 4,
         };
 
         pub const VoterHistoryEntry = struct {
@@ -227,6 +228,7 @@ pub fn Protocol(comptime voters: usize) type {
                         0 => .{ .compacted = .unrecorded },
                         1 => .{ .compacted = .absent },
                         2 => .{ .compacted = .{ .fingerprint = (try reader.take(32)).* } },
+                        4 => .{ .compacted = .slot_bound },
                         3 => command: {
                             const len = try reader.int(u32);
                             if (reader.bytes.len < len) return error.InvalidFrame;
@@ -651,6 +653,7 @@ pub fn Protocol(comptime voters: usize) type {
                         0 => .unrecorded,
                         1 => .absent,
                         2 => .{ .fingerprint = (try r.take(32)).* },
+                        4 => .slot_bound,
                         else => return error.InvalidFrame,
                     };
                     break :blk .{ .compacted_history_entry = .{ .epoch = epoch, .value = value, .request = request, .identity = identity } };

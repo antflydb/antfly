@@ -4107,6 +4107,25 @@ def assert_initial_placement(
                 body,
             )
 
+        unkeyed_counter = "compaction-independent-increments"
+        if scheduled:
+            status, body = json_request(
+                stores[local]["api_url"] + batch_path,
+                "POST",
+                {"sync_level": "write", "inserts": {unkeyed_counter: {"count": 0}}},
+            )
+            assert status == 201 and json.loads(body)["inserted"] == 1, (status, body)
+            for _ in range(2):
+                status, body = json_request(
+                    stores[local]["api_url"] + batch_path,
+                    "POST",
+                    increment_cutover_counter(unkeyed_counter),
+                )
+                assert status == 201 and json.loads(body)["transformed"] == 1, (
+                    status,
+                    body,
+                )
+
         for voter in (stopped, local):
             processes[voter].kill()
             processes[voter].wait(timeout=15)
@@ -4249,6 +4268,10 @@ def assert_initial_placement(
             assert_mixed_document(
                 recovered[voter]["api_url"], "first", expected, False, cold=True
             )
+            if scheduled:
+                assert_mixed_document(
+                    recovered[voter]["api_url"], unkeyed_counter, 2, False, cold=True
+                )
         for key, count in counts.items():
             for sequence in range(1, count + 1):
                 status, body = json_request(

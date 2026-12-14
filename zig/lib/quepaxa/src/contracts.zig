@@ -1335,6 +1335,68 @@ test "snapshot-compacted history authenticates receipts and retains replay after
     }
 }
 
+test "slot-bound invocations preserve positions without retaining reusable request keys" {
+    const a = std.testing.allocator;
+    const Log = qp.ReplicaLog(3, TestWal);
+    const config: Log.Config = .{
+        .node = 1,
+        .group = 7,
+        .epoch = 1,
+        .members = .{ 1, 2, 3 },
+        .ordered_membership = true,
+    };
+    var source_wal: TestWal = .{ .allocator = a };
+    defer source_wal.deinit();
+    var source = try Log.create(a, &source_wal, config);
+    defer source.deinit();
+    const command = "apply once";
+    const first = Log.slotBoundRequest(1, 71);
+    const value = Log.slotBoundDigest(first, command);
+    const independent = Log.slotBoundDigest(Log.slotBoundRequest(1, 72), command);
+    try std.testing.expect(value != independent);
+    const wrong = Log.slotBoundRequest(2, 71);
+    try std.testing.expectError(error.WrongSlot, source.catchUp(2, try source.slot(1), Log.slotBoundDigest(wrong, command), wrong, command));
+    try source.catchUp(2, try source.slot(1), value, first, command);
+    // A durable legacy ID has an independent namespace even if its bits
+    // match a scoped request. It must keep its own first-execution position.
+    const legacy = Log.digest(first, command);
+    try source.catchUp(2, try source.slot(2), legacy, first, command);
+    try std.testing.expectEqual(@as(?u64, 2), try source.receipt(first, legacy));
+    const entry = (try source.next(a, 0)).?;
+    defer entry.content.deinit(a);
+    try std.testing.expectEqual(.execute, entry.disposition);
+    try std.testing.expectEqual(1, entry.first_index);
+    try std.testing.expectEqual(1, source.first_requests.count());
+
+    const options: Log.Compaction = .{ .snapshot = .{ .index = 2, .hash = try source.prefixHash(2) }, .key = @splat(49) };
+    var donor_wal: TestWal = .{ .allocator = a };
+    defer donor_wal.deinit();
+    const cut = try source.writeCompactedVoter(a, &donor_wal, options);
+    var donor = try Log.recoverCompactedVoter(a, &donor_wal, config, cut, options);
+    defer donor.deinit();
+    try donor.confirmCompactedApplication(options.snapshot);
+    const transferred = try donor.compactedVoterHistoryEntry(a, 1);
+    defer transferred.deinit(a);
+    try std.testing.expectEqual(.slot_bound, transferred.payload.compacted);
+    var replacement_config = config;
+    replacement_config.node = 2;
+    var original: TestWal = .{ .allocator = a };
+    defer original.deinit();
+    var replacement = try Log.create(a, &original, replacement_config);
+    defer replacement.deinit();
+    var replacement_wal: TestWal = .{ .allocator = a };
+    defer replacement_wal.deinit();
+    try replacement.writeCaughtUpVoter(a, &replacement_wal, &donor, options);
+    var recovered = try Log.recoverCompactedVoter(a, &replacement_wal, replacement_config, cut, options);
+    defer recovered.deinit();
+    try recovered.confirmCompactedApplication(options.snapshot);
+    try std.testing.expectEqual(1, recovered.first_requests.count());
+    try std.testing.expectEqual(@as(?u64, 2), try recovered.receipt(first, legacy));
+    try std.testing.expectEqual(value, (try recovered.executedCommand(1, command)).?.value);
+    try std.testing.expectEqual(null, try recovered.executedCommand(1, "changed"));
+    try std.testing.expectError(error.WrongSlot, recovered.catchUp(3, try recovered.slot(3), value, first, command));
+}
+
 test "compacting an ordered voter preserves receipts and unresolved recorder state" {
     const a = std.testing.allocator;
     const Log = qp.ReplicaLog(3, TestWal);
