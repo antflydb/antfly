@@ -55423,16 +55423,15 @@ pub const ApplyStore = struct {
             const store = try self.loadStoreHeaderTxn(txn, metadata_group, member.store_id);
             defer if (store) |record| metadata_table_manager.freeStore(self.alloc, record);
             if (node == null or store == null or !metadata_table_manager.nodeLifecycleActive(node.?.lifecycle) or
-                !store.?.live or store.?.drain_requested or successor_plan.StoreObservation.matchesAny(store.?, failures))
+                !store.?.live or store.?.drain_requested or !member.matchesStore(store.?) or
+                successor_plan.StoreObservation.matchesAny(store.?, failures))
             {
                 if (retired != null) return null;
                 retired = index;
                 continue;
             }
             const record = store.?;
-            if (record.node_id != member.node_id or record.replica_root_incarnation != member.root_incarnation or
-                !std.meta.eql(record.replica_root_public_key, member.root_public_key) or
-                record.api_url.len == 0 or record.raft_url.len == 0) return null;
+            if (record.api_url.len == 0 or record.raft_url.len == 0) return null;
             survivor_nodes[survivors] = member.node_id;
             survivor_domains[survivors] = .{
                 .node_id = member.node_id,
@@ -55760,20 +55759,27 @@ pub const ApplyStore = struct {
                 try self.loadPlacementVersionFenceTxn(txn, metadata_group, plan.group, member.node_id) != intent.record.metadata_version) return null;
             version.* = intent.record.metadata_version;
         }
-        for (plan.successor) |member| {
-            const node = (try self.loadNodeRecordTxn(txn, metadata_group, member.node_id)) orelse return null;
-            defer metadata_table_manager.freeNode(self.alloc, node);
-            const store = (try self.loadStoreHeaderTxn(txn, metadata_group, member.store_id)) orelse return null;
-            defer metadata_table_manager.freeStore(self.alloc, store);
-            if (store.node_id != member.node_id or
-                !metadata_table_manager.placementRoleCompatible(table.placement_role, store.role) or
-                store.replica_root_incarnation != member.root_incarnation or
-                !std.mem.eql(u8, &store.replica_root_public_key, &member.root_public_key)) return null;
-            // A reservation can already have sealed its predecessor. Keep
-            // that plan discoverable through outages and subsequent drains.
-            // Activation separately verifies a signed majority for this cut.
-            if (phase == .reserve and (!metadata_table_manager.nodeLifecycleActive(node.lifecycle) or
-                !store.live or store.drain_requested or store.raft_url.len == 0 or store.api_url.len == 0)) return null;
+        if (phase == .reserve) {
+            for (plan.successor) |member| {
+                const node = (try self.loadNodeRecordTxn(txn, metadata_group, member.node_id)) orelse return null;
+                defer metadata_table_manager.freeNode(self.alloc, node);
+                const store = (try self.loadStoreHeaderTxn(txn, metadata_group, member.store_id)) orelse return null;
+                defer metadata_table_manager.freeStore(self.alloc, store);
+                if (!member.matchesStore(store) or !metadata_table_manager.placementRoleCompatible(table.placement_role, store.role) or
+                    !metadata_table_manager.nodeLifecycleActive(node.lifecycle) or !store.live or store.drain_requested or
+                    store.raft_url.len == 0 or store.api_url.len == 0) return null;
+            }
+        } else {
+            // A committed plan may already have sealed its predecessor.
+            // Retain its roster and leave a missing or replaced root fenced
+            // at replica admission. Activation still requires signed receipts.
+            var surviving_roots: usize = 0;
+            for (plan.successor) |member| {
+                const store = (try self.loadStoreHeaderTxn(txn, metadata_group, member.store_id)) orelse continue;
+                defer metadata_table_manager.freeStore(self.alloc, store);
+                if (member.matchesStore(store)) surviving_roots += 1;
+            }
+            if (surviving_roots <= plan.successor.len / 2) return null;
         }
         return versions;
     }
@@ -56015,9 +56021,7 @@ pub const ApplyStore = struct {
         const member = serving.members[@intCast(intent.record.replica_id - 1)];
         const store = (try self.loadStoreHeaderTxn(&txn, metadata_group, request.store_id)) orelse return a.dupe(u8, "null");
         defer metadata_table_manager.freeStore(self.alloc, store);
-        if (!store.live or store.drain_requested or store.node_id != member.node_id or
-            store.replica_root_incarnation != member.root_incarnation or
-            !std.mem.eql(u8, &store.replica_root_public_key, &member.root_public_key))
+        if (!store.live or store.drain_requested or !member.matchesStore(store))
             return a.dupe(u8, "null");
         var arena = std.heap.ArenaAllocator.init(a);
         defer arena.deinit();

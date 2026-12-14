@@ -149,6 +149,12 @@ pub const Genesis = struct {
         store_id: u64,
         root_incarnation: u128,
         root_public_key: [32]u8,
+
+        pub fn matchesStore(self: Member, store: manager.StoreRecord) bool {
+            return store.node_id == self.node_id and store.store_id == self.store_id and
+                store.replica_root_incarnation == self.root_incarnation and
+                std.meta.eql(store.replica_root_public_key, self.root_public_key);
+        }
     };
 
     pub fn validate(self: Genesis) !void {

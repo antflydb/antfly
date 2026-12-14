@@ -1221,6 +1221,19 @@ test "QuePaxa HTTP catalog preserves successive voter replacements across propos
     const reserved_page = try std.json.parseFromSliceLeaky(PlanPage, tmp, try store.quepaxaRepairCandidatePageJson(tmp, group, .{}), .{});
     try std.testing.expect(reserved_page.plan == null);
 
+    // The retained node re-registers with a different physical root before
+    // the two remaining successor roots present their sealed-cut receipts.
+    const new_key = try std.crypto.sign.Ed25519.KeyPair.generateDeterministic(@splat(36));
+    try Fixture.apply(&mounted, .{ .register_store = .{
+        .node_id = roots[3].node_id,
+        .store_id = roots[3].store_id,
+        .reporter_incarnation = 36,
+        .status_generation = 1,
+        .replica_root_incarnation = 236,
+        .replica_root_public_key = new_key.public_key.toBytes(),
+        .api_url = "http://replacement.local:10001",
+        .raft_url = "http://replacement.local:10000",
+    } });
     const next_page = try std.json.parseFromSliceLeaky(PlanPage, tmp, try store.pendingQuePaxaSuccessorJson(tmp, group, null), .{});
     try std.testing.expectEqual(try next.digest(), try (next_page.plan orelse return error.MissingSuccessorPlan).digest());
 
@@ -1240,10 +1253,30 @@ test "QuePaxa HTTP catalog preserves successive voter replacements across propos
         .receipts = &.{ next_first, next_second },
     }));
     try std.testing.expectEqual(next_cut, try mounted.activateSuccessor(next_cut));
+    try std.testing.expectEqualStrings("null", try store.quepaxaReplicaAdmissionJson(tmp, group, successor_query));
+    const retained_query: AdmissionRequest = .{ .group_id = shard, .node_id = roots[0].node_id, .store_id = roots[0].store_id };
+    const spare_key = try std.crypto.sign.Ed25519.KeyPair.generateDeterministic(@splat(16));
+    try Fixture.apply(&mounted, .{ .register_node = .{ .node_id = 16 } });
+    try Fixture.apply(&mounted, .{ .register_store = .{
+        .node_id = 16,
+        .store_id = 116,
+        .reporter_incarnation = 16,
+        .status_generation = 1,
+        .replica_root_incarnation = 216,
+        .replica_root_public_key = spare_key.public_key.toBytes(),
+        .api_url = "http://spare.local:10001",
+        .raft_url = "http://spare.local:10000",
+    } });
+    const spare_candidate = try store.quepaxaReplacementCandidateJson(tmp, group, shard);
+    var repair_after_root_loss = try metadata.QuePaxaSuccessorPlan.decode(tmp, spare_candidate);
+    defer repair_after_root_loss.deinit();
+    try std.testing.expectEqual(3, repair_after_root_loss.value.predecessor_epoch);
+    try std.testing.expectEqualSlices(metadata.QuePaxaPlacementGenesis.Member, next.successor, repair_after_root_loss.value.predecessor);
+    try std.testing.expectEqual(16, repair_after_root_loss.value.successor[2].node_id);
     const latest = try mounted.readCut();
     try std.testing.expectEqual(ready, try mounted.activateSuccessor(ready));
     try std.testing.expectEqual(latest.index, (try mounted.readCut()).index);
-    const latest_admission = try store.quepaxaReplicaAdmissionJson(tmp, group, successor_query);
+    const latest_admission = try store.quepaxaReplicaAdmissionJson(tmp, group, retained_query);
     const latest_replica = (try std.json.parseFromSliceLeaky(?metadata.QuePaxaReplicaAdmission, tmp, latest_admission, .{})) orelse
         return error.MissingSuccessorAdmission;
     try std.testing.expectEqual(next_cut, latest_replica.successor.?.ready);
@@ -1296,7 +1329,8 @@ test "QuePaxa HTTP catalog preserves successive voter replacements across propos
     try std.testing.expectEqual(ready, (try restored.quepaxaSuccessorActiveCut(group, shard, 1)).?);
     try std.testing.expectEqualStrings("null", try restored.quepaxaReplicaAdmissionJson(tmp, group, retired_query));
     try std.testing.expectEqual(next_cut, (try restored.quepaxaSuccessorActiveCut(group, shard, 2)).?);
-    try std.testing.expectEqualStrings(latest_admission, try restored.quepaxaReplicaAdmissionJson(tmp, group, successor_query));
+    try std.testing.expectEqualStrings("null", try restored.quepaxaReplicaAdmissionJson(tmp, group, successor_query));
+    try std.testing.expectEqualStrings(latest_admission, try restored.quepaxaReplicaAdmissionJson(tmp, group, retained_query));
 }
 
 test "QuePaxa HTTP online merge routes use current shard owners and retain donor replica endpoints" {

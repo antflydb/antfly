@@ -4418,6 +4418,37 @@ def assert_initial_placement(
             )
         elif not automatic_replacement:
             stage = {"stage": {"donor_node": donor, "cut": ready["cut"]}}
+            if voter_replacement == "root-loss":
+                processes[witness].kill()
+                processes[witness].wait(timeout=15)
+                old_store = stores[witness]
+                changed_store = old_store | {
+                    "reporter_incarnation": old_store["reporter_incarnation"]
+                    ^ (1 << 63)
+                    or 1,
+                    "replica_root_incarnation": old_store["replica_root_incarnation"]
+                    ^ (1 << 127)
+                    or 1,
+                    "replica_root_public_key": list(secrets.token_bytes(32)),
+                    "status_generation": 1,
+                    "group_statuses": [],
+                    "runtime_statuses": [],
+                }
+                # Model a changed registry entry through the signed store
+                # control. A blank process cannot reuse this enrolled ID.
+                status, body = request(
+                    cluster, node, "POST", "/internal/v1/nodes", changed_store
+                )
+                assert status == 202, (status, body)
+                current = next(
+                    store
+                    for store in catalog_snapshot()["stores"]
+                    if store["node_id"] == witness
+                )
+                assert (
+                    current["replica_root_incarnation"]
+                    == changed_store["replica_root_incarnation"]
+                )
             if compacted:
                 receipts = [
                     control(donor, stage),
@@ -4458,6 +4489,25 @@ def assert_initial_placement(
                 processes[fresh_joiner].kill()
                 processes[fresh_joiner].wait(timeout=15)
             activate_replacement(ready, receipts)
+            if voter_replacement == "root-loss":
+                assert (
+                    catalog_call(
+                        cluster,
+                        node,
+                        {
+                            "quepaxa_replica_admission": {
+                                "group_id": group,
+                                "node_id": witness,
+                                "store_id": stores[witness]["store_id"],
+                            }
+                        },
+                    )
+                    is None
+                )
+                print(
+                    "Activated the original sealed roster while fencing the replacement physical root",
+                    flush=True,
+                )
             if voter_replacement == "single":
                 status, body = request(cluster, node, "DELETE", witness_shutdown)
                 assert status == 202, (status, body)
@@ -4949,6 +4999,45 @@ def assert_initial_placement(
                 ), (key, status, body)
             print(
                 "An epoch-2 shard split and both ranges recovered on cold quorums",
+                flush=True,
+            )
+            return
+
+        if voter_replacement == "root-loss":
+            stores = register_data_root(fresh_joiner)
+            repaired = [
+                fresh_joiner if voter == witness else voter for voter in successor
+            ]
+            expected = plan | {
+                "predecessor_epoch": 2,
+                "predecessor": plan["successor"],
+                "successor": [physical_root(voter) for voter in repaired],
+            }
+            repair = catalog_call(
+                cluster, node, {"quepaxa_replacement_candidate": group}
+            )
+            assert repair == expected, (repair, expected)
+            approval = catalog_call(
+                cluster, node, {"reserve_quepaxa_successor": repair}
+            )
+            repaired_cut = control(donor, {"seal": {}}, epoch=2, approval=approval)
+            repair_stage = {"stage": {"donor_node": donor, "cut": repaired_cut["cut"]}}
+            repaired_quorum = (donor, fresh_joiner)
+            repaired_receipts = [
+                control(voter, repair_stage, epoch=2, approval=approval)
+                for voter in repaired_quorum
+            ]
+            activate_replacement(repaired_cut, repaired_receipts)
+            assert_roster(repaired)
+            latest = cold_open_data_majority(stores, repaired_quorum, read_path)
+            fresh = latest[fresh_joiner]["api_url"]
+            assert_original_receipt(fresh)
+            status, body = json_request(
+                fresh + read_path.replace("/first?", "/after?"), "GET"
+            )
+            assert status == 200 and json.loads(body)["count"] == 2, (status, body)
+            print(
+                "Repaired the lost voter in the next epoch and recovered writes on a cold quorum",
                 flush=True,
             )
             return
@@ -7451,6 +7540,13 @@ if __name__ == "__main__":
         action="store_const",
         const="single",
         help="Seal and replace a QuePaxa voter across hosted catalog and data processes",
+    )
+    qualification.add_argument(
+        "--root-loss-voter-replacement",
+        dest="voter_replacement",
+        action="store_const",
+        const="root-loss",
+        help="Replace one reserved successor root after sealing and recover with the other two",
     )
     qualification.add_argument(
         "--mounted-compaction",

@@ -310,9 +310,7 @@ pub const Reconciler = struct {
 
 fn endpointFor(arena: std.mem.Allocator, store: anytype, group: u64, member: @import("initial_placement.zig").Genesis.Member, role: enum { donor, receiver }) !?[]const u8 {
     const header = (try store.readStore(arena, group, member.store_id, false)) orelse return null;
-    if (header.store_id != member.store_id or header.node_id != member.node_id or
-        header.replica_root_incarnation != member.root_incarnation or
-        !std.meta.eql(header.replica_root_public_key, member.root_public_key) or
-        !header.live or (role == .receiver and header.drain_requested) or header.api_url.len == 0) return null;
+    if (!member.matchesStore(header) or !header.live or
+        (role == .receiver and header.drain_requested) or header.api_url.len == 0) return null;
     return header.api_url;
 }

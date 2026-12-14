@@ -30853,6 +30853,8 @@ pub const DataServer = struct {
         const predecessor_genesis: placement.Genesis = .{ .group_id = group, .table_id = plan.table_id, .members = plan.predecessor };
         var old_nodes: [Replica.voter_count]u64 = undefined;
         var new_nodes: [Replica.voter_count]u64 = undefined;
+        var eligible_destinations: usize = 0;
+        var local_destination_ready = false;
         if (plan.predecessor.len != old_nodes.len or plan.successor.len != new_nodes.len) return error.WrongReplicaPlacement;
         for (&old_nodes, &new_nodes, plan.predecessor, plan.successor) |*old, *new, prior, next| {
             old.* = prior.node_id;
@@ -30865,15 +30867,16 @@ pub const DataServer = struct {
             else
                 predecessor_genesis.matchesPlacement(current);
             if (!matches) return error.WrongReplicaPlacement;
-            const store = findSnapshotStore(snapshot.stores, next.store_id) orelse return error.WrongReplicaPlacement;
-            if (store.node_id != next.node_id or !store.live or store.drain_requested or store.raft_url.len == 0 or
-                store.replica_root_incarnation != next.root_incarnation or !std.meta.eql(store.replica_root_public_key, next.root_public_key))
-                return error.WrongReplicaPlacement;
+            const store = findSnapshotStore(snapshot.stores, next.store_id) orelse continue;
+            if (!next.matchesStore(store) or !store.live or store.drain_requested or store.raft_url.len == 0) continue;
+            eligible_destinations += 1;
+            if (std.meta.eql(next, local_root)) local_destination_ready = true;
         }
         const retained = for (plan.predecessor) |member| {
             if (std.meta.eql(member, local_root)) break (host.mountedReplica(group) orelse return error.TableNotMounted).as(Replica) orelse return error.WrongReplicaPlacement;
         } else null;
         if (command.action == .seal) {
+            if (eligible_destinations <= plan.successor.len / 2) return error.SuccessorPlanQuorumUnavailable;
             const old = retained orelse return error.WrongReplicaRoot;
             return std.json.Stringify.valueAlloc(a, try old.sealSuccessor(plan, null, request), .{});
         }
@@ -30883,13 +30886,12 @@ pub const DataServer = struct {
         const ordinal = for (plan.successor, 1..) |member, index| {
             if (std.meta.eql(member, local_root)) break index;
         } else return error.WrongReplicaRoot;
+        if (!local_destination_ready) return error.WrongReplicaPlacement;
         const donor_member = for (plan.predecessor) |member| {
             if (member.node_id == stage.donor_node) break member;
         } else return error.WrongReplicaPlacement;
         const donor_store = findSnapshotStore(snapshot.stores, donor_member.store_id) orelse return error.WrongReplicaPlacement;
-        if (donor_store.node_id != donor_member.node_id or donor_store.raft_url.len == 0 or
-            donor_store.replica_root_incarnation != donor_member.root_incarnation or
-            !std.meta.eql(donor_store.replica_root_public_key, donor_member.root_public_key)) return error.WrongReplicaRoot;
+        if (!donor_member.matchesStore(donor_store) or donor_store.raft_url.len == 0) return error.WrongReplicaRoot;
         const local_donor = retained != null and donor_member.node_id == local_root.node_id;
         if (!local_donor) try host.endpoints.upsert(group, donor_member.node_id, &.{.{ .protocol = .http, .address = donor_store.raft_url }});
         const donor_config: Replica.LogConfig = .{
