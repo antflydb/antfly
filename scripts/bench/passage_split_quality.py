@@ -277,8 +277,15 @@ def route_budget(text, diagnostic):
     return dict(activated=triggered, prefix=total, requested=requested)
 
 
-def receipts(text, order, reuse, *, mutations=False, probes=None, diagnostic=None):
+def receipts(
+    text, order, reuse, *, mutations=False, probes=None, diagnostic=None, effort=None
+):
     """Accept one complete fresh build plus its reopen, never a partial run."""
+    if effort not in (None, 0.55):
+        raise ValueError("unsupported split effort")
+    markers = re.findall(r"split_effort[^\n]*", text)
+    if markers != ([] if effort is None else ["split_effort value=0.55"]):
+        raise ValueError("unexpected or missing split effort")
     count = 72 if probes is None else len(probes)
     if count < 8:
         raise ValueError("incomplete probe plan")
@@ -290,7 +297,13 @@ def receipts(text, order, reuse, *, mutations=False, probes=None, diagnostic=Non
     if diagnostic is not None and (
         not reuse
         or diagnostic
-        not in ("exact_route", "fresh_children", "uniform_route", *ROUTE_MODES)
+        not in (
+            "exact_route",
+            "fresh_children",
+            "uniform_route",
+            "unguarded_route",
+            *ROUTE_MODES,
+        )
     ):
         raise ValueError("invalid split diagnostic")
     if diagnostic in ROUTE_MODES:
@@ -300,6 +313,8 @@ def receipts(text, order, reuse, *, mutations=False, probes=None, diagnostic=Non
     markers = re.findall(r"split_diagnostic ([^\n]*)", text)
     if markers != ([] if diagnostic is None else [diagnostic] * activations):
         raise ValueError("wrong or incomplete split diagnostic")
+    if "split_exact_routing" in text:
+        guarded_routing(text, diagnostic=diagnostic)
     edits = re.findall(r"split_mutations [^\n]*", text)
     expected = [
         f"split_mutations pass={phase} moved_tenant=128 deleted=64 inserted=64 targeted=512"
@@ -339,12 +354,46 @@ def receipts(text, order, reuse, *, mutations=False, probes=None, diagnostic=Non
     return activations, rows[:count]
 
 
-def paired_observations(pairs, mutations, probes, diagnostic):
+def guarded_routing(text, *, diagnostic=None):
+    """Count logical prefix requests for guarded splits, excluding fresh rows."""
+    events = re.findall(r"(?:split_reuse members=|split_exact_routing)[^\n]*", text)
+    members = prefix = requested = guarded = eligible = 0
+    for event in events:
+        row = re.fullmatch(
+            r"split_reuse members=(\d+) decoded=(\d+) exact_suffix=(\d+)", event
+        )
+        if row:
+            members, decoded, suffix = map(int, row.groups())
+            if not (0 < decoded < members == decoded + suffix):
+                raise ValueError("invalid split population")
+            prefix += decoded
+            eligible += 1
+        elif (
+            members
+            and diagnostic is None
+            and event == f"split_exact_routing members={members}"
+        ):
+            guarded += 1
+            requested += decoded
+            members = 0
+        else:
+            raise ValueError("invalid exact routing fallback")
+    return {
+        "eligible": eligible,
+        "guarded": guarded,
+        "prefix": prefix,
+        "requested": requested,
+    }
+
+
+def paired_observations(pairs, mutations, probes, diagnostic, efforts=(None, None)):
     if len(pairs) < 2:
         raise ValueError("need multiple insertion orders")
     baseline = None
     for seed, (exact, candidate) in pairs.items():
-        a = receipts(exact, seed, False, mutations=mutations, probes=probes)[1]
+        a = receipts(
+            exact, seed, False, mutations=mutations, probes=probes, effort=efforts[0]
+        )[1]
         reused, b = receipts(
             candidate,
             seed,
@@ -352,6 +401,7 @@ def paired_observations(pairs, mutations, probes, diagnostic):
             mutations=mutations,
             probes=probes,
             diagnostic=diagnostic,
+            effort=efforts[1],
         )
         scopes = [x[:3] for x in a]
         if baseline is None:
@@ -391,7 +441,15 @@ def compare(pairs, *, mutations=False, probes=None, diagnostic=None):
     return result
 
 
-def clustered_recall(pairs, probes, *, mutations=False, draws=20000, diagnostic=None):
+def clustered_recall(
+    pairs,
+    probes,
+    *,
+    mutations=False,
+    draws=20000,
+    diagnostic=None,
+    efforts=(None, None),
+):
     """Resample whole question vectors, preserving orders and variant weights."""
     groups = {}
     for i, p in enumerate(probes):
@@ -402,9 +460,12 @@ def clustered_recall(pairs, probes, *, mutations=False, draws=20000, diagnostic=
         raise ValueError("insufficient clusters or draws")
     arms = [
         (a, b)
-        for _, _, a, b in paired_observations(pairs, mutations, probes, diagnostic)
+        for _, _, a, b in paired_observations(
+            pairs, mutations, probes, diagnostic, efforts
+        )
     ]
     result = {}
+    label = diagnostic or ("reuse" if efforts[1] is not None else "default")
     for k, pos in ((10, 3), (100, 4)):
         totals = [
             [sum(pair[j][i][pos] for pair in arms) for i in range(len(probes))]
@@ -426,7 +487,12 @@ def clustered_recall(pairs, probes, *, mutations=False, draws=20000, diagnostic=
             questions=len(groups),
             declined=sum(h < 0 for h, _ in clusters),
             exact_pct=scale * sum(totals[0]) / len(probes),
-            **{f"{diagnostic or 'default'}_pct": scale * sum(totals[1]) / len(probes)},
+            **{f"{label}_pct": scale * sum(totals[1]) / len(probes)},
+            **(
+                {"efforts": [0.5 if x is None else x for x in efforts]}
+                if efforts != (None, None)
+                else {}
+            ),
             paired_pp_95=[deltas[draws // 40], deltas[draws - 1 - draws // 40]],
         )
     return result

@@ -6414,6 +6414,36 @@ duplicate prevalence relative to the earlier 4,096-member sample.
 It establishes a top-ten regression on this workload without
 identifying duplicates as its cause. Keep the merge hold.
 
+### Routing controls on the larger scoped sample
+
+The v0.3.x Linux arm64 standalone benchmark at `581fc4c696`
+(SHA-256 `15aab0fdeaaf020b4ebda33b981d527ce3b13ed77e701a24d8c3cad9eab17d8d`)
+ran the 16,384-member sample with all five treatments per insertion
+order. This binary included duplicate distance reuse and predates the
+adaptive exact-routing fallback. Fresh exact and unguarded counts
+matched their prior results for every probe. All 6,120 scoped rankings
+survived reopen with the expected tenant and projected fields.
+
+| Routing | Recall@10 | Paired change at 10 (pp, 95% interval) | Recall@100 | Prefix vectors requested / available |
+| --- | ---: | --- | ---: | ---: |
+| Exact split | 98.79% | Reference | 95.06% | Full split input |
+| Unguarded reconstruction | 98.48% | −0.31 [−0.63, −0.02] | 94.91% | 0 / 69,897 |
+| Batch only | 98.53% | −0.26 [−0.61, +0.05] | 94.97% | 0 / 69,894 |
+| Representative above 25% | 98.39% | −0.40 [−0.67, −0.14] | 94.70% | 291 / 70,734 |
+| Representative on every split | 98.79% | 0.00 [0.00, 0.00] | 95.06% | 67,622 / 70,199 |
+
+The last arm lost four hits at 100 across 122,400 slots and requested
+96.3% of prefix vectors. Requests count input rows passed to the loader.
+They do not measure physical reads. Prefix counts for the unguarded
+arm refer only to eligible reconstructed splits. This experiment does
+not establish a replacement latency improvement.
+
+Use `ANTFLY_BENCH_SPLIT_EFFORT=0.55` for the separate effort diagnostic.
+Leave it unset for balanced effort (0.5). Pass `efforts=(None, 0.55)`
+to `clustered_recall` for exact balanced versus tuned reuse, and
+`efforts=(0.55, 0.55)` for equal-effort comparison. The scorer rejects
+a marked diagnostic when asked to score shipping defaults.
+
 ### Admission limits on the four-bit cold wave
 
 On the matched 4-vCPU, 8-GiB VM use the same frozen eight arrivals

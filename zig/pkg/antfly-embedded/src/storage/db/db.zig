@@ -136301,6 +136301,11 @@ fn runScopedSplitQuality(path: []const u8) !void {
     const plan = parsed.value;
     if (plan.rows.len < 1024 or plan.rows.len % 128 != 0 or plan.probes.len < 8) return error.InvalidFixture;
     const seed = readEnvUsize("ANTFLY_BENCH_SPLIT_ORDER", 1);
+    const effort: ?f32 = if (platform.env.getenv("ANTFLY_BENCH_SPLIT_EFFORT")) |raw_effort| blk: {
+        if (!std.mem.eql(u8, raw_effort, "0.55")) return error.InvalidSplitEffort;
+        std.debug.print("split_effort value=0.55\n", .{});
+        break :blk 0.55;
+    } else null;
     var rng = std.Random.DefaultPrng.init(seed);
     var tmp = try TestDirectory.init("split-quality");
     defer tmp.cleanup();
@@ -136458,6 +136463,7 @@ fn runScopedSplitQuality(path: []const u8) !void {
                 .filter_query_json = filter,
                 .filter_doc_ids = ids.items,
                 .limit = 100,
+                .search_effort = effort,
                 .dense = .{ .vector = &probe.vector, .k = 100 },
                 .fields = &.{ "page", "tenant" },
                 .include_all_fields = false,
