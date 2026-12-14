@@ -115,6 +115,7 @@ pub fn stage(a: A, txn: anytype, expected: Proof, boot: boots.Record) !void {
     var buffer: [320]u8 = undefined;
     if (try optional(txn, try key(&buffer, expected.metadata_group, expected.plan.plan_id, expected.namespace.table_id))) |before| {
         if (!std.meta.eql(try Record.decode(before), expected)) return error.RestoreStagingScopeChanged;
+        if (expected.initialized) |image| try image.verifyRetainedPq(txn, expected.metadata_group);
         return;
     }
     const actual = try capture(a, txn, expected.metadata_group, expected.plan, expected.namespace.table_id, boot);
@@ -153,6 +154,9 @@ pub fn read(a: A, reader: anytype, group: u64, scope: @import("attestation.zig")
     if ((progress.state != .canceling and progress.state != .canceled) or progress.revision < value.cancellation_revision) return error.InvalidSqlRelationPersistence;
     const receipt = (try optional(reader, try stages.receiptKey(&buffer, group, scope.plan_id, .canceling, value.group))) orelse return error.InvalidSqlRelationPersistence;
     if (!std.mem.eql(u8, receipt, &try value.digest())) return error.InvalidSqlRelationPersistence;
+    // A canceled target can outlive its live image directory. Rejoin the
+    // detached proof using its original enrollment before authorizing GC.
+    if (value.initialized) |image| try image.verifyRetainedPq(reader, group);
     return value;
 }
 pub fn readGroup(a: A, reader: anytype, group: u64, source_group: u64) !?Proof {
@@ -164,6 +168,16 @@ pub fn readGroup(a: A, reader: anytype, group: u64, source_group: u64) !?Proof {
 }
 
 test "SQL native unpublished cancellation requires atomic owner receipt and rejects orphan or wrong group GC authority after cold reopen" {
+    try testRetainedCancellation(.absent);
+    try testRetainedCancellation(.historical);
+    try testRetainedCancellation(.hybrid);
+}
+
+fn testRetainedCancellation(mode: enum { absent, historical, hybrid }) !void {
+    const signing = local.storage_db_root_signing_identity;
+    const enrollment = @import("../../store_root_enrollment.zig");
+    const attest = @import("attestation.zig");
+    const images = @import("target_images.zig");
     const a = std.testing.allocator;
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
@@ -185,6 +199,15 @@ test "SQL native unpublished cancellation requires atomic owner receipt and reje
     const job: stages.Job = .{ .plan = plan, .plan_digest = scope.plan_digest };
     const pair = try std.crypto.sign.Ed25519.KeyPair.generateDeterministic(@splat(7));
     const boot: boots.Record = .{ .node_id = 9, .identity = .{ .metadata_incarnation = @splat('a'), .node_id = 9, .store_id = 11, .root_incarnation = 11, .public_key = pair.public_key.toBytes() }, .reporter_incarnation = 2, .generation = 2, .instance = @splat(2), .claim_digest = @splat(8), .unclean_restart = true, .phase = .recovering };
+    const root: signing.State = .{ .root_incarnation = 11, .seed = @splat(7), .public_key = pair.public_key.toBytes() };
+    const pq_seed: [32]u8 = @splat(42);
+    var pq_pair = try signing.MLDSA87.KeyPair.generateDeterministic(pq_seed);
+    defer std.crypto.secureZero(u8, std.mem.asBytes(&pq_pair.secret_key));
+    const public = pq_pair.public_key.toBytes();
+    const pq: signing.PqIdentity = .{ .root_incarnation = root.root_incarnation, .seed = pq_seed, .key_id = signing.pqKeyId(&public) };
+    var enrolled = boot.identity;
+    enrolled.pq_key_id = pq.key_id;
+    var signature: ?signing.PqSignature = null;
     var buffer: [320]u8 = undefined;
     {
         var txn = try store.beginWriteTxn();
@@ -194,6 +217,39 @@ test "SQL native unpublished cancellation requires atomic owner receipt and reje
         try txn.put(try stages.identityKey(&buffer, 1, .table, 201), &plan.id);
         try std.testing.expectError(error.RestoreStagingProgressChanged, capture(working, &txn, 1, scope, 201, boot));
         try txn.put(try stages.progressKey(&buffer, 1, plan.id), try std.json.Stringify.valueAlloc(working, stages.Progress{ .state = .canceling, .revision = 2 }, .{}));
+        if (mode != .absent) {
+            var image = try attest.SignedBinding.sign(.{
+                .kind = .initialized,
+                .metadata_group_id = 1,
+                .boot_generation = 1,
+                .identity = boot.identity,
+                .reporter_incarnation = 1,
+                .creation_scope = scope,
+                .binding = .{
+                    .descriptor = descriptor,
+                    .native_instance = @splat(1),
+                    .table_id = 201,
+                    .shard_id = 202,
+                    .range_id = 202,
+                    .physical_root_incarnation = 13,
+                    .schema_version = 1,
+                    .schema_digest = @splat(4),
+                    .catalog_generation = 1,
+                    .catalog_fingerprint = @splat(6),
+                },
+            }, root);
+            if (mode == .hybrid) {
+                signature = try image.signHybrid(root, &pq);
+                try txn.put(try image.proofKey(&buffer), &signature.?);
+            }
+            try txn.put(try stages.nativeBindingKey(&buffer, 1, plan.id, 201), try std.json.Stringify.valueAlloc(working, image, .{}));
+            _ = try images.stageImage(&txn, 1, scope, image, 1, try images.originalAttemptDigest(scope, image));
+            // Later enrollment must not retroactively require a v2 signature
+            // on a historical image signed before the store was upgraded.
+            try txn.put(try attest.floorKey(&buffer, 1, enrolled.store_id), &.{2});
+            try txn.put(try enrollment.key(&buffer, 1, enrolled.store_id, enrolled.root_incarnation), try std.json.Stringify.valueAlloc(working, enrolled, .{}));
+            try txn.put(try enrollment.pqKey(&buffer, 1, enrolled.store_id, enrolled.root_incarnation), &public);
+        }
         try txn.commit();
     }
     var proof: Proof = undefined;
@@ -201,7 +257,7 @@ test "SQL native unpublished cancellation requires atomic owner receipt and reje
         var txn = try store.beginWriteTxn();
         errdefer txn.abort();
         proof = try capture(working, &txn, 1, scope, 201, boot);
-        try std.testing.expect(proof.initialized == null); // No fabricated root or Pin.
+        try std.testing.expectEqual(mode == .absent, proof.initialized == null);
         try stage(working, &txn, proof, boot);
         // Compact rows alone have no disposal authority, even in the exact
         // transaction about to install the existing canceled-owner position.
@@ -220,6 +276,19 @@ test "SQL native unpublished cancellation requires atomic owner receipt and reje
         var txn = try store.beginWriteTxn();
         defer txn.abort();
         try std.testing.expectEqualDeep(proof, (try readGroup(working, &txn, 1, 202)).?);
+        if (signature) |*sig| {
+            const proof_key = try proof.initialized.?.proofKey(&buffer);
+            try txn.delete(proof_key);
+            try std.testing.expectError(error.InvalidSqlRelationPersistence, readGroup(working, &txn, 1, 202));
+            try std.testing.expectError(error.InvalidSqlRelationPersistence, stage(working, &txn, proof, boot));
+            var damaged = sig.*;
+            damaged[0] ^= 1;
+            try txn.put(proof_key, &damaged);
+            try std.testing.expectError(error.InvalidSqlRelationPersistence, read(working, &txn, 1, scope, 201));
+            try txn.put(proof_key, sig);
+            try stage(working, &txn, proof, boot);
+            try std.testing.expectEqualDeep(proof, (try readGroup(working, &txn, 1, 202)).?);
+        }
         const record = try Record.init(proof);
         try txn.put(try groupKey(&buffer, 1, 203), record.slice());
         try std.testing.expectError(error.InvalidSqlRelationPersistence, readGroup(working, &txn, 1, 203));

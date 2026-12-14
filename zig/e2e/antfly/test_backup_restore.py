@@ -3720,7 +3720,11 @@ def _assert_group_local_rows(
                         response = session.get(
                             url, params={"read_consistency": consistency}, timeout=5
                         )
-                        if response.status_code == 200:
+                        if expected is None:
+                            if response.status_code == 404:
+                                return True
+                            reason = f"expected deletion, HTTP {response.status_code}"
+                        elif response.status_code == 200:
                             row = response.json()
                             if isinstance(row, dict) and all(
                                 row.get(field) == value
@@ -4215,10 +4219,22 @@ def _verify_cold_index_transition(cluster, session, table, version, topology, ro
         }
         for key in keys
     }
+    successors = (
+        {
+            f"{key}:next": {
+                "body": "indexed_" + secrets.token_hex(24),
+                "payload": "successor_" + secrets.token_hex(24),
+            }
+            for key in keys
+        }
+        if cluster.backend == "quepaxa" and len(cluster.data_procs) == 5
+        else {}
+    )
     markers = []
     for sample in (
         rows if len(rows) <= 4 else {key: rows[key] for key in keys},
         changes,
+        successors,
     ):
         for row in sample.values():
             for value in row.values():
@@ -4310,7 +4326,39 @@ def _verify_cold_index_transition(cluster, session, table, version, topology, ro
         )
         _assert_group_local_rows(cluster, topology, changes, voters=second)
 
-    cluster.assert_processes_alive(offline_data=first[:-1] if laggards else ())
+        if successors:
+            # Retire both rewritten index keys on the second majority. Only
+            # a former laggard carries that decision into the third majority.
+            counts = _batch_cluster_docs_when_writable(
+                cluster,
+                session,
+                table,
+                inserts=successors,
+                deletes=keys,
+                offline_data=first[:-1],
+            )
+            assert counts and counts["deleted"] == counts["inserted"] == len(keys)
+            remaining = {k: v for k, v in rows.items() if k not in changes} | successors
+            local = successors | dict.fromkeys(keys)
+
+            def verify_retirement(voters):
+                # Confirm live rows on each group before interpreting a local
+                # 404 as evidence of deletion. Routed reads may hit one peer.
+                _assert_group_local_rows(cluster, topology, local, voters=voters)
+                _assert_indexed_relational_rows(
+                    cluster, session, table, version, remaining, voters=voters
+                )
+
+            verify_retirement(second)
+            for voters in ((*first[:-1], laggards[0]), tuple(range(count))):
+                cluster.restart_cold_majority(
+                    metadata=False, voters=voters, inspect_stopped=audit
+                )
+                verify_retirement(voters)
+
+    cluster.assert_processes_alive(
+        offline_data=first[:-1] if laggards and not successors else ()
+    )
     for process in cluster.data_procs:
         if process.poll() is None:
             process.kill()
