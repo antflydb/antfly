@@ -25,7 +25,6 @@ const std = @import("std");
 /// `tools/check_test_gates.py` fails when an entry no longer appears there.
 pub const ci_gates = [_][]const u8{
     "unit-test",
-    "antfly-unit-test",
     "unit-storage-test-audit",
     "antfly-integration-test",
     "antfly-recall-conformance",
@@ -47,7 +46,6 @@ pub const ci_gates = [_][]const u8{
     "restore-admission-vopr-test",
     "capi-test",
     "capi-smoke",
-    "lake-integration-test",
     "lake-execution-abi-integration-test",
     "compiled-image-native-test",
     "compiled-pdf-native-test",
@@ -56,7 +54,6 @@ pub const ci_gates = [_][]const u8{
     "runtime-io-abi-test",
     "storage-fd-admission-link-test",
     "http-low-fd-ratchet-test",
-    "inference-test",
     "lib-hash-test",
     "lib-platform-test",
     "lib-chunking-test",
@@ -75,24 +72,28 @@ pub const Exemption = struct { step: []const u8, reason: []const u8 };
 pub const aggregate_name = "antfly-gated-selections-test";
 
 /// Walks the configured graph once. Call after every other step is defined.
-pub fn add(b: *std.Build, exemptions: []const Exemption) void {
+pub fn add(b: *std.Build, exemptions: []const Exemption) *std.Build.Step {
     const aggregate = b.step(aggregate_name, "Run every selection of a CI-built test binary that no other gate runs");
-    var gated: Selections = .init(b.allocator);
-    var visited = std.AutoHashMap(*std.Build.Step, void).init(b.allocator);
+    // Graph indexes are needed only during configuration. Share the visited
+    // set across roots so aliases and shared compile DAGs are scanned once.
+    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var gated: Selections = .init(alloc);
+    var visited = std.AutoHashMap(*std.Build.Step, void).init(alloc);
     for (ci_gates) |name| {
         // Option-gated steps exist only in the configuration CI builds them in.
         const top = b.top_level_steps.get(name) orelse continue;
-        collect(b, &top.step, &visited, &gated);
+        collect(alloc, &top.step, &visited, &gated);
     }
     var report: std.ArrayList(u8) = .empty;
     var absorbed: usize = 0;
-    var manual_binaries = std.AutoHashMap(*std.Build.Step.Compile, void).init(b.allocator);
-    var added = std.AutoHashMap(*std.Build.Step, void).init(b.allocator);
+    var manual_binaries = std.AutoHashMap(*std.Build.Step.Compile, void).init(alloc);
+    var added: usize = 0;
     for (b.top_level_steps.keys(), b.top_level_steps.values()) |name, top| {
         if (isGate(name) or std.mem.eql(u8, name, aggregate_name) or exempt(exemptions, name)) continue;
-        var seen = std.AutoHashMap(*std.Build.Step, void).init(b.allocator);
-        var own: Selections = .init(b.allocator);
-        collect(b, &top.step, &seen, &own);
+        var own: Selections = .init(alloc);
+        collect(alloc, &top.step, &visited, &own);
         var step_absorbed = false;
         var it = own.iterator();
         while (it.next()) |entry| {
@@ -105,41 +106,66 @@ pub fn add(b: *std.Build, exemptions: []const Exemption) void {
             };
             for (entry.value_ptr.items) |run| {
                 if (covers(gate, run.selection)) continue;
-                if ((added.getOrPut(run.step) catch @panic("OOM")).found_existing) continue;
+                added += 1;
                 aggregate.dependOn(run.step);
                 step_absorbed = true;
             }
         }
         if (!step_absorbed) continue;
         absorbed += 1;
-        report.print(b.allocator, " {s}", .{name}) catch @panic("OOM");
+        report.print(alloc, " {s}", .{name}) catch @panic("OOM");
     }
     const summary = b.step("test-gate-coverage", "Report the selections that " ++ aggregate_name ++ " adds to CI");
     summary.dependOn(&b.addSystemCommand(&.{ "echo", b.fmt(
         aggregate_name ++ " runs {d} selections from {d} steps ({d} manual-only binaries):{s}",
-        .{ added.count(), absorbed, manual_binaries.count(), report.items },
+        .{ added, absorbed, manual_binaries.count(), report.items },
     ) }).step);
+    return aggregate;
 }
 
-/// Runtime selections of each test binary. An empty list selects every
-/// compiled test, matching the antfly test runner's `--suite-filter` rules.
-const Selection = []const []const u8;
+const Filters = []const []const u8;
+const Selection = struct {
+    suite: Filters = &.{},
+    include: Filters = &.{},
+    skip: Filters = &.{},
+};
 const Run = struct { step: *std.Build.Step, selection: Selection };
-
-/// Keyed by test binary. A step that runs a gated binary compiles exactly the
-/// gate's tests, so filter coverage decides whether its selection is gated.
 const Selections = std.AutoHashMap(*std.Build.Step.Compile, std.ArrayListUnmanaged(Run));
 
-/// A test name is selected when it contains any filter, so a gated filter
-/// covers every candidate filter that contains it.
+/// Match test_runner.matchesSingleFilter. Only dotted filters search the
+/// namespace, and ^ anchors the entire qualified name.
+fn implies(narrow: []const u8, broad: []const u8) bool {
+    if (std.mem.startsWith(u8, broad, "^")) return std.mem.startsWith(u8, narrow, broad);
+    if (std.mem.indexOfScalar(u8, broad, '.') == null and
+        (std.mem.indexOfScalar(u8, narrow, '.') != null or std.mem.startsWith(u8, narrow, "^"))) return false;
+    return std.mem.indexOf(u8, narrow, broad) != null;
+}
+
+fn subset(narrow: Filters, broad: Filters) bool {
+    for (narrow) |filter| {
+        for (broad) |other| {
+            if (implies(filter, other)) break;
+        } else return false;
+    }
+    return true;
+}
+
+/// Suite and user filters intersect. Prove coverage for each alternative,
+/// allowing separate CI shards to cover different alternatives. A gate that
+/// excludes more tests cannot establish coverage.
 fn covers(runs: std.ArrayListUnmanaged(Run), candidate: Selection) bool {
-    for (runs.items) |run| if (run.selection.len == 0) return true;
-    if (candidate.len == 0) return false;
-    for (candidate) |filter| {
-        const found = search: for (runs.items) |run| {
-            for (run.selection) |gate_filter| if (std.mem.indexOf(u8, filter, gate_filter) != null) break :search true;
-        } else false;
-        if (!found) return false;
+    const alternatives = if (candidate.suite.len != 0) candidate.suite else candidate.include;
+    for (0..@max(1, alternatives.len)) |i| {
+        const part = if (alternatives.len == 0) alternatives else alternatives[i..][0..1];
+        for (runs.items) |run| {
+            const gate = run.selection;
+            if (!subset(gate.skip, candidate.skip)) continue;
+            for ([_]Filters{ gate.suite, gate.include }) |required| {
+                if (required.len == 0 or (part.len != 0 and subset(part, required)) or
+                    (candidate.include.len != 0 and subset(candidate.include, required))) continue;
+                break;
+            } else break;
+        } else return false;
     }
     return true;
 }
@@ -156,6 +182,12 @@ fn isGate(name: []const u8) bool {
 
 /// The test object a run executes, directly or through a linking executable.
 fn testObject(run: *std.Build.Step.Run) ?*std.Build.Step.Compile {
+    // Audit scripts also receive test artifacts as data.
+    if (run.producer == null) {
+        for (run.argv.items) |arg| {
+            if (arg == .bytes and std.mem.eql(u8, arg.bytes, "--executable")) break;
+        } else return null;
+    }
     for (run.argv.items) |arg| {
         if (arg != .artifact) continue;
         const artifact = arg.artifact.artifact;
@@ -168,25 +200,94 @@ fn testObject(run: *std.Build.Step.Run) ?*std.Build.Step.Compile {
     return null;
 }
 
-fn collect(b: *std.Build, step: *std.Build.Step, visited: *std.AutoHashMap(*std.Build.Step, void), selections: *Selections) void {
+fn collect(alloc: std.mem.Allocator, step: *std.Build.Step, visited: *std.AutoHashMap(*std.Build.Step, void), selections: *Selections) void {
     if ((visited.getOrPut(step) catch @panic("OOM")).found_existing) return;
     if (step.cast(std.Build.Step.Run)) |run| if (testObject(run)) |object| {
-        var filters: std.ArrayListUnmanaged([]const u8) = .empty;
-        var listing = false;
-        for (run.argv.items, 0..) |arg, i| {
-            if (arg != .bytes) continue;
-            if (std.mem.eql(u8, arg.bytes, "--list-tests")) listing = true;
-            if (std.mem.eql(u8, arg.bytes, "--suite-filter") and i + 1 < run.argv.items.len and run.argv.items[i + 1] == .bytes)
-                filters.append(b.allocator, run.argv.items[i + 1].bytes) catch @panic("OOM");
-        }
-        // An inventory listing does not execute tests.
-        if (!listing) {
-            // Without runtime filters, the binary's compile filters select.
-            const selection: Selection = if (filters.items.len != 0) filters.items else object.filters;
+        if (parseSelection(alloc, run.argv.items)) |selection| {
             const entry = selections.getOrPut(object) catch @panic("OOM");
             if (!entry.found_existing) entry.value_ptr.* = .empty;
-            entry.value_ptr.append(b.allocator, .{ .step = step, .selection = selection }) catch @panic("OOM");
+            entry.value_ptr.append(alloc, .{ .step = step, .selection = selection }) catch @panic("OOM");
         }
     };
-    for (step.dependencies.items) |dependency| collect(b, dependency, visited, selections);
+    for (step.dependencies.items) |dependency| collect(alloc, dependency, visited, selections);
+}
+
+fn parseSelection(alloc: std.mem.Allocator, argv: []const std.Build.Step.Run.Arg) ?Selection {
+    var lists = [_]std.ArrayList([]const u8){ .empty, .empty, .empty };
+    var partitioned = false;
+    var i: usize = 0;
+    while (i < argv.len) : (i += 1) {
+        if (argv[i] != .bytes) continue;
+        const raw = argv[i].bytes;
+        const arg = if (std.mem.eql(u8, raw, "--common-skip-filter")) "--skip-test-filter" else raw;
+        if (std.mem.eql(u8, arg, "--list-tests")) return null;
+        if (!std.mem.startsWith(u8, arg, "-")) {
+            lists[1].append(alloc, arg) catch @panic("OOM");
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "--partition-filter") and i + 1 < argv.len and argv[i + 1] == .bytes) {
+            // run_test_partitions.py runs these filters plus their
+            // complement within the storage namespace.
+            if (!partitioned) lists[0].append(alloc, "storage.") catch @panic("OOM");
+            partitioned = true;
+            i += 1;
+            lists[0].append(alloc, argv[i].bytes) catch @panic("OOM");
+            continue;
+        }
+        for ([_][]const u8{ "--suite-filter", "--test-filter", "--skip-test-filter" }, &lists) |flag, *list| {
+            if (!std.mem.startsWith(u8, arg, flag)) continue;
+            if (arg.len == flag.len and i + 1 < argv.len and argv[i + 1] == .bytes) {
+                i += 1;
+                list.append(alloc, argv[i].bytes) catch @panic("OOM");
+            } else if (arg.len > flag.len and arg[flag.len] == '=') {
+                list.append(alloc, arg[flag.len + 1 ..]) catch @panic("OOM");
+            }
+            break;
+        }
+    }
+    // All runs of this object already share its compile filters.
+    return .{ .suite = lists[0].items, .include = lists[1].items, .skip = lists[2].items };
+}
+
+test "only compatible name domains and anchors imply coverage" {
+    try std.testing.expect(!implies("storage.db.test.", "storage"));
+    try std.testing.expect(!implies("^storage.db", "storage"));
+    try std.testing.expect(!implies("storage.db", "^storage."));
+    try std.testing.expect(implies("^storage.db", "^storage."));
+    try std.testing.expect(implies("db restore", "restore"));
+}
+
+test "gates may jointly cover alternatives but user filters and exclusions narrow coverage" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const args = [_]std.Build.Step.Run.Arg{
+        .{ .bytes = @constCast("--suite-filter") },
+        .{ .bytes = @constCast("sql") },
+        .{ .bytes = @constCast("--test-filter=lock") },
+        .{ .bytes = @constCast("--skip-test-filter") },
+        .{ .bytes = @constCast("slow") },
+    };
+    var runs: std.ArrayList(Run) = .empty;
+    try runs.append(arena.allocator(), .{ .step = undefined, .selection = parseSelection(arena.allocator(), &args).? });
+    try std.testing.expect(!covers(runs, .{}));
+    try std.testing.expect(!covers(runs, .{ .suite = &.{"sql lock"} }));
+    try std.testing.expect(!covers(runs, .{ .suite = &.{"sql"}, .skip = &.{"slow"} }));
+    try runs.append(arena.allocator(), .{ .step = undefined, .selection = .{ .suite = &.{"graph"} } });
+    try std.testing.expect(covers(runs, .{ .suite = &.{ "sql lock", "graph restore" }, .skip = &.{"slow"} }));
+    try std.testing.expect(parseSelection(arena.allocator(), &.{.{ .bytes = @constCast("--list-tests") }}) == null);
+}
+
+test "partition complement is scoped to storage and preserves common exclusions" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const selection = parseSelection(arena.allocator(), &.{
+        .{ .bytes = @constCast("--partition-filter") },
+        .{ .bytes = @constCast("db restore") },
+        .{ .bytes = @constCast("--common-skip-filter") },
+        .{ .bytes = @constCast("slow") },
+    }).?;
+    try std.testing.expectEqual(@as(usize, 2), selection.suite.len);
+    try std.testing.expectEqualStrings("storage.", selection.suite[0]);
+    try std.testing.expectEqualStrings("db restore", selection.suite[1]);
+    try std.testing.expectEqualStrings("slow", selection.skip[0]);
 }

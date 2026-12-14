@@ -1465,12 +1465,21 @@ pub fn create(b: *std.Build) ?Artifacts {
     if (strip) @import("pkg/antfly/build/runtime.zig").stripBuildGraph(b);
     @import("pkg/antfly/build/linked_tests.zig").finalizeNativeLinks(b);
     @import("build_support/antfly/test_cache_lifetime.zig").add(b, unit_gate);
-    @import("build_support/compile_memory.zig").applyMemoryOverrides(b);
     // Runs last so it sees every test step the build defines.
-    @import("build_support/antfly/test_gate_coverage.zig").add(b, &.{
+    const selections = @import("build_support/antfly/test_gate_coverage.zig").add(b, &.{
+        .{ .step = "antfly-api-sql-connected-subscription-test", .reason = "requires the disposable PostgreSQL publisher in generate_sql_connected_subscription_reference.py --mounted-antfly" },
+        .{ .step = "lite-write-amplification", .reason = "on-demand physical sync measurement, capi-test runs the correctness gates" },
+        .{ .step = "lite-write-amplification-cpu", .reason = "on-demand CPU cost measurement" },
         .{ .step = "capi-local-model-test", .reason = "needs installed embedding, reranking and generation models" },
         .{ .step = "antfly-storage-vectorindex-recall-test", .reason = "recall quality measurement; CI qualifies recall through antfly-recall-conformance" },
     });
+    assignDefaultAggregateMaxRss(
+        b,
+        selections,
+        @as(usize, if (target.result.os.tag == .macos) 10 else 7) * 1024 * 1024 * 1024,
+        6 * 1024 * 1024 * 1024,
+    );
+    @import("build_support/compile_memory.zig").applyMemoryOverrides(b);
     return .{ .runtime = runtime, .inference = inference_graph, .wasm = wasm.artifact, .inference_steps = inference_steps };
 }
 

@@ -97,7 +97,9 @@ gc: ## Garbage-collect build caches across all worktrees (DRY_RUN=1 to preview).
 .PHONY: zig-checksums-check zig-generated-check zig-openapi-check test-gates-check
 
 test-gates-check: ## Check every declared CI test gate is still run by a workflow.
-	python3 zig/tools/check_test_gates.py
+	$(SCRIPTS_PY) -m unittest discover -s zig/tools -p test_check_test_gates.py
+	$(SCRIPTS_PY) zig/tools/check_test_gates.py
+	cd zig && $(ZIG) test build_support/antfly/test_gate_coverage.zig
 
 zig-%: ## Run a zig/Makefile target (zig-test, zig-unit-test, zig-generate, ...).
 	$(ZIG_MAKE) $* ZIG_BUILD_FLAGS="$(ZIG_BUILD_FLAGS)"
