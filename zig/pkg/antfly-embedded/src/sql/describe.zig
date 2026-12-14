@@ -295,16 +295,34 @@ fn typedValuesSource(allocator: std.mem.Allocator, source: *const ast.Select, in
 /// Read only the authenticated target binding before choosing the existing
 /// SQL session/read-set owner. No scalar, default or trigger executes here.
 pub fn requiresMutationCoordination(a: std.mem.Allocator, backend: catalog.Backend, statement: ast.Statement) !bool {
+    return (try mutationAdmission(a, backend, statement, false)).guarded;
+}
+
+const MutationAdmission = struct {
+    guarded: bool = false,
+    native: bool = false,
+};
+
+pub fn mutationAdmission(a: std.mem.Allocator, backend: catalog.Backend, statement: ast.Statement, discover_native: bool) anyerror!MutationAdmission {
     const target: ast.Name = switch (statement) {
         .insert => |v| v.table,
         .update => |v| v.table,
         .delete => |v| v.table,
         .merge => |v| v.table,
-        else => return false,
+        .effect_block => |block| {
+            if (!discover_native) return .{};
+            if ((try mutationAdmission(a, backend, block.statement.*, true)).native) return .{ .native = true };
+            for (block.definitions) |definition| switch (definition.body) {
+                .query => {},
+                .mutation => |mutation| if ((try mutationAdmission(a, backend, mutation.*, true)).native) return .{ .native = true },
+            };
+            return .{};
+        },
+        else => return .{},
     };
     const action: catalog.Action = if (statement == .merge or @import("mutation_policy.zig").selectRequired(statement)) .read_write else .write;
     const table = try backend.vtable.resolve(backend.ptr, a, target, action);
-    return @import("statement_effects.zig").requiresCoordination(table);
+    return .{ .guarded = @import("statement_effects.zig").requiresCoordination(table), .native = discover_native and table.sql_persistence != null };
 }
 
 pub fn bind(allocator: std.mem.Allocator, backend: catalog.Backend, compiled: *const compiler.Compiled, explicit_parameter_types: []const ?ast.ColumnType) anyerror!BoundStatement {

@@ -1788,7 +1788,16 @@ def assert_native_owner_recovery(
     recovered = ready_boot(catalog_voter(), after["generation"])
     assert recovered["unclean_restart"], recovered
     endpoint = current_sql_endpoint()
-    status, result = native_sql(endpoint, "SELECT id FROM unlogged_recovery")
+    deadline = time.monotonic() + 20
+    while True:
+        status, result = native_sql(endpoint, "SELECT id FROM unlogged_recovery")
+        if status == 200:
+            break
+        assert status == 503 and result["retryable"] and time.monotonic() < deadline, (
+            status,
+            result,
+        )
+        time.sleep(0.25)
     assert status == 200 and result["rows"] == [], (status, result)
     status, result = native_sql(
         endpoint, "INSERT INTO unlogged_recovery VALUES (2, -1)"
@@ -1796,6 +1805,20 @@ def assert_native_owner_recovery(
     assert status != 200 and result["code"] == "23514", (status, result)
     status, result = native_sql(endpoint, "INSERT INTO unlogged_recovery VALUES (2, 5)")
     assert status == 200 and result["rows_affected"] == 1, (status, result)
+    status, result = native_sql(
+        endpoint,
+        "MERGE INTO unlogged_recovery t USING (VALUES (2, 7), (3, 9)) s(id, score) "
+        "ON t.id = s.id WHEN MATCHED THEN UPDATE SET score = s.score "
+        "WHEN NOT MATCHED THEN INSERT (id, score) VALUES (s.id, s.score)",
+    )
+    assert status == 200 and result["rows_affected"] == 2, (status, result)
+    status, result = native_sql(
+        endpoint, "SELECT id, score FROM unlogged_recovery ORDER BY id"
+    )
+    assert status == 200 and result["rows"] == [["2", "7"], ["3", "9"]], (
+        status,
+        result,
+    )
 
 
 def assert_public_sql_recovery(

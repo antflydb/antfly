@@ -957,6 +957,11 @@ pub const Adapter = struct {
                 return zig017_err;
             });
         }
+        const ephemeral = @import("../session/ephemeral_command.zig");
+        var native_scope: ephemeral.Scope = .{};
+        defer native_scope.deinit();
+        var native_binding: ?ephemeral.Scope.Binding = null;
+        defer if (native_binding) |binding| binding.restore(self);
         var coordinator = session_api.Coordinator{ .server = self.server, .identity = self.identity, .context = self.context, .sync_level = if (self.setting_overlay_source == .connection) try setting_catalog.mutationSyncLevel(self.setting_overlay) else null };
         var owner = session_api.Adapter{ .admitted = self.admitted_mutation, .command_fence = self.context.sql_command_fence, .begin_prepared_completion_only = self.durable_http_session and self.server.txn_sessions.durable != null, .alloc = self.server.alloc, .registry = &self.server.txn_sessions, .node_id = self.server.localSessionNodeId(), .commit_context = &coordinator, .commit_fn = session_api.Coordinator.commit, .rollback_fn = session_api.Coordinator.rollback, .savepoint_fn = if (self.context.sql_command_fence != null) session_api.Coordinator.savepoint else null, .failed_fn = if (self.context.sql_command_fence != null) session_api.Coordinator.failed else null, .supports_range_guards = supportsRangeGuards(self.server), .connection_id = self.connection_id, .connection_revision = self.connection_revision, .connection_overlay = if (self.setting_overlay_source == .durable_session) self.setting_overlay else &.{}, .connection_search_path = if (self.connection_id != null and self.ddl_search_path != null) self.ddl_search_path.?.* else null };
         var session = sessions.Session{ .owner = owner.owner(), .scope = .{ .principal = http_server.transactionPrincipal(self.identity.*) orelse "", .database = self.database, .namespace = self.session_namespace orelse self.namespace } };
@@ -1126,7 +1131,8 @@ pub const Adapter = struct {
         // whether this command needs the existing transaction-owned read set.
         // Resolve through the same authenticated/prepared-name backend used
         // by describe; no candidate/default/VM effect occurs before admission.
-        const protected_mutation = admission: {
+        const needs_native_discovery = ephemeral.eligible(self) and self.server.txn_sessions.durable != null;
+        const mutation_admission = admission: {
             var probe = std.heap.ArenaAllocator.init(alloc);
             defer probe.deinit();
             const previous_target = self.target;
@@ -1152,11 +1158,12 @@ pub const Adapter = struct {
                 self.sql_authority = previous_authority;
                 self.collect_prepared_bindings = previous_collector;
             }
-            break :admission @import("antfly_local_sources").sql_describe.requiresMutationCoordination(probe.allocator(), guarded_backend orelse self.backend(), compiled.statement) catch |err| {
+            break :admission @import("antfly_local_sources").sql_describe.mutationAdmission(probe.allocator(), guarded_backend orelse self.backend(), compiled.statement, needs_native_discovery) catch |err| {
                 zig017_return_error = err;
                 return err;
             };
         };
+        const protected_mutation = mutation_admission.guarded;
         const captured_conflict = compiled.statement == .insert and compiled.statement.insert.conflict != null and compiled.statement.insert.conflict.?.capture_count != 0;
         const deferred_conflict = compiled.statement == .insert and compiled.statement.insert.conflict != null and compiled.statement.insert.conflict.?.deferred_count != 0;
         const versioned_returning = ast.returningWriteVersion(compiled.statement);
@@ -1170,6 +1177,17 @@ pub const Adapter = struct {
                 zig017_return_error = error.SqlRangeTrackingRequired;
                 break :zig017_failure error.SqlRangeTrackingRequired;
             };
+            if (mutation_admission.native) {
+                try native_scope.start(self, alloc, compiled.statement, parameters);
+                native_binding = native_scope.attach(self);
+                coordinator.context = self.context;
+                owner.command_fence = self.context.sql_command_fence;
+                owner.connection_id = self.connection_id;
+                owner.connection_revision = self.connection_revision;
+                owner.connection_search_path = if (self.ddl_search_path) |path| path.* else null;
+                owner.failed_fn = session_api.Coordinator.failed;
+                owner.savepoint_fn = session_api.Coordinator.savepoint;
+            }
             // This is a SQL implicit transaction, so use the SQL frontend's
             // default characteristics. The lower-level Session default is
             // serializable and would pin/activate every database table,
@@ -1189,7 +1207,7 @@ pub const Adapter = struct {
                 .mutation = true,
             };
             self.admitted_mutation = owner.admitted orelse try self.server.txn_sessions.mutation(self.server.alloc, session.transaction_id.?, self.server.localSessionNodeId());
-            return self.executeTransaction(alloc, compiled, parameters, limits, guarded_backend, .{
+            var result = self.executeTransaction(alloc, compiled, parameters, limits, guarded_backend, .{
                 .session = &session,
                 .implicit = if (implicit_guarded) &implicit_scope else null,
                 .statement_source = statement_source,
@@ -1205,12 +1223,16 @@ pub const Adapter = struct {
                 var failure = err;
                 if (implicit_guarded) {
                     failure = implicit_scope.failure(err);
+                    if (native_binding != null) native_scope.failed(self.identity.*, failure);
                 } else if (err != error.SqlWriteCapacityUnavailable) {
                     failure = transactionStatementFailure(&session, err);
                 }
                 zig017_return_error = failure;
                 return failure;
             };
+            errdefer result.deinit();
+            if (native_binding != null) native_scope.finish() catch return error.SqlMutationOutcomeUnknown;
+            return result;
         }
         // Allocate no transaction until a transaction-scoped effect actually
         // executes. Parser flags cannot see effects hidden inside bound routines
