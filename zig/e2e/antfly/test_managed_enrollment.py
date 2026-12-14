@@ -5452,6 +5452,34 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
                 prepare=True,
             ).fetchall()
 
+        def projected_comparisons():
+            # On the unmatched row both comparisons must preserve SQL NULL.
+            return reads.execute(
+                "SELECT r._id, r.notes = l.notes AS same, "
+                "NOT (l.notes <> %s) AS labeled "
+                "FROM range_records r LEFT JOIN range_labels l ON r._id = l._id "
+                "WHERE r.visits > 0 ORDER BY r.visits",
+                (label_marker,),
+                prepare=True,
+            ).fetchall()
+
+        def projected_branch():
+            # A public true branch does not exempt either protected input.
+            return reads.execute(
+                "SELECT r.visits > 0 OR r.notes = l.notes AS public_match "
+                + joined
+                + " WHERE r.visits > 0",
+                prepare=True,
+            ).fetchall()
+
+        def projected_label():
+            return reads.execute(
+                "SELECT visits, notes = %s AS matched FROM range_labels "
+                "WHERE visits > 0 ORDER BY visits",
+                (label_marker,),
+                prepare=True,
+            ).fetchall()
+
         def boolean_join_filter():
             # Public matches must not short-circuit either decrypt grant.
             # NOT over a null-extended row stays unknown and excludes it.
@@ -5621,6 +5649,18 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
             assert filtered_labels() == [(13,), (42,)]
             assert filtered_count() == (2,)
             assert filtered_join() == [("0-lower",)]
+            assert projected_comparisons() == [
+                ("0-lower", False, True),
+                (split_key, None, None),
+                ("z-upper", False, False),
+            ]
+            assert projected_branch() == [(True,), (True,)]
+            assert projected_label() == [
+                (9, False),
+                (13, True),
+                (15, False),
+                (42, True),
+            ]
             assert boolean_join_filter() == [("0-lower",), ("z-upper",)]
             assert mixed_boolean_filter() == [(9,)]
             assert boolean_count() == (2,)
@@ -5713,6 +5753,9 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
             filtered_labels,
             filtered_count,
             filtered_join,
+            projected_comparisons,
+            projected_branch,
+            projected_label,
             boolean_join_filter,
             mixed_boolean_filter,
             boolean_count,
@@ -5785,6 +5828,9 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
             filtered_labels,
             filtered_count,
             filtered_join,
+            projected_comparisons,
+            projected_branch,
+            projected_label,
             boolean_join_filter,
             mixed_boolean_filter,
             boolean_count,
@@ -6286,6 +6332,11 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
             matched_ids()
         with pytest.raises(psycopg.errors.InsufficientPrivilege):
             both_residual()
+        with pytest.raises(psycopg.errors.InsufficientPrivilege):
+            projected_comparisons()
+        with pytest.raises(psycopg.errors.InsufficientPrivilege):
+            projected_branch()
+        assert projected_label() == [(9, False), (13, True), (15, False), (42, True)]
         with pytest.raises(psycopg.errors.InsufficientPrivilege):
             boolean_join_filter()
         with pytest.raises(psycopg.errors.InsufficientPrivilege):

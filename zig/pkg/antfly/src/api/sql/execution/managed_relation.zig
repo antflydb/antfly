@@ -89,6 +89,17 @@ const ScalarInputs = struct {
         }
     }
 
+    // A projected predicate discloses its operands through the result.
+    // Apply the same bounded row walk even if a public branch is true.
+    // Keep aggregate calls top-level for materialization and spill checks.
+    fn visitProjection(inputs: ?ScalarInputs, expr: *const local.sql_ast.Scalar) error{Forbidden}!void {
+        switch (expr.*) {
+            .call => try visit(inputs, expr, true, 32),
+            .binary, .unary => try visit(inputs, expr, false, 32),
+            else => return error.Forbidden,
+        }
+    }
+
     fn visit(inputs: ?ScalarInputs, node: *const local.sql_ast.Scalar, allow_aggregate: bool, depth: usize) error{Forbidden}!void {
         if (depth == 0) return error.Forbidden;
         switch (node.*) {
@@ -184,7 +195,7 @@ pub fn configureJoinedRead(root: *Adapter, statement: local.sql_ast.Statement) b
     for (select.columns) |column| {
         if (column.wildcard) return false;
         if (column.expression) |expr| {
-            if (!directAggregate(expr)) return false;
+            ScalarInputs.visitProjection(null, expr) catch return false;
             continue;
         }
         // A USING output names the merged key. Both underlying columns
@@ -322,7 +333,7 @@ fn directRead(statement: local.sql_ast.Statement) bool {
     for (select.columns) |column| {
         if (column.wildcard) return false;
         if (column.expression) |expr| {
-            if (!directAggregate(expr)) return false;
+            ScalarInputs.visitProjection(null, expr) catch return false;
         } else if (column.field.len == 0) return false;
     }
     return true;
@@ -649,8 +660,7 @@ pub fn bind(root: *Adapter, a: A, target: domain.Target, table: domain.ResolvedT
     if (action == .read) if (root.managed_join) |source| try selectJoinKeys(source, target, protected_names, &selected);
     if (action == .read) for (root.managed_plaintext_projections) |projection| {
         if (projection.expression) |expr| {
-            if (expr.* != .call) return error.Forbidden;
-            try ScalarInputs.visit(inputs, expr, true, 32);
+            try ScalarInputs.visitProjection(inputs, expr);
             continue;
         }
         if (root.managed_join) |source| if (!projectsFrom(source, target, projection.field)) continue;

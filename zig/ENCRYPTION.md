@@ -4032,6 +4032,16 @@ its own decrypt grant even if the client sees only public IDs or a
 count. Nested aggregates, user-defined functions and subqueries in
 these predicates are outside this managed plaintext path.
 
+Direct reads and joins can return comparisons, Boolean combinations
+and null checks in the select list. Each protected operand requires a
+decrypt grant, even when a public condition makes an `OR` expression
+true. An ordinary equality comparison with a missing right-hand row
+in a left join returns SQL NULL. Projected predicates use the same
+32-level expression limit as filters and cannot contain aggregates.
+Stripped Debug CLI `c00b0ab9c0b8` passed the clustered QuePaxa range
+test on encrypted APFS with prepared direct and joined projections,
+revocation on each side, regrant and leader replacement.
+
 Managed `bool_and` and `bool_or` can aggregate row comparisons. Both
 operands and any filter inputs require grants. Stripped Debug CLI
 `728aa0bbd42d` passed the clustered prepared join test with revocation
