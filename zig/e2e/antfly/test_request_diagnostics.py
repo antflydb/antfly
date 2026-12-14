@@ -136,6 +136,11 @@ def test_fixed_chunk_boundaries(stateful_api):
     assert all(c["section_index"] == 0 and "\n" not in c["text"] for c in chunks[:-1])
     assert chunks[-1]["section_index"] == 1
     assert chunks[-1]["text"] == "Gamma delta."
+    body["input"] = "one two\nthree four\nfive six"
+    options.update(target_tokens=4, overlap_tokens=1, hard_separator=False)
+    chunks = stateful_api.s.post(url, json=body, timeout=30).json()["data"]
+    assert chunks[1]["text"] == "four\nfive six"
+    assert chunks[1]["section_index"] == 1
     options["overlap_tokens"] = 20
     assert stateful_api.s.post(url, json=body, timeout=30).status_code == 400
 
@@ -145,6 +150,12 @@ def test_decision_question_paths(stateful_api):
     question = {"type": "choice", "name": "vote", "instructions": "How did they vote?"}
     for extra, field in [
         ({"choices": ["yes", "no"]}, "choices/0"),
+        ({"choices": []}, "choices"),
+        ({"choices": [{"value": "a"}, {"x/y~": "b"}]}, "choices/1/x~1y~0"),
+        ({"choices": [{"value": "a", "description": 1}, {}]}, "choices/0/description"),
+        ({"choices": [{"value": "yes"}, {}]}, "choices/1/value"),
+        ({"type": "score", "levels": [{}, {"label": "ok"}]}, "levels/0/label"),
+        ({"type": "bad"}, "type"),
         ({"labels": ["yes", "no"]}, "labels"),
         (
             {"instructions": "", "choices": [{"value": "yes"}, {"value": "no"}]},

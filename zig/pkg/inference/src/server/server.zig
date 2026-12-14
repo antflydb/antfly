@@ -28783,7 +28783,7 @@ pub const Node = struct {
         }
         if (request.model_identity != null) return error.UnsupportedDecideModel;
         for (public_request.policies) |policy| if (policy.embedding_configured or policy.kind == .multi_choice) return error.UnsupportedDecideModel;
-        for (request.questions) |question| for (question.examples) |examples| if (examples.len != 0) return error.UnsupportedDecideModel;
+        for (request.questions) |question| for (question.examples) |examples| if (examples.len != 0) return if (owner == .http_route) error.UnsupportedDecideExamples else error.UnsupportedDecideModel;
         if (manifest.glide_declared) {
             // GLiDE truncates (encoder) or rejects (decoder) long prompts itself.
             if (request.long_document.mode == .window) return error.UnsupportedDecisionWindowing;
@@ -29447,7 +29447,7 @@ pub const Node = struct {
             if (failure.limit != null) return extractionV2FailureResponse(ctx, err, failure);
             if (err == error.UnsupportedEmbeddingDecisionKind)
                 return unsupportedFeatureResponse(ctx, request_json, err, .{}, "INVALID_REQUEST", "Embedding similarity supports single and multi label sets");
-            if (err == error.InvalidDecideRequest or err == error.UnsupportedDecideModel or err == error.ReservedExtractionMarker) {
+            if (err == error.InvalidDecideRequest or err == error.UnsupportedDecideExamples or err == error.ReservedExtractionMarker) {
                 var arena = std.heap.ArenaAllocator.init(ctx.allocator);
                 defer arena.deinit();
                 if (try @import("decision_diagnostics.zig").diagnose(arena.allocator(), request_json, err)) |problem|
@@ -32330,6 +32330,7 @@ test {
     _ = @import("../documents/executor.zig");
     _ = @import("../documents/artifacts.zig");
     _ = @import("../documents/service.zig");
+    _ = @import("decision_diagnostics.zig");
     _ = @import("antfly_documents").ooxml;
     _ = @import("antfly_cloudflare");
     _ = @import("gliner_boundary_service_test.zig");

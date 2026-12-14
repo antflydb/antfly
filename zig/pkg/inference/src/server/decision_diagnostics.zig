@@ -33,8 +33,12 @@ fn fieldPath(a: A, base: []const u8, field: []const u8) ![]const u8 {
 pub fn diagnose(a: A, bytes: []const u8, err: anyerror) !?Problem {
     const root = std.json.parseFromSliceLeaky(V, a, bytes, .{}) catch return null;
     if (root != .object) return null;
-    const questions = root.object.get("questions") orelse return null;
-    if (questions != .array) return null;
+    if (root.object.get("decision_method")) |method| {
+        if (method != .string or !std.mem.eql(u8, method.string, "typed")) return null;
+    }
+    const questions = root.object.get("questions") orelse V.null;
+    if (questions != .array or questions.array.items.len == 0) return .{ .path = "/questions", .message = "Expected a non-empty array of questions" };
+    if (questions.array.items.len > 64) return null;
     for (questions.array.items, 0..) |question, n| {
         const base = try std.fmt.allocPrint(a, "/questions/{d}", .{n});
         if (question != .object) return .{ .path = base, .message = "Expected a question object" };
@@ -53,15 +57,35 @@ pub fn diagnose(a: A, bytes: []const u8, err: anyerror) !?Problem {
                 return .{ .path = try fieldPath(a, base, field), .message = "Expected a non-empty string" };
         }
         const kind = question.object.get("type").?.string;
-        if ((std.mem.eql(u8, kind, "choice") or std.mem.eql(u8, kind, "multi_choice")) and !question.object.contains("choices"))
-            return .{ .path = try fieldPath(a, base, "choices"), .message = "Expected an array of choice objects" };
+        const choice = std.mem.eql(u8, kind, "choice") or std.mem.eql(u8, kind, "multi_choice");
+        const score = std.mem.eql(u8, kind, "score");
+        if (!choice and !score and !std.mem.eql(u8, kind, "predicate"))
+            return .{ .path = try fieldPath(a, base, "type"), .message = "Unknown question type" };
         for ([_][]const u8{ "choices", "levels" }) |group| {
-            const options = question.object.get(group) orelse continue;
-            if (options != .array) continue;
+            const choices = std.mem.eql(u8, group, "choices");
+            if (if (choices) !choice else !score) {
+                if (question.object.contains(group)) return .{ .path = try fieldPath(a, base, group), .message = "Unexpected field for question type" };
+                continue;
+            }
+            const options = question.object.get(group) orelse V.null;
+            if (options != .array or options.array.items.len < 2) return .{ .path = try fieldPath(a, base, group), .message = "Expected at least two options" };
+            if (options.array.items.len > 64) return null;
+            const required = if (choices) "value" else "label";
             for (options.array.items, 0..) |option, j| {
                 const path = try std.fmt.allocPrint(a, "{s}/{s}/{d}", .{ base, group, j });
-                if (option != .object) return .{ .path = path, .message = "Expected an object with a value field" };
-                if (err == error.UnsupportedDecideModel and option.object.contains("examples")) {
+                if (option != .object) return .{ .path = path, .message = if (choices) "Expected an object with a value field" else "Expected an object with a label field" };
+                for (option.object.keys()) |field| {
+                    if (std.mem.eql(u8, field, required) or std.mem.eql(u8, field, "description") or (choices and std.mem.eql(u8, field, "examples"))) continue;
+                    return .{ .path = try fieldPath(a, path, field), .message = "Unknown option field" };
+                }
+                if (option.object.get("description")) |description| {
+                    if (description != .string or std.mem.trim(u8, description.string, " \r\n\t").len == 0)
+                        return .{ .path = try fieldPath(a, path, "description"), .message = "Expected a non-empty string" };
+                }
+                const label = option.object.get(required) orelse V.null;
+                if (label != .string or std.mem.trim(u8, label.string, " \r\n\t").len == 0)
+                    return .{ .path = try fieldPath(a, path, required), .message = "Expected a non-empty string" };
+                if (err == error.UnsupportedDecideExamples and option.object.contains("examples")) {
                     const model = root.object.get("model") orelse return null;
                     return .{ .@"error" = "UNSUPPORTED_FEATURE", .path = try fieldPath(a, path, "examples"), .message = "This model does not support choice examples", .model = if (model == .string) model.string else null };
                 }
@@ -84,7 +108,8 @@ test "decision diagnostics report schema paths without scanning input text" {
     const marker = (try diagnose(arena.allocator(), bytes, error.ReservedExtractionMarker)).?;
     try std.testing.expectEqualStrings("/questions/0/choices/0/description", marker.path);
     try std.testing.expectEqualStrings("(", marker.reserved.?);
-    const feature = (try diagnose(arena.allocator(), bytes, error.UnsupportedDecideModel)).?;
+    try std.testing.expect(try diagnose(arena.allocator(), bytes, error.UnsupportedDecideModel) == null);
+    const feature = (try diagnose(arena.allocator(), bytes, error.UnsupportedDecideExamples)).?;
     try std.testing.expectEqualStrings("UNSUPPORTED_FEATURE", feature.@"error");
     try std.testing.expectEqualStrings("/questions/0/choices/0/examples", feature.path);
 }

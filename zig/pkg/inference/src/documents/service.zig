@@ -437,7 +437,9 @@ pub fn Service(comptime Node: type) type {
                 const source_alloc = source_arena.allocator();
                 run.source_count += 1;
                 var source_limits = run.limits;
-                source_limits.max_pages = run.limits.max_pages -| run.usage.visited_pages;
+                // Metadata visits no pages. Keep the source parser's absolute
+                // bound even when the reader has a smaller processing budget.
+                source_limits.max_pages = if (request.metadata_only) sources.max_source_pages else run.limits.max_pages -| run.usage.visited_pages;
                 source_limits.max_source_bytes = run.limits.max_source_bytes -| run.source_bytes;
                 const source_bytes = if (pinned_sources) |refs|
                     try run.durable.?.store.read(source_alloc, refs[source_index], source_limits.max_source_bytes)
@@ -456,9 +458,9 @@ pub fn Service(comptime Node: type) type {
                 };
                 defer source.deinit();
                 inputs.items[source_index].media_type = source.input.media_type;
-                try fingerprints.append(a, .{ .id = input.id, .page_count = try source.pageCount(), .sha256 = try a.dupe(u8, &source.fingerprint), .page_number = if (attached) |attachments| attachments.pageNumber(source_index) else null });
-                if (request.metadata_only) continue;
                 const count = try source.pageCount();
+                try fingerprints.append(a, .{ .id = input.id, .page_count = count, .sha256 = try a.dupe(u8, &source.fingerprint), .page_number = if (attached) |attachments| attachments.pageNumber(source_index) else null });
+                if (request.metadata_only) continue;
                 // Sources freeze their shared PDF index before workers borrow
                 // it; every page owns mutable decode/render state and scratch.
                 const io: ?std.Io = if (control.io) |owned_io| owned_io else if (@hasDecl(Node, "documentIo")) node.documentIo() else null;
@@ -2119,6 +2121,9 @@ test "document extraction keeps independent sources atomic and reuses retained r
         publication: ?durable.Digest = null,
         fn documentDefinition(self: *@This(), a: A, name: []const u8, operation: c.Operation) !?[]const u8 {
             // The current PDF fixture must exhaust either budget on its first source.
+            if (std.mem.eql(u8, name, "single-page-reader")) return try a.dupe(u8,
+                \\{"models":[{"name":"native","model":"antfly/native-document","operation":"read"}],"read":{"reader":"native"},"budget":{"max_pages":1}}
+            );
             if (std.mem.eql(u8, name, "limited-output-reader")) return try a.dupe(u8,
                 \\{"models":[{"name":"native","model":"antfly/native-document","operation":"read"}],"read":{"reader":"native"},"budget":{"max_output_bytes":512}}
             );
@@ -2293,6 +2298,20 @@ test "document extraction keeps independent sources atomic and reuses retained r
     , .{}));
     try std.testing.expectEqual(@as(usize, 0), fake.calls);
     fake.downloads = 0;
+    {
+        var reader = Fake{};
+        const summary = try Service(Fake).readJson(&reader, a,
+            \\{"model":"single-page-reader","metadata_only":true,"documents":[{"id":"pdf","url":"fixture","media_type":"application/pdf"}]}
+        , .{});
+        defer a.free(summary);
+        const summary_result = try std.json.parseFromSlice(V, a, summary, .{});
+        defer summary_result.deinit();
+        try std.testing.expectEqual(@as(i64, 2), summary_result.value.object.get("document").?.object.get("sources").?.array.items[0].object.get("page_count").?.integer);
+        try std.testing.expectEqual(@as(i64, 0), summary_result.value.object.get("usage").?.object.get("visited_pages").?.integer);
+        try std.testing.expectError(error.DocumentPageLimitExceeded, Service(Fake).readJson(&reader, a,
+            \\{"model":"single-page-reader","documents":[{"id":"pdf","url":"fixture","media_type":"application/pdf"}]}
+        , .{}));
+    }
     try std.testing.expectError(error.DocumentOutputTooLarge, Service(Fake).readJson(&fake, a,
         \\{"model":"limited-output-reader","documents":[{"id":"one","url":"output-regions","media_type":"application/pdf"},{"id":"two","url":"output-regions","media_type":"application/pdf"}]}
     , .{}));
