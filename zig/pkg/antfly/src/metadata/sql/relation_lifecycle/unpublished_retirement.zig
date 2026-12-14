@@ -48,7 +48,15 @@ pub const Proof = struct {
         if (self.uninitialized_attempt != null and self.initialized == null) return error.InvalidSqlRelationPersistence;
         if (self.initialized) |image| {
             try image.verify();
-            if (image.metadata_group_id != self.metadata_group or !image.binding.descriptor.eql(self.descriptor) or !std.meta.eql(image.creation_scope, @as(?@import("attestation.zig").CreationScope, self.plan)) or image.binding.table_id != self.namespace.table_id or image.binding.shard_id != self.namespace.shard_id or image.binding.range_id != self.namespace.range_id) return error.InvalidSqlRelationPersistence;
+            // A later boot can cancel a predecessor's image, including after
+            // a root change. A single boot generation has exactly one instance.
+            if (image.metadata_group_id != self.metadata_group or
+                !std.mem.eql(u8, &image.identity.metadata_incarnation, &self.metadata_incarnation) or
+                image.boot_generation > self.boot_generation or
+                (image.boot_generation == self.boot_generation and !std.mem.eql(u8, &image.binding.native_instance, &self.native_instance)) or
+                !image.binding.descriptor.eql(self.descriptor) or !std.meta.eql(image.creation_scope, @as(?@import("attestation.zig").CreationScope, self.plan)) or
+                image.binding.table_id != self.namespace.table_id or image.binding.shard_id != self.namespace.shard_id or
+                image.binding.range_id != self.namespace.range_id) return error.InvalidSqlRelationPersistence;
         }
         if (self.version != 1 or self.metadata_group == 0 or self.group == 0 or self.boot_generation == 0 or self.cancellation_revision == 0 or
             std.mem.allEqual(u8, &self.native_instance, 0) or std.mem.allEqual(u8, &self.metadata_incarnation, 0)) return error.InvalidSqlRelationPersistence;
@@ -75,6 +83,11 @@ fn optional(reader: anytype, selected: []const u8) !?[]const u8 {
     return reader.get(selected) catch |err| return if (err == error.NotFound) null else err;
 }
 
+fn matchesPlan(a: A, job: stages.Job, scope: @import("attestation.zig").CreationScope) !bool {
+    return std.mem.eql(u8, &job.plan.id, &scope.plan_id) and std.mem.eql(u8, &job.plan_digest, &scope.plan_digest) and
+        std.mem.eql(u8, &try job.plan.digest(a), &scope.plan_digest);
+}
+
 /// The caller supplies the actual registered Boot from this same transaction,
 /// never a user body. Declaration absence alone is not authority: every exact
 /// initialized/import receipt and immutable hidden target is rejoined here.
@@ -83,8 +96,9 @@ pub fn capture(a: A, reader: anytype, group: u64, scope: @import("attestation.zi
     try boot.validate();
     var buffer: [320]u8 = undefined;
     const encoded = (try optional(reader, try stages.jobKey(&buffer, group, scope.plan_id))) orelse return error.RestoreStagingScopeChanged;
+    if (encoded.len > stages.max_encoded_bytes) return error.InvalidRestoreStaging;
     const job = try std.json.parseFromSliceLeaky(stages.Job, a, encoded, .{ .allocate = .alloc_always });
-    if (!std.mem.eql(u8, &job.plan_digest, &scope.plan_digest)) return error.RestoreStagingScopeChanged;
+    if (!try matchesPlan(a, job, scope)) return error.RestoreStagingScopeChanged;
     const raw_progress = (try optional(reader, try stages.progressKey(&buffer, group, scope.plan_id))) orelse return error.RestoreStagingScopeChanged;
     const progress = try std.json.parseFromSliceLeaky(stages.Progress, a, raw_progress, .{});
     if (progress.state != .canceling) return error.RestoreStagingProgressChanged;
@@ -101,6 +115,10 @@ pub fn capture(a: A, reader: anytype, group: u64, scope: @import("attestation.zi
     const effective = attempts.effective;
     const reserved = if (effective != null and effective.?.initialized == null) attempts.current else null;
     const initialized = if (effective) |value| value.initialized orelse if (reserved) |attempt| attempt.previous_initialized else null else null;
+    if (initialized) |image| {
+        if (image.boot_generation == boot.generation and (image.reporter_incarnation != boot.reporter_incarnation or
+            !std.mem.eql(u8, &try image.identity.digest(), &try boot.identity.digest()))) return error.InvalidSqlRelationPersistence;
+    }
     const range = target.ranges[0];
     if (initialized == null and (try optional(reader, try stages.receiptKey(&buffer, group, scope.plan_id, .importing, range.group_id)) != null or try optional(reader, try stages.receiptKey(&buffer, group, scope.plan_id, .validating, range.group_id)) != null)) return error.InvalidSqlRelationPersistence;
     const result: Proof = .{ .metadata_group = group, .metadata_incarnation = boot.identity.metadata_incarnation, .plan = scope, .namespace = .{ .table_id = target_id, .shard_id = @import("../../table_manager.zig").rangeDocIdentityShardId(range), .range_id = @import("../../table_manager.zig").rangeDocIdentityRangeId(range) }, .group = range.group_id, .descriptor = descriptor, .boot_generation = boot.generation, .native_instance = boot.instance, .cancellation_revision = progress.revision, .initialized = initialized, .uninitialized_attempt = if (reserved) |attempt| .{ .number = attempt.number, .digest = try attempt.digest() } else null };
@@ -142,8 +160,9 @@ pub fn read(a: A, reader: anytype, group: u64, scope: @import("attestation.zig")
     // existing immutable job and its actual canceled-owner receipt, including
     // after finish_cancel removed the live hidden directory.
     const job_raw = (try optional(reader, try stages.jobKey(&buffer, group, scope.plan_id))) orelse return error.InvalidSqlRelationPersistence;
+    if (job_raw.len > stages.max_encoded_bytes) return error.InvalidRestoreStaging;
     const job = try std.json.parseFromSliceLeaky(stages.Job, a, job_raw, .{});
-    if (!std.mem.eql(u8, &job.plan_digest, &scope.plan_digest)) return error.InvalidSqlRelationPersistence;
+    if (!try matchesPlan(a, job, scope)) return error.InvalidSqlRelationPersistence;
     const target = for (job.plan.targets) |candidate| {
         if (candidate.table.table_id == table) break candidate;
     } else return error.InvalidSqlRelationPersistence;
@@ -259,6 +278,18 @@ fn testRetainedCancellation(mode: enum { absent, historical, hybrid }) !void {
         errdefer txn.abort();
         proof = try capture(working, &txn, 1, scope, 201, boot);
         try std.testing.expectEqual(mode == .absent, proof.initialized == null);
+        if (proof.initialized) |image| {
+            var other = boot;
+            other.identity.metadata_incarnation[0] = 'b';
+            try std.testing.expectError(error.InvalidSqlRelationPersistence, capture(working, &txn, 1, scope, 201, other));
+            other = boot;
+            other.generation = image.boot_generation;
+            try std.testing.expectError(error.InvalidSqlRelationPersistence, capture(working, &txn, 1, scope, 201, other));
+            other.instance = image.binding.native_instance;
+            try std.testing.expectError(error.InvalidSqlRelationPersistence, capture(working, &txn, 1, scope, 201, other));
+            other.reporter_incarnation = image.reporter_incarnation;
+            _ = try capture(working, &txn, 1, scope, 201, other);
+        }
         try stage(working, &txn, proof, boot);
         // Compact rows alone have no disposal authority, even in the exact
         // transaction about to install the existing canceled-owner position.
@@ -277,6 +308,13 @@ fn testRetainedCancellation(mode: enum { absent, historical, hybrid }) !void {
         var txn = try store.beginWriteTxn();
         defer txn.abort();
         try std.testing.expectEqualDeep(proof, (try readGroup(working, &txn, 1, 202)).?);
+        // Keep the plan ID and claimed digest but substitute another cohort.
+        var changed = job;
+        changed.plan.cohort_digest[0] ^= 1;
+        try txn.put(try stages.jobKey(&buffer, 1, plan.id), try std.json.Stringify.valueAlloc(working, changed, .{}));
+        try std.testing.expectError(error.InvalidSqlRelationPersistence, readGroup(working, &txn, 1, 202));
+        try std.testing.expectError(error.RestoreStagingScopeChanged, capture(working, &txn, 1, scope, 201, boot));
+        try txn.put(try stages.jobKey(&buffer, 1, plan.id), try std.json.Stringify.valueAlloc(working, job, .{}));
         if (signature) |*sig| {
             const proof_key = try proof.initialized.?.proofKey(&buffer);
             try txn.delete(proof_key);
