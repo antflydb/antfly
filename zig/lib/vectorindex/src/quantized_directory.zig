@@ -1489,7 +1489,16 @@ pub const VerifiedReader = struct {
                     pos += 1;
                 }
                 try source.check();
-                if (buf.len == 0) buf = alloc.alloc(u8, span_limit) catch return stats;
+                // Reserve the wider scratch only when a claimed range needs it.
+                // Drop the smaller allocation before growing so a worker never
+                // holds two buffers. A failed allocation leaves unverified slots
+                // available for ordinary mapped access or another caller.
+                if (length > buf.len) {
+                    alloc.free(buf);
+                    buf = &.{};
+                    const capacity = if (length <= ordered_limit) ordered_limit else span_limit;
+                    buf = alloc.alloc(u8, capacity) catch return stats;
+                }
                 try source.read(@intCast(loc.offset), buf[0..length]);
                 stats.calls += 1;
                 stats.bytes += length;
@@ -2549,6 +2558,33 @@ test "ordered posting reads widen contiguous spans without crossing a hole" {
     }
     try std.testing.expectEqual(stats[0].bytes, stats[1].bytes);
     try std.testing.expect(stats[1].calls < stats[0].calls);
+
+    // With just enough scratch for the original span, a wide reader must
+    // finish the short prefix, release all claims on OOM and allow retry.
+    var reader = try VerifiedReader.init(alloc, encoded);
+    defer reader.deinit();
+    reader.mapped_checksum_reads = true;
+    try reader.enableOrderedReads();
+    var bits = try std.DynamicBitSetUnmanaged.initFull(alloc, total);
+    defer bits.deinit(alloc);
+    bits.unset(2);
+    bits.unset(total / 2);
+    const scratch = try alloc.alloc(u8, VerifiedReader.ordered_limit);
+    defer alloc.free(scratch);
+    var fixed = std.heap.FixedBufferAllocator.init(scratch);
+    var src = Source{ .dir = &reader, .limit = 1024 * 1024 };
+    const partial = try reader.readOrderedBounded(fixed.allocator(), std.testing.io, &bits, &src, src.limit);
+    try std.testing.expectEqual(@as(usize, 1), partial.calls);
+    try std.testing.expectEqual(@as(usize, total - 4), bits.count());
+    try std.testing.expectEqual(@as(usize, 0), fixed.end_index);
+    for (reader.pending) |*claim| {
+        try std.testing.expect(claim.tryLock());
+        claim.unlock();
+    }
+    const retry = try reader.readOrderedBounded(alloc, std.testing.io, &bits, &src, src.limit);
+    try std.testing.expectEqual(@as(usize, 0), bits.count());
+    try std.testing.expectEqual(stats[1].bytes, partial.bytes + retry.bytes + reader.locationAt(2).?.len);
+    for (0..total) |n| try std.testing.expectEqual(n == 2 or n == total / 2, reader.needsVerificationAt(n));
 }
 
 test "ordered posting reads coordinate eight callers and release claims on failure" {
