@@ -229,6 +229,8 @@ pub const Worker = struct {
             } else if (@import("context_index_access.zig").projectsGenerated(req.fields)) {
                 return error.UnsupportedQueryRequest;
             }
+            if (controlled.recorded_context_audience) |audience|
+                try @import("context_index_access.zig").requireProjectionAudience(req.fields, audience);
         }
         controlled.timeout_ms = try self.remainingTimeoutMs();
         controlled.cancellation = self.cancellation;
@@ -2042,14 +2044,13 @@ pub fn requireArtifactTraversal(req: db_mod.types.SearchRequest) !void {
                         else => try requireArtifactSelector(req, query.start_nodes, false),
                     }
                     if (pattern.edges.len == 0) return error.UnsupportedQueryRequest;
-                    // MATCH hydration uses the pinned document generation
-                    // and row admission, but cannot carry a producer audience
-                    // for generated fields.
+                    // MATCH uses the same scoped hydration worker as traversal.
+                    // Deferred inputs must come from the named evaluation plan.
                     if (query.include_documents and (query.include_all_fields or query.fields.len == 0 or
-                        query.defer_document_projection or @import("context_index_access.zig").projectsGenerated(query.fields)))
+                        (query.defer_document_projection and (!req.evaluation_graph or req.evaluation_json.len == 0))))
                         return error.UnsupportedQueryRequest;
-                    try requireArtifactPatternNodes(pattern.nodes);
-                    for (pattern.optional) |optional| try requireArtifactPatternNodes(optional.nodes);
+                    try requireArtifactPatternNodes(pattern.nodes, pattern);
+                    for (pattern.optional) |optional| try requireArtifactPatternNodes(optional.nodes, null);
                 } else {
                     for (query.pattern) |step| if (step.node_filter.filter_query_json != null)
                         return error.UnsupportedQueryRequest;
@@ -2060,11 +2061,26 @@ pub fn requireArtifactTraversal(req: db_mod.types.SearchRequest) !void {
     }
 }
 
-// Document predicates and cross-table aliases would require separate
-// authorization for the hydration or remote index they introduce.
-fn requireArtifactPatternNodes(nodes: []const graph_pattern_mod.MatchNode) !void {
-    for (nodes) |node| if (node.table != null or node.filter.filter_query_json != null)
-        return error.UnsupportedQueryRequest;
+// A terminal target can use independent table, row and producer admission.
+// It cannot introduce another graph index or authorize further expansion.
+fn requireArtifactPatternNodes(nodes: []const graph_pattern_mod.MatchNode, required: ?graph_pattern_mod.ConjunctivePattern) !void {
+    for (nodes) |node| {
+        if (node.filter.filter_query_json != null) return error.UnsupportedQueryRequest;
+        if (node.table == null) continue;
+        const pattern = required orelse return error.UnsupportedQueryRequest;
+        const anchor = pattern.anchor_alias orelse return error.UnsupportedQueryRequest;
+        if (std.mem.eql(u8, node.alias, anchor) or pattern.optional.len != 0 or pattern.predicates.len != 0)
+            return error.UnsupportedQueryRequest;
+        var terminal = false;
+        for (pattern.edges) |edge| {
+            if (std.mem.eql(u8, edge.from, node.alias)) return error.UnsupportedQueryRequest;
+            if (!std.mem.eql(u8, edge.to, node.alias)) continue;
+            if (terminal or edge.step.direction != .out or edge.step.min_hops != 1 or edge.step.max_hops != 1)
+                return error.UnsupportedQueryRequest;
+            terminal = true;
+        }
+        if (!terminal) return error.UnsupportedQueryRequest;
+    }
 }
 
 fn requireArtifactSelector(req: db_mod.types.SearchRequest, selector: graph_query_mod.NodeSelector, ranked: bool) !void {
@@ -2659,6 +2675,7 @@ const GraphNodeAdmissionContext = struct {
     source_table: []const u8,
     graph_index_name: []const u8,
     source_topology_epoch: u64,
+    deferred_match_fields: ?[]const []const u8 = null,
     source_index_alias_fences: []const db_mod.types.IndexAliasFence = &.{},
     source_identity_read_generation: ?u64,
     source_identity_read_generations: []const db_mod.types.ShardIdentityReadGeneration,
@@ -3310,6 +3327,10 @@ fn executeSingleCrossRange(
         consistency,
     );
     defer admission.deinit();
+    var evaluation = std.heap.ArenaAllocator.init(alloc);
+    defer evaluation.deinit();
+    if (worker.artifact_source != null and graph_query.query.defer_document_projection)
+        admission.deferred_match_fields = try @import("context_index_access.zig").deferredMatchFields(evaluation.allocator(), req, graph_query);
     admission.incoming_probe_options.work_budget = request_work_budget;
     return switch (graph_query.query.query_type) {
         .neighbors, .traverse => try executeDistributedTraverse(
@@ -9655,8 +9676,8 @@ fn hydrateHitsForResultNodes(
     query: graph_query_mod.GraphQuery,
 ) ![]db_mod.types.SearchHit {
     const retrieval = query.documentRetrievalQuery();
-    const include_all_fields = retrieval.include_all_fields;
-    const fields = retrieval.fields;
+    const include_all_fields = admission.deferred_match_fields == null and retrieval.include_all_fields;
+    const fields = admission.deferred_match_fields orelse retrieval.fields;
     // Most nodes are hydrated from the query table. Mention/DocRef edges carry a
     // cross-table endpoint (`node.table`, e.g. the canonical "entities" table)
     // that must be routed and hydrated against *that* table's shard topology,
@@ -9697,8 +9718,8 @@ fn hydrateHitsForResultNodes(
         );
     }
 
-    const generated = @import("context_index_access.zig").projectsGenerated(query.fields);
-    if (generated and (query.defer_document_projection or admission.worker.artifact_source == null))
+    const generated = @import("context_index_access.zig").projectsGenerated(fields) or @import("context_index_access.zig").projectsGenerated(query.fields);
+    if (generated and ((query.defer_document_projection and admission.deferred_match_fields == null) or admission.worker.artifact_source == null))
         return error.UnsupportedQueryRequest;
 
     // Bucket node keys by their effective hydration table.
@@ -15114,6 +15135,15 @@ test "artifact graph expansion scopes every named traversal before fanout" {
     const nodes = pattern.nodes;
     pattern.nodes = &.{ .{ .alias = "origin" }, .{ .alias = "target", .filter = .{ .filter_query_json = "{}" } } };
     try std.testing.expectError(error.UnsupportedQueryRequest, requireArtifactTraversal(request));
+    pattern.nodes = &.{ .{ .alias = "origin" }, .{ .alias = "target", .table = "entities" } };
+    const edges = pattern.edges;
+    // The incoming edge would require a foreign graph owner.
+    try std.testing.expectError(error.UnsupportedQueryRequest, requireArtifactTraversal(request));
+    pattern.edges = &.{.{ .from = "origin", .to = "target" }};
+    try requireArtifactTraversal(request);
+    pattern.edges = &.{.{ .from = "origin", .to = "target", .step = .{ .max_hops = 2 } }};
+    try std.testing.expectError(error.UnsupportedQueryRequest, requireArtifactTraversal(request));
+    pattern.edges = edges;
     pattern.nodes = nodes;
     queries[1].query.start_nodes = .{ .result_ref = .{ .ref = "$graph_results.first" } };
     try std.testing.expectError(error.UnsupportedQueryRequest, requireArtifactTraversal(request));
@@ -15128,7 +15158,7 @@ test "artifact graph expansion scopes every named traversal before fanout" {
     queries[1].query.defer_document_projection = false;
     for ([_][]const u8{ "_artifacts.summary", "_embeddings.dense", "_chunks" }) |field| {
         queries[1].query.fields = &.{ "body", field };
-        try std.testing.expectError(error.UnsupportedQueryRequest, requireArtifactTraversal(request));
+        try requireArtifactTraversal(request);
     }
     queries[1].query.fields = &.{"body"};
     const matches = try executeCrossRange(alloc, H.FakeCatalog.iface(), paged_worker, "docs", request, anchors, .read_index);
@@ -22132,4 +22162,40 @@ test "index alias distributed graph rejects a replaced producer identity before 
     defer admission.deinit();
     try std.testing.expectError(error.CatalogGenerationChanged, admission.ensureTable("docs"));
     try std.testing.expectEqual(@as(usize, 0), worker.calls);
+}
+
+test "artifact graph expansion admits every MATCH evaluation input before projecting public rows" {
+    const access = @import("context_index_access.zig");
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var parsed = try @import("antfly_local_sources").api_query_contract.parsePublicQueryRequest(a, null, "docs",
+        \\{"graph_queries":{"match_rows":{"index":"links","match":{"anchor":"a","nodes":{"a":{},"b":{}},"edges":[{"from":"a","to":"b","types":["cites"]}]},"return":{"bindings":["a","b"],"include_documents":true,"fields":["body"],"limit":10}}},
+        \\ "evaluate":{"graph_query":"match_rows","scope":"matches","max_rows":10,"compute":{"v":{"field":"a.document._artifacts.historical.statement"},"extra":{"field":"b.document.other"}}}}
+    );
+    defer parsed.deinit(a);
+    const graph = parsed.req.graph_queries[0];
+    try std.testing.expect(graph.query.defer_document_projection);
+    const fields = (try access.deferredMatchFields(a, parsed.req, graph)).?;
+    try std.testing.expectEqualDeep(@as([]const []const u8, &.{ "body", "_artifacts.historical.statement", "other" }), fields);
+    try std.testing.expectEqualDeep(@as([]const []const u8, &.{"body"}), graph.query.fields);
+    const selected = try access.selectAlloc(a, "", parsed.req);
+    try std.testing.expectEqualDeep(@as([]const []const u8, &.{"historical"}), selected.roots);
+    const named: db_mod.types.RecordedContextAudience = .{ .artifacts = selected.roots, .allowed_source_ids = &.{} };
+    try access.requireProjectionAudience(fields, named);
+    try std.testing.expectError(error.Forbidden, access.requireProjectionAudience(&.{"_artifacts"}, named));
+    try std.testing.expectError(error.Forbidden, access.requireProjectionAudience(&.{"_chunks.*"}, named));
+    try access.requireProjectionAudience(&.{ "_embeddings", "_chunks.*" }, .{ .all_artifacts = true, .artifacts = &.{}, .allowed_source_ids = &.{} });
+    var modified = graph;
+    modified.query.fields = &.{"_artifacts.summary"};
+    const combined = (try access.deferredMatchFields(a, parsed.req, modified)).?;
+    try std.testing.expectError(error.Forbidden, access.requireProjectionAudience(combined, named));
+    try std.testing.expectEqualDeep(@as([]const []const u8, &.{ "_artifacts.summary", "_artifacts.historical.statement", "other" }), combined);
+    for ([_][]const u8{ "*", "-body", "_artifacts.*" }) |invalid| {
+        modified.query.fields = &.{invalid};
+        try std.testing.expectError(error.UnsupportedQueryRequest, access.deferredMatchFields(a, parsed.req, modified));
+    }
+    modified = graph;
+    modified.name = "unrelated";
+    try std.testing.expectError(error.UnsupportedQueryRequest, access.deferredMatchFields(a, parsed.req, modified));
 }

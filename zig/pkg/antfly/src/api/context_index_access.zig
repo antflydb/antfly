@@ -115,6 +115,67 @@ pub fn projectsGenerated(fields: []const []const u8) bool {
     return projection.all_artifacts or projection.all_chunks or projection.all_embeddings;
 }
 
+/// MATCH evaluation precedes the public projection. Keep its input fields
+/// in the owner read and authorize them alongside the requested output.
+/// Only the original return fields are used by the public response encoder.
+/// The allocator belongs to the caller's temporary arena.
+pub fn deferredMatchFields(a: Allocator, request: db.SearchRequest, entry: db.NamedGraphQuery) !?[]const []const u8 {
+    if (!entry.query.defer_document_projection) return null;
+    if (!request.evaluation_graph or request.evaluation_json.len == 0 or entry.query.match_pattern == null)
+        return error.UnsupportedQueryRequest;
+    const raw = try std.json.parseFromSliceLeaky(std.json.Value, a, request.evaluation_json, .{});
+    const plan = try local.functions_expressions.Plan.parse(a, raw);
+    if (!same(plan.graph_query orelse return error.UnsupportedQueryRequest, entry.name)) return error.UnsupportedQueryRequest;
+    var fields: std.StringArrayHashMapUnmanaged(void) = .empty;
+    var unsupported = entry.query.include_all_fields;
+    for (entry.query.fields) |field| {
+        if (field.len == 0 or field[0] == '-' or std.mem.indexOfScalar(u8, field, '*') != null) {
+            unsupported = true;
+            continue;
+        }
+        try fields.put(a, field, {});
+    }
+    if (fields.count() == 0) unsupported = true;
+    for (plan.required_fields) |path| {
+        const dot = std.mem.indexOfScalar(u8, path, '.') orelse {
+            unsupported = true;
+            continue;
+        };
+        const member = path[dot + 1 ..];
+        if (same(member, "document")) unsupported = true;
+        const prefix = "document.";
+        if (!std.mem.startsWith(u8, member, prefix)) continue;
+        const field = member[prefix.len..];
+        if (field.len == 0 or field[0] == '-' or std.mem.indexOfScalar(u8, field, '*') != null) unsupported = true;
+        try fields.put(a, field, {});
+    }
+    if (!projectsGenerated(fields.keys()) and !projectsGenerated(entry.query.fields)) return null;
+    // A whole binding or wildcard could expose a hidden evaluation input.
+    if (unsupported) return error.UnsupportedQueryRequest;
+    return fields.keys();
+}
+
+// Empty denotes a wildcard. Use the same selector when binding the
+// audience and when checking a worker's final projection before fanout.
+fn projectedProducer(field: []const u8) ?[]const u8 {
+    if (!projectsGenerated(&.{field})) return null;
+    const dot = std.mem.indexOfScalar(u8, field, '.') orelse return "";
+    const name = std.mem.sliceTo(field[dot + 1 ..], '.');
+    return if (std.mem.indexOfScalar(u8, name, '*') != null) "" else name;
+}
+
+pub fn requireProjectionAudience(fields: []const []const u8, audience: db.RecordedContextAudience) !void {
+    try audience.validate();
+    if (audience.all_artifacts) return;
+    for (fields) |field| {
+        const name = projectedProducer(field) orelse continue;
+        if (name.len == 0) return error.Forbidden;
+        for (audience.artifacts) |granted| {
+            if (same(granted, name)) break;
+        } else return error.Forbidden;
+    }
+}
+
 const GeneratedProjections = struct {
     roots: *std.StringArrayHashMapUnmanaged(void),
     requested: bool = false,
@@ -124,14 +185,9 @@ const GeneratedProjections = struct {
         // Retain explicit names for historical audience checks even when
         // declarations have disappeared. Wildcards require all declarations.
         for (fields) |field| {
-            if (!projectsGenerated(&.{field})) continue;
+            const name = projectedProducer(field) orelse continue;
             self.requested = true;
-            const dot = std.mem.indexOfScalar(u8, field, '.') orelse {
-                self.wildcard = true;
-                continue;
-            };
-            const name = std.mem.sliceTo(field[dot + 1 ..], '.');
-            if (name.len == 0 or std.mem.indexOfScalar(u8, name, '*') != null) self.wildcard = true else try self.roots.put(a, name, {});
+            if (name.len == 0) self.wildcard = true else try self.roots.put(a, name, {});
         }
     }
 };
@@ -146,7 +202,10 @@ fn collectGeneratedDocuments(a: Allocator, roots: *std.StringArrayHashMapUnmanag
     try projections.collect(a, request.hierarchy_unit_fields);
     // Every traversal has its own projection, including manually maintained edges.
     if (request.query == .graph) try projections.collect(a, request.query.graph.fields);
-    for (request.graph_queries) |entry| try projections.collect(a, entry.query.fields);
+    for (request.graph_queries) |entry| {
+        const fields = try deferredMatchFields(a, request, entry) orelse entry.query.fields;
+        try projections.collect(a, fields);
+    }
     for (request.graph_retrievers) |entry| try projections.collect(a, entry.query.fields);
     return projections;
 }

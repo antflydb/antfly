@@ -1971,6 +1971,83 @@ def test_context_sources_honor_auth_and_row_policies(
     assert anonymous.status_code == 401, anonymous.text
 
 
+def _manual_match(*, mode, target_table):
+    # The manual edge itself needs no grant on the producer's input table.
+    # Exercise both the return projection and an evaluation-only dependency.
+    fields = ["body", "_artifacts.brief"] if mode == "return" else ["body"]
+    query = {
+        "fields": ["body"],
+        "graph_queries": {
+            "matches": {
+                "index": "manual",
+                "match": {
+                    "anchor": "a",
+                    "nodes": {
+                        "a": {},
+                        "b": {"table": target_table} if target_table else {},
+                    },
+                    "edges": [
+                        {
+                            "from": "a",
+                            "to": "b",
+                            "types": ["records" if target_table else "cites"],
+                            "direction": "out",
+                        }
+                    ],
+                },
+                "return": {
+                    "bindings": ["a", "b"],
+                    "limit": 10,
+                    "include_documents": True,
+                    "fields": fields,
+                },
+            }
+        },
+        "limit": 10,
+    }
+    if mode != "return":
+        value = {"field": "b.document._artifacts.brief.value"}
+        query["evaluate"] = {
+            "graph_query": "matches",
+            "scope": "matches",
+            "max_rows": 10,
+            "compute": {"publication": value},
+        }
+        if mode == "where":
+            query["evaluate"]["compute"] = {"found": {"literal": True}}
+            query["evaluate"]["where"] = {"not": {"is_null": value}}
+    return query
+
+
+def _check_manual_match(api, path, *, allowed, marker, target_table=None):
+    for mode in ("return", "compute", "where"):
+        response = api.request_raw(
+            "POST",
+            path,
+            json=_manual_match(mode=mode, target_table=target_table),
+        )
+        if not allowed:
+            assert response.status_code == 403, response.text
+            assert marker not in response.text
+            continue
+        assert response.status_code == 200, response.text
+        result = response.json()["responses"][0]["graph_results"]["matches"]
+        (row,) = result["rows"]
+        assert row["a"]["key"] == "origin"
+        target = row["b"]["document"]
+        assert "source" not in target, target
+        if mode == "return":
+            assert marker in str(target.get("_artifacts", {}).get("brief")), target
+        else:
+            assert (
+                "_artifacts" not in target and "_artifacts" not in row["a"]["document"]
+            )
+            if mode == "compute":
+                assert marker in str(result["computed"][0]["publication"]), result
+            else:
+                assert result["computed"] == [{"found": True}], result
+
+
 @pytest.mark.e2e_resource("antfly_process")
 @pytest.mark.parametrize("num_shards", [1, NUM_SHARDS])
 def test_generated_graph_and_ranked_index_recheck_source_grants(
@@ -2262,6 +2339,7 @@ def test_generated_graph_and_ranked_index_recheck_source_grants(
             else:
                 assert "brief" in document.get("_artifacts", {}), document
                 assert "source" not in document
+        _check_manual_match(api, query_path, allowed=True, marker="public")
         for chain in chains:
             results = api.post(query_path, chain)["responses"][0]["graph_results"]
             assert {node["key"] for node in results["walk"]["nodes"]} == {"fact"}
@@ -2316,6 +2394,7 @@ def test_generated_graph_and_ranked_index_recheck_source_grants(
             "walk"
         ]
         assert {node["key"] for node in public["nodes"]} == {"fact"}, public
+        _check_manual_match(api, query_path, allowed=False, marker="classified comet")
         for query in (
             manual_generated,
             manual_all,
@@ -2337,6 +2416,14 @@ def test_generated_graph_and_ranked_index_recheck_source_grants(
             assert "classified" not in response.text and '"fact"' not in response.text
         assert api.get(path)["body"] == "public document"
 
+    # The two generated documents can publish on different shards.
+    # Wait only during setup, before exercising immediate grant changes.
+    for key, expected in (("origin", "classified comet"), ("fact", "public")):
+        assert _wait_until(
+            lambda key=key, expected=expected: (
+                expected in (_statement(api, "edge_outputs", key, "brief") or "")
+            )
+        ), key
     visible()
     _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
     permissions = f"/auth/v1/users/{reader}/permissions"
@@ -2406,14 +2493,31 @@ def test_graph_target_rechecks_its_own_artifact_sources(
     )
     api.post(
         "/tables/links/indexes/manual",
-        {"type": "graph", "edge_types": [{"name": "cites"}]},
+        {"type": "graph", "edge_types": [{"name": "cites"}, {"name": "records"}]},
+    )
+    # MATCH resolves the declared alias to its durable table identity.
+    # Use the same physical endpoint a generated edge records.
+    target_id = api.get("/tables/targets")["table_id"]
+    snapshot = requests.get(
+        f"{api._server._server.metadata_admin_url}/metadata/v1/admin/snapshot",
+        timeout=5,
+    )
+    snapshot.raise_for_status()
+    physical = next(
+        table["name"]
+        for table in snapshot.json()["tables"]
+        if int(table["table_id"]) == int(target_id)
     )
     edge = {"target": "destination", "metadata": {"target_table": "targets"}}
+    qualified = {"target": "destination", "metadata": {"target_table": physical}}
     api.batch_write(
         "links",
         {
             "inserts": {
-                "origin": {"_edges": {"manual": {"cites": [edge]}}},
+                "origin": {
+                    "body": "public origin",
+                    "_edges": {"manual": {"cites": [edge], "records": [qualified]}},
+                },
                 "destination": {"body": "wrong table"},
             },
             "sync_level": "write",
@@ -2450,6 +2554,13 @@ def test_graph_target_rechecks_its_own_artifact_sources(
         assert public.status_code == 200, public.text
         assert "public destination" in public.text and marker not in public.text, (
             public.text
+        )
+        _check_manual_match(
+            api,
+            "/tables/links/query",
+            allowed=allowed,
+            marker=marker,
+            target_table="targets",
         )
         for projection in ("_artifacts.brief", "_artifacts"):
             response = walk(["body", projection])

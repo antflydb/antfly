@@ -2838,8 +2838,9 @@ in an authenticated catalog query, the coordinator checks the target's
 declared producers and recorded sources before requesting documents.
 The owner rechecks that audience while projecting the admitted rows.
 A source table grant cannot substitute for a target producer grant.
-Deferred generated projections and further cross-table edge expansion
-under this scope remain unsupported. Public target fields and explicit
+A named MATCH can request generated fields for evaluation under the
+restrictions below. Further cross-table edge expansion under this scope
+remains unsupported. Public target fields and explicit
 exclusions still work.
 
 Stripped Debug CLI `40d0c303e439` passed eight [graph and ranked
@@ -3027,15 +3028,30 @@ encrypted APFS. The tests denied reads through revocation and restart
 and recovered the paths after regrant.
 
 Protected graph indexes support same-table edge patterns and MATCH with
-snapshot-pinned identities. MATCH can return explicitly selected public
-document fields on the same table. It excludes unbounded, generated and
-deferred document projections, document predicates and cross-table
-aliases, including optional aliases. Legacy
-patterns exclude document predicates. Stripped Debug CLI `4ac15fb3913c`
+snapshot-pinned identities. MATCH can return explicit public and generated
+document fields. With an explicit positive field list, named MATCH
+evaluation also checks generated fields used only for computation or
+filtering. The owner loads the combined set of inputs under the same
+grants. The response projects only the requested return fields.
+A qualified terminal target can use a single outward hop with an
+explicit anchor, no optional groups and no predicates. Document predicates,
+unbounded projections, and generated evaluation with whole bindings,
+wildcards or exclusions remain unsupported. Legacy patterns exclude
+document predicates. Stripped Debug CLI `4ac15fb3913c`
 verified incoming and outgoing MATCH bindings on one and three shards in
 directories and on encrypted APFS. Revoking source access denied both
 directions through restart. Regrant restored the bindings, and a source
 row policy excluding an input denied the query.
+
+Stripped Debug CLI `0cffd8028834` passed four cross-table and four
+same-table [MATCH cases](e2e/antfly/test_context_sources_auth.py)
+on one and three shards in ordinary directories and on encrypted APFS.
+The tests checked generated fields in returned documents, computed
+results and filter-only inputs after revocation, restart and regrant.
+A source row restriction denied all three uses. The first three-shard
+APFS same-table test read before publication. After setup waited for
+both independent publications, all four same-table cases passed.
+Grant changes still take effect without a test wait.
 
 A graph query can accompany named full-text, dense or sparse retrieval.
 The coordinator checks every participating index incarnation before
