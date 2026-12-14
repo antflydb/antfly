@@ -1175,10 +1175,41 @@ test "snapshot-compacted history authenticates receipts and retains replay after
     signed_record[53] ^= 1;
     try std.testing.expectError(error.InvalidConsensusRecord, Log.recoverCompactedArchive(a, &fingerprint_wal, second.config, sealed, richer));
     signed_record[53] ^= 1;
+    const absent_pos = for (fingerprint_wal.rows.items, 0..) |row, i| {
+        if (std.mem.startsWith(u8, row, "QPC3")) break i;
+    } else return error.MissingAbsentFingerprintRecord;
+    const absent_record = fingerprint_wal.rows.items[absent_pos];
+    try std.testing.expectEqual(signed_record.len - 33, absent_record.len);
+    absent_record[absent_record.len - 1] ^= 1;
+    try std.testing.expectError(error.InvalidConsensusRecord, Log.recoverCompactedArchive(a, &fingerprint_wal, second.config, sealed, richer));
+    absent_record[absent_record.len - 1] ^= 1;
+    {
+        // Before QPC3, authenticated absence used the QPC2 frame with
+        // both its presence flag and its fingerprint field set to zero.
+        const Mac = std.crypto.auth.hmac.sha2.HmacSha256;
+        const legacy = try a.alloc(u8, signed_record.len);
+        defer a.free(legacy);
+        @memset(legacy, 0);
+        const identity_len = absent_record.len - Mac.mac_length;
+        @memcpy(legacy[0..identity_len], absent_record[0..identity_len]);
+        legacy[3] = '2';
+        var record_key = Mac.init(&richer.key);
+        record_key.update("QuePaxa snapshot-compacted history archive v1");
+        record_key.update(fingerprint_wal.rows.items[0]);
+        const key = record_key.finalResult();
+        const tag_start = legacy.len - Mac.mac_length;
+        Mac.create(legacy[tag_start..][0..Mac.mac_length], legacy[0..tag_start], &key);
+        fingerprint_wal.rows.items[absent_pos] = legacy;
+        defer fingerprint_wal.rows.items[absent_pos] = absent_record;
+        var legacy_archive = try Log.recoverCompactedArchive(a, &fingerprint_wal, second.config, sealed, richer);
+        defer legacy_archive.deinit();
+        try std.testing.expectEqual(null, try legacy_archive.requestFingerprint(a, conflict, Fingerprint.fail));
+    }
     var fingerprint_archive = try Log.recoverCompactedArchive(a, &fingerprint_wal, second.config, sealed, richer);
     defer fingerprint_archive.deinit();
     try std.testing.expectEqual(@as(?Log.RequestFingerprint, @as(Log.RequestFingerprint, @splat(0))), try fingerprint_archive.requestFingerprint(a, pruned, Fingerprint.fail));
     try std.testing.expectEqual(null, try fingerprint_archive.requestFingerprint(a, conflict, Fingerprint.fail));
+    try std.testing.expectEqual(1, fingerprint_archive.compacted_fingerprints.count());
 
     var recopied: TestWal = .{ .allocator = a };
     defer recopied.deinit();
@@ -1188,6 +1219,7 @@ test "snapshot-compacted history authenticates receipts and retains replay after
     var recovered_copy = try Log.recoverCompactedArchive(a, &recopied, second.config, sealed, richer);
     defer recovered_copy.deinit();
     try std.testing.expectEqual(@as(?Log.RequestFingerprint, @as(Log.RequestFingerprint, @splat(0))), try recovered_copy.requestFingerprint(a, pruned, Fingerprint.fail));
+    try std.testing.expectEqual(null, try recovered_copy.requestFingerprint(a, conflict, Fingerprint.fail));
     const Link = struct {
         log: *Log,
         fail: bool = true,
@@ -1267,6 +1299,8 @@ test "snapshot-compacted history authenticates receipts and retains replay after
         try std.testing.expectEqual(sealed.index, try successor.readUpperBound());
         const next_slot = try successor.slot(sealed.index + 1);
         try std.testing.expectError(error.MissingPayload, successor.propose(next_slot.index, pruned));
+        try successor.retain(conflict, 9, "conflicting identity");
+        try std.testing.expectEqual(null, try successor.requestFingerprint(a, conflict, Fingerprint.fail));
         try successor.catchUp(3, next_slot, pruned, 9, command);
         const rehydrated = (try successor.next(a, sealed.index)).?;
         defer rehydrated.content.deinit(a);
@@ -1280,6 +1314,7 @@ test "snapshot-compacted history authenticates receipts and retains replay after
     try recovered_successor.confirmCompactedApplication(sealed);
     try std.testing.expectEqual(sealed.index + 1, try recovered_successor.readUpperBound());
     try std.testing.expectEqual(@as(?u64, 1), try recovered_successor.receipt(9, pruned));
+    try std.testing.expectEqual(null, try recovered_successor.requestFingerprint(a, conflict, Fingerprint.fail));
     const duplicate = (try reopened.next(a, compaction.snapshot.index)).?;
     defer duplicate.content.deinit(a);
     try std.testing.expectEqual(.duplicate, duplicate.disposition);

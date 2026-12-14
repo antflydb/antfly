@@ -181,6 +181,16 @@ test "QuePaxa batches compacted decisions during checkpoint rewrites and donor r
     var device = @import("wal").storage_sim.ModeledDevice.init(a);
     defer device.deinit();
     const options: @import("wal").WalOptions = .{ .backend = .lsm, .storage = device.storage(), .no_sync = true };
+
+    const Fingerprints = struct {
+        fn absent(_: []const u8) !?Log.RequestFingerprint {
+            return null;
+        }
+
+        fn fail(_: []const u8) !?Log.RequestFingerprint {
+            return error.UnexpectedPayloadRead;
+        }
+    };
     const count = 35;
     const path = "/quepaxa/batched/recipient-replacement";
     var compaction: Log.Compaction = undefined;
@@ -193,7 +203,11 @@ test "QuePaxa batches compacted decisions during checkpoint rewrites and donor r
             const value = Log.digest(index, "data");
             try source.catchUp(3, try source.slot(index), value, index, "data");
         }
-        compaction = .{ .snapshot = .{ .index = count, .hash = try source.prefixHash(count) }, .key = @splat(36) };
+        compaction = .{
+            .snapshot = .{ .index = count, .hash = try source.prefixHash(count) },
+            .key = @splat(36),
+            .fingerprint = Fingerprints.absent,
+        };
         var archive = try WAL.open("/quepaxa/batched/donor-replacement", options);
         defer archive.abandonAfterCrash();
         const cut = try source.writeCompactedVoter(a, &archive, compaction);
@@ -218,6 +232,7 @@ test "QuePaxa batches compacted decisions during checkpoint rewrites and donor r
     var recovered = try Log.recoverCompactedVoter(a, &wal, recipient_config, compaction.snapshot, compaction);
     defer recovered.deinit();
     try recovered.confirmCompactedApplication(compaction.snapshot);
+    try std.testing.expectEqual(null, try recovered.requestFingerprint(a, Log.digest(1, "data"), Fingerprints.fail));
     for (1..count + 1) |index| {
         try std.testing.expectEqual(@as(?u64, index), try recovered.receipt(index, Log.digest(index, "data")));
     }

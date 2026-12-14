@@ -211,6 +211,9 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
         archive_cut: ?qp.membership.Anchor = null,
         compacted_snapshot: ?qp.membership.Anchor = null,
         compacted_application_confirmed: bool = false,
+        archive_records_fingerprints: bool = false,
+        // Store actual fingerprints and remember certified absence when
+        // rehydration replaces a compacted payload with the command bytes.
         compacted_fingerprints: std.AutoHashMapUnmanaged(u256, ?RequestFingerprint) = .{},
         voter_compaction_cut: ?qp.membership.Anchor = null,
         voter_compaction_complete: bool = false,
@@ -275,6 +278,11 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
                 out[8..40].* = anchor.hash;
             }
 
+            fn recordsFingerprints(self: HistoryFormat) bool {
+                const compaction = self.compaction orelse return false;
+                return compaction.fingerprint != null;
+            }
+
             fn recordKey(self: HistoryFormat, config: Config) ?[Mac.mac_length]u8 {
                 const compaction = self.compaction orelse return null;
                 var buffer: ArchiveManifest = undefined;
@@ -331,7 +339,7 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
             if (self.compacted_snapshot) |prior| {
                 const compaction = archive.compaction orelse return error.SnapshotRequired;
                 if (compaction.snapshot.index < prior.index) return error.SnapshotRequired;
-                if (compaction.fingerprint == null and self.compacted_fingerprints.count() != 0)
+                if (compaction.fingerprint == null and self.archive_records_fingerprints)
                     return error.ArchiveFingerprintRequired;
             }
             var suffix: Values = .empty;
@@ -369,7 +377,7 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
                         try self.requestFingerprint(a, value, extract.?)
                     else
                         null;
-                    try compacted.copyDecision(.{ .index = index, .epoch = epoch, .value = value }, payload.request, &key.?, extract != null, fingerprint);
+                    try compacted.copyDecision(.{ .index = index, .epoch = epoch, .value = value }, payload.request, &key.?, fingerprint);
                 } else {
                     try compacted.flush();
                     const content = try self.fetch(a, value);
@@ -733,6 +741,7 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
                 return error.WrongLogSequence;
             try wal.sync(true);
             self.store.last_lsn = 1;
+            self.archive_records_fingerprints = format.recordsFingerprints();
         }
 
         const fingerprint_record_end = content_header + 1 + @sizeOf(RequestFingerprint);
@@ -771,7 +780,7 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
                 batch.count = 0;
             }
 
-            fn copyDecision(batch: *CompactedWrites, entry: InheritedDecision, request: u128, key: *const [Mac.mac_length]u8, record_fingerprint: bool, fingerprint: ?RequestFingerprint) !void {
+            fn copyDecision(batch: *CompactedWrites, entry: InheritedDecision, request: u128, key: *const [Mac.mac_length]u8, fingerprint: ?RequestFingerprint) !void {
                 if (batch.count == batch.records.len) try batch.flush();
                 const self = batch.log;
                 const queued = &batch.records[batch.count];
@@ -788,20 +797,20 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
                 }
                 if (!self.payloads.contains(entry.value)) {
                     const frame = &queued.content;
-                    frame[0..4].* = if (record_fingerprint) "QPC2".* else "QPC1".*;
+                    frame[0..4].* = if (fingerprint != null) "QPC2".* else if (self.archive_records_fingerprints) "QPC3".* else "QPC1".*;
                     std.mem.writeInt(u256, frame[4..36], entry.value, .big);
                     std.mem.writeInt(u128, frame[36..content_header], request, .little);
-                    if (record_fingerprint) {
-                        frame[content_header] = @intFromBool(fingerprint != null);
-                        frame[content_header + 1 .. fingerprint_record_end].* = fingerprint orelse @splat(0);
+                    if (fingerprint) |known| {
+                        frame[content_header] = 1;
+                        frame[content_header + 1 .. fingerprint_record_end].* = known;
                     }
-                    const end: usize = if (record_fingerprint) fingerprint_record_end else content_header;
+                    const end: usize = if (fingerprint != null) fingerprint_record_end else content_header;
                     Mac.create(frame[end..][0..Mac.mac_length], frame[0..end], key);
                     try self.payloads.ensureUnusedCapacity(self.store.a, 1);
-                    if (record_fingerprint) try self.compacted_fingerprints.ensureUnusedCapacity(self.store.a, 1);
+                    if (fingerprint != null) try self.compacted_fingerprints.ensureUnusedCapacity(self.store.a, 1);
                     queued.content_len = end + Mac.mac_length;
                     self.payloads.putAssumeCapacity(entry.value, payload);
-                    if (record_fingerprint) self.compacted_fingerprints.putAssumeCapacity(entry.value, fingerprint);
+                    if (fingerprint) |known| self.compacted_fingerprints.putAssumeCapacity(entry.value, known);
                 }
                 if (self.activated) {
                     self.installDecision(entry.index, entry.value, request, entry.epoch);
@@ -824,7 +833,7 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
                         const bytes = content.bytes();
                         if (entry.index <= compaction.snapshot.index and !try isControl(entry.value, next_entry.request, bytes)) {
                             const fingerprint = if (compaction.fingerprint) |extract| try extract(bytes) else null;
-                            try batch.copyDecision(entry, next_entry.request, key, compaction.fingerprint != null, fingerprint);
+                            try batch.copyDecision(entry, next_entry.request, key, fingerprint);
                         } else {
                             if (self.activated) return error.ConfigurationSealed;
                             try batch.flush();
@@ -838,10 +847,10 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
                         const fingerprint = if (identity == .fingerprint) identity.fingerprint else null;
                         if (self.payloads.get(entry.value)) |payload| {
                             if (payload.lsn != 0 or payload.request != next_entry.request or
-                                (recorded and !std.meta.eql(self.compacted_fingerprints.get(entry.value).?, fingerprint)))
+                                (recorded and !std.meta.eql(self.compacted_fingerprints.get(entry.value) orelse null, fingerprint)))
                                 return error.ConflictingDecision;
                         }
-                        try batch.copyDecision(entry, next_entry.request, key, recorded, fingerprint);
+                        try batch.copyDecision(entry, next_entry.request, key, fingerprint);
                     },
                 }
             }
@@ -927,6 +936,7 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
             self.archive_cut = if (archive) |value| if (value.kind == .archive) value.cut else null else null;
             self.compacted_snapshot = if (archive) |value| if (value.compaction) |compaction| compaction.snapshot else null else null;
             self.voter_compaction_cut = if (archive) |value| if (value.kind == .voter) value.cut else null else null;
+            self.archive_records_fingerprints = if (archive) |value| value.recordsFingerprints() else false;
             const archive_key = if (archive) |value| value.recordKey(config) else null;
             var compaction_mac: ?Mac = if (self.voter_compaction_cut != null) voterCompactionMac(archive_key.?) else null;
             errdefer self.deinit();
@@ -1067,6 +1077,7 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
                 if (existing.lsn != 0) return null;
                 if (!self.mayRestoreCompactedPayload() or existing.request != request or control)
                     return error.InvalidConsensusRecord;
+                try self.preserveArchivedFingerprint(expected);
             }
             const a = self.store.a;
             try self.payloads.ensureUnusedCapacity(a, 1);
@@ -1079,6 +1090,13 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
                 .frame = frame,
                 .payload = .{ .lsn = 0, .request = request, .successor_epoch = terminal.epoch, .raft_cut = terminal.raft_cut },
             };
+        }
+
+        fn preserveArchivedFingerprint(self: *Self, value: u256) !void {
+            if (self.archive_records_fingerprints) {
+                const entry = try self.compacted_fingerprints.getOrPut(self.store.a, value);
+                if (!entry.found_existing) entry.value_ptr.* = null;
+            }
         }
 
         pub fn fetch(self: *Self, a: std.mem.Allocator, value: u256) !Content {
@@ -1350,6 +1368,13 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
         pub fn requestFingerprint(self: *Self, a: std.mem.Allocator, value: u256, extract: FingerprintExtractor) !?RequestFingerprint {
             try self.checkReady();
             if (self.compacted_fingerprints.get(value)) |fingerprint| return fingerprint;
+            if (self.archive_records_fingerprints) {
+                // The manifest distinguishes authenticated absence from an
+                // older archive that never examined the command.
+                if (self.payloads.get(value)) |payload| {
+                    if (payload.lsn == 0) return null;
+                }
+            }
             const content = try self.fetch(a, value);
             defer content.deinit(a);
             return extract(content.bytes());
@@ -1717,10 +1742,12 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
                 .value = position.value,
                 .request = payload.request,
                 .payload = if (payload.lsn == 0)
-                    .{ .compacted = if (self.compacted_fingerprints.get(position.value)) |fingerprint|
-                        if (fingerprint) |known| .{ .fingerprint = known } else .absent
+                    .{ .compacted = if (!self.archive_records_fingerprints)
+                        .unrecorded
+                    else if (self.compacted_fingerprints.get(position.value) orelse null) |fingerprint|
+                        .{ .fingerprint = fingerprint }
                     else
-                        .unrecorded }
+                        .absent }
                 else
                     .{ .command = try self.fetch(a, position.value) },
             };
@@ -1991,14 +2018,21 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
                 if (self.payloads.get(content.value)) |existing| {
                     if (existing.lsn != 0 or !self.mayRestoreCompactedPayload() or
                         existing.request != content.request or content.control) return error.InvalidConsensusRecord;
+                    try self.preserveArchivedFingerprint(content.value);
                 }
                 const terminal = try self.terminalPayload(content.control, frame[content_header..]);
                 try self.payloads.put(self.store.a, content.value, .{ .lsn = lsn, .request = content.request, .successor_epoch = terminal.epoch, .raft_cut = terminal.raft_cut });
-            } else if (std.mem.startsWith(u8, frame, "QPC1") or std.mem.startsWith(u8, frame, "QPC2")) {
+            } else if (std.mem.startsWith(u8, frame, "QPC")) {
                 const record_key = key orelse return error.InvalidConsensusRecord;
-                const has_fingerprint = archive.?.compaction.?.fingerprint != null;
-                const marker = if (has_fingerprint) "QPC2" else "QPC1";
-                const end: usize = if (has_fingerprint) fingerprint_record_end else content_header;
+                // QPC1 has no fingerprint evidence, QPC2 includes the
+                // fingerprint field, and QPC3 certifies absence without
+                // persisting a zero-filled field.
+                const includes_field = std.mem.startsWith(u8, frame, "QPC2");
+                const marker = if (self.archive_records_fingerprints)
+                    if (includes_field) "QPC2" else "QPC3"
+                else
+                    "QPC1";
+                const end: usize = if (includes_field) fingerprint_record_end else content_header;
                 if (frame.len != end + Mac.mac_length or !std.mem.eql(u8, frame[0..4], marker) or
                     self.committed >= self.compacted_snapshot.?.index)
                     return error.InvalidConsensusRecord;
@@ -2008,14 +2042,14 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
                     return error.InvalidConsensusRecord;
                 const value = std.mem.readInt(u256, frame[4..36], .big);
                 if (self.payloads.contains(value)) return error.InvalidConsensusRecord;
-                if (has_fingerprint) {
+                if (includes_field) {
                     const fingerprint: RequestFingerprint = frame[content_header + 1 .. fingerprint_record_end].*;
                     const metadata: ?RequestFingerprint = switch (frame[content_header]) {
                         0 => if (std.mem.allEqual(u8, &fingerprint, 0)) null else return error.InvalidConsensusRecord,
                         1 => fingerprint,
                         else => return error.InvalidConsensusRecord,
                     };
-                    try self.compacted_fingerprints.put(self.store.a, value, metadata);
+                    if (metadata) |known| try self.compacted_fingerprints.put(self.store.a, value, known);
                 }
                 const request = std.mem.readInt(u128, frame[36..content_header], .little);
                 try self.payloads.put(self.store.a, value, .{ .lsn = 0, .request = request, .successor_epoch = 0 });

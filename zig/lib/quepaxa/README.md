@@ -128,7 +128,12 @@ every staged frame. Recovery checks the committed cut and requires a durable
 application checkpoint before accepting new votes. Old slots retain their
 decisions and reject delayed proposals. Shard work ownership verifies the
 projection's claim against its original decision digest, request, and epoch.
-That check survives compaction of the claim's payload.
+That check survives compaction of the claim's payload. Fingerprint-aware archives
+authenticate whether each pruned command carried a logical retry fingerprint.
+The absence record saves 33 bytes per such command and requires no entry in
+the in-memory fingerprint index while the command body remains pruned.
+Readers accept the earlier zero-filled absence records. Exact request IDs
+and their original decisions remain available through the compacted history.
 
 The data host can stage and verify a WAL and native snapshot for an offline
 single voter under its replica-root lock. It syncs both before replacing the
