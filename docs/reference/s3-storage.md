@@ -498,7 +498,7 @@ each retained generation separately. Keep the inventories and reports
 stable through reconciliation.
 The verifier checks their file generations again before publishing the result.
 
-For a version 3 local scope with destroyed copies, include
+For a version 3 or 4 local scope with destroyed copies, include
 `destruction_records` relative to the plan and pin the registry digest
 independently in `destruction_records_sha256`. The fleet verifier matches
 each destroyed copy and its confirmation time against the registry, then
@@ -506,10 +506,61 @@ hashes the receipt relative to the registry directory. Keep both files
 stable until verification finishes. The local auditor still checks that
 the copy is physically absent.
 
+Use **version 4** to gate retirement on cold recovery of live directory
+stores as well. Keep the version 3 fields and add a top-level
+`voter_recovery` object. Its `roster` comes from the authoritative
+deployment inventory. Include every affected voter, even when a quorum
+alone could serve reads. Use a unique rollout ID for each rotation.
+The following fragment shows one voter in a cluster.
+
+```json
+{
+  "voter_recovery": {
+    "path": "operator-recovery.json",
+    "sha256": "<SHA-256 of the exact operator report bytes>",
+    "roster": [
+      {
+        "cluster": "tenant-a-incarnation-9",
+        "voter": "4",
+        "rollout": "rotation-42",
+        "scope_id": "data-local",
+        "stores": {"primary-4": "table-next", "changes-4": "table-next"}
+      }
+    ]
+  }
+}
+```
+
+The keys in `stores` are local inventory references. Each must identify
+a live `directory_key` under a verified `directory_envelope_roots` path.
+The values are expected replacement wrapping key IDs. Retain other
+generations in the same inventory or a separate scope.
+
+After the local audit, the operator must cold-start each affected voter
+with the replacement keys, check a direct local read, and verify quorum
+health before advancing. Collect a trusted JSON report with
+`version: 1` and a `voters` array. Each entry repeats the planned
+`cluster`, `voter`, `rollout` and `scope_id` strings and supplies these fields.
+
+| Field | Required evidence |
+| --- | --- |
+| `inventory_sha256` | Digest of the audited inventory for this scope |
+| `recovered_at` | UTC time in `YYYY-MM-DDTHH:MM:SSZ` format, at or after audit completion and within the plan window |
+| `cold_reopen`, `local_read`, `quorum_healthy` | All three must be JSON `true` |
+| `stores` | Map from each planned reference to an object with `store_id`, `envelope_sha256` and `wrapping_key_id` from the recovered envelope |
+
+Pin the operator report digest independently in the trusted plan. The
+report path is relative to the plan. Inspect `fleet.voter_recovery` for
+the recovery verdict. Missing voters, duplicate store identities or
+mismatched keys make the result unverified. A retained dependency still
+blocks retirement after every voter recovers. The verifier relies on
+the operator for actual recovery and the plan owner for roster completeness.
+It cannot independently discover voters omitted from both inputs.
+
 Version 2 plans omit the `inventory` path. They retain the fleet key check
 and trust the auditor’s assertion of inventory coverage. Version 1 plans
 check only each scope’s own targets and remain available for cipher-only
-reviews. Cipher targets remain specific to each scope in all three versions.
+reviews. Cipher targets remain specific to each scope in all versions.
 
 Inspect `fleet.keys` for dependencies and unresolved references by key
 and `fleet.unverified_scopes` for gaps. A scope’s `audit_status` preserves

@@ -32,6 +32,7 @@ import time
 from collections.abc import Callable, Iterable
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager, nullcontext
+from datetime import UTC, datetime, timedelta
 from functools import partial
 from http.client import HTTPConnection
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -4994,6 +4995,7 @@ def test_quepaxa_encrypted_replica_survives_cold_restart(
                 process.wait(timeout=10)
             (restored_group,) = restored_topology[1]
             replacement_store_ids = set()
+            live_stores = {}
             retirement_copies = []
             retirement_roots = [archived.resolve()]
 
@@ -5027,6 +5029,10 @@ def test_quepaxa_encrypted_replica_survives_cold_restart(
                     )
                     verify_key(path, directory_owner, primary_ring, None)
                     replacement_store_ids.add(receipt["store_id"])
+                    live_stores.setdefault(node, {})[f"voter-{node}-{path.name}"] = (
+                        path,
+                        directory_owner,
+                    )
                     record_directory_key(
                         f"voter-{node}-{path.name}",
                         path,
@@ -5072,7 +5078,7 @@ def test_quepaxa_encrypted_replica_survives_cold_restart(
                     )
                     return json.loads(result.stdout)
 
-                report = audit(retirement_copies, 1)
+                full_report = report = audit(retirement_copies, 1)
                 assert {
                     entry["ref"]
                     for entry in report["copies"]
@@ -5104,8 +5110,126 @@ def test_quepaxa_encrypted_replica_survives_cold_restart(
                     assert wait_until(lambda: search_retained(api_url), timeout_s=30), (
                         cluster.debug_logs()
                     )
+            if replace_live:
+                assert wait_until(
+                    lambda: (
+                        cluster.fully_replicated_topology(table, shard_count=1)
+                        == restored_topology
+                    ),
+                    timeout_s=90,
+                ), cluster.debug_logs()
+                _assert_group_local_rows(cluster, restored_topology, {"retained": row})
+                _check_voter_retirement(
+                    cluster,
+                    inventory,
+                    retirement_copies,
+                    full_report,
+                    retirement_roots,
+                    live_stores,
+                    next_primary_ring,
+                    restored_group,
+                )
     finally:
         cluster.stop()
+
+
+def _check_voter_retirement(
+    cluster, inventory, copies, report, roots, stores, ring, group
+):
+    # Act as the operator after verifying a cold quorum and direct local reads.
+    # Independently re-open each live envelope with only the replacement key.
+    inventory.write_text(json.dumps({"version": 1, "copies": copies}))
+    digest = hashlib.sha256(inventory.read_bytes()).hexdigest()
+    roster, recovered = [], []
+    utc = "%Y-%m-%dT%H:%M:%SZ"
+    for voter in cluster.data_node_ids:
+        member = dict(
+            cluster=cluster.catalog_incarnation,
+            voter=str(voter),
+            rollout=str(group),
+            scope_id="tables",
+        )
+        roster.append(
+            dict(
+                **member,
+                stores={
+                    f"voter-{voter}-{name}": "table-next"
+                    for name in ("table-db", "change_journal")
+                },
+            )
+        )
+        opened = {}
+        for ref, (path, owner) in stores[voter].items():
+            receipt = _verify_directory_key(
+                cluster.cli_binary, path, owner, ring, "table-next"
+            )
+            opened[ref] = dict(
+                store_id=receipt["store_id"],
+                envelope_sha256=receipt["sha256"],
+                wrapping_key_id=receipt["wrapping_key_id"],
+            )
+        recovered.append(
+            dict(
+                **member,
+                inventory_sha256=digest,
+                stores=opened,
+                cold_reopen=True,
+                local_read=True,
+                quorum_healthy=True,
+                recovered_at=datetime.now(UTC).strftime(utc),
+            )
+        )
+    directory = inventory.parent
+    audit = directory / "local-report.json"
+    audit.write_text(json.dumps(report))
+    recovery = directory / "cold-recovery.json"
+    recovery.write_text(json.dumps(dict(version=1, voters=recovered)))
+    scope = dict(
+        id="tables",
+        audit="retained-backup-keys",
+        scope=dict(
+            repository_roots=[], directory_envelope_roots=[str(root) for root in roots]
+        ),
+        inventory=inventory.name,
+        inventory_sha256=digest,
+        report=audit.name,
+        retiring_keys=["journal"],
+        retiring_archive_ciphers=[],
+    )
+    plan = directory / "retirement-plan.json"
+    plan.write_text(
+        json.dumps(
+            dict(
+                version=4,
+                not_before=report["started_at"],
+                valid_until=(datetime.now(UTC) + timedelta(minutes=5)).strftime(utc),
+                scopes=[scope],
+                fleet_retiring_keys=["journal"],
+                voter_recovery=dict(
+                    roster=roster,
+                    path=recovery.name,
+                    sha256=hashlib.sha256(recovery.read_bytes()).hexdigest(),
+                ),
+            )
+        )
+    )
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-B",
+            REPO_ROOT.parent / "scripts" / "verify_key_retirement_evidence.py",
+            plan,
+        ],
+        capture_output=True,
+        timeout=30,
+    )
+    assert result.returncode == 1, (result.stdout, result.stderr)
+    fleet = json.loads(result.stdout)["fleet"]
+    assert fleet["voter_recovery"]["status"] == "verified", fleet
+    assert fleet["voter_recovery"]["store_count"] == 6
+    assert [item["ref"] for item in fleet["keys"][0]["dependencies"]] == [
+        "retained-primary"
+    ]
 
 
 @both_replication_backends

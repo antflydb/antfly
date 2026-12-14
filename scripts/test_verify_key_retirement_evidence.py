@@ -1210,3 +1210,167 @@ def test_destruction_registry_requires_path_and_pin(
         scope[field] = invalid
     with pytest.raises(ValueError):
         evidence.reconcile(write(), lambda: datetime.now(UTC))
+
+
+@pytest.fixture
+def voter_plan(inventories, tmp_path):
+    plan, reports, write, now = inventories
+    scope = next(s for s in plan["scopes"] if s["id"] == "local")
+    report = reports["local"]
+    inventory = tmp_path / scope["inventory"]
+    documents = json.loads(inventory.read_bytes())
+    report["directory_envelope_coverage"][0]["envelope_count"] = 3
+    roster, receipts = [], []
+    for n in (1, 2, 3):
+        ref = f"live-{n}"
+        digest = f"{n:02x}" * 32
+        store = f"{n:02x}" * 16
+        documents["copies"].append(
+            dict(
+                ref=ref,
+                format="directory_key",
+                path=f"replica/{n}/directory.key",
+                owner=f"node-{n}",
+                sha256=digest,
+            )
+        )
+        report["copies"].append(
+            dict(
+                ref=ref,
+                format="directory_key",
+                expected_sha256=digest,
+                object_id=store,
+                wrapping_key_id="new",
+                status="verified_other_key",
+            )
+        )
+        identity = dict(
+            cluster="cluster-1", voter=str(n), rollout="rotation-7", scope_id="local"
+        )
+        roster.append(dict(**identity, stores={ref: "new"}))
+        receipts.append(
+            dict(
+                **identity,
+                cold_reopen=True,
+                quorum_healthy=True,
+                local_read=True,
+                recovered_at=report["completed_at"],
+                stores={
+                    ref: dict(
+                        store_id=store, envelope_sha256=digest, wrapping_key_id="new"
+                    )
+                },
+            )
+        )
+    inventory.write_text(json.dumps(documents))
+    scope["inventory_sha256"] = report["inventory_sha256"] = hashlib.sha256(
+        inventory.read_bytes()
+    ).hexdigest()
+    for row in receipts:
+        row["inventory_sha256"] = scope["inventory_sha256"]
+    path = tmp_path / "recovery.json"
+    plan.update(version=4, voter_recovery=dict(path=path.name, roster=roster))
+
+    def publish():
+        path.write_text(json.dumps(dict(version=1, voters=receipts)))
+        plan["voter_recovery"]["sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
+        return write()
+
+    return plan, reports, receipts, path, publish, now
+
+
+def test_voter_recovery_and_retained_dependency(voter_plan, capsys):
+    plan, reports, receipts, path, publish, now = voter_plan
+    assert evidence.main([str(publish())]) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result["fleet"]["voter_recovery"] == dict(
+        status="verified",
+        voter_count=3,
+        store_count=3,
+        sha256=plan["voter_recovery"]["sha256"],
+    )
+    reports["local"]["copies"][0].update(wrapping_key_id="old", status="requires_key")
+    reports["local"]["status"] = evidence.DEPENDENCY
+    assert evidence.main([str(publish())]) == 1
+    result = json.loads(capsys.readouterr().out)
+    assert result["fleet"]["voter_recovery"]["status"] == "verified"
+    receipts.pop()
+    assert evidence.main([str(publish())]) == 2
+    result = json.loads(capsys.readouterr().out)
+    assert all(row["status"] == evidence.UNVERIFIED for row in result["fleet"]["keys"])
+    assert any(
+        d["ref"] == "generation"
+        for row in result["fleet"]["keys"]
+        for d in row["dependencies"]
+    )
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        lambda rows: rows.clear(),
+        lambda rows: rows.append(rows[0]),
+        lambda rows: rows[0].update(voter="4"),
+        lambda rows: rows[0].update(cluster="other"),
+        lambda rows: rows[0].update(scope_id="ebs"),
+        lambda rows: rows[0].update(rollout="previous"),
+        lambda rows: rows[0].update(inventory_sha256="00" * 32),
+        lambda rows: rows[0].update(recovered_at="2000-01-01T00:00:00Z"),
+        lambda rows: rows[0].update(recovered_at="2099-01-01T00:00:00Z"),
+        lambda rows: rows[0].update(cold_reopen=1),
+        lambda rows: rows[0].update(local_read=False),
+        lambda rows: rows[0].update(quorum_healthy=False),
+        lambda rows: rows[0]["stores"].clear(),
+        lambda rows: rows[0]["stores"]["live-1"].update(store_id="bc" * 16),
+        lambda rows: rows[0]["stores"]["live-1"].update(envelope_sha256="cc" * 32),
+        lambda rows: rows[0]["stores"]["live-1"].update(wrapping_key_id="old"),
+    ],
+)
+def test_incomplete_voter_evidence(voter_plan, change):
+    plan, reports, receipts, path, publish, now = voter_plan
+    change(receipts)
+    result = evidence.reconcile(publish(), lambda: now)
+    assert (
+        result["status"]
+        == result["fleet"]["voter_recovery"]["status"]
+        == evidence.UNVERIFIED
+    )
+
+
+def test_voter_store_cannot_be_reused(voter_plan):
+    plan, reports, receipts, path, publish, now = voter_plan
+    plan["voter_recovery"]["roster"][1]["stores"] = {"live-1": "new"}
+    receipts[1]["stores"] = receipts[0]["stores"]
+    assert evidence.reconcile(publish(), lambda: now)["status"] == evidence.UNVERIFIED
+
+
+def test_recovery_is_independently_pinned_and_rechecked(voter_plan, monkeypatch):
+    plan, reports, receipts, path, publish, now = voter_plan
+    plan_path = publish()
+    path.write_bytes(path.read_bytes() + b" ")
+    assert evidence.reconcile(plan_path, lambda: now)["status"] == evidence.UNVERIFIED
+    original = evidence.match_voter_recovery
+
+    def mutate(*args):
+        result = original(*args)
+        path.write_text("{}")
+        return result
+
+    monkeypatch.setattr(evidence, "match_voter_recovery", mutate)
+    with pytest.raises(ValueError, match="evidence changed"):
+        evidence.reconcile(publish(), lambda: now)
+
+
+def test_voter_requires_complete_audited_root(voter_plan):
+    plan, reports, receipts, path, publish, now = voter_plan
+    coverage = reports["local"]["directory_envelope_coverage"][0]
+    coverage["envelope_count"] = 4
+    assert evidence.reconcile(publish(), lambda: now)["status"] == evidence.UNVERIFIED
+    coverage["envelope_count"] = 3
+    plan["voter_recovery"]["roster"][0]["stores"] = {"generation": "current"}
+    receipts[0]["stores"] = {
+        "generation": dict(
+            store_id="dd" * 16, wrapping_key_id="current", envelope_sha256="cc" * 32
+        )
+    }
+    assert evidence.reconcile(publish(), lambda: now)["status"] == evidence.UNVERIFIED

@@ -7159,14 +7159,23 @@ confidentiality after download, require Antfly archive encryption for the
 downloadable payload and demonstrate a restore independently of the bucket.
 [Colony managed backup lifecycle](https://github.com/antflydb/colony/blob/336e380b2/docs/cloud/managed-backup-gcs.md)
 
-For fleet retirement use a version 3 plan with independent inventory files
+For fleet retirement use a version 3 or 4 plan with independent inventory files
 for local, EBS, AWS Backup, S3 and GCS scopes. The verifier hashes each
 inventory and reconciles its retained resources against the report within
 the audit window. An omitted copy fails reconciliation even when the report
 repeats the expected digest. Version 2 checks fleet keys but relies on
-the auditor for inventory coverage. Neither version discovers missing
-scopes or initiates key destruction. The verifier
-preserves known dependencies when another scope is unverified and
+the auditor for inventory coverage. Version 4 additionally checks an
+independently pinned operator report against the planned voter roster.
+It binds each cold reopen, local read and quorum result to the rollout
+and each live directory store to its audited envelope and replacement
+key. A missing recovery result blocks every key. The plan owner still
+supplies the full roster and scope list. No version initiates key
+destruction. On encrypted APFS, stripped Debug CLI `99310c5178bd`
+passed version 4 reconciliation after both document and relational
+QuePaxa rotations. The drills verified cold local reads and six
+replacement envelopes across three voters. The retained primary
+still required the previous key, so both runs blocked retirement.
+The verifier preserves known dependencies when another scope is unverified and
 requires the source-vault audit for restore-access views. Local reconciliation
 recomputes key and cipher dependencies from the reported components.
 It agreed with the auditor on 104 simulated copies across 20 formats.

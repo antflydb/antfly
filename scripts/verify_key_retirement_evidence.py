@@ -23,7 +23,9 @@ replays coverage from those independent files before accepting a report.
 For local inventories with destroyed copies, include destruction_records and
 destruction_records_sha256 on the version 3 scope. Preserve each receipt at
 the location specified in the independently pinned destruction registry.
-Use stable, unique key identifiers across the fleet for versions 2 and 3.
+Version 4 also reconciles cold recovery of the planned live directory stores
+against an independently pinned operator report. Use stable, unique key
+identifiers across the fleet for versions 2 through 4.
 """
 
 import argparse
@@ -113,18 +115,20 @@ def string_set(values):
 def read_plan(raw, base):
     plan = json.loads(raw, object_pairs_hook=unique_fields)
     fields = {"version", "not_before", "valid_until", "scopes"}
-    if isinstance(plan, dict) and plan.get("version") in (2, 3):
+    if isinstance(plan, dict) and plan.get("version") in (2, 3, 4):
         fields.add("fleet_retiring_keys")
+        if plan["version"] == 4:
+            fields.add("voter_recovery")
     if (
         not isinstance(plan, dict)
         or plan.keys() != fields
         or type(plan["version"]) is not int
-        or plan["version"] not in (1, 2, 3)
+        or plan["version"] not in (1, 2, 3, 4)
         or not isinstance(plan["scopes"], list)
         or not plan["scopes"]
     ):
         raise ValueError(
-            "expected a version 1, 2 or 3 retirement plan with required scopes"
+            "expected a version 1, 2, 3 or 4 retirement plan with required scopes"
         )
     start, end = timestamp(plan["not_before"]), timestamp(plan["valid_until"])
     if start >= end:
@@ -139,14 +143,14 @@ def read_plan(raw, base):
         "retiring_keys",
         "retiring_archive_ciphers",
     }
-    if plan["version"] == 3:
+    if plan["version"] >= 3:
         required.add("inventory")
     for entry in plan["scopes"]:
         if not isinstance(entry, dict):
             raise ValueError("invalid retirement scope")
         expected = required
         if (
-            plan["version"] == 3
+            plan["version"] >= 3
             and entry.get("audit") == LOCAL
             and "destruction_records" in entry
         ):
@@ -180,7 +184,7 @@ def read_plan(raw, base):
         ):
             raise ValueError("invalid or duplicate retirement scope")
         path = (base / report_path).absolute()
-        if plan["version"] == 3:
+        if plan["version"] >= 3:
             name = entry["inventory"]
             if not isinstance(name, str) or not name.strip():
                 raise ValueError("invalid independent retirement inventory path")
@@ -228,12 +232,24 @@ def read_plan(raw, base):
         scopes.add(unique_scope)
         entry["report"] = path
     fleet = set()
-    if plan["version"] in (2, 3):
+    if plan["version"] in (2, 3, 4):
         fleet = string_set(plan["fleet_retiring_keys"])
         selected = {key for entry in plan["scopes"] for key in entry["retiring_keys"]}
         if not fleet or fleet != selected:
             raise ValueError("fleet keys must exactly cover selected retirement keys")
-    return plan["scopes"], start, end, fleet
+    recovery = plan.get("voter_recovery")
+    if plan["version"] == 4:
+        if (
+            not isinstance(recovery, dict)
+            or recovery.keys() != {"path", "sha256", "roster"}
+            or not isinstance(recovery["path"], str)
+            or not recovery["path"].strip()
+            or not isinstance(recovery["sha256"], str)
+            or not re.fullmatch("[0-9a-f]{64}", recovery["sha256"])
+        ):
+            raise ValueError("missing voter recovery path, digest or roster")
+        recovery["path"] = (base / recovery["path"]).absolute()
+    return plan["scopes"], start, end, fleet, recovery
 
 
 RAFT_WRAPPER_ROLES = {
@@ -370,6 +386,7 @@ class FleetEvidence:
         self.matches = []
         self.unresolved = []
         self.envelopes = {}
+        self.directory_paths = {}
 
     def record(self, references, **resource):
         if any(
@@ -730,7 +747,7 @@ def match_local_artifact(item, row):
             raise ValueError(f"retained {fmt} {field} differs from inventory")
 
 
-def match_local_inventory(raw, report):
+def match_local_inventory(raw, report, directory_paths=None):
     copies = {row["ref"]: row for row in report["copies"]}
     expected = local_inventory(raw)
     if copies.keys() != {item["ref"] for item in expected}:
@@ -760,6 +777,8 @@ def match_local_inventory(raw, report):
         if destroyed:
             continue
         match_local_artifact(item, row)
+        if directory_paths is not None and item["format"] == "directory_key":
+            directory_paths[item["ref"]] = item["path"]
         if item["format"] == "directory_index_control" or "control_ref" in item:
             controls.append(item)
             members.append(row.copy())
@@ -803,13 +822,13 @@ def match_local_inventory(raw, report):
     return envelopes
 
 
-def match_inventory(entry, report, raw):
+def match_inventory(entry, report, raw, directory_paths=None):
     """Replay each auditor's inventory parser after validating report uniqueness."""
     if hashlib.sha256(raw).hexdigest() != entry["inventory_sha256"]:
         raise ValueError("independent inventory digest differs from plan")
     mode, scope = entry["audit"], entry["scope"]
     if mode == LOCAL:
-        return match_local_inventory(raw, report)
+        return match_local_inventory(raw, report, directory_paths)
     if mode in (EBS, S3):
         # The default is a dependency even if no resource has been created yet.
         key, flag = (
@@ -913,10 +932,133 @@ def match_destruction_records(entry, report, sources, result):
     result["verified_destructions"] = len(destroyed)
 
 
+def voter_rows(rows, *, observed):
+    """Index a trusted plan roster or the operator's cold recovery results."""
+    fields = {"cluster", "voter", "rollout", "scope_id", "stores"}
+    if observed:
+        fields |= {
+            "inventory_sha256",
+            "recovered_at",
+            "cold_reopen",
+            "local_read",
+            "quorum_healthy",
+        }
+    if not isinstance(rows, list) or not rows:
+        raise ValueError("expected a nonempty voter roster")
+    members = {}
+    for row in rows:
+        if (
+            not isinstance(row, dict)
+            or row.keys() != fields
+            or any(
+                not isinstance(row[k], str) or not row[k].strip()
+                for k in ("cluster", "voter", "rollout", "scope_id")
+            )
+            or not isinstance(row["stores"], dict)
+            or not row["stores"]
+        ):
+            raise ValueError("invalid voter recovery member")
+        identity = (row["cluster"], row["voter"])
+        if identity in members:
+            raise ValueError("duplicate voter recovery member")
+        members[identity] = row
+    return members
+
+
+def audited_directory_stores(entry, report, scan):
+    """Only envelopes under audited roots can stand for live voter storage."""
+    roots = {
+        Path(row["path"]): row["envelope_count"]
+        for row in report.get("directory_envelope_coverage", [])
+    }
+    members = {root: set() for root in roots}
+    by_ref = {}
+    for copy in report["copies"]:
+        ref = copy["ref"]
+        if ref not in scan.directory_paths:
+            continue
+        path = entry["inventory"].parent / scan.directory_paths[ref]
+        if path.name != "directory.key" or ".." in path.parts:
+            continue
+        for parent in path.parents:
+            if parent in members:
+                if path in members[parent]:
+                    raise ValueError("duplicate voter directory path")
+                members[parent].add(path)
+                by_ref[ref] = copy
+    for root, count in roots.items():
+        if type(count) is not int or count <= 0 or count != len(members[root]):
+            raise ValueError("voter directory coverage differs from inventory")
+    return by_ref
+
+
+def match_voter_recovery(recovery, raw, reports, targets, now):
+    """Join each operator observation to an independently audited live envelope."""
+    if hashlib.sha256(raw).hexdigest() != recovery["sha256"]:
+        raise ValueError("voter recovery digest differs from plan")
+    document = json.loads(raw, object_pairs_hook=unique_fields)
+    if (
+        not isinstance(document, dict)
+        or document.keys() != {"version", "voters"}
+        or type(document["version"]) is not int
+        or document["version"] != 1
+    ):
+        raise ValueError("invalid voter recovery report")
+    planned = voter_rows(recovery["roster"], observed=False)
+    observed = voter_rows(document["voters"], observed=True)
+    if planned.keys() != observed.keys():
+        raise ValueError("voter recovery roster differs from plan")
+
+    indexes, store_ids = {}, set()
+    for identity, member in planned.items():
+        row = observed[identity]
+        scope = member["scope_id"]
+        if scope not in reports or reports[scope][0]["audit"] != LOCAL:
+            raise ValueError("missing audited local scope for voter")
+        entry, report, scan = reports[scope]
+        if (
+            row["scope_id"] != scope
+            or row["rollout"] != member["rollout"]
+            or row["inventory_sha256"] != entry["inventory_sha256"]
+            or not timestamp(report["completed_at"])
+            <= timestamp(row["recovered_at"])
+            <= now
+            or any(
+                row[k] is not True
+                for k in ("cold_reopen", "local_read", "quorum_healthy")
+            )
+            or row["stores"].keys() != member["stores"].keys()
+        ):
+            raise ValueError("incomplete or stale voter recovery")
+        if scope not in indexes:
+            indexes[scope] = audited_directory_stores(entry, report, scan)
+        for ref, key in member["stores"].items():
+            copy = indexes[scope].get(ref)
+            if (
+                copy is None
+                or copy["object_id"] in store_ids
+                or key != copy["wrapping_key_id"]
+                or key in targets
+                or row["stores"][ref]
+                != {
+                    "store_id": copy["object_id"],
+                    "envelope_sha256": copy["expected_sha256"],
+                    "wrapping_key_id": key,
+                }
+            ):
+                raise ValueError("missing, reused or mismatched voter store")
+            store_ids.add(copy["object_id"])
+    return {
+        "status": "verified",
+        "voter_count": len(planned),
+        "store_count": len(store_ids),
+    }
+
+
 def reconcile(plan_path, clock):
     plan_source = recovery_generation(plan_path.absolute())
     raw = plan_source[0].read_bytes()
-    entries, start, end, targets = read_plan(raw, plan_path.parent)
+    entries, start, end, targets, recovery = read_plan(raw, plan_path.parent)
     now = clock()
     if not start <= now <= end:
         raise ValueError("retirement plan is outside its evidence window")
@@ -935,7 +1077,12 @@ def reconcile(plan_path, clock):
             sources = [source]
             if "inventory" in entry:
                 inventory = recovery_generation(entry["inventory"])
-                bindings = match_inventory(entry, report, inventory[0].read_bytes())
+                bindings = match_inventory(
+                    entry,
+                    report,
+                    inventory[0].read_bytes(),
+                    fleet.directory_paths if recovery is not None else None,
+                )
                 if bindings:
                     fleet.envelopes = bindings
                 sources.append(inventory)
@@ -990,13 +1137,29 @@ def reconcile(plan_path, clock):
                 source_vaults=sorted(missing),
             )
     fleet_result = fleet_status(targets, reports, results) if targets else None
+    recovery_sources = []
+    if recovery is not None:
+        try:
+            source = recovery_generation(recovery["path"])
+            recovery_sources.append(source)
+            outcome = match_voter_recovery(
+                recovery, source[0].read_bytes(), reports, targets, clock()
+            )
+        except (OSError, ValueError, TypeError, KeyError) as error:
+            outcome = {"status": UNVERIFIED, "reason": str(error)}
+            # Keep all known dependencies visible, even when a voter is missing.
+            for row in fleet_result["keys"]:
+                row["status"] = UNVERIFIED
+        fleet_result["voter_recovery"] = {**outcome, "sha256": recovery["sha256"]}
     if targets and not current_generations(
-        [source for key in reports for source in observed[key]]
+        [source for key in reports for source in observed[key]] + recovery_sources
     ):
         raise ValueError("retirement evidence changed during fleet reconciliation")
     if not current_generations([plan_source]) or clock() > end:
         raise ValueError("retirement plan changed or its evidence window expired")
     statuses = {result["status"] for result in results.values()}
+    if recovery is not None and outcome["status"] == UNVERIFIED:
+        statuses.add(UNVERIFIED)
     status = (
         UNVERIFIED
         if UNVERIFIED in statuses
