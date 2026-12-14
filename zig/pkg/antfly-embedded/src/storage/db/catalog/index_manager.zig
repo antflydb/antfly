@@ -7822,6 +7822,10 @@ pub const IndexManager = struct {
         return if (owner.index_format.includes(.vector_wal)) owner else null;
     }
 
+    fn sparseScratchEncrypted(self: *const IndexManager) bool {
+        return self.native_catalog_scratch_encrypted or self.directory_primary_encrypted;
+    }
+
     fn sparseDirectoryOptions(self: *IndexManager, name: []const u8) @FieldType(sparse_mod.SparseIndexOptions, "directory_index") {
         const owner = self.directory_text_owner orelse return null;
         return if (owner.index_format.includes(.sparse)) .{ .parent = owner, .index_name = name } else null;
@@ -7841,6 +7845,7 @@ pub const IndexManager = struct {
         defer self.alloc.free(zpath);
         entry.index = try sparse_mod.SparseIndex.open(self.alloc, zpath, .{
             .directory_index = self.sparseDirectoryOptions(index_name),
+            .scratch_requires_encryption = self.sparseScratchEncrypted(),
             .no_sync = self.relaxed_split_durability,
             .no_meta_sync = self.relaxed_split_durability,
             .backend = self.sparse_backend,
@@ -23096,7 +23101,7 @@ pub const IndexManager = struct {
     /// their runs on the primary volume with a disposable per-run key.
     pub fn sparseScratchOptions(self: *IndexManager, runtime: ?std.Io, fallback: []const u8) ?@import("../../../spill_sort.zig").Options {
         const io = runtime orelse return null;
-        const encrypted = self.native_catalog_scratch_encrypted or self.directory_primary_encrypted;
+        const encrypted = self.sparseScratchEncrypted();
         const directory = if (self.sparse_backend == .native_catalog)
             self.native_catalog_scratch_dir orelse return null
         else if (self.effectiveSparseStorage()) |storage|
@@ -26254,6 +26259,7 @@ pub const IndexManager = struct {
 
                 var index = try sparse_mod.SparseIndex.open(self.alloc, zpath, .{
                     .directory_index = self.sparseDirectoryOptions(cfg.name),
+                    .scratch_requires_encryption = self.sparseScratchEncrypted(),
                     .no_sync = self.relaxed_split_durability,
                     .no_meta_sync = self.relaxed_split_durability,
                     .backend = self.sparse_backend,

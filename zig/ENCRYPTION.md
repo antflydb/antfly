@@ -762,6 +762,14 @@ mounted Lite file. An encrypted directory primary uses its local index root
 for sorting, posting pages, term directories and per-document verification
 records. Lite persists the resulting sparse index inside its encrypted file.
 Embedded directory enrollments persist it under an independent index key.
+The sparse index retains its owner's scratch encryption requirement at
+open and rebuild. Passing default scratch options for a query or
+compaction cannot turn off encryption. A stripped Debug test inspected
+a live document-map run before cleanup. The marker was readable through
+the authenticated reader and absent from the file bytes. Changing one
+byte caused authentication to fail. The same test checked that posting
+pages, term directories and verification runs had ciphers. Cold reopen
+tests covered an encrypted directory and root and named Lite indexes.
 [Sparse compaction](pkg/antfly-embedded/src/sparse/sparse.zig)
 
 A reader can finish replaying an old journal after another process has folded

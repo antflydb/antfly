@@ -2237,6 +2237,7 @@ fn exerciseSparseScratch(db: *db_mod.DB, io: std.Io, reopened: bool, lite_direct
         try db.addIndex(.{ .name = "terms", .kind = .sparse_vector, .config_json = "{\"field\":\"weights\"}" });
     }
     const index = &manager.sparseIndex("terms").?.index;
+    try std.testing.expect(index.scratch_requires_encryption);
     if (!reopened) {
         // Each independent bulk batch creates an immutable source for the real
         // scheduler. Thirty-two sources reach its ordinary compaction threshold.

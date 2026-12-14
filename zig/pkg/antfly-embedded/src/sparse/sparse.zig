@@ -2441,6 +2441,8 @@ fn parseInvMetaKey(key: []const u8) ?u32 {
 // ============================================================================
 
 pub const SparseIndexOptions = struct {
+    /// Encrypted native catalogs do not expose their page keys to the index.
+    scratch_requires_encryption: bool = false,
     directory_index: ?struct { parent: *const lsm_backend.WalProtection, index_name: []const u8 } = null,
     map_size: usize = 256 * 1024 * 1024,
     chunk_size: u32 = 1024,
@@ -2473,6 +2475,7 @@ pub const SparseBackend = enum {
 };
 
 pub const SparseIndex = struct {
+    scratch_requires_encryption: bool = false,
     directory_scope: ?*lsm_backend.WalProtection = null,
     construction_cancellation: ?CancellationToken = null,
 
@@ -2762,6 +2765,7 @@ pub const SparseIndex = struct {
         var result: SparseIndex = .{
             .alloc = alloc,
             .directory_scope = scope,
+            .scratch_requires_encryption = opts.scratch_requires_encryption or opts.lsm_options.wal_protection != null or opts.lsm_options.directory_key != null,
             .store = opened.store,
             .owner = opened.owner,
             .chunk_size = opts.chunk_size,
@@ -3411,6 +3415,14 @@ pub const SparseIndex = struct {
         return try manager.reserve(.sparse_apply_working_set, reservation_bytes);
     }
 
+    // Callers can opt into stronger protection, but an ordinary scratch
+    // location cannot turn off encryption inherited from the open index.
+    fn protectedScratch(self: *const SparseIndex, requested: ?@import("../spill_sort.zig").Options) ?@import("../spill_sort.zig").Options {
+        var options = requested orelse return null;
+        options.encrypted_runs = options.encrypted_runs or self.scratch_requires_encryption;
+        return options;
+    }
+
     pub fn beginSegmentCompactionTask(
         self: *SparseIndex,
         alloc: Allocator,
@@ -3559,7 +3571,7 @@ pub const SparseIndex = struct {
             .snapshot = txn,
             .generation = generation,
             .store = self.store,
-            .scratch = options.scratch,
+            .scratch = self.protectedScratch(options.scratch),
             .exact_forward_weights = options.exact_forward_weights,
             .sources = owned_sources,
             .docmaps = owned_docmaps,
@@ -5668,7 +5680,7 @@ pub const SparseIndex = struct {
         }
 
         // Accumulate scores: docNum → score
-        var score_spill = constraints.score_spill;
+        var score_spill = self.protectedScratch(constraints.score_spill);
         if (score_spill) |*options| if (options.resource_manager == null) {
             options.resource_manager = self.resource_manager;
         };
@@ -10700,6 +10712,61 @@ test "encrypted sparse scratch scores spill to authenticated file blocks" {
         try std.testing.expectEqual(@as(f32, 0.375), scored.score);
     }
     try std.testing.expect((try scores.next(null)) == null);
+}
+
+test "enrolled sparse index encrypts live compaction runs even with ordinary caller scratch" {
+    if (comptime builtin.os.tag == .freestanding) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    const spool = @import("../storage/lite/artifact_spool.zig");
+    var dir = try @import("../common/test_directory.zig").TestDirectory.init("sparse-live-runs");
+    defer dir.cleanup();
+    var parent = lsm_backend.WalProtection.initForDirectory(io, &@splat(45), @splat(67));
+    defer parent.deinit();
+    var index = try SparseIndex.open(a, dir.path(), .{ .directory_index = .{ .parent = &parent, .index_name = "cases" } });
+    defer index.close();
+    const scratch = @import("../spill_sort.zig").Options{ .io = io, .directory = dir.path() };
+    try std.testing.expect(!scratch.encrypted_runs);
+    try std.testing.expect(index.protectedScratch(scratch).?.encrypted_runs);
+    try std.testing.expect(index.protectedScratch(null) == null);
+
+    const marker = "private-sparse-document-identifier-";
+    const ids = try a.alloc([512]u8, 160);
+    defer a.free(ids);
+    var writes: [160]SparseWrite = undefined;
+    for (0..2) |batch| {
+        for (ids, &writes, 0..) |*id, *write, i| {
+            @memset(id, 'x');
+            _ = try std.fmt.bufPrint(id, marker ++ "{d:0>4}", .{batch * ids.len + i});
+            write.* = .{ .doc_id = id, .vec = .{ .indices = &.{24}, .values = &.{3} } };
+        }
+        try index.batchWithOptions(&writes, &.{}, .{ .prefer_bulk_build = true, .assume_new_doc_ids = true });
+    }
+
+    var task = (try index.beginSegmentCompactionTask(a, .{ .min_segments = 2, .scratch = scratch })).?;
+    defer task.deinit(a);
+    var result = try SparseIndex.executeSegmentCompactionTask(a, &task, index.chunk_size);
+    defer result.deinit(a);
+    const run = result.map_sort.?.run;
+    for ([_]*@TypeOf(run.*){ run, result.pages.?, result.directory_run.?, result.proofs.?.run }) |live|
+        try std.testing.expect(live.cipher != null);
+    // POSIX unlinks the runs on open. Inspect the still-live descriptor
+    // and prove the marker belongs to a complete block, not the memory tail.
+    const logical = try run.sealedView();
+    // Full blocks bypass the small-read cache and force reauthentication.
+    var first: [spool.block_size]u8 = undefined;
+    try logical.readInto(0, &first);
+    try std.testing.expect(std.mem.indexOf(u8, &first, marker) != null);
+    const wire_len = (try run.file.stat(io)).size;
+    try std.testing.expect(wire_len >= spool.wireLength(2 * spool.block_size));
+    const wire = try a.alloc(u8, @intCast(wire_len));
+    defer a.free(wire);
+    try std.testing.expectEqual(wire.len, try run.file.readPositionalAll(io, wire, 0));
+    try std.testing.expect(std.mem.indexOf(u8, wire, marker) == null);
+    try logical.readInto(spool.block_size, &first);
+    wire[12] ^= 1;
+    try run.file.writePositionalAll(io, wire[12..13], 12);
+    try std.testing.expectError(error.AuthenticationFailed, logical.readInto(0, &first));
 }
 
 test "enrolled sparse directory index binds its WAL runs and checkpoint to its name" {
