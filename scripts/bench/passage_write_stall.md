@@ -5298,3 +5298,46 @@ leaves and deltas shadowed 70. Both scored 4,674 exact vectors, including
 does not distinguish waiting for the device from synchronization inside
 the artifact reader. Reproduce the shadowed-leaf mix before changing
 search effort or admitting an older scan row.
+
+### Isolating the lagging source path
+
+For a local control run `passage-replacement-bench` with
+`--suite-filter "passage replacement times final acknowledgement" --require-no-skips`.
+Set `ANTFLY_BENCH_REPLACEMENT_LARGE=1`, `ANTFLY_BENCH_REPLACEMENT_BACKLOG=1`,
+`ANTFLY_BENCH_REPLACEMENT_SEED_ROWS=4096`, `ANTFLY_BENCH_METRICS=1`,
+`ANTFLY_BENCH_WRITE_STALL_TRACE=1`, `ANTFLY_BENCH_QUERY_PROFILE=1` and
+`ANTFLY_BENCH_QUERY_PROFILE_EVERY=1`. Record the logical native requests
+and primary keys in `antfly_bench_dense_artifact_source`. A failed native
+lookup may count in both. Other fast paths can contribute block hits.
+
+Repeat with test-only `ANTFLY_BENCH_UNCHANGED_VECTORS=1`. The experiment
+permits only best-effort exact float32 loads in a query session with
+a newer source at the primary boundary. Resolve each key at that newest
+boundary first and require a positive last mutation sequence no higher
+than the posting cut. Leave changes, deletes and uncertain coverage to
+the ordinary fallback. Skip publication to the member binding cache.
+The staged WAL test holds an old lease through updates, a tombstone,
+a concurrent insert, checkpoint and reopen, with and without WAL sealing.
+
+The small main fixture saw posting/source cuts of 33/130 and 130/161
+against primary 161. The first continued to use primary reads. The
+second admitted native lookups. This checks routing under lag. It
+does not reproduce the retained shard's cold storage working set.
+
+On the matched 300-read/s populated shard with every-request profiling,
+the control logged 4,665 primary keys after a sequence mismatch. Primary
+access took 103.59 s of a 103.79 s broad call. The test-only candidate
+logged 4,076 native attempts and 598 primary keys in a 19.64 s call
+with mixed access. This does not establish that every native attempt
+used the experimental path. Publication can race a multi-batch request.
+Broad rank one arrived at 206.80 s and 107.85 s respectively. Both
+missed the 90 s deadline. The candidate's close overlapped an extended
+primary table rewrite. These observations predate the exact-batch lease
+change and cannot qualify it.
+
+The ordinary exact scorer now keeps its matching float32 generation
+until the scoring scope ends. The member-binding regression publishes
+a replacement between two batches, checks both original distances,
+checks lease release, and exercises the replacement and deletion in a
+new session. A lookup proven safe for just one key cannot establish
+this lease.

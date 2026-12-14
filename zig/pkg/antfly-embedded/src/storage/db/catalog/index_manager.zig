@@ -2635,6 +2635,7 @@ pub const IndexManager = struct {
         // Never open a current primary transaction after the apply fence was
         // released. A native miss restarts the complete DB query instead.
         snapshot_native_only: bool = false,
+        scoring: bool = false,
         txn_override: ?docstore_mod.DocStore.Batch.BatchTxn = null,
         raw_cache: std.StringHashMapUnmanaged([]const u8) = .empty,
         vector_cache: std.AutoHashMapUnmanaged(u64, []f32) = .empty,
@@ -2953,11 +2954,13 @@ pub const IndexManager = struct {
         const ScoringPolicy = enum { best_effort, exact_candidates, complete_snapshot };
         const ScoringScope = struct {
             session: *DenseVectorLoadSession,
+            was_scoring: bool,
             cache_vectors: bool,
             cache_decoded_vectors: bool,
 
             fn deinit(scope: *@This()) void {
                 scope.session.clearNativeVectorLocations();
+                scope.session.scoring = scope.was_scoring;
                 scope.session.cache_vectors = scope.cache_vectors;
                 scope.session.cache_decoded_vectors = scope.cache_decoded_vectors;
             }
@@ -2967,7 +2970,8 @@ pub const IndexManager = struct {
         /// Keep existing snapshots, retire probes at the query boundary, and
         /// acquire a primary snapshot lazily only if scoring needs fallback.
         fn beginScoring(self: *@This(), policy: ScoringPolicy) ScoringScope {
-            const scope = ScoringScope{ .session = self, .cache_vectors = self.cache_vectors, .cache_decoded_vectors = self.cache_decoded_vectors };
+            const scope = ScoringScope{ .session = self, .was_scoring = self.scoring, .cache_vectors = self.cache_vectors, .cache_decoded_vectors = self.cache_decoded_vectors };
+            self.scoring = true;
             self.clearNativeVectorLocations();
             if (policy != .best_effort) {
                 if (self.txn_override == null) {
@@ -33900,6 +33904,23 @@ pub const IndexManager = struct {
             return if (pooled) |slot| slot.allocationError(err) else err;
     }
 
+    // Only the locked, best-effort query path may borrow newer source
+    // blocks. A separately captured snapshot has its own generation bundle.
+    fn canProbeNewerSource(
+        store: *docstore_mod.DocStore,
+        session: *DenseVectorLoadSession,
+        posting_sequence: u64,
+        block_sequence: u64,
+    ) bool {
+        if (posting_sequence == 0 or block_sequence <= posting_sequence or
+            session.working_slice != .dense_search_working_set or session.txn_override != null or
+            session.snapshot_generation != null or session.snapshot_native_only or
+            session.native_vector_generation != null or !session.cache_vectors) return false;
+        const txn = session.getTxn(store) catch return false;
+        const primary_sequence = store.lastReplaySequenceFromTxn(txn, 0) catch return false;
+        return primary_sequence == block_sequence;
+    }
+
     fn scoreDenseVectorsForHbcBatchImpl(
         ctx: *anyopaque,
         vector_ids: []const u64,
@@ -33969,7 +33990,14 @@ pub const IndexManager = struct {
             };
             release_vector_block_generation = session_generation == null;
             sequence_mismatch = generation.opened.store.covered_source_sequence != source_sequence;
-            if (sequence_mismatch or
+            const probe_newer = builtin.is_test and sequence_mismatch and error_bounds == null and
+                load_session != null and generation.opened.scorePrecision() == .authoritative_float32 and
+                @import("antfly_platform").env.getenvBool("ANTFLY_BENCH_UNCHANGED_VECTORS") and
+                canProbeNewerSource(store, load_session.?, source_sequence, generation.opened.store.covered_source_sequence);
+            if (builtin.is_test and sequence_mismatch and profile != null and profile.?.rerank_artifact_vectors_loaded == 0 and
+                @import("antfly_platform").env.getenvBool("ANTFLY_BENCH_UNCHANGED_VECTORS"))
+                std.debug.print("passage_vector_cut posting={} source={} probe={} bounded={} session={}\n", .{ source_sequence, generation.opened.store.covered_source_sequence, probe_newer, error_bounds != null, load_session != null });
+            if ((sequence_mismatch and !probe_newer) or
                 (if (error_bounds != null)
                     generation.opened.scorePrecision() != .bounded_float16 and
                         generation.opened.scorePrecision() != .authoritative_float32_with_bounded_float16
@@ -33982,11 +34010,14 @@ pub const IndexManager = struct {
                 if (error_bounds != null) return error.Unsupported;
                 break :blk null;
             }
-            // Transfer the acquired generation lease to the query session on
-            // the bounded pass. Exact completion then reuses both the same
-            // immutable authority and the locations cached below, even if a
-            // newer CURRENT is published concurrently.
-            if (error_bounds != null and load_session != null and session_generation == null) {
+            // Exact fallback scoring visits many leaves. Hold the matching
+            // source until ScoringScope.deinit so publication between batches
+            // cannot switch subsequent loads to unrelated primary lookups.
+            // Never promote a per-key proof into a whole-generation lease.
+            const pin_exact = !sequence_mismatch and load_session != null and load_session.?.scoring and
+                load_session.?.working_slice == .dense_search_working_set and load_session.?.txn_override == null and
+                load_session.?.native_vector_generation == null and generation.opened.scorePrecision() == .authoritative_float32;
+            if ((error_bounds != null or pin_exact) and load_session != null and session_generation == null) {
                 load_session.?.pinNativeVectorGeneration(generation, source_sequence);
                 release_vector_block_generation = false;
             }
@@ -34150,11 +34181,8 @@ pub const IndexManager = struct {
         if (profile) |p| p.rerank_artifact_vectors_loaded +|= @intCast(key_count);
         if (profile) |p| p.rerank_artifact_key_ns += platform_time.monotonicNs() - key_start;
 
-        // The table-level block projection is useful only when it is pinned to
-        // exactly the same source boundary as this HBC search generation. A
-        // newer replacement base may have discarded an overwritten revision;
-        // an older base may be missing a committed mutation. Either mismatch
-        // falls through to the authoritative primary artifact store.
+        // Ordinary scoring uses matching boundaries. The test-only lag
+        // experiment requires a second, per-key proof below.
         if (vector_block_generation == null) {
             if (profile) |p| p.rerank_vector_block_fallbacks +|= @intCast(key_count);
         }
@@ -34188,13 +34216,9 @@ pub const IndexManager = struct {
             // allowing the shared runtime to overlap positional I/O latency.
             for (artifact_reads[0..key_count], 0..) |artifact_read, artifact_pos| {
                 const source_sequence = scratch.source_sequence.?;
-                const found = generation.opened.locateHashed(
-                    artifact_read.key,
-                    artifact_read.block_hash,
-                    source_sequence,
-                    null,
-                ) catch continue;
-                const location = switch (found) {
+                const location = if (sequence_mismatch)
+                    (generation.opened.locateUnchanged(artifact_read.key, artifact_read.block_hash, source_sequence, generation.opened.store.covered_source_sequence) catch continue) orelse continue
+                else switch (generation.opened.locateHashed(artifact_read.key, artifact_read.block_hash, source_sequence, null) catch continue) {
                     .vector => |vector| vector,
                     .missing, .tombstone => continue,
                 };
@@ -34312,10 +34336,10 @@ pub const IndexManager = struct {
                     continue;
                 }
                 const slot = artifact_read.position;
-                if (generation.member_bindings) |bindings| {
+                if (!sequence_mismatch) if (generation.member_bindings) |bindings| {
                     if (generation.opened.sourceRow(location)) |row|
                         bindings.put(entry.capture_incarnation, vector_ids[slot], row);
-                }
+                };
                 const vector_start = std.math.mul(usize, slot, dims) catch return error.BufferTooSmall;
                 const vector_scratch = batch_scratch[vector_start .. vector_start + dims];
                 const distance_start = platform_time.monotonicNs();
@@ -54243,11 +54267,24 @@ test "native member bindings preserve updates deletes old readers and restart" {
     resources.dense_exact_mapped = true;
     try std.testing.expectEqualSlices(f32, &.{ 25, 5 }, &(try Helpers.unified(context, 1, &.{ 23, 17 }, 0)));
 
+    // Ordinary exact batches need the same pin even when neither the
+    // unified scorer nor a projection pass established it first.
+    var exact_session: IndexManager.DenseVectorLoadSession = .{ .context = context, .working_slice = .dense_search_working_set };
+    defer exact_session.deinit();
+    IndexManager.active_dense_vector_load_session = &exact_session;
+    var scope = exact_session.beginScoring(.best_effort);
+    try std.testing.expectEqualSlices(f32, &.{ 5, 25 }, &(try Helpers.populate(context, 1)));
+    try std.testing.expectEqual(@as(?u64, 1), exact_session.native_vector_source_sequence);
+
     try ann.appendBatch(2, &.{
         .{ .kind = .upsert, .key = key_a, .source_sequence = 2, .revision = 21, .reference = .{ .digest = digests[2], .dims = 2 } },
         .{ .kind = .tombstone, .key = key_b, .source_sequence = 2, .revision = 22 },
     }, 2, .{});
     try Helpers.install(&manager, memory.storage());
+    try std.testing.expectEqualSlices(f32, &.{ 5, 25 }, &(try Helpers.populate(context, 1)));
+    scope.deinit();
+    try std.testing.expect(exact_session.native_vector_generation == null);
+    IndexManager.active_dense_vector_load_session = &old_session;
     try std.testing.expectEqualSlices(f32, &.{ 5, 25 }, &(try Helpers.located(context, 1, &profile)));
     try std.testing.expectEqualSlices(f32, &.{ 5, 25 }, &(try Helpers.unified(context, 1, &.{ 17, 23 }, 0)));
     var next_session: IndexManager.DenseVectorLoadSession = .{ .context = context, .cache_vectors = false };
