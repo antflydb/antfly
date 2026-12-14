@@ -397,11 +397,26 @@ concurrent status opens returned `UnexpectedNativePageKind`. The
 writer completed and the file passed a cold check. The matching
 plaintext build returned the same error on three of twelve probes, then
 passed a cold check and 64 named index queries twice. Concurrent status
-reads during either build remain unqualified.
+reads through the packaged CLI during either build remain unqualified.
 The native reader now verifies its recovered on-disk checkpoint after
 acquiring the read fence. A focused test replaces that checkpoint
 between recovery and admission. The stale open requests a fresh
 snapshot, and a retry observes the current checkpoint.
+On separate 8,192-document plaintext and AES-256-GCM fixtures, the
+stripped Debug SDK `eb5db6a2a8f8` completed 24 status reads per fixture
+while the writer was still building the index. The older SDK completed
+the same probes without errors, so this comparison did not reproduce
+the original CLI failure. Both files passed cold integrity checks and
+64 named index queries twice.
+
+The stripped Debug CLI resumed the retained 32,768-document encrypted
+fixture that previously entered merge backoff. The completed index
+reported all 32,768 documents and no pending repair. A fresh SDK
+process verified 512 exact named searches twice. A bounded scan verified
+every payload and search term after reopen, and the stored files
+contained none of the sampled plaintext markers. This qualifies the
+rebuild and cold search at that size. The Debug run logged a 254 ms
+activation pause against a 250 ms budget. Production timings remain open.
 
 ```sh
 PYTHONPATH=py/packages/embedded/src ANTFLY_LIBRARY="$PWD/zig/zig-out/lib/libantfly.dylib" \
