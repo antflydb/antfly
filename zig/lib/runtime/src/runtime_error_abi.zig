@@ -1338,8 +1338,8 @@ pub const Detail = enum(c_int) {
     identified_batch_unsupported = 1235,
     request_conflict = 1236,
     sql_dependent_objects_exist = 1237,
-    invalid_protected_document_key = 1238,
-    protected_field_required = 1239,
+    capacity_unavailable = 1238,
+    resolver_merge_namespace_change = 1239,
     unsupported_protected_document = 1240,
     protected_field_too_large = 1241,
     managed_primary_key_policy_unavailable = 1242,
@@ -1367,6 +1367,8 @@ pub const Detail = enum(c_int) {
     lsm_directory_write_cipher_mismatch = 1264,
     native_backup_restore_keyring_unavailable = 1265,
     upstream_response_truncated = 1266,
+    invalid_protected_document_key = 1267,
+    protected_field_required = 1268,
 };
 
 test "SQL relation persistence callback failures preserve exact identity and behavior" {
@@ -2720,6 +2722,8 @@ pub fn statusFromError(err: anyerror) Status {
         error.GraphConstraintNotValidated => status(.retryable, .graph_constraint_not_validated),
         error.GraphConstraintAlreadyExists => status(.conflict, .graph_constraint_already_exists),
         error.TransactionPrepareAbortedGraphCycle => status(.conflict, .transaction_prepare_aborted_graph_cycle),
+        error.CapacityUnavailable => status(.unavailable, .capacity_unavailable),
+        error.ResolverMergeNamespaceChange => status(.conflict, .resolver_merge_namespace_change),
         error.SqlDependentObjectsExist => status(.conflict, .sql_dependent_objects_exist),
 
         else => blk: {
@@ -3202,6 +3206,8 @@ fn detailErrorName(comptime detail: Detail) []const u8 {
         .graph_constraint_not_validated => "GraphConstraintNotValidated",
         .graph_constraint_already_exists => "GraphConstraintAlreadyExists",
         .transaction_prepare_aborted_graph_cycle => "TransactionPrepareAbortedGraphCycle",
+        .capacity_unavailable => "CapacityUnavailable",
+        .resolver_merge_namespace_change => "ResolverMergeNamespaceChange",
         .sql_dependent_objects_exist => "SqlDependentObjectsExist",
         .sql_invalid_power_argument => "SqlInvalidPowerArgument",
         .invalid_schema_reader_requirements => "InvalidSchemaReaderRequirements",
@@ -5072,4 +5078,10 @@ test "native backup recovery key waits retain their runtime boundary identity" {
     try std.testing.expectEqual(@backingInt(Code.retryable), wire.code);
     try std.testing.expectEqual(@as(c_int, 1265), wire.detail);
     try std.testing.expectEqual(error.NativeBackupRestoreKeyringUnavailable, errorFromStatus(wire));
+}
+
+test "storage capacity and resolver namespace errors survive compiled callbacks" {
+    inline for (.{ error.CapacityUnavailable, error.ResolverMergeNamespaceChange }) |err| {
+        try std.testing.expectEqual(err, errorFromStatus(statusFromError(err)));
+    }
 }

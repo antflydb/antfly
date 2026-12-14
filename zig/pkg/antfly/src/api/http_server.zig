@@ -9868,6 +9868,8 @@ pub const ApiHttpServer = struct {
                 .backfill_progress = @as(f64, @floatFromInt(index.backfill_progress_millis)) / 1000.0,
                 .replay_applied_sequence = index.replay_applied_sequence,
                 .replay_target_sequence = index.replay_target_sequence,
+                .capacity_blocked = index.capacity_blocked,
+                .floor_shortfall_bytes = index.floor_shortfall_bytes,
                 .replay_catch_up_required = index.replay_catch_up_required,
                 .dense_vector_projection_pending = index.dense_vector_projection_pending,
                 .dense_native_storage_phase = index.dense_native_storage_phase,
@@ -18828,6 +18830,7 @@ pub const ApiHttpServer = struct {
             error.TopologyChanged => return error.TopologyChanged,
             error.DocIdentityNamespaceMismatch => return error.DocIdentityUnavailable,
             error.IndexRebuilding => return error.IndexRebuilding,
+            error.CapacityUnavailable => return error.CapacityUnavailable,
             error.QueryIndexNotFound => return error.QueryIndexNotFound,
             error.SemanticIndexRequired => return error.SemanticIndexRequired,
             error.AmbiguousSemanticIndex => return error.AmbiguousSemanticIndex,
@@ -19287,6 +19290,7 @@ pub const ApiHttpServer = struct {
                 => return err,
                 error.DocIdentityNamespaceMismatch => return error.DocIdentityNamespaceMismatch,
                 error.IndexRebuilding => return error.IndexRebuilding,
+                error.CapacityUnavailable => return error.CapacityUnavailable,
                 error.QueryIndexNotFound => return error.QueryIndexNotFound,
                 error.SemanticIndexRequired => return error.SemanticIndexRequired,
                 error.AmbiguousSemanticIndex => return error.AmbiguousSemanticIndex,
@@ -19380,6 +19384,7 @@ pub const ApiHttpServer = struct {
             error.CatalogGenerationChanged, error.ReadReceiptGenerationMismatch, error.RetainedQuerySnapshotUnavailable => return err,
             error.DocIdentityNamespaceMismatch => return error.DocIdentityNamespaceMismatch,
             error.IndexRebuilding => return error.IndexRebuilding,
+            error.CapacityUnavailable => return error.CapacityUnavailable,
             error.QueryIndexNotFound => return error.QueryIndexNotFound,
             error.SemanticIndexRequired => return error.SemanticIndexRequired,
             error.AmbiguousSemanticIndex => return error.AmbiguousSemanticIndex,
@@ -19510,6 +19515,7 @@ pub const ApiHttpServer = struct {
             => return err,
             error.DocIdentityNamespaceMismatch => return error.DocIdentityNamespaceMismatch,
             error.IndexRebuilding => return error.IndexRebuilding,
+            error.CapacityUnavailable => return error.CapacityUnavailable,
             error.QueryIndexNotFound => return error.QueryIndexNotFound,
             error.SemanticIndexRequired => return error.SemanticIndexRequired,
             error.AmbiguousSemanticIndex => return error.AmbiguousSemanticIndex,
@@ -22349,6 +22355,12 @@ pub const ApiHttpServer = struct {
             else => return error.InternalFailure,
         };
         defer alloc.free(assembled_indexes_json);
+        @import("resolvers.zig").validateNamespaces(self, alloc, table_name, assembled_indexes_json, request) catch |err| switch (err) {
+            error.ResolverMergeNamespaceChange => return error.ResolverMergeNamespaceChange,
+            error.Canceled => return error.Canceled,
+            error.DeadlineExceeded => return error.DeadlineExceeded,
+            else => return error.InternalFailure,
+        };
         // Opportunistically stamp stable producer identities onto legacy
         // executable owners while the API still has the deployment context
         // needed to resolve implicit endpoints.
@@ -22435,6 +22447,7 @@ pub const ApiHttpServer = struct {
         // even when this index is not itself an artifact consumer, so every
         // create-index mutation uses whole-definition compare-and-swap.
         const mutation_stamp = self.source.replaceTableDefinitionStamped(table_before, replacement) catch |err| switch (err) {
+            error.ResolverMergeNamespaceChange => return error.ResolverMergeNamespaceChange,
             error.MetadataMutationOutcomeUnknown => return error.MetadataMutationOutcomeUnknown,
             error.MetadataMutationNotApplied => return error.MetadataMutationNotApplied,
             error.NotLeader, error.ProposalDropped, error.LeaderTransferInProgress => return error.NotLeader,
@@ -30391,6 +30404,7 @@ pub const ApiHttpServer = struct {
             error.NotFound, error.TableNotFound => try contextual_operations.textAlloc(self.alloc, 404, "not found"),
             error.ModelNotFound => contextual_operations.json(try self.alloc.dupe(u8, "{\"error\":\"MODEL_NOT_FOUND\",\"message\":\"model not found\"}"), false),
             error.DocIdentityNamespaceMismatch => try contextualQueryTemporarilyUnavailableResponse(self.alloc, .doc_identity_unavailable),
+            error.CapacityUnavailable => try contextualQueryTemporarilyUnavailableResponse(self.alloc, .capacity_unavailable),
             error.IndexRebuilding => try contextualQueryTemporarilyUnavailableResponse(self.alloc, .index_rebuilding),
             error.QueryIndexNotFound => blk: {
                 var response = try public_table_http.queryIndexNotFoundOwnedResponse(self.alloc);
@@ -54649,6 +54663,7 @@ test "api http server preserves public query availability errors" {
         .{ .query_error = error.StorageReadTemporarilyUnavailable, .status = 503, .body = "", .json = true, .unavailable_code = "storage_read_temporarily_unavailable", .unavailable_message = "storage read temporarily unavailable" },
         .{ .query_error = error.StorageKernelOwnerStaleDescriptor, .status = 503, .body = "", .json = true, .unavailable_code = "storage_read_temporarily_unavailable", .unavailable_message = "storage read temporarily unavailable" },
         .{ .query_error = error.StorageBusy, .status = 503, .body = "", .json = true, .unavailable_code = "storage_read_temporarily_unavailable", .unavailable_message = "storage read temporarily unavailable" },
+        .{ .query_error = error.CapacityUnavailable, .status = 503, .body = "", .json = true, .unavailable_code = "capacity_unavailable", .unavailable_message = "Insufficient disk capacity for the storage reservation. Check available space and the disk safety floor." },
         .{ .query_error = error.IndexRebuilding, .status = 503, .body = "", .json = true, .unavailable_code = "index_rebuilding", .unavailable_message = "required index is rebuilding" },
         .{ .query_error = error.EmbedTransientFailure, .status = 503, .body = "", .json = true, .unavailable_code = "query_embedding_temporarily_unavailable", .unavailable_message = "query embedding temporarily unavailable" },
         .{ .query_error = error.RerankRateLimited, .status = 429, .body = "{\"code\":\"reranker_rate_limited\",\"message\":\"reranker rate limited\",\"retryable\":true}", .json = true, .retry_after = true },

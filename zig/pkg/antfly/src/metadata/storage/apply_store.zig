@@ -67153,7 +67153,15 @@ fn appendRuntimeIndexStatusRecordBody(
         // Optional field 1: graph counts are physical upper bounds while
         // ownership retirement is pending. Old readers skip the extension.
         const producer_extension_len: u32 = if (record.source_replay.len == 0) 0 else @intCast(8 + record.source_replay.len);
-        try appendInt(alloc, out, u32, (if (record.graph_counts_pending) @as(u32, 7) else 0) + producer_extension_len + @as(u32, if (record.graph_relation_drops.any()) 30 else 0));
+        // Field 4 presence means blocked. An empty payload means the
+        // volume is unknown, distinct from an observed zero shortfall.
+        const capacity_len: u32 = if (record.capacity_blocked) (if (record.floor_shortfall_bytes != null) @as(u32, 14) else 6) else 0;
+        try appendInt(alloc, out, u32, capacity_len + (if (record.graph_counts_pending) @as(u32, 7) else 0) + producer_extension_len + @as(u32, if (record.graph_relation_drops.any()) 30 else 0));
+        if (record.capacity_blocked) {
+            try appendInt(alloc, out, u16, 4);
+            try appendInt(alloc, out, u32, capacity_len - 6);
+            if (record.floor_shortfall_bytes) |amount| try appendInt(alloc, out, u64, amount);
+        }
         if (record.graph_relation_drops.any()) {
             // Optional field 3. Older readers skip the framed payload.
             try appendInt(alloc, out, u16, 3);
@@ -67338,6 +67346,8 @@ fn readRuntimeIndexStatusRecordBody(
         break :blk std.enums.fromInt(metadata.DenseNativeStoragePhase, value) orelse
             return error.InvalidMetadataTransitionEncoding;
     } else .legacy;
+    var capacity_blocked = false;
+    var floor_shortfall_bytes: ?u64 = null;
     var graph_counts_pending = false;
     var graph_relation_drops: @import("antfly_local_sources").common_index_repair_status.GraphRelationDrops = .{};
     if (version >= runtime_status_protocol.framed_index_status_record_version) {
@@ -67358,6 +67368,11 @@ fn readRuntimeIndexStatusRecordBody(
             if (field_id == 1) {
                 if (field_len != 1 or encoded[pos.*] > 1) return error.InvalidMetadataTransitionEncoding;
                 graph_counts_pending = encoded[pos.*] == 1;
+            }
+            if (field_id == 4) {
+                if (field_len != 0 and field_len != 8) return error.InvalidMetadataTransitionEncoding;
+                capacity_blocked = true;
+                if (field_len == 8) floor_shortfall_bytes = try readInt(encoded, pos, u64);
             }
             if (field_id == 3) {
                 if (field_len != 24) return error.InvalidMetadataTransitionEncoding;
@@ -67402,6 +67417,8 @@ fn readRuntimeIndexStatusRecordBody(
         .backfill_progress_millis = backfill_progress_millis,
         .replay_applied_sequence = replay_applied_sequence,
         .replay_target_sequence = replay_target_sequence,
+        .capacity_blocked = capacity_blocked,
+        .floor_shortfall_bytes = floor_shortfall_bytes,
         .replay_catch_up_required = replay_catch_up_required,
         .dense_vector_projection_pending = dense_vector_projection_pending,
         .dense_native_storage_phase = dense_native_storage_phase,
@@ -81029,6 +81046,26 @@ test "metadata runtime status graph drops select framed store transport on their
     const legacy_json = try std.json.Stringify.valueAlloc(a, indexes[0], .{});
     defer a.free(legacy_json);
     try std.testing.expect(std.mem.indexOf(u8, legacy_json, "\"graph_relation_drops\"") == null);
+}
+
+test "metadata runtime index status preserves known and unknown capacity deficits" {
+    const alloc = std.testing.allocator;
+    for ([_]?u64{ null, 0, 12345 }) |amount| {
+        var encoded: std.ArrayList(u8) = .empty;
+        defer encoded.deinit(alloc);
+        try appendRuntimeIndexStatusRecord(alloc, &encoded, .{
+            .name = "text",
+            .kind = "full_text",
+            .capacity_blocked = true,
+            .floor_shortfall_bytes = amount,
+        }, runtime_status_protocol.current_record_version);
+        var pos: usize = 0;
+        const decoded = try readRuntimeIndexStatusRecord(alloc, encoded.items, &pos, runtime_status_protocol.current_record_version);
+        defer metadata_table_manager.freeRuntimeIndexStatusReport(alloc, decoded);
+        try std.testing.expect(decoded.capacity_blocked);
+        try std.testing.expectEqual(amount, decoded.floor_shortfall_bytes);
+        try std.testing.expectEqual(encoded.items.len, pos);
+    }
 }
 
 test "metadata runtime index status graph count uncertainty survives framed persistence" {

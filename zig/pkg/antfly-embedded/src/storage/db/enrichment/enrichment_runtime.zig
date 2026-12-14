@@ -33153,6 +33153,20 @@ fn prepareGraphAssetForRuntime(
         defer runtime.alloc.free(state_key);
         const previous_keys = try loadGraphAssetStateKeysAlloc(runtime, state_key, graph_entry.config.coverage_generation);
         defer if (previous_keys) |keys| freeOwnedConstKeySlice(runtime.alloc, keys);
+        // A recreated graph can consume a cached extraction after its
+        // resolver has already committed. Replay that resolution once for
+        // this incarnation so the normal mention owner builds its own
+        // contribution state. Ordered publication emits mentions inline.
+        if (comptime !@hasDecl(@typeInfo(@TypeOf(runtime)).pointer.child, "getResolutionAlloc") and @hasField(@typeInfo(@TypeOf(runtime.index_manager)).pointer.child, "resolvers")) {
+            if (previous_keys == null and source.mention_edge_type.len != 0) {
+                for (runtime.index_manager.resolvers.items) |cfg| {
+                    if (!cfg.visibleToGraph(graph_entry.config.name) or !std.mem.eql(u8, cfg.source_artifact, artifact_name)) continue;
+                    const resolution_key = try internal_keys.resolutionArtifactKeyAlloc(runtime.alloc, request.doc_key, cfg.resolution_artifact);
+                    defer runtime.alloc.free(resolution_key);
+                    try appendUniqueIndexedRuntimeKey(runtime.alloc, &window.changed_artifact_keys, &window.changed_artifact_key_index, resolution_key);
+                }
+            }
+        }
         try appendRuntimeGraphAssetStateSegmentDeletes(runtime, state_key, &deletes);
         if (previous_keys) |keys| for (keys) |edge_key| {
             if (write_positions.contains(edge_key)) continue;

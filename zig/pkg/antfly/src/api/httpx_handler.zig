@@ -3418,6 +3418,7 @@ pub const AntflyApiHandler = struct {
     /// this is only the shared wire projection at the `httpx` boundary.
     fn sharedInternalHttpErrorSpec(err: anyerror) ?InternalHttpErrorSpec {
         return switch (err) {
+            error.CapacityUnavailable => .{ .status = 503, .message = "CapacityUnavailable" },
             error.IndexRebuilding => .{ .status = 503, .message = "IndexRebuilding" },
             error.IncompletePublishedSnapshot => .{ .status = 503, .message = "IncompletePublishedSnapshot" },
             error.ResourceBudgetExceeded => .{ .status = 413, .message = "inspection limit exceeded" },
@@ -17128,7 +17129,7 @@ const SchemaReconcileWriteSource = struct {
 };
 
 test "typed internal HTTP errors preserve conflict semantics" {
-    for ([_]anyerror{ error.IndexRebuilding, error.IncompletePublishedSnapshot }) |failure| {
+    for ([_]anyerror{ error.CapacityUnavailable, error.IndexRebuilding, error.IncompletePublishedSnapshot }) |failure| {
         const availability = AntflyApiHandler.sharedInternalHttpErrorSpec(failure).?;
         try std.testing.expectEqual(@as(u16, 503), availability.status);
         try std.testing.expectEqualStrings(@errorName(failure), availability.message);

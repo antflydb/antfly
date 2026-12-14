@@ -86,17 +86,42 @@ pub fn audioMime(bytes: []const u8) ![]const u8 {
 fn nativePdfRegionsAlloc(a: A, analysis: pdf.reader.PageTextAnalysis, limit: usize, control: c.Control) ![]c.Region {
     var regions = std.ArrayList(c.Region).empty;
     defer regions.deinit(a);
+    const Probe = struct {
+        fn cancelled(raw: ?*const anyopaque) bool {
+            const ctl: *const c.Control = @ptrCast(@alignCast(raw.?));
+            ctl.check() catch return true;
+            return false;
+        }
+    };
+    const blocks = try pdf.text_structure.blocksFromAnalysisAlloc(a, analysis.text, analysis.runs, analysis.semantic_spans, .{ .context = &control, .is_cancelled_fn = Probe.cancelled });
+    defer a.free(blocks);
+    if (blocks.len > limit) return error.DocumentRegionLimitExceeded;
+    var body_size: f64 = 0;
+    var longest: usize = 0;
+    for (blocks) |b| if (b.font_size != null and b.span[1] - b.span[0] > longest) {
+        longest = b.span[1] - b.span[0];
+        body_size = b.font_size.?;
+    };
+    for (blocks) |b| {
+        const text = analysis.text[b.span[0]..b.span[1]];
+        const heading = body_size > 0 and (b.font_size orelse 0) >= body_size * 1.2;
+        const list = std.mem.startsWith(u8, text, "•") or std.mem.startsWith(u8, text, "- ");
+        try regions.append(a, .{ .id = b.span[0], .text = text, .bbox = b.bbox, .origin = .native, .font_size = b.font_size, .bold = b.bold, .italic = b.italic, .label = if (heading) "heading" else if (list) "list_item" else "paragraph" });
+    }
+    // Vertical text and degenerate advances have no layout box. Keep
+    // their emitted text just as for unpositioned semantic replacements.
     for (analysis.runs, 0..) |run, index| {
         if (index % 256 == 0) try control.check();
-        if (run.semantic_span_index != std.math.maxInt(usize)) continue;
+        if (run.semantic_span_index != std.math.maxInt(usize) or run.bounds() != null) continue;
         const span = run.output_span orelse continue;
         if (span.start >= span.end or span.end > analysis.text.len) continue;
         if (regions.items.len >= limit) return error.DocumentRegionLimitExceeded;
-        const box = run.bounds();
-        try regions.append(a, .{ .id = span.start, .text = analysis.text[span.start..span.end], .bbox = if (box) |b| .{ b.min_x, b.min_y, b.max_x, b.max_y } else null, .origin = .native });
+        try regions.append(a, .{ .id = span.start, .text = analysis.text[span.start..span.end], .origin = .native });
     }
+    // Semantic replacements without geometry are absent from layout blocks.
     for (analysis.semantic_spans, 0..) |span, index| {
         if (index % 256 == 0) try control.check();
+        if (span.output_bounds != null) continue;
         const output = span.output_span orelse continue;
         if (output.start >= output.end or output.end > analysis.text.len) continue;
         if (regions.items.len >= limit) return error.DocumentRegionLimitExceeded;
@@ -133,13 +158,13 @@ pub const Source = struct {
     // Source-owned immutable fork metadata is reused across bounded page calls.
     render_template: ?pdf.reader.RenderForkTemplate = null,
     max_regions: usize = (c.Limits{}).max_regions,
-    parsed: union(enum) { pdf: pdf.reader.Reader, image: void, audio: void, slides: struct { archive: ooxml.Archive, slides: []const Slide, size: ?drawingml.Size, inheritance: slide_parts.Cache } },
+    parsed: union(enum) { html: void, pdf: pdf.reader.Reader, image: void, audio: void, slides: struct { archive: ooxml.Archive, slides: []const Slide, size: ?drawingml.Size, inheritance: slide_parts.Cache } },
     pub fn init(a: A, input: Input, bytes: []const u8, limits: c.Limits, control: c.Control) !Source {
         try control.check();
         if (input.id.len == 0 or input.id.len > 256 or bytes.len > limits.max_source_bytes) return error.InvalidDocumentSource;
         const essence = @import("antfly_readers").mediaTypeEssence(input.media_type) catch return error.InvalidDocumentSource;
         var normalized = input;
-        normalized.media_type = if (std.ascii.eqlIgnoreCase(essence, "application/pdf")) "application/pdf" else if (std.ascii.eqlIgnoreCase(essence, "application/vnd.openxmlformats-officedocument.presentationml.presentation")) "application/vnd.openxmlformats-officedocument.presentationml.presentation" else if (isAudioMediaType(essence)) essence else if (image.inferenceFormatForMimeEssence(essence)) |format| image.inferenceMimeEssenceForFormat(format).? else return error.UnsupportedDocumentFormat;
+        normalized.media_type = if (std.ascii.eqlIgnoreCase(essence, "text/html")) "text/html" else if (std.ascii.eqlIgnoreCase(essence, "application/pdf")) "application/pdf" else if (std.ascii.eqlIgnoreCase(essence, "application/vnd.openxmlformats-officedocument.presentationml.presentation")) "application/vnd.openxmlformats-officedocument.presentationml.presentation" else if (isAudioMediaType(essence)) essence else if (image.inferenceFormatForMimeEssence(essence)) |format| image.inferenceMimeEssenceForFormat(format).? else return error.UnsupportedDocumentFormat;
         if (input.quadrilateral != null and !std.mem.startsWith(u8, normalized.media_type, "image/")) return error.InvalidDocumentQuadrilateral;
         const selection: ?[]const usize = if (input.pages) |pages| blk: {
             if (pages.len == 0) return error.InvalidDocumentSelection;
@@ -231,6 +256,9 @@ pub const Source = struct {
             }
             if (slides.items.len == 0) return error.InvalidDocumentSource;
             result = .{ .input = normalized, .bytes = bytes, .fingerprint = fingerprint, .parsed = .{ .slides = .{ .archive = archive, .slides = try slides.toOwnedSlice(a), .size = slide_size, .inheritance = inheritance } } };
+        } else if (std.mem.eql(u8, normalized.media_type, "text/html")) {
+            if (!std.unicode.utf8ValidateSlice(bytes)) return error.InvalidDocumentSource;
+            result = .{ .input = normalized, .bytes = bytes, .fingerprint = fingerprint, .parsed = .html };
         } else if (isAudioMediaType(normalized.media_type)) {
             if (input.pages != null or input.include_notes or input.include_hidden) return error.InvalidDocumentSelection;
             const detected = audio.detectFormat(bytes) orelse return error.DocumentMediaTypeMismatch;
@@ -267,7 +295,7 @@ pub const Source = struct {
         return switch (self.parsed) {
             .pdf => |*p| try p.pageCount(),
             .slides => |s| s.slides.len,
-            .image, .audio => 1,
+            .image, .audio, .html => 1,
         };
     }
     pub fn selected(self: Source, number: usize) bool {
@@ -325,6 +353,7 @@ pub const Source = struct {
                 page.kind = .audio;
                 page.coordinate_space = .none;
             },
+            .html => try @import("native_html.zig").analyze(a, self.bytes, &page, limit, control),
             .image => {},
         }
         try @import("representation.zig").validatePage(page, limit);
@@ -334,7 +363,7 @@ pub const Source = struct {
         errdefer run.abandonPixels();
         try run.control.check();
         switch (self.parsed) {
-            .audio => return error.DocumentCapabilityMismatch,
+            .html, .audio => return error.DocumentCapabilityMismatch,
             .pdf => |*p| {
                 const request = pdf.PageRenderRequest{ .page_number = number, .max_pixels = run.limits.max_pixels, .max_dimension = @min(run.limits.max_dimension, 4096), .max_output_bytes = run.limits.max_source_bytes };
                 const plan = try pdf.prepareParsedPageRenderPlan(p, request);
@@ -911,25 +940,26 @@ test "document PDF semantic regions retain replacement ordering geometry and lim
     const Check = struct {
         fn run(a: A) !void {
             const analysis = pdf.reader.PageTextAnalysis{
-                .text = @constCast("Before Label After Unknown"),
+                .text = @constCast("Before Label After Unknown Vertical"),
                 .runs = @constCast(&[_]pdf.reader.TextRun{
                     .{ .text = "before source", .x = 10, .y = 20, .font_size = 10, .advance_width = 20, .ascent = 8, .descent = 2, .output_span = .{ .start = 0, .end = 6 } },
                     .{ .text = "first glyph", .x = 30, .y = 20, .font_size = 10, .semantic_span_index = 0, .output_span = .{ .start = 7, .end = 12 } },
                     .{ .text = "second glyph", .x = 40, .y = 20, .font_size = 10, .semantic_span_index = 0, .output_span = .{ .start = 7, .end = 12 } },
                     .{ .text = "after source", .x = 60, .y = 20, .font_size = 10, .advance_width = 20, .ascent = 8, .descent = 2, .output_span = .{ .start = 13, .end = 18 } },
+                    .{ .text = "Vertical", .vertical = true, .x = 80, .y = 20, .font_size = 10, .output_span = .{ .start = 27, .end = 35 } },
                 }),
                 .semantic_spans = @constCast(&[_]pdf.reader.SemanticTextSpan{
                     .{ .text = "Label", .run_start = 1, .run_end = 3, .output_span = .{ .start = 7, .end = 12 }, .output_bounds = .{ .min_x = 30, .min_y = 18, .max_x = 60, .max_y = 28 } },
                     .{ .text = "Unknown", .run_start = 4, .run_end = 4, .output_span = .{ .start = 19, .end = 26 } },
                 }),
             };
-            const regions = try nativePdfRegionsAlloc(a, analysis, 4, .{});
+            const regions = try nativePdfRegionsAlloc(a, analysis, 5, .{});
             defer {
                 for (regions) |region| a.free(region.text);
                 a.free(regions);
             }
-            try std.testing.expectEqual(@as(usize, 4), regions.len);
-            for (regions, [_][]const u8{ "Before", "Label", "After", "Unknown" }, 0..) |region, expected, index| {
+            try std.testing.expectEqual(@as(usize, 5), regions.len);
+            for (regions, [_][]const u8{ "Before", "Label", "After", "Unknown", "Vertical" }, 0..) |region, expected, index| {
                 try std.testing.expectEqualStrings(expected, region.text);
                 try std.testing.expectEqual(index, region.id);
             }
@@ -943,4 +973,16 @@ test "document PDF semantic regions retain replacement ordering geometry and lim
         .runs = &.{},
         .semantic_spans = @constCast(&[_]pdf.reader.SemanticTextSpan{.{ .text = "Label", .run_start = 0, .run_end = 0, .output_span = .{ .start = 0, .end = 5 } }}),
     }, 0, .{}));
+}
+
+test "document HTML native blocks retain text without script contents" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var src = try Source.init(a, .{ .id = "html", .url = "", .media_type = "text/html; charset=utf-8" }, "<h1>A &amp; B</h1><script>if (a < b) ignore()</script><template><template></template>hidden</template><p>Some <b>text</b> 1 < 2.</p>", .{}, .{});
+    defer src.deinit();
+    const page = try src.analyze(a, 1, .{});
+    try std.testing.expectEqualStrings("A & B\nSome text 1 < 2.", page.native_text);
+    try std.testing.expectEqualStrings("heading", page.regions[0].label.?);
+    try std.testing.expectError(error.DocumentRegionLimitExceeded, src.analyzeWithRegionLimit(a, 1, 1, .{}));
 }

@@ -1076,6 +1076,7 @@ pub const storage_source_checkpoint_read = @import("storage/source_checkpoint_re
 pub const storage_source_plan_wire = @import("storage/source_plan_wire.zig");
 
 pub const storage_committed_frame = @import("storage/committed_frame.zig");
+pub const storage_control_field_defaults = @import("storage/control_field_defaults.zig");
 pub const storage_history_grant_wire = @import("storage/history_grant_wire.zig");
 pub const storage_history_ordered = @import("storage/history_ordered.zig");
 pub const storage_history_page_wire = @import("storage/history_page_wire.zig");
