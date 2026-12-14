@@ -5131,3 +5131,60 @@ warm pass checked all 11,717 vector hashes.
 Both controls in each series used the same images as the shared arms.
 Sharing and bounded advice remain opt-in. The tested cold waves omit
 primary-store contention and the other steps of HBC insertion.
+
+#### Resident source metadata without an offline image
+
+Set `ANTFLY_EXPERIMENT_RESIDENT_DIGEST_METADATA=1` to copy validated
+source keys and index entries immediately after cold mapped block
+validation. Leave the persisted metadata and sharing experiments off
+for this comparison. This path accepts nonempty float32 blocks with
+distinct 32-byte keys and no tombstones. Other blocks and denied
+allocations keep native lookup. An existing compact image takes
+precedence. Each lease charges the page-rounded image and its owner
+against the existing 192 MiB catalog and 384 MiB process budgets.
+Pinned old blocks keep their charges. This experiment spends anonymous
+memory on metadata, adds no files and leaves exact payloads on disk.
+
+On the stopped 4-bit fixture, request eviction of the source block
+files with POSIX_FADV_DONTNEED before each process. Measure
+`split_source_open` independently from the subsequent forced cold wave.
+The opening interval includes source validation and image construction.
+It excludes reference-store opening, membership setup and test eviction.
+
+With a single 166-member load in native, resident, resident, native
+order, source open took 25.15–25.24 s with identical 7,585 reads and
+816,631,808 bytes. Both resident trials admitted all 2,688 source
+blocks and charged 154,210,304 bytes. Native cold lookup took 8.38 s
+and 2,534 reads versus 5.79 s and 1,760 reads with resident metadata.
+Anonymous RSS after the cold wave rose from 106,300 to 256,892 KiB.
+
+On all 76 loads, one resident run with normal reference advice took
+46.09 s and 13,861 reads. One with bounded reference advice took
+75.49 s and 22,664 reads. All decoded values matched the private
+oracle. These are storage diagnostics on one shard. The extra memory
+and cost of rebuilding metadata on warm opens still need evaluation
+under concurrent recovery.
+
+The populated DB diagnostic used both resident digest metadata and
+bounded reference advice on the v0.3.x standalone binary. Its scratch
+copy used the VM root device capped at 300 reads/s. The first replay
+window processed 97 records and 12,416 supplied vectors in 115.68 s.
+All 76 split loads resolved natively, with 51.9 ms in location lookup
+and 82.25 s in payload access. The earlier run on the same shard had
+54.88 s and 74.32 s respectively. Both had concurrent probes and
+different cache histories. No advice submission was logged on the
+resident run.
+
+The 128 batches acknowledged 16,384 writes in 10.18 s, with p95
+235 ms, maximum 746 ms and 903 overlapping active reads. The broad
+replacement probe took 87.41 s on its first attempt. All three
+freshness observations missed 90 s. Replay logged the target sequence
+8,844 during close. The VM space guard then stopped the process.
+This run established neither rank one while serving nor clean shutdown.
+
+For diagnosis, `ANTFLY_BENCH_OBSERVE_LATE_REPLACEMENT=1` keeps the
+three probes dispatching for up to 300 s after acknowledgement. A
+completed response later than 90 s still fails the test, even when
+the request started earlier. The stricter freshness gates still
+apply when selected. This observation option was added after the
+populated run.
