@@ -923,7 +923,9 @@ def lite_cli(binary, cwd, *args, key=None, check=True):
 def test_encrypted_lite_deferred_index_build_survives_reopen(tmp_path):
     binary = resolve_binary_path(os.environ.get("ANTFLY_BIN", str(DEFAULT_ANTFLY_BIN)))
     key = keyring(tmp_path / "keyring.json", "writer")
-    db = tmp_path / "database.aflite"
+    storage = tmp_path / "storage"
+    storage.mkdir()
+    db = storage / "database.aflite"
     batch = tmp_path / "writes.json"
     config = tmp_path / "index.json"
     query = tmp_path / "query.json"
@@ -959,6 +961,9 @@ def test_encrypted_lite_deferred_index_build_survives_reopen(tmp_path):
         "name": "late_text",
         "pending": True,
     }
+    for file in storage.rglob("*"):
+        if file.is_file():
+            assert marker.encode() not in file.read_bytes(), file
 
     pending = lite_cli(
         binary, tmp_path, "query", db, "--file", query, key=key, check=False
@@ -969,15 +974,21 @@ def test_encrypted_lite_deferred_index_build_survives_reopen(tmp_path):
         # The maintenance owner may publish the small build before this read.
         hits = json.loads(pending.stdout)["responses"][0]["hits"]["hits"]
         assert [hit["_id"] for hit in hits] == ["wanted"]
+
+    # Replay a write made after admission when the build is still pending.
+    batch.write_text(json.dumps({"inserts": {"late": {"body": marker}}}))
+    lite_cli(binary, tmp_path, "batch", db, "--file", batch, key=key)
     lite_cli(binary, tmp_path, "run-until-idle", db, key=key)
     restored_query = lite_cli(binary, tmp_path, "query", db, "--file", query, key=key)
     hits = json.loads(restored_query.stdout)["responses"][0]["hits"]["hits"]
-    assert [hit["_id"] for hit in hits] == ["wanted"]
+    assert {hit["_id"] for hit in hits} == {"wanted", "late"}
     assert (
         lite_cli(binary, tmp_path, "query", db, "--file", query, check=False).returncode
         != 0
     )
-    assert marker.encode() not in db.read_bytes()
+    for file in storage.rglob("*"):
+        if file.is_file():
+            assert marker.encode() not in file.read_bytes(), file
 
 
 @pytest.mark.e2e_resource("antfly_process")

@@ -381,8 +381,10 @@ ReleaseFast CLI `514f09a803d6` loaded the source but reached
 timing a successful build or restore.
 The stripped Debug recovery test admitted a deferred index on an
 AES-256-GCM Lite file, resumed the build after reopening, and verified a
-named search after a second reopen. It also verified that opening the
-file without the key fails.
+named search after a second reopen. The results included a document
+written after admission. The test checked every file under the database
+storage directory for the source marker before and after the drain and
+verified that opening the database without the key fails.
 
 ```sh
 PYTHONPATH=py/packages/embedded/src ANTFLY_LIBRARY="$PWD/zig/zig-out/lib/libantfly.dylib" \
