@@ -1661,9 +1661,24 @@ def test_quepaxa_catalog_compacts_and_recovers_a_lagging_voter(
     with requests.Session() as session:
 
         def create_table(name):
-            response = session.post(
-                f"{base}/tables/{name}", json={"num_shards": 1}, timeout=15
-            )
+            url = f"{base}/tables/{name}"
+            response = session.post(url, json={"num_shards": 1}, timeout=15)
+            if response.status_code == 202:
+                assert response.json()["status"] in (
+                    "committed_visibility_pending",
+                    "committed_repair_required",
+                ), response.text
+
+                def observe_committed_table():
+                    observed = session.get(url, timeout=5)
+                    if observed.status_code in (404, 503):
+                        return None
+                    assert observed.status_code == 200, observed.text
+                    return int(observed.json()["table_id"])
+
+                table_id = wait_until(observe_committed_table, timeout_s=30)
+                assert table_id is not None, cluster.debug_logs()
+                return table_id
             assert response.status_code in (200, 201), response.text
             return int(response.json()["table_id"])
 
@@ -1690,7 +1705,9 @@ def test_quepaxa_catalog_compacts_and_recovers_a_lagging_voter(
             return selection
 
         first_observed_index = int(
-            cluster.metadata_snapshot(0)["status"]["metadata_epoch"]
+            cluster.metadata_snapshot(0, request_timeout_s=5)["status"][
+                "metadata_epoch"
+            ]
         )
         original_pid = cluster.metadata_procs[0].pid
         live_selection = wait_until(live_checkpoint, timeout_s=45)
@@ -1706,7 +1723,7 @@ def test_quepaxa_catalog_compacts_and_recovers_a_lagging_voter(
             recipient.wait(timeout=10)
         try:
             recent = create_table(latest)
-            recent_snapshot = cluster.metadata_snapshot(0)
+            recent_snapshot = cluster.metadata_snapshot(0, request_timeout_s=5)
             assert any(
                 int(row["table_id"]) == recent for row in recent_snapshot["tables"]
             )
@@ -1754,7 +1771,7 @@ def test_quepaxa_catalog_compacts_and_recovers_a_lagging_voter(
         later = create_table(f"recovered_catalog_{uuid.uuid4().hex[:8]}")
         assert any(
             int(row["table_id"]) == later
-            for row in cluster.metadata_snapshot(2)["tables"]
+            for row in cluster.metadata_snapshot(2, request_timeout_s=5)["tables"]
         )
 
 
