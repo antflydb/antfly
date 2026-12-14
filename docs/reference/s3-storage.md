@@ -723,6 +723,13 @@ point's KMS key ARN and leave the associated list empty. Restore-access
 views require the source vault audit. Live EBS volumes remain in the
 provider key dependency inventory.
 
+Audit each restored directory before rewrapping keys. When the same
+snapshot appears in multiple inventories, including both EBS and AWS
+Backup, version 6 compares the SHA-256 digests of all restored envelopes.
+Each digest must appear the same number of times. Mount paths and local
+reference names can differ. A mismatch blocks fleet clearance and
+preserves any known key dependencies.
+
 Version 6 requires at least one snapshot or recovery point. If there are
 no local backup payloads or S3 versions, pin an empty `copies` array in
 the separate backup report. In that case `fleet.backup_recovery.status`

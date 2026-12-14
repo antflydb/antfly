@@ -2818,6 +2818,109 @@ def snapshot_plan(backup_plan, tmp_path):
     return plan, reports, report, write, now
 
 
+@pytest.mark.parametrize(
+    "arn,shared",
+    [
+        ("arn:aws:ec2:us-west-2::snapshot/snap-abcd1234", True),
+        ("arn:aws:ec2:us-west-2:111111111111:snapshot/snap-abcd1234", True),
+        ("arn:aws:ec2:us-west-2:222222222222:snapshot/snap-abcd1234", False),
+        ("arn:aws:ec2:us-east-1::snapshot/snap-abcd1234", False),
+        ("arn:aws:ec2:us-west-2::snapshot/snap-abcd1235", False),
+    ],
+)
+def test_snapshot_restores_agree_on_immutable_envelopes(
+    snapshot_plan, tmp_path, arn, shared
+):
+    plan, reports, report, publish, now = snapshot_plan
+    entries = {s["id"]: s for s in plan["scopes"]}
+    _, vault_restore = report["copies"]
+
+    def repin(scope, field, inventory):
+        raw = json.dumps(inventory).encode()
+        path = tmp_path / entries[scope]["inventory"]
+        path.write_bytes(raw)
+        digest = hashlib.sha256(raw).hexdigest()
+        entries[scope]["inventory_sha256"] = digest
+        reports[scope]["inventory_sha256"] = digest
+        vault_restore[field] = digest
+
+    vaults = json.loads((tmp_path / entries["vaults"]["inventory"]).read_bytes())
+    for document in (vaults, reports["vaults"]):
+        document["vaults"][0]["recovery_points"][0]["recovery_point_arn"] = arn
+    vault_restore["source"]["recovery_point_arn"] = arn
+    repin("vaults", "inventory_sha256", vaults)
+
+    def check(expected):
+        result = evidence.reconcile(publish(), lambda: now)
+        assert result["status"] == expected
+        fleet = result["fleet"]
+        assert fleet["voter_recovery"]["status"] == "verified"
+        assert fleet["snapshot_recovery"]["status"] == (
+            evidence.UNVERIFIED if expected == evidence.UNVERIFIED else "verified"
+        )
+        if expected == evidence.UNVERIFIED:
+            assert all(k["status"] == evidence.UNVERIFIED for k in fleet["keys"])
+        return fleet
+
+    # Every individual restore has valid evidence. Only cross-audit identity
+    # reveals that the two mounts disagree on the underlying snapshot.
+    check(evidence.UNVERIFIED if shared else evidence.CLEAR)
+    audit = reports["restored-vaults"]
+    audit["copies"][0].update(wrapping_key_id="old", status="requires_key")
+    audit["status"] = evidence.DEPENDENCY
+    report["copies"].reverse()
+    fleet = check(evidence.UNVERIFIED if shared else evidence.DEPENDENCY)
+    old = next(k for k in fleet["keys"] if k["key"] == "old")
+    assert any(d["scope_id"] == "restored-vaults" for d in old["dependencies"])
+
+    # Matching envelope bytes are sufficient even under independent mount
+    # paths and reference names. Keep counting duplicates on either mount.
+    audit["status"] = evidence.CLEAR
+    row = audit["copies"][0]
+    row.update(reports["restored-ebs"]["copies"][0], ref="independent")
+    local = "restored-vaults"
+    inventory = json.loads((tmp_path / entries[local]["inventory"]).read_bytes())
+    item = inventory["copies"][0]
+    item.update(ref=row["ref"], sha256=row["expected_sha256"])
+    retained = plan["voter_recovery"]["retained_directories"][local]
+    retained[:] = [row["ref"]]
+    repin(local, "local_inventory_sha256", inventory)
+    check(evidence.CLEAR)
+
+    inventory["copies"].append(
+        {**item, "ref": "extra", "path": local + "/extra/directory.key"}
+    )
+    audit["copies"].append({**row, "ref": "extra"})
+    audit["directory_envelope_coverage"][0]["envelope_count"] += 1
+    retained.append("extra")
+    repin(local, "local_inventory_sha256", inventory)
+    check(evidence.UNVERIFIED if shared else evidence.CLEAR)
+
+
+def test_same_recovery_point_in_two_vaults_requires_identical_restores(
+    snapshot_plan, tmp_path
+):
+    plan, reports, report, publish, now = snapshot_plan
+    plan["scopes"] = [s for s in plan["scopes"] if s["id"] != "ebs"]
+    entry = next(s for s in plan["scopes"] if s["id"] == "vaults")
+    path = tmp_path / entry["inventory"]
+    inventory = json.loads(path.read_bytes())
+    for doc in (inventory, reports["vaults"]):
+        second = deepcopy(doc["vaults"][0])
+        second["vault_arn"] += "-other"
+        doc["vaults"].append(second)
+    path.write_text(json.dumps(inventory))
+    digest = hashlib.sha256(path.read_bytes()).hexdigest()
+    entry["inventory_sha256"] = reports["vaults"]["inventory_sha256"] = digest
+    first, other = report["copies"]
+    first.update(scope_id="vaults", source=deepcopy(other["source"]))
+    first["inventory_sha256"] = other["inventory_sha256"] = digest
+    other["source"]["vault_arn"] = inventory["vaults"][1]["vault_arn"]
+    result = evidence.reconcile(publish(), lambda: now)
+    assert result["status"] == evidence.UNVERIFIED
+    assert "conflicting envelope" in result["fleet"]["snapshot_recovery"]["reason"]
+
+
 def test_snapshot_drills_retain_inner_dependencies(snapshot_plan, capsys):
     plan, reports, report, publish, _ = snapshot_plan
     report["copies"].reverse()

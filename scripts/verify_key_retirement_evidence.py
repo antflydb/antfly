@@ -37,6 +37,7 @@ import argparse
 import hashlib
 import json
 import re
+from collections import Counter
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -504,37 +505,42 @@ def raft_binding(copy):
     return fmt, identity, wrappers
 
 
+def snapshot_identities(report, source):
+    """Join a provider snapshot across independent EBS and vault audits."""
+    if report["audit"] == EBS:
+        yield EBS, report["region"], report["account_id"], source["snapshot_id"]
+        return
+    arn = source["recovery_point_arn"]
+    yield VAULTS, arn
+    # EC2 snapshot ARNs can omit the account. In an owning vault the
+    # audit account identifies that snapshot owner.
+    _, _, service, region, account, resource = arn.split(":", 5)
+    if service == "ec2" and resource.startswith("snapshot/"):
+        yield (
+            EBS,
+            region,
+            account or report["account_id"],
+            resource.removeprefix("snapshot/"),
+        )
+
+
 def retained_bindings(entry, report, scan):
     """Compare independently pinned versions as well as identical bytes."""
     yield from scan.envelope_bindings
-    # A recovery point can also appear in the independent EBS inventory.
-    # Compare its primary key only. EBS separately records associated keys.
-    if "inventory" in entry and entry["audit"] == EBS:
-        for snapshot in report["snapshots"]:
-            yield (
-                (EBS, report["region"], report["account_id"], snapshot["snapshot_id"]),
-                snapshot["kms_key_arn"],
+    # Compare the primary key only. EBS separately records associated keys.
+    if "inventory" in entry and entry["audit"] in (EBS, VAULTS):
+        sources = (
+            report["snapshots"]
+            if entry["audit"] == EBS
+            else (
+                point
+                for vault in report["vaults"]
+                for point in vault["recovery_points"]
             )
-        return
-    if "inventory" in entry and entry["audit"] == VAULTS:
-        for vault in report["vaults"]:
-            for point in vault["recovery_points"]:
-                arn = point["recovery_point_arn"]
-                key = point["kms_key_arn"]
-                yield (VAULTS, arn), key
-                # EC2 snapshot ARNs can omit the account. In an owning
-                # vault the audit account identifies that snapshot owner.
-                _, _, service, region, account, resource = arn.split(":", 5)
-                if service == "ec2" and resource.startswith("snapshot/"):
-                    yield (
-                        (
-                            EBS,
-                            region,
-                            account or report["account_id"],
-                            resource.removeprefix("snapshot/"),
-                        ),
-                        key,
-                    )
+        )
+        for source in sources:
+            for identity in snapshot_identities(report, source):
+                yield identity, source["kms_key_arn"]
         return
     # A bucket's owner, location and default key apply across prefixes,
     # even when no retained objects overlap. After a default-key change
@@ -1613,6 +1619,7 @@ def match_snapshot_recovery(recovery, raw, reports, retained, now):
         "local_inventory_sha256",
     }
     used = set()
+    restored_envelopes = {}
     envelope_count = 0
     for row in rows:
         if row.keys() != fields or not isinstance(row["source"], dict):
@@ -1660,6 +1667,14 @@ def match_snapshot_recovery(recovery, raw, reports, retained, now):
             or stores.keys() != string_set(retained.get(local, []))
         ):
             raise ValueError("incomplete retained snapshot envelope coverage")
+        # Audit each mounted copy before any rewrap. Two restores of one
+        # immutable snapshot must agree on every envelope, including repeated
+        # copies. Mount paths and local reference names can differ. Fleet
+        # reconciliation already binds each digest to owner, store and key.
+        envelopes = Counter(store["expected_sha256"] for store in stores.values())
+        for provider_id in snapshot_identities(audit, source):
+            if restored_envelopes.setdefault(provider_id, envelopes) != envelopes:
+                raise ValueError("conflicting envelope coverage for one snapshot")
         used.add(local)
         envelope_count += len(stores)
 

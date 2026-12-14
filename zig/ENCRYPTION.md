@@ -8493,7 +8493,9 @@ The S3 version and recovery role comparisons used simulated evidence.
 Version 6 joins every EBS snapshot and AWS Backup recovery point to a
 separate local retirement audit of the restored directory stores. Each
 restore must occur after the provider audit. The local audit precedes
-cold reopen and data verification. A missing, reused or overlapping
+cold reopen and data verification. Independent restores of the same
+snapshot must report identical envelope digests and copy counts across
+EBS and AWS Backup. Local paths can differ. A missing, reused or overlapping
 restore scope blocks clearance for all keys. Simulated fleet tests found
 an old wrapping key inside a restored directory despite current provider
 keys and successful reads from all three live voters. Real IAM, KMS and
