@@ -61,6 +61,29 @@ def index_term(index):
     return f"backupcanary{index:08d}"
 
 
+def verified_text_count(status, rows):
+    matches = [
+        index
+        for index in status["stats"]["indexes"]
+        if index["name"] == DEFAULT_TEXT_INDEX
+    ]
+    if len(matches) != 1 or matches[0]["kind"] != "full_text":
+        raise ValueError(f"expected one full-text index named {DEFAULT_TEXT_INDEX}")
+    index = matches[0]
+    if (
+        index["doc_count"] != rows
+        or index["load_error"] is not None
+        or index["index_repair_id"] is not None
+        or index["repair_degraded"]
+    ):
+        raise ValueError(
+            f"{DEFAULT_TEXT_INDEX} incomplete: {index['doc_count']}/{rows} documents, "
+            f"load_error={index['load_error']}, repair_id={index['index_repair_id']}, "
+            f"degraded={index['repair_degraded']}"
+        )
+    return index["doc_count"]
+
+
 def measure_index_reads(database, rows, searches, keyring=None):
     import antfly_embedded as af
 
@@ -128,7 +151,7 @@ def benchmark(args, root):
         keyring(destination_key, "destination")
         destination_credentials = ["--file-keyring", str(destination_key)]
 
-    def verify_index_reads(database, file_credentials):
+    def verify_index_reads(database, file_credentials, *, cli=lite):
         if not args.index_searches:
             return {}
         with tempfile.TemporaryFile(dir=root) as report:
@@ -145,8 +168,13 @@ def benchmark(args, root):
                 stdout=report,
             )
             report.seek(0)
+            # Check coverage after the timed reader so status cannot warm its caches.
+            status = json.loads(
+                subprocess.check_output([*cli, *file_credentials, "status", database])
+            )
             return {
                 "indexed_read": {
+                    "verified_index_documents": verified_text_count(status, args.rows),
                     **json.load(report),
                     "process_peak_rss_bytes": worker["peak_rss_bytes"],
                 }
@@ -390,7 +418,9 @@ def benchmark(args, root):
                             *restore_cipher_flags,
                         ]
                     )
-                    indexed_read = verify_index_reads(restored, file_credentials)
+                    indexed_read = verify_index_reads(
+                        restored, file_credentials, cli=cli
+                    )
                     verify_all_rows(restored, file_credentials, cli=cli)
                     verify_index_configuration(restored, file_credentials, cli=cli)
                     if encrypted:
@@ -561,6 +591,7 @@ def benchmark(args, root):
                     "trial": trial + 1,
                     "format": mode,
                     "archive_bytes": archive_bytes,
+                    "restored_file_bytes": restored.stat().st_size,
                     "export": export,
                     "restore": restore,
                     **indexed_read,
@@ -753,8 +784,27 @@ def main():
         parser.error("--index-searches must be between zero and the row count")
     if args.index_searches and args.without_text_index:
         parser.error("--index-searches requires the text index")
+    artifacts = {"binary_sha256": args.binary}
+    if args.restore_baseline:
+        artifacts["baseline_binary_sha256"] = args.restore_baseline
+    if args.index_searches:
+        from antfly_embedded._library import find_library
+
+        library = find_library()
+        if library is None:
+            parser.error("Cannot identify the index reader library")
+        artifacts["reader_library_sha256"] = library
+
+    def fingerprints():
+        return {name: archive_sha256(path) for name, path in artifacts.items()}
+
+    before = fingerprints()
     with tempfile.TemporaryDirectory(dir=args.work_dir) as directory:
-        print(json.dumps(benchmark(args, Path(directory).resolve()), indent=2))
+        report = benchmark(args, Path(directory).resolve())
+    if fingerprints() != before:
+        raise RuntimeError("A benchmark executable or library changed during the run")
+    report.update(before)
+    print(json.dumps(report, indent=2))
 
 
 if __name__ == "__main__":

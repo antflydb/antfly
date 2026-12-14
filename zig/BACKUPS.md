@@ -361,9 +361,13 @@ Use `--index-searches` to verify indexed recovery. The benchmark adds a
 distinct search term to each document. For each restored file a fresh
 Python SDK process opens the file read-only with the destination file
 keyring, runs a seeded full-text query batch, and repeats it on the same
-handle. Each query must return exactly the expected document. The JSON
-records open time, both batch times and process peak RSS separately from
-restore. The filesystem may still cache data from the restore. Run
+handle. Each query must return exactly the expected document. After
+the timed reads, the CLI must report the full document count for the
+named index, no load failure, no pending repair ID and no degradation.
+The JSON records the verified count, open time, both batch times and
+process peak RSS separately from restore. The runner compares SHA-256
+digests of the CLI and native reader before and after the run and records
+them in the report. The filesystem may still cache data from the restore. Run
 with a Python environment that can import `antfly_embedded` and point
 `ANTFLY_LIBRARY` at the matching native library.
 
@@ -396,8 +400,7 @@ During a separate 4,096-document encrypted build, two of twelve
 concurrent status opens returned `UnexpectedNativePageKind`. The
 writer completed and the file passed a cold check. The matching
 plaintext build returned the same error on three of twelve probes, then
-passed a cold check and 64 named index queries twice. Concurrent status
-reads through the packaged CLI during either build remain unqualified.
+passed a cold check and 64 named index queries twice.
 The native reader now verifies its recovered on-disk checkpoint after
 acquiring the read fence. A focused test replaces that checkpoint
 between recovery and admission. The stale open requests a fresh
@@ -408,6 +411,14 @@ while the writer was still building the index. The older SDK completed
 the same probes without errors, so this comparison did not reproduce
 the original CLI failure. Both files passed cold integrity checks and
 64 named index queries twice.
+
+The stripped Debug CLI `5b8a8c4df92a` then ran the writer and status
+commands on fresh 8,192-document files. Eight concurrent workers issued
+48 separate CLI status probes per file. Every probe returned a JSON
+storage report while the drain process was still running, on both
+plaintext and AES-256-GCM files. Each file passed a cold check and 64
+named SDK searches twice. This run covers the packaged Debug CLI on
+macOS. It does not establish how often the earlier race occurs.
 
 The stripped Debug CLI resumed the retained 32,768-document encrypted
 fixture that previously entered merge backoff. The completed index
