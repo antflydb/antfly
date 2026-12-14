@@ -5203,11 +5203,22 @@ close. Only 1.22 s went into rebuilding the scan blocks.
 
 Run `zig build lib-vectorindex-test -Dtest-filter="quantized directory discovers"`.
 The fixture compares identical posting bytes with and without the
-authenticated all-members hint in AFQD v3 header byte 7. Earlier readers
+authenticated membership hint in AFQD v3 header byte 7. Earlier readers
 ignore this byte and check the same header CRC. Earlier writers left it
-zero. A directory with any memberless row uses the same fallback as an
-old file. For 768 dimensions and four extended bits the scan charge can
+zero. A value of one indicates every row has members. Two indicates
+that all memberless rows have exactly one sign bit per dimension, rounded
+up to whole 64-bit words. Other layouts retain the conservative fallback.
+For 768 dimensions and four extended bits the scan charge can
 also describe a memberless row with five extended bits. The old control
-must verify eight payloads to resolve the ambiguity. New all-member
-directories verify none during discovery. A missing required projection
+must verify eight leaf payloads to resolve the ambiguity. The certified
+width rules out this alternative for all eight leaves in a directory
+containing an additional routing row. A missing required projection
 still counts as debt and serving still verifies the payload checksum.
+
+The first prototype certified only all-member directories. On the
+populated replay at `471fa41cc4`, with query profiling enabled, discovery
+took 56.99 s and close took 64.80 s. Targeted, applied and broad
+observations arrived at 106.19, 106.77 and 178.98 s. Both the 60.34 s
+and 75.26 s searches reported zero DB lock wait. This failed the
+deadline. The mixed-directory test and the diagnostic counter
+`passage_scan_discovery` were added after this run.
