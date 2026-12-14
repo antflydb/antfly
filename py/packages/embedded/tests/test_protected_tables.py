@@ -905,20 +905,26 @@ def test_field_rekey_resumes_across_reopen_and_restores_successor(
         )
         table = db.protected_table("reports")
         policy = table.policy()["policy"]
-        for i in (2, 1, 0):
+        row_count = int(os.environ.get("ANTFLY_FIELD_REKEY_ROWS", "3"))
+        assert row_count >= 3
+
+        def suffix(i):
+            return i.to_bytes(max(1, (i.bit_length() + 7) // 8), "big")
+
+        for i in reversed(range(row_count)):
             if multiple_columns:
                 table.put_columns(
                     token("write", roles[1:2]),
                     str(i),
                     {"visits": i},
-                    private_columns={"notes": b"private\x00" + bytes([i]), "attachment": b"binary\xff" + bytes([i])},
+                    private_columns={"notes": b"private\x00" + suffix(i), "attachment": b"binary\xff" + suffix(i)},
                 )
             elif relational:
                 table.put(
                     token("write", roles[1:2]),
                     str(i),
                     {"visits": i},
-                    private_bytes=b"private\x00" + bytes([i]),
+                    private_bytes=b"private\x00" + suffix(i),
                 )
             else:
                 table.put(
@@ -1019,8 +1025,15 @@ def test_field_rekey_resumes_across_reopen_and_restores_successor(
                 action()
         assert not archive.exists()
         assert table.rekey_field(**request)["rows_copied"] == 2
-        result = table.rekey_field(**{**request, "max_rows": 8})
-        assert result["complete"] and result["rows_copied"] == 3 and result["file_id"] != original["file_id"]
+        copied = 2
+        while True:
+            result = table.rekey_field(**{**request, "max_rows": 128})
+            assert copied <= result["rows_copied"] <= min(copied + 128, row_count)
+            if result["complete"]:
+                break
+            assert result["rows_copied"] > copied
+            copied = result["rows_copied"]
+        assert result["rows_copied"] == row_count and result["file_id"] != original["file_id"]
         assert table.rekey_field(**request) == result
         cleanup_retry = table.rekey_field(**cancelled_request, cancel=True)
         assert cleanup_retry["cleanup"] == "absent" and cleanup_retry["file_id"] == result["file_id"]
@@ -1087,4 +1100,15 @@ def test_field_rekey_resumes_across_reopen_and_restores_successor(
                 version,
             )
             assert [table.get_versioned(token("read", roles[:1]), str(i))[1] for i in range(3)] == versions
+        for i in range(row_count):
+            proof = token("read", [roles[0], roles[2]])
+            if multiple_columns:
+                assert table.get_columns(proof, str(i), decrypt=True) == (
+                    {"visits": i},
+                    {"notes": b"private\x00" + suffix(i), "attachment": b"binary\xff" + suffix(i)},
+                )
+            elif relational:
+                assert table.get(proof, str(i), decrypt=True) == ({"visits": i}, b"private\x00" + suffix(i))
+            else:
+                assert table.get(proof, str(i), decrypt=True) == ({"patient": {"visits": i, "notes": str(i)}}, None)
         table.delete(token("write", roles[1:2]), "1")
