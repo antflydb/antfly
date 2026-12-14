@@ -2556,7 +2556,19 @@ sending inputs to the generator.
 Descendants can inherit exact row evidence from an unordered live filter
 query when the producer captured every match and bound each source-row
 image. The owner checks the recorded member count and digest before
-extending the proof. A packaged-server test verified access after a cold
+extending the proof. Point projections and dependency reports also
+require complete row evidence before serving query-derived artifacts
+under a source row filter. Graph results, ranked results, and historical
+query manifests with incomplete evidence require unrestricted source
+access. Stripped Debug package `ae68585ac765` passed eight cases on
+ordinary directories and encrypted APFS. Row-filtered readers retained
+access to fully evidenced filter-query results. Point projections,
+dependency reports, and reverse impact withheld graph results whose
+visible members did not cover the traversal. Ranked artifacts remained
+withheld from filtered readers after restart, both at the original output
+and at a downstream publication.
+
+A packaged-server test verified access after a cold
 restart, withholding from a reader whose filter excluded one matched row,
 and withholding after a source-row image changed. Transitive graph and
 ranked query membership evidence remain open. The graph regression checks

@@ -727,12 +727,12 @@ def test_artifact_row_filter_checks_bound_source_image(
         {"term": {"org": "one"}},
     )
 
-    def publish(marker):
+    def publish(marker, key="out:1"):
         api.batch_write(
             "row_outputs",
             {
                 "inserts": {
-                    "out:1": {
+                    key: {
                         "body": marker,
                         "source": source_reference,
                         "other": "other:1",
@@ -743,11 +743,11 @@ def test_artifact_row_filter_checks_bound_source_image(
         )
 
         def accepted():
-            statement = _statement(api, "row_outputs", "out:1", "brief")
+            statement = _statement(api, "row_outputs", key, "brief")
             return statement if statement and marker in statement else None
 
         assert _wait_until(accepted, timeout=30), marker
-        manifest = _artifact_row_manifest(owner_url, "out:1", "brief")
+        manifest = _artifact_row_manifest(owner_url, key, "brief")
         if manifest and any(
             row["key"] == "source:1" and row.get("row_digest")
             for row in manifest["inputs"]
@@ -755,11 +755,13 @@ def test_artifact_row_filter_checks_bound_source_image(
             return manifest
         return None
 
-    original = None
+    warmup = None
     for attempt in range(1, 9):
-        original = publish(f"row publication {attempt}")
-        if original:
+        warmup = publish(f"row warmup {attempt}", key="warmup:1")
+        if warmup:
             break
+    assert warmup is not None
+    original = publish("row publication")
     assert original is not None
     assert len(original["inputs"]) == (3 if source_kind == "query" else 2)
     first_input = next(item for item in original["inputs"] if item["key"] == "source:1")
@@ -839,18 +841,25 @@ def test_artifact_row_filter_checks_bound_source_image(
     assert not hidden_impact["dependents"]
     assert not hidden_impact["complete"]
     assert "other:1" not in json.dumps(hidden_impact)
+    expects_scoped_access = source_kind != "graph"
     _as(api, "row_reader", "row_reader")
     impact = api.post(impact_path, {"key": "source:1"})
-    assert any(
+    matching_impact = any(
         row["key"] == "out:1" and row["artifact"] == "brief"
         for row in impact["dependents"]
     )
+    assert matching_impact == expects_scoped_access, impact
+    if not expects_scoped_access:
+        assert not impact["complete"], impact
     assert "evidence_ref" not in json.dumps(impact)
     assert "row_digest" not in json.dumps(impact)
     visible = api.get(path)
-    assert "brief" in visible.get("_artifacts", {}), visible
+    assert ("brief" in visible.get("_artifacts", {})) == expects_scoped_access, visible
     for path_suffix in ("", "?freshness=require_current&wait_timeout_ms=0"):
         response = api.request_raw("GET", report_path + path_suffix)
+        if not expects_scoped_access:
+            assert response.status_code == 404, response.text
+            continue
         assert response.status_code in (200, 409), response.text
         assert "row_digest" not in response.text
         report = response.json()
@@ -884,7 +893,7 @@ def test_artifact_row_filter_checks_bound_source_image(
     assert refreshed_input["row_digest"] != first_input["row_digest"]
     _as(api, "row_reader", "row_reader")
     rebound = api.get(path)
-    assert "brief" in rebound.get("_artifacts", {}), rebound
+    assert ("brief" in rebound.get("_artifacts", {})) == expects_scoped_access, rebound
     historical = api.request_raw("GET", report_path)
     assert historical.status_code == 404, historical.text
     _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
@@ -960,11 +969,16 @@ def test_artifact_row_filter_checks_bound_source_image(
                 timeout=30,
             ), api._server.debug_logs()
             assert api.get(dependency_report)["versions"]
+            assert "brief" in api.get(path)["_artifacts"]
             _as(api, "graph_downstream_reader", "graph_downstream_reader")
             visible = api.get(projection)
             assert visible["body"] == "graph descendant"
             assert "digest" not in visible.get("_artifacts", {})
             assert api.request_raw("GET", dependency_report).status_code == 404
+            original_visible = api.get(path)
+            assert original_visible["body"] == "rebound publication"
+            assert "brief" not in original_visible.get("_artifacts", {})
+            assert api.request_raw("GET", report_path).status_code == 404
         return
 
     # Activate on a different document. The document used for access checks
@@ -1176,6 +1190,8 @@ def test_ranked_snapshot_descendant_requires_unfiltered_source_access(
         {"term": {"org": "one"}},
     )
     base = "/tables/ranked_descendants/documents/leaf"
+    origin = "/tables/ranked_outputs/documents/origin"
+    origin_report = origin + "/artifacts/brief/dependencies"
     query_path = "/tables/ranked_descendants/query"
     search = {
         "full_text_index": "digest_search",
@@ -1242,6 +1258,8 @@ def test_ranked_snapshot_descendant_requires_unfiltered_source_access(
         _as(api, unfiltered, unfiltered)
         if not restart:
             assert_ranked_allowed()
+            assert "brief" in api.get(origin + "?fields=body,_artifacts")["_artifacts"]
+            assert api.get(origin_report)["versions"]
             _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
             api.put(warmed_reader_filter, {"term": {"org": "one"}})
             _as(api, unfiltered, unfiltered)
@@ -1263,6 +1281,10 @@ def test_ranked_snapshot_descendant_requires_unfiltered_source_access(
             api.request_raw("GET", base + "/artifacts/digest/dependencies").status_code
             == 404
         )
+        original_visible = api.get(origin + "?fields=body,_artifacts")
+        assert original_visible["body"] == "ranked source"
+        assert "brief" not in original_visible.get("_artifacts", {})
+        assert api.request_raw("GET", origin_report).status_code == 404
 
     _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
     removed = api.request_raw("DELETE", warmed_reader_filter)
