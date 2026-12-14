@@ -5310,9 +5310,13 @@ Set `ANTFLY_BENCH_REPLACEMENT_LARGE=1`, `ANTFLY_BENCH_REPLACEMENT_BACKLOG=1`,
 and primary keys in `antfly_bench_dense_artifact_source`. A failed native
 lookup may count in both. Other fast paths can contribute block hits.
 
-Repeat with test-only `ANTFLY_BENCH_UNCHANGED_VECTORS=1`. The experiment
+Set `ANTFLY_BENCH_UNCHANGED_VECTORS=1` for cut diagnostics. Repeat the
+isolated replacement trial with `ANTFLY_BENCH_DISABLE_UNCHANGED_VECTORS=1`
+as a negative control. Use the suite filter above because disabling
+the optimization deliberately fails the mixed-key regression. The scorer
 permits only best-effort exact float32 loads in a query session with
-a newer source at the primary boundary. Resolve each key at that newest
+a newer source at a pinned primary snapshot boundary. An existing
+point probe cannot establish this proof. Resolve each key at that newest
 boundary first and require a positive last mutation sequence no higher
 than the posting cut. Leave changes, deletes and uncertain coverage to
 the ordinary fallback. Skip publication to the member binding cache.
@@ -5334,6 +5338,12 @@ Broad rank one arrived at 206.80 s and 107.85 s respectively. Both
 missed the 90 s deadline. The candidate's close overlapped an extended
 primary table rewrite. These observations predate the exact-batch lease
 change and cannot qualify it.
+
+With the matching-generation lease alone the retained DB trial reached
+sequence 8,844 at 91.51 s and broad rank one at 189.64 s. A query
+starting with mismatched coverage still sent 4,665 keys to primary
+storage (90.50 s). Shutdown took 7.19 s. Both opened indexes reported
+4 bits. These results precede the snapshot-based per-key path.
 
 The ordinary exact scorer now keeps its matching float32 generation
 until the scoring scope ends. The member-binding regression publishes

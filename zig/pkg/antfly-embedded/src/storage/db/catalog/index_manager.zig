@@ -2629,6 +2629,8 @@ pub const IndexManager = struct {
         context: *DenseVectorLoadContext,
         read_txn: ?docstore_mod.DocStore.Txn = null,
         read_txn_kind: ReadTxnKind = .probe,
+        // Valid only for the lifetime of the primary snapshot in read_txn.
+        scoring_primary_sequence: ?u64 = null,
         /// The DB snapshot owns this reference independently of per-wave
         /// location reuse. Clearing a wave must not switch source generations.
         snapshot_generation: ?*SharedVectorBlockGeneration = null,
@@ -2931,6 +2933,7 @@ pub const IndexManager = struct {
         }
 
         fn recycleRawReadState(self: *@This()) void {
+            self.scoring_primary_sequence = null;
             self.clearRawCacheKeys();
             if (self.read_txn) |*txn| {
                 txn.abort();
@@ -33915,10 +33918,16 @@ pub const IndexManager = struct {
         if (posting_sequence == 0 or block_sequence <= posting_sequence or
             session.working_slice != .dense_search_working_set or session.txn_override != null or
             session.snapshot_generation != null or session.snapshot_native_only or
-            session.native_vector_generation != null or !session.cache_vectors) return false;
+            session.native_vector_generation != null or !session.cache_vectors or
+            !session.scoring or session.recycle_raw_reads) return false;
+        // A point probe does not pin a visibility cut. Never replace one
+        // mid-query or reuse its cached values under a different snapshot.
+        if (session.read_txn == null) session.read_txn_kind = .snapshot;
         const txn = session.getTxn(store) catch return false;
-        const primary_sequence = store.lastReplaySequenceFromTxn(txn, 0) catch return false;
-        return primary_sequence == block_sequence;
+        if (txn.probe != null) return false;
+        if (session.scoring_primary_sequence == null)
+            session.scoring_primary_sequence = store.lastReplaySequenceFromTxn(txn, 0) catch return false;
+        return session.scoring_primary_sequence.? == block_sequence;
     }
 
     fn scoreDenseVectorsForHbcBatchImpl(
@@ -33990,13 +33999,13 @@ pub const IndexManager = struct {
             };
             release_vector_block_generation = session_generation == null;
             sequence_mismatch = generation.opened.store.covered_source_sequence != source_sequence;
-            const probe_newer = builtin.is_test and sequence_mismatch and error_bounds == null and
+            const probe_newer = sequence_mismatch and error_bounds == null and
                 load_session != null and generation.opened.scorePrecision() == .authoritative_float32 and
-                @import("antfly_platform").env.getenvBool("ANTFLY_BENCH_UNCHANGED_VECTORS") and
+                !(builtin.is_test and @import("antfly_platform").env.getenvBool("ANTFLY_BENCH_DISABLE_UNCHANGED_VECTORS")) and
                 canProbeNewerSource(store, load_session.?, source_sequence, generation.opened.store.covered_source_sequence);
             if (builtin.is_test and sequence_mismatch and profile != null and profile.?.rerank_artifact_vectors_loaded == 0 and
                 @import("antfly_platform").env.getenvBool("ANTFLY_BENCH_UNCHANGED_VECTORS"))
-                std.debug.print("passage_vector_cut posting={} source={} probe={} bounded={} session={}\n", .{ source_sequence, generation.opened.store.covered_source_sequence, probe_newer, error_bounds != null, load_session != null });
+                std.debug.print("passage_vector_cut posting={} source={} primary={?} probe={} bounded={} session={}\n", .{ source_sequence, generation.opened.store.covered_source_sequence, if (load_session) |s| s.scoring_primary_sequence else null, probe_newer, error_bounds != null, load_session != null });
             if ((sequence_mismatch and !probe_newer) or
                 (if (error_bounds != null)
                     generation.opened.scorePrecision() != .bounded_float16 and
@@ -54176,6 +54185,8 @@ test "native member bindings preserve updates deletes old readers and restart" {
     defer alloc.free(key_a);
     const key_b = try internal_keys.embeddingArtifactKeyForDocumentAlloc(alloc, "doc:b", "model");
     defer alloc.free(key_b);
+    const stable_key = try internal_keys.embeddingArtifactKeyForDocumentAlloc(alloc, "doc:stable", "model");
+    defer alloc.free(stable_key);
     const digests = [_][32]u8{ @splat(1), @splat(2), @splat(3) };
     var source_store = try vector_block_store_mod.Store.open(alloc, memory.storage(), "/member-source");
     defer source_store.deinit();
@@ -54200,6 +54211,7 @@ test "native member bindings preserve updates deletes old readers and restart" {
     try ann.appendBatch(1, &.{
         .{ .kind = .upsert, .key = key_a, .source_sequence = 1, .revision = 11, .reference = .{ .digest = digests[0], .dims = 2 } },
         .{ .kind = .upsert, .key = key_b, .source_sequence = 1, .revision = 12, .reference = .{ .digest = digests[1], .dims = 2 } },
+        .{ .kind = .upsert, .key = stable_key, .source_sequence = 1, .revision = 13, .reference = .{ .digest = digests[0], .dims = 2 } },
     }, 1, .{});
     const Helpers = struct {
         fn install(m: *IndexManager, storage: lsm_backend_mod.Storage) !void {
@@ -54284,6 +54296,31 @@ test "native member bindings preserve updates deletes old readers and restart" {
     try std.testing.expectEqualSlices(f32, &.{ 5, 25 }, &(try Helpers.populate(context, 1)));
     scope.deinit();
     try std.testing.expect(exact_session.native_vector_generation == null);
+    // Lagging postings under a current primary snapshot. The stable key
+    // must use its native payload. Both other keys must reach primary,
+    // including the overwrite with a newer native vector.
+    {
+        try primary.ensureReplayNextSequenceAtLeast(3);
+        var lagging: IndexManager.DenseVectorLoadSession = .{ .context = context, .working_slice = .dense_search_working_set, .recycle_raw_reads = false };
+        defer lagging.deinit();
+        IndexManager.active_dense_vector_load_session = &lagging;
+        defer IndexManager.active_dense_vector_load_session = &old_session;
+        var lag_scope = lagging.beginScoring(.best_effort);
+        defer lag_scope.deinit();
+        var distances: [3]f32 = undefined;
+        var scratch: [6]f32 = undefined;
+        var keys: [3][]const u8 = undefined;
+        var raw: [3]?[]const u8 = undefined;
+        var views: [3][]const f32 = undefined;
+        var lag_profile: hbc_mod.SearchProfile = .{};
+        try IndexManager.scoreDenseVectorsForHbcBatch(context, &.{ 17, 21, 19 }, &.{ "doc:a", "doc:stable", "doc:b" }, &.{ 0, 0 }, 0, .l2_squared, &distances, &scratch, 2, .{ .artifact_keys = &keys, .raw_values = &raw, .vector_views = &views, .source_sequence = 1 }, &lag_profile);
+        try std.testing.expectEqualSlices(f32, &.{ std.math.inf(f32), 5, std.math.inf(f32) }, &distances);
+        try std.testing.expectEqual(@as(u64, 2), lag_profile.rerank_primary_keys);
+        try std.testing.expect(lagging.native_vector_generation == null);
+        try std.testing.expect(!IndexManager.canProbeNewerSource(&primary, &lagging, 1, 3));
+        lagging.recycleRawReadState();
+        try std.testing.expect(lagging.scoring_primary_sequence == null);
+    }
     IndexManager.active_dense_vector_load_session = &old_session;
     try std.testing.expectEqualSlices(f32, &.{ 5, 25 }, &(try Helpers.located(context, 1, &profile)));
     try std.testing.expectEqualSlices(f32, &.{ 5, 25 }, &(try Helpers.unified(context, 1, &.{ 17, 23 }, 0)));
