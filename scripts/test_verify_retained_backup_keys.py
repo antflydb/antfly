@@ -23,6 +23,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+import verify_key_retirement_evidence as fleet
 import verify_retained_backup_keys as retention
 
 
@@ -1073,7 +1074,10 @@ def test_index_control_requires_authenticated_member_inventory(
             "aes256-gcm",
         ]
     ) == (2 if failure else 1)
-    result, *member_results = json.loads(capsys.readouterr().out)["copies"]
+    report = json.loads(capsys.readouterr().out)
+    if not failure:
+        fleet.match_local_inventory(inventory.read_bytes(), report)
+    result, *member_results = report["copies"]
     if failure:
         assert result["reason"] == failure
         assert "active_extent" not in result
