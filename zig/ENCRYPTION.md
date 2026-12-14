@@ -764,6 +764,16 @@ and compaction use the same authenticated block offsets. Root and named
 Lite tables use this path. Native-catalog segment merges use the
 resource-managed heap path. [Full-text scratch owner](pkg/antfly-embedded/src/postings_run.zig)
 
+Protected directory text indexes with a configured scratch directory can
+spill sorted compaction runs under disposable keys. The same policy covers
+sort keys, source coordinates, inverse mappings, spans and postings.
+Without a scratch directory the protected merge stays in memory.
+The stripped Debug tests merged 65,536 documents, checked encrypted
+remaps after publication and queried both the pinned snapshot and the
+reopened index. A separate test rejected a damaged scratch block.
+[Sorted merge](pkg/antfly-embedded/src/segment.zig) ·
+[Directory compaction](pkg/antfly-embedded/src/storage/persistent.zig)
+
 On macOS ARM64, a fast-mode microbenchmark appended and read 16 MiB in
 64 KiB blocks on the same temporary volume. Five measured runs after one
 warm-up gave median encrypted write/read times of 71.6/66.6 ms (223/240
@@ -3016,6 +3026,15 @@ retrievers pass their authorized identities to expansion and retain
 the audience and index checks. Graph metrics and unnamed retrieval
 inputs remain unsupported for protected combined queries.
 
+A protected traversal may also reference an earlier operation in the
+same request using `$graph_results.<name>`. The coordinator checks the
+audience and index for each operation. It rejects dependency cycles,
+invalid bindings and nodes belonging to another table before using
+their keys in a traversal. Stripped Debug CLI `1f29c1e31074` passed
+generated-to-manual and manual-to-generated traversals with revocation,
+restart and regrant on one and three shards in ordinary directories and
+on encrypted APFS.
+
 When the ranked index is the only source of generated data, admission
 pins both the ranked index and the manual graph generation regardless
 of catalog order. Stripped Debug CLI `b69f23745ee2` passed the combined
@@ -3857,16 +3876,20 @@ matching decrypt role when decryption is requested. In pgwire, an
 exact-key query with explicit protected projections requires the
 corresponding role for every protected column it selects. The ordinary
 table write role still governs writes. A direct SQL read can combine
-comparisons and null tests with `AND`. Every protected filter input needs
+comparisons and null tests with `AND`, `OR` and `NOT`, including
+comparisons between columns. Every protected filter input needs
 its own decrypt grant, including inputs omitted from the result or used
-only to compute `count(*)`. The coordinator checks those grants before
+only to compute `count(*)`. A match on a public branch of an `OR`
+cannot bypass a grant on another branch. The coordinator checks grants before
 requesting rows and evaluates binary conditions on the decrypted row.
 It keeps protected operands out of native scan conditions and applies
 the residual filter before pagination. An output alias cannot hide a
 protected input in `WHERE`. Stripped Debug CLI `e9889d44f781` passed
 four clustered pgwire cases, including prepared binary matches and misses
 under shared and separate grants, hidden join and count filters, pagination,
-leader replacement and revocation.
+leader replacement and revocation. Stripped Debug CLI `1f29c1e31074`
+also passed the clustered encrypted APFS test with nested Boolean
+filters on a left join, a mixed-storage join and a count query.
 
 The native relational owner exposes a primary-key range cursor with an
 explicit private-column projection. Its pages share one ordinal-row
@@ -5410,6 +5433,8 @@ After verifying OpenPGP integrity, Antfly accepts ZIP, ZLIB and
 algorithm-zero containers. Algorithm zero carries an uncompressed
 literal packet. PostgreSQL 18.7 also decoded both definite-length and
 indeterminate-length fixtures. The codec suite covers fragmented input.
+Stripped Debug CLI `cf9be55b654a` passed the Pgwire interoperability test
+with these fixtures.
 Compression and decompression use the SQL work budget,
 and the expanded value is subject to the SQL output limit. The pgwire
 test exchanged ZIP and ZLIB text and binary values with PostgreSQL 18.7

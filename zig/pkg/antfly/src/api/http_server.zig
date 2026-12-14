@@ -45349,6 +45349,7 @@ test "HTTP managed table principal issues live document and typed SQL point gran
                 "SELECT DISTINCT l.notes, r.visits FROM research.records l JOIN research.records r ON l._id = r._id ORDER BY r.visits DESC",
                 "SELECT count(*) FROM research.records l JOIN research.records r ON l._id = r._id GROUP BY l.notes",
                 "SELECT DISTINCT ON (l.notes) l._id, r.visits FROM research.records l JOIN research.records r ON l._id = r._id",
+                "SELECT l._id, r.visits FROM research.records l JOIN research.records r ON l._id = r._id WHERE l.visits = 5 OR NOT (r.notes IS NULL OR l.notes <> r.notes)",
             }, 0..) |statement, index| {
                 request.statement = statement;
                 self.route.sql_authority.?.roles = initial_roles;
@@ -45397,6 +45398,7 @@ test "HTTP managed table principal issues live document and typed SQL point gran
             for ([_][]const u8{
                 "SELECT visits FROM research.records WHERE notes IS NOT NULL",
                 "SELECT visits AS notes FROM research.records WHERE notes IS NOT NULL",
+                "SELECT visits AS notes FROM research.records WHERE visits = 5 OR NOT (notes IS NULL OR visits < 0)",
                 "SELECT count(*), sum(visits) FROM research.records WHERE visits > 0 GROUP BY notes",
                 "SELECT notes, count(*) FROM research.records GROUP BY notes",
                 "SELECT count(*) FROM research.records GROUP BY notes",

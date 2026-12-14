@@ -5452,6 +5452,34 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
                 prepare=True,
             ).fetchall()
 
+        def boolean_join_filter():
+            # Public matches must not short-circuit either decrypt grant.
+            # NOT over a null-extended row stays unknown and excludes it.
+            return reads.execute(
+                "SELECT r._id FROM range_records r LEFT JOIN range_labels l "
+                "ON r._id = l._id WHERE r.visits > 0 AND "
+                "(r.visits = 5 OR NOT (l.notes <> %s OR r.notes = l.notes)) "
+                "ORDER BY r.visits",
+                (label_marker,),
+                prepare=True,
+            ).fetchall()
+
+        def mixed_boolean_filter():
+            return reads.execute(
+                "SELECT n.score FROM range_native n JOIN range_labels l "
+                "ON n.id = l._id WHERE NOT (n.score = 11 OR l.notes <> %s)",
+                (label_marker,),
+                prepare=True,
+            ).fetchall()
+
+        def boolean_count():
+            return reads.execute(
+                "SELECT count(*) FROM range_labels WHERE visits > 0 AND "
+                "(visits = 9 OR NOT (notes <> %s OR visits = 42))",
+                (label_marker,),
+                prepare=True,
+            ).fetchone()
+
         def outer_residual():
             # A rejected candidate leaves a null-extended row. Moving the
             # protected condition to WHERE would lose that row entirely.
@@ -5583,6 +5611,9 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
             assert filtered_labels() == [(13,), (42,)]
             assert filtered_count() == (2,)
             assert filtered_join() == [("0-lower",)]
+            assert boolean_join_filter() == [("0-lower",), ("z-upper",)]
+            assert mixed_boolean_filter() == [(9,)]
+            assert boolean_count() == (2,)
             assert outer_residual() == [
                 ("0-lower", 13),
                 (split_key, None),
@@ -5671,6 +5702,9 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
             filtered_labels,
             filtered_count,
             filtered_join,
+            boolean_join_filter,
+            mixed_boolean_filter,
+            boolean_count,
             outer_residual,
             both_residual,
             branch_residual,
@@ -5739,6 +5773,9 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
             filtered_labels,
             filtered_count,
             filtered_join,
+            boolean_join_filter,
+            mixed_boolean_filter,
+            boolean_count,
             outer_residual,
             both_residual,
             branch_residual,
@@ -6236,6 +6273,9 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
             matched_ids()
         with pytest.raises(psycopg.errors.InsufficientPrivilege):
             both_residual()
+        with pytest.raises(psycopg.errors.InsufficientPrivilege):
+            boolean_join_filter()
+        assert mixed_boolean_filter() == [(9,)]
         assert branch_residual() == [("0-lower",), ("z-upper",)]
         assert mixed_residual() == [(11,)]
         with pytest.raises(psycopg.errors.InsufficientPrivilege):

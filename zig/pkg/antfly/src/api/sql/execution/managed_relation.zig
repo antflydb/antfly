@@ -71,6 +71,24 @@ const ScalarInputs = struct {
     names: []const []const u8,
     selected: *PrivateColumns,
 
+    // SQL lowers simple filters to Predicate and keeps column comparisons
+    // as Scalar. Validate the same branches that collect decrypt grants,
+    // including operands hidden behind short-circuiting and negation.
+    fn visitFilter(inputs: ?ScalarInputs, predicate: *const local.sql_ast.Predicate, depth: usize) error{Forbidden}!void {
+        if (depth == 0) return error.Forbidden;
+        switch (predicate.*) {
+            inline .comparison, .is_null => |condition| if (inputs) |binding| {
+                try selectInputKey(binding.source, binding.target, binding.names, condition.field, binding.selected);
+            },
+            .conjunction, .disjunction => |pair| {
+                try visitFilter(inputs, pair.left, depth - 1);
+                try visitFilter(inputs, pair.right, depth - 1);
+            },
+            .negation => |child| try visitFilter(inputs, child, depth - 1),
+            .scalar => |expr| try visit(inputs, expr, false, depth),
+        }
+    }
+
     fn visit(inputs: ?ScalarInputs, node: *const local.sql_ast.Scalar, allow_aggregate: bool, depth: usize) error{Forbidden}!void {
         if (depth == 0) return error.Forbidden;
         switch (node.*) {
@@ -156,7 +174,7 @@ pub fn configureJoinedRead(root: *Adapter, statement: local.sql_ast.Statement) b
         select.set_operation != null or select.values_arms.len != 0 or select.windows.len != 0 or
         !directKeys(select.group_by) or !directHaving(select.having) or !directOrder(select.order_by) or
         select.locking != null or (select.columns.len == 0 and !select.count_all) or !directJoin(source, 32)) return false;
-    if (select.predicate) |predicate| if (!isManagedScalarFilter(predicate, 32)) return false;
+    if (select.predicate) |predicate| ScalarInputs.visitFilter(null, predicate, 32) catch return false;
     for (select.columns) |column| {
         if (column.wildcard) return false;
         if (column.expression) |expr| {
@@ -294,7 +312,7 @@ fn directRead(statement: local.sql_ast.Statement) bool {
         select.set_operation != null or select.values_arms.len != 0 or select.windows.len != 0 or
         (!select.count_all and select.columns.len == 0) or !directKeys(select.group_by) or !directHaving(select.having) or !directOrder(select.order_by) or
         select.locking != null) return false;
-    if (select.predicate) |predicate| if (!isManagedScalarFilter(predicate, 32)) return false;
+    if (select.predicate) |predicate| ScalarInputs.visitFilter(null, predicate, 32) catch return false;
     for (select.columns) |column| {
         if (column.wildcard) return false;
         if (column.expression) |expr| {
@@ -304,29 +322,9 @@ fn directRead(statement: local.sql_ast.Statement) bool {
     return true;
 }
 
-fn isManagedScalarFilter(predicate: *const local.sql_ast.Predicate, budget: usize) bool {
-    if (budget == 0) return false;
-    return switch (predicate.*) {
-        .comparison, .is_null => true,
-        .conjunction => |both| isManagedScalarFilter(both.left, budget - 1) and isManagedScalarFilter(both.right, budget - 1),
-        else => false,
-    };
-}
-
 fn unqualified(field: []const u8) []const u8 {
     const at = std.mem.lastIndexOfScalar(u8, field, 0) orelse return field;
     return field[at + 1 ..];
-}
-
-fn selectFilterKeys(root: *const Adapter, target: domain.Target, predicate: *const local.sql_ast.Predicate, names: []const []const u8, selected: *PrivateColumns) !void {
-    switch (predicate.*) {
-        inline .comparison, .is_null => |condition| try selectInputKey(root.managed_join, target, names, condition.field, selected),
-        .conjunction => |both| {
-            try selectFilterKeys(root, target, both.left, names, selected);
-            try selectFilterKeys(root, target, both.right, names, selected);
-        },
-        else => return error.Forbidden,
-    }
 }
 
 pub const PointWrite = ManagedOperation.Ticket.Action;
@@ -641,7 +639,7 @@ pub fn bind(root: *Adapter, a: A, target: domain.Target, table: domain.ResolvedT
     const inputs: ScalarInputs = .{ .source = root.managed_join, .target = target, .names = protected_names, .selected = &selected };
     if (action == .read) if (root.managed_having) |having| try ScalarInputs.visit(inputs, having, true, 32);
     if (action == .read) if (root.managed_plaintext_predicate) |predicate|
-        try selectFilterKeys(root, target, predicate, protected_names, &selected);
+        try ScalarInputs.visitFilter(inputs, predicate, 32);
     if (action == .read) if (root.managed_join) |source| try selectJoinKeys(source, target, protected_names, &selected);
     if (action == .read) for (root.managed_plaintext_projections) |projection| {
         if (projection.expression) |expr| {
