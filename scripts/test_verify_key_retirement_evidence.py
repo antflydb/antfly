@@ -844,7 +844,11 @@ def test_version_three_rechecks_inventories_after_reconciliation(
         (
             "native_primary_afe",
             dict(native_primary_owners=[dict(group_id=8, owner="node")]),
-            dict(native_primaries=[dict(group_id=8)]),
+            dict(
+                native_primaries=[
+                    dict(group_id=8, envelope_sha256="42" * 32, wrapping_key_id="inner")
+                ]
+            ),
             dict(native_primaries=[dict(group_id=9)]),
         ),
         (
@@ -1437,8 +1441,9 @@ def test_local_and_s3_archive_bindings(inventories, tmp_path, change):
         ]
 
 
+@pytest.mark.parametrize("change", ["group", "digest"])
 def test_same_scope_native_archive_requires_consistent_group_keys(
-    inventories, tmp_path
+    inventories, tmp_path, change
 ):
     plan, reports, write, now = inventories
     scope = next(s for s in plan["scopes"] if s["id"] == "local")
@@ -1461,7 +1466,12 @@ def test_same_scope_native_archive_requires_consistent_group_keys(
                 status="verified_other_key",
                 wrapping_key_id="outer",
                 native_primaries=[
-                    dict(group_id=g, wrapping_key_id=f"inner-{g}") for g in (1, 2)
+                    dict(
+                        group_id=g,
+                        wrapping_key_id=f"inner-{g}",
+                        envelope_sha256=f"{g:02x}" * 32,
+                    )
+                    for g in (1, 2)
                 ],
             )
         )
@@ -1472,8 +1482,11 @@ def test_same_scope_native_archive_requires_consistent_group_keys(
     mirror = reports["local"]["copies"][-1]["native_primaries"]
     mirror.reverse()
     assert evidence.reconcile(write(), lambda: now)["status"] == evidence.CLEAR
-    # The same set of key IDs with swapped group assignments is inconsistent.
-    mirror[0]["group_id"], mirror[1]["group_id"] = 1, 2
+    if change == "group":
+        # The same set of key IDs with swapped group assignments is inconsistent.
+        mirror[0]["group_id"], mirror[1]["group_id"] = 1, 2
+    else:
+        mirror[0]["envelope_sha256"] = "44" * 32
     result = evidence.reconcile(write(), lambda: now)
     assert result["status"] == evidence.UNVERIFIED
     assert result["fleet"]["unverified_scopes"] == ["local"]
@@ -1725,3 +1738,77 @@ def test_native_repository_blobs_reconcile_with_independent_afe(
     if change == "key":
         previous = next(k for k in result["fleet"]["keys"] if k["key"] == "previous")
         assert previous["dependencies"] == [dict(scope_id="local", **blob)]
+
+
+@pytest.mark.parametrize("change", ["owner", "key", "digest", "missing", "independent"])
+def test_native_primary_binding_survives_archive_reencryption(
+    inventories, tmp_path, change
+):
+    from copy import deepcopy
+
+    plan, reports, write, now = inventories
+    local = next(s for s in plan["scopes"] if s["id"] == "local")
+    scope = deepcopy(local)
+    scope.update(
+        id="archive", inventory="archive.inventory.json", report="archive.json"
+    )
+    scope["scope"]["directory_envelope_roots"] = []
+    plan["scopes"].append(scope)
+    report = reports["archive"] = deepcopy(reports["local"])
+    report.update(directory_envelope_coverage=[], copies=[])
+    copies = []
+    for ref, digest in (("original", "23"), ("rewrapped", "24")):
+        identity = dict(ref=ref, format="native_primary_afe")
+        copies.append(
+            dict(
+                **identity,
+                path=ref + ".afe",
+                sha256=digest * 32,
+                native_primary_owners=[dict(group_id=7, owner="node")],
+            )
+        )
+        report["copies"].append(
+            dict(
+                **identity,
+                expected_sha256=digest * 32,
+                wrapping_key_id=ref,
+                status="verified_other_key",
+                native_primaries=[
+                    dict(
+                        group_id=7, wrapping_key_id="current", envelope_sha256="cc" * 32
+                    )
+                ],
+            )
+        )
+
+    def reconcile():
+        raw = json.dumps(dict(version=1, copies=copies)).encode()
+        (tmp_path / scope["inventory"]).write_bytes(raw)
+        scope["inventory_sha256"] = report["inventory_sha256"] = hashlib.sha256(
+            raw
+        ).hexdigest()
+        return evidence.reconcile(write(), lambda: now)
+
+    assert reconcile()["status"] == evidence.CLEAR
+    inner = report["copies"][1]["native_primaries"][0]
+    if change == "owner":
+        copies[1]["native_primary_owners"][0]["owner"] = "different"
+    elif change == "key":
+        inner["wrapping_key_id"] = "previous"
+    elif change == "digest":
+        inner["envelope_sha256"] = "xx" * 32
+    elif change == "missing":
+        del inner["envelope_sha256"]
+    else:
+        inner.update(envelope_sha256="cd" * 32, wrapping_key_id="new")
+        assert reconcile()["status"] == evidence.CLEAR
+        return
+    result = reconcile()
+    assert result["status"] == evidence.UNVERIFIED
+    if change in ("key", "owner"):
+        assert set(result["fleet"]["unverified_scopes"]) == {"local", "archive"}
+    if change == "key":
+        previous = next(k for k in result["fleet"]["keys"] if k["key"] == "previous")
+        assert previous["dependencies"] == [
+            dict(scope_id="archive", ref="rewrapped", format="native_primary_afe")
+        ]

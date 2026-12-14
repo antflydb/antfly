@@ -4390,7 +4390,8 @@ def test_quepaxa_encrypted_replica_survives_cold_restart(
     next_metadata_ring = write_keyring("metadata-next.json", "metadata-next")
     wrong_ring = write_keyring("wrong.json")
     data_ring = write_keyring("data-projection.json")
-    primary_ring = write_keyring("table-primary.json")
+    primary_ring = write_keyring("table-primary.json", "table-original")
+    wrong_primary = write_keyring("wrong-primary.json", "table-original")
     next_primary_ring = write_keyring("table-primary-next.json", "table-next")
     snapshot_ring = write_keyring("data-snapshot.json", "transfer")
     journal_keyring = "ANTFLY_QUEPAXA_WAL_KEYRING"
@@ -4594,7 +4595,9 @@ def test_quepaxa_encrypted_replica_survives_cold_restart(
                 primary = stores[0][0]
                 primary_stores.append(stores)
                 for path, directory_owner in stores:
-                    receipt = verify_key(path, directory_owner, primary_ring)
+                    receipt = verify_key(
+                        path, directory_owner, primary_ring, "table-original"
+                    )
                     original_store_ids.add(receipt["store_id"])
                 if storage_mode == "document":
                     index_root = primary / "indexes" / "full_text_index_v0"
@@ -4740,7 +4743,7 @@ def test_quepaxa_encrypted_replica_survives_cold_restart(
 
                 for owner, ring in [
                     (archive_owner + "/other", primary_ring),
-                    (archive_owner, wrong_ring),
+                    (archive_owner, wrong_primary),
                 ]:
                     rejected = inspect_as(owner, ring)
                     assert not rejected["completeness"]["scan_complete"], rejected
@@ -4765,7 +4768,7 @@ def test_quepaxa_encrypted_replica_survives_cold_restart(
                 ), inspection
                 assert wrapping["cipher"] == "aes256-gcm"
                 assert primary["group_id"] == shard["group_id"]
-                assert primary["wrapping_key_id"] == "journal"
+                assert primary["wrapping_key_id"] == "table-original"
                 assert (
                     primary["envelope_sha256"]
                     == hashlib.sha256(archived_envelope).hexdigest()
@@ -4847,7 +4850,7 @@ def test_quepaxa_encrypted_replica_survives_cold_restart(
                     assert retained["native_primaries"] == [primary], retained
                     return retained
 
-                retained = audit_retirement("--retiring-key", "journal")
+                retained = audit_retirement("--retiring-key", "table-original")
                 assert retained["status"] == "requires_key", retained
                 assert retained["scope"] == "archive_and_native_primary_wrapping_keys"
                 cipher_audit = audit_retirement(
@@ -4872,7 +4875,9 @@ def test_quepaxa_encrypted_replica_survives_cold_restart(
                 ), cluster.debug_logs()
 
                 for path, directory_owner in stores:
-                    before = verify_key(path, directory_owner, primary_ring)
+                    before = verify_key(
+                        path, directory_owner, primary_ring, "table-original"
+                    )
                     for _ in range(2):
                         result = subprocess.run(
                             [
@@ -4908,7 +4913,7 @@ def test_quepaxa_encrypted_replica_survives_cold_restart(
                 ), cluster.debug_logs()
 
             assert (archived / "directory.key").read_bytes() == archived_envelope
-            verify_key(archived, archive_owner, primary_ring)
+            verify_key(archived, archive_owner, primary_ring, "table-original")
             verify_key(archived, archive_owner, next_primary_ring, None)
 
             if not replace_live:
@@ -5060,10 +5065,27 @@ def test_quepaxa_encrypted_replica_survives_cold_restart(
             assert original_store_ids.isdisjoint(replacement_store_ids)
             if replace_live:
                 inventory = tmp_path / "directory-retention.json"
+                # The exported archive and the retained directory contain
+                # the same historical envelope. Count both retained copies.
+                retirement_copies.insert(
+                    1,
+                    {
+                        "ref": "retained-native:1",
+                        "format": "native_primary_afe",
+                        "path": str(exported.resolve()),
+                        "sha256": ciphertext_sha256,
+                        "native_primary_owners": [
+                            {"group_id": shard["group_id"], "owner": archive_owner}
+                        ],
+                        "recovery_profile": "transport",
+                        "primary_recovery_profile": "historical",
+                    },
+                )
                 profiles = tmp_path / "directory-recovery-profiles.json"
                 profiles.write_text(
                     json.dumps(
                         {
+                            "transport": {"keyring": str(transport_key)},
                             "historical": {"keyring": str(primary_ring)},
                             "successor": {"keyring": str(next_primary_ring)},
                         }
@@ -5077,9 +5099,11 @@ def test_quepaxa_encrypted_replica_survives_cold_restart(
                     "--antfly",
                     binary,
                     "--retiring-key",
-                    "journal",
+                    "table-original",
                     "--keyring-profiles",
                     profiles,
+                    "--staging-dir",
+                    cluster.root,
                 ]
                 for root in retirement_roots:
                     command.extend(("--directory-envelope-root", root))
@@ -5099,7 +5123,7 @@ def test_quepaxa_encrypted_replica_survives_cold_restart(
                     entry["ref"]
                     for entry in report["copies"]
                     if entry["status"] == "requires_key"
-                } == {"retained-primary"}
+                } == {"retained-primary", "retained-native:1"}
                 assert [
                     (root["status"], root["envelope_count"])
                     for root in report["directory_envelope_coverage"]
@@ -5209,7 +5233,7 @@ def _check_voter_retirement(
         inventory=inventory.name,
         inventory_sha256=digest,
         report=audit.name,
-        retiring_keys=["journal"],
+        retiring_keys=["table-original"],
         retiring_archive_ciphers=[],
     )
     plan = directory / "retirement-plan.json"
@@ -5220,7 +5244,7 @@ def _check_voter_retirement(
                 not_before=report["started_at"],
                 valid_until=(datetime.now(UTC) + timedelta(minutes=5)).strftime(utc),
                 scopes=[scope],
-                fleet_retiring_keys=["journal"],
+                fleet_retiring_keys=["table-original"],
                 voter_recovery=dict(
                     roster=roster,
                     path=recovery.name,
@@ -5244,7 +5268,8 @@ def _check_voter_retirement(
     assert fleet["voter_recovery"]["status"] == "verified", fleet
     assert fleet["voter_recovery"]["store_count"] == 6
     assert [item["ref"] for item in fleet["keys"][0]["dependencies"]] == [
-        "retained-primary"
+        "retained-primary",
+        "retained-native:1",
     ]
 
 

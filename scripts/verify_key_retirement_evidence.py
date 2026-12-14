@@ -385,7 +385,7 @@ class FleetEvidence:
         self.gcs_targets = {key for key in targets if GCS_KMS_KEY.fullmatch(key)}
         self.matches = []
         self.unresolved = []
-        self.envelopes = {}
+        self.envelope_bindings = []
         self.directory_paths = {}
 
     def record(self, references, **resource):
@@ -427,8 +427,7 @@ def raft_binding(copy):
 
 def retained_bindings(entry, report, scan):
     """Compare only identities bound to the same independently pinned bytes."""
-    for digest, binding in scan.envelopes.items():
-        yield digest, ("directory_key", *binding)
+    yield from scan.envelope_bindings
     if "inventory" not in entry or entry["audit"] not in (S3, LOCAL):
         return
     local = entry["audit"] == LOCAL
@@ -468,7 +467,8 @@ def retained_bindings(entry, report, scan):
             )
         elif fmt == NATIVE_PRIMARY_AFE_FORMAT:
             inner = sorted(
-                (p["group_id"], p["wrapping_key_id"]) for p in copy["native_primaries"]
+                (p["group_id"], p["envelope_sha256"], p["wrapping_key_id"])
+                for p in copy["native_primaries"]
             )
         digest = copy["expected_sha256" if local else "sha256"]
         yield digest, (fmt, copy["wrapping_key_id"], inner)
@@ -847,6 +847,7 @@ def match_local_inventory(raw, report, directory_paths=None):
     if copies.keys() != {item["ref"] for item in expected}:
         raise ValueError("local retention references differ from inventory")
     envelopes = {}
+    bindings = []
     controls, members = [], []
     for item in expected:
         row = copies[item["ref"]]
@@ -905,6 +906,15 @@ def match_local_inventory(raw, report, directory_paths=None):
             groups = {primary["group_id"] for primary in row["native_primaries"]}
             if groups != native_primary_owner_groups(item["native_primary_owners"]):
                 raise ValueError("native primary coverage differs from inventory")
+            owners = {p["group_id"]: p["owner"] for p in item["native_primary_owners"]}
+            for primary in row["native_primaries"]:
+                digest = primary["envelope_sha256"]
+                if not re.fullmatch("[0-9a-f]{64}", digest):
+                    raise ValueError("invalid native primary envelope digest")
+                owner = owners[primary["group_id"]]
+                bindings.append(
+                    (digest, ("directory_key", owner, primary["wrapping_key_id"]))
+                )
         elif row["format"] in RAFT_DIRECTORY_FORMATS:
             descriptor = item["descriptor"]
             if row["format"] == ORDINARY_STATE_FORMAT:
@@ -917,7 +927,12 @@ def match_local_inventory(raw, report, directory_paths=None):
     reconcile_index_control_members(controls, members)
     if any(row["status"] == UNVERIFIED for row in members):
         raise ValueError("retained index control membership differs from inventory")
-    return envelopes
+    # The native inspector authenticates owner and key but does not expose
+    # the store ID. Compare that additional identity across direct copies.
+    for digest, (owner, store_id, key_id) in envelopes.items():
+        bindings.append((digest, ("directory_key", owner, key_id)))
+        bindings.append((("store_id", digest), store_id))
+    return bindings
 
 
 def match_inventory(entry, report, raw, directory_paths=None):
@@ -1182,7 +1197,7 @@ def reconcile(plan_path, clock):
                     fleet.directory_paths if recovery is not None else None,
                 )
                 if bindings:
-                    fleet.envelopes = bindings
+                    fleet.envelope_bindings = bindings
                 sources.append(inventory)
                 result["inventory_sha256"] = entry["inventory_sha256"]
                 if entry["audit"] == LOCAL:
