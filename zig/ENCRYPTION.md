@@ -5343,8 +5343,11 @@ in both directions, including 32 KiB binary values.
 For `compress-algo` and `compress-level`, Antfly reads a signed decimal
 prefix from a single token, treating a missing numeric prefix as zero.
 For example, `compress-algo=2_1` selects ZLIB and `compress-level=none`
-disables compression. Direct codec tests exchanged four such profiles
-with PostgreSQL 18.7 in both directions.
+disables compression. Direct codec tests and stripped Debug Pgwire
+package `248ef94e5279` exchanged four such profiles with PostgreSQL
+18.7 in both directions. The Pgwire option matrix used 10,000 characters.
+The larger 55,000-character fixture hit the SQL statement limit in this
+matrix. The separate large ZIP and ZLIB round trips still passed.
 With `sess-key=1`, a random AES session key encrypts each value and
 the passphrase-derived key encrypts that session key. The supported
 `s2k-cipher-algo` options are `aes`, `aes128`, `aes192` and `aes256`. The pgwire

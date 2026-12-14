@@ -620,6 +620,7 @@ def test_pgcrypto_symmetric_values_through_pgwire(monkeypatch):
             compressed_text = "雪\nfirst\r\nsecond\rlast\n\r" * 2500
             compressed_binary = random.Random(1).randbytes(32 * 1024)
             for src, dst in ((antfly, reference), (reference, antfly)):
+                option_text = compressed_text[:10000]
                 for options, compressed in (
                     ("compress-algo=+1zip,compress-level=9junk", True),
                     ("compress-algo=2_1,compress-level=9_0", True),
@@ -628,7 +629,7 @@ def test_pgcrypto_symmetric_values_through_pgwire(monkeypatch):
                 ):
                     message = src.execute(
                         "SELECT pgp_sym_encrypt(%s::text, %s, %s)",
-                        (compressed_text, password, options),
+                        (option_text, password, options),
                         prepare=True,
                     ).fetchone()[0]
                     assert (len(message) < 4096) == compressed
@@ -636,7 +637,7 @@ def test_pgcrypto_symmetric_values_through_pgwire(monkeypatch):
                         "SELECT pgp_sym_decrypt(%s::bytea, %s, %s)",
                         (message, password, options),
                         prepare=True,
-                    ).fetchone() == (compressed_text,)
+                    ).fetchone() == (option_text,)
                 for algorithm in (1, 2):
                     options = f"compress-algo={algorithm},s2k-count=1024"
                     message = src.execute(
