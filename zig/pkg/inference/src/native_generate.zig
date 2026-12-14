@@ -8829,7 +8829,7 @@ fn generateDiffusionBlocks(allocator: std.mem.Allocator, io: std.Io, opts: Optio
     const finished = platform.time.monotonicNs();
     if (opts.json_timing_path) |path| {
         const process = platform.process_memory.pressureSnapshot();
-        const cuda_peak: ?usize = if (build_options.enable_cuda and cb.kind() == .cuda) peak: {
+        const cuda_peak: ?usize = if (build_options.enable_cuda and cb.isDirect(.cuda)) peak: {
             const compute: *@import("ops/cuda/cuda_compute.zig").CudaCompute = @ptrCast(@alignCast(cb.ptr));
             break :peak compute.ctx.device_allocations.snapshot().physical_peak;
         } else null;

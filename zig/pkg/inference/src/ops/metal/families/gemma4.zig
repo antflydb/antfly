@@ -402,7 +402,7 @@ pub fn applyPleResidual(
     eps: f32,
     activation: ops.DecoderRuntimeActivationKind,
 ) !?CT {
-    if (cb.kind() != .metal) return null;
+    if (!cb.isDirect(.metal)) return null;
     const self: *MetalCompute = @ptrCast(@alignCast(cb.ptr));
     var hidden_tensor = try self.ownedMetalTensorFromCt(hidden);
     defer hidden_tensor.deinit();
@@ -1226,7 +1226,7 @@ pub fn finishA4bMoeLayerFromAttentionOutputMt(
 }
 
 pub fn prefillSplitHeadsAvailable(cb: *const ops.ComputeBackend) bool {
-    if (cb.kind() != .metal) return false;
+    if (!cb.isDirect(.metal)) return false;
     const self: *MetalCompute = @ptrCast(@alignCast(cb.ptr));
     return metal_runtime.antfly_metal_prefill_heads_pages_available(self.provider_impl.raw_decode_runtime);
 }

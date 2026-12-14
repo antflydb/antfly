@@ -58,7 +58,7 @@ pub const State = struct {
 /// GLiDE's four independent DeltaNet projections consume the same input.
 /// Stage it once without concatenating weights or changing GEMM arithmetic.
 pub fn glideDeltaProjections(cb: *const ops.ComputeBackend, input_ct: CT, weights: [4]CT, rows: usize, hidden: usize) !?[4]CT {
-    if (cb.kind() != .cuda) return null;
+    if (!cb.isDirect(.cuda)) return null;
     const self: *CudaCompute = @ptrCast(@alignCast(cb.ptr));
     if (!self.glide.cuda or self.strict_f32_weights or self.cublaslt == null or
         rows < 256 or rows > 16384 or (hidden != 1024 and hidden != 2048) or

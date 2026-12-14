@@ -1367,7 +1367,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
     }
 
     pub fn preparedBackendIdentity(cb: *const ops.ComputeBackend) ?PreparedBackendIdentity {
-        if (cb.kind() != .metal or !kernel_backend_impl.accepts(cb.vtable)) return null;
+        if (!owns(cb) or !kernel_backend_impl.accepts(cb.vtable)) return null;
         const self: *MetalCompute = @ptrCast(@alignCast(cb.ptr));
         return .{ .context = cb.ptr, .table = cb.vtable, .provider = @ptrCast(self.provider_impl), .model = @ptrCast(self.data) };
     }
@@ -2184,7 +2184,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
 
     pub fn lightOnActivationPoolStats(cb: *const ops.ComputeBackend) [4]u64 {
         var values: [4]u64 = @splat(0);
-        if (cb.kind() == .metal) {
+        if (owns(cb)) {
             const self: *MetalCompute = @ptrCast(@alignCast(cb.ptr));
             metal_runtime_mod.antfly_metal_decode_runtime_lighton_activation_pool_stats(self.provider_impl.raw_decode_runtime, &values);
         }
@@ -2193,7 +2193,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
 
     pub fn lightOnPrefillActivationPoolStats(cb: *const ops.ComputeBackend) [2]u64 {
         var values: [2]u64 = @splat(0);
-        if (cb.kind() == .metal) {
+        if (owns(cb)) {
             const self: *MetalCompute = @ptrCast(@alignCast(cb.ptr));
             metal_runtime_mod.antfly_metal_decode_runtime_lighton_prefill_activation_pool_stats(self.provider_impl.raw_decode_runtime, &values);
         }
@@ -2201,14 +2201,14 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
     }
 
     pub fn lightOnWideProjectionTileCount(cb: *const ops.ComputeBackend) u64 {
-        if (cb.kind() != .metal) return 0;
+        if (!owns(cb)) return 0;
         const self: *MetalCompute = @ptrCast(@alignCast(cb.ptr));
         return metal_runtime_mod.antfly_metal_decode_runtime_lighton_wide_projection_tiles(self.provider_impl.raw_decode_runtime) -| self.lighton_wide_projection_tiles_start;
     }
 
     /// Reserve token readback before a forward can mutate recurrent/KV state.
     pub fn reserveLightOnFrameArgmax(cb: *const ops.ComputeBackend, rows: usize, vocab: usize) bool {
-        if (cb.kind() != .metal) return false;
+        if (!owns(cb)) return false;
         const self: *MetalCompute = @ptrCast(@alignCast(cb.ptr));
         return self.lightonocr3_projections and metal_runtime_mod.appleSimdgroupDeviceDefault() and
             metal_runtime_mod.reserveArgmaxRows(self.provider_impl, rows, vocab);
@@ -2222,7 +2222,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
     /// Resolve the immutable BF16 embedding and head before any decode frame starts.
     /// Model admission already includes every checkpoint tensor in full.
     pub fn lightOnBurstWeightSlot(cb: *const ops.ComputeBackend, weight: CT, dim: usize, vocab: usize) !?usize {
-        if (cb.kind() != .metal or cb.decoderRuntimeHasActiveFrame() or cb.decoderRuntimeHasSubmittedFrame() or
+        if (!owns(cb) or cb.decoderRuntimeHasActiveFrame() or cb.decoderRuntimeHasSubmittedFrame() or
             (dim != 1024 and dim != 2560) or vocab != 248320) return null;
         const self: *MetalCompute = @ptrCast(@alignCast(cb.ptr));
         const b = toBuf(weight);
@@ -2250,7 +2250,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
 
     /// The executor submits this write only after the previous logits reader retires.
     pub fn lightOnBurstHeadInto(cb: *const ops.ComputeBackend, input: CT, slot: usize, output: CT, rows: usize, dim: usize, vocab: usize) !void {
-        if (cb.kind() != .metal or !cb.decoderRuntimeHasActiveFrame() or rows == 0 or rows > 64 or
+        if (!owns(cb) or !cb.decoderRuntimeHasActiveFrame() or rows == 0 or rows > 64 or
             (dim != 1024 and dim != 2560) or vocab != 248320) return error.ResidentImageOperationUnavailable;
         const self: *MetalCompute = @ptrCast(@alignCast(cb.ptr));
         const destination = if (toBuf(output).metal_tensor) |*tensor| tensor else return error.ResidentImageOperationUnavailable;
@@ -2288,19 +2288,19 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
     }
 
     pub fn lightOnPrefillFfnCalls(cb: *const ops.ComputeBackend) u64 {
-        if (cb.kind() != .metal) return 0;
+        if (!owns(cb)) return 0;
         const self: *MetalCompute = @ptrCast(@alignCast(cb.ptr));
         return self.lighton_prefill_ffn_calls;
     }
 
     pub fn lightOnBurstStats(cb: *const ops.ComputeBackend) [5]u64 {
-        if (cb.kind() != .metal) return @splat(0);
+        if (!owns(cb)) return @splat(0);
         const self: *MetalCompute = @ptrCast(@alignCast(cb.ptr));
         return .{ self.lighton_gpu_token_bursts, self.lighton_gpu_token_burst_mismatches, self.lighton_gpu_token_burst_extra_steps, self.lighton_gpu_token_burst_extra_rows, self.lighton_gpu_token_burst_max_width };
     }
 
     pub fn lightOnSingleFrameStats(cb: *const ops.ComputeBackend) [2]u64 {
-        if (cb.kind() != .metal) return @splat(0);
+        if (!owns(cb)) return @splat(0);
         const self: *MetalCompute = @ptrCast(@alignCast(cb.ptr));
         return self.lighton_single_frame_stats;
     }
@@ -2325,7 +2325,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
     pub fn ocrEncoderScopeOpens(cb: *const ops.ComputeBackend) [3]u64 {
         if (comptime !build_options.enable_metal) return @splat(0);
         if (cb.vtable.regions.decoder.beginPlannedComputeScope != &decoderRuntimeBeginPlannedComputeScopeOp or
-            cb.kind() != .metal) return @splat(0);
+            !owns(cb)) return @splat(0);
         const self: *MetalCompute = @ptrCast(@alignCast(cb.ptr));
         return self.ocr_encoder_scope_opens;
     }
@@ -2336,7 +2336,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
     }
 
     pub fn lightOnTokenEncoderScopeSteps(cb: *const ops.ComputeBackend) u64 {
-        if (cb.kind() != .metal) return 0;
+        if (!owns(cb)) return 0;
         const self: *MetalCompute = @ptrCast(@alignCast(cb.ptr));
         return self.lighton_token_encoder_scope_steps;
     }
@@ -2347,7 +2347,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
     /// inventories all model buffers and samples process and device memory.
     pub fn decodeFrameCounts(cb: *const ops.ComputeBackend) DecodeFrameCounts {
         var counts = DecodeFrameCounts{};
-        if (cb.kind() != .metal) return counts;
+        if (!owns(cb)) return counts;
         const self: *MetalCompute = @ptrCast(@alignCast(cb.ptr));
         metal_runtime_mod.antfly_metal_decode_frame_counts(self.provider_impl.raw_decode_runtime, &counts.submits, &counts.argmaxes);
         return counts;
@@ -2357,7 +2357,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
     /// caller's command buffer. Token selection must reopen it to consume that
     /// buffer, otherwise argmax would flush and submit a separate command buffer.
     pub fn ensureFrameArgmaxScope(cb: *const ops.ComputeBackend) !void {
-        if (cb.kind() != .metal) return error.RuntimeUnavailable;
+        if (!owns(cb)) return error.RuntimeUnavailable;
         const self: *MetalCompute = @ptrCast(@alignCast(cb.ptr));
         const raw = self.provider_impl.raw_decode_runtime orelse return error.RuntimeUnavailable;
         metal_runtime_mod.beginPlannedComputeScope(raw, @backingInt(metal_runtime_mod.ComputeSource.quant_linear), .attention_project) catch |err| switch (err) {
@@ -2367,7 +2367,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
     }
 
     pub fn lightOnWideMppStats(cb: *const ops.ComputeBackend) [2]u64 {
-        if (cb.kind() != .metal) return @splat(0);
+        if (!owns(cb)) return @splat(0);
         const self: *MetalCompute = @ptrCast(@alignCast(cb.ptr));
         var values: [2]u64 = undefined;
         metal_runtime_mod.antfly_metal_decode_runtime_lighton_wide_mpp_stats(self.provider_impl.raw_decode_runtime, &values);
@@ -2376,13 +2376,13 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
     }
 
     pub fn lightOnWideGateUpCalls(cb: *const ops.ComputeBackend) u64 {
-        if (cb.kind() != .metal) return 0;
+        if (!owns(cb)) return 0;
         const self: *MetalCompute = @ptrCast(@alignCast(cb.ptr));
         return metal_runtime_mod.antfly_metal_decode_runtime_lighton_wide_gate_up_calls(self.provider_impl.raw_decode_runtime) -| self.lighton_wide_gate_up_start;
     }
 
     pub fn lightOnFull64GateUpCalls(cb: *const ops.ComputeBackend) u64 {
-        if (cb.kind() != .metal) return 0;
+        if (!owns(cb)) return 0;
         const self: *MetalCompute = @ptrCast(@alignCast(cb.ptr));
         return metal_runtime_mod.antfly_metal_decode_runtime_lighton_full64_gate_up_calls(self.provider_impl.raw_decode_runtime) -| self.lighton_full64_gate_up_start;
     }
@@ -2402,7 +2402,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
     }
 
     pub fn lightOnVisionWorkspaceStats(cb: *const ops.ComputeBackend) [3]u64 {
-        if (cb.kind() != .metal or cb.vtable.regions.decoder.argmaxRowsSuppress != &decoderRuntimeArgmaxRowsSuppressOp) return @splat(0);
+        if (!owns(cb) or cb.vtable.regions.decoder.argmaxRowsSuppress != &decoderRuntimeArgmaxRowsSuppressOp) return @splat(0);
         const self: *MetalCompute = @ptrCast(@alignCast(cb.ptr));
         var stats: [3]u64 = @splat(0);
         metal_runtime_mod.antfly_metal_decode_runtime_lighton_vision_workspace_stats(self.provider_impl.raw_decode_runtime, &stats);
@@ -2411,7 +2411,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
     }
 
     pub fn lightOnLargeVisionPackStats(cb: *const ops.ComputeBackend) [2]u64 {
-        if (cb.kind() != .metal or cb.vtable.regions.decoder.argmaxRowsSuppress != &decoderRuntimeArgmaxRowsSuppressOp) return @splat(0);
+        if (!owns(cb) or cb.vtable.regions.decoder.argmaxRowsSuppress != &decoderRuntimeArgmaxRowsSuppressOp) return @splat(0);
         const self: *MetalCompute = @ptrCast(@alignCast(cb.ptr));
         var stats: [2]u64 = @splat(0);
         metal_runtime_mod.antfly_metal_decode_runtime_lighton_large_vision_pack_stats(self.provider_impl.raw_decode_runtime, &stats);
@@ -2420,14 +2420,14 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
     }
 
     pub fn lightOnRecurrentGroupRows(cb: *const ops.ComputeBackend) usize {
-        if (cb.kind() != .metal or cb.vtable.regions.decoder.argmaxRowsSuppress != &decoderRuntimeArgmaxRowsSuppressOp) return 16;
+        if (!owns(cb) or cb.vtable.regions.decoder.argmaxRowsSuppress != &decoderRuntimeArgmaxRowsSuppressOp) return 16;
         const self: *MetalCompute = @ptrCast(@alignCast(cb.ptr));
         if (!self.lighton_shared_core_weights_enabled) return 16;
         return metal_runtime_mod.antfly_metal_decode_runtime_lighton_recurrent_group_rows(self.provider_impl.raw_decode_runtime);
     }
 
     pub fn lightOnShortPrefillStats(cb: *const ops.ComputeBackend) [2]u64 {
-        if (cb.kind() != .metal or cb.vtable.regions.decoder.argmaxRowsSuppress != &decoderRuntimeArgmaxRowsSuppressOp) return @splat(0);
+        if (!owns(cb) or cb.vtable.regions.decoder.argmaxRowsSuppress != &decoderRuntimeArgmaxRowsSuppressOp) return @splat(0);
         const self: *MetalCompute = @ptrCast(@alignCast(cb.ptr));
         var stats: [2]u64 = @splat(0);
         metal_runtime_mod.antfly_metal_decode_runtime_lighton_short_prefill_stats(self.provider_impl.raw_decode_runtime, &stats);
@@ -2436,7 +2436,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
     }
 
     pub fn lightOnWideRecurrentStats(cb: *const ops.ComputeBackend) [3]u64 {
-        if (cb.kind() != .metal or cb.vtable.regions.decoder.argmaxRowsSuppress != &decoderRuntimeArgmaxRowsSuppressOp) return @splat(0);
+        if (!owns(cb) or cb.vtable.regions.decoder.argmaxRowsSuppress != &decoderRuntimeArgmaxRowsSuppressOp) return @splat(0);
         const self: *MetalCompute = @ptrCast(@alignCast(cb.ptr));
         var stats: [3]u64 = @splat(0);
         metal_runtime_mod.antfly_metal_decode_runtime_lighton_wide_recurrent_stats(self.provider_impl.raw_decode_runtime, &stats);
@@ -2449,7 +2449,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
     }
 
     pub fn lightOnBatchedArgmaxStats(cb: *const ops.ComputeBackend) [2]u64 {
-        if (cb.kind() != .metal or cb.vtable.regions.decoder.argmaxRowsSuppress != &decoderRuntimeArgmaxRowsSuppressOp) return @splat(0);
+        if (!owns(cb) or cb.vtable.regions.decoder.argmaxRowsSuppress != &decoderRuntimeArgmaxRowsSuppressOp) return @splat(0);
         const self: *MetalCompute = @ptrCast(@alignCast(cb.ptr));
         var stats: [2]u64 = @splat(0);
         metal_runtime_mod.antfly_metal_decode_runtime_lighton_batch_argmax_stats(self.provider_impl.raw_decode_runtime, &stats);
@@ -2458,26 +2458,26 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
     }
 
     pub fn lightOnStandaloneWideHeads(cb: *const ops.ComputeBackend) u64 {
-        if (cb.kind() != .metal) return 0;
+        if (!owns(cb)) return 0;
         const self: *MetalCompute = @ptrCast(@alignCast(cb.ptr));
         return metal_runtime_mod.antfly_metal_decode_runtime_lighton_standalone_wide_head_calls(self.provider_impl.raw_decode_runtime) -| self.lighton_standalone_head_start;
     }
 
     pub fn setLightOnSharedCoreWeights(cb: *const ops.ComputeBackend, enabled: bool) !void {
-        if (cb.kind() != .metal) return error.RuntimeUnavailable;
+        if (!owns(cb)) return error.RuntimeUnavailable;
         const self: *MetalCompute = @ptrCast(@alignCast(cb.ptr));
         if (self.lighton_shared_core_weights.count() != 0) return error.InvalidBatchDecodeState;
         self.lighton_shared_core_weights_enabled = enabled and self.lightonocr3_projections and metal_runtime_mod.appleSimdgroupDeviceDefault();
     }
 
     pub fn lightOnSharedCoreWeightStats(cb: *const ops.ComputeBackend) [3]usize {
-        if (cb.kind() != .metal) return @splat(0);
+        if (!owns(cb)) return @splat(0);
         const self: *MetalCompute = @ptrCast(@alignCast(cb.ptr));
         return .{ self.lighton_shared_core_weight_hits, self.lighton_shared_core_weight_misses, self.lighton_shared_core_weight_bytes };
     }
 
     pub fn setLightOnBatchAttention(cb: *const ops.ComputeBackend, enabled: bool) !void {
-        if (cb.kind() != .metal) return error.RuntimeUnavailable;
+        if (!owns(cb)) return error.RuntimeUnavailable;
         const self: *MetalCompute = @ptrCast(@alignCast(cb.ptr));
         if (!self.ownsProviderCleanup()) return error.BackendProviderOwnerRequired;
         self.lighton_batch_attention = enabled and self.lightonocr3_projections and metal_runtime_mod.appleSimdgroupDeviceDefault();
@@ -2486,7 +2486,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
     }
 
     pub fn lightOnPrefillPackStats(cb: *const ops.ComputeBackend) [2]u64 {
-        if (cb.kind() != .metal) return @splat(0);
+        if (!owns(cb)) return @splat(0);
         const self: *MetalCompute = @ptrCast(@alignCast(cb.ptr));
         var result: [2]u64 = @splat(0);
         metal_runtime_mod.antfly_metal_decode_runtime_lighton_prefill_pack_stats(self.provider_impl.raw_decode_runtime, &result);
@@ -2495,7 +2495,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
     }
 
     pub fn lightOnDecodePackStats(cb: *const ops.ComputeBackend) [2]u64 {
-        if (cb.kind() != .metal) return @splat(0);
+        if (!owns(cb)) return @splat(0);
         const self: *MetalCompute = @ptrCast(@alignCast(cb.ptr));
         var result: [2]u64 = @splat(0);
         metal_runtime_mod.antfly_metal_decode_runtime_lighton_decode_pack_stats(self.provider_impl.raw_decode_runtime, &result);
@@ -2504,7 +2504,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
     }
 
     pub fn lightOnVisionPackStats(cb: *const ops.ComputeBackend) [2]u64 {
-        if (cb.kind() != .metal) return @splat(0);
+        if (!owns(cb)) return @splat(0);
         const self: *MetalCompute = @ptrCast(@alignCast(cb.ptr));
         var result: [2]u64 = @splat(0);
         metal_runtime_mod.antfly_metal_decode_runtime_lighton_vision_pack_stats(self.provider_impl.raw_decode_runtime, &result);
@@ -2513,7 +2513,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
     }
 
     pub fn lightOnMppEncoderStats(cb: *const ops.ComputeBackend) [2]u64 {
-        if (cb.kind() != .metal) return @splat(0);
+        if (!owns(cb)) return @splat(0);
         const self: *MetalCompute = @ptrCast(@alignCast(cb.ptr));
         var result: [2]u64 = @splat(0);
         metal_runtime_mod.antfly_metal_decode_runtime_lighton_mpp_encoder_stats(self.provider_impl.raw_decode_runtime, &result);
@@ -2522,7 +2522,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
     }
 
     pub fn lightOnBatchAttentionStats(cb: *const ops.ComputeBackend) [3]u64 {
-        if (cb.kind() != .metal) return @splat(0);
+        if (!owns(cb)) return @splat(0);
         const self: *MetalCompute = @ptrCast(@alignCast(cb.ptr));
         var result: [3]u64 = @splat(0);
         metal_runtime_mod.antfly_metal_decode_runtime_lighton_attention_batch_stats(self.provider_impl.raw_decode_runtime, &result);
@@ -2550,13 +2550,13 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
     }
 
     pub fn lightOnPrefillStreamLayers(cb: *const ops.ComputeBackend) u8 {
-        if (cb.kind() != .metal or cb.vtable.regions.commands.beginFrame != &decoderRuntimeBeginFrameOp) return 0;
+        if (!owns(cb) or cb.vtable.regions.commands.beginFrame != &decoderRuntimeBeginFrameOp) return 0;
         const self: *MetalCompute = @ptrCast(@alignCast(cb.ptr));
         return if (self.lighton_prefill_stream_ready) self.lighton_prefill_stream_layers else 0;
     }
 
     pub fn noteLightOnPrefillComplete(cb: *const ops.ComputeBackend) void {
-        if (cb.kind() != .metal or cb.vtable.regions.commands.beginFrame != &decoderRuntimeBeginFrameOp) return;
+        if (!owns(cb) or cb.vtable.regions.commands.beginFrame != &decoderRuntimeBeginFrameOp) return;
         const self: *MetalCompute = @ptrCast(@alignCast(cb.ptr));
         // This is called only after the complete owned prompt frame drains.
         self.lighton_prefill_stream_ready = true;
@@ -2568,20 +2568,20 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
     }
 
     pub fn lightOnPrefillStreamSplits(cb: *const ops.ComputeBackend) usize {
-        if (cb.kind() != .metal) return 0;
+        if (!owns(cb)) return 0;
         const self: *MetalCompute = @ptrCast(@alignCast(cb.ptr));
         return self.lighton_prefill_stream_splits;
     }
 
     pub fn setLightOnStreamFirstLayers(cb: *const ops.ComputeBackend, layers: u8) !void {
-        if (cb.kind() != .metal) return error.RuntimeUnavailable;
+        if (!owns(cb)) return error.RuntimeUnavailable;
         const self: *MetalCompute = @ptrCast(@alignCast(cb.ptr));
         self.lighton_stream_first_layers = if (self.lightonocr3_projections and metal_runtime_mod.appleSimdgroupDeviceDefault() and
             metal_runtime_mod.antfly_metal_decode_runtime_stream_frames_available(self.provider_impl.raw_decode_runtime) != 0) @min(layers, 16) else 0;
     }
 
     pub fn lightOnStreamFirstLayers(cb: *const ops.ComputeBackend) u8 {
-        if (cb.kind() != .metal) return 0;
+        if (!owns(cb)) return 0;
         const self: *MetalCompute = @ptrCast(@alignCast(cb.ptr));
         return self.lighton_stream_first_layers;
     }
@@ -2663,7 +2663,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
     }
 
     pub fn lightOnStreamSplits(cb: *const ops.ComputeBackend) usize {
-        if (cb.kind() != .metal) return 0;
+        if (!owns(cb)) return 0;
         const self: *MetalCompute = @ptrCast(@alignCast(cb.ptr));
         return self.lighton_stream_splits;
     }
@@ -2680,7 +2680,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
     /// linear layer and the persistent workspace. A submitted prefix must
     /// never trigger weight upload or workspace allocation in its suffix.
     pub fn lightOnPreparedStreamReady(cb: *const ops.ComputeBackend, config: anytype, rows: usize) bool {
-        if (cb.kind() != .metal or rows == 0 or rows > 64 or !lightOnPreparedConfigEligible(config)) return false;
+        if (!owns(cb) or rows == 0 or rows > 64 or !lightOnPreparedConfigEligible(config)) return false;
         const self: *MetalCompute = @ptrCast(@alignCast(cb.ptr));
         if (!self.lightonocr3_projections or !self.lightonocr3_policy.packed_core or
             rows > self.lighton_prepared_rows or self.lighton_prepared_hidden != config.hidden_size or
@@ -2698,7 +2698,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
     }
 
     pub fn lightOnPreparedBlockCount(cb: *const ops.ComputeBackend) usize {
-        if (cb.kind() != .metal) return 0;
+        if (!owns(cb)) return 0;
         const self: *MetalCompute = @ptrCast(@alignCast(cb.ptr));
         return self.lighton_prepared_blocks;
     }
@@ -2707,7 +2707,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
     /// epoch's admission lease. Never grow it while a prior frame can borrow it.
     pub fn setLightOnPreparedRows(cb: *const ops.ComputeBackend, rows: usize) !void {
         if (rows != 16 and rows != 32 and rows != 64) return error.InvalidBatchDecodeState;
-        if (cb.kind() != .metal) return;
+        if (!owns(cb)) return;
         const self: *MetalCompute = @ptrCast(@alignCast(cb.ptr));
         if (self.lighton_prepared_rows != rows) for (self.lighton_prepared_workspace) |tensor| {
             if (tensor != null) return error.InvalidBatchDecodeState;
@@ -2957,7 +2957,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
     }
 
     pub fn dequantizeTensorToFloat32(cb: *const ops.ComputeBackend, tensor: CT, allocator: std.mem.Allocator) ![]f32 {
-        if (cb.kind() != .metal) return error.UnsupportedTensorType;
+        if (!owns(cb)) return error.UnsupportedTensorType;
         const self: *MetalCompute = @ptrCast(@alignCast(cb.ptr));
         const buf = toBuf(tensor);
         if (buf.quantized_storage) |storage| {
@@ -3047,13 +3047,13 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
     }
 
     pub fn lightOnFramePolicySnapshots(cb: *const ops.ComputeBackend) u64 {
-        if (cb.kind() != .metal) return 0;
+        if (!owns(cb)) return 0;
         const self: *MetalCompute = @ptrCast(@alignCast(cb.ptr));
         return metal_runtime_mod.antfly_metal_decode_runtime_lighton_frame_policy_snapshots(self.provider_impl.raw_decode_runtime);
     }
 
     pub fn lightOnDirectCoreOutputEnabled(cb: *const ops.ComputeBackend) bool {
-        if (cb.kind() != .metal) return false;
+        if (!owns(cb)) return false;
         const self: *MetalCompute = @ptrCast(@alignCast(cb.ptr));
         return self.lightonocr3_projections and self.lightonocr3_policy.direct_core_output;
     }
@@ -3064,7 +3064,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
     /// each token's row position followed by every row's (start, length).
     /// Returns null when the device lacks the kernels or a binding is misaligned.
     pub fn glidePackedCore(cb: *const ops.ComputeBackend, request: anytype) !?CT {
-        if (cb.kind() != .metal or request.dim != 128 or request.value_dim != 128 or request.conv_kernel != 4 or request.eps != 1e-6) return null;
+        if (!owns(cb) or request.dim != 128 or request.value_dim != 128 or request.conv_kernel != 4 or request.eps != 1e-6) return null;
         if (request.tokens == 0 or request.rows == 0 or request.key_heads == 0 or request.value_heads % request.key_heads != 0 or
             request.meta.len != request.tokens + request.rows * 2) return error.InvalidTensorShape;
         const self: *MetalCompute = @ptrCast(@alignCast(cb.ptr));
@@ -3115,7 +3115,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
     }
 
     pub fn beginQwen35LinearBatch(cb: *const ops.ComputeBackend, rows: usize) !bool {
-        if (cb.kind() != .metal or getenvBool("ANTFLY_METAL_DISABLE_QWEN35_RECURRENT_CORE")) return false;
+        if (!owns(cb) or getenvBool("ANTFLY_METAL_DISABLE_QWEN35_RECURRENT_CORE")) return false;
         const self: *MetalCompute = @ptrCast(@alignCast(cb.ptr));
         const rc = metal_runtime_mod.antfly_metal_decode_runtime_qwen35_core_batch_begin(self.provider_impl.raw_decode_runtime, rows);
         if (rc < 0) return error.Qwen35MetalCoreFailed;
@@ -3310,7 +3310,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
     /// snapshotted before the final device writes. No-op for non-Metal
     /// backends and host-only tensors.
     pub fn syncOutputTensor(cb: *const ops.ComputeBackend, tensor: CT) !void {
-        if (cb.kind() != .metal) return;
+        if (!owns(cb)) return;
         const self: *MetalCompute = @ptrCast(@alignCast(cb.ptr));
         const buf = toBuf(tensor);
         if (bufHasAnyQuantizedStorage(buf)) return;
@@ -3345,7 +3345,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
     /// — no host roundtrip — so device-resident consumers (e.g. an
     /// optimizer reading retained gradients) keep their fast path.
     pub fn cloneOutputTensorOwned(cb: *const ops.ComputeBackend, tensor: CT) !?CT {
-        if (cb.kind() != .metal) return null;
+        if (!owns(cb)) return null;
         const self: *MetalCompute = @ptrCast(@alignCast(cb.ptr));
         const buf = toBuf(tensor);
         if (bufHasAnyQuantizedStorage(buf)) return null;
@@ -3389,7 +3389,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
     }
 
     pub fn videoDevice(cb: *const ops.ComputeBackend) !*anyopaque {
-        if (cb.kind() != .metal) return error.UnsupportedVideoBackend;
+        if (!owns(cb)) return error.UnsupportedVideoBackend;
         const self: *MetalCompute = @ptrCast(@alignCast(cb.ptr));
         return metal_runtime.antfly_metal_decode_runtime_device(self.provider_impl.raw_decode_runtime) orelse error.MetalRuntimeUnavailable;
     }
@@ -3397,7 +3397,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
     /// One bounded GPU submission gathers exact host patches and/or ready
     /// device spans. Native staging owners survive its completion fence.
     pub fn gatherVideoInputs(cb: *const ops.ComputeBackend, sources: []const VideoGatherInput, rows: usize, cols: usize) !CT {
-        if (cb.kind() != .metal or sources.len == 0 or sources.len > 8 or rows == 0 or cols == 0) return error.InvalidTensorShape;
+        if (!owns(cb) or sources.len == 0 or sources.len > 8 or rows == 0 or cols == 0) return error.InvalidTensorShape;
         const self: *MetalCompute = @ptrCast(@alignCast(cb.ptr));
         if (cb.decoderRuntimeHasSubmittedFrame()) return error.EmbeddingStageBusy;
         const values = try std.math.mul(usize, rows, cols);
@@ -3429,7 +3429,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
     /// Prepare cold immutable snapshots before opening the input frame. Warm
     /// calls reuse the canonical linear slot and runtime embedding-table cache.
     pub fn prepareVideoInput(cb: *const ops.ComputeBackend, weight: CT, positions: CT, axis: usize) !void {
-        if (cb.kind() != .metal or cb.decoderRuntimeHasActiveFrame() or cb.decoderRuntimeHasSubmittedFrame()) return;
+        if (!owns(cb) or cb.decoderRuntimeHasActiveFrame() or cb.decoderRuntimeHasSubmittedFrame()) return;
         const self: *MetalCompute = @ptrCast(@alignCast(cb.ptr));
         const buf = toBuf(weight);
         if (canonicalProjectionEligible(buf)) {
@@ -3557,7 +3557,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
     }
 
     pub fn videoPosition(cb: *const ops.ComputeBackend, input: CT, positions: CT, rows: usize, grid_x: usize, grid_y: usize, axis: usize) !?CT {
-        if (cb.kind() != .metal) return null;
+        if (!owns(cb)) return null;
         const self: *MetalCompute = @ptrCast(@alignCast(cb.ptr));
         const x = denseDeviceF32(input) orelse return null;
         if (!try self.prepareVideoPositions(positions, axis)) return null;
@@ -3577,6 +3577,13 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
     /// Escaping stage tensors own independent buffers; model caches may be
     /// reclaimed or replaced by a peer while this wrapper is suspended.
     pub fn acceptsEmbeddingStage(cb: *const ops.ComputeBackend) bool {
+        return owns(cb);
+    }
+
+    /// Whether `cb` is this backend itself, so `cb.ptr` is a
+    /// `MetalCompute`. A wrapper (a plan) reports the same kind over its
+    /// own pointer.
+    pub fn owns(cb: *const ops.ComputeBackend) bool {
         return cb.vtable == &vtable_impl or cb.vtable == &owned_vtable_impl;
     }
     pub fn setGroupedFlashPrefill(cb: *const ops.ComputeBackend, enabled: bool) bool {
@@ -4207,7 +4214,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
     /// Staged runtime callers supply the actual bound current B. No epoch or
     /// operation is inferred from provider activity or retained for later quota.
     pub fn embeddingStageLeaseWithCleanup(cb: *const ops.ComputeBackend, acquire: bool, current: @import("../execution/cleanup_context.zig").Context) !void {
-        if (cb.kind() != .metal) return;
+        if (!owns(cb)) return;
         if (!acceptsEmbeddingStage(cb)) return error.UnsupportedEmbeddingStage;
         if (!current.outside_execution and current.boundary == null) return error.MissingCurrentCleanupEpoch;
         const self: *MetalCompute = @ptrCast(@alignCast(cb.ptr));
@@ -4289,7 +4296,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
     }
 
     pub fn requireQwenVisionResident(cb: *const ops.ComputeBackend, require: bool) bool {
-        if (cb.kind() != .metal) return false;
+        if (!owns(cb)) return false;
         const self: *MetalCompute = @ptrCast(@alignCast(cb.ptr));
         const previous = self.require_qwen_vision_resident;
         self.require_qwen_vision_resident = require;
@@ -4343,7 +4350,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
     /// Submit the entire cohort before waiting on the ordered preparation queue;
     /// all error/cancellation paths fence every command before returning.
     pub fn prepareEmbeddingImageBatchInto(cb: *const ops.ComputeBackend, views: []const @import("antfly_image").processing.ImageU8, width: u32, height: u32, destination: CT) !bool {
-        if (cb.kind() != .metal or views.len < 2 or views.len > 8 or @import("antfly_platform").env.getenvBool("ANTFLY_EMBEDDINGGEMMA2_DISABLE_ASYNC_IMAGE_PREPARATION") or @import("antfly_platform").env.getenvBool("ANTFLY_EMBEDDINGGEMMA2_DISABLE_DEVICE_IMAGE_PREPARATION")) return false;
+        if (!owns(cb) or views.len < 2 or views.len > 8 or @import("antfly_platform").env.getenvBool("ANTFLY_EMBEDDINGGEMMA2_DISABLE_ASYNC_IMAGE_PREPARATION") or @import("antfly_platform").env.getenvBool("ANTFLY_EMBEDDINGGEMMA2_DISABLE_DEVICE_IMAGE_PREPARATION")) return false;
         const self: *MetalCompute = @ptrCast(@alignCast(cb.ptr));
         const io = self.io orelse return false;
         if (self.decoderWorkspaceBusy()) return false;
@@ -4393,7 +4400,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
 
     pub fn prepareEmbeddingImagePatches(cb: *const ops.ComputeBackend, view: @import("antfly_image").processing.ImageU8, width: u32, height: u32) !?CT {
         if (comptime !build_options.enable_metal) return null;
-        if (cb.kind() != .metal or @import("antfly_platform").env.getenvBool("ANTFLY_EMBEDDINGGEMMA2_DISABLE_DEVICE_IMAGE_PREPARATION")) return null;
+        if (!owns(cb) or @import("antfly_platform").env.getenvBool("ANTFLY_EMBEDDINGGEMMA2_DISABLE_DEVICE_IMAGE_PREPARATION")) return null;
         const self: *MetalCompute = @ptrCast(@alignCast(cb.ptr));
         const io = self.io orelse return null;
         if (cb.decoderRuntimeHasActiveFrame() or cb.decoderRuntimeHasSubmittedFrame()) return null;
@@ -4468,7 +4475,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
     }
 
     pub fn zeroBiasTensor(cb: *const ops.ComputeBackend, out_dim: usize) !CT {
-        if (cb.kind() != .metal) return error.UnsupportedTensorType;
+        if (!owns(cb)) return error.UnsupportedTensorType;
         const self: *MetalCompute = @ptrCast(@alignCast(cb.ptr));
         return self.cachedZeroBiasBuf(out_dim);
     }
@@ -4566,7 +4573,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
     /// 2D matmul `lhs @ rhs` (m×k · k×n → m×n) written into the pooled `out_ct`.
     /// Restricted to k>1 and n>1 (rank-1 cases route through their specialization).
     pub fn dotGeneral2DInto(cb: *const ops.ComputeBackend, lhs: CT, rhs: CT, m: usize, n: usize, k: usize, rhs_contract_axis: u32, out_ct: CT) !?CT {
-        if (cb.kind() != .metal) return null;
+        if (!owns(cb)) return null;
         if (k <= 1 or n <= 1 or m == 0) return null;
         const self: *MetalCompute = @ptrCast(@alignCast(cb.ptr));
         if (bufHasAnyQuantizedStorage(toBuf(lhs)) or bufHasAnyQuantizedStorage(toBuf(rhs))) return null;
@@ -4668,7 +4675,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
     /// `out_ct`. Clean device-resident path only (declines lazy/quant/view,
     /// non-last-axis, multi-axis) → caller falls back.
     pub fn reduceLastDimInto(cb: *const ops.ComputeBackend, input: CT, axes: []const u8, in_shape: []const i64, kind_id: u32, out_ct: CT) !?CT {
-        if (cb.kind() != .metal) return null;
+        if (!owns(cb)) return null;
         if (axes.len != 1 or in_shape.len == 0) return null;
         if (axes[0] != @as(u8, @intCast(in_shape.len - 1))) return null;
         const self: *MetalCompute = @ptrCast(@alignCast(cb.ptr));
@@ -4693,7 +4700,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
 
     /// Transpose `input` by `perm` written into the pooled `out_ct`.
     pub fn transposeInto(cb: *const ops.ComputeBackend, input: CT, perm: []const u8, in_shape: []const i64, out_ct: CT) !?CT {
-        if (cb.kind() != .metal) return null;
+        if (!owns(cb)) return null;
         const self: *MetalCompute = @ptrCast(@alignCast(cb.ptr));
         if (in_shape.len != perm.len or in_shape.len == 0 or in_shape.len > 8) return null;
         var in_mt = self.ownedDeviceMetalTensorFromCt(input) catch return null;
@@ -4713,7 +4720,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
     /// Broadcast `input`'s last dim ([..,in_dim] -> [..,out_dim], in_dim==1 or ==out_dim)
     /// written into the pooled `out_ct`. Identity-axis (non-transposing) broadcasts only.
     pub fn broadcastLastDimInto(cb: *const ops.ComputeBackend, input: CT, in_shape: []const i64, out_shape: []const i64, out_ct: CT) !?CT {
-        if (cb.kind() != .metal) return null;
+        if (!owns(cb)) return null;
         if (in_shape.len == 0 or in_shape.len != out_shape.len) return null;
         const self: *MetalCompute = @ptrCast(@alignCast(cb.ptr));
         const input_buf = toBuf(input);
@@ -4754,7 +4761,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
     }
 
     fn flatBinaryInto(cb: *const ops.ComputeBackend, lhs: CT, rhs: CT, out_ct: CT, comptime kind: enum { subtract, divide }) !?CT {
-        if (cb.kind() != .metal) return null;
+        if (!owns(cb)) return null;
         const self: *MetalCompute = @ptrCast(@alignCast(cb.ptr));
         const lhs_buf = toBuf(lhs);
         const rhs_buf = toBuf(rhs);
@@ -4775,7 +4782,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
 
     /// Apply fused activation `kind` ([rows,dim] device input) written into the pooled `out_ct`.
     pub fn activationInto(cb: *const ops.ComputeBackend, input: CT, kind: u32, dim: usize, out_ct: CT) !?CT {
-        if (cb.kind() != .metal) return null;
+        if (!owns(cb)) return null;
         if (dim == 0) return null;
         const self: *MetalCompute = @ptrCast(@alignCast(cb.ptr));
         const input_buf = toBuf(input);
@@ -4793,7 +4800,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
 
     /// Apply primitive unary activation `activation_kind` to `input` written into the pooled `out_ct`.
     pub fn unaryInto(cb: *const ops.ComputeBackend, input: CT, activation_kind: u32, out_ct: CT) !?CT {
-        if (cb.kind() != .metal) return null;
+        if (!owns(cb)) return null;
         const self: *MetalCompute = @ptrCast(@alignCast(cb.ptr));
         const input_buf = toBuf(input);
         if (input_buf.quantized_storage != null) return null;
@@ -4808,7 +4815,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
     }
 
     fn elementwiseBinaryInto(cb: *const ops.ComputeBackend, a: CT, b: CT, out_ct: CT, comptime kind: metal_runtime.ElementwiseBinary, force_barrier: bool) !?CT {
-        if (cb.kind() != .metal) return null;
+        if (!owns(cb)) return null;
         const self: *MetalCompute = @ptrCast(@alignCast(cb.ptr));
         var a_mt = self.ownedDeviceMetalTensorFromCt(a) catch return null;
         defer a_mt.deinit();
@@ -4825,7 +4832,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
     }
 
     pub fn reserveHiddenStatePair(cb: *const ops.ComputeBackend, rows: usize, hidden_size: usize) !?ReservedHiddenStatePair {
-        if (cb.kind() != .metal) return null;
+        if (!owns(cb)) return null;
         const self: *MetalCompute = @ptrCast(@alignCast(cb.ptr));
         if (!self.provider_impl.hasDecoderRuntime()) return null;
         const runtime = self.provider_impl.raw_decode_runtime orelse return null;
@@ -4863,7 +4870,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
     }
 
     pub fn copyTensorInto(cb: *const ops.ComputeBackend, src: CT, dst: CT) !bool {
-        if (cb.kind() != .metal) return false;
+        if (!owns(cb)) return false;
         const self: *MetalCompute = @ptrCast(@alignCast(cb.ptr));
         const dst_buf = toBuf(dst);
         if (dst_buf.quantized_storage != null) return false;
@@ -4984,7 +4991,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         token_count: usize,
         layer_index: usize,
     ) !?ops.PagedKvLayerCacheRows {
-        if (cb.kind() != .metal) return null;
+        if (!owns(cb)) return null;
         const self: *MetalCompute = @ptrCast(@alignCast(cb.ptr));
         return (try self.gatherPagedKvLayerFromBackendCache(
             allocator,
@@ -18085,7 +18092,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         dilation: usize,
         groups: usize,
     ) !?CT {
-        if (cb.kind() != .metal) return null;
+        if (!owns(cb)) return null;
         const self: *MetalCompute = @ptrCast(@alignCast(cb.ptr));
         return self.tryDeviceConv1d(input, weight, bias, batch, in_channels, out_channels, time_steps, kernel_size, stride, padding, dilation, groups);
     }
@@ -18112,7 +18119,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         dilation_h: usize,
         dilation_w: usize,
     ) !?CT {
-        if (cb.kind() != .metal) return null;
+        if (!owns(cb)) return null;
         const self: *MetalCompute = @ptrCast(@alignCast(cb.ptr));
         return self.tryDeviceConv2d(input, weight, bias, batch, in_channels, out_channels, height, width, kernel_h, kernel_w, stride_h, stride_w, padding_h, padding_w, groups, dilation_h, dilation_w);
     }
@@ -19802,7 +19809,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
     /// Both packed and separate graph projections read the existing device bias.
     /// The runtime retains command resources when encoding into a caller's frame.
     pub fn relativeAttentionWithBias(cb: *const ops.ComputeBackend, operands: [5]CT, bias_ct: CT, attrs: anytype) !?CT {
-        if (cb.kind() != .metal) return null;
+        if (!owns(cb)) return null;
         const self: *MetalCompute = @ptrCast(@alignCast(cb.ptr));
         const runtime = self.provider_impl.raw_decode_runtime orelse return null;
         var planes: [5]MetalTensor = undefined;
@@ -19831,7 +19838,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
     /// Bind contiguous graph operands directly. Each slice retains the packed
     /// allocation, and a supplied output is borrowed through command encoding.
     pub fn packedRelativeAttention(cb: *const ops.ComputeBackend, qkv_ct: CT, relative_ct: CT, gradient_ct: ?CT, bias_ct: CT, attrs: anytype, output: ?CT) !?CT {
-        if (cb.kind() != .metal) return null;
+        if (!owns(cb)) return null;
         const self: *MetalCompute = @ptrCast(@alignCast(cb.ptr));
         const runtime = self.provider_impl.raw_decode_runtime orelse return null;
         const rows = try std.math.mul(usize, attrs.batch, attrs.seq_len);
@@ -19992,7 +19999,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
     }
 
     pub fn layerNormBackwardInto(cb: *const ops.ComputeBackend, input: CT, gamma: CT, dy: CT, output: CT, dim: usize, eps: f32) !?CT {
-        if (cb.kind() != .metal or dim == 0) return null;
+        if (!owns(cb) or dim == 0) return null;
         const self: *MetalCompute = @ptrCast(@alignCast(cb.ptr));
         const runtime = self.provider_impl.raw_decode_runtime orelse return null;
         const x = denseDeviceF32(input) orelse return null;
@@ -28236,7 +28243,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
     /// A compatibility pool may lend the result without taking ownership
     /// of the decoder's state. All capability declines precede the K/V write.
     pub fn tryPagedAttentionOutput(cb: *const ops.ComputeBackend, q: CT, k: CT, v: CT, bias: ?CT, attention: ops.AttentionContext, batch: usize, heads: usize, kv_heads: usize, dim: usize, output: CT) !?CT {
-        if (cb.kind() != .metal or batch != 1 or bias != null or attention.attn_or_mask != null or attention.kv_batch != null or
+        if (!owns(cb) or batch != 1 or bias != null or attention.attn_or_mask != null or attention.kv_batch != null or
             attention.skip_kv_write or attention.attention_sink.hasMetadata() or disableRuntimeAttentionF32()) return null;
         const self: *MetalCompute = @ptrCast(@alignCast(cb.ptr));
         const runtime = self.provider_impl.raw_decode_runtime orelse return null;
@@ -40822,7 +40829,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
     }
 
     pub fn geluBackwardInto(cb: *const ops.ComputeBackend, input: CT, dy: CT, output: CT, count: usize, exact: bool) !?CT {
-        if (cb.kind() != .metal) return null;
+        if (!owns(cb)) return null;
         const self: *MetalCompute = @ptrCast(@alignCast(cb.ptr));
         if (!self.assignedDecoderOutputLegal(output, &.{ input, dy }, count)) return null;
         _ = (try metal_runtime.decoderRuntimeApplyGeluBackward(self.provider_impl, .{

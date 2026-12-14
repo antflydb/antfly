@@ -2773,7 +2773,7 @@ const ResidentVisionScope = struct {
 // deliberately retain their separate nn.GELU() (exact-erf) operation.
 fn tryLightOnVisionNormQkv(cb: *const ComputeBackend, weights: *WeightCache, cfg: Config, input: CT, rows: usize, layer: usize) !?CT {
     if (comptime !build_options.enable_cuda) return null;
-    if (cb.kind() != .cuda or !cfg.is_qwen35) return null;
+    if (!cb.isDirect(.cuda) or !cfg.is_qwen35) return null;
     const compute: *const @import("../ops/cuda/cuda_compute.zig").CudaCompute = @ptrCast(@alignCast(cb.ptr));
     if (!compute.lightOnVisionQkvEnabled()) return null;
     var name: [128]u8 = undefined;
@@ -2793,7 +2793,7 @@ fn tryLightOnVisionMlp(
     layer: usize,
 ) !?CT {
     if (comptime !@import("build_options").enable_cuda) return null;
-    if (cb.kind() != .cuda or !cfg.is_qwen35 or !cfg.block_gelu_tanh) return null;
+    if (!cb.isDirect(.cuda) or !cfg.is_qwen35 or !cfg.block_gelu_tanh) return null;
     const compute: *const @import("../ops/cuda/cuda_compute.zig").CudaCompute = @ptrCast(@alignCast(cb.ptr));
     if (!compute.lightOnVisionMlpEnabled()) return null;
     var name: [128]u8 = undefined;

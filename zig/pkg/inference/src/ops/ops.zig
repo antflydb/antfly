@@ -2451,6 +2451,12 @@ pub const ComputeBackend = struct {
         return self.vtable.backendKind(self.ptr);
     }
 
+    /// The backend of `backend_kind` itself, not a wrapper over one: only
+    /// then is `ptr` that backend's context.
+    pub fn isDirect(self: *const ComputeBackend, backend_kind: BackendKind) bool {
+        return !self.vtable.wraps and self.kind() == backend_kind;
+    }
+
     /// What this backend prefers; model code reads these instead of its kind.
     pub fn traits(self: *const ComputeBackend) BackendTraits {
         if (self.vtable.backendTraits) |op| return op(self.ptr);
@@ -3106,6 +3112,9 @@ pub const ComputeBackend = struct {
         /// their existing tuned add/scale operations.
         residual: ?*const fn (ctx: *anyopaque, request: ResidualOperation) anyerror!CT = null,
         regions: Regions = .{},
+        /// The table of a wrapper (a plan) over another backend: it reports
+        /// that backend's kind, but `ptr` is the wrapper's.
+        wraps: bool = false,
         backendKind: *const fn (ctx: *anyopaque) BackendKind,
         backendTraits: ?*const fn (ctx: *anyopaque) BackendTraits = null,
         kernels: ?*const KernelBackend = null,

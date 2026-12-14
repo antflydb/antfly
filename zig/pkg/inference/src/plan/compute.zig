@@ -1697,6 +1697,7 @@ fn buildVTable(inner: *const VTable) VTable {
         } else @compileError("ComputeBackend.VTable field without a default: " ++ field_name);
     }
     vtable.mrope_strided_prefix = inner.mrope_strided_prefix;
+    vtable.wraps = true;
     return vtable;
 }
 

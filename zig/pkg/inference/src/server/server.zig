@@ -9960,7 +9960,7 @@ pub const Node = struct {
                 var serial = try qwen3vl_projector.encodeProjectedImagesResidentWithPublication(&cb, a, cfg, &.{bytes}, .{}, feature_admission);
                 defer serial.deinitWithCleanup(publication_current);
                 const tensor = serial.device_embeddings orelse return error.ExpectedResidentVisionFeatures;
-                if (comptime build_options.enable_cuda) if (cb.kind() == .cuda) {
+                if (comptime build_options.enable_cuda) if (cb.isDirect(.cuda)) {
                     const compute: *@import("../ops/cuda/cuda_compute.zig").CudaCompute = @ptrCast(@alignCast(cb.ptr));
                     try std.testing.expectEqual(download_before, compute.stats.d2h_bytes);
                     const actual: *const @import("../ops/cuda/cuda_compute.zig").CudaTensor = @ptrCast(@alignCast(tensor));
@@ -11386,7 +11386,7 @@ pub const Node = struct {
         start.store(true, .release);
         for (threads[0..spawned]) |thread| thread.join();
         if (comptime build_options.enable_metal) {
-            if (cb.kind() == .metal and platform.env.getenvBool("ANTFLY_BENCH_LIGHTONOCR3")) {
+            if (cb.isDirect(.metal) and platform.env.getenvBool("ANTFLY_BENCH_LIGHTONOCR3")) {
                 const metal: *@import("../ops/metal_compute.zig").MetalCompute = @ptrCast(@alignCast(cb.ptr));
                 const raw = metal.provider_impl.raw_decode_runtime;
                 const usage = metal_runtime.runtimeMemorySnapshot(raw);

@@ -2981,7 +2981,7 @@ pub const CudaCompute = struct {
     }
 
     pub fn lightOnBf16VisionEnabled(cb: *const ops.ComputeBackend) bool {
-        if (cb.kind() != .cuda) return false;
+        if (!owns(cb)) return false;
         const self: *CudaCompute = @ptrCast(@alignCast(cb.ptr));
         return self.capability_profile == .lightonocr3 and self.lighton.precision == .bf16_vision and
             !self.resident_training_cache and self.lazy_host_store == null and !self.debug_cuda_graph_capture_active and !self.ctx.debug_graph_capture_active and
@@ -3039,7 +3039,7 @@ pub const CudaCompute = struct {
     /// QKV GEMM, its bias, attention precision, and output projection are unchanged.
     pub fn lightOnVisionAttention(cb: *const ops.ComputeBackend, packed_ct: CT, positions: []const u32, batch: usize, rows: usize, heads: usize, dim: usize, theta: f32, projection: ?VisionOutputResidual, residual_fused: *bool) !?CT {
         if (comptime !cuda_enabled) return null;
-        if (cb.kind() != .cuda) return null;
+        if (!owns(cb)) return null;
         const self: *CudaCompute = @ptrCast(@alignCast(cb.ptr));
         if (!self.lighton.fused_vision_qkv_enabled or self.capability_profile != .lightonocr3 or self.resident_training_cache or
             self.ctx.info.compute_major < 8 or self.debug_cuda_graph_capture_active or self.ctx.debug_graph_capture_active or
@@ -3119,7 +3119,7 @@ pub const CudaCompute = struct {
     /// Graph execution is authorized only by an exclusive reader epoch. The
     /// shared session backend never infers ownership from a request pointer.
     pub fn lightOnDecodeGraphEnabled(cb: *const ops.ComputeBackend) bool {
-        if (cb.kind() != .cuda) return false;
+        if (!owns(cb)) return false;
         const self: *const CudaCompute = @ptrCast(@alignCast(cb.ptr));
         return self.lightOnGraphDecision() == .enabled;
     }
@@ -3147,7 +3147,7 @@ pub const CudaCompute = struct {
     /// The epoch caller owns execution. A retained graph must be suspended
     /// and independent of the foreground workspace.
     pub fn prepareLightOnMatmulFrame(cb: *const ops.ComputeBackend) !void {
-        if (cb.kind() != .cuda) return;
+        if (!owns(cb)) return;
         const self: *CudaCompute = @ptrCast(@alignCast(cb.ptr));
         if (self.capability_profile != .lightonocr3 or self.ctx.debug_graph_capture_active or self.debug_cuda_graph_capture_active) return;
         const graph = &self.bounded_decode_graph;
@@ -4262,7 +4262,7 @@ pub const CudaCompute = struct {
 
     pub fn lightOnCudaBurstStats(cb: *const ops.ComputeBackend) [5]u64 {
         if (comptime !cuda_enabled) return @splat(0);
-        if (cb.kind() != .cuda) return @splat(0);
+        if (!owns(cb)) return @splat(0);
         const self: *CudaCompute = @ptrCast(@alignCast(cb.ptr));
         return .{ self.lighton.cuda_burst_calls, 0, self.lighton.cuda_burst_extra_steps, self.lighton.cuda_burst_extra_rows, self.lighton.cuda_burst_max_width };
     }
@@ -4361,7 +4361,7 @@ pub const CudaCompute = struct {
     };
 
     pub fn lightOnVisionOutputResidual(cb: *const ops.ComputeBackend, input_ct: CT, weight_ct: CT, bias_ct: CT, residual_ct: CT, rows: usize, hidden: usize) !?CT {
-        if (cb.kind() != .cuda) return null;
+        if (!owns(cb)) return null;
         const self: *CudaCompute = @ptrCast(@alignCast(cb.ptr));
         const projection: VisionOutputResidual = .{ .weight = weight_ct, .bias = bias_ct, .residual = residual_ct };
         const input = tensorFromCt(input_ct);
@@ -4438,7 +4438,7 @@ pub const CudaCompute = struct {
 
         pub fn layoutFor(cb: *const ops.ComputeBackend, rows: usize, hidden: usize, intermediate: usize) !?Layout {
             // Target-table identity precedes every opaque context access.
-            if (!acceptsPhysicalImplementation(cb.vtable) or cb.kind() != .cuda) return null;
+            if (!acceptsPhysicalImplementation(cb.vtable) or !owns(cb)) return null;
             const compute: *CudaCompute = @ptrCast(@alignCast(cb.ptr));
             if (compute.shared_operation_owner != null or compute.resident_training_cache or compute.lazy_host_store != null or
                 !lightOnFfnBlockEnabled(cb) or !lightOnDevice(compute).portableKernels() or
@@ -4452,7 +4452,7 @@ pub const CudaCompute = struct {
         pub const OutputRetirements = struct {
             values: [2]?*CudaStorageRetirement = .{ null, null },
             pub fn prepare(a: std.mem.Allocator, cb: *const ops.ComputeBackend) !@This() {
-                if (!acceptsPhysicalImplementation(cb.vtable) or cb.kind() != .cuda) return error.UnsupportedDenseFfnProgram;
+                if (!acceptsPhysicalImplementation(cb.vtable) or !owns(cb)) return error.UnsupportedDenseFfnProgram;
                 const compute: *CudaCompute = @ptrCast(@alignCast(cb.ptr));
                 if (compute.shared_operation_owner != null) return error.UnsupportedDenseFfnProgram;
                 var owners: @This() = .{};
@@ -4493,7 +4493,7 @@ pub const CudaCompute = struct {
             return lease;
         }
         pub fn prepare(a: std.mem.Allocator, cb: *const ops.ComputeBackend, session: @import("../../backends/session.zig").Session, waiter: *const @import("../../runtime/embedding_scheduler.zig").Scheduler.Waiter, layout: Layout, capability: @import("../../execution/storage_admission.zig").Capability, retirements: *OutputRetirements, current: CacheCleanup) !*@This() {
-            if (!acceptsPhysicalImplementation(cb.vtable) or cb.kind() != .cuda) return error.UnsupportedDenseFfnProgram;
+            if (!acceptsPhysicalImplementation(cb.vtable) or !owns(cb)) return error.UnsupportedDenseFfnProgram;
             const compute: *CudaCompute = @ptrCast(@alignCast(cb.ptr));
             const actual = (try layoutFor(cb, layout.rows, layout.hidden, layout.intermediate)) orelse return error.UnsupportedDenseFfnProgram;
             if (!std.meta.eql(actual, layout)) return error.InvalidDenseFfnProgram;
@@ -4736,7 +4736,7 @@ pub const CudaCompute = struct {
     /// embeddings. F32 output and merge-major align-corners geometry match
     /// the host projector; no table download or per-image offset upload.
     pub fn lightOnVisionPositions(cb: *const ops.ComputeBackend, input_ct: CT, table_ct: CT, grid_x: usize, grid_y: usize, merge: usize, side: usize, dim: usize) !?CT {
-        if (cb.kind() != .cuda) return null;
+        if (!owns(cb)) return null;
         const self: *CudaCompute = @ptrCast(@alignCast(cb.ptr));
         if (self.capability_profile != .lightonocr3 or !lightOnDevice(self).portableKernels() or
             self.lazy_host_store != null or self.resident_training_cache or
@@ -4774,14 +4774,14 @@ pub const CudaCompute = struct {
 
     pub fn lightOnProjectionFusionEnabled(cb: *const ops.ComputeBackend) bool {
         if (comptime !cuda_enabled) return false;
-        if (cb.kind() != .cuda) return false;
+        if (!owns(cb)) return false;
         const self: *CudaCompute = @ptrCast(@alignCast(cb.ptr));
         return self.capability_profile == .lightonocr3 and self.lighton.fused_projections;
     }
 
     pub fn florenceDepthwiseResidual(cb: *const ops.ComputeBackend, input: CT, weight: CT, bias: CT, batch: usize, height: usize, width: usize, channels: usize) !?CT {
         if (comptime !cuda_enabled) return null;
-        if (cb.kind() != .cuda) return null;
+        if (!owns(cb)) return null;
         const self: *CudaCompute = @ptrCast(@alignCast(cb.ptr));
         if (self.capability_profile != .florence2 or !self.florence.fused_depthwise_enabled or self.ctx.info.compute_major < 8 or
             self.debug_cuda_graph_capture_active or self.ctx.debug_graph_capture_active or
@@ -4809,7 +4809,7 @@ pub const CudaCompute = struct {
 
     pub fn concatFlorenceImagePrompt(cb: *const ops.ComputeBackend, image: CT, prompt: CT, batch: usize, image_seq: usize, prompt_seq: usize, dim: usize) !CT {
         if (comptime !cuda_enabled) return error.InvalidShape;
-        if (cb.kind() != .cuda or batch == 0 or batch > 64 or image_seq == 0 or prompt_seq == 0 or dim == 0)
+        if (!owns(cb) or batch == 0 or batch > 64 or image_seq == 0 or prompt_seq == 0 or dim == 0)
             return error.InvalidShape;
         const self: *CudaCompute = @ptrCast(@alignCast(cb.ptr));
         const image_shape = [_]i64{ @intCast(batch), @intCast(image_seq), @intCast(dim) };
@@ -4827,7 +4827,7 @@ pub const CudaCompute = struct {
 
     pub fn compactFlorenceSelfCache(cb: *const ops.ComputeBackend, slab: CT, batch: usize, capacity: usize, active_len: usize, dim: usize) !CT {
         if (comptime !cuda_enabled) return error.InvalidShape;
-        if (cb.kind() != .cuda or batch == 0 or batch > 64 or capacity == 0 or active_len == 0 or active_len > capacity or dim == 0)
+        if (!owns(cb) or batch == 0 or batch > 64 or capacity == 0 or active_len == 0 or active_len > capacity or dim == 0)
             return error.InvalidShape;
         const self: *CudaCompute = @ptrCast(@alignCast(cb.ptr));
         const shape = [_]i64{ @intCast(batch), @intCast(capacity), @intCast(dim) };
@@ -4972,7 +4972,7 @@ pub const CudaCompute = struct {
 
     pub fn lightOnRaggedCoreEnabled(cb: *const ops.ComputeBackend) bool {
         if (comptime !cuda_enabled) return false;
-        if (cb.kind() != .cuda) return false;
+        if (!owns(cb)) return false;
         const self: *CudaCompute = @ptrCast(@alignCast(cb.ptr));
         return self.supportsRaggedRecurrent();
     }
@@ -8198,7 +8198,7 @@ pub const CudaCompute = struct {
     }
 
     pub fn gemma4SharedKvPrefillEnabled(cb: *const ops.ComputeBackend) bool {
-        if (cb.kind() != .cuda) return false;
+        if (!owns(cb)) return false;
         const self: *const CudaCompute = @ptrCast(@alignCast(cb.ptr));
         return platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_E4B_SHARED_KV_PREFILL", self.gemma4.e4b_sm89_qualified or self.gemma4.native_plan != null);
     }
@@ -21563,7 +21563,7 @@ const SourceRmsGeometry = struct {
 /// Preserve cuBLAS's BF16 score publication through normalization and the
 /// next value product. Older kernel bundles can still use the F32 boundary.
 pub fn tryCompactAttentionProbabilities(cb: *const ops.ComputeBackend, q: CT, k: CT, valid: usize, width: usize) !?CT {
-    if (cb.kind() != .cuda or valid == 0 or valid > width) return null;
+    if (!owns(cb) or valid == 0 or valid > width) return null;
     const self: *CudaCompute = @ptrCast(@alignCast(cb.ptr));
     if (self.kernels.prefixSoftmaxBf16(width) == null) return null;
     const keys = tensorFromCt(k);
@@ -22688,7 +22688,7 @@ pub fn gatherWeightedPairs8(cb: *const ops.ComputeBackend, grouped_ct: CT, inver
 /// Prepare source BF16 projections before uploading a model that requires them.
 /// The CUDA device owns the verified handle for all requests on this session.
 pub fn prepareBf16SourceOperations(cb: *const ops.ComputeBackend) !void {
-    if (cb.kind() != .cuda) return error.UnsupportedBackend;
+    if (!owns(cb)) return error.UnsupportedBackend;
     const self: *CudaCompute = @ptrCast(@alignCast(cb.ptr));
     if (self.bf16_blas == null) {
         try self.ctx.makeCurrent();
@@ -22702,7 +22702,7 @@ pub fn prepareBf16SourceOperations(cb: *const ops.ComputeBackend) !void {
 
 /// Four adjacent vocabulary elements per lane in a 1024-thread row reduction.
 pub fn wideRowSoftmaxF32(cb: *const ops.ComputeBackend, scores: CT, width: usize) !CT {
-    if (cb.kind() != .cuda or width == 0) return error.UnsupportedShape;
+    if (!owns(cb) or width == 0) return error.UnsupportedShape;
     const self: *CudaCompute = @ptrCast(@alignCast(cb.ptr));
     const tensor = tensorFromCt(scores);
     try ensureF32(tensor);
@@ -22720,7 +22720,7 @@ pub fn persistentRowSoftmaxF32(cb: *const ops.ComputeBackend, input: CT, width: 
 }
 
 pub fn prefersProbabilityTop8F32_128(cb: *const ops.ComputeBackend) bool {
-    if (cb.kind() != .cuda) return false;
+    if (!owns(cb)) return false;
     const self: *CudaCompute = @ptrCast(@alignCast(cb.ptr));
     return self.ctx.info.compute_major == 12 and self.ctx.info.compute_minor == 1 and
         self.kernels.probability_top8_f32_128 != null;
@@ -22729,7 +22729,7 @@ pub fn prefersProbabilityTop8F32_128(cb: *const ops.ComputeBackend) bool {
 /// Select from resident FP32 probabilities. Only the eight ID/weight pairs per
 /// row cross the device boundary for the host expert-grouping step.
 pub fn selectProbabilityTop8F32_128(cb: *const ops.ComputeBackend, probabilities: CT, allocator: std.mem.Allocator) !?ops.MoeRouteSelection {
-    if (cb.kind() != .cuda) return null;
+    if (!owns(cb)) return null;
     const self: *CudaCompute = @ptrCast(@alignCast(cb.ptr));
     if (self.kernels.probability_top8_f32_128 == null) return null;
     const input = tensorFromCt(probabilities);
@@ -22760,7 +22760,7 @@ pub fn selectProbabilityTop8F32_128(cb: *const ops.ComputeBackend, probabilities
 pub const CategoricalPosition = extern struct { argmax: u32, sampled: u32, entropy: f32 };
 
 pub fn supportsCategoricalEntropyRows(cb: *const ops.ComputeBackend) bool {
-    if (cb.kind() != .cuda) return false;
+    if (!owns(cb)) return false;
     const self: *CudaCompute = @ptrCast(@alignCast(cb.ptr));
     return self.kernels.categorical_entropy_bf16_rows_256 != null and cb.vtable.sliceRows2D != null and
         cb.vtable.copyRows2D != null and cb.vtable.allocUninitF32Shape != null;
@@ -22797,7 +22797,7 @@ pub fn sampleCategoricalEntropyRows(cb: *const ops.ComputeBackend, logits: CT, u
 /// Retain the source softmax reduction order while publishing the value
 /// GEMM's left operand directly in its physical BF16 storage type.
 pub fn packSourceBf16(cb: *const ops.ComputeBackend, input: CT) !CT {
-    if (cb.kind() != .cuda) return error.UnsupportedBackend;
+    if (!owns(cb)) return error.UnsupportedBackend;
     const self: *CudaCompute = @ptrCast(@alignCast(cb.ptr));
     const src = tensorFromCt(input);
     _ = try sourceScalarTensor(input, src.elem_count);
@@ -22813,7 +22813,7 @@ pub fn packSourceBf16(cb: *const ops.ComputeBackend, input: CT) !CT {
 /// Normalize freshly produced, independently owned F32 score rows in place.
 /// The persistent and block schedules both finish the maximum before writes.
 pub fn sourceRowSoftmaxInPlace(cb: *const ops.ComputeBackend, scores: CT, width: usize) !void {
-    if (cb.kind() != .cuda or width == 0 or width > 3072) return error.UnsupportedShape;
+    if (!owns(cb) or width == 0 or width > 3072) return error.UnsupportedShape;
     const self: *CudaCompute = @ptrCast(@alignCast(cb.ptr));
     const tensor = tensorFromCt(scores);
     try ensureF32(tensor);
@@ -22823,7 +22823,7 @@ pub fn sourceRowSoftmaxInPlace(cb: *const ops.ComputeBackend, scores: CT, width:
 
 /// Fill just the padded suffix of each score row before persistent softmax.
 pub fn tryFillSourceScorePadding(cb: *const ops.ComputeBackend, scores: CT, valid: usize, width: usize) !bool {
-    if (cb.kind() != .cuda or valid == 0 or valid >= width or width > 1024) return false;
+    if (!owns(cb) or valid == 0 or valid >= width or width > 1024) return false;
     const self: *CudaCompute = @ptrCast(@alignCast(cb.ptr));
     const fill = self.ctx.driver.fns.cuMemsetD2D32Async orelse return false;
     const tensor = tensorFromCt(scores);
@@ -22840,7 +22840,7 @@ pub fn tryFillSourceScorePadding(cb: *const ops.ComputeBackend, scores: CT, vali
 /// All planes share the same logical prefix. The caller discards padded
 /// queries after the value product, so their zero rows never reach a token.
 pub fn sourceMaskedSquareSoftmaxInPlace(cb: *const ops.ComputeBackend, scores: CT, valid: usize, width: usize) !void {
-    if (cb.kind() != .cuda or width <= 1024 or width > 3072 or valid == 0 or valid >= width) return error.UnsupportedShape;
+    if (!owns(cb) or width <= 1024 or width > 3072 or valid == 0 or valid >= width) return error.UnsupportedShape;
     const self: *CudaCompute = @ptrCast(@alignCast(cb.ptr));
     const tensor = tensorFromCt(scores);
     try ensureF32(tensor);
@@ -39944,6 +39944,12 @@ fn storageOwnershipOp(ctx: *anyopaque, tensor: CT, visitor: @import("../../execu
     // absent here until their prepared source owner supplies an exact static
     // profile and epoch. Ownership completeness does not prove route legality.
     return if (complete) .complete else .unknown;
+}
+
+/// Whether `cb` is this backend itself, so `cb.ptr` is a `CudaCompute`. A
+/// wrapper (a plan) reports the same kind over its own pointer.
+pub fn owns(cb: *const ops.ComputeBackend) bool {
+    return acceptsPhysicalImplementation(cb.vtable);
 }
 
 pub fn acceptsPhysicalImplementation(table: *const anyopaque) bool {
