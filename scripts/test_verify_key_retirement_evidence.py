@@ -443,3 +443,180 @@ def test_local_destruction_requires_receipt_and_registry(retirement):
     assert evidence.reconcile(write(), lambda: now)["status"] == "verified_clear"
     copy["wrapping_key_id"] = "old"
     assert evidence.reconcile(write(), lambda: now)["status"] == "unverified"
+
+
+def fleet_plan(retirement, extra="previous", scope_id="s3"):
+    plan, reports, write, now = retirement
+    plan.update(version=2, fleet_retiring_keys=["old", extra])
+    scope = next(item for item in plan["scopes"] if item["id"] == scope_id)
+    scope["retiring_keys"].append(extra)
+    reports[scope_id]["retiring_keys"].append(extra)
+    return plan, reports, write, now
+
+
+def test_fleet_recomputes_hidden_local_ebs_and_vault_dependencies(retirement, capsys):
+    plan, reports, write, _ = fleet_plan(retirement)
+    reports["local"]["copies"] = [
+        dict(
+            ref="cold-raft",
+            format="raft_managed_primary",
+            wrappers=[
+                dict(role="primary_file", wrapping_key_id="current"),
+                dict(role="primary_field", wrapping_key_id="previous"),
+            ],
+            status="verified_other_key",
+        )
+    ]
+    reports["ebs"]["ebs_default_kms_key_arn"] = "previous"
+    reports["ebs"]["snapshots"][0]["associated_kms_key_arns"] = ["previous"]
+    vault = reports["vaults"]["vaults"][0]
+    vault["recovery_points"] = [
+        dict(
+            recovery_point_arn="point-1",
+            kms_key_arn="previous",
+            required_retiring_keys=[],
+        )
+    ]
+    assert evidence.main([str(write())]) == 1
+    report = json.loads(capsys.readouterr().out)
+    assert report["status"] == evidence.DEPENDENCY
+    cleared, blocked = report["fleet"]["keys"]
+    assert cleared == dict(
+        key="old", status=evidence.CLEAR, dependencies=[], unresolved=[]
+    )
+    assert blocked["status"] == evidence.DEPENDENCY
+    assert blocked["dependencies"] == [
+        dict(scope_id="local", ref="cold-raft", format="raft_managed_primary"),
+        dict(scope_id="ebs", snapshot_id="snap-1"),
+        dict(scope_id="ebs", default="ebs"),
+        dict(
+            scope_id="vaults",
+            vault_arn=vault["vault_arn"],
+            recovery_point_arn="point-1",
+        ),
+    ]
+    for row in report["scopes"][:3]:
+        assert row["audit_status"] == evidence.CLEAR
+        assert row["status"] == evidence.DEPENDENCY
+    # Version 1 keeps the independent key namespaces of its original scopes.
+    plan["version"] = 1
+    del plan["fleet_retiring_keys"]
+    assert evidence.main([str(write())]) == 0
+    assert "fleet" not in json.loads(capsys.readouterr().out)
+
+
+def test_fleet_checks_every_managed_s3_layer_without_counting_a_copy_twice(retirement):
+    _, reports, write, now = fleet_plan(retirement, scope_id="ebs")
+    copy = reports["s3"]["copies"][0]
+    copy["managed_tables"][1]["field_wrapping_key_id"] = "previous"
+    report = evidence.reconcile(write(), lambda: now)
+    assert report["status"] == evidence.DEPENDENCY
+    blocked = report["fleet"]["keys"][1]
+    assert blocked["dependencies"] == [
+        dict(scope_id="s3", object_key="vault/backup", version_id="pinned")
+    ]
+    copy["wrapping_key_id"] = "previous"
+    assert evidence.reconcile(write(), lambda: now)["fleet"] == report["fleet"]
+
+
+def test_fleet_invalid_scope_blocks_every_key_and_retains_other_findings(retirement):
+    _, reports, write, now = fleet_plan(retirement)
+    reports["ebs"]["ebs_default_kms_key_arn"] = "previous"
+    reports["s3"]["copies"][0]["wrapping_key_id"] = None
+    report = evidence.reconcile(write(), lambda: now)
+    assert report["status"] == evidence.UNVERIFIED
+    assert report["fleet"]["unverified_scopes"] == ["s3"]
+    assert all(row["status"] == evidence.UNVERIFIED for row in report["fleet"]["keys"])
+    assert report["fleet"]["keys"][1]["dependencies"] == [
+        dict(scope_id="ebs", default="ebs")
+    ]
+
+
+@pytest.mark.parametrize(
+    "targets", [[], ["old"], ["old", "previous", "extra"], ["old", "old", "previous"]]
+)
+def test_fleet_requires_explicit_coverage_of_every_key(retirement, targets):
+    plan, _, write, now = fleet_plan(retirement)
+    plan["fleet_retiring_keys"] = targets
+    with pytest.raises(ValueError):
+        evidence.reconcile(write(), lambda: now)
+
+
+def test_fleet_cloud_kms_versions_distinguish_exact_missing_and_unknown(retirement):
+    family = "projects/123/locations/us/keyRings/r/cryptoKeys/k"
+    target = family + "/cryptoKeyVersions/7"
+    other = family + "/cryptoKeyVersions/8"
+    plan, reports, write, now = fleet_plan(retirement, extra=target)
+    plan["fleet_retiring_keys"].append(other)
+    scope = dict(project_number="123", bucket="test", prefix="cold/")
+    plan["scopes"].append(
+        dict(
+            id="gcs",
+            audit=evidence.GCS,
+            scope=scope,
+            inventory_sha256="bb" * 32,
+            report="gcs.json",
+            retiring_keys=[other],
+            retiring_archive_ciphers=[],
+        )
+    )
+    copy = dict(
+        name="cold/backup",
+        generation="1",
+        state="soft_deleted",
+        kms_key_name=target,
+        required_retiring_keys=[],
+        unresolved_retiring_keys=[],
+    )
+    reports["gcs"] = dict(
+        **scope,
+        audit=evidence.GCS,
+        status=evidence.CLEAR,
+        inventory_sha256="bb" * 32,
+        started_at=reports["local"]["started_at"],
+        completed_at=reports["local"]["completed_at"],
+        retiring_keys=[other],
+        incomplete_reasons=[],
+        copies=[copy],
+        bucket_default_kms_key_name=family,
+        bucket_default_required_retiring_keys=[],
+        bucket_default_unresolved_retiring_keys=[],
+    )
+    resource = dict(
+        scope_id="gcs", name="cold/backup", generation="1", state="soft_deleted"
+    )
+    for key_name, status in (
+        (target, evidence.DEPENDENCY),
+        (target.replace("projects/123/", "projects/my-project/"), evidence.UNVERIFIED),
+        (family + "/cryptoKeyVersions/9", evidence.CLEAR),
+    ):
+        copy["kms_key_name"] = key_name
+        report = evidence.reconcile(write(), lambda: now)
+        assert report["status"] == status
+        row = next(row for row in report["fleet"]["keys"] if row["key"] == target)
+        assert row["status"] == status
+        assert row["dependencies"] == (
+            [resource] if status == evidence.DEPENDENCY else []
+        )
+        assert row["unresolved"] == (
+            [resource] if status == evidence.UNVERIFIED else []
+        )
+
+
+def test_fleet_cannot_publish_after_report_changes(retirement, monkeypatch, capsys):
+    _, _, write, _ = fleet_plan(retirement)
+    path = write()
+    summarize = evidence.fleet_status
+
+    def mutate(*args):
+        result = summarize(*args)
+        with (path.parent / "s3.json").open("a") as stream:
+            stream.write(" ")
+        return result
+
+    monkeypatch.setattr(evidence, "fleet_status", mutate)
+    assert evidence.main([str(path)]) == 2
+    report = json.loads(capsys.readouterr().out)
+    assert report["status"] == evidence.UNVERIFIED
+    assert "changed during fleet reconciliation" in report["reason"]
+    assert "fleet" not in report

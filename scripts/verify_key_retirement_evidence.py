@@ -14,7 +14,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Reconcile trusted retirement audit reports against an independent scope plan."""
+"""Reconcile trusted retirement audit reports against an independent scope plan.
+
+Version 1 checks each scope's selected keys. Version 2 adds fleet_retiring_keys,
+the exact union of those selections, and checks every listed key against every
+scope. Use version 2 when key identifiers are stable and unique across the fleet.
+"""
 
 import argparse
 import hashlib
@@ -87,15 +92,20 @@ def string_set(values):
 
 def read_plan(raw, base):
     plan = json.loads(raw, object_pairs_hook=unique_fields)
+    fields = {"version", "not_before", "valid_until", "scopes"}
+    if isinstance(plan, dict) and plan.get("version") == 2:
+        fields.add("fleet_retiring_keys")
     if (
         not isinstance(plan, dict)
-        or plan.keys() != {"version", "not_before", "valid_until", "scopes"}
+        or plan.keys() != fields
         or type(plan["version"]) is not int
-        or plan["version"] != 1
+        or plan["version"] not in (1, 2)
         or not isinstance(plan["scopes"], list)
         or not plan["scopes"]
     ):
-        raise ValueError("expected a version 1 retirement plan with required scopes")
+        raise ValueError(
+            "expected a version 1 or 2 retirement plan with required scopes"
+        )
     start, end = timestamp(plan["not_before"]), timestamp(plan["valid_until"])
     if start >= end:
         raise ValueError("invalid retirement evidence window")
@@ -170,7 +180,13 @@ def read_plan(raw, base):
         paths.add(path)
         scopes.add(unique_scope)
         entry["report"] = path
-    return plan["scopes"], start, end
+    fleet = set()
+    if plan["version"] == 2:
+        fleet = string_set(plan["fleet_retiring_keys"])
+        selected = {key for entry in plan["scopes"] for key in entry["retiring_keys"]}
+        if not fleet or fleet != selected:
+            raise ValueError("fleet keys must exactly cover selected retirement keys")
+    return plan["scopes"], start, end, fleet
 
 
 RAFT_WRAPPER_ROLES = {
@@ -298,7 +314,73 @@ def local_dependencies(copy, check_ciphers):
     return set(references), suites, complete
 
 
-def local_status(report, scope, keys, ciphers):
+class FleetEvidence:
+    """Collect matches while independently validating one report's components."""
+
+    def __init__(self, targets):
+        self.targets = targets
+        self.gcs_targets = {key for key in targets if GCS_KMS_KEY.fullmatch(key)}
+        self.matches = []
+        self.unresolved = []
+
+    def record(self, references, **resource):
+        if any(
+            key is not None and (not isinstance(key, str) or not key.strip())
+            for key in references
+        ):
+            raise ValueError("invalid fleet key evidence")
+        for key in sorted(self.targets.intersection(references)):
+            self.matches.append((key, resource))
+
+    def gcs(self, reference, *, bucket_default=False, **resource):
+        matches, unresolved = gcs_key_dependencies(
+            reference, self.gcs_targets, bucket_default=bucket_default
+        )
+        self.matches.extend((key, resource) for key in matches)
+        self.unresolved.extend((key, resource) for key in unresolved)
+
+
+def fleet_status(targets, reports, results):
+    by_key = {
+        key: {"key": key, "dependencies": [], "unresolved": []}
+        for key in sorted(targets)
+    }
+    missing = []
+    for identity, result in results.items():
+        if result["status"] == UNVERIFIED:
+            missing.append(identity)
+            continue
+        scan = reports[identity][2]
+        for kind, findings in (
+            ("dependencies", scan.matches),
+            ("unresolved", scan.unresolved),
+        ):
+            for key, resource in findings:
+                by_key[key][kind].append({"scope_id": identity, **resource})
+        # Keep the original target-specific verdict when the wider check
+        # changes it. An unresolved Cloud KMS alias cannot clear a key.
+        if scan.unresolved or (scan.matches and result["status"] == CLEAR):
+            result["audit_status"] = result["status"]
+            result["status"] = UNVERIFIED if scan.unresolved else DEPENDENCY
+    for row in by_key.values():
+        row["status"] = (
+            UNVERIFIED
+            if missing or row["unresolved"]
+            else DEPENDENCY
+            if row["dependencies"]
+            else CLEAR
+        )
+    return {
+        "unverified_scopes": [
+            identity
+            for identity, result in results.items()
+            if result["status"] == UNVERIFIED
+        ],
+        "keys": list(by_key.values()),
+    }
+
+
+def local_status(report, scope, keys, ciphers, fleet):
     for field, expected in (
         ("repository_coverage", scope["repository_roots"]),
         ("directory_envelope_coverage", scope["directory_envelope_roots"]),
@@ -330,6 +412,8 @@ def local_status(report, scope, keys, ciphers):
                 raise ValueError("invalid destruction evidence")
             continue
         references, suites, complete = local_dependencies(copy, bool(ciphers))
+        if fleet:
+            fleet.record(references, ref=copy["ref"], format=copy["format"])
         matched = ciphers & suites
         if ("matched_archive_ciphers" in copy) != bool(ciphers) or string_set(
             copy.get("matched_archive_ciphers", [])
@@ -356,8 +440,10 @@ def evidence_rows(rows):
     return rows
 
 
-def cloud_status(mode, report, keys, ciphers):
-    def selected(row, references):
+def cloud_status(mode, report, keys, ciphers, fleet):
+    def selected(row, references, **resource):
+        if fleet:
+            fleet.record(references, **resource)
         expected = keys.intersection(
             reference for reference in references if reference is not None
         )
@@ -374,9 +460,12 @@ def cloud_status(mode, report, keys, ciphers):
                 selected(
                     row,
                     [row["kms_key_arn"], *string_set(row["associated_kms_key_arns"])],
+                    **{id_field: row[id_field]},
                 )
                 for row in rows
             )
+        if fleet:
+            fleet.record([report["ebs_default_kms_key_arn"]], default="ebs")
         matches.append(report["ebs_default_kms_key_arn"] in keys)
     elif mode == VAULTS:
         vaults = evidence_rows(report["vaults"])
@@ -392,8 +481,18 @@ def cloud_status(mode, report, keys, ciphers):
                 or vault["kms_key_arn"] is not None
             ):
                 raise ValueError("invalid restore-access vault evidence")
-            matches.append(selected(vault, [vault["kms_key_arn"]]))
-            matches.extend(selected(point, [point["kms_key_arn"]]) for point in points)
+            matches.append(
+                selected(vault, [vault["kms_key_arn"]], vault_arn=vault["vault_arn"])
+            )
+            matches.extend(
+                selected(
+                    point,
+                    [point["kms_key_arn"]],
+                    vault_arn=vault["vault_arn"],
+                    recovery_point_arn=point["recovery_point_arn"],
+                )
+                for point in points
+            )
     elif mode == GCS:
         if report["incomplete_reasons"] != []:
             raise ValueError("GCS generation coverage is incomplete")
@@ -414,7 +513,20 @@ def cloud_status(mode, report, keys, ciphers):
         ):
             raise ValueError("GCS bucket default key evidence is inconsistent")
         matches.append(bool(matched))
+        if fleet:
+            fleet.gcs(
+                report["bucket_default_kms_key_name"],
+                bucket_default=True,
+                default="bucket",
+            )
         for copy in copies:
+            if fleet:
+                fleet.gcs(
+                    copy["kms_key_name"],
+                    name=copy["name"],
+                    generation=copy["generation"],
+                    state=copy["state"],
+                )
             matched, unresolved = gcs_key_dependencies(copy["kms_key_name"], keys)
             if (
                 unresolved
@@ -428,9 +540,20 @@ def cloud_status(mode, report, keys, ciphers):
         identities = {(copy["object_key"], copy["version_id"]) for copy in copies}
         if len(identities) != len(copies):
             raise ValueError("duplicate S3 version evidence")
+        if fleet:
+            string_set([report["bucket_key_arn"]])
+            fleet.record([report["bucket_key_arn"]], default="bucket")
         matches.append(report["bucket_key_arn"] in keys)
         for copy in copies:
             references = [copy["kms_key_arn"], copy["wrapping_key_id"]]
+            if fleet and (
+                None in references
+                or not isinstance(copy["object_key"], str)
+                or not copy["object_key"].startswith(report["prefix"])
+                or not isinstance(copy["version_id"], str)
+                or not copy["version_id"].strip()
+            ):
+                raise ValueError("incomplete or out-of-scope S3 key evidence")
             suites = [copy["cipher"]]
             archive_format = copy.get("format", "afe")
             if archive_format == "managed_afe":
@@ -461,11 +584,21 @@ def cloud_status(mode, report, keys, ciphers):
                 "uses_retiring_archive_cipher"
             ] is not used:
                 raise ValueError("S3 retirement cipher evidence is inconsistent")
-            matches.extend((selected(copy, references), used))
+            matches.extend(
+                (
+                    selected(
+                        copy,
+                        references,
+                        object_key=copy["object_key"],
+                        version_id=copy["version_id"],
+                    ),
+                    used,
+                )
+            )
     return DEPENDENCY if any(matches) else CLEAR
 
 
-def match_report(entry, report, start, end, now):
+def match_report(entry, report, start, end, now, fleet):
     if not isinstance(report, dict) or report.get("status") == UNVERIFIED:
         raise ValueError("audit did not verify its scope")
     mode, scope = entry["audit"], entry["scope"]
@@ -494,11 +627,11 @@ def match_report(entry, report, start, end, now):
     ):
         raise ValueError("retirement targets differ from plan")
     if mode == LOCAL:
-        status = local_status(report, scope, keys, ciphers)
+        status = local_status(report, scope, keys, ciphers, fleet)
     else:
         if any(report.get(field) != value for field, value in scope.items()):
             raise ValueError("cloud scope or audit identity differs from plan")
-        status = cloud_status(mode, report, keys, ciphers)
+        status = cloud_status(mode, report, keys, ciphers, fleet)
     if report["status"] != status:
         raise ValueError("audit status differs from its evidence")
     return status
@@ -507,7 +640,7 @@ def match_report(entry, report, start, end, now):
 def reconcile(plan_path, clock):
     plan_source = recovery_generation(plan_path.absolute())
     raw = plan_source[0].read_bytes()
-    entries, start, end = read_plan(raw, plan_path.parent)
+    entries, start, end, targets = read_plan(raw, plan_path.parent)
     now = clock()
     if not start <= now <= end:
         raise ValueError("retirement plan is outside its evidence window")
@@ -521,8 +654,9 @@ def reconcile(plan_path, clock):
             evidence = source[0].read_bytes()
             result["report_sha256"] = hashlib.sha256(evidence).hexdigest()
             report = json.loads(evidence, object_pairs_hook=unique_fields)
-            result["status"] = match_report(entry, report, start, end, clock())
-            reports[identity] = (entry, report)
+            fleet = FleetEvidence(targets) if targets else None
+            result["status"] = match_report(entry, report, start, end, clock(), fleet)
+            reports[identity] = (entry, report, fleet)
             observed[identity] = source
         except (OSError, ValueError, TypeError, KeyError) as error:
             result["reason"] = str(error)
@@ -539,12 +673,12 @@ def reconcile(plan_path, clock):
     # their owning vault that checks every key selected in the view's scope.
     owned_vaults = {
         vault["vault_arn"]: set(entry["retiring_keys"])
-        for entry, report in reports.values()
+        for entry, report, _ in reports.values()
         if entry["audit"] == VAULTS
         for vault in report["vaults"]
         if vault["source_vault_arn"] is None
     }
-    for identity, (entry, report) in reports.items():
+    for identity, (entry, report, _) in reports.items():
         if entry["audit"] != VAULTS:
             continue
         keys = set(entry["retiring_keys"])
@@ -560,6 +694,9 @@ def reconcile(plan_path, clock):
                 reason="missing source vault evidence",
                 source_vaults=sorted(missing),
             )
+    fleet_result = fleet_status(targets, reports, results) if targets else None
+    if targets and not current_generations([observed[key] for key in reports]):
+        raise ValueError("retirement evidence changed during fleet reconciliation")
     if not current_generations([plan_source]) or clock() > end:
         raise ValueError("retirement plan changed or its evidence window expired")
     statuses = {result["status"] for result in results.values()}
@@ -574,6 +711,7 @@ def reconcile(plan_path, clock):
         "status": status,
         "plan_sha256": hashlib.sha256(raw).hexdigest(),
         "scopes": list(results.values()),
+        **({"fleet": fleet_result} if fleet_result else {}),
     }
 
 

@@ -450,7 +450,7 @@ other copies before retiring a key.
 
 ### Reconciling retirement evidence across storage scopes
 
-Prepare a trusted JSON plan with `version: 1`, a UTC `not_before` and
+For fleet key retirement, prepare a trusted JSON plan with `version: 2`, a UTC `not_before` and
 `valid_until`, and an explicit `scopes` array. Include every relevant EC2
 account and Region, owned backup vault inventory, S3 and GCS prefixes, and
 local retention inventory. Keep the planned inventory digests independent of
@@ -463,6 +463,21 @@ Each scope has an `id`, `audit`, `scope`, `inventory_sha256`, `report`,
 relative to the plan. Use an empty list for a target category that does
 not apply to that scope. Record the key identifiers used by that storage
 scope, including exact KMS ARNs and historical Antfly key IDs as applicable.
+
+Set the top-level `fleet_retiring_keys` array to the exact union of all
+scopes’ `retiring_keys`. Include at least one key. Use stable, unique IDs
+across the fleet and the same ID wherever a key is reused. The verifier
+checks every listed key against every verified inventory. For example,
+a local replica that still references a key selected only in an S3 scope
+blocks retirement even if both individual audits were clear. Version 1
+plans check only each scope’s own targets and remain available for
+cipher-only reviews.
+
+Inspect `fleet.keys` for dependencies and unresolved references by key
+and `fleet.unverified_scopes` for gaps. A scope’s `audit_status` preserves
+its original verdict when fleet reconciliation changes it. Require an
+overall clear result before proceeding. The verifier cannot discover
+omitted scopes or identify the same key under unrelated IDs.
 
 | Audit | Required scope fields |
 | --- | --- |
