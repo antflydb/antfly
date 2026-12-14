@@ -2391,8 +2391,8 @@ pub const MultiRaft = struct {
         self.snapshot_candidates.clearRetainingCapacity();
     }
 
-    fn snapshotCompactionAllowed(self: *const MultiRaft, conf_state: core.types.ConfState) bool {
-        return !self.cfg.applied_log_compaction_single_node_only or
+    fn snapshotCompactionAllowed(self: *const MultiRaft, grp: *const group_mod.Group, conf_state: core.types.ConfState) bool {
+        return !self.cfg.applied_log_compaction_single_node_only or grp.snapshotTransferAdmitted() or
             (conf_state.voters.len == 1 and conf_state.voters_outgoing.len == 0 and
                 conf_state.learners.len == 0 and conf_state.learners_next.len == 0 and !conf_state.auto_leave);
     }
@@ -2447,7 +2447,7 @@ pub const MultiRaft = struct {
                 self.metrics.snapshot_compaction_stale_drops += 1;
                 continue;
             }
-            if (!self.snapshotCompactionAllowed(current_conf_state)) {
+            if (!self.snapshotCompactionAllowed(grp, current_conf_state)) {
                 self.removeSnapshotCandidate(group_id);
                 continue;
             }
@@ -2573,7 +2573,7 @@ pub const MultiRaft = struct {
                 // before it is safe to make the older log prefix unavailable.
                 const current_conf_state = grp.status().conf_state;
                 if (!completed.metadata.conf_state.eql(current_conf_state) or
-                    !self.snapshotCompactionAllowed(current_conf_state))
+                    !self.snapshotCompactionAllowed(grp, current_conf_state))
                 {
                     self.metrics.snapshot_compaction_stale_drops += 1;
                     self.clearSnapshotPublish(result);

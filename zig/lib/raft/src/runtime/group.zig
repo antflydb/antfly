@@ -130,7 +130,27 @@ pub const Group = struct {
     alloc: std.mem.Allocator,
     cfg: GroupConfig,
     raw_node: core.RawNode,
+    // An embedding with a transport capability handshake can admit one
+    // leader and one exact configuration beyond the single-node default.
+    snapshot_grant: ?struct { term: u64, conf: core.types.ConfState } = null,
+
     tracked_proposal_receipts: std.AutoHashMapUnmanaged(ProposalReceiptKey, ProposalReceiptProof) = .empty,
+
+    pub fn snapshotTransferAdmitted(self: *const Group) bool {
+        const grant = self.snapshot_grant orelse return false;
+        const current = self.status();
+        return current.soft.role == .leader and current.soft.leader_id == current.id and
+            current.hard.current_term == grant.term and grant.conf.eql(current.conf_state);
+    }
+
+    pub fn admitSnapshotTransfer(self: *Group, term: u64, conf: core.types.ConfState) !void {
+        const current = self.status();
+        if (current.soft.role != .leader or current.soft.leader_id != current.id or
+            current.hard.current_term != term or !conf.eql(current.conf_state)) return error.NotLeader;
+        const owned = try conf.clone(self.alloc);
+        if (self.snapshot_grant) |*previous| previous.conf.deinit(self.alloc);
+        self.snapshot_grant = .{ .term = term, .conf = owned };
+    }
 
     pub fn validateConfig(cfg: GroupConfig) !void {
         if (cfg.group_id == 0) return error.InvalidGroupId;
@@ -159,6 +179,7 @@ pub const Group = struct {
     }
 
     pub fn deinit(self: *Group) void {
+        if (self.snapshot_grant) |*grant| grant.conf.deinit(self.alloc);
         self.tracked_proposal_receipts.deinit(self.alloc);
         self.raw_node.deinit();
         if (self.cfg.raft_config.peers.len > 0) self.alloc.free(self.cfg.raft_config.peers);
@@ -404,6 +425,20 @@ test "group wraps a real raw node" {
 
     try group.campaign();
     try std.testing.expect(group.hasReady());
+    const status = group.status();
+    const term = status.hard.current_term;
+    try std.testing.expect(!group.snapshotTransferAdmitted());
+    try std.testing.expectError(error.NotLeader, group.admitSnapshotTransfer(term + 1, status.conf_state));
+    var changed = status.conf_state;
+    changed.auto_leave = !changed.auto_leave;
+    try std.testing.expectError(error.NotLeader, group.admitSnapshotTransfer(term, changed));
+    try group.admitSnapshotTransfer(term, status.conf_state);
+    try std.testing.expect(group.snapshotTransferAdmitted());
+    group.snapshot_grant.?.term -= 1;
+    try std.testing.expect(!group.snapshotTransferAdmitted());
+    try group.admitSnapshotTransfer(term, status.conf_state);
+    group.snapshot_grant.?.conf.auto_leave = changed.auto_leave;
+    try std.testing.expect(!group.snapshotTransferAdmitted());
     const ready = group.ready();
     try std.testing.expect(!ready.isEmpty());
 }
