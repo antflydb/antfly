@@ -117,9 +117,55 @@ test "QuePaxa HTTP catalog applies bound relation mutations and rejects a stale 
     try std.testing.expect(changed.stamp.?.index > described.stamp.?.index);
     try std.testing.expectError(error.CatalogGenerationChanged, call(source.ptr, tmp, context, change));
 
+    var prefer_gc = false;
+    for (0..32) |_| {
+        const result = first.reconcileRelations(&prefer_gc, antfly.platform_time.monotonicNs()) catch |err| switch (err) {
+            error.CatalogPublicationProofPending, error.ResourceTemporarilyUnavailable => continue,
+            else => return err,
+        };
+        if (result == .idle) break;
+    } else return error.TestRelationCatalogDidNotSettle;
+    const owners = try first_store.resolveSystemCatalogIdentities(tmp, group, .{ .relations = &.{.{ .name = table.name }} });
+    const bound = owners.relations[0] orelse return error.TestMissingRelation;
+    const prepare: Call = .{ .constraint_name_prepare = .{
+        .guard = .{
+            .target = .{ .name = table.name },
+            .logical_table = bound.logical_table,
+            .owner = bound.owner,
+            .incarnation = owners.relation_epoch.?.incarnation,
+        },
+        .fragment_json = "{\"checks\":[{\"name\":\"anonymous\",\"expression\":{\"op\":\"literal\",\"value\":true}}]}",
+        .generated_name = "anonymous",
+    } };
+    try std.testing.expectError(error.Forbidden, call(source.ptr, tmp, .{}, prepare));
+    const names_bytes = try call(source.ptr, tmp, context, prepare);
+    const Names = struct {
+        admission: struct { namespace_id: u64, names: []const struct { name: []const u8, kind: []const u8 } },
+    };
+    const names = try std.json.parseFromSliceLeaky(Names, tmp, names_bytes, .{ .ignore_unknown_fields = true });
+    try std.testing.expectEqual(@as(usize, 1), names.admission.names.len);
+    try std.testing.expectEqualStrings("check", names.admission.names[0].kind);
+    const occupied = try std.fmt.allocPrint(tmp, "{{\"checks\":[{{\"name\":\"{s}\",\"expression\":{{\"op\":\"literal\",\"value\":true}}}}]}}", .{names.admission.names[0].name});
+    var named_guard = prepare.constraint_name_prepare.guard;
+    named_guard.constraint_name_admission = .{
+        .namespace_id = names.admission.namespace_id,
+        .names = &.{.{ .name = names.admission.names[0].name, .kind = .check }},
+    };
+    const check: Call = .{ .constraint_name_check = .{ .guard = named_guard, .schema_json = occupied } };
+    try std.testing.expectEqualStrings("true", try call(source.ptr, tmp, context, check));
+    const final_cut = try first.readCut();
+
     cluster.stop(0);
-    const recovered = try second.readCut();
-    try std.testing.expectEqual(changed.stamp.?.index, recovered.index);
+    const recovered = recovered: {
+        for (0..32) |_| {
+            break :recovered second.readCut() catch |err| switch (err) {
+                error.CatalogPublicationProofPending, error.ResourceTemporarilyUnavailable => continue,
+                else => return err,
+            };
+        }
+        return error.TestRelationCatalogDidNotSettle;
+    };
+    try std.testing.expectEqualDeep(final_cut, recovered);
     const stored = (try second_store.getTable(tmp, group, table.table_id)).?;
     try std.testing.expectEqualStrings(describe.relation_description_mutate.description, stored.description);
     try std.testing.expect(std.mem.indexOf(u8, stored.schema_json, "\"document_schemas\"") != null);

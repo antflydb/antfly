@@ -1107,6 +1107,7 @@ fn AdapterFor(comptime Group: type) type {
                     if (!supportsOrdinaryCatalogMutation(mutation.mutation)) return error.UnsupportedOperation;
                     return retryUnapplied(&session, request, mutateOrdinaryCatalog, .{ a, request, mutation });
                 },
+                .constraint_name_prepare, .constraint_name_check => return operations.readConstraintNames(&session, a, request, input),
                 .relation_schema_mutate, .relation_description_mutate, .relation_replace => return retryUnapplied(&session, request, operations.callRelationMutation, .{ a, request, input }),
                 .sql_catalog_prepare => |prepare| {
                     if (!supportsPreparedCatalogMutation(prepare.request.mutation, if (prepare.view) |view| view.mutation else null, if (prepare.relation) |relation| relation.action() else null)) return error.UnsupportedOperation;

@@ -3177,6 +3177,21 @@ pub fn callSqlTypeCatalog(svc: anytype, alloc: std.mem.Allocator, context: opera
     };
 }
 
+pub fn readConstraintNames(svc: anytype, alloc: std.mem.Allocator, context: operation.RequestContext, input: @import("server_call.zig").Call) ![]u8 {
+    if (!context.setting_admin) return error.Forbidden;
+    _ = try svc.ensureTableTopologyProtocolReadyWithContext(context, protocol.constraint_occupancy_version);
+    try svc.ensureLinearizableReadWithContext(context);
+    const store = svc.projectedStore() orelse return error.MissingMetadataStore;
+    return switch (input) {
+        .constraint_name_prepare => |request| store.prepareConstraintNamesJsonWithContext(alloc, svc.metadata_group_id, .{ .addition = request }, context),
+        .constraint_name_check => |request| blk: {
+            try store.checkConstraintNamesWithContext(alloc, svc.metadata_group_id, request, context);
+            break :blk alloc.dupe(u8, "true");
+        },
+        else => unreachable,
+    };
+}
+
 pub fn callRelationMutation(svc: anytype, alloc: std.mem.Allocator, context: operation.RequestContext, input: @import("server_call.zig").Call) ![]u8 {
     return switch (input) {
         .relation_schema_mutate => |request| blk: {
@@ -3375,21 +3390,7 @@ pub fn call(svc: anytype, alloc: std.mem.Allocator, context: operation.RequestCo
         .query_population_job => |request| callQueryPopulationJob(svc, alloc, context, request, svc.query_population_jobs),
         .query_population_prepare => |request| prepareQueryPopulation(svc, alloc, context, request),
         .fk_initial_create_prepare => |request| prepareFkInitialCreate(svc, alloc, context, request),
-        .constraint_name_prepare => |request| blk: {
-            if (!context.setting_admin) return error.Forbidden;
-            _ = try svc.ensureTableTopologyProtocolReadyWithContext(context, protocol.constraint_occupancy_version);
-            try svc.ensureLinearizableReadWithContext(context);
-            const store = svc.projectedStore() orelse return error.MissingMetadataStore;
-            break :blk store.prepareConstraintNamesJsonWithContext(alloc, svc.metadata_group_id, .{ .addition = request }, context);
-        },
-        .constraint_name_check => |request| blk: {
-            if (!context.setting_admin) return error.Forbidden;
-            _ = try svc.ensureTableTopologyProtocolReadyWithContext(context, protocol.constraint_occupancy_version);
-            try svc.ensureLinearizableReadWithContext(context);
-            const store = svc.projectedStore() orelse return error.MissingMetadataStore;
-            try store.checkConstraintNamesWithContext(alloc, svc.metadata_group_id, request, context);
-            break :blk std.json.Stringify.valueAlloc(alloc, true, .{});
-        },
+        .constraint_name_prepare, .constraint_name_check => readConstraintNames(svc, alloc, context, input),
         .fk_initial_create_begin => |plan| mutateFkInitialCreate(svc, alloc, context, .{ .catalog_coverage = plan.catalog_coverage, .plan_id = plan.id, .child_table_id = plan.child.table_id, .expected_revision = 0, .action = .begin, .plan = plan }, false),
         .fk_initial_create_mutate => |command| mutateFkInitialCreate(svc, alloc, context, command, false),
         // A shared internal catalog read capability cannot attest to the
