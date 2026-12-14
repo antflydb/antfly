@@ -6257,6 +6257,35 @@ and quantization. Because the assignments are unchanged for the
 same input matrix, this optimization cannot correct routing changes
 introduced by reconstructing the input matrix.
 
+### Reusing byte-identical four-bit residuals
+
+Run `zig build lib-vector-kernel-test --release=fast -- 'four-bit duplicate'`
+in `zig/`. The local ReleaseFast fixture times only the extended-code
+loop. It alternates control and reuse order on 12 passes over 512
+normalized 768-dimensional rows. Below are total milliseconds per
+variant across three independent invocations on each branch.
+
+| Input | Reused rows per pass | Control ms | Reuse ms |
+| --- | ---: | ---: | ---: |
+| 512 distinct | 0 | 30.70–32.01 | 30.77–31.86 |
+| 73 distinct, interleaved | 343 | 30.77–31.78 | 10.55–10.95 |
+| One residual | 511 | 30.88–31.78 | 0.52–0.56 |
+| 512 distinct with the same fingerprint | 0 | 30.73–31.92 | 30.83–31.78 |
+| Two alternating with the same fingerprint | 510 | 30.87–31.52 | 0.59–0.63 |
+
+Within one encoder invocation, a 1 KiB table retains two positions per
+bucket for batches of at least 16 rows and dimensions of at least 128.
+The first four coordinates choose a bucket. Copy extended words and
+both factors only after comparing the entire normalized residual byte
+for byte. The other columns, including residual length, remain per row.
+Debug also compares the serialized append against single-row calls
+with reuse bypassed, including padding at 131 dimensions.
+
+This removes duplicate encoding work where the vectors are already
+available. It saves no exact-vector reads and cannot restore information
+lost during approximate split routing. The earlier matched trials used
+the previous encoder.
+
 ### Separating split routing from child publication
 
 Repeat the seven-copy stress test using the standalone Debug binary.
