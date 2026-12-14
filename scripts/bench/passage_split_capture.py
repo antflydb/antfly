@@ -13,7 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Recover the private eight-load matrix plan from a stopped table and capture.
+"""Recover a private matrix plan from a stopped table and capture.
 
 Keep both the digests and the output private. The latter contains raw keys.
 This reader accepts only the v6 manifest, v4 blocks and v1 WAL used in the trial.
@@ -30,7 +30,12 @@ import zlib
 from pathlib import Path
 
 
-def capture(lines, index):
+def capture(lines, index, expected_loads=8, expected_members=1334):
+    if (
+        not 1 <= expected_loads <= min(4096, expected_members)
+        or expected_members > 65536
+    ):
+        raise ValueError("invalid expected matrix size")
     pattern = re.compile(
         r"antfly_bench_split_member index="
         + re.escape(index)
@@ -50,13 +55,15 @@ def capture(lines, index):
             n != load
             or width != count
             or i != width - remaining
-            or not 1 <= count <= 1334
+            or count < 1
+            or len(plan) + remaining > expected_members
+            or n > expected_loads
         ):
             raise ValueError("out-of-order or incomplete matrix load")
         plan.append((load, match[4]))
         remaining -= 1
-    if remaining or load != 8 or len(plan) != 1334:
-        raise ValueError("expected eight complete loads and 1334 vectors")
+    if remaining or load != expected_loads or len(plan) != expected_members:
+        raise ValueError("matrix trace disagrees with expected loads or members")
     return plan
 
 
@@ -171,7 +178,7 @@ def muts(base, root, encoding, select):
             assert batch is None
 
 
-def resolve(table, plan):
+def resolve(table, plan, *, report_pages=False):
     requested = {digest for _, digest in plan}
     refs = {}
     for key, order, value, _, _ in muts(
@@ -189,7 +196,7 @@ def resolve(table, plan):
         raise ValueError("missing or deleted vector reference")
     wanted = {row[2] for row in refs.values()}
     payload = {}
-    for key, order, data, _, _ in muts(
+    for key, order, data, path, offset in muts(
         table, Path("source-vectors"), 0, wanted.__contains__
     ):
         if key not in payload or order > payload[key][0]:
@@ -198,9 +205,30 @@ def resolve(table, plan):
                 None
                 if data is None or len(data) != 768 * 4
                 else hashlib.sha256(data).hexdigest(),
+                path,
+                offset,
             )
     if payload.keys() != wanted or any(row[1] is None for row in payload.values()):
         raise ValueError("missing or invalid source payload")
+    if report_pages:
+        distinct = set()
+        per_load = set()
+        touches = 0
+        wal = 0
+        for load, digest in plan:
+            _, _, path, offset = payload[refs[digest][2]]
+            if path.endswith(".afvw"):
+                wal += 1
+                continue
+            for page in range(offset // 4096, (offset + 3071) // 4096 + 1):
+                touches += 1
+                distinct.add((path, page))
+                per_load.add((load, path, page))
+        print(
+            "payload footprint (4 KiB file pages)",
+            f"touches={touches} within_load_distinct={len(per_load)}",
+            f"distinct={len(distinct)} wal_vectors_excluded={wal}",
+        )
     return [
         dict(load=n, key=refs[h][1].hex(), sha256=payload[refs[h][2]][1])
         for n, h in plan
@@ -213,10 +241,12 @@ def main():
     parser.add_argument("log", type=Path)
     parser.add_argument("output", type=Path)
     parser.add_argument("--index", default="vec")
+    parser.add_argument("--loads", type=int, default=8)
+    parser.add_argument("--members", type=int, default=1334)
     args = parser.parse_args()
     with args.log.open(errors="replace") as f:
-        plan = capture(f, args.index)
-    rows = resolve(args.table, plan)
+        plan = capture(f, args.index, args.loads, args.members)
+    rows = resolve(args.table, plan, report_pages=True)
     with os.fdopen(
         os.open(args.output, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w"
     ) as f:
