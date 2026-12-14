@@ -1988,14 +1988,38 @@ pub fn requireArtifactTraversal(req: db_mod.types.SearchRequest) !void {
         const query = named.query;
         if (query.metrics.len != 0 or graphMetricPostProcessingNeedsFullCandidateSet(query))
             return error.UnsupportedQueryRequest;
-        try requireArtifactSelector(query.start_nodes);
+        // Canonical MATCH enumerates snapshot-pinned source identities.
+        // Its parser-generated placeholder never reads the public hit list.
+        if (query.match_pattern == null) try requireArtifactSelector(query.start_nodes) else if (query.query_type != .pattern) return error.UnsupportedQueryRequest;
         switch (query.query_type) {
             .neighbors, .traverse => {},
             .shortest_path, .k_shortest_paths => try requireArtifactSelector(query.target_nodes orelse return error.UnsupportedQueryRequest),
-            .pattern => return error.UnsupportedQueryRequest,
+            .pattern => {
+                if (query.target_nodes) |target| try requireArtifactSelector(target);
+                if (query.match_pattern) |pattern| {
+                    switch (query.start_nodes) {
+                        .result_ref => |ref| if (!std.mem.eql(u8, ref.ref, "$query_results") or ref.limit != 0)
+                            return error.UnsupportedQueryRequest,
+                        else => try requireArtifactSelector(query.start_nodes),
+                    }
+                    if (query.include_documents or pattern.edges.len == 0) return error.UnsupportedQueryRequest;
+                    try requireArtifactPatternNodes(pattern.nodes);
+                    for (pattern.optional) |optional| try requireArtifactPatternNodes(optional.nodes);
+                } else {
+                    for (query.pattern) |step| if (step.node_filter.filter_query_json != null)
+                        return error.UnsupportedQueryRequest;
+                }
+            },
         }
         _ = try artifactIndexIncarnation(req, query.index_name);
     }
+}
+
+// Document predicates and cross-table aliases would require separate
+// authorization for the hydration or remote index they introduce.
+fn requireArtifactPatternNodes(nodes: []const graph_pattern_mod.MatchNode) !void {
+    for (nodes) |node| if (node.table != null or node.filter.filter_query_json != null)
+        return error.UnsupportedQueryRequest;
 }
 
 fn requireArtifactSelector(selector: graph_query_mod.NodeSelector) !void {
@@ -14817,6 +14841,51 @@ test "artifact graph expansion scopes every named traversal before fanout" {
     }
     try std.testing.expectEqual(2, paths.len);
     try std.testing.expect(probe.paged and probe.seen[0] and probe.seen[1]);
+
+    probe = .{};
+    queries[0].query = .{
+        .query_type = .pattern,
+        .index_name = "canonical",
+        .start_nodes = .{ .keys = &.{"a"} },
+        .pattern = &.{ .{ .alias = "start" }, .{ .alias = "end", .edge = .{ .direction = .both } } },
+    };
+    queries[1].query = .{
+        .query_type = .pattern,
+        .index_name = "canonical",
+        .start_nodes = .{ .result_ref = .{ .ref = "$query_results" } },
+        .match_pattern = .{
+            .anchor_alias = "origin",
+            .nodes = &.{ .{ .alias = "origin" }, .{ .alias = "target" } },
+            .edges = &.{.{ .from = "origin", .to = "target", .step = .{ .direction = .in } }},
+        },
+        .return_aliases = &.{"target"},
+    };
+    var hits = [_]db_mod.types.SearchHit{.{ .id = @constCast("b") }};
+    const anchors = db_mod.types.SearchResult{ .alloc = alloc, .hits = &hits, .total_hits = 1 };
+    const pattern = &queries[1].query.match_pattern.?;
+    pattern.optional = &.{.{
+        .nodes = &.{.{ .alias = "foreign", .table = "outside" }},
+        .edges = &.{.{ .from = "origin", .to = "foreign" }},
+    }};
+    try std.testing.expectError(error.UnsupportedQueryRequest, executeCrossRange(alloc, H.FakeCatalog.iface(), paged_worker, "docs", request, anchors, .read_index));
+    try std.testing.expect(!probe.seen[0] and !probe.seen[1]);
+    pattern.optional = &.{};
+    const nodes = pattern.nodes;
+    pattern.nodes = &.{ .{ .alias = "origin" }, .{ .alias = "target", .filter = .{ .filter_query_json = "{}" } } };
+    try std.testing.expectError(error.UnsupportedQueryRequest, requireArtifactTraversal(request));
+    pattern.nodes = nodes;
+    queries[1].query.start_nodes = .{ .result_ref = .{ .ref = "$graph_results.first" } };
+    try std.testing.expectError(error.UnsupportedQueryRequest, requireArtifactTraversal(request));
+    queries[1].query.start_nodes = .{ .result_ref = .{ .ref = "$query_results" } };
+    queries[1].query.include_documents = true;
+    try std.testing.expectError(error.UnsupportedQueryRequest, requireArtifactTraversal(request));
+    queries[1].query.include_documents = false;
+    const matches = try executeCrossRange(alloc, H.FakeCatalog.iface(), paged_worker, "docs", request, anchors, .read_index);
+    defer {
+        for (matches) |*result| result.deinit(alloc);
+        alloc.free(matches);
+    }
+    try std.testing.expect(probe.seen[0] and probe.seen[1]);
 }
 
 test "artifact graph expansion binds audience and incarnation through the worker wire" {

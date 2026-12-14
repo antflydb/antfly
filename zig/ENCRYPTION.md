@@ -2787,8 +2787,16 @@ k-shortest-path checks on one and three shards, in directories and on
 encrypted APFS. The tests denied reads through revocation and restart
 and recovered the paths after regrant.
 
-For protected graph indexes, patterns, graph metrics
-and combined graph queries with a separate retrieval lane remain
+Protected graph indexes support same-table edge patterns and MATCH with
+snapshot-pinned identities. MATCH excludes document hydration, document
+predicates and cross-table aliases, including optional aliases. Legacy
+patterns exclude document predicates. Stripped Debug CLI `4ac15fb3913c`
+verified incoming and outgoing MATCH bindings on one and three shards in
+directories and on encrypted APFS. Revoking source access denied both
+directions through restart. Regrant restored the bindings, and a source
+row policy excluding an input denied the query.
+
+Graph metrics and combined graph queries with a separate retrieval lane remain
 unsupported. Fused traversal retrievers use a separate execution path.
 [Graph and ranked access tests](e2e/antfly/test_context_sources_auth.py)
 
@@ -3699,8 +3707,19 @@ The local executor compares plaintext within the statement memory
 budget. It disables distributed joins, prevents dynamic probe
 filters from passing keys to native scans, and clears allocations on
 release. Residual predicates must use public columns. Protected joins
-exclude held cursors, expressions, ordering, grouping and distinct
-results. An encrypted column’s ciphertext is never an equality key.
+exclude held cursors, expressions, grouping and distinct results.
+Direct reads and joins support ordering by output position, output alias
+or a direct column. Qualify input columns in joins. Sorting on a protected
+column requires its decrypt grant even if the result omits it. An output
+alias takes precedence over a same-named input column. An encrypted
+column’s ciphertext is never an equality key.
+
+On encrypted APFS, stripped Debug CLI `4ac15fb3913c` sorted rows from
+two shards by a hidden protected column and returned binary values with
+`LIMIT` and `OFFSET`. A prepared join ordered by the second table’s
+hidden protected column failed before its decrypt grant and after
+revocation. A public output alias shadowing a protected column did not
+require decryption.
 
 On encrypted APFS, stripped Debug CLI `b67674db1643` matched two rows
 with different IDs using protected binary keys. The prepared query
@@ -3729,8 +3748,8 @@ revocation, and absence of the private markers on all three replicas.
 Stripped Debug CLI `6ef5479fa580` repeated the 15 MiB workload with
 protected equality keys after leader replacement, matching the one pair
 of IDs and denying access after revocation. Only one input was large.
-When both inputs are large, a protected join can use authenticated
-temporary files. The streaming and materialized executors both check the
+Protected joins and ordered protected reads can use authenticated
+temporary files, including the result spool for paged delivery. The streaming and materialized executors both check the
 bound scans, including protected keys omitted from the output. Each
 logical run gets a fresh ChaCha20-Poly1305 key from the operating
 system. Only ciphertext reaches the unlinked file. The executor keeps
@@ -4547,7 +4566,12 @@ snapshot. A recipient that has applied a hybrid cutover retains the exact
 decision across later snapshot installs. Even on a cold restore with no
 previous snapshot, an installation countersigned by ML-DSA-87 requires
 hybrid proofs for every retained cutover, selection and cancellation
-recovery receipt. This includes the previous selection. Historical decisions signed
+recovery receipt. This includes the previous selection. A replica retaining
+a countersigned cancellation also checks later reservations and any
+intervening selection for hybrid proofs when installing a snapshot.
+On a classical installation this comparison needs the older receipt.
+A cold restore cannot infer the previous cancellation after it is gone.
+Historical decisions signed
 before ML-DSA enrollment remain readable. The rotation fence records the
 prepared successor and the retiring owner's exact committed Raft state in
 the sealed selection file. The range fence stops local progress and peer
@@ -5327,6 +5351,15 @@ The same package qualified the first replacement from a plaintext donor that
 had already compacted and reclaimed its original WAL before transfer enrollment.
 For both table types, the cold quorum recovered the acknowledged increment
 exactly once and kept a voter that lost its admitted WAL from voting.
+
+The recovery drill accepts `--plaintext-predecessor-data-binary` with
+`--plaintext-predecessors` and `--data-binary`. It restarts one plaintext
+data voter at a time before encrypted replacement. On encrypted APFS,
+local builds `e80145ea31fc` and `59747ce4f1cf` passed both document and
+relational runs, including receipt replay, conflict rejection, index reads,
+cold recovery of 15 storage envelopes and a fresh write. QuePaxa data
+voters have not shipped in a release. These runs cover mixed local builds
+and leave released Raft store qualification separate.
 
 Before stopping any predecessor voter in a reserved manual replacement, send
 the authorized `prepare_protected_compaction` action. It probes every
