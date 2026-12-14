@@ -2130,6 +2130,13 @@ test "lite encrypted portable restore protects unpublished and adopted database 
         var target = try LiteDb.openOrCreateWithOptions(a, target_path, .{ .file_key_provider = ring.provider() });
         defer target.close();
         try tmp.dir.deleteFile(io, "keyring");
+        {
+            const Manager = @TypeOf(target.db.core.index_manager.*);
+            const previous = Manager.setTextBackfillAbortForTest(1);
+            defer _ = Manager.setTextBackfillAbortForTest(previous);
+            try std.testing.expectError(error.RestoreIndexLoadIncomplete, importPortableIntoLiteDb(a, &target.db, &target.backend, portable.items));
+            try std.testing.expect(try isImportTargetEmpty(a, &target.db));
+        }
         try @import("portable_restore.zig").importPreparedIntoLiteDb(a, &target.db, &target.backend, connection.embeddedRootIdentity(), portable.items, Populate.run);
         var doc = (try target.db.lookup(a, "document", .{})) orelse return error.NotFound;
         defer doc.deinit(a);
@@ -2143,6 +2150,13 @@ test "lite encrypted portable restore protects unpublished and adopted database 
     var doc = (try recovered.db.lookup(a, "document", .{})) orelse return error.NotFound;
     defer doc.deinit(a);
     try std.testing.expect(std.mem.indexOf(u8, doc.json, marker) != null);
+    var hits = try recovered.db.search(a, .{
+        .index_name = full_text_index_defaults.default_full_text_index_name,
+        .query = .{ .match = .{ .field = "title", .text = "restoration" } },
+        .limit = 1,
+    });
+    defer hits.deinit();
+    try std.testing.expectEqual(@as(u32, 1), hits.total_hits);
 }
 
 test "lite portable restore enforces staging budget and preserves target" {

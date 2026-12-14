@@ -422,7 +422,16 @@ Restoring it with an independent destination key verified all 32,768
 payloads and search terms and left the reserved scratch path untouched.
 The restore reported success after the full-text loader reported
 `CapacityUnavailable`. The first named query returned no hit for a
-verified source row. Large indexed portable restore remains unqualified.
+verified source row. The native catalog backfill now uses the cooperative
+repair page targets of 256 documents and 256 KiB of retained source data,
+with a single larger document allowed to make progress. The merge
+scheduler handles compaction. Lite restore rejects a failed index load
+before replay and checks for unresolved index repairs before publication.
+A stripped Debug regression injected a full-text failure after the first
+batch, verified that the encrypted destination remained empty, and
+retried the same archive successfully. A named search found the restored
+document after cold reopen. Large indexed portable restore remains
+unqualified.
 
 ```sh
 PYTHONPATH=py/packages/embedded/src ANTFLY_LIBRARY="$PWD/zig/zig-out/lib/libantfly.dylib" \
@@ -1172,6 +1181,10 @@ A 36-document drill discarded one committed response at the client and
 presented that deadline response to the retry loop. A second coordinator
 returned the committed result for the unchanged request. Both archive
 formats then restored and verified all 108 cold replica reads each.
+
+The next 3,072-document run on the same stripped ReleaseFast CLI
+completed all three shards in 505.68, 760.59 and 747.74 seconds with
+22, 33 and 36 identified batch retries. Snapshot capture succeeded.
 
 The series measures complete local recovery on one macOS host. Isolating
 cipher overhead requires controlling consensus, host load, and filesystem

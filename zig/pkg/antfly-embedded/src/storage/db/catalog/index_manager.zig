@@ -23865,6 +23865,22 @@ pub const IndexManager = struct {
         std.debug.assert(prior > 0);
     }
 
+    pub fn setTextBackfillAbortForTest(limit: ?usize) ?usize {
+        std.debug.assert(builtin.is_test);
+        const previous = test_abort_text_backfill_after_batches;
+        test_abort_text_backfill_after_batches = limit;
+        return previous;
+    }
+
+    fn textBackfillLimits(bounded: bool) struct { docs: usize, bytes: usize } {
+        const docs = if (builtin.is_test) test_text_backfill_batch_size orelse text_backfill_batch_size else text_backfill_batch_size;
+        const bytes = textProjectionSourceBuildTargetBytes();
+        return .{
+            .docs = if (bounded) @min(docs, 256) else docs,
+            .bytes = if (bounded) @min(bytes, 256 * 1024) else bytes,
+        };
+    }
+
     fn backfillTextIndex(self: *IndexManager, store: *docstore_mod.DocStore, entry: *TextIndex, resume_from: ?[]const u8) !void {
         if (builtin.is_test) test_text_backfill_invocations += 1;
         self.beginTextBackfill(entry, resume_from == null);
@@ -23914,7 +23930,8 @@ pub const IndexManager = struct {
                 // amplification while the target generation is unpublished.
                 try manager.finalizeTextBatchMutations(text_entry, .{
                     .compact_text = false,
-                    .compact_text_segment_threshold = text_backfill_compact_segment_threshold,
+                    .compact_text_segment_threshold = if (manager.text_main_backend == .native_catalog) null else text_backfill_compact_segment_threshold,
+                    .defer_text_compaction = manager.text_main_backend == .native_catalog,
                 }, stats);
                 try rebuild.updateWithIo(manager.checkpointIo(), last_doc_key);
                 for (docs_buf.items) |doc| {
@@ -23937,8 +23954,13 @@ pub const IndexManager = struct {
 
         var scan_lower_buf: ?[]u8 = if (resume_from) |buf| try self.alloc.dupe(u8, buf) else null;
         defer if (scan_lower_buf) |buf| self.alloc.free(buf);
-        const backfill_doc_limit = if (@import("builtin").is_test) test_text_backfill_batch_size orelse text_backfill_batch_size else text_backfill_batch_size;
-        const backfill_source_target_bytes = textProjectionSourceBuildTargetBytes();
+        // A Lite restore writes segments through the same native catalog sink
+        // as cooperative repair. Keep each page within its working budget and
+        // leave merges to the scheduler after the index has been installed.
+        const native = self.text_main_backend == .native_catalog;
+        const limits = textBackfillLimits(native);
+        const backfill_doc_limit = limits.docs;
+        const backfill_source_target_bytes = limits.bytes;
         const scan_budget_per_page = @max(backfill_doc_limit * 2, 256);
         var reached_end = false;
 
@@ -24069,7 +24091,7 @@ pub const IndexManager = struct {
             }
         }
 
-        if (flushed_batches > 0) try self.compactTextIndex(&entry.persistent, activeTextMergePolicy());
+        if (flushed_batches > 0 and !native) try self.compactTextIndex(&entry.persistent, activeTextMergePolicy());
         if (!saw_visible_doc or flushed_batches > 0) try rebuild_state.clearWithIo(self.checkpointIo());
         if (flushed_batches > 0) try entry.persistent.checkpointLsmWalAfterDurableBoundary();
     }
@@ -24182,11 +24204,9 @@ pub const IndexManager = struct {
             resume_from;
         var scan_lower_buf: ?[]u8 = if (effective_resume) |buf| try self.alloc.dupe(u8, buf) else null;
         defer if (scan_lower_buf) |buf| self.alloc.free(buf);
-        const configured_doc_limit = if (@import("builtin").is_test) test_text_backfill_batch_size orelse text_backfill_batch_size else text_backfill_batch_size;
-        // Bulk throughput settings are not scheduler quanta. Bound both rows
-        // and retained source bytes before checking the repair deadline.
-        const backfill_doc_limit = if (yield_check != null) @min(configured_doc_limit, 256) else configured_doc_limit;
-        const backfill_source_target_bytes = if (yield_check != null) @min(textProjectionSourceBuildTargetBytes(), 256 * 1024) else textProjectionSourceBuildTargetBytes();
+        const limits = textBackfillLimits(yield_check != null);
+        const backfill_doc_limit = limits.docs;
+        const backfill_source_target_bytes = limits.bytes;
         const scan_budget_per_page = @max(backfill_doc_limit * 2, 256);
         var reached_end = false;
 

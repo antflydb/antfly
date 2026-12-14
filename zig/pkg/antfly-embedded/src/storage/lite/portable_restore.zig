@@ -92,6 +92,10 @@ pub fn isImportTargetEmpty(allocator: Allocator, db: *db_mod.DB) !bool {
 
 pub fn finalizeRestoredLiteDb(allocator: Allocator, db: *db_mod.DB) !void {
     var profile = RestoreWorkProfile.init();
+    // A live owner can quarantine an index and keep serving other work.
+    // A private restore must never publish that partial catalog, even if a
+    // retry could open the partially written index without a backfill.
+    if (db.core.index_manager.hasLoadFailures()) return error.RestoreIndexLoadIncomplete;
     _ = try db.rebuildDenseIndexesForTargetCoverage(allocator);
     profile.mark(db, "rebuildDenseIndexesForTargetCoverage");
     _ = try db.rebuildSparseIndexesForTargetCoverage(allocator);
@@ -102,6 +106,8 @@ pub fn finalizeRestoredLiteDb(allocator: Allocator, db: *db_mod.DB) !void {
     profile.mark(db, "replayGeneratedEnrichmentsFromStoredDocs");
     try db.runUntilIdle();
     profile.mark(db, "runUntilIdle");
+    if (db.core.index_manager.hasLoadFailures() or db.core.index_manager.hasRepairUnavailableIndexes() or
+        try db.hasPendingIndexRepairIntents(allocator)) return error.RestoreIndexLoadIncomplete;
     try db.sync(true);
     profile.mark(db, "sync");
     try db.syncIndexes(true);
