@@ -5252,12 +5252,18 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
         conn.execute(f"GRANT {role_names[3]} TO {writer[0]}")
         conn.execute(f"GRANT {role_names[0]} TO {reader[0]}")
 
+    def change_grant(statement):
+        # Long scans and leader elections can outlast an idle admin session.
+        # Issue each change once and preserve the reader, its prepared plans
+        # and any open cursor across the authorization change.
+        with connect(admin) as control:
+            control.execute(statement)
+
     public = "SELECT _id, visits FROM range_records WHERE visits >= %s ORDER BY visits DESC LIMIT 1"
     private = "SELECT _id, visits, notes FROM range_records WHERE visits >= %s"
     with (
         connect(writer) as writes,
         connect(reader) as reads,
-        connect(admin) as control,
         ExitStack() as refreshed,
     ):
         for row in rows:
@@ -5300,13 +5306,13 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
 
         with pytest.raises(psycopg.errors.InsufficientPrivilege):
             joined_rows()
-        control.execute(f"GRANT {role_names[3]} TO {reader[0]}")
+        change_grant(f"GRANT {role_names[3]} TO {reader[0]}")
         expected_join = [("0-lower", 13), ("z-upper", 15)]
         assert joined_rows() == expected_join
-        control.execute(f"REVOKE {role_names[3]} FROM {reader[0]}")
+        change_grant(f"REVOKE {role_names[3]} FROM {reader[0]}")
         with pytest.raises(psycopg.errors.InsufficientPrivilege):
             joined_rows()
-        control.execute(f"GRANT {role_names[3]} TO {reader[0]}")
+        change_grant(f"GRANT {role_names[3]} TO {reader[0]}")
 
         def public_rows():
             return reads.execute(public, (3,), prepare=True).fetchall()
@@ -5328,7 +5334,7 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
         with pytest.raises(psycopg.errors.InsufficientPrivilege):
             private_rows()
 
-        control.execute(f"GRANT {role_names[2]} TO {reader[0]}")
+        change_grant(f"GRANT {role_names[2]} TO {reader[0]}")
         assert private_rows() == rows
 
         joined = "FROM range_records r JOIN range_labels l ON r._id = l._id"
@@ -5446,6 +5452,43 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
                 prepare=True,
             ).fetchall()
 
+        def outer_residual():
+            # A rejected candidate leaves a null-extended row. Moving the
+            # protected condition to WHERE would lose that row entirely.
+            return reads.execute(
+                "SELECT r._id, l.visits FROM range_records r LEFT JOIN range_labels l "
+                "ON r._id = l._id AND l.notes = %s WHERE r.visits > 0 ORDER BY r.visits",
+                (label_marker,),
+                prepare=True,
+            ).fetchall()
+
+        def both_residual():
+            return reads.execute(
+                "SELECT r._id FROM range_records r JOIN range_labels l "
+                "ON r._id = l._id AND (r.notes <> l.notes OR l.notes IS NULL) "
+                "WHERE r.visits > 0 ORDER BY r.visits",
+                prepare=True,
+            ).fetchall()
+
+        def branch_residual():
+            # The left branch is public. It cannot eliminate the need for
+            # the label decrypt grant on the right branch.
+            return reads.execute(
+                "SELECT r._id FROM range_records r JOIN range_labels l "
+                "ON r._id = l._id AND (r.visits = 5 OR l.notes = %s) "
+                "WHERE r.visits > 0 ORDER BY r.visits",
+                (label_marker,),
+                prepare=True,
+            ).fetchall()
+
+        def mixed_residual():
+            return reads.execute(
+                "SELECT n.score FROM range_native n JOIN range_labels l "
+                "ON n.id = l._id AND l.notes <> %s",
+                (label_marker,),
+                prepare=True,
+            ).fetchall()
+
         def filtered_count():
             return reads.execute(
                 "SELECT count(*) FROM range_labels WHERE notes = %s",
@@ -5540,6 +5583,14 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
             assert filtered_labels() == [(13,), (42,)]
             assert filtered_count() == (2,)
             assert filtered_join() == [("0-lower",)]
+            assert outer_residual() == [
+                ("0-lower", 13),
+                (split_key, None),
+                ("z-upper", None),
+            ]
+            assert both_residual() == [("0-lower",), ("z-upper",)]
+            assert branch_residual() == [("0-lower",), ("z-upper",)]
+            assert mixed_residual() == [(11,)]
             assert reads.execute(
                 "SELECT visits FROM range_labels WHERE notes = %s "
                 "ORDER BY visits LIMIT 1 OFFSET 1",
@@ -5599,6 +5650,10 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
             filtered_labels,
             filtered_count,
             filtered_join,
+            outer_residual,
+            both_residual,
+            branch_residual,
+            mixed_residual,
             grouped_visits,
             grouped_join,
             aggregate_filter,
@@ -5613,7 +5668,7 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
                 query()
         with pytest.raises(psycopg.errors.InsufficientPrivilege):
             hidden_order()
-        control.execute(f"GRANT {role_names[4]} TO {reader[0]}")
+        change_grant(f"GRANT {role_names[4]} TO {reader[0]}")
         assert joined_private(both=True) == [
             (*expected_private[0], label_marker),
             (*expected_private[1], rows[0][2]),
@@ -5645,7 +5700,7 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
                 "DECLARE held_distinct CURSOR WITH HOLD FOR "
                 "SELECT DISTINCT ON (notes) visits FROM range_labels ORDER BY notes"
             )
-        control.execute(f"REVOKE {role_names[4]} FROM {reader[0]}")
+        change_grant(f"REVOKE {role_names[4]} FROM {reader[0]}")
         with pytest.raises(psycopg.errors.InsufficientPrivilege):
             mixed_key_rows()
         with pytest.raises(psycopg.errors.InsufficientPrivilege):
@@ -5661,6 +5716,10 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
             filtered_labels,
             filtered_count,
             filtered_join,
+            outer_residual,
+            both_residual,
+            branch_residual,
+            mixed_residual,
             grouped_visits,
             grouped_join,
             aggregate_filter,
@@ -5698,10 +5757,10 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
             assert cursor.execute("FETCH 1 FROM held_public").fetchone() in [
                 row[:2] for row in rows
             ]
-            control.execute(f"REVOKE {role_names[0]} FROM {reader[0]}")
+            change_grant(f"REVOKE {role_names[0]} FROM {reader[0]}")
             with pytest.raises(psycopg.errors.InsufficientPrivilege):
                 cursor.execute("FETCH ALL FROM held_public")
-            control.execute(f"GRANT {role_names[0]} TO {reader[0]}")
+            change_grant(f"GRANT {role_names[0]} TO {reader[0]}")
         assert private_rows() == rows
 
         # The exclusive bound at the start of the upper shard skips it.
@@ -5946,7 +6005,6 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
 
             # Setup can outlast the Pgwire idle timeout.
             reads = refreshed.enter_context(connect(reader))
-            control = refreshed.enter_context(connect(admin))
             load_query = "SELECT _id, visits, notes FROM range_records WHERE visits < 0"
             with reads.cursor(binary=True) as cursor:
                 seen = set()
@@ -5981,7 +6039,7 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
                     _, visits, notes = next(stream)
                     assert notes == load_value(-visits - 1)
                     if revoke_during_scan:
-                        control.execute(f"REVOKE {role_names[2]} FROM {reader[0]}")
+                        change_grant(f"REVOKE {role_names[2]} FROM {reader[0]}")
                         expected_error = psycopg.errors.InsufficientPrivilege
                     else:
                         reads.cancel()
@@ -5995,15 +6053,32 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
                 # Reuse the same session and query. No row may be returned
                 # under the previous statement's decryption authority.
                 if not revoke_during_scan:
-                    control.execute(f"REVOKE {role_names[2]} FROM {reader[0]}")
+                    change_grant(f"REVOKE {role_names[2]} FROM {reader[0]}")
                 with reads.cursor(binary=True) as cursor:
                     with pytest.raises(psycopg.errors.InsufficientPrivilege):
                         next(cursor.stream(load_query, binary=True))
                 assert public_rows() == [("z-upper", 5)]
-                control.execute(f"GRANT {role_names[2]} TO {reader[0]}")
+                change_grant(f"GRANT {role_names[2]} TO {reader[0]}")
                 assert private_rows() == rows
             if wide_join:
-                control.execute(f"GRANT {role_names[4]} TO {reader[0]}")
+                change_grant(f"GRANT {role_names[4]} TO {reader[0]}")
+
+                # Every added match has equal visit counts. The residual
+                # must reject those matches and retain every left row.
+                def wide_outer():
+                    return sorted(
+                        reads.execute(
+                            "SELECT r._id, l._id FROM range_records r LEFT JOIN range_labels l "
+                            "ON r.notes = l.notes AND r.visits <> l.visits",
+                            prepare=True,
+                        ).fetchall()
+                    )
+
+                expected_outer = sorted(
+                    [("0-lower", "z-upper"), (split_key, None), ("z-upper", None)]
+                    + [(load_key(i), None) for i in range(load_rows)]
+                )
+                assert wide_outer() == expected_outer
                 # Observe the private query directory while the server owns
                 # the unlinked files. A clean directory afterward is also
                 # possible when execution stays entirely in memory.
@@ -6064,13 +6139,11 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
                             }
                         )
                     )
-                    # Repeated probes can outlast the idle administrative
-                    # session. Keep the reader and its prepared plan intact.
-                    control.close()
-                    control = refreshed.enter_context(connect(admin))
-                control.execute(f"REVOKE {role_names[4]} FROM {reader[0]}")
+                change_grant(f"REVOKE {role_names[4]} FROM {reader[0]}")
                 with pytest.raises(psycopg.errors.InsufficientPrivilege):
                     matched_ids()
+                with pytest.raises(psycopg.errors.InsufficientPrivilege):
+                    wide_outer()
                 with pytest.raises(psycopg.errors.InsufficientPrivilege):
                     wide_groups()
                 assert not list(spill_root.iterdir())
@@ -6124,14 +6197,19 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
         )
         assert joined_private() == expected_private
         assert joined_rows() == expected_join
-        control.execute(f"GRANT {role_names[4]} TO {reader[0]}")
+        change_grant(f"GRANT {role_names[4]} TO {reader[0]}")
         assert matched_ids() == expected_matches
         check_distinct()
         if wide_join:
+            assert wide_outer() == expected_outer
             assert sorted(wide_groups()) == expected_groups
-        control.execute(f"REVOKE {role_names[2]} FROM {reader[0]}")
+        change_grant(f"REVOKE {role_names[2]} FROM {reader[0]}")
         with pytest.raises(psycopg.errors.InsufficientPrivilege):
             matched_ids()
+        with pytest.raises(psycopg.errors.InsufficientPrivilege):
+            both_residual()
+        assert branch_residual() == [("0-lower",), ("z-upper",)]
+        assert mixed_residual() == [(11,)]
         with pytest.raises(psycopg.errors.InsufficientPrivilege):
             mixed_rows()
         with pytest.raises(psycopg.errors.InsufficientPrivilege):

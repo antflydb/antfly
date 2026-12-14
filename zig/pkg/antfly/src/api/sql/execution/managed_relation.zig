@@ -65,18 +65,18 @@ fn directKeys(keys: []const *const local.sql_ast.Scalar) bool {
 
 // Use the same bounded walk at admission and when collecting private
 // inputs. An aggregate FILTER sees the input row, never another aggregate.
-const AggregateInputs = struct {
-    root: *const Adapter,
+const ScalarInputs = struct {
+    source: ?*const local.sql_ast.Relation,
     target: domain.Target,
     names: []const []const u8,
     selected: *PrivateColumns,
 
-    fn visit(inputs: ?AggregateInputs, node: *const local.sql_ast.Scalar, allow_aggregate: bool, depth: usize) error{Forbidden}!void {
+    fn visit(inputs: ?ScalarInputs, node: *const local.sql_ast.Scalar, allow_aggregate: bool, depth: usize) error{Forbidden}!void {
         if (depth == 0) return error.Forbidden;
         switch (node.*) {
             .literal => {},
             .column => |field| if (inputs) |binding| {
-                try selectInputKey(binding.root, binding.target, binding.names, field, binding.selected);
+                try selectInputKey(binding.source, binding.target, binding.names, field, binding.selected);
             },
             .binary => |pair| switch (pair.op) {
                 .eq, .neq, .lt, .lte, .gt, .gte, .@"and", .@"or", .is_distinct, .is_not_distinct => {
@@ -109,7 +109,7 @@ const AggregateInputs = struct {
 };
 
 fn directHaving(having: ?*const local.sql_ast.Scalar) bool {
-    if (having) |expr| AggregateInputs.visit(null, expr, true, 32) catch return false;
+    if (having) |expr| ScalarInputs.visit(null, expr, true, 32) catch return false;
     return true;
 }
 
@@ -212,37 +212,29 @@ fn containsTable(source: *const local.sql_ast.Relation, target: domain.Target, q
 
 const PrivateColumns = std.StaticBitSet(protected.definition.max_protected_fields);
 
-const JoinSelection = struct {
-    source: *const local.sql_ast.Relation,
-    target: domain.Target,
-    names: []const []const u8,
-    selected: *PrivateColumns,
-};
-
-/// Use the same grammar for admission and grant selection. Every equality
-/// contributes both operands, even if no key is projected into the result.
-fn visitEqualities(on: *const local.sql_ast.Scalar, depth: usize, selection: ?JoinSelection) !void {
-    if (depth == 0 or on.* != .binary) return error.UnsupportedSqlExecution;
-    const term = on.binary;
-    if (term.op == .@"and") {
-        try visitEqualities(term.left, depth - 1, selection);
-        return visitEqualities(term.right, depth - 1, selection);
-    }
-    if (term.op != .eq or term.left.* != .column or term.right.* != .column)
-        return error.UnsupportedSqlExecution;
-
-    const policy = selection orelse return;
-    for ([_][]const u8{ term.left.column, term.right.column }) |field| {
-        const ordinal = columnOrdinal(policy.names, unqualified(field)) orelse continue;
-        if (std.mem.indexOfScalar(u8, field, 0) == null) return error.Forbidden;
-        if (projectsFrom(policy.source, policy.target, field)) policy.selected.set(ordinal);
-    }
+// A column equality must hold for every match. An equality buried
+// inside OR or NOT cannot serve as the join key. The executor evaluates
+// residual conditions before deciding whether to emit an unmatched row.
+fn hasJoinEquality(node: *const local.sql_ast.Scalar, depth: usize) bool {
+    if (depth == 0 or node.* != .binary) return false;
+    const term = node.binary;
+    return switch (term.op) {
+        .@"and" => hasJoinEquality(term.left, depth - 1) or hasJoinEquality(term.right, depth - 1),
+        .eq => term.left.* == .column and term.right.* == .column,
+        else => false,
+    };
 }
 
-fn visitJoinKeys(source: *const local.sql_ast.Relation, selection: ?JoinSelection) !void {
+fn visitJoinKeys(source: *const local.sql_ast.Relation, selection: ?ScalarInputs) !void {
     const join = source.join;
     switch (join.keys) {
-        .none => try visitEqualities(join.condition orelse return error.UnsupportedSqlExecution, 32, selection),
+        .none => {
+            const on = join.condition orelse return error.UnsupportedSqlExecution;
+            if (!hasJoinEquality(on, 32)) return error.UnsupportedSqlExecution;
+            // Walk every branch, including hidden inputs in disjunctions.
+            // Resolve aliases against this join, not an enclosing USING.
+            try ScalarInputs.visit(selection, on, false, 32);
+        },
         .natural => return error.UnsupportedSqlExecution,
         .using => |names| {
             if (names.len == 0 or join.condition != null or join.kind == .cross) return error.UnsupportedSqlExecution;
@@ -276,14 +268,14 @@ fn selectReadKey(root: *const Adapter, target: domain.Target, names: []const []c
     for (root.managed_plaintext_projections) |projection| {
         if (std.mem.eql(u8, projection.alias orelse projection.field, field)) return;
     }
-    return selectInputKey(root, target, names, field, selected);
+    return selectInputKey(root.managed_join, target, names, field, selected);
 }
 
 // GROUP BY and aggregate arguments resolve input names before output
 // aliases. A public projection alias must never mask a protected input.
-fn selectInputKey(root: *const Adapter, target: domain.Target, names: []const []const u8, field: []const u8, selected: *PrivateColumns) !void {
+fn selectInputKey(join: ?*const local.sql_ast.Relation, target: domain.Target, names: []const []const u8, field: []const u8, selected: *PrivateColumns) !void {
     const ordinal = columnOrdinal(names, unqualified(field)) orelse return;
-    if (root.managed_join) |source| {
+    if (join) |source| {
         if (std.mem.indexOfScalar(u8, field, 0) == null) {
             // Omitted private inputs must not make a bare key resolve to a
             // different relation. Only USING explicitly merges both keys.
@@ -328,7 +320,7 @@ fn unqualified(field: []const u8) []const u8 {
 
 fn selectFilterKeys(root: *const Adapter, target: domain.Target, predicate: *const local.sql_ast.Predicate, names: []const []const u8, selected: *PrivateColumns) !void {
     switch (predicate.*) {
-        inline .comparison, .is_null => |condition| try selectInputKey(root, target, names, condition.field, selected),
+        inline .comparison, .is_null => |condition| try selectInputKey(root.managed_join, target, names, condition.field, selected),
         .conjunction => |both| {
             try selectFilterKeys(root, target, both.left, names, selected);
             try selectFilterKeys(root, target, both.right, names, selected);
@@ -646,15 +638,15 @@ pub fn bind(root: *Adapter, a: A, target: domain.Target, table: domain.ResolvedT
             return error.InvalidSqlBackendResponse;
     }
     var selected: PrivateColumns = .empty;
-    const inputs: AggregateInputs = .{ .root = root, .target = target, .names = protected_names, .selected = &selected };
-    if (action == .read) if (root.managed_having) |having| try AggregateInputs.visit(inputs, having, true, 32);
+    const inputs: ScalarInputs = .{ .source = root.managed_join, .target = target, .names = protected_names, .selected = &selected };
+    if (action == .read) if (root.managed_having) |having| try ScalarInputs.visit(inputs, having, true, 32);
     if (action == .read) if (root.managed_plaintext_predicate) |predicate|
         try selectFilterKeys(root, target, predicate, protected_names, &selected);
     if (action == .read) if (root.managed_join) |source| try selectJoinKeys(source, target, protected_names, &selected);
     if (action == .read) for (root.managed_plaintext_projections) |projection| {
         if (projection.expression) |expr| {
             if (expr.* != .call) return error.Forbidden;
-            try AggregateInputs.visit(inputs, expr, true, 32);
+            try ScalarInputs.visit(inputs, expr, true, 32);
             continue;
         }
         if (root.managed_join) |source| if (!projectsFrom(source, target, projection.field)) continue;
@@ -663,7 +655,7 @@ pub fn bind(root: *Adapter, a: A, target: domain.Target, table: domain.ResolvedT
     };
     if (action == .read) {
         for (root.managed_group_keys) |key| {
-            if (key.* == .column) try selectInputKey(root, target, protected_names, key.column, &selected);
+            if (key.* == .column) try selectInputKey(root.managed_join, target, protected_names, key.column, &selected);
         }
         for (root.managed_distinct_keys orelse &.{}) |key| {
             if (key.* == .column) try selectReadKey(root, target, protected_names, key.column, &selected);
@@ -673,7 +665,7 @@ pub fn bind(root: *Adapter, a: A, target: domain.Target, table: domain.ResolvedT
             // alone. Its argument and FILTER bind to input columns even if
             // an output alias shadows one of their names.
             if (order.expression) |expr| {
-                try AggregateInputs.visit(inputs, expr, true, 32);
+                try ScalarInputs.visit(inputs, expr, true, 32);
             } else if (order.position == null) {
                 try selectReadKey(root, target, protected_names, order.field, &selected);
             }

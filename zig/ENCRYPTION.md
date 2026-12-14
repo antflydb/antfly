@@ -3897,9 +3897,11 @@ the statement before row delivery. Cleanup shares a deadline across the
 open cursors.
 
 Direct equijoins can compare qualified protected columns and return
-qualified public or protected columns. An `ON` clause may combine
-column equalities with `AND`, including nested conjunctions. An explicit
-`USING` list can match one or more same-named columns. The outermost
+qualified public or protected columns. An `ON` clause must include a
+column equality outside any `OR` or `NOT`. Additional conditions joined
+with `AND` can compare columns and literals, combine Boolean conditions
+and check for nulls. Every branch requires grants for all its protected
+inputs. An explicit `USING` list can match one or more same-named columns. The outermost
 join can return a merged key by its unqualified name. Both inputs still
 require authorization. `NATURAL JOIN` is outside this path. Every
 protected operand needs its own decrypt grant, even when the query
@@ -3913,6 +3915,33 @@ both `notes` decrypt grants.
 SELECT r._id, l._id
 FROM range_records r JOIN range_labels l ON r.notes = l.notes
 ```
+
+A left join can restrict matches without discarding rows from the left
+table. This query requires the decrypt grant on `l.notes` even though it
+returns only public columns. A record with no matching label, or with a
+label that fails the protected comparison, has a null `l.visits`.
+
+```sql
+SELECT r._id, l.visits
+FROM range_records r LEFT JOIN range_labels l
+  ON r._id = l._id AND l.notes = $1
+```
+
+Stripped Debug CLI `214bcdc38692` passed prepared left, inner and
+mixed-storage joins on encrypted APFS. A disjunction with a public
+first branch still required the grant on its protected second branch.
+Revoking the other table's decrypt grant denied comparisons between
+the two protected columns while queries needing only the remaining
+grant continued to work.
+
+The dense run added 256 distinct 60 KiB keys to each table. Each added
+key matched across the tables but its visit counts were equal. With
+`ON r.notes = l.notes AND r.visits <> l.visits`, the left join returned
+all 259 left rows with exactly one non-null right ID before and after
+leader replacement. The companion inner join spilled to disk and the
+test checked cleanup. Each grant change used a fresh administrative
+connection after earlier runs lost an idle session or received SQLSTATE
+40001. The reader kept its prepared plan across grant changes.
 
 On encrypted APFS, stripped Debug CLI `fd6b3ce06558` passed two Pgwire
 cases covering a merged protected binary key, a mixed native and managed
@@ -6344,7 +6373,10 @@ restored under a new owner after removal of the live store and original
 keys. The SDK verified the root, document and relational rows.
 An older local SDK build, `7f96ae34c2d9`, failed SQL reads with
 `RelationalIndexCatalogSchemaMismatch` on both the cutover and
-mid-rotation paths. Verify the intended reader build before retirement.
+mid-rotation paths. That build predates the fixes for comparing released
+schema metadata and retaining the original schema digest on replay.
+SDK `ac40831fa9ef` also read the original v0.3.10 plaintext directory
+before migration. Verify the intended reader build before retirement.
 
 [Released writer and recovery cases](../py/packages/embedded/tests/test_released_plaintext_upgrade.py)
 
@@ -7469,7 +7501,11 @@ qualification in other deployment environments remains open.
 [Clustered backup benchmark](BACKUPS.md#clustered-portable-archive-benchmark)
 Antfly owns the remaining Ed25519 proof migrations and must verify that
 retained archives still recover under their enrolled historical verification
-policy.
+policy. In particular, SQL native relation initialization and adoption
+still use Ed25519 in [SignedBinding](pkg/antfly/src/metadata/sql/relation_lifecycle/attestation.zig).
+The [restore terminal](pkg/antfly/src/metadata/sql/relation_lifecycle/restore_terminal.zig)
+verifies the initialization proof. A hybrid archive signature alone does
+not establish an ML-DSA signature on that underlying image binding.
 
 ### Operator and hosted acceptance
 
