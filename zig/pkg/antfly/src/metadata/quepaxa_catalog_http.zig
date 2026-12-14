@@ -695,17 +695,17 @@ fn AdapterFor(comptime Group: type) type {
         fn supportsOrdinaryCatalogMutation(mutation: @import("antfly_local_sources").system_catalog_domain.Mutation) bool {
             return switch (mutation.kind) {
                 .table => switch (mutation.action) {
-                    .create, .rename, .drop => true,
+                    .create, .rename, .drop, .set_tablespace => true,
                     else => false,
                 },
                 .database => switch (mutation.action) {
-                    .create, .rename, .comment => true,
+                    .create, .rename, .comment, .set_tablespace => true,
                     // Database retirement drains active owners through the
                     // coordinated scope-retirement path.
                     else => false,
                 },
                 .namespace => switch (mutation.action) {
-                    .create, .rename, .comment, .drop => true,
+                    .create, .rename, .comment, .drop, .set_tablespace => true,
                     else => false,
                 },
                 .tablespace => switch (mutation.action) {

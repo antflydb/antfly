@@ -2919,19 +2919,27 @@ test "QuePaxa HTTP catalog runtime serves signed requests with an exclusive engi
     const CatalogCommand = antfly.metadata.storage.raft_apply_store.SystemCatalogCommand;
     const ScopeMutation = @FieldType(CatalogCommand, "mutation");
     const scopes: []const ScopeMutation = &.{
+        .{ .kind = .tablespace, .action = .create, .name = "catalog_space", .placement_policy = .{ .min_ranges = 2 } },
         .{ .kind = .database, .action = .create, .name = "tenant_ops" },
         .{ .kind = .namespace, .action = .create, .database = "tenant_ops", .name = "serving" },
         .{ .kind = .database, .action = .rename, .name = "tenant_ops", .new_name = "tenant_current" },
         .{ .kind = .database, .action = .comment, .name = "tenant_current", .description = "Warehouse catalog" },
         .{ .kind = .namespace, .action = .rename, .database = "tenant_current", .name = "serving", .new_name = "reporting" },
         .{ .kind = .namespace, .action = .comment, .database = "tenant_current", .name = "reporting", .description = "Reporting schema" },
+        .{ .kind = .database, .action = .set_tablespace, .name = "tenant_current", .tablespace = "catalog_space" },
+        .{ .kind = .namespace, .action = .set_tablespace, .database = "tenant_current", .name = "reporting", .tablespace = "catalog_space" },
+        .{ .kind = .table, .action = .set_tablespace, .name = "sql_receipt", .tablespace = "catalog_space" },
+        .{ .kind = .namespace, .action = .set_tablespace, .database = "tenant_current", .name = "reporting" },
         .{ .kind = .namespace, .action = .drop, .database = "tenant_current", .name = "reporting" },
     };
-    const Resource = struct { kind: @FieldType(ScopeMutation, "kind"), id: u64, name: []const u8, description: ?[]const u8 = null };
+    const Resource = struct { kind: @FieldType(ScopeMutation, "kind"), id: u64, name: []const u8, description: ?[]const u8 = null, tablespace_id: u64 = 0 };
     const ScopeRead = struct { resources: []const Resource };
+    var tablespace_id: ?u64 = null;
     var database_id: ?u64 = null;
     var schema_id: ?u64 = null;
-    for (scopes, 48..) |action, nonce| {
+    var bound_table_id: ?u64 = mutation.table_id;
+    for (scopes, 90..) |action, nonce| {
+        errdefer std.debug.print("catalog {s} {s} {s} failed\n", .{ @tagName(action.kind), @tagName(action.action), action.name });
         const admitted = try client.readSystemCatalog(follower_uri, .{ .sql_catalog_prepare = .{
             .request = .{ .mutation = action },
             .nonce = @splat(@intCast(nonce)),
@@ -2951,16 +2959,51 @@ test "QuePaxa HTTP catalog runtime serves signed requests with an exclusive engi
             try std.testing.expectError(error.CatalogNotFound, client.readSystemCatalog(peer_uri, scope_lookup, 5000, null));
         if (action.action == .drop) continue;
         scope_lookup.read.name = action.new_name orelse action.name;
-        const read = try client.readSystemCatalog(peer_uri, scope_lookup, 5000, null);
+        const read = try client.readSystemCatalog(peer_uri, if (action.kind == .table) .snapshot else scope_lookup, 5000, null);
         defer read.deinit(a);
         const view = try std.json.parseFromSliceLeaky(ScopeRead, tmp, read.body, .{ .ignore_unknown_fields = true });
         const resource = for (view.resources) |candidate| {
             if (candidate.kind == action.kind and std.mem.eql(u8, scope_lookup.read.name.?, candidate.name)) break candidate;
         } else return error.CatalogResourceMissing;
-        const identity = if (action.kind == .database) &database_id else &schema_id;
+        const identity = switch (action.kind) {
+            .tablespace => &tablespace_id,
+            .database => &database_id,
+            .namespace => &schema_id,
+            .table => &bound_table_id,
+            else => unreachable,
+        };
         if (identity.*) |id| try std.testing.expectEqual(id, resource.id) else identity.* = resource.id;
         if (action.description) |description| try std.testing.expectEqualStrings(description, resource.description.?);
+        if (action.action == .set_tablespace) try std.testing.expectEqual(if (action.tablespace == null) 0 else tablespace_id.?, resource.tablespace_id);
     }
+    const bound_placement = try client.fetchLinearizableSnapshot(peer_uri, null);
+    defer bound_placement.deinit();
+    const bound_table = antfly.public_api.table_catalog.findTableByName(bound_placement.value.tables, mutation.storage_name) orelse
+        return error.CatalogResourceMissing;
+    try std.testing.expectEqual(mutation.table_id, bound_table.table_id);
+    try std.testing.expectEqual(@as(u32, 2), bound_table.min_ranges);
+    for ([_]ScopeMutation{
+        .{ .kind = .table, .action = .set_tablespace, .name = "sql_receipt" },
+        .{ .kind = .database, .action = .set_tablespace, .name = "tenant_current" },
+    }) |clear| {
+        errdefer std.debug.print("clear {s} tablespace on {s} failed\n", .{ @tagName(clear.kind), clear.name });
+        const call: CatalogCall = .{ .mutate = .{ .mutation = clear } };
+        const result = try client.forwardSystemCatalog(follower_uri, call, forwarding, call.requiresAdministrativeGrant());
+        defer a.free(result);
+        const after = try client.readSystemCatalog(peer_uri, if (clear.kind == .table) .snapshot else .{ .read = .{ .kind = clear.kind, .name = clear.name } }, 5000, null);
+        defer after.deinit(a);
+        const view = try std.json.parseFromSliceLeaky(ScopeRead, tmp, after.body, .{ .ignore_unknown_fields = true });
+        const resource = for (view.resources) |candidate| {
+            if (candidate.kind == clear.kind and std.mem.eql(u8, clear.name, candidate.name)) break candidate;
+        } else return error.CatalogResourceMissing;
+        try std.testing.expectEqual(@as(u64, 0), resource.tablespace_id);
+    }
+    const cleared_placement = try client.fetchLinearizableSnapshot(peer_uri, null);
+    defer cleared_placement.deinit();
+    const cleared_table = antfly.public_api.table_catalog.findTableByName(cleared_placement.value.tables, mutation.storage_name) orelse
+        return error.CatalogResourceMissing;
+    try std.testing.expectEqual(mutation.table_id, cleared_table.table_id);
+    try std.testing.expectEqual(@as(u32, 1), cleared_table.min_ranges);
 
     const ScopeRequest = @FieldType(CatalogCall, "scope_retirement_submit");
     const ScopeManifest = @FieldType(@FieldType(ScopeRequest, "operation"), "reserve");
