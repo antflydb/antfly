@@ -240,38 +240,50 @@ pub const Reconciler = struct {
         // Each data request is constrained to the exact reserved plan. An
         // in-flight retry can only help finish that plan after a handoff.
         _ = try group.readWorkCut(work);
-        const sealed = for (plan.predecessor) |member| {
-            const endpoint = (try endpointFor(a, group.store, cut.group, member)) orelse continue;
-            const ready = (try client.attempt(successor.ReadyCut, a, endpoint, path, request)) orelse continue;
-            if (!std.meta.eql(try successor.ReadyCut.init(plan, ready.cut), ready)) return error.InvalidSuccessorReadiness;
-            break .{ .ready = ready, .donor = member.node_id };
-        } else return error.SuccessorControlUnavailable;
-
-        _ = try group.readWorkCut(work);
-        request.action = .{ .stage = .{ .donor_node = sealed.donor, .cut = sealed.ready.cut } };
         const majority = plan.successor.len / 2 + 1;
         var receipts: [@import("initial_placement.zig").max_hosted_voters]successor.ReadyReceipt = undefined;
+        var staged: [receipts.len]bool = @splat(false);
         var count: usize = 0;
-        // Stage new roots first so a healthy spare is admitted before the
-        // retained roots can form a majority by themselves.
-        for ([_]bool{ false, true }) |retained| {
-            for (plan.successor) |member| {
-                const was_voter = for (plan.predecessor) |old| {
-                    if (std.meta.eql(old, member)) break true;
-                } else false;
-                if (was_voter != retained) continue;
-                const endpoint = (try endpointFor(a, group.store, cut.group, member)) orelse continue;
-                const receipt = (try client.attempt(successor.ReadyReceipt, a, endpoint, path, request)) orelse continue;
-                try receipt.verify(sealed.ready, member);
-                receipts[count] = receipt;
-                count += 1;
-                if (count == majority) {
-                    _ = try group.recordSuccessorReadinessWithWork(.{ .ready = sealed.ready, .receipts = receipts[0..count] }, work);
-                    _ = try group.activateSuccessorWithWork(sealed.ready, work);
-                    return true;
+        var sealed: ?successor.ReadyCut = null;
+        for (plan.predecessor) |donor| {
+            const donor_endpoint = (try endpointFor(a, group.store, cut.group, donor, .donor)) orelse continue;
+            request.action = .{ .seal = {} };
+            const ready = (try client.attempt(successor.ReadyCut, a, donor_endpoint, path, request)) orelse continue;
+            if (!std.meta.eql(try successor.ReadyCut.init(plan, ready.cut), ready)) return error.InvalidSuccessorReadiness;
+            if (sealed) |previous| {
+                if (!std.meta.eql(previous, ready)) return error.InvalidSuccessorReadiness;
+            } else {
+                sealed = ready;
+            }
+
+            _ = try group.readWorkCut(work);
+            request.action = .{ .stage = .{ .donor_node = donor.node_id, .cut = ready.cut } };
+            // Stage new roots first so a healthy spare is admitted before the
+            // retained roots can form a majority by themselves. If a donor
+            // vanishes during download, keep valid receipts from its sealed
+            // cut and let another predecessor finish the remaining roots.
+            for ([_]bool{ false, true }) |retained| {
+                for (plan.successor, 0..) |member, ordinal| {
+                    if (staged[ordinal]) continue;
+                    const was_voter = for (plan.predecessor) |old| {
+                        if (std.meta.eql(old, member)) break true;
+                    } else false;
+                    if (was_voter != retained) continue;
+                    const endpoint = (try endpointFor(a, group.store, cut.group, member, .receiver)) orelse continue;
+                    const receipt = (try client.attempt(successor.ReadyReceipt, a, endpoint, path, request)) orelse continue;
+                    try receipt.verify(ready, member);
+                    staged[ordinal] = true;
+                    receipts[count] = receipt;
+                    count += 1;
+                    if (count == majority) {
+                        _ = try group.recordSuccessorReadinessWithWork(.{ .ready = ready, .receipts = receipts[0..count] }, work);
+                        _ = try group.activateSuccessorWithWork(ready, work);
+                        return true;
+                    }
                 }
             }
         }
+        if (sealed == null) return error.SuccessorControlUnavailable;
         return error.IncompleteSuccessorReadiness;
     }
 
@@ -296,11 +308,11 @@ pub const Reconciler = struct {
     }
 };
 
-fn endpointFor(arena: std.mem.Allocator, store: anytype, group: u64, member: @import("initial_placement.zig").Genesis.Member) !?[]const u8 {
+fn endpointFor(arena: std.mem.Allocator, store: anytype, group: u64, member: @import("initial_placement.zig").Genesis.Member, role: enum { donor, receiver }) !?[]const u8 {
     const header = (try store.readStore(arena, group, member.store_id, false)) orelse return null;
     if (header.store_id != member.store_id or header.node_id != member.node_id or
         header.replica_root_incarnation != member.root_incarnation or
         !std.meta.eql(header.replica_root_public_key, member.root_public_key) or
-        !header.live or header.drain_requested or header.api_url.len == 0) return null;
+        !header.live or (role == .receiver and header.drain_requested) or header.api_url.len == 0) return null;
     return header.api_url;
 }

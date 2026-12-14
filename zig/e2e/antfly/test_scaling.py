@@ -2231,7 +2231,7 @@ def _insert_docs(
         last_error = f"{response.status_code}: {response.text}"
         if response.status_code in {429, 500, 503}:
             return None
-        response.raise_for_status()
+        assert response.ok, f"{last_error}\n{cluster.debug_logs()}"
         return None
 
     inserted = wait_until(post_once, timeout_s=90.0, interval_s=0.5)
