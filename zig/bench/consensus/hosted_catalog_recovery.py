@@ -1757,6 +1757,7 @@ def assert_public_sql_recovery(
     sql_session=False,
     sql_temp_cli=None,
     sql_validation_cli=None,
+    sql_unique_index_cli=None,
 ):
     if sql_temp_cli:
         return assert_native_temporary_recovery(
@@ -2022,7 +2023,7 @@ def assert_public_sql_recovery(
             if not (
                 (
                     (
-                        (sql_fk or sql_validation_cli)
+                        (sql_fk or sql_validation_cli or sql_unique_index_cli)
                         and (read_unavailable or not_yet_visible or busy_not_applied)
                     )
                     or (
@@ -2124,7 +2125,7 @@ def assert_public_sql_recovery(
         )
         assert status != 200 and json.loads(body)["code"] == "08003", (status, body)
         return
-    if not (sql_drop or sql_fk or sql_validation_cli):
+    if not (sql_drop or sql_fk or sql_validation_cli or sql_unique_index_cli):
         processes[100].kill()
         processes[100].wait(timeout=15)
     survivor = apis[101] + "/db/v1/sql"
@@ -2157,7 +2158,7 @@ def assert_public_sql_recovery(
         read_rows(survivor, statement, expected)
 
     read([["a", "10"]])
-    root_cli = sql_fk or sql_validation_cli
+    root_cli = sql_fk or sql_validation_cli or sql_unique_index_cli
     if root_cli:
         readers = catalog_readers()
         status, body = request(
@@ -2203,6 +2204,74 @@ def assert_public_sql_recovery(
                 == identity
                 for voter in readers
             )
+
+    if sql_unique_index_cli:
+        index = "qualification_unique_score"
+        select_rows = f"SELECT id, score FROM {name} ORDER BY id"
+        write(survivor, f"INSERT INTO {name} VALUES ('b', 20)")
+        statement = f"CREATE UNIQUE INDEX {index} ON {name} (score)"
+        deadline = time.monotonic() + 40
+        while True:
+            status, payload = execute_sql(api, statement, 25, logical_database)
+            receipt = payload.get("ddl_receipt") or {}
+            token = receipt.get("index_publication_token")
+            if token:
+                assert int(receipt["table_id"]) == table_id, receipt
+                break
+            assert ddl_not_admitted(status, payload) and time.monotonic() < deadline, (
+                status,
+                payload,
+            )
+            time.sleep(0.25)
+
+        def await_index(endpoint):
+            publication = (
+                endpoint + f"/db/v1/databases/{logical_database}/namespaces/"
+                f"{namespace}/tables/{relation}/indexes/{index}/publication"
+            )
+            deadline = time.monotonic() + 75
+            while True:
+                status, body = json_request(
+                    publication,
+                    "GET",
+                    headers={"X-Antfly-Index-Publication-Token": token},
+                    timeout=8,
+                )
+                if status == 200:
+                    result = json.loads(body)
+                    assert result["publication_token"] == token, result
+                    assert int(result["table_id"]) == table_id, result
+                    assert result["index_name"] == index, result
+                    if result["state"] == "published" and not result.get(
+                        "replication_pending"
+                    ):
+                        return
+                    assert result["state"] in (
+                        "pending",
+                        "admission_unknown",
+                        "published",
+                    ), result
+                else:
+                    assert status in (503, 504), (status, body)
+                assert time.monotonic() < deadline, (status, body)
+                time.sleep(0.25)
+
+        def reject_duplicate(endpoint):
+            status, reply = mutate(
+                endpoint, f"INSERT INTO {name} VALUES ('duplicate', 10)"
+            )
+            assert status != 200 and reply.get("code") == "23505", (status, reply)
+
+        await_index(apis[101])
+        reject_duplicate(survivor)
+        read_rows(survivor, select_rows, [["a", "10"], ["b", "20"]])
+        restart_metadata()
+        cold, peer = restart_data_majority((101, 102))
+        await_index(cold.removesuffix("/db/v1/sql"))
+        reject_duplicate(cold)
+        write(peer, f"INSERT INTO {name} VALUES ('c', 30)")
+        read_rows(cold, select_rows, [["a", "10"], ["b", "20"], ["c", "30"]])
+        return
 
     if sql_validation_cli:
         original_generation = await_catalog_work_generation(cluster, 1)
@@ -3173,6 +3242,7 @@ def assert_initial_placement(
     sql_session=False,
     sql_temp_cli=None,
     sql_validation_cli=None,
+    sql_unique_index_cli=None,
     mixed_rows=None,
     mixed_profile="custom_schema",
     mixed_voter_crash=False,
@@ -3517,6 +3587,7 @@ def assert_initial_placement(
             mixed_catalog_creates
             or voter_replacement == "coordinator"
             or sql_fk_partition
+            or sql_unique_index_cli
             or (metadata_backend == "raft" and (sql_ddl or sql_session or sql_drop))
         ):
             metadata_endpoints.extend(
@@ -6862,6 +6933,7 @@ def assert_initial_placement(
                                 sql_session=sql_session,
                                 sql_temp_cli=sql_temp_cli,
                                 sql_validation_cli=sql_validation_cli,
+                                sql_unique_index_cli=sql_unique_index_cli,
                             )
                             return intents
                         if worker_probe is not None:
@@ -7067,6 +7139,7 @@ def assert_initial_placement(
                             sql_session=sql_session,
                             sql_temp_cli=sql_temp_cli,
                             sql_validation_cli=sql_validation_cli,
+                            sql_unique_index_cli=sql_unique_index_cli,
                         )
                         return intents
                     leader = leaders[0]
@@ -8442,6 +8515,12 @@ if __name__ == "__main__":
         help="Verify a canceled restore reservation survives a cold metadata majority",
     )
     qualification.add_argument(
+        "--sql-unique-index",
+        type=Path,
+        metavar="ANTFLY_CLI",
+        help="Build a unique SQL index on existing rows and verify it after cold recovery",
+    )
+    qualification.add_argument(
         "--sql-ddl",
         action="store_true",
         help="Verify SQL table creation, cold metadata recovery and row writes after voter loss",
@@ -8827,6 +8906,12 @@ if __name__ == "__main__":
     if args.quepaxa_data and args.data_backend == "raft":
         parser.error("--quepaxa-data conflicts with --data-backend raft")
     args.quepaxa_data = args.quepaxa_data or args.data_backend == "quepaxa"
+    if args.sql_unique_index:
+        if not args.sql_unique_index.is_file():
+            parser.error(
+                "--sql-unique-index requires the Antfly CLI for store-root enrollment"
+            )
+        args.sql_ddl = True
     args.sql_fk = args.sql_fk or args.sql_fk_partition
     if args.voter_replacement and (
         not args.quepaxa_data or args.metadata_backend != "quepaxa"
@@ -9075,6 +9160,9 @@ if __name__ == "__main__":
                 ),
                 sql_session=args.sql_session,
                 sql_temp_cli=args.sql_temp.resolve() if args.sql_temp else None,
+                sql_unique_index_cli=args.sql_unique_index.resolve()
+                if args.sql_unique_index
+                else None,
                 mixed_rows=args.mixed_rows,
                 mixed_profile=args.mixed_profile,
                 mixed_row_lifecycle=args.mixed_row_lifecycle,
@@ -9219,6 +9307,11 @@ if __name__ == "__main__":
         print(
             f"Public SQL {operation} retired a populated shard and the deletion "
             "survived a cold metadata majority restart."
+        )
+        raise SystemExit(0)
+    if args.sql_unique_index:
+        print(
+            f"SQL unique index enforced existing rows after cold {args.metadata_backend} catalog and data recovery."
         )
         raise SystemExit(0)
     if args.sql_ddl:

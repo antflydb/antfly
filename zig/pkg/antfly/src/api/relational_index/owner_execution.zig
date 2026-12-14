@@ -78,7 +78,28 @@ pub const Request = struct {
 
 /// Own the decoded response, including a pending error name. An admitted
 /// outcome without a receipt is durable progress, not a fenced/reserved ACK.
-pub const Result = union(enum) {
+// Named tags and payloads give the split data and HTTP archives the same
+// checked callback layout.
+pub const ResultTag = enum {
+    acknowledged,
+    raft,
+    raft_build,
+    raft_validation,
+    raft_lifecycle,
+    raft_cancellation,
+    raft_recovery,
+    raft_source,
+    recovered,
+    applied,
+    controlled,
+    building,
+    source,
+    installing,
+    releasing,
+    canceling,
+};
+
+pub const Result = union(ResultTag) {
     acknowledged,
     raft: RaftControlResponse,
     raft_build: RaftBuildControlResponse,
@@ -87,7 +108,16 @@ pub const Result = union(enum) {
     raft_cancellation: RaftCancellationControlResponse,
     raft_recovery: RaftRecoveryControlResponse,
     raft_source: RaftSourceResult,
-    recovered: struct {
+    recovered: Recovered,
+    applied: std.json.Parsed(native.Outcome),
+    controlled: Controlled,
+    building: Building,
+    source: SourceResult,
+    installing: InstallationResult,
+    releasing: ReleaseResult,
+    canceling: Canceling,
+
+    const Recovered = struct {
         /// Copied from the lease that recovered the committed physical cut;
         /// never substitute a later current-root observation when signing.
         root_generation: u64,
@@ -97,10 +127,13 @@ pub const Result = union(enum) {
         pub fn deinit(self: @This()) void {
             self.outcome.deinit();
         }
-    },
-    applied: std.json.Parsed(native.Outcome),
-    controlled: struct { root_generation: u64, outcome: std.json.Parsed(native.Outcome), signing: SigningState = .{} },
-    building: struct {
+    };
+    const Controlled = struct {
+        root_generation: u64,
+        outcome: std.json.Parsed(native.Outcome),
+        signing: SigningState = .{},
+    };
+    const Building = struct {
         root_generation: u64,
         expected_revision: u64 = 0,
         outcome: std.json.Parsed(native.BuildResponse),
@@ -108,11 +141,8 @@ pub const Result = union(enum) {
         signed_audit: ?publication.SignedAudit = null,
         signed_receipt: ?publication.SignedReceipt = null,
         signing_failure: ?SigningFailure = null,
-    },
-    source: SourceResult,
-    installing: InstallationResult,
-    releasing: ReleaseResult,
-    canceling: struct { request: Request, result: CancellationResult },
+    };
+    const Canceling = struct { request: Request, result: CancellationResult };
 
     pub fn deinit(self: *Result) void {
         switch (self.*) {
@@ -1189,12 +1219,32 @@ pub const ClaimPort = struct {
     }
 };
 
-pub const ClaimResult = union(enum) {
+pub const ClaimResultTag = enum {
+    acknowledged,
+    raft_applied,
+    raft_consumed,
+    raft_closed,
+    consumed,
+    closed,
+    applied,
+};
+
+pub const ClaimResult = union(ClaimResultTag) {
     acknowledged,
     raft_applied: RaftClaimResponse,
     raft_consumed: RaftConsumptionResponse,
-    raft_closed: struct { root_generation: u64, owned: source_delivery.Owned, proof: ?publication.RootProof = null, signing_failure: ?SigningFailure = null },
-    consumed: struct {
+    raft_closed: RaftClosed,
+    consumed: Consumed,
+    closed: Closed,
+    applied: Applied,
+
+    const RaftClosed = struct {
+        root_generation: u64,
+        owned: source_delivery.Owned,
+        proof: ?publication.RootProof = null,
+        signing_failure: ?SigningFailure = null,
+    };
+    const Consumed = struct {
         root_generation: u64,
         pinned_root_generation: u64,
         outcome: std.json.Parsed(native.ConsumeOutcome),
@@ -1202,15 +1252,28 @@ pub const ClaimResult = union(enum) {
         expected_digest: ?[32]u8,
         proof: ?publication.RootProof = null,
         signing_failure: ?SigningFailure = null,
-    },
-    closed: struct { root_generation: u64, pinned_root_generation: u64, owned: source_delivery.Owned, view: publication.NativeSigningView, expected_digest: [32]u8, proof: ?publication.RootProof = null, signing_failure: ?SigningFailure = null },
-    applied: struct {
+    };
+    const Closed = struct {
+        root_generation: u64,
+        pinned_root_generation: u64,
+        owned: source_delivery.Owned,
+        view: publication.NativeSigningView,
+        expected_digest: [32]u8,
+        proof: ?publication.RootProof = null,
+        signing_failure: ?SigningFailure = null,
+    };
+    const ClaimSigning = struct {
+        view: publication.NativeSigningView,
+        delivery_digest: ?[32]u8,
+        root_generation: u64,
+    };
+    const Applied = struct {
         root_generation: u64,
         outcome: std.json.Parsed(native.ClaimOutcome),
-        signing: ?struct { view: publication.NativeSigningView, delivery_digest: ?[32]u8, root_generation: u64 } = null,
+        signing: ?ClaimSigning = null,
         signed_delivery: ?publication.RootProof = null,
         signing_failure: ?SigningFailure = null,
-    },
+    };
 
     pub fn needsSigning(self: *const ClaimResult) bool {
         return switch (self.*) {
