@@ -123089,7 +123089,7 @@ test "passage replacement times final acknowledgement through autonomous dense c
                     "ANTFLY_EXPERIMENT_VECTOR_METADATA",        "ANTFLY_EXPERIMENT_SOURCE_SHARING",
                     "ANTFLY_EXPERIMENT_SPLIT_REFERENCE_ADVICE", "ANTFLY_BENCH_TEXT_CRC_HINTS",
                     "ANTFLY_EXPERIMENT_MAPPED_TEXT_CRC",        "ANTFLY_EXPERIMENT_MAPPED_TEXT_PAGES",
-                    "ANTFLY_BENCH_IGNORE_IMAGE_REDIRECTS",
+                    "ANTFLY_BENCH_IGNORE_IMAGE_REDIRECTS",      "ANTFLY_EXPERIMENT_RESIDENT_DIGEST_METADATA",
                 }) |name| {
                     if (platform.env.getenv(name)) |value| try env.put(name, value);
                 }
