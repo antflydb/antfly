@@ -5177,3 +5177,19 @@ images and differed only in following the shared payload locations.
 All 11,717 members matched the oracle on each pass. Warm passes
 issued zero device reads. These timings cover replay matrix loads
 in isolation. They exclude checkpoint ingestion and foreground search.
+
+The populated 4-bit DB run on v0.3.x `f394349084` used writer images,
+bounded reference advice, late observation and the 300-read/s VM root
+device. Reconstruction took 99.50 s outside timing. All 16,384 writes
+acknowledged in 15.68 s (128 batches, p95 322 ms, p99 515 ms, maximum
+554 ms), with 1,410 overlapping active reads during writes. The first
+replay window spent 34.45 s on native payload access and redirected
+6,751 of 11,717 requests. The two apply windows took 61.25 and 10.56 s.
+
+After final acknowledgement, targeted visibility took 82.07 s and
+applied sequence advanced from 8,715 to 8,845 in 83.17 s. Broad rank
+one was first observed at 140.65 s. The slowest broad request took
+65.16 s, so observation time cannot pinpoint when the result changed.
+All 100 projections and active tenant checks passed in the same
+process. Close took 55.65 s. The run failed the 90 s observation
+deadline. This single diagnostic does not qualify sharing by default.
