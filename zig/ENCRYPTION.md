@@ -4190,13 +4190,53 @@ of a mixed-storage join after the election. The isolated rerun passed
 with the same 30-second deadline. The timeout remains unexplained.
 
 Managed reads and joins support `DISTINCT` on direct projections and
-`DISTINCT ON` with direct columns, output aliases or output positions.
+`DISTINCT ON` with direct columns, output aliases, output positions or
+bounded row predicates.
 Rows with the same plaintext compare equal across shards even when their
 ciphertexts differ. A hidden protected key requires its own decrypt grant.
 Buffered results retain that requirement and recheck it at delivery.
 Qualify hidden join keys unless `USING` merges them. The built-in
 `row_number() OVER (...)` used for `DISTINCT ON` requires no user-defined
 routine grant.
+
+Managed `GROUP BY`, `DISTINCT ON` and `ORDER BY` can use comparisons,
+Boolean combinations, negation and null checks over row inputs. These
+expressions require grants for all protected operands even if only a
+public ID or count is returned. Inside an expression a column name
+resolves to the input. A bare ordering key can resolve to a public
+output alias. The focused HTTP test checks denial before reading rows
+and rechecks retained authority after revocation.
+
+To run the six-process range test with encrypted storage for cluster
+files and spill, use the following from `zig/` with the test dependencies
+and stripped CLI installed. The fixture checks both device IDs.
+
+```sh
+ANTFLY_BIN="$PWD/zig-out/bin/antfly" \
+ANTFLY_QUALIFY_ENCRYPTED_VOLUMES=1 \
+ANTFLY_MANAGED_WIDE_JOIN=1 ANTFLY_MANAGED_RANGE_LOAD_ROWS=256 \
+python -m pytest -s -v \
+  e2e/antfly/test_managed_enrollment.py::test_clustered_managed_relational_range_reads
+```
+
+Stripped Debug CLI `cc4c2f26818b` passed the prepared six-process test
+on encrypted APFS, including 256 additional 60 KiB values on each side.
+The test observed spill, checked cleanup, grouped by a comparison of
+the protected columns and exercised grant changes and leader replacement.
+The first run lost an idle writer connection. The test now opens a fresh
+writer for the updates while retaining the prepared reader. A separate
+run returned `StatementCompletionUnknown` on the second update. Its cause
+is unresolved. The passing run used a fresh cluster without replaying
+that statement.
+
+The built-in encrypted fixture initially saw a retryable consistent-read
+failure on a later mixed-storage query after the election. The test now
+allows up to 30 seconds for each affected read-only statement to succeed
+when the server explicitly marks the error retryable. It never retries
+the write or permission checks. Stripped Debug CLI `8c8e279dbf18`
+passed the complete six-process run with this fixture on encrypted APFS,
+including both updates, 15 MiB per side, observed spill, cleanup, revocation
+and the post-election reads.
 
 Stripped Debug CLI `a5a2e6ef2e7e` passed the clustered range test with
 the default workload and again on encrypted APFS with 256 extra rows

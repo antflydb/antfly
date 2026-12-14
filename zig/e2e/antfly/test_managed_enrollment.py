@@ -1438,13 +1438,8 @@ def managed_enrollment_cluster(request, tmp_path, monkeypatch):
     if binary.name != "antfly" or not binary.exists():
         pytest.skip(f"managed enrollment e2e requires the antfly binary: {binary}")
     monkeypatch.setenv("ANTFLY_BOOTSTRAP_ADMIN_PASSWORD", AUTH_BOOTSTRAP_PASSWORD)
-    if (
-        request.node.name == "test_clustered_managed_relational_range_reads"
-        and os.environ.get("ANTFLY_MANAGED_WIDE_JOIN") == "1"
-    ):
-        spill_root = tmp_path / "managed-sql-spill"
-        spill_root.mkdir(mode=0o700)
-        monkeypatch.setenv("ANTFLY_SQL_SPILL_DIR", str(spill_root.resolve()))
+    range_reads = request.node.name == "test_clustered_managed_relational_range_reads"
+    wide_join = range_reads and os.environ.get("ANTFLY_MANAGED_WIDE_JOIN") == "1"
     callspec = getattr(request.node, "callspec", None)
     previous_package = (
         os.environ.get("ANTFLY_PRE_DOCUMENT_PATHS_BIN")
@@ -1474,13 +1469,21 @@ def managed_enrollment_cluster(request, tmp_path, monkeypatch):
         "signed_manifest", False
     )
     with ExitStack() as resources:
-        if (
-            request.node.name == "test_live_replica_rotation_waits_for_quorum"
-            and os.environ.get("ANTFLY_QUALIFY_ENCRYPTED_VOLUMES") == "1"
+        volume = os.environ.get("ANTFLY_QUALIFY_ENCRYPTED_VOLUMES") == "1"
+        if volume and (
+            range_reads
+            or request.node.name == "test_live_replica_rotation_waits_for_quorum"
         ):
             from encrypted_volumes import encrypted_image
 
-            tmp_path = resources.enter_context(encrypted_image("managed-rotation"))
+            name = "managed-range" if range_reads else "managed-rotation"
+            tmp_path = resources.enter_context(encrypted_image(name))
+            if range_reads:
+                monkeypatch.setenv("TMPDIR", str(tmp_path))
+        if wide_join:
+            spill_root = tmp_path / "managed-sql-spill"
+            spill_root.mkdir(mode=0o700)
+            monkeypatch.setenv("ANTFLY_SQL_SPILL_DIR", str(spill_root.resolve()))
         cluster_type = (
             _strict_tls_enrollment_cluster(tmp_path, resources)
             if strict_pq
@@ -1505,6 +1508,10 @@ def managed_enrollment_cluster(request, tmp_path, monkeypatch):
             ),
         )
         try:
+            if volume and range_reads:
+                assert cluster.root.stat().st_dev == tmp_path.stat().st_dev
+                if wide_join:
+                    assert spill_root.stat().st_dev == tmp_path.stat().st_dev
             yield cluster
         finally:
             report = getattr(request.node, "rep_call", None)
@@ -5421,11 +5428,7 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
 
     public = "SELECT _id, visits FROM range_records WHERE visits >= %s ORDER BY visits DESC LIMIT 1"
     private = "SELECT _id, visits, notes FROM range_records WHERE visits >= %s"
-    with (
-        connect(writer) as writes,
-        connect(reader) as reads,
-        ExitStack() as refreshed,
-    ):
+    with connect(writer) as writes:
         for row in rows:
             assert (
                 writes.execute(
@@ -5456,6 +5459,8 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
             "INSERT INTO range_labels (_id, visits, notes) VALUES (%s, %s, %s)",
             ("y-duplicate", 42, label_marker),
         )
+
+    with connect(reader) as reads, ExitStack() as refreshed:
 
         def joined_rows():
             return reads.execute(
@@ -5807,6 +5812,53 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
                 prepare=True,
             ).fetchall()
 
+        # Both tables contribute hidden operands. The label marker selects
+        # one of the two joined rows and the equality requires both grants.
+        partition = "(l.notes = %s OR l.notes = r.notes)"
+
+        def grouped_predicate():
+            return sorted(
+                reads.execute(
+                    f"SELECT sum(l.visits) {joined} GROUP BY {partition}",
+                    (label_marker,),
+                    prepare=True,
+                ).fetchall()
+            )
+
+        def distinct_predicate():
+            return sorted(
+                reads.execute(
+                    f"SELECT DISTINCT ON ({partition}) r._id {joined}",
+                    (label_marker,),
+                    prepare=True,
+                ).fetchall()
+            )
+
+        def ordered_predicate():
+            return reads.execute(
+                f"SELECT r._id {joined} ORDER BY {partition}, r._id",
+                (label_marker,),
+                prepare=True,
+            ).fetchall()
+
+        def mixed_predicate_order():
+            return reads.execute(
+                "SELECT n.score FROM range_native n JOIN range_labels l "
+                "ON n.id = l._id ORDER BY l.notes = %s, n.score",
+                (label_marker,),
+                prepare=True,
+            ).fetchall()
+
+        def shadowed_order():
+            # A bare ORDER BY notes would use the public alias. Within a
+            # comparison the name instead denotes the private input.
+            return reads.execute(
+                "SELECT visits AS notes FROM range_labels WHERE visits > 0 "
+                "ORDER BY notes = %s, visits",
+                (label_marker,),
+                prepare=True,
+            ).fetchall()
+
         def distinct_count():
             return reads.execute(
                 "SELECT count(DISTINCT notes) FROM range_labels WHERE visits > 0",
@@ -5862,6 +5914,11 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
             assert joined_having() == [("0-lower",)]
             assert hidden_aggregate_order() == [(42,), (9,), (13,), (15,)]
             assert joined_aggregate_order() == [("z-upper",), ("0-lower",)]
+            assert grouped_predicate() == [(13,), (15,)]
+            assert distinct_predicate() == [("0-lower",), ("z-upper",)]
+            assert ordered_predicate() == [("z-upper",), ("0-lower",)]
+            assert mixed_predicate_order() == [(11,), (9,)]
+            assert shadowed_order() == [(9,), (15,), (13,), (42,)]
             assert distinct_count() == (3,)
             assert distinct_joined() == [("0-lower",), ("z-upper",)]
 
@@ -6009,6 +6066,11 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
             joined_having,
             hidden_aggregate_order,
             joined_aggregate_order,
+            grouped_predicate,
+            distinct_predicate,
+            ordered_predicate,
+            mixed_predicate_order,
+            shadowed_order,
             distinct_count,
             ambiguous_key,
         ):
@@ -6104,6 +6166,11 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
             joined_having,
             hidden_aggregate_order,
             joined_aggregate_order,
+            grouped_predicate,
+            distinct_predicate,
+            ordered_predicate,
+            mixed_predicate_order,
+            shadowed_order,
             distinct_count,
             ambiguous_key,
         ):
@@ -6230,6 +6297,9 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
                 "slot": int.from_bytes(opened.content[96:100], "little"),
             }
 
+        # The prepared read matrix can exceed the writer idle timeout.
+        # Keep the reader and its plans, then open a writer for both updates.
+        writes = refreshed.enter_context(connect(writer))
         token = open_lease()
         sequence, more = page(0, token, split_key, 4)
         assert more
@@ -6474,6 +6544,27 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
                     assert result.result() == expected_matches
                 assert observed, "wide managed join did not create a spill directory"
                 assert not list(spill_root.iterdir())
+
+                # The two inputs have distinct primary keys. Equal public
+                # visit counts put every pair of wide protected values in
+                # the same row, then the hidden comparison partitions them.
+                def wide_partition():
+                    return sorted(
+                        reads.execute(
+                            "SELECT count(*), max(r.visits) FROM range_records r "
+                            "JOIN range_labels l ON r.visits = l.visits "
+                            "WHERE r.visits < 0 GROUP BY r.notes = l.notes",
+                            prepare=True,
+                        ).fetchall()
+                    )
+
+                expected_partition = (
+                    [(load_rows, -1)]
+                    if dense_join
+                    else [(1, -load_rows), (load_rows - 1, -1)]
+                )
+                assert wide_partition() == expected_partition
+                assert not list(spill_root.iterdir())
                 expected_groups = [(1, -i) for i in range(load_rows, 0, -1)]
                 assert sorted(wide_groups()) == expected_groups
                 assert not list(spill_root.iterdir())
@@ -6527,6 +6618,8 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
                     mixed_outer()
                 with pytest.raises(psycopg.errors.InsufficientPrivilege):
                     wide_groups()
+                with pytest.raises(psycopg.errors.InsufficientPrivilege):
+                    wide_partition()
                 assert not list(spill_root.iterdir())
 
             load_marker = payload[:33]
@@ -6560,22 +6653,27 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
 
         # Native scores have their own Raft election. The managed leader
         # probes above do not establish read readiness for that group.
-        def mixed_after_election():
-            try:
-                return mixed_rows()
-            except psycopg.errors.TooManyConnections as exc:
-                if not json.loads(exc.diag.message_detail or "{}").get("retryable"):
-                    raise
-                return None
+        # A native route can change again after the first successful read.
+        # Only retry whole read-only statements explicitly marked retryable.
+        def mixed_after_election(query):
+            def attempt():
+                try:
+                    return query()
+                except psycopg.errors.TooManyConnections as exc:
+                    if (
+                        json.loads(exc.diag.message_detail or "{}").get("retryable")
+                        is not True
+                    ):
+                        raise
+                    return None
 
-        assert (
-            wait_until(
-                mixed_after_election,
+            return wait_until(
+                attempt,
                 ready_when=lambda value: value is not None,
                 timeout_s=30,
             )
-            == expected_mixed
-        )
+
+        assert mixed_after_election(mixed_rows) == expected_mixed
         assert joined_private() == expected_private
         assert joined_rows() == expected_join
         change_grant(f"GRANT {role_names[4]} TO {reader[0]}")
@@ -6585,6 +6683,7 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
         if wide_join:
             assert wide_outer() == expected_outer
             assert sorted(wide_groups()) == expected_groups
+            assert wide_partition() == expected_partition
         change_grant(f"REVOKE {role_names[2]} FROM {reader[0]}")
         with pytest.raises(psycopg.errors.InsufficientPrivilege):
             matched_ids()
@@ -6601,9 +6700,17 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
             boolean_aggregates()
         with pytest.raises(psycopg.errors.InsufficientPrivilege):
             predicate_counts()
-        assert mixed_boolean_filter() == [(9,)]
+        if wide_join:
+            with pytest.raises(psycopg.errors.InsufficientPrivilege):
+                wide_partition()
+        for query in (grouped_predicate, distinct_predicate, ordered_predicate):
+            with pytest.raises(psycopg.errors.InsufficientPrivilege):
+                query()
+        assert mixed_after_election(mixed_predicate_order) == [(11,), (9,)]
+        assert shadowed_order() == [(9,), (15,), (13,), (42,)]
+        assert mixed_after_election(mixed_boolean_filter) == [(9,)]
         assert branch_residual() == [("0-lower",), ("z-upper",)]
-        assert mixed_residual() == [(11,)]
+        assert mixed_after_election(mixed_residual) == [(11,)]
         with pytest.raises(psycopg.errors.InsufficientPrivilege):
             mixed_rows()
         with pytest.raises(psycopg.errors.InsufficientPrivilege):
