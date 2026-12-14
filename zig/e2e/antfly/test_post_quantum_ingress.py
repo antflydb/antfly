@@ -32,6 +32,8 @@ import conftest as harness
 from helpers import wait_until
 from test_backup_restore import (
     ThreeByThreeBackupCluster,
+    _assert_group_local_rows,
+    _batch_cluster_docs_when_writable,
     _create_cluster_table_when_admitted,
     _lookup_doc_from_url,
     _metadata_quorum_leader_id,
@@ -983,7 +985,8 @@ def test_data_raft_requires_post_quantum_tls(tmp_path, monkeypatch, strict_metad
     os.environ.get("ANTFLY_E2E_QUEPAXA") != "1",
     reason="set ANTFLY_E2E_QUEPAXA=1 to run QuePaxa qualification",
 )
-def test_quepaxa_peers_require_post_quantum_tls(tmp_path):
+@pytest.mark.parametrize("rolling", [False, True], ids=["cold", "rolling"])
+def test_quepaxa_peers_require_post_quantum_tls(tmp_path, rolling):
     haproxy = os.environ.get("ANTFLY_HAPROXY") or shutil.which("haproxy")
     openssl = os.environ.get("ANTFLY_PQ_OPENSSL") or shutil.which("openssl")
     if not haproxy or not openssl:
@@ -1016,7 +1019,7 @@ def test_quepaxa_peers_require_post_quantum_tls(tmp_path):
                 super()._write_config()
                 self.process_env.update(
                     ANTFLY_RAFT_TLS_KEY_EXCHANGE="require_mlkem1024_mldsa87",
-                    ANTFLY_RAFT_TLS_CA_FILE=str(overlap),
+                    ANTFLY_RAFT_TLS_CA_FILE=str(ca if rolling else overlap),
                 )
                 self.control_ports = self.port_reservations.reserve_many(3)
                 self.metadata_peer_ports = self.port_reservations.reserve_many(3)
@@ -1033,6 +1036,44 @@ def test_quepaxa_peers_require_post_quantum_tls(tmp_path):
                     for node, port in enumerate(self.metadata_peer_ports, start=1)
                 }
                 self.config_path.write_text(json.dumps(config), encoding="utf-8")
+
+                if rolling:
+                    self.listeners = {}
+                    for role, stack, ports, backends in (
+                        (
+                            "control",
+                            control_proxy,
+                            self.control_ports,
+                            self.metadata_admin_ports,
+                        ),
+                        (
+                            "metadata",
+                            metadata_proxy,
+                            self.metadata_peer_ports,
+                            self.metadata_raft_ports,
+                        ),
+                        (
+                            "data",
+                            data_proxy,
+                            self.data_peer_ports,
+                            self.data_raft_ports,
+                        ),
+                    ):
+                        for index, (port, backend) in enumerate(
+                            zip(ports, backends, strict=True)
+                        ):
+                            slot = stack.enter_context(ExitStack())
+                            log = slot.enter_context(
+                                self.proxy(
+                                    f"{role}-{index}",
+                                    group,
+                                    [port],
+                                    [backend],
+                                    reserved=True,
+                                )
+                            )
+                            self.listeners[role, index] = slot, port, backend, log
+                    return
 
                 self.control_log = control_proxy.enter_context(
                     self.control("control", pem, reserved=True)
@@ -1103,7 +1144,7 @@ def test_quepaxa_peers_require_post_quantum_tls(tmp_path):
                     identity=identity,
                 )
 
-        def require_peer_traffic(log, route='"POST /quepaxa/v1/peer '):
+        def require_peer_traffic(log, route='"POST /quepaxa/v1/peer ', *, single=False):
             def served_all():
                 listeners = set()
                 for line in log.read_text().splitlines():
@@ -1112,7 +1153,9 @@ def test_quepaxa_peers_require_post_quantum_tls(tmp_path):
                     fields = line.split()
                     if fields[5].startswith("2"):
                         listeners.add(fields[2])
-                return listeners == {"peer0~", "peer1~", "peer2~"}
+                return listeners == (
+                    {"peer0~"} if single else {"peer0~", "peer1~", "peer2~"}
+                )
 
             assert wait_until(served_all, timeout_s=15), log.read_text()[-2000:]
 
@@ -1152,9 +1195,16 @@ def test_quepaxa_peers_require_post_quantum_tls(tmp_path):
             # The active owner handles catalog updates. Every control
             # endpoint independently serves runtime topology discovery.
             discovery = '"GET /metadata/v1/runtime-topology '
-            require_peer_traffic(cluster.control_log, discovery)
-            require_peer_traffic(cluster.metadata_log)
-            require_peer_traffic(cluster.data_log)
+            peer_rpc = '"POST /quepaxa/v1/peer '
+            if rolling:
+                for (role, _), (_, _, _, log) in cluster.listeners.items():
+                    require_peer_traffic(
+                        log, discovery if role == "control" else peer_rpc, single=True
+                    )
+            else:
+                require_peer_traffic(cluster.control_log, discovery)
+                require_peer_traffic(cluster.metadata_log)
+                require_peer_traffic(cluster.data_log)
 
             def exercise_peers(name, offered_group, reason, phase):
                 metadata_proxy.close()
@@ -1211,30 +1261,94 @@ def test_quepaxa_peers_require_post_quantum_tls(tmp_path):
                             timeout_s=30,
                         ), cluster.debug_logs()
 
-            exercise_peers("classical", "X25519", "no suitable key share", "after")
-            check_rows("before", "after")
+            witnessed = {"before": {"phase": "before"}}
 
-            # Switch all internal listeners before retiring the original issuer.
-            control_proxy.close()
-            rotated_control = control_proxy.enter_context(
-                cluster.control("control-rotated", new_pem)
-            )
-            cluster.process_env["ANTFLY_RAFT_TLS_CA_FILE"] = str(new_ca)
-            for metadata in (False, True):
-                processes = cluster.metadata_procs if metadata else cluster.data_procs
-                for proc in processes:
-                    proc.kill()
-                for proc in processes:
-                    proc.wait(timeout=10)
-            for metadata in (True, False):
-                cluster.restart_crashed_nodes(metadata=metadata, indices=range(3))
-            assert wait_until(cluster.all_data_nodes_registered, timeout_s=45), (
-                cluster.debug_logs()
-            )
+            def roll_trust(bundle, stage):
+                cluster.process_env["ANTFLY_RAFT_TLS_CA_FILE"] = str(bundle)
+                for metadata in (True, False):
+                    role = "catalog" if metadata else "data"
+                    procs = cluster.metadata_procs if metadata else cluster.data_procs
+                    for index, proc in enumerate(procs):
+                        proc.kill()
+                        proc.wait(timeout=10)
+                        phase = f"{stage}-{role}-{index}"
+                        batch = {phase: {"phase": phase}}
+                        _batch_cluster_docs_when_writable(
+                            cluster,
+                            api,
+                            table,
+                            inserts=batch,
+                            offline_data=() if metadata else (index,),
+                            offline_metadata=index if metadata else None,
+                        )
+                        witnessed.update(batch)
+                        cluster.restart_crashed_node(metadata=metadata, index=index)
+                        topology = wait_until(
+                            lambda: cluster.fully_replicated_topology(
+                                table, shard_count=1
+                            ),
+                            timeout_s=45,
+                        )
+                        assert topology, cluster.debug_logs()
+                        # A routed public read could succeed via another voter.
+                        # Require the rejoining store to apply its missed write.
+                        _assert_group_local_rows(cluster, topology, witnessed)
+
+            if rolling:
+                roll_trust(overlap, "expand")
+                # Rotate just one listener at a time. Leave both other
+                # routes in that tier serving their current certificate.
+                for (role, index), (
+                    slot,
+                    port,
+                    backend,
+                    _,
+                ) in cluster.listeners.items():
+                    slot.close()
+                    phase = f"listener-{role}-{index}"
+                    log = slot.enter_context(
+                        cluster.proxy(
+                            phase,
+                            group,
+                            [port],
+                            [backend],
+                            reserved=False,
+                            identity=new_pem,
+                        )
+                    )
+                    batch = {phase: {"phase": phase}}
+                    _seed_cluster_docs_when_writable(cluster, api, table, batch)
+                    witnessed.update(batch)
+                    require_peer_traffic(
+                        log, discovery if role == "control" else peer_rpc, single=True
+                    )
+                roll_trust(new_ca, "contract")
+            else:
+                exercise_peers("classical", "X25519", "no suitable key share", "after")
+                check_rows("before", "after")
+                control_proxy.close()
+                rotated_control = control_proxy.enter_context(
+                    cluster.control("control-rotated", new_pem)
+                )
+                cluster.process_env["ANTFLY_RAFT_TLS_CA_FILE"] = str(new_ca)
+                for metadata in (False, True):
+                    processes = (
+                        cluster.metadata_procs if metadata else cluster.data_procs
+                    )
+                    for proc in processes:
+                        proc.kill()
+                    for proc in processes:
+                        proc.wait(timeout=10)
+                for metadata in (True, False):
+                    cluster.restart_crashed_nodes(metadata=metadata, indices=range(3))
+                assert wait_until(cluster.all_data_nodes_registered, timeout_s=45), (
+                    cluster.debug_logs()
+                )
 
             # Retired listeners still offer the required ML-KEM group and
             # ML-DSA-87 leaf. Only the issuer has fallen out of trust.
-            require_peer_traffic(rotated_control, discovery)
+            if not rolling:
+                require_peer_traffic(rotated_control, discovery)
             control_proxy.close()
             offsets = [path.stat().st_size for path in cluster.data_log_paths]
             with cluster.control("control-retired", pem) as rejected:
@@ -1270,7 +1384,17 @@ def test_quepaxa_peers_require_post_quantum_tls(tmp_path):
             cluster.restart_crashed_nodes(metadata=False, indices=range(3))
             require_peer_traffic(current_control, discovery)
             exercise_peers("retired", group, "SSL handshake failure", "rotated")
-            check_rows("before", "after", "rotated")
+            if not rolling:
+                check_rows("before", "after", "rotated")
+            else:
+                check_rows(*witnessed, "rotated")
+                witnessed["rotated"] = {"phase": "rotated"}
+                topology = wait_until(
+                    lambda: cluster.fully_replicated_topology(table, shard_count=1),
+                    timeout_s=45,
+                )
+                assert topology, cluster.debug_logs()
+                _assert_group_local_rows(cluster, topology, witnessed)
             success = True
         finally:
             cluster.stop(test_failed=not success)

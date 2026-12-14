@@ -1706,8 +1706,19 @@ with the required hybrid key exchange. After listener recovery and data
 process restart, all three data endpoints returned rows written before,
 during and after the transition. The drill used a cold trust cutover.
 Stripped Debug CLI `1f9fb185d8b9` repeated the nine-listener drill with
-HAProxy 3.2.13 and OpenSSL 3.5.9. Rolling CA removal with live connections
-remains unqualified.
+HAProxy 3.2.13 and OpenSSL 3.5.9.
+
+That binary also passed a rolling trust change. Starting with only
+the old issuer, the drill installed the two-issuer bundle one process
+at a time on three metadata and three data voters. It then switched
+each of nine independent listeners to the new issuer, required a
+successful request on each replacement, and rolled all six voters
+again with only the new issuer. Every voter restart required a committed
+write while the voter was offline and local reads from all three data
+stores after rejoin. After the retired-issuer rejection and recovery
+checks, all three data voters served all 23 rows. This tests progress
+with individual processes offline. It does not measure uninterrupted
+service or qualify a hosted proxy configuration.
 
 The six-process qualification uses ML-KEM-1024 and ML-DSA-87 for metadata
 and data Raft peers and data-to-metadata control calls. It checks that both
