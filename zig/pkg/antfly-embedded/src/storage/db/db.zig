@@ -49570,18 +49570,7 @@ pub const DB = struct {
         }
     };
 
-    fn searchRequestWithAlgebraicDocFilterAlloc(self: *DB, req: types.SearchRequest) !AlgebraicDocFilterRequest {
-        if (builtin.is_test and req.filter_query_json.len != 0) if (db_query_search.passage_filter) |selection| {
-            try selection.bind(self, req);
-            if (!selection.preparing and selection.resolved != null) {
-                var next = req;
-                next.filter_query_json = "";
-                next.resolved_doc_filter = &selection.resolved.?;
-                next.resolved_doc_filter_owned = false;
-                return .{ .req = next };
-            }
-        };
-        if (req.filter_query_json.len == 0 and req.exclusion_query_json.len == 0) return .{ .req = req };
+    fn resolvePrimaryOrTextFilterAlloc(self: *DB, req: types.SearchRequest) !?AlgebraicDocFilterRequest {
         // `_id` is the primary identity access path, not a user-provisioned
         // secondary index. Resolve a closed ID union directly even for callers
         // that require exact native resolution (notably canonical MATCH anchor
@@ -49610,6 +49599,22 @@ pub const DB = struct {
         if (!req.require_algebraic_filter_resolution and req.doc_filter_bindings.len == 0) {
             if (try self.searchRequestWithDynamicStructuredDocFilterAlloc(req)) |direct| return direct;
         }
+        return null;
+    }
+
+    fn searchRequestWithAlgebraicDocFilterAlloc(self: *DB, req: types.SearchRequest) !AlgebraicDocFilterRequest {
+        if (builtin.is_test and req.filter_query_json.len != 0) if (db_query_search.passage_filter) |selection| {
+            try selection.bind(self, req);
+            if (!selection.preparing and selection.resolved != null) {
+                var next = req;
+                next.filter_query_json = "";
+                next.resolved_doc_filter = &selection.resolved.?;
+                next.resolved_doc_filter_owned = false;
+                return .{ .req = next };
+            }
+        };
+        if (req.filter_query_json.len == 0 and req.exclusion_query_json.len == 0) return .{ .req = req };
+        if (try self.resolvePrimaryOrTextFilterAlloc(req)) |direct| return direct;
         const entry = self.core.index_manager.algebraicIndex(null) orelse {
             self.recordUnsupportedDocSetFilterShape();
             if (req.require_algebraic_filter_resolution) return error.UnsupportedQueryRequest;
@@ -50316,7 +50321,7 @@ pub const DB = struct {
                 // document sets. Named bindings require the algebraic planner.
                 if (snapshot_req.doc_filter_bindings.len != 0 or snapshot_req.require_algebraic_filter_resolution)
                     return declineDenseSnapshot("filter_index");
-                scope = (try self.searchRequestWithDynamicStructuredDocFilterAlloc(snapshot_req)) orelse return declineDenseSnapshot("filter_residual");
+                scope = (try self.resolvePrimaryOrTextFilterAlloc(snapshot_req)) orelse return declineDenseSnapshot("filter_residual");
             }
             if (scope.resolved_doc_filter == null or scope.resolved_doc_filter.?.hasLegacy() or
                 scope.req.filter_query_json.len != 0 or scope.req.exclusion_query_json.len != 0 or scope.req.doc_filter_bindings.len != 0)
