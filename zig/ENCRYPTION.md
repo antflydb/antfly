@@ -8199,7 +8199,7 @@ confidentiality after download, require Antfly archive encryption for the
 downloadable payload and demonstrate a restore independently of the bucket.
 [Colony managed backup lifecycle](https://github.com/antflydb/colony/blob/336e380b2/docs/cloud/managed-backup-gcs.md)
 
-For fleet retirement use a version 3, 4 or 5 plan with independent inventory files
+For fleet retirement use a version 3 through 6 plan with independent inventory files
 for local, EBS, AWS Backup, S3 and GCS scopes. The verifier hashes each
 inventory and reconciles its retained resources against the report within
 the audit window. An omitted copy fails reconciliation even when the report
@@ -8209,7 +8209,7 @@ and reported archive and table ciphers must agree. The verifier compares
 stream IDs and reported ciphers for shared native repository blobs across
 different manifests and independently audited archive copies. Rerun older
 S3 audits that lack the authenticated stream ID in `object_id` before
-using them in version 3 through 5 plans. Local native primary archives must
+using them in version 3 through 6 plans. Local native primary archives must
 also agree on each group's wrapping key. Identical retained Lite files must report the same file
 ID and wrapping key. Conflicting evidence blocks clearance across the fleet
 while preserving reported dependencies. S3 storage keys can differ
@@ -8257,6 +8257,16 @@ verified the restored row on each voter. Version 5 then cleared the old
 transport key while retaining both dependencies on the old table key.
 The S3 version and recovery role comparisons used simulated evidence.
 
+Version 6 joins every EBS snapshot and AWS Backup recovery point to a
+separate local retirement audit of the restored directory stores. Each
+restore must occur after the provider audit. The local audit precedes
+cold reopen and data verification. A missing, reused or overlapping
+restore scope blocks clearance for all keys. Simulated fleet tests found
+an old wrapping key inside a restored directory despite current provider
+keys and successful reads from all three live voters. Real IAM, KMS and
+snapshot recovery drills remain deployment gates.
+[Snapshot recovery evidence](../docs/reference/s3-storage.md#reconciling-retirement-evidence-across-storage-scopes)
+
 A clear result applies only
 to the inventoried copies and cannot cover unreported cloud versions.
 The verifier preserves known dependencies when another scope is unverified and
@@ -8278,7 +8288,7 @@ ciphertext before restoring a document to encrypted Lite. It passed with
 simulated GCS responses and stripped macOS arm64 CLI `689aea8fdf26`,
 including rejection of changed ciphertext and a wrong recovery key. Hosted GCS
 identity and restore qualification remain deployment gates.
-For dedicated portable AFE prefixes, version 3 through 5 fleet plans can
+For dedicated portable AFE prefixes, version 3 through 6 fleet plans can
 pin a restore report for every GCS generation. Reconciliation checks
 provider metadata, the known document digest and the authenticated
 archive key against the fleet targets. Missing reports and soft-deleted
@@ -8288,7 +8298,7 @@ simulated GCS responses. The fleet verifier cleared an unrelated Cloud
 KMS version and blocked the archive wrapping key. Production recovery
 identity and mixed native repository prefixes need separate evidence.
 
-For fleet plans 3–5, inventory audits of the same bucket must agree
+For fleet plans 3–6, inventory audits of the same bucket must agree
 on the S3 owner, region and default key or the GCS project and default
 key. GCS reports must also agree on the bucket creation time and
 metageneration. Historical metadata-only reports without either revision

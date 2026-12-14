@@ -495,7 +495,7 @@ primary. Account for WAL, independently stored indexes and other
 artifacts separately.
 
 The retention auditor also records the SHA-256 digest of the primary
-checkpoint's embedded `directory.key`. Refresh older version 3 through 5
+checkpoint's embedded `directory.key`. Refresh older version 3 through 6
 reports that include primary checkpoints before evaluating retirement.
 The fleet verifier compares matching envelopes across live stores,
 checkpoints and retained archives. Conflicting owners, store IDs or
@@ -863,7 +863,7 @@ provider restore and a new pinned generation. [Cloud Storage object reads](https
 
 ### Reconcile GCS archive recoveries with fleet keys
 
-For a dedicated prefix of portable AFE backups, version 3 through 5
+For a dedicated prefix of portable AFE backups, version 3 through 6
 retirement plans can check the Antfly archive wrapping keys alongside
 the Cloud KMS keys. Run the generation audit first, then the restore
 drill above for each live and noncurrent generation. Keep the prefix

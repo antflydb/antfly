@@ -2508,8 +2508,8 @@ def test_backup_report_is_pinned_and_rechecked(backup_plan, monkeypatch):
     assert evidence.reconcile(plan, lambda: now)["status"] == evidence.UNVERIFIED
     original = evidence.match_backup_recovery
 
-    def change_report(*args):
-        result = original(*args)
+    def change_report(*args, **kwargs):
+        result = original(*args, **kwargs)
         path.write_text("{}")
         return result
 
@@ -2661,3 +2661,231 @@ def test_retained_history_needs_exact_replay_and_cannot_stand_for_voter(
         pin["ready"]["cut"]["index"] += 1
     result = evidence.reconcile(publish(), lambda: now)
     assert result["status"] == ("unverified" if fault else "verified_clear")
+
+
+@pytest.fixture
+def snapshot_plan(backup_plan, tmp_path):
+    plan, reports, _, _, _, publish, now = backup_plan
+    template = next(s for s in plan["scopes"] if s["id"] == "local")
+    snapshot = reports["ebs"]["snapshots"][0]
+    vault = reports["vaults"]["vaults"][0]
+    point = vault["recovery_points"][0]
+    rows = []
+    for i, (scope, source, key) in enumerate(
+        (
+            ("ebs", {"snapshot_id": snapshot["snapshot_id"]}, snapshot["kms_key_arn"]),
+            (
+                "vaults",
+                {
+                    "vault_arn": vault["vault_arn"],
+                    "recovery_point_arn": point["recovery_point_arn"],
+                },
+                point["kms_key_arn"],
+            ),
+        )
+    ):
+        local = "restored-" + scope
+        root = str(tmp_path / local)
+        entry = deepcopy(template)
+        entry.update(
+            id=local, report=local + ".json", inventory=local + ".inventory.json"
+        )
+        entry["scope"]["directory_envelope_roots"] = [root]
+        digest = f"{100 + i:02x}" * 32
+        item = {
+            "ref": "primary",
+            "format": "directory_key",
+            "owner": "voter",
+            "path": local + "/directory.key",
+            "sha256": digest,
+        }
+        inventory = tmp_path / entry["inventory"]
+        inventory.write_text(json.dumps({"version": 1, "copies": [item]}))
+        entry["inventory_sha256"] = hashlib.sha256(inventory.read_bytes()).hexdigest()
+        plan["scopes"].append(entry)
+        plan["voter_recovery"]["retained_directories"][local] = ["primary"]
+        audit = deepcopy(reports["local"])
+        audit.update(
+            inventory_sha256=entry["inventory_sha256"],
+            directory_envelope_coverage=[
+                {"path": root, "status": "verified", "envelope_count": 1}
+            ],
+            copies=[
+                {
+                    "ref": "primary",
+                    "format": "directory_key",
+                    "expected_sha256": digest,
+                    "object_id": digest[:32],
+                    "wrapping_key_id": "new",
+                    "status": "verified_other_key",
+                }
+            ],
+        )
+        reports[local] = audit
+        rows.append(
+            {
+                "scope_id": scope,
+                "inventory_sha256": reports[scope]["inventory_sha256"],
+                "source": source,
+                "kms_key_arn": key,
+                "associated_kms_key_arns": [],
+                "local_scope_id": local,
+                "local_inventory_sha256": entry["inventory_sha256"],
+                "restored_at": reports[scope]["completed_at"],
+                "recovered_at": audit["completed_at"],
+                "cold_reopen": True,
+                "restored": True,
+                "data_verified": True,
+            }
+        )
+    path = tmp_path / "snapshot-drills.json"
+    report = {"version": 1, "recovery_identity": "recovery-role", "copies": rows}
+    plan.update(
+        version=6,
+        snapshot_recovery={"path": path.name, "recovery_identity": "recovery-role"},
+    )
+
+    def write():
+        path.write_text(json.dumps(report))
+        plan["snapshot_recovery"]["sha256"] = hashlib.sha256(
+            path.read_bytes()
+        ).hexdigest()
+        return publish()
+
+    return plan, reports, report, write, now
+
+
+def test_snapshot_drills_retain_inner_dependencies(snapshot_plan, capsys):
+    plan, reports, report, publish, _ = snapshot_plan
+    report["copies"].reverse()
+    assert evidence.main([str(publish())]) == 0
+    fleet = json.loads(capsys.readouterr().out)["fleet"]
+    assert fleet["snapshot_recovery"] == {
+        "status": "verified",
+        "copy_count": 2,
+        "envelope_count": 2,
+        "sha256": plan["snapshot_recovery"]["sha256"],
+    }
+    assert fleet["voter_recovery"]["retained_directory_count"] == 3
+    restored = reports["restored-ebs"]
+    restored["copies"][0].update(wrapping_key_id="old", status="requires_key")
+    restored["status"] = evidence.DEPENDENCY
+    assert evidence.main([str(publish())]) == 1
+    fleet = json.loads(capsys.readouterr().out)["fleet"]
+    assert fleet["snapshot_recovery"]["status"] == "verified"
+    assert (
+        next(k for k in fleet["keys"] if k["key"] == "old")["status"]
+        == evidence.DEPENDENCY
+    )
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        lambda r: r.update(recovery_identity="different"),
+        lambda r: r["copies"].pop(),
+        lambda r: r["copies"][0]["source"].update(snapshot_id="snap-00000000"),
+        lambda r: r["copies"][1]["source"].update(vault_arn="wrong"),
+        lambda r: r["copies"][1]["source"].update(recovery_point_arn="wrong"),
+        lambda r: r["copies"][1].update(kms_key_arn="other"),
+        lambda r: r["copies"][0].update(associated_kms_key_arns=["unknown"]),
+        lambda r: r["copies"][1].update(inventory_sha256="ab" * 32),
+        lambda r: r["copies"][0].update(local_inventory_sha256="ab" * 32),
+        lambda r: r["copies"][0].update(restored_at="2020-01-01T00:00:00Z"),
+        lambda r: r["copies"][0].update(recovered_at="2020-01-01T00:00:00Z"),
+        lambda r: r["copies"][1].update(
+            local_scope_id="restored-ebs",
+            local_inventory_sha256=r["copies"][0]["local_inventory_sha256"],
+        ),
+        lambda r: r["copies"][0].update(restored=False),
+        lambda r: r["copies"][0].update(cold_reopen=1),
+        lambda r: r["copies"][1].update(data_verified=False),
+    ],
+)
+def test_snapshot_recovery_gap_blocks_fleet(snapshot_plan, change):
+    _, _, report, publish, now = snapshot_plan
+    change(report)
+    result = evidence.reconcile(publish(), lambda: now)
+    assert result["status"] == evidence.UNVERIFIED
+    assert result["fleet"]["snapshot_recovery"]["status"] == evidence.UNVERIFIED
+    assert all(row["status"] == evidence.UNVERIFIED for row in result["fleet"]["keys"])
+
+
+def test_snapshot_audit_cannot_be_replaced_by_live_store(snapshot_plan):
+    _, reports, report, publish, now = snapshot_plan
+    report["copies"][0].update(
+        local_scope_id="local",
+        local_inventory_sha256=reports["local"]["inventory_sha256"],
+    )
+    result = evidence.reconcile(publish(), lambda: now)
+    assert result["fleet"]["snapshot_recovery"]["status"] == evidence.UNVERIFIED
+    assert result["fleet"]["voter_recovery"]["status"] == "verified"
+
+
+def test_snapshot_recovery_requires_pinned_report(snapshot_plan):
+    plan, _, _, publish, now = snapshot_plan
+    path = publish()
+    report = path.parent / plan["snapshot_recovery"]["path"]
+    report.write_bytes(report.read_bytes() + b" ")
+    assert evidence.reconcile(path, lambda: now)["status"] == evidence.UNVERIFIED
+    del plan["snapshot_recovery"]
+    path.write_text(json.dumps(plan))
+    with pytest.raises(ValueError):
+        evidence.reconcile(path, lambda: now)
+
+
+def test_snapshot_scope_rejects_nested_restore_root(snapshot_plan):
+    plan, reports, _report, publish, now = snapshot_plan
+    path = publish()
+    entry = next(s for s in plan["scopes"] if s["id"] == "restored-ebs")
+    root = str(path.parent)
+    entry["scope"]["directory_envelope_roots"] = [root]
+    reports["restored-ebs"]["directory_envelope_coverage"][0]["path"] = root
+    result = evidence.reconcile(publish(), lambda: now)
+    assert result["fleet"]["voter_recovery"]["status"] == "verified"
+    assert "overlapping" in result["fleet"]["snapshot_recovery"]["reason"]
+
+
+def test_snapshot_drill_without_any_archive_payload(snapshot_plan):
+    plan, reports, _, publish, now = snapshot_plan
+    path = publish()
+    plan["scopes"] = [s for s in plan["scopes"] if s["id"] != "s3"]
+    plan["fleet_retiring_keys"].remove("previous")
+    scope = next(s for s in plan["scopes"] if s["id"] == "local")
+    inventory = path.parent / scope["inventory"]
+    doc = json.loads(inventory.read_bytes())
+    for data in (doc, reports["local"]):
+        data["copies"] = [c for c in data["copies"] if c["format"] == "directory_key"]
+    inventory.write_text(json.dumps(doc))
+    digest = hashlib.sha256(inventory.read_bytes()).hexdigest()
+    scope["inventory_sha256"] = reports["local"]["inventory_sha256"] = digest
+    path = publish()
+    for kind, field in (("voter_recovery", "voters"), ("backup_recovery", "copies")):
+        pin = plan[kind]
+        file = path.parent / pin["path"]
+        doc = json.loads(file.read_bytes())
+        if field == "voters":
+            for voter in doc[field]:
+                voter["inventory_sha256"] = digest
+        else:
+            doc[field] = []
+        file.write_text(json.dumps(doc))
+        pin["sha256"] = hashlib.sha256(file.read_bytes()).hexdigest()
+    path.write_text(json.dumps(plan))
+    result = evidence.reconcile(path, lambda: now)
+    assert result["status"] == evidence.CLEAR
+    assert result["fleet"]["backup_recovery"]["status"] == "not_applicable"
+    assert result["fleet"]["snapshot_recovery"]["copy_count"] == 2
+
+
+def test_missing_snapshot_audit_preserves_known_dependencies(snapshot_plan):
+    _, reports, _, publish, now = snapshot_plan
+    restored = reports["restored-vaults"]
+    restored["copies"][0].update(wrapping_key_id="old", status="requires_key")
+    restored["status"] = evidence.DEPENDENCY
+    reports["ebs"]["snapshots"].clear()
+    result = evidence.reconcile(publish(), lambda: now)
+    assert result["fleet"]["snapshot_recovery"]["status"] == evidence.UNVERIFIED
+    key = next(row for row in result["fleet"]["keys"] if row["key"] == "old")
+    assert key["status"] == evidence.UNVERIFIED
+    assert any(d["scope_id"] == "restored-vaults" for d in key["dependencies"])

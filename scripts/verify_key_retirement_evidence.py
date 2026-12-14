@@ -29,7 +29,8 @@ directory_key under voter_recovery.retained_directories by scope ID.
 Version 5 further requires
 restore, cold reopen and read evidence for retained local backup payloads
 and every audited S3 object version. Use stable, unique key identifiers
-across the fleet for versions 2 through 5.
+across the fleet for versions 2 through 6. Version 6 adds EBS snapshot and
+AWS Backup recovery point drills with independent restored directory audits.
 """
 
 import argparse
@@ -122,22 +123,24 @@ def string_set(values):
 def read_plan(raw, base):
     plan = json.loads(raw, object_pairs_hook=unique_fields)
     fields = {"version", "not_before", "valid_until", "scopes"}
-    if isinstance(plan, dict) and plan.get("version") in (2, 3, 4, 5):
+    if isinstance(plan, dict) and plan.get("version") in (2, 3, 4, 5, 6):
         fields.add("fleet_retiring_keys")
         if plan["version"] >= 4:
             fields.add("voter_recovery")
-        if plan["version"] == 5:
+        if plan["version"] >= 6:
+            fields.add("snapshot_recovery")
+        if plan["version"] >= 5:
             fields.add("backup_recovery")
     if (
         not isinstance(plan, dict)
         or plan.keys() != fields
         or type(plan["version"]) is not int
-        or plan["version"] not in (1, 2, 3, 4, 5)
+        or plan["version"] not in (1, 2, 3, 4, 5, 6)
         or not isinstance(plan["scopes"], list)
         or not plan["scopes"]
     ):
         raise ValueError(
-            "expected a version 1, 2, 3, 4 or 5 retirement plan with required scopes"
+            "expected a version 1, 2, 3, 4, 5 or 6 retirement plan with required scopes"
         )
     start, end = timestamp(plan["not_before"]), timestamp(plan["valid_until"])
     if start >= end:
@@ -282,7 +285,7 @@ def read_plan(raw, base):
         scopes.add(unique_scope)
         entry["report"] = path
     fleet = set()
-    if plan["version"] in (2, 3, 4, 5):
+    if plan["version"] in (2, 3, 4, 5, 6):
         fleet = string_set(plan["fleet_retiring_keys"])
         selected = {
             key
@@ -298,6 +301,7 @@ def read_plan(raw, base):
     for name, extra in (
         ("voter_recovery", "roster"),
         ("backup_recovery", "recovery_identity"),
+        ("snapshot_recovery", "recovery_identity"),
     ):
         if name not in plan:
             continue
@@ -1529,10 +1533,9 @@ def match_gcs_archives(entry, audit, scan, sources, result, now):
         result.update(status=UNVERIFIED, reason=errors[0])
 
 
-def match_backup_recovery(recovery, raw, reports, now):
-    """Require a restore for every audited backup, even byte-identical copies."""
+def recovery_rows(recovery, raw):
     if hashlib.sha256(raw).hexdigest() != recovery["sha256"]:
-        raise ValueError("backup recovery digest differs from plan")
+        raise ValueError("copy recovery digest differs from plan")
     document = json.loads(raw, object_pairs_hook=unique_fields)
     if (
         not isinstance(document, dict)
@@ -1541,8 +1544,126 @@ def match_backup_recovery(recovery, raw, reports, now):
         or document["version"] != 1
         or document["recovery_identity"] != recovery["recovery_identity"]
     ):
-        raise ValueError("invalid backup recovery report or identity")
+        raise ValueError("invalid copy recovery report or identity")
+    return evidence_rows(document["copies"])
 
+
+def match_snapshot_recovery(recovery, raw, reports, retained, now):
+    """Join each AWS restore to the independent envelope audit of its mounted copy."""
+    rows = recovery_rows(recovery, raw)
+    if not isinstance(retained, dict):
+        raise TypeError("invalid retained directories")
+    required = {}
+    for scope, (entry, audit, _) in reports.items():
+        if entry["audit"] == EBS:
+            for snapshot in audit["snapshots"]:
+                required[scope, snapshot["snapshot_id"]] = (
+                    snapshot["kms_key_arn"],
+                    sorted(snapshot["associated_kms_key_arns"]),
+                )
+        elif entry["audit"] == VAULTS:
+            for vault in audit["vaults"]:
+                for point in vault["recovery_points"]:
+                    required[scope, vault["vault_arn"], point["recovery_point_arn"]] = (
+                        point["kms_key_arn"],
+                        [],
+                    )
+    if not required or len(required) != len(rows):
+        raise ValueError("snapshot recovery coverage differs from audited inventory")
+
+    checks = {"restored", "cold_reopen", "data_verified"}
+    fields = checks | {
+        "scope_id",
+        "inventory_sha256",
+        "source",
+        "kms_key_arn",
+        "associated_kms_key_arns",
+        "restored_at",
+        "recovered_at",
+        "local_scope_id",
+        "local_inventory_sha256",
+    }
+    used = set()
+    envelope_count = 0
+    for row in rows:
+        if row.keys() != fields or not isinstance(row["source"], dict):
+            raise ValueError("invalid snapshot recovery observation")
+        scope = row["scope_id"]
+        entry, audit, _ = reports[scope]
+        source = row["source"]
+        if entry["audit"] == EBS and source.keys() == {"snapshot_id"}:
+            identity = scope, source["snapshot_id"]
+        elif entry["audit"] == VAULTS and source.keys() == {
+            "vault_arn",
+            "recovery_point_arn",
+        }:
+            identity = scope, source["vault_arn"], source["recovery_point_arn"]
+        else:
+            raise ValueError("invalid snapshot source")
+        if (
+            required.pop(identity, None)
+            != (row["kms_key_arn"], sorted(string_set(row["associated_kms_key_arns"])))
+            or row["inventory_sha256"] != entry["inventory_sha256"]
+            or any(row[check] is not True for check in checks)
+        ):
+            raise ValueError("missing, duplicate or inconsistent snapshot recovery")
+
+        # Require a dedicated retained scope per restore. The normal local
+        # audit contributes its inner key dependencies to the fleet decision.
+        local = row["local_scope_id"]
+        local_entry, local_audit, scan = reports[local]
+        if (
+            local in used
+            or local_entry["audit"] != LOCAL
+            or row["local_inventory_sha256"] != local_entry["inventory_sha256"]
+            or not timestamp(audit["completed_at"])
+            <= timestamp(row["restored_at"])
+            <= timestamp(local_audit["started_at"])
+            <= timestamp(local_audit["completed_at"])
+            <= timestamp(row["recovered_at"])
+            <= now
+        ):
+            raise ValueError("missing, reused or stale restored directory audit")
+        stores = audited_directory_stores(local_entry, local_audit, scan)
+        if (
+            not stores
+            or stores.keys() != scan.directory_paths.keys()
+            or stores.keys() != string_set(retained.get(local, []))
+        ):
+            raise ValueError("incomplete retained snapshot envelope coverage")
+        used.add(local)
+        envelope_count += len(stores)
+
+    # Exclude overlaps with other restores and the live voter roots. A parent
+    # directory cannot serve as independent coverage for its own subtree.
+    roots = {}
+    for scope, (entry, _, _) in reports.items():
+        if entry["audit"] != LOCAL:
+            continue
+        for root in entry["scope"]["directory_envelope_roots"]:
+            path = Path(root)
+            if ".." in path.parts:
+                raise ValueError("ambiguous directory audit root")
+            roots.setdefault(path, []).append(scope)
+    for path, owners in roots.items():
+        restored = any(owner in used for owner in owners)
+        if restored and len(owners) > 1:
+            raise ValueError("reused restored directory root")
+        for parent in path.parents:
+            if parent in roots and (
+                restored or any(owner in used for owner in roots[parent])
+            ):
+                raise ValueError("overlapping restored directory roots")
+    return {
+        "status": "verified",
+        "copy_count": len(rows),
+        "envelope_count": envelope_count,
+    }
+
+
+def match_backup_recovery(recovery, raw, reports, now, *, allow_empty=False):
+    """Require a restore for every audited backup, even byte-identical copies."""
+    copies = recovery_rows(recovery, raw)
     # Derive the required set from the independently reconciled inventories.
     # A manifest represents the complete repository restore, not one blob.
     required = {}
@@ -1574,7 +1695,8 @@ def match_backup_recovery(recovery, raw, reports, now):
                 digest,
                 completed,
             )
-    copies = evidence_rows(document["copies"])
+    if not required and not copies and allow_empty:
+        return {"status": "not_applicable", "copy_count": 0}
     if not required or len(copies) != len(required):
         raise ValueError("backup recovery coverage differs from audited inventory")
     checks = {"restored", "cold_reopen", "data_verified"}
@@ -1708,6 +1830,22 @@ def reconcile(plan_path, clock):
                 outcome = match_voter_recovery(
                     recovery, evidence, reports, targets, clock()
                 )
+            elif name == "snapshot_recovery":
+                if any(
+                    entry["audit"] in (LOCAL, EBS, VAULTS)
+                    and results[entry["id"]]["status"] == UNVERIFIED
+                    for entry in entries
+                ):
+                    raise ValueError(
+                        "missing or inconsistent snapshot audit for recovery"
+                    )
+                outcome = match_snapshot_recovery(
+                    recovery,
+                    evidence,
+                    reports,
+                    recoveries["voter_recovery"].get("retained_directories", {}),
+                    clock(),
+                )
             else:
                 if any(
                     entry["audit"] in (LOCAL, S3)
@@ -1717,7 +1855,13 @@ def reconcile(plan_path, clock):
                     raise ValueError(
                         "missing or inconsistent backup audit for recovery"
                     )
-                outcome = match_backup_recovery(recovery, evidence, reports, clock())
+                outcome = match_backup_recovery(
+                    recovery,
+                    evidence,
+                    reports,
+                    clock(),
+                    allow_empty="snapshot_recovery" in recoveries,
+                )
         except (OSError, ValueError, TypeError, KeyError) as error:
             outcome = {"status": UNVERIFIED, "reason": str(error)}
             # Preserve known dependencies even when a recovery check fails.

@@ -517,13 +517,13 @@ ID, wrapping key and reported cipher. For managed archives this includes
 each table's reported file cipher. The verifier compares the cipher for
 each role in a standalone Raft artifact as well.
 
-Version 3 through 5 plans require local and S3 archive reports to include
+Version 3 through 6 plans require local and S3 archive reports to include
 the authenticated stream ID in `object_id` as 32 lowercase hexadecimal
 digits. Rerun audits that predate this field and use the updated reports.
 Rewrapping can preserve the stream ID while changing the ciphertext.
 Keep both generations in the inventory as long as both are retained.
 
-For a version 3, 4 or 5 local scope with destroyed copies, include
+For a version 3 through 6 local scope with destroyed copies, include
 `destruction_records` relative to the plan and pin the registry digest
 independently in `destruction_records_sha256`. The fleet verifier matches
 each destroyed copy and its confirmation time against the registry, then
@@ -561,7 +561,7 @@ The keys in `stores` are local inventory references. Each must identify
 a live `directory_key` under a verified `directory_envelope_roots` path.
 The values are expected replacement wrapping key IDs.
 
-For versions 4 and 5, account for every surviving `directory_key` in
+For versions 4 through 6, account for every surviving `directory_key` in
 every local inventory exactly once. Include live stores in the roster.
 Classify every other envelope in the trusted plan's `retained_directories`
 map, keyed by local scope ID. Each value is a nonempty list of inventory
@@ -667,6 +667,72 @@ prefixes, use the
 in the GCS scope. EBS, AWS Backup, Raft generations and individual
 directory artifacts remain in the dependency audit and require separate recovery drills. Version 5
 does not require individual restore receipts for those resources.
+
+Use **version 6** to include EBS snapshots and AWS Backup recovery
+points that contain Antfly directory stores. Keep the version 5 fields
+and add a separate top-level pin for the snapshot report.
+
+```json
+{
+  "snapshot_recovery": {
+    "path": "snapshot-recovery.json",
+    "sha256": "<SHA-256 of the exact snapshot recovery report bytes>",
+    "recovery_identity": "tenant-a-snapshot-recovery"
+  }
+}
+```
+
+After the cloud inventory audit, restore each snapshot or recovery point
+to its own isolated location. Record the restore time. Before opening or
+rewrapping the restored stores, inventory the mounted copy and run the
+local retirement audit. Add a dedicated local scope for that copy to
+the plan, include all its directory roots and classify every surviving
+`directory_key` reference in that scope under
+`voter_recovery.retained_directories`. Each restore needs independent
+coverage. Use disjoint root paths for the restored copies and the live
+stores. Cold-open the restored data and verify a known read after the
+local audit. Include each copy once, even if two copies share a digest.
+
+```json
+{
+  "version": 1,
+  "recovery_identity": "tenant-a-snapshot-recovery",
+  "copies": [
+    {
+      "scope_id": "ebs-west",
+      "inventory_sha256": "<SHA-256 of the EBS inventory>",
+      "source": {"snapshot_id": "snap-0123456789abcdef0"},
+      "kms_key_arn": "<snapshot KMS key ARN>",
+      "associated_kms_key_arns": [],
+      "restored_at": "2026-12-14T13:30:00Z",
+      "local_scope_id": "mounted-snapshot-1",
+      "local_inventory_sha256": "<SHA-256 of the restored directory inventory>",
+      "recovered_at": "2026-12-14T13:40:00Z",
+      "restored": true,
+      "cold_reopen": true,
+      "data_verified": true
+    }
+  ]
+}
+```
+
+For EBS copy the complete audited list of associated KMS key ARNs.
+For AWS Backup use the owning vault scope and inventory digest, set
+`source` to an object with `vault_arn` and `recovery_point_arn`, use the
+point's KMS key ARN and leave the associated list empty. Restore-access
+views require the source vault audit. Live EBS volumes remain in the
+provider key dependency inventory.
+
+Version 6 requires at least one snapshot or recovery point. If there are
+no local backup payloads or S3 versions, pin an empty `copies` array in
+the separate backup report. In that case `fleet.backup_recovery.status`
+is `not_applicable`. Check `fleet.snapshot_recovery` for the verified
+copy and directory envelope counts. A missing drill blocks all keys.
+Successful drills still preserve dependencies on both provider keys
+and database keys found inside the restored copies. The operator is
+responsible for the actual cloud restore, the provenance of each mounted
+copy, and the read result. The verifier checks the supplied evidence
+offline and never disables keys.
 
 Version 2 plans omit the `inventory` path. They retain the fleet key check
 and trust the auditor’s assertion of inventory coverage. Version 1 plans
