@@ -353,12 +353,12 @@ fn runBound(alloc: std.mem.Allocator, arena: std.mem.Allocator, backend: catalog
     return runWithBinding(alloc, arena, backend, compiled, binding, parameters, limits, sink, false);
 }
 
-/// Protected joins own their cipher state even when the execution host
+/// Protected reads own their cipher state even when the execution host
 /// supplies a shared manager. Borrow only its directory and quota.
-pub fn statementSpill(alloc: std.mem.Allocator, backend: catalog.Backend, limits: Limits, protected_join: bool) ?@import("spill.zig").Manager {
+pub fn statementSpill(alloc: std.mem.Allocator, backend: catalog.Backend, limits: Limits, protected_read: bool) ?@import("spill.zig").Manager {
     if (limits.spill_bytes == 0) return null;
     if (backend.spill_manager) |parent| {
-        if (!protected_join) return null;
+        if (!protected_read) return null;
         var child = parent.scoped(alloc);
         child.max_bytes = @min(child.max_bytes, limits.spill_bytes);
         child.protect_pages = true;
@@ -374,7 +374,7 @@ pub fn statementSpill(alloc: std.mem.Allocator, backend: catalog.Backend, limits
         .max_bytes = limits.spill_bytes,
         .buffer_bytes = @min(4096, @max(128, limits.retained_bytes / 512)),
         .max_record_bytes = limits.retained_bytes,
-        .protect_pages = protected_join,
+        .protect_pages = protected_read,
     };
 }
 
@@ -386,8 +386,8 @@ fn runWithBinding(alloc: std.mem.Allocator, arena: std.mem.Allocator, backend: c
     var statement_backend = backend;
     statement_backend.execution_binding_validator = null;
     statement_backend.parameter_invocation = binding.parameter_invocation;
-    const protected_join = binding.relation != null and binding.projectsManagedPlaintext();
-    if (protected_join) {
+    const protected_read = binding.projectsManagedPlaintext();
+    if (protected_read) {
         const budget = limits.memory_accounting orelse return error.UnsupportedSqlExecution;
         budget.erase_on_free = true;
         statement_backend.distributed_join = null;
@@ -401,7 +401,7 @@ fn runWithBinding(alloc: std.mem.Allocator, arena: std.mem.Allocator, backend: c
     defer if (owns_frame) binding.parameter_invocation.?.deinitFrame();
     if ((compiled.statement == .select or compiled.statement == .effect_block) and !expressions_prepared) try @import("execution_prepare.zig").validate(alloc, backend, binding);
     const prepared_parameters = if (binding.parameter_invocation) |invocation| try invocation.compatibilityValues(arena) else parameters;
-    var manager = statementSpill(alloc, backend, limits, protected_join);
+    var manager = statementSpill(alloc, backend, limits, protected_read);
     defer if (manager) |*owned| owned.deinit();
     var attribution = try IndexAttribution.init(arena, binding);
     if (backend.index_attribution) |host| host.bind(host.ptr, attribution.observer());

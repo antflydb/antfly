@@ -5290,6 +5290,14 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
             return sorted(cursor.fetchall())
 
         assert public_rows() == [("z-upper", 5)]
+        assert reads.execute(
+            "SELECT visits AS notes FROM range_records ORDER BY notes DESC LIMIT 1",
+            prepare=True,
+        ).fetchall() == [(5,)]
+        with pytest.raises(psycopg.errors.InsufficientPrivilege):
+            reads.execute(
+                "SELECT visits FROM range_records ORDER BY notes DESC", prepare=True
+            ).fetchall()
         with pytest.raises(psycopg.errors.InsufficientPrivilege):
             private_rows()
 
@@ -5304,6 +5312,24 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
                 ).fetchall()
                 == expected
             )
+
+        assert reads.execute(
+            "SELECT visits FROM range_records ORDER BY notes DESC", prepare=True
+        ).fetchall() == [
+            (v,) for _, v, _ in sorted(rows, key=lambda r: r[2], reverse=True)
+        ]
+        assert reads.execute(
+            "SELECT notes FROM range_records ORDER BY visits DESC LIMIT 1 OFFSET 1",
+            binary=True,
+            prepare=True,
+        ).fetchall() == [(rows[1][2],)]
+
+        def hidden_order():
+            return reads.execute(
+                f"SELECT r._id, r.notes {joined} ORDER BY l.notes DESC",
+                binary=True,
+                prepare=True,
+            ).fetchall()
 
         def joined_private(both=False):
             fields = "r._id, r.notes" + (", l.notes" if both else "")
@@ -5357,11 +5383,16 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
             mixed_key_rows(composite=True)
         with pytest.raises(psycopg.errors.InsufficientPrivilege):
             matched_ids()
+        with pytest.raises(psycopg.errors.InsufficientPrivilege):
+            hidden_order()
         control.execute(f"GRANT {role_names[4]} TO {reader[0]}")
         assert joined_private(both=True) == [
             (*expected_private[0], label_marker),
             (*expected_private[1], rows[0][2]),
         ]
+        assert hidden_order() == (
+            expected_private if label_marker > rows[0][2] else expected_private[::-1]
+        )
         assert matched_ids() == expected_matches
         assert mixed_key_rows() == [(9, "label-only")]
         assert mixed_key_rows(composite=True) == [(9, "label-only")]
@@ -5382,6 +5413,8 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
             mixed_key_rows(composite=True)
         with pytest.raises(psycopg.errors.InsufficientPrivilege):
             matched_ids()
+        with pytest.raises(psycopg.errors.InsufficientPrivilege):
+            hidden_order()
         with pytest.raises(psycopg.errors.InsufficientPrivilege):
             joined_private(both=True)
         assert joined_private() == expected_private

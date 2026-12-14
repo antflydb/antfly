@@ -523,6 +523,38 @@ test "managed SQL pull stops at a delivered byte boundary without losing shard r
     }
 }
 
+test "protected spill ordered single table retains typed binary projections" {
+    const a = std.testing.allocator;
+    var fixture: Fixture = .{
+        .managed = true,
+        .count = 4,
+        .private_payload = "\x00\xffhello",
+        .layout = &.{
+            .{ .name = "n", .path = "n", .type = .integer },
+            .{ .name = "notes", .path = "notes", .type = .bytea },
+        },
+    };
+    var backend = fixture.backend();
+    backend.execution_io = std.testing.io;
+    var compiled = try compiler.compile(a, "SELECT n, notes FROM docs ORDER BY notes, n DESC", .{});
+    defer compiled.deinit();
+    const stream = (try Stream.open(a, backend, &compiled, &.{}, .{})).?;
+    defer stream.close();
+    try std.testing.expect(stream.spool.?.manager.protect_pages);
+    var page = try stream.nextBatch(4);
+    defer page.deinit();
+    try std.testing.expectEqual(@as(usize, 4), page.values.len());
+    var scratch = std.heap.ArenaAllocator.init(a);
+    defer scratch.deinit();
+    for (0..page.values.len()) |row| {
+        const ordinal = try page.values.cell(scratch.allocator(), row, 0);
+        try std.testing.expectEqual(@as(i64, @intCast(3 - row)), ordinal.value.integer);
+        const binary = try page.values.cell(scratch.allocator(), row, 1);
+        try std.testing.expectEqualStrings(fixture.private_payload.?, binary.bytes().?);
+    }
+    try std.testing.expect(page.exhausted);
+}
+
 test "managed SQL batch delivery leases binary projections without formatting JSON" {
     const a = std.testing.allocator;
     var fixture: Fixture = .{
@@ -1140,8 +1172,8 @@ pub const Stream = struct {
         }
         if (statement_backend.execution_binding_validator) |validator| try validator.validate(validator.ptr, self.budget.allocator(), binding);
         statement_backend.execution_binding_validator = null;
-        const protected_join = binding.relation != null and binding.projectsManagedPlaintext();
-        if (protected_join) {
+        const protected_read = binding.projectsManagedPlaintext();
+        if (protected_read) {
             self.budget.erase_on_free = true;
             statement_backend.distributed_join = null;
             statement_backend.spill_manager = null;
@@ -1202,7 +1234,7 @@ pub const Stream = struct {
             };
             if (binding.aggregate) |bound| external = external or decisions.hasExternalPrograms(bound.outputs) or decisions.hasExternalPrograms(bound.orders);
             if (binding.window) |bound| external = external or decisions.hasExternalPrograms(bound.outputs) or decisions.hasExternalPrograms(bound.orders);
-            if (protected_join or external or (backend.execution_io == null and backend.spill_manager == null) or limits.spill_bytes == 0 or (binding.table == null and compiled.statement != .copy_to)) {
+            if (external or (backend.execution_io == null and backend.spill_manager == null) or limits.spill_bytes == 0 or (binding.table == null and compiled.statement != .copy_to)) {
                 if (backend.index_attribution) |host| host.bind(host.ptr, null);
                 if (self.parameter_invocation) |invocation| invocation.deinitFrame();
                 if (self.settings) |view| view.deinit();
@@ -1216,8 +1248,8 @@ pub const Stream = struct {
             // defaults. Its owned manager needs this stable heap address before
             // the run can borrow it; rows become valid only after init succeeds.
             owner.* = .{
-                .manager = .{ .alloc = self.budget.allocator(), .io = backend.execution_io orelse backend.spill_manager.?.io, .context = backend.ptr, .checkpoint = backend.vtable.checkpoint, .root = limits.spill_root, .max_bytes = limits.spill_bytes, .buffer_bytes = @min(4096, @max(128, limits.retained_bytes / 512)), .max_record_bytes = limits.retained_bytes },
-                .shared = backend.spill_manager,
+                .manager = if (protected_read) runtime.statementSpill(self.budget.allocator(), backend, limits, true).? else .{ .alloc = self.budget.allocator(), .io = backend.execution_io orelse backend.spill_manager.?.io, .context = backend.ptr, .checkpoint = backend.vtable.checkpoint, .root = limits.spill_root, .max_bytes = limits.spill_bytes, .buffer_bytes = @min(4096, @max(128, limits.retained_bytes / 512)), .max_record_bytes = limits.retained_bytes },
+                .shared = if (protected_read) null else backend.spill_manager,
                 .a = self.budget.allocator(),
                 .width = binding.columns.len,
                 .rows = undefined,
@@ -1293,7 +1325,7 @@ pub const Stream = struct {
         if (!self.exhausted) {
             if (binding.relation != null) {
                 if (limits.spill_bytes != 0) {
-                    if (runtime.statementSpill(self.budget.allocator(), backend, limits, protected_join)) |owned| {
+                    if (runtime.statementSpill(self.budget.allocator(), backend, limits, protected_read)) |owned| {
                         const manager = try self.budget.allocator().create(@import("spill.zig").Manager);
                         manager.* = owned;
                         self.stream_manager = manager;
@@ -3085,6 +3117,30 @@ fn checkWideSpill(protected: bool) !void {
     var parent: @import("spill.zig").Manager = .{ .alloc = a, .io = std.testing.io, .context = &fixture, .checkpoint = QueryBenchBackend.check };
     defer parent.deinit();
     if (protected) backend.spill_manager = &parent;
+    if (protected) {
+        var ordered = try compiler.compile(a, "SELECT a.n FROM docs a JOIN docs b ON a.c1 = b.c1 ORDER BY a.n DESC", .{});
+        defer ordered.deinit();
+        try std.testing.expect(try Stream.open(a, backend, &ordered, &.{}, .{ .spill_bytes = 0 }) == null);
+        const sorted = (try Stream.open(a, backend, &ordered, &.{}, .{ .retained_bytes = 4 * 1024 * 1024 })).?;
+        defer sorted.close();
+        const spool = sorted.spool.?;
+        try std.testing.expect(sorted.budget.erase_on_free);
+        try std.testing.expect(spool.shared == null);
+        try std.testing.expect(spool.manager.protect_pages);
+        try std.testing.expect(spool.manager.quota_parent == &parent);
+        try std.testing.expect(spool.manager.written_bytes > 0);
+        var remaining: i64 = 8000;
+        while (true) {
+            var page = try sorted.next(137);
+            defer page.deinit();
+            for (page.output.rows) |row| {
+                remaining -= 1;
+                try std.testing.expectEqual(remaining, row[0].integer);
+            }
+            if (page.exhausted) break;
+        }
+        try std.testing.expectEqual(@as(i64, 0), remaining);
+    }
     // The protected key is deliberately absent from the result.
     const query = if (protected)
         "SELECT a.n, b.n FROM docs a JOIN docs b ON a.c1 = b.c1"

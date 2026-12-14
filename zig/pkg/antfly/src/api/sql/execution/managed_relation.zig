@@ -33,24 +33,31 @@ pub fn configurePlaintextRead(root: *Adapter, statement: local.sql_ast.Statement
     if (configureJoinedRead(root, statement)) return;
     const projections = plaintextProjections(statement);
     root.managed_plaintext_projections = projections;
+    root.managed_plaintext_order = if (projections.len != 0) statement.select.order_by else &.{};
     root.managed_plaintext_predicate = if (projections.len != 0) statement.select.predicate else null;
 }
 
-/// Restrict decryption to qualified output columns and direct equijoin
-/// operands. Both uses participate in the same table-specific grant checks.
+fn directOrder(orders: []const local.sql_ast.Order) bool {
+    for (orders) |order| if (order.expression != null) return false;
+    return true;
+}
+
+/// Projections, ordering and direct equijoin operands all participate in
+/// the same table-specific grant checks.
 pub fn configureJoinedRead(root: *Adapter, statement: local.sql_ast.Statement) bool {
     if (statement != .select) return false;
     const select = statement.select;
     const source = select.source orelse return false;
     if (source.* != .join or select.ctes.len != 0 or select.distinct != null or
         select.set_operation != null or select.values_arms.len != 0 or select.windows.len != 0 or
-        select.count_all or select.group_by.len != 0 or select.having != null or select.order_by.len != 0 or
+        select.count_all or select.group_by.len != 0 or select.having != null or !directOrder(select.order_by) or
         select.locking != null or select.columns.len == 0 or !directJoin(source, 32)) return false;
     if (select.predicate) |predicate| if (!isManagedScalarFilter(predicate, 32)) return false;
     for (select.columns) |column| {
         if (column.wildcard or column.expression != null or std.mem.indexOfScalar(u8, column.field, 0) == null) return false;
     }
     root.managed_join = source;
+    root.managed_plaintext_order = select.order_by;
     root.managed_plaintext_projections = select.columns;
     root.managed_plaintext_predicate = select.predicate;
     return true;
@@ -131,7 +138,7 @@ fn plaintextProjections(statement: local.sql_ast.Statement) []const local.sql_as
     const select = statement.select;
     if (select.table == null or select.source != null or select.ctes.len != 0 or select.distinct != null or
         select.set_operation != null or select.values_arms.len != 0 or select.windows.len != 0 or
-        select.count_all or select.group_by.len != 0 or select.having != null or select.order_by.len != 0 or
+        select.count_all or select.group_by.len != 0 or select.having != null or !directOrder(select.order_by) or
         select.locking != null) return &.{};
     if (select.predicate) |predicate| if (!isManagedScalarFilter(predicate, 32)) return &.{};
     for (select.columns) |column| {
@@ -484,6 +491,17 @@ pub fn bind(root: *Adapter, a: A, target: domain.Target, table: domain.ResolvedT
     if (action == .read) for (root.managed_plaintext_projections) |projection| {
         if (root.managed_join) |source| if (!projectsFrom(source, target, projection.field)) continue;
         const ordinal = columnOrdinal(protected_names, unqualified(projection.field)) orelse continue;
+        selected.set(ordinal);
+    };
+    // Match bindOrder's precedence. Output aliases and positions already
+    // have grants through the projection, even when an alias shadows a field.
+    if (action == .read) orders: for (root.managed_plaintext_order) |order| {
+        if (order.position != null) continue;
+        for (root.managed_plaintext_projections) |projection| {
+            if (std.mem.eql(u8, projection.alias orelse projection.field, order.field)) continue :orders;
+        }
+        if (root.managed_join) |source| if (!projectsFrom(source, target, order.field)) continue;
+        const ordinal = columnOrdinal(protected_names, unqualified(order.field)) orelse continue;
         selected.set(ordinal);
     };
     var required_decryptions = selected.iterator(.{});

@@ -721,6 +721,7 @@ pub const Adapter = struct {
     missing_target_epoch: ?@import("antfly_local_sources").system_catalog_relation_reconciliation.Epoch = null,
     target: ?system_catalog.Target = null,
     managed_plaintext_projections: []const ast.Projection = &.{},
+    managed_plaintext_order: []const ast.Order = &.{},
     managed_plaintext_predicate: ?*const ast.Predicate = null,
     managed_join: ?*const ast.Relation = null,
     managed_point_write: ?@import("managed_relation.zig").PointWrite = null,
