@@ -16,8 +16,11 @@ Classes:
 - **d**: QuePaxa has a different mechanism that needs a new model.
 
 The survey was done by reading the specs and the Zig code on this branch
-(upstream `c9583c4bbe`). Claims marked *(checked)* were re-read against the
-code. The rest come from one reading pass and should be confirmed before a
+(upstream `c9583c4bbe`, #2093). Through upstream `78a0ae8151` the QuePaxa
+code changed by one capability flag in `quepaxa_catalog_http.zig`, so the
+survey still applies. QuePaxa work is still landing (#2102 is open), so
+expect this table to change. Claims marked *(checked)* were re-read against
+the code. The rest come from one reading pass and should be confirmed before a
 model is changed.
 
 | Model | Raft assumption | Safety depends on it? | QuePaxa counterpart | Class |

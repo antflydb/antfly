@@ -389,7 +389,8 @@ promotion wait (exactly the grace period).
 ## QuePaxa models
 
 QuePaxa (`lib/quepaxa`) is an opt-in replacement for Raft on metadata and
-data groups; Raft is still the default. Every model under `quepaxa/` runs
+data groups; Raft is still the default. The models follow the QuePaxa code
+as merged in #2093, and that implementation is still in progress. Every model under `quepaxa/` runs
 through the same dispatcher (`make tla-check-quepaxa-*` are aliases).
 
 - **QuePaxaSlot**: agreement for one slot across any number of rounds
