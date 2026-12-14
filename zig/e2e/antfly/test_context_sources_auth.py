@@ -2164,6 +2164,31 @@ def test_generated_graph_and_ranked_index_recheck_source_grants(
         },
         "limit": 10,
     }
+    # Both manual traversals inherit the generated MATCH audience.
+    # Selecting b (the target) yields "fact" in both matching rows.
+    bound_chain = {
+        "graph_queries": {
+            "forward": {
+                "index": "manual",
+                "traverse": {
+                    "start": {"result_ref": "$graph_results.back"},
+                    "edge_types": ["cites"],
+                    "max_depth": 1,
+                },
+            },
+            "back": {
+                "index": "manual",
+                "traverse": {
+                    "start": {"result_ref": "$graph_results.seed", "binding": "b"},
+                    "direction": "in",
+                    "edge_types": ["cites"],
+                    "max_depth": 1,
+                },
+            },
+            "seed": patterns["graph_queries"]["out"],
+        },
+        "limit": 10,
+    }
     search = {
         "full_text_index": "brief_search",
         "full_text_search": {"field": "statement", "match": "comet"},
@@ -2261,6 +2286,9 @@ def test_generated_graph_and_ranked_index_recheck_source_grants(
                         if binding["key"] == "origin"
                         else "public target"
                     }
+        results = api.post(query_path, bound_chain)["responses"][0]["graph_results"]
+        assert [node["key"] for node in results["forward"]["nodes"]] == ["fact"]
+        assert {node["key"] for node in results["back"]["nodes"]} == {"origin"}
         for query in (ranked_walk, ranked_manual):
             combined = api.post(query_path, query)
             _assert_artifact_highlight(combined, "origin", "brief", "classified")
@@ -2290,6 +2318,7 @@ def test_generated_graph_and_ranked_index_recheck_source_grants(
             reverse,
             paths,
             patterns,
+            bound_chain,
             search,
             ranked_walk,
             ranked_manual,
