@@ -8268,9 +8268,9 @@ pub const DataServer = struct {
         const server = job.server;
         if (server.background_jobs_shutdown.load(.acquire)) return;
         if (server.hotStandbyWriteGate()) |gate| try gate.check();
-        // Queue admission is not a leadership lease. Recheck before opening
-        // native state or doing RPCs; certification checks it again at commit.
-        if (!job.discovery and server.data_raft != null and !server.localDataRaftLeaderReady(job.group)) {
+        // Queue admission is provisional. The publishing path checks the
+        // current Raft term or the committed QuePaxa assignment again.
+        if (!job.discovery and !server.mayScheduleSchemaRecovery(job.group)) {
             job.continue_audit = false;
             return;
         }
@@ -8295,6 +8295,10 @@ pub const DataServer = struct {
                 error.Cancelled,
                 error.DeadlineExceeded,
                 error.Timeout,
+                error.ShardWorkChanged,
+                error.TableNotMounted,
+                error.ConfigurationSealed,
+                error.SchemaValidationCommandRejected,
                 error.NotLeader,
                 error.ReadUnavailable,
                 error.MetadataUnavailable,
@@ -8382,6 +8386,24 @@ pub const DataServer = struct {
         return true;
     }
 
+    fn mayScheduleSchemaRecovery(self: *DataServer, group: u64) bool {
+        if (self.quepaxa_shards) |host| switch (host.route(group)) {
+            .mounted => return true,
+            .unavailable => return false,
+            .raft => {},
+        };
+        return self.data_raft == null or self.localDataRaftLeaderReady(group);
+    }
+
+    fn schemaQuePaxaHost(self: *DataServer, group: u64) !?*@import("quepaxa_table.zig").TableHost {
+        const host = self.quepaxa_shards orelse return null;
+        return switch (host.route(group)) {
+            .mounted => |mount| mount,
+            .raft => null,
+            .unavailable => error.ReadUnavailable,
+        };
+    }
+
     fn discoverSchemaRecoveryWork(self: *DataServer) !bool {
         const work = @import("../metadata/schema_validation/work.zig");
         const call = self.status_source.vtable.system_catalog orelse return false;
@@ -8453,12 +8475,7 @@ pub const DataServer = struct {
             const range_index = indexed.group_indexes.get(task.group_id) orelse continue;
             if (snapshot.ranges[range_index].table_id != physical_table) continue;
             const table_index = indexed.table_id_indexes.get(physical_table) orelse continue;
-            if (self.data_raft) |raft| {
-                if (!self.data_raft_mutex.tryLock()) return error.StorageBusy;
-                const leader = raft.host.http_host.host.isLocalLeader(task.group_id);
-                self.data_raft_mutex.unlock();
-                if (!leader) continue;
-            }
+            if (!self.mayScheduleSchemaRecovery(task.group_id)) continue;
             self.schema_recovery_pass_had_local_work = true;
             if (self.schema_recovery_queue.contains(task.group_id, physical_table)) continue;
             if (self.schema_recovery_queue.len == self.schema_recovery_queue.slots.len) {
@@ -8549,6 +8566,7 @@ pub const DataServer = struct {
             job.continue_audit = true;
             return self.stepSchemaOwner(job, a, control, discovered, root, context);
         }
+        if (!native and try self.schemaQuePaxaHost(group) != null) return error.SchemaValidationRuntimeRecoveryRequired;
         // A canceled job publishes no candidate schema. Finish physical cleanup
         // before asking metadata to adopt this root; accepted ready/failed ACKs
         // remain immutable history and are replay-qualified by the later audit.
@@ -8759,8 +8777,14 @@ pub const DataServer = struct {
         const attestation = @import("../metadata/schema_validation/attestation.zig");
         const native = binding.authority == .native;
         if (@import("builtin").is_test) job.stage = .authority;
+        const quepaxa = if (native) null else try self.schemaQuePaxaHost(job.group);
+        const work_token = if (quepaxa) |host| try self.availableShardWork(host, job.group) else null;
+        const quepaxa_signer = if (quepaxa) |host|
+            try self.schemaQuePaxaSigner(host, job.group, job.table, job.table_id, lookup.metadata_incarnation, root)
+        else
+            null;
         const native_scope = if (native) try self.schemaRecoveryNativeScope(job.table, binding, discovered.root_generation, discovered.state.physical_root_incarnation, lookup.metadata_incarnation, root, context) else null;
-        const raft_scope = if (!native) try self.schemaRecoveryRaftScope(binding, discovered.root_generation, discovered.state.physical_root_incarnation, lookup.metadata_incarnation, root, context) else null;
+        const raft_scope = if (!native and quepaxa == null) try self.schemaRecoveryRaftScope(binding, discovered.root_generation, discovered.state.physical_root_incarnation, lookup.metadata_incarnation, root, context) else null;
         if (@import("builtin").is_test) job.stage = .witness;
         var inputs: ?[]const u8 = null;
         var signed: ?attestation.SignedObservation = null;
@@ -8773,6 +8797,8 @@ pub const DataServer = struct {
                 const observed = try source.attestNativeSchemaOwnerAtRoot(job.group, job.table, binding, native_scope.?, root, context);
                 if (observed == .pending) return true;
                 signed = .{ .native = observed.signed };
+            } else if (quepaxa_signer) |signer| {
+                signed = .{ .raft = try source.attestQuePaxaSchemaOwnerAtRoot(job.group, job.table, binding, signer, root, context) };
             } else {
                 var session = try source.acquireRaftSchemaOwnerSession(job.group, job.table, binding, context);
                 defer session.deinit();
@@ -8796,7 +8822,7 @@ pub const DataServer = struct {
             work = try barriers.nextOwnerWork(control.head, control.owner, discovered.state.header, null);
             if (work == .idle) return false;
             inputs = try call(self.status_source.ptr, a, context, .{ .schema_validation_owner_read = .{ .lookup = lookup, .ordinal = control.owner.ordinal, .projection = .replay_inputs, .source_owner = .fromBinding(binding) } });
-            const signer: antfly.public_api.ProvisionedKernelOwnerSource.SchemaPreparationSigner = if (native) .{ .identity = native_scope.?.signing.identity, .reporter_incarnation = native_scope.?.signing.reporter_incarnation, .authority = .{ .native = native_scope.?.signing.binding_digest }, .native_pin = native_scope.?.signing.native_pin } else .{ .identity = raft_scope.?.identity, .reporter_incarnation = raft_scope.?.reporter_incarnation, .authority = .{ .raft = raft_scope.?.replica_id } };
+            const signer: antfly.public_api.ProvisionedKernelOwnerSource.SchemaPreparationSigner = if (native) .{ .identity = native_scope.?.signing.identity, .reporter_incarnation = native_scope.?.signing.reporter_incarnation, .authority = .{ .native = native_scope.?.signing.binding_digest }, .native_pin = native_scope.?.signing.native_pin } else quepaxa_signer orelse .{ .identity = raft_scope.?.identity, .reporter_incarnation = raft_scope.?.reporter_incarnation, .authority = .{ .raft = raft_scope.?.replica_id } };
             const prepared = try source.attestSchemaPreparationAtRoot(job.group, job.table, .{ .purpose = binding.purpose, .id = binding.id, .provisional_plan = binding.plan_digest, .fence = binding.fence, .authority = binding.authority }, inputs.?, signer, root, context);
             try prepared.verifyFor(binding, discovered.state.physical_root_incarnation);
             if (prepared.proof.root_generation != discovered.root_generation) return error.SchemaValidationRuntimeRecoveryRequired;
@@ -8906,7 +8932,11 @@ pub const DataServer = struct {
             } else try (local.storage_db_relational_schema_owner_contract.Command{ .binding = binding, .action = action, .payload = payload }).encodeRaft(a);
             // No owner/preparation lease spans ordered apply, which may need
             // to retire the very resident descriptor used for preparation.
-            try self.proposeRaftSchemaOwner(a, job.group, job.table, discovered.root_generation, raft_scope.?.reported_term, bytes, @import("../common/data_raft_protocol.zig").batch_protocol_version, context);
+            if (quepaxa) |host| {
+                try host.applySchemaControl(a, job.group, job.table, discovered.root_generation, bytes, work_token.?, context);
+            } else {
+                try self.proposeRaftSchemaOwner(a, job.group, job.table, discovered.root_generation, raft_scope.?.reported_term, bytes, @import("../common/data_raft_protocol.zig").batch_protocol_version, context);
+            }
         }
         return true;
     }
@@ -8987,6 +9017,15 @@ pub const DataServer = struct {
             },
             .pending, .unknown => return error.RaftBatchWriteOutcomeUnknown,
         }
+    }
+
+    fn schemaQuePaxaSigner(self: *DataServer, host: *@import("quepaxa_table.zig").TableHost, group: u64, table: []const u8, table_id: u64, incarnation: [32]u8, root: @import("antfly_local_sources").storage_db_root_signing_identity.State) !antfly.public_api.ProvisionedKernelOwnerSource.SchemaPreparationSigner {
+        const registration = self.store_registration orelse return error.StoreRegistrationRequired;
+        return .{
+            .identity = .{ .metadata_incarnation = incarnation, .node_id = registration.node_id, .store_id = registration.store_id, .root_incarnation = root.root_incarnation, .public_key = root.public_key },
+            .reporter_incarnation = try self.reporterIncarnation(),
+            .authority = .{ .raft = try host.schemaReplicaId(group, table, table_id) },
+        };
     }
 
     fn schemaRecoveryRaftScope(self: *DataServer, binding: @import("antfly_local_sources").storage_db_relational_schema_owner_contract.Binding, generation: u64, physical_root: u128, incarnation: [32]u8, root: @import("antfly_local_sources").storage_db_root_signing_identity.State, context: antfly.public_api.operation.RequestContext) !@import("../metadata/schema_validation/attestation.zig").RaftScope {
@@ -16427,6 +16466,12 @@ pub const DataServer = struct {
         const owner_alloc = arena.allocator();
         const root = try local.storage_db_root_signing_identity.load(owner_alloc, io, self.write_source.replica_root_dir);
         const signer: antfly.public_api.ProvisionedKernelOwnerSource.SchemaPreparationSigner = if (!native_group) raft: {
+            if (try self.schemaQuePaxaHost(group)) |host| {
+                // Bind the physical root recorded by metadata to the voter
+                // that can publish work for this shard.
+                _ = try self.availableShardWork(host, group);
+                break :raft try self.schemaQuePaxaSigner(host, group, table, request.namespace.table_id, request.metadata_incarnation, root);
+            }
             const actual = try self.raftLocalOwnerScopeAtRoot(group, request.namespace, before.root_generation, context);
             break :raft .{ .identity = .{ .metadata_incarnation = request.metadata_incarnation, .node_id = actual.reporter.node_id, .store_id = actual.reporter.store_id, .root_incarnation = root.root_incarnation, .public_key = root.public_key }, .reporter_incarnation = actual.reporter_incarnation, .authority = .{ .raft = actual.replica_id } };
         } else native: {

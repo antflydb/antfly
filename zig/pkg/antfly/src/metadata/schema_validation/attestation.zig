@@ -294,13 +294,23 @@ pub const SignedRaftObservation = struct {
     }
     pub fn sign(observed: RootedRaftObservation, expected: RaftScope, root: local.storage_db_root_signing_identity.State) !@This() {
         try expected.require(observed);
-        try requireSignable(observed);
+        return signEvidence(observed, expected.identity, expected.reporter_incarnation, expected.replica_id, root);
+    }
+
+    pub fn signQuePaxa(observed: RootedRaftObservation, identity: @import("../store_root_enrollment.zig").Identity, reporter_incarnation: u64, replica_id: u64, root: local.storage_db_root_signing_identity.State) !@This() {
+        const completed = observed.completed orelse return error.InvalidControlReceiptPosition;
+        const cut = completed.quepaxa orelse return error.InvalidControlReceiptPosition;
+        if (!std.mem.eql(u8, &cut.incarnation, &identity.metadata_incarnation)) return error.IndexOwnerReceiptChanged;
+        return signEvidence(observed, identity, reporter_incarnation, replica_id, root);
+    }
+
+    fn signEvidence(observed: RootedRaftObservation, identity: @import("../store_root_enrollment.zig").Identity, reporter_incarnation: u64, replica_id: u64, root: local.storage_db_root_signing_identity.State) !@This() {
         var result: @This() = .{
             .rooted = observed,
             .proof = .{
-                .identity = expected.identity,
-                .reporter_incarnation = expected.reporter_incarnation,
-                .authority = .{ .raft = expected.replica_id },
+                .identity = identity,
+                .reporter_incarnation = reporter_incarnation,
+                .authority = .{ .raft = replica_id },
                 .root_generation = observed.root_generation,
                 .signature = undefined,
             },
@@ -577,6 +587,26 @@ test "schema validation attestation Raft evidence binds actual cuts and rejects 
     try std.testing.expectEqualSlices(u8, &try signed.logicalDigest(), &try completed_signed.logicalDigest());
     try std.testing.expect(!std.mem.eql(u8, &try signed.commitment(), &try completed_signed.commitment()));
     try std.testing.expectError(error.InvalidControlReceiptPosition, signed.verify(completion_scope));
+    var quepaxa = observed;
+    quepaxa.completed = .{ .applied_index = 14, .quepaxa = .{
+        .incarnation = expected.metadata_incarnation,
+        .configuration = 2,
+        .prefix = @splat(7),
+    } };
+    const root = try Fixture.root();
+    const quepaxa_signed = try SignedRaftObservation.signQuePaxa(quepaxa, expected.identity, expected.reporter_incarnation, expected.replica_id, root);
+    try quepaxa_signed.proof.verify(try quepaxa_signed.evidenceDigest());
+    try std.testing.expectEqualSlices(u8, &try signed.logicalDigest(), &try quepaxa_signed.logicalDigest());
+    try std.testing.expectError(error.InvalidControlReceiptPosition, quepaxa_signed.verify(expected));
+    var invalid_quepaxa = quepaxa;
+    invalid_quepaxa.completed.?.quepaxa.?.incarnation[0] ^= 1;
+    try std.testing.expectError(error.IndexOwnerReceiptChanged, SignedRaftObservation.signQuePaxa(invalid_quepaxa, expected.identity, expected.reporter_incarnation, expected.replica_id, root));
+    invalid_quepaxa = quepaxa;
+    invalid_quepaxa.completed.?.applied_index = 11;
+    try std.testing.expectError(error.InvalidControlReceiptPosition, SignedRaftObservation.signQuePaxa(invalid_quepaxa, expected.identity, expected.reporter_incarnation, expected.replica_id, root));
+    var changed_quepaxa = quepaxa_signed;
+    changed_quepaxa.rooted.completed.?.quepaxa.?.prefix[0] ^= 1;
+    try std.testing.expectError(error.InvalidGenerationPublication, changed_quepaxa.proof.verify(try changed_quepaxa.evidenceDigest()));
     var changed_completion = completed_signed;
     // All completion fields, including the runtime incarnation, are signed.
     inline for (.{ "incarnation", "term", "applied_index" }) |field| {

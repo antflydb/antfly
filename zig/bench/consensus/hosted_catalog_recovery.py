@@ -1355,6 +1355,7 @@ def catalog_call(cluster, voter, query, *, retryable=False, expected_status=200)
     if (
         "fk_initial_create_status" in query
         or "fk_generation_publication_status" in query
+        or "schema_validation_receipt_read" in query
     ):
         purpose = "read"
     elif any(
@@ -2154,6 +2155,23 @@ def assert_public_sql_recovery(
                             "partition_ready",
                         )
                     }
+                    if lookup := diagnostic["partition_journal"]:
+                        journal = catalog_call(
+                            cluster,
+                            voter,
+                            {
+                                "schema_validation_receipt_read": {
+                                    "lookup": lookup,
+                                    "expected": {"admission": {}},
+                                }
+                            },
+                            retryable=True,
+                        )
+                        head = (journal or {}).get("head") or {}
+                        diagnostic["parent_progress"] = {
+                            key: head.get(key)
+                            for key in ("phase", "ready", "installed", "released")
+                        }
                     raise AssertionError((receipt, diagnostic))
                 time.sleep(0.4)
             assert all(
@@ -2177,11 +2195,6 @@ def assert_public_sql_recovery(
                 f"PRIMARY KEY (id, ts), FOREIGN KEY (parent_id) REFERENCES {name}(id)) "
                 "PARTITION BY RANGE (ts)",
             )
-            if placement_backend == "quepaxa":
-                cluster.stop(1)
-                restart_metadata()
-                wait_initial_fk(partition_receipt, partitioned)
-                return
             wait_initial_fk(partition_receipt, partitioned)
 
             leaf_receipt = submit_fk(

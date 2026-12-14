@@ -7573,6 +7573,27 @@ pub const ProvisionedKernelOwnerSource = struct {
         return session.attest(expected, root);
     }
 
+    pub fn attestQuePaxaSchemaOwnerAtRoot(self: *ProvisionedKernelOwnerSource, group: u64, table: []const u8, binding: @import("antfly_local_sources").storage_db_relational_schema_owner_contract.Binding, signer: SchemaPreparationSigner, root: @import("antfly_local_sources").storage_db_root_signing_identity.State, context: request_operation.RequestContext) !SchemaAttestation.SignedRaftObservation {
+        if (signer.authority != .raft) return error.SchemaValidationJobChanged;
+        var observed = snapshot: {
+            var session = try self.acquireRaftSchemaOwnerSession(group, table, binding, context);
+            defer session.deinit();
+            break :snapshot session.initial;
+        };
+        const barrier = self.read_safety_barrier;
+        const capture = barrier.vtable.capture_frozen orelse return error.ReadSafetyBarrierUnavailable;
+        const completed = try capture(barrier.ptr, group);
+        if (completed.quepaxa == null) return error.ReadUnavailable;
+        const normalized = try platformDeadlineContext(context);
+        try barrier.validateRetainedProof(group, completed, normalized.deadline_ns, normalized.cancellation);
+        const current = try self.schemaOwnerStateAtRoot(group, table, context);
+        if (current.root_generation != observed.root_generation or
+            current.state.physical_root_incarnation != observed.observation.physical_root_incarnation or
+            !current.state.namespace.eql(binding.fence.namespace)) return error.SchemaValidationRuntimeRecoveryRequired;
+        observed.completed = completed;
+        return SchemaAttestation.SignedRaftObservation.signQuePaxa(observed, signer.identity, signer.reporter_incarnation, signer.authority.raft, root);
+    }
+
     fn observeRaftSchemaAtLease(lease: *Lease, table_name: []const u8, binding: @import("antfly_local_sources").storage_db_relational_schema_owner_contract.Binding, context: request_operation.RequestContext) !SchemaAttestation.RootedRaftObservation {
         const normalized = try platformDeadlineContext(context);
         var cancellation = normalized.cancellation;

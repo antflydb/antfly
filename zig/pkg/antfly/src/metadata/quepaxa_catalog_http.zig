@@ -774,7 +774,16 @@ fn AdapterFor(comptime Group: type) type {
             const bytes = try std.json.Stringify.valueAlloc(a, command, .{});
             defer a.free(bytes);
             if (bytes.len > @import("fk_generation_publication.zig").max_bytes) return error.CatalogCommandTooLarge;
-            const required = try service.transitionRequiredCoordinatedDecoderVersion(a, .{ .apply_fk_initial_create = bytes });
+            const command_decoder = try service.transitionRequiredCoordinatedDecoderVersion(a, .{ .apply_fk_initial_create = bytes });
+            // Partition birth can outlive the current catalog quorum. Enable
+            // its parent owner's prefix receipts before accepting a plan that
+            // will need them during recovery.
+            const requires_quepaxa_prefix = session.group.initial_placement_backend == .quepaxa and
+                command.action == .begin and command.plan.?.partition_birth != null;
+            const required = if (requires_quepaxa_prefix)
+                @max(command_decoder, topology_protocol.quepaxa_schema_prefix_version)
+            else
+                command_decoder;
             const operations = @import("../system_catalog/operations.zig");
             const previously_submitted = if (request.sql_completion_submission) |observed| observed.* else false;
             // Store reports and other catalog commands can advance the prefix

@@ -362,6 +362,8 @@ pub const TableHost = struct {
         acquire: *const fn (*anyopaque, types.CancellationToken, WorkMode) anyerror!WorkToken,
         claim: *const fn (*anyopaque, u64, types.CancellationToken) anyerror!WorkToken,
         batch: *const fn (*anyopaque, std.mem.Allocator, metadata.CatalogRouteFence, []const u8, types.BatchRequest, types.CancellationToken, WorkToken, ?*types.OrderedApplyReceipt, ?*const merge_write.OrderedAdmission) anyerror!void,
+        schema_replica_id: *const fn (*anyopaque, []const u8, u64) anyerror!u64,
+        schema_control: *const fn (*anyopaque, std.mem.Allocator, []const u8, u64, []const u8, WorkToken, operation.RequestContext) anyerror!void,
         observe_split: *const fn (*anyopaque, std.mem.Allocator) anyerror!projection_wire.SplitControlObservation,
         observe_merge: *const fn (*anyopaque, std.mem.Allocator, []const u8, WorkToken, operation.RequestContext, bool, ?u16, OnlineReadAccess) anyerror!MergeReadCut,
         release_merge: *const fn (*anyopaque, std.mem.Allocator, []const u8, types.BatchRequest, WorkToken, merge_write.Admission, operation.RequestContext) anyerror!void,
@@ -528,6 +530,18 @@ pub const TableHost = struct {
         const entry = (try self.acquire(group)) orelse return error.TableNotMounted;
         defer self.release(entry);
         return entry.work.acquire(entry.work.ptr, cancellation, .recover);
+    }
+
+    pub fn schemaReplicaId(self: *TableHost, group: u64, table: []const u8, table_id: u64) !u64 {
+        const entry = (try self.acquire(group)) orelse return error.TableNotMounted;
+        defer self.release(entry);
+        return entry.work.schema_replica_id(entry.work.ptr, table, table_id);
+    }
+
+    pub fn applySchemaControl(self: *TableHost, a: std.mem.Allocator, group: u64, table: []const u8, generation: u64, bytes: []const u8, token: WorkToken, context: operation.RequestContext) !void {
+        const entry = (try self.acquire(group)) orelse return error.TableNotMounted;
+        defer self.release(entry);
+        return entry.work.schema_control(entry.work.ptr, a, table, generation, bytes, token, context);
     }
 
     pub fn claimWork(self: *TableHost, group: u64, expected_generation: u64, cancellation: types.CancellationToken) !WorkToken {
@@ -859,7 +873,66 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
         };
 
         fn workDispatch(self: *Self) TableHost.Work {
-            return .{ .ptr = self, .acquire = acquireMountedWork, .claim = claimMountedWork, .batch = batchMountedWork, .observe_split = observeMountedSplit, .observe_merge = observeMountedMerge, .release_merge = releaseMountedMerge, .split_page = readSplitSourcePage, .split_deltas = readSplitSourceDeltas };
+            return .{ .ptr = self, .acquire = acquireMountedWork, .claim = claimMountedWork, .batch = batchMountedWork, .schema_replica_id = schemaMountedReplicaId, .schema_control = applyMountedSchemaControl, .observe_split = observeMountedSplit, .observe_merge = observeMountedMerge, .release_merge = releaseMountedMerge, .split_page = readSplitSourcePage, .split_deltas = readSplitSourceDeltas };
+        }
+
+        fn schemaMountedReplicaId(ptr: *anyopaque, table: []const u8, table_id: u64) !u64 {
+            const self: *Self = @ptrCast(@alignCast(ptr));
+            if (!self.publicServing() or self.binding.table_id != table_id or
+                !std.mem.eql(u8, self.binding.table, table)) return error.SchemaValidationRuntimeRecoveryRequired;
+            const config = self.peer.log.config;
+            const ordinal = std.mem.indexOfScalar(u64, &config.members, config.node) orelse return error.WrongReplicaPlacement;
+            return @intCast(ordinal + 1);
+        }
+
+        fn applyMountedSchemaControl(ptr: *anyopaque, a: std.mem.Allocator, table: []const u8, generation: u64, bytes: []const u8, token: WorkToken, context: operation.RequestContext) !void {
+            if (comptime !linked_storage) return error.StorageKernelOwnerUnavailable;
+            const self: *Self = @ptrCast(@alignCast(ptr));
+            const schema_log = @import("schema_control_log.zig");
+            try context.ensureActive();
+            if (!context.schema_validation_authority) return error.Forbidden;
+            const command = try local.storage_db_relational_schema_owner_contract.Command.decodeRaft(bytes);
+            const fence = command.binding.fence;
+            const group = self.peer.log.config.group;
+            if (generation == 0 or fence.owner_group_id != group) return error.SchemaValidationRuntimeRecoveryRequired;
+            _ = try schemaMountedReplicaId(ptr, table, fence.namespace.table_id);
+            const projection = self.apply.topology_apply_store orelse return error.StorageKernelOwnerUnavailable;
+            const wire = try schema_log.encode(a, table, generation - 1, bytes);
+            defer a.free(wire);
+            try self.peer.validateProposalSize(wire.len);
+
+            var quorum = self.workWait(context.cancellation);
+            const deadline = quorum.clock.deadlineFrom(.{ .deadline_ns = context.deadline_ns, .io = context.deadline_io });
+            quorum.clock.deadline_ns = @min(quorum.clock.deadline_ns.?, deadline orelse quorum.clock.deadline_ns.?);
+            const entropy: std.Random.IoSource = .{ .io = self.peer.io };
+            const random = entropy.interface();
+            while (true) {
+                try context.ensureActive();
+                const prefix = try quorum.run(.admission, ownedPredecessor, .{ self, token, random });
+                const active = try projection.raftBatchProtocolVersionForRequest(group);
+                if (active < schema_log.protocol_version) {
+                    quorum.run(.admission, Peer.requireDecoderVersion, .{ self.peer, schema_log.protocol_version }) catch |err| switch (err) {
+                        error.ApplicationDecoderUnavailable => return error.TableTopologyProtocolUpgradeRequired,
+                        else => return err,
+                    };
+                    const barrier = try @import("raft_batch.zig").encodeProtocolBarrier(a, table, schema_log.protocol_version);
+                    defer a.free(barrier);
+                    _ = quorum.run(.admission, Peer.submitResultAfter, .{
+                        self.peer, prefix, random.int(u128) | 1, barrier, random, self.max_rounds, self.sink, self.max_entries,
+                    }) catch |err| switch (err) {
+                        error.PrefixChanged => continue,
+                        else => return err,
+                    };
+                    continue;
+                }
+                // Any intervening assignment or configuration change forces a
+                // new check of the committed owner before retrying the publish.
+                _ = quorum.run(.row, commitPreparedEntry, .{ self, prefix, random.int(u128) | 1, wire, random }) catch |err| switch (err) {
+                    error.PrefixChanged => continue,
+                    else => return err,
+                };
+                return;
+            }
         }
 
         pub fn publicServing(self: *const Self) bool {
@@ -1481,10 +1554,10 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                 prefix = try quorum.run(.admission, Peer.submitAfter, .{ self.peer, prefix, random.int(u128) | 1, barrier, random, self.max_rounds });
             }
             if (self.publicServing()) return error.TopologyChanged;
-            return quorum.run(.row, commitSplitImport, .{ self, prefix, random.int(u128) | 1, encoded, random });
+            return quorum.run(.row, commitPreparedEntry, .{ self, prefix, random.int(u128) | 1, encoded, random });
         }
 
-        fn commitSplitImport(self: *Self, prefix: u64, request_id: u128, encoded: []const u8, random: std.Random) !u64 {
+        fn commitPreparedEntry(self: *Self, prefix: u64, request_id: u128, encoded: []const u8, random: std.Random) !u64 {
             const index = try self.peer.submitAfter(prefix, request_id, encoded, random, self.max_rounds);
             while (true) {
                 self.peer.applyThrough(index, self.sink, self.max_entries) catch |err| switch (err) {

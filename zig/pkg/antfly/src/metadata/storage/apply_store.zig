@@ -23766,11 +23766,6 @@ pub const ApplyStore = struct {
         const ranges = try a.alloc(metadata.RangeRecord, ids.len);
         var key: [192]u8 = undefined;
         for (ids, ranges) |id, *range| {
-            // Membership installation currently signs a Raft or native owner
-            // cut. Reject a QuePaxa owner before reserving its new partition.
-            if (try stagingGet(txn, try placementGenesisKeyForGroup(&key, group, id)) != null and
-                try stagingGet(txn, try nativeReturnCutoverKey(&key, group, id)) == null)
-                return error.UnsupportedOperation;
             range.* = try decodeRangeRecord(a, try txn.get(try rangeKeyForGroup(&key, group, id)));
         }
         metadata_table_manager.sortKeyspaceRanges(metadata.RangeRecord, ranges);
@@ -29241,7 +29236,7 @@ pub const ApplyStore = struct {
                             .group_id = owner.binding.fence.owner_group_id,
                             .namespace = owner.binding.fence.namespace,
                             .authority = owner.binding.authority,
-                        }, fresh.value.position, fresh.proof, head.reader_requirements, .{ .cleanup = action == .cancel, .require_source_authority = true, .allow_empty_preparation = true, .allow_empty_data_cut = fresh.value.position == null and fresh.completed != null, .completed = fresh.completed });
+                        }, fresh.value.position, fresh.proof, head.reader_requirements, .{ .cleanup = action == .cancel, .require_source_authority = true, .allow_quepaxa_prefix = true, .allow_empty_preparation = true, .allow_empty_data_cut = fresh.value.position == null and fresh.completed != null, .completed = fresh.completed });
                     },
                     .observation => |fresh| {
                         _ = try schema_validation.verified(fresh, owner);
@@ -29259,6 +29254,7 @@ pub const ApplyStore = struct {
                                 }, cut, signed.proof, head.reader_requirements, .{
                                     .cleanup = action == .cancel,
                                     .require_source_authority = true,
+                                    .allow_quepaxa_prefix = true,
                                     .completed = if (comptime @hasField(@TypeOf(signed.rooted), "completed")) signed.rooted.completed else null,
                                 });
                             },
@@ -29328,7 +29324,7 @@ pub const ApplyStore = struct {
                 .group_id = owner.binding.fence.owner_group_id,
                 .namespace = owner.binding.fence.namespace,
                 .authority = owner.binding.authority,
-            }, preparation.value.position, preparation.proof, head.reader_requirements, .{ .cleanup = action == .cancel, .require_source_authority = true, .allow_empty_preparation = true, .allow_empty_data_cut = preparation.value.position == null and preparation.completed != null, .completed = preparation.completed });
+            }, preparation.value.position, preparation.proof, head.reader_requirements, .{ .cleanup = action == .cancel, .require_source_authority = true, .allow_quepaxa_prefix = true, .allow_empty_preparation = true, .allow_empty_data_cut = preparation.value.position == null and preparation.completed != null, .completed = preparation.completed });
         }
     };
 
