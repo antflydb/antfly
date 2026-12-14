@@ -5193,6 +5193,14 @@ pub const DB = struct {
             if (openProfileEnabled()) {
                 logOpenProfile(path, opts.open_mode, db.start_index_workers, profile);
             }
+            // Bound startup work. The resident worker resumes larger backlogs.
+            if (comptime builtin.os.tag != .freestanding) {
+                if (db.open_mode == .writer and db.lite_query_snapshot != null)
+                    _ = collectNativeQueryCaches(&db, .none) catch |err| blk_cleanup: {
+                        std.log.warn("Lite query cache cleanup deferred: {}", .{err});
+                        break :blk_cleanup false;
+                    };
+            }
             break :blk db;
         };
     }
@@ -45733,7 +45741,8 @@ pub const DB = struct {
     pub fn startQuarantineRetryWorkerIfNeeded(self: *DB) void {
         if (comptime !builtin.is_test and (builtin.single_threaded or builtin.os.tag == .freestanding)) return;
         if (!builtin.is_test and (!self.local_execution.optional_runtime_workers_enabled or self.open_mode != .writer)) return;
-        if (self.open_mode == .writer and self.physical_root_mode == .filesystem_managed and self.primary_backend == .lsm)
+        if (self.open_mode == .writer and (self.lite_query_snapshot != null or
+            (self.physical_root_mode == .filesystem_managed and self.primary_backend == .lsm)))
             self.native_query_cleanup.start(.{ .name = "native query cache cleanup", .ptr = self, .runtime = self.backend_runtime, .turn = collectNativeQueryCaches });
         if (self.open_mode == .writer and self.physical_root_mode == .filesystem_managed and self.primary_backend == .lsm and
             self.core.identity_namespace.table_id != 0 and self.backend_runtime.query_cut_repository != null and
