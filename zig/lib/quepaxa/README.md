@@ -490,7 +490,15 @@ The `AFMCATL1` catalog group commits the configured metadata incarnation before 
 
 The adapter can also condition a write on the prefix used to authorize it. It checks the cut's catalog incarnation and history hash, then proposes only in the next slot. An intervening decision requires the caller to repeat its catalog or ownership check before admitting new work. The lifecycle fixture checks that a stale cut and a crossed prefix fail before the table is removed.
 
-Catalog worker assignment uses a dedicated row in the same ordered projection. The controller supplies the expected predecessor generation, and the assignment's committed index becomes the new generation. A worker token identifies its engine, group, incarnation, node and generation. The destination reads the assignment at an applied quorum cut and conditions publication on the next slot. An inherited assignment expires when a new configuration activates. The HTTP test transfers work away and back and checks that the first token cannot publish even after its node regains the assignment. The public service still needs to connect this authority to its worker scheduler and mutation admission.
+Catalog worker assignment uses a dedicated row in the same ordered projection. The controller supplies the expected predecessor generation, and the assignment's committed index becomes the new generation. A worker token identifies its engine, group, incarnation, node and generation. The destination reads the assignment at an applied quorum cut and conditions publication on the next slot. An inherited assignment expires when a new configuration activates. The HTTP test transfers work away and back and checks that the first token cannot publish even after its node regains the assignment.
+
+The hosted catalog owner runs the shared SQL notification reclaimer within a
+bounded maintenance pass. The catalog checks the worker token before proposal,
+and the SQL lock reducer checks the journal cut before applying cleanup. The
+linked test transfers ownership after the first worker reads a reclaimable
+block, rejects its delayed publication, and verifies reclamation on both stores
+after the successor commits it.
+[Metadata replication tests](../../bench/consensus/metadata_replication_test.zig)
 
 The managed catalog voter uses the shared replica directory claim and serving marker. It verifies the catalog checkpoint against its WAL before it registers the peer. Recovery requires the enrolled projection and can finish applying a receipt that committed before shutdown.
 

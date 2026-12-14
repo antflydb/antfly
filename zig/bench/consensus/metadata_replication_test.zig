@@ -54,6 +54,99 @@ test "QuePaxa HTTP catalog retries only proven non-application with the original
     }
 }
 
+test "QuePaxa HTTP catalog fences SQL notification reclamation after an owner handoff" {
+    const fixture = @import("http_cluster.zig");
+    const catalog = antfly.metadata.quepaxa_catalog;
+    const Catalog = catalog.Group(fixture.Group);
+    const adapter = antfly.metadata.quepaxa_catalog_http;
+    const Driver = adapter.TestDriver;
+    const journal = Driver.notifications;
+    const locks = Driver.sqlLocks;
+    const group = 41;
+    const incarnation = "11111111111111111111111111111111".*;
+    const scope: journal.Scope = .{ .group = group, .incarnation = @splat(0x11), .database = 1 };
+    const request: antfly.public_api.operation.RequestContext = .{ .setting_admin = true };
+    const actor: locks.prepared.Actor = .{ .session_user = .bootstrap, .credential = "" };
+    var cluster: Cluster = undefined;
+    try cluster.initScoped(group, catalog.application_id, true, fixture.members, null, null, incarnation);
+    defer cluster.deinit();
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const tmp = arena.allocator();
+    const first_path = try std.fmt.allocPrint(tmp, ".zig-cache/tmp/{s}/notifications-first", .{cluster.dir.sub_path});
+    const second_path = try std.fmt.allocPrint(tmp, ".zig-cache/tmp/{s}/notifications-second", .{cluster.dir.sub_path});
+    var first_store = try MetadataStore.init(a, .{ .root_dir = first_path });
+    defer first_store.deinit();
+    var second_store = try MetadataStore.init(a, .{ .root_dir = second_path });
+    defer second_store.deinit();
+    var first = try Catalog.open(&cluster.peers[0], &first_store, .enroll);
+    var second = try Catalog.open(&cluster.peers[1], &second_store, .enroll);
+    try first.activate();
+    const activation = try std.json.Stringify.valueAlloc(tmp, first.topologyActivation(catalog.table_topology_version), .{});
+    const enabled = try first.propose(1, .{ .activate_topology_protocol = activation });
+    _ = try first.waitForApplied(enabled);
+    _ = try second.waitForApplied(enabled);
+
+    // Seed the same ready notification checkpoint in both mounted stores.
+    // With no listener retaining the block, the shared work scan can reclaim it.
+    const plan: journal.types.Plan = .{
+        .connection = @splat('a'),
+        .generation = 1,
+        .sender_pid = 42,
+        .commands = &.{.{ .notify = .{ .channel = "events", .payload = "ready" } }},
+    };
+    for ([_]*MetadataStore{ &first_store, &second_store }) |store| {
+        var txn = try store.store.beginWriteTxn();
+        errdefer txn.abort();
+        try journal.reserve(tmp, &txn, scope, @splat(1), @splat(2), plan);
+        try journal.commit(tmp, &txn, scope, @splat(1), @splat(2), plan);
+        try journal.ready(tmp, &txn, scope, @splat(1), @splat(2), plan);
+        try txn.commit();
+    }
+
+    const original = try first.claimWork(0);
+    var source = Driver.notificationSource(&first, original, request);
+    const observed = try source.systemCatalog(tmp, request, .{ .sql_lock_read = .{
+        .incarnation = scope.incarnation,
+        .standalone = false,
+        .actor = actor,
+        .database = 0,
+        .notification_work = .{},
+    } });
+    const cut = try std.json.parseFromSliceLeaky(locks.Snapshot, tmp, observed, .{});
+    try std.testing.expect(cut.notification_capable);
+    try std.testing.expectEqualDeep(scope, cut.notification_work.?.scope.?);
+    const command: locks.Request = .{
+        .admission = .{ .head = cut.head, .nonce = @splat(3) },
+        .incarnation = scope.incarnation,
+        .standalone = false,
+        .actor = actor,
+        .database = scope.database,
+        .backend = .{ .incarnation = scope.incarnation, .id = @splat(1), .fence = 1 },
+        .operation = .{ .notification_gc = .{ .scope = scope, .steps = 4 } },
+    };
+    const owner = try second.claimWork(original.generation);
+    const before = try second.readCut();
+    try std.testing.expectError(error.NotLeader, source.session.proposeTransitionCommandWithReceipt(.{
+        .apply_sql_lock_scope = try std.json.Stringify.valueAlloc(tmp, command, .{}),
+    }));
+    try std.testing.expectEqualDeep(before, try second.readCut());
+
+    var cursor: Driver.notificationCursor = .{};
+    try adapter.reclaimSqlNotifications(&second, owner, &cursor, request);
+    const reclaimed = try second.readCut();
+    try std.testing.expectEqual(before.index + 1, reclaimed.index);
+    try std.testing.expectEqual(reclaimed.index, try first.readBarrier());
+    for ([_]*MetadataStore{ &first_store, &second_store }) |store| {
+        var txn = try store.store.beginReadTxn();
+        defer txn.abort();
+        const state = try journal.head(tmp, &txn, scope);
+        try std.testing.expectEqual(0, state.used);
+        try std.testing.expectEqual(state.next, state.oldest);
+        try std.testing.expectEqualDeep(journal.Work{}, try journal.readWork(tmp, &txn, group, scope.incarnation, null));
+    }
+}
+
 test "QuePaxa HTTP metadata recovers the table and range lifecycle on a surviving quorum" {
     const fixture = @import("http_cluster.zig");
     const catalog = antfly.metadata.quepaxa_catalog;

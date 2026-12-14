@@ -41,6 +41,7 @@ const changefeed_metadata = @import("../api/changefeed_metadata.zig");
 const changefeed_control = @import("changefeed_control.zig");
 const changefeed_pressure = @import("../api/changefeed_pressure.zig");
 const AppliedCommand = @import("../common/replicated_write.zig").AppliedCommand;
+const notification_maintenance = @import("../api/sql/notifications/maintenance.zig");
 
 /// Retry the same immutable command after a lost prefix race. Each attempt
 /// recaptures the projection and reruns the operation's own validation.
@@ -67,6 +68,10 @@ fn retryUnapplied(
 
 pub const TestDriver = if (@import("builtin").is_test) struct {
     pub const retry = retryUnapplied;
+    pub const notifications = @import("../system_catalog/sql_notifications.zig");
+    pub const notificationCursor = notification_maintenance.Cursor;
+    pub const sqlLocks = @import("../system_catalog/lock_authority.zig");
+    pub const notificationSource = notificationMaintenanceSource;
 } else struct {};
 
 fn AdapterFor(comptime Group: type) type {
@@ -279,7 +284,7 @@ fn AdapterFor(comptime Group: type) type {
             drop_table_id: ?u64 = null,
             restore_control: bool = false,
             restore_worker: ?WorkToken = null,
-            changefeed_worker: ?WorkToken = null,
+            catalog_worker: ?WorkToken = null,
             pressure_guard: ?PressureGuard = null,
 
             const PressureGuard = struct {
@@ -329,7 +334,7 @@ fn AdapterFor(comptime Group: type) type {
             }
 
             pub fn ensureLinearizableReadWithContext(self: *@This(), request: operation.RequestContext) !void {
-                const read_cut = if (self.changefeed_worker orelse self.restore_worker) |owner|
+                const read_cut = if (self.catalog_worker orelse self.restore_worker) |owner|
                     runRequest(Catalog.ReadCut, self.group, request, Group.readWorkCut, .{ self.group, owner })
                 else
                     runRequest(Catalog.ReadCut, self.group, request, Group.readCut, .{self.group});
@@ -490,7 +495,7 @@ fn AdapterFor(comptime Group: type) type {
                     (activation != null and Catalog.topologyActivationDecoder(activation.?.version) == null)) return error.TableTopologyProtocolUpgradeRequired;
                 const entropy: std.Random.IoSource = .{ .io = self.group.peer.io };
                 const id = entropy.interface().int(u128) | 1;
-                const proposed = if (self.changefeed_worker) |owner|
+                const proposed = if (self.catalog_worker) |owner|
                     runRequest(Catalog.CommittedReceipt, self.group, self.request, Group.publishWorkAfter, .{ self.group, owner, cut, id, command })
                 else
                     runRequest(Catalog.CommittedReceipt, self.group, self.request, Group.proposeAfter, .{ self.group, cut, id, command });
@@ -511,6 +516,16 @@ fn AdapterFor(comptime Group: type) type {
                     .index = receipt.index,
                     .prefix = receipt.prefix,
                 };
+            }
+        };
+
+        const NotificationMaintenanceSource = struct {
+            session: CatalogMutation,
+
+            pub fn systemCatalog(self: *@This(), a: std.mem.Allocator, request: operation.RequestContext, call: @import("../system_catalog/server_call.zig").Call) ![]u8 {
+                // The worker observes the activated floor through the read.
+                // Only client admission may activate a previously unused decoder.
+                return @import("../system_catalog/operations.zig").callSqlLockAuthority(&self.session, a, request, call);
             }
         };
 
@@ -1661,7 +1676,7 @@ pub fn adminSource(group: anytype) http.AdminSource {
 pub fn expireChangefeeds(group: anytype, owner: WorkToken, now: u64, after: ?changefeed_control.Id, request: operation.RequestContext) !?changefeed_control.Id {
     const Mutation = AdapterFor(@TypeOf(group.*)).CatalogMutation;
     var session = Mutation.init(group, request);
-    session.changefeed_worker = owner;
+    session.catalog_worker = owner;
     try session.ensureLinearizableReadWithContext(request);
     const page = try group.store.scanChangefeedMaintenance(session.alloc, owner.group, now, after);
     for (page.items()) |id| {
@@ -1671,6 +1686,25 @@ pub fn expireChangefeeds(group: anytype, owner: WorkToken, now: u64, after: ?cha
         };
     }
     return page.next;
+}
+
+fn notificationMaintenanceSource(group: anytype, owner: WorkToken, request: operation.RequestContext) AdapterFor(@TypeOf(group.*)).NotificationMaintenanceSource {
+    const Adapter = AdapterFor(@TypeOf(group.*));
+    var session = Adapter.CatalogMutation.init(group, request);
+    session.catalog_worker = owner;
+    return .{ .session = session };
+}
+
+pub fn reclaimSqlNotifications(group: anytype, owner: WorkToken, cursor: *notification_maintenance.Cursor, request: operation.RequestContext) !void {
+    const id = group.peer.log.config.group;
+    const activation = (try group.store.topologyActivation(id)) orelse return;
+    if (activation.version < topology_protocol.sql_notifications_version) return;
+    var source = notificationMaintenanceSource(group, owner, request);
+    // Share the maintenance deadline across a productive round. Leave the
+    // cursor at the last applied page when the runtime's slice expires.
+    while (try notification_maintenance.advanceCatalog(group.peer.alloc, group.peer.io, &source, request, id, false, cursor)) {
+        try request.ensureActive();
+    }
 }
 
 const PressurePeerSource = struct {
@@ -1732,7 +1766,7 @@ pub fn probeChangefeedPressure(
 ) !?changefeed_control.Id {
     const Adapter = AdapterFor(@TypeOf(group.*));
     var session = Adapter.CatalogMutation.init(group, request);
-    session.changefeed_worker = owner;
+    session.catalog_worker = owner;
     try session.ensureLinearizableReadWithContext(request);
     const page = try group.store.scanChangefeedCandidates(session.alloc, session.metadata_group_id, now, after, true);
     var visited = after;

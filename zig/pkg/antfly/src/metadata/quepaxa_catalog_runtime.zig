@@ -283,7 +283,9 @@ pub fn Server(comptime voters: usize) type {
             var last_restore_error: ?anyerror = null;
             var last_schema_error: ?anyerror = null;
             var last_expiry_error: ?anyerror = null;
+            var last_notification_error: ?anyerror = null;
             var expiry_after: ?@import("changefeed_control.zig").Id = null;
+            var notification_cursor: @import("../api/sql/notifications/maintenance.zig").Cursor = .{};
             while (true) {
                 const owner = if (self.reconcileWorkOwnership(time.monotonicNs())) |local| owner: {
                     last_error = null;
@@ -308,6 +310,7 @@ pub fn Server(comptime voters: usize) type {
                 if (owner) |token| {
                     if (generation != token.generation) {
                         expiry_after = null;
+                        notification_cursor = .{};
                         std.log.info("QuePaxa metadata work assigned node={d} generation={d}", .{ token.node, token.generation });
                     }
                     generation = token.generation;
@@ -336,6 +339,21 @@ pub fn Server(comptime voters: usize) type {
                             if (last_expiry_error == null or last_expiry_error.? != err)
                                 std.log.warn("QuePaxa changefeed expiry deferred err={s}", .{@errorName(err)});
                             last_expiry_error = err;
+                        },
+                    }
+                    const notification_request: @import("antfly_local_sources").api_operation.RequestContext = .{
+                        .deadline_ns = time.monotonicNs() +| std.time.ns_per_s / 4,
+                        .setting_admin = true,
+                    };
+                    if (catalog_http.reclaimSqlNotifications(&self.host.voter.catalog, token, &notification_cursor, notification_request)) {
+                        last_notification_error = null;
+                    } else |err| switch (err) {
+                        error.Canceled, error.Cancelled => return,
+                        error.NotLeader, error.DeadlineExceeded, error.MetadataMutationNotApplied, error.MetadataMutationOutcomeUnknown, error.MetadataSnapshotUnavailable => {},
+                        else => {
+                            if (last_notification_error == null or last_notification_error.? != err)
+                                std.log.warn("QuePaxa SQL notification reclamation deferred err={s}", .{@errorName(err)});
+                            last_notification_error = err;
                         },
                     }
                 } else if (generation) |previous| {
