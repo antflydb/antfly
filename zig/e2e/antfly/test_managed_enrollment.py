@@ -38,6 +38,7 @@ from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import AbstractContextManager, ExitStack, contextmanager
 from pathlib import Path
+from unittest.mock import Mock, call
 
 import pytest
 import requests
@@ -3689,30 +3690,7 @@ def test_managed_enrollment_publishes_after_pgwire_client_disconnect(
                 reader_conn, prepared_query, ("visit-1",), prepare=True
             ).fetchall() == [(notes,)]
             assert select(reader_conn, public_query).fetchall() == [(7,)]
-            update_params = (8, "visit-1")
-            update_receipt = select(
-                writer_conn,
-                "MANAGED WRITE PREPARE " + pg_update,
-                update_params,
-                prepare=True,
-            )
-            update_ticket = json.loads(update_receipt.fetchone()[0])["ticket"]
-            execute_update = f"MANAGED WRITE EXECUTE '{update_ticket}' " + pg_update
-
-            def update_from_surviving_voter():
-                try:
-                    return select(
-                        writer_conn, execute_update, update_params, prepare=True
-                    ).statusmessage
-                except psycopg.errors.StatementCompletionUnknown:
-                    # Reuse the same operation so a commit can be safely observed
-                    # after an election or lost response.
-                    return None
-
-            assert (
-                wait_until(update_from_surviving_voter, timeout_s=30, interval_s=0.25)
-                == "UPDATE 1"
-            ), cluster.debug_logs()
+            _verified_managed_update(writer_conn, pg_update, (8, "visit-1"))
             assert select(reader_conn, public_query).fetchall() == [(8,)]
             assert select(
                 reader_conn, prepared_query, ("visit-1",), prepare=True
@@ -5248,6 +5226,112 @@ def test_clustered_relational_column_replacement(
         )
 
 
+def _verified_managed_update(writer, statement, params):
+    """Require a durable one-row receipt even if pgwire loses the completion tag."""
+    psycopg = pytest.importorskip("psycopg")
+
+    def command(prefix):
+        return writer.execute(
+            f"MANAGED WRITE {prefix} {statement}", params, prepare=True
+        )
+
+    def receipt(prefix):
+        cursor = command(prefix)
+        assert cursor.description[0].name == "managed_write"
+        (row,) = cursor.fetchall()
+        return json.loads(row[0])
+
+    def available(fn):
+        try:
+            return fn()
+        except psycopg.errors.TooManyConnections as error:
+            if (
+                json.loads(error.diag.message_detail or "{}").get("retryable")
+                is not True
+            ):
+                raise
+            return None
+
+    prepared = wait_until(
+        lambda: available(lambda: receipt("PREPARE")), timeout_s=20, interval_s=0.25
+    )
+    assert prepared and prepared["state"] == "prepared"
+    ticket = prepared["ticket"]
+    acknowledged = False
+    observe_first = False
+
+    def resolve():
+        nonlocal acknowledged, observe_first
+        if not observe_first:
+            try:
+                assert command(f"EXECUTE '{ticket}'").statusmessage == "UPDATE 1"
+            except psycopg.errors.StatementCompletionUnknown:
+                # Observe before resubmitting. Never mint a fresh ticket or
+                # replay the bare UPDATE after an ambiguous completion.
+                pass
+            else:
+                acknowledged = True
+            observe_first = True
+        result = receipt(f"OBSERVE '{ticket}'")
+        if result["state"] == "unknown":
+            observe_first = acknowledged
+            return None
+        assert result["state"] == "committed" and result["outcome"] == "applied", result
+        assert int(result["term"]) > 0 and int(result["index"]) > 0
+        return int(result["index"])
+
+    index = wait_until(lambda: available(resolve), timeout_s=30, interval_s=0.25)
+    assert index is not None, "managed update did not yield a committed receipt"
+    return index
+
+
+def test_managed_update_ticket_recovery():
+    """Script lost replies and terminal outcomes independently of election timing."""
+    psycopg = pytest.importorskip("psycopg")
+    statement = "UPDATE range_records SET visits = %s WHERE _id = %s"
+    params = (5, "z-upper")
+
+    def receipt(state, **fields):
+        cursor = Mock()
+        cursor.description = [Mock()]
+        cursor.description[0].name = "managed_write"
+        cursor.fetchall.return_value = [(json.dumps({"state": state, **fields}),)]
+        return cursor
+
+    def run(steps, error=None):
+        writer = Mock()
+        writer.execute.side_effect = [result for _, result in steps]
+        if error is None:
+            assert _verified_managed_update(writer, statement, params) == 7
+        else:
+            with pytest.raises(error):
+                _verified_managed_update(writer, statement, params)
+        assert writer.execute.call_args_list == [
+            call(f"MANAGED WRITE {prefix} {statement}", params, prepare=True)
+            for prefix, _ in steps
+        ]
+
+    prepare = ("PREPARE", receipt("prepared", ticket="original"))
+    lost = ("EXECUTE 'original'", psycopg.errors.StatementCompletionUnknown())
+    acknowledged = ("EXECUTE 'original'", Mock(statusmessage="UPDATE 1"))
+    observe = "OBSERVE 'original'"
+    unknown = (observe, receipt("unknown"))
+    applied = (observe, receipt("committed", outcome="applied", term="3", index="7"))
+    run([prepare, lost, applied])
+    run([prepare, lost, unknown, acknowledged, applied])
+    run([prepare, acknowledged, unknown, applied])
+    for rejected in (
+        receipt("expired"),
+        receipt("intent_conflict"),
+        receipt("committed", outcome="no_match", term="3", index="7"),
+    ):
+        run([prepare, lost, (observe, rejected)], AssertionError)
+    run(
+        [prepare, lost, (observe, psycopg.errors.InsufficientPrivilege())],
+        psycopg.errors.InsufficientPrivilege,
+    )
+
+
 def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
     psycopg = pytest.importorskip("psycopg")
     load_rows = int(os.environ.get("ANTFLY_MANAGED_RANGE_LOAD_ROWS", "0"))
@@ -6310,10 +6394,7 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
         )
         assert replay.status_code == 409, replay.text
         update = "UPDATE range_records SET visits = %s WHERE _id = %s"
-        assert (
-            writes.execute(update, (11, "z-upper"), prepare=True).statusmessage
-            == "UPDATE 1"
-        )
+        changed = _verified_managed_update(writes, update, (11, "z-upper"))
         assert reads.execute(
             "SELECT visits FROM range_records WHERE _id = 'z-upper'"
         ).fetchone() == (11,)
@@ -6323,10 +6404,11 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
             sequence += 1
         closed = retained({"page": {"token": token, "sequence": sequence, "rows": 1}})
         assert closed.status_code == 409, closed.text
-        assert (
-            writes.execute(update, (5, "z-upper"), prepare=True).statusmessage
-            == "UPDATE 1"
-        )
+        restored = _verified_managed_update(writes, update, (5, "z-upper"))
+        assert restored > changed
+        assert reads.execute(
+            "SELECT visits FROM range_records WHERE _id = 'z-upper'"
+        ).fetchone() == (5,)
 
         if load_rows:
             assert load_rows >= 256 and load_rows % 2 == 0

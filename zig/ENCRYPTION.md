@@ -4843,6 +4843,16 @@ count. A ticket can be used after reconnecting with the same authenticated
 principal and relation binding. HTTP and pgwire tickets use separate
 input encodings.
 
+After an ambiguous completion, observe the original ticket before retrying.
+If the outcome is still unknown, resubmit only with that same ticket.
+After receiving the completion tag, poll for the receipt without executing
+again. An expired ticket or conflicting intent requires reconciliation.
+The stripped Debug CLI `8c8e279dbf18` passed two six-process encrypted
+APFS tests. The standard range workload verified the applied updates on
+both sides of a retained read's closure. The failover test verified the
+receipt with one voter offline. Scripted tests cover lost replies and
+terminal outcomes independently of election timing.
+
 For an unattached durable HTTP prepared statement, create the resource
 with `POST /db/v1/sql/prepared`. Then send the positional values and
 `managed_write` to `POST /db/v1/sql/prepared/{prepared_id}/execute` for
