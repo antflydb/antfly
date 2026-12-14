@@ -21,6 +21,7 @@ def audit_rotation(
     current,
     live,
     retained,
+    histories,
     *,
     evidence_name="rotation-evidence",
 ):
@@ -54,6 +55,8 @@ def audit_rotation(
                 recovery_profile=ref,
             )
         )
+        if path in histories:
+            copies[-1]["quepaxa_history"] = histories[path]
         return ref
 
     for voter, stores in live.items():
@@ -110,6 +113,11 @@ def audit_rotation(
         for row in audited["copies"]
         if row["ref"] in retained_keys
     } == retained_keys
+    assert {
+        row["ref"]: row["quepaxa_history"]
+        for row in audited["copies"]
+        if "quepaxa_history" in row
+    } == {str(path.relative_to(root)): pin for path, pin in histories.items()}
     digest = hashlib.sha256(inventory.read_bytes()).hexdigest()
     scope = dict(
         id="data",

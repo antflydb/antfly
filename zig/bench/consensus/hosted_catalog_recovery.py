@@ -29,7 +29,7 @@ from threading import Barrier, BoundedSemaphore, Event, Lock
 from urllib.parse import quote
 
 from hosted_agent_recovery import MetadataCluster
-from history_recovery import check_history, pin_history
+from history_recovery import audit_compacted_history, check_history, pin_history
 
 
 LOST_PREPARED_REPLY = (
@@ -4264,7 +4264,20 @@ def assert_initial_placement(
                 replacement_keyrings,
                 live,
             )
-            reconcile = audit_rotation(*audit_args, retained)
+            histories = {
+                path: dict(
+                    manifest_sha256=pin,
+                    ready=ready,
+                    node=voter,
+                    voters=5,
+                    compacted=False,
+                )
+                for voter in ids
+                for path, pin in archive_pins.items()
+                if path.is_relative_to(cluster.root / f"data-{voter}")
+            }
+            assert histories.keys() == archive_pins.keys()
+            reconcile = audit_rotation(*audit_args, retained, histories)
             restarted = cold_open_data_majority(
                 restarted, successor, read_path, expected_count=4
             )
@@ -4398,7 +4411,10 @@ def assert_initial_placement(
                     )
                 refreshed.append((path, owner, fresh))
             cleared = audit_rotation(
-                *audit_args, refreshed, evidence_name="retained-rotation-evidence"
+                *audit_args,
+                refreshed,
+                histories,
+                evidence_name="retained-rotation-evidence",
             )
             offsets = {v: logs[v].stat().st_size for v in successor}
             restarted = cold_open_data_majority(
@@ -6078,8 +6094,10 @@ def assert_initial_placement(
                         second_ready,
                         cluster.credentials,
                     )
-                    assert check_history(*archive_args, controls=True) == json.loads(
-                        verified.stdout
+                    envelope = json.loads(verified.stdout)
+                    assert check_history(*archive_args, controls=True) == envelope
+                    audit_compacted_history(
+                        *archive_args, owner=owner, envelope=envelope, voter=retiring
                     )
                 with package.open("r+b", buffering=0) as image:
                     midpoint = package.stat().st_size // 2

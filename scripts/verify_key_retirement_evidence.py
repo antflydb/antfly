@@ -74,6 +74,7 @@ from verify_retained_backup_keys import (
     inventory as local_inventory,
     load_destruction_records,
     managed_table_inventory,
+    match_history_pin,
     native_primary_ciphers,
     native_primary_owner_groups,
     physical_wrapper_locations,
@@ -947,6 +948,7 @@ def match_report(entry, report, start, end, now, fleet):
 def match_local_artifact(item, row):
     """Compare authenticated identifiers without coercing boolean or float IDs."""
     fmt = item["format"]
+    match_history_pin(item, row)
     if fmt == "native_repository":
         wrappers = row["wrappers"]
         paths = string_set([w["path"] for w in wrappers])
@@ -1395,6 +1397,7 @@ def match_voter_recovery(recovery, raw, reports, targets, now):
             copy = indexes[scope].get(ref)
             if (
                 copy is None
+                or "quepaxa_history" in copy
                 or ref not in remaining[scope]
                 or copy["object_id"] in store_ids
                 or key != copy["wrapping_key_id"]

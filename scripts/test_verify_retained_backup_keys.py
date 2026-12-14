@@ -270,6 +270,7 @@ def test_exhaustive_native_repository_audit_requires_every_retained_member(
         ("historical", 1, None),
         ("omitted", 2, "incomplete_directory_envelopes"),
         ("missing_enrolled", 2, "incomplete_directory_envelopes"),
+        ("missing_archive", 2, "incomplete_directory_envelopes"),
         ("duplicate", 2, "incomplete_directory_envelopes"),
         ("changed", 2, "directory_envelope_contents_changed"),
         ("new_envelope", 2, "directory_envelope_contents_changed"),
@@ -306,6 +307,10 @@ def test_directory_envelope_coverage(
     ]
     if scenario == "omitted":
         entries.pop()
+    if scenario == "missing_archive":
+        archived = root / "quepaxa-history-archives" / "42-1" / "wal"
+        archived.mkdir(parents=True)
+        (archived / "wal.protection").touch()
     if scenario == "missing_enrolled":
         entries.pop()
         second.unlink()
@@ -382,6 +387,10 @@ def test_directory_envelope_coverage(
     if scenario == "omitted":
         assert coverage["unlisted_envelopes"] == [
             "group-1/table-db/change_journal/directory.key"
+        ]
+    if scenario == "missing_archive":
+        assert coverage["missing_enrollment_envelopes"] == [
+            "quepaxa-history-archives/42-1/wal/directory.key"
         ]
     if scenario == "missing_enrolled":
         assert coverage["missing_enrollment_envelopes"] == [
@@ -2833,3 +2842,146 @@ def test_native_primary_archive_checks_inner_keys(
             "inner-old",
             "inner-new",
         ]
+
+
+@pytest.fixture
+def sealed_history(tmp_path):
+    root = tmp_path / "archive"
+    wal = root / "wal"
+    wal.mkdir(parents=True)
+    (wal / "directory.key").write_bytes(b"envelope")
+    (wal / "run.tbl").write_bytes(b"journal")
+    (root / "archive.v1.json").write_bytes(b"manifest")
+    ring = tmp_path / "ring"
+    ring.write_text("{}")
+    args = SimpleNamespace(
+        inventory=tmp_path / "inventory.json",
+        antfly="antfly",
+        directory_keyring=str(ring),
+        file_keyring=None,
+        archive_keyring=None,
+        retiring_keys={"old"},
+        timeout=10,
+        max_input_bytes=None,
+    )
+    pin = dict(
+        manifest_sha256="ab" * 32,
+        node=1,
+        voters=3,
+        compacted=True,
+        ready=dict(
+            group=42,
+            predecessor_epoch=7,
+            plan_digest=[17] * 32,
+            cut=dict(index=33, hash=[37] * 32),
+        ),
+    )
+    copy = dict(
+        ref="sealed",
+        format="directory_key",
+        path="archive/wal/directory.key",
+        owner="quepaxa-history-archive/" + "ce" * 32 + "/2/42/7/1",
+        sha256="ef" * 32,
+        quepaxa_history=pin,
+    )
+    return args, copy, wal
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "missing",
+        "node",
+        "hash",
+        "path",
+        "owner",
+        "extra",
+        "epoch",
+        "voters",
+        "compacted",
+    ],
+)
+def test_invalid_history_pin_rejected(sealed_history, fault):
+    _, copy, _ = sealed_history
+    pin = copy["quepaxa_history"]
+    if fault == "missing":
+        del copy["quepaxa_history"]
+    elif fault == "hash":
+        pin["ready"]["cut"]["hash"][0] = True
+    elif fault == "epoch":
+        pin["ready"]["predecessor_epoch"] = 8
+    elif fault == "owner":
+        copy["owner"] = "ordinary"
+    elif fault == "path":
+        copy["path"] = "directory.key"
+    else:
+        pin[fault] = dict(node=True, voters=4, extra=1, compacted=1)[fault]
+    with pytest.raises(ValueError):
+        retention.inventory(json.dumps(dict(version=1, copies=[copy])))
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        None,
+        "changed",
+        "wrong_plan",
+        "wrong_node",
+        "wrong_envelope",
+        "failed",
+        "symlink",
+        "limit",
+    ],
+)
+def test_history_needs_replay_and_stable_journal(sealed_history, monkeypatch, fault):
+    args, copy, wal = sealed_history
+    retention.inventory(json.dumps(dict(version=1, copies=[copy])))
+    pin = copy["quepaxa_history"]
+    envelope = dict(
+        format="directory_key",
+        store_id="aa" * 16,
+        wrapping_key_id="new",
+        sha256=copy["sha256"],
+    )
+    calls = []
+    if fault == "symlink":
+        (wal / "alias").symlink_to(wal / "run.tbl")
+    if fault == "limit":
+        args.max_input_bytes = 10
+
+    def native(command, timeout, *, request=None):
+        calls.append(command[2])
+        if command[2] == "verify-directory-key":
+            assert command[4] == copy["owner"]
+            return envelope
+        assert command[3:] == [
+            wal.parent,
+            args.directory_keyring,
+            pin["manifest_sha256"],
+        ]
+        assert json.loads(request) == pin["ready"]
+        replay = json.loads(json.dumps(dict(version=1, envelope=envelope, **pin)))
+        if fault == "failed":
+            raise subprocess.CalledProcessError(1, command)
+        if fault == "changed":
+            (wal / "run.tbl").write_bytes(b"changed journal")
+        if fault == "wrong_plan":
+            replay["ready"]["plan_digest"][0] ^= 1
+        if fault == "wrong_node":
+            replay["node"] = True
+        if fault == "wrong_envelope":
+            replay["envelope"]["store_id"] = "ee" * 16
+        return replay
+
+    monkeypatch.setattr(retention, "native_report", native)
+    sources = {}
+    result = retention.verify(copy, args, sources)
+    if fault:
+        assert result["status"] == "unverified"
+        assert not sources
+        return
+    assert calls == ["verify-directory-key", "verify-quepaxa-history"]
+    assert result["status"] == "verified_other_key"
+    assert result["quepaxa_history"] == pin
+    (wal / "run.tbl").write_bytes(b"later change")
+    assert not retention.current_generations(sources["sealed"])

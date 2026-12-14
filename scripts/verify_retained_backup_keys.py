@@ -143,6 +143,63 @@ def managed_table_inventory(copy):
     return sorted(tables), sorted(ordinary_tables)
 
 
+def require_history_pin(copy):
+    """A retained QuePaxa WAL must be replayed at its independently approved cut."""
+    pin = copy.get("quepaxa_history")
+    path = Path(copy["path"])
+    if (
+        not isinstance(pin, dict)
+        or pin.keys() != {"manifest_sha256", "ready", "node", "voters", "compacted"}
+        or not isinstance(pin["manifest_sha256"], str)
+        or not re.fullmatch("[0-9a-f]{64}", pin["manifest_sha256"])
+        or path.parts[-2:] != ("wal", "directory.key")
+        or ".." in path.parts
+        or type(pin["voters"]) is not int
+        or pin["voters"] not in (3, 5)
+        or type(pin["compacted"]) is not bool
+    ):
+        raise ValueError("invalid QuePaxa history pin")
+    ready = pin["ready"]
+    if (
+        not isinstance(ready, dict)
+        or ready.keys() != {"group", "predecessor_epoch", "plan_digest", "cut"}
+        or not isinstance(ready["cut"], dict)
+        or ready["cut"].keys() != {"index", "hash"}
+    ):
+        raise ValueError("invalid QuePaxa ready cut")
+    for value in (
+        ready["group"],
+        ready["predecessor_epoch"],
+        ready["cut"]["index"],
+        pin["node"],
+    ):
+        if type(value) is not int or not 0 < value < 2**64:
+            raise ValueError("invalid QuePaxa history identity")
+    for digest in (ready["plan_digest"], ready["cut"]["hash"]):
+        if (
+            not isinstance(digest, list)
+            or len(digest) != 32
+            or any(type(v) is not int or not 0 <= v <= 255 for v in digest)
+            or not any(digest)
+        ):
+            raise ValueError("invalid QuePaxa history digest")
+    if copy["owner"].split("/")[-3:] != [
+        str(ready["group"]),
+        str(ready["predecessor_epoch"]),
+        str(pin["node"]),
+    ]:
+        raise ValueError("QuePaxa history pin differs from directory owner")
+
+
+def match_history_pin(copy, row):
+    # JSON comparisons preserve the difference between booleans and integer IDs.
+    if "quepaxa_history" in copy or "quepaxa_history" in row:
+        if "quepaxa_history" not in copy or json.dumps(
+            copy["quepaxa_history"], sort_keys=True
+        ) != json.dumps(row.get("quepaxa_history"), sort_keys=True):
+            raise ValueError("QuePaxa history replay differs from inventory")
+
+
 def inventory(raw):
     manifest = json.loads(raw, object_pairs_hook=unique_fields)
     if (
@@ -182,6 +239,10 @@ def inventory(raw):
             "native_repository",
         ) or not re.fullmatch("[0-9a-f]{64}", copy["sha256"]):
             raise ValueError(f"invalid format or SHA-256 at index {i}")
+        if "quepaxa_history" in copy and (
+            fmt != "directory_key" or "disposition" in copy
+        ):
+            raise ValueError("unexpected QuePaxa history pin")
         if copy["ref"] in seen:
             raise ValueError(f"duplicate retention reference at index {i}")
         seen.add(copy["ref"])
@@ -253,6 +314,11 @@ def inventory(raw):
         for field in required.get(fmt, ()):
             if not isinstance(copy.get(field), str) or not copy[field].strip():
                 raise ValueError(f"{fmt} requires {field} at index {i}")
+        if fmt == "directory_key":
+            if copy["owner"].startswith("quepaxa-history-archive/"):
+                require_history_pin(copy)
+            elif "quepaxa_history" in copy:
+                raise ValueError("unexpected QuePaxa history owner")
         if fmt in RAFT_DIRECTORY_FORMATS:
             physical_wrapper_locations(
                 copy.get("descriptor"), ordinary=fmt == ORDINARY_STATE_FORMAT
@@ -1859,7 +1925,48 @@ def verify(copy, args, verified_sources, blob_reports=None):
         ]
         if profile_generation is not None:
             observed.append(profile_generation)
-        report = native_report(command, args.timeout)
+        history = copy.get("quepaxa_history")
+        if history is not None:
+            root = source_path.parent.parent.absolute()
+            envelopes, _, generations = directory_envelope_members(
+                root, track_payloads=True
+            )
+            if envelopes != {source_path.absolute()}:
+                return {
+                    "status": "unverified",
+                    "reason": "unexpected_history_envelopes",
+                }
+            observed.extend(generations.items())
+            if (
+                args.max_input_bytes is not None
+                and sum(generation[2] for generation in generations.values())
+                > args.max_input_bytes
+            ):
+                return {"status": "unverified", "reason": "input_limit_exceeded"}
+        report = native_report(command, deadline - time.monotonic())
+        if history is not None:
+            replay = native_report(
+                [
+                    args.antfly,
+                    "storage",
+                    "verify-quepaxa-history",
+                    root,
+                    keyring,
+                    history["manifest_sha256"],
+                ],
+                deadline - time.monotonic(),
+                request=json.dumps(history["ready"]).encode(),
+            )
+            if (
+                not isinstance(replay, dict)
+                or type(replay.get("version")) is not int
+                or replay["version"] != 1
+                or replay.get("envelope") != report
+            ):
+                return {"status": "unverified", "reason": "history_envelope_mismatch"}
+            match_history_pin(
+                copy, {"quepaxa_history": {field: replay[field] for field in history}}
+            )
         if not current_generations(observed):
             return {"status": "unverified", "reason": "source_changed"}
         if fmt == "directory_key":
@@ -1906,7 +2013,7 @@ def verify(copy, args, verified_sources, blob_reports=None):
         return {"status": "unverified", "reason": "archive_cipher_unverified"}
     keys = [key]
     ciphers = [cipher]
-    managed_report = {}
+    managed_report = {"quepaxa_history": history} if history is not None else {}
     if managed:
         try:
             dependencies, recovery_sources = managed_dependencies(
@@ -2055,7 +2162,7 @@ def reconcile_native_repositories(
     return coverage
 
 
-def directory_envelope_members(root):
+def directory_envelope_members(root, *, track_payloads=False):
     """Snapshot physical directories, envelopes, and QuePaxa enrollment markers."""
     if root.resolve(strict=True) != root:
         raise ValueError("expected a physical directory envelope root")
@@ -2072,7 +2179,15 @@ def directory_envelope_members(root):
         with os.scandir(directory) as members:
             for item in members:
                 member = directory / item.name
-                if item.name in ("directory.key", "table-directory-key.enrolled"):
+                protected_archive = (
+                    item.name == "wal.protection"
+                    and directory.name == "wal"
+                    and directory.parent.parent.name == "quepaxa-history-archives"
+                )
+                if protected_archive or item.name in (
+                    "directory.key",
+                    "table-directory-key.enrolled",
+                ):
                     info = item.stat(follow_symlinks=False)
                     if not stat.S_ISREG(info.st_mode):
                         raise ValueError(
@@ -2081,6 +2196,8 @@ def directory_envelope_members(root):
                     generations[member] = file_generation(info)
                     if item.name == "directory.key":
                         envelopes.add(member)
+                    elif protected_archive:
+                        required.add(directory / "directory.key")
                     else:
                         primary = directory / "table-db"
                         required.update(
@@ -2093,6 +2210,10 @@ def directory_envelope_members(root):
                     directories.append(member)
                 elif not item.is_file(follow_symlinks=False):
                     raise ValueError("unexpected directory envelope root member")
+                elif track_payloads:
+                    generations[member] = file_generation(
+                        item.stat(follow_symlinks=False)
+                    )
     return envelopes, required, generations
 
 

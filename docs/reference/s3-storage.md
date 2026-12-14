@@ -569,7 +569,10 @@ references for historical copies such as archived journals, offline disks
 and retained generations. Include scopes containing only retained copies.
 Omit the map when every directory envelope is live. A retained copy still
 counts toward key dependencies and must stay listed after rewrap until
-its destruction is independently confirmed.
+its destruction is independently confirmed. A QuePaxa history archive
+must be in the retained list even if its wrapping key matches a live
+voter's. Include its [sealed history replay evidence](backup-preflight.md#check-a-retention-inventory-before-retiring-a-wrapping-key)
+in the local audit.
 
 The verifier rejects missing, duplicate, unknown or overlapping classifications.
 It checks root coverage even in scopes without live voters. A successful

@@ -2617,3 +2617,47 @@ def test_backup_receipt_required_for_each_local_payload_format(fmt):
     receipt["source"]["ref"] = "expired"
     with pytest.raises(ValueError, match="unexpected or duplicate"):
         check()
+
+
+@pytest.mark.parametrize("fault", [None, "missing", "wrong_cut", "voter"])
+def test_retained_history_needs_exact_replay_and_cannot_stand_for_voter(
+    voter_plan, fault
+):
+    plan, reports, receipts, path, publish, now = voter_plan
+    scope = next(s for s in plan["scopes"] if s["id"] == "local")
+    inventory = path.parent / scope["inventory"]
+    documents = json.loads(inventory.read_bytes())
+    if fault != "voter":
+        reports["local"]["directory_envelope_coverage"][0]["envelope_count"] += 1
+    ref = "live-1" if fault == "voter" else "generation"
+    item = next(c for c in documents["copies"] if c["ref"] == ref)
+    pin = dict(
+        manifest_sha256="ab" * 32,
+        node=1,
+        voters=5,
+        compacted=False,
+        ready=dict(
+            group=42,
+            predecessor_epoch=7,
+            plan_digest=[17] * 32,
+            cut=dict(index=33, hash=[37] * 32),
+        ),
+    )
+    item.update(
+        path="replica/archive/wal/directory.key",
+        owner="quepaxa-history-archive/" + "ce" * 32 + "/2/42/7/1",
+        quepaxa_history=pin,
+    )
+    inventory.write_text(json.dumps(documents))
+    report = reports["local"]
+    digest = hashlib.sha256(inventory.read_bytes()).hexdigest()
+    scope["inventory_sha256"] = report["inventory_sha256"] = digest
+    for row in receipts:
+        row["inventory_sha256"] = digest
+    copy = next(c for c in report["copies"] if c["ref"] == ref)
+    if fault != "missing":
+        copy["quepaxa_history"] = pin
+    if fault == "wrong_cut":
+        pin["ready"]["cut"]["index"] += 1
+    result = evidence.reconcile(publish(), lambda: now)
+    assert result["status"] == ("unverified" if fault else "verified_clear")

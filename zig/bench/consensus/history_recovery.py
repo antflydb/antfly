@@ -6,6 +6,7 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 from pathlib import Path
 
@@ -94,3 +95,61 @@ def check_history(
                     stream.write(bytes([byte[0] ^ 1]))
                 run(ring, pin, ready, denied=True, source=replica)
     return report["envelope"]
+
+
+def audit_compacted_history(
+    cli, path, ring, pin, ready, credentials, *, owner, envelope, voter
+):
+    """The envelope still opens if the snapshot or peer key is wrong."""
+    script = (
+        Path(__file__).resolve().parents[3] / "scripts/verify_retained_backup_keys.py"
+    )
+    history = dict(
+        manifest_sha256=pin, ready=ready, node=voter, voters=3, compacted=True
+    )
+    entry = dict(
+        ref="retired",
+        format="directory_key",
+        owner=owner,
+        path=str((path / "wal/directory.key").resolve(strict=True)),
+        sha256=envelope["sha256"],
+        quepaxa_history=history,
+    )
+    with tempfile.TemporaryDirectory(dir=path.parent) as scratch:
+        inventory = Path(scratch) / "inventory.json"
+        inventory.write_text(json.dumps(dict(version=1, copies=[entry])))
+
+        def check(env, expected):
+            run = subprocess.run(
+                [
+                    sys.executable,
+                    "-B",
+                    script,
+                    inventory,
+                    "--antfly",
+                    cli,
+                    "--directory-keyring",
+                    ring,
+                    "--directory-envelope-root",
+                    path,
+                    "--retiring-key",
+                    envelope["wrapping_key_id"],
+                ],
+                env={**os.environ, **credentials, **env},
+                capture_output=True,
+                timeout=45,
+            )
+            assert run.returncode == expected, (run.returncode, run.stderr)
+            report = json.loads(run.stdout)
+            (copy,) = report["copies"]
+            if expected == 1:
+                assert report["status"] == "retirement_dependency"
+                assert copy["quepaxa_history"] == history
+                assert copy["object_id"] == envelope["store_id"]
+            else:
+                assert report["status"] == "unverified"
+                assert copy["status"] == "unverified"
+                assert "quepaxa_history" not in copy
+
+        check({}, 1)
+        check({"ANTFLY_QUEPAXA_PEER_KEY": "00" * 32}, 2)

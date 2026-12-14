@@ -287,6 +287,27 @@ check the wrapping key ID. A successful report covers one three- or
 five-voter group's archived voter. Recovery of the active cluster and
 application data still needs a separate cold restore drill.
 
+For every surviving `directory_key` with a `quepaxa-history-archive/`
+owner, stage the entire archive and set `path` to its
+`wal/directory.key`. Include a `quepaxa_history` object in the inventory.
+Record `node` (predecessor voter ID), `voters` (3 or 5), `compacted`
+(boolean), `manifest_sha256` (the retention pin) and `ready` (the
+original ready-cut JSON object including the successor plan digest).
+Keep `sha256` on the parent entry bound to the envelope. Rewrap changes
+that digest while preserving the manifest pin and catalog cut.
+
+The local audit independently opens the envelope for the inventoried
+owner and runs the history verifier with the same WAL keyring. Both
+reports must identify the same envelope. The audit watches the archive
+tree through the end of the scan and rejects links, unexpected additional
+envelopes and changing files. Keep each archive under a separate immutable
+root. For compacted archives the audit process needs the historical peer
+key in its environment. Never put that key in the inventory or report.
+If different peer keys are required, use separate local audits with the
+appropriate recovery environment for each. The fleet verifier compares
+the replay evidence to the pinned inventory. A successful envelope check
+alone cannot clear an archived voter.
+
 For an AFE export of managed native primaries, use `native_primary_afe`.
 Pin the exact ciphertext digest in `sha256` and supply
 `native_primary_owners` as an array of `{"group_id":9,"owner":"recorded-owner"}`
