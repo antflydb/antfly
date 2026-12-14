@@ -71,13 +71,17 @@ def measure_index_reads(database, rows, searches, keyring=None):
         for index in probes:
             result = db.search(
                 {
+                    "full_text_index": DEFAULT_TEXT_INDEX,
                     "full_text_search": {"match": index_term(index), "field": "term"},
                     "limit": 2,
                 }
             )
             hits = result["responses"][0]["hits"]["hits"]
-            if [hit["_id"] for hit in hits] != [str(index)]:
-                raise ValueError(f"full-text search failed for document {index}")
+            ids = [hit["_id"] for hit in hits]
+            if ids != [str(index)]:
+                raise ValueError(
+                    f"{DEFAULT_TEXT_INDEX} returned {ids} for document {index}"
+                )
         return time.monotonic() - started
 
     started = time.monotonic()

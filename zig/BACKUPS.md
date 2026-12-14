@@ -379,6 +379,11 @@ every restored document. A 32,768-document inline trial using stripped
 ReleaseFast CLI `514f09a803d6` loaded the source but reached
 `ResourceBudgetExceeded` during index creation. The run stopped before
 timing a successful build or restore.
+An initial large deferred Debug run also reached the merge reservation
+limit during the foreground drain. The drain exited successfully while
+the index repair entered backoff. A named query confirmed the index
+remained unavailable. The benchmark now addresses the intended index
+by name so a pending build is distinguishable from an empty result.
 The stripped Debug recovery test admitted a deferred index on an
 AES-256-GCM Lite file, resumed the build after reopening, and verified a
 named search after a second reopen. The results included a document

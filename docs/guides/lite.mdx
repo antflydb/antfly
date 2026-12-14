@@ -124,6 +124,9 @@ admit the index for a paged build. The response includes
 `antfly lite run-until-idle app.aflite` to resume the build, including after
 closing and reopening the file. The index becomes searchable after its
 completed generation is published.
+Use `antfly lite status app.aflite` to check the index's repair status
+if it is still rebuilding. The status includes the last error and retry
+time when a build is waiting to retry.
 
 A query against it (`query.json`). Note that the `antfly lite` CLI's query JSON
 takes a nested `match: {field, text}` object here, unlike the public `/db/v1`

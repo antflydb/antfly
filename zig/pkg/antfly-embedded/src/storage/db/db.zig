@@ -1164,6 +1164,15 @@ fn indexRepairSupportsSnapshotCursor(kind: types.IndexKind) bool {
     };
 }
 
+const IndexRepairQuantum = struct {
+    deadline_ns: u64,
+
+    fn requested(ptr: *anyopaque) bool {
+        const quantum: *@This() = @ptrCast(@alignCast(ptr));
+        return monotonicTimeNs() >= quantum.deadline_ns;
+    }
+};
+
 fn checkArtifactRepairCancelled(options: types.ArtifactRepairRunOptions) !void {
     if (options.cancelled()) return error.Canceled;
 }
@@ -38293,17 +38302,10 @@ pub const DB = struct {
             if (entry.intent.work_class != .initial_build or entry.intent.trigger != .catalog_admission or
                 entry.intent.config_hash != types.indexConfigHash(config) or entry.intent.kind != config.kind or
                 entry.intent.root_generation != self.core.root_generation or entry.intent.group_id != self.localRepairGroupId()) continue;
-            const Quantum = struct {
-                deadline_ns: u64,
-                fn requested(ptr: *anyopaque) bool {
-                    const quantum: *@This() = @ptrCast(@alignCast(ptr));
-                    return monotonicTimeNs() >= quantum.deadline_ns;
-                }
-            };
-            var quantum: Quantum = .{ .deadline_ns = monotonicTimeNs() +| 20 * std.time.ns_per_ms };
+            var quantum: IndexRepairQuantum = .{ .deadline_ns = monotonicTimeNs() +| 20 * std.time.ns_per_ms };
             _ = try self.advanceIndexRepairIntent(self.alloc, repair_id, .{
                 .target_index_name = config.name,
-                .yield_check = .{ .ptr = &quantum, .is_requested = Quantum.requested },
+                .yield_check = .{ .ptr = &quantum, .is_requested = IndexRepairQuantum.requested },
             });
             return;
         }
@@ -46361,20 +46363,13 @@ pub const DB = struct {
                 // vector lifecycle here instead of waiting for another write.
                 _ = try self.finalizeDenseProjectionLifecycleForIdle();
                 const owns_generations = self.physical_root_mode == .external_backend;
-                const Quantum = struct {
-                    deadline_ns: u64,
-                    fn requested(raw: *anyopaque) bool {
-                        const quantum: *@This() = @ptrCast(@alignCast(raw));
-                        return monotonicTimeNs() >= quantum.deadline_ns;
-                    }
-                };
-                var quantum: Quantum = .{ .deadline_ns = monotonicTimeNs() +| 20 * std.time.ns_per_ms };
+                var quantum: IndexRepairQuantum = .{ .deadline_ns = monotonicTimeNs() +| 20 * std.time.ns_per_ms };
                 const recovery = try self.repairRecoverableStartupIndexFailures(self.alloc, 1, .{
                     // Filesystem owners have a separate generation driver.
                     // Native external owners must also advance managed initial
                     // builds, using restartable pages rather than a full drain.
                     .source_replay_only = !owns_generations,
-                    .yield_check = if (owns_generations) .{ .ptr = &quantum, .is_requested = Quantum.requested } else null,
+                    .yield_check = if (owns_generations) .{ .ptr = &quantum, .is_requested = IndexRepairQuantum.requested } else null,
                     .admission_deadline_ns = if (owns_generations) quantum.deadline_ns else null,
                     .cancel_check = .{ .ptr = self, .is_requested = independentSourceRecoveryCancelled },
                 });
@@ -47485,9 +47480,20 @@ pub const DB = struct {
         // right now.
         // Shadow rebuilds need a local filesystem; freestanding builds have none.
         if (builtin.os.tag != .freestanding and !openModeRequiresReadOnlyBackends(self.open_mode)) {
+            // Use the same durable pages as the native background owner. The
+            // one-shot text rebuild can exceed its merge reservation before it
+            // publishes any generation for a large Lite file.
+            const drain_native_repairs = self.physical_root_mode == .external_backend and !options.bounded_replay;
             var repair_rounds: usize = 0;
-            while (repair_rounds < run_until_idle_max_replay_rounds) : (repair_rounds += 1) {
-                const repair_result = self.repairRecoverableStartupIndexFailures(self.alloc, 8, .{}) catch |err| switch (err) {
+            while (repair_rounds < run_until_idle_max_replay_rounds) {
+                try ensureSnapshotActive(options.cancellation);
+                const now_ns = monotonicTimeNs();
+                const deadline_ns = options.deadline_ns orelse std.math.maxInt(u64);
+                if (now_ns >= deadline_ns) return error.RunUntilIdleDidNotConverge;
+                var quantum: IndexRepairQuantum = .{ .deadline_ns = @min(deadline_ns, now_ns +| 250 * std.time.ns_per_ms) };
+                const repair_result = self.repairRecoverableStartupIndexFailures(self.alloc, 8, .{
+                    .yield_check = if (drain_native_repairs) .{ .ptr = &quantum, .is_requested = IndexRepairQuantum.requested } else null,
+                }) catch |err| switch (err) {
                     error.ReadOnly, error.NotLeader, error.Busy => break,
                     // `discoverRecoverableStartupIndexFailures`'s own catalog
                     // reads (and the repair quantum it drives) have no retry
@@ -47503,6 +47509,13 @@ pub const DB = struct {
                 if (repair_result.remaining == 0) break;
                 if (repair_result.wake != .immediate) break;
                 if (repair_result.attempted == 0 and repair_result.repaired == 0) break;
+                // Allow any number of cursor-advancing pages. Contention
+                // and attempts without a durable advance keep the old cap.
+                if (drain_native_repairs and repair_result.runnableContinuation()) {
+                    repair_rounds = 0;
+                } else {
+                    repair_rounds += 1;
+                }
             }
         }
         // Manual owners need synchronous resolver drivers both during shadow
