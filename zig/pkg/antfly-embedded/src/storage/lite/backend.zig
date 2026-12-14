@@ -391,10 +391,39 @@ pub const Handle = struct {
         opts.lite_query_snapshot = .{ .handle = self.native_docstore.?, .namespace = namespace, .copy_fn = copyQuerySnapshot, .open_fn = openQuerySnapshot, .close = closeQuerySnapshot };
     }
 
-    fn copyQuerySnapshot(raw: *anyopaque, path: []const u8, limit: u64, token: @import("antfly_cancellation").CancellationToken) !u64 {
+    fn copyQuerySnapshot(raw: *anyopaque, path: []const u8, limit: u64, candidate: ?db_mod.LiteQuerySnapshot.Candidate, token: @import("antfly_cancellation").CancellationToken) !db_mod.LiteQuerySnapshot.Result {
         const store: *docstore.Store = @ptrCast(@alignCast(raw));
-        const report = try store.copyStableSnapshotBounded(path, false, limit, token);
-        return report.checkpoint_sequence;
+        var reader = try store.pinSnapshotReader(token);
+        defer reader.close();
+        try token.check();
+        const io = reader.runtime();
+        // A recovered writer can reuse a sequence after rolling back a slot.
+        // Include both slots and their logical identities from the pinned reader.
+        const result: db_mod.LiteQuerySnapshot.Result = .{
+            .inode = (try reader.file.stat(io)).inode,
+            .header = reader.headerFingerprint(),
+            .sequence = reader.activeCheckpoint().commit_sequence,
+        };
+        if (candidate) |prior| {
+            if (std.meta.eql(prior.result, result) and try linkQueryImage(io, prior, path)) return result;
+        }
+        const cancel: maintenance.CancelToken = .{ .parent = token };
+        _ = try reader.copyStableSnapshotControlled(path, false, limit, &cancel);
+        return result;
+    }
+
+    fn linkQueryImage(io: std.Io, prior: db_mod.LiteQuerySnapshot.Candidate, path: []const u8) !bool {
+        // Check the actual link before publishing it. A missing or replaced
+        // hint and a filesystem without hard links all fall back to export.
+        std.Io.Dir.hardLink(.cwd(), prior.path, .cwd(), path, io, .{}) catch |err| switch (err) {
+            error.Canceled => return err,
+            else => return false,
+        };
+        const stat = try std.Io.Dir.cwd().statFile(io, path, .{ .follow_symlinks = false });
+        if (stat.kind == .file and stat.inode == prior.file.inode and stat.size == prior.file.size and
+            stat.mtime.toNanoseconds() == prior.file.mtime_ns) return true;
+        try std.Io.Dir.cwd().deleteFile(io, path);
+        return false;
     }
 
     fn openQuerySnapshot(a: Allocator, io: std.Io, path: []const u8, namespace: []const u8, raw_options: *anyopaque) !*anyopaque {
@@ -1284,6 +1313,44 @@ test "lite backend reports native storage status from active checkpoint" {
     try std.testing.expectEqual(handle.native_docstore.?.file.header.active_checkpoint, status.active_checkpoint.?);
     try std.testing.expectEqual(checkpoint.commit_sequence, status.checkpoint_sequence.?);
     try std.testing.expectEqual(checkpoint.page_count, status.page_count.?);
+}
+
+test "lite query snapshot rejects a recycled sequence or replaced image before reuse" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try testPath(a, tmp, "source.aflite");
+    defer a.free(path);
+    const source = try testPath(a, tmp, "first.aflite");
+    defer a.free(source);
+    const dest = try testPath(a, tmp, "second.aflite");
+    defer a.free(dest);
+    var handle = try Handle.create(a, path, true);
+    defer handle.deinit();
+    const store = handle.native_docstore.?;
+    try store.file.putDocument("doc", "old");
+    const first = try Handle.copyQuerySnapshot(store, source, std.math.maxInt(u64), null, .none);
+    const io = store.file.runtime();
+    const stat = try std.Io.Dir.cwd().statFile(io, source, .{});
+    var prior: db_mod.LiteQuerySnapshot.Candidate = .{
+        .path = source,
+        .result = first,
+        .file = .{ .path = "first.aflite", .inode = stat.inode, .size = stat.size, .mtime_ns = stat.mtime.toNanoseconds() },
+    };
+    // The export budget is deliberately zero. Only a valid link can succeed.
+    prior.file.size += 1;
+    try std.testing.expectError(error.QueryCandidateBudgetExceeded, Handle.copyQuerySnapshot(store, dest, 0, prior, .none));
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, dest, .{}));
+    prior.file.size = stat.size;
+    try store.file.putDocument("doc", "new");
+    prior.result.sequence = store.file.activeCheckpoint().commit_sequence;
+    try std.testing.expectError(error.QueryCandidateBudgetExceeded, Handle.copyQuerySnapshot(store, dest, 0, prior, .none));
+    _ = try Handle.copyQuerySnapshot(store, dest, std.math.maxInt(u64), prior, .none);
+    var fresh = try native.NativeFile.openWithIo(a, io, dest, .{ .read_only = true });
+    defer fresh.close();
+    const value = (try fresh.getDocumentAlloc(a, "doc")).?;
+    defer a.free(value);
+    try std.testing.expectEqualStrings("new", value);
 }
 
 test "lite backend native stable snapshot uses open handle checkpoint" {
