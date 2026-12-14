@@ -3541,6 +3541,15 @@ and decryption grant revocation. A fresh repeat delivered all rows in
 10.33 seconds and confirmed that an expired cursor rejects a page read
 before the test attempts to close it.
 
+The same populated encrypted APFS fixture on macOS arm64 was reopened with
+ReleaseFast package `514f09a803d6`, built with `-Dstrip=true`. Two
+successive binary Pgwire scans each verified all 2,304 rows and 135 MiB
+against a point read. The first rows arrived in 0.656 and 0.584 seconds.
+The scans finished in 4.335 and 4.350 seconds, including client validation
+(31.1 and 31.0 MiB/s). The Pgwire retained-memory limit was 16 MiB, and
+the execution watchdog counter stayed at zero. Both scans used
+`statement_timeout=0`.
+
 The stripped macOS arm64 package at SHA-256 prefix `a7123a4f1ca3`
 passed three clustered field-policy cases in 142.85 seconds. They
 exercised independently authorized document fields and relational column
