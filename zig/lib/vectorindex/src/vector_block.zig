@@ -1128,6 +1128,9 @@ pub const Reader = struct {
     // Empty for native readers. The compact view borrows both immutable
     // mappings. Payload locations always address the native block.
     compact: []const u8 = &.{},
+    // Retain the identity with the immutable lease. Checkpoint publication
+    // can reuse thousands of readers after their mapped pages are evicted.
+    admitted_checksum: u32,
     index_offset: usize,
     count: usize,
     generation: u64,
@@ -1246,6 +1249,7 @@ pub const Reader = struct {
         var reader: Reader = .{
             .data = payload,
             .compact = if (split) data else &.{},
+            .admitted_checksum = computeAdmissionChecksum(data),
             .index_offset = index_region.offset,
             .count = count,
             .generation = generation,
@@ -1262,7 +1266,10 @@ pub const Reader = struct {
     /// their own lazy checksums; this binds the validated header, footer, and
     /// index checksum without rereading the potentially multi-GiB vector data.
     pub fn admissionChecksum(self: Reader) u32 {
-        const bytes = self.metadata();
+        return self.admitted_checksum;
+    }
+
+    fn computeAdmissionChecksum(bytes: []const u8) u32 {
         var identity: [12]u8 = undefined;
         writeU32(identity[0..4], readU32(bytes[36..40]));
         writeU32(identity[4..8], readU32(bytes[bytes.len - footer_size + 32 ..][0..4]));
@@ -1962,6 +1969,30 @@ test "vector block detects residual corruption lazily" {
     encoded[@intFromPtr(residual.ptr) - @intFromPtr(encoded.ptr)] ^= 0xff;
     const reader = try Reader.init(encoded);
     try std.testing.expectError(error.VectorBlockResidualChecksumMismatch, reader.get("artifact-a", 1, null));
+}
+
+test "vector block admission identity survives eviction without consulting either mapping" {
+    const alloc = std.testing.allocator;
+    var writer = try Writer.init(alloc, 5, 0, 1, 3);
+    defer writer.deinit();
+    try writer.appendVector("abc", 1, 7, &.{ 1, 2 });
+    const raw = try writer.build();
+    defer alloc.free(raw);
+    const native = try Reader.init(raw);
+    const expected = native.admissionChecksum();
+    var image: std.ArrayList(u8) = .empty;
+    defer image.deinit(alloc);
+    try native.appendMetadata(alloc, &image, 1024);
+    const compact = try Reader.initWithMetadata(raw, image.items, expected);
+
+    // Poison only after admission to detect any later mapped header access.
+    // A fresh open must still reject both corrupted images.
+    raw[36] ^= 1;
+    image.items[36] ^= 1;
+    try std.testing.expectError(error.VectorBlockHeaderChecksumMismatch, Reader.init(raw));
+    try std.testing.expectError(error.VectorBlockHeaderChecksumMismatch, Reader.initWithMetadata(raw, image.items, expected));
+    try std.testing.expectEqual(expected, native.admissionChecksum());
+    try std.testing.expectEqual(expected, compact.admissionChecksum());
 }
 
 test "compact vector metadata requires the exact descriptor and canonical key spans" {
