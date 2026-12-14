@@ -136168,8 +136168,14 @@ test "passage replacement distinguishes a prior primary acknowledgement from a s
 }
 
 test "passage replacement times final acknowledgement through autonomous dense catch-up" {
+    // Preserve the short CI fixture. The larger schedule admits the same
+    // 97-record replay window as the retained 4-bit run, plus a tail.
+    const large = platform.env.getenvBool("ANTFLY_BENCH_REPLACEMENT_LARGE");
+    const batch_size: usize = if (large) 128 else 32;
+    const batch_count: usize = if (large) 128 else 32;
+    const row_count = batch_count * batch_size;
     const require_write_latency = platform.env.getenvBool("ANTFLY_BENCH_REQUIRE_WRITE_LATENCY");
-    const timing = benchMetricsEnabled() or platform.env.getenv("ANTFLY_BENCH_REQUIRE_FRESHNESS") != null or require_write_latency;
+    const timing = large or benchMetricsEnabled() or platform.env.getenv("ANTFLY_BENCH_REQUIRE_FRESHNESS") != null or require_write_latency;
     const a = if (timing) platform.allocator.processAllocator(std.heap.page_allocator) else std.testing.allocator;
     var active_dir = try TestDirectory.init("passage-active");
     defer active_dir.cleanup();
@@ -136406,18 +136412,19 @@ test "passage replacement times final acknowledgement through autonomous dense c
         _ = arena.reset(.retain_capacity);
         var seed_batch: [128]types.BatchWrite = undefined;
         const count = @min(seed_rows - seed_start, seed_batch.len);
-        for (seed_batch[0..count], 0..) |*row, i| row.* = try Fixture.writeRow(arena.allocator(), 1025 + seed_start + i, false, &marker_vector);
+        for (seed_batch[0..count], 0..) |*row, i| row.* = try Fixture.writeRow(arena.allocator(), row_count + 1 + seed_start + i, false, &marker_vector);
         try replacement.batch(.{ .writes = seed_batch[0..count], .sync_level = .full_index });
         seed_start += count;
     }
     const allocator = arena.allocator();
-    const writes = try allocator.alloc(types.BatchWrite, 1024);
-    var query: Fixture.Query = .{ .text_index = replacement_text_index, .key = "row-1024", .page = "row-1024", .vector = &marker_vector };
+    const writes = try allocator.alloc(types.BatchWrite, row_count);
+    const marker_key = try std.fmt.allocPrint(allocator, "row-{d}", .{row_count});
+    var query: Fixture.Query = .{ .text_index = replacement_text_index, .key = marker_key, .page = marker_key, .vector = &marker_vector };
     const plan_path = platform.env.getenv("ANTFLY_BENCH_REPLACEMENT_WRITES");
     if (plan_path) |path| {
         // Wire values are the exact precomputed JSON documents submitted over
         // HTTP. Decode once, outside the timed window. The last row is probed.
-        const bytes = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, path, allocator, .limited(64 * 1024 * 1024));
+        const bytes = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, path, allocator, .limited(row_count * 64 * 1024));
         const rows = try std.json.parseFromSliceLeaky([]const struct { key: []const u8, value: []const u8 }, allocator, bytes, .{});
         try std.testing.expectEqual(writes.len, rows.len);
         for (writes, rows) |*write, row| write.* = .{ .key = row.key, .value = row.value };
@@ -136541,16 +136548,16 @@ test "passage replacement times final acknowledgement through autonomous dense c
         }
         const device_before = try bench_io.Device.baseline();
         if (min_replay_reads != 0 and device_before == null) return error.MissingBenchmarkDevice;
-        var batch_ack_ns: [32]u64 = undefined;
+        const batch_ack_ns = try allocator.alloc(u64, batch_count);
         const started = monotonicTimeNs();
         // Both samples are inside dispatch. The lower bound excludes
         // preflight, device sampling, worker release and post-ack reads.
         reader.dispatch_started.store(true, .release);
         var overlapping: usize = 0;
         var ack = started;
-        for (&batch_ack_ns, 0..) |*duration, batch| {
+        for (batch_ack_ns, 0..) |*duration, batch| {
             const dispatched = monotonicTimeNs();
-            try replacement.batch(.{ .writes = writes[batch * 32 ..][0..32], .sync_level = .write });
+            try replacement.batch(.{ .writes = writes[batch * batch_size ..][0..batch_size], .sync_level = .write });
             if (batch + 1 == batch_ack_ns.len) overlapping = reader.dispatch_completions.load(.acquire);
             ack = monotonicTimeNs();
             duration.* = ack - dispatched;
@@ -136644,13 +136651,15 @@ test "passage replacement times final acknowledgement through autonomous dense c
         const targeted = probes[0].first_ns;
         const caught_up = probes[1].first_ns;
         const broad = probes[2].first_ns;
-        std.debug.print("PASSAGE_REPLACEMENT batches=32 rows=1024 dims=768 process_allocator={} cold_reopen={} frozen_shard={} supplied_plan={} accumulated={} applied_at_ack={d} extra_seed_rows={d} writes_ns={d} overlapping_reads={d} target={d} targeted_ns={?d} catch_up_ns={?d} broad_rank_one_ns={?d}\n", .{ timing, cold, frozen_shard != null, plan_path != null, accumulate, applied_at_ack, seed_rows, ack - started, overlapping, target, targeted, caught_up, broad });
-        // Nearest-rank p95 and p99 over 32 acknowledged batches are the
-        // 31st and 32nd observations in sorted order. Keep dispatch order in
-        // the receipt so an isolated stall can be tied to its batch.
-        var sorted_ack_ns = batch_ack_ns;
-        std.mem.sort(u64, &sorted_ack_ns, {}, std.sort.asc(u64));
-        std.debug.print("passage_write_acks batch_ns={f} p95_ns={d} p99_ns={d} max_ns={d}\n", .{ std.json.fmt(batch_ack_ns, .{}), sorted_ack_ns[30], sorted_ack_ns[31], sorted_ack_ns[31] });
+        std.debug.print("PASSAGE_REPLACEMENT batches={d} rows={d} dims=768 process_allocator={} cold_reopen={} frozen_shard={} supplied_plan={} accumulated={} applied_at_ack={d} extra_seed_rows={d} writes_ns={d} overlapping_reads={d} target={d} targeted_ns={?d} catch_up_ns={?d} broad_rank_one_ns={?d}\n", .{ batch_count, row_count, timing, cold, frozen_shard != null, plan_path != null, accumulate, applied_at_ack, seed_rows, ack - started, overlapping, target, targeted, caught_up, broad });
+        // Keep the original order and report nearest-rank percentiles.
+        var sorted_ack_ns: [128]u64 = undefined;
+        const sorted = sorted_ack_ns[0..batch_count];
+        @memcpy(sorted, batch_ack_ns);
+        std.mem.sort(u64, sorted, {}, std.sort.asc(u64));
+        const p95 = sorted[(95 * batch_count - 1) / 100];
+        const p99 = sorted[(99 * batch_count - 1) / 100];
+        std.debug.print("passage_write_acks batch_ns={f} p95_ns={d} p99_ns={d} max_ns={d}\n", .{ std.json.fmt(batch_ack_ns, .{}), p95, p99, sorted[batch_count - 1] });
         if (device_before) |first| {
             const last = try bench_io.Device.sample() orelse return error.MissingBenchmarkDevice;
             std.debug.print("passage_replacement_io reads={d} bytes={d}\n", .{ last.reads - first.reads, last.bytes - first.bytes });
@@ -136674,8 +136683,8 @@ test "passage replacement times final acknowledgement through autonomous dense c
             projection.hits.len, projection_end - verify_start, monotonicTimeNs() - projection_end,
         });
         if (require_write_latency) {
-            if (sorted_ack_ns[30] > 500 * std.time.ns_per_ms) return error.BatchWriteP95ExceededHalfSecond;
-            if (sorted_ack_ns[31] > 2 * std.time.ns_per_s) return error.BatchWriteMaximumExceededTwoSeconds;
+            if (p95 > 500 * std.time.ns_per_ms) return error.BatchWriteP95ExceededHalfSecond;
+            if (sorted[batch_count - 1] > 2 * std.time.ns_per_s) return error.BatchWriteMaximumExceededTwoSeconds;
         }
         if (platform.env.getenv("ANTFLY_BENCH_REQUIRE_FRESHNESS") != null) {
             if (targeted.? > 2 * std.time.ns_per_s) return error.TargetedVisibilityExceededTwoSeconds;
