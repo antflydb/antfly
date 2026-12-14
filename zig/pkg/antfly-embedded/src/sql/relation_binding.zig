@@ -38,6 +38,9 @@ pub const Column = struct {
     domain_view: ?*const @import("../schema/domain_value.zig").View = null,
     nullable: bool,
     visible: bool = true,
+    /// A protected input remains addressable by explicit references and
+    /// NATURAL discovery. A star must not project its decrypted value.
+    managed_private: bool = false,
     /// Original USING keys remain available to qualified names and stars.
     unqualified_visible: bool = true,
     read_type_guard: bool = false,
@@ -78,6 +81,11 @@ pub fn expandWildcards(alloc: Allocator, columns: []const Column, projections: [
             count += 1;
             if (count > max_output_columns) return error.SqlProgramLimitExceeded;
         }
+        // An empty projection would be interpreted as another implicit
+        // star by the next binding stage. Never widen a private-only star.
+        if (count == before and projection.field.len == 0) {
+            for (columns) |column| if (column.managed_private) return error.UndefinedColumn;
+        }
         if (projection.field.len != 0 and count == before)
             return if (Builder.containsQualifier(columns, projection.field)) error.UndefinedColumn else error.UndefinedTable;
     }
@@ -100,7 +108,7 @@ pub fn expandWildcards(alloc: Allocator, columns: []const Column, projections: [
 }
 
 fn wildcardMatches(columns: []const Column, column: Column, projection: ast.Projection, default_qualifier: ?[]const u8) bool {
-    if (!column.visible) return false;
+    if (!column.visible or column.managed_private) return false;
     const qualifier = if (projection.field.len != 0) projection.field else default_qualifier orelse return column.outer_level == 0 and column.unqualified_visible;
     for (columns) |other| if (other.outer_level < column.outer_level and qualifierMatches(other, qualifier)) return false;
     return qualifierMatches(column, qualifier);
@@ -2092,6 +2100,12 @@ const Builder = struct {
                 const fields = try self.alloc.alloc([]const u8, table.columns.len);
                 for (table.columns, columns[0..table.columns.len], source_columns[0..table.columns.len], fields, 0..) |column, *out, *source_name, *field_name, position| {
                     out.* = .{ .name = try self.alloc.dupe(u8, column.name), .internal = try self.internal(), .qualifier = reference.alias orelse reference.name.table, .scope = physicalScope(table, reference.name, reference.alias != null), .type = column.type, .element_type = column.element_type, .numeric_modifier = column.numeric_modifier, .enum_view = column.enum_view, .domain_view = scalar.domainViewOf(column), .temporal_kind = column.temporal_kind, .read_type_guard = column.read_type_guard, .nullable = column.nullable };
+                    for (table.managed_private_projections) |name| {
+                        if (std.mem.eql(u8, column.name, name)) {
+                            out.managed_private = true;
+                            break;
+                        }
+                    }
                     source_name.* = column.name;
                     field_name.* = column.path;
                     if (self.capture_dependencies) try self.dependency_origins.put(self.alloc, out.internal, .{ .table_id = table.id, .column = column, .ordinal = @intCast(position), .virtual = false });
@@ -2276,7 +2290,9 @@ const Builder = struct {
         }
         for (source.columns, columns[names.len..], projections[names.len..]) |input, *column, *projection| {
             column.* = input;
-            for (names) |name| if (std.mem.eql(u8, input.name, name)) {
+            for (names, 0..) |name, i| if (std.mem.eql(u8, input.name, name)) {
+                // A merged key can return either side on an outer join.
+                if (input.unqualified_visible and input.managed_private) columns[i].managed_private = true;
                 column.unqualified_visible = false;
                 break;
             };

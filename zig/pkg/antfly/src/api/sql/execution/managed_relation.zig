@@ -190,10 +190,12 @@ pub fn configureJoinedRead(root: *Adapter, statement: local.sql_ast.Statement) b
     if (source.* != .join or select.ctes.len != 0 or !directKeys(select.distinct orelse &.{}) or
         select.set_operation != null or select.values_arms.len != 0 or select.windows.len != 0 or
         !directKeys(select.group_by) or !directHaving(select.having) or !directOrder(select.order_by) or
-        select.locking != null or (select.columns.len == 0 and !select.count_all) or !directJoin(source, 32)) return false;
+        select.locking != null or !directJoin(source, 32)) return false;
     if (select.predicate) |predicate| ScalarInputs.visitFilter(null, predicate, 32) catch return false;
     for (select.columns) |column| {
-        if (column.wildcard) return false;
+        // The binder expands stars over public columns only, even when
+        // the ON predicate or another output requires a private key.
+        if (column.wildcard) continue;
         if (column.expression) |expr| {
             ScalarInputs.visitProjection(null, expr) catch return false;
             continue;
@@ -350,6 +352,7 @@ fn selectJoinKeys(source: *const local.sql_ast.Relation, target: domain.Target, 
 // looking up an input column. Projections already carry their own grants.
 fn selectReadKey(root: *const Adapter, target: domain.Target, names: []const []const u8, field: []const u8, selected: *PrivateColumns) !void {
     for (root.managed_plaintext_projections) |projection| {
+        if (projection.wildcard) continue;
         if (std.mem.eql(u8, projection.alias orelse projection.field, field)) return;
     }
     return selectInputKey(root.managed_join, target, names, field, selected);
@@ -717,6 +720,7 @@ pub fn bind(root: *Adapter, a: A, target: domain.Target, table: domain.ResolvedT
         } else try selectJoinKeys(source, target, protected_names, &selected);
     };
     if (action == .read) for (root.managed_plaintext_projections) |projection| {
+        if (projection.wildcard) continue;
         if (projection.expression) |expr| {
             try ScalarInputs.visitProjection(inputs, expr);
             continue;

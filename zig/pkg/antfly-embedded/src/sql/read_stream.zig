@@ -3013,6 +3013,76 @@ test "SQL streaming relational columns preserve successful prefixes before resid
     }
 }
 
+test "managed join stars omit protected operands and merged keys but retain explicit binary output" {
+    const a = std.testing.allocator;
+    var fixture: QueryBenchBackend = .{ .wide_rows = 2 };
+    var backend = Fixture.backend(undefined);
+    var vt = backend.vtable.*;
+    vt.resolve = struct {
+        fn resolve(_: *anyopaque, _: std.mem.Allocator, name: @import("ast.zig").Name, _: catalog.Action) !catalog.Table {
+            const native = std.mem.eql(u8, name.table, "labels");
+            return .{
+                .id = if (native) 2 else 1,
+                .physical_name = name.table,
+                .schema_version = 1,
+                .managed_relational = if (native) null else .{ .policy_id = @splat(1), .generation = 1, .catalog_epoch = 1 },
+                .managed_natural_peer_id = if (native) null else 1,
+                .managed_private_projections = if (native) &.{} else &.{"notes"},
+                .columns = if (std.mem.eql(u8, name.table, "private_only")) &.{
+                    .{ .name = "notes", .path = "notes", .type = .bytea },
+                } else &.{
+                    .{ .name = "n", .path = "n", .type = .integer },
+                    .{ .name = "notes", .path = "notes", .type = .bytea },
+                },
+            };
+        }
+    }.resolve;
+    vt.open_scan = QueryBenchBackend.wideOpen;
+    vt.open_statement = QueryBenchBackend.wideStatement;
+    vt.checkpoint = QueryBenchBackend.check;
+    backend.ptr = &fixture;
+    backend.vtable = &vt;
+    backend.execution_io = std.testing.io;
+    backend.pinned_statement_snapshot = true;
+    for ([_][]const u8{
+        "SELECT * FROM private_only a JOIN private_only b USING (notes)",
+        "SELECT a.* FROM private_only a JOIN docs b ON a.notes = b.notes",
+    }) |sql| {
+        var compiled = try compiler.compile(a, sql, .{});
+        defer compiled.deinit();
+        try std.testing.expectError(error.UndefinedColumn, Stream.open(a, backend, &compiled, &.{}, .{}));
+    }
+    const Case = struct { sql: []const u8, columns: []const []const u8 };
+    for ([_]Case{
+        .{ .sql = "SELECT * FROM docs a JOIN docs b ON a.notes = b.notes", .columns = &.{ "n", "n" } },
+        .{ .sql = "SELECT a.*, b.* FROM docs a JOIN docs b USING (notes)", .columns = &.{ "n", "n" } },
+        .{ .sql = "SELECT * FROM docs a NATURAL JOIN docs b", .columns = &.{"n"} },
+        .{ .sql = "SELECT * FROM labels a FULL JOIN docs b USING (notes)", .columns = &.{ "n", "n" } },
+        .{ .sql = "SELECT * FROM docs a LEFT JOIN labels b USING (notes)", .columns = &.{ "n", "n" } },
+        .{ .sql = "SELECT a.*, b.* FROM labels a JOIN docs b USING (notes)", .columns = &.{ "n", "notes", "n" } },
+        .{ .sql = "SELECT a.*, b.notes FROM docs a JOIN docs b ON a.notes = b.notes", .columns = &.{ "n", "notes" } },
+    }) |case| {
+        errdefer std.debug.print("failed SQL {s}\n", .{case.sql});
+        var compiled = try compiler.compile(a, case.sql, .{});
+        defer compiled.deinit();
+        const stream = (try Stream.open(a, backend, &compiled, &.{}, .{})).?;
+        defer stream.close();
+        var page = try stream.nextBatch(4);
+        defer page.deinit();
+        try std.testing.expectEqual(case.columns.len, page.columns.len);
+        try std.testing.expectEqual(2, page.values.len());
+        var arena = std.heap.ArenaAllocator.init(a);
+        defer arena.deinit();
+        for (case.columns, page.columns, 0..) |expected, column, i| {
+            try std.testing.expectEqualStrings(expected, column.name);
+            const cell = try page.values.cell(arena.allocator(), 0, i);
+            if (std.mem.eql(u8, expected, "notes")) {
+                try std.testing.expectEqual(60 * 1024, cell.bytes().?.len);
+            } else try std.testing.expect(cell.value == .integer);
+        }
+    }
+}
+
 test "protected spill joins wide hidden binary keys within a smaller transport budget" {
     try checkBinaryKeySpill(false);
 }

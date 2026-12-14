@@ -5892,13 +5892,35 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
                 prepare=True,
             ).fetchall()
 
-        # Wildcard expansion is outside direct managed projection support.
-        # It cannot fall back to a product of the public columns.
-        with pytest.raises(psycopg.errors.InsufficientPrivilege):
-            reads.execute(
+        # Stars return public columns. Hidden comparisons still need the
+        # decrypt role, even if the same name is public on the native side.
+        def public_star():
+            return reads.execute(
+                "SELECT l.* FROM range_labels l JOIN range_native n "
+                "ON n.id = l._id ORDER BY l.visits",
+                prepare=True,
+            ).fetchall()
+
+        def natural_star():
+            return reads.execute(
                 "SELECT * FROM range_labels l NATURAL JOIN range_native n",
                 prepare=True,
-            )
+            ).fetchall()
+
+        def qualified_star():
+            return reads.execute(
+                "SELECT l.*, n.score FROM range_labels l "
+                "JOIN range_native n ON l.notes = n.notes",
+                prepare=True,
+            ).fetchall()
+
+        def star_with_explicit_key():
+            return reads.execute(
+                "SELECT l.*, notes AS explicit_key FROM range_labels l "
+                "JOIN range_native n USING (notes)",
+                binary=True,
+                prepare=True,
+            ).fetchall()
 
         def mixed_using():
             return reads.execute(
@@ -5939,9 +5961,13 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
             mixed_key_rows()
         with pytest.raises(psycopg.errors.InsufficientPrivilege):
             mixed_key_rows(composite=True)
+        assert public_star() == [(13,), (15,)]
         for query in (
             matched_ids,
             using_rows,
+            natural_star,
+            qualified_star,
+            star_with_explicit_key,
             natural_count,
             mixed_natural,
             mixed_natural_hidden,
@@ -5991,6 +6017,10 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
         check_distinct()
         assert using_rows() == [(rows[0][2], "0-lower", "z-upper")]
         assert mixed_using() == [(9, "label-only")]
+        assert public_star() == [(13,), (15,)]
+        assert natural_star() == [(9, "0-lower", 9)]
+        assert qualified_star() == [(9, 9)]
+        assert star_with_explicit_key() == [(9, b"public-code")]
         assert natural_count() == [(0,)]
         assert mixed_natural() == [(9, "label-only", b"public-code")]
         assert sorted(mixed_natural_hidden()) == [
@@ -6025,9 +6055,13 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
             mixed_key_rows()
         with pytest.raises(psycopg.errors.InsufficientPrivilege):
             mixed_key_rows(composite=True)
+        assert public_star() == [(13,), (15,)]
         for query in (
             matched_ids,
             using_rows,
+            natural_star,
+            qualified_star,
+            star_with_explicit_key,
             natural_count,
             mixed_natural,
             mixed_natural_hidden,
