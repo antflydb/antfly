@@ -592,6 +592,57 @@ class AwsEncryptionTest(unittest.TestCase):
         self.assertEqual(
             check(write, pinned, version="v/1+")["read"]["version"], "v/1+"
         )
+        # A successful single PUT can follow a failed multipart upload.
+        abandoned = event("UploadPart", ("abandoned", writer[1]), "x25519")
+        abandoned["requestParameters"].update(uploadId="old", partNumber=1)
+        with self.assertRaisesRegex(VerificationError, "required hybrid TLS"):
+            check(abandoned, write, pinned)
+        retry = {**write, "eventID": "writer-retry", "errorCode": "SlowDown"}
+        ranged = {**pinned, "eventID": "range", "requestID": "second-range"}
+        unrelated = {
+            **ranged,
+            "eventID": "unrelated",
+            "userIdentity": {"arn": "other-reader"},
+            "tlsDetails": {},
+        }
+        other_key = {
+            **read,
+            "eventID": "other-key",
+            "requestParameters": {"bucketName": "backups", "key": "other.afe"},
+            "tlsDetails": {},
+        }
+        verified = check(
+            retry, pinned, ranged, write, unrelated, other_key, ranged, version="v/1+"
+        )["additional_attempts"]
+        self.assertEqual(
+            [(row["operation"], row["succeeded"]) for row in verified],
+            [("GetObject", True), ("PutObject", False)],
+        )
+        self.assertEqual(verified[0]["version"], "v/1+")
+        for attempt in (retry, ranged):
+            with self.subTest(attempt=attempt["eventID"]):
+                with self.assertRaisesRegex(VerificationError, "required hybrid TLS"):
+                    check(
+                        write,
+                        pinned,
+                        {
+                            **attempt,
+                            "tlsDetails": {
+                                "tlsVersion": "TLSv1.3",
+                                "keyExchange": "x25519",
+                            },
+                        },
+                    )
+                with self.assertRaisesRegex(VerificationError, "missing S3 transfer"):
+                    check(write, pinned, {**attempt, "eventID": ""})
+                with self.assertRaisesRegex(
+                    VerificationError, "conflicting CloudTrail"
+                ):
+                    check(write, pinned, attempt, {**attempt, "tlsDetails": {}})
+        with self.assertRaisesRegex(VerificationError, "expected version"):
+            check(write, pinned, {**read, "eventID": "unpinned"}, version="v/1+")
+        with self.assertRaisesRegex(VerificationError, "missing CloudTrail"):
+            check(retry, pinned, ranged)
         for read_event in (read, pinned):
             with (
                 self.subTest(read_event=read_event),
@@ -678,6 +729,47 @@ class AwsEncryptionTest(unittest.TestCase):
             [(part["part_number"], part["succeeded"]) for part in result["parts"]],
             [(1, True), (2, True), (2, False)],
         )
+        create = event("CreateMultipartUpload", "create", writer[1])
+        finish_retry = {**complete, "eventID": "retry", "errorCode": "SlowDown"}
+        another_read = {**read, "eventID": "second-read"}
+        other_upload = event(
+            "CompleteMultipartUpload", "other-completion", writer[1], uploadId="other"
+        )
+        attempts = check(
+            first,
+            second,
+            create,
+            finish_retry,
+            another_read,
+            other_upload,
+            unrelated,
+        )["additional_attempts"]
+        self.assertEqual(
+            [(row["event_id"], row["succeeded"]) for row in attempts],
+            [
+                ("create", True),
+                ("other", True),
+                ("other-completion", True),
+                ("retry", False),
+                ("second-read", True),
+            ],
+        )
+        for attempt in (create, finish_retry, another_read, other_upload, unrelated):
+            with self.subTest(attempt=attempt["eventID"]):
+                with self.assertRaisesRegex(VerificationError, "required hybrid TLS"):
+                    check(
+                        first,
+                        second,
+                        {
+                            **attempt,
+                            "tlsDetails": {
+                                "tlsVersion": "TLSv1.3",
+                                "keyExchange": "X25519MLKEM768",
+                            },
+                        },
+                    )
+        with self.assertRaisesRegex(VerificationError, "missing its upload ID"):
+            check(first, second, event("CompleteMultipartUpload", "no-id", writer[1]))
         with self.assertRaisesRegex(VerificationError, "missing successful"):
             check(first, unrelated, retry)
         with self.assertRaisesRegex(VerificationError, "required hybrid TLS"):

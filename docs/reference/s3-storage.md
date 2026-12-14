@@ -309,7 +309,11 @@ From the recovery workload, use `--ambient-recovery` in place of
 check enabled. For a retained version, correlate the report with the
 CloudTrail GetObject data event using its exact recovery caller ARN and
 version ID. Pass the report's version to `s3-tls --recovery-version-id` so
-a read of the current object cannot stand in for the retained version.
+every matching read, including range requests and retries, must select
+the retained version. Use a fresh object key and supply logs for all
+attempts by the drill principals. The report lists additional attempts
+separately. Parts from an earlier upload get a TLS check but cannot
+satisfy the selected upload's part count.
 [CloudTrail data events for S3](https://docs.aws.amazon.com/AmazonS3/latest/userguide/cloudtrail-logging-s3-info.html)
 
 ### Restoring a retained portable backup
@@ -493,7 +497,11 @@ the inventory omitted it.
 Across local scopes, copies of the same directory envelope must agree
 on the owner, authenticated store ID and wrapping key ID. Conflicting
 reports make all scopes containing that envelope unverified. Different
-envelope digests for one store are expected after rewrapping. Inventory
+envelope digests for one store are expected after rewrapping. For native
+primary archives, the verifier compares each inner envelope digest, owner
+and wrapping key with other retained copies. The same primary inside two
+differently wrapped archives still requires the same historical key.
+Inventory
 each retained generation separately. Keep the inventories and reports
 stable through reconciliation.
 The verifier checks their file generations again before publishing the result.

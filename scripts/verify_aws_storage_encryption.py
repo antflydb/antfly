@@ -1437,27 +1437,65 @@ def verify_s3_tls(
             raise VerificationError("expected an upload ID and 1 to 10000 parts")
     selected = {}
     part_ids = set()
+    additional_attempts = {}
+    # Drill keys are unique. Include all observed transfers by the named
+    # principals, even failed attempts, retries and parallel range reads.
+    principals = {
+        "PutObject": writer[1],
+        "CreateMultipartUpload": writer[1],
+        "CompleteMultipartUpload": writer[1],
+        "UploadPart": writer[1],
+        "GetObject": recovery[1],
+    }
     for event in records:
         event_id = event.get("eventID")
         parameters = event.get("requestParameters") or {}
-        is_part_operation = (
-            multipart is not None
-            and event.get("eventSource") == "s3.amazonaws.com"
-            and event.get("eventName") in ("UploadPart", "UploadPartCopy")
-        )
-        is_part = is_part_operation and parameters.get("uploadId") == upload_id
-        is_scoped_part = (
-            is_part_operation
+        operation = event.get("eventName")
+        is_s3 = event.get("eventSource") == "s3.amazonaws.com"
+        same_object = (
+            is_s3
             and parameters.get("bucketName") == bucket
             and parameters.get("key") == key
         )
+        is_part_operation = is_s3 and operation in ("UploadPart", "UploadPartCopy")
+        is_part = (
+            multipart is not None
+            and is_part_operation
+            and parameters.get("uploadId") == upload_id
+        )
+        is_scoped_part = is_part_operation and same_object
+        principal = (event.get("userIdentity") or {}).get("arn")
         if is_scoped_part and not parameters.get("uploadId"):
             raise VerificationError("S3 upload part is missing its upload ID")
+        if same_object and operation == "UploadPartCopy" and principal == writer[1]:
+            raise VerificationError("expected direct S3 call, not a part copy")
+        if (
+            same_object
+            and not is_part
+            and operation in principals
+            and principal == principals[operation]
+            and event_id not in event_ids
+        ):
+            if not isinstance(event_id, str) or not event_id:
+                raise VerificationError("missing S3 transfer event ID")
+            if operation == "CompleteMultipartUpload" and not parameters.get(
+                "uploadId"
+            ):
+                raise VerificationError("S3 completion is missing its upload ID")
+            # A restarted upload may have a different ID. Verify its TLS, but
+            # never credit its parts to the selected successful completion.
+            additional_attempts[event_id] = operation
         if is_part:
             if not isinstance(event_id, str) or not event_id or event_id in event_ids:
                 raise VerificationError("expected a separate S3 upload part event ID")
             part_ids.add(event_id)
-        if event_id in event_ids or is_part or is_scoped_part or event_id in part_ids:
+        if (
+            event_id in event_ids
+            or is_part
+            or is_scoped_part
+            or event_id in part_ids
+            or event_id in additional_attempts
+        ):
             if event_id in selected and selected[event_id] != event:
                 raise VerificationError(
                     "conflicting CloudTrail records for an S3 event ID"
@@ -1487,11 +1525,18 @@ def verify_s3_tls(
             or parameters.get("key") != key
         ):
             raise VerificationError(f"{label} differs from the expected direct S3 call")
-        return {
+        result = {
             "event_id": event_id,
             "principal": principal,
             **verify_cloudtrail_tls(event, label, tls_policy),
         }
+        if operation == "GetObject" and recovery_version is not None:
+            if parameters.get("versionId") != recovery_version:
+                raise VerificationError(
+                    "S3 recovery read did not request the expected version"
+                )
+            result["version"] = recovery_version
+        return result
 
     report = {
         "bucket": bucket,
@@ -1500,13 +1545,23 @@ def verify_s3_tls(
         ),
         "read": verify_event("GetObject", *recovery),
     }
-    if recovery_version is not None:
-        parameters = selected[recovery[0]]["requestParameters"]
-        if parameters.get("versionId") != recovery_version:
-            raise VerificationError(
-                "S3 recovery read did not request the expected version"
+    if additional_attempts:
+        report["additional_attempts"] = []
+        for event_id, operation in sorted(additional_attempts.items()):
+            event = selected[event_id]
+            report["additional_attempts"].append(
+                {
+                    "operation": operation,
+                    "succeeded": "errorCode" not in event
+                    and "errorMessage" not in event,
+                    **verify_event(
+                        operation,
+                        event_id,
+                        principals[operation],
+                        allow_failed_attempt=True,
+                    ),
+                }
             )
-        report["read"]["version"] = recovery_version
     report["object_key"] = key
     if multipart is None:
         return report
@@ -1755,7 +1810,7 @@ def main(argv=None):
     s3_tls.add_argument("--object-key", required=True)
     s3_tls.add_argument(
         "--recovery-version-id",
-        help="require the GetObject event to select this retained object version",
+        help="require all matching GetObject calls to select this retained version",
     )
     s3_tls.add_argument("--upload-id", help="S3 multipart upload ID")
     s3_tls.add_argument(
@@ -1767,7 +1822,7 @@ def main(argv=None):
         "--cloudtrail-log",
         action="append",
         required=True,
-        help="CloudTrail data event log (.json or .json.gz, repeatable)",
+        help="CloudTrail data logs for the fresh drill key, including retries and range reads (.json or .json.gz, repeatable)",
     )
     for mode in (kms_tls, s3_tls):
         for flag in (
