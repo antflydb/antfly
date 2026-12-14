@@ -20169,6 +20169,7 @@ pub const ApiHttpServer = struct {
             injectRowFilterIntoSearchRequest(alloc, &query_req.req, value) catch return error.InvalidQueryRequest;
         }
         var graph_binding = CatalogGraphReadContext{
+            .reads = source,
             .server = self,
             .identity = authenticated_identity,
             .context = .{ .deadline_ns = request_deadline_ns, .cancellation = cancellation orelse .none },
@@ -20178,7 +20179,7 @@ pub const ApiHttpServer = struct {
         // Unsupported coordinator modes must be rejected with their precise
         // diagnostic, never fall back to physical execution of logical names.
         if (self.source.vtable.system_catalog != null and query_req.req.graph_queries.len > 0) {
-            query_req.req.graph_table_read_authorizer = .{ .ctx = &graph_binding, .authorize_table = CatalogGraphReadContext.authorize, .response_names = &resolver.graph_response_names };
+            query_req.req.graph_table_read_authorizer = .{ .ctx = &graph_binding, .authorize_table = CatalogGraphReadContext.authorize, .authorize_projection = CatalogGraphReadContext.authorizeProjection, .response_names = &resolver.graph_response_names };
         } else if (authenticated_identity) |*identity| {
             attachGraphTableReadAuthorizer(&query_req.req, identity);
         }
@@ -20220,6 +20221,22 @@ pub const ApiHttpServer = struct {
         identity: ?AuthenticatedIdentity,
         context: api_operation.RequestContext,
         resolver: *CatalogQueryResolver,
+
+        reads: ?table_reads.TableReadSource = null,
+
+        fn authorizeProjection(ctx: ?*const anyopaque, physical_name: []const u8, fields: []const []const u8) anyerror!db_mod.types.RecordedContextAudience {
+            const self: *const @This() = @ptrCast(@alignCast(ctx orelse return error.Forbidden));
+            var query: db_mod.types.SearchRequest = .{
+                .fields = fields,
+                .include_all_fields = false,
+                .execution_deadline_ns = self.context.deadline_ns,
+                .cancellation = self.context.cancellation,
+            };
+            // Resolve this owner's declarations and retained publications.
+            // The source graph's grants have no authority on this owner.
+            try self.server.requireContextIndexQueryRead(self.resolver, self.reads orelse return error.UnsupportedQueryRequest, physical_name, &query, self.identity orelse return error.Forbidden);
+            return query.recorded_context_audience orelse error.Forbidden;
+        }
 
         fn authorize(ctx: ?*const anyopaque, alloc: std.mem.Allocator, name: []const u8) anyerror!db_mod.types.GraphTableReadAuthorization {
             const self: *@This() = @ptrCast(@alignCast(@constCast(ctx orelse return .{ .allowed = false })));
@@ -58685,6 +58702,73 @@ test "status source rejects every partial routing capability" {
         .free_routing_snapshot = FakeSource.release,
     } };
     try std.testing.expect(complete.routingSource() != null);
+}
+
+test "artifact graph expansion rechecks historical target producers and rejects filtered sources" {
+    const Fixture = struct {
+        const routing = table_catalog.TestAdminRoutingAdapter(snapshot, release);
+        fn status(_: *anyopaque) !metadata_api.MetadataStatus {
+            return .{ .metadata_group_id = 1, .metrics = .{} };
+        }
+        fn snapshot(_: *anyopaque) !metadata_api.AdminSnapshot {
+            return .{
+                .status = .{ .metadata_group_id = 1, .metrics = .{} },
+                .tables = @constCast(&[_]metadata_table_manager.TableRecord{
+                    .{ .table_id = 7, .name = "entities", .indexes_json = "{}" },
+                    .{ .table_id = 9, .name = "private" },
+                }),
+                .ranges = @constCast(&[_]metadata_table_manager.RangeRecord{
+                    .{ .table_id = 7, .group_id = 32, .range_id = 32, .start_key = "" },
+                }),
+                .stores = &.{},
+                .placement_intents = &.{},
+                .split_transitions = &.{},
+                .merge_transitions = &.{},
+            };
+        }
+        fn release(_: *anyopaque, _: *metadata_api.AdminSnapshot) void {}
+        fn lookupGroup(_: *anyopaque, a: std.mem.Allocator, group: u64, table: []const u8, _: []const u8, opts: db_mod.types.LookupOptions, consistency: raft_mod.ReadConsistency) !?table_reads.LookupResponse {
+            try std.testing.expectEqualStrings("entities", table);
+            try std.testing.expectEqual(@as(u64, 32), group);
+            try std.testing.expectEqual(raft_mod.ReadConsistency.read_index, consistency);
+            try std.testing.expect(std.mem.indexOf(u8, opts.relational_topology_json, "summary") != null);
+            return .{ .version = 1, .json = try a.dupe(u8, "[\"srv:9\"]") };
+        }
+    };
+    const a = std.testing.allocator;
+    var fixture = Fixture{};
+    var server = ApiHttpServer.init(a, .{}, .{
+        .ptr = &fixture,
+        .vtable = &.{ .status = Fixture.status, .admin_snapshot = Fixture.snapshot, .free_admin_snapshot = Fixture.release },
+        .routing = .{
+            .projection = .{ .ptr = &fixture, .snapshot = Fixture.routing.routingSnapshot, .free_snapshot = Fixture.routing.freeRoutingSnapshot },
+            .authority = .{ .ptr = &fixture, .linearizable_snapshot = Fixture.routing.linearizableSnapshot },
+        },
+    }, null, null);
+    defer server.deinit();
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    var resolver: ApiHttpServer.CatalogQueryResolver = .{ .arena = arena.allocator() };
+    var permissions = [_]usermgr.Permission{
+        try usermgr.Permission.initOwned(arena.allocator(), .table, "entities", .read),
+        try usermgr.Permission.initOwned(arena.allocator(), .table, "private", .read),
+    };
+    var binding: ApiHttpServer.CatalogGraphReadContext = .{
+        .server = &server,
+        .identity = .{ .username = @constCast("reader"), .permissions = permissions[0..1] },
+        .resolver = &resolver,
+        .context = .{},
+        .reads = .{ .ptr = &fixture, .vtable = &.{ .lookup = undefined, .lookup_group_local = Fixture.lookupGroup, .scan = undefined, .query = undefined } },
+    };
+    const authorize = ApiHttpServer.CatalogGraphReadContext.authorizeProjection;
+    const fields = &[_][]const u8{"_artifacts.summary"};
+    try std.testing.expectError(error.Forbidden, authorize(&binding, "entities", fields));
+    binding.identity.?.permissions = &permissions;
+    const audience = try authorize(&binding, "entities", fields);
+    try std.testing.expectEqualDeep(db_mod.types.RecordedContextAudience{ .artifacts = &.{"summary"}, .allowed_source_ids = &.{"srv:9"} }, audience);
+    var filters = [_]usermgr.RowFilterEntry{try usermgr.RowFilterEntry.initOwned(arena.allocator(), "private", "{\"term\":{\"tenant\":\"acme\"}}")};
+    binding.identity.?.row_filter = &filters;
+    try std.testing.expectError(error.Forbidden, authorize(&binding, "entities", fields));
 }
 
 test "API catalog adapter preserves compact routing for artifact reads" {

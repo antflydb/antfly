@@ -3180,7 +3180,10 @@ pub const GraphTableReadAuthorization = struct {
 };
 
 pub const GraphTableReadAuthorizer = struct {
-    const NativeCallbacks = struct { authorize_table: @FieldType(GraphTableReadAuthorizer, "authorize_table") };
+    const NativeCallbacks = struct {
+        authorize_table: @FieldType(GraphTableReadAuthorizer, "authorize_table"),
+        authorize_projection: @FieldType(GraphTableReadAuthorizer, "authorize_projection"),
+    };
     const NativeBoundary = @import("../named_callback.zig").Boundary(NativeCallbacks);
     response_names: ?*const std.StringHashMapUnmanaged([]const u8) = null,
     callback_dispatch: @import("../named_callback.zig").Dispatch = NativeBoundary.local_dispatch,
@@ -3191,6 +3194,25 @@ pub const GraphTableReadAuthorizer = struct {
         alloc: std.mem.Allocator,
         table_name: []const u8,
     ) anyerror!GraphTableReadAuthorization,
+
+    /// The physical target has already passed table admission. The returned
+    /// audience borrows the coordinator's request arena until hydration ends.
+    authorize_projection: ?*const fn (
+        ctx: ?*const anyopaque,
+        physical_name: []const u8,
+        fields: []const []const u8,
+    ) anyerror!RecordedContextAudience = null,
+
+    pub fn authorizeProjection(
+        self: GraphTableReadAuthorizer,
+        physical_name: []const u8,
+        fields: []const []const u8,
+    ) !RecordedContextAudience {
+        const callback = self.authorize_projection orelse return error.UnsupportedQueryRequest;
+        const audience = try NativeBoundary.call("authorize_projection", self.callback_dispatch, callback, .{ self.ctx, physical_name, fields });
+        try audience.validate();
+        return audience;
+    }
 
     pub fn authorize(
         self: GraphTableReadAuthorizer,

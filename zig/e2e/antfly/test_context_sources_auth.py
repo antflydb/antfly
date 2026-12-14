@@ -2256,6 +2256,12 @@ def test_generated_graph_and_ranked_index_recheck_source_grants(
                 "walk"
             ]
             assert {node["key"] for node in manual["nodes"]} == {"fact"}, manual
+            document = manual["nodes"][0]["document"]
+            if projection is manual_public:
+                assert document == {"body": "public target"}
+            else:
+                assert "brief" in document.get("_artifacts", {}), document
+                assert "source" not in document
         for chain in chains:
             results = api.post(query_path, chain)["responses"][0]["graph_results"]
             assert {node["key"] for node in results["walk"]["nodes"]} == {"fact"}
@@ -2357,3 +2363,132 @@ def test_generated_graph_and_ranked_index_recheck_source_grants(
     _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
     assert api.request_raw("DELETE", policy).status_code == 204
     visible()
+
+
+@pytest.mark.e2e_resource("antfly_process")
+@pytest.mark.parametrize("num_shards", [1, NUM_SHARDS])
+def test_graph_target_rechecks_its_own_artifact_sources(
+    derived_artifact_auth_api,
+    echo_generator,  # noqa: F811 - imported pytest fixture
+    num_shards,
+):
+    api = derived_artifact_auth_api
+    _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
+    for table in ("links", "targets", "inputs"):
+        api.create_table(table, {"num_shards": num_shards})
+    marker = "restricted nebula"
+    api.batch_write(
+        "inputs", {"inserts": {"secret": {"title": marker, "org": "allowed"}}}
+    )
+    api.put(
+        "/tables/targets/artifacts/brief/enrichment",
+        _enrichment(
+            echo_generator,
+            {
+                "source": {
+                    "document": {"table": "inputs", "key_from": "/source"},
+                    "fields": ["title"],
+                },
+            },
+        ),
+    )
+    api.batch_write(
+        "targets",
+        {
+            "inserts": {
+                "destination": {
+                    "body": "public destination",
+                    "source": "secret",
+                }
+            },
+            "sync_level": "enrichments",
+        },
+    )
+    api.post(
+        "/tables/links/indexes/manual",
+        {"type": "graph", "edge_types": [{"name": "cites"}]},
+    )
+    edge = {"target": "destination", "metadata": {"target_table": "targets"}}
+    api.batch_write(
+        "links",
+        {
+            "inserts": {
+                "origin": {"_edges": {"manual": {"cites": [edge]}}},
+                "destination": {"body": "wrong table"},
+            },
+            "sync_level": "write",
+        },
+    )
+    reader = "target_reader"
+    _create_user(
+        api, reader, [(table, "read") for table in ("links", "targets", "inputs")]
+    )
+    path = "/tables/targets/documents/destination?fields=body,_artifacts"
+    assert _wait_until(lambda: marker in str(api.get(path).get("_artifacts", {})))
+
+    def walk(fields):
+        query = {
+            "fields": ["body"],
+            "graph_queries": {
+                "walk": {
+                    "index": "manual",
+                    "traverse": {
+                        "start": {"keys": ["origin"]},
+                        "edge_types": ["cites"],
+                        "max_depth": 1,
+                        "include_documents": True,
+                        "fields": fields,
+                    },
+                }
+            },
+        }
+        return api.request_raw("POST", "/tables/links/query", json=query)
+
+    def check(allowed):
+        _as(api, reader, reader)
+        public = walk(["body"])
+        assert public.status_code == 200, public.text
+        assert "public destination" in public.text and marker not in public.text, (
+            public.text
+        )
+        for projection in ("_artifacts.brief", "_artifacts"):
+            response = walk(["body", projection])
+            if allowed:
+                assert response.status_code == 200, response.text
+                (node,) = response.json()["responses"][0]["graph_results"]["walk"][
+                    "nodes"
+                ]
+                assert node["key"] == "destination"
+                assert marker in str(
+                    node["document"].get("_artifacts", {}).get("brief")
+                ), node
+                assert "source" not in node["document"]
+            else:
+                assert response.status_code == 403, response.text
+                assert marker not in response.text
+
+    check(True)
+    permissions = f"/auth/v1/users/{reader}/permissions"
+    _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
+    assert (
+        api.request_raw(
+            "DELETE", permissions + "?resource=inputs&resourceType=table"
+        ).status_code
+        == 204
+    )
+    check(False)
+    api._server.restart()
+    check(False)
+    _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
+    api.post(
+        permissions, {"resource": "inputs", "resource_type": "table", "type": "read"}
+    )
+    check(True)
+    # A matching row filter is insufficient for a retained publication.
+    policy = f"/auth/v1/users/{reader}/row-filters/inputs"
+    _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
+    api.put(policy, {"term": {"org": "allowed"}})
+    check(False)
+    _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
+    assert api.request_raw("DELETE", policy).status_code == 204
+    check(True)

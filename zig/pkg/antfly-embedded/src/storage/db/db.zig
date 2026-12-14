@@ -64150,13 +64150,17 @@ pub const DB = struct {
         try hits.ensureTotalCapacity(alloc, keys.len);
         for (keys, admission.allowed, admission.ordinals, 0..) |key, admitted, maybe_ordinal, i| {
             if (!admitted) continue;
-            var stored_data: ?[]u8 = null;
-            if (admission.stored_data) |items| {
-                stored_data = items[i] orelse return error.InvalidGraphNodeAdmissionResult;
-                items[i] = null;
-            }
             const id = try alloc.dupe(u8, key);
             errdefer alloc.free(id);
+            var stored_data: ?[]u8 = null;
+            if (admission.stored_data) |items| {
+                // Row admission consumes the complete document. Materialize
+                // only its requested fields, including generated values,
+                // under the same apply lease as the audience check.
+                const raw = items[i] orelse return error.InvalidGraphNodeAdmissionResult;
+                items[i] = null;
+                stored_data = try projectOwnedStoredBytesForSearch(self, alloc, snapshot_req, key, raw);
+            }
             hits.appendAssumeCapacity(.{
                 .id = id,
                 .doc_ordinal = maybe_ordinal,
@@ -182424,6 +182428,29 @@ test "db context sources evaluate antfly filter trees with storage row filters" 
     defer projection.deinit();
     const summary = projection.value.object.get("_artifacts").?.object.get("summary").?;
     try std.testing.expectEqual(evidence.value[0].bound.projection_digest, try wire.artifactProjectionDigest(alloc, summary));
+
+    for ([_][]const u8{ "_artifacts.summary", "_artifacts" }) |field| {
+        var hydration = scoped;
+        hydration.include_stored = true;
+        hydration.include_all_fields = false;
+        hydration.fields = &.{field};
+        hydration.filter_query_json = "{\"term\":{\"org\":\"o\"}}";
+        if (std.mem.eql(u8, field, "_artifacts")) hydration.recorded_context_audience = wildcard.recorded_context_audience;
+        hydration.recorded_context_audience.?.allowed_source_ids = &.{};
+        try std.testing.expectError(error.Forbidden, db.graphHydrateKeysForInternalRead(alloc, hydration, &.{"doc:a"}));
+        hydration.recorded_context_audience.?.allowed_source_ids = recorded_tables.value;
+        const hits = try db.graphHydrateKeysForInternalRead(alloc, hydration, &.{"doc:a"});
+        defer {
+            for (hits) |*hit| hit.deinit(alloc);
+            alloc.free(hits);
+        }
+        try std.testing.expectEqual(@as(usize, 1), hits.len);
+        var document = try std.json.parseFromSlice(std.json.Value, alloc, hits[0].stored_data.?, .{ .parse_numbers = false });
+        defer document.deinit();
+        try std.testing.expect(document.value.object.get("body") == null);
+        const hydrated_summary = document.value.object.get("_artifacts").?.object.get("summary").?;
+        try std.testing.expectEqual(evidence.value[0].bound.projection_digest, try wire.artifactProjectionDigest(alloc, hydrated_summary));
+    }
 
     const artifact_key = try internal_keys.artifactNamedPrefixAlloc(alloc, "doc:a", "asset", "summary");
     defer alloc.free(artifact_key);

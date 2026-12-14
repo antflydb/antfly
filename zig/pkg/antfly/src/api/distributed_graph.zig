@@ -129,6 +129,7 @@ pub const Worker = struct {
         scope: GraphEdgesRequest.ArtifactScope,
     };
     artifact_source: ?ArtifactSource = null,
+    hydration_target: ?struct { table: []const u8, audience: db_mod.types.RecordedContextAudience } = null,
     ptr: *anyopaque,
     vtable: *const VTable,
     /// Absolute deadline in the worker's fanout clock (native when absent).
@@ -218,7 +219,11 @@ pub const Worker = struct {
         if (self.artifact_source) |source| {
             if (!req.include_hits or req.metric_reads.len != 0 or req.incoming_index_name.len != 0)
                 return error.UnsupportedQueryRequest;
-            if (std.mem.eql(u8, source.table, table_name)) {
+            if (self.hydration_target) |target| {
+                if (!std.mem.eql(u8, target.table, table_name)) return error.UnsupportedQueryRequest;
+                controlled.recorded_context_audience = target.audience;
+                controlled.recorded_context_audience_owned = false;
+            } else if (std.mem.eql(u8, source.table, table_name)) {
                 controlled.recorded_context_audience = source.scope.audience;
                 controlled.recorded_context_audience_owned = false;
             } else if (@import("context_index_access.zig").projectsGenerated(req.fields)) {
@@ -9692,11 +9697,8 @@ fn hydrateHitsForResultNodes(
         );
     }
 
-    // The source table's producer grants do not cover a target's
-    // artifacts. Target hydration currently binds only table and row
-    // permissions. Check the original projection before any batch, even
-    // when expression evaluation defers projection until after retrieval.
-    if (@import("context_index_access.zig").projectsGenerated(query.fields))
+    const generated = @import("context_index_access.zig").projectsGenerated(query.fields);
+    if (generated and (query.defer_document_projection or admission.worker.artifact_source == null))
         return error.UnsupportedQueryRequest;
 
     // Bucket node keys by their effective hydration table.
@@ -9710,6 +9712,21 @@ fn hydrateHitsForResultNodes(
         const gop = try tables.getOrPut(alloc, eff_table);
         if (!gop.found_existing) gop.value_ptr.* = .empty;
         try gop.value_ptr.append(alloc, node.key);
+    }
+
+    // Check every target before sending any document batch. Keep each
+    // audience local to this projection, including repeated traversals
+    // with different producer names in one request.
+    var audiences = std.StringHashMapUnmanaged(db_mod.types.RecordedContextAudience).empty;
+    defer audiences.deinit(alloc);
+    if (generated) {
+        const authorizer = admission.table_authorizer orelse return error.UnsupportedQueryRequest;
+        for (tables.keys()) |name| {
+            if (std.mem.eql(u8, name, admission.source_table)) continue;
+            const state = try admission.ensureTable(name);
+            if (!state.allowed) continue;
+            try audiences.put(alloc, name, try authorizer.authorizeProjection(state.table_name, fields));
+        }
     }
 
     const HydratedBucket = struct {
@@ -9734,10 +9751,17 @@ fn hydrateHitsForResultNodes(
         // rather than erroring the whole graph query.
         const state = try admission.ensureTable(eff_table);
         if (!state.allowed) continue;
+        var worker = admission.worker;
+        if (generated and !same_table) {
+            worker.hydration_target = .{
+                .table = state.table_name,
+                .audience = audiences.get(eff_table) orelse return error.Forbidden,
+            };
+        }
         const hits = try hydrateHitsForKeys(
             alloc,
             admission.catalog,
-            admission.worker,
+            worker,
             state.table_name,
             state.topology_epoch,
             state.identity_read_generation,
@@ -14082,7 +14106,7 @@ pub fn testCrossTableHydrateAppliesTargetAuthorizationAndClearsOrdinals(alloc: s
     try testCrossTableHydration(alloc, false, true);
 }
 
-test "system catalog graph hydration authorizes logical names and routes physical identities" {
+test "system catalog graph hydration authorizes logical names and routes physical identities for artifact graph expansion" {
     try testCrossTableHydration(std.testing.allocator, true, true);
 }
 
@@ -14090,6 +14114,7 @@ fn testCrossTableHydration(alloc: std.mem.Allocator, comptime bind_catalog: bool
     const TestState = struct {
         filter_ptr: *const anyopaque,
         same_table_calls: u32 = 0,
+        expect_scope: bool = false,
         cross_table_calls: u32 = 0,
     };
     const target_filter = "{\"term\":{\"tenant\":\"acme\"}}";
@@ -14113,6 +14138,12 @@ fn testCrossTableHydration(alloc: std.mem.Allocator, comptime bind_catalog: bool
                 .requires_document_admission = false,
                 .physical_table_name = if (bind_catalog) try alloc_inner.dupe(u8, "table:entity-id") else null,
             };
+        }
+
+        fn authorizeProjection(_: ?*const anyopaque, table_name: []const u8, fields: []const []const u8) !db_mod.types.RecordedContextAudience {
+            try std.testing.expectEqualStrings(if (bind_catalog) "table:entity-id" else "entities", table_name);
+            if (!std.mem.eql(u8, fields[0], "_artifacts.summary")) return error.Forbidden;
+            return .{ .artifacts = &.{"summary"}, .allowed_source_ids = &.{"t:12"} };
         }
 
         fn iface(self: *const @This()) db_mod.types.GraphTableReadAuthorizer {
@@ -14193,6 +14224,12 @@ fn testCrossTableHydration(alloc: std.mem.Allocator, comptime bind_catalog: bool
         ) !GraphHydrateResponse {
             const state: *TestState = @ptrCast(@alignCast(ptr));
             try std.testing.expectEqual(@as(usize, 1), req.keys.len);
+            if (state.expect_scope) {
+                const audience = req.recorded_context_audience orelse return error.MissingArtifactScope;
+                try std.testing.expect(!req.recorded_context_audience_owned);
+                try std.testing.expectEqualStrings("summary", audience.artifacts[0]);
+                try std.testing.expectEqualStrings(if (group_id == 11) "t:9" else "t:12", audience.allowed_source_ids[0]);
+            }
             if (std.mem.eql(u8, table_name, "docs")) {
                 state.same_table_calls += 1;
                 try std.testing.expectEqual(@as(u64, 11), group_id);
@@ -14340,6 +14377,32 @@ fn testCrossTableHydration(alloc: std.mem.Allocator, comptime bind_catalog: bool
     defer alloc.free(denied);
     try std.testing.expect(!denied[0]);
     try std.testing.expectEqual(@as(u32, 1), state.cross_table_calls);
+
+    admission.worker.artifact_source = .{ .table = "docs", .index = "graph_idx", .scope = .{
+        .incarnation = 12,
+        .audience = .{ .artifacts = &.{"summary"}, .allowed_source_ids = &.{"t:9"} },
+    } };
+    // An older authorizer can bind a table and a row filter only.
+    try std.testing.expectError(error.UnsupportedQueryRequest, hydrateHitsForResultNodes(alloc, &admission, &nodes, query));
+    admission.table_authorizer.?.authorize_projection = Authorizer.authorizeProjection;
+    query.fields = &.{"_embeddings.dense"};
+    try std.testing.expectError(error.Forbidden, hydrateHitsForResultNodes(alloc, &admission, &nodes, query));
+    query.fields = &.{"_artifacts.summary"};
+    query.defer_document_projection = true;
+    try std.testing.expectError(error.UnsupportedQueryRequest, hydrateHitsForResultNodes(alloc, &admission, &nodes, query));
+    try std.testing.expectEqual(@as(u32, 2), state.same_table_calls);
+    try std.testing.expectEqual(@as(u32, 1), state.cross_table_calls);
+
+    query.defer_document_projection = false;
+    state.expect_scope = true;
+    const projected = try hydrateHitsForResultNodes(alloc, &admission, &nodes, query);
+    defer {
+        for (projected) |*hit| hit.deinit(alloc);
+        alloc.free(projected);
+    }
+    try std.testing.expectEqual(@as(usize, 2), projected.len);
+    try std.testing.expectEqual(@as(u32, 3), state.same_table_calls);
+    try std.testing.expectEqual(@as(u32, 2), state.cross_table_calls);
 }
 
 fn freeFrontier(alloc: std.mem.Allocator, items: []FrontierState) void {

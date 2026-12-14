@@ -2832,14 +2832,26 @@ and three shards on ordinary directories and encrypted APFS. The first
 three-shard APFS run missed the initial artifact before traversal. An
 unchanged rerun passed all four cases.
 
-Distributed graph hydration authorizes target tables and rows.
-It cannot verify generated fields against each target's producers.
-If a result includes a cross-table node, traversal, pattern matching and
-shortest-path queries reject projections requesting artifacts, chunks or
-embeddings before fetching documents. This includes deferred projections.
-Public target fields and explicit exclusions still work. The 41 focused
-stripped Debug tests included mixed-table and same-table projections.
-Supporting generated fields on cross-table targets remains open.
+When a graph returns nodes from another table, each target needs
+its own read permission and row checks. For explicit generated fields
+in an authenticated catalog query, the coordinator checks the target's
+declared producers and recorded sources before requesting documents.
+The owner rechecks that audience while projecting the admitted rows.
+A source table grant cannot substitute for a target producer grant.
+Deferred generated projections and further cross-table edge expansion
+under this scope remain unsupported. Public target fields and explicit
+exclusions still work.
+
+Stripped Debug CLI `40d0c303e439` passed eight [graph and ranked
+search cases](e2e/antfly/test_context_sources_auth.py) on one and three
+shards in ordinary directories and on encrypted APFS. A manual edge
+selected the correct target even with the same document key in both
+tables. Named and wildcard artifact projections returned the generated
+content without the unrequested source field. Revoking the target
+producer's input grant blocked both projections across restart while
+public fields stayed readable. Regrant restored access. A matching
+row filter on the input still blocked the generated projections.
+
 Requests for chunks, artifacts or embeddings require access to all
 declared producers. Named fields and member scans also check the
 producer name when its declaration has been removed. A wildcard reads
