@@ -888,12 +888,20 @@ pub fn decryptWithOptions(alloc: Allocator, decode_options: Options, requested: 
     const literal_stream_limit = literal_body_limit +| (max_bytes / 512 * 5 +| 6);
     var inflated: SecretWriter = .{ .alloc = alloc, .limit = literal_stream_limit };
     defer inflated.deinit();
+    // PostgreSQL also reads algorithm zero inside a compressed-data packet.
+    // Keep its storage alive while the literal borrows the authenticated bytes,
+    // including when partial lengths required an owned assembly buffer.
+    var container: Packet = .{ .bytes = &.{} };
+    defer container.deinit(alloc);
     if (input.len != 0 and packetTag(input[0]) == 8) {
-        const compressed = try Packet.read(alloc, &input, 8, max_bytes);
-        defer compressed.deinit(alloc);
-        if (input.len != 0) return error.InvalidPgpMessage;
-        try inflate(alloc, compressed.bytes, &inflated, work);
-        input = inflated.writer.buffered();
+        container = try Packet.read(alloc, &input, 8, max_bytes);
+        if (input.len != 0 or container.bytes.len < 2) return error.InvalidPgpMessage;
+        if (container.bytes[0] == @backingInt(Compression.none)) {
+            input = container.bytes[1..];
+        } else {
+            try inflate(alloc, container.bytes, &inflated, work);
+            input = inflated.writer.buffered();
+        }
     }
     const literal = try Packet.read(alloc, &input, 11, literal_body_limit);
     defer literal.deinit(alloc);
@@ -1167,7 +1175,7 @@ test "pgcrypto rejects an empty passphrase before processing a value" {
     }
 }
 
-test "pgcrypto reads GnuPG streaming literals and compressed messages accepted by PostgreSQL" {
+test "pgcrypto reads streaming literals and compressed messages accepted by PostgreSQL" {
     const a = std.testing.allocator;
     var work: Context = .{ .alloc = a };
     // GnuPG 2.5.24, AES256/SHA256, stdin with none, ZIP and ZLIB.
@@ -1175,6 +1183,10 @@ test "pgcrypto reads GnuPG streaming literals and compressed messages accepted b
         "8c0d04090308956dcf77e90f037860d23d01b6662cf0cdeaa6f25681d456d3272053546adfa68fc1b2f681eb3f4a1a420586aa240ad546868135eadb9656a7642e09949a48fca94e7919012e59b9",
         "8c0d040903081fe0ca158e20cbfe60d2410131507f4881668506e61376555fadbac4c295000d572f01a25bea5171fa1c40bd524a7f2eec38daeb92fb2de8e0e7c4d71222cf9ca2c9a7a73d68e5b07481faea",
         "8c0d04090308e6789dc6711a471f60d24701ada4e30c80337e02da703d150bcf3168c2042292e1b10e0fb01d0a2cf7751ca6fe08da311591bee8316bd9fe66232ac715c57f8b10beb6bda749ade6982e989d9a90a56b19b8",
+        // AES256/SHA256 algorithm-zero containers verified with PostgreSQL
+        // 18.7, first definite length and then old-format indeterminate.
+        "c30d04090308616263646566676800d2400141592232cbb14998b4a64f540e22b69b69e0431b3ba5245ee9bc0b9629a54a6ca7ba81fbd5ecc13ffafa650213b6d682c620ac50cafa3db919f344701c0bc9",
+        "c30d04090308616263646566676800d23f0141592232cbb14998b4a64f540e22b69b69e0280ef07c543ce9bc0b965db45c6b3a3b0f96526250d47997af5e61647385b9bd3ad140b70c6953eeb7627a80",
     }) |hex| {
         var buf: [128]u8 = undefined;
         const message = try std.fmt.hexToBytes(&buf, hex);
@@ -1184,6 +1196,39 @@ test "pgcrypto reads GnuPG streaming literals and compressed messages accepted b
         message[message.len - 1] ^= 1;
         try std.testing.expectError(error.InvalidPgpMessage, decrypt(a, .binary, message, "fixture", 1024, &work));
     }
+}
+
+test "pgcrypto borrows a literal from an authenticated fragmented algorithm-zero container" {
+    const a = std.testing.allocator;
+    var work: Context = .{ .alloc = a };
+    const source: [512]u8 = @splat('x');
+    const entropy: [entropy_size]u8 = @splat(11);
+    const options = try parseOptions("s2k-count=1024");
+    // Reserve four bytes of literal data for the container header, its
+    // algorithm octet and the length of the terminal fragment.
+    const message = try encrypt(a, options, .text, &source ++ "xxxx", "fixture", &entropy, 1024, &work);
+    defer a.free(message);
+    var input: []const u8 = message;
+    const session = try Packet.read(a, &input, 3, s2k_packet_len);
+    defer session.deinit(a);
+    const encrypted = try Packet.read(a, &input, 18, 1024);
+    defer encrypted.deinit(a);
+    const body = message[message.len - encrypted.bytes.len + 1 ..];
+    var writer: std.Io.Writer = .fixed(body);
+    try writer.writeAll(entropy[0..16]);
+    try writer.writeAll(entropy[14..16]);
+    try writer.writeAll(&.{ 0xc8, 224 + 9, 0 });
+    try writeLiteralHeader(&writer, options, .text, 6 + source.len);
+    const split = 18 + 2 + 512 - writer.end;
+    try writer.writeAll(source[0..split]);
+    try writer.writeByte(@intCast(source.len - split));
+    try writer.writeAll(source[split..]);
+    try writer.writeAll(&mdc_header);
+    try mdc(writer.buffered(), body[writer.end..][0..20], &work);
+    try crypt(false, options, body, "fixture", entropy[16..24], options.s2k_count_code, &work);
+    const clear = try decrypt(a, .text, message, "fixture", 1024, &work);
+    defer a.free(clear);
+    try std.testing.expectEqualSlices(u8, &source, clear);
 }
 
 test "pgcrypto legacy framing and envelope markers preserve authentication" {
