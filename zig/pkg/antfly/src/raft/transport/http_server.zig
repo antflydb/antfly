@@ -395,7 +395,7 @@ pub const HttpServer = struct {
                     self.alloc,
                     "{{\"data_raft_batch_protocol_version\":{d},\"snapshot_transfer_protocol_version\":{d},\"snapshot_transfer_route_version\":{d},\"snapshot_max_chunk_bytes\":{d}}}",
                     .{
-                        if (self.cfg.raft_directory_transfer) data_raft_protocol.raft_portable_native_snapshot_protocol_version else data_raft_protocol.batch_protocol_version,
+                        if (self.cfg.raft_directory_transfer and self.snapshot_store != null and self.snapshot_store.?.supportsChunkedTransfer() and self.snapshot_store.?.maxChunkBytes(self.cfg.max_request_bytes) > 0) data_raft_protocol.raft_portable_native_snapshot_protocol_version else data_raft_protocol.batch_protocol_version,
                         if (self.snapshot_store) |store|
                             if (store.supportsChunkedTransfer()) snapshot_transfer.protocol_version else 0
                         else

@@ -1652,6 +1652,7 @@ pub const RaftTableApplyStateMachine = struct {
 
     applied_mutex: std.atomic.Mutex = .unlocked,
     applied_indexes: std.AutoHashMapUnmanaged(u64, u64) = .empty,
+    directory_checkpoint_installs: std.atomic.Value(u64) = .init(0),
     retry_apply_checkpoints: std.AutoHashMapUnmanaged(u64, RetryApplyCheckpoint) = .empty,
     writer_unavailable_retries_total: std.atomic.Value(u64) = .init(0),
     writer_unavailable_logs_suppressed_total: std.atomic.Value(u64) = .init(0),
@@ -1887,6 +1888,8 @@ pub const RaftTableApplyStateMachine = struct {
         }
         lockAtomic(&self.applied_mutex);
         self.retry_apply_checkpoints.getPtr(group_id).?.native_snapshot_installed = applied_index;
+        if (!allow_missing_bounds and std.mem.startsWith(u8, encoded, @import("antfly_local_sources").storage_encrypted_backup.magic))
+            _ = self.directory_checkpoint_installs.fetchAdd(1, .monotonic);
         self.applied_mutex.unlock();
     }
 
@@ -3360,6 +3363,7 @@ pub const HealthSource = struct {
         try health_metrics.appendPromMetric(writer, "antfly_raft_snapshot_compaction_failures_total", "counter", "Raft snapshot compaction build or publication failures", raft_metrics.runtime_snapshot_compaction_failures);
         try health_metrics.appendPromMetric(writer, "antfly_raft_snapshot_compaction_candidates", "gauge", "Raft groups currently queued for snapshot compaction", raft_metrics.runtime_snapshot_compaction_candidates);
         if (self.data_server.data_raft_apply) |apply_sm| {
+            try health_metrics.appendPromMetric(writer, "antfly_raft_directory_checkpoint_installs_total", "counter", "Encrypted Raft directory checkpoints installed", apply_sm.directory_checkpoint_installs.load(.monotonic));
             try health_metrics.appendPromMetric(writer, "antfly_data_raft_writer_unavailable_retries_total", "counter", "Data-Raft document apply retries deferred while another runtime owns the writer", apply_sm.writer_unavailable_retries_total.load(.monotonic));
             try health_metrics.appendPromMetric(writer, "antfly_data_raft_writer_unavailable_logs_suppressed_total", "counter", "Repeated writer-unavailable warnings suppressed by per-group rate limiting", apply_sm.writer_unavailable_logs_suppressed_total.load(.monotonic));
             try health_metrics.appendPromMetric(writer, "antfly_data_raft_read_barriers_started_total", "counter", "Leader-linearizable Data-Raft read barriers started", apply_sm.read_barriers_started_total.load(.monotonic));
@@ -9514,6 +9518,7 @@ pub const DataServer = struct {
     metadata_http_service: ?*antfly.metadata_service.MetadataHttpService = null,
     data_raft: ?*antfly.raft.ManagedHttpHostService = null,
     raft_directory_keys: bool = false,
+    raft_directory_transfer: ?@import("antfly_local_sources").common_config.primary_key_policy.SnapshotKeyring = null,
     quepaxa_shards: ?*@import("quepaxa_shards.zig").Host = null,
     data_raft_mutex: std.atomic.Mutex = .unlocked,
     data_raft_protocol_capability_mutex: std.atomic.Mutex = .unlocked,
@@ -17697,7 +17702,7 @@ pub const DataServer = struct {
                     .issuer = if (self.checkpoint_read_issuer) |*issuer| issuer else null,
                     .ptr = self,
                     .requires_protection = managedSnapshotGroup,
-                    .resolve = if (has_keys) resolveManagedPeer else null,
+                    .resolve = if (has_keys or self.raft_directory_transfer != null) resolveManagedPeer else null,
                     .resolve_cohort = if (self.managed_range_keys != null and self.snapshot_key_registry.directory != null) resolveManagedCohortPeer else null,
                     .open_checkpoint = if (has_keys) openManagedPeerCheckpoint else null,
                 };
@@ -19253,6 +19258,7 @@ pub const DataServer = struct {
     fn managedSnapshotGroup(ptr: *anyopaque, group: u64) !bool {
         const self: *DataServer = @ptrCast(@alignCast(ptr));
         if (!@import("antfly_local_sources").common_group_ids.isDataGroupId(group)) return false;
+        if (self.raft_directory_transfer != null) return true;
         // A sender can already hold the Raft owner lock. The provider's immutable
         // storage configuration covers unopened and mounted groups without taking it.
         if (self.data_raft) |raft| if (raft.host.owned_wal_replica_provider) |provider|
@@ -19432,8 +19438,6 @@ pub const DataServer = struct {
         const durable_version = try projection.raftBatchProtocolVersionForRequest(transfer.group);
         const empty_projection = transfer.bootstrap_read and role == .recipient and durable_version == 0 and
             (try projection.latestBatchForTransition(transfer.group)) == null;
-        if (durable_version < @import("../common/data_raft_protocol.zig").native_managed_snapshot_protocol_version and !empty_projection)
-            return error.SnapshotTransferProtocolUpgradeRequired;
         var catalog = (try self.status_source.linearizableSnapshot(context)) orelse return error.ReadUnavailable;
         defer self.status_source.freeAdminSnapshot(&catalog);
         const incarnation = catalog.status.metadata_incarnation orelse return error.InvalidPrimaryKeyPolicyBinding;
@@ -19442,20 +19446,30 @@ pub const DataServer = struct {
         for (catalog.merge_transitions) |merge| if (merge.donor_group_id == transfer.group or merge.receiver_group_id == transfer.group) return error.InvalidPrimaryKeyPolicyBinding;
         const policy = @import("antfly_local_sources").common_config.primary_key_policy;
         var namespace: ?policy.Namespace = null;
+        var directory_namespace: [24]u8 = undefined;
         for (catalog.ranges) |range| {
             if (range.group_id != transfer.group) continue;
             if (namespace != null or range.restore_backup_id.len != 0 or range.restore_location.len != 0 or range.restore_snapshot_path.len != 0 or range.restore_connection.len != 0 or range.restore_artifact_backup_id.len != 0) return error.InvalidPrimaryKeyPolicyBinding;
             namespace = .{ .table_id = range.table_id, .shard_id = range.doc_identity_shard_id, .range_id = range.doc_identity_range_id };
+            directory_namespace = @import("antfly_local_sources").storage_db_online_source_contract.namespaceBytes(.{
+                .table_id = range.table_id,
+                .shard_id = antfly.metadata.table_manager.rangeDocIdentityShardId(range),
+                .range_id = antfly.metadata.table_manager.rangeDocIdentityRangeId(range),
+            });
         }
         const ns = namespace orelse return error.InvalidPrimaryKeyPolicyBinding;
         var selected: ?policy.PolicyId = null;
+        var table_found = false;
         for (catalog.tables) |table| {
             if (table.table_id != ns.table_id) continue;
-            if (selected != null or table.storage.engine != .local or table.storage.dense_embeddings != .primary_lsm or table.storage_migration != null or table.sql_persistence != null or table.routing_storage_binding != null or table.restore_backup_id.len != 0 or table.restore_location.len != 0)
+            if (table_found or table.storage.engine != .local or table.storage.dense_embeddings != .primary_lsm or table.storage_migration != null or table.sql_persistence != null or table.routing_storage_binding != null or table.restore_backup_id.len != 0 or table.restore_location.len != 0)
                 return error.InvalidPrimaryKeyPolicyBinding;
-            selected = table.storage.primary_key_policy_id orelse return error.InvalidPrimaryKeyPolicyBinding;
+            table_found = true;
+            selected = table.storage.primary_key_policy_id;
         }
-        const policy_id = selected orelse return error.InvalidPrimaryKeyPolicyBinding;
+        if (!table_found or (selected == null and self.raft_directory_transfer == null)) return error.InvalidPrimaryKeyPolicyBinding;
+        if (selected != null and durable_version < @import("../common/data_raft_protocol.zig").native_managed_snapshot_protocol_version and !empty_projection)
+            return error.SnapshotTransferProtocolUpgradeRequired;
         var placements: [2][]const u64 = undefined;
         var peers: [2]Retention.Enrollment = undefined;
         for ([_]u64{ transfer.from, transfer.to }, &peers, &placements) |id, *peer, *voters| {
@@ -19468,7 +19482,10 @@ pub const DataServer = struct {
             }
             if (!found) return error.StoreRootEnrollmentChanged;
             try peer.validate();
-            voters.* = try ManagedPeer.catalogVoters(catalog.placement_intents, transfer, peer.*);
+            voters.* = if (selected == null)
+                try ManagedPeer.directoryVoters(catalog.placement_intents, transfer, peer.*)
+            else
+                try ManagedPeer.catalogVoters(catalog.placement_intents, transfer, peer.*);
             const enrollment_status = try self.status_source.systemCatalog(a, context, .{ .store_root_enrollment_status = peer.* });
             defer a.free(enrollment_status);
             try peer.requireEnrolled(a, enrollment_status);
@@ -19478,6 +19495,31 @@ pub const DataServer = struct {
         var root = try @import("antfly_local_sources").storage_db_root_signing_identity.load(a, io, self.write_source.replica_root_dir);
         defer std.crypto.secureZero(u8, &root.seed);
         if (root.root_incarnation != own.root_incarnation or !std.mem.eql(u8, &root.public_key, &own.public_key)) return error.StoreRootEnrollmentChanged;
+        // A catalog-bound group must always resolve through its policy and
+        // live WAL. Never fall back to the node transfer key on lookup errors.
+        const policy_id = selected orelse {
+            const directory = self.raft_directory_transfer orelse return error.InvalidPrimaryKeyPolicyBinding;
+            const membership = stable: {
+                if (!self.data_raft_mutex.tryLock()) return error.ReadUnavailable;
+                defer self.data_raft_mutex.unlock();
+                const host = raft.host.http_host.host;
+                if (host.cfg.local_node_id != node) return error.ManagedSnapshotPeerRejected;
+                if (raft.host.owned_wal_replica_provider) |provider| {
+                    if (provider.hasManagedWal(transfer.group)) return error.InvalidPrimaryKeyPolicyBinding;
+                }
+                const state = host.raftStatus(transfer.group) orelse return error.UnknownGroup;
+                break :stable try ManagedPeer.directoryMembership(transfer, role, placements, state, durable_version);
+            };
+            return .{
+                .source = peers[0],
+                .recipient = peers[1],
+                .membership = membership,
+                .keyring = .{ .scope = directory.scope, .keyring_path = try a.dupe(u8, directory.keyring_path) },
+                .root = root,
+                .io = io,
+                .directory_namespace = directory_namespace,
+            };
+        };
         const bind: Retention.ManagedBinding = .{ .enrollment = own, .policy_id = policy_id.bytes, .metadata_group_id = catalog.status.metadata_group_id, .namespace = @import("antfly_local_sources").storage_db_online_source_contract.namespaceBytes(.{ .table_id = ns.table_id, .shard_id = ns.shard_id, .range_id = ns.range_id }) };
         var keys = try bind.resolve(a, io, self.primary_key_registry, own, transfer.group);
         defer keys.deinit(a);
@@ -26162,6 +26204,42 @@ pub const DataServer = struct {
         };
     }
 
+    /// Probe outside the Raft lock. The usual decoder barrier survives a
+    /// restart, but permission to compact is tied to this live roster.
+    fn admitDirectoryCompaction(self: *DataServer, a: std.mem.Allocator, raft: *antfly.raft.ManagedHttpHostService, group_id: u64, deadline: u64, cancellation: ?*const antfly.raft.transport.http_common.RequestCancellation) !void {
+        const server = raft.host.http_host.server;
+        const store = server.snapshot_store orelse return;
+        if (!store.supportsChunkedTransfer() or store.maxChunkBytes(server.cfg.max_request_bytes) == 0) return;
+        const host = raft.host.http_host.host;
+        var term: u64 = undefined;
+        var incarnation: u64 = undefined;
+        var conf: raft_engine.core.ConfState = undefined;
+        var plan = capture: {
+            lockAtomic(&self.data_raft_mutex);
+            defer self.data_raft_mutex.unlock();
+            const group = host.runtime_host.group(group_id) orelse return;
+            if (group.snapshotTransferAdmitted() or !host.isLocalLeader(group_id)) return;
+            const status = group.status();
+            const members = status.conf_state;
+            if (members.voters_outgoing.len != 0 or members.auto_leave or
+                members.learners.len != 0 or members.learners_next.len != 0) return;
+            incarnation = host.runtime_host.group_incarnations.get(group_id) orelse return;
+            term = status.hard.current_term;
+            conf = try status.conf_state.clone(a);
+            errdefer conf.deinit(a);
+            break :capture try self.dataRaftProtocolProbePlanLocked(a, raft, group_id, conf, host.cfg.local_node_id);
+        };
+        defer conf.deinit(a);
+        defer plan.deinit(a);
+        const required = @import("../common/data_raft_protocol.zig").raft_portable_native_snapshot_protocol_version;
+        if (self.dataRaftBatchProtocolPreflight(a, plan, required, deadline, cancellation).activatable_version < required) return;
+        lockAtomic(&self.data_raft_mutex);
+        defer self.data_raft_mutex.unlock();
+        if (host.runtime_host.group_incarnations.get(group_id) != incarnation) return;
+        const group = host.runtime_host.group(group_id) orelse return;
+        try group.admitSnapshotTransfer(term, conf);
+    }
+
     fn dataRaftBatchProtocolPreflight(
         self: *DataServer,
         alloc: std.mem.Allocator,
@@ -27765,6 +27843,11 @@ pub const DataServer = struct {
                     std.log.warn("data raft pre-admission failed group_id={} phase=protocol_preflight err=Timeout", .{group_id});
                     return error.LeaderUnavailable;
                 }
+                // A proposed barrier can still be lost on a term change. Only
+                // admit compaction once the local projection has applied it.
+                if (self.raft_directory_transfer != null and
+                    activation_entry.protocol_version.load(.acquire) >= protocol.raft_portable_native_snapshot_protocol_version)
+                    try self.admitDirectoryCompaction(alloc, raft, group_id, deadline_ns, route.cancellation);
                 // Inference runs only on the preflighted leader, outside the
                 // Raft proposal lock. Receiver-owned source/catalog fences are
                 // rechecked atomically at ordered apply on every replica.
@@ -41689,6 +41772,14 @@ pub const DataServer = struct {
                 .transfer = .{ .scope = scope, .keyring_path = transfer_keyring orelse return error.InvalidConfiguration },
             };
         };
+        var raft_runtime = dataRaftRuntimeConfig();
+        if (platform.env.getenvSlice("ANTFLY_RAFT_CHECKPOINT_ENTRIES")) |raw| {
+            if (raft_keyring == null or data_apply_protection == null) return error.InvalidConfiguration;
+            const entries = std.fmt.parseInt(u64, raw, 10) catch return error.InvalidConfiguration;
+            if (entries == 0) return error.InvalidConfiguration;
+            raft_runtime.applied_log_retained_entries = entries;
+            raft_runtime.applied_log_compaction_min_interval_entries = entries;
+        }
         var data_raft: ?*antfly.raft.ManagedHttpHostService = null;
         errdefer if (data_raft) |raft| {
             raft.deinit();
@@ -41726,7 +41817,7 @@ pub const DataServer = struct {
                         .http = .{
                             .host = .{
                                 .local_node_id = registration.node_id,
-                                .runtime = dataRaftRuntimeConfig(),
+                                .runtime = raft_runtime,
                                 .replica_root_dir = cfg.replica_root_dir,
                                 .replica_catalog_path = cfg.replica_catalog_path,
                                 .replica_state_backend = cfg.data_raft_state_backend,
@@ -41799,6 +41890,7 @@ pub const DataServer = struct {
             .remote_metadata = remote_metadata,
             .data_raft = data_raft,
             .raft_directory_keys = raft_keyring != null,
+            .raft_directory_transfer = if (raft_keyring != null and data_apply_protection != null) data_apply_protection.?.transfer else null,
             .quepaxa_shards = quepaxa_shards,
             .data_raft_factory = data_raft_factory,
             .data_raft_store = data_raft_store,

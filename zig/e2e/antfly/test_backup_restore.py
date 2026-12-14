@@ -1326,6 +1326,7 @@ class ThreeByThreeBackupCluster:
         cli_binary: str | None = None,
         protect_primary: bool = False,
         protect_raft_transfer: bool = False,
+        data_health: bool = False,
         protect_quepaxa_replica: bool = False,
         auth_enabled: bool | None = None,
         data_voters: int = 3,
@@ -1408,6 +1409,11 @@ class ThreeByThreeBackupCluster:
             self.data_ports = list(self.port_reservations.reserve_many(data_voters))
             self.data_raft_ports = list(
                 self.port_reservations.reserve_many(data_voters)
+            )
+            self.data_health_ports = (
+                list(self.port_reservations.reserve_many(data_voters))
+                if data_health
+                else []
             )
             self.data_urls = [f"http://{self.host}:{port}" for port in self.data_ports]
             self.data_api_urls = [
@@ -1583,7 +1589,7 @@ class ThreeByThreeBackupCluster:
             "--store-role",
             "data",
             "--health",
-            "false",
+            "true" if self.data_health_ports else "false",
             "--data-dir",
             str(volume / f"data-{node_id}"),
             "--replica-root-dir",
@@ -1593,6 +1599,8 @@ class ThreeByThreeBackupCluster:
             "--snapshot-root-dir",
             str(volume / f"data-{node_id}-snapshots"),
         ]
+        if self.data_health_ports:
+            command.extend(["--health-port", str(self.data_health_ports[volume_index])])
         for url in self.metadata_admin_urls:
             command.extend(["--metadata-api", url])
         if self.auth_enabled:
@@ -1637,7 +1645,10 @@ class ThreeByThreeBackupCluster:
                 stop_processes([proc])
 
     def _data_listener_ports(self, index):
-        return (self.data_ports[index], self.data_raft_ports[index])
+        ports = (self.data_ports[index], self.data_raft_ports[index])
+        return (
+            (*ports, self.data_health_ports[index]) if self.data_health_ports else ports
+        )
 
     def _start(self) -> None:
         for i in range(3):
@@ -4304,6 +4315,92 @@ def _verify_cold_index_transition(cluster, session, table, version, topology, ro
     for process in cluster.data_procs:
         process.wait(timeout=10)
     audit()
+
+
+@e2e_resource("antfly_process")
+def test_raft_encrypted_checkpoint_catches_up_offline_voter(monkeypatch):
+    from encrypted_volumes import encrypted_image
+
+    binary = resolve_binary_path(os.environ.get("ANTFLY_BIN", str(DEFAULT_ANTFLY_BIN)))
+    with encrypted_image("raft-checkpoint") as work, requests.Session() as session:
+        monkeypatch.setenv("TMPDIR", str(work))
+        monkeypatch.setenv("ANTFLY_RAFT_CHECKPOINT_ENTRIES", "12")
+        cluster = ThreeByThreeBackupCluster(
+            binary,
+            backend="raft",
+            root_parent=work,
+            protect_primary=True,
+            protect_raft_transfer=True,
+            data_health=True,
+        )
+
+        def counter(index, name):
+            port = cluster.data_health_ports[index]
+            metrics = session.get(f"http://{cluster.host}:{port}/metrics", timeout=5)
+            metrics.raise_for_status()
+            return next(
+                float(line.split()[1])
+                for line in metrics.text.splitlines()
+                if line.startswith(f"antfly_raft_{name}_total ")
+            )
+
+        try:
+            table = "checkpoint_transfer"
+            _create_full_roster_table(cluster, session, table, {"num_shards": 1})
+            topology = wait_until(
+                lambda: cluster.fully_replicated_topology(table, shard_count=1),
+                timeout_s=90,
+            )
+            assert topology, cluster.debug_logs()
+            (group,) = topology[1]
+            docs = {"seed": {"body": "initial"}}
+            _batch_cluster_docs_when_writable(cluster, session, table, inserts=docs)
+            # A second write observes the committed format barrier while
+            # every member is still available for the capability probe.
+            followup = {"ready": {"body": "admitted"}}
+            _batch_cluster_docs_when_writable(cluster, session, table, inserts=followup)
+            docs.update(followup)
+            _assert_group_local_rows(cluster, topology, docs)
+            leader = int(cluster.wait_for_group_leader(group)["leader_store_id"]) - 4
+            lagger = next(i for i in (1, 2) if i != leader)
+            proc = cluster.data_procs[lagger]
+            proc.kill()
+            proc.wait(timeout=10)
+            publications = "snapshot_compaction_completions"
+            before = counter(leader, publications)
+            for i in range(40):
+                batch = {f"doc{i}": {"body": secrets.token_hex(32)}}
+                _batch_cluster_docs_when_writable(
+                    cluster,
+                    session,
+                    table,
+                    inserts=batch,
+                    offline_data=(lagger,),
+                )
+                docs.update(batch)
+            assert wait_until(
+                lambda: counter(leader, publications) >= before + 2, timeout_s=45
+            ), cluster.debug_logs()
+            cluster.restart_crashed_node(metadata=False, index=lagger)
+            # Generate a new append after the disconnected peer returns.
+            final = {"tail": {"body": secrets.token_hex(32)}}
+            _batch_cluster_docs_when_writable(cluster, session, table, inserts=final)
+            docs.update(final)
+            assert wait_until(
+                lambda: counter(lagger, "directory_checkpoint_installs") > 0,
+                timeout_s=90,
+            ), cluster.debug_logs()
+            _assert_group_local_rows(cluster, topology, docs, voters=(lagger,))
+            # Reopen the newly installed generation after an unclean stop.
+            # A second transfer would mask a failure to persist the cut.
+            recovered = cluster.data_procs[lagger]
+            recovered.kill()
+            recovered.wait(timeout=10)
+            cluster.restart_crashed_node(metadata=False, index=lagger)
+            _assert_group_local_rows(cluster, topology, docs, voters=(lagger,))
+            assert counter(lagger, "directory_checkpoint_installs") == 0
+        finally:
+            cluster.stop()
 
 
 @e2e_resource("antfly_process")

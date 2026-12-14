@@ -214,6 +214,13 @@ pub const Access = struct {
     root: signing.State,
     io: std.Io,
     checkpoint: ?CheckpointCredentials = null,
+    // Directory grants share a configured transfer key across groups. Bind
+    // each proof to the exact table namespace and a separate protocol domain.
+    directory_namespace: ?[24]u8 = null,
+
+    fn protocolVersion(self: *const Access) u16 {
+        return if (self.directory_namespace != null) protocol.raft_portable_native_snapshot_protocol_version else protocol.native_managed_snapshot_protocol_version;
+    }
 
     pub fn deinit(self: *Access, a: A) void {
         std.crypto.secureZero(u8, &self.root.seed);
@@ -242,10 +249,14 @@ pub const Access = struct {
             signer.root_incarnation != self.root.root_incarnation or !std.mem.eql(u8, &signer.public_key, &self.root.public_key) or
             std.mem.allEqual(u8, &self.keyring.scope, 0)) return error.InvalidPrimaryKeyPolicyBinding;
         var hash = std.crypto.hash.sha2.Sha256.init(.{});
-        hash.update("antfly/raft/managed-snapshot-peer/nrsp4/v1");
+        if (self.directory_namespace) |namespace| {
+            if (t.bootstrap_read or t.cohort != null or self.checkpoint != null) return error.ManagedSnapshotPeerRejected;
+            hash.update("antfly/raft/directory-snapshot-peer/v1");
+            hash.update(&namespace);
+        } else hash.update("antfly/raft/managed-snapshot-peer/nrsp4/v1");
         var fields: [10]u8 = undefined;
         std.mem.writeInt(u64, fields[0..8], t.group, .big);
-        std.mem.writeInt(u16, fields[8..10], protocol.native_managed_snapshot_protocol_version, .big);
+        std.mem.writeInt(u16, fields[8..10], self.protocolVersion(), .big);
         hash.update(&fields);
         if (t.bootstrap_read or t.isCohortProbe()) {
             hash.update(if (t.bootstrap_read) "bootstrap-read" else "fixed-cohort-capability");
@@ -302,9 +313,10 @@ pub const Authority = struct {
         defer offer.deinit();
         const t = offer.value.transfer;
         try t.validate();
-        if (offer.value.version != protocol.native_managed_snapshot_protocol_version or offer.value.capsule.len > 768) return error.SnapshotTransferProtocolUpgradeRequired;
+        if ((offer.value.version != protocol.native_managed_snapshot_protocol_version and offer.value.version != protocol.raft_portable_native_snapshot_protocol_version) or offer.value.capsule.len > 768) return error.SnapshotTransferProtocolUpgradeRequired;
         var access = try self.resolveAccess(a, t, t.responder());
         defer access.deinit(a);
+        if (offer.value.version != access.protocolVersion()) return error.SnapshotTransferProtocolUpgradeRequired;
         const scope = try access.identity(t, t.responder());
         try verify(if (t.bootstrap_read) access.recipient.public_key else access.source.public_key, "offer", scope, offer.value.capsule, offer.value.signature);
         if (access.checkpoint) |*credentials| {
@@ -390,7 +402,7 @@ pub const Authority = struct {
         const name = std.fmt.bytesToHex(scope, .lower);
         const capsule = try record.seal(a, access.io, ring.provider(), capsuleIdentity(&name), &challenge);
         defer a.free(capsule);
-        var offer: Offer = .{ .transfer = t, .version = protocol.native_managed_snapshot_protocol_version, .capsule = capsule, .signature = try access.root.sign(&digest("offer", scope, capsule)) };
+        var offer: Offer = .{ .transfer = t, .version = access.protocolVersion(), .capsule = capsule, .signature = try access.root.sign(&digest("offer", scope, capsule)) };
         var encoded: [2 * pq.hybrid_size]u8 = undefined;
         if (access.checkpoint) |*credentials| {
             const context = credentials.context();
@@ -591,14 +603,29 @@ pub fn membershipDigest(voters: []const u64, leader_term: u64) ![32]u8 {
 /// cut. For a bootstrap recipient, the desired record must pin this donor and
 /// this exact encrypted checkpoint before either root can sign a grant.
 pub fn catalogVoters(intents: []const @import("../reconciler.zig").PlacementIntent, t: Transfer, identity: enrollment.Identity) ![]const u64 {
+    return checkedVoters(intents, t, identity, false);
+}
+
+pub fn directoryVoters(intents: []const @import("../reconciler.zig").PlacementIntent, t: Transfer, identity: enrollment.Identity) ![]const u64 {
+    if (t.bootstrap_read or t.cohort != null) return error.ManagedSnapshotPeerRejected;
+    return checkedVoters(intents, t, identity, true);
+}
+
+fn checkedVoters(intents: []const @import("../reconciler.zig").PlacementIntent, t: Transfer, identity: enrollment.Identity, live_directory: bool) ![]const u64 {
     var assigned: ?[]const u64 = null;
     if (identity.node_id != t.from and identity.node_id != t.to) return error.InvalidPrimaryKeyPolicyBinding;
     for (intents) |intent| {
         const rec = intent.record;
         if (rec.group_id != t.group or rec.local_node_id != identity.node_id) continue;
+        // applyRelocationWatermark records the size and target index even
+        // for ordinary serving voters as soon as documents become visible.
+        if (live_directory) {
+            if (intent.serving_state != .serving) return error.InvalidPrimaryKeyPolicyBinding;
+        } else if (intent.relocation_target_sequence != 0 or intent.relocation_doc_count_watermark != 0 or intent.relocation_disk_bytes_watermark != 0)
+            return error.InvalidPrimaryKeyPolicyBinding;
         if (assigned != null or intent.store_id != identity.store_id or rec.replica_id == 0 or rec.initial_fk_root_generation != 0 or rec.backup_restore_bootstrap != null or
             intent.learner_node_ids.len != 0 or intent.relocation_generation != 0 or intent.relocation_source_node_id != 0 or intent.relocation_source_store_id != 0 or
-            intent.relocation_applied_sequence != 0 or intent.relocation_target_sequence != 0 or intent.relocation_doc_count_watermark != 0 or intent.relocation_disk_bytes_watermark != 0 or
+            intent.relocation_applied_sequence != 0 or
             intent.serving_state == .retiring or intent.serving_state == .draining) return error.InvalidPrimaryKeyPolicyBinding;
         if (t.bootstrap_read and identity.node_id == t.to) {
             const locator = rec.snapshot_bootstrap orelse return error.InvalidPrimaryKeyPolicyBinding;
@@ -615,6 +642,18 @@ pub fn catalogVoters(intents: []const @import("../reconciler.zig").PlacementInte
 /// term is useful only when the current leader signs the same membership and
 /// generation under a durable managed floor. Existing replicas use local state.
 pub fn localMembership(t: Transfer, role: Role, placements: [2][]const u64, status: @import("raft_engine").core.Status, durable_version: u16, empty_replica: bool) ![32]u8 {
+    return checkedMembership(t, role, placements, status, durable_version, empty_replica, .catalog);
+}
+
+/// A voter catching up by ordinary Raft push can have missed the barrier
+/// itself. The elected donor must have committed it. The recipient validates
+/// the version again inside the authenticated snapshot before installation.
+pub fn directoryMembership(t: Transfer, role: Role, placements: [2][]const u64, status: @import("raft_engine").core.Status, durable_version: u16) ![32]u8 {
+    if (t.bootstrap_read or t.cohort != null) return error.ManagedSnapshotPeerRejected;
+    return checkedMembership(t, role, placements, status, durable_version, false, .directory);
+}
+
+fn checkedMembership(t: Transfer, role: Role, placements: [2][]const u64, status: @import("raft_engine").core.Status, durable_version: u16, empty_replica: bool, mode: enum { catalog, directory }) ![32]u8 {
     try t.validate();
     const id = if (role == .source) t.from else t.to;
     const conf = status.conf_state;
@@ -627,7 +666,11 @@ pub fn localMembership(t: Transfer, role: Role, placements: [2][]const u64, stat
             status.hard.current_term > term or status.hard.commit_index != 0 or status.applied_index != 0 or status.last_index != 0)
             return error.ManagedSnapshotPeerRejected;
     } else {
-        if (durable_version < protocol.native_managed_snapshot_protocol_version) return error.SnapshotTransferProtocolUpgradeRequired;
+        const required: u16 = switch (mode) {
+            .catalog => protocol.native_managed_snapshot_protocol_version,
+            .directory => if (role == .source) protocol.raft_portable_native_snapshot_protocol_version else 0,
+        };
+        if (durable_version < required) return error.SnapshotTransferProtocolUpgradeRequired;
         if (status.soft.leader_id != t.from or (role == .source and status.soft.role != .leader) or
             (t.bootstrap_read and term != t.bootstrap_term)) return error.ManagedSnapshotPeerRejected;
     }
@@ -817,4 +860,63 @@ test "managed checkpoint snapshot routes negotiate a hybrid read without placing
     try authority.verifyGrant(a, transfer, historical.proof(), .recipient);
     fixture.strict = true;
     try t.expectError(error.CheckpointProofDowngrade, authority.verifyGrant(a, transfer, historical.proof(), .recipient));
+}
+
+test "Raft directory grant admits a lagging voter only under a current donor" {
+    const t = std.testing;
+    const transfer: Transfer = .{ .group = 31, .from = 1, .to = 2, .generation = @splat(7) };
+    var voters = [_]u64{ 1, 2, 3 };
+    const placements = [2][]const u64{ &voters, &voters };
+    const donor: @import("raft_engine").core.Status = .{
+        .id = 1,
+        .group_id = 31,
+        .soft = .{ .role = .leader, .leader_id = 1 },
+        .hard = .{ .current_term = 4, .commit_index = 17 },
+        .conf_state = .{ .voters = &voters },
+    };
+    var follower = donor;
+    follower.id = 2;
+    follower.soft.role = .follower;
+    follower.hard.commit_index = 1;
+    const required = protocol.raft_portable_native_snapshot_protocol_version;
+    const current = try directoryMembership(transfer, .source, placements, donor, required);
+    try t.expectEqual(current, try directoryMembership(transfer, .recipient, placements, follower, 0));
+    try t.expectError(error.SnapshotTransferProtocolUpgradeRequired, directoryMembership(transfer, .source, placements, donor, required - 1));
+    try t.expectError(error.SnapshotTransferProtocolUpgradeRequired, localMembership(transfer, .recipient, placements, follower, 0, false));
+    follower.soft.leader_id = 3;
+    try t.expectError(error.ManagedSnapshotPeerRejected, directoryMembership(transfer, .recipient, placements, follower, 0));
+    follower.soft.leader_id = 1;
+    follower.conf_state.voters = voters[0..2];
+    try t.expectError(error.ManagedSnapshotPeerRejected, directoryMembership(transfer, .recipient, placements, follower, 0));
+}
+
+test "directory transfer distinguishes serving watermarks from relocation" {
+    const t = std.testing;
+    const transfer: Transfer = .{ .group = 31, .from = 4, .to = 5, .generation = @splat(7) };
+    const identity: enrollment.Identity = .{
+        .metadata_incarnation = @splat(1),
+        .node_id = 4,
+        .store_id = 4,
+        .root_incarnation = 23,
+        .public_key = @splat(2),
+    };
+    const voters = [_]u64{ 6, 5, 4 };
+    var placement: @import("../reconciler.zig").PlacementIntent = .{
+        .record = .{ .group_id = 31, .replica_id = 3, .local_node_id = 4 },
+        .store_id = 4,
+        .peer_node_ids = &voters,
+        .relocation_doc_count_watermark = 43,
+        .relocation_disk_bytes_watermark = 119868,
+        .relocation_target_sequence = 4,
+    };
+    try t.expectEqualSlices(u64, &voters, try directoryVoters(&.{placement}, transfer, identity));
+    try t.expectError(error.InvalidPrimaryKeyPolicyBinding, catalogVoters(&.{placement}, transfer, identity));
+    placement.relocation_generation = 1;
+    try t.expectError(error.InvalidPrimaryKeyPolicyBinding, directoryVoters(&.{placement}, transfer, identity));
+    placement.relocation_generation = 0;
+    placement.learner_node_ids = &.{7};
+    try t.expectError(error.InvalidPrimaryKeyPolicyBinding, directoryVoters(&.{placement}, transfer, identity));
+    placement.learner_node_ids = &.{};
+    placement.serving_state = .draining;
+    try t.expectError(error.InvalidPrimaryKeyPolicyBinding, directoryVoters(&.{placement}, transfer, identity));
 }

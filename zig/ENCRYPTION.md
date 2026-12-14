@@ -5519,6 +5519,24 @@ alone protects local directories and does not enable checkpoint transfer.
 Keep the root identity, enrollment markers and key envelopes together
 with the store. Never configure a QuePaxa primary as a Raft primary.
 
+The leader can compact the log for a stable multi-voter group once
+its local projection has applied protocol 120 and each voter advertises
+support for chunked transfer. The leader checks its term and membership
+again at publication. A voter that missed activation can receive an
+authenticated checkpoint from a current leader. The signed grant binds
+both enrolled roots, membership, the table namespace and checkpoint.
+Serving replicas may have document counts, byte counts and a target
+index recorded for future relocation. An active relocation, learner or
+draining voter still blocks the directory grant. Catalog-pinned bootstrap
+requires the managed WAL path.
+
+With all four settings configured, `ANTFLY_RAFT_CHECKPOINT_ENTRIES`
+sets both the retained entry count and minimum compaction interval to
+the same positive number. A short interval increases checkpoint traffic.
+Check `antfly_raft_snapshot_compaction_completions_total` on the leader
+and `antfly_raft_directory_checkpoint_installs_total` on the recipient.
+Leader publication alone gives no evidence of installation.
+
 Stripped Debug CLI `7cd8bc54a137` restored plaintext native backups
 into fresh keyed Raft document and relational tables on encrypted APFS.
 Both cases passed cold reads after remounting the volume.
@@ -5560,9 +5578,12 @@ relational tables, then verified cold indexed reads.
 The linked storage test separately exercised protocol 120 checkpoint
 transfer with independent donor, transfer and recipient keys. It rejected
 a mismatched range and corrupted transfer before installation and
-reopened the published row without the donor or transfer keys. The cold
-majority drills do not prove that a lagging voter required a checkpoint
-instead of log replay.
+reopened the published row without the donor or transfer keys. A separate encrypted APFS drill with stripped Debug CLI
+`f091afbe0b6f` stopped one of three voters, wrote 40 batches and observed
+at least two compactions with a 12-entry retention window. The returning
+voter recorded installation and served all 43 rows locally, including
+the write after restart. After another unclean stop, it reopened all
+43 rows with zero new checkpoint installations.
 
 #### Replacing an encrypted QuePaxa data voter
 
