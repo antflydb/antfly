@@ -33,7 +33,7 @@ def response(status, body):
 def cluster():
     return SimpleNamespace(
         assert_processes_alive=lambda: None,
-        data_api_urls=["http://fixture"],
+        data_api_urls=["http://first-fixture", "http://second-fixture"],
     )
 
 
@@ -44,6 +44,7 @@ def cluster():
         response(503, "DeadlineExceeded"),
         response(409, "write outcome unknown"),
         response(500, '{"error":"Timeout","message":"batch failed"}'),
+        response(500, '{"error":"DeadlineExceeded","message":"batch failed"}'),
     ],
 )
 def test_identified_seed_retries_keep_the_identity_and_body(
@@ -56,17 +57,31 @@ def test_identified_seed_retries_keep_the_identity_and_body(
 
     assert seed_identified_batch(cluster, session, "source", 17, 32, documents) == 1
     assert session.post.call_count == 2
-    for call in session.post.call_args_list:
-        assert call.args == ("http://fixture/tables/source/batch",)
+    for coordinator, call in zip(
+        cluster.data_api_urls, session.post.call_args_list, strict=True
+    ):
+        assert call.args == (f"{coordinator}/tables/source/batch",)
         assert call.kwargs["headers"] == {
             "Idempotency-Key": "17:portable-benchmark-seed-32"
         }
         assert call.kwargs["json"] == {"sync_level": "write", "inserts": documents}
 
 
-def test_identified_seed_rejects_identity_conflicts(cluster):
-    conflict = response(409, "Idempotency-Key was already used for a different batch")
-    session = SimpleNamespace(post=Mock(return_value=conflict))
-    with pytest.raises(RuntimeError, match="already used for a different batch"):
+@pytest.mark.parametrize(
+    ("failure", "message"),
+    [
+        (
+            response(409, "Idempotency-Key was already used for a different batch"),
+            "already used for a different batch",
+        ),
+        (
+            response(500, '{"error":"InternalFailure","message":"batch failed"}'),
+            "InternalFailure",
+        ),
+    ],
+)
+def test_identified_seed_surfaces_permanent_failures(cluster, failure, message):
+    session = SimpleNamespace(post=Mock(return_value=failure))
+    with pytest.raises(RuntimeError, match=message):
         seed_identified_batch(cluster, session, "source", 17, 32, {"a": {"value": 1}})
     assert session.post.call_count == 1

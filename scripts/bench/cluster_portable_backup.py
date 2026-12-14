@@ -193,7 +193,6 @@ def sample_server_rss(cluster):
 
 def seed_identified_batch(cluster, session, table, group, offset, documents):
     """Retry a single QuePaxa shard write under its original durable identity."""
-    url = f"{cluster.data_api_urls[0]}/tables/{table}/batch"
     headers = {"Idempotency-Key": f"{group}:portable-benchmark-seed-{offset}"}
     body = {"sync_level": "write", "inserts": documents}
     deadline = time.monotonic() + 120
@@ -201,6 +200,8 @@ def seed_identified_batch(cluster, session, table, group, offset, documents):
     last_error = "no reply"
     while (remaining := deadline - time.monotonic()) > 0:
         cluster.assert_processes_alive()
+        coordinator = cluster.data_api_urls[attempts % len(cluster.data_api_urls)]
+        url = f"{coordinator}/tables/{table}/batch"
         attempts += 1
         try:
             response = session.post(
@@ -238,7 +239,9 @@ def seed_identified_batch(cluster, session, table, group, offset, documents):
                 )
                 or (
                     response.status_code == 500
-                    and detail == {"error": "Timeout", "message": "batch failed"}
+                    and isinstance(detail, dict)
+                    and detail.get("error") in ("Timeout", "DeadlineExceeded")
+                    and detail.get("message") == "batch failed"
                 )
             )
             if not retryable:

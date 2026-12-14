@@ -693,7 +693,8 @@ that the portable reader can restore without a scratch directory. Pass
 Use `--first-archive afe` to start the first pair with encrypted restore.
 `--identified-seed` uses QuePaxa's durable write identity for each
 single-shard fixture batch. The runner retries ambiguous responses with
-the same identity and payload within the original batch deadline. It
+the same identity and payload within the original batch deadline,
+cycling through the data coordinators after each retryable response. It
 requires a committed receipt and reports the retry count for each shard.
 `--restore-wait-seconds` sets the restore observation deadline and defaults
 to 300 seconds. If the CLI exits after admission, the benchmark reads the
@@ -1126,6 +1127,15 @@ so this attempt yielded no export or restore measurements.
 The next attempt completed the first shard in 544.24 seconds and read
 back 19 uncertain batches. Its report retained an unresolved four-row
 batch at offset 796 of the second shard after a deadline response.
+With durable write identities, the first two shards seeded in 549.25
+and 868.96 seconds with 24 and 48 retries, respectively. The third
+shard stopped at offset 400 before snapshot capture when the server
+returned a JSON deadline response with HTTP 500. The benchmark now
+treats that specific response as ambiguous and retries the same identity.
+A 36-document drill discarded one committed response at the client and
+presented that deadline response to the retry loop. A second coordinator
+returned the committed result for the unchanged request. Both archive
+formats then restored and verified all 108 cold replica reads each.
 
 The series measures complete local recovery on one macOS host. Isolating
 cipher overhead requires controlling consensus, host load, and filesystem
