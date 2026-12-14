@@ -1300,6 +1300,23 @@ pub const PersistentIndex = struct {
         return self.scratch_dir orelse fallback;
     }
 
+    pub fn mergeScratch(self: *const PersistentIndex) ?segment_mod.MergeScratchOptions {
+        const runtime = self.io orelse return null;
+        const store = self.segment_files orelse return null;
+        // Encrypted owners must explicitly nominate a host directory. Keep
+        // privateScratchDirectory closed to consumers of ordinary scratch.
+        const directory = if (self.scratch_requires_encryption)
+            self.scratch_dir orelse return null
+        else
+            self.privateScratchDirectory(store.root_dir) orelse return null;
+        return .{
+            .io = runtime,
+            .directory = directory,
+            .resource_manager = self.writer.resource_manager,
+            .encrypted_runs = self.scratch_requires_encryption,
+        };
+    }
+
     pub fn supportsFileBackedSegmentArtifacts(self: *const PersistentIndex) bool {
         const store = self.segment_files orelse return false;
         return store.storage_owner != null or store.storage.vtable.open_leased_immutable_source != null or store.storage.vtable.map_immutable_artifact != null;
@@ -4469,7 +4486,7 @@ pub const PersistentIndex = struct {
         try segment_mod.writeMergedSegmentToSinkWithOptions(work_alloc, &sink, inputs, .{
             .index_sort = index_sort,
             .source_map = source_map,
-            .scratch = if (self.io) |runtime| if (self.privateScratchDirectory(store.root_dir)) |directory| .{ .io = runtime, .directory = directory, .resource_manager = self.writer.resource_manager } else null else null,
+            .scratch = self.mergeScratch(),
         });
         if (source_map) |map| try map.finishOutput(blk: {
             var live: u32 = 0;
@@ -11537,6 +11554,64 @@ test "protected directory text index publishes searchable ciphertext and checkpo
     try std.testing.expectEqual(@as(u32, 1), results.total_count);
 }
 
+test "protected directory text sorted compaction retains encrypted remaps across publication" {
+    if (comptime builtin.os.tag == .freestanding) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var path_buf: [256]u8 = undefined;
+    const path = persistTmpPath(&path_buf);
+    defer cleanupPersistDir(path);
+    var parent = lsm_backend.WalProtection.initForDirectory(io, &@as([32]u8, @splat(37)), @splat(8));
+    defer parent.deinit();
+    const opts = PersistentIndexOptions{
+        .path = path,
+        .io = io,
+        .directory_text = .{ .parent = &parent, .index_name = "private_sorted" },
+    };
+    // Cross the ordinary spill threshold without overriding the planner.
+    const count = if (@sizeOf(usize) == 8) 32768 else 49152;
+    const term = "confidentialposting";
+    {
+        var index = try PersistentIndex.open(a, opts);
+        defer index.close();
+        for (0..2) |parity| {
+            var segment = segment_mod.SegmentWriter.init(a);
+            defer segment.deinit();
+            var inverted = inverted_mod.InvertedIndexBuilder.init(a, .{});
+            defer inverted.deinit();
+            for (0..count) |doc| {
+                var key: [32]u8 = undefined;
+                try segment.addStoredDoc(try std.fmt.bufPrint(&key, "private-{d:0>5}", .{2 * doc + parity}), "{}");
+                try inverted.addDocument(@intCast(doc), &.{.{ .term = term, .freq = 1, .norm = 10 }});
+            }
+            const postings = try inverted.build();
+            defer a.free(postings);
+            try segment.addSection(try segment.addField("body"), .inverted_text, postings);
+            try segment.addIndexSortMetadata(&.{.{ .field = "_id", .desc = false }});
+            const bytes = try segment.build();
+            defer a.free(bytes);
+            try index.indexSegment(bytes);
+        }
+        const snapshot = index.acquireSnapshot();
+        defer snapshot.release();
+        var map = try segment_mod.MergeSourceMap.init(a, &.{ count, count });
+        defer map.deinit();
+        const prepared = try index.prepareMergedSegmentToFileWithSourceMap(a, a, snapshot, &.{ 0, 1 }, null, &map);
+        const ids = [_]u64{ snapshot.segments[0].id, snapshot.segments[1].id };
+        try std.testing.expect(try index.replaceSegmentsIfActiveManyPrepared(&ids, prepared));
+        try std.testing.expect(map.file != null and map.file.?.mapping.cipher != null);
+        for ([_]u32{ 0, 16383, 16384, count - 1 }) |doc| {
+            for (0..2) |parity| try std.testing.expectEqual(2 * doc + parity, (try map.lookupRead(parity, doc)).?.doc);
+        }
+        const ciphertext = (try protected_text.ciphertext(index.snapshot().segments[0].data.source())).contiguous;
+        try std.testing.expect(std.mem.indexOf(u8, ciphertext, term) == null);
+        try std.testing.expectEqual(2 * count, try persistentSearchHitCount(a, snapshot, term));
+    }
+    var reopened = try PersistentIndex.open(a, opts);
+    defer reopened.close();
+    try std.testing.expectEqual(2 * count, try persistentSearchHitCount(a, reopened.snapshot(), term));
+}
+
 test "protected directory text compaction retains its read source after the build arena closes" {
     const a = std.testing.allocator;
     const io = std.testing.io;
@@ -11559,6 +11634,10 @@ test "protected directory text compaction retains its read source after the buil
     {
         var index = try PersistentIndex.open(a, opts);
         defer index.close();
+        try std.testing.expect(index.privateScratchDirectory("untrusted") == null);
+        const scratch = index.mergeScratch().?;
+        try std.testing.expect(scratch.encrypted_runs);
+        try std.testing.expectEqualStrings(index.segment_files.?.root_dir, scratch.directory);
         const Builder = struct {
             bytes: []const u8,
             fn write(ptr: *anyopaque, sink: *segment_mod.SegmentSink) !void {

@@ -28946,7 +28946,7 @@ pub const IndexManager = struct {
         var deletion_tracking_bytes: u64 = 0;
         var merge_working_set_bytes: u64 = 8 * 1024 * 1024;
         const file_backed_merge = persistent.supportsFileBackedSegmentArtifacts();
-        const native_scratch = file_backed_merge and persistent.io != null and persistent.privateScratchDirectory(".") != null;
+        const native_scratch = file_backed_merge and persistent.mergeScratch() != null;
         for (planned) |seg_idx| {
             const seg = &snap.segments[seg_idx];
             source_bytes = std.math.add(u64, source_bytes, @as(u64, @intCast(seg.data.len()))) catch return error.ResourceBudgetExceeded;
