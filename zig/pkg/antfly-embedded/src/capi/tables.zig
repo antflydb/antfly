@@ -447,6 +447,7 @@ pub fn cancelPlaintextCopy(handle: *h.Handle, name: []const u8, secret: []const 
                 }
                 try dir.deleteFile(io, "table.aflite");
             }
+            try @import("../storage/lite/protected_documents.zig").Table.removePortableImport(io, dir);
             try removeMigrationLocks(io, dir);
             try fs.syncDirPortable(io, locations.stage_dir);
         }

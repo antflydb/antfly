@@ -902,18 +902,7 @@ pub const Table = opaque {
             if (stat.size > 16 * 1024 * 1024 * 1024) return error.StreamTooLong;
             try verifySource(io, file, stat, expected_sha256);
             try @import("restore_staging.zig").validateLiteRestoreCompanion(a, io, source_path, file, stat);
-            const stage = try StagedFile.init(a, io, std.fs.path.dirname(destination) orelse ".");
-            defer stage.deinit();
-            var source = try db.Connection.createWithOptions(a, stage.path, true, .{
-                .file_key_provider = config.file_keys,
-                .file_cipher = config.file_cipher,
-                .create_default_full_text_index = false,
-            });
-            defer source.close();
-            if (source.backend.native_docstore.?.file.page_cipher == null) return error.InvalidProtectedFieldPolicy;
-            try source.db.importPortableFileIntoUnpublishedEmpty(a, io, file, stat.size, db.embeddedRootIdentity());
-            try source.db.sync(true);
-            return migrateSource(a, io, &source, file, stat, destination, expected_sha256, config, schema, session);
+            return migrateSource(a, io, null, file, stat, destination, expected_sha256, config, schema, session);
         }
         var source = try db.Connection.open(a, source_path, .query_readonly);
         defer source.close();
@@ -925,7 +914,7 @@ pub const Table = opaque {
         return migrateSource(a, io, &source, file, stat, destination, expected_sha256, config, schema, session);
     }
 
-    fn migrateSource(a: A, io: std.Io, source: *db.Connection, file: std.Io.File, stat: std.Io.File.Stat, destination: []const u8, expected_sha256: [32]u8, config: Config, schema: ?[]const u8, session: ?*CopySession) !Candidate {
+    fn validateMigrationSource(a: A, source: *db.Connection, schema: ?[]const u8) !void {
         // A root with named tables cannot be flattened into one policy.
         {
             var txn = try source.db.core.store.beginReadTxn();
@@ -953,6 +942,23 @@ pub const Table = opaque {
             if (!std.mem.eql(u8, index.name, @import("../../common/full_text_index_defaults.zig").default_full_text_index_name))
                 return error.InvalidProtectedFieldPolicy;
         }
+    }
+
+    // Only the encrypted disposable import and its private lock sidecars.
+    // The candidate and unknown entries must survive this cleanup.
+    pub fn removePortableImport(io: std.Io, dir: std.Io.Dir) !void {
+        for ([_][]const u8{ "import.aflite", "import.aflite.lock", "import.aflite.aflite-lock" }) |name| {
+            const stat = dir.statFile(io, name, .{ .follow_symlinks = false }) catch |err| switch (err) {
+                error.FileNotFound => continue,
+                else => return err,
+            };
+            if (stat.kind != .file) return error.SourceFileChanged;
+            try dir.deleteFile(io, name);
+        }
+    }
+
+    fn migrateSource(a: A, io: std.Io, direct: ?*db.Connection, file: std.Io.File, stat: std.Io.File.Stat, destination: []const u8, expected_sha256: [32]u8, config: Config, schema: ?[]const u8, session: ?*CopySession) !Candidate {
+        if (direct) |source| try validateMigrationSource(a, source, schema);
         const parent = std.fs.path.dirname(destination) orelse ".";
         const token = if (session) |copy| copy.resume_stage else null;
         const stage = if (token) |id| try StagedFile.reopenStage(a, io, parent, id) else try StagedFile.init(a, io, parent);
@@ -967,6 +973,14 @@ pub const Table = opaque {
                 } else stage.release();
             } else stage.deinit();
         }
+        // The portable reader can be as large as the whole source. Create it
+        // only after the reservation owns this directory so a crash leaves
+        // no unrelated stage for the operator to discover or reclaim.
+        const import_path = if (direct == null) try std.fs.path.join(a, &.{ stage.dir, "import.aflite" }) else null;
+        defer if (import_path) |path| a.free(path);
+        var imported: ?db.Connection = null;
+        defer if (imported) |*reader| reader.close();
+        var source: *db.Connection = undefined;
         const receipt: MigrationReceipt = blk: {
             const writer = if (token != null)
                 try openWithSchema(a, io, stage.path, config, false, schema)
@@ -985,6 +999,24 @@ pub const Table = opaque {
                 };
                 copy.retained = true;
             };
+            source = direct orelse blk_source: {
+                if (token != null) {
+                    const dir = try std.Io.Dir.cwd().openDir(io, stage.dir, .{ .follow_symlinks = false });
+                    defer dir.close(io);
+                    try removePortableImport(io, dir);
+                }
+                imported = try db.Connection.createWithOptions(a, import_path.?, true, .{
+                    .file_key_provider = config.file_keys,
+                    .file_cipher = config.file_cipher,
+                    .create_default_full_text_index = false,
+                });
+                const reader = &imported.?;
+                if (reader.backend.native_docstore.?.file.page_cipher == null) return error.InvalidProtectedFieldPolicy;
+                try reader.db.importPortableFileIntoUnpublishedEmpty(a, io, file, stat.size, db.embeddedRootIdentity());
+                try reader.db.sync(true);
+                try validateMigrationSource(a, reader, schema);
+                break :blk_source reader;
+            };
             var resumed: u64 = 0;
             const rows = try migrateRows(source, writer.state(), false, if (session != null) expected_sha256 else null, &resumed);
             if (schema == null) try migrateDocumentFloor(source, writer.state(), false);
@@ -1002,6 +1034,14 @@ pub const Table = opaque {
             if (schema == null) try migrateDocumentFloor(source, reader.state(), true);
         }
         try verifySource(io, file, stat, expected_sha256);
+        if (imported) |*reader| {
+            reader.close();
+            imported = null;
+            const dir = try std.Io.Dir.cwd().openDir(io, stage.dir, .{ .follow_symlinks = false });
+            defer dir.close(io);
+            try removePortableImport(io, dir);
+            try fs.syncDirPortable(io, stage.dir);
+        }
         return .{ .stage = stage, .receipt = receipt };
     }
 

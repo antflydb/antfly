@@ -14,6 +14,7 @@
 # limitations under the License.
 
 import base64
+import gzip
 import hashlib
 import hmac
 import json
@@ -227,29 +228,7 @@ def test_pending_migration_inventory_survives_independent_publication(require_na
         assert db.pending_plaintext_migrations(operator_secret=secret) == []
 
 
-@pytest.mark.parametrize("cancel", [False, True], ids=["resume", "cancel"])
-def test_resume_interrupted_field_copy(require_native, tmp_path, cancel):
-    source = tmp_path / "input.aflite"
-    path = tmp_path / "main"
-    secret, options, schema = _migration_config(tmp_path)
-    total = 4096 if cancel else int(os.environ.get("ANTFLY_PLAINTEXT_COPY_ROWS", "4096"))
-    assert total >= 4096
-    width = len(str(total)) + 1
-
-    def key(i):
-        return f"visit-{i:0{width}}"
-
-    def row(i):
-        if cancel and i == total - 1:
-            # A deterministic conversion error after multiple durable pages.
-            return {"count": i}
-        return {"count": i, "notes": f"private-{i}-" + "x" * 1024}
-
-    with af.create(source, storage=af.Storage.LITE) as writer:
-        for start in range(0, total, 256):
-            writer.batch_json({"inserts": {key(i): row(i) for i in range(start, min(start + 256, total))}})
-    with source.open("rb") as stream:
-        digest = hashlib.file_digest(stream, "sha256").hexdigest()
+def _interrupt_copy(path, source, digest, options, schema, secret, *, watch="table.aflite", growth=2 * 1024 * 1024):
     child = subprocess.Popen(
         [
             sys.executable,
@@ -280,12 +259,12 @@ with af.open(path, storage=af.Storage.DIRECTORY) as db:
         deadline = time.monotonic() + 60
         initial = None
         while time.monotonic() < deadline and child.poll() is None:
-            candidate = next(tables.glob(".antfly-protected-*/table.aflite"), None)
+            candidate = next(tables.glob(f".antfly-protected-*/{watch}"), None)
             if candidate:
                 size = candidate.stat().st_size
                 if initial is None:
                     initial = size
-                if size >= initial + 2 * 1024 * 1024:
+                if size >= initial + growth:
                     break
             time.sleep(0.005)
         else:
@@ -293,6 +272,32 @@ with af.open(path, storage=af.Storage.DIRECTORY) as db:
     finally:
         child.kill()
         child.wait(timeout=10)
+
+
+@pytest.mark.parametrize("cancel", [False, True], ids=["resume", "cancel"])
+def test_resume_interrupted_field_copy(require_native, tmp_path, cancel):
+    source = tmp_path / "input.aflite"
+    path = tmp_path / "main"
+    secret, options, schema = _migration_config(tmp_path)
+    total = 4096 if cancel else int(os.environ.get("ANTFLY_PLAINTEXT_COPY_ROWS", "4096"))
+    assert total >= 4096
+    width = len(str(total)) + 1
+
+    def key(i):
+        return f"visit-{i:0{width}}"
+
+    def row(i):
+        if cancel and i == total - 1:
+            # A deterministic conversion error after multiple durable pages.
+            return {"count": i}
+        return {"count": i, "notes": f"private-{i}-" + "x" * 1024}
+
+    with af.create(source, storage=af.Storage.LITE) as writer:
+        for start in range(0, total, 256):
+            writer.batch_json({"inserts": {key(i): row(i) for i in range(start, min(start + 256, total))}})
+    with source.open("rb") as stream:
+        digest = hashlib.file_digest(stream, "sha256").hexdigest()
+    _interrupt_copy(path, source, digest, options, schema, secret)
 
     request = dict(source=str(source), source_sha256=digest, operator_secret=secret)
     with af.open(path, storage=af.Storage.DIRECTORY) as db:
@@ -432,10 +437,7 @@ def test_released_plaintext_field_migration(require_native, tmp_path):
             assert b"released-test-value" not in file.read_bytes()
 
 
-def test_plaintext_column_migration(require_native, tmp_path):
-    source = tmp_path / "columns.aflite"
-    path = tmp_path / "main"
-    secret, options, _ = _migration_config(tmp_path)
+def _column_schemas():
     plain = {
         "version": 1,
         "storage_mode": "relational",
@@ -452,11 +454,6 @@ def test_plaintext_column_migration(require_native, tmp_path):
             }
         },
     }
-    value = b"binary-private-legacy-\x00\xff"
-    with af.create(source, storage=af.Storage.LITE) as writer:
-        writer.set_schema(plain)
-        writer.batch_json({"inserts": {"first": {"visits": 5, "notes": base64.b64encode(value).decode()}}})
-    digest = hashlib.sha256(source.read_bytes()).hexdigest()
     roles = ["1" * 32, "2" * 32, "3" * 32]
     schema = {
         "storage_mode": "protected_relational",
@@ -469,6 +466,96 @@ def test_plaintext_column_migration(require_native, tmp_path):
             "index_read_roles": [{"index": "by_visits", "role": "4" * 32}],
         },
     }
+    return plain, roles, schema
+
+
+@pytest.mark.parametrize("phase", ["import", "copy", "cancel"])
+def test_released_portable_column_interruption(require_native, tmp_path, phase):
+    # v0.3.10 Darwin arm64 CLI 158465942293. Reproduce with lite init,
+    # lite schema set (_column_schemas()[0]), one lite batch containing
+    # the rows below (notes as Base64), then lite check and lite export.
+    archive = Path(__file__).with_name("data") / "columns-v0.3.10.afb.gz"
+    digest = "497c37941b18e543a2910f643e74f020c6c7fa69988d57dd3f8961b7cdd12105"
+    source = tmp_path / "released.afb"
+    source.write_bytes(gzip.decompress(archive.read_bytes()))
+    assert hashlib.sha256(source.read_bytes()).hexdigest() == digest
+    secret, options, _ = _migration_config(tmp_path)
+    _, roles, schema = _column_schemas()
+    path = tmp_path / "main"
+    request = dict(source=str(source), source_sha256=digest, operator_secret=secret)
+    if phase == "copy":
+        _interrupt_copy(path, source, digest, options, schema, secret)
+    else:
+        _interrupt_copy(path, source, digest, options, schema, secret, watch="import.aflite", growth=512 * 1024)
+    (stage,) = path.rglob(".antfly-protected-*")
+    assert (stage / "table.aflite").is_file()
+    assert (stage / "import.aflite").is_file()
+    marker = b"binary-private-legacy-"
+    for file in stage.iterdir():
+        if file.is_file():
+            data = file.read_bytes()
+            assert marker not in data and base64.b64encode(marker[:21]) not in data
+    with af.open(path, storage=af.Storage.DIRECTORY) as db:
+        db.configure_protected_tables(options, signing_secret=secret)
+        (job,) = db.pending_plaintext_migrations(operator_secret=secret)
+        assert job["state"] == "copying" and job["source_sha256"] == digest
+        assert "reports" not in db.list_tables()
+        if phase == "cancel":
+            if os.name == "posix":
+                # Refuse to clean a substituted scratch path. The same
+                # reservation must remain cancellable after repair.
+                scratch = stage / "import.aflite"
+                saved = scratch.rename(tmp_path / "saved.aflite")
+                scratch.symlink_to(source)
+                with pytest.raises(af.errors.AntflyError):
+                    db.cancel_plaintext_copy("reports", file_id=job["file_id"], operator_secret=secret)
+                assert scratch.is_symlink()
+                saved.replace(scratch)
+            db.cancel_plaintext_copy("reports", file_id=job["file_id"], operator_secret=secret)
+            assert db.pending_plaintext_migrations(operator_secret=secret) == []
+            assert not stage.exists()
+            assert hashlib.sha256(source.read_bytes()).hexdigest() == digest
+            return
+        # Scratch is never trusted for recovery. Rebuild it from the pinned
+        # original, including when the candidate already has a copy cursor.
+        (stage / "import.aflite").write_bytes(b"partial")
+        staged = db.migrate_plaintext_table("reports", schema, stage_only=True, **request)
+        assert staged["file_id"] == job["file_id"] and staged["rows"] == 1025
+        if phase == "copy":
+            assert 0 < staged["resumed_rows"] < 1025 and staged["resumed_rows"] % 256 == 0
+        else:
+            assert staged["resumed_rows"] == 0
+        assert not list(stage.glob("import.aflite*"))
+        assert hashlib.sha256(source.read_bytes()).hexdigest() == digest
+        source.unlink()
+    with af.open(path, storage=af.Storage.DIRECTORY) as db:
+        db.configure_protected_tables(options, signing_secret=secret)
+        assert db.migrate_plaintext_table("reports", schema, **request) == staged
+        assert not list(path.rglob(".antfly-protected-*"))
+    with af.open(path, storage=af.Storage.DIRECTORY) as db:
+        db.configure_protected_tables(options, signing_secret=secret)
+        table = db.protected_table("reports")
+        policy = table.policy()["policy"]
+        for i in range(1025):
+            if i % 256 == 0:
+                read = _proof(secret, policy, roles[:1], "read", relational=True)
+                decrypt = _proof(secret, policy, [roles[0], roles[2]], "read", relational=True)
+            key = f"row-{i:05d}"
+            value = marker + b"\x00\xff" + i.to_bytes(4, "little") + b"x" * 1024
+            assert table.get(read, key) == ({"visits": i}, None)
+            assert table.get(decrypt, key, decrypt=True) == ({"visits": i}, value)
+
+
+def test_plaintext_column_migration(require_native, tmp_path):
+    source = tmp_path / "columns.aflite"
+    path = tmp_path / "main"
+    secret, options, _ = _migration_config(tmp_path)
+    plain, roles, schema = _column_schemas()
+    value = b"binary-private-legacy-\x00\xff"
+    with af.create(source, storage=af.Storage.LITE) as writer:
+        writer.set_schema(plain)
+        writer.batch_json({"inserts": {"first": {"visits": 5, "notes": base64.b64encode(value).decode()}}})
+    digest = hashlib.sha256(source.read_bytes()).hexdigest()
     with af.open(path, storage=af.Storage.DIRECTORY) as db:
         db.configure_protected_tables(options, signing_secret=secret)
         with pytest.raises(af.errors.AntflyError):

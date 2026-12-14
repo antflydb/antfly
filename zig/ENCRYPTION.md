@@ -5097,6 +5097,22 @@ both ends of each 256-row page including the final singleton, and verified
 the original file digest. The harness generates one batch at a time and
 hashes the input as a stream. This run qualifies correctness only.
 
+For portable plaintext sources, the encrypted import file now shares the
+candidate's private staging directory. The importer creates it after
+recording the copy reservation. On resume it rebuilds the import from the
+digest-checked source and continues from the candidate's durable cursor.
+Keep the original available until verification completes. Cancellation
+removes the private import and lock files and refuses substituted symlinks.
+
+Stripped Debug library `1ac32b994d66` passed 51 encrypted APFS tests,
+including three interruptions with a v0.3.10 relational export. A second
+run repeated all three. The two recovery cases interrupted import and
+field copying separately, replaced damaged import scratch, and verified
+all 1,025 binary rows in redacted and decrypted views after reopening
+without the source. Cancellation preserved the source and removed the
+staging directory after a substituted symlink was removed.
+[Released migration cases](../py/packages/embedded/tests/test_protected_tables.py)
+
 #### Rotating a named table’s wrapping keys
 
 Stage the successor wrapping key in the mounted file or field keyring while retaining the predecessor. Call `antfly_db_protected_rewrap_key` on the writer root or use the corresponding Python method. The trusted host supplies its operator signing secret and the intended wrapping key ID. The operation selects that key independently of the keyring's active entry. A row grant cannot authorize this operation.
