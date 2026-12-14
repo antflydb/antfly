@@ -1848,6 +1848,15 @@ work discovery requests the signature even if the environment setting is
 removed. Qualify activation and replacement-root recovery on the deployed
 cluster before enabling the flag.
 
+On macOS arm64, a stripped Debug package (`575dbab51b3d`) passed the hosted
+test with three metadata voters and three data owners on encrypted APFS.
+The test held the enrolled signer checkpoints aside while requesting a
+foreign-key child. Publication waited until the original signers returned.
+After removing the rollout flag and cold-restarting all metadata voters,
+publication of a new child still required the enrolled signers. The test
+then confirmed that the new child's foreign key rejected an orphan row.
+[Hosted test](e2e/antfly/test_managed_enrollment.py)
+
 The native owner regression exercises empty-target restore with a real
 replacement owner under both the legacy and enrolled restore policies.
 With ML-DSA-87 enrolled, removing the countersignature from the owner's
