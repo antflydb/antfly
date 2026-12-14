@@ -6216,6 +6216,34 @@ and quantization. Because the assignments are unchanged for the
 same input matrix, this optimization cannot correct routing changes
 introduced by reconstructing the input matrix.
 
+### Holding a scoped reader through two acknowledged batches
+
+From `zig/`, run the embedded regression without starting a server.
+
+```sh
+zig build install-passage-replacement-bench
+zig-out/bin/passage-replacement-bench \
+  --suite-filter 'passage replacement distinguishes' --require-no-skips
+```
+
+The fixture holds a tenant-filtered reader after snapshot capture and
+before scoring. A foreign document is initially the best unfiltered
+match. Pause the vector worker, acknowledge two separate supplied-vector
+batches at `sync_level=write` and let the text worker reach each cut.
+Check that the incumbent still serves its projected page and that
+targeted reads cannot see the pending vectors. Resume the vector worker
+while the old reader remains paused. Require the applied sequence to
+cover the last acknowledgement and both new IDs to be visible. A broad
+tenant query must return the final vector first. Only then release the
+old reader, which must still see the original winner and projection.
+
+Negative controls demand the future winner before catch-up and the old
+winner after catch-up. Both must fail with `WrongReplacementWinner`.
+The two-tenant test passed ten repeated local Debug invocations per
+branch. The timeouts guard against deadlock. This test exercises DB
+snapshot and replay visibility, separate from the public HTTP readiness
+and stale catalog publication checks.
+
 ### Reusing byte-identical four-bit residuals
 
 Run `zig build lib-vector-kernel-test --release=fast -- 'four-bit duplicate'`
