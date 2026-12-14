@@ -30,6 +30,23 @@ def make_log(seed, reuse):
 
 
 class SplitQuality(unittest.TestCase):
+    def test_mutations_require_both_targeted_passes(self):
+        log = make_log(17, True)
+        changes = "".join(
+            f"split_mutations pass={phase} moved_tenant=128 deleted=64 inserted=64 targeted=512\n"
+            for phase in range(2)
+        )
+        self.assertEqual(receipts(changes + log, 17, True, mutations=True)[0], 1)
+        for bad in (
+            log,
+            changes.splitlines(keepends=True)[0] + log,
+            changes.replace("targeted=512", "targeted=510") + log,
+        ):
+            with self.assertRaises(ValueError):
+                receipts(bad, 17, True, mutations=True)
+        with self.assertRaises(ValueError):
+            receipts(changes + log, 17, True)
+
     def test_paired_orders_and_probe_groups(self):
         result = compare({k: (make_log(k, False), make_log(k, True)) for k in (17, 31)})
         self.assertEqual(result[17]["questions"]["at100"], [672, 680])

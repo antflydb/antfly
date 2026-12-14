@@ -6091,4 +6091,46 @@ changes were −1, 0, +3, −1, +1, +2, +1 and 0 out of 270 each.
 Averaged over orders, 15 of 64 page probes lost recall@100, 32
 improved and 17 tied. On order 17 the default lost 30 page hits
 out of 6,400. These are descriptive comparisons. Broader question
-coverage and update and deletion validation remain merge gates.
+coverage remains a merge gate. Mixed updates are evaluated below.
+
+### Mixed updates after four-bit splits
+
+Repeat the scoped quality procedure with
+`ANTFLY_BENCH_SPLIT_MUTATIONS=1` and use
+`passage_split_quality.compare(pairs, mutations=True)`.
+The verifier requires both targeted passes. The same 4,096 logical
+rows and oracle are used in all builds. After initial indexing, swap
+the complete contents of 64 pairs of keys across tenant boundaries
+and move 64 other rows to new keys in one full-index batch. This
+changes vector, projected page and tenant at each of 128 existing
+keys, and deletes 64 old keys while inserting 64 new ones. Every
+vector stays with its original tenant and page. The expected physical
+key changes independently of the exhaustive ranking.
+
+For each affected key, perform a targeted search under both tenants.
+Require the current owner's self-query to return zero cosine distance
+within 0.0001 and the correct projection. Require no hit for the other
+tenant or a deleted key. Keep deleted keys and foreign rows in the
+broad ID restrictions. Check the 72 forced-HBC queries, then close and
+reopen the DB and repeat both checks. This tests post-apply visibility
+and clean reopen. It does not exercise a crash or visibility during an
+unapplied update.
+
+The v0.3.x Linux arm64 ReleaseFast binary SHA-256 was
+`83ef4dba81312c7a7b6856fce7ccec5697222c30b12dd498fd4e072200dcb8d4`.
+The same three orders reused 34, 34 and 33 splits with defaults
+and zero with the exact switch. All six runs completed both targeted
+passes (6,144 checks total) and recovered all 432 ordered rankings.
+
+| Group across three orders | Recall@10 hits exact / default | Recall@100 hits exact / default |
+| --- | ---: | ---: |
+| Questions | 230 / 231 of 240 | 1,922 / 1,963 of 2,400 |
+| Held-out pages | 1,918 / 1,913 of 1,920 | 18,637 / 18,733 of 19,200 |
+| Tenant 0 | 1,072 / 1,064 of 1,080 | 10,191 / 10,270 of 10,800 |
+| Tenant 1 | 1,076 / 1,080 of 1,080 | 10,368 / 10,426 of 10,800 |
+
+Default minus exact by scope 0–7 was −2, 0, 0, −5, −1, +2, +1, +1
+out of 270 at 10 and +35, +16, +32, −22, +34, +10, +9, +23 out of
+2,700 at 100. Held-out page recall@100 fell by 38 hits on order 17
+and improved by 36 and 98 on orders 31 and 83. The two distinct
+question vectors still limit conclusions about question retrieval.

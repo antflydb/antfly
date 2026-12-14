@@ -120,13 +120,20 @@ def prepare(plan, payload):
     return dict(rows=rows, probes=probes)
 
 
-def receipts(text, order, reuse):
+def receipts(text, order, reuse, *, mutations=False):
     """Accept one complete fresh build plus its reopen, never a partial run."""
     if "1 passed; 0 skipped; 0 failed; 0 leaked." not in text or "FAIL (" in text:
         raise ValueError("failed benchmark")
     activations = text.count("split_reuse members=")
     if bool(activations) != reuse:
         raise ValueError("split activation mismatch")
+    edits = re.findall(r"split_mutations [^\n]*", text)
+    expected = [
+        f"split_mutations pass={phase} moved_tenant=128 deleted=64 inserted=64 targeted=512"
+        for phase in range(2)
+    ]
+    if edits != (expected if mutations else []):
+        raise ValueError("wrong or incomplete mutation treatment")
     pattern = (
         r"split_quality order=(\d+) pass=(\d+) ordinal=(\d+) scope=(\d+) "
         r"tenant=(\d+) held_out=(true|false) hits10=(\d+) hits100=(\d+)"
@@ -153,14 +160,14 @@ def receipts(text, order, reuse):
     return activations, rows[:72]
 
 
-def compare(pairs):
+def compare(pairs, *, mutations=False):
     if len(pairs) < 2:
         raise ValueError("need multiple insertion orders")
     result = {}
     baseline = None
     for seed, (exact, default) in pairs.items():
-        a = receipts(exact, seed, False)[1]
-        reused, b = receipts(default, seed, True)
+        a = receipts(exact, seed, False, mutations=mutations)[1]
+        reused, b = receipts(default, seed, True, mutations=mutations)
         scopes = [x[:3] for x in a]
         if baseline is None:
             baseline = scopes
