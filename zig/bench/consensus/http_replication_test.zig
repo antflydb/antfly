@@ -2722,6 +2722,9 @@ test "QuePaxa HTTP native snapshots resume installation against independently re
     inherited.donor = expected.node;
     inherited.receiver = members[1];
     inherited.key = expected.inheritedHistoryKey(key, inherited.receiver);
+    const inherited_cut = try inherited.handoffInfo(a);
+    try std.testing.expectEqual(terminal, inherited_cut.anchor.index);
+    try std.testing.expectEqual(compaction.snapshot.index, inherited_cut.compacted_through);
     const metadata = try inherited.compactedHistoryEntry(a, 1);
     defer metadata.deinit(a);
     try std.testing.expectEqual(fingerprint, metadata.payload.compacted.fingerprint);

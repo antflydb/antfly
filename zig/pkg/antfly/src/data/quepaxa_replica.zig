@@ -943,7 +943,10 @@ pub fn Replica(comptime voters: usize) type {
                 .snapshot_builder = options.projection.snapshotBuilderWithHistory(.retain),
                 .delegate = options.apply.stateMachine(),
             };
-            if (generation == null) if (successor) |input| if (input.retained_root) |path| {
+            // A cold retained voter may have stopped before the donor's
+            // checkpoint. Use the authenticated image when the inherited
+            // log is compacted, so replay never needs pruned commands.
+            if (generation == null and compacted == null) if (successor) |input| if (input.retained_root) |path| {
                 if (!admitted and !try Checkpoint.exists(io, self.genesis.dir)) {
                     if (input.retained != null or std.mem.eql(u8, path, options.root) or
                         !std.mem.eql(u8, std.fs.path.dirname(path) orelse ".", std.fs.path.dirname(options.root) orelse "."))
@@ -977,7 +980,7 @@ pub fn Replica(comptime voters: usize) type {
                 var empty = try self.genesis.openApplication(&self.log, self.machine.stateMachine(), self.results.observer());
                 empty.deinit();
             }
-            const downloaded_snapshot = if (generation == null and successor != null) try self.restoreSuccessorApplication(successor.?, peer_config) else false;
+            const downloaded_snapshot = if (generation == null and successor != null) try self.restoreSuccessorApplication(successor.?, peer_config, compacted != null) else false;
             self.checkpoint = if (generation != null and generation.?.checkpoint != .root) checkpoint: {
                 const dir = generation_dir.?;
                 const machine = self.machine.stateMachine();
@@ -1015,9 +1018,7 @@ pub fn Replica(comptime voters: usize) type {
                 try self.validateProjection(options.projection);
             }
             if (compacted != null or generation != null) try self.checkpoint.confirmCompactedVoting(&self.log);
-            if (compacted != null and successor != null and
-                (successor.?.retained != null or successor.?.retained_root != null) and try self.hasStagedSnapshot())
-            {
+            if (compacted != null and successor != null and successor.?.retained != null and try self.hasStagedSnapshot()) {
                 // The retained projection already has its own verified cursor.
                 // Keep the package so this voter can donate its compacted history.
                 const dir = self.genesis.dir;
@@ -1210,9 +1211,9 @@ pub fn Replica(comptime voters: usize) type {
             return true;
         }
 
-        fn restoreSuccessorApplication(self: *Self, input: Successor, peer: Peer.Config) !bool {
+        fn restoreSuccessorApplication(self: *Self, input: Successor, peer: Peer.Config, compacted: bool) !bool {
             if (comptime !linked_storage) return false;
-            if (input.retained != null or input.retained_root != null) return false;
+            if (input.retained != null or (input.retained_root != null and !compacted)) return false;
 
             const a = self.alloc;
             const io = self.genesis.io;

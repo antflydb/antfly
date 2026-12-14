@@ -4321,6 +4321,7 @@ def assert_initial_placement(
         )
         automatic_replacement = live_drain or outage_replacement
         bootstrap_compacted = voter_replacement == "bootstrap-compacted"
+        cold_retained_join = voter_replacement == "compacted"
         disjoint = voter_replacement == "disjoint-compacted"
         compacted = bootstrap_compacted or voter_replacement in (
             "compacted",
@@ -4811,8 +4812,9 @@ def assert_initial_placement(
                     request_live_drain,
                 )
         else:
-            processes[retired].kill()
-            processes[retired].wait(timeout=15)
+            offline = witness if cold_retained_join else retired
+            processes[offline].kill()
+            processes[offline].wait(timeout=15)
             if automatic_replacement:
                 ready = await_activation(node)
         if automatic_replacement:
@@ -4825,8 +4827,14 @@ def assert_initial_placement(
         else:
             ready = control(donor, {"seal": {}})
             assert ready == control(donor, {"seal": {}})
-            assert ready == control(witness, {"seal": {}})
-            print("Sealed the predecessor with the retiring voter offline", flush=True)
+            seal_peer = retired if cold_retained_join else witness
+            assert ready == control(seal_peer, {"seal": {}})
+            print(
+                "Sealed the predecessor while the late retained voter was offline"
+                if cold_retained_join
+                else "Sealed the predecessor with the retiring voter offline",
+                flush=True,
+            )
         if voter_replacement == "coordinator":
 
             def await_owner(nodes, after=0):
@@ -4962,8 +4970,9 @@ def assert_initial_placement(
                     status,
                     body,
                 )
-            processes[witness].kill()
-            processes[witness].wait(timeout=15)
+            if not cold_retained_join:
+                processes[witness].kill()
+                processes[witness].wait(timeout=15)
             if bootstrap_compacted or disjoint:
                 unstaged = next(voter for voter in successor if voter not in quorum)
                 processes[unstaged].kill()
@@ -5735,6 +5744,13 @@ def assert_initial_placement(
         processes[donor].wait(timeout=15)
         start_data(witness)
         current_stores = await_epoch_catchup(witness, target, stores)
+        if cold_retained_join:
+            assert_compacted_checkpoint(witness)
+            assert_original_receipt(current_stores[witness]["api_url"])
+            print(
+                "The retained voter missed sealing and recovered from the compacted successor",
+                flush=True,
+            )
         if bootstrap_compacted:
             inherited_image = assert_compacted_checkpoint(witness)
             snapshot_receipt_bytes(inherited_image)
@@ -5765,6 +5781,15 @@ def assert_initial_placement(
             "The unstaged voter caught up and formed a quorum after the original donor stopped",
             flush=True,
         )
+        if cold_retained_join:
+            current_stores = cold_open_data_majority(
+                current_stores, (replacement, witness), read_path
+            )
+            fresh = current_stores[replacement]["api_url"]
+            for voter in (replacement, witness):
+                api = current_stores[voter]["api_url"]
+                assert_original_receipt(api)
+                assert_mixed_document(api, "late", 3, indexed=False, cold=True)
 
         if bootstrap_compacted:
             current_stores = cold_open_data_majority(

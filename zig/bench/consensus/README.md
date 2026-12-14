@@ -1172,7 +1172,10 @@ versions.
 
 Use `--compacted-voter-replacement` to stage a fresh voter from an
 authenticated application snapshot with compacted history. The fixture checks
-the snapshot checkpoint and WAL format before activation.
+the snapshot checkpoint and WAL format before activation. A retained voter
+that was offline through sealing then installs the checkpoint from the only
+online successor. The new quorum recovers the original receipt and a
+post-cutover write after both voters restart.
 
 Use `--bootstrap-from-compacted-voter` to start a fresh voter with only a
 compacted successor online. The fresh voter must recover the original

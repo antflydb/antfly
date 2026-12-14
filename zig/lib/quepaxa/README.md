@@ -135,6 +135,11 @@ the in-memory fingerprint index while the command body remains pruned.
 Readers accept the earlier zero-filled absence records. Exact request IDs
 and their original decisions remain available through the compacted history.
 
+An active successor advertises the compaction boundary of its inherited
+history. A retained voter that missed sealing can install the successor's
+authenticated checkpoint before replaying that history, including when
+its predecessor projection stopped before the checkpoint cut.
+
 Ordinary data batches without a caller-provided idempotency key can use a
 slot-bound command. The command digest includes the position and an invocation
 nonce, so independent identical batches remain distinct. Voters reject the same

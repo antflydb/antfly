@@ -1608,12 +1608,15 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
             const cut = self.config.parent orelse return error.ParentHistoryRequired;
             if (!self.activated) return error.IncompleteHandoff;
             if (self.baseIndex() != 0) return error.SnapshotRequired;
+            const compacted_through = if (self.compacted_snapshot) |snapshot| snapshot.index else 0;
+            if (compacted_through > cut.index) return error.SnapshotRequired;
             return .{
                 .group = self.config.group,
                 .epoch = self.config.epoch - 1,
                 .application = self.config.application,
                 .incarnation = self.config.incarnation,
                 .anchor = cut,
+                .compacted_through = compacted_through,
             };
         }
 
