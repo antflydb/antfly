@@ -1474,6 +1474,13 @@ def managed_enrollment_cluster(request, tmp_path, monkeypatch):
         "signed_manifest", False
     )
     with ExitStack() as resources:
+        if (
+            request.node.name == "test_live_replica_rotation_waits_for_quorum"
+            and os.environ.get("ANTFLY_QUALIFY_ENCRYPTED_VOLUMES") == "1"
+        ):
+            from encrypted_volumes import encrypted_image
+
+            tmp_path = resources.enter_context(encrypted_image("managed-rotation"))
         cluster_type = (
             _strict_tls_enrollment_cluster(tmp_path, resources)
             if strict_pq
@@ -4599,19 +4606,37 @@ def test_live_replica_rotation_waits_for_quorum(managed_enrollment_cluster):
         ).raise_for_status()
     private_row = {"visits": 3, "notes": "protected-" + secrets.token_hex(24)}
 
-    def insert():
+    def insert(rows=None):
+        if rows is None:
+            rows = {"visit": private_row}
         response = requests.post(
             table_url + "/batch",
-            json={"inserts": {"visit": private_row}},
+            json={"inserts": rows},
             auth=(user, password),
             timeout=12,
         )
         if response.status_code == 503:
             return None
         assert response.status_code == 201, response.text
+        assert response.json()["inserted"] == len(rows)
         return response
 
     assert wait_until(insert, timeout_s=30), cluster.debug_logs()
+    count = int(os.environ.get("ANTFLY_MANAGED_ROTATION_ROWS", "257"))
+    batch_size = 128
+    assert count > batch_size * 2
+    marker = "history-" + secrets.token_hex(24)
+
+    def history(i):
+        return {"visits": i, "notes": f"{marker}-{i}-{i * 7}"}
+
+    for start in range(0, count, batch_size):
+        rows = {
+            f"row-{i}": history(i) for i in range(start, min(start + batch_size, count))
+        }
+        assert wait_until(lambda rows=rows: insert(rows), timeout_s=30), (
+            cluster.debug_logs()
+        )
 
     def read():
         response = requests.get(
@@ -4675,6 +4700,20 @@ def test_live_replica_rotation_waits_for_quorum(managed_enrollment_cluster):
     assert (selection.read_bytes() if selection.exists() else None) == before
     assert read() == private_row
 
+    # Kill the authorized target before both readiness replies can
+    # arrive. Replay the same sequence against its reopened directories.
+    target_process = cluster.data_procs[target - 4]
+    target_process.kill()
+    target_process.wait(timeout=10)
+    cluster.rotation_gate_denied.clear()
+    cluster.restart_crashed_node(metadata=False, index=target - 4)
+    assert wait_until(phase, timeout_s=45) == "rotation_authorized", (
+        last,
+        cluster.debug_logs(),
+    )
+    assert cluster.rotation_gate_denied.wait(30), cluster.debug_logs()
+    assert (selection.read_bytes() if selection.exists() else None) == before
+    assert wait_until(read, timeout_s=30) == private_row
     cluster.rotation_gate_blocked_voter = None
     assert wait_until(
         phase, ready_when=lambda value: value == "rotation_selected", timeout_s=90
@@ -4683,7 +4722,7 @@ def test_live_replica_rotation_waits_for_quorum(managed_enrollment_cluster):
     assert selection.read_bytes() != before
     (primary,) = (replica / "cohort-rotation").glob("rotation-1-*/primary.aflite")
     assert primary.stat().st_size > 0
-    assert_no_cleartext(replica, (private_row["notes"].encode(),))
+    assert_no_cleartext(replica, (private_row["notes"].encode(), marker.encode()))
 
     target_process = cluster.data_procs[target - 4]
     target_process.kill()
@@ -4712,6 +4751,33 @@ def test_live_replica_rotation_waits_for_quorum(managed_enrollment_cluster):
     private_row["visits"] = 4
     assert wait_until(insert, timeout_s=30), cluster.debug_logs()
     assert wait_until(read, timeout_s=30) == private_row, cluster.debug_logs()
+
+    # The old follower missed the committed suffix. With the former
+    # leader offline, only the rotated voter can win the new election.
+    leader_process = cluster.data_procs[leader - 4]
+    leader_process.kill()
+    leader_process.wait(timeout=10)
+    cluster.restart_crashed_node(metadata=False, index=other - 4)
+    assert cluster.checkpoint_data_leader(group, offline=leader) == target
+    assert wait_until(read, timeout_s=30) == private_row
+
+    def check_history(lane):
+        with requests.Session() as client:
+            client.auth = (user, password)
+            for i in range(lane, count, 4):
+                url = table_url + f"/documents/row-{i}"
+                if i % batch_size == 0 or i == count - 1:
+                    public = client.get(url, timeout=10)
+                    assert public.status_code == 200, (i, public.status_code)
+                    assert public.json() == {"visits": i}
+                recovered = client.get(url, params={"decrypt": "true"}, timeout=10)
+                assert recovered.status_code == 200, (i, recovered.status_code)
+                assert recovered.json() == history(i), i
+
+    with ThreadPoolExecutor(max_workers=4) as readers:
+        for _ in readers.map(check_history, range(4)):
+            pass
+    assert cluster.checkpoint_data_leader(group, offline=leader) == target
 
 
 @pytest.mark.parametrize(
