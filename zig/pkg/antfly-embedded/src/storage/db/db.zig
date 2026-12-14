@@ -122651,6 +122651,8 @@ test "passage replacement times final acknowledgement through autonomous dense c
     defer active.close();
     const frozen_shard = platform.env.getenv("ANTFLY_BENCH_REPLACEMENT_FROZEN_SHARD");
     const prepare_images = platform.env.getenvBool("ANTFLY_BENCH_REPLACEMENT_WRITER_IMAGES");
+    const ignore_redirects = platform.env.getenvBool("ANTFLY_BENCH_IGNORE_IMAGE_REDIRECTS");
+    if (ignore_redirects and !prepare_images) return error.RequiresFrozenSharingFixture;
     if (prepare_images and (frozen_shard == null or builtin.os.tag != .linux or
         !platform.env.getenvBool("ANTFLY_EXPERIMENT_VECTOR_METADATA") or
         !platform.env.getenvBool("ANTFLY_EXPERIMENT_SOURCE_SHARING"))) return error.RequiresFrozenSharingFixture;
@@ -122683,6 +122685,20 @@ test "passage replacement times final acknowledgement through autonomous dense c
         replacement.close();
         if (timing) std.debug.print("passage_replacement_close elapsed_ns={d}\n", .{monotonicTimeNs() - closing});
     };
+    if (prepare_images) {
+        const source = replacement.local_execution.source_vectors.load(.acquire) orelse return error.MissingVectorPayloadStore;
+        var lease = try source.snapshot(a);
+        defer lease.deinit();
+        var compact: usize = 0;
+        var directories: usize = 0;
+        for (lease.readers, lease.blocks) |entry, block| {
+            if (entry.compact.len != 0) compact += 1;
+            if (block.shared.representatives.len != 0) directories += 1;
+        }
+        std.debug.print("passage_image_admission blocks={} compact={} redirect_directories={} control={}\n", .{ lease.blocks.len, compact, directories, ignore_redirects });
+        if (compact == 0 or compact != lease.blocks.len or (directories == 0) != ignore_redirects)
+            return error.UnexpectedImageAdmission;
+    }
     const marker_vector = Fixture.vectorFor(0, true);
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
@@ -123049,6 +123065,7 @@ test "passage replacement times final acknowledgement through autonomous dense c
             // recovery and a fresh search are measured separately below.
             var original_hbc: Fixture.ProjectionReceipt = .{ .alloc = projection_arena.allocator(), .tenant = query.tenant };
             try Fixture.verifyHbc(&replacement, query, &original_hbc);
+            if (prepare_images) std.debug.print("passage_image_results ordered_hbc={s} timed={s}\n", .{ original_hbc.digest(), projection.digest() });
             const closing = monotonicTimeNs();
             replacement.close();
             replacement_open = false;
@@ -123069,6 +123086,7 @@ test "passage replacement times final acknowledgement through autonomous dense c
                     "ANTFLY_EXPERIMENT_VECTOR_METADATA",        "ANTFLY_EXPERIMENT_SOURCE_SHARING",
                     "ANTFLY_EXPERIMENT_SPLIT_REFERENCE_ADVICE", "ANTFLY_BENCH_TEXT_CRC_HINTS",
                     "ANTFLY_EXPERIMENT_MAPPED_TEXT_CRC",        "ANTFLY_EXPERIMENT_MAPPED_TEXT_PAGES",
+                    "ANTFLY_BENCH_IGNORE_IMAGE_REDIRECTS",
                 }) |name| {
                     if (platform.env.getenv(name)) |value| try env.put(name, value);
                 }

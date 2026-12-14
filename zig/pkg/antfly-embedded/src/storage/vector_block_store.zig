@@ -6498,7 +6498,10 @@ fn attachGeneration(store: *Store, segments: []const vector_manifest.Segment, bl
     const extended = std.mem.startsWith(u8, body, sharing_magic);
     if (!extended and !std.mem.startsWith(u8, body, image_magic)) return 0;
     const header: usize = if (extended) frame_size + 4 else frame_size;
-    const use_representatives = extended and sharingEnabled();
+    // The paired replay admits the same metadata in both arms. Only the
+    // control ignores on-disk redirects. Live writers remain identical.
+    const ignore_redirects = builtin.is_test and @import("dense_perf_experiments.zig").enabled("ANTFLY_BENCH_IGNORE_IMAGE_REDIRECTS");
+    const use_representatives = extended and sharingEnabled() and !ignore_redirects;
     var rest: []const u8 = body[image_magic.len..];
     // Validate all framing before attaching any leases. Partial generation
     // compaction may leave gaps in the active shard sequence.
