@@ -3017,8 +3017,16 @@ seeded and streamed chunk ID in search and compares the chunk text
 and vectors with the primary once the local projection catches up.
 Both restricted readers received only the public body and could neither
 search nor count vector hits. This test covers local publication with
-primary LSM storage. Ordered publication and separate vector stores
-need their own recovery tests.
+primary LSM storage. Ordered publication needs its own recovery test.
+The separate vector store currently requires a fresh local single-shard
+table without replication and cannot participate in this standby flow.
+
+On stripped Debug CLI `578d9e6c6b56`, both promotion tests also passed
+with an ordinary reader granted access to both source and output tables.
+That reader could retrieve ranked highlights, traverse graph edges,
+read vectors and obtain exact counts. Both restricted readers received
+HTTP 403 for a similarity predicate nested inside a Boolean filter,
+even when the request omitted the top-level index list.
 
 Stripped package `6c024f89c4bc` passed ranked alias cutover and vector
 source-authorization cases on both directory storage and encrypted APFS.

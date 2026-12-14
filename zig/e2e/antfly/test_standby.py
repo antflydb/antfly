@@ -2331,6 +2331,7 @@ def _setup_context_standby(cluster, monkeypatch, echo_generator):
     )
     _create_user(api, "filtered", [("inputs", "read"), ("outputs", "read")])
     _create_user(api, "owner_only", [("outputs", "read")])
+    _create_user(api, "both_tables", [("inputs", "read"), ("outputs", "read")])
     api.put(
         "/auth/v1/users/filtered/row-filters/inputs", {"term": {"org": "permitted"}}
     )
@@ -2416,6 +2417,15 @@ def test_standby_promotion_preserves_context_vectors(
         "indexes": ["semantic"],
         "limit": 20,
     }
+    # A nested similarity filter selects the physical index without naming
+    # it at the top level. Its authorization must survive replay as well.
+    predicate = {
+        "index": "semantic",
+        "vector": search["embeddings"]["semantic"],
+        "max_distance": 2.0,
+    }
+    similar = {"query": {"bool": {"filter": [{"similar": predicate}]}}, "limit": 20}
+    count = {**search, "count": True}
     path = "/tables/outputs/query"
 
     def projection(client, key):
@@ -2488,13 +2498,19 @@ def test_standby_promotion_preserves_context_vectors(
                 and all(projection(client, key) == expected[key] for key in keys)
             )
         )
+        _as(client, "both_tables", "both_tables")
+        assert ready(client, keys, expected_ids)
+        total = client.post(path, count)["responses"][0]["hits"]["total"]
+        assert total == {"relation": "exact", "value": len(expected_ids)}
+        membership = client.post(path, similar)["responses"][0]
+        assert membership["status"] == 200, membership
         for key in keys:
             assert projection(client, key) == expected[key]
         for user in ("filtered", "owner_only"):
             _as(client, user, user)
             for key in keys:
                 assert projection(client, key) == {"body": key}
-            for query in (search, {**search, "count": True}):
+            for query in (search, count, similar):
                 response = client.request_raw("POST", path, json=query)
                 assert response.status_code == 403, response.text
                 assert '"hits"' not in response.text
@@ -2642,6 +2658,12 @@ def test_standby_promotion_preserves_artifact_source_access(
             )
             expected_versions = 2 if key == "current" else 1
             assert len(report["versions"]) == expected_versions, report
+        # An ordinary reader with both table grants must retain access
+        # even when the original generator is offline after promotion.
+        _as(client, "both_tables", "both_tables")
+        assert derived_ready(client)
+        for key in documents:
+            assert projection(client, key) == accepted[key], key
         _as(client, "filtered", "filtered")
         denied_derived(client)
         for key in ("seeded", "current"):
