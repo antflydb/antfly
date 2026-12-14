@@ -5483,3 +5483,47 @@ Deferral moved substantial work into cold recovery. Keep it test-only.
 Embedded open includes all indexes and does not measure the HTTP server's
 early document-read path. This comparison isolates one shutdown policy
 on the instrumented fixture, not overall performance at release defaults.
+
+#### Mandatory text checksums at cold admission
+
+In the isolated Linux replacement fixture, use the process restart and
+device counters above. Keep close checkpoint completion enabled. Leave
+storage experiments unset. The child now inherits the text checksum,
+mapped page and DB open profiling switches. To disable all bounded
+mapped text checksum hints for a negative control, set
+`ANTFLY_BENCH_TEXT_CRC_HINTS=0`. Compare the `text_segments` interval
+separately from query time. The control switch also affects later
+section checks. The additional `source_blocks`, `source_inventory`,
+`source_reclaim` and `source_directory` intervals split writable
+source-vector open within DB open.
+
+One before/after pair on the retained 4-bit shard used 128 batches of
+128 supplied vectors, 4 vCPUs, 8 GiB and 300 device reads/s. Both runs
+explicitly requested checkpoint completion on close. The control binary
+had SHA-256 `6a379b66080bdf744d74fcceddbdb460af17d16bc9be6334dd271c08849fec93`.
+The v0.3.x candidate `293801176d` had SHA-256
+`7f810bbdc9d02b2b95e551ea18400c8894a37dc9bdb12fd3a6133a98f6d487a9`.
+Both used default text settings. The candidate applied bounded read-ahead
+to the mandatory metadata checksums before the first query.
+
+| Measurement | Control | Candidate |
+| --- | ---: | ---: |
+| Verified evicted pages | 1,534,319 | 1,534,330 |
+| Text segment admission | 82.813 s | 4.084 s |
+| Text admission device reads | 24,868 | 1,212 |
+| Text admission bytes | 101,859,328 | 101,912,576 |
+| Source vector open | 26.759 s | 26.957 s |
+| Dense WAL materialization | 12.004 s | 12.088 s |
+| Total child DB open | 134.385 s | 55.405 s |
+| First broad query after open | 7.896 s | 7.993 s |
+| Write p95 (nearest rank) | 283.0 ms | 341.1 ms |
+| Active reader successes (errors) | 12,969 (0) | 11,876 (0) |
+| Same-process catch-up | 127.395 s | 114.601 s |
+| Same-process broad rank one | 129.739 s | 115.948 s |
+
+Both recovered the acknowledged marker and all 100 ordered HBC hits
+with projected pages. Both failed the 90 s replacement deadline.
+The active reader used a separate small DB. These runs isolate restart
+cost on a populated replacement shard and do not qualify HTTP serving.
+The text stage accounts for 23,656 of the 23,735 fewer reads during
+DB open. A single pair cannot establish a write or convergence speedup.
