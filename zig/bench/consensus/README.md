@@ -1218,14 +1218,27 @@ every acknowledged increment. The updated binary logged 10–15 ms from
 detaching the staged predecessors to reopening their successor routes. These
 trials are a comparison between two QuePaxa builds.
 
-The shared scaling test also drains one node in a five-shard table with three
-voters per shard. In a local run with stripped binaries, the previous QuePaxa
-worker took 16.0 seconds from an observed drain request to safe termination.
-The updated worker took 5.5 and 6.9 seconds in two runs. All three QuePaxa runs
-moved five shards and used the same data binary. The worker now starts handoff
-in the same step as reservation and follows successful work with a shorter
-delay. The Raft runs moved three shards, which makes their elapsed times a
-separate reference. [Shared scaling test](../../e2e/antfly/test_scaling.py)
+The shared scaling test places all five shards on three data voters before
+admitting one spare. Both backends drain the same original node and must
+replace its voter in all five shards with the spare. Timing begins before
+the shutdown request. After finalization, the test kills the remaining
+data and metadata processes, restarts two voters in each tier, verifies
+every original row through a strong read, and commits and reads a new row
+in every shard. [Shared scaling test](../../e2e/antfly/test_scaling.py)
+
+Three alternating Raft and QuePaxa pairs on arm64 macOS used the same data
+and metadata executables built with `-Dstrip=true`. All six passed.
+
+| Phase | Raft median (range) | QuePaxa median (range) |
+| --- | ---: | ---: |
+| Drain request to safe termination | 5.23 s (4.22–6.26 s) | 6.46 s (3.87–18.89 s) |
+| Cold restart to verified strong reads | 3.04 s (2.92–3.26 s) | 2.88 s (2.31–3.35 s) |
+| Cold restart to verified new writes | 3.85 s (3.69–4.58 s) | 3.71 s (3.04–4.14 s) |
+
+Run the shared test with `ANTFLY_E2E_QUEPAXA=1` and point
+`ANTFLY_E2E_METADATA_BIN` and `ANTFLY_E2E_DATA_BIN` to the stripped executables.
+`ANTFLY_E2E_PHASE_TIMINGS=1` reports drain observation, route removal, safe
+termination, and cold recovery times.
 
 Use `--cross-shard-voter-replacement` to exercise the same drain on two
 shards. Each public transaction reads versions from both tables and writes a

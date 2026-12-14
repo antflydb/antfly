@@ -1082,6 +1082,16 @@ class MultiNodeScalingCluster:
             self.metadata_procs[index] = self._start_metadata_node(index, recover=True)
         self._wait_for_metadata_nodes(indices)
 
+    def recover_data_nodes(self, node_ids: set[int]) -> None:
+        nodes = [node for node in self.data_nodes if int(node["id"]) in node_ids]
+        assert len(nodes) == len(node_ids)
+        for node in nodes:
+            assert self.data_proc_by_node_id[int(node["id"])].poll() is not None
+            self._start_data_node(node)
+        self._wait_for_data_nodes_http(
+            nodes, public_api=True, max_timeout_s=60.0, label="Recovered data node"
+        )
+
     def _start(self) -> None:
         metadata = range(len(self.metadata_nodes))
         for index in metadata:
@@ -1930,7 +1940,7 @@ def _replicated_scaling_cluster(
 def drain_scaling_cluster(
     request: pytest.FixtureRequest,
 ) -> Iterator[MultiNodeScalingCluster]:
-    yield from _replicated_scaling_cluster(request, request.param, 5)
+    yield from _replicated_scaling_cluster(request, request.param, 3)
 
 
 @pytest.fixture(
@@ -2922,12 +2932,17 @@ def test_autoscaling_drains_stops_and_finalizes_data_node_without_losing_reads(
         f"{cluster.debug_logs()}"
     )
 
-    node_to_stop = max(
-        set().union(*before.values()),
-        key=lambda node: (sum(node in voters for voters in before.values()), node),
-    )
-    cluster.request_node_shutdown(node_to_stop)
+    # Place the table before admitting a spare. Both backends start with
+    # all five shards on the same three stores and replace a voter in
+    # every shard with the newly admitted store.
+    original_nodes = {int(node["id"]) for node in cluster.data_nodes}
+    assert all(voters == original_nodes for voters in before.values()), before
+    replacement = int(cluster.add_data_node()["id"])
+    assert serving_rosters(cluster.metadata_snapshot()) == before
+    node_to_stop = max(original_nodes)
     phase_started = time.monotonic()
+    cluster.request_node_shutdown(node_to_stop)
+    timings.record("drain_observed_by_all_metadata_voters", phase_started)
     drained = _wait_node_drained_for_groups(cluster, node_to_stop, group_ids)
     assert drained is not None, (
         "drained node still owned table placements before stop\n"
@@ -2936,6 +2951,7 @@ def test_autoscaling_drains_stops_and_finalizes_data_node_without_losing_reads(
         f"snapshot: {cluster.metadata_snapshot()}\n"
         f"{cluster.debug_logs()}"
     )
+    timings.record("retiring_voter_removed_from_routes", phase_started)
     complete, complete_status = _wait_node_shutdown_phase(
         cluster, node_to_stop, "complete"
     )
@@ -2950,7 +2966,7 @@ def test_autoscaling_drains_stops_and_finalizes_data_node_without_losing_reads(
     timings.record(
         "drain_requested_to_safe_to_terminate",
         phase_started,
-        affected_shards=sum(node_to_stop in voters for voters in before.values()),
+        affected_shards=len(group_ids),
     )
 
     cluster.stop_data_node(node_to_stop)
@@ -2967,7 +2983,7 @@ def test_autoscaling_drains_stops_and_finalizes_data_node_without_losing_reads(
         f"{cluster.debug_logs()}"
     )
 
-    remaining_nodes = {int(node["id"]) for node in cluster.data_nodes} - {node_to_stop}
+    remaining_nodes = (original_nodes - {node_to_stop}) | {replacement}
 
     def replicated_after_removal(indices: tuple[int, ...] | None = None) -> bool:
         snapshots = _all_metadata_snapshots(cluster, indices)
@@ -2986,8 +3002,7 @@ def test_autoscaling_drains_stops_and_finalizes_data_node_without_losing_reads(
                 return False
         rosters = [serving_rosters(snapshot) for snapshot in snapshots]
         return all(roster == rosters[0] for roster in rosters) and all(
-            len(nodes) == 3 and nodes <= remaining_nodes
-            for nodes in rosters[0].values()
+            nodes == remaining_nodes for nodes in rosters[0].values()
         )
 
     assert wait_until(replicated_after_removal, timeout_s=60.0, interval_s=0.5), (
@@ -2995,30 +3010,41 @@ def test_autoscaling_drains_stops_and_finalizes_data_node_without_losing_reads(
     )
     _assert_docs_readable(cluster, table_name, docs, consistency="read_index")
 
-    # Recover the finalized removal without a live catalog replica. Leave one
-    # metadata voter offline until reads and new writes succeed on this quorum.
-    survivors = (0, 1)
-    for process in cluster.metadata_procs:
+    # Recover the finalized removal and acknowledged data from cold quorums.
+    # Keep one catalog voter and one shard voter offline during the checks.
+    catalog_survivors = (0, 1)
+    data_survivors = {min(original_nodes), replacement}
+    processes = [
+        *cluster.metadata_procs,
+        *(cluster.data_proc_by_node_id[node] for node in remaining_nodes),
+    ]
+    for process in processes:
         process.kill()
-    for process in cluster.metadata_procs:
+    for process in processes:
         process.wait(timeout=10)
-    cluster.recover_metadata_nodes(survivors)
+    recovery_started = time.monotonic()
+    cluster.recover_metadata_nodes(catalog_survivors)
+    cluster.recover_data_nodes(data_survivors)
 
     # Reconciliation can still rebalance the remaining nodes after restart.
     assert wait_until(
-        lambda: replicated_after_removal(survivors),
+        lambda: replicated_after_removal(catalog_survivors),
         timeout_s=60.0,
         interval_s=0.5,
     ), cluster.debug_logs()
     _assert_docs_readable(cluster, table_name, docs, consistency="read_index")
+    timings.record("cold_quorums_to_strong_reads", recovery_started)
     fresh_docs = docs_in_every_range("after-drain")
     _insert_docs(cluster, table_name, fresh_docs, min_group_count=5)
     _assert_docs_readable(cluster, table_name, fresh_docs, consistency="read_index")
+    timings.record("cold_quorums_to_new_verified_writes", recovery_started)
 
+    cluster.recover_data_nodes(remaining_nodes - data_survivors)
     cluster.recover_metadata_nodes((2,))
     assert wait_until(replicated_after_removal, timeout_s=60.0, interval_s=0.5), (
         cluster.debug_logs()
     )
+    timings.finish(cluster)
 
 
 def test_autoscaling_finalizes_shard_split_from_size_threshold(
