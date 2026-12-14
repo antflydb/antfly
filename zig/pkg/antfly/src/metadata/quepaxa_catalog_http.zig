@@ -740,7 +740,7 @@ fn AdapterFor(comptime Group: type) type {
             try command.validateShape();
             if (command.plan) |plan| {
                 if (plan.retirement_scope != .hosted_store or plan.child.sql_persistence != null or
-                    plan.partition_parent or plan.partition_birth != null or plan.creation_copy != null)
+                    plan.partition_parent or plan.partition_birth != null)
                     return error.UnsupportedOperation;
             }
             const bytes = try std.json.Stringify.valueAlloc(a, command, .{});
