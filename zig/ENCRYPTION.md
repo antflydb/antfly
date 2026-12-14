@@ -6321,24 +6321,44 @@ read-index lookup of the original row on the restarted voter. After
 the roll it kills all six processes together, restarts the cluster from
 the same roots and repeats the row and relational index checks.
 
-Data-first passed for both storage modes. Node-order passed for documents.
-The relational node-order roll returned HTTP 500 `Unavailable` on a
-mixed-version batch both before and after adding the read-index check.
-Read success alone does not establish write readiness. Keep this order
-unqualified for relational traffic.
+The rolling test exercises metadata-first, data-first, data node order
+and data leader first. Set `ANTFLY_QUALIFY_MIXED_FORWARDING=1` to send
+each data-step batch through the restarted voter instead of the reported
+leader. A read-index check establishes read availability only. Stop the
+roll on a failed write. Reconcile an uncertain outcome before proceeding.
+
+During an upgrade, a lookup can lack the incoming foreign key stamp.
+The trigger coordinator can skip row preparation only after a complete
+capture at the same catalog revision rules out the missing dependency
+and there is no trigger or graph work. Typed preimage checks remain
+mandatory when needed.
+
+For fresh, single-shard ordinary Raft inserts and deletes, a stable
+voter set containing a released protocol-31 peer can use the historical
+unlabelled row envelope. All peers must report either 31 or support
+the current row producer format. Missing routes, failed probes and
+joint membership do not authorize compatibility. This selection occurs
+before proposal and retains the catalog route fence. A storage root
+that requires producer identity rejects unlabelled writes. The selection
+does not cover transactions, CDC, typed JSON nulls, explicit seeds,
+row-policy proofs or identified retries. Raft owner descriptors omit
+absent SQL persistence and never carry process-local reset authority.
+
+On encrypted APFS, stripped Debug CLI `be0a736e0b69` passed all 16
+v0.3.10 (`158465942293`) one-shard rolls across the four orders, two
+write routes and both document and indexed relational storage. It
+also passed four v0.3.9 (`391aeac0b123`) rolls with restarted-voter writes
+in metadata-first and data-leader-first order. Earlier packages hit
+`InvalidResponse` during preparation, HTTP 400 on forwarding and
+`UnknownField` on released follower apply. The final runs checked each
+voter’s rows at every step and the relational index before and after
+cold restart. These fixtures do not qualify multi-shard transactions
+or live changes to the voting set during the binary roll.
 
 All four v0.3.10 transfers to encrypted QuePaxa passed. Six of eight
 transfers to encrypted Raft passed initially. Both portable relational
 restores timed out, one in each key configuration, and passed on separate
 reruns. Restore reliability under concurrent load remains unqualified.
-
-Mixed-version forwarding remains unqualified. Set
-`ANTFLY_QUALIFY_MIXED_FORWARDING=1` to send each data-step batch through
-the restarted voter. An upgraded follower returned `InvalidResponse`
-during an overwrite. In a separate insert-only run the v0.3.10 leader
-rejected a forwarded batch with HTTP 400 and the caller reported an
-unknown outcome. Stop the roll and reconcile the transaction before
-attempting further writes.
 
 The v0.3.9 test also exercises the reverse group order and a metadata-first
 roll with data voters restarted in node-number order. After the roll it

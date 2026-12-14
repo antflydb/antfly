@@ -6778,7 +6778,9 @@ def test_cross_backend_table_recovery(
     reason="set ANTFLY_RELEASED_RAFT_BIN to a released plaintext Raft CLI",
 )
 @pytest.mark.parametrize("storage_mode", ["document", "relational"])
-@pytest.mark.parametrize("roll_order", ["metadata-first", "data-first", "node-order"])
+@pytest.mark.parametrize(
+    "roll_order", ["metadata-first", "data-first", "node-order", "leader-first"]
+)
 def test_released_plaintext_raft_rolling_upgrade(monkeypatch, storage_mode, roll_order):
     """Require the original plaintext roster to recover before migrating bytes."""
     from encrypted_volumes import encrypted_image
@@ -6824,7 +6826,12 @@ def test_released_plaintext_raft_rolling_upgrade(monkeypatch, storage_mode, roll
                     (group,) = original[1]
                     leader = cluster.wait_for_group_leader(group)["leader_store_id"]
                     incumbent = cluster.data_node_ids.index(int(leader))
-                if metadata or roll_order != "node-order":
+                if not metadata and roll_order == "leader-first":
+                    # Exercise a mixed cohort after election even if the old
+                    # leader happens to have the highest numbered node.
+                    order.remove(incumbent)
+                    order.insert(0, incumbent)
+                elif metadata or roll_order != "node-order":
                     order.remove(incumbent)
                     order.append(incumbent)
                 for index in order:

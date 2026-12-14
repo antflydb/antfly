@@ -24674,6 +24674,68 @@ pub const DataServer = struct {
         return next;
     }
 
+    // v0.3.9 and v0.3.10 advertise batch decoder 31. Only a fresh,
+    // stateless row write can use their envelope. An unlabelled write has
+    // strictly less authority at storage (producer closure rejects it).
+    // Never change an existing private envelope, transaction or CDC command.
+    const released_row_decoder: u16 = 31;
+
+    fn releasedRowCandidate(req: antfly.db.types.BatchRequest) bool {
+        if (req.source_producer != .ordinary or req.sync_level != .write or
+            (req.writes.len == 0 and req.deletes.len == 0)) return false;
+        var controls = req;
+        controls.source_producer = .unlabelled;
+        // Every public request carries a local response callback. It never
+        // appears on the wire and remains attached to the original request.
+        controls.seed_report = null;
+        controls.writes = &.{};
+        controls.deletes = &.{};
+        const defaults: antfly.db.types.BatchRequest = .{ .sync_level = .write };
+        if (!std.meta.eql(controls, defaults)) return false;
+        for (req.writes) |row| if (row.prepared_domain != null or row.json_null_fields.len != 0) return false;
+        return true;
+    }
+
+    fn releasedRowPeers(self: *DataServer, a: std.mem.Allocator, plan: DataRaftProtocolProbePlan, deadline: u64, signal: ?*const antfly.raft.transport.http_common.RequestCancellation) bool {
+        if (!plan.routes_complete) return false;
+        var released = false;
+        for (plan.peers) |peer| {
+            const version = self.probeDataRaftBatchProtocolVersion(a, peer.node_id, peer.raft_url, deadline, signal);
+            if (version == released_row_decoder) {
+                released = true;
+            } else if (version < @import("../common/data_raft_protocol.zig").batch_row_producer_protocol_version) return false;
+        }
+        return released;
+    }
+
+    fn needsReleasedRowWire(self: *DataServer, a: std.mem.Allocator, group: u64, limit: ?u64, signal: ?*const antfly.raft.transport.http_common.RequestCancellation) !bool {
+        const raft = self.data_raft orelse return false;
+        const active = try self.dataRaftProtocolActivationEntry(group);
+        defer active.release(self.alloc);
+        if (active.protocol_version.load(.acquire) > released_row_decoder or active.pending_version.load(.acquire) > released_row_decoder) return false;
+        const durable = self.durableDataRaftBatchProtocolVersion(group) catch return false;
+        if (durable > released_row_decoder) return false;
+        const host = raft.host.http_host.host;
+        var term: u64 = undefined;
+        var plan = capture: {
+            lockAtomic(&self.data_raft_mutex);
+            defer self.data_raft_mutex.unlock();
+            const status = host.raftStatus(group) orelse return false;
+            const conf = status.conf_state;
+            if (conf.voters.len < 2 or conf.voters_outgoing.len != 0 or conf.learners.len != 0 or conf.learners_next.len != 0 or conf.auto_leave) return false;
+            term = status.hard.current_term;
+            break :capture try self.dataRaftProtocolProbePlanLocked(a, raft, group, conf, host.cfg.local_node_id);
+        };
+        defer plan.deinit(a);
+        const deadline = @min(limit orelse std.math.maxInt(u64), self.dataRaftMonotonicNs() +| std.time.ns_per_s);
+        if (!self.releasedRowPeers(a, plan, deadline, signal)) return false;
+        lockAtomic(&self.data_raft_mutex);
+        defer self.data_raft_mutex.unlock();
+        const current = host.raftStatus(group) orelse return false;
+        return current.hard.current_term == term and dataRaftConfStateFingerprint(current.conf_state) == plan.conf_state_fingerprint and
+            active.protocol_version.load(.acquire) <= released_row_decoder and active.pending_version.load(.acquire) <= released_row_decoder;
+    }
+
     fn batchGroupRoutedWithCancellation(
         ptr: *anyopaque,
         alloc: std.mem.Allocator,
@@ -24697,8 +24759,19 @@ pub const DataServer = struct {
         };
         const clock = antfly.public_api.table_catalog.RoutingBudget.initIo(null, self.dataRaftIo());
         var signal = antfly.raft.transport.http_common.RequestCancellation.fromToken(fence.admission_cancellation);
-        try self.proposeRaftBatchGroup(alloc, fence.route.group_id, table_name, req, .{
-            .admission_deadline_ns = clock.deadlineFrom(.{ .deadline_ns = fence.admission_deadline_ns, .io = fence.admission_deadline_io }),
+        const deadline = clock.deadlineFrom(.{ .deadline_ns = fence.admission_deadline_ns, .io = fence.admission_deadline_io });
+        const cancel = if (fence.admission_cancellation.ptr != null) &signal else null;
+        try cancellation.check();
+        var wire = req;
+        if (releasedRowCandidate(req) and try self.needsReleasedRowWire(alloc, fence.route.group_id, deadline, cancel) and
+            !try hasExplicitSeedMembers(alloc, req))
+        {
+            wire.source_producer = .unlabelled;
+            std.log.debug("released Raft row envelope group={d}", .{fence.route.group_id});
+        }
+        try cancellation.check();
+        try self.proposeRaftBatchGroup(alloc, fence.route.group_id, table_name, wire, .{
+            .admission_deadline_ns = deadline,
             .discovery = .catalog,
             .cancellation = if (fence.admission_cancellation.ptr != null) &signal else null,
             .visibility_cancellation = cancellation,
@@ -66172,12 +66245,13 @@ fn consumerTests() type {
         test "graph batch34 real peer preflight rejects mixed decoders before activation and accepts a complete upgraded cohort" {
             const a = std.testing.allocator;
             const Executor = struct {
+                second_version: u16 = 34,
                 third_version: u16 = 33,
                 calls: usize = 0,
                 fn execute(ptr: *anyopaque, alloc: std.mem.Allocator, request: antfly.common.http.HttpRequest) !antfly.common.http.HttpResponse {
                     const self: *@This() = @ptrCast(@alignCast(ptr));
                     self.calls += 1;
-                    const version: u16 = if (std.mem.indexOf(u8, request.uri, "peer-3") != null) self.third_version else 34;
+                    const version: u16 = if (std.mem.indexOf(u8, request.uri, "peer-3") != null) self.third_version else self.second_version;
                     return .{ .status = 200, .body = try std.fmt.allocPrint(alloc, "{{\"data_raft_batch_protocol_version\":{d}}}", .{version}) };
                 }
             };
@@ -66213,6 +66287,29 @@ fn consumerTests() type {
             const ready = server.dataRaftBatchProtocolPreflight(a, plan, 34, server.dataRaftMonotonicNs() + std.time.ns_per_s, null);
             try std.testing.expectEqual(@as(u16, 34), ready.activatable_version);
             try std.testing.expectEqual(@as(u64, 77), ready.conf_state_fingerprint);
+            const deadline = server.dataRaftMonotonicNs() + std.time.ns_per_s;
+            executor.second_version = @import("../common/data_raft_protocol.zig").batch_row_producer_protocol_version;
+            executor.third_version = DataServer.released_row_decoder;
+            try std.testing.expect(server.releasedRowPeers(a, plan, deadline, null));
+            executor.third_version = executor.second_version;
+            try std.testing.expect(!server.releasedRowPeers(a, plan, deadline, null));
+            executor.third_version = DataServer.released_row_decoder;
+            executor.second_version = 0;
+            try std.testing.expect(!server.releasedRowPeers(a, plan, deadline, null));
+            var row: antfly.db.types.BatchRequest = .{ .source_producer = .ordinary, .writes = &.{.{ .key = "plain", .value = "{}" }} };
+            try std.testing.expect(DataServer.releasedRowCandidate(row));
+            row.seed_report = .{ .ptr = &executor, .report = struct {
+                fn receive(_: *anyopaque, _: []const u8) void {}
+            }.receive };
+            try std.testing.expect(DataServer.releasedRowCandidate(row));
+            row.source_producer = .legacy_cdc;
+            try std.testing.expect(!DataServer.releasedRowCandidate(row));
+            row.source_producer = .ordinary;
+            row.row_policy_principal_proof = "proof";
+            try std.testing.expect(!DataServer.releasedRowCandidate(row));
+            row.row_policy_principal_proof = "";
+            row.writes = &.{.{ .key = "typed", .value = "{\"j\":null}", .json_null_fields = &.{"j"} }};
+            try std.testing.expect(!DataServer.releasedRowCandidate(row));
             var request: antfly.db.types.BatchRequest = .{ .graph_writes = &.{.{ .index_name = "g", .source = "a", .target = "b", .edge_type = "R" }}, .transaction = .{ .prepare = .{ .txn_id = @splat(1), .topology_epoch = 1 } } };
             try std.testing.expectEqual(@import("../common/data_raft_protocol.zig").batch_graph_transaction_protocol_version, try DataServer.requiredRaftBatchProtocolVersion(std.testing.allocator, request));
             request.transaction = null;

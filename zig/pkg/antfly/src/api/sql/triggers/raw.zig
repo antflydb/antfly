@@ -35,7 +35,8 @@ pub fn captureFailure(comptime phase: CapturePhase, err: anyerror) anyerror {
     if (comptime @import("builtin").mode == .debug) {
         if (err == error.CatalogGenerationChanged)
             execution.diagnoseCatalogConflictTrace(err, @errorReturnTrace());
-        if (err == error.InvalidSqlBackendResponse or err == error.InvalidSqlTriggerManifest or err == error.Forbidden or
+        if (err == error.InvalidResponse or err == error.Unavailable or
+            err == error.InvalidSqlBackendResponse or err == error.InvalidSqlTriggerManifest or err == error.Forbidden or
             err == error.CatalogGenerationChanged or err == error.StorageReadTemporarilyUnavailable or
             err == error.GroupLeaderUnavailable or err == error.LeaderUnavailable or
             err == error.IndexNotFound or err == error.GenerationTransitionActive or err == error.StorageBusy or
@@ -83,6 +84,13 @@ pub fn resolvePhysicalBindings(source: anytype, arena: A, request: operation.Req
     // Validate alignment and physical names even when the two reads succeeded.
     try resolved.validateAuthority(arena, lookup);
     return resolved;
+}
+
+pub fn provesNoIncoming(cut: @import("../../../system_catalog/trigger_snapshot.zig").Snapshot, revision: u64) !bool {
+    if (cut.revision != revision) return error.CatalogGenerationChanged;
+    const proof: domain.QualifiedIncomingForeignKeys = .{ .coverage_revision = cut.coverage_revision, .stamp = cut.incoming_stamp };
+    try proof.validate();
+    return proof.stamp.active_count == 0 and cut.incoming_tables.len == 0 and cut.incoming_records.len == 0;
 }
 
 pub const Owner = struct {
@@ -135,6 +143,7 @@ pub const Owner = struct {
         for (input, names) |table, *name| name.* = table.table_name;
         const resolved = resolvePhysicalBindings(server.source, a, request, names) catch |err| return captureFailure(.resolve, err);
         var needed = false;
+        var missing_incoming = false;
         for (resolved.storage_tables, input) |maybe, table| {
             const binding = maybe orelse return error.TableNotFound;
             binding.requireRequestAccess(request.native_service, request.sql_relation_owner) catch |err| return captureFailure(.access, err);
@@ -152,14 +161,14 @@ pub const Owner = struct {
             if (binding.sql_incoming_foreign_keys) |incoming| {
                 try incoming.validate();
                 needed = needed or incoming.stamp.active_count != 0;
-            } else needed = true;
+            } else missing_incoming = true;
             const definition = binding.query_definition orelse return captureFailure(.needed_definition, error.InvalidSqlBackendResponse);
             if (definition.schema_json.len == 0) continue;
             var schema = try local.schema_mod.parseValidatedTableSchema(a, definition.schema_json);
             defer schema.deinit(a);
             if (schema.sql_triggers) |state| needed = needed or state.value.entries.len != 0;
         }
-        if (!needed) {
+        if (!needed and !missing_incoming) {
             self.deinit();
             return null;
         }
@@ -189,6 +198,28 @@ pub const Owner = struct {
             } else {
                 if (graph_names.len != 0) _ = self.broker.?.ensureGraphPreparation(record, graph_names) catch |err| return captureFailure(.graph_prepare, err);
                 _ = self.broker.?.captureTable(record) catch |err| return captureFailure(.capture_table, err);
+            }
+        }
+        // ResolveMany can race the completion of the incoming FK directory
+        // during an upgrade. Only the full capture at the pinned revision can
+        // discharge this uncertainty. Never infer absence from a missing stamp
+        // or fall back to an untyped response after attempting a row read.
+        if (!needed) {
+            for (resolved.storage_tables) |maybe| {
+                const binding = maybe.?;
+                if (!binding.sql_trigger_functions_active or binding.sql_incoming_foreign_keys != null) continue;
+                const cut = if (self.schema_absent.get(binding.table_id)) |capsule|
+                    capsule.captured
+                else
+                    (self.broker.?.entries.get(binding.table_id) orelse return error.CatalogGenerationChanged).snapshot;
+                if (!try provesNoIncoming(cut, resolved.revision)) {
+                    needed = true;
+                    break;
+                }
+            }
+            if (!needed) {
+                self.deinit();
+                return null;
             }
         }
         self.tables = self.prepareRows(input) catch |err| return captureFailure(.prepare_rows, err);

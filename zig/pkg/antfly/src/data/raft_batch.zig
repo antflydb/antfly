@@ -158,6 +158,25 @@ fn encodeEnvelope(
     };
 }
 
+// Released apply owners strictly decode this object. Keep the historical
+// field order and omit absent SQL-only fields, even when the current
+// in-process descriptor grows. Reset authority must never enter the log.
+const ReplicatedOwner = struct {
+    value: descriptor_contract.Descriptor,
+
+    pub fn jsonStringify(self: @This(), stream: anytype) !void {
+        try stream.beginObject();
+        inline for (@typeInfo(descriptor_contract.Descriptor).@"struct".field_names) |name| {
+            if (comptime std.mem.eql(u8, name, "native_reset_source")) continue;
+            if (!std.mem.eql(u8, name, "sql_persistence") or self.value.sql_persistence != null) {
+                try stream.objectField(name);
+                try stream.write(@field(self.value, name));
+            }
+        }
+        try stream.endObject();
+    }
+};
+
 fn encodeWithStorageOwnerDescriptorOwned(
     alloc: std.mem.Allocator,
     table_name: []const u8,
@@ -186,7 +205,8 @@ fn encodeWithStorageOwnerDescriptorOwned(
     const writer = &out.writer;
     try writer.print("{{\"table\":{f}", .{std.json.fmt(table_name, .{})});
     if (descriptor) |value| {
-        try writer.print(",\"storage_owner\":{f}", .{std.json.fmt(value, .{})});
+        if (value.native_reset_source != null) return error.InvalidReplicatedBatch;
+        try writer.print(",\"storage_owner\":{f}", .{std.json.fmt(ReplicatedOwner{ .value = value }, .{})});
     }
     try writer.writeAll(",\"batch\":");
     // A JSON string preserves decimal tokens through the outer envelope's
@@ -869,6 +889,12 @@ fn consumerTests() type {
                 descriptor,
             );
             defer std.testing.allocator.free(encoded);
+
+            try std.testing.expect(std.mem.indexOf(u8, encoded, "native_reset_source") == null);
+            try std.testing.expect(std.mem.indexOf(u8, encoded, "sql_persistence") == null);
+            var private = descriptor;
+            private.native_reset_source = .{ .before = undefined, .source_group_id = 1, .lost_boot_generation = 2, .lost_native_instance = @splat(1), .catalog_revision = 3 };
+            try std.testing.expectError(error.InvalidReplicatedBatch, encodeWithStorageOwnerDescriptor(std.testing.allocator, "docs", .{}, private));
 
             var decoded = try decode(std.testing.allocator, encoded);
             defer decoded.deinit(std.testing.allocator);

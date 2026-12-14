@@ -27,7 +27,28 @@ test "trigger native v3 wire owns receipt program and proof and forbids public o
 }
 
 test "trigger native integrity-only FK participants retain no row receipts and uncaptured effects fail closed" {
-    try @import("../triggers/raw.zig").checkIntegrityReceiptSelection(std.testing.allocator);
+    const raw = @import("../triggers/raw.zig");
+    try raw.checkIntegrityReceiptSelection(std.testing.allocator);
+    var cut: @import("../../../system_catalog/trigger_snapshot.zig").Snapshot = .{
+        .revision = 7,
+        .epoch = undefined,
+        .source = undefined,
+        .record = undefined,
+        .incoming_records = &.{},
+        .incoming_tables = &.{},
+        .incoming_stamp = .{ .revision = 0, .count = 0, .active_count = 0 },
+        .coverage_revision = 1,
+    };
+    try std.testing.expect(try raw.provesNoIncoming(cut, 7));
+    try std.testing.expectError(error.CatalogGenerationChanged, raw.provesNoIncoming(cut, 8));
+    cut.coverage_revision = 0;
+    try std.testing.expectError(error.InvalidCatalogRecord, raw.provesNoIncoming(cut, 7));
+    cut.coverage_revision = 2;
+    cut.incoming_tables = &.{5};
+    try std.testing.expect(!try raw.provesNoIncoming(cut, 7));
+    cut.incoming_tables = &.{};
+    cut.incoming_stamp = .{ .revision = 1, .count = 1, .active_count = 1 };
+    try std.testing.expect(!try raw.provesNoIncoming(cut, 7));
 }
 
 test "trigger native TRUNCATE metadata transport binds empty generation cohort custody and unknown admission" {
