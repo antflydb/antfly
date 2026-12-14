@@ -1601,6 +1601,10 @@ test "cold serving session maintenance activation follows current range leadersh
         activation_reads: [2]usize = .{ 0, 0 },
         generation_gc_reads: [2]usize = .{ 0, 0 },
         gc_batches: usize = 0,
+        owner_generation: u8 = 1,
+        transfer_on_gc_read: bool = false,
+        owned_gc_batches: usize = 0,
+        stale_gc_batches: usize = 0,
         gc_clock: ?std.Io = null,
         fn owns(ptr: *anyopaque, group: u64) bool {
             const self: *@This() = @ptrCast(@alignCast(ptr));
@@ -1647,12 +1651,31 @@ test "cold serving session maintenance activation follows current range leadersh
                     try std.testing.expect(options.execution_deadline_ns != null);
                 }
                 self.generation_gc_reads[range] += 1;
+                if (self.transfer_on_gc_read) {
+                    self.transfer_on_gc_read = false;
+                    self.owner_generation += 1;
+                }
                 // The lookup now routes to group 20 for both start keys.
                 return .{ .version = 0, .json = try alloc.dupe(u8,
                     \\{"owner_group_id":0,"namespace":{"table_id":1,"shard_id":20,"range_id":20},"expected":"","next":"","deletions":[],"inspected":0}
                 ) };
             } else return error.TestUnexpectedLookup;
             return null;
+        }
+        const ownership = @import("group_work_ownership.zig");
+        fn acquire(ptr: *anyopaque, group: u64, _: api_operation.RequestContext) !ownership.ReplicatedWork {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            return if (self.leader == group) .{ .owned = @splat(self.owner_generation) } else .unavailable;
+        }
+        fn publish(ptr: *anyopaque, _: std.mem.Allocator, table: []const u8, command: ownership.GenerationGc, token: ownership.WorkToken, _: api_operation.RequestContext) !void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            try std.testing.expectEqualStrings("rows", table);
+            try std.testing.expectEqual(@as(u64, 20), command.owner_group_id);
+            if (!std.mem.eql(u8, &token, &@as(ownership.WorkToken, @splat(self.owner_generation)))) {
+                self.stale_gc_batches += 1;
+                return error.ShardWorkChanged;
+            }
+            self.owned_gc_batches += 1;
         }
         fn batch(ptr: *anyopaque, _: std.mem.Allocator, _: []const u8, req: db_mod.types.BatchRequest) !?void {
             const self: *@This() = @ptrCast(@alignCast(ptr));
@@ -1698,6 +1721,21 @@ test "cold serving session maintenance activation follows current range leadersh
     for (0..2) |_| try server.advanceRelationalActivationOnce();
     try std.testing.expectEqual([2]usize{ 2, 2 }, fake.activation_reads);
     try std.testing.expectEqual([2]usize{ 2, 2 }, fake.generation_gc_reads);
+
+    fake.document = false;
+    fake.leader = 20;
+    fake.transfer_on_gc_read = true;
+    server.cfg.relational_maintenance_leadership = .{ .ptr = &fake, .vtable = &.{
+        .is_local_leader = Fake.owns,
+        .replicated_work = Fake.acquire,
+        .publish_generation_gc = Fake.publish,
+    } };
+    for (0..2) |_| try server.advanceRelationalActivationOnce();
+    try std.testing.expectEqual(@as(usize, 1), fake.stale_gc_batches);
+    try std.testing.expectEqual(@as(usize, 0), fake.owned_gc_batches);
+    for (0..2) |_| try server.advanceRelationalActivationOnce();
+    try std.testing.expectEqual(@as(usize, 1), fake.owned_gc_batches);
+    try std.testing.expectEqual(@as(usize, 2), fake.gc_batches);
 }
 
 pub const ApiHttpServerConfig = struct {
@@ -7113,14 +7151,18 @@ pub const ApiHttpServer = struct {
         // captured with this exact range and the current registered Boot.
         // This grants scheduling only; page/retirement effects retain their
         // own metadata authority and native read/write receiver checks.
-        if (!try @import("group_work_ownership.zig").mayCoordinate(
-            self.cfg.relational_maintenance_leadership,
+        const ownership = @import("group_work_ownership.zig");
+        const scheduler = self.cfg.relational_maintenance_leadership;
+        var authority: ?ownership.WorkToken = null;
+        if (!try ownership.schedule(
+            scheduler,
             self.alloc,
             table.table_id,
             owner.group_id,
             table.sql_persistence,
             if (table.relational_retirement_json.len != 0) .retirement else .serving,
             .{ .deadline_ns = platform_time.monotonicNs() +| 2 * std.time.ns_per_s },
+            &authority,
         )) return;
         if (table.sql_persistence) |descriptor| if (descriptor.kind == .temporary) {
             // Initial empty native schemas are atomically enforced. Later
@@ -7219,8 +7261,18 @@ pub const ApiHttpServer = struct {
             })) return;
             var routed = command;
             routed.owner_group_id = owner.group_id;
-            _ = writer.batch(self.alloc, table.name, .{ .relational_generation_gc = routed }) catch |err| switch (err) {
-                error.GenerationRetirementChanged, error.IntegrityTopologyBusy, error.PreparedGenerationChanged => return,
+            const publish = if (authority) |token| owned: {
+                const source = scheduler orelse return error.ShardWorkChanged;
+                const publish_owned = source.vtable.publish_generation_gc orelse return error.ShardWorkChanged;
+                break :owned publish_owned(source.ptr, self.alloc, table.name, routed, token, .{
+                    .deadline_ns = platform_time.monotonicNs() +| 2 * std.time.ns_per_s,
+                });
+            } else fallback: {
+                _ = writer.batch(self.alloc, table.name, .{ .relational_generation_gc = routed }) catch |err| break :fallback @as(anyerror!void, err);
+                break :fallback @as(anyerror!void, {});
+            };
+            publish catch |err| switch (err) {
+                error.GenerationRetirementChanged, error.IntegrityTopologyBusy, error.PreparedGenerationChanged, error.ShardWorkChanged, error.TopologyChanged => return,
                 else => return err,
             };
         }

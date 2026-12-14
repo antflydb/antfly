@@ -1932,6 +1932,17 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                     .range_id = expected.range_id,
                 })) return error.IdentityNamespaceMismatch;
                 try validateOwnedControl(a, req);
+            } else if (req.relational_generation_gc) |command| {
+                if (work_token == null) return error.ShardWorkChanged;
+                if (self.binding.native_first or req.sync_level != .write or identity != null or
+                    fence.protocol == metadata.CatalogRouteFence.decision_protocol) return error.UnsupportedTableCommand;
+                try merge_write.validateFields(req, &.{ "relational_generation_gc", "sync_level" });
+                try command.validate();
+                if (command.owner_group_id != group or !command.namespace.eql(.{
+                    .table_id = fence.table_id,
+                    .shard_id = fence.route.identity_namespace.shard_id,
+                    .range_id = fence.route.identity_namespace.range_id,
+                })) return error.IdentityNamespaceMismatch;
             } else if (req.relational_topology) |control| {
                 if (self.binding.native_first) return error.UnsupportedTableCommand;
                 if (control.fence.role == .backup_snapshot) {
@@ -2262,7 +2273,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                         else
                             row_protocol;
                         break :required_version @max(minimum, try runtime.DataServer.requiredRaftBatchProtocolVersion(a, req));
-                    } else if (isDagActivationCommand(req) or req.graph_endpoint_cleanup or req.transaction != null or req.relational_topology != null)
+                    } else if (isDagActivationCommand(req) or req.graph_endpoint_cleanup or req.transaction != null or req.relational_topology != null or req.relational_generation_gc != null)
                         writeProtocol(req, try requiredBatchProtocol(a, req))
                     else
                         writeProtocol(req, 0);
@@ -2929,7 +2940,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                 false;
             const group = self.peer.log.config.group;
             const record = catalog.findTableByName(routing.snapshot.value.tables, table) orelse return error.TopologyChanged;
-            if (routing.has_dag and !isDagActivationCommand(req)) {
+            if (routing.has_dag and !isDagActivationCommand(req) and req.relational_generation_gc == null) {
                 // Multi-shard graph effects use the shared transaction
                 // coordinator. Fenced artifact commands stage the input on
                 // the source shard and finalize co-located effects.
@@ -2939,7 +2950,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             if (record.sql_persistence != null or (record.sql_materialized_view_id != null and !materialized_refresh) or
                 record.storage.engine != .local or record.storage_migration != null) return error.UnsupportedTableCommand;
             try checkRouteScope(fence, routing);
-            if (history_control or req.graph_endpoint_cleanup or req.activate_range_tracking or ownedControlNamespace(req) != null or req.transaction != null or req.relational_topology != null or (!online_merge and req.online_source != null) or req.sql_lock != null or req.row_policy_publication != null) {
+            if (history_control or req.graph_endpoint_cleanup or req.activate_range_tracking or ownedControlNamespace(req) != null or req.transaction != null or req.relational_topology != null or req.relational_generation_gc != null or (!online_merge and req.online_source != null) or req.sql_lock != null or req.row_policy_publication != null) {
                 for (routing.ranges) |range| {
                     if (range.group_id == group and std.meta.eql(routing.routeForRange(range), fence.route)) break;
                 } else return error.TopologyChanged;
@@ -3478,7 +3489,7 @@ fn writeProtocol(req: types.BatchRequest, minimum: u16) u16 {
     if (req.row_policy_publication != null) return @max(row_protocol, forwarding.graphTransactionProtocol(req) orelse 0);
     if (req.context_dependency != null or req.graph_endpoint_cleanup or isDagActivationCommand(req)) return @max(row_protocol, minimum);
     if (forwarding.retirementControlProtocol(req)) |floor| return floor;
-    if (req.relational_topology != null) return @max(retirement_protocol, minimum);
+    if (req.relational_topology != null or req.relational_generation_gc != null) return @max(retirement_protocol, minimum);
     if (local.api_internal_batch.requiresCompletionProtocol(req))
         return @max(transaction_protocol, forwarding.externalTransactionProtocol(req) orelse 0, minimum);
     if (forwarding.externalTransactionProtocol(req)) |floor| return @max(floor, minimum);

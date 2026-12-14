@@ -28,12 +28,15 @@ pub const NativeSelection = struct {
     descriptor: Persistence.Descriptor,
     purpose: NativePurpose,
 };
-pub const RetirementToken = @import("../data/quepaxa_work.zig").Token.Encoded;
+pub const WorkToken = @import("../data/quepaxa_work.zig").Token.Encoded;
+pub const RetirementToken = WorkToken;
 pub const ReplicatedWork = union(enum) {
     fallback,
     unavailable,
-    owned: RetirementToken,
+    owned: WorkToken,
 };
+
+pub const GenerationGc = @import("antfly_local_sources").storage_db_relational_integrity_generation_retirement.GcCommand;
 
 pub const Source = struct {
     ptr: *anyopaque,
@@ -43,6 +46,7 @@ pub const Source = struct {
         is_local_leader: *const fn (ptr: *anyopaque, group_id: u64) bool,
         native_local: ?*const fn (*anyopaque, std.mem.Allocator, NativeSelection, RequestContext) anyerror!bool = null,
         replicated_work: ?*const fn (*anyopaque, u64, RequestContext) anyerror!ReplicatedWork = null,
+        publish_generation_gc: ?*const fn (*anyopaque, std.mem.Allocator, []const u8, GenerationGc, WorkToken, RequestContext) anyerror!void = null,
     };
 
     pub fn isLocalLeader(self: Source, group_id: u64) bool {
@@ -51,31 +55,34 @@ pub const Source = struct {
 };
 
 pub fn scheduleRetirement(source: ?Source, a: std.mem.Allocator, table_id: u64, group_id: u64, descriptor: ?Persistence.Descriptor, context: RequestContext, token: *RetirementToken, selected: *RequestContext) !bool {
-    if (table_id == 0 or group_id == 0) return error.InvalidCatalogRecord;
     selected.* = context;
     selected.retirement_work_token = null;
-    if (descriptor == null) if (source) |scheduler| if (scheduler.vtable.replicated_work) |acquire| {
-        switch (try acquire(scheduler.ptr, group_id, context)) {
-            .fallback => {},
-            .unavailable => return false,
-            .owned => |authority| {
-                token.* = authority;
-                selected.retirement_work_token = token;
-                return true;
-            },
-        }
-    };
-    return mayCoordinateFallback(source, a, table_id, group_id, descriptor, .retirement, context);
+    var authority: ?WorkToken = null;
+    if (!try schedule(source, a, table_id, group_id, descriptor, .retirement, context, &authority)) return false;
+    if (authority) |captured| {
+        token.* = captured;
+        selected.retirement_work_token = token;
+    }
+    return true;
 }
 
-/// Schedule from the mounted replication engine or the captured native owner.
 pub fn mayCoordinate(source: ?Source, a: std.mem.Allocator, table_id: u64, group_id: u64, descriptor: ?Persistence.Descriptor, purpose: NativePurpose, context: RequestContext) !bool {
+    var authority: ?WorkToken = null;
+    return schedule(source, a, table_id, group_id, descriptor, purpose, context, &authority);
+}
+
+/// Capture the mounted engine's work token before reading a maintenance page.
+pub fn schedule(source: ?Source, a: std.mem.Allocator, table_id: u64, group_id: u64, descriptor: ?Persistence.Descriptor, purpose: NativePurpose, context: RequestContext, authority: *?WorkToken) !bool {
+    authority.* = null;
     if (table_id == 0 or group_id == 0) return error.InvalidCatalogRecord;
     if (descriptor == null) if (source) |scheduler| if (scheduler.vtable.replicated_work) |acquire| {
         switch (try acquire(scheduler.ptr, group_id, context)) {
             .fallback => {},
             .unavailable => return false,
-            .owned => return true,
+            .owned => |token| {
+                authority.* = token;
+                return true;
+            },
         }
     };
     return mayCoordinateFallback(source, a, table_id, group_id, descriptor, purpose, context);

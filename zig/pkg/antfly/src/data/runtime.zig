@@ -17671,6 +17671,7 @@ pub const DataServer = struct {
             .ptr = self,
             .vtable = &.{
                 .replicated_work = acquireReplicatedWork,
+                .publish_generation_gc = publishOwnedGenerationGc,
                 .is_local_leader = struct {
                     fn isLocalLeader(ptr: *anyopaque, group_id: u64) bool {
                         const server: *DataServer = @ptrCast(@alignCast(ptr));
@@ -17710,6 +17711,34 @@ pub const DataServer = struct {
         };
         try context.ensureActive();
         return .{ .owned = authority.encode() };
+    }
+
+    fn publishOwnedGenerationGc(
+        ptr: *anyopaque,
+        alloc: std.mem.Allocator,
+        table: []const u8,
+        command: @import("../api/group_work_ownership.zig").GenerationGc,
+        encoded: @import("../api/group_work_ownership.zig").WorkToken,
+        context: antfly.public_api.operation.RequestContext,
+    ) !void {
+        const self: *DataServer = @ptrCast(@alignCast(ptr));
+        try context.ensureActive();
+        const token = @import("quepaxa_table.zig").WorkToken.decode(encoded);
+        if (token.group != command.owner_group_id) return error.ShardWorkChanged;
+        const host = self.quepaxa_shards orelse return error.ShardWorkChanged;
+        const mounted = switch (host.route(token.group)) {
+            .mounted => |value| value,
+            .raft, .unavailable => return error.ShardWorkChanged,
+        };
+        const catalog = self.write_source.catalog;
+        var budget = catalog.budget(null);
+        budget.deadline_ns = budget.deadlineFrom(.{ .deadline_ns = context.deadline_ns, .io = context.deadline_io });
+        budget.cancellation = context.cancellation;
+        var fence = try captureQuePaxaWriteFence(alloc, catalog, token.group, table, budget);
+        fence.admission_deadline_ns = budget.deadline_ns;
+        fence.admission_deadline_io = budget.io;
+        fence.admission_cancellation = context.cancellation;
+        try mounted.batchOwned(alloc, fence, table, .{ .relational_generation_gc = command, .sync_level = .write }, context.cancellation, token);
     }
 
     fn promotionLeadershipSource(self: *DataServer) ?antfly.public_api.table_writes.PromotionLeadershipSource {

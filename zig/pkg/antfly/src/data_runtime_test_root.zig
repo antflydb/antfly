@@ -4368,6 +4368,28 @@ const QuePaxaWorkHandoff = struct {
         try std.testing.expectError(error.ShardWorkChanged, successor.batcher().batchGroupRoutedWithCancellation(a, fence, binding.table, cleanup, .none));
         try std.testing.expectError(error.ShardWorkChanged, original.batchOwned(a, fence, binding.table, cleanup, .none, suspended));
 
+        const Progress = local.storage_db_relational_integrity_generation_retirement.GcProgress;
+        const gc_before = try (Progress{ .revision = 1 }).encode(a);
+        defer a.free(gc_before);
+        const gc_after = try (Progress{ .revision = 1, .tombstones = true }).encode(a);
+        defer a.free(gc_after);
+        const gc: app.db.types.BatchRequest = .{
+            .sync_level = .write,
+            .relational_generation_gc = .{
+                .owner_group_id = group,
+                .namespace = .{ .table_id = identity.table_id, .shard_id = identity.shard_id, .range_id = identity.range_id },
+                .expected = gc_before,
+                .next = gc_after,
+                .deletions = &.{},
+                .inspected = 0,
+            },
+        };
+        try std.testing.expectError(error.ShardWorkChanged, successor.batcher().batchGroupRoutedWithCancellation(a, fence, binding.table, gc, .none));
+        try std.testing.expectError(error.ShardWorkChanged, original.batchOwned(a, fence, binding.table, gc, .none, suspended));
+        const pre_gc = try voters[1].replica.appliedIndex();
+        try successor.batchOwned(a, fence, binding.table, gc, .none, replacement);
+        try std.testing.expect((try voters[1].replica.appliedIndex()) > pre_gc);
+
         const graph_cleanup = (app.db.types.GraphEndpointCleanupStatus{}).request();
         try std.testing.expectError(error.ShardWorkChanged, successor.batcher().batchGroupRoutedWithCancellation(a, fence, binding.table, graph_cleanup, .none));
         try std.testing.expectError(error.ShardWorkChanged, original.batchOwned(a, fence, binding.table, graph_cleanup, .none, suspended));
