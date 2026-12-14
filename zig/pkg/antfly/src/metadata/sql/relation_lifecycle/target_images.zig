@@ -72,11 +72,10 @@ pub const Attempt = struct {
         if (self.image) |image| {
             try self.requireInitialized(image);
             const current = self.initialized orelse return error.InvalidSqlRelationPersistence;
-            try current.verify();
-            if (current.version < image.version or !std.meta.eql(current.creation_scope, image.creation_scope) or current.metadata_group_id != image.metadata_group_id or
-                !current.binding.descriptor.eql(image.binding.descriptor) or !(try p.PhysicalPin.fromBinding(current.binding)).eql(try p.PhysicalPin.fromBinding(image.binding)) or
-                !std.mem.eql(u8, &try current.identity.digest(), &try image.identity.digest()) or current.boot_generation < image.boot_generation)
-                return error.InvalidSqlRelationPersistence;
+            if (!std.meta.eql(current, image)) {
+                try current.verify();
+                if (!try current.retainsImage(&image)) return error.InvalidSqlRelationPersistence;
+            }
         } else if (self.initialized != null) return error.InvalidSqlRelationPersistence;
     }
     // Adoption can replace the process receipt without replacing the first
@@ -690,6 +689,64 @@ fn testArchiveAcceptance(a: A, store: anytype, before: attestation.SignedBinding
     const record_bytes = try std.json.Stringify.valueAlloc(a, enrolled, .{});
     defer a.free(record_bytes);
     var key: [320]u8 = undefined;
+    // Retry reads use the process receipt without changing the attempt
+    // digest. A different valid signature over the same physical pin must
+    // not replace that receipt outside the clean adoption chain.
+    {
+        var txn = try store.beginWriteTxn();
+        defer txn.abort();
+        const table = before.binding.table_id;
+        try txn.put(try enrollment.key(&key, 1, enrolled.store_id, enrolled.root_incarnation), record_bytes);
+        try txn.put(try enrollment.pqKey(&key, 1, enrolled.store_id, enrolled.root_incarnation), &public);
+        try txn.put(try attestation.floorKey(&key, 1, enrolled.store_id), &.{2});
+        var attempt = (try currentAttempt(a, &txn, 1, scope, table)).?;
+        var adopted = before;
+        adopted.kind = .adopted;
+        adopted.previous_binding_digest = try before.digest();
+        adopted.previous_descriptor_fingerprint = try before.binding.descriptor.fingerprint();
+        adopted.boot_generation += 1;
+        adopted.reporter_incarnation += 1;
+        adopted.binding.native_instance = @splat(4);
+        adopted = try adopted.sign(root);
+        // A v1 image may be adopted under the new verifier. Both the
+        // detached signature and the predecessor link are indispensable.
+        const first_sig = try adopted.signHybrid(root, &pq);
+        try txn.put(try adopted.proofKey(&key), &first_sig);
+        try std.testing.expect(try stageAdopted(a, &txn, 1, scope, adopted));
+        try std.testing.expectEqualDeep(adopted, (try effectiveInitialized(a, &txn, 1, scope, table)).?);
+        var later = adopted;
+        later.previous_binding_digest = try adopted.digest();
+        later.boot_generation += 1;
+        later.reporter_incarnation += 1;
+        later.binding.native_instance = @splat(5);
+        later = try later.sign(root);
+        const later_sig = try later.signHybrid(root, &pq);
+        try txn.put(try later.proofKey(&key), &later_sig);
+        try std.testing.expect(try stageAdopted(a, &txn, 1, scope, later));
+        try std.testing.expectEqualDeep(later, (try effectiveInitialized(a, &txn, 1, scope, table)).?);
+        for (0..5) |case| {
+            var invalid = adopted;
+            switch (case) {
+                0 => invalid.previous_binding_digest.?[0] ^= 1,
+                1 => invalid.previous_descriptor_fingerprint.?[0] ^= 1,
+                2 => invalid.binding.native_instance = before.binding.native_instance,
+                3 => invalid.boot_generation = before.boot_generation,
+                else => {
+                    invalid.kind = .initialized;
+                    invalid.previous_descriptor_fingerprint = null;
+                    invalid.previous_binding_digest = null;
+                },
+            }
+            invalid = try invalid.sign(root);
+            const invalid_sig = try invalid.signHybrid(root, &pq);
+            try txn.put(try invalid.proofKey(&key), &invalid_sig);
+            try invalid.verifyRetainedPq(&txn, 1);
+            attempt.initialized = invalid;
+            const invalid_record = try AttemptRecord.init(attempt);
+            try txn.put(try attemptKey(&key, 1, scope, table, attempt.number), invalid_record.slice());
+            try std.testing.expectError(error.InvalidSqlRelationPersistence, effectiveInitialized(a, &txn, 1, scope, table));
+        }
+    }
     for ([_]bool{ false, true }) |countersigned| {
         const bytes = if (countersigned) hybrid else historical;
         var txn = try store.beginWriteTxn();

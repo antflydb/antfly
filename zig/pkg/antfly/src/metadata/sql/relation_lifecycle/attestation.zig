@@ -174,6 +174,27 @@ pub const SignedBinding = struct {
         signing.verifyPq(public, &try self.transcript(signing.pqKeyId(public)), pq_context, signature_bytes) catch return error.InvalidSqlRelationPersistence;
     }
 
+    /// Compare two already authenticated observations of a retained image.
+    /// Clean restarts can replace the process receipt. Intermediate receipts
+    /// may have been overwritten, so only consecutive boots can be joined
+    /// directly here. Fresh adoption still requires the exact predecessor.
+    pub fn retainsImage(self: *const SignedBinding, first: *const SignedBinding) !bool {
+        if (self.boot_generation == first.boot_generation)
+            return std.mem.eql(u8, &try self.digest(), &try first.digest());
+        if (self.boot_generation < first.boot_generation or self.kind != .adopted or
+            self.version < first.version or self.metadata_group_id != first.metadata_group_id or
+            !std.meta.eql(self.creation_scope, first.creation_scope) or
+            !std.mem.eql(u8, &try self.identity.digest(), &try first.identity.digest()) or
+            !self.binding.descriptor.eql(first.binding.descriptor) or
+            !(try persistence.PhysicalPin.fromBinding(self.binding)).eql(try persistence.PhysicalPin.fromBinding(first.binding)) or
+            !std.mem.eql(u8, &(self.previous_descriptor_fingerprint orelse return false), &try first.binding.descriptor.fingerprint()))
+            return false;
+        if (self.boot_generation - first.boot_generation == 1)
+            return !std.mem.eql(u8, &self.binding.native_instance, &first.binding.native_instance) and
+                std.mem.eql(u8, &(self.previous_binding_digest orelse return false), &try first.digest());
+        return true;
+    }
+
     // The physical enrollment is immutable. A successor reporter's key
     // must never be used to authenticate an earlier boot's image.
     pub fn verifyRetainedPq(self: *const SignedBinding, reader: anytype, group: u64) !void {

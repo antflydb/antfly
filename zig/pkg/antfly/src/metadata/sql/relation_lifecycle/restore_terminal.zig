@@ -50,27 +50,12 @@ pub const Proof = struct {
         const pin = try local.common_topology_records.RelationPersistence.PhysicalPin.fromBinding(binding);
         try self.retirement.requireCaptured(self.metadata_group_id, self.metadata_incarnation, self.group_id, pin);
         const last = self.retirement.beforeBinding();
-        // The live image can have been adopted after publication. A clean
-        // adoption preserves its signer and creation scope, and never lowers
-        // its proof version. Multiple intervening boots need not be retained.
-        if (last.version < self.initialized.version or last.boot_generation < self.initialized.boot_generation or
-            !std.meta.eql(last.creation_scope, self.initialized.creation_scope) or
-            !std.mem.eql(u8, &try last.identity.digest(), &try self.initialized.identity.digest()))
-            return error.RestoreStagingScopeChanged;
-        if (last.boot_generation == self.initialized.boot_generation) {
-            if (!std.mem.eql(u8, &try last.digest(), &try self.initialized.digest())) return error.RestoreStagingScopeChanged;
-        } else {
-            if (last.kind != .adopted or !std.mem.eql(u8, &last.previous_descriptor_fingerprint.?, &try descriptor.fingerprint()))
-                return error.RestoreStagingScopeChanged;
-            if (last.boot_generation - self.initialized.boot_generation == 1 and
-                !std.mem.eql(u8, &last.previous_binding_digest.?, &try self.initialized.digest()))
-                return error.RestoreStagingScopeChanged;
-        }
+        if (!try last.retainsImage(&self.initialized)) return error.RestoreStagingScopeChanged;
         if (self.publication_revision == 0 or self.metadata_group_id != self.initialized.metadata_group_id or
             !std.mem.eql(u8, &self.metadata_incarnation, &self.initialized.identity.metadata_incarnation) or
             !std.meta.eql(self.creation_scope, query.creation_scope) or !std.meta.eql(self.initialized.creation_scope, @as(?attest.CreationScope, query.creation_scope)) or
             !std.mem.eql(u8, &self.scope_digest, &query.scope_digest) or binding.table_id != query.table_id or self.group_id != query.group_id or
-            !binding.descriptor.eql(descriptor) or !last.binding.descriptor.eql(descriptor)) return error.RestoreStagingScopeChanged;
+            !binding.descriptor.eql(descriptor)) return error.RestoreStagingScopeChanged;
     }
 };
 fn optional(reader: anytype, key: []const u8) !?[]const u8 {
