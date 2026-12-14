@@ -48130,6 +48130,10 @@ fn consumerTests() type {
                         .ranges = current.ranges,
                     };
                 }
+                fn tableSnapshot(raw: *anyopaque, name: []const u8, deadline: ?u64) !antfly.metadata_api.CatalogRoutingSnapshot {
+                    try std.testing.expectEqualStrings("rows", name);
+                    return routingSnapshot(raw, deadline);
+                }
                 fn boot(raw: *anyopaque, alloc: std.mem.Allocator, query: boots.Query, _: ?u64) !boots.Observation {
                     const self: *@This() = @ptrCast(@alignCast(raw));
                     const bytes = try self.store.sqlRelationBootJson(alloc, group, query);
@@ -48145,6 +48149,8 @@ fn consumerTests() type {
                         .catalog_identity = identity,
                         .routing_snapshot = routingSnapshot,
                         .linearizable_routing_snapshot = routingSnapshot,
+                        .table_routing_snapshot = tableSnapshot,
+                        .linearizable_table_routing_snapshot = tableSnapshot,
                         .free_routing_snapshot = freeRoutingSnapshot,
                         .sql_relation_boot = boot,
                     } };
@@ -48330,16 +48336,9 @@ fn consumerTests() type {
             {
                 // The owned status projection is not a user-row read grant.
                 const reads = owner.readSource();
-                if (reads.lookupGroupLocal(scratch, 43, "rows", "old-row", .{}, .stale)) |row| {
-                    if (row) |value| {
-                        var unexpected = value;
-                        unexpected.deinit(scratch);
-                        return error.TestUnexpectedResult;
-                    }
-                } else |err| switch (err) {
-                    error.GroupNotFound, error.TableNotFound, error.StorageKernelOwnerUnavailable, error.RestoreStagingInProgress => {},
-                    else => return err,
-                }
+                // An applied point projection cannot prove that an
+                // unpublished owner is absent, so it refuses admission.
+                try std.testing.expectError(error.StorageReadTemporarilyUnavailable, reads.lookupGroupLocal(scratch, 43, "rows", "old-row", .{}, .stale));
                 // Imported scope is still mutable; it cannot attest finalized
                 // emptiness before the real validation/installation sequence.
                 try std.testing.expectError(error.RestoreValidationPending, reads.lookupGroupLocal(scratch, 43, "rows", "", .{
@@ -59870,6 +59869,7 @@ fn consumerTests() type {
             try std.testing.expectError(error.GroupLeaderUnavailable, DataServer.validateHistoryProposalAuthority(2, 2, 3, 3, false));
             var server: DataServer = undefined;
             server.data_raft = null;
+            server.quepaxa_shards = null;
             try std.testing.expectError(error.ChangefeedCapabilityUnsupported, server.submitHistoryControlLocal(std.testing.allocator, undefined, "docs", .{ .collect = .{ .namespace = @splat(1), .authority = @splat(2) } }));
         }
 
@@ -60212,7 +60212,8 @@ fn consumerTests() type {
             try std.testing.expectEqualDeep(accept_proposal.artifact_catalog.?, accept_decoded.batch.req.artifact_catalog.?);
             page_request.merge_page.?.source.integrity = .{ .catalog_digest = @splat(2), .generation_set = @splat(3) };
             try std.testing.expectEqual(merge_page_protocol, try DataServer.requiredRaftBatchProtocolVersion(std.testing.allocator, page_request));
-            try std.testing.expectEqual(@as(u16, 12), try DataServer.requiredRaftBatchProtocolVersion(std.testing.allocator, .{
+            const validated_restore_protocol = @import("../common/data_raft_protocol.zig").batch_nonhistory_producer_protocol_version;
+            try std.testing.expectEqual(validated_restore_protocol, try DataServer.requiredRaftBatchProtocolVersion(std.testing.allocator, .{
                 .restore_staging = .{ .finish = .{ .scope = @splat(4), .phase = .validated } },
             }));
         }
@@ -60394,6 +60395,8 @@ fn consumerTests() type {
             // This rejection must happen before consulting any host, leader,
             // protocol activation cache or remote metadata state.
             var server: DataServer = undefined;
+            server.quepaxa_shards = null;
+            server.write_source.catalog = antfly.public_api.table_catalog.emptyCatalogSource();
             for ([_]antfly.db.types.BatchRequest{ request, mixed }) |batch_request| {
                 try std.testing.expectError(error.UnsupportedNativeIndexOwner, server.proposeRaftBatchGroupWithLeaderWait(std.testing.allocator, 11, "docs", batch_request, .{ .discovery = .cached }, 0));
             }
@@ -63545,6 +63548,8 @@ fn consumerTests() type {
             second_reader.release();
             var server: DataServer = undefined;
             server.data_raft = null;
+            server.quepaxa_shards = null;
+            server.read_endpoint_backoff = .{};
             server.backend_runtime = backend_runtime.ptr();
             server.remote_metadata = &source;
             const forwarding_clone_count = source.test_faults.snapshot_result_clones;
@@ -63553,18 +63558,7 @@ fn consumerTests() type {
             var host_sentinel: antfly.raft.ManagedHttpHostService = undefined;
             server.data_raft = &host_sentinel;
             server.data_raft_metadata_sync_requested = .init(false);
-            // `refreshDataRaftMetadataForBatchWithBudget` builds its own
-            // routing clock from `self.dataRaftIo()`, which is null here
-            // (backend_runtime is never set in this test) and so checks the
-            // deadline against `platform_time.monotonicNs()` -- a different
-            // clock, on a different epoch, than `source.io`'s "awake" clock
-            // that `source.awakeNs()` reads. A deadline computed from one
-            // and checked against the other is not "too tight under load",
-            // it is simply wrong on every run; only widening the budget
-            // happened to mask it when the two epochs started close
-            // together. This call means to test success, not timing, so
-            // give it a deadline that cannot expire under either clock
-            // instead of trying to translate between them.
+            // Keep the success case independent of scheduler latency.
             try server.refreshDataRaftMetadataForBatchWithBudget(std.math.maxInt(u64), null);
             try std.testing.expect(server.data_raft_metadata_sync_requested.load(.acquire));
             try std.testing.expectEqual(forwarding_clone_count, source.test_faults.snapshot_result_clones);
@@ -63572,18 +63566,10 @@ fn consumerTests() type {
             try std.testing.expectError(error.Timeout, server.refreshDataRaftMetadataForBatchWithBudget(0, null));
             var canceled_preflight: antfly.raft.transport.http_common.RequestCancellation = .{};
             canceled_preflight.cancel();
-            // Cancellation is checked before the deadline (RouteBudget.check),
-            // so the clock mismatch above cannot mask this assertion -- but
-            // use the same non-expiring deadline for consistency with the
-            // success case above.
             try std.testing.expectError(error.Cancelled, server.refreshDataRaftMetadataForBatchWithBudget(std.math.maxInt(u64), &canceled_preflight));
             try std.testing.expect(!server.data_raft_metadata_sync_requested.load(.acquire));
             server.data_raft = null;
             for ([_]DataRaftMutationDiscovery{ .catalog, .cached }) |discovery| {
-                // Same clock mismatch as above: dataApiUriForNode ->
-                // acquireDataForwardingPeers also builds its routing clock
-                // from self.dataRaftIo() (null, backend_runtime unset), not
-                // source.io.
                 const endpoint = (try server.dataApiUriForNode(alloc, 2, .{ .discovery = discovery }, std.math.maxInt(u64))).?;
                 defer alloc.free(endpoint);
                 try std.testing.expectEqualStrings("http://new", endpoint);
