@@ -3035,6 +3035,11 @@ generated-to-manual and manual-to-generated traversals with revocation,
 restart and regrant on one and three shards in ordinary directories and
 on encrypted APFS.
 
+A generated MATCH binding can feed two successive manual traversals.
+The source grant and row filter apply through both steps. Tests covered
+revocation, restart and regrant on one and three shards in ordinary
+directories and on encrypted APFS.
+
 When the ranked index is the only source of generated data, admission
 pins both the ranked index and the manual graph generation regardless
 of catalog order. Stripped Debug CLI `b69f23745ee2` passed the combined
@@ -4019,6 +4024,11 @@ can also use the supported aggregates. Every protected input requires
 its own decrypt grant even if the client sees only public IDs or a
 count. Nested aggregates, user-defined functions and subqueries in
 these predicates are outside this managed plaintext path.
+
+Managed `bool_and` and `bool_or` can aggregate row comparisons. Both
+operands and any filter inputs require grants. Stripped Debug CLI
+`728aa0bbd42d` passed the clustered prepared join test with revocation
+on each side and a filtered aggregate that returns NULL on empty input.
 
 An aggregate in `ORDER BY` requires grants on its input and filter
 columns even when the result contains only public IDs. Stripped Debug
@@ -6355,6 +6365,26 @@ voter’s rows at every step and the relational index before and after
 cold restart. These fixtures do not qualify multi-shard transactions
 or live changes to the voting set during the binary roll.
 
+**Multi-shard writes during the roll.** Pause atomic multi-shard batches
+until all data voters have upgraded. Released leaders cannot validate
+the version 2 decision fence used to guard commits during topology
+changes. For ordinary stateless batches on one table, the upgraded
+coordinator checks locally hosted Raft participant groups before the
+first non-history BEGIN. A group below the required protocol floor
+must pass a peer preflight. If that fails, the coordinator returns
+HTTP 503 with `transaction_precommit_aborted`. Preserve the entire
+batch for retry after the roll. Never split an atomic operation into
+independent writes. Released ingress and remote-only participants
+do not provide this coordinator check.
+
+Stripped Debug CLI `1544ac0d5574` passed the v0.3.10 metadata-first
+three-shard document and indexed relational rolls on encrypted APFS
+with restarted-voter ingress. The tests checked the explicit abort
+and absence of rejected keys, independent per-shard writes while
+versions differed, atomic multi-shard writes before and after the
+upgrade, every replica's rows and a six-process cold restart.
+This does not qualify uninterrupted mixed-version multi-shard commits.
+
 All four v0.3.10 transfers to encrypted QuePaxa passed. Six of eight
 transfers to encrypted Raft passed initially. Both portable relational
 restores timed out, one in each key configuration, and passed on separate
@@ -7849,6 +7879,11 @@ restored a retained archive to encrypted Lite on encrypted APFS using
 simulated GCS responses. The fleet verifier cleared an unrelated Cloud
 KMS version and blocked the archive wrapping key. Production recovery
 identity and mixed native repository prefixes need separate evidence.
+
+For fleet plans 3–5, inventory audits of the same bucket must agree
+on the S3 owner, region and default key or the GCS project and default
+key. This applies even to empty or disjoint prefixes. After changing
+a bucket default, refresh all affected audits together.
 
 When inventory prefixes overlap, the verifier compares evidence for the
 same S3 object version or GCS generation across reports. Conflicting key

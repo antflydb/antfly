@@ -6781,7 +6781,10 @@ def test_cross_backend_table_recovery(
 @pytest.mark.parametrize(
     "roll_order", ["metadata-first", "data-first", "node-order", "leader-first"]
 )
-def test_released_plaintext_raft_rolling_upgrade(monkeypatch, storage_mode, roll_order):
+@pytest.mark.parametrize("shard_count", [1, 3], ids=["single", "multi"])
+def test_released_plaintext_raft_rolling_upgrade(
+    monkeypatch, storage_mode, roll_order, shard_count
+):
     """Require the original plaintext roster to recover before migrating bytes."""
     from encrypted_volumes import encrypted_image
 
@@ -6793,22 +6796,44 @@ def test_released_plaintext_raft_rolling_upgrade(monkeypatch, storage_mode, roll
         cluster = ThreeByThreeBackupCluster(released, backend="raft", root_parent=work)
         try:
             table = "rolling_fixture"
-            definition = {"num_shards": 1}
+            definition = {"num_shards": shard_count}
             if storage_mode == "relational":
                 definition["schema"] = _indexed_body_schema()
             _create_cluster_table_when_admitted(cluster, session, table, definition)
 
             def topology():
-                return cluster.fully_replicated_topology(table, shard_count=1)
+                return cluster.fully_replicated_topology(table, shard_count=shard_count)
 
             original = wait_until(topology, timeout_s=90)
             assert original, cluster.debug_logs()
-            before = {
-                "before": {"body": "indexed_beforeupgrade" + secrets.token_hex(24)}
-            }
+            # Choose restart order and ingress by the first range. Each
+            # multi-range batch is one request against all three groups.
+            ranges = sorted(
+                (
+                    item
+                    for item in cluster.last_metadata_snapshots[0]["ranges"]
+                    if item["table_id"] == original[0]
+                ),
+                key=lambda item: item["start_key"],
+            )
+            assert {item["group_id"] for item in ranges} == original[1]
+            group = ranges[0]["group_id"]
+            prefixes = ("",) if shard_count == 1 else ("0:", "8:", "z:")
+
+            def rows(*names):
+                result = {}
+                for prefix, item in zip(prefixes, ranges, strict=True):
+                    for name in names:
+                        key = prefix + name
+                        assert item["start_key"] <= key
+                        assert item["end_key"] is None or key < item["end_key"]
+                        result[key] = {"body": "indexed_" + secrets.token_hex(24)}
+                return result
+
+            before = rows("before")
             _seed_cluster_docs_when_writable(cluster, session, table, before)
             primaries = list(cluster.root.rglob("table-db"))
-            assert len(primaries) == 3
+            assert len(primaries) == 3 * shard_count
             assert not any((path / "directory.key").exists() for path in primaries)
             cluster.metadata_command_prefix = (current, "metadata")
             cluster.data_command_prefix = (current, "data")
@@ -6816,6 +6841,7 @@ def test_released_plaintext_raft_rolling_upgrade(monkeypatch, storage_mode, roll
             roles = [(True, cluster.metadata_procs), (False, cluster.data_procs)]
             if roll_order == "data-first":
                 roles.reverse()
+            upgraded_data = set()
             for metadata, processes in roles:
                 order = list(range(len(processes)))
                 if metadata:
@@ -6823,7 +6849,6 @@ def test_released_plaintext_raft_rolling_upgrade(monkeypatch, storage_mode, roll
                     assert leader is not None, cluster.debug_logs()
                     incumbent = leader - 1
                 else:
-                    (group,) = original[1]
                     leader = cluster.wait_for_group_leader(group)["leader_store_id"]
                     incumbent = cluster.data_node_ids.index(int(leader))
                 if not metadata and roll_order == "leader-first":
@@ -6855,13 +6880,7 @@ def test_released_plaintext_raft_rolling_upgrade(monkeypatch, storage_mode, roll
                         )
                     role = "metadata" if metadata else "data"
                     step = f"{role}-{index}"
-                    changes = {
-                        step: {"body": "indexed_step" + secrets.token_hex(24)},
-                        "progress": {
-                            "body": "indexed_progress" + secrets.token_hex(24)
-                        },
-                    }
-                    (group,) = original[1]
+                    changes = rows(step, "progress")
                     # A stale projection can be readable before the new term
                     # has a quorum. Require a read-index barrier before using
                     # the reported route for a non-replayable mutation.
@@ -6882,21 +6901,53 @@ def test_released_plaintext_raft_rolling_upgrade(monkeypatch, storage_mode, roll
                         and os.getenv("ANTFLY_QUALIFY_MIXED_FORWARDING") == "1"
                     ):
                         target = index
-                    _seed_cluster_docs_when_writable(
-                        cluster,
-                        session,
-                        table,
-                        changes,
-                        api_url=cluster.data_api_urls[target],
-                    )
+                    if not metadata:
+                        upgraded_data.add(index)
+                    if shard_count > 1 and 0 < len(upgraded_data) < len(
+                        cluster.data_procs
+                    ):
+                        # The old leader cannot enforce a v2 decision fence.
+                        # Assert definitive rejection through the new voter
+                        # before issuing independent writes to each shard.
+                        denied = rows(f"denied-{step}")
+                        base = f"{cluster.data_api_urls[index]}/tables/{table}"
+                        rejected = session.post(
+                            f"{base}/batch",
+                            json={"sync_level": "write", "inserts": denied},
+                            timeout=15,
+                        )
+                        assert rejected.status_code == 503, rejected.text
+                        assert (
+                            rejected.json()["code"] == "transaction_precommit_aborted"
+                        )
+                        for key in denied:
+                            response = session.get(
+                                f"{base}/documents/{key}", timeout=10
+                            )
+                            assert response.status_code == 404, response.status_code
+                        _assert_group_local_rows(cluster, original, retained)
+                        batches = [
+                            {k: v for k, v in changes.items() if k.startswith(prefix)}
+                            for prefix in prefixes
+                        ]
+                    else:
+                        batches = [changes]
+                    for batch in batches:
+                        _seed_cluster_docs_when_writable(
+                            cluster,
+                            session,
+                            table,
+                            batch,
+                            api_url=cluster.data_api_urls[target],
+                        )
                     retained.update(changes)
                     _assert_group_local_rows(cluster, original, retained)
-            after = {"after": {"body": "indexed_afterupgrade" + secrets.token_hex(24)}}
+            after = rows("after")
             _seed_cluster_docs_when_writable(cluster, session, table, after)
             retained.update(after)
             _assert_group_local_rows(cluster, original, retained)
             # Upsert the original key on a pre-registry schema.
-            changed = {"before": {"body": "indexed_changed" + secrets.token_hex(24)}}
+            changed = rows("before")
             _seed_cluster_docs_when_writable(cluster, session, table, changed)
             retained.update(changed)
 

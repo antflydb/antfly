@@ -6120,6 +6120,8 @@ pub const ReplicatedBatcher = struct {
             req: db_mod.types.BatchRequest,
             cancellation: db_mod.types.CancellationToken,
         ) anyerror!void = null,
+        /// Check cohort support before the first multi-shard BEGIN.
+        transaction_protocol_ready: ?*const fn (*anyopaque, std.mem.Allocator, u64, db_mod.types.CancellationToken) anyerror!bool = null,
         /// First-party public mutations must carry the immutable catalog
         /// capability used to select this group. The receiving adapter
         /// validates the route before ordering the mutation.
@@ -23238,6 +23240,13 @@ pub const ProvisionedTableWriteSource = struct {
         }
     };
 
+    fn transactionProtocolReady(ptr: *anyopaque, a: std.mem.Allocator, group: u64, cancellation: db_mod.types.CancellationToken) !bool {
+        const self: *ProvisionedTableWriteSource = @ptrCast(@alignCast(ptr));
+        const batcher = self.replicated_batcher orelse return false;
+        const probe = batcher.vtable.transaction_protocol_ready orelse return false;
+        return ReplicatedBatcher.BoundaryAbi.call("transaction_protocol_ready", batcher.boundary_dispatch, probe, .{ batcher.ptr, a, group, cancellation });
+    }
+
     fn commitTransactionInCatalog(
         self: *ProvisionedTableWriteSource,
         catalog: table_catalog.CatalogSource,
@@ -23270,6 +23279,12 @@ pub const ProvisionedTableWriteSource = struct {
             sync_level,
             if (comptime build_options.with_tla) tracing.stderrAntflyTraceWriter() else null,
             .{
+                .transaction_protocol = if (live_catalog and attempt == .ephemeral and self.replicated_batcher != null and
+                    self.replicated_batcher.?.vtable.transaction_protocol_ready != null and tables.len == 1 and
+                    tables[0].source_producer == .ordinary)
+                    .{ .ptr = self, .probe = transactionProtocolReady }
+                else
+                    null,
                 .completion = if (live_catalog) self.completion_coordinator else null,
                 .completion_context = .{ .cancellation = cancellation },
                 .retain_terminal = attempt != .ephemeral,

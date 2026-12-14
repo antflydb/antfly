@@ -1346,6 +1346,10 @@ pub const DagSourceResolver = struct {
 };
 
 pub const ExecuteOptions = struct {
+    transaction_protocol: ?struct {
+        ptr: *anyopaque,
+        probe: *const fn (*anyopaque, std.mem.Allocator, u64, db_mod.types.CancellationToken) anyerror!bool,
+    } = null,
     dag_vote_planner: ?DagVotePlanner = null,
     dag_source_resolver: ?DagSourceResolver = null,
     external_deadline_ns: ?u64 = null,
@@ -3096,6 +3100,18 @@ fn executeMultiTableCommitOnce(
     // Unknown adapters retain the pre-BEGIN rejection rather than losing origin.
     if (!worker.supports_transaction_producers) {
         for (participants.items) |participant| if (participant.source_producer != .unlabelled) return error.ChangefeedCapabilityUnsupported;
+    }
+
+    // Older leaders cannot validate the decision fence. Reject a fresh
+    // stateless batch before BEGIN, without changing producer or retry identity.
+    if (options.transaction_protocol) |protocol| {
+        if (!options.retain_terminal and participants.items.len > 1) {
+            for (participants.items) |participant| {
+                try options.completion_context.cancellation.check();
+                if (!try protocol.probe(protocol.ptr, alloc, participant.group_id, options.completion_context.cancellation))
+                    return error.PreDispatchDecisionAdmissionUnavailable;
+            }
+        }
     }
 
     // Allocate every coordination slot before contacting a participant. No
@@ -7401,8 +7417,8 @@ fn consumerTests() type {
                 fn source() table_writes.TableWriteSource {
                     return .{ .ptr = undefined, .vtable = &.{
                         .batch = batch,
-                        .txn_begin_group_local = begin,
-                        .txn_prepare_group_local = prepare,
+                        .txn_begin_group_local_with_pre_decision_context = begin,
+                        .txn_prepare_group_local_with_pre_decision_context = prepare,
                     } };
                 }
 
@@ -7410,11 +7426,11 @@ fn consumerTests() type {
                     return null;
                 }
 
-                fn begin(_: *anyopaque, _: std.mem.Allocator, _: u64, _: []const u8, _: db_mod.types.TxnId, _: u64, _: u64, _: bool, _: []const []const u8) anyerror!?void {
+                fn begin(_: *anyopaque, _: std.mem.Allocator, _: u64, _: []const u8, _: db_mod.types.TxnId, _: u64, _: u64, _: bool, _: []const []const u8, _: PreDecisionContext) anyerror!?void {
                     return null;
                 }
 
-                fn prepare(_: *anyopaque, _: std.mem.Allocator, _: u64, _: []const u8, _: db_mod.types.TxnId, _: u64, _: db_mod.types.TransactionIntentRequest) anyerror!?void {
+                fn prepare(_: *anyopaque, _: std.mem.Allocator, _: u64, _: []const u8, _: db_mod.types.TxnId, _: u64, _: db_mod.types.TransactionIntentRequest, _: PreDecisionContext) anyerror!?void {
                     return null;
                 }
             };
@@ -7552,9 +7568,11 @@ fn consumerTests() type {
             }));
             try std.testing.expectEqual(@as(usize, 0), ambiguous_context_prepare_executor.calls);
 
+            // The hosted deadline requires a context-aware callback. A legacy
+            // adapter must never dispatch locally or fail over without it.
             var legacy_deadline_begin_executor = FakeExecutor{ .first_outcome = null, .first_expected_node_id = 2 };
             var legacy_deadline_begin_worker = HostedParticipantWorker.init(unsupportedTestCatalog(), LocalMissRouter.iface(), LegacyDeadlineWrites.source(), legacy_deadline_begin_executor.iface());
-            try std.testing.expectError(error.DeadlineExceeded, legacy_deadline_begin_worker.worker().beginGroup(std.testing.allocator, 7, "docs", .{
+            try std.testing.expectError(error.UnsupportedOperation, legacy_deadline_begin_worker.worker().beginGroup(std.testing.allocator, 7, "docs", .{
                 .txn_id = txn_id,
                 .begin_timestamp = 42,
                 .participants = &.{"table2:docs:group:7"},
@@ -7563,7 +7581,7 @@ fn consumerTests() type {
 
             var legacy_deadline_prepare_executor = FakeExecutor{ .first_outcome = null, .first_expected_node_id = 2 };
             var legacy_deadline_prepare_worker = HostedParticipantWorker.init(unsupportedTestCatalog(), LocalMissRouter.iface(), LegacyDeadlineWrites.source(), legacy_deadline_prepare_executor.iface());
-            try std.testing.expectError(error.DeadlineExceeded, legacy_deadline_prepare_worker.worker().prepareGroup(std.testing.allocator, 7, "docs", .{
+            try std.testing.expectError(error.UnsupportedOperation, legacy_deadline_prepare_worker.worker().prepareGroup(std.testing.allocator, 7, "docs", .{
                 .txn_id = txn_id,
                 .req = .{ .writes = &.{.{ .key = "doc:1", .value = "{}" }} },
             }));
@@ -8492,6 +8510,25 @@ fn consumerTests() type {
                     try std.testing.expectEqual(@as(usize, 0), unproposed.status_calls);
                     try std.testing.expectEqual(@as(usize, 0), unproposed.prepares.items.len);
                     try std.testing.expectEqual(@as(usize, 0), unproposed.resolves.items.len);
+                }
+                if (producer == .ordinary) {
+                    const Probe = struct {
+                        probes: usize = 0,
+                        fn choose(ptr: *anyopaque, _: std.mem.Allocator, _: u64, _: db_mod.types.CancellationToken) !bool {
+                            const self: *@This() = @ptrCast(@alignCast(ptr));
+                            self.probes += 1;
+                            return self.probes == 1;
+                        }
+                    };
+                    var probe = Probe{};
+                    var blocked: Recorder = .{ .labelled_begin_failure = error.UnexpectedHttpStatus };
+                    defer blocked.deinit(a);
+                    var options: ExecuteOptions = .{ .transaction_protocol = .{ .ptr = &probe, .probe = Probe.choose } };
+                    try std.testing.expectError(error.PreDispatchDecisionAdmissionUnavailable, executeMultiTableCommitWithOptions(a, FakeCatalog.iface(), blocked.worker(), @splat(30), 10, 11, &labelled, .write, null, options));
+                    try std.testing.expectEqual(@as(usize, 2), probe.probes);
+                    options.retain_terminal = true;
+                    try std.testing.expectError(error.CommitDecisionUnknown, executeMultiTableCommitWithOptions(a, FakeCatalog.iface(), blocked.worker(), @splat(31), 10, 11, &labelled, .write, null, options));
+                    try std.testing.expectEqual(@as(usize, 2), probe.probes);
                 }
                 var untouched = Recorder{};
                 defer untouched.deinit(a);

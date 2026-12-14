@@ -1240,6 +1240,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "hosted participant attempt deadline preserves the server outcome window",
             "hosted participant rediscovery retries only pre-decision leader unavailability",
             "distributed txn coordinator aborts only participants that may have begun",
+            "distributed txn coordinator groups by range and commits all participants",
             "DistributedEntitySink deletes an old pinned copy while moving a key",
             "DistributedEntitySink live replay preserves curator redirects and alias union",
             "DistributedEntitySink upserts a merge transform per entity",

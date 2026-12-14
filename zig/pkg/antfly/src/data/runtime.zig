@@ -19192,6 +19192,7 @@ pub const DataServer = struct {
             .vtable = &.{
                 .batch_group = localRaftBatchGroup,
                 .batch_group_with_cancellation = localRaftBatchGroupWithCancellation,
+                .transaction_protocol_ready = transactionProtocolReady,
                 .batch_group_routed_with_cancellation = batchGroupRoutedWithCancellation,
                 .batch_group_identified = batchGroupIdentified,
                 .batch_group_participant = batchGroupParticipant,
@@ -24734,6 +24735,37 @@ pub const DataServer = struct {
         const current = host.raftStatus(group) orelse return false;
         return current.hard.current_term == term and dataRaftConfStateFingerprint(current.conf_state) == plan.conf_state_fingerprint and
             active.protocol_version.load(.acquire) <= released_row_decoder and active.pending_version.load(.acquire) <= released_row_decoder;
+    }
+
+    fn transactionProtocolReady(ptr: *anyopaque, a: std.mem.Allocator, group: u64, cancellation: antfly.db.types.CancellationToken) !bool {
+        const self: *DataServer = @ptrCast(@alignCast(ptr));
+        if (self.quepaxa_shards) |host| switch (host.route(group)) {
+            .raft => {},
+            else => return true,
+        };
+        const raft = self.data_raft orelse return true;
+        const required = @import("../common/data_raft_protocol.zig").batch_nonhistory_producer_protocol_version;
+        const active = try self.dataRaftProtocolActivationEntry(group);
+        defer active.release(self.alloc);
+        if (active.protocol_version.load(.acquire) >= required) return true;
+        const host = raft.host.http_host.host;
+        var plan = capture: {
+            lockAtomic(&self.data_raft_mutex);
+            defer self.data_raft_mutex.unlock();
+            // A remote-only participant performs its own admission.
+            const status = host.raftStatus(group) orelse return true;
+            break :capture try self.dataRaftProtocolProbePlanLocked(a, raft, group, status.conf_state, host.cfg.local_node_id);
+        };
+        defer plan.deinit(a);
+        var signal = antfly.raft.transport.http_common.RequestCancellation.fromToken(cancellation);
+        const deadline = self.dataRaftMonotonicNs() +| std.time.ns_per_s;
+        const result = self.dataRaftBatchProtocolPreflight(a, plan, required, deadline, &signal);
+        try cancellation.check();
+        if (result.activatable_version != required) return false;
+        lockAtomic(&self.data_raft_mutex);
+        defer self.data_raft_mutex.unlock();
+        const current = host.raftStatus(group) orelse return false;
+        return dataRaftConfStateFingerprint(current.conf_state) == plan.conf_state_fingerprint;
     }
 
     fn batchGroupRoutedWithCancellation(
