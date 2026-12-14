@@ -267,24 +267,54 @@ fn exerciseRaftAgentAuthority(scenario: enum { worker_handoff, external_placemen
             .incarnation = grant.agent_incarnation,
             .recover_paired_projections_from_backup = profile.recover_job_projection_from_backup,
         };
-        var paired = try runtime.Server.init(alloc, paired_cfg);
-        defer paired.deinit();
-        const paired_store = paired.server.svc.projectedStore().?;
-        try std.testing.expect((try paired_store.latestCheckpoint(group)).?.commit_index >= later_catalog.index);
-        const nodes = try paired_store.listNodes(a, group);
-        try std.testing.expect(for (nodes) |node| {
-            if (node.node_id == 444) break true;
-        } else false);
-        const restored_host = paired.agent_host.?;
-        try std.testing.expectEqual(package.jobs.index, try restored_host.voter.jobs.appliedIndex(grant.agent_group));
-        try paired.start();
-        try paired.bootstrapCluster(group, 3, &endpoints);
-        var paired_driver = progress.init(io, paired.raftProgressSource(), 20 * std.time.ns_per_ms);
-        defer paired_driver.deinit();
-        try paired_driver.start();
-        try restored_host.activate(paired.server.svc);
-        const restored_api = paired.server.owned_public_http_server.?;
-        try std.testing.expectEqual(.cancelled, (try restored_api.research_job_store.load(a, key, "")).?.state);
+        const compacted = restored: {
+            var paired = try runtime.Server.init(alloc, paired_cfg);
+            defer paired.deinit();
+            const paired_store = paired.server.svc.projectedStore().?;
+            try std.testing.expect((try paired_store.latestCheckpoint(group)).?.commit_index >= later_catalog.index);
+            const nodes = try paired_store.listNodes(a, group);
+            try std.testing.expect(for (nodes) |node| {
+                if (node.node_id == 444) break true;
+            } else false);
+            const snapshot_index = (try paired_store.latestCheckpoint(group)).?.commit_index;
+            const snapshot_bytes = try paired_store.snapshotBuilder().buildSnapshot(a, group);
+            const restored_host = paired.agent_host.?;
+            try std.testing.expectEqual(package.jobs.index, try restored_host.voter.jobs.appliedIndex(grant.agent_group));
+            try paired.start();
+            try paired.bootstrapCluster(group, 3, &endpoints);
+            var paired_driver = progress.init(io, paired.raftProgressSource(), 20 * std.time.ns_per_ms);
+            defer paired_driver.deinit();
+            try paired_driver.start();
+            try restored_host.activate(paired.server.svc);
+            const restored_api = paired.server.owned_public_http_server.?;
+            try std.testing.expectEqual(.cancelled, (try restored_api.research_job_store.load(a, key, "")).?.state);
+            break :restored .{ .index = snapshot_index, .bytes = snapshot_bytes };
+        };
+        const raft_storage = @import("../raft/storage/mod.zig");
+        {
+            var layout = try raft_storage.ReplicaPathLayout.initForLocalNode(a, catalog_root, group, 3);
+            defer layout.deinit(a);
+            var wal = try raft_storage.WalReplicaState.init(alloc, layout, .{});
+            defer wal.deinit();
+            const log = wal.storage();
+            var initial = try log.initialState(alloc);
+            defer initial.deinit(alloc);
+            try std.testing.expect(compacted.index > package.catalog_index);
+            try wal.groupStorage().compactSnapshot(group, .{
+                .metadata = .{ .index = compacted.index, .term = try log.term(compacted.index), .conf_state = initial.conf_state },
+                .data = compacted.bytes,
+            }, compacted.index);
+            try std.testing.expect((try log.firstIndex()) > package.catalog_index + 1);
+        }
+        {
+            var reopened_pair = try runtime.Server.init(alloc, paired_cfg);
+            defer reopened_pair.deinit();
+            const catalog = reopened_pair.server.svc.projectedStore().?;
+            try std.testing.expect((try catalog.latestCheckpoint(group)).?.commit_index >= compacted.index);
+        }
+        const parked_compacted = try std.fs.path.join(a, &.{ catalog_root, "parked-compacted-metadata-apply-store" });
+        try std.Io.Dir.renamePreserve(cwd, catalog_projection, cwd, parked_compacted, io);
+        try std.testing.expectError(error.WrongApplicationHistory, runtime.Server.init(alloc, paired_cfg));
         return;
     }
     if (scenario == .external_placement) {

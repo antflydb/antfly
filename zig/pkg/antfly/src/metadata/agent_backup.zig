@@ -191,15 +191,8 @@ pub const CatalogRecoveryTarget = struct {
         try std.Io.Dir.cwd().access(io, wal_path, .{});
         var wal = try raft_storage.WalReplicaState.init(a, layout, .{});
         defer wal.deinit();
-        if (!try wal.confirmsCommit(package.catalog_index, package.catalog_term)) return error.WrongApplicationHistory;
         const log = wal.storage();
-        try verifyCatalogIdentity(a, log, package);
-        const first = try log.firstIndex();
-        if (first -| 1 > package.catalog_index) return error.WrongApplicationHistory;
-
-        const binding = try metadata_storage.apply_store.agentBackupSnapshotBinding(a, self.group, package.catalog_payload);
-        if (!std.meta.eql(binding.incarnation, @as(?@FieldType(Grant, "metadata_incarnation"), grant.metadata_incarnation)) or
-            !std.meta.eql(binding.grant, @as(?Grant, grant))) return error.AgentPlacementMismatch;
+        const retained_base = (try log.firstIndex()) -| 1;
 
         var cfg: metadata_storage.ApplyStoreConfig = .{ .root_dir = self.root };
         if (@hasField(metadata_storage.ApplyStoreConfig, "context")) cfg.context = self.storage_context;
@@ -208,12 +201,26 @@ pub const CatalogRecoveryTarget = struct {
         const builder = projection.snapshotBuilder();
         const commit = wal.store.hard_state.commit_index;
         var cursor = if (try projection.latestCheckpoint(self.group)) |existing| blk: {
-            if (existing.quepaxa_prefix != null or existing.commit_index > commit) return error.WrongApplicationHistory;
+            if (existing.quepaxa_prefix != null or existing.commit_index < retained_base or existing.commit_index > commit)
+                return error.WrongApplicationHistory;
             if (existing.commit_index < package.catalog_index) return error.ExistingApplicationSnapshot;
+            // Compaction can retire the backup cut after a successful restore.
+            // Validate the live projection at its own retained cursor.
+            try verifyCatalogIdentity(a, log, grant, existing.commit_index);
             const identity = try projection.getMetadataIncarnation(self.group) orelse return error.MissingMetadataIncarnation;
             if (!std.meta.eql(identity, grant.metadata_incarnation)) return error.AgentPlacementMismatch;
+            const placement = (try projection.getJobState(a, self.group, Grant.key)) orelse return error.MissingAgentPlacement;
+            defer a.free(placement);
+            if (!std.meta.eql(try Grant.decode(placement), grant)) return error.AgentPlacementMismatch;
             break :blk existing.commit_index;
         } else blk: {
+            if (retained_base > package.catalog_index or !try wal.confirmsCommit(package.catalog_index, package.catalog_term))
+                return error.WrongApplicationHistory;
+            try verifyCatalogIdentity(a, log, grant, package.catalog_index);
+            const binding = try metadata_storage.apply_store.agentBackupSnapshotBinding(a, self.group, package.catalog_payload);
+            const identity = binding.incarnation orelse return error.MissingMetadataIncarnation;
+            const placement = binding.grant orelse return error.MissingAgentPlacement;
+            if (!std.meta.eql(identity, grant.metadata_incarnation) or !std.meta.eql(placement, grant)) return error.AgentPlacementMismatch;
             if (!try builder.installSnapshot(a, self.group, package.catalog_index, package.catalog_payload)) return error.SnapshotInstallUnsupported;
             break :blk package.catalog_index;
         };
@@ -232,30 +239,30 @@ pub const CatalogRecoveryTarget = struct {
     }
 };
 
-fn verifyCatalogIdentity(a: std.mem.Allocator, log: @import("raft_engine").core.Storage, package: Package) !void {
+fn verifyCatalogIdentity(a: std.mem.Allocator, log: @import("raft_engine").core.Storage, grant: Grant, through: u64) !void {
     var index = try log.firstIndex();
     if (index > 1) {
         var retained = try log.snapshot(a);
         defer retained.deinit(a);
-        if (retained.metadata.index == 0 or retained.metadata.index > package.catalog_index) return error.WrongApplicationHistory;
-        const binding = try metadata_storage.apply_store.agentBackupSnapshotBinding(a, package.grant.metadata_group, retained.data);
+        if (retained.metadata.index == 0 or retained.metadata.index > through) return error.WrongApplicationHistory;
+        const binding = try metadata_storage.apply_store.agentBackupSnapshotBinding(a, grant.metadata_group, retained.data);
         if (binding.incarnation) |identity| {
-            if (!std.meta.eql(identity, package.grant.metadata_incarnation)) return error.AgentPlacementMismatch;
+            if (!std.meta.eql(identity, grant.metadata_incarnation)) return error.AgentPlacementMismatch;
             return;
         }
         if (retained.metadata.index + 1 != index) return error.WrongApplicationHistory;
     }
-    while (index <= package.catalog_index) {
+    while (index <= through) {
         var scratch = std.heap.ArenaAllocator.init(a);
         defer scratch.deinit();
         const s = scratch.allocator();
-        const batch = try log.entries(s, index, @min(package.catalog_index, index +| 15) + 1, 4 * 1024 * 1024);
+        const batch = try log.entries(s, index, @min(through, index +| 15) + 1, 4 * 1024 * 1024);
         if (batch.len == 0 or batch[0].index != index) return error.WrongApplicationHistory;
         for (batch) |entry| {
             if (entry.entry_type != .normal or entry.data.len == 0) continue;
             const command = (try metadata_storage.apply_store.decodeTransitionCommand(s, entry.data)) orelse continue;
             if (command == .initialize_metadata_incarnation) {
-                if (!std.meta.eql(command.initialize_metadata_incarnation, package.grant.metadata_incarnation)) return error.AgentPlacementMismatch;
+                if (!std.meta.eql(command.initialize_metadata_incarnation, grant.metadata_incarnation)) return error.AgentPlacementMismatch;
                 return;
             }
         }
