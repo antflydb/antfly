@@ -190,25 +190,43 @@ fn exerciseRaftAgentAuthority(scenario: enum { worker_handoff, external_placemen
         try std.testing.expectEqual(cut.jobs.prefix, package.jobs.prefix);
         const job_history = package.job_history orelse return error.MissingAgentBackupHistory;
         try std.testing.expectEqual(worker.voter.peer.log.config.members, job_history.members);
+        try std.testing.expectEqual(job_history.members, package.catalog_members.?);
         {
-            // Reconstruct a private WAL without copying files from the old
-            // owner or carrying any of its uncommitted votes into the image.
+            const staged = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/staged-agent-recovery", .{tmp.sub_path});
+            try std.testing.expectError(error.AgentPlacementMismatch, agent_backup.stageFreshVoter(alloc, io, encoded_backup, grant, backup_key, staged, 99));
+            try agent_backup.stageFreshVoter(alloc, io, encoded_backup, grant, backup_key, staged, 3);
+            try std.testing.expectError(error.PathAlreadyExists, agent_backup.stageFreshVoter(alloc, io, encoded_backup, grant, backup_key, staged, 3));
             const Wal = @import("../storage/wal_runtime.zig").WAL;
             const Log = @TypeOf(worker.log);
-            const wal_path = try std.fmt.allocPrintSentinel(a, ".zig-cache/tmp/{s}/portable-job-history", .{tmp.sub_path}, 0);
+            const wal_path = try std.fmt.allocPrintSentinel(a, "{s}/jobs/wal", .{staged}, 0);
             var journal = try Wal.open(wal_path.ptr, .{ .backend = .lsm });
             defer journal.close();
             var config = worker.log.config;
             config.node = 3;
-            var log = try Log.create(alloc, &journal, config);
+            var log = try Log.recover(alloc, &journal, config);
             defer log.deinit();
-            var commands = job_history.commands;
-            while (try agent_backup.Package.JobHistory.next(&commands)) |command| {
-                const digest = @import("quepaxa").commandDigest(command.request, command.bytes);
-                try log.catchUp(config.node, try log.slot(log.committed + 1), digest, command.request, command.bytes);
-            }
             try std.testing.expectEqual(package.jobs.index, log.committed);
             try std.testing.expectEqual(package.jobs.prefix, try log.prefixHash(log.committed));
+            var staged_jobs = try metadata_storage.ApplyStore.init(alloc, .{ .root_dir = try std.fmt.allocPrint(a, "{s}/jobs/metadata", .{staged}) });
+            defer staged_jobs.deinit();
+            try std.testing.expectEqualSlices(u8, at_cut, (try staged_jobs.getJobState(a, grant.agent_group, row_key)).?);
+
+            const staged_catalog = try std.fmt.allocPrint(a, "{s}/catalog", .{staged});
+            const raft_storage = @import("../raft/storage/mod.zig");
+            var layout = try raft_storage.ReplicaPathLayout.initForLocalNode(a, staged_catalog, group, 3);
+            defer layout.deinit(a);
+            var raft_state = try raft_storage.WalReplicaState.init(alloc, layout, .{});
+            defer raft_state.deinit();
+            try std.testing.expect(try raft_state.confirmsCommit(package.catalog_index, package.catalog_term));
+            try std.testing.expectEqual(package.catalog_index, raft_state.completedAppliedIndex());
+            var initial = try raft_state.storage().initialState(alloc);
+            defer initial.deinit(alloc);
+            try std.testing.expectEqualSlices(u64, &job_history.members, initial.conf_state.voters);
+            try std.testing.expectError(error.AgentBackupAwaitingAdmission, @import("agent_placement.zig").open(alloc, io, .{
+                .root = staged_catalog,
+                .catalog = null,
+                .snapshots = staged_catalog,
+            }, group, null, .recover));
         }
         try std.testing.expectError(error.AgentPlacementMismatch, agent_backup.Package.open(encoded_backup, mismatched, backup_key, limit));
         encoded_backup[encoded_backup.len - 35] ^= 1;

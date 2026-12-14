@@ -1460,7 +1460,7 @@ The rolling test starts three previous-build processes and upgrades them one at 
 
 Start a metadata voter with its usual `--quepaxa-agents` profile and `--write-agent-backup /path/to/agent-backup.bin` to export one authenticated catalog and job backup after both quorums are available. The destination directory must exist, and each export uses a new filename. To recover missing projections, set `recover_paired_projections_from_backup` to the backup path in the agent profile and use `"mode": "recover"`. Recovery verifies both retained WALs and reapplies commits after the backup.
 
-New backup files also carry the job voter roster and the committed QuePaxa commands through the job snapshot cut. Readers verify that those commands reproduce the authenticated prefix hash. Existing projection-only backup files remain readable for recovery with retained WALs.
+New backup files also carry the job voter roster and the committed QuePaxa commands through the job snapshot cut. Readers verify that those commands reproduce the authenticated prefix hash. When the Raft catalog has the same stable roster at the capture cut, the backup certifies that roster for both groups. Earlier backup formats remain readable for recovery with retained WALs.
 
 The hosted fixture exercises the executable flag and starts a cold majority with both projections missing on each voter.
 

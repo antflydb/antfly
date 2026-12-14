@@ -11198,11 +11198,22 @@ pub const MetadataHttpService = struct {
         const cut = (try store.latestCheckpoint(group)) orelse return error.MissingMetadataSnapshot;
         if (cut.commit_index < fence) return error.AgentBackupCatalogChanged;
         const term = try self.raft.host.http_host.raftTermAt(group, cut.commit_index);
+        const members = try self.agentBackupCatalogMembers(cut.commit_index);
         const pin = store.snapshotBuilder().prepareSnapshot(group, cut.commit_index) catch |err| switch (err) {
             error.AppliedSnapshotIndexMismatch => return error.AgentBackupCatalogChanged,
             else => return err,
         };
-        return .{ .grant = grant, .index = cut.commit_index, .term = term, .source = pin orelse return error.MissingMetadataSnapshot };
+        return .{ .grant = grant, .index = cut.commit_index, .term = term, .members = members, .source = pin orelse return error.MissingMetadataSnapshot };
+    }
+
+    fn agentBackupCatalogMembers(self: *MetadataHttpService, index: u64) !?[3]u64 {
+        const raft_status = self.raft.host.http_host.host.raftStatus(self.metadata_group_id) orelse return error.AgentBackupCatalogChanged;
+        if (raft_status.applied_index != index or raft_status.hard.commit_index != index) return error.AgentBackupCatalogChanged;
+        const conf = raft_status.conf_state;
+        if (conf.voters.len != 3 or conf.voters_outgoing.len != 0 or conf.learners.len != 0 or conf.learners_next.len != 0 or conf.auto_leave) return null;
+        var members = conf.voters[0..3].*;
+        std.mem.sort(u64, &members, {}, comptime std.sort.asc(u64));
+        return members;
     }
 
     pub fn verifyAgentBackupCatalog(self: *MetadataHttpService, pin: @import("agent_backup.zig").CatalogPin, request: api_operation.RequestContext) !void {
@@ -11216,6 +11227,7 @@ pub const MetadataHttpService = struct {
         const cut = (try store.latestCheckpoint(self.metadata_group_id)) orelse return error.MissingMetadataSnapshot;
         if (cut.commit_index != pin.index or try self.raft.host.http_host.raftTermAt(self.metadata_group_id, pin.index) != pin.term)
             return error.AgentBackupCatalogChanged;
+        if (pin.members != null and !std.meta.eql(try self.agentBackupCatalogMembers(pin.index), pin.members)) return error.AgentBackupCatalogChanged;
     }
 
     /// Supply the exact source and destination identities to the destination

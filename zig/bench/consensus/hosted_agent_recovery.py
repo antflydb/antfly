@@ -423,7 +423,7 @@ def exercise_paired_backup(binary, root):
         host.wait_for(3, f"paired agent backup written path={backup}")
         with backup.open("rb") as artifact:
             header = artifact.read(96)
-            if len(header) != 96 or header[:8] != b"AFAGBKP2":
+            if len(header) != 96 or header[:8] != b"AFAGBKP3":
                 raise AssertionError("unexpected paired backup format")
             catalog_cut = int.from_bytes(header[88:96], "big")
         if backup.stat().st_mode & 0o077:

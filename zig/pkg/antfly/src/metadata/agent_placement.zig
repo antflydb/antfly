@@ -60,6 +60,7 @@ pub const Mode = enum { provision, recover };
 
 pub const Paths = struct { root: []const u8, catalog: ?[]const u8, snapshots: []const u8 };
 const marker = "antfly-agent-placement";
+pub const staged_backup_marker = "antfly-agent-backup-staged";
 
 /// Raft may create an ordinary root. An independent placement can only win
 /// the same directory name by publishing an already sealed, fresh root.
@@ -142,6 +143,9 @@ fn inspect(io: std.Io, path: []const u8, expected: ?Seal) !bool {
         else => return err,
     };
     defer dir.close(io);
+    if (dir.statFile(io, staged_backup_marker, .{ .follow_symlinks = false })) |_| {
+        return error.AgentBackupAwaitingAdmission;
+    } else |err| if (err != error.FileNotFound) return err;
     const stat = dir.statFile(io, marker, .{ .follow_symlinks = false }) catch |err| switch (err) {
         error.FileNotFound => return if (expected == null) true else error.MissingAgentPlacement,
         else => return err,

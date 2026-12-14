@@ -25,6 +25,7 @@ const qp = @import("quepaxa");
 const Hmac = std.crypto.auth.hmac.sha2.HmacSha256;
 const projection_magic = "AFAGBKP1";
 const history_magic = "AFAGBKP2";
+const common_roster_magic = "AFAGBKP3";
 const header_size = 160;
 const tag_size = 32;
 const job_voter_count = 3;
@@ -41,6 +42,7 @@ pub const CatalogPin = struct {
     grant: Grant,
     index: u64,
     term: u64,
+    members: ?[job_voter_count]u64,
     source: checkpoint.Pin,
 };
 
@@ -104,7 +106,8 @@ pub const Cut = struct {
         if (size >= limit) return error.SnapshotTooLarge;
 
         var header: [header_size]u8 = undefined;
-        header[0..8].* = history_magic.*;
+        const shared_members = std.meta.eql(self.catalog.members, @as(?[job_voter_count]u64, self.job_history.members));
+        header[0..8].* = if (shared_members) common_roster_magic.* else history_magic.*;
         header[8..88].* = try self.catalog.grant.encode();
         std.mem.writeInt(u64, header[88..96], self.catalog.index, .big);
         std.mem.writeInt(u64, header[96..104], self.catalog.term, .big);
@@ -156,6 +159,7 @@ pub const Package = struct {
     catalog_payload: []const u8,
     jobs: metadata_snapshot.Snapshot,
     job_history: ?JobHistory,
+    catalog_members: ?[job_voter_count]u64,
 
     pub const JobHistory = struct {
         members: [job_voter_count]u64,
@@ -227,7 +231,8 @@ pub const Package = struct {
     pub fn open(bytes: []const u8, expected: Grant, key: [32]u8, limit: u64) !Package {
         if (bytes.len > limit) return error.SnapshotTooLarge;
         if (bytes.len <= header_size + tag_size) return error.InvalidAgentBackup;
-        const has_history = std.mem.eql(u8, bytes[0..8], history_magic);
+        const shared_members = std.mem.eql(u8, bytes[0..8], common_roster_magic);
+        const has_history = shared_members or std.mem.eql(u8, bytes[0..8], history_magic);
         if (!has_history and !std.mem.eql(u8, bytes[0..8], projection_magic)) return error.InvalidAgentBackup;
         const catalog_len = std.mem.readInt(u64, bytes[144..152], .big);
         const jobs_len = std.mem.readInt(u64, bytes[152..160], .big);
@@ -248,13 +253,15 @@ pub const Package = struct {
         const jobs_offset = header_size + @as(usize, @intCast(catalog_len));
         const history_offset = @as(usize, @intCast(projection_len)) - tag_size;
         const prefix = bytes[112..144].*;
+        const history = if (has_history) try JobHistory.open(bytes[history_offset..payload_end], jobs_index, prefix) else null;
         return .{
             .grant = grant,
             .catalog_index = catalog_index,
             .catalog_term = catalog_term,
             .catalog_payload = bytes[header_size..jobs_offset],
             .jobs = .{ .index = jobs_index, .prefix = prefix, .payload = bytes[jobs_offset..history_offset] },
-            .job_history = if (has_history) try JobHistory.open(bytes[history_offset..payload_end], jobs_index, prefix) else null,
+            .job_history = history,
+            .catalog_members = if (shared_members) history.?.members else null,
         };
     }
 };
@@ -348,6 +355,99 @@ pub const CatalogRecoveryTarget = struct {
         try wal.flushForShutdown();
     }
 };
+
+/// Build replica storage at the certified cut in a private directory. A
+/// startup guard prevents these WALs from serving before explicit admission.
+pub fn stageFreshVoter(a: std.mem.Allocator, io: std.Io, encoded: []const u8, expected: Grant, key: [32]u8, root: []const u8, node: u64) !void {
+    const package = try Package.open(encoded, expected, key, max_package_bytes);
+    var members = package.catalog_members orelse return error.MissingAgentBackupCatalogRoster;
+    const history = package.job_history orelse return error.MissingAgentBackupHistory;
+    if (std.mem.indexOfScalar(u64, &members, node) == null) return error.AgentPlacementMismatch;
+    const catalog = try metadata_storage.apply_store.agentBackupSnapshotBinding(a, expected.metadata_group, package.catalog_payload);
+    const job_snapshot = try metadata_storage.apply_store.agentBackupSnapshotBinding(a, expected.agent_group, package.jobs.payload);
+    const catalog_id = catalog.incarnation orelse return error.MissingMetadataIncarnation;
+    const job_id = job_snapshot.incarnation orelse return error.MissingMetadataIncarnation;
+    const placement = catalog.grant orelse return error.MissingAgentPlacement;
+    var commands = history.commands;
+    const first = (try Package.JobHistory.next(&commands)) orelse return error.MissingAgentSource;
+    const source = try @import("quepaxa_jobs.zig").decodeBoundSource(first.bytes);
+    if (!std.meta.eql(catalog_id, expected.metadata_incarnation) or !std.meta.eql(job_id, expected.agent_incarnation) or
+        !std.meta.eql(placement, expected) or !std.meta.eql(source, expected)) return error.AgentPlacementMismatch;
+
+    const cwd = std.Io.Dir.cwd();
+    try cwd.createDir(io, root, .default_dir);
+    errdefer cwd.deleteTree(io, root) catch {};
+    const catalog_root = try std.fs.path.join(a, &.{ root, "catalog" });
+    defer a.free(catalog_root);
+    const jobs_root = try std.fs.path.join(a, &.{ root, "jobs" });
+    defer a.free(jobs_root);
+    const fs = @import("antfly_runtime_fs").fs_paths;
+    try fs.createDirPathPortable(io, catalog_root);
+    try fs.createDirPathPortable(io, jobs_root);
+    {
+        const catalog_dir = try cwd.openDir(io, catalog_root, .{});
+        defer catalog_dir.close(io);
+        const marker = try catalog_dir.createFile(io, @import("agent_placement.zig").staged_backup_marker, .{ .exclusive = true });
+        defer marker.close(io);
+        try marker.sync(io);
+        try fs.syncDirectoryHandlePortable(io, catalog_dir);
+        try fs.syncDirPortable(io, root);
+        try fs.syncDirPortable(io, std.fs.path.dirname(root) orelse ".");
+    }
+
+    var layout = try raft_storage.ReplicaPathLayout.initForLocalNode(a, catalog_root, expected.metadata_group, node);
+    defer layout.deinit(a);
+    var raft_wal = try raft_storage.WalReplicaState.init(a, layout, .{});
+    defer raft_wal.deinit();
+    try raft_wal.groupStorage().persistReady(expected.metadata_group, .{
+        .snapshot = .{
+            .metadata = .{ .index = package.catalog_index, .term = package.catalog_term, .conf_state = .{ .voters = &members } },
+            .data = @constCast(package.catalog_payload),
+        },
+        .hard_state = .{ .current_term = package.catalog_term, .commit_index = package.catalog_index },
+    });
+    var catalog_store = try metadata_storage.ApplyStore.init(a, .{ .root_dir = catalog_root });
+    defer catalog_store.deinit();
+    if (!try catalog_store.snapshotBuilder().installSnapshot(a, expected.metadata_group, package.catalog_index, package.catalog_payload))
+        return error.SnapshotInstallUnsupported;
+    try raft_wal.setAppliedIndex(package.catalog_index);
+    try raft_wal.flushForShutdown();
+
+    const Wal = @import("../storage/wal_runtime.zig").WAL;
+    const Log = qp.ReplicaLog(job_voter_count, Wal);
+    const wal_path = try std.fmt.allocPrintSentinel(a, "{s}/wal", .{jobs_root}, 0);
+    defer a.free(wal_path);
+    var job_wal = try Wal.open(wal_path.ptr, .{ .backend = .lsm });
+    defer job_wal.close();
+    var jobs_log = try Log.create(a, &job_wal, .{
+        .node = node,
+        .group = expected.agent_group,
+        .members = history.members,
+        .epoch = 1,
+        .ordered_membership = true,
+        .incarnation = expected.agent_incarnation,
+        .application = @import("quepaxa_jobs.zig").bound_application_id,
+    });
+    defer jobs_log.deinit();
+    commands = history.commands;
+    while (try Package.JobHistory.next(&commands)) |command| {
+        const digest = qp.commandDigest(command.request, command.bytes);
+        try jobs_log.catchUp(node, try jobs_log.slot(jobs_log.committed + 1), digest, command.request, command.bytes);
+    }
+    if (jobs_log.committed != package.jobs.index or !std.meta.eql(try jobs_log.prefixHash(jobs_log.committed), package.jobs.prefix))
+        return error.WrongApplicationHistory;
+    try job_wal.sync(true);
+    const jobs_projection = try std.fs.path.join(a, &.{ jobs_root, "metadata" });
+    defer a.free(jobs_projection);
+    var job_store = try metadata_storage.ApplyStore.init(a, .{ .root_dir = jobs_projection });
+    defer job_store.deinit();
+    try job_store.enrollQuePaxaGroup(expected.agent_group);
+    try job_store.installQuePaxaSnapshot(a, expected.agent_group, package.jobs.index, package.jobs.payload, null, package.jobs.prefix);
+    try fs.syncDirPortable(io, jobs_root);
+    try fs.syncDirPortable(io, catalog_root);
+    try fs.syncDirPortable(io, root);
+    try fs.syncDirPortable(io, std.fs.path.dirname(root) orelse ".");
+}
 
 fn verifyCatalogIdentity(a: std.mem.Allocator, log: @import("raft_engine").core.Storage, grant: Grant, through: u64) !void {
     var index = try log.firstIndex();

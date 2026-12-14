@@ -42,11 +42,15 @@ fn verifiedHistory(app: u64) bool {
 }
 
 fn decodeSourceGrant(entry: anytype, cfg: anytype) !SourceGrant {
-    const raw = entry.content.bytes();
-    if (entry.slot.index != 1 or entry.disposition != .execute or !std.mem.startsWith(u8, raw, source_magic)) return error.InvalidAgentPlacement;
-    const grant = try SourceGrant.decode(raw[source_magic.len..]);
+    if (entry.slot.index != 1 or entry.disposition != .execute) return error.InvalidAgentPlacement;
+    const grant = try decodeBoundSource(entry.content.bytes());
     try checkDestination(cfg, grant);
     return grant;
+}
+
+pub fn decodeBoundSource(command: []const u8) !SourceGrant {
+    if (!std.mem.startsWith(u8, command, source_magic)) return error.InvalidAgentPlacement;
+    return SourceGrant.decode(command[source_magic.len..]);
 }
 
 fn checkDestination(cfg: anytype, grant: SourceGrant) !void {
