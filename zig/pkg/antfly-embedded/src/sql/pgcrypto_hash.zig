@@ -24,13 +24,27 @@ pub const Algorithm = enum {
     sha256,
     sha384,
     sha512,
+    @"sha512-224",
+    @"sha512-256",
+    @"sha3-224",
+    @"sha3-256",
+    @"sha3-384",
+    @"sha3-512",
+    blake2s256,
+    blake2b512,
 
     pub fn parse(name: []const u8) !Algorithm {
         inline for (std.enums.values(Algorithm)) |algorithm| {
             const tag = @tagName(algorithm);
             if (std.ascii.eqlIgnoreCase(name, tag)) return algorithm;
-            if (comptime algorithm != .md5) {
-                if (std.ascii.eqlIgnoreCase(name, "sha-" ++ tag[3..])) return algorithm;
+            const alias: ?[]const u8 = comptime switch (algorithm) {
+                .sha1, .sha224, .sha256, .sha384, .sha512 => "sha-" ++ tag[3..],
+                .@"sha512-224", .@"sha512-256" => "sha-512/" ++ tag[7..],
+                .blake2s256, .blake2b512 => tag[0..7] ++ "-" ++ tag[7..],
+                else => null,
+            };
+            if (alias) |other| {
+                if (std.ascii.eqlIgnoreCase(name, other)) return algorithm;
             }
         }
         return error.InvalidPgcryptoHash;
@@ -44,6 +58,14 @@ pub const Algorithm = enum {
             .sha256 => std.crypto.hash.sha2.Sha256,
             .sha384 => std.crypto.hash.sha2.Sha384,
             .sha512 => std.crypto.hash.sha2.Sha512,
+            .@"sha512-224" => std.crypto.hash.sha2.Sha512_224,
+            .@"sha512-256" => std.crypto.hash.sha2.Sha512_256,
+            .@"sha3-224" => std.crypto.hash.sha3.Sha3_224,
+            .@"sha3-256" => std.crypto.hash.sha3.Sha3_256,
+            .@"sha3-384" => std.crypto.hash.sha3.Sha3_384,
+            .@"sha3-512" => std.crypto.hash.sha3.Sha3_512,
+            .blake2s256 => std.crypto.hash.blake2.Blake2s256,
+            .blake2b512 => std.crypto.hash.blake2.Blake2b512,
         };
     }
 
@@ -94,4 +116,22 @@ pub fn update(sha: anytype, bytes: []const u8, work: *Context) !void {
         sha.update(rest[0..n]);
         rest = rest[n..];
     }
+}
+
+test "pgcrypto SHA3, SHA512/t and BLAKE2 HMAC match PostgreSQL 18.7" {
+    var work: Context = .{ .alloc = std.testing.failing_allocator };
+    var result: [64]u8 = undefined;
+    var expected: [64]u8 = undefined;
+    for ([_]struct { []const u8, []const u8 }{
+        .{ "SHA3-256", "09b6dbab8d11795ca7c8d82f1cf91682013c7cb980abbb25473be4ae7f7b5683" },
+        .{ "SHA-512/224", "28bc0433ef684ea9877c2f2437aa0ccfc2e8eb3a9b4c731606877b4f" },
+        .{ "sha512-256", "f367b7ca80ab2cf85c23e58b73a8fd525a6fa2c66ff105804a2d4cf4df06e129" },
+        .{ "BLAKE2s-256", "0018bfddc0c878b3e270c6e59b35af01e164a42d89499c9447a90b58a4d60eb3" },
+        .{ "blake2b512", "05cc4815438d5cfe68fff446b8df57828cc96189de4b4e928e3f06d815d64e5bc15124a02ffd39859b3e2476da03bc0235ca86df623af2a5631779809e9fd04a" },
+    }) |case| {
+        const algo = try Algorithm.parse(case[0]);
+        try algo.compute(&result, "abc", "key", &work);
+        try std.testing.expectEqualSlices(u8, try std.fmt.hexToBytes(&expected, case[1]), result[0..algo.outputSize()]);
+    }
+    try std.testing.expectError(error.InvalidPgcryptoHash, Algorithm.parse("sha512/256"));
 }

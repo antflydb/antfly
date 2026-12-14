@@ -244,6 +244,145 @@ const Packet = struct {
     }
 };
 
+// pgp_key_id is an envelope inspection function. Stop at encrypted data:
+// the caller need not supply a password and no payload is authenticated.
+fn recipientLength(input: *[]const u8, header: u8) !Length {
+    if (header & 0x40 != 0) return Length.read(input);
+    const length: usize = switch (@as(u2, @truncate(header))) {
+        0 => (try consume(input, 1))[0],
+        1 => std.mem.readInt(u16, (try consume(input, 2))[0..2], .big),
+        2 => std.mem.readInt(u32, (try consume(input, 4))[0..4], .big),
+        3 => return error.InvalidPgpMessage,
+    };
+    return .{ .n = length };
+}
+
+// RFC 4880 section 12.2. For a secret subkey only the public fields
+// participate in its fingerprint. Ignore signing-only RSA and DSA keys.
+fn encryptionSubkey(body: []const u8, work: *Context) !?[8]u8 {
+    var rest = body;
+    const prefix = try consume(&rest, 6);
+    if (prefix[0] != 4) return error.UnsupportedPgpProfile;
+    const count: usize = switch (prefix[5]) {
+        1, 2, 3 => 2,
+        16 => 3,
+        17 => 4,
+        else => return error.UnsupportedPgpProfile,
+    };
+    for (0..count) |_| {
+        const bits: usize = std.mem.readInt(u16, (try consume(&rest, 2))[0..2], .big);
+        _ = try consume(&rest, (bits + 7) / 8);
+    }
+    if (prefix[5] == 3 or prefix[5] == 17) return null;
+    const public = body[0 .. body.len - rest.len];
+    var framing: [3]u8 = undefined;
+    framing[0] = 0x99;
+    std.mem.writeInt(u16, framing[1..3], @intCast(public.len), .big);
+    var hash = Sha1.init(.{});
+    hash.update(&framing);
+    try hashPart(&hash, public, work);
+    const fingerprint = hash.finalResult();
+    return fingerprint[12..20].*;
+}
+
+pub fn keyId(data: []const u8, out: *[16]u8, work: *Context) ![]const u8 {
+    var input = data;
+    var main_key = false;
+    var symmetric = false;
+    var recipient: ?[8]u8 = null;
+    // Reuse one prefix buffer across fragments, including when the caller
+    // uses an arena that retains freed allocations until statement end.
+    const max_public_prefix = 6 + 4 * (2 + 8192);
+    var scratch: []u8 = &.{};
+    defer if (scratch.len != 0) {
+        std.crypto.secureZero(u8, scratch);
+        work.alloc.free(scratch);
+    };
+    while (input.len != 0) {
+        try work.charge(1);
+        const header = (try consume(&input, 1))[0];
+        if (header & 0x80 == 0) return error.InvalidPgpMessage;
+        const tag = if (header & 0x40 != 0) header & 63 else (header >> 2) & 15;
+        var length = try recipientLength(&input, header);
+        if (tag == 9 or tag == 18) break;
+
+        // A fragmented subkey contains at most four public MPIs, each
+        // carrying a 16-bit bit count. Never buffer the encrypted payload.
+        const needed: usize = switch (tag) {
+            1 => 9,
+            7, 14 => max_public_prefix,
+            else => 0,
+        };
+        const fragmented = length.partial and needed > length.n;
+        if (fragmented and scratch.len == 0)
+            scratch = try work.alloc.alloc(u8, @min(input.len, max_public_prefix));
+        var body: []const u8 = &.{};
+        var written: usize = 0;
+        var first = true;
+        while (true) {
+            const part = try consume(&input, length.n);
+            try work.charge(1 + part.len / 64);
+            if (fragmented) {
+                const take = @min(@min(needed, scratch.len) - written, part.len);
+                @memcpy(scratch[written..][0..take], part[0..take]);
+                written += take;
+                body = scratch[0..written];
+            } else if (first) body = part;
+            if (!length.partial) break;
+            first = false;
+            length = try Length.read(&input);
+        }
+        switch (tag) {
+            1 => {
+                if (recipient != null or body.len < 9 or body[0] != 3) return error.InvalidPgpMessage;
+                recipient = body[1..9].*;
+            },
+            3 => symmetric = true,
+            5, 6 => {
+                if (main_key) return error.InvalidPgpMessage;
+                main_key = true;
+            },
+            7, 14 => if (try encryptionSubkey(body, work)) |id| {
+                if (recipient != null) return error.InvalidPgpMessage;
+                recipient = id;
+            },
+            2, 10, 12, 13, 17, 61 => {},
+            else => return error.InvalidPgpMessage,
+        }
+    }
+    if (recipient) |id| {
+        if (std.mem.allEqual(u8, &id, 0)) return "ANYKEY";
+        out.* = std.fmt.bytesToHex(id, .upper);
+        return out;
+    }
+    if (symmetric) return "SYMKEY";
+    return error.InvalidPgpMessage;
+}
+
+test "pgcrypto key identifiers match PostgreSQL 18.7 without decrypting data" {
+    var work: Context = .{ .alloc = std.testing.allocator };
+    var out: [16]u8 = undefined;
+    var packet: [128]u8 = undefined;
+    for ([_]struct { []const u8, []const u8 }{
+        .{ "c30103d2e0", "SYMKEY" },
+        .{ "c109030000000000000000", "ANYKEY" },
+        .{ "8409030123456789abcdef", "0123456789ABCDEF" },
+        .{ "c1e103010723456789abcdef", "0123456789ABCDEF" },
+        .{ "ce0d040000000001000c0ca1000511", "203B34C18F8014DB" },
+        .{ "c70e040000000001000c0ca100051100", "203B34C18F8014DB" },
+        .{ "ce0f040000000010000517000305000408", "CFC9E6CF27329F43" },
+    }) |case| {
+        const value = try std.fmt.hexToBytes(&packet, case[0]);
+        try std.testing.expectEqualStrings(case[1], try keyId(value, &out, &work));
+    }
+    for ([_][]const u8{ "", "c1", "c109020123456789abcdef", "c1e10301", "c300d2", "ce0104", "c109030123456789abcdefc109030123456789abcdef" }) |hex| {
+        const value = try std.fmt.hexToBytes(&packet, hex);
+        try std.testing.expectError(error.InvalidPgpMessage, keyId(value, &out, &work));
+    }
+    work.remaining = 1;
+    try std.testing.expectError(error.SqlProgramLimitExceeded, keyId("\xc3\x00", &out, &work));
+}
+
 /// Keep plaintext (including compressed plaintext) within the value limit.
 /// If a buffer must move, erase the old allocation before releasing it.
 const SecretWriter = struct {

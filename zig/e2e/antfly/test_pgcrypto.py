@@ -84,7 +84,30 @@ def assert_armor_interoperability(antfly, reference, psycopg, plaintext, passwor
 
     body = armored.splitlines()
     body[-2] = "=AAAA" if body[-2] != "=AAAA" else "=AAAB"
+    header_query = "SELECT * FROM pgp_armor_headers(%s::text) WITH ORDINALITY"
+    for message in (armored, imported, "\n".join(body), None):
+        expected_rows = reference.execute(header_query, (message,)).fetchall()
+        cursor = antfly.execute(header_query, (message,), prepare=True)
+        assert [col.name for col in cursor.description] == [
+            "key",
+            "value",
+            "ordinality",
+        ]
+        assert cursor.fetchall() == expected_rows
+    assert antfly.execute(
+        "SELECT h.k, h.v FROM pgp_armor_headers(%s) AS h(k,v)", (armored,)
+    ).fetchall() == list(zip(headers, values, strict=True))
+    lateral = (
+        "SELECT h.k, h.v, h.n FROM unnest(%s::text[]) AS m(body) "
+        "CROSS JOIN LATERAL pgp_armor_headers(m.body) WITH ORDINALITY AS h(k,v,n)"
+    )
+    inputs = ([armored, None, imported],)
+    assert (
+        antfly.execute(lateral, inputs).fetchall()
+        == reference.execute(lateral, inputs).fetchall()
+    )
     for query, params, state in (
+        (header_query, (armored.replace("Comment: ", "Comment:"),), "39000"),
         ("SELECT dearmor(%s)", ("\n".join(body),), "39000"),
         (
             "SELECT dearmor(%s)",
@@ -102,13 +125,60 @@ def assert_armor_interoperability(antfly, reference, psycopg, plaintext, passwor
             assert failure.value.sqlstate == state
 
 
+def assert_key_id_interoperability(antfly, reference, psycopg, text, password):
+    statement = "SELECT pgp_key_id(%s::bytea)"
+    for conn in (reference, antfly):
+        encrypted = conn.execute(
+            "SELECT pgp_sym_encrypt(%s, %s)", (text, password)
+        ).fetchone()[0]
+        for consumer in (reference, antfly):
+            assert consumer.execute(
+                statement, (encrypted,), prepare=True
+            ).fetchone() == ("SYMKEY",)
+
+    # Hidden recipient, old-format recipient, public and secret RSA
+    # subkeys, and an ElGamal subkey with synthetic public parameters.
+    for packet in (
+        None,
+        "c109030000000000000000",
+        "8409030123456789abcdef",
+        "ce0d040000000001000c0ca1000511",
+        "c70e040000000001000c0ca100051100",
+        "ce0f040000000010000517000305000408",
+    ):
+        params = (bytes.fromhex(packet) if packet is not None else None,)
+        expected = reference.execute(statement, params).fetchone()
+        assert antfly.execute(statement, params, prepare=True).fetchone() == expected
+
+    for invalid in (b"", b"invalid", bytes.fromhex("c109030123456789abcdef") * 2):
+        for conn in (reference, antfly):
+            with pytest.raises(psycopg.Error) as failure:
+                conn.execute(statement, (invalid,))
+            assert failure.value.sqlstate == "39000"
+
+
 def assert_hash_and_random_interoperability(antfly, reference, psycopg, text, key):
     for data, hmac_key, kind in (
         (text, key * 8, "text"),
         (bytes(range(256)) * 32, bytes(range(255)), "bytea"),
         (b"", b"", "bytea"),
     ):
-        for algorithm in ("md5", "sha1", "SHA-224", "SHA-256", "sha384", "sha512"):
+        for algorithm in (
+            "md5",
+            "sha1",
+            "SHA-224",
+            "SHA-256",
+            "sha384",
+            "sha512",
+            "sha512-224",
+            "sha512-256",
+            "SHA3-224",
+            "SHA3-256",
+            "sha3-384",
+            "sha3-512",
+            "blake2s256",
+            "BLAKE2b-512",
+        ):
             statement = (
                 f"SELECT digest(%s::{kind}, %s), hmac(%s::{kind}, %s::{kind}, %s)"
             )
@@ -196,6 +266,7 @@ def test_pgcrypto_symmetric_values_through_pgwire(monkeypatch):
             password = secrets.token_hex(20)
             text = "雪-" + secrets.token_hex(20)
             assert_armor_interoperability(antfly, reference, psycopg, text, password)
+            assert_key_id_interoperability(antfly, reference, psycopg, text, password)
             assert_hash_and_random_interoperability(
                 antfly, reference, psycopg, text, password
             )

@@ -236,6 +236,8 @@ pub const Relation = union(enum) {
     /// FROM UNNEST expands typed arrays in storage order, zipping multiple
     /// arguments with SQL NULL padding. Function inputs are implicitly lateral.
     unnest: struct {
+        /// pgp_armor_headers expands one text program into key/value rows.
+        armor_headers: bool = false,
         args: []const *const Scalar,
         alias: ?[]const u8 = null,
         columns: []const []const u8 = &.{},

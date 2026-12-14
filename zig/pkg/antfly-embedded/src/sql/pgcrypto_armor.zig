@@ -125,6 +125,55 @@ fn delimiter(line: []const u8, prefix: []const u8) bool {
     return line.len >= prefix.len + 5 and std.mem.startsWith(u8, line, prefix) and std.mem.endsWith(u8, line, "-----");
 }
 
+/// PostgreSQL reads envelope metadata without checking the encoded message
+/// or its CRC. Validate every header before exposing rows, even under LIMIT.
+/// The iterator borrows the input, preserving order and duplicate labels.
+pub const HeaderIterator = struct {
+    lines: std.mem.SplitIterator(u8, .scalar),
+    remaining: usize,
+
+    pub fn init(armored: []const u8, work: *Context) !HeaderIterator {
+        try work.charge(1 + armored.len / 64);
+        var lines = std.mem.splitScalar(u8, armored, '\n');
+        while (nextLine(&lines)) |line| {
+            try work.pollCheckpoint(line.len + 1);
+            if (delimiter(line, "-----BEGIN ")) break;
+        } else return error.InvalidPgpArmor;
+        var headers: HeaderIterator = .{ .lines = lines, .remaining = 0 };
+        while (nextLine(&lines)) |line| {
+            try work.pollCheckpoint(line.len + 1);
+            if (line.len == 0) break;
+            if (std.mem.indexOf(u8, line, ": ") == null) return error.InvalidPgpArmor;
+            headers.remaining += 1;
+        } else return error.InvalidPgpArmor;
+        while (nextLine(&lines)) |line| {
+            try work.pollCheckpoint(line.len + 1);
+            if (delimiter(line, "-----END ")) return headers;
+        }
+        return error.InvalidPgpArmor;
+    }
+
+    pub fn next(self: *HeaderIterator) ?struct { key: []const u8, value: []const u8 } {
+        if (self.remaining == 0) return null;
+        self.remaining -= 1;
+        const line = nextLine(&self.lines).?;
+        const separator = std.mem.indexOf(u8, line, ": ").?;
+        return .{ .key = line[0..separator], .value = line[separator + 2 ..] };
+    }
+};
+
+test "pgcrypto armor headers preserve repeated labels and ignore the checksum" {
+    var work: Context = .{ .alloc = std.testing.failing_allocator };
+    var it = try HeaderIterator.init("mail\n" ++ begin ++ "Comment: \r\nComment: a: b\r\n\r\n=AAAA\n" ++ end, &work);
+    try std.testing.expectEqualStrings("", it.next().?.value);
+    const second = it.next().?;
+    try std.testing.expectEqualStrings("Comment", second.key);
+    try std.testing.expectEqualStrings("a: b", second.value);
+    try std.testing.expect(it.next() == null);
+    try std.testing.expectError(error.InvalidPgpArmor, HeaderIterator.init(begin ++ "Comment: yes\nVersion:bad\n\n" ++ end, &work));
+    try std.testing.expectError(error.InvalidPgpArmor, HeaderIterator.init(begin ++ "Version: v\n\n", &work));
+}
+
 pub fn decode(a: Alloc, armored: []const u8, max_bytes: usize, work: *Context) ![]u8 {
     try work.charge(1 + armored.len / 64);
     var lines = std.mem.splitScalar(u8, armored, '\n');

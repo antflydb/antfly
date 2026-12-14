@@ -2273,7 +2273,8 @@ const Parser = struct {
             };
             return self.relationNode(.{ .derived = .{ .query = materialized, .alias = alias, .lateral = true } });
         }
-        if (name_value.database == null and (name_value.namespace == null or std.mem.eql(u8, name_value.namespace.?, "pg_catalog")) and std.mem.eql(u8, name_value.table, "unnest") and self.take(.lparen)) {
+        const armor_headers = name_value.namespace == null and std.mem.eql(u8, name_value.table, "pgp_armor_headers");
+        if (name_value.database == null and (name_value.namespace == null or std.mem.eql(u8, name_value.namespace.?, "pg_catalog")) and (armor_headers or std.mem.eql(u8, name_value.table, "unnest")) and self.take(.lparen)) {
             var args: std.ArrayList(*const ast.Scalar) = .empty;
             while (true) {
                 try args.append(self.alloc, try self.scalar(0, 0));
@@ -2293,7 +2294,7 @@ const Parser = struct {
                 }
                 try self.expect(.rparen);
             }
-            return self.relationNode(.{ .unnest = .{ .args = try args.toOwnedSlice(self.alloc), .alias = alias, .columns = try columns.toOwnedSlice(self.alloc), .ordinality = ordinality, .qualified = name_value.namespace != null } });
+            return self.relationNode(.{ .unnest = .{ .armor_headers = armor_headers, .args = try args.toOwnedSlice(self.alloc), .alias = alias orelse if (armor_headers) "pgp_armor_headers" else null, .columns = try columns.toOwnedSlice(self.alloc), .ordinality = ordinality, .qualified = name_value.namespace != null } });
         }
         if (name_value.database == null and (name_value.namespace == null or std.mem.eql(u8, name_value.namespace.?, "pg_catalog")) and std.mem.eql(u8, name_value.table, "generate_series") and self.take(.lparen))
             return self.integerSeries(lateral);

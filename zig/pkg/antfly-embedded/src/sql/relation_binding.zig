@@ -149,7 +149,7 @@ pub const Node = struct {
             // cells (including fallible virtual row-envelope conversions).
             demanded: ?[]bool = null,
         },
-        unnest: struct { source: *const Node, arrays: []const scalar.Program, ordinality: bool },
+        unnest: struct { armor_headers: bool = false, source: *const Node, arrays: []const scalar.Program, ordinality: bool },
         join: struct { output_order: ?[]const usize = null, estimated_rows: ?u64 = null, kind: ast.JoinKind, left: *const Node, right: *const Node, condition: ?scalar.Program, left_keys: []const scalar.Program, right_keys: []const scalar.Program, correlation: bool = false, membership: ?struct { correlations: usize } = null },
         apply: struct { id: usize, kind: ast.JoinKind, left: *const Node, right: *const Node, condition: ?scalar.Program, demand: ?scalar.Program = null, single_row: bool = false },
         query: struct {
@@ -1776,9 +1776,9 @@ const Builder = struct {
             .unnest => |function| blk: {
                 // PostgreSQL's zipped multi-array form is grammar sugar, not
                 // an overload of the schema-qualified single-array function.
-                if (function.qualified and function.args.len != 1) return error.SqlUndefinedFunction;
+                if ((function.qualified or function.armor_headers) and function.args.len != 1) return error.SqlUndefinedFunction;
                 if (function.args.len == 0 or function.args.len > 1024) return error.SqlProgramLimitExceeded;
-                const width = function.args.len + @intFromBool(function.ordinality);
+                const width = (if (function.armor_headers) @as(usize, 2) else function.args.len) + @intFromBool(function.ordinality);
                 if (function.columns.len > width) return error.InvalidSqlParameters;
                 const source = try self.withOuter(try self.node(&.{}, .singleton));
                 const types = try self.scalarColumns(source.columns);
@@ -1788,6 +1788,26 @@ const Builder = struct {
                     const expression_ = try self.expression(source.columns, arg, &.{});
                     const symbolic = if (self.shape_only) try self.inferenceExpression(expression_, source.columns) else expression_;
                     const output = try scalar.inferOutputWithInvocation(self.alloc, symbolic, if (self.shape_only) self.shape_columns.items else types, self.parameters, self.backend.parameter_invocation);
+                    if (function.armor_headers) {
+                        if (output.kind != null and output.kind != .string) return error.SqlUndefinedFunction;
+                        if (self.shape_only) {
+                            try self.constraints.append(self.alloc, .{ .expression = symbolic, .expected = .string });
+                        } else {
+                            programs[index] = try scalar.bindExpectedWithSettings(self.alloc, expression_, types, self.parameters, .string, .{ .invocation = self.backend.parameter_invocation }, self.backend.settings_view);
+                        }
+                        for (columns[0..2], 0..) |*header, i| {
+                            header.* = .{
+                                .name = if (i < function.columns.len) function.columns[i] else if (i == 0) "key" else "value",
+                                .internal = try self.internal(),
+                                .qualifier = function.alias orelse "pgp_armor_headers",
+                                .type = .string,
+                                .element_type = .text,
+                                .nullable = true,
+                                .origin = if (self.shape_only) try self.scalarNode(.{ .cast = .{ .type = .string, .element_type = .text, .operand = try self.scalarNode(.{ .literal = .null }) } }) else null,
+                            };
+                        }
+                        continue;
+                    }
                     if (output.kind == null) return error.SqlAmbiguousFunction;
                     if (output.kind != .array) return error.SqlUndefinedFunction;
                     const element = output.element_type orelse return error.SqlAmbiguousFunction;
@@ -1807,7 +1827,7 @@ const Builder = struct {
                     }
                 }
                 if (function.ordinality) columns[width - 1] = .{ .name = if (function.columns.len == width) function.columns[width - 1] else "ordinality", .internal = try self.internal(), .qualifier = function.alias orelse "unnest", .type = .integer, .element_type = .int64, .nullable = false, .origin = if (self.shape_only) try self.scalarNode(.{ .cast = .{ .type = .integer, .operand = try self.scalarNode(.{ .literal = .null }) } }) else null };
-                break :blk try self.node(columns, if (self.shape_only) .singleton else .{ .unnest = .{ .source = source, .arrays = programs, .ordinality = function.ordinality } });
+                break :blk try self.node(columns, if (self.shape_only) .singleton else .{ .unnest = .{ .armor_headers = function.armor_headers, .source = source, .arrays = programs, .ordinality = function.ordinality } });
             },
             .table => |reference| blk: {
                 if (reference.prepared_rows and std.mem.eql(u8, reference.name.table, prepared_scope_name)) {

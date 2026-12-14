@@ -870,6 +870,7 @@ pub const Function = enum {
     digest,
     hmac,
     gen_random_bytes,
+    pgp_key_id,
 
     pub fn volatility(self: Function) Volatility {
         if (@import("advisory_effects.zig").function(@tagName(self)) != null) return .@"volatile";
@@ -4219,7 +4220,7 @@ pub fn validateFunctionArity(function: Function, count: usize) !void {
         .@"$routine" => false,
         .numrange, .daterange, .tsrange, .tstzrange, .isempty, .lower_inc, .upper_inc, .lower_inf, .upper_inf => unreachable,
         .armor => count == 1 or count == 3,
-        .dearmor => count == 1,
+        .dearmor, .pgp_key_id => count == 1,
         .convert_from, .convert_to => count == 2,
         .lastval => count == 0,
         .nextval, .currval => count == 1,
@@ -4687,7 +4688,7 @@ const Binder = struct {
                     break :blk .{ .kind = .bytea, .nullable = input.nullable };
                 }
                 const pgp = pgpSignature(function);
-                const binary_input = function == .convert_from or function == .armor;
+                const binary_input = function == .convert_from or function == .armor or function == .pgp_key_id;
                 if (pgp != null or binary_input or function == .convert_to or function == .dearmor) {
                     const first: ast.ColumnType = if (pgp) |sig| sig.input else if (binary_input) .bytea else .string;
                     const result: ast.ColumnType = if (pgp) |sig| sig.result else if (binary_input) .string else .bytea;
@@ -5521,7 +5522,7 @@ const Binder = struct {
             const nested_constructor = function == .@"$array" and self.arrayChildren(call.args);
             for (call.args, args, 0..) |arg, *out, i| {
                 const desired: ?ast.ColumnType = switch (function) {
-                    .convert_from, .pgp_sym_decrypt, .pgp_sym_decrypt_bytea, .pgp_sym_encrypt_bytea => if (i == 0) .bytea else .string,
+                    .pgp_key_id, .convert_from, .pgp_sym_decrypt, .pgp_sym_decrypt_bytea, .pgp_sym_encrypt_bytea => if (i == 0) .bytea else .string,
                     .armor => if (i == 0) .bytea else .array,
                     .dearmor, .convert_to, .pgp_sym_encrypt => .string,
                     .@"$record_validate" => .json,
@@ -6854,6 +6855,15 @@ const Evaluator = struct {
                     const owned = try self.alloc.create(Bytea.Value);
                     owned.* = .{ .bytes = bytes };
                     break :blk Datum.typedBytes(owned);
+                }
+                if (call.function == .pgp_key_id) {
+                    const input = try self.runDatum(call.args[0], depth + 1);
+                    if (input.sql_null) break :blk .{};
+                    const data = input.bytes() orelse return error.SqlTypeMismatch;
+                    var id: [16]u8 = undefined;
+                    const text = try @import("pgcrypto_value.zig").keyId(data, &id, self.workOwner());
+                    try self.charge(text.len);
+                    break :blk Datum.json(.{ .string = try self.alloc.dupe(u8, text) });
                 }
                 if (call.function == .armor or call.function == .dearmor) {
                     const input = try self.runDatum(call.args[0], depth + 1);
@@ -12069,6 +12079,7 @@ test "pgcrypto SQL functions bind typed values and require entropy only for non-
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
     const cases = [_]struct { sql: []const u8, expected: []const u8, binary: bool }{
+        .{ .sql = "pgp_key_id(pgp_sym_encrypt('message', 'pw'))", .expected = "SYMKEY", .binary = false },
         .{ .sql = "pgp_sym_decrypt(pgp_sym_encrypt('snow 雪', 'pw'), 'pw')", .expected = "snow 雪", .binary = false },
         .{ .sql = "pgp_sym_decrypt_bytea(pgp_sym_encrypt_bytea($1::bytea, 'pw'), 'pw')", .expected = &.{ 0, 255, 1 }, .binary = true },
         .{ .sql = "pgp_sym_decrypt(pgp_sym_encrypt('rotated', 'pw', 'cipher-algo=aes256'), 'pw', 'cipher-algo=aes128')", .expected = "rotated", .binary = false },

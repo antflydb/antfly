@@ -1538,6 +1538,7 @@ fn Engine(comptime Context: type) type {
             query_buffer: []const []const Datum = &.{},
             query_buffer_index: usize = 0,
             unnest_values: ?[]const Datum = null,
+            armor_headers: ?@import("pgcrypto_armor.zig").HeaderIterator = null,
             unnest_index: usize = 0,
             unnest_count: usize = 0,
             set_entries: std.ArrayList(SetEntry) = .empty,
@@ -2063,11 +2064,17 @@ fn Engine(comptime Context: type) type {
                 defer self.batch_demand = previous;
                 return self.next(alloc);
             }
+            fn pollArmor(raw: ?*anyopaque) anyerror!void {
+                const engine: *Self = @ptrCast(@alignCast(raw.?));
+                try engine.checkpoint();
+            }
+
             fn nextUnnest(self: *Iterator, alloc: Allocator, function: @FieldType(@FieldType(binding.Node, "operation"), "unnest")) anyerror!?[]const Datum {
                 while (true) {
                     try self.engine.checkpoint();
                     if (self.unnest_values == null or self.unnest_index == self.unnest_count) {
                         self.unnest_values = null;
+                        self.armor_headers = null;
                         // Retention can consolidate arena blocks and allocate.
                         // Clear borrowed cells first and propagate failure,
                         // including on the final exhaustion pull.
@@ -2078,6 +2085,13 @@ fn Engine(comptime Context: type) type {
                         for (function.arrays, values) |program, *value| {
                             value.* = try self.engine.context.evaluate(self.arena.allocator(), program, input);
                             if (value.sql_null) continue;
+                            if (function.armor_headers) {
+                                if (value.value != .string) return error.InvalidSqlBackendResponse;
+                                var work: @import("numeric/value.zig").Context = .{ .alloc = self.arena.allocator(), .ptr = self.engine, .checkpoint = pollArmor };
+                                self.armor_headers = try @import("pgcrypto_armor.zig").HeaderIterator.init(value.value.string, &work);
+                                self.unnest_count = self.armor_headers.?.remaining;
+                                continue;
+                            }
                             const array = value.array orelse return error.InvalidSqlBackendResponse;
                             self.unnest_count = @max(self.unnest_count, array.cardinality());
                         }
@@ -2089,7 +2103,11 @@ fn Engine(comptime Context: type) type {
                     self.engine.expanded_rows += 1;
                     const row = try alloc.alloc(Datum, self.node.columns.len);
                     @memset(row, .{});
-                    for (self.unnest_values.?, row[0..function.arrays.len]) |value, *out| {
+                    if (self.armor_headers) |*headers| {
+                        const header = headers.next() orelse return error.InvalidSqlBackendResponse;
+                        row[0] = Datum.fromJson(.{ .string = try alloc.dupe(u8, header.key) });
+                        row[1] = Datum.fromJson(.{ .string = try alloc.dupe(u8, header.value) });
+                    } else for (self.unnest_values.?, row[0..function.arrays.len]) |value, *out| {
                         if (value.sql_null) continue;
                         const array = value.array orelse return error.InvalidSqlBackendResponse;
                         if (self.unnest_index < array.cardinality()) out.* = try operators.cloneDatum(alloc, array.flatCell(self.unnest_index));
