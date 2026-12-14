@@ -2748,6 +2748,15 @@ The remaining context-source case hit a Raft readiness timeout during
 a write in that run and passed when rerun in isolation.
 Ranked search checks generated fields requested on grouped matches and
 on source and unit ancestors independently of the top-level field list.
+The same check covers document fields requested by a graph query or
+graph retriever on the owning table. Even a manually maintained edge
+can lead to a generated document field. When a named traversal requests
+that field, admission checks the producer's sources and pins the graph
+index generation. Public document fields remain accessible independently.
+Stripped Debug CLI `3bbf520c45ce` passed this check before and after
+restart with one and three shards in directories and on encrypted APFS.
+These cases exercised same-table traversal with a producer reading a
+second table. They do not qualify generated fields on cross-table targets.
 Requests for chunks, artifacts or embeddings require access to all
 declared producers. A named member scan checks the producer name even
 when its declaration has been removed. A literal hint also pins the

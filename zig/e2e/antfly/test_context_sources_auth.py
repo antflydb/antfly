@@ -2014,13 +2014,21 @@ def test_generated_graph_and_ranked_index_recheck_source_grants(
         "/tables/edge_outputs/indexes/brief_search",
         {"type": "full_text", "sources": [{"artifact": "brief", "field": "statement"}]},
     )
+    api.post(
+        "/tables/edge_outputs/indexes/manual",
+        {"type": "graph", "edge_types": [{"name": "cites"}]},
+    )
     reader = "generated_reader"
     _create_user(api, reader, [("edge_inputs", "read"), ("edge_outputs", "read")])
     api.batch_write(
         "edge_outputs",
         {
             "inserts": {
-                "origin": {"body": "public document", "source": "source"},
+                "origin": {
+                    "body": "public document",
+                    "source": "source",
+                    "_edges": {"manual": {"cites": [{"target": "fact"}]}},
+                },
                 "fact": {"body": "public target", "source": "target"},
             },
             "sync_level": "enrichments",
@@ -2041,6 +2049,26 @@ def test_generated_graph_and_ranked_index_recheck_source_grants(
         },
         "limit": 10,
     }
+
+    def manual_projection(fields):
+        return {
+            "fields": ["body"],
+            "graph_queries": {
+                "walk": {
+                    "index": "manual",
+                    "traverse": {
+                        "start": {"keys": ["origin"]},
+                        "edge_types": ["cites"],
+                        "max_depth": 1,
+                        "include_documents": True,
+                        "fields": fields,
+                    },
+                }
+            },
+        }
+
+    manual_public = manual_projection(["body"])
+    manual_generated = manual_projection(["body", "_artifacts.brief"])
     reverse = {
         "graph_queries": {
             direction: {
@@ -2162,6 +2190,11 @@ def test_generated_graph_and_ranked_index_recheck_source_grants(
         assert hits and {hit["_id"] for hit in hits} == {"fact"}, hits
         walk = api.post(query_path, graph)["responses"][0]["graph_results"]["walk"]
         assert {node["key"] for node in walk["nodes"]} == {"fact"}, walk
+        for projection in (manual_public, manual_generated):
+            manual = api.post(query_path, projection)["responses"][0]["graph_results"][
+                "walk"
+            ]
+            assert {node["key"] for node in manual["nodes"]} == {"fact"}, manual
         results = api.post(query_path, reverse)["responses"][0]["graph_results"]
         for direction in ("in", "both"):
             assert "origin" in {node["key"] for node in results[direction]["nodes"]}, (
@@ -2197,7 +2230,12 @@ def test_generated_graph_and_ranked_index_recheck_source_grants(
 
     def denied():
         _as(api, reader, reader)
+        public = api.post(query_path, manual_public)["responses"][0]["graph_results"][
+            "walk"
+        ]
+        assert {node["key"] for node in public["nodes"]} == {"fact"}, public
         for query in (
+            manual_generated,
             graph,
             reverse,
             paths,

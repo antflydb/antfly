@@ -109,6 +109,21 @@ pub const Selection = struct {
     index_fences: []const db.IndexAliasFence = &.{},
 };
 
+fn projectsGenerated(fields: []const []const u8) bool {
+    const projection = local.storage_db_query_projection.buildFieldSelectionPlan(fields, false).special;
+    return projection.all_artifacts or projection.all_chunks or projection.all_embeddings;
+}
+
+fn projectsGeneratedDocuments(request: db.SearchRequest) bool {
+    // Graph hydration has its own projection, even when the top-level hit
+    // selects only public fields and the edges are manually maintained.
+    if (request.query == .graph and projectsGenerated(request.query.graph.fields)) return true;
+    for (request.graph_queries) |entry| if (projectsGenerated(entry.query.fields)) return true;
+    for (request.graph_retrievers) |entry| if (projectsGenerated(entry.query.fields)) return true;
+    return projectsGenerated(request.fields) or projectsGenerated(request.hierarchy_match_fields) or
+        projectsGenerated(request.hierarchy_source_fields) or projectsGenerated(request.hierarchy_unit_fields);
+}
+
 /// Root producers selected by the already bound public search request. The
 /// request's active text index and resolved physical alias names are used
 /// instead of interpreting public index selectors a second time.
@@ -131,6 +146,14 @@ pub fn selectAlloc(a: Allocator, indexes_json: []const u8, request: db.SearchReq
     try collectMembershipIndexes(a, &membership, request.exclusion_query_json);
     for (request.doc_filter_bindings) |binding| try collectMembershipIndexes(a, &membership, binding.filter_query_json);
     for (request.list_filters) |entry| try collectMembershipIndexes(a, &membership, entry.filter_query_json);
+    if (scans_all_children or projectsGeneratedDocuments(request)) {
+        const declarations = try indexes.collectArtifactEnrichmentsFromTableIndexesJson(a, indexes_json);
+        for (declarations) |config| try roots.put(a, config.name, {});
+    }
+    // A distributed traversal rechecks the same producer audience on
+    // every edge read and ranked list, including manually maintained
+    // indexes when the document projection itself uses a producer.
+    const pin_traversal = roots.count() != 0 and request.graph_queries.len != 0;
     var configs = catalog.object.iterator();
     while (configs.next()) |entry| {
         const name = entry.key_ptr.*;
@@ -140,7 +163,7 @@ pub fn selectAlloc(a: Allocator, indexes_json: []const u8, request: db.SearchReq
         var names: [64][]const u8 = undefined;
         const sources = indexes.configuredArtifactSourceNames(name, config, kind, &names);
         for (sources) |artifact| try roots.put(a, artifact, {});
-        if (sources.len == 0) continue;
+        if (sources.len == 0 and !pin_traversal) continue;
         const incarnation = local.api_coverage_policy.incarnation(config) orelse continue;
         for (request.index_alias_fences) |existing| {
             if (!same(existing.name, name)) continue;
@@ -149,21 +172,6 @@ pub fn selectAlloc(a: Allocator, indexes_json: []const u8, request: db.SearchReq
         } else try fences.append(a, .{ .name = name, .incarnation = incarnation });
     }
 
-    // A hit, a grouped match and each ancestor have independent field
-    // lists. Any of them can load generated payloads during hydration.
-    const projects_generated = for ([_][]const []const u8{
-        request.fields,
-        request.hierarchy_match_fields,
-        request.hierarchy_source_fields,
-        request.hierarchy_unit_fields,
-    }) |fields| {
-        const projection = local.storage_db_query_projection.buildFieldSelectionPlan(fields, false).special;
-        if (projection.all_artifacts or projection.all_chunks or projection.all_embeddings) break true;
-    } else false;
-    if (projects_generated or scans_all_children) {
-        const declarations = try indexes.collectArtifactEnrichmentsFromTableIndexesJson(a, indexes_json);
-        for (declarations) |config| try roots.put(a, config.name, {});
-    }
     return .{ .roots = roots.keys(), .index_fences = fences.items };
 }
 
@@ -373,7 +381,7 @@ test "auth row filter search scopes select retriever and nested membership sourc
     try std.testing.expectEqualDeep(@as([]const []const u8, &.{ "brief", "dense" }), filtered.roots);
 }
 
-test "auth row filter search scopes follow generated fields on grouped matches and ancestors" {
+test "auth row filter search scopes follow generated fields on grouped matches, ancestors and graph documents" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -393,9 +401,21 @@ test "auth row filter search scopes follow generated fields on grouped matches a
         \\{"full_text_search":{"match":"example","field":"body"},"hierarchy":{"ancestors":{"source":{"fields":["_embeddings.dense"]}}}}
     );
     defer ranked.deinit(a);
+    var traversal = try local.api_query_contract.parsePublicQueryRequest(a, null, "docs",
+        \\{"fields":["body"],"graph_queries":{"walk":{"index":"links","traverse":{"start":{"keys":["origin"]},"include_documents":true,"fields":["_artifacts.summary"]}}}}
+    );
+    defer traversal.deinit(a);
+    const manual = try selectAlloc(a,
+        \\{"links":{"type":"graph","_index_incarnation":42},"enrichments":[{"name":"summary","kind":"asset","field":"body"}]}
+    , traversal.req);
+    try std.testing.expectEqualDeep(@as([]const db.IndexAliasFence, &.{.{ .name = "links", .incarnation = 42 }}), manual.index_fences);
+    const graph = traversal.req.graph_queries[0].query;
     for ([_]db.SearchRequest{
         .{ .hierarchy_match_fields = &.{"_chunks.body"} },
         ranked.req,
+        traversal.req,
+        .{ .query = .{ .graph = graph } },
+        .{ .graph_retrievers = &.{.{ .name = "walk", .start_set = "text", .query = graph }} },
         .{ .hierarchy_unit_fields = &.{"_artifacts.summary"} },
     }) |request| {
         const selected = try selectAlloc(a, owner.indexes_json, request);
@@ -403,7 +423,10 @@ test "auth row filter search scopes follow generated fields on grouped matches a
         try std.testing.expectEqualDeep(@as([]const []const u8, &.{"summary"}), scope.owner_artifacts);
         try std.testing.expectEqualDeep(@as([]const []const u8, &.{"peers"}), scope.source_tables);
     }
+    var public_graph = graph;
+    public_graph.fields = &.{ "body", "-_artifacts" };
     const ordinary = try selectAlloc(a, owner.indexes_json, .{
+        .graph_queries = &.{.{ .name = "walk", .query = public_graph }},
         .hierarchy_match_fields = &.{"text"},
         .hierarchy_source_fields = &.{"-_embeddings"},
         .hierarchy_unit_fields = &.{"page"},
