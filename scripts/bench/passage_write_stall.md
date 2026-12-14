@@ -6093,3 +6093,61 @@ out of 270 at 10 and +35, +16, +32, −22, +34, +10, +9, +23 out of
 2,700 at 100. Held-out page recall@100 fell by 38 hits on order 17
 and improved by 36 and 98 on orders 31 and 83. The two distinct
 question vectors still limit conclusions about question retrieval.
+
+### All frozen question assignments on the split sample
+
+Use the same scoped plan and vector payload as above. Add
+`--questions /private/path/to/queries.json` to the fixture command.
+Use the generated fixture for both split settings and orders 17, 31
+and 83 with mutations disabled. Supply its `probes` to both
+`compare(pairs, probes=probes)` and `clustered_recall(pairs, probes)`.
+Keep the inputs and per-request logs private.
+
+The eight anchor requests covered all six unique tenant and filter
+predicates in the 408 post-change assignments. Match each anchor to
+its original ordinal, tenant and float32 query, require equal sampled
+membership for repeated predicates, and reject unknown predicates.
+Use the predicate masks as ID restrictions while retaining all foreign
+rows for the DB tenant filter to exclude. Recompute exhaustive cosine
+top 100 for each assignment. The query vectors are disjoint from
+the indexed sample. This tests search quality on the same 4,096
+distinct page vectors as above, with the real assignment frequencies.
+It does not measure full-shard recall or predicate evaluation costs.
+
+On the matched VM, the v0.3.x ReleaseFast binary from the mixed
+update trial ran each order from scratch with each setting. The
+fixture generator reproduced both the original and expanded inputs
+byte for byte. Each arm checks all 100 distinct IDs, tenant scope,
+page and tenant projections, then requires identical ordered results
+after reopen. Reopen observations do not count twice toward recall.
+
+All six builds passed, including 2,448 ordered reopen checks. The
+default reused 34, 34 and 33 splits respectively, against zero for
+the controls. Both cutoffs favored reuse on each insertion order.
+
+| Cutoff | Exact splits | Default reuse | Difference (pp) | Paired 95% interval (pp) |
+| --- | ---: | ---: | ---: | ---: |
+| 10 | 11,229/12,240 (91.74%) | 11,304/12,240 (92.35%) | +0.61 | −0.17 to +1.35 |
+| 100 | 97,734/122,400 (79.85%) | 99,020/122,400 (80.90%) | +1.05 | +0.40 to +1.69 |
+
+The percentile bootstrap draws 90 question vectors with replacement
+20,000 times (seed 8135), keeping all variants and insertion orders
+together. Intervals describe variation across questions conditional
+on this sample and these insertion orders. At each cutoff 27 of 90
+questions lost hits in aggregate. Scope IDs use the first matching
+anchor for each predicate.
+
+| Scope | Assignments per order | Change in hits@10 | Change in hits@100 |
+| --- | ---: | ---: | ---: |
+| 0 | 67 | +13 | +360 |
+| 1 | 67 | +19 | +302 |
+| 3 | 68 | −15 | +96 |
+| 4 | 65 | −6 | +315 |
+| 6 | 68 | +39 | +77 |
+| 7 | 73 | +25 | +136 |
+| Tenant 0 | 200 | −8 | +771 |
+| Tenant 1 | 208 | +83 | +515 |
+
+Keep the merge hold. The top-ten interval still permits a small loss.
+Check transfer to larger, duplicate-bearing populations and repeated
+splits before treating the sampled improvement as a general guarantee.

@@ -14,7 +14,7 @@
 # limitations under the License.
 
 import unittest
-from passage_split_quality import compare, receipts
+from passage_split_quality import clustered_recall, compare, expand_questions, receipts
 
 
 def make_log(seed, reuse):
@@ -30,6 +30,79 @@ def make_log(seed, reuse):
 
 
 class SplitQuality(unittest.TestCase):
+    def test_clustered_recall_pairs_all_variants_and_orders(self):
+        probes = [
+            dict(
+                scope=i // 9,
+                tenant=i // 9 % 2,
+                held_out=False,
+                vector=[float(i % 3)] * 768,
+            )
+            for i in range(72)
+        ]
+        pairs = {
+            k: tuple(
+                make_log(k, reuse).replace("held_out=true", "held_out=false")
+                for reuse in (False, True)
+            )
+            for k in (17, 31)
+        }
+        report = clustered_recall(pairs, probes, draws=100)
+        self.assertEqual(report[100]["questions"], 3)
+        self.assertEqual(report[100]["paired_pp_95"], [1.0, 1.0])
+        self.assertEqual(report[10]["paired_pp_95"], [0.0, 0.0])
+
+    def test_expanded_questions_require_known_predicates_and_anchors(self):
+        queries = [
+            dict(
+                phase="after-schema-change",
+                a=[float(i % 90 + 1)] + [1.0] * 767,
+                tenant="public",
+                filter=None,
+            )
+            for i in range(408)
+        ]
+        scoped = dict(
+            queries=[dict(tenant="public", ordinal=0, vector=queries[0]["a"])]
+        )
+        fixture = dict(
+            rows=[
+                dict(tenant=0, scopes=1, vector=[1.0] + [float(i + 2)] * 767)
+                for i in range(100)
+            ],
+            probes=[dict(vector=queries[0]["a"], scope=0, tenant=0, held_out=False)],
+        )
+        queries[0]["tenant"] = "other"
+        with self.assertRaisesRegex(ValueError, "anchor"):
+            expand_questions(fixture, scoped, queries)
+        queries[0]["tenant"] = "public"
+        queries[1]["filter"] = {"field": "extra", "equals": 1}
+        with self.assertRaisesRegex(ValueError, "unrepresented"):
+            expand_questions(fixture, scoped, queries)
+
+    def test_receipt_matches_each_planned_scope_on_both_passes(self):
+        probes = [dict(scope=i, tenant=i % 2, held_out=False) for i in range(8)]
+        log = (
+            "\n".join(
+                f"split_quality order=17 pass={phase} ordinal={i} scope={i} "
+                f"tenant={i % 2} held_out=false hits10=8 hits100=80"
+                for phase in range(2)
+                for i in range(8)
+            )
+            + "\n1 passed; 0 skipped; 0 failed; 0 leaked."
+        )
+        self.assertEqual(len(receipts(log, 17, False, probes=probes)[1]), 8)
+        for bad in (
+            log.replace("tenant=0", "tenant=1"),
+            log.replace("scope=0", "scope=1"),
+            log.replace("held_out=false", "held_out=true"),
+            "\n".join(log.splitlines()[:-2] + log.splitlines()[-1:]),
+        ):
+            with self.assertRaises(ValueError):
+                receipts(bad, 17, False, probes=probes)
+        with self.assertRaises(ValueError):
+            receipts(log, 17, False, probes=probes + probes)
+
     def test_mutations_require_both_targeted_passes(self):
         log = make_log(17, True)
         changes = "".join(
@@ -57,6 +130,7 @@ class SplitQuality(unittest.TestCase):
     def test_reject_bad_control_and_reopen(self):
         text = make_log(17, True)
         for bad in (
+            "split_quality order=truncated\n" + text,
             text.replace("hits100=85", "hits100=84", 1),
             text.replace("split_reuse", "skipped"),
             text.replace("pass=1", "pass=2"),

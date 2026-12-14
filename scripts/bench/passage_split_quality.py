@@ -120,8 +120,80 @@ def prepare(plan, payload):
     return dict(rows=rows, probes=probes)
 
 
-def receipts(text, order, reuse, *, mutations=False):
+def expand_questions(fixture, scoped, queries):
+    """Map the frozen workload to existing predicates, then recompute exact top-k."""
+    queries = [q for q in queries if q["phase"] == "after-schema-change"]
+    if len(queries) != 408 or len({ROW.pack(*q["a"]) for q in queries}) != 90:
+        raise ValueError("incomplete frozen workload")
+
+    def predicate(q):
+        return q["tenant"], json.dumps(q["filter"], sort_keys=True)
+
+    masks = {}
+    rows = fixture["rows"]
+    for i, sample in enumerate(scoped["queries"]):
+        if not 0 <= sample["ordinal"] < len(queries):
+            raise ValueError("invalid anchor ordinal")
+        original = queries[sample["ordinal"]]
+        probe = fixture["probes"][9 * i]
+        if (
+            sample["tenant"] != original["tenant"]
+            or ROW.pack(*sample["vector"]) != ROW.pack(*original["a"])
+            or ROW.pack(*sample["vector"]) != ROW.pack(*probe["vector"])
+            or probe["scope"] != i
+            or probe["held_out"]
+        ):
+            raise ValueError("scope anchor mismatch")
+        ids = [j for j, row in enumerate(rows) if row["scopes"] & (1 << i)]
+        owner = probe["tenant"]
+        if len(ids) < 100 or any(rows[j]["tenant"] != owner for j in ids):
+            raise ValueError("invalid predicate membership")
+        key = predicate(original)
+        if key in masks and masks[key][1:] != (owner, ids):
+            raise ValueError("inconsistent masks for one predicate")
+        masks.setdefault(key, (i, owner, ids))
+
+    norms = [math.hypot(*row["vector"]) for row in rows]
+    if any(not math.isfinite(n) or not n for n in norms):
+        raise ValueError("invalid member norm")
+    indexed = {ROW.pack(*r["vector"]) for r in rows}
+    probes = []
+    for q in queries:
+        if predicate(q) not in masks:
+            raise ValueError("unrepresented predicate")
+        scope, owner, ids = masks[predicate(q)]
+        raw = ROW.pack(*q["a"])
+        v = ROW.unpack(raw)
+        norm = math.hypot(*v)
+        if raw in indexed or not math.isfinite(norm) or not norm:
+            raise ValueError("invalid or indexed question")
+
+        def score(j):
+            return math.fsum(x * y for x, y in zip(v, rows[j]["vector"])) / (
+                norm * norms[j]
+            )
+
+        ranked = sorted((-score(j), j) for j in ids)
+        for k in (10, 100):
+            if k < len(ranked) and ranked[k - 1][0] == ranked[k][0]:
+                raise ValueError("ambiguous oracle cutoff")
+        probes.append(
+            dict(
+                scope=scope,
+                tenant=owner,
+                held_out=False,
+                vector=v,
+                oracle=[j for _, j in ranked[:100]],
+            )
+        )
+    return dict(rows=rows, probes=probes)
+
+
+def receipts(text, order, reuse, *, mutations=False, probes=None):
     """Accept one complete fresh build plus its reopen, never a partial run."""
+    count = 72 if probes is None else len(probes)
+    if count < 8:
+        raise ValueError("incomplete probe plan")
     if "1 passed; 0 skipped; 0 failed; 0 leaked." not in text or "FAIL (" in text:
         raise ValueError("failed benchmark")
     activations = text.count("split_reuse members=")
@@ -143,31 +215,37 @@ def receipts(text, order, reuse, *, mutations=False):
         pattern, text
     ):
         n = len(rows)
-        if (int(seed), int(phase), int(index), int(scope), held == "true") != (
-            order,
-            n // 72,
-            n % 72,
-            (n % 72) // 9,
-            n % 9 != 0,
-        ):
+        expected_phase, ordinal = divmod(n, count)
+        if (int(seed), int(phase), int(index)) != (order, expected_phase, ordinal):
             raise ValueError("unexpected probe order")
         row = (int(scope), int(tenant), held == "true", int(at10), int(at100))
+        if probes is None:
+            if (row[0], row[2]) != (ordinal // 9, ordinal % 9 != 0):
+                raise ValueError("unexpected probe scope")
+        else:
+            p = probes[ordinal]
+            if row[:3] != (p["scope"], p["tenant"], p["held_out"]):
+                raise ValueError("probe differs from frozen plan")
         if row[1] not in (0, 1) or row[3] > 10 or row[4] > 100 or row[3] > row[4]:
             raise ValueError("invalid result")
         rows.append(row)
-    if len(rows) != 144 or rows[:72] != rows[72:]:
+    if (
+        len(rows) != 2 * count
+        or text.count("split_quality order=") != len(rows)
+        or rows[:count] != rows[count:]
+    ):
         raise ValueError("incomplete or changed reopen")
-    return activations, rows[:72]
+    return activations, rows[:count]
 
 
-def compare(pairs, *, mutations=False):
+def compare(pairs, *, mutations=False, probes=None):
     if len(pairs) < 2:
         raise ValueError("need multiple insertion orders")
     result = {}
     baseline = None
     for seed, (exact, default) in pairs.items():
-        a = receipts(exact, seed, False, mutations=mutations)[1]
-        reused, b = receipts(default, seed, True, mutations=mutations)
+        a = receipts(exact, seed, False, mutations=mutations, probes=probes)[1]
+        reused, b = receipts(default, seed, True, mutations=mutations, probes=probes)
         scopes = [x[:3] for x in a]
         if baseline is None:
             baseline = scopes
@@ -198,17 +276,68 @@ def compare(pairs, *, mutations=False):
     return result
 
 
+def clustered_recall(pairs, probes, *, mutations=False, draws=20000):
+    """Resample whole question vectors, preserving orders and variant weights."""
+    compare(pairs, mutations=mutations, probes=probes)
+    groups = {}
+    for i, p in enumerate(probes):
+        if p["held_out"]:
+            raise ValueError("expected question-only probes")
+        groups.setdefault(ROW.pack(*p["vector"]), []).append(i)
+    if len(groups) < 2 or draws < 100:
+        raise ValueError("insufficient clusters or draws")
+    arms = [
+        [
+            receipts(log, seed, bool(j), mutations=mutations, probes=probes)[1]
+            for j, log in enumerate(logs)
+        ]
+        for seed, logs in pairs.items()
+    ]
+    result = {}
+    for k, pos in ((10, 3), (100, 4)):
+        totals = [
+            [sum(pair[j][i][pos] for pair in arms) for i in range(len(probes))]
+            for j in range(2)
+        ]
+        clusters = [
+            (sum(totals[1][i] - totals[0][i] for i in ids), len(ids))
+            for ids in groups.values()
+        ]
+        rng = random.Random(8135)
+        scale = 100 / (k * len(arms))
+        deltas = []
+        for _ in range(draws):
+            sample = rng.choices(clusters, k=len(clusters))
+            hits, count = zip(*sample)
+            deltas.append(scale * sum(hits) / sum(count))
+        deltas.sort()
+        result[k] = dict(
+            questions=len(groups),
+            declined=sum(h < 0 for h, _ in clusters),
+            exact_pct=scale * sum(totals[0]) / len(probes),
+            default_pct=scale * sum(totals[1]) / len(probes),
+            paired_pp_95=[deltas[draws // 40], deltas[draws - 1 - draws // 40]],
+        )
+    return result
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("scoped", type=Path)
     parser.add_argument("payload", type=Path)
     parser.add_argument("out", type=Path)
+    parser.add_argument("--questions", type=Path, help="full archive queries.json")
     args = parser.parse_args()
     with (
         args.payload.open("rb") as stream,
         mmap.mmap(stream.fileno(), 0, access=mmap.ACCESS_READ) as data,
     ):
-        fixture = prepare(json.loads(args.scoped.read_bytes()), data)
+        scoped = json.loads(args.scoped.read_bytes())
+        fixture = prepare(scoped, data)
+        if args.questions:
+            fixture = expand_questions(
+                fixture, scoped, json.loads(args.questions.read_bytes())
+            )
     with os.fdopen(
         os.open(args.out, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), "w"
     ) as output:
