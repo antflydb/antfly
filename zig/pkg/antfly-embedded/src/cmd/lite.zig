@@ -301,7 +301,18 @@ fn indexList(file_key: ?FileKeyProvider, allocator: Allocator, io: std.Io, args:
 fn indexCreate(file_key: ?FileKeyProvider, allocator: Allocator, io: std.Io, args: *std.process.Args.Iterator) !void {
     const path = args.next() orelse cli.fatal("database path is required", .{});
     try requireAflitePath(path);
-    const file_path = parseFileFlag(args);
+    var config_path: ?[]const u8 = null;
+    var deferred = false;
+    while (args.next()) |arg| {
+        if (std.mem.eql(u8, arg, "--file") or std.mem.eql(u8, arg, "-f")) {
+            config_path = args.next() orelse cli.fatal("--file requires a path", .{});
+        } else if (std.mem.eql(u8, arg, "--deferred")) {
+            deferred = true;
+        } else {
+            cli.fatal("unknown argument: {s}", .{arg});
+        }
+    }
+    const file_path = config_path orelse cli.fatal("--file is required", .{});
 
     const body = try cli.readFileAlloc(io, allocator, file_path, max_json_file_bytes);
     defer allocator.free(body);
@@ -316,8 +327,17 @@ fn indexCreate(file_key: ?FileKeyProvider, allocator: Allocator, io: std.Io, arg
     defer lite.close();
     try ensureOfflineRootOnlyOperationSupported(&lite);
 
-    try lite.db.addIndex(parsed.value);
-    const json = try mutationJson(allocator, "created", parsed.value.name, true);
+    const json = if (deferred) result: {
+        const repair = try lite.db.admitManagedIndex(parsed.value);
+        break :result try std.json.Stringify.valueAlloc(allocator, .{
+            .created = true,
+            .name = parsed.value.name,
+            .pending = repair != null,
+        }, .{});
+    } else result: {
+        try lite.db.addIndex(parsed.value);
+        break :result try mutationJson(allocator, "created", parsed.value.name, true);
+    };
     defer allocator.free(json);
     writeJsonLine(io, json);
 }
@@ -1552,7 +1572,7 @@ fn printUsage(argv0: []const u8) void {
         \\  scan <db.aflite> --file request.json [--readonly]
         \\  query <db.aflite> --file request.json [--readonly]
         \\  index list <db.aflite>
-        \\  index create <db.aflite> --file index.json
+        \\  index create <db.aflite> --file index.json [--deferred]
         \\  index drop <db.aflite> --index <name>
         \\  enrichment list <db.aflite>
         \\  enrichment create <db.aflite> --file enrichment.json

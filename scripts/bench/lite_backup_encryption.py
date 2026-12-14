@@ -31,6 +31,9 @@ import time
 from pathlib import Path
 
 
+DEFAULT_TEXT_INDEX = "full_text_index_v0"
+
+
 def measure(command, *, stdout=subprocess.DEVNULL, env=None):
     # wait4 gives this child's peak RSS, independent of earlier, larger jobs.
     start = time.monotonic()
@@ -154,7 +157,7 @@ def benchmark(args, root):
         check=True,
         stdout=subprocess.DEVNULL,
     )
-    if args.without_text_index:
+    if args.without_text_index or args.build_text_index_after_load:
         subprocess.run(
             [
                 *lite,
@@ -163,21 +166,35 @@ def benchmark(args, root):
                 "drop",
                 source,
                 "--index",
-                "full_text_index_v0",
+                DEFAULT_TEXT_INDEX,
             ],
             check=True,
             stdout=subprocess.DEVNULL,
         )
 
-    def verify_index_configuration(database, file_credentials, *, cli=lite):
-        if args.without_text_index and json.loads(
+    def verify_index_configuration(
+        database, file_credentials, *, cli=lite, expect_empty=False
+    ):
+        if not (
+            expect_empty or args.without_text_index or args.build_text_index_after_load
+        ):
+            return
+        indexes = json.loads(
             subprocess.check_output(
                 [*cli, *file_credentials, "index", "list", database]
             )
-        ):
-            raise ValueError("the no-index fixture contains a configured index")
+        )
+        if expect_empty or args.without_text_index:
+            if indexes:
+                raise ValueError("the no-index fixture contains a configured index")
+        elif [index["name"] for index in indexes] != [DEFAULT_TEXT_INDEX]:
+            raise ValueError(
+                "the indexed fixture does not contain the expected text index"
+            )
 
-    verify_index_configuration(source, source_credentials)
+    verify_index_configuration(
+        source, source_credentials, expect_empty=args.build_text_index_after_load
+    )
     batch = root / "batch.json"
     for start in range(0, args.rows, 64):
         rows = {}
@@ -196,11 +213,41 @@ def benchmark(args, root):
             check=True,
             stdout=subprocess.DEVNULL,
         )
-    subprocess.run(
-        [*lite, *source_credentials, "run-until-idle", source],
-        check=True,
-        stdout=subprocess.DEVNULL,
-    )
+    drain = [*lite, *source_credentials, "run-until-idle", source]
+    subprocess.run(drain, check=True, stdout=subprocess.DEVNULL)
+    source_index_cost = {}
+    if args.build_text_index_after_load:
+        primary_bytes = source.stat().st_size
+        index_file = root / "source-text-index.json"
+        index_file.write_text(
+            json.dumps(
+                {"name": DEFAULT_TEXT_INDEX, "kind": "full_text", "config_json": "{}"}
+            )
+        )
+        create = [
+            *lite,
+            *source_credentials,
+            "index",
+            "create",
+            source,
+            "--file",
+            index_file,
+        ]
+        if args.build_text_index_after_load == "deferred":
+            create.append("--deferred")
+        create_cost = measure(create)
+        drain_cost = measure(drain)
+        verify_index_configuration(source, source_credentials)
+        source_index_cost = {
+            "source_index_build": {
+                "mode": args.build_text_index_after_load,
+                "primary_file_bytes": primary_bytes,
+                "indexed_file_bytes": source.stat().st_size,
+                "create": create_cost,
+                "drain": drain_cost,
+                **verify_index_reads(source, source_credentials),
+            }
+        }
 
     def lookup(database, index, file_credentials):
         return json.loads(
@@ -230,7 +277,9 @@ def benchmark(args, root):
                 json.dumps(
                     {
                         "from": start,
-                        "fields": ["payload"],
+                        "fields": ["payload", "term"]
+                        if args.index_searches
+                        else ["payload"],
                         "include_documents": True,
                         "limit": page_size,
                     }
@@ -248,6 +297,10 @@ def benchmark(args, root):
                     raise ValueError(
                         f"document {key} differs from the generated fixture"
                     )
+                if args.index_searches and row["_source"].get("term") != index_term(
+                    int(key)
+                ):
+                    raise ValueError(f"document {key} has an unexpected search term")
                 start = key
             if len(page) < page_size:
                 break
@@ -359,6 +412,7 @@ def benchmark(args, root):
             "archive_bytes": archive.stat().st_size,
             "archive_sha256": before,
             "default_text_index": not args.without_text_index,
+            **source_index_cost,
             "samples": samples,
             "median_restore_seconds": {
                 variant: statistics.median(
@@ -417,6 +471,7 @@ def benchmark(args, root):
             "verified_values_per_output": args.rows if args.verify_all else len(probes),
             "source_bytes": source.stat().st_size,
             "default_text_index": not args.without_text_index,
+            **source_index_cost,
             "samples": samples,
         }
 
@@ -574,6 +629,7 @@ def benchmark(args, root):
             "source_bytes": source.stat().st_size,
             "default_text_index": not args.without_text_index,
             "samples": samples,
+            **source_index_cost,
             "archive_operation_costs": medians,
         }
     ratios = {}
@@ -593,6 +649,7 @@ def benchmark(args, root):
         "verified_values_per_output": args.rows if args.verify_all else len(probes),
         "samples": samples,
         "default_text_index": not args.without_text_index,
+        **source_index_cost,
         "median_encrypted_to_plain_time": ratios,
     }
 
@@ -658,6 +715,13 @@ def main():
         default=0,
         help="Verify this many indexed queries twice after a fresh SDK reopen of each output",
     )
+    parser.add_argument(
+        "--build-text-index-after-load",
+        nargs="?",
+        const="deferred",
+        choices=("deferred", "inline"),
+        help="Time source full-text index creation and drain after loading unindexed documents",
+    )
     parser.add_argument("--rows", type=int, default=512)
     parser.add_argument("--value-bytes", type=int, default=1024)
     parser.add_argument("--repeats", type=int, default=3)
@@ -676,6 +740,11 @@ def main():
         args.verify_all = True
     if min(args.rows, args.value_bytes, args.repeats) < 1:
         parser.error("rows, value bytes and repeats must be positive")
+    if args.build_text_index_after_load:
+        if args.without_text_index:
+            parser.error("text index build timing requires an indexed workload")
+        if args.index_searches == 0:
+            args.index_searches = min(args.rows, 128)
     if not 0 <= args.index_searches <= args.rows:
         parser.error("--index-searches must be between zero and the row count")
     if args.index_searches and args.without_text_index:

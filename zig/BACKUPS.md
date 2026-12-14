@@ -367,6 +367,23 @@ restore. The filesystem may still cache data from the restore. Run
 with a Python environment that can import `antfly_embedded` and point
 `ANTFLY_LIBRARY` at the matching native library.
 
+Add `--build-text-index-after-load` to measure a deferred full-text index
+build on a populated Lite file. The runner loads and drains the primary
+with the default index removed. It then measures admission and build
+catch-up in separate CLI processes and verifies the published index
+through a fresh SDK handle before exporting the archive. The report
+records source file sizes, elapsed time and peak RSS for both steps.
+Use `--build-text-index-after-load=inline` for synchronous creation.
+With `--verify-all`, the runner checks the payload and search term of
+every restored document. A 32,768-document inline trial using stripped
+ReleaseFast CLI `514f09a803d6` loaded the source but reached
+`ResourceBudgetExceeded` during index creation. The run stopped before
+timing a successful build or restore.
+The stripped Debug recovery test admitted a deferred index on an
+AES-256-GCM Lite file, resumed the build after reopening, and verified a
+named search after a second reopen. It also verified that opening the
+file without the key fails.
+
 ```sh
 PYTHONPATH=py/packages/embedded/src ANTFLY_LIBRARY="$PWD/zig/zig-out/lib/libantfly.dylib" \
   python3 scripts/bench/lite_backup_encryption.py --binary zig/zig-out/bin/antfly \
@@ -667,6 +684,10 @@ The AFE restore receives a regular file as its scratch path so the run verifies
 that the portable reader can restore without a scratch directory. Pass
 `--scratchless-plaintext` to enforce the same condition for plaintext.
 Use `--first-archive afe` to start the first pair with encrypted restore.
+`--identified-seed` uses QuePaxa's durable write identity for each
+single-shard fixture batch. The runner retries ambiguous responses with
+the same identity and payload within the original batch deadline. It
+requires a committed receipt and reports the retry count for each shard.
 `--restore-wait-seconds` sets the restore observation deadline and defaults
 to 300 seconds. If the CLI exits after admission, the benchmark reads the
 existing job and checks alternate coordinators if needed. It records the job's
@@ -1095,6 +1116,9 @@ encryption on encrypted APFS. The first 1,024-row shard seeded in
 607.36 seconds. Read-back confirmed 27 uncertain writes. A generic
 write timeout stopped seeding the second shard before snapshot capture,
 so this attempt yielded no export or restore measurements.
+The next attempt completed the first shard in 544.24 seconds and read
+back 19 uncertain batches. Its report retained an unresolved four-row
+batch at offset 796 of the second shard after a deadline response.
 
 The series measures complete local recovery on one macOS host. Isolating
 cipher overhead requires controlling consensus, host load, and filesystem

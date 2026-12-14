@@ -118,6 +118,13 @@ antfly lite index create app.aflite --file full-text-index.json
 antfly lite run-until-idle app.aflite
 ```
 
+For a populated Lite file, add `--deferred` to `index create` to durably
+admit the index for a paged build. The response includes
+`"pending": true` when the build needs maintenance. Run
+`antfly lite run-until-idle app.aflite` to resume the build, including after
+closing and reopening the file. The index becomes searchable after its
+completed generation is published.
+
 A query against it (`query.json`). Note that the `antfly lite` CLI's query JSON
 takes a nested `match: {field, text}` object here, unlike the public `/db/v1`
 API's flat `match: {match: string, field: string}` shape used elsewhere in the

@@ -920,6 +920,67 @@ def lite_cli(binary, cwd, *args, key=None, check=True):
 
 
 @pytest.mark.e2e_resource("antfly_process")
+def test_encrypted_lite_deferred_index_build_survives_reopen(tmp_path):
+    binary = resolve_binary_path(os.environ.get("ANTFLY_BIN", str(DEFAULT_ANTFLY_BIN)))
+    key = keyring(tmp_path / "keyring.json", "writer")
+    db = tmp_path / "database.aflite"
+    batch = tmp_path / "writes.json"
+    config = tmp_path / "index.json"
+    query = tmp_path / "query.json"
+    marker = "deferredproof" + secrets.token_hex(12)
+    batch.write_text(
+        json.dumps(
+            {"inserts": {"wanted": {"body": marker}, "other": {"body": "unrelated"}}}
+        )
+    )
+    config.write_text(
+        json.dumps({"name": "late_text", "kind": "full_text", "config_json": "{}"})
+    )
+    query.write_text(
+        json.dumps(
+            {
+                "full_text_index": "late_text",
+                "full_text_search": {"match": {"field": "body", "text": marker}},
+                "limit": 4,
+            }
+        )
+    )
+
+    lite_cli(binary, tmp_path, "init", db, "--cipher", "aes256-gcm", key=key)
+    lite_cli(
+        binary, tmp_path, "index", "drop", db, "--index", "full_text_index_v0", key=key
+    )
+    lite_cli(binary, tmp_path, "batch", db, "--file", batch, key=key)
+    admitted = lite_cli(
+        binary, tmp_path, "index", "create", db, "--file", config, "--deferred", key=key
+    )
+    assert json.loads(admitted.stdout) == {
+        "created": True,
+        "name": "late_text",
+        "pending": True,
+    }
+
+    pending = lite_cli(
+        binary, tmp_path, "query", db, "--file", query, key=key, check=False
+    )
+    if pending.returncode:
+        assert b"IndexRebuilding" in pending.stderr
+    else:
+        # The maintenance owner may publish the small build before this read.
+        hits = json.loads(pending.stdout)["responses"][0]["hits"]["hits"]
+        assert [hit["_id"] for hit in hits] == ["wanted"]
+    lite_cli(binary, tmp_path, "run-until-idle", db, key=key)
+    restored_query = lite_cli(binary, tmp_path, "query", db, "--file", query, key=key)
+    hits = json.loads(restored_query.stdout)["responses"][0]["hits"]["hits"]
+    assert [hit["_id"] for hit in hits] == ["wanted"]
+    assert (
+        lite_cli(binary, tmp_path, "query", db, "--file", query, check=False).returncode
+        != 0
+    )
+    assert marker.encode() not in db.read_bytes()
+
+
+@pytest.mark.e2e_resource("antfly_process")
 @pytest.mark.skipif(
     not os.environ.get("ANTFLY_PREVIOUS_ENCRYPTED_LITE_BIN"),
     reason="requires a second build that supports encrypted Lite files",
