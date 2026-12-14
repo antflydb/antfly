@@ -136328,6 +136328,13 @@ test "passage replacement times final acknowledgement through autonomous dense c
             }
         }
 
+        fn verifyHbc(db: *DB, q: Query, receipt: *ProjectionReceipt) !void {
+            const previous = db_query_search.passage_verify_hbc;
+            db_query_search.passage_verify_hbc = true;
+            defer db_query_search.passage_verify_hbc = previous;
+            try std.testing.expect(try lookup(db, q, false, receipt));
+            try receipt.verify(db);
+        }
         fn matchesMarker(hits: []const types.SearchHit, key: []const u8, targeted: bool) !bool {
             if (hits.len == 0) return false;
             const first = std.mem.eql(u8, hits[0].id, key);
@@ -136749,6 +136756,42 @@ test "passage replacement times final acknowledgement through autonomous dense c
         if (timing) std.debug.print("passage_replacement_verified projected_hits={d} projection_verify_ns={d} tenant_verify_ns={d}\n", .{
             projection.hits.len, projection_end - verify_start, monotonicTimeNs() - projection_end,
         });
+        if (platform.env.getenvBool("ANTFLY_BENCH_REPLACEMENT_VERIFY_REOPEN")) {
+            // Keep the original observation deadline. Joining maintenance,
+            // recovery and a fresh search are measured separately below.
+            var original_hbc: Fixture.ProjectionReceipt = .{ .alloc = projection_arena.allocator(), .tenant = query.tenant };
+            try Fixture.verifyHbc(&replacement, query, &original_hbc);
+            const closing = monotonicTimeNs();
+            replacement.close();
+            replacement_open = false;
+            const opening = monotonicTimeNs();
+            replacement = try DB.open(a, replacement_dir.path(), replacement_options);
+            replacement_open = true;
+            const ready = monotonicTimeNs();
+            const reopened_index = replacement.core.denseIndex("vec") orelse return error.IndexNotFound;
+            try std.testing.expectEqual(expected_bits, reopened_index.index.config.quantization_bits);
+            try std.testing.expect(try Fixture.lookup(&replacement, query, true, null));
+            const targeted_end = monotonicTimeNs();
+            var recovered: Fixture.ProjectionReceipt = .{ .alloc = projection_arena.allocator(), .tenant = query.tenant };
+            try std.testing.expect(try Fixture.lookup(&replacement, query, false, &recovered));
+            const broad_end = monotonicTimeNs();
+            try recovered.verify(&replacement);
+            try std.testing.expectEqual(projection.hits.len, recovered.hits.len);
+            var default_matches: usize = 0;
+            for (projection.hits, recovered.hits) |old, new| {
+                if (std.mem.eql(u8, old.id, new.id)) {
+                    default_matches += 1;
+                    try std.testing.expectEqualStrings(old.page, new.page);
+                }
+            }
+            var reopened_hbc: Fixture.ProjectionReceipt = .{ .alloc = projection_arena.allocator(), .tenant = query.tenant };
+            try Fixture.verifyHbc(&replacement, query, &reopened_hbc);
+            try std.testing.expectEqual(original_hbc.hits.len, reopened_hbc.hits.len);
+            for (original_hbc.hits, reopened_hbc.hits) |old, new| {
+                if (!std.mem.eql(u8, old.id, new.id) or !std.mem.eql(u8, old.page, new.page)) return error.ChangedReopenedHbcRanking;
+            }
+            std.debug.print("passage_verified_reopen close_ns={d} open_ns={d} targeted_ns={d} broad_ns={d} ordered_hbc_hits={d} default_same_rank={d} default_hits={d}\n", .{ opening - closing, ready - opening, targeted_end - ready, broad_end - targeted_end, reopened_hbc.hits.len, default_matches, recovered.hits.len });
+        }
         for (probes) |probe| if (probe.first_ns.? > deadline_ns) return error.ReplacementObservationExceededDeadline;
         if (require_write_latency) {
             if (p95 > 500 * std.time.ns_per_ms) return error.BatchWriteP95ExceededHalfSecond;

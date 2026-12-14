@@ -5147,6 +5147,11 @@ const ExperimentalPostingCheckpointBuild = struct {
             self.completed.store(true, .release);
             if (self.resource_manager) |manager| manager.dense_checkpoint_ready.notify();
         }
+        if (builtin.is_test and self.pacing.pause_for_close) {
+            const start = nowNs();
+            while (!self.pacing.stop.load(.acquire) and !self.pacing.forced.load(.acquire) and elapsedSince(start) < 2 * std.time.ns_per_s)
+                platform.time.yieldBriefly();
+        }
         yieldExperimentalCheckpointForForeground(self.resource_manager, &self.pacing) catch |err| {
             self.build_error = err;
             return;
@@ -5369,6 +5374,8 @@ const ExperimentalPostingCheckpointBuild = struct {
 // Only the checkpoint builder touches the time slice. The publication owner
 // may force progress at any time, and shutdown has precedence over both.
 const PostingCheckpointPacing = struct {
+    stop: std.atomic.Value(bool) = .init(false),
+    pause_for_close: if (builtin.is_test) bool else void = if (builtin.is_test) false else {},
     forced: std.atomic.Value(bool) = .init(false),
     serving_debt: std.atomic.Value(bool) = .init(false),
     yield_after_ns: u64 = 0,
@@ -5399,6 +5406,7 @@ fn yieldExperimentalCheckpointForForeground(
     resource_manager: ?*resource_manager_mod.ResourceManager,
     pacing: ?*PostingCheckpointPacing,
 ) !void {
+    if (pacing) |worker| if (worker.stop.load(.acquire)) return error.Canceled;
     const manager = resource_manager orelse return;
     const worker = pacing orelse {
         // Synchronous callers retain their existing admission policy.
@@ -5417,7 +5425,7 @@ fn yieldExperimentalCheckpointForForeground(
         const elapsed = elapsedSince(start);
         if (elapsed >= budget) break;
         platform.time.sleepNs(@min(std.time.ns_per_ms, budget - elapsed));
-        if (manager.physical_maintenance_stopping.load(.acquire)) return error.Canceled;
+        if (worker.stop.load(.acquire) or manager.physical_maintenance_stopping.load(.acquire)) return error.Canceled;
         if (worker.forced.load(.acquire) or !manager.shouldDeferOptionalMaintenanceForForegroundTraffic()) return;
     }
     worker.yield_after_ns = nowNs() +| PostingCheckpointPacing.work_slice_ns;
@@ -5654,6 +5662,7 @@ pub const HBCIndex = struct {
     experimental_posting_delta_base_state: ?*ExperimentalPostingReadState = null,
     experimental_posting_write_store: ?posting_segment_store_mod.Store = null,
     experimental_posting_checkpoint_build: ?*ExperimentalPostingCheckpointBuild = null,
+    pause_checkpoint_for_close_test: if (builtin.is_test) bool else void = if (builtin.is_test) false else {},
     /// Serializes ownership transfer of the asynchronous checkpoint build.
     /// Write, idle-maintenance, and recovery lanes can all observe one
     /// completed build; only one may detach and destroy it.
@@ -8919,8 +8928,7 @@ pub const HBCIndex = struct {
             store.deinit();
             self.leann = null;
         }
-        if (!abandon_after_crash and self.experimentalPostingCheckpointBuildPresent()) {
-            _ = self.forceExperimentalPostingCheckpointBuild(true);
+        if (!abandon_after_crash and self.joinPostingCheckpointForClose()) {
             if (self.experimental_posting_write_store) |*posting_store| {
                 _ = self.publishCompletedExperimentalPostingCheckpointBuild(posting_store) catch |err| {
                     // The committed WAL remains authoritative. Graceful close
@@ -10261,6 +10269,33 @@ pub const HBCIndex = struct {
         return true;
     }
 
+    // Join before releasing the captured generation. An optional full rewrite
+    // can leave its sealed WAL for reopen. Publish a completed build, including
+    // one that finishes between the stop request and the join.
+    fn joinPostingCheckpointForClose(self: *HBCIndex) bool {
+        lockAtomic(&self.experimental_posting_checkpoint_build_mu);
+        defer self.experimental_posting_checkpoint_build_mu.unlock();
+        const build = self.experimental_posting_checkpoint_build orelse return false;
+        if (self.experimental_posting_write_store) |*store| {
+            if (build.kind == .full and self.experimentalPostingWalAuthoritative() and
+                !(builtin.is_test and platform.env.getenvBool("ANTFLY_BENCH_FORCE_CLOSE_CHECKPOINT")) and
+                store.checkpoint != null and !store.poisoned and
+                store.wal_generation == build.wal_generation and
+                store.wal_committed_bytes >= build.flattened_wal_bytes and
+                store.wal_committed_bytes < managedPostingCheckpointHardWalBytes and
+                store.covered_source_sequence >= build.covered_source_sequence and
+                !build.completed.load(.acquire) and !build.pacing.forced.load(.acquire))
+                build.pacing.stop.store(true, .release);
+        }
+        build.pacing.forced.store(true, .release);
+        build.awaitCompletion();
+        if (build.pacing.stop.load(.acquire) and build.build_error != null and build.build_error.? == error.Canceled) {
+            std.log.info("dense optional full checkpoint deferred on close sequence={} wal_bytes={}", .{ build.covered_source_sequence, build.flattened_wal_bytes });
+            return false;
+        }
+        return true;
+    }
+
     fn forceExperimentalPostingCheckpointBuild(self: *HBCIndex, await_completion: bool) bool {
         lockAtomic(&self.experimental_posting_checkpoint_build_mu);
         defer self.experimental_posting_checkpoint_build_mu.unlock();
@@ -10354,6 +10389,7 @@ pub const HBCIndex = struct {
         build.* = .{
             .owner_alloc = self.alloc,
             .pacing = .{
+                .pause_for_close = if (builtin.is_test) self.pause_checkpoint_for_close_test else {},
                 // Compare longer foreground pauses with identical work slices and admission.
                 .foreground_pause_ns = PostingCheckpointPacing.work_slice_ns * @as(u64, if (@import("dense_perf_experiments.zig").enabled("ANTFLY_EXPERIMENT_POSTING_CHECKPOINT_LONG_PAUSE")) 3 else 1),
                 .serving_debt = .init(compact_obsolete_scans and
@@ -28697,6 +28733,12 @@ test "native suffix checkpoint preserves pinned readers tombstones and a concurr
         var live = try idx.search(&Fixture.vectors[4], 5);
         defer live.deinit();
         try std.testing.expectEqual(@as(usize, 4), live.items.items.len);
+
+        // Leave an optional full rewrite in flight at close. The sealed
+        // tail must reopen with both the deletion and the latest insert.
+        idx.pause_checkpoint_for_close_test = true;
+        try std.testing.expect(try idx.startExperimentalPostingCheckpointBuild(published, .full));
+        try std.testing.expect(!idx.experimentalPostingCheckpointBuildCompleted());
     }
     var reopened = try HBCIndex.open(alloc, path, options);
     defer reopened.close();
@@ -28716,6 +28758,8 @@ test "native suffix checkpoint preserves pinned readers tombstones and a concurr
     if (reopened.experimental_posting_write_store == null)
         reopened.experimental_posting_write_store = try reopened.openExperimentalPostingStore();
     const store = &reopened.experimental_posting_write_store.?;
+    try std.testing.expectEqual(@as(u64, 4), store.checkpoint.?.covered_source_sequence);
+    try std.testing.expect(store.wal_committed_bytes > 0);
     try std.testing.expect(try reopened.startExperimentalPostingCheckpointBuild(store, .compact_deltas));
     const fold = reopened.experimental_posting_checkpoint_build.?;
     fold.awaitCompletion();
