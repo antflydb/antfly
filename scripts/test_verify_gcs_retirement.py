@@ -334,6 +334,49 @@ def test_gcs_archive_recovery_checks_noncurrent_wrapping_keys(archive_plan):
     assert evidence.reconcile(publish(), lambda: now)["status"] == evidence.UNVERIFIED
 
 
+def test_gcs_retiring_cipher_requires_recovery_of_each_generation(archive_plan):
+    plan, _, reports, publish, now = archive_plan
+    scope = plan["scopes"][0]
+    scope["retiring_archive_ciphers"] = ["xchacha20-poly1305"]
+    reports[0]["archive"]["wrapping_key_id"] = "current"
+    result = evidence.reconcile(publish(), lambda: now)
+    assert result["status"] == evidence.CLEAR
+    assert result["scopes"][0]["archive_cipher_dependencies"] == []
+
+    reports[0]["archive"]["cipher"] = "xchacha20-poly1305"
+    result = evidence.reconcile(publish(), lambda: now)
+    assert result["status"] == evidence.DEPENDENCY
+    assert all(row["status"] == evidence.CLEAR for row in result["fleet"]["keys"])
+    dependencies = result["scopes"][0]["archive_cipher_dependencies"]
+    assert dependencies == [
+        {
+            "name": NAME,
+            "generation": "1",
+            "state": "noncurrent",
+            "cipher": "xchacha20-poly1305",
+        }
+    ]
+
+    scope["archive_recoveries"].pop()
+    result = evidence.reconcile(publish(), lambda: now)
+    assert result["status"] == evidence.UNVERIFIED
+    assert result["scopes"][0]["archive_cipher_dependencies"] == dependencies
+
+
+def test_gcs_provider_listing_cannot_clear_archive_cipher(archive_plan):
+    _, _, _, publish, now = archive_plan
+    path = publish()
+    plan = json.loads(path.read_bytes())
+    scope = plan["scopes"][0]
+    scope.pop("archive_recoveries")
+    scope.pop("retiring_archive_keys")
+    scope["retiring_archive_ciphers"] = ["aes256-gcm"]
+    plan["fleet_retiring_keys"] = [OLD]
+    path.write_text(json.dumps(plan))
+    with pytest.raises(ValueError, match="invalid retirement targets"):
+        evidence.reconcile(path, lambda: now)
+
+
 @pytest.mark.parametrize(
     "change",
     [

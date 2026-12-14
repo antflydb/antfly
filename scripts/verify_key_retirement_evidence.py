@@ -277,7 +277,8 @@ def read_plan(raw, base):
             or ciphers.difference(
                 RETIREMENT_CIPHERS if mode == LOCAL else ARCHIVE_CIPHERS
             )
-            or (ciphers and mode in (EBS, VAULTS, GCS))
+            or (ciphers and mode in (EBS, VAULTS))
+            or (ciphers and mode == GCS and "archive_recoveries" not in entry)
             or (mode == GCS and any(not GCS_KMS_KEY.fullmatch(key) for key in keys))
         ):
             raise ValueError("invalid retirement targets for scope")
@@ -993,7 +994,10 @@ def match_report(entry, report, start, end, now, fleet):
     reported_keys = report.get(
         "retiring_keys", [report["retiring_key"]] if "retiring_key" in report else []
     )
-    if keys != string_set(reported_keys) or ciphers != string_set(
+    # The GCS listing only authenticates provider metadata. Archive cipher
+    # targets are checked separately against each pinned restore report.
+    audit_ciphers = set() if mode == GCS else ciphers
+    if keys != string_set(reported_keys) or audit_ciphers != string_set(
         report.get("retiring_archive_ciphers", [])
     ):
         raise ValueError("retirement targets differ from plan")
@@ -1550,6 +1554,8 @@ def match_gcs_archives(entry, audit, scan, sources, result, now):
         if copy["state"] != "soft_deleted"
     }
     pins = entry["archive_recoveries"]
+    ciphers = set(entry["retiring_archive_ciphers"])
+    dependencies = []
     errors = []
     if len(required) != len(audit["copies"]):
         errors.append("soft-deleted GCS generation needs separate recovery")
@@ -1565,6 +1571,15 @@ def match_gcs_archives(entry, audit, scan, sources, result, now):
             errors.append(str(error))
             continue
         count += 1
+        if archive["cipher"] in ciphers:
+            dependencies.append(
+                {
+                    "name": copy["name"],
+                    "generation": copy["generation"],
+                    "state": copy["state"],
+                    "cipher": archive["cipher"],
+                }
+            )
         key = archive["wrapping_key_id"]
         scan.record(
             [key],
@@ -1589,6 +1604,10 @@ def match_gcs_archives(entry, audit, scan, sources, result, now):
     if required:
         errors.append("missing GCS generation restore")
     result["archive_recovery_count"] = count
+    if ciphers:
+        result["archive_cipher_dependencies"] = dependencies
+        if dependencies:
+            result["status"] = DEPENDENCY
     if errors:
         result.update(status=UNVERIFIED, reason=errors[0])
 

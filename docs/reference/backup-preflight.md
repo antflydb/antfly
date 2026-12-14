@@ -927,6 +927,15 @@ duplicate, stale or inconsistent report blocks clearance. A soft-deleted
 generation leaves this check unverified even if a readable copy exists.
 Retain its keys pending separate recovery and disposition.
 
+To check archive ciphers in the same plan, set the GCS scope's
+`retiring_archive_ciphers` to the suites being retired, choosing from
+`aes256-gcm` and `xchacha20-poly1305`. Each generation needs a pinned
+restore report because the provider listing cannot establish the AFE
+cipher. Inspect `archive_cipher_dependencies` on that scope for matching
+generations. A match blocks retirement even when all selected keys are
+clear. An incomplete recovery leaves the scope unverified and preserves
+known cipher dependencies.
+
 Use this check for archives that restore directly to encrypted Lite.
 The CLI can report `other` for a portable Lite payload. The restore
 and known-document read are still required. Managed embedded payloads,
