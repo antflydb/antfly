@@ -389,6 +389,55 @@ pub fn Server(comptime voters: usize) type {
             }
         }
 
+        pub fn runRelationalIndexPublication(self: *Self, io: std.Io) void {
+            const catalog = &self.host.voter.catalog;
+            var coordinator: @import("relational_index/worker.zig").Coordinator = .{};
+            defer coordinator.deinit(io);
+            var last_error: ?anyerror = null;
+            while (true) {
+                const owner = catalog.localWork() orelse {
+                    // Release volatile plans when ownership leaves this node.
+                    if (coordinator.authority != null) {
+                        coordinator.deinit(io);
+                        coordinator = .{};
+                    }
+                    io.sleep(.fromSeconds(1), .awake) catch return;
+                    continue;
+                };
+                const advanced = catalog_http.reconcileRelationalIndex(catalog, owner, &coordinator, self.service_auth.primary) catch |err| failed: {
+                    if (err == error.Canceled or err == error.Cancelled) {
+                        io.checkCancel() catch return;
+                        break :failed false;
+                    }
+                    switch (err) {
+                        error.NotLeader,
+                        error.DeadlineExceeded,
+                        error.MetadataSnapshotUnavailable,
+                        error.MetadataMutationNotApplied,
+                        error.MetadataMutationOutcomeUnknown,
+                        error.TopologyChanged,
+                        error.GroupLeaderUnavailable,
+                        error.NoAvailableReplica,
+                        error.IndexOwnerReceiptChanged,
+                        error.GenerationPublicationChanged,
+                        error.PrivateIndexRootRecoveryRequired,
+                        error.TableTopologyProtocolUpgradeRequired,
+                        => {},
+                        else => if (last_error == null or last_error.? != err) {
+                            std.log.warn("QuePaxa index publication deferred err={s}", .{@errorName(err)});
+                            last_error = err;
+                        },
+                    }
+                    break :failed false;
+                };
+                if (advanced) {
+                    last_error = null;
+                    continue;
+                }
+                io.sleep(.fromMilliseconds(250), .awake) catch return;
+            }
+        }
+
         pub fn runChangefeedPressure(self: *Self, io: std.Io) void {
             const catalog = &self.host.voter.catalog;
             var after: ?@import("changefeed_control.zig").Id = null;

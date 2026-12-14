@@ -700,14 +700,19 @@ pub fn Group(comptime Peer: type) type {
         /// An applied ownership check for local wakeups and cancellation.
         /// Starting work and publishing effects still require quorum checks.
         pub fn locallyHoldsWork(self: *Self, generation: u64) bool {
-            self.peer.mutex.lock(self.peer.io) catch return false;
+            return if (self.localWork()) |token| token.generation == generation else false;
+        }
+
+        /// Scheduling hint derived from local apply. Use a quorum cut before
+        /// reading durable work and again when publishing its effects.
+        pub fn localWork(self: *Self) ?jobs.WorkToken {
+            self.peer.mutex.lock(self.peer.io) catch return null;
             defer self.peer.mutex.unlock(self.peer.io);
-            if (self.peer.log.sealed != null or self.peer.log.raftReturnCut() != null) return false;
-            const index = self.appliedIndex(self.peer.log.config.group) catch return false;
+            if (self.peer.log.sealed != null or self.peer.log.raftReturnCut() != null) return null;
+            const index = self.appliedIndex(self.peer.log.config.group) catch return null;
             var observed: Ownership = .{ .group = self };
-            observed.open(index) catch return false;
-            const token = self.requireWork(observed) catch return false;
-            return token.generation == generation;
+            observed.open(index) catch return null;
+            return self.requireWork(observed) catch null;
         }
 
         /// Recheck the original token at the destination. A newer assignment

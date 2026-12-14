@@ -51,10 +51,24 @@ fn jobQuantumBudget(owner_count: u16) usize {
 const completed_owner_quanta = 2 + std.meta.tags(producer.Phase).len;
 
 pub const Authority = struct {
-    kind: enum { native_writer, metadata_raft } = .native_writer,
+    kind: enum { native_writer, metadata_raft, metadata_quepaxa } = .native_writer,
     metadata_incarnation: [32]u8,
     binding_digest: [32]u8,
     writer_generation: u64,
+
+    pub fn metadataQuePaxa(token: operation.GroupWorkToken) Authority {
+        var bytes: [16]u8 = undefined;
+        std.mem.writeInt(u64, bytes[0..8], token.group, .little);
+        std.mem.writeInt(u64, bytes[8..16], token.node, .little);
+        var digest: [32]u8 = undefined;
+        std.crypto.hash.Blake3.hash(&bytes, &digest, .{});
+        return .{
+            .kind = .metadata_quepaxa,
+            .metadata_incarnation = token.incarnation,
+            .binding_digest = digest,
+            .writer_generation = token.generation,
+        };
+    }
 
     /// Scheduling identity, never a physical execution capability. Renewal
     /// leaves useful work resident; loss/reacquisition or a term change does not.

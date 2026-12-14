@@ -186,6 +186,15 @@ test "QuePaxa HTTP catalog recovers guarded relation changes and index publicati
     const began_bytes = try call(source.ptr, tmp, index_context, begin);
     const began = try std.json.parseFromSliceLeaky(publication.AdmissionStatus, tmp, began_bytes, .{});
     try std.testing.expect(try began.isAdmitted(admission));
+    const credentials: adapter.TestDriver.indexAuth = .{ .secret = "index-worker-fixture-secret-012345", .issuer = "index-worker-fixture" };
+    const original_worker = try first.claimWork(0);
+    var coordinator: adapter.TestDriver.indexCoordinator = .{};
+    defer coordinator.deinit(first.peer.io);
+    try std.testing.expect(try adapter.reconcileRelationalIndex(&first, original_worker, &coordinator, credentials));
+    try std.testing.expectEqual(original_worker.generation, coordinator.authority.?.writer_generation);
+    var discovered = false;
+    for (coordinator.jobs) |job| discovered = discovered or job != null;
+    try std.testing.expect(discovered);
     const final_cut = try first.readCut();
 
     cluster.stop(0);
@@ -211,7 +220,11 @@ test "QuePaxa HTTP catalog recovers guarded relation changes and index publicati
         .failure = .requested,
         .expected = .{ .metadata_incarnation = admission.metadata_incarnation, .plan_digest = admission.plan_digest },
     };
-    const canceled_bytes = try survivor_call(survivor.ptr, tmp, index_context, .{ .relational_index_cancel = cancel });
+    const successor_worker = try second.claimWork(original_worker.generation);
+    var stale_worker = adapter.TestDriver.indexWorker(&second, original_worker, credentials, index_context);
+    try std.testing.expectError(error.NotLeader, stale_worker.systemCatalog(tmp, index_context, .{ .relational_index_cancel = cancel }));
+    var worker = adapter.TestDriver.indexWorker(&second, successor_worker, credentials, index_context);
+    const canceled_bytes = try worker.systemCatalog(tmp, index_context, .{ .relational_index_cancel = cancel });
     const canceled = try std.json.parseFromSliceLeaky(publication.CancellationStatus, tmp, canceled_bytes, .{});
     try std.testing.expect(try canceled.isCanceled(cancel));
     const canceled_status = try survivor_call(survivor.ptr, tmp, index_context, .{ .relational_index_cancel_status = cancel });

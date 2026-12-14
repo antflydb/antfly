@@ -74,6 +74,9 @@ pub const TestDriver = if (@import("builtin").is_test) struct {
     pub const sqlLocks = @import("../system_catalog/lock_authority.zig");
     pub const workerSource = catalogWorkerSource;
     pub const indexPublication = @import("relational_index/publication.zig");
+    pub const indexCoordinator = @import("relational_index/worker.zig").Coordinator;
+    pub const indexWorker = makeIndexWorker;
+    pub const indexAuth = @import("../api/internal_service_auth.zig").Config;
     pub const catalogCall = @import("../system_catalog/server_call.zig").Call;
     pub const abandonedNamespaceStep = abandoned_temporary.stepCatalog;
     pub const temporaryNamespace = @import("retirement/scope/temporary_namespace_fixture.zig");
@@ -544,6 +547,90 @@ fn AdapterFor(comptime Group: type) type {
                     .index = receipt.index,
                     .prefix = receipt.prefix,
                 };
+            }
+        };
+
+        const IndexWorker = struct {
+            const worker = @import("relational_index/worker.zig");
+            const execution = @import("../api/relational_index/owner_execution.zig");
+            const router_api = @import("../api/table_router.zig");
+            const shard_work = @import("quepaxa_shard_work.zig");
+
+            source: CatalogWorkerSource,
+            client: @import("../api/http_client.zig").ApiHttpClient,
+
+            pub fn currentAuthority(self: *const @This()) !?worker.Authority {
+                const expected = self.source.session.catalog_worker orelse return null;
+                const current = self.source.session.group.localWork() orelse return null;
+                if (!std.meta.eql(expected, current)) return null;
+                return worker.Authority.metadataQuePaxa(current);
+            }
+
+            pub fn workJson(self: *@This(), a: std.mem.Allocator, query: @import("relational_index/work.zig").Query) ![]u8 {
+                const session = &self.source.session;
+                const request = session.request;
+                try session.ensureLinearizableReadWithContext(request);
+                return session.group.store.relationalIndexWorkJson(a, session.metadata_group_id, query);
+            }
+
+            pub fn systemCatalog(self: *@This(), a: std.mem.Allocator, request: operation.RequestContext, call: @import("../system_catalog/server_call.zig").Call) ![]u8 {
+                const operations = @import("../system_catalog/operations.zig");
+                if (!request.index_publication_authority) return error.Forbidden;
+                if ((try self.currentAuthority()) == null) return error.NotLeader;
+                const held = self.source.session;
+                var session = CatalogMutation.init(held.group, request);
+                session.catalog_worker = held.catalog_worker;
+                return switch (call) {
+                    .relational_index_owner_ack_status,
+                    .relational_index_publish_status,
+                    .relational_index_cancel_status,
+                    .relational_index_owner_decision,
+                    .relational_index_source_accept_status,
+                    => operations.callRelationalIndex(&session, a, request, call),
+                    .relational_index_owner_ack,
+                    .relational_index_publish_decide,
+                    .relational_index_cancel,
+                    .relational_index_source_accept,
+                    .relational_index_source_complete,
+                    => retryUnapplied(&session, request, Adapter.submitRelationalIndex, .{ a, request, call }),
+                    else => error.UnsupportedOperation,
+                };
+            }
+
+            fn route(self: *@This(), a: std.mem.Allocator, table: []const u8, table_id: u64, group: u64, request: operation.RequestContext) ![]const u8 {
+                if ((try self.currentAuthority()) == null) return error.NotLeader;
+                const catalog = self.source.session.group;
+                var observed = try Adapter.adminSnapshotAtCut(catalog, request, null);
+                defer Adapter.freeAdminSnapshot(catalog, &observed);
+                for (observed.ranges) |range| {
+                    if (range.group_id == group and range.table_id == table_id) break;
+                } else return error.TopologyChanged;
+                if (try shard_work.resolvePublicOwner(a, &observed, table_id, group, &self.client, request)) |owner| return owner.uri;
+
+                const source = catalogSource(catalog);
+                var router = router_api.CatalogBackedGroupRouter.init(source, 0);
+                const routes = router.router().withBudget(.{ .clock = .{ .deadline_ns = request.deadline_ns, .cancellation = request.cancellation } });
+                const selected = (try router_api.resolveTableGroupRoute(a, source, routes, table, group, .prefer_leader)) orelse return error.NoAvailableReplica;
+                return switch (selected) {
+                    .remote => |remote| remote.base_uri,
+                    .local => error.NoAvailableReplica,
+                };
+            }
+
+            pub fn control(self: *@This(), a: std.mem.Allocator, table: []const u8, request: execution.Request, context: operation.RequestContext) !std.json.Parsed(execution.ControlResponse) {
+                const uri = try self.route(a, table, request.table_id, request.group_id, try context.platformDeadline());
+                defer a.free(uri);
+                var client = self.client;
+                client.alloc = a;
+                return client.fetchRelationalIndexControl(uri, request.group_id, table, request, context);
+            }
+
+            pub fn claims(self: *@This(), a: std.mem.Allocator, table: []const u8, request: execution.ClaimRequest, context: operation.RequestContext) !std.json.Parsed(execution.ClaimResponse) {
+                const uri = try self.route(a, table, request.table_id, request.group_id, try context.platformDeadline());
+                defer a.free(uri);
+                var client = self.client;
+                client.alloc = a;
+                return client.fetchRelationalIndexClaims(uri, request.group_id, table, request, context);
             }
         };
 
@@ -1810,6 +1897,19 @@ pub fn retireAbandonedTemporaryNamespace(group: anytype, owner: WorkToken, after
     if (activation.version < topology_protocol.sql_relation_persistence_version) return;
     var source = catalogWorkerSource(group, owner, request);
     try abandoned_temporary.stepCatalog(group.peer.alloc, &source, id, after, request);
+}
+
+fn makeIndexWorker(group: anytype, owner: WorkToken, credentials: @import("../api/internal_service_auth.zig").Config, request: operation.RequestContext) AdapterFor(@TypeOf(group.*)).IndexWorker {
+    var client = @import("../api/http_client.zig").ApiHttpClient.init(group.peer.alloc, group.peer.transport);
+    _ = client.withInternalServiceAuth(credentials.secret, credentials.issuer);
+    return .{ .source = catalogWorkerSource(group, owner, request), .client = client };
+}
+
+pub fn reconcileRelationalIndex(group: anytype, owner: WorkToken, coordinator: *@import("relational_index/worker.zig").Coordinator, credentials: @import("../api/internal_service_auth.zig").Config) !bool {
+    const now_ns = platform_time.monotonicNs();
+    const request: operation.RequestContext = .{ .deadline_ns = now_ns +| std.time.ns_per_s, .index_publication_authority = true };
+    var worker = makeIndexWorker(group, owner, credentials, request);
+    return coordinator.step(group.peer.io, group.peer.alloc, null, &worker, &worker, now_ns);
 }
 
 pub fn reconcileSchema(group: anytype, owner: WorkToken, coordinator: *@import("schema_validation/coordinator.zig").Coordinator, now_ns: u64) !void {
