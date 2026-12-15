@@ -20231,7 +20231,10 @@ pub const ApiHttpServer = struct {
         // Catalog binding is required independently of execution capability.
         // Unsupported coordinator modes must be rejected with their precise
         // diagnostic, never fall back to physical execution of logical names.
-        if (self.source.vtable.system_catalog != null and query_req.req.graph_queries.len > 0) {
+        const needs_graph_binding = query_req.req.graph_queries.len > 0 or
+            query_req.req.graph_retrievers.len > 0 or
+            @import("distributed_reachable.zig").requestHasLeaf(query_req.req);
+        if (self.source.vtable.system_catalog != null and needs_graph_binding) {
             query_req.req.graph_table_read_authorizer = .{ .ctx = &graph_binding, .authorize_table = CatalogGraphReadContext.authorize, .authorize_projection = CatalogGraphReadContext.authorizeProjection, .response_names = &resolver.graph_response_names };
         } else if (authenticated_identity) |*identity| {
             attachGraphTableReadAuthorizer(&query_req.req, identity);

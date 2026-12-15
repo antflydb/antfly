@@ -18,6 +18,7 @@ const query_post_processing = @import("query_post_processing.zig");
 const aggregation_plan = @import("aggregation_plan.zig");
 const physical_local_query = if (@import("storage_source_options").control_only) struct {} else @import("antfly_source_root").antfly_sources.local_query;
 const std = @import("std");
+const query_authorization = @import("query_authorization.zig");
 const TestDirectory = @import("antfly_local_sources").common_test_directory.TestDirectory;
 const builtin = @import("builtin");
 const storage_source_options = @import("storage_source_options");
@@ -9978,7 +9979,7 @@ fn completeGraphMatchAnchorRequest(
     req: db_mod.types.SearchRequest,
     search_after: []const std.json.Value,
 ) db_mod.types.SearchRequest {
-    return .{
+    return query_authorization.derive(req, .authorized_rows, .{
         .index_name = req.index_name,
         .primary_text_index_name = req.primary_text_index_name,
         .include_all_fields = false,
@@ -9986,11 +9987,7 @@ fn completeGraphMatchAnchorRequest(
         .order_by = &complete_match_anchor_order,
         .search_after = search_after,
         .limit = distributed_graph.complete_match_anchor_page_size,
-        .recorded_context_audience = req.recorded_context_audience,
-        .graph_table_read_authorizer = req.graph_table_read_authorizer,
-        .execution_deadline_ns = req.execution_deadline_ns,
-        .cancellation = req.cancellation,
-    };
+    });
 }
 
 /// Builds the identity-scan predicate for one canonical MATCH. Named operations
@@ -12116,34 +12113,26 @@ fn hydrateHostedHierarchyNavigationHits(
 fn graphMetricScoreRequest(req: db_mod.types.SearchRequest, ids: []const []const u8) db_mod.types.SearchRequest {
     var rerank = req.graph_metric_rerank.?;
     rerank.candidate_count = @intCast(ids.len);
-    return .{
+    return query_authorization.derive(req, .authorized_rows, .{
         .filter_doc_ids = ids,
         .filter_doc_ids_positive = true,
         .graph_metric_rerank = rerank,
         .limit = @intCast(ids.len),
         .include_stored = false,
-        .identity_read_generation = req.identity_read_generation,
-        .execution_deadline_ns = req.execution_deadline_ns,
-        .cancellation = req.cancellation,
-    };
+    });
 }
 
 /// One aggregation read over a relation's members: the members' documents,
 /// read exactly as the request reads its own, with the ordinary engine.
 fn relationAggregationRequest(req: db_mod.types.SearchRequest, ids: []const []const u8, aggregations_json: []const u8) db_mod.types.SearchRequest {
-    return .{
+    return query_authorization.derive(req, .authorized_rows, .{
         .query = if (ids.len == 0) .{ .match_none = {} } else .match_all,
         .filter_doc_ids = ids,
         .filter_doc_ids_positive = true,
         .aggregations_json = aggregations_json,
         .limit = 0,
         .include_stored = false,
-        .authorization_filter_query_json = req.authorization_filter_query_json,
-        .privacy_policy_version = req.privacy_policy_version,
-        .identity_read_generation = req.identity_read_generation,
-        .execution_deadline_ns = req.execution_deadline_ns,
-        .cancellation = req.cancellation,
-    };
+    });
 }
 
 fn readProvisionedRelationAggregations(ctx: *anyopaque, alloc: std.mem.Allocator, table_name: []const u8, req: db_mod.types.SearchRequest, base: *const db_mod.types.SearchResult, ids: []const []const u8, aggregations_json: []const u8) anyerror![]db_mod.aggregations.SearchAggregationResult {
@@ -21765,7 +21754,7 @@ fn consumerTests() type {
 
             try std.testing.expect(anchors.filter_text == null);
             try std.testing.expect(anchors.exclusion_text == null);
-            try std.testing.expectEqualStrings("", anchors.filter_query_json);
+            try std.testing.expectEqualStrings("{\"term\":{\"tenant\":\"authorized\"}}", anchors.filter_query_json);
             try std.testing.expectEqualStrings("", anchors.exclusion_query_json);
             try std.testing.expectEqualStrings("", anchors.filter_prefix);
             try std.testing.expectEqual(@as(usize, 0), anchors.filter_ids.len);
@@ -39159,4 +39148,21 @@ test "time series owner envelopes retain budgets without native cuts" {
 
 test {
     _ = distributed_reachable;
+}
+
+test "artifact graph expansion and relation subqueries retain owner authorization after planning" {
+    // Include both operator contracts even in the focused HTTP test root.
+    _ = distributed_graph_retrievers;
+    _ = distributed_reachable;
+    const fixture = @import("query_authorization_test.zig");
+    var revoked = false;
+    const parent = fixture.request(&revoked);
+    for ([_]db_mod.types.SearchRequest{
+        completeGraphMatchAnchorRequest(parent, &.{}),
+        graphMetricScoreRequest(parent, &.{"other"}),
+        relationAggregationRequest(parent, &.{"other"}, "{}"),
+    }) |child| {
+        try fixture.expectInherited(parent, child, &revoked, parent.authorization_filter_query_json);
+        try std.testing.expect(child.full_text == null and child.fields.len == 0);
+    }
 }

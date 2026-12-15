@@ -23,6 +23,7 @@
 //! request fans out, so shards only ever see resolved membership.
 
 const std = @import("std");
+const query_authorization = @import("query_authorization.zig");
 const db_mod = @import("antfly_local_sources").api_local_graph.db_mod;
 const graph_query_mod = @import("antfly_local_sources").graph_query;
 const raft_mod = @import("../raft/mod.zig");
@@ -142,16 +143,7 @@ pub fn resolve(
         };
     }
 
-    const graph_req: types.SearchRequest = .{
-        .graph_queries = graph_queries,
-        .recorded_context_audience = req.recorded_context_audience,
-        .index_alias_fences = req.index_alias_fences,
-        .graph_execution_limits = req.graph_execution_limits,
-        .identity_read_generation = req.identity_read_generation,
-        .execution_deadline_ns = req.execution_deadline_ns,
-        .cancellation = req.cancellation,
-        .limit = 0,
-    };
+    const graph_req = traversalRequest(req.*, graph_queries);
     const empty_base: types.SearchResult = .{ .alloc = alloc, .hits = &.{}, .total_hits = 0 };
     const results = try distributed_graph.executeCrossRange(alloc, catalog, worker, table_name, graph_req, empty_base, consistency);
     defer {
@@ -277,3 +269,23 @@ pub const ConsumerTests = struct {
         , encoded);
     }
 };
+
+fn traversalRequest(req: types.SearchRequest, graph_queries: []const types.NamedGraphQuery) types.SearchRequest {
+    return query_authorization.derive(req, .authorized_rows, .{
+        .graph_queries = graph_queries,
+        .graph_execution_limits = req.graph_execution_limits,
+        .limit = 0,
+    });
+}
+
+test "artifact graph expansion applies row constraints during reachable membership" {
+    const fixture = @import("query_authorization_test.zig");
+    var revoked = false;
+    var parent = fixture.request(&revoked);
+    parent.filter_query_json =
+        \\{"reachable":{"index":"edges","start":{"keys":["visible"]}}}
+    ;
+    const child = traversalRequest(parent, &.{});
+    try fixture.expectInherited(parent, child, &revoked, parent.authorization_filter_query_json);
+    try std.testing.expect(!requestHasLeaf(child));
+}

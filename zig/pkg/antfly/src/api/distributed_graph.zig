@@ -14,6 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
+const query_authorization = @import("query_authorization.zig");
 const relationship_filter = @import("antfly_local_sources").graph_relationship_filter;
 const CancellationToken = @import("antfly_cancellation").CancellationToken;
 const raft_mod = struct {
@@ -3369,15 +3370,7 @@ fn graphNodeAdmissionRequest(
     graph_query: db_mod.types.NamedGraphQuery,
 ) db_mod.types.SearchRequest {
     if (graph_query.query.match_pattern == null) return req;
-    var admission_req = req;
-    admission_req.filter_query_json = req.authorization_filter_query_json;
-    admission_req.exclusion_query_json = "";
-    // The resolved filter belongs to the combined retrieval predicate and
-    // cannot safely be reused for the authorization-only MATCH relation.
-    admission_req.resolved_doc_filter = null;
-    admission_req.resolved_doc_filter_owned = false;
-    admission_req.resolved_doc_filter_wire_context = null;
-    return admission_req;
+    return query_authorization.derive(req, .authorized_rows, .{});
 }
 
 fn executeSingleCrossRange(
