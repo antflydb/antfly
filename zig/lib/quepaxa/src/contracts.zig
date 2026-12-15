@@ -1395,6 +1395,14 @@ test "slot-bound invocations preserve positions without retaining reusable reque
     var donor_wal: TestWal = .{ .allocator = a };
     defer donor_wal.deinit();
     const cut = try source.writeCompactedVoter(a, &donor_wal, options);
+    const packed_slot = donor_wal.rows.items[1];
+    try std.testing.expectEqualStrings("QPJ1", packed_slot[0..4]);
+    try std.testing.expectEqual(44, packed_slot.len);
+    // A nonce change leaves the consensus prefix hash intact. The voter
+    // cut MAC must still reject it before any receipts become visible.
+    packed_slot[4] ^= 1;
+    try std.testing.expectError(error.InvalidConsensusRecord, Log.recoverCompactedVoter(a, &donor_wal, config, cut, options));
+    packed_slot[4] ^= 1;
     var donor = try Log.recoverCompactedVoter(a, &donor_wal, config, cut, options);
     defer donor.deinit();
     try donor.confirmCompactedApplication(options.snapshot);
@@ -1418,6 +1426,9 @@ test "slot-bound invocations preserve positions without retaining reusable reque
     try std.testing.expectEqual(value, (try recovered.executedCommand(1, command)).?.value);
     try std.testing.expectEqual(null, try recovered.executedCommand(1, "changed"));
     try std.testing.expectError(error.WrongSlot, recovered.catchUp(3, try recovered.slot(3), value, first, command));
+    // Packed decisions cannot be used as an unauthenticated live suffix.
+    _ = try replacement_wal.append(packed_slot);
+    try std.testing.expectError(error.InvalidConsensusRecord, Log.recoverCompactedVoter(a, &replacement_wal, replacement_config, cut, options));
 }
 
 test "compacting an ordered voter preserves receipts and unresolved recorder state" {
@@ -1561,8 +1572,10 @@ test "a staged voter rewrite catches up concurrent decisions and votes" {
     try std.testing.expectError(error.SnapshotRequired, prepared.log.fetch(a, reused));
     try std.testing.expectError(error.SnapshotRequired, prepared.log.readUpperBound());
 
-    const fresh = Log.digest(3, "new decision after staging");
-    try source.catchUp(2, try source.slot(4), fresh, 3, "new decision after staging");
+    const fresh_request = Log.slotBoundRequest(4, 23);
+    const fresh_command = "new slot-bound decision after staging";
+    const fresh = Log.slotBoundDigest(fresh_request, fresh_command);
+    try source.catchUp(2, try source.slot(4), fresh, fresh_request, fresh_command);
     const pending_value = Log.digest(4, "unresolved next slot");
     try source.retain(pending_value, 4, "unresolved next slot");
     const pending_slot = try source.slot(5);
@@ -1582,7 +1595,7 @@ test "a staged voter rewrite catches up concurrent decisions and votes" {
     try std.testing.expectEqual(5, try source.readUpperBound());
     try std.testing.expectEqualDeep(reply, try source.record(vote));
     try std.testing.expectEqual(@as(?u64, 1), try source.receipt(1, reused));
-    try std.testing.expectEqual(@as(?u64, 4), try source.receipt(3, fresh));
+    try std.testing.expectEqual(fresh, (try source.executedCommand(4, fresh_command)).?.value);
 
     var reopened = try Log.recoverCompactedVoter(a, &destination, config, pinned.cut, compaction);
     defer reopened.deinit();
@@ -1590,7 +1603,11 @@ test "a staged voter rewrite catches up concurrent decisions and votes" {
     try std.testing.expectEqual(5, try reopened.readUpperBound());
     try std.testing.expectEqualDeep(reply, try reopened.record(vote));
     try std.testing.expectEqual(@as(?u64, 1), try reopened.receipt(1, reused));
-    try std.testing.expectEqual(@as(?u64, 4), try reopened.receipt(3, fresh));
+    try std.testing.expectEqual(fresh, (try reopened.executedCommand(4, fresh_command)).?.value);
+    const concurrent = (try reopened.next(a, 3)).?;
+    defer concurrent.content.deinit(a);
+    try std.testing.expectEqual(fresh_request, concurrent.content.request);
+    try std.testing.expectEqual(.execute, concurrent.disposition);
     const replay = (try reopened.next(a, pinned.cut.index)).?;
     defer replay.content.deinit(a);
     try std.testing.expectEqualStrings("reuse after compaction", replay.content.bytes());

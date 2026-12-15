@@ -375,7 +375,7 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
 
             try target.writeHistoryManifest(archive);
             const key = archive.recordKey(self.config);
-            var compacted: CompactedWrites = .{ .log = target };
+            var compacted: CompactedWrites = .{ .log = target, .writing_voter = archive.kind == .voter };
             while (target.committed < archive.cut.index) {
                 const index = target.committed + 1;
                 const value = self.decisionValue(index).?;
@@ -589,7 +589,7 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
                     } else if (std.mem.startsWith(u8, frame, "QPD1")) {
                         if (frame.len != 44) return error.InvalidConsensusRecord;
                         try tail.retainPayload(source, std.mem.readInt(u256, frame[12..44], .big));
-                    } else if (!std.mem.startsWith(u8, frame, "QPB1") and !std.mem.startsWith(u8, frame, "QPT1")) {
+                    } else if (!isPayloadFrame(frame)) {
                         return error.InvalidConsensusRecord;
                     }
                     try tail.queue(frame);
@@ -666,7 +666,7 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
             defer target.deinit();
             try target.writeHistoryManifest(format);
             const key = format.recordKey(self.config).?;
-            var compacted: CompactedWrites = .{ .log = &target };
+            var compacted: CompactedWrites = .{ .log = &target, .writing_voter = true };
             while (target.committed < cut.index) {
                 const index = target.committed + 1;
                 const next_entry = try donor.compactedVoterHistoryEntry(a, index);
@@ -774,6 +774,7 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
             };
 
             log: *Self,
+            writing_voter: bool = false,
             records: [max_decisions]Record = undefined,
             count: usize = 0,
 
@@ -803,34 +804,41 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
                 // whose command bytes are supplied only by snapshot recovery.
                 const payload: Payload = .{ .lsn = 0, .request = request, .successor_epoch = 0, .slot_bound = slot_bound };
                 if (slot_bound and (request >> 64 != entry.index or fingerprint != null)) return error.WrongSlot;
+                const new_payload = !self.payloads.contains(entry.value);
+                const packing_slot = batch.writing_voter and self.activated and slot_bound and new_payload;
                 if (self.activated) {
-                    queued.decision = decisionFrame(entry.index, entry.value);
+                    queued.decision = if (packing_slot)
+                        packedSlotDecision(entry.value, @truncate(request))
+                    else
+                        decisionFrame(entry.index, entry.value);
                     try self.reserveDecision(payload);
                 } else {
                     queued.inherited = entry.encode();
                     try self.reserveInheritedDecision(entry, payload);
                 }
-                if (!self.payloads.contains(entry.value)) {
-                    const frame = &queued.content;
-                    frame[0..4].* = if (slot_bound)
-                        "QPC4".*
-                    else if (fingerprint != null)
-                        "QPC2".*
-                    else if (self.archive_records_fingerprints)
-                        "QPC3".*
-                    else
-                        "QPC1".*;
-                    std.mem.writeInt(u256, frame[4..36], entry.value, .big);
-                    std.mem.writeInt(u128, frame[36..content_header], request, .little);
-                    if (fingerprint) |known| {
-                        frame[content_header] = 1;
-                        frame[content_header + 1 .. fingerprint_record_end].* = known;
-                    }
-                    const end: usize = if (fingerprint != null) fingerprint_record_end else content_header;
-                    Mac.create(frame[end..][0..Mac.mac_length], frame[0..end], key);
+                if (new_payload) {
                     try self.payloads.ensureUnusedCapacity(self.store.a, 1);
                     if (fingerprint != null) try self.compacted_fingerprints.ensureUnusedCapacity(self.store.a, 1);
-                    queued.content_len = end + Mac.mac_length;
+                    if (!packing_slot) {
+                        const frame = &queued.content;
+                        frame[0..4].* = if (slot_bound)
+                            "QPC4".*
+                        else if (fingerprint != null)
+                            "QPC2".*
+                        else if (self.archive_records_fingerprints)
+                            "QPC3".*
+                        else
+                            "QPC1".*;
+                        std.mem.writeInt(u256, frame[4..36], entry.value, .big);
+                        std.mem.writeInt(u128, frame[36..content_header], request, .little);
+                        if (fingerprint) |known| {
+                            frame[content_header] = 1;
+                            frame[content_header + 1 .. fingerprint_record_end].* = known;
+                        }
+                        const end: usize = if (fingerprint != null) fingerprint_record_end else content_header;
+                        Mac.create(frame[end..][0..Mac.mac_length], frame[0..end], key);
+                        queued.content_len = end + Mac.mac_length;
+                    }
                     self.payloads.putAssumeCapacity(entry.value, payload);
                     if (fingerprint) |known| self.compacted_fingerprints.putAssumeCapacity(entry.value, known);
                 }
@@ -1350,6 +1358,17 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
             var frame: [44]u8 = undefined;
             @memcpy(frame[0..4], "QPD1");
             std.mem.writeInt(u64, frame[4..12], index, .little);
+            std.mem.writeInt(u256, frame[12..44], value, .big);
+            return frame;
+        }
+
+        /// A compacted native slot has an implicit index. Its nonce and
+        /// digest need only appear once because the voter cut MAC covers
+        /// the entire ordered sequence.
+        fn packedSlotDecision(value: u256, nonce: u64) [44]u8 {
+            var frame: [44]u8 = undefined;
+            frame[0..4].* = "QPJ1".*;
+            std.mem.writeInt(u64, frame[4..12], nonce, .little);
             std.mem.writeInt(u256, frame[12..44], value, .big);
             return frame;
         }
@@ -2073,6 +2092,17 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
             self.activated = true;
         }
 
+        fn isPayloadFrame(frame: []const u8) bool {
+            if (frame.len < 4) return false;
+            return switch (std.mem.readInt(u32, frame[0..4], .little)) {
+                std.mem.readInt(u32, "QPB1", .little),
+                std.mem.readInt(u32, "QPB2", .little),
+                std.mem.readInt(u32, "QPT1", .little),
+                => true,
+                else => false,
+            };
+        }
+
         fn decodePayload(frame: []const u8) !struct { value: u256, request: u128, kind: PayloadKind } {
             if (frame.len < content_header) return error.InvalidConsensusRecord;
             const marker = frame[0..4];
@@ -2118,7 +2148,7 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
                 compaction_mac.* = null;
                 return;
             }
-            if (std.mem.startsWith(u8, frame, "QPB") or std.mem.startsWith(u8, frame, "QPT1")) {
+            if (isPayloadFrame(frame)) {
                 const content = try decodePayload(frame);
                 if (self.payloads.get(content.value)) |existing| {
                     if (existing.lsn != 0 or !self.mayRestoreCompactedPayload() or
@@ -2168,6 +2198,26 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
                 }
                 const request = std.mem.readInt(u128, frame[36..content_header], .little);
                 try self.payloads.put(self.store.a, value, .{ .lsn = 0, .request = request, .successor_epoch = 0, .slot_bound = slot_bound });
+            } else if (std.mem.startsWith(u8, frame, "QPJ1")) {
+                // Only the authenticated, unpublished compaction prefix
+                // can contain a slot with no separate payload record.
+                if (frame.len != 44 or compaction_mac.* == null or !self.activated)
+                    return error.InvalidConsensusRecord;
+                const index = try std.math.add(u64, self.committed, 1);
+                try self.checkFrontier(index);
+                const value = std.mem.readInt(u256, frame[12..44], .big);
+                if (self.payloads.contains(value)) return error.InvalidConsensusRecord;
+                const payload: Payload = .{
+                    .lsn = 0,
+                    .request = slotBoundRequest(index, std.mem.readInt(u64, frame[4..12], .little)),
+                    .successor_epoch = 0,
+                    .slot_bound = true,
+                };
+                try self.checkCompactedDecision(index, payload);
+                try self.payloads.ensureUnusedCapacity(self.store.a, 1);
+                try self.reserveDecision(payload);
+                self.payloads.putAssumeCapacity(value, payload);
+                self.installNativeDecision(index, value, payload.request, lsn);
             } else if (std.mem.startsWith(u8, frame, "QPH1")) {
                 const entry = try InheritedDecision.decode(frame);
                 const payload = self.payloads.get(entry.value) orelse return error.MissingPayload;
