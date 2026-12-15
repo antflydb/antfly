@@ -530,7 +530,7 @@ pub fn Group(comptime Peer: type) type {
 
         /// One bounded reconciliation round. Multiple voters may compute a
         /// plan, and only a proposal at the observed committed prefix can win.
-        pub fn reconcileRelations(self: *Self, prefer_gc: *bool, now_ns: u64) !enum { idle, working } {
+        pub fn reconcileRelations(self: *Self, prefer_gc: *bool, now_ns: u64) !enum { idle, scanning, advanced } {
             const worker = @import("relation_reconciliation_worker.zig");
             const Capture = struct {
                 store: *storage.ApplyStore,
@@ -557,11 +557,11 @@ pub fn Group(comptime Peer: type) type {
                 defer a.free(bytes);
                 const receipt = try self.proposeAfter(cut, entropy.interface().int(u128) | 1, .{ .activate_topology_protocol = bytes });
                 _ = try self.waitForApplied(receipt);
-                return .working;
+                return .advanced;
             }
             const command = switch (try worker.plan(self.store, capture.work, group, required, prefer_gc.*, now_ns)) {
                 .idle => return .idle,
-                .scanning => return .working,
+                .scanning => return .scanning,
                 .command => |command| command,
             };
             const bytes = try command.encodeAlloc(a);
@@ -569,7 +569,7 @@ pub fn Group(comptime Peer: type) type {
             const receipt = try self.proposeAfter(cut, entropy.interface().int(u128) | 1, .{ .apply_relation_reconciliation = bytes });
             _ = try self.waitForApplied(receipt);
             prefer_gc.* = command != .garbage;
-            return .working;
+            return .advanced;
         }
 
         /// Commit the exact command after the catalog service's admission

@@ -1724,24 +1724,36 @@ fn runCatalog(server: anytype, io: std.Io, supervisor: *antfly.common.runtime_li
         const now_ns = platform_time.monotonicNs();
         if (now_ns >= relation_at_ns) {
             relation_at_ns = now_ns +| @import("relation_reconciliation_worker.zig").round_interval_ns;
-            const result = if (server.host.voter.catalog.reconcileRelations(&prefer_relation_gc, now_ns)) |result| ready: {
-                last_catalog_storage_error = null;
-                break :ready result;
-            } else |err| switch (err) {
-                // The local WAL/apply fence remains authoritative. Keep the
-                // listeners available to report loss of catalog authority.
-                error.NoSpaceLeft, error.RecoveryRequired, error.ApplicationRecoveryRequired => deferred: {
-                    if (last_catalog_storage_error == null or last_catalog_storage_error.? != err) {
-                        std.log.warn("QuePaxa relation catalog reconciliation deferred err={s}", .{@errorName(err)});
-                        last_catalog_storage_error = err;
-                    }
-                    relation_at_ns = now_ns +| std.time.ns_per_s;
-                    break :deferred .working;
-                },
-                error.QuorumUnavailable, error.PrefixChanged, error.ReadSlotUnavailable, error.PayloadUnavailable, error.ProposalBudgetExhausted, error.ReadApplyBudgetExhausted, error.ApplyBudgetExhausted, error.CatalogGenerationChanged, error.CatalogPublicationProofPending, error.ResourceTemporarilyUnavailable => .working,
-                else => return supervisor.fail("metadata", "quepaxa-relation-catalog", err),
-            };
-            if (result == .idle) relation_at_ns = now_ns +| std.time.ns_per_s;
+            // A published cursor can unlock the next step immediately.
+            // Bound the burst so initial placement and shutdown get a turn.
+            for (0..8) |_| {
+                if (supervisor.shouldStop(signals.cancellationRequested())) break;
+                const result = if (server.host.voter.catalog.reconcileRelations(&prefer_relation_gc, platform_time.monotonicNs())) |result| ready: {
+                    last_catalog_storage_error = null;
+                    break :ready result;
+                } else |err| switch (err) {
+                    // The local WAL/apply fence remains authoritative. Keep the
+                    // listeners available to report loss of catalog authority.
+                    error.NoSpaceLeft, error.RecoveryRequired, error.ApplicationRecoveryRequired => {
+                        if (last_catalog_storage_error == null or last_catalog_storage_error.? != err) {
+                            std.log.warn("QuePaxa relation catalog reconciliation deferred err={s}", .{@errorName(err)});
+                            last_catalog_storage_error = err;
+                        }
+                        relation_at_ns = platform_time.monotonicNs() +| std.time.ns_per_s;
+                        break;
+                    },
+                    error.QuorumUnavailable, error.PrefixChanged, error.ReadSlotUnavailable, error.PayloadUnavailable, error.ProposalBudgetExhausted, error.ReadApplyBudgetExhausted, error.ApplyBudgetExhausted, error.CatalogGenerationChanged, error.CatalogPublicationProofPending, error.ResourceTemporarilyUnavailable => break,
+                    else => return supervisor.fail("metadata", "quepaxa-relation-catalog", err),
+                };
+                switch (result) {
+                    .advanced => continue,
+                    .scanning => break,
+                    .idle => {
+                        relation_at_ns = platform_time.monotonicNs() +| std.time.ns_per_s;
+                        break;
+                    },
+                }
+            }
         }
         const now_ms = now_ns / std.time.ns_per_ms;
         if (server.host.profile.initial_placement and now_ms >= placement_at_ms) {
