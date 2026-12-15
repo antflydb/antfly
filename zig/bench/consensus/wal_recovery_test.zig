@@ -117,6 +117,10 @@ test "QuePaxa compacted voter WAL preserves records across modeled power loss" {
     const candidate = "/quepaxa/live-compaction/candidate";
     const command: *const [8192]u8 = &@as([8192]u8, @splat(42));
     const decided = Log.digest(1, command);
+    const losing_request = Log.slotBoundRequest(1, 17);
+    const late_request = Log.slotBoundRequest(1, 18);
+    const losing = Log.slotBoundDigest(losing_request, command);
+    const late = Log.slotBoundDigest(late_request, command);
     const unsettled = Log.digest(2, "recorded before rewriting");
     const vote: Log.Request = .{ .slot = .{ .group = 7, .configuration = 1, .index = 2 }, .step = 4, .proposal = .{ .value = unsettled, .priority = 1, .author = 0 } };
     const next = Log.digest(3, "unresolved after staging");
@@ -129,6 +133,7 @@ test "QuePaxa compacted voter WAL preserves records across modeled power loss" {
         var source = try Log.create(a, &source_wal, config);
         defer source.deinit();
         try source.retain(decided, 1, command);
+        try source.retain(losing, losing_request, command);
         const before = source_wal.lastLsn();
         // One durable append writes the predecessor and then the payload
         // and recorder for the still unresolved next slot.
@@ -147,6 +152,7 @@ test "QuePaxa compacted voter WAL preserves records across modeled power loss" {
         var prepared = try pinned.prepare(a, &output, compaction);
         defer prepared.deinit();
         try std.testing.expectEqual(@as(u64, 1), prepared.log.committed);
+        try source.retain(late, late_request, command);
         try source.retain(next, 3, "unresolved after staging");
         _ = try source.record(later_vote);
         const before_tail = output.statsSnapshot();
@@ -163,6 +169,8 @@ test "QuePaxa compacted voter WAL preserves records across modeled power loss" {
     defer voter.deinit();
     try std.testing.expectError(error.SnapshotRequired, voter.record(vote));
     try voter.confirmCompactedApplication(compaction.snapshot);
+    try std.testing.expectError(error.MissingPayload, voter.fetch(a, losing));
+    try std.testing.expectError(error.MissingPayload, voter.fetch(a, late));
     try std.testing.expectEqual(@as(u64, 3), try voter.readUpperBound());
     try std.testing.expectEqual(@as(?u64, 1), try voter.receipt(1, decided));
     try std.testing.expectEqual(@as(?u64, 2), try voter.receipt(2, unsettled));

@@ -589,6 +589,14 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
                     } else if (std.mem.startsWith(u8, frame, "QPD1")) {
                         if (frame.len != 44) return error.InvalidConsensusRecord;
                         try tail.retainPayload(source, std.mem.readInt(u256, frame[12..44], .big));
+                    } else if (frame.len >= content_header and std.mem.startsWith(u8, frame, "QPB2")) {
+                        const request = std.mem.readInt(u128, frame[36..content_header], .little);
+                        const value = std.mem.readInt(u256, frame[4..36], .big);
+                        if (self.log.lostSlotBoundProposal(self.pinned.cut.index, request, value)) {
+                            _ = try decodePayload(frame);
+                            a.free(row.data);
+                            continue;
+                        }
                     } else if (!isPayloadFrame(frame)) {
                         return error.InvalidConsensusRecord;
                     }
@@ -695,6 +703,15 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
             try self.finishVoterRewrite(a, &target, format);
         }
 
+        /// A decision for this exact slot supersedes custody of a different
+        /// slot-bound proposal. Opaque request IDs can be reused in later slots.
+        fn lostSlotBoundProposal(self: *const Self, cut: u64, request: u128, value: u256) bool {
+            const index: u64 = @truncate(request >> 64);
+            if (index > cut) return false;
+            const chosen = self.decisionValue(index) orelse return false;
+            return chosen != value;
+        }
+
         fn finishVoterRewrite(self: *Self, a: std.mem.Allocator, target: *Self, format: HistoryFormat) !void {
             // Preserve every payload still held for an unresolved vote or
             // a peer that has accepted it, even without a local recorder.
@@ -702,6 +719,8 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
             while (values.next()) |entry| {
                 const value = entry.key_ptr.*;
                 if (target.payloads.contains(value)) continue;
+                const payload = entry.value_ptr.*;
+                if (payload.slot_bound and target.lostSlotBoundProposal(format.cut.index, payload.request, value)) continue;
                 const content = try self.fetch(a, value);
                 defer content.deinit(a);
                 try target.retain(value, content.request, content.bytes());

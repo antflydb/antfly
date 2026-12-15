@@ -1377,6 +1377,7 @@ test "slot-bound invocations preserve positions without retaining reusable reque
     const value = Log.slotBoundDigest(first, command);
     const independent = Log.slotBoundDigest(Log.slotBoundRequest(1, 72), command);
     try std.testing.expect(value != independent);
+    try source.retain(independent, Log.slotBoundRequest(1, 72), command);
     const wrong = Log.slotBoundRequest(2, 71);
     try std.testing.expectError(error.WrongSlot, source.catchUp(2, try source.slot(1), Log.slotBoundDigest(wrong, command), wrong, command));
     try source.catchUp(2, try source.slot(1), value, first, command);
@@ -1406,6 +1407,7 @@ test "slot-bound invocations preserve positions without retaining reusable reque
     var donor = try Log.recoverCompactedVoter(a, &donor_wal, config, cut, options);
     defer donor.deinit();
     try donor.confirmCompactedApplication(options.snapshot);
+    try std.testing.expectError(error.MissingPayload, donor.fetch(a, independent));
     const transferred = try donor.compactedVoterHistoryEntry(a, 1);
     defer transferred.deinit(a);
     try std.testing.expectEqual(.slot_bound, transferred.payload.compacted);
@@ -1415,12 +1417,21 @@ test "slot-bound invocations preserve positions without retaining reusable reque
     defer original.deinit();
     var replacement = try Log.create(a, &original, replacement_config);
     defer replacement.deinit();
+    // The checkpoint also settles the recipient's uncommitted custody.
+    try replacement.retain(independent, Log.slotBoundRequest(1, 72), command);
+    const pending_request = Log.slotBoundRequest(3, 72);
+    const pending_value = Log.slotBoundDigest(pending_request, command);
+    try replacement.retain(pending_value, pending_request, command);
     var replacement_wal: TestWal = .{ .allocator = a };
     defer replacement_wal.deinit();
     try replacement.writeCaughtUpVoter(a, &replacement_wal, &donor, options);
     var recovered = try Log.recoverCompactedVoter(a, &replacement_wal, replacement_config, cut, options);
     defer recovered.deinit();
     try recovered.confirmCompactedApplication(options.snapshot);
+    try std.testing.expectError(error.MissingPayload, recovered.fetch(a, independent));
+    const pending_content = try recovered.fetch(a, pending_value);
+    defer pending_content.deinit(a);
+    try std.testing.expectEqual(pending_request, pending_content.request);
     try std.testing.expectEqual(1, recovered.first_requests.count());
     try std.testing.expectEqual(@as(?u64, 2), try recovered.receipt(first, legacy));
     try std.testing.expectEqual(value, (try recovered.executedCommand(1, command)).?.value);
@@ -1555,6 +1566,11 @@ test "a staged voter rewrite catches up concurrent decisions and votes" {
     const pinned = try source.pinVoterRewrite(null);
     const compaction: Log.Compaction = .{ .snapshot = pinned.cut, .key = @splat(8) };
 
+    const late_request = Log.slotBoundRequest(2, 71);
+    const late_payload = "losing proposal received after the rewrite pin";
+    const late_value = Log.slotBoundDigest(late_request, late_payload);
+    try source.retain(late_value, late_request, late_payload);
+
     // A delayed vote for the old cut needs no recorder on the new voter.
     _ = try source.record(.{ .slot = try source.slot(2), .step = 4, .proposal = .{ .value = boundary, .priority = 1, .author = 0 } });
     // No payload gets appended for this vote because the source has the
@@ -1600,6 +1616,7 @@ test "a staged voter rewrite catches up concurrent decisions and votes" {
     var reopened = try Log.recoverCompactedVoter(a, &destination, config, pinned.cut, compaction);
     defer reopened.deinit();
     try reopened.confirmCompactedApplication(compaction.snapshot);
+    try std.testing.expectError(error.MissingPayload, reopened.fetch(a, late_value));
     try std.testing.expectEqual(5, try reopened.readUpperBound());
     try std.testing.expectEqualDeep(reply, try reopened.record(vote));
     try std.testing.expectEqual(@as(?u64, 1), try reopened.receipt(1, reused));

@@ -152,6 +152,10 @@ nonce, so independent identical batches remain distinct. Voters reject the same
 scoped command in another slot and compaction preserves its original position
 and outcome without adding a reusable request key to the lookup index.
 Identified API requests continue to use their durable logical keys.
+When the compacted cut contains a decision for a slot, the voter drops bytes
+it held for other proposals bound to that slot. Catch-up from a donor
+checkpoint uses the donor's verified decisions to make the same check.
+Payloads held for unresolved slots remain available to their recorders.
 
 For a slot-bound command covered by the voter's snapshot, the compacted WAL
 packs the nonce and digest into a 44-byte frame. Recovery derives the slot
