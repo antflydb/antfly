@@ -24,7 +24,7 @@ import urllib.error
 import urllib.request
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing, contextmanager, nullcontext
+from contextlib import ExitStack, closing, contextmanager, nullcontext
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from threading import Barrier, BoundedSemaphore, Event, Lock, Thread
@@ -8798,15 +8798,25 @@ def exercise(
         assert status == 503, (status, body)
 
 
-def exercise_catalog_disk_full(binary, root, *, compacted):
+def exercise_catalog_disk_full(
+    binary, root, *, compacted=False, projection_only=False, isolate_wal=False
+):
     root.mkdir()
     full, writer, stopped = (2, 1, 3)
     home = root / str(full)
+    pressure_volume = home
+    if projection_only:
+        pressure_volume = (
+            home / "metadata" / "replicas" / "metadata" / "metadata-apply-store"
+        )
+    elif isolate_wal:
+        pressure_volume = home / "metadata" / "replicas" / "wal"
     snapshot_path = "/internal/v1/catalog/linearizable-snapshot"
     catalog_path = "/internal/v1/system-catalog"
     outcome_header = "X-Antfly-Raft-Mutation-Outcome"
     with (
-        isolated_full_disk_volume(home),
+        ExitStack() as pressure,
+        isolated_full_disk_volume(home) if pressure_volume == home else nullcontext(),
         MetadataCluster(str(binary), root, log_dir=root) as cluster,
     ):
         cluster.credentials.update(
@@ -8924,6 +8934,17 @@ def exercise_catalog_disk_full(binary, root, *, compacted):
 
         start((full, writer, stopped), "provision")
         await_ready(cluster, (full, writer, stopped))
+        if pressure_volume != home:
+            # Enrollment requires an empty replica root. Isolate the chosen
+            # initialized store while its voter is offline.
+            cluster.stop(full)
+            original = root / "store-before-mount"
+            pressure_volume.rename(original)
+            pressure.enter_context(isolated_full_disk_volume(pressure_volume))
+            assert pressure_volume.stat().st_dev != original.stat().st_dev
+            shutil.copytree(original, pressure_volume, dirs_exist_ok=True)
+            start((full,), "recover")
+            await_ready(cluster, (full,))
         seed = prepare(writer, "before_pressure", "acknowledged before disk pressure")
         status, body, _ = submit(writer, seed)
         assert status == 200, (status, body)
@@ -8943,47 +8964,77 @@ def exercise_catalog_disk_full(binary, root, *, compacted):
         for voter in (full, writer):
             assert observe(voter, seed) == seed_receipt
             check_table(voter, seed, "acknowledged before disk pressure")
-        # Leave room for small background writes while forcing the large
-        # catalog command to fail when the voter appends it.
+        # Pressure only the mounted filesystem. In the projection case the
+        # consensus journal remains writable on the parent filesystem.
         offset = cluster.logs[full].stat().st_size
-        filler = exhaust_scratch_volume(home, reserve=6 * 1024 * 1024)
+        filler = exhaust_scratch_volume(pressure_volume, reserve=6 * 1024 * 1024)
         assert cluster.processes[full].poll() is None, cluster.logs[full].read_text()
 
         status, body, headers = submit(writer, pending)
         outcome = headers.get(outcome_header)
-        assert (status, outcome) == (503, "unknown-v1"), (
-            status,
-            outcome,
-            body[:300],
-            cluster.processes[full].poll(),
-            shutil.disk_usage(home).free,
-        )
+        if projection_only:
+            assert (status, outcome) == (200, "committed-v1"), (
+                status,
+                outcome,
+                body[:300],
+            )
+            receipt = json.loads(body)
+            assert receipt is not None
+            check_table(writer, pending, description)
+            status, body = request(cluster, full, "POST", snapshot_path, {})
+            assert status == 503, (status, body[:300])
+            rejected = None
+        else:
+            assert (status, outcome) == (503, "unknown-v1"), (
+                status,
+                outcome,
+                body[:300],
+                cluster.processes[full].poll(),
+                shutil.disk_usage(pressure_volume).free,
+            )
+            for voter in (writer, full):
+                status, body = request(cluster, voter, "POST", snapshot_path, {})
+                assert status == 503, (voter, status, body[:300])
+            status, body, headers = submit(full, pending)
+            rejected = headers.get(outcome_header)
+            assert (status, rejected) == (503, "not-proposed-v1"), (
+                status,
+                rejected,
+                body,
+            )
+
         with cluster.logs[full].open("rb") as log:
             log.seek(offset)
             fault_log = log.read()
-        assert any(
-            b"lsm appendFileAbsolute write failed" in line
+        durable_failures = [
+            line
+            for line in fault_log.splitlines()
+            if b"lsm appendFileAbsolute" in line
             and b"/wal/" in line
             and b"err=NoSpaceLeft" in line
-            for line in fault_log.splitlines()
+        ]
+        assert durable_failures and all(
+            (b"/metadata-apply-store/" in line) == projection_only
+            for line in durable_failures
         ), fault_log
-
-        for voter in (writer, full):
-            status, body = request(cluster, voter, "POST", snapshot_path, {})
-            assert status == 503, (voter, status, body[:300])
-        status, body, headers = submit(full, pending)
-        rejected = headers.get(outcome_header)
-        assert (status, rejected) == (503, "not-proposed-v1"), (status, rejected, body)
+        if projection_only:
+            failed_sizes = [
+                int(value)
+                for line in durable_failures
+                for value in re.findall(rb" bytes=(\d+) ", line)
+            ]
+            assert any(size >= len(description) for size in failed_sizes), fault_log
         assert cluster.processes[full].poll() is None
 
         start((stopped,), "recover")
         await_ready(cluster, (writer, stopped))
-        recovered = observe(writer, pending)
-        status, body, _ = submit(writer, pending)
-        assert status == 200, (status, body)
-        receipt = json.loads(body)
-        assert receipt is not None
-        assert recovered is None or recovered == receipt
+        if not projection_only:
+            recovered = observe(writer, pending)
+            status, body, _ = submit(writer, pending)
+            assert status == 200, (status, body)
+            receipt = json.loads(body)
+            assert receipt is not None
+            assert recovered is None or recovered == receipt
         assert observe(stopped, pending) == receipt
         for voter in (writer, stopped):
             check_table(voter, pending, description)
@@ -9013,9 +9064,10 @@ def exercise_catalog_disk_full(binary, root, *, compacted):
                 time.sleep(0.1)
             assert observe(voter, pending) == receipt
             check_table(voter, pending, description)
-        assert (
+        wal_reopened = (
             "QuePaxa disk-full catalog WAL reopened" in cluster.logs[full].read_text()
         )
+        assert wal_reopened == (not projection_only)
         live = prepare(full, "after_live_recovery", "committed by the live majority")
         status, body, _ = submit(full, live)
         assert status == 200, (status, body)
@@ -9049,6 +9101,8 @@ def exercise_catalog_disk_full(binary, root, *, compacted):
                 {
                     "phase": "quepaxa_catalog_disk_full_recovery",
                     "compacted_catalog": compacted,
+                    "projection_only": projection_only,
+                    "wal_only": isolate_wal,
                     "attempted_mutation": outcome,
                     "fenced_voter_retry": rejected,
                     "live_recovered_voters": [full, stopped],
@@ -10152,7 +10206,7 @@ if __name__ == "__main__":
     parser.add_argument(
         "--quepaxa-catalog-disk-full",
         action="store_true",
-        help="Exhaust an isolated macOS disk image mounted for one QuePaxa metadata voter.",
+        help="Exhaust isolated macOS filesystems for a QuePaxa metadata voter and its application store.",
     )
     parser.add_argument(
         "--quepaxa-wal-disk-full",
@@ -10473,6 +10527,12 @@ if __name__ == "__main__":
                 exercise_catalog_disk_full(
                     args.binary.resolve(), Path(root) / name, compacted=compacted
                 )
+            exercise_catalog_disk_full(
+                args.binary.resolve(), Path(root) / "projection", projection_only=True
+            )
+            exercise_catalog_disk_full(
+                args.binary.resolve(), Path(root) / "wal-only", isolate_wal=True
+            )
             raise SystemExit(0)
         if args.five_voter_data:
             exercise_placed(

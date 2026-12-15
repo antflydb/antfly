@@ -37,10 +37,10 @@ pub fn Host(comptime voters: usize, comptime Application: type) type {
         const Self = @This();
         pub const activate = Application.activate;
         a: std.mem.Allocator,
-        root_path: []const u8,
         profile: Profile,
         genesis: Genesis,
         journal: wal.WAL,
+        journal_path: [:0]u8,
         // The catalog and router keep their original addresses while the
         // poisoned WAL is closed and replayed into a private replacement.
         journal_open: bool,
@@ -72,8 +72,6 @@ pub fn Host(comptime voters: usize, comptime Application: type) type {
             const self = try a.create(Self);
             errdefer a.destroy(self);
             self.a = a;
-            self.root_path = try a.dupe(u8, root);
-            errdefer a.free(self.root_path);
             self.profile = profile;
             self.resolver = .init(a);
             errdefer self.resolver.deinit();
@@ -160,7 +158,6 @@ pub fn Host(comptime voters: usize, comptime Application: type) type {
             self.closeWal();
             self.genesis.deinit();
             self.resolver.deinit();
-            self.a.free(self.root_path);
             self.a.destroy(self);
         }
 
@@ -173,8 +170,9 @@ pub fn Host(comptime voters: usize, comptime Application: type) type {
 
         fn openWal(self: *Self, root: []const u8, generation: ?voter_wal.Generation, key: [32]u8) !void {
             const path = try self.walPath(root, generation);
-            defer self.a.free(path);
+            errdefer self.a.free(path);
             self.log = try self.replayWal(&self.journal, path, generation, key);
+            self.journal_path = path;
             self.log.store.capacity_observer = .{ .ptr = self, .freeBytes = walFreeBytes };
             self.journal_open = true;
         }
@@ -182,7 +180,7 @@ pub fn Host(comptime voters: usize, comptime Application: type) type {
         fn walFreeBytes(ptr: *anyopaque) ?u64 {
             const self: *Self = @ptrCast(@alignCast(ptr));
             const fs_capacity = @import("antfly_platform").filesystem;
-            const capacity = fs_capacity.capacity(self.root_path) catch return null;
+            const capacity = fs_capacity.capacity(self.journal_path) catch return null;
             return capacity.available_bytes;
         }
 
@@ -206,6 +204,7 @@ pub fn Host(comptime voters: usize, comptime Application: type) type {
                 if (poisoned) self.journal.abandonAfterCrash() else self.journal.close();
                 self.journal_open = false;
             }
+            self.a.free(self.journal_path);
         }
 
         pub const WalRecovery = enum { healthy, waiting, reopened };
@@ -228,6 +227,7 @@ pub fn Host(comptime voters: usize, comptime Application: type) type {
             const generation = try voter_wal.Generation.read(io, self.genesis.dir);
             const path = try self.walPath(root, generation);
             defer self.a.free(path);
+            if (!std.mem.eql(u8, path, self.journal_path)) return error.CatalogWalSelectionUncertain;
             // Free blocks at a failed append can already exceed the
             // logical frame size. Wait for additional room before reopening.
             if ((try fs_capacity.capacity(path)).available_bytes -| free_at_failure < failed_bytes)
@@ -369,7 +369,7 @@ pub fn Host(comptime voters: usize, comptime Application: type) type {
             var verified = try self.loadCatalogCheckpoint(dir, generation, key);
             verified.deinit();
             const path = try generation.walPath(self.a, root);
-            defer self.a.free(path);
+            defer if (!installed) self.a.free(path);
             var candidate = try wal.WAL.open(path.ptr, wal.WalOptions{ .backend = .lsm });
             defer candidate.close();
             var rewrite = try pinned.prepare(self.a, &candidate, .{ .snapshot = anchor, .key = signing_key });
@@ -384,14 +384,14 @@ pub fn Host(comptime voters: usize, comptime Application: type) type {
             try rewrite.log.confirmCompactedApplication(.{ .index = applied, .hash = try self.log.prefixHash(applied) });
             try candidate.sync(true);
             publishing = true;
-            try self.publishLiveGenerationLocked(generation, dir, &candidate, &rewrite.log, null);
+            try self.publishLiveGenerationLocked(generation, dir, path, &candidate, &rewrite.log, null);
             installed = true;
             return true;
         }
 
         const ProjectionInstall = struct { bytes: []const u8, prior: ?[32]u8 };
 
-        fn publishLiveGenerationLocked(self: *Self, generation: voter_wal.Generation, dir: std.Io.Dir, candidate: *wal.WAL, replacement: *Log, projection: ?ProjectionInstall) !void {
+        fn publishLiveGenerationLocked(self: *Self, generation: voter_wal.Generation, dir: std.Io.Dir, path: [:0]u8, candidate: *wal.WAL, replacement: *Log, projection: ?ProjectionInstall) !void {
             const io = self.genesis.io;
             // Rename or projection application may already be durable when
             // an operation fails. Keep both generations and stop voting.
@@ -401,6 +401,8 @@ pub fn Host(comptime voters: usize, comptime Application: type) type {
                 return error.CatalogWalSelectionUncertain;
             };
             std.mem.swap(wal.WAL, &self.journal, candidate);
+            self.a.free(self.journal_path);
+            self.journal_path = path;
             self.log.exchangeVoterHistory(replacement);
             self.log.store.wal = &self.journal;
             replacement.store.wal = candidate;
@@ -489,7 +491,7 @@ pub fn Host(comptime voters: usize, comptime Application: type) type {
                 break :cut try self.log.pinVoterRewrite(prior);
             };
             const path = try generation.walPath(self.a, root);
-            defer self.a.free(path);
+            defer if (!installed) self.a.free(path);
             var candidate = try wal.WAL.open(path.ptr, wal.WalOptions{ .backend = .lsm });
             defer candidate.close();
             var history = donor.history.stream();
@@ -504,7 +506,7 @@ pub fn Host(comptime voters: usize, comptime Application: type) type {
             const applied = try self.voter.catalog.appliedIndex(cfg.group);
             const prior = if (applied == 0) null else try self.log.prefixHash(applied);
             publishing = true;
-            try self.publishLiveGenerationLocked(generation, dir, &candidate, &replacement, .{ .bytes = image.snapshot.payload, .prior = prior });
+            try self.publishLiveGenerationLocked(generation, dir, path, &candidate, &replacement, .{ .bytes = image.snapshot.payload, .prior = prior });
             installed = true;
             return true;
         }

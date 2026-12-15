@@ -751,9 +751,11 @@ fresh update succeeded with the formerly full voter in the majority.
 #### A full disk on a QuePaxa metadata voter
 
 On macOS, use the production metadata binary built with `-Dstrip=true`. The
-fixture runs once against an original catalog WAL and once against a
-compacted catalog WAL. Each case mounts an isolated APFS image for
-metadata voter 2 and keeps its logs outside the image.
+fixture tests metadata voter 2 with its replica directory on a bounded APFS
+image, first with an original catalog WAL and then with a compacted WAL.
+Two additional cases isolate just the catalog application store or just
+the consensus WAL on the image. The fixture keeps process logs outside
+the image.
 
 ```sh
 python3 -u bench/consensus/hosted_catalog_recovery.py zig-out/bin/antfly-metadata \
@@ -777,9 +779,25 @@ that majority, the fixture checks three original receipts and the exact
 catalog contents. It retries the two identified commands from during and
 after the fault and verifies that a fresh table creation still succeeds.
 
-Two runs per WAL type on macOS 27.0.1 measured 871–929 ms from freeing
-space to the first acknowledged write with the original WAL and
-782–822 ms with the compacted WAL.
+Earlier runs on macOS 27.0.1 measured 871–929 ms from freeing space to
+the first acknowledged write with the original WAL and 782–822 ms with
+the compacted WAL. In the four-case run, those two cases took 3.18 s and
+3.03 s respectively.
+
+With pressure isolated to the application store, the healthy writer
+commits the identified mutation and returns its receipt. The affected
+voter's projection append fails with `NoSpaceLeft`, and its strong read
+returns HTTP 503. After space returns, the same process applies the
+committed command and returns the exact receipt to a strong read. The
+restored voter commits a fresh mutation, and the cold majority verifies
+all three acknowledged receipts.
+
+The WAL-only case leaves room on the parent filesystem to expose any
+dependence on its free-space counter. Recovery must sample the selected
+WAL's filesystem when the append fails and when checking whether space
+has returned. The previous binary still returned HTTP 503 when the
+60-second recovery deadline expired. The fixed binary resumed writes in
+661 ms in the four-case run. The application-store case took 434 ms.
 
 #### Earlier indexed and unindexed trials
 
