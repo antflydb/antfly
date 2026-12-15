@@ -8243,6 +8243,49 @@ def test_encrypted_quepaxa_restore_reopens_after_index_change(tmp_path, monkeypa
     )
 
 
+def _assert_released_recovery_refuses_wrong_keys(cluster):
+    """Reject same-ID, wrong-material keys before retrying the exact cut."""
+    from test_encrypted_volume_recovery import keyring
+
+    def envelopes():
+        return {
+            path: hashlib.sha256(path.read_bytes()).digest()
+            for path in cluster.root.rglob("directory.key")
+        }
+
+    before = envelopes()
+    assert before
+
+    def reject(role, command, ports):
+        setting = f"ANTFLY_{cluster.backend.upper()}_{role}_KEYRING"
+        ring = Path(cluster.process_env[setting])
+        key_id = json.loads(ring.read_text())["active"]
+        wrong = keyring(cluster.root / f"wrong-recovery-{role}.json", key_id)
+        result = cluster.port_reservations.handoff_to(
+            ports,
+            lambda: subprocess.run(
+                debuggable_command(command),
+                env={**cluster.process_env, setting: str(wrong)},
+                cwd=REPO_ROOT,
+                capture_output=True,
+                timeout=15,
+                check=False,
+            ),
+        )
+        assert result.returncode > 0, (role, result.stderr)
+        assert b"error.CorruptInput" in result.stderr, (role, result.stderr)
+        assert envelopes() == before
+
+    if cluster.backend == "quepaxa":
+        for role in ("WAL", "METADATA"):
+            reject(
+                role,
+                cluster._metadata_command(1, recover=True),
+                cluster._metadata_listener_ports(0),
+            )
+    reject("DATA", cluster._data_command(0), cluster._data_listener_ports(0))
+
+
 def _cross_backend_table_recovery(
     work,
     monkeypatch,
@@ -8691,6 +8734,11 @@ def _cross_backend_table_recovery(
                     for index, path in enumerate(paths):
                         logs[index] = path.open("a")
 
+            if released_raft_binary is not None and (
+                target_backend == "quepaxa" or protect_raft_replica
+            ):
+                _assert_released_recovery_refuses_wrong_keys(target)
+
             if plaintext_migration:
                 target.restart_crashed_nodes(metadata=True, indices=range(3))
                 target.restart_crashed_nodes(metadata=False, indices=range(3))
@@ -8742,18 +8790,21 @@ def _cross_backend_table_recovery(
                         if text_index_contains(base, key, body, post_restore_index)
                         else None
                     )
-                response = session.post(
-                    f"{base}/tables/{table}/rows/query",
-                    json={
-                        "schema_version": schema_version,
-                        "index": "by_body",
-                        "fields": ["body"],
-                        "limit": 1,
-                        "lower": {"values": [body]},
-                        "upper": {"values": [body]},
-                    },
-                    timeout=3,
-                )
+                try:
+                    response = session.post(
+                        f"{base}/tables/{table}/rows/query",
+                        json={
+                            "schema_version": schema_version,
+                            "index": "by_body",
+                            "fields": ["body"],
+                            "limit": 1,
+                            "lower": {"values": [body]},
+                            "upper": {"values": [body]},
+                        },
+                        timeout=3,
+                    )
+                except (requests.ConnectionError, requests.Timeout):
+                    return None
                 if response.status_code in (404, 409, 503):
                     return None
                 response.raise_for_status()

@@ -7435,6 +7435,21 @@ cold recovery. These eight successful transfers show substantial runtime
 variation. They establish neither a production recovery deadline nor a
 ReleaseFast throughput measurement.
 
+Cold recovery after a v0.3.10 plaintext Raft transfer now tries incorrect
+key material under the correct identifier before retrying with the original
+keyring. The test checks that the failed opens leave the directory key
+envelopes unchanged. It exercises the data key for protected Raft recipients
+and the WAL, metadata and data keys for QuePaxa. Eight direct transfer
+cases passed with stripped Debug builds `07c499b5f570` and `ae6c7afebada`.
+
+With `ae6c7afebada`, all 16 rolling cases had a passing run across four
+upgrade orders, two table models and both destinations. Two overlapping
+runs passed 8 of 8 and 11 of 12 cases. A repeated metadata-first QuePaxa
+relational case hit a three-second cold index read timeout. The focused
+rerun passed after allowing read-only connection failures and timeouts to
+retry within the existing 30-second polling window. The full matrix ran
+before that polling change.
+
 The v0.3.9 test also exercises the reverse group order and a metadata-first
 roll with data voters restarted in node-number order. After the roll it
 inserts a row, overwrites the original row and checks both rows on every
