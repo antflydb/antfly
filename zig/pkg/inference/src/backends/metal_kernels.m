@@ -2193,8 +2193,8 @@ typedef struct antfly_metal_decode_runtime {
     /// Q6_K matrix kernels (`antfly_metal_configure_high_row_mm`) takes them
     /// for any shape.
     BOOL high_row_mm_model_enabled;
-    /// Gemma 4 vision rows (`antfly_metal_configure_vision_row_norm`) reduce
-    /// each wide RMS norm row across a SIMD group instead of on one lane.
+    /// Gemma 4 vision and audio rows (`antfly_metal_configure_vision_row_norm`)
+    /// reduce each RMS norm row across a SIMD group instead of on one lane.
     BOOL vision_row_norm_model_enabled;
     BOOL paired_q4_prefill_schedule;
     BOOL separate_prefill_encoders;
@@ -39413,7 +39413,7 @@ uint32_t antfly_metal_decode_runtime_embeddinggemma2_rms_norm_threads(
     size_t rows,
     size_t hidden_size
 ) {
-    if (runtime != NULL && runtime->vision_row_norm_model_enabled && rows >= 256u && rows <= 32768u &&
+    if (runtime != NULL && runtime->vision_row_norm_model_enabled && rows >= 1u && rows <= 32768u &&
         hidden_size >= 128u && (hidden_size % 4u) == 0u && runtime->rms_norm_rows_simd4_reduce_pipeline != nil &&
         runtime->rms_norm_rows_simd4_reduce_pipeline.threadExecutionWidth == 32u) return 32u;
     if (runtime == NULL || !runtime->embeddinggemma2_rms_norm_enabled ||
@@ -50938,8 +50938,10 @@ static bool antfly_metal_bf16_qualified_default(
             (in_dim == 9216u && out_dim == 2560u);
     }
     if (runtime == NULL || !runtime->apple_simdgroup_device || rows < 32u) return false;
-    // Gemma 4 and EmbeddingGemma 2 vision projections, up to 1120-token images.
+    // Gemma 4 and EmbeddingGemma 2 vision projections, up to 1120-token images,
+    // and the Gemma 4 audio conformer and its output projection.
     if (rows <= 10080u && ((in_dim == 768u && (out_dim == 768u || out_dim == 3072u)) || (in_dim == 3072u && out_dim == 768u))) return true;
+    if (rows <= 10080u && ((in_dim == 1024u && (out_dim == 1536u || out_dim == 4096u)) || (in_dim == 4096u && out_dim == 1024u) || (in_dim == 1536u && out_dim == 1536u))) return true;
     if (rows > 2551u) return false;
     return (in_dim == 1024u && (out_dim == 1024u || out_dim == 2048u || out_dim == 3072u)) ||
         ((in_dim == 2048u || in_dim == 3072u) && out_dim == 1024u);

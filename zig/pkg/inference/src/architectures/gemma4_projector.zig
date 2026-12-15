@@ -2565,6 +2565,14 @@ fn encodeAudioFeatureCohortResidentWithinStorage(cb: *const ComputeBackend, allo
     const features = features_list[0];
     const cohort = features_list.len > 1;
 
+    // As for the vision tower: Gemma 4 generation reduces norm rows across a
+    // SIMD group; EmbeddingGemma 2 keeps its qualified scalar row order.
+    const Metal = @import("../ops/metal_compute.zig").MetalCompute;
+    const audio_row_norm = store.gguf != null and Metal.setVisionRowNorm(cb, true);
+    defer if (audio_row_norm) {
+        _ = Metal.setVisionRowNorm(cb, false);
+    };
+
     var profile = AudioProfile{ .cb = cb };
     const profile_enabled = gemma4AudioMetalProfileEnabled();
     const previous_profile = active_audio_profile;
