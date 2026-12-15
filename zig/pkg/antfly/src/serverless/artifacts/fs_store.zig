@@ -227,7 +227,45 @@ pub const FsStore = struct {
         };
     }
 
-    const SpoolKeyring = @import("antfly_local_sources").common_secret_keyring.Keyring;
+    const LocalKeyring = @import("antfly_local_sources").common_secret_keyring.Keyring;
+    const artifact_owner = "antfly/filesystem-objects/root/v1";
+
+    fn objectNamespace(self: *const FsStore) [32]u8 {
+        var id: [32]u8 = undefined;
+        std.crypto.auth.hmac.sha2.HmacSha256.create(&id, "antfly/filesystem-objects/namespace/v1", &self.mount.?.key);
+        return id;
+    }
+
+    pub fn provisionArtifacts(a: Allocator, directory: []const u8, path: []const u8) ![32]u8 {
+        var impl = threadedIo();
+        defer impl.deinit();
+        var ring = LocalKeyring{ .alloc = a, .io = impl.io(), .path = path };
+        var root = try createProtected(a, directory, .{ .owner = artifact_owner, .provider = ring.provider() });
+        defer root.deinit();
+        return root.objectNamespace();
+    }
+
+    pub fn openArtifacts(a: Allocator, directory: []const u8, path: []const u8, namespace: [32]u8) !FsStore {
+        var impl = threadedIo();
+        defer impl.deinit();
+        var ring = LocalKeyring{ .alloc = a, .io = impl.io(), .path = path };
+        var root = try openProtected(a, directory, .{ .owner = artifact_owner, .provider = ring.provider() });
+        errdefer root.deinit();
+        if (!std.meta.eql(root.objectNamespace(), namespace)) return error.InvalidArtifactKey;
+        return root;
+    }
+
+    pub fn rewrapArtifacts(a: Allocator, directory: []const u8, namespace: [32]u8, current: []const u8, replacement: []const u8) !void {
+        var root = try openArtifacts(a, directory, current, namespace);
+        defer root.deinit();
+        var impl = threadedIo();
+        defer impl.deinit();
+        var ring = LocalKeyring{ .alloc = a, .io = impl.io(), .path = replacement };
+        try root.rewrap(.{ .owner = artifact_owner, .provider = ring.provider() });
+        var reopened = try openArtifacts(a, directory, replacement, namespace);
+        defer reopened.deinit();
+    }
+
     const spool_owner = "antfly/pgwire/replication-spool/v1";
 
     /// The node-local provider only lives through envelope resolution. The
@@ -236,7 +274,7 @@ pub const FsStore = struct {
         const path = keyring_path orelse return initExisting(a, directory);
         var impl = threadedIo();
         defer impl.deinit();
-        var ring = SpoolKeyring{ .alloc = a, .io = impl.io(), .path = path };
+        var ring = LocalKeyring{ .alloc = a, .io = impl.io(), .path = path };
         return openProtected(a, directory, .{ .owner = spool_owner, .provider = ring.provider() });
     }
 
@@ -245,7 +283,7 @@ pub const FsStore = struct {
         defer impl.deinit();
         const io = impl.io();
         var files = if (keyring_path) |path| protected_root: {
-            var ring = SpoolKeyring{ .alloc = a, .io = io, .path = path };
+            var ring = LocalKeyring{ .alloc = a, .io = io, .path = path };
             break :protected_root try createProtected(a, directory, .{ .owner = spool_owner, .provider = ring.provider() });
         } else plain: {
             const volume = try std.Io.Dir.cwd().openDir(io, directory, .{ .follow_symlinks = false });
@@ -262,7 +300,7 @@ pub const FsStore = struct {
         _ = try files.sharedSpoolArtifactStore(namespace, .none);
         var impl = threadedIo();
         defer impl.deinit();
-        var ring = SpoolKeyring{ .alloc = a, .io = impl.io(), .path = replacement };
+        var ring = LocalKeyring{ .alloc = a, .io = impl.io(), .path = replacement };
         try files.rewrap(.{ .owner = spool_owner, .provider = ring.provider() });
         var reopened = try openReplicationSpool(a, directory, replacement);
         defer reopened.deinit();

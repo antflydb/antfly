@@ -47,6 +47,7 @@ pub fn openNativeArtifactObjectStoreWithTransportAlloc(alloc: Allocator, node_co
     const connection = node_config.connections.get(connection_id) orelse return error.NativeArtifactStorageRequired;
     if (connection.kind != .external_io or !hasConnectionCapability(connection, "storage.primary")) return error.NativeArtifactStorageUnauthorized;
     const external_io = connection.external_io orelse return error.NativeArtifactStorageUnauthorized;
+    if (node_config.storage.artifact_protection != null and external_io.protocol != .filesystem) return error.NativeArtifactStorageUnauthorized;
     return switch (external_io.protocol) {
         .s3 => try openCredentialedS3PrefixAlloc(alloc, secret_store, external_io, bucket, prefix, read_only, transport),
         .gcs => try openCredentialedGcsPrefixAlloc(alloc, secret_store, external_io, bucket, prefix, read_only, transport),
@@ -55,9 +56,11 @@ pub fn openNativeArtifactObjectStoreWithTransportAlloc(alloc: Allocator, node_co
             try validateFilesystemSourceRelativePath(prefix);
             const path = try resolveFilesystemSourcePathAlloc(alloc, root, prefix);
             defer alloc.free(path);
-            const uri = try std.fmt.allocPrint(alloc, "file://{s}", .{path});
-            defer alloc.free(uri);
-            break :blk try object_store_support.OpenedObjectStore.initFileUriWithOptions(alloc, uri, bucket, .{ .ensure_bucket = !read_only });
+            const policy = node_config.storage.artifact_protection orelse return error.NativeArtifactStorageUnauthorized;
+            const Fs = @import("artifacts/fs_store.zig").FsStore;
+            var mounted = try Fs.openArtifacts(alloc, path, policy.keyring_path, try policy.identity());
+            defer mounted.deinit();
+            break :blk try object_store_support.OpenedObjectStore.initFileRoot(alloc, path, bucket, "", .{ .ensure_bucket = !read_only }, &mounted.mount.?.key);
         },
         else => error.NativeArtifactStorageUnauthorized,
     };

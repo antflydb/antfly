@@ -193,7 +193,7 @@ pub const Repository = struct {
                 try connections.object.put(scratch, entry.key_ptr.*, try std.json.parseFromSliceLeaky(std.json.Value, scratch, encoded, .{}));
             }
         }
-        const bytes = if (config) |value| try std.json.Stringify.valueAlloc(a, .{ .storage = .{ .engine = "local", .artifacts = if (value.storage.artifacts.connection != null) @as(?local.common_config.Config.ObjectStorageLocation, value.storage.artifacts) else null, .local = .{ .base_dir = base_dir orelse value.storage.local_base_dir orelse "." } }, .connections = connections, .lake_cache = value.lake_cache, .lake_indexes = value.lake_indexes, .deployment_mode = deployment }, .{ .emit_null_optional_fields = false }) else try a.dupe(u8, "{}");
+        const bytes = if (config) |value| try std.json.Stringify.valueAlloc(a, .{ .storage = .{ .engine = "local", .artifact_protection = value.storage.artifact_protection, .artifacts = if (value.storage.artifacts.connection != null) @as(?local.common_config.Config.ObjectStorageLocation, value.storage.artifacts) else null, .local = .{ .base_dir = base_dir orelse value.storage.local_base_dir orelse "." } }, .connections = connections, .lake_cache = value.lake_cache, .lake_indexes = value.lake_indexes, .deployment_mode = deployment }, .{ .emit_null_optional_fields = false }) else try a.dupe(u8, "{}");
         defer a.free(bytes);
         return std.json.Stringify.valueAlloc(a, Setup{ .config_json = bytes, .deployment = deployment, .base_dir = base_dir }, .{});
     }
@@ -228,8 +228,16 @@ pub const Repository = struct {
         }
         if (self.owned_base_dir) |value| self.a.free(value);
     }
+    /// A hard link would publish the source inode verbatim, bypassing the
+    /// destination's authenticated object writer. Recovery, reuse and GC
+    /// must make exactly the same decision as publication.
+    fn linkableFilesystem(self: *Repository) ?*objectstore.FilesystemClient {
+        const filesystem = self.store.opened.fs_client orelse return null;
+        return if (filesystem.codec == null) filesystem else null;
+    }
+
     pub fn capability(self: *Repository) port.Port {
-        if (self.store.opened.fs_client == null) return self.chunkedCapability();
+        if (self.linkableFilesystem() == null) return self.chunkedCapability();
         return self.configuredCapability(.{ .publish = publishLinked, .recover = recoverLinked, .open_read = openReadLinked, .reference = reference, .publish_with_proof = publishLinkedWithProof, .reuse = reuse, .can_evict = canEvictLinked });
     }
     fn chunkedCapability(self: *Repository) port.Port {
@@ -260,7 +268,7 @@ pub const Repository = struct {
     /// copying the corpus on the query path. This is a second durable owner,
     /// independent of the evictable per-DB query-pin directory.
     fn linkedNamespace(self: *Repository, a: A, namespace: Namespace) ![]u8 {
-        const filesystem = self.store.opened.fs_client orelse return error.Unsupported;
+        const filesystem = self.linkableFilesystem() orelse return error.Unsupported;
         const dirs = try filesystem.artifactDirectoriesAlloc(a, self.store.opened.bucket);
         defer a.free(dirs.objects);
         defer a.free(dirs.inventory);
@@ -646,14 +654,14 @@ pub const Repository = struct {
         return manifest.sequence == sequence;
     }
     fn collectLinked(self: *Repository, state: *CollectionState, namespace: Namespace, now: u64, budget: usize, cancellation: Cancellation) !linked_gc.Page {
-        if (self.store.opened.fs_client == null) return .{ .complete = true };
+        if (self.linkableFilesystem() == null) return .{ .complete = true };
         try cancellation.check();
         const parent = try self.linkedNamespace(state.a, namespace);
         defer state.a.free(parent);
         if (state.collector) |value| if (!state.namespace.?.eql(namespace) or !std.mem.eql(u8, value.root, parent)) state.resetLinks();
         errdefer state.resetLinks();
         if (state.collector == null) {
-            const io = state.io orelse self.store.opened.fs_client.?.io;
+            const io = state.io orelse self.linkableFilesystem().?.io;
             try fs.createDirPathPortable(io, parent);
             state.collector = try linked_gc.Collector.init(state.a, io, parent);
             if (state.collector == null) return .{ .complete = true }; // Another collector owns this namespace.
@@ -708,7 +716,7 @@ pub const Repository = struct {
         var linked_guard: ?cut.Guard = null;
         defer if (linked_guard) |*guard| guard.deinit();
         linked_check: {
-            const filesystem = self.store.opened.fs_client orelse break :linked_check;
+            const filesystem = self.linkableFilesystem() orelse break :linked_check;
             const io = filesystem.io;
             linked_guard = try linkedLock(a, io, try self.linkedNamespace(a, namespace), cancellation);
             const root = try self.linkedRoot(a, request, namespace);
@@ -762,7 +770,7 @@ pub const Repository = struct {
         // cursor once per pass so two phases cannot skip alternating entries.
         const links = try self.collectLinked(state, namespace, now, budget, cancellation);
         if (!links.complete or links.visited == budget) {
-            if (self.store.opened.fs_client != null) backlog = try self.releaseLinkedBudget(state, namespace, now, budget, cancellation);
+            if (self.linkableFilesystem() != null) backlog = try self.releaseLinkedBudget(state, namespace, now, budget, cancellation);
             return false;
         }
         defer state.resetLinks();
@@ -782,7 +790,7 @@ pub const Repository = struct {
         const cut_identity = try @import("native_retained_cut.zig").storeIdentity(self.a, self.store.locator);
         const descriptors = try @import("native_retained_cut.zig").collectBounded(&store, namespace.table_id, cut_identity, now, remaining_budget, cancellation);
         if (descriptors == remaining_budget) {
-            if (self.store.opened.fs_client != null) _ = try self.releaseLinkedBudget(state, namespace, now, budget, cancellation);
+            if (self.linkableFilesystem() != null) _ = try self.releaseLinkedBudget(state, namespace, now, budget, cancellation);
             backlog = true;
             return true;
         }
@@ -795,7 +803,7 @@ pub const Repository = struct {
             else => return err,
         };
         if (visitor.deleted >= remaining_budget) {
-            if (self.store.opened.fs_client != null) _ = try self.releaseLinkedBudget(state, namespace, now, budget, cancellation);
+            if (self.linkableFilesystem() != null) _ = try self.releaseLinkedBudget(state, namespace, now, budget, cancellation);
             backlog = true;
             return true;
         }
@@ -824,7 +832,7 @@ pub const Repository = struct {
         }
         backlog = if (uploads_complete)
             try self.releaseReclaimedBudget(state.io, namespace, now, budget, null, cancellation)
-        else if (self.store.opened.fs_client != null)
+        else if (self.linkableFilesystem() != null)
             try self.releaseLinkedBudget(state, namespace, now, budget, cancellation)
         else
             false;
@@ -882,7 +890,7 @@ pub const Repository = struct {
             try cancellation.check();
             const entry = entries.items[(start + offset) % entries.items.len];
             last = entry.id;
-            if (self.store.opened.fs_client) |filesystem| {
+            if (self.linkableFilesystem()) |filesystem| {
                 const parent = try self.linkedNamespace(a, namespace);
                 const expiry = try std.fmt.allocPrint(a, "{d:0>20}", .{entry.expires_ms});
                 const physical_io = io orelse filesystem.io;
@@ -1314,7 +1322,7 @@ pub const Repository = struct {
         const a = arena.allocator();
         // Creation is idempotent: a committed generation is authoritative,
         // even when its local cache/hint disappeared or live rows changed.
-        if (self.store.opened.fs_client != null) {
+        if (self.linkableFilesystem() != null) {
             // A committed generation or an alias of one both bind the id.
             if (try self.resolveLinked(a, io, request, namespace)) |generation| {
                 const value = try local.storage_db_native_backup.readFileAlloc(a, io, try std.fs.path.join(a, &.{ generation.root, "query-cut.json" }), max_manifest_bytes);
@@ -1421,7 +1429,7 @@ pub const Repository = struct {
         var arena = std.heap.ArenaAllocator.init(self.a);
         defer arena.deinit();
         const a = arena.allocator();
-        if (self.store.opened.fs_client != null) {
+        if (self.linkableFilesystem() != null) {
             var receiver = try executor.receive();
             if (try self.reuseLinked(a, receiver.io(), previous, request, namespace, proof, cancellation)) |renewed| return renewed;
         }
@@ -2121,15 +2129,45 @@ test "external lake native repository setup round trips protocol-specific connec
 }
 
 test "external lake native repository opens retained vector storage after local cache loss" {
+    try exerciseRetainedStorage(false);
+    try exerciseRetainedStorage(true);
+}
+
+fn protectedRepository(a: A, base: []const u8) !Repository {
+    try std.Io.Dir.cwd().createDirPath(std.testing.io, base);
+    const root = try std.fs.path.join(a, &.{ base, "protected" });
+    defer a.free(root);
+    const path = try std.fs.path.join(a, &.{ base, "wrapping.json" });
+    defer a.free(path);
+    try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = path, .data =
+        \\{"active":"a","keys":[{"id":"a","key":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]}
+    });
+    const namespace = try @import("../serverless/artifacts/fs_store.zig").FsStore.provisionArtifacts(a, root, path);
+    const hex = std.fmt.bytesToHex(&namespace, .lower);
+    const json = try std.json.Stringify.valueAlloc(a, .{
+        .deployment_mode = "distributed",
+        .storage = .{ .engine = "local", .local = .{ .base_dir = base }, .artifacts = .{ .connection = "objects", .bucket = "test-bucket", .prefix = "protected" }, .artifact_protection = .{ .namespace = @as([]const u8, &hex), .keyring_path = path } },
+        .connections = .{ .objects = .{ .kind = "external_io", .capabilities = .{"storage.primary"}, .external_io = .{ .protocol = "filesystem", .root = base } } },
+    }, .{});
+    defer a.free(json);
+    var config = try local.common_config.Config.parseFromSlice(a, json);
+    defer config.deinit();
+    const setup = try Repository.setupJsonAlloc(a, &config, .distributed, base);
+    defer a.free(setup);
+    return Repository.initFromSetup(a, setup, null);
+}
+
+fn exerciseRetainedStorage(protected: bool) !void {
     const a = std.testing.allocator;
     const io = std.testing.io;
     var directory = try local.common_test_directory.TestDirectory.init("native-cut-vector-read");
     defer directory.cleanup();
-    var repository = try Repository.init(a, null, null, .standalone, directory.path());
+    var repository = if (protected) try protectedRepository(a, directory.path()) else try Repository.init(a, null, null, .standalone, directory.path());
     defer repository.deinit();
     var runtime = try local.storage_background_runtime.BackendRuntimeHandle.init(a, .{ .backend = .manual, .filesystem_io = io });
     defer runtime.deinit();
-    runtime.ptr().query_cut_repository = repository.chunkedCapability();
+    if (protected) try std.testing.expect(repository.linkableFilesystem() == null);
+    runtime.ptr().query_cut_repository = if (protected) repository.capability() else repository.chunkedCapability();
     const root = try std.fmt.allocPrint(a, "{s}/db", .{directory.path()});
     defer a.free(root);
     const namespace: Namespace = .{ .table_id = 7, .shard_id = 1, .range_id = 1 };

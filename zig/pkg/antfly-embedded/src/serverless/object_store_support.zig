@@ -229,10 +229,14 @@ pub const OpenedObjectStore = struct {
     ) !OpenedObjectStore {
         const path = try remote_uri.filePathFromUriAlloc(alloc, uri);
         defer alloc.free(path);
+        const manifest = std.mem.endsWith(u8, path, ".parquet-manifest.json");
+        return initFileRoot(alloc, if (manifest) std.fs.path.dirname(path) orelse "." else path, bucket, if (manifest) std.fs.path.basename(path) else "", options, null);
+    }
+
+    pub fn initFileRoot(alloc: Allocator, root: []const u8, bucket: []const u8, prefix: []const u8, options: OpenOptions, key: ?*const [32]u8) !OpenedObjectStore {
         const fs = try alloc.create(object_storage.FilesystemObjectStorage);
         errdefer alloc.destroy(fs);
-        const manifest = std.mem.endsWith(u8, path, ".parquet-manifest.json");
-        fs.* = try object_storage.FilesystemObjectStorage.init(alloc, if (manifest) std.fs.path.dirname(path) orelse "." else path);
+        fs.* = if (key) |mounted| try object_storage.FilesystemObjectStorage.initProtected(alloc, root, @import("../common/authenticated_pages.zig"), mounted) else try object_storage.FilesystemObjectStorage.init(alloc, root);
 
         var owned_client = fs.client();
         errdefer owned_client.deinit();
@@ -244,7 +248,7 @@ pub const OpenedObjectStore = struct {
             .client = owned_client,
             .fs_client = fs,
             .bucket = owned_bucket,
-            .prefix = try alloc.dupe(u8, if (manifest) std.fs.path.basename(path) else ""),
+            .prefix = try alloc.dupe(u8, prefix),
         };
     }
 

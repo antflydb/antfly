@@ -27,7 +27,9 @@ const stale_staging_age_ns: i96 = 24 * 60 * 60 * std.time.ns_per_s;
 const staging_cleanup_interval_seconds: i64 = 60 * 60;
 const ObjectRange = struct { start: usize, end: usize };
 
+const sealed = @import("protected_objects.zig");
 pub const FilesystemClient = struct {
+    codec: ?*sealed.Codec = null,
     alloc: Allocator,
     root_dir: []u8,
     io: std.Io,
@@ -49,14 +51,31 @@ pub const FilesystemClient = struct {
         errdefer alloc.destroy(io_impl);
         io_impl.* = std.Io.Threaded.init(alloc, .{});
         errdefer io_impl.deinit();
-        return try initWithIoOwned(alloc, root_dir, io_impl.io(), io_impl);
+        return try initWithIoOwned(alloc, root_dir, io_impl.io(), io_impl, null);
     }
 
     pub fn initWithIo(alloc: Allocator, root_dir: []const u8, io: std.Io) !FilesystemClient {
-        return try initWithIoOwned(alloc, root_dir, io, null);
+        return try initWithIoOwned(alloc, root_dir, io, null, null);
     }
 
-    fn initWithIoOwned(alloc: Allocator, root_dir: []const u8, io: std.Io, io_impl: ?*std.Io.Threaded) !FilesystemClient {
+    pub fn initProtected(alloc: Allocator, root_dir: []const u8, comptime pages: type, key: *const [32]u8) !FilesystemClient {
+        const impl = try alloc.create(std.Io.Threaded);
+        errdefer alloc.destroy(impl);
+        impl.* = std.Io.Threaded.init(alloc, .{});
+        errdefer impl.deinit();
+        const codec = try sealed.Codec.create(alloc, pages, object_header_len, encodeObjectHeader, key);
+        errdefer codec.destroy(alloc);
+        return initWithIoOwned(alloc, root_dir, impl.io(), impl, codec);
+    }
+
+    fn initWithIoOwned(alloc: Allocator, root_dir: []const u8, io: std.Io, io_impl: ?*std.Io.Threaded, codec: ?*sealed.Codec) !FilesystemClient {
+        for ([_][]const u8{ "artifact.key", "artifact.key.lock" }) |name| {
+            const path = try std.fs.path.join(alloc, &.{ root_dir, name });
+            defer alloc.free(path);
+            if (std.Io.Dir.cwd().statFile(io, path, .{ .follow_symlinks = false })) |stat| {
+                if (codec == null or stat.kind != .file) return error.ArtifactKeyRequired;
+            } else |err| if (err != error.FileNotFound or codec != null) return err;
+        }
         var durable_dirs: durable_directory.Cache = .{};
         errdefer durable_dirs.deinit(alloc);
         try durable_dirs.ensure(alloc, io, root_dir);
@@ -66,12 +85,14 @@ pub const FilesystemClient = struct {
             .root_dir = try alloc.dupe(u8, root_dir),
             .io = io,
             .io_impl = io_impl,
+            .codec = codec,
             .durable_dirs = durable_dirs,
             .next_staging_cleanup_seconds = .init(std.Io.Timestamp.now(io, .awake).toSeconds() +| staging_cleanup_interval_seconds),
         };
     }
 
     pub fn deinit(self: *FilesystemClient) void {
+        if (self.codec) |codec| codec.destroy(self.alloc);
         self.durable_dirs.deinit(self.alloc);
         self.alloc.free(self.root_dir);
         if (self.io_impl) |io_impl| {
@@ -116,7 +137,7 @@ pub const FilesystemClient = struct {
         defer alloc.free(object_path);
         // Unconditional writes can digest immutable input while another writer publishes.
         // Conditional writes check the current ETag before paying for a rejected body.
-        var digest: ?[]u8 = if (!opts.if_none_match and opts.if_match_etag == null)
+        var digest: ?[]u8 = if (self.codec == null and !opts.if_none_match and opts.if_match_etag == null)
             try sha256HexAllocWithCancellation(alloc, body, opts.cancellation)
         else
             null;
@@ -135,10 +156,11 @@ pub const FilesystemClient = struct {
         }
 
         try self.durable_dirs.ensure(self.alloc, self.io, std.fs.path.dirname(object_path) orelse ".");
-        if (digest == null) digest = try sha256HexAllocWithCancellation(alloc, body, opts.cancellation);
-        const etag = digest.?;
         const staging_path = try stagingPathAlloc(alloc, self.io, self.root_dir, bucket);
         defer alloc.free(staging_path);
+        if (self.codec != null) return .{ .etag = try writeObjectFileAtomically(alloc, self.io, object_path, staging_path, .{ .bytes = body }, self.codec, .{ .bucket = bucket, .key = key }, opts.content_type orelse "", opts.cancellation) };
+        if (digest == null) digest = try sha256HexAllocWithCancellation(alloc, body, opts.cancellation);
+        const etag = digest.?;
         try writeObjectAtomically(self.io, object_path, staging_path, body, etag, opts.content_type orelse "", opts.cancellation);
 
         return .{
@@ -173,7 +195,9 @@ pub const FilesystemClient = struct {
             self.io,
             object_path,
             staging_path,
-            source,
+            .{ .source = source },
+            self.codec,
+            .{ .bucket = bucket, .key = key },
             opts.content_type orelse "",
             opts.cancellation,
         );
@@ -211,13 +235,13 @@ pub const FilesystemClient = struct {
         const source = try openFilePath(self.io, object_path);
         defer source.close(self.io);
         const source_stat = try source.stat(self.io);
-        var header = try readObjectHeader(alloc, self.io, source, source_stat.size);
+        var header = try readObjectHeader(alloc, self.io, source, source_stat.size, self.codec, .{ .bucket = bucket, .key = key }, opts.cancellation, null);
         defer header.deinit(alloc);
         try streamVerifiedObjectToFile(
             alloc,
             self.io,
             destination_io,
-            source,
+            header.reader,
             header,
             dest_path,
             opts.cancellation,
@@ -259,6 +283,30 @@ pub const FilesystemClient = struct {
         return count;
     }
 
+    /// The authenticated trailer binds the SHA-256 of the entire upload.
+    /// Check it on the same descriptor as the selected pages, even on a cold
+    /// read. No digest cache or full-object scan is required.
+    pub fn authenticatedRange(self: *FilesystemClient, alloc: Allocator, bucket: []const u8, key: []const u8, length: u64, checksum: []const u8, offset: u64, size: usize, token: ?types.CancellationToken, remaining: ?*u64) ![]u8 {
+        const codec = self.codec orelse return error.ArtifactKeyRequired;
+        if (token) |t| try t.check();
+        const path = try objectPathAlloc(alloc, self.root_dir, bucket, key);
+        defer alloc.free(path);
+        const file = try openFilePath(self.io, path);
+        defer file.close(self.io);
+        var header = try readObjectHeader(alloc, self.io, file, try file.length(self.io), codec, .{ .bucket = bucket, .key = key }, token, remaining);
+        defer header.deinit(alloc);
+        if (header.content_length != length or !std.mem.eql(u8, &header.etag, checksum)) return error.ArtifactIntegrityMismatch;
+        if (offset > length or size > length - offset) return error.InvalidRange;
+        const out = try alloc.alloc(u8, size);
+        errdefer {
+            std.crypto.secureZero(u8, out);
+            alloc.free(out);
+        }
+        if (try header.reader.readPositionalAll(self.io, out, offset) != size) return error.CorruptObject;
+        if (token) |t| try t.check();
+        return out;
+    }
+
     fn getObject(self: *FilesystemClient, alloc: Allocator, bucket: []const u8, key: []const u8, opts: types.GetOptions) !types.GetResult {
         if (opts.cancellation) |token| try token.check();
         if (opts.version_id != null) return error.VersioningUnsupported;
@@ -275,7 +323,7 @@ pub const FilesystemClient = struct {
     // becomes a spurious failed precondition when that path is replaced.
     fn getOpenObject(self: *FilesystemClient, alloc: Allocator, bucket: []const u8, key: []const u8, file: std.Io.File, opts: types.GetOptions) !types.GetResult {
         const file_stat = try file.stat(self.io);
-        var header = try readObjectHeader(alloc, self.io, file, file_stat.size);
+        var header = try readObjectHeader(alloc, self.io, file, file_stat.size, self.codec, .{ .bucket = bucket, .key = key }, opts.cancellation, null);
         defer header.deinit(alloc);
         var meta = try objectMetadataAlloc(alloc, bucket, key, header, file_stat.mtime.toMilliseconds());
         errdefer meta.deinit(alloc);
@@ -302,7 +350,7 @@ pub const FilesystemClient = struct {
         const body = try readObjectRangeAlloc(
             self.io,
             alloc,
-            file,
+            header.reader,
             header,
             requested.start,
             requested.end,
@@ -349,7 +397,7 @@ pub const FilesystemClient = struct {
         const file = try openFilePath(self.io, object_path);
         defer file.close(self.io);
         const file_stat = try file.stat(self.io);
-        var header = try readObjectHeader(alloc, self.io, file, file_stat.size);
+        var header = try readObjectHeader(alloc, self.io, file, file_stat.size, self.codec, .{ .bucket = bucket, .key = key }, null, null);
         defer header.deinit(alloc);
         return objectMetadataAlloc(alloc, bucket, key, header, file_stat.mtime.toMilliseconds());
     }
@@ -737,8 +785,10 @@ const ObjectHeader = struct {
     content_type: []u8,
     etag: [64]u8,
     data_offset: u64,
+    reader: sealed.Reader,
 
     pub fn deinit(self: *ObjectHeader, alloc: Allocator) void {
+        self.reader.deinit(alloc);
         alloc.free(self.content_type);
         self.* = undefined;
     }
@@ -812,7 +862,9 @@ fn writeObjectFileAtomically(
     io: std.Io,
     path: []const u8,
     tmp_path: []const u8,
-    source: types.UploadSource,
+    input: sealed.Input,
+    codec: ?*sealed.Codec,
+    binding: sealed.Binding,
     content_type: []const u8,
     cancellation: ?types.CancellationToken,
 ) ![]u8 {
@@ -832,30 +884,39 @@ fn writeObjectFileAtomically(
     var placeholder: [object_header_len]u8 = @splat(0);
     var writer_buf: [64 * 1024]u8 = undefined;
     var writer = output.writer(io, &writer_buf);
-    try writer.interface.writeAll(&placeholder);
-    try writer.interface.writeAll(content_type);
+    const etag = if (codec) |mounted| encrypted: {
+        const digest = try mounted.write(alloc, io, &mounted.key, binding, &writer.interface, input, content_type, cancellation);
+        try writer.end();
+        break :encrypted try alloc.dupe(u8, &digest);
+    } else plain: {
+        const source = input.source;
+        try writer.interface.writeAll(&placeholder);
+        try writer.interface.writeAll(content_type);
 
-    var hasher = std.crypto.hash.sha2.Sha256.init(.{});
-    var read_buf: [256 * 1024]u8 = undefined;
-    var offset: u64 = 0;
-    while (offset < source.size) {
+        var hasher = std.crypto.hash.sha2.Sha256.init(.{});
+        var read_buf: [256 * 1024]u8 = undefined;
+        var offset: u64 = 0;
+        while (offset < source.size) {
+            if (cancellation) |token| try token.check();
+            const wanted: usize = @intCast(@min(source.size - offset, read_buf.len));
+            try source.readExact(offset, read_buf[0..wanted], cancellation);
+            hasher.update(read_buf[0..wanted]);
+            try writer.interface.writeAll(read_buf[0..wanted]);
+            offset += wanted;
+        }
+        try source.verifyEnd(cancellation);
+        try writer.end();
         if (cancellation) |token| try token.check();
-        const wanted: usize = @intCast(@min(source.size - offset, read_buf.len));
-        try source.readExact(offset, read_buf[0..wanted], cancellation);
-        hasher.update(read_buf[0..wanted]);
-        try writer.interface.writeAll(read_buf[0..wanted]);
-        offset += wanted;
-    }
-    try source.verifyEnd(cancellation);
-    try writer.end();
-    if (cancellation) |token| try token.check();
 
-    var digest: [32]u8 = undefined;
-    hasher.final(&digest);
-    const etag = try digestHexAlloc(alloc, &digest);
+        var digest: [32]u8 = undefined;
+        hasher.final(&digest);
+        const hex = try digestHexAlloc(alloc, &digest);
+        errdefer alloc.free(hex);
+        encodeObjectHeader(&placeholder, source.size, content_type.len, hex);
+        try output.writePositionalAll(io, &placeholder, 0);
+        break :plain hex;
+    };
     errdefer alloc.free(etag);
-    encodeObjectHeader(&placeholder, source.size, content_type.len, etag);
-    try output.writePositionalAll(io, &placeholder, 0);
     try output.sync(io);
     if (cancellation) |token| try token.check();
     output.unlock(io);
@@ -881,10 +942,13 @@ fn encodeObjectHeader(out: *[object_header_len]u8, content_length: u64, content_
     @memcpy(out[object_magic.len + 12 ..], etag);
 }
 
-fn readObjectHeader(alloc: Allocator, io: std.Io, file: std.Io.File, file_size: u64) !ObjectHeader {
+fn readObjectHeader(alloc: Allocator, io: std.Io, raw: std.Io.File, physical_size: u64, codec: ?*sealed.Codec, binding: sealed.Binding, cancellation: ?types.CancellationToken, remaining: ?*u64) !ObjectHeader {
+    const file: sealed.Reader = if (codec) |mounted| try mounted.open(alloc, &mounted.key, binding, .{ .file = raw, .io = io, .size = physical_size, .cancellation = cancellation, .remaining = remaining }) else .{ .file = raw, .length = physical_size };
+    errdefer file.deinit(alloc);
+    const file_size = file.length;
     if (file_size < object_header_len) return error.CorruptObject;
     var fixed: [object_header_len]u8 = undefined;
-    if (try file.readPositionalAll(io, &fixed, 0) != fixed.len) return error.CorruptObject;
+    if (try file.readPositionalAll(io, &fixed, if (codec != null) file_size - object_header_len else 0) != fixed.len) return error.CorruptObject;
     if (!std.mem.eql(u8, fixed[0..object_magic.len], object_magic)) return error.UnsupportedObjectFormat;
 
     const content_length = std.mem.readInt(u64, fixed[object_magic.len..][0..8], .little);
@@ -896,7 +960,7 @@ fn readObjectHeader(alloc: Allocator, io: std.Io, file: std.Io.File, file_size: 
 
     const content_type = try alloc.alloc(u8, content_type_len);
     errdefer alloc.free(content_type);
-    if (content_type.len > 0 and try file.readPositionalAll(io, content_type, object_header_len) != content_type.len)
+    if (content_type.len > 0 and try file.readPositionalAll(io, content_type, if (codec != null) content_length else object_header_len) != content_type.len)
         return error.CorruptObject;
     var etag: [64]u8 = undefined;
     @memcpy(&etag, fixed[object_magic.len + 12 ..]);
@@ -904,7 +968,8 @@ fn readObjectHeader(alloc: Allocator, io: std.Io, file: std.Io.File, file_size: 
         .content_length = content_length,
         .content_type = content_type,
         .etag = etag,
-        .data_offset = data_offset,
+        .reader = file,
+        .data_offset = if (codec != null) 0 else data_offset,
     };
 }
 
@@ -940,7 +1005,7 @@ fn objectMetadataAlloc(alloc: Allocator, bucket: []const u8, key: []const u8, he
 fn readObjectRangeAlloc(
     io: std.Io,
     alloc: Allocator,
-    file: std.Io.File,
+    file: sealed.Reader,
     header: ObjectHeader,
     start: usize,
     end: usize,
@@ -951,7 +1016,10 @@ fn readObjectRangeAlloc(
     if (end > header.content_length) return error.InvalidRange;
 
     const body = try alloc.alloc(u8, end - start);
-    errdefer alloc.free(body);
+    errdefer {
+        if (file.state != null) std.crypto.secureZero(u8, body);
+        alloc.free(body);
+    }
     const file_offset = std.math.add(u64, header.data_offset, start) catch return error.InvalidRange;
     const cancellation_chunk_bytes = 1024 * 1024;
     var copied: usize = 0;
@@ -970,7 +1038,7 @@ fn streamVerifiedObjectToFile(
     alloc: Allocator,
     source_io: std.Io,
     destination_io: std.Io,
-    source: std.Io.File,
+    source: sealed.Reader,
     header: ObjectHeader,
     dest_path: []const u8,
     cancellation: ?types.CancellationToken,
@@ -985,10 +1053,12 @@ fn streamVerifiedObjectToFile(
     var output_open = true;
     defer if (output_open) output.close(destination_io);
     var writer_buf: [64 * 1024]u8 = undefined;
+    defer if (source.state != null) std.crypto.secureZero(u8, &writer_buf);
     var writer = output.writer(destination_io, &writer_buf);
     var hasher = std.crypto.hash.sha2.Sha256.init(.{});
     var read_buf: [256 * 1024]u8 = undefined;
     var offset: u64 = 0;
+    defer if (source.state != null) std.crypto.secureZero(u8, &read_buf);
     while (offset < header.content_length) {
         if (cancellation) |token| try token.check();
         const wanted: usize = @intCast(@min(header.content_length - offset, read_buf.len));

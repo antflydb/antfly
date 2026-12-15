@@ -1797,6 +1797,22 @@ components:
               - required: [lite]
               - required: [local]
       properties:
+        artifact_protection:
+          type: object
+          additionalProperties: false
+          required: [keyring_path, namespace]
+          description: >-
+            Require authenticated pages for the configured filesystem artifact
+            connection. Provision its root and prefix once before startup.
+          properties:
+            keyring_path:
+              type: string
+              maxLength: 4096
+              description: Absolute node-local path to the wrapping keyring.
+            namespace:
+              type: string
+              pattern: '^[0-9a-fA-F]{64}$'
+              description: Identity returned by storage provision-artifacts.
         artifacts:
           allOf:
             - $ref: "#/components/schemas/ObjectStorageLocation"

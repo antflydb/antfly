@@ -40,6 +40,7 @@ pub const Store = struct {
     }
     pub fn openNativeWithTransport(a: A, config: ?*const local.common_config.Config, secrets: ?*local.common_secrets.FileStore, read_only: bool, deployment: local.common_config.DeploymentMode, local_base_dir: ?[]const u8, transport: ?local.serverless_object_store_support.Transport) !Store {
         const storage = if (config) |value| value.storage else local.common_config.Config.StorageConfig{};
+        if (storage.artifact_protection != null and storage.artifacts.connection == null) return error.NativeArtifactStorageRequired;
         var opened = if (storage.artifacts.connection != null)
             try configured.openNativeArtifactObjectStoreWithTransportAlloc(a, config.?, secrets, read_only, transport)
         else fallback: {
@@ -78,17 +79,27 @@ pub const Store = struct {
         defer a.free(encoded);
         var cache_identity: local.metadata_lake_index_catalog.Digest = undefined;
         std.crypto.hash.sha2.Sha256.hash(encoded, &cache_identity, .{});
+        if (storage.artifact_protection) |policy| {
+            const namespace = try policy.identity();
+            var hash = std.crypto.hash.sha2.Sha256.init(.{});
+            hash.update(&cache_identity);
+            hash.update(&namespace);
+            hash.final(&cache_identity);
+        }
         implementation.cloud_cache_scope = cache_identity;
         const locator: local.metadata_lake_index_catalog.StoreLocator = .{
+            .version = if (storage.artifact_protection != null) 2 else 1,
+            .filesystem_namespace = if (storage.artifact_protection) |policy| try policy.identity() else null,
             .protocol = if (opened.fs_client != null) .filesystem else if (opened.s3_client != null) .s3 else .gcs,
             .connection = storage.artifacts.connection,
             .bucket = opened.bucket,
-            .prefix = opened.prefix,
+            .prefix = if (storage.artifact_protection != null) storage.artifacts.prefix orelse "native-lake-indexes" else opened.prefix,
             .root = if (opened.fs_client) |fs| fs.root_dir else if (opened.s3_client) |s3| s3.cfg.credentials.endpoint else if (opened.gcs_client) |gcs| gcs.cfg.endpoint else return error.NativeArtifactStorageRequired,
             .tls = if (opened.s3_client) |s3| s3.cfg.credentials.use_ssl else true,
         };
         try locator.validate();
-        const physical = try std.json.Stringify.valueAlloc(a, .{ .domain = "native-lake-artifact-location-v2", .locator = locator }, .{});
+        // Preserve the serialized identity of released plaintext and cloud locators.
+        const physical = if (locator.version == 1) try std.json.Stringify.valueAlloc(a, .{ .domain = "native-lake-artifact-location-v2", .locator = .{ .version = locator.version, .protocol = locator.protocol, .connection = locator.connection, .bucket = locator.bucket, .prefix = locator.prefix, .root = locator.root, .tls = locator.tls } }, .{}) else try std.json.Stringify.valueAlloc(a, .{ .domain = "native-lake-artifact-location-v2", .locator = locator }, .{});
         defer a.free(physical);
         var identity: local.metadata_lake_index_catalog.Digest = undefined;
         std.crypto.hash.sha2.Sha256.hash(physical, &identity, .{});
@@ -106,6 +117,8 @@ pub const Store = struct {
     }
     pub fn openRetainedNativeWithTransport(a: A, config: *const local.common_config.Config, secrets: ?*local.common_secrets.FileStore, locator: local.metadata_lake_index_catalog.StoreLocator, read_only: bool, deployment: local.common_config.DeploymentMode, local_base_dir: ?[]const u8, transport: ?local.serverless_object_store_support.Transport) !Store {
         try locator.validate();
+        const namespace: ?local.metadata_lake_index_catalog.Digest = if (config.storage.artifact_protection) |policy| try policy.identity() else null;
+        if (!std.meta.eql(namespace, locator.filesystem_namespace)) return error.NativeArtifactStoreLocationChanged;
         var retained = config.*;
         retained.storage.artifacts = .{ .connection = if (locator.connection) |connection| @constCast(connection) else null, .bucket = @constCast(locator.bucket), .prefix = @constCast(locator.prefix) };
         var opened = try openNativeWithTransport(a, &retained, secrets, read_only, deployment, local_base_dir, transport);
@@ -261,4 +274,94 @@ test "external lake native artifact identity survives credential rotation while 
     try std.testing.expect(!std.mem.eql(u8, &first.cache_identity, &next.cache_identity));
     try std.testing.expect(!std.mem.eql(u8, &first.identity, &moved.identity));
     try std.testing.expectEqual(first.cache_identity, first.implementation.cloud_cache_scope);
+}
+
+test "external lake native protected filesystem objects stream, rewrap and authenticate retained ranges" {
+    const a = std.testing.allocator;
+    const Fs = @import("../serverless/artifacts/fs_store.zig").FsStore;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const base = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(base);
+    const root = try std.fs.path.join(a, &.{ base, "protected" });
+    defer a.free(root);
+    const current = try std.fs.path.join(a, &.{ base, "key-a" });
+    defer a.free(current);
+    const successor = try std.fs.path.join(a, &.{ base, "key-b" });
+    defer a.free(successor);
+    try tmp.dir.writeFile(io, .{ .sub_path = "key-a", .data =
+        \\{"active":"a","keys":[{"id":"a","key":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]}
+    });
+    try tmp.dir.writeFile(io, .{ .sub_path = "key-b", .data =
+        \\{"active":"b","keys":[{"id":"b","key":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}]}
+    });
+    const namespace = try Fs.provisionArtifacts(a, root, current);
+    const hex = std.fmt.bytesToHex(&namespace, .lower);
+    const json = try std.json.Stringify.valueAlloc(a, .{
+        .deployment_mode = "distributed",
+        .storage = .{ .engine = "local", .local = .{ .base_dir = base }, .artifacts = .{ .connection = "objects", .bucket = "test-bucket", .prefix = "protected" }, .artifact_protection = .{ .namespace = @as([]const u8, &hex), .keyring_path = current } },
+        .connections = .{ .objects = .{ .kind = "external_io", .capabilities = .{"storage.primary"}, .external_io = .{ .protocol = "filesystem", .root = base } } },
+    }, .{});
+    defer a.free(json);
+    var config = try local.common_config.Config.parseFromSlice(a, json);
+    defer config.deinit();
+    var writer = try Store.open(a, &config, null, false);
+    defer writer.deinit();
+    const data = try a.alloc(u8, 600001);
+    defer a.free(data);
+    for (data, 0..) |*byte, i| byte.* = @truncate(i);
+    const mime = "application/private-test";
+    var first = try writer.opened.client.putObject("test-bucket", "first", data, .{ .content_type = mime });
+    defer first.deinit(a);
+    try tmp.dir.writeFile(io, .{ .sub_path = "source", .data = data });
+    const source = try std.fs.path.join(a, &.{ base, "source" });
+    defer a.free(source);
+    var second = try writer.opened.client.putFileWithIo(io, "test-bucket", "second", source, .{ .content_type = mime });
+    defer second.deinit(a);
+    try std.testing.expectEqualStrings(first.etag.?, second.etag.?);
+    const physical = try tmp.dir.readFileAlloc(io, "protected/buckets/test-bucket/objects/second", a, .limited(700000));
+    defer a.free(physical);
+    try std.testing.expect(physical.len > data.len);
+    try std.testing.expect(std.mem.indexOf(u8, physical, data[0..64]) == null);
+    try std.testing.expect(std.mem.indexOf(u8, physical, mime) == null);
+    try std.testing.expect(std.mem.indexOf(u8, physical, first.etag.?) == null);
+    var handle = writer.artifactStore();
+    var large = try handle.put(data);
+    defer large.deinit(a);
+    var artifact = try handle.put("secret native index");
+    defer artifact.deinit(a);
+    try std.testing.expectError(error.InvalidArtifactKey, Fs.rewrapArtifacts(a, root, @splat(0), current, successor));
+    try Fs.rewrapArtifacts(a, root, namespace, current, successor);
+    try std.testing.expectError(error.Unavailable, Store.open(a, &config, null, true));
+    try tmp.dir.deleteFile(io, "key-a");
+    try std.testing.expectEqual(current.len, successor.len);
+    @memcpy(config.storage.artifact_protection.?.keyring_path, successor);
+    var retained = try writer.reopenReadOnly(a);
+    defer retained.deinit();
+    try tmp.dir.deleteFile(io, "key-b");
+    var wrong = writer.locator;
+    wrong.filesystem_namespace.?[0] ^= 1;
+    try std.testing.expectError(error.NativeArtifactStoreLocationChanged, Store.openRetained(a, &config, null, wrong, true));
+    var reads = retained.artifactStore();
+    var tiny: u64 = 100;
+    try std.testing.expectError(error.ArtifactReadBudgetExceeded, reads.getVerifiedRangeAllocWithBudget(a, large.artifact_id, large.byte_len, large.checksum, 4090, 100, .none, &tiny));
+    var budget: u64 = 24000;
+    const range = try reads.getVerifiedRangeAllocWithBudget(a, large.artifact_id, large.byte_len, large.checksum, 4090, 100, .none, &budget);
+    defer a.free(range);
+    try std.testing.expectEqualSlices(u8, data[4090..4190], range);
+    try std.testing.expect(budget < 24000 - 100);
+    const bytes = try reads.getVerifiedAllocWithCancellation(artifact.artifact_id, artifact.byte_len, artifact.checksum, .none);
+    defer a.free(bytes);
+    try std.testing.expectEqualStrings("secret native index", bytes);
+    var part = try retained.opened.client.getObject("test-bucket", "second", .{ .range = .{ .offset = 4090, .length = 6000 }, .if_match_etag = first.etag });
+    defer part.deinit(a);
+    try std.testing.expectEqualSlices(u8, data[4090..10090], part.body);
+    try std.testing.expectEqualStrings(mime, part.metadata.content_type.?);
+    try tmp.dir.writeFile(io, .{ .sub_path = "protected/buckets/test-bucket/objects/first", .data = physical });
+    try std.testing.expectError(error.AuthenticationFailed, retained.opened.client.getObject("test-bucket", "first", .{}));
+    physical[100] ^= 1;
+    try tmp.dir.writeFile(io, .{ .sub_path = "protected/buckets/test-bucket/objects/second", .data = physical });
+    try std.testing.expectError(error.AuthenticationFailed, retained.opened.client.getObject("test-bucket", "second", .{ .range = .{ .offset = 100, .length = 1 } }));
+    try std.testing.expectError(error.ArtifactKeyRequired, local.serverless_object_store_support.OpenedObjectStore.initFileRoot(a, root, "test-bucket", "", .{}, null));
 }

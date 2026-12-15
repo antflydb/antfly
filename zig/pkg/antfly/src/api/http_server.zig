@@ -5390,7 +5390,7 @@ pub const ApiHttpServer = struct {
                 errdefer alloc.destroy(configured);
                 configured.* = try Configured.open(alloc, config, cfg.secret_store, false);
                 errdefer configured.deinit();
-                const namespace = try std.fmt.allocPrint(alloc, "{s}/document-jobs", .{configured.implementation.prefix});
+                const namespace = if (configured.implementation.prefix.len == 0) try alloc.dupe(u8, "document-jobs") else try std.fmt.allocPrint(alloc, "{s}/document-jobs", .{configured.implementation.prefix});
                 alloc.free(configured.implementation.prefix);
                 configured.implementation.prefix = namespace;
                 configured.implementation.shared_namespace = configured.opened.s3_client != null or configured.opened.gcs_client != null;

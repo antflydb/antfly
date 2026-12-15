@@ -23,6 +23,7 @@ import json
 import os
 import shutil
 import struct
+import subprocess
 import time
 from decimal import Decimal
 from pathlib import Path
@@ -6947,6 +6948,158 @@ def test_prefix_compressed_repeated_predicates_without_statistics_survive_restar
                 )
                 assert response.ok, response.text + server.debug_logs()
                 assert response.json()["rows"] == expected
+        failed = False
+    finally:
+        server.stop(test_failed=failed)
+
+
+def test_protected_lake_index_survives_rewrap_and_cold_restart(tmp_path):
+    binary = resolve_binary_path(os.environ.get("ANTFLY_BIN", str(DEFAULT_ANTFLY_BIN)))
+    fixture = (
+        Path(__file__).resolve().parents[2]
+        / "pkg/antfly-embedded/src/serverless/query/testdata/pyarrow_encoded_v2.parquet"
+    )
+    payload = fixture.read_bytes()
+    source = tmp_path / "lake"
+    objects = source / "buckets" / "antfly" / "objects"
+    objects.mkdir(parents=True)
+    (objects / "part.parquet").write_bytes(
+        b"AFOBJ001"
+        + struct.pack("<QI", len(payload), 0)
+        + hashlib.sha256(payload).hexdigest().encode()
+        + payload
+    )
+    directory = tmp_path / "protected"
+    current = tmp_path / "current.json"
+    successor = tmp_path / "successor.json"
+    for path, name in ((current, "first"), (successor, "next")):
+        path.touch(mode=0o600)
+        path.write_text(
+            json.dumps(
+                {"active": name, "keys": [{"id": name, "key": os.urandom(32).hex()}]}
+            )
+        )
+
+    def storage(action, *args):
+        return subprocess.check_output(
+            [binary, "storage", action, directory, *args], text=True, timeout=20
+        ).strip()
+
+    namespace = storage("provision-artifacts", "--keyring", current)
+    assert len(bytes.fromhex(namespace)) == 32
+    config = tmp_path / "config.json"
+    config.write_text(
+        json.dumps(
+            {
+                "storage": {
+                    "engine": "local",
+                    "local": {},
+                    "artifacts": {
+                        "connection": "private",
+                        "bucket": "indexes",
+                        "prefix": "protected",
+                    },
+                    "artifact_protection": {
+                        "keyring_path": str(current),
+                        "namespace": namespace,
+                    },
+                },
+                "connections": {
+                    "private": {
+                        "kind": "external_io",
+                        "capabilities": ["storage.primary"],
+                        "external_io": {
+                            "protocol": "filesystem",
+                            "root": str(tmp_path),
+                        },
+                    }
+                },
+            }
+        )
+    )
+    server = StandaloneAntflyServer(binary, "127.0.0.1", 0, config_path=config)
+    failed = True
+    try:
+
+        def call(method, path, body=None):
+            response = _request_with_idle_ddl_retry(
+                server, method, path, body, retry_ddl=path == "/tables/events"
+            )
+            assert response.ok, response.text + server.debug_logs()
+            return response.json()
+
+        call(
+            "POST",
+            "/tables/events",
+            {
+                "num_shards": 1,
+                "indexes": {"labels": {"type": "full_text", "field": "label"}},
+                "schema": {
+                    "storage_mode": "relational",
+                    "base_source": {
+                        "kind": "external",
+                        "table_id": "encrypted-labels",
+                        "format": "parquet",
+                        "uri": source.as_uri(),
+                    },
+                },
+            },
+        )
+
+        def search():
+            deadline = time.monotonic() + 60
+            while True:
+                status = call("GET", "/tables/events/indexes/labels")["status"]
+                if status.get("published_revision") is not None:
+                    break
+                assert (
+                    status.get("readiness_state") != "failed"
+                    and time.monotonic() < deadline
+                ), (status, server.debug_logs())
+                time.sleep(0.1)
+            result = call(
+                "POST",
+                "/tables/events/query",
+                {
+                    "full_text_search": {"field": "label", "match": "prefix"},
+                    "full_text_index": "labels",
+                    "limit": 5,
+                    "fields": ["label"],
+                },
+            )
+            if "responses" in result:
+                result = result["responses"][0]
+            hits = result["hits"]["hits"]
+            assert len(hits) == 5 and all(
+                hit["_source"]["label"].startswith("prefix-") for hit in hits
+            ), result
+            return status["published_revision"], [hit["_id"] for hit in hits]
+
+        before = search()
+        server.pause(crash=True)
+        object_dir = directory / "buckets" / "indexes" / "objects"
+        sealed = {
+            path: path.read_bytes() for path in object_dir.rglob("*") if path.is_file()
+        }
+        assert any(path.is_relative_to(object_dir / "graph") for path in sealed)
+        for path, data in sealed.items():
+            if path.parent == object_dir / ".upload-fences-v1" / "locks":
+                assert data == b"", path
+                continue
+            assert data[-84:-80] == b"AFSR", path
+            assert b"prefix-00001" not in data and b"AFOBJ001" not in data
+        envelope = directory / "artifact.key"
+        old_envelope = envelope.read_bytes()
+        wrong_namespace = bytes(b ^ 1 for b in bytes.fromhex(namespace)).hex()
+        with pytest.raises(subprocess.CalledProcessError):
+            storage("rewrap-artifacts", wrong_namespace, current, successor)
+        assert envelope.read_bytes() == old_envelope
+        storage("rewrap-artifacts", namespace, current, successor)
+        assert envelope.read_bytes() != old_envelope
+        assert all(path.read_bytes() == data for path, data in sealed.items())
+        successor.replace(current)
+        server.resume()
+        assert search() == before
         failed = False
     finally:
         server.stop(test_failed=failed)

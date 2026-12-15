@@ -271,7 +271,33 @@ pub const Config = struct {
         }
     };
 
+    pub const ArtifactProtection = struct {
+        keyring_path: []u8,
+        namespace: []u8,
+
+        pub fn identity(self: ArtifactProtection) ![32]u8 {
+            var id: [32]u8 = undefined;
+            if (self.namespace.len != 64) return error.InvalidConfig;
+            _ = std.fmt.hexToBytes(&id, self.namespace) catch return error.InvalidConfig;
+            if (std.mem.allEqual(u8, &id, 0)) return error.InvalidConfig;
+            return id;
+        }
+
+        fn parse(a: std.mem.Allocator, raw: std.json.Value) !ArtifactProtection {
+            if (raw != .object or !objectContainsOnly(raw.object, &.{ "keyring_path", "namespace" })) return error.InvalidConfig;
+            const path = try requiredStringFieldDup(a, raw.object, "keyring_path");
+            errdefer a.free(path);
+            if (!std.fs.path.isAbsolute(path) or path.len > 4096 or std.mem.indexOfScalar(u8, path, 0) != null) return error.InvalidConfig;
+            const namespace = try requiredStringFieldDup(a, raw.object, "namespace");
+            errdefer a.free(namespace);
+            const result = ArtifactProtection{ .keyring_path = path, .namespace = namespace };
+            _ = try result.identity();
+            return result;
+        }
+    };
+
     pub const StorageConfig = struct {
+        artifact_protection: ?ArtifactProtection = null,
         engine: common_openapi.StorageEngine = .local,
         lite_path: ?[]u8 = null,
         lite_fsync: bool = true,
@@ -317,6 +343,10 @@ pub const Config = struct {
             if (self.object_connection) |value| alloc.free(value);
             if (self.object_bucket) |value| alloc.free(value);
             if (self.object_prefix) |value| alloc.free(value);
+            if (self.artifact_protection) |policy| {
+                alloc.free(policy.keyring_path);
+                alloc.free(policy.namespace);
+            }
             self.object_lanes.deinit(alloc);
             self.artifacts.deinit(alloc);
             self.* = undefined;
@@ -1209,6 +1239,7 @@ pub const Config = struct {
                 const bucket = location.object.get("bucket") orelse return error.InvalidConfig;
                 if (connection != .string or connection.string.len == 0 or bucket != .string or bucket.string.len < 3 or bucket.string.len > 63) return error.InvalidConfig;
             }
+            if (raw.object.get("artifact_protection")) |policy| parsed.artifact_protection = try ArtifactProtection.parse(alloc, policy);
             parsed.artifacts = try parseObjectStorageLocation(alloc, raw.object.get("artifacts"));
         }
 
@@ -1370,7 +1401,7 @@ pub const Config = struct {
             .object => |object| object,
             else => return error.InvalidConfig,
         };
-        if (!objectContainsOnly(storage_object, &.{ "engine", "lite", "local", "object", "artifacts" })) return error.InvalidConfig;
+        if (!objectContainsOnly(storage_object, &.{ "engine", "lite", "local", "object", "artifacts", "artifact_protection" })) return error.InvalidConfig;
         const engine = value.engine;
         const has_lite = value.lite != null;
         const has_local = value.local != null;
@@ -1794,6 +1825,30 @@ test "common config resolves capability-scoped object storage connections and la
         \\  "storage": { "engine": "object", "object": { "connection": "data", "bucket": "data-bucket" } }
         \\}
     ));
+}
+
+test "common config protected artifacts require scoped filesystem placement and a pinned namespace" {
+    const a = std.testing.allocator;
+    const valid =
+        \\{"storage":{"engine":"local","local":{},"artifacts":{"connection":"private","bucket":"owned","prefix":"tenant/indexes"},"artifact_protection":{"keyring_path":"/keys/artifacts","namespace":"4242424242424242424242424242424242424242424242424242424242424242"}},
+        \\"connections":{"private":{"kind":"external_io","capabilities":["storage.primary"],"external_io":{"protocol":"filesystem","root":"/volume"}}}}
+    ;
+    var config = try Config.parseFromSlice(a, valid);
+    defer config.deinit();
+    try std.testing.expectEqual(@as([32]u8, @splat(0x42)), try config.storage.artifact_protection.?.identity());
+    for ([_][2][]const u8{
+        .{ "/keys/artifacts", "keys/relative" },
+        .{ "tenant/indexes", "tenant/../other" },
+        .{ "owned", "bad/bucket" },
+        .{ "storage.primary", "backup.write" },
+        .{ "42424242", "00000000" },
+        .{ "keyring_path", "typo" },
+        .{ "\"protocol\":\"filesystem\",\"root\":\"/volume\"", "\"protocol\":\"s3\",\"buckets\":[\"owned\"]" },
+    }) |change| {
+        const invalid = try std.mem.replaceOwned(u8, a, valid, change[0], change[1]);
+        defer a.free(invalid);
+        try std.testing.expectError(error.InvalidConfig, Config.parseFromSlice(a, invalid));
+    }
 }
 
 test "common config native artifact storage is independent and capability scoped" {
@@ -2345,7 +2400,21 @@ fn validateStorageConnections(
     storage: *const Config.StorageConfig,
     connections: *const Config.ConnectionsConfig,
 ) !void {
-    if (storage.artifacts.connection != null or storage.artifacts.bucket != null or storage.artifacts.prefix != null) {
+    if (storage.artifact_protection != null) {
+        const connection = connections.get(storage.artifacts.connection orelse return error.InvalidConfig) orelse return error.InvalidConfig;
+        const external = connection.external_io orelse return error.InvalidConfig;
+        if (connection.kind != .external_io or external.protocol != .filesystem) return error.InvalidConfig;
+        const bucket = storage.artifacts.bucket orelse return error.InvalidConfig;
+        if (std.mem.indexOfAny(u8, bucket, "/\\\x00") != null) return error.InvalidConfig;
+        if (storage.artifacts.prefix) |prefix| {
+            if (prefix.len > 4096 or std.mem.indexOfAny(u8, prefix, "\\\x00") != null) return error.InvalidConfig;
+            var parts = std.mem.splitScalar(u8, prefix, '/');
+            while (parts.next()) |part| if (part.len == 0 or std.mem.eql(u8, part, ".") or std.mem.eql(u8, part, "..")) return error.InvalidConfig;
+        }
+        for (connection.capabilities) |capability| {
+            if (std.mem.eql(u8, capability, "storage.primary")) break;
+        } else return error.InvalidConfig;
+    } else if (storage.artifacts.connection != null or storage.artifacts.bucket != null or storage.artifacts.prefix != null) {
         try validateStorageConnection(connections, storage.artifacts.connection orelse return error.InvalidConfig, storage.artifacts.bucket orelse return error.InvalidConfig, storage.artifacts.prefix, "", "native-lake-indexes");
     }
     if (storage.engine != .object) return;

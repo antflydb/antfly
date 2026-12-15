@@ -239,6 +239,7 @@ pub const ObjectStore = struct {
             .alloc = alloc,
             .client = owned_client,
             .local_inventory = inventory,
+            .fs_client = options.filesystem,
             .owns_client = false,
             .read_only = options.read_only,
             .bucket = owned_bucket,
@@ -258,7 +259,7 @@ pub const ObjectStore = struct {
         self.verified_objects.deinit(self.alloc);
         self.verified_mu.unlock();
         if (self.owns_client) self.client.deinit();
-        if (comptime @import("builtin").os.tag != .freestanding) if (self.fs_client) |fs| self.alloc.destroy(fs);
+        if (comptime @import("builtin").os.tag != .freestanding) if (self.owns_client) if (self.fs_client) |fs| self.alloc.destroy(fs);
         if (comptime @import("builtin").os.tag != .freestanding) if (self.gcs_client) |gcs| self.alloc.destroy(gcs);
         if (comptime @import("builtin").os.tag != .freestanding) if (self.s3_client) |s3| self.alloc.destroy(s3);
         self.alloc.free(self.bucket);
@@ -533,6 +534,21 @@ pub const ObjectStore = struct {
         const end = std.math.add(u64, offset, std.math.cast(u64, len) orelse return error.InvalidRange) catch return error.InvalidRange;
         if (end > expected_byte_len) return error.InvalidRange;
 
+        if (comptime @import("builtin").os.tag != .freestanding) if (self.fs_client) |fs| if (fs.codec != null) {
+            if (selected_generation != null) return error.ArtifactIdentityUnavailable;
+            const name = try keyForArtifactIdAlloc(selector_allocator, self.prefix, artifact_id);
+            defer selector_allocator.free(name);
+            // The artifact API prepaid the logical length. Reconcile it with
+            // actual ciphertext I/O, including header, footer and partial pages.
+            var physical = if (remaining) |budget| budget.* +| len else 0;
+            defer if (remaining) |budget| {
+                budget.* = @min(budget.*, physical);
+            };
+            return fs.authenticatedRange(alloc, self.bucket, name, expected_byte_len, expected_checksum, offset, len, objectstore.CancellationToken.fromCallback(cancellation.ptr, cancellation.is_cancelled_fn), if (remaining != null) &physical else null) catch |err| switch (err) {
+                error.FileNotFound, error.CorruptObject, error.InvalidTableFile, error.UnsupportedVersion, error.AuthenticationFailed, error.Overflow, error.UnsupportedObjectFormat => error.ArtifactIntegrityMismatch,
+                else => normalizeCancellationError(err, cancellation),
+            };
+        };
         var pin = (try self.verifiedObjectPinAlloc(alloc, artifact_id, expected_byte_len, selected_generation)) orelse blk: {
             try self.verifyContentWithBudget(alloc, artifact_id, expected_byte_len, expected_checksum, cancellation, remaining);
             break :blk (try self.verifiedObjectPinAlloc(alloc, artifact_id, expected_byte_len, selected_generation)) orelse

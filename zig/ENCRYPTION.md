@@ -3117,9 +3117,94 @@ dependencies. Retained copies may still need the prior wrapping key.
 Stripped Debug tests reopened inline and paged lake checkpoints, recovered
 with only a successor keyring, rejected changed pages and cross-attempt
 substitution, and exercised range budgets with the keyring removed after
-open. This covers callers supplied a protected filesystem store. General
-lake server configuration, remote object-store clients, existing plaintext
-migration, root data-key replacement and fleet inventory remain separate work.
+open.
+
+#### Configuring a protected filesystem object store
+
+Provision a new directory on the artifact volume. Its parent must exist.
+Use a keyring outside that volume. Store the command's output as the
+namespace on every owner of the same root.
+
+```sh
+antfly storage provision-artifacts /srv/objects/private --keyring /run/keys/objects.json
+```
+
+The connection root joined with the artifact prefix must name that exact
+directory. The prefix defaults to `native-lake-indexes`. A distributed
+deployment needs the same durable mount at the same path on every owner.
+The configuration alone cannot establish filesystem sharing, locking or
+durability across hosts.
+
+```json
+{
+  "storage": {
+    "engine": "local",
+    "local": {},
+    "artifacts": {
+      "connection": "private",
+      "bucket": "indexes",
+      "prefix": "private"
+    },
+    "artifact_protection": {
+      "namespace": "<64 hex digits returned by provisioning>",
+      "keyring_path": "/run/keys/objects.json"
+    }
+  },
+  "connections": {
+    "private": {
+      "kind": "external_io",
+      "capabilities": ["storage.primary"],
+      "external_io": {"protocol": "filesystem", "root": "/srv/objects"}
+    }
+  }
+}
+```
+
+The [filesystem client](lib/objectstore/src/filesystem.zig) resolves the
+root key at mount. Its [object codec](lib/objectstore/src/protected_objects.zig)
+derives page keys from the bucket and full object name. Both in-memory
+and streamed uploads seal the payload, content type, length and SHA-256
+ETag before the staging file becomes visible at the destination. The
+logical metadata follows the payload so uploads can hash and seal in
+one pass. Conditional reads and verified index ranges authenticate the
+metadata and requested pages on the same open file. The artifact read
+allowance covers physical reads including partial pages and tags.
+
+The configuration covers objects routed to this connection, including
+native lake indexes and retained query chunks. Protected query repositories
+use chunk publication because linking a local inode would preserve its
+source representation. Retained locators pin the connection, root, bucket,
+prefix and namespace. They contain no keyring path or secret. External
+source files, local database directories, downloads, disposable read
+caches, path names, upload inventories and file sizes need separate
+protection. Continue to encrypt the underlying volumes.
+
+To rotate the wrapping key, quiesce owners, retain the old keyring for
+recovery, and run the following command once.
+
+```sh
+antfly storage rewrap-artifacts /srv/objects/private "$NAMESPACE" \
+  /run/keys/objects.json /run/keys/successor.json
+```
+
+Install the successor keyring on every owner before restarting. Rewrap
+keeps the namespace and existing object bytes stable. Keep the envelope
+and lock with each retained copy. Older copies may require the previous
+keyring. This policy rejects S3 and GCS placement. Existing plaintext
+migration, root data-key replacement, remote object encryption and fleet
+inventory remain separate work.
+
+The stripped Debug [packaged test](e2e/antfly/test_lake_sql.py)
+publishes a full-text index over Parquet, checks the physical object
+framing after a forced shutdown, rejects a mismatched namespace and
+verifies rewrap leaves every payload unchanged. The same index revision
+and ranked IDs survived cold restart with only the successor keyring.
+The native repository tests also retrieved a retained row and queried its
+original text index after local manifest or vector metadata loss. These
+checks cover a local filesystem. Shared-volume and multi-host recovery
+still require qualification.
+
+#### Replication spools
 
 [Replication spool encryption](CDC.md#replication-spool-encryption) uses
 the protected filesystem store for logical replication and retained CDC

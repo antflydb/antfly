@@ -2614,6 +2614,8 @@ pub const SecretsConfig = struct {
 
 /// Tagged storage-engine configuration. Engine is required and exactly the matching engine member must be present.
 pub const StorageConfig = struct {
+    /// Require authenticated pages for the configured filesystem artifact connection. Provision its root and prefix once before startup.
+    artifact_protection: ?std.json.Value = null,
     /// Shared Antfly-owned artifact storage, independent of the primary storage engine. Native remote-table index generations use this location. Connection and bucket are required when configured; the connection must have storage.primary capability. Distributed serving requires shared storage. Standalone deployments may use the local storage directory when this location is absent.
     artifacts: ?std.json.Value = null,
     engine: StorageEngine,
@@ -2623,6 +2625,7 @@ pub const StorageConfig = struct {
 
     /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
     pub const openApiFieldMetadata = .{
+        .{ "artifact_protection", "artifact_protection", true },
         .{ "artifacts", "artifacts", true },
         .{ "engine", "engine", true },
         .{ "lite", "lite", true },
@@ -2640,6 +2643,10 @@ pub const StorageConfig = struct {
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
         try jw.beginObject();
+        if (self.artifact_protection) |value| {
+            try jw.objectField("artifact_protection");
+            try jw.write(value);
+        }
         if (self.artifacts) |value| {
             try jw.objectField("artifacts");
             try jw.write(value);

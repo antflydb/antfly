@@ -440,17 +440,18 @@ pub fn runFromIterator(init: std.process.Init, iterator: *std.process.Args.Itera
         std.debug.print("Recovered {d} authenticated source vectors. Output: {s}\n", .{ repaired, output });
         return;
     }
-    const Spool = @import("../serverless/artifacts/fs_store.zig").FsStore;
-    if (std.mem.eql(u8, kind, "rewrap-pgwire-spool")) {
+    const ArtifactFiles = @import("../serverless/artifacts/fs_store.zig").FsStore;
+    if (std.mem.eql(u8, kind, "rewrap-pgwire-spool") or std.mem.eql(u8, kind, "rewrap-artifacts")) {
         const directory = iterator.next() orelse return error.InvalidArguments;
         const namespace = try readHexIdentity(32, iterator);
         const current = iterator.next() orelse return error.InvalidArguments;
         const replacement = iterator.next() orelse return error.InvalidArguments;
         if (!std.fs.path.isAbsolute(directory) or !std.fs.path.isAbsolute(current) or !std.fs.path.isAbsolute(replacement) or iterator.next() != null)
             return error.InvalidArguments;
-        return Spool.rewrapReplicationSpool(init.gpa, directory, namespace, current, replacement);
+        if (std.mem.eql(u8, kind, "rewrap-artifacts")) return ArtifactFiles.rewrapArtifacts(init.gpa, directory, namespace, current, replacement);
+        return ArtifactFiles.rewrapReplicationSpool(init.gpa, directory, namespace, current, replacement);
     }
-    if (std.mem.eql(u8, kind, "provision-pgwire-spool")) {
+    if (std.mem.eql(u8, kind, "provision-pgwire-spool") or std.mem.eql(u8, kind, "provision-artifacts")) {
         const directory = iterator.next() orelse return error.InvalidArguments;
         if (!std.fs.path.isAbsolute(directory)) return error.InvalidArguments;
         const keyring: ?[]const u8 = if (iterator.next()) |flag| key: {
@@ -459,7 +460,7 @@ pub fn runFromIterator(init: std.process.Init, iterator: *std.process.Args.Itera
             if (!std.fs.path.isAbsolute(path) or iterator.next() != null) return error.InvalidArguments;
             break :key path;
         } else null;
-        const namespace = try Spool.provisionReplicationSpool(init.gpa, directory, keyring);
+        const namespace = if (std.mem.eql(u8, kind, "provision-artifacts")) try ArtifactFiles.provisionArtifacts(init.gpa, directory, keyring orelse return error.InvalidArguments) else try ArtifactFiles.provisionReplicationSpool(init.gpa, directory, keyring);
         var buffer: [128]u8 = undefined;
         var stdout = std.Io.File.stdout().writer(init.io, &buffer);
         try stdout.interface.print("{s}\n", .{std.fmt.bytesToHex(&namespace, .lower)});
@@ -754,6 +755,8 @@ fn printUsage() void {
     std.debug.print("Usage: antfly storage rewrap-directory-primary <stopped-primary-directory> <owner-id> <current-keyring> <new-keyring> [--table-id N]\n", .{});
     std.debug.print("Usage: antfly storage migrate-quepaxa-metadata <voter-directory> <catalog|agent> <node-id> <group-id> <incarnation> <comma-separated-voters> <wal-keyring> <metadata-keyring>\n", .{});
     std.debug.print("Usage: antfly storage recover-vector-block <damaged.afvb> <vector-blocks-dir> <source-vectors-dir> <new-output-file>\n", .{});
+    std.debug.print("Usage: antfly storage provision-artifacts <absolute-directory> --keyring <absolute-keyring>\n", .{});
+    std.debug.print("Usage: antfly storage rewrap-artifacts <absolute-directory> <namespace> <absolute-current-keyring> <absolute-new-keyring>\n", .{});
     std.debug.print("Usage: antfly storage provision-pgwire-spool <absolute-directory> [--keyring <absolute-keyring>]\n", .{});
     std.debug.print("Usage: antfly storage rewrap-pgwire-spool <absolute-directory> <namespace> <absolute-current-keyring> <absolute-new-keyring>\n", .{});
     std.debug.print(
