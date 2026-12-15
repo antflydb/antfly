@@ -41,7 +41,10 @@ test "external lake persistence owns its executor and reuses immutable bytes aft
     // this lane, nor retain it in its write worker.
     var request_io = std.Io.Threaded.init(a, .{ .concurrent_limit = .nothing });
     defer request_io.deinit();
+    var plain = try @import("antfly_local_sources").common_config.Config.parseFromSlice(a, "{}");
+    defer plain.deinit();
     const cfg: server_mod.ApiHttpServerConfig = .{
+        .node_config = &plain,
         .lake_cache_enabled = true,
         .lake_cache_root = directory.path(),
         .imported_runtime_io = .{ .api = request_io.io() },
@@ -111,6 +114,45 @@ test "external lake persistence owns its executor and reuses immutable bytes aft
         try std.testing.expectEqual(@as(u64, 0), stats.lake_range_cache.provider_bytes);
         try std.testing.expectEqual(@as(u64, 1), stats.lake_range_cache.disk_hits);
         try std.testing.expect(stats.lake_range_cache.disk_unavailable == null);
+    }
+    // A root alone never grants permission to persist plaintext.
+    {
+        var absent = cfg;
+        absent.node_config = null;
+        var server = server_mod.ApiHttpServer.init(a, absent, status, null, null);
+        defer server.deinit();
+        try server.prepareLakeCache();
+        try std.testing.expect(server.lake_cache_io == null);
+        try std.testing.expectEqualStrings("LakeCacheEncryptionRequired", server.requestStats().lake_range_cache.disk_unavailable.?);
+    }
+    // Reuse the populated root with protected artifacts. Even explicit
+    // cache settings must not restore or extend the plaintext inventory.
+    {
+        var node = try @import("antfly_local_sources").common_config.Config.parseFromSlice(a,
+            \\{"storage":{"engine":"local","local":{},"artifacts":{"connection":"private","bucket":"owned","prefix":"tenant/indexes"},"artifact_protection":{"keyring_path":"/keys/artifacts","namespace":"4242424242424242424242424242424242424242424242424242424242424242"}},
+            \\"connections":{"private":{"kind":"external_io","capabilities":["storage.primary"],"external_io":{"protocol":"filesystem","root":"/volume"}}}}
+        );
+        defer node.deinit();
+        var protected_cfg = cfg;
+        protected_cfg.node_config = &node;
+        var server = server_mod.ApiHttpServer.init(a, protected_cfg, status, null, null);
+        defer server.deinit();
+        try server.prepareLakeCache();
+        try std.testing.expect(server.lake_cache_io == null);
+        try server.lake_read_cache.ensurePersistent(request_io.io(), directory.path(), .{}, .{});
+        try server.lake_read_cache.startPersistent(request_io.io(), directory.path(), .{}, .{});
+        try std.testing.expect(server.lake_read_cache.persistent_startup_io == null);
+        try std.testing.expect(!server.lake_read_cache.persistentReady());
+        for (0..2) |_| {
+            var lease = try server.lake_read_cache.readImmutableBlockLease(a, @splat(9), "sidecar", bytes.len, digest, .{ .io = request_io.io() }, loader);
+            defer lease.deinit();
+            try std.testing.expectEqualStrings(bytes, lease.bytes());
+        }
+        try std.testing.expectEqual(@as(usize, 2), provider.calls);
+        const stats = server.requestStats().lake_range_cache;
+        try std.testing.expectEqual(@as(u64, 0), stats.disk_init_attempts);
+        try std.testing.expectEqual(@as(u64, 0), stats.disk_hits);
+        try std.testing.expectEqualStrings("LakeCacheEncryptionRequired", stats.disk_unavailable.?);
     }
 }
 
@@ -448,7 +490,9 @@ test "lake SQL API binds external catalog sources for aggregates joins public ro
         defer backend_runtime.deinit();
         const cache_root = try std.fmt.allocPrint(alloc, "{s}/cache-{s}", .{ directory.path(), format });
         defer alloc.free(cache_root);
-        var server = server_mod.ApiHttpServer.init(alloc, .{ .backend_runtime = backend_runtime.ptr(), .lake_cache_root = cache_root }, .{ .ptr = &fixture, .vtable = &.{ .status = undefined, .system_catalog = Fixture.catalog, .supports_query_definitions = true } }, .{ .ptr = &fixture, .vtable = &.{ .lookup = undefined, .scan = undefined, .query = undefined, .open_relational_statement = Fixture.openNative } }, null);
+        var plain = try @import("antfly_local_sources").common_config.Config.parseFromSlice(alloc, "{}");
+        defer plain.deinit();
+        var server = server_mod.ApiHttpServer.init(alloc, .{ .backend_runtime = backend_runtime.ptr(), .node_config = &plain, .lake_cache_root = cache_root }, .{ .ptr = &fixture, .vtable = &.{ .status = undefined, .system_catalog = Fixture.catalog, .supports_query_definitions = true } }, .{ .ptr = &fixture, .vtable = &.{ .lookup = undefined, .scan = undefined, .query = undefined, .open_relational_statement = Fixture.openNative } }, null);
         var server_live = true;
         defer if (server_live) server.deinit();
         // Exercise the shared creation hook before SQL sees the durable schema.

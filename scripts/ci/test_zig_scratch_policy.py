@@ -23,6 +23,11 @@ from check_zig_checksum_usage import delimiter_pairs, tokens
 
 ROOT = Path(__file__).resolve().parents[2] / "zig/pkg"
 WRITERS = {
+    "copyFile",
+    "copyFileAbsolute",
+    "updateFile",
+    "createMemoryMap",
+    "mmap",
     "createFile",
     "createFileAbsolute",
     "createFileAtomic",
@@ -37,6 +42,16 @@ WRITERS = {
     "writeStreamingAll",
     "writerStreaming",
 }
+# Existing files can be opened for writing, including through a mapped view.
+OPERATOR_IO = WRITERS | {
+    "openFile",
+    "openFileAbsolute",
+    "writeStored",
+    "writer",
+    "initWithPersistence",
+    "initWithPolicyAndResources",
+}
+RANGE_CACHE = "antfly-embedded/src/serverless/query/lake_parquet_rowgroup.zig"
 # Each entry covers one operation. Adding another write in the same function
 # requires review too. Remove staging entries as storage takes ownership.
 REVIEWED = [
@@ -46,9 +61,41 @@ REVIEWED = [
     ("antfly-embedded/src/sql/spill.zig", "writeStored", "writePositionalAll"),
     ("antfly-embedded/src/sql/spill.zig", "writeStored", "writePositionalAll"),
     ("antfly-embedded/src/sql/spill.zig", "writeStored", "writeStored"),
+    ("antfly/src/api/sql/copy/io.zig", "open", "openFile"),  # COPY input
     ("antfly/src/api/sql/copy/io.zig", "open", "createFile"),  # explicit COPY output
     ("antfly/src/api/sql/copy/server.zig", "write", "writerStreaming"),  # same endpoint
     ("antfly/src/api/lake_execution_qualification_support.zig", "set", "writeFile"),
+    # Cursor.openFile selects an ordered tree range by file number.
+    *[("antfly/src/api/lake_index_public_order.zig", "next", "openFile")] * 3,
+    # The runtime probe inherits the same node policy as the HTTP server.
+    (
+        "antfly/src/api/lake_execution_runtime_probe.zig",
+        "runParquet",
+        "initWithPersistence",
+    ),
+    (
+        "antfly-embedded/src/serverless/query/lake_serving_cache.zig",
+        "initializePersistent",
+        "initWithPolicyAndResources",
+    ),
+    # This persistent cache relies on volume protection. Its checksum and
+    # eviction priority do not encrypt data. Keep new direct I/O reviewable.
+    (RANGE_CACHE, "readMapped", "openFile"),
+    (RANGE_CACHE, "readMapped", "mmap"),
+    (RANGE_CACHE, "initializeInventory", "createFile"),
+    (RANGE_CACHE, "saveInventoryCheckpoint", "createFile"),
+    (RANGE_CACHE, "saveInventoryCheckpoint", "writePositionalAll"),
+    (RANGE_CACHE, "saveInventoryCheckpoint", "writePositionalAll"),
+    (RANGE_CACHE, "persistentObjectRangeReadEntryWithIoAlloc", "openFileAbsolute"),
+    (RANGE_CACHE, "persistentObjectRangeReadEntryWithIoAlloc", "openFile"),
+    (
+        RANGE_CACHE,
+        "persistentObjectRangeWriteFilePartsAtomicallyWithIo",
+        "createFileAbsolute",
+    ),
+    (RANGE_CACHE, "persistentObjectRangeWriteFilePartsAtomicallyWithIo", "createFile"),
+    (RANGE_CACHE, "persistentObjectRangeWriteFilePartsAtomicallyWithIo", "writer"),
+    (RANGE_CACHE, "persistentCachedKeyProtected", "openFile"),
     # Overlay forwards only to encrypted ScratchStorage.
     ("antfly/src/api/lake_index_native_files.zig", "write", "writeFileAbsolute"),
 ]
@@ -75,6 +122,12 @@ def operations(source, methods=WRITERS):
         if token.value == "protect_pages" or (
             i and ts[i - 1].value == "." and token.value in methods
         ):
+            # File.writer takes an I/O context and buffer. Ignore fields and
+            # zero-argument in-memory writer accessors.
+            if token.value == "writer" and (
+                i + 1 >= len(ts) or ts[i + 1].value != "(" or pairs[i + 1] == i + 2
+            ):
+                continue
             yield function, token.value
 
 
@@ -148,23 +201,21 @@ class StorageKeyPolicy(unittest.TestCase):
 
 class ScratchPolicy(unittest.TestCase):
     def test_new_operator_writes_require_review(self):
-        paths = set()
-        for directory in (
-            "antfly-embedded/src/sql",
-            "antfly/src/api/sql",
-            "antfly/src/serverless/sql",
-        ):
-            paths.update((ROOT / directory).rglob("*.zig"))
-        for directory in ("antfly/src/api", "antfly/src/serverless"):
-            paths.update((ROOT / directory).rglob("*lake*.zig"))
-            paths.update((ROOT / directory).glob("lake*/**/*.zig"))
+        paths = {
+            path
+            for module in ("antfly", "antfly-embedded")
+            for path in (ROOT / module / "src").rglob("*.zig")
+            if "lake" in path.name
+            or any(
+                part.startswith(("lake", "sql"))
+                for part in path.relative_to(ROOT).parts
+            )
+        }
         actual = Counter(
             (path.relative_to(ROOT).as_posix(), function, operation)
             for path in paths
             if not path.name.endswith("_test.zig")
-            for function, operation in operations(
-                path.read_text(), WRITERS | {"writeStored"}
-            )
+            for function, operation in operations(path.read_text(), OPERATOR_IO)
         )
         expected = Counter(REVIEWED)
         self.assertEqual(
@@ -305,6 +356,25 @@ class ScratchPolicy(unittest.TestCase):
                 ("privateArtifactFile", "createFile"),
                 ("mapArtifact", "mmap"),
                 ("mapSnapshot", "copyIndexValueTo"),
+            ],
+        )
+
+    def test_preexisting_files_and_indirect_writes(self):
+        source = """
+        fn stage() void {
+            const file = try dir.openFile(io, path, .{ .mode = .read_write });
+            var out = file.writer(io, &buffer);
+            const map = file.createMemoryMap;
+            try dir.copyFile(io, source, dir, dest, .{});
+            const memory = bytes.writer();
+            try output.writer.writeAll(bytes);
+        }
+        """
+        self.assertEqual(
+            list(operations(source, OPERATOR_IO)),
+            [
+                ("stage", name)
+                for name in ("openFile", "writer", "createMemoryMap", "copyFile")
             ],
         )
 

@@ -367,6 +367,19 @@ pub const Config = struct {
         }
     };
 
+    /// A single serving cache can mix decrypted ranges from every table
+    /// and object store. Resolve at node scope before opening any files.
+    pub fn allowsPlaintextLakeCache(node: ?*const Config) bool {
+        const config = node orelse return false;
+        if (config.pgwire) |pg| if (pg.replication_spool) |spool| {
+            if (spool.keyring_path != null) return false;
+        };
+        const storage = &config.storage;
+        return storage.artifact_protection == null and storage.lite_file_keyring == null and
+            storage.primary_keyring_dir == null and storage.snapshot_keyring_dir == null and
+            storage.managed_range_files == null and storage.managed_grant_secret_file == null;
+    }
+
     pub const StorageConfig = struct {
         artifact_protection: ?ArtifactProtection = null,
         engine: common_openapi.StorageEngine = .local,

@@ -3292,6 +3292,17 @@ source files, local database directories, downloads, disposable read
 caches, path names, upload inventories and file sizes need separate
 protection. Continue to encrypt the underlying volumes.
 
+The [lake serving cache](pkg/antfly-embedded/src/serverless/query/lake_serving_cache.zig)
+shares ranges across tables. Nodes configured with artifact protection,
+primary, snapshot or Lite keys, managed field or grant settings, or a
+keyed replication spool use memory and source reads only. A server without
+node configuration also takes this path. The cache reports
+`LakeCacheEncryptionRequired` and leaves existing disk entries unopened,
+even with an explicit cache directory. On upgrade, retire old plaintext
+cache directories separately after stopping their owners. Unprotected
+nodes with disk caching enabled can still map files directly.
+[Cache startup and cold-read tests](pkg/antfly/src/api/lake_sql_integration_test.zig)
+
 Raft and QuePaxa use the same catalog handlers for source ownership,
 reader leases and retained generation cleanup. Lifecycle writes require
 the internal administrative grant and an exact revision. QuePaxa retries

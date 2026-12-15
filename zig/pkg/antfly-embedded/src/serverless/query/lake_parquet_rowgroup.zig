@@ -10333,7 +10333,7 @@ test "external lake projected pages reuse header payload and survive restart wit
     const inventory: external_source.Inventory = .{ .format = .parquet, .source_id = @constCast("events"), .source_uri = @constCast("s3://bucket"), .snapshot_id = @constCast("v1"), .schema_fingerprint = @constCast("v1"), .files = &files };
     const shared = @import("lake_serving_cache.zig");
     for (0..2) |restart| {
-        var cache = shared.Cache.init(a);
+        var cache = shared.Cache.initWithPersistence(a, null, .plaintext);
         defer cache.deinit();
         try cache.ensurePersistent(io, root, .{}, .{});
         var reader: shared.Reader = .{ .cache = &cache, .base = base, .scope = @splat(0), .context = .{ .io = io } };

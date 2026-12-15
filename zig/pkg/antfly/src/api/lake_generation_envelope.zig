@@ -135,7 +135,7 @@ test "external lake global frontier retained bytes reuse durable cache after res
     const envelope: Envelope = .{ .id = ref.artifact_id, .bytes = @intCast(ref.byte_len) };
     const C = local.serverless_query_lake_serving_cache.Cache;
     for (0..2) |pass| {
-        var cache = C.init(a);
+        var cache = C.initWithPersistence(a, null, .plaintext);
         defer cache.deinit();
         try cache.ensurePersistent(std.testing.io, cache_path, .{ .max_entries = 32, .max_total_bytes = 1024 * 1024, .protected_bytes = 0 }, .{});
         const bytes = try readCached(&store, envelope, .none, .{ .cache = &cache, .scope = @splat(2), .context = .{ .io = std.testing.io } });

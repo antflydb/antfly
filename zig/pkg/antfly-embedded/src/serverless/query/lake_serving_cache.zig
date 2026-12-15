@@ -50,12 +50,15 @@ pub const Cache = struct {
     max_entries: usize = 4096,
     stats: Stats = .{},
     tick: u64 = 0,
+    persistence: Persistence = .memory_only,
     persistent: ?parquet.PersistentObjectRangeCache = null,
     persistent_mutex: std.Io.Mutex = .init,
     persistent_retry_after_ns: i96 = 0,
     persistent_ready: std.atomic.Value(bool) = .init(false),
     persistent_startup: std.Io.Group = .init,
     persistent_startup_io: ?std.Io = null,
+
+    pub const Persistence = enum { memory_only, plaintext };
 
     const Mapping = struct {
         cache: *Cache,
@@ -85,6 +88,7 @@ pub const Cache = struct {
 
     // Retry optional startup without blocking concurrent RAM/source reads.
     fn ensurePersistentAt(self: *Cache, io: std.Io, root: []const u8, policy: parquet.PersistentObjectRangeCachePolicy, resources: parquet.PersistentObjectRangeCacheResources, now: i96) !void {
+        if (self.persistence == .memory_only) return;
         try policy.validate();
         if (root.len == 0) return error.InvalidPersistentObjectRangeCachePolicy;
         if (self.persistent_ready.load(.acquire)) return;
@@ -98,6 +102,7 @@ pub const Cache = struct {
     /// waiting for filesystem work. Until publication, reads use RAM/source.
     /// The caller's Io and resource manager must outlive this cache.
     pub fn startPersistent(self: *Cache, io: std.Io, root: []const u8, policy: parquet.PersistentObjectRangeCachePolicy, resources: parquet.PersistentObjectRangeCacheResources) !void {
+        if (self.persistence == .memory_only) return;
         try policy.validate();
         if (root.len == 0) return error.InvalidPersistentObjectRangeCachePolicy;
         if (self.persistentReady() or !self.persistent_mutex.tryLock()) return;
@@ -303,6 +308,16 @@ pub const Cache = struct {
     pub fn init(alloc: Allocator) Cache {
         return initWithMemoryLimit(alloc, 64 * 1024 * 1024);
     }
+    /// Disk ranges permit direct mappings of source bytes. Until the disk
+    /// format supports encrypted entries, a protected owner must never
+    /// restore a prior inventory or enqueue writes, even with a custom root.
+    pub fn initWithPersistence(alloc: Allocator, maximum: ?usize, persistence: Persistence) Cache {
+        var cache = initWithMemoryLimit(alloc, maximum orelse 64 * 1024 * 1024);
+        cache.persistence = persistence;
+        if (persistence == .memory_only) cache.stats.disk_unavailable = @errorName(error.LakeCacheEncryptionRequired);
+        return cache;
+    }
+
     pub fn initWithMemoryLimit(alloc: Allocator, maximum: usize) Cache {
         return .{ .alloc = alloc, .decoded = .{ .a = alloc }, .text_pages = .{ .a = alloc, .max_bytes = @min(32 * 1024 * 1024, maximum / 2), .max_entries = 512, .max_loading_bytes = 8 * 1024 * 1024 }, .navigation = .{ .a = alloc, .max_bytes = @min(16 * 1024 * 1024, maximum / 4), .max_entries = 256 }, .manifests = .{ .a = alloc }, .inventory_chunks = .{ .a = alloc }, .delete_files = .{ .a = alloc }, .inventory_catalogs = .{ .budget = .{ .backing = alloc, .limit = 128 * 1024 * 1024 } }, .physical = .{ .a = alloc, .max_bytes = 0, .max_entries = 0 }, .max_bytes = maximum };
     }
@@ -1560,7 +1575,7 @@ test "external lake immutable artifact cache survives restart without provider r
     var digest: [32]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash("authenticated", &digest, .{});
     {
-        var cache = Cache.initWithMemoryLimit(a, 0);
+        var cache = Cache.initWithPersistence(a, 0, .plaintext);
         defer cache.deinit();
         try cache.ensurePersistent(io, root, .{}, .{});
         const bytes = try cache.readImmutableAlloc(a, @splat(1), "root", 13, digest, .{ .io = io }, loader);
@@ -1569,7 +1584,7 @@ test "external lake immutable artifact cache survives restart without provider r
     }
     source.fail = true;
     {
-        var cache = Cache.initWithMemoryLimit(a, 0);
+        var cache = Cache.initWithPersistence(a, 0, .plaintext);
         defer cache.deinit();
         try cache.ensurePersistent(io, root, .{}, .{});
         var checks: usize = 0;
@@ -1645,7 +1660,7 @@ test "external lake immutable native mappings survive eviction and reject cache 
     defer tmp.cleanup();
     const path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/native-mappings", .{tmp.sub_path});
     defer a.free(path);
-    var cache = Cache.init(a);
+    var cache = Cache.initWithPersistence(a, null, .plaintext);
     defer cache.deinit();
     try cache.ensurePersistent(io, path, .{ .max_entries = 1, .max_total_bytes = 1024, .protected_bytes = 0 }, .{});
     const Provider = struct {
@@ -1758,7 +1773,7 @@ test "external lake serving persistent tier survives restart and isolates creden
     const base = ObjectReader.init(.{ .allocator = a, .ptr = &provider, .vtable = &provider.vtable });
     const read: ranges.RangeRead = .{ .object = .{ .bucket = "bucket", .key = "data", .byte_len = 8, .version = .{ .etag = put.etag.? } }, .range = .{ .offset = 2, .len = 4 }, .purpose = .parquet_column_chunk };
     {
-        var cache = Cache.init(a);
+        var cache = Cache.initWithPersistence(a, null, .plaintext);
         defer cache.deinit();
         try cache.ensurePersistent(io, root, .{}, .{});
         var reader: Reader = .{ .cache = &cache, .base = base, .scope = @splat(1), .context = .{ .io = io } };
@@ -1770,7 +1785,7 @@ test "external lake serving persistent tier survives restart and isolates creden
     }
     provider.fail = true;
     {
-        var cache = Cache.init(a);
+        var cache = Cache.initWithPersistence(a, null, .plaintext);
         defer cache.deinit();
         try cache.ensurePersistent(io, root, .{}, .{});
         // Exercise disk leases even when RAM admission is disabled.
@@ -1830,7 +1845,7 @@ test "external lake disk cache initialization failure preserves source reads and
     try tmp.dir.writeFile(io, .{ .sub_path = "not-a-directory", .data = "file" });
     const root = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/not-a-directory/cache", .{tmp.sub_path});
     defer a.free(root);
-    var cache = Cache.init(a);
+    var cache = Cache.initWithPersistence(a, null, .plaintext);
     defer cache.deinit();
     {
         try std.testing.expect(cache.persistent_mutex.tryLock());
@@ -1917,7 +1932,7 @@ test "external lake background inventory does not block reads and retains restar
     var vtable = base.vtable.*;
     vtable.dirStatFile = InventoryGate.stat;
     const io: std.Io = .{ .userdata = base.userdata, .vtable = &vtable };
-    var cache = Cache.initWithMemoryLimit(a, 0);
+    var cache = Cache.initWithPersistence(a, 0, .plaintext);
     defer cache.deinit();
     defer InventoryGate.release.set(base);
     const borrowed = try a.dupe(u8, root);
@@ -1975,7 +1990,7 @@ test "external lake shutdown cancels and joins blocked inventory restoration" {
         var vtable = base.vtable.*;
         if (header_read) vtable.fileReadPositional = InventoryGate.read else vtable.dirStatFile = InventoryGate.stat;
         const io: std.Io = .{ .userdata = base.userdata, .vtable = &vtable };
-        var cache = Cache.init(a);
+        var cache = Cache.initWithPersistence(a, null, .plaintext);
         var closed = false;
         defer if (!closed) cache.deinit();
         try cache.startPersistent(io, root, .{}, .{});
@@ -2024,7 +2039,7 @@ test "external lake disk cache recovers from ownership contention with bounded r
     defer a.free(root);
     const start = 100 * std.time.ns_per_s;
     const retry = start + 30 * std.time.ns_per_s;
-    var cache = Cache.initWithMemoryLimit(a, 0);
+    var cache = Cache.initWithPersistence(a, 0, .plaintext);
     defer cache.deinit();
     try std.testing.expect(!cache.persistentReady());
     {
@@ -2095,7 +2110,7 @@ test "external lake bounded verified mappings reuse owners and pin through press
     defer tmp.cleanup();
     const path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/block-mappings", .{tmp.sub_path});
     defer a.free(path);
-    var cache = Cache.initWithMemoryLimit(a, 0);
+    var cache = Cache.initWithPersistence(a, 0, .plaintext);
     defer cache.deinit();
     cache.max_mappings = 1;
     try cache.ensurePersistent(io, path, .{}, .{});
@@ -2145,7 +2160,7 @@ test "external lake disk pressure reclaims idle mappings while preserving active
     defer tmp.cleanup();
     const path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/mapping-pressure", .{tmp.sub_path});
     defer a.free(path);
-    var cache = Cache.initWithMemoryLimit(a, 0);
+    var cache = Cache.initWithPersistence(a, 0, .plaintext);
     defer cache.deinit();
     try cache.ensurePersistent(io, path, .{ .max_entries = 2 }, .{});
     const Provider = struct {
@@ -2314,7 +2329,7 @@ test "external lake coalesced prefetch reuses persisted page entries after resta
         .{ .object = object, .range = .{ .offset = 4, .len = 4 }, .purpose = .parquet_column_chunk },
     };
     {
-        var cache = Cache.init(a);
+        var cache = Cache.initWithPersistence(a, null, .plaintext);
         defer cache.deinit();
         try cache.ensurePersistent(io, root, .{}, .{});
         var reader: Reader = .{ .cache = &cache, .base = base, .scope = @splat(1), .context = .{ .io = io } };
@@ -2324,7 +2339,7 @@ test "external lake coalesced prefetch reuses persisted page entries after resta
         try std.testing.expectEqual(@as(usize, 1), provider.calls.load(.acquire));
     }
     {
-        var cache = Cache.init(a);
+        var cache = Cache.initWithPersistence(a, null, .plaintext);
         defer cache.deinit();
         try cache.ensurePersistent(io, root, .{}, .{});
         var reader: Reader = .{ .cache = &cache, .base = base, .scope = @splat(1), .context = .{ .io = io } };
@@ -2476,7 +2491,7 @@ test "external lake source read ahead restores exact legacy and widened disk ent
     const base = ObjectReader.init(.{ .allocator = a, .ptr = &provider, .vtable = &provider.vtable });
     var read: ranges.RangeRead = .{ .object = .{ .bucket = "bucket", .key = "data", .byte_len = bytes.len, .version = .{ .etag = put.etag.? } }, .range = .{ .offset = 1024, .len = 64 * 1024 }, .purpose = .parquet_column_chunk };
     {
-        var cache = Cache.init(a);
+        var cache = Cache.initWithPersistence(a, null, .plaintext);
         defer cache.deinit();
         try cache.ensurePersistent(io, root, .{}, .{});
         var reader: Reader = .{ .cache = &cache, .base = base, .scope = @splat(1), .context = .{ .io = io } };
@@ -2491,7 +2506,7 @@ test "external lake source read ahead restores exact legacy and widened disk ent
     }
     provider.fail = true;
     {
-        var cache = Cache.init(a);
+        var cache = Cache.initWithPersistence(a, null, .plaintext);
         defer cache.deinit();
         try cache.ensurePersistent(io, root, .{}, .{});
         var trace: @import("lake_read_context.zig").IoTrace = .{};
