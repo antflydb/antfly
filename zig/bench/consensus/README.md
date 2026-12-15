@@ -1568,6 +1568,22 @@ ReleaseFast macOS arm64. The exact-only control fell from 18,099,184 to
 against a conflicting digest and a missing key with the same low 64 bits.
 All checks complete with zero WAL reads.
 
+Two exploratory loopback pairs used the previous data build (`6daa176939`)
+and the slot-index build (`5295d720ae`) with the same metadata executable.
+Both builds used stripped Debug artifacts. The public mixed workload used
+eight clients, 24 iterations, the default full-text index, two read voters,
+and row lifecycle operations. Each logical write used a fresh
+`<group>:<nonce>` idempotency key held constant across retries.
+
+| Pair | Previous ops/s | Slot index ops/s | Previous update p99 | Slot index update p99 |
+| --- | ---: | ---: | ---: | ---: |
+| 1 | 176.21 | 224.91 | 107.9 ms | 77.9 ms |
+| 2 | 152.71 | 166.61 | 106.0 ms | 111.7 ms |
+
+All four trials verified all eight counters and deletes through a cold
+quorum. The trial-to-trial variation limits conclusions about throughput
+and tail latency.
+
 Use `--repeated-compacted-voter-replacement` to replace a compacted voter.
 Two catalog voters concurrently submit competing plans for the second
 cutover while the original response to an identified increment remains
