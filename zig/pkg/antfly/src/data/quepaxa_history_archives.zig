@@ -182,6 +182,7 @@ pub fn Archive(comptime Replica: type) type {
             };
             defer genesis.deinit();
             if (genesis.pending) return error.InvalidReplicaEnrollment;
+            Replica.reclaimLearnerSource(io, genesis.dir, config.group);
             const source = try SourceWal.open(io, genesis.dir);
             defer source.deinit(io);
             const dir = source.dir;

@@ -6869,10 +6869,23 @@ def assert_initial_placement(
                 "POST",
                 {
                     "sync_level": "write",
-                    "inserts": {"before-learner-copy": {"count": 16}},
+                    "inserts": {"before-learner-copy": {"count": 15}},
                 },
             )
             assert status == 201 and json.loads(body)["inserted"] == 1, (status, body)
+            learner_batch = increment_cutover_counter("before-learner-copy")
+            learner_headers = {"Idempotency-Key": f"{group}:before-learner-copy"}
+            status, body = json_request(
+                stores[donor]["api_url"] + batch_path,
+                "POST",
+                learner_batch,
+                headers=learner_headers,
+            )
+            assert status == 201 and json.loads(body)["transformed"] == 1, (
+                status,
+                body,
+            )
+            learner_receipt = json.loads(body)
             prepared = control(donor, {"prepare_learner": {}})
             learner_index = prepared["index"]
             assert learner_index > 0
@@ -6881,12 +6894,32 @@ def assert_initial_placement(
             control(witness, copy, expected_status=409)
             assert control(replacement, copy) == prepared
             learner_home = cluster.root / f"data-{replacement}"
-            assert list(learner_home.rglob("*-learner-*.snapshot"))
+            (learner_copy,) = learner_home.rglob("*-learner-*.snapshot")
             assert not list(learner_home.rglob("*-quepaxa-epoch-2"))
-            processes[replacement].kill()
-            processes[replacement].wait(timeout=15)
-            start_data(replacement)
-            stores = await_data_restarts(stores, (replacement,))
+            donor_home = cluster.root / f"data-{donor}"
+            (donor_copy,) = donor_home.rglob("quepaxa-learner-source.v1")
+            for voter in (donor, replacement):
+                processes[voter].kill()
+                processes[voter].wait(timeout=15)
+            partial = donor_copy.with_name(donor_copy.name + ".partial")
+            partial.write_bytes(b"interrupted learner snapshot")
+            for voter in (donor, replacement):
+                start_data(voter)
+            stores = await_data_restarts(stores, (donor, replacement), read_path)
+            deadline = time.monotonic() + 15
+            while donor_copy.exists() or partial.exists():
+                assert (
+                    processes[donor].poll() is None and time.monotonic() < deadline
+                ), (
+                    donor_copy,
+                    partial,
+                )
+                time.sleep(0.1)
+            assert learner_copy.is_file(), learner_copy
+            print(
+                "Cold start reclaimed the donor's learner snapshot and retained the downloaded checkpoint",
+                flush=True,
+            )
             status, body = json_request(
                 stores[donor]["api_url"] + batch_path,
                 "POST",
@@ -7350,8 +7383,10 @@ def assert_initial_placement(
             else:
                 raise AssertionError("The late learner never published its local mount")
         if compacted_drain or manual_learner:
+            # Snappy can encode fingerprint markers as back-references in a
+            # sealed table. The learner checks the retained receipt below.
             assert_compacted_checkpoint(
-                replacement, require_fingerprint=not late_learner
+                replacement, require_fingerprint=not manual_learner
             )
             adopted = (
                 f"QuePaxa successor adopted learner checkpoint group_id={group} index="
@@ -7366,6 +7401,19 @@ def assert_initial_placement(
             ), learner_cuts
             if manual_learner:
                 assert learner_cuts == [learner_index], learner_cuts
+                status, body = json_request(
+                    fresh + batch_path, "POST", learner_batch, headers=learner_headers
+                )
+                assert status == 201 and json.loads(body) == learner_receipt, (
+                    status,
+                    body,
+                )
+                changed = increment_cutover_counter("before-learner-copy")
+                changed["transforms"][0]["operations"][0]["value"] = 2
+                status, body = json_request(
+                    fresh + batch_path, "POST", changed, headers=learner_headers
+                )
+                assert status == 409 and b"already used" in body, (status, body)
                 assert_mixed_document(
                     fresh, "before-learner-copy", 16, indexed=False, cold=True
                 )
@@ -8362,6 +8410,25 @@ def assert_initial_placement(
                         os.fsync(image.fileno())
                 print(
                     "Cold archive recovery reclaimed abandoned staging and rejected a corrupted snapshot",
+                    flush=True,
+                )
+                retired_learner_source = replica / "quepaxa-learner-source.v1"
+                retired_learner_source.write_bytes(b"expired learner snapshot")
+                start_data(retiring)
+                try:
+                    deadline = time.monotonic() + 30
+                    while retired_learner_source.exists():
+                        assert (
+                            processes[retiring].poll() is None
+                            and time.monotonic() < deadline
+                        ), retired_learner_source
+                        time.sleep(0.2)
+                    assert package.is_file(), package
+                finally:
+                    processes[retiring].kill()
+                    processes[retiring].wait(timeout=15)
+                print(
+                    "The intact archive remounted and reclaimed its retired learner source",
                     flush=True,
                 )
 

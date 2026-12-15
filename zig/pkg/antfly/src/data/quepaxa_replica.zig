@@ -81,6 +81,7 @@ pub fn Replica(comptime voters: usize) type {
         const staged_snapshot_name = "quepaxa-snapshot-download.v1";
         const staged_snapshot_partial = staged_snapshot_name ++ ".partial";
         const staged_snapshot_progress = staged_snapshot_name ++ ".progress";
+        const learner_source_partial = Peer.learner_snapshot_name ++ ".partial";
         const staged_snapshot_limit = Log.PeerProtocol.max_handoff_snapshot_bytes;
         pub const FollowerScheduler = Follower.Scheduler;
         pub const HandoffClient = Peer.HandoffClient;
@@ -484,10 +485,9 @@ pub fn Replica(comptime voters: usize) type {
             const pin = try self.checkpoint.captureNativeSnapshotPin(self.alloc, &self.peer, entropy.interface(), self.mount.max_entries, self.mount.max_rounds, staged_snapshot_limit);
             defer pin.deinit();
             const dir = self.genesis.dir;
-            const partial = Peer.learner_snapshot_name ++ ".partial";
-            const file = try dir.createFile(io, partial, .{ .read = true });
+            const file = try dir.createFile(io, learner_source_partial, .{ .read = true });
             defer file.close(io);
-            defer dir.deleteFile(io, partial) catch {};
+            defer dir.deleteFile(io, learner_source_partial) catch {};
             try pin.writeFile(io, file, self.peer.config.key, staged_snapshot_limit);
             try context.ensureActive();
             try file.sync(io);
@@ -495,7 +495,7 @@ pub fn Replica(comptime voters: usize) type {
             defer self.peer.mutex.unlock(io);
             if (self.log.sealed != null) return error.ConfigurationSealed;
             self.peer.learner_snapshot = null;
-            try std.Io.Dir.rename(dir, partial, dir, Peer.learner_snapshot_name, io);
+            try std.Io.Dir.rename(dir, learner_source_partial, dir, Peer.learner_snapshot_name, io);
             self.peer.learner_snapshot = .{
                 .dir = dir,
                 .plan = digest,
@@ -992,6 +992,7 @@ pub fn Replica(comptime voters: usize) type {
                 try Genesis.openSuccessor(io, parent, name, config, mode);
             errdefer self.genesis.deinit();
             if (successor != null and admitted and self.genesis.pending) return error.InvalidReplicaEnrollment;
+            reclaimLearnerSource(io, self.genesis.dir, config.group);
             if (successor) |input| {
                 if (mode == .recover and self.genesis.pending and input.max_replay_entries == 0 and
                     input.application_snapshot == null and !try self.hasStagedSnapshot())
@@ -1174,6 +1175,27 @@ pub fn Replica(comptime voters: usize) type {
             const file = try dir.openFile(io, voter_wal.snapshot_name, .{ .follow_symlinks = false });
             defer file.close(io);
             _ = try checkedVoterSnapshot(io, file, log, generation, key);
+        }
+
+        /// The donor's download authorization lives in the mounted peer.
+        /// Call under the genesis lock with no live peer for this root.
+        pub fn reclaimLearnerSource(io: std.Io, root: std.Io.Dir, group: u64) void {
+            var removed = false;
+            for ([_][]const u8{ Peer.learner_snapshot_name, learner_source_partial }) |name| {
+                root.deleteFile(io, name) catch |err| switch (err) {
+                    error.FileNotFound => continue,
+                    else => {
+                        std.log.warn("QuePaxa learner source cleanup failed group_id={d} name={s} err={s}", .{ group, name, @errorName(err) });
+                        continue;
+                    },
+                };
+                removed = true;
+            }
+            if (removed) {
+                const fs = @import("antfly_runtime_fs").fs_paths;
+                fs.syncDirectoryHandlePortable(io, root) catch |err|
+                    std.log.warn("QuePaxa learner source cleanup sync failed group_id={d} err={s}", .{ group, @errorName(err) });
+            }
         }
 
         pub fn reclaimSuperseded(self: *Self, generation: ?voter_wal.Generation, archived: bool) !void {
