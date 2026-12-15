@@ -153,7 +153,7 @@ func TestSourceInference(t *testing.T) {
 					svc := &Service{token: strings.Repeat("s", 32), liveTargets: resolve}
 					server := httptest.NewServer(svc)
 					defer server.Close()
-					cmd := exec.CommandContext(ctx, bin, "--source", "chat", "--answer", "why", "--allow-live", "--json")
+					cmd := exec.CommandContext(ctx, bin, "--source", "chat", "--ask", "why", "--answer", "--allow-live", "--json")
 					cmd.Env = []string{"HOME=" + t.TempDir(), "ANTFLY_SOURCES_URL=" + server.URL + "/sources/v1", "ANTFLY_SOURCES_TOKEN=" + svc.token}
 					raw, err := cmd.CombinedOutput()
 					require.NoError(t, err, "%s", raw)
