@@ -104,7 +104,7 @@ REVIEWED = [
 ]
 
 
-def operations(source, methods=WRITERS):
+def operations(source, methods=WRITERS, *, receiver=None, check_binding=False):
     if not any(name in source for name in methods | {"protect_pages"}):
         return
     ts = tokens(source)
@@ -131,6 +131,19 @@ def operations(source, methods=WRITERS):
                 i + 1 >= len(ts) or ts[i + 1].value != "(" or pairs[i + 1] == i + 2
             ):
                 continue
+            if receiver and (i < 2 or ts[i - 2].value != receiver):
+                continue
+            if check_binding and ts[i + 1].value == "=":
+                rhs = [part.value for part in ts[i + 2 : i + 7]]
+                if rhs[:2] != ["storage_binding", "."] and rhs != [
+                    "self",
+                    ".",
+                    "protection",
+                    ".",
+                    "openIndex",
+                ]:
+                    yield function, "unbound:" + token.value
+                    continue
             yield function, token.value
 
 
@@ -159,6 +172,25 @@ def record_operations(source):
 
 
 class StorageKeyPolicy(unittest.TestCase):
+    def test_binding_guard_distinguishes_fixtures_and_production(self):
+        source = """
+            test "fixture" { _ = try IndexManager.init(a, dir); }
+            fn open() void {
+                _ = try IndexManager.initWithOptions(a, dir, .{});
+                _ = .{ .directory_index = null };
+            }
+        """
+        self.assertEqual(
+            list(
+                operations(source, {"init", "initWithOptions"}, receiver="IndexManager")
+            ),
+            [("open", "initWithOptions")],
+        )
+        self.assertEqual(
+            list(operations(source, {"directory_index"}, check_binding=True)),
+            [("open", "unbound:directory_index")],
+        )
+
     def test_mounted_indexes_inherit_child_storage(self):
         db = ROOT / "antfly-embedded/src/storage/db"
         # Only the mounted owner can open production managers. Options
@@ -170,8 +202,13 @@ class StorageKeyPolicy(unittest.TestCase):
                 self.assertIn(
                     "opened_dest_store.owner.storageMount().openIndexes(", source
                 )
-            self.assertNotIn(
-                "IndexManager.initWithOptions(", source.split('\ntest "')[0]
+            self.assertEqual(
+                list(
+                    operations(
+                        source, {"initWithOptions", "init"}, receiver="IndexManager"
+                    )
+                ),
+                [],
             )
         manager = (db / "catalog/index_manager.zig").read_text()
         self.assertIn("self.protection.openIndex(kind, cfg.name)", manager)
@@ -188,8 +225,8 @@ class StorageKeyPolicy(unittest.TestCase):
         for path in (db / "catalog").rglob("*.zig"):
             source = path.read_text()
             self.assertNotIn(".protection.owner(", source)
-            for function, method in operations(source, methods):
-                if method in methods:
+            for function, method in operations(source, methods, check_binding=True):
+                if method in methods or method.startswith("unbound:"):
                     actual.append((path.name, function, method))
         expected = [
             *(("openDetachedKind", m) for m in methods),
