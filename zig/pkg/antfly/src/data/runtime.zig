@@ -15805,7 +15805,9 @@ pub const DataServer = struct {
                 // At first admission every applying voter must understand
                 // the inventory's effect language as well as the basic row
                 // and copy commands. Retry an unreachable voter.
-                const minimum = if (parsed.value.dag_enrollment != null) versions.batch_dag_merge_enrollment_protocol_version else switch (binding.effect_protocol) {
+                const minimum = if (parsed.value.dag_enrollment) |enrollment|
+                    dagMergeBatchProtocolVersion(enrollment, request.scope.receiver_namespace)
+                else switch (binding.effect_protocol) {
                     15 => versions.batch_active_graph_merge_protocol_version,
                     16 => versions.batch_group_source_protocol_version,
                     17...std.math.maxInt(u16) => versions.batch_execution_identity_protocol_version,
@@ -15971,8 +15973,10 @@ pub const DataServer = struct {
             if (binding.effect_protocol == 15 and minimum_decoder < @import("../common/data_raft_protocol.zig").batch_active_graph_merge_protocol_version)
                 protocol_supported = false;
         }
-        if (parsed.value.dag_enrollment != null and minimum_decoder < @import("../common/data_raft_protocol.zig").batch_dag_merge_enrollment_protocol_version)
-            protocol_supported = false;
+        if (parsed.value.dag_enrollment) |enrollment| {
+            if (minimum_decoder < dagMergeBatchProtocolVersion(enrollment, request.scope.receiver_namespace))
+                protocol_supported = false;
+        }
         parsed.value.eligible = parsed.value.eligible and protocol_supported;
         parsed.value.donor_term = authority.term;
         return std.json.Stringify.valueAlloc(alloc, parsed.value, .{});
@@ -21169,19 +21173,35 @@ pub const DataServer = struct {
         return false;
     }
 
+    fn dagMergeBatchProtocolVersion(
+        enrollment: @import("antfly_local_sources").storage_db_online_source_contract.DagEnrollment,
+        receiver: @FieldType(@import("antfly_local_sources").storage_db_online_source_contract.Scope, "receiver_namespace"),
+    ) u16 {
+        const versions = @import("../common/data_raft_protocol.zig");
+        return if (enrollment.authority().eql(receiver))
+            versions.batch_dag_merge_enrollment_protocol_version
+        else
+            versions.batch_dag_merge_external_authority_protocol_version;
+    }
+
     pub fn requiredRaftBatchProtocolVersion(alloc: std.mem.Allocator, req: antfly.db.types.BatchRequest) !u16 {
         const forwarding = @import("../api/internal_batch_forwarding.zig");
         var required = try baseRequiredRaftBatchProtocolVersion(alloc, req);
-        const dag_merge_version = @import("../common/data_raft_protocol.zig").batch_dag_merge_enrollment_protocol_version;
         if (req.online_source) |command| {
-            if (command == .admit and command.admit.dag_enrollment != null) required = @max(required, dag_merge_version);
+            if (command == .admit) if (command.admit.dag_enrollment) |enrollment| {
+                required = @max(required, dagMergeBatchProtocolVersion(enrollment, command.admit.scope.receiver_namespace));
+            };
         }
         if (req.merge_checkpoint) |checkpoint| if (checkpoint.page_source) |source| {
-            if (source.dag_enrollment != null) required = @max(required, dag_merge_version);
+            if (source.dag_enrollment) |enrollment| {
+                const receiver = checkpoint.page_receiver_namespace orelse return error.InvalidMergePage;
+                required = @max(required, dagMergeBatchProtocolVersion(enrollment, receiver));
+            }
         };
-        if (req.merge_page) |page| {
-            if (page.source.dag_enrollment != null) required = @max(required, dag_merge_version);
-        }
+        if (req.merge_page) |page| if (page.source.dag_enrollment) |enrollment| {
+            const copy = req.merge_replication orelse return error.InvalidMergePage;
+            required = @max(required, dagMergeBatchProtocolVersion(enrollment, copy.identity_namespace));
+        };
         if (req.artifact_catalog) |command| {
             if (onlineMergeRaftBatchRequiresArtifactBarrier(req) and try command.catalogs.hasGraph())
                 required = @max(required, @import("../common/data_raft_protocol.zig").batch_active_graph_merge_protocol_version);

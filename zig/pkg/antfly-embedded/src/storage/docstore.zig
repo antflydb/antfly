@@ -3563,6 +3563,7 @@ pub const DocStore = struct {
         options: backend_types.BatchOptions,
         participant: ?@import("commit_participant.zig").Participant,
         history_commit_time_ns: i64,
+        dag_merge_copy: ?@import("artifact_input_capture.zig").DagMergeCopy,
     ) !Batch {
         const has_owner_job = blk: {
             for (writes) |write| if (internal_keys.isGraphOwnerReplayJobKey(write.key)) break :blk true;
@@ -3576,6 +3577,7 @@ pub const DocStore = struct {
         errdefer batch.abort();
         batch.history.history_commit_time_ns = history_commit_time_ns;
         if (participant) |observer| try batch.setCommitParticipant(observer);
+        batch.artifact_inputs.dag_merge_copy = dag_merge_copy;
         var txn = batch.asTxn();
         const graph_bulk = bulk_candidate and !try graphBulkIncomingNeedsDelete(self.alloc, txn, writes);
         const retirement_mask = if (graph_bulk) try graphBulkRetirementMask(self.alloc, txn, writes) else null;
@@ -3620,7 +3622,7 @@ pub const DocStore = struct {
         participant: ?@import("commit_participant.zig").Participant,
         history_commit_time_ns: i64,
     ) !void {
-        var batch = try self.prepareBatchWithReplayAndParticipant(writes, deletes, replay, options, participant, history_commit_time_ns);
+        var batch = try self.prepareBatchWithReplayAndParticipant(writes, deletes, replay, options, participant, history_commit_time_ns, null);
         errdefer batch.abort();
         try batch.commit();
     }
@@ -3698,10 +3700,11 @@ pub const DocStore = struct {
         participant: ?@import("commit_participant.zig").Participant,
         history_commit_time_ns: i64,
         deferred_source: ?*?*artifact_payload.Session,
+        dag_merge_copy: ?@import("artifact_input_capture.zig").DagMergeCopy,
     ) !StagedDocBatch {
         const batch_box = try self.alloc.create(Batch);
         errdefer self.alloc.destroy(batch_box);
-        batch_box.* = try self.prepareBatchWithReplayAndParticipant(writes, deletes, replay, options, participant, history_commit_time_ns);
+        batch_box.* = try self.prepareBatchWithReplayAndParticipant(writes, deletes, replay, options, participant, history_commit_time_ns, dag_merge_copy);
         errdefer batch_box.abort();
         const staged = try batch_box.commitStagedWithSourceAdmission(deferred_source);
         return .{
@@ -3726,7 +3729,7 @@ pub const DocStore = struct {
         options: backend_types.BatchOptions,
         participant: ?@import("commit_participant.zig").Participant,
     ) !StagedDocBatch {
-        return self.putBatchWithHistoryTimeStaged(io, writes, deletes, replay, options, participant, 0, null);
+        return self.putBatchWithHistoryTimeStaged(io, writes, deletes, replay, options, participant, 0, null, null);
     }
 
     pub fn putBatchWithHistoryTimeStaged(
@@ -3739,10 +3742,11 @@ pub const DocStore = struct {
         participant: ?@import("commit_participant.zig").Participant,
         history_commit_time_ns: i64,
         deferred_source: ?*?*artifact_payload.Session,
+        dag_merge_copy: ?@import("artifact_input_capture.zig").DagMergeCopy,
     ) !StagedDocBatch {
         var attempt: usize = 0;
         while (true) : (attempt += 1) {
-            return self.putBatchWithReplayStagedOnceAndParticipant(writes, deletes, replay, options, participant, history_commit_time_ns, deferred_source) catch |err| switch (err) {
+            return self.putBatchWithReplayStagedOnceAndParticipant(writes, deletes, replay, options, participant, history_commit_time_ns, deferred_source, dag_merge_copy) catch |err| switch (err) {
                 error.WriterLocked => {
                     if (attempt >= writer_locked_retry_count) return err;
                     backoffWriterLockRetry(io);

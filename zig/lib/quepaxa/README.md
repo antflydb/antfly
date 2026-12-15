@@ -812,15 +812,20 @@ donor proof before adopting it. The ordered apply test covers
 a changed postimage, the receiver revision, a cold reopen, and completion
 using the adopted proof. The shared Raft and QuePaxa merge test moves an
 active graph index and verifies a graph write made while snapshot transfer
-is paused, then checks another write after cutover. It also covers active DAG
-indexes when the surviving shard owns cycle authority. Each owner derives an
-enrollment digest from its ordered catalog, the active domain generations,
-and the receiver's authority namespace. Admission requires matching digests
-for the same transition. The donor persists that proof with its exact source
-pin and rechecks it at snapshot export and the final source fence. The receiver
-rechecks the enrollment before accepting the copy, adopting graph producer
-proofs, or recording cutover. During snapshot and tail transfer, graph
-transactions can pin the existing routes until native handoff completes.
+is paused, then checks another write after cutover. Active DAG indexes can
+keep cycle authority on the receiver or on a third shard in the same table.
+The donor and receiver derive matching enrollment digests from their ordered
+catalogs, active domain generations, and the surviving authority namespace.
+For third-shard authority, the metadata reducer checks that the exact range
+incarnation remains live at admission and cutover, and admission requires the
+new decoder on the participating voters. The donor persists the proof with
+its exact source pin and rechecks it at snapshot export and the final source
+fence. The receiver rechecks the enrollment before accepting the copy,
+adopting graph producer proofs, or recording cutover. For third-shard
+authority, each physical page commit verifies the receiver's ordered
+enrollment and leaves cycle state on its existing owner. During snapshot and
+tail transfer, graph transactions can pin the existing routes until native
+handoff completes.
 The test verifies retention of a graph write during the paused snapshot and
 traversal of the replayed edge after cutover. The DAG case stops all data voters
 and reopens a quorum on its original disks, leaving the last reported Raft

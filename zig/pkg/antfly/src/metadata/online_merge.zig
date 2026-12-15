@@ -48,6 +48,15 @@ pub const State = struct {
         try stream.endObject();
     }
 
+    pub fn dagDecoderVersion(self: State) ?u16 {
+        const enrollment = self.dag_enrollment orelse return null;
+        const protocol = @import("topology_protocol.zig");
+        return if (enrollment.authority().eql(self.scope.receiver_namespace))
+            protocol.dag_merge_enrollment_version
+        else
+            protocol.dag_merge_external_authority_version;
+    }
+
     pub fn terminal(self: State) bool {
         return self.phase == .complete or self.phase == .cancelled;
     }
@@ -63,9 +72,9 @@ pub const State = struct {
         if (self.artifact_catalog) |binding| if (!binding.valid()) return error.InvalidOnlineMergeState;
         if (self.receiver_artifact_catalog) |binding| if (binding.epoch == 0 or self.artifact_catalog == null or !binding.compatible(self.artifact_catalog.?)) return error.InvalidOnlineMergeState;
         if (self.dag_enrollment) |enrollment| {
-            if (!enrollment.valid() or self.scope.authority != .raft or self.scope.fence.role != .merge_source or
-                self.artifact_catalog == null or !self.artifact_catalog.?.supportsProducerWitnesses() or self.receiver_artifact_catalog == null or
-                !std.mem.eql(u8, &enrollment.authority_namespace, &source.namespaceBytes(self.scope.receiver_namespace)))
+            if (!enrollment.survives(self.scope.fence.namespace, self.scope.receiver_namespace) or
+                self.scope.authority != .raft or self.scope.fence.role != .merge_source or
+                self.artifact_catalog == null or !self.artifact_catalog.?.supportsProducerWitnesses() or self.receiver_artifact_catalog == null)
                 return error.InvalidOnlineMergeState;
         }
         if (self.certificate) |certificate| {

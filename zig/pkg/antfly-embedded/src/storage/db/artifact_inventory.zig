@@ -878,6 +878,20 @@ pub const DagMergeEnrollment = struct {
     domain_count: u8,
     digest: [32]u8,
 
+    pub fn authority(self: DagMergeEnrollment) @import("doc_identity_namespace.zig").Namespace {
+        return .{
+            .table_id = std.mem.readInt(u64, self.authority_namespace[0..8], .big),
+            .shard_id = std.mem.readInt(u64, self.authority_namespace[8..16], .big),
+            .range_id = std.mem.readInt(u64, self.authority_namespace[16..24], .big),
+        };
+    }
+
+    pub fn survives(self: DagMergeEnrollment, donor: @import("doc_identity_namespace.zig").Namespace, receiver: @import("doc_identity_namespace.zig").Namespace) bool {
+        const owner = self.authority();
+        return self.valid() and owner.table_id == donor.table_id and owner.table_id == receiver.table_id and
+            owner.shard_id != donor.shard_id and (owner.shard_id != receiver.shard_id or owner.eql(receiver));
+    }
+
     pub fn valid(self: DagMergeEnrollment) bool {
         return self.domain_count > 0 and self.domain_count <= 64 and
             !std.mem.allEqual(u8, &self.digest, 0) and
@@ -925,18 +939,26 @@ pub fn dagMergeEnrollmentForTransition(alloc: std.mem.Allocator, txn: anytype, n
     if (!command.binding.supportsProducerWitnesses()) return error.GraphConstraintNotReady;
 
     var hash = std.crypto.hash.sha2.Sha256.init(.{});
-    hash.update("antfly/dag-merge-enrollment/v1");
+    const owner = domains[0].authority_namespace;
+    if (!std.mem.eql(u8, owner[0..8], donor[0..8]) or
+        !std.mem.eql(u8, owner[0..8], receiver[0..8]) or
+        std.mem.eql(u8, owner[8..16], donor[8..16]) or
+        (std.mem.eql(u8, owner[8..16], receiver[8..16]) and !std.mem.eql(u8, &owner, &receiver)))
+        return error.GraphConstraintOwnerChanged;
+    const third_shard = !std.mem.eql(u8, &owner, &receiver);
+    hash.update(if (third_shard) "antfly/dag-merge-enrollment/v2" else "antfly/dag-merge-enrollment/v1");
     var transition: [8]u8 = undefined;
     std.mem.writeInt(u64, &transition, transition_id, .big);
     hash.update(&transition);
     hash.update(&donor);
     hash.update(&receiver);
+    if (third_shard) hash.update(&owner);
     hash.update(&command.binding.semantic_digest);
     for (domains) |domain| {
-        if (!std.mem.eql(u8, &domain.authority_namespace, &receiver)) return error.GraphConstraintOwnerChanged;
+        if (!std.mem.eql(u8, &domain.authority_namespace, &owner)) return error.GraphConstraintOwnerChanged;
         hash.update(&domain.id);
     }
-    return .{ .authority_namespace = receiver, .domain_count = @intCast(domains.len), .digest = hash.finalResult() };
+    return .{ .authority_namespace = owner, .domain_count = @intCast(domains.len), .digest = hash.finalResult() };
 }
 
 /// Independent historical imports cannot restore other roots at the same cut.

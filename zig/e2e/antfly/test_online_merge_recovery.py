@@ -2481,18 +2481,29 @@ def test_online_merge_recovers_after_owner_link_outage_and_crash(
 
 @backups.both_replication_backends
 @pytest.mark.parametrize("owner_link_fault", ["snapshot"], indirect=True)
-@pytest.mark.parametrize("dag", [False, True], ids=["graph", "dag"])
+@pytest.mark.parametrize(
+    "authority",
+    [None, "receiver", "third-shard"],
+    ids=[
+        "graph",
+        "dag",
+        "dag-third-shard",
+    ],
+)
 def test_online_merge_moves_active_graph_index(
-    faulted_merge_cluster, owner_link_fault, dag
+    faulted_merge_cluster, owner_link_fault, authority
 ):
+    dag = authority is not None
     cluster = faulted_merge_cluster
     if cluster.backend == "quepaxa":
         cluster._enroll_store_roots()
-    # The leftmost shard owns the active DAG authority. Merge its right-hand
-    # neighbor into it so the committed authority remains live throughout.
-    source, target, replacement = (
-        ("8:base", "0:large", "0:small") if dag else ("0:small", "0:large", "8:base")
-    )
+    # Activation selects the leftmost shard. Exercise it both as the
+    # receiver and as an independent authority outside the merging pair.
+    source, target, replacement = {
+        None: ("0:small", "0:large", "8:base"),
+        "receiver": ("8:base", "0:large", "0:small"),
+        "third-shard": ("8:base", "0:large", "z:receiver"),
+    }[authority]
     edge = {"name": "links", "field": "neighbors"}
     if dag:
         edge["topology"] = "dag"
@@ -2599,7 +2610,20 @@ def test_online_merge_moves_active_graph_index(
 
                 online = wait_until(admitted, timeout_s=15)
                 assert online is not None, cluster.debug_logs()
-                assert online["dag_enrollment"]["domain_count"] == 1, online
+                enrollment = online["dag_enrollment"]
+                assert enrollment["domain_count"] == 1, online
+                namespace = enrollment["authority_namespace"]
+                namespace_bytes = (
+                    namespace.encode("utf-8")
+                    if isinstance(namespace, str)
+                    else bytes(namespace)
+                )
+                authority_group = int.from_bytes(namespace_bytes[8:16], "big")
+                if authority == "third-shard":
+                    assert authority_group not in (donor, receiver), online
+                else:
+                    assert authority_group == receiver, online
+                surviving_group = authority_group
             starting_head = donor_retained_head()
             with requests.Session() as session:
                 updated = {"neighbors": [replacement]}
@@ -2631,7 +2655,8 @@ def test_online_merge_moves_active_graph_index(
         cluster,
         documents=documents,
         indexes=None if dag else {"network": index},
-        reverse_merge=dag,
+        reverse_merge=authority == "receiver",
+        first_merge_range=1 if authority == "third-shard" else 0,
         before_merge=require_seeded_edge,
         after_accept=write_after_snapshot,
     )

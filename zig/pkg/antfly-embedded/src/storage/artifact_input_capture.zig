@@ -37,6 +37,12 @@ fn stageReplayFrontier(txn: anytype, key: []const u8, sequence: ?u64) !void {
     } else if (previous != null) try txn.delete(key);
 }
 
+pub const DagMergeCopy = struct {
+    source: @import("db/merge_page_contract.zig").Source,
+    receiver: @import("db/doc_identity_namespace.zig").Namespace,
+    transition_id: u64,
+};
+
 pub const Capture = struct {
     /// Borrowed only for this physical writer attempt. Set by trusted ingress,
     /// never inferred from stored artifact flags or imported metadata.
@@ -59,6 +65,7 @@ pub const Capture = struct {
     dag_publication_fenced: ?bool = null,
     dag_publication: ?publication.Digest = null,
     dag_expected_source: ?dag_effects.PreparedSource.Image = null,
+    dag_merge_copy: ?DagMergeCopy = null,
     dag_graph_preimages: std.StringHashMapUnmanaged(?u64) = .empty,
     dag_graph_key_bytes: usize = 0,
     dag_rows: dag_effects.FieldPreimages = .empty,
@@ -206,7 +213,7 @@ pub const Capture = struct {
             }
             return;
         }
-        if (keys.isStoredDocumentRowKey(key)) {
+        if (self.dag_merge_copy == null and keys.isStoredDocumentRowKey(key)) {
             const bound = self.dag_field_bindings orelse try publication.LocalDagBinding.hasFieldBindings(txn);
             self.dag_field_bindings = bound;
             if (bound and !self.dag_rows.contains(key)) {
@@ -228,7 +235,7 @@ pub const Capture = struct {
             value == null and keys.matchesGraphArtifactIndexName(key, name)
         else
             false;
-        if (!retired_graph_artifact and keys.isGraphEdgeArtifactKey(key)) {
+        if (self.dag_merge_copy == null and !retired_graph_artifact and keys.isGraphEdgeArtifactKey(key)) {
             const bound = self.dag_bindings orelse try publication.LocalDagBinding.hasBindings(txn);
             self.dag_bindings = bound;
             if (bound and !self.dag_graph_preimages.contains(key)) {
@@ -395,7 +402,13 @@ pub const Capture = struct {
             if (self.dag_fence_changed) return error.GraphConstraintBusy;
             try DagSourceFence.requireWritable(txn);
         }
-        if (self.dag_expected_source) |expected| {
+        if (self.dag_merge_copy) |copy| {
+            // Only the ordered merge page planner can supply a copy
+            // witness. Its rows already contributed to the surviving
+            // authority. Recheck the binding within this physical commit.
+            if (self.dag_expected_source != null or copy.source.dag_enrollment == null) return error.InvalidMergePage;
+            try copy.source.requireDagReceiver(self.allocator orelse std.heap.page_allocator, txn, copy.transition_id, copy.receiver, .ordered);
+        } else if (self.dag_expected_source) |expected| {
             var arena = std.heap.ArenaAllocator.init(self.allocator orelse return error.InvalidDagAuthority);
             defer arena.deinit();
             var budget: @import("../graph/dag_validation.zig").Budget = .{ .clock = .{ .context = self, .now = OrderedClock.now } };

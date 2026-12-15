@@ -865,13 +865,13 @@ pub fn Group(comptime Peer: type) type {
                 if (prefix.? != observed.index) return error.PrefixChanged;
                 const work_version = topology_protocol.quepaxa_online_merge_work_version;
                 if (!try self.decoderCapabilityReady(online_merge_work_decoder_key, work_version)) return error.ApplicationDecoderUnavailable;
-                const dag_enrollment = switch (command) {
-                    .admit_online_merge => |admission| admission.next.dag_enrollment,
-                    .compare_and_set_online_merge => |update| update.next.dag_enrollment,
+                const dag_decoder = switch (command) {
+                    .admit_online_merge => |admission| admission.next.dagDecoderVersion(),
+                    .compare_and_set_online_merge => |update| update.next.dagDecoderVersion(),
                     else => unreachable,
                 };
-                const version = if (dag_enrollment != null) topology_protocol.dag_merge_enrollment_version else work_version;
-                if (command == .admit_online_merge and dag_enrollment != null)
+                const version = dag_decoder orelse work_version;
+                if (command == .admit_online_merge and dag_decoder != null)
                     try self.peer.requireDecoderVersion(version)
                 else
                     try self.peer.requireDecoderQuorum(version);

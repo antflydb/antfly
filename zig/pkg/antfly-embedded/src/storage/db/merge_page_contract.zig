@@ -137,7 +137,7 @@ pub const Source = struct {
         const inventory = @import("artifact_inventory.zig");
         const namespaces = @import("online_source_contract.zig");
         const target = namespaces.namespaceBytes(receiver);
-        if (transition_id == 0 or self.namespace.eql(receiver) or !std.mem.eql(u8, &target, &expected.authority_namespace))
+        if (transition_id == 0 or self.namespace.eql(receiver) or !expected.survives(self.namespace, receiver))
             return error.OnlineSourceScopeChanged;
         const observed = inventory.dagMergeEnrollmentForTransition(alloc, txn, target, transition_id, namespaces.namespaceBytes(self.namespace), target, check) catch |err| switch (err) {
             error.GraphConstraintBusy,
@@ -271,8 +271,7 @@ pub const Progress = struct {
         if (self.adoption_end) |proof| if (self.phase != .complete or std.mem.allEqual(u8, &proof, 0)) return error.InvalidMergePage;
         try self.source.validate();
         if (self.source.dag_enrollment) |enrollment| {
-            const namespace = @import("online_source_contract.zig").namespaceBytes(self.receiver_namespace);
-            if (!std.mem.eql(u8, &enrollment.authority_namespace, &namespace)) return error.InvalidMergePage;
+            if (!enrollment.survives(self.source.namespace, self.receiver_namespace)) return error.InvalidMergePage;
         }
         if (self.source.retention) |retention| {
             if (self.tail_sequence < retention.after_sequence or self.tail_offset > self.tail_total_effects or

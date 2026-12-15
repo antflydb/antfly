@@ -987,6 +987,11 @@ test "relational index system online merge proves active graph footprint against
 }
 
 test "relational index system online merge verifies a DAG enrollment on both roots" {
+    try testDagMergeEnrollment(false);
+    try testDagMergeEnrollment(true);
+}
+
+fn testDagMergeEnrollment(third_shard: bool) !void {
     const a = std.testing.allocator;
     const inventory = @import("artifact_inventory.zig");
     const authority = @import("../../graph/dag_authority.zig");
@@ -998,6 +1003,8 @@ test "relational index system online merge verifies a DAG enrollment on both roo
     const donor_ns: Namespace = .{ .table_id = 1, .shard_id = 2, .range_id = 2 };
     const receiver_ns: Namespace = .{ .table_id = 1, .shard_id = 3, .range_id = 3 };
     const receiver = contract.namespaceBytes(receiver_ns);
+    const third: Namespace = .{ .table_id = receiver_ns.table_id, .shard_id = 4, .range_id = 14 };
+    const authority_namespace = if (third_shard) contract.namespaceBytes(third) else receiver;
     const scope: contract.Scope = .{
         .fence = .{ .transition_id = 11, .attempt = 0, .admission_epoch = 0, .owner_group_id = 2, .peer_group_id = 3, .role = .merge_source, .namespace = donor_ns, .catalog_digest = @splat(0) },
         .receiver_namespace = receiver_ns,
@@ -1063,12 +1070,13 @@ test "relational index system online merge verifies a DAG enrollment on both roo
     var stale = try DB.open(a, other_path, .{ .identity_namespace = donor_ns, .start_index_workers = false, .start_optional_runtimes = false });
     defer stale.close();
     try donor.setSchemaJson(a, "{}");
-    try Enroll.root(&survivor, receiver_ns, 5, null);
-    try Enroll.root(&donor, donor_ns, 5, receiver);
+    try Enroll.root(&survivor, receiver_ns, 5, if (third_shard) authority_namespace else null);
+    try Enroll.root(&donor, donor_ns, 5, authority_namespace);
     try Enroll.root(&stale, donor_ns, 4, receiver);
 
     const proof = (try Enroll.evidence(&survivor, receiver_ns, scope)).?;
-    try std.testing.expect(proof.valid());
+    try std.testing.expect(proof.survives(donor_ns, receiver_ns));
+    try std.testing.expectEqual(authority_namespace, proof.authority_namespace);
     try std.testing.expectEqualDeep(@as(?inventory.DagMergeEnrollment, proof), try Enroll.evidence(&donor, donor_ns, scope));
     try std.testing.expect(!std.meta.eql(proof, (try Enroll.evidence(&stale, donor_ns, scope)).?));
     var reverse = scope;
@@ -1076,7 +1084,13 @@ test "relational index system online merge verifies a DAG enrollment on both roo
     reverse.fence.owner_group_id = 3;
     reverse.fence.peer_group_id = 2;
     reverse.receiver_namespace = donor_ns;
-    try std.testing.expectError(error.GraphConstraintOwnerChanged, Enroll.evidence(&survivor, receiver_ns, reverse));
+    if (third_shard) {
+        const reversed = (try Enroll.evidence(&survivor, receiver_ns, reverse)).?;
+        try std.testing.expectEqual(authority_namespace, reversed.authority_namespace);
+        try std.testing.expect(!std.meta.eql(proof, reversed));
+    } else {
+        try std.testing.expectError(error.GraphConstraintOwnerChanged, Enroll.evidence(&survivor, receiver_ns, reverse));
+    }
 
     var next = scope;
     next.fence.transition_id += 1;

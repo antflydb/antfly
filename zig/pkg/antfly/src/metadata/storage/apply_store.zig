@@ -54737,6 +54737,7 @@ pub const ApplyStore = struct {
             if (try self.pendingSourceSuccessorPinsRangeTxn(txn, group_id, current.donor_group_id)) return;
         }
         if (update.publish_cutover) {
+            if (!try self.dagMergeAuthorityMatchesTxn(txn, group_id, update.next)) return;
             if (try backupCohortLocksTableTxn(txn, group_id, current.table_contract.table_id) or try restoreStagingLocksTableTxn(txn, group_id, current.table_contract.table_id)) return;
             var donor_buf: [160]u8 = undefined;
             var receiver_buf: [160]u8 = undefined;
@@ -55129,6 +55130,18 @@ pub const ApplyStore = struct {
         return true;
     }
 
+    fn dagMergeAuthorityMatchesTxn(self: *ApplyStore, txn: *docstore.DocStore.Txn, group_id: u64, state: @import("../online_merge.zig").State) !bool {
+        const enrollment = state.dag_enrollment orelse return true;
+        const authority = enrollment.authority();
+        if (authority.eql(state.scope.receiver_namespace)) return true;
+        var key: [160]u8 = undefined;
+        const raw = (try stagingGet(txn, try rangeKeyForGroup(&key, group_id, authority.shard_id))) orelse return false;
+        const range = try decodeRangeRecord(self.alloc, raw);
+        defer metadata_table_manager.freeRange(self.alloc, range);
+        return range.group_id == authority.shard_id and range.table_id == authority.table_id and
+            rangeMatchesTransitionIdentity(range, .{ .shard_id = authority.shard_id, .range_id = authority.range_id });
+    }
+
     fn mergeTransitionAdmissionMatchesTxn(
         self: *ApplyStore,
         txn: *docstore.DocStore.Txn,
@@ -55138,6 +55151,7 @@ pub const ApplyStore = struct {
         if (record.online) |online| {
             online.validateRecord(record) catch return false;
             if (online.phase != .admit or online.revision != 1 or online.certificate != null) return false;
+            if (!try self.dagMergeAuthorityMatchesTxn(txn, group_id, online)) return false;
         }
         if (record.phase != .prepare or
             record.donor_group_id == record.receiver_group_id)
