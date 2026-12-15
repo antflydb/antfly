@@ -4207,8 +4207,31 @@ def _audit_retained_rotation(cluster, replica, group, target, policy):
         descriptor["file_id"],
     )
     assert old_primary["sha256"] == hashlib.sha256(original.read_bytes()).hexdigest()
-    assert old_primary["primary_file"]["wrapping_key_id"] == "test"
-    assert old_primary["primary_field"]["wrapping_key_id"] == "test"
+    file = old_primary["primary_file"]
+    field = old_primary["primary_field"]
+    assert file["wrapping_key_id"] == field["wrapping_key_id"] == "test"
+    assert field["value_cipher"] == "xchacha20-poly1305"
+    suites = {
+        file["cipher"],
+        file["envelope_cipher"],
+        file["scope_cipher"],
+        field["cipher"],
+        field["value_cipher"],
+    }
+    assert suites <= {"aes256-gcm", "xchacha20-poly1305"}
+    primary_wrappers = [
+        {"role": "primary_file", **file},
+        {"role": "primary_field", **field},
+    ]
+    primary_copy = dict(
+        ref="ordinary-primary",
+        format=old_primary["format"],
+        path=str(original),
+        sha256=old_primary["sha256"],
+        kind=descriptor["kind"],
+        primary_binding=descriptor["primary_binding"],
+        file_id=descriptor["file_id"],
+    )
 
     ordinary_descriptor = dict(
         group=group,
@@ -4312,15 +4335,7 @@ def _audit_retained_rotation(cluster, replica, group, target, policy):
                         sha256=ordinary_state["sha256"],
                         descriptor=ordinary_descriptor,
                     ),
-                    dict(
-                        ref="ordinary-primary",
-                        format=old_primary["format"],
-                        path=str(original),
-                        sha256=old_primary["sha256"],
-                        kind=descriptor["kind"],
-                        primary_binding=descriptor["primary_binding"],
-                        file_id=descriptor["file_id"],
-                    ),
+                    primary_copy,
                     dict(
                         ref="physical",
                         format=physical["format"],
@@ -4333,36 +4348,52 @@ def _audit_retained_rotation(cluster, replica, group, target, policy):
         )
     )
     scripts = Path(__file__).resolve().parents[3] / "scripts"
-    audit = subprocess.run(
-        [
-            sys.executable,
-            scripts / "verify_retained_backup_keys.py",
-            inventory,
-            "--antfly",
-            cluster.binary,
-            "--directory-keyring",
-            directory_keys,
-            "--snapshot-transfer-keyring",
-            transfer_keys,
-            "--field-keyring",
-            field_keys,
-            "--retiring-key",
-            "test",
-        ],
-        capture_output=True,
-        timeout=45,
-    )
-    assert audit.returncode == 1, (audit.stdout, audit.stderr)
+
+    def audit_retirement(path, option, value, exit_code):
+        audit = subprocess.run(
+            [
+                sys.executable,
+                scripts / "verify_retained_backup_keys.py",
+                path,
+                "--antfly",
+                cluster.binary,
+                "--directory-keyring",
+                directory_keys,
+                "--snapshot-transfer-keyring",
+                transfer_keys,
+                "--field-keyring",
+                field_keys,
+                option,
+                value,
+            ],
+            capture_output=True,
+            timeout=45,
+        )
+        assert audit.returncode == exit_code, (audit.stdout, audit.stderr)
+        return json.loads(audit.stdout)["copies"]
+
+    # Audit the primary separately because the full Raft directories in
+    # the key inventory have components with incomplete cipher coverage.
+    standalone = cluster.root / f"rotation-primary-audit-{target}.json"
+    standalone.write_text(json.dumps({"version": 1, "copies": [primary_copy]}))
+    for cipher in ("aes256-gcm", "xchacha20-poly1305"):
+        matched = cipher in suites
+        (result,) = audit_retirement(
+            standalone, "--retiring-archive-cipher", cipher, int(matched)
+        )
+        assert result["wrappers"] == primary_wrappers
+        assert result["matched_archive_ciphers"] == ([cipher] if matched else [])
+        assert result["status"] == (
+            "uses_retiring_archive_cipher" if matched else "verified"
+        )
+
     selector_result, capture_result, state_result, ordinary_result, physical_result = (
-        json.loads(audit.stdout)["copies"]
+        audit_retirement(inventory, "--retiring-key", "test", 1)
     )
     assert state_result["status"] == "requires_key"
     assert state_result["wrappers"] == ordinary_state["wrappers"]
     assert ordinary_result["status"] == "requires_key"
-    assert [item["wrapping_key_id"] for item in ordinary_result["wrappers"]] == [
-        "test",
-        "test",
-    ]
+    assert ordinary_result["wrappers"] == primary_wrappers
     assert physical_result["status"] == "requires_key", physical_result
     assert physical_result["wrappers"] == physical["wrappers"]
     assert selector_result["status"] == "verified_other_key"
@@ -4664,21 +4695,32 @@ def test_live_replica_rotation_waits_for_quorum(managed_enrollment_cluster):
     before = selection_bytes(target)
     last = None
 
-    def phase(voter=target):
-        nonlocal last
+    def rotation_request(voter, store_id):
         root = cluster.data_api_urls[voter - 4].removesuffix("/db/v1")
         request = {
-            "store_id": voter,
+            "store_id": store_id,
             "sequence": 1,
             "file_key_id": "disk-next",
             "field_key_id": "fields-next",
         }
-        response = requests.post(
+        return requests.post(
             root + f"/admin/v1/raft/groups/{group}/replica-rotation",
             json=request,
             auth=admin,
             timeout=20,
         )
+
+    # This error originates in the distributed runtime. The separately
+    # compiled HTTP kernel must preserve both its status and its name.
+    wrong_store = rotation_request(target, other)
+    assert (wrong_store.status_code, wrong_store.text) == (
+        409,
+        "StoreRootEnrollmentChanged",
+    )
+
+    def phase(voter=target):
+        nonlocal last
+        response = rotation_request(voter, voter)
         last = (response.status_code, response.text)
         if response.status_code == 503:
             return None

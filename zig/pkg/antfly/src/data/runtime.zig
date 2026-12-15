@@ -13549,8 +13549,11 @@ pub const DataServer = struct {
         const wire = @import("../metadata/managed_table_file.zig");
         const managed_replica = @import("managed_replica.zig");
         const ranges = self.managed_raft_ranges orelse return error.UnsupportedOperation;
+        // A restarting voter can accept admin requests before the catalog
+        // confirms its registration. No ticket or rotation is allowed yet.
+        if (!self.store_registration_confirmed) return error.ReadUnavailable;
         const registration = self.store_registration orelse return error.StoreRootEnrollmentChanged;
-        if (!self.store_registration_confirmed or registration.store_id != store_id) return error.StoreRootEnrollmentChanged;
+        if (registration.store_id != store_id) return error.StoreRootEnrollmentChanged;
         const identity = try self.schemaRecoveryIdentity();
         const node: managed_replica.Node = .{
             .node_id = registration.node_id,
@@ -14325,7 +14328,7 @@ pub const DataServer = struct {
         api_server_cfg.shard_ops = self.localShardOperationAdapter();
         api_server_cfg.shard_db_adapter = self.localShardDbAdapter();
         api_server_cfg.managed_rotation_admin = if (self.data_raft != null and self.managed_range_keys != null)
-            .{ .ptr = self, .begin_fn = beginManagedReplicaRotationAdmin, .cancel_fn = cancelManagedReplicaRotationAdmin }
+            antfly.public_api.http_server.ManagedRotationAdminSource.bind(self, beginManagedReplicaRotationAdmin, cancelManagedReplicaRotationAdmin)
         else
             null;
         api_server_cfg.raft_quarantine_admin = if (self.data_raft != null)

@@ -137,8 +137,17 @@ pub fn verifyPrimary(a: A, io: std.Io, input: PrimaryInput) ![]u8 {
         .primary_binding = std.fmt.bytesToHex(input.primary_binding, .lower),
         .file_id = std.fmt.bytesToHex(input.file_id, .lower),
         .kind = @tagName(input.kind),
-        .primary_file = .{ .wrapping_key_id = keys.file_key, .cipher = keys.file_cipher.name() },
-        .primary_field = .{ .wrapping_key_id = keys.field_key, .cipher = cohort.cipherName(keys.field_cipher) },
+        .primary_file = .{
+            .wrapping_key_id = keys.file_key,
+            .cipher = keys.file_cipher.name(),
+            .envelope_cipher = keys.file_envelope_cipher.name(),
+            .scope_cipher = keys.file_scope_cipher.name(),
+        },
+        .primary_field = .{
+            .wrapping_key_id = keys.field_key,
+            .cipher = keys.field_cipher.name(),
+            .value_cipher = keys.field_value_cipher.name(),
+        },
     }, .{});
 }
 

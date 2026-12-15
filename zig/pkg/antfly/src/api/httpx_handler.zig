@@ -3243,12 +3243,9 @@ pub const AntflyApiHandler = struct {
         parsed.value.validate() catch return textResponse(ctx, 400, "invalid replica rotation request");
         var context = operationContext(ctx, identity);
         context.setting_admin = true;
-        const result = callback(source.ptr, ctx.allocator, group, parsed.value, context) catch |err| {
-            return textResponse(ctx, switch (err) {
-                error.StoreRootEnrollmentChanged, error.AppliedSnapshotIndexMismatch => 409,
-                error.UnsupportedOperation, error.ReadUnavailable, error.GenerationDurabilityUncertain, error.TopologyChanged => 503,
-                else => system_catalog.httpStatus(err),
-            }, @errorName(err));
+        const result = switch (callback(source.ptr, ctx.allocator, group, parsed.value, context)) {
+            .success => |value| value,
+            .failure => |failure| return textResponse(ctx, failure.status, failure.name),
         };
         _ = ctx.status(if (result.phase == .rotation_selected or result.phase == .rotation_cancel_recovered) 200 else 202);
         return ctx.json(result);
@@ -18804,7 +18801,7 @@ test "httpx managed replica rotation requires an admin and forwards the exact ta
     const Fake = struct {
         calls: usize = 0,
         cancels: usize = 0,
-        recovering: bool = false,
+        recovering: ?anyerror = null,
 
         fn cancel(ptr: *anyopaque, _: std.mem.Allocator, group: u64, input: wire.LocalRotationCancellation, context: operation_contract.RequestContext) !wire.Status {
             const self: *@This() = @ptrCast(@alignCast(ptr));
@@ -18820,7 +18817,7 @@ test "httpx managed replica rotation requires an admin and forwards the exact ta
             if (group != 41 or input.store_id != 42 or input.sequence != 1) return error.StoreRootEnrollmentChanged;
             try std.testing.expectEqualStrings("disk-next", input.file_key_id);
             try std.testing.expectEqualStrings("fields-next", input.field_key_id);
-            if (self.recovering) return error.TopologyChanged;
+            if (self.recovering) |err| return err;
             self.calls += 1;
             return .{ .file_id = @splat(7), .phase = if (self.calls == 1) .rotation_authorized else .rotation_selected };
         }
@@ -18829,7 +18826,7 @@ test "httpx managed replica rotation requires an admin and forwards the exact ta
     var status_source = AuthStatusSource{};
     var fake: Fake = .{};
     var api_server = ApiHttpServer.init(alloc, .{
-        .managed_rotation_admin = .{ .ptr = &fake, .begin_fn = Fake.begin, .cancel_fn = Fake.cancel },
+        .managed_rotation_admin = http_server_mod.ManagedRotationAdminSource.bind(&fake, Fake.begin, Fake.cancel),
         .admin_bearer_token = "raft-admin-secret",
     }, status_source.iface(), null, null);
     defer api_server.deinit();
@@ -18865,12 +18862,14 @@ test "httpx managed replica rotation requires an admin and forwards the exact ta
     defer accepted.deinit();
     try std.testing.expectEqual(@as(u16, 202), accepted.status.code);
     try std.testing.expect(std.mem.indexOf(u8, accepted.body.?, "rotation_authorized") != null);
-    fake.recovering = true;
-    var retryable = try requestWithRetry(&client, client_io.io(), .POST, url, body, &headers, 20);
-    defer retryable.deinit();
-    try std.testing.expectEqual(@as(u16, 503), retryable.status.code);
-    try std.testing.expectEqualStrings("TopologyChanged", retryable.body.?);
-    fake.recovering = false;
+    for ([_]anyerror{ error.TopologyChanged, error.MetadataUnavailable, error.ReadUnavailable, error.NotLeader }) |err| {
+        fake.recovering = err;
+        var retryable = try requestWithRetry(&client, client_io.io(), .POST, url, body, &headers, 20);
+        defer retryable.deinit();
+        try std.testing.expectEqual(@as(u16, 503), retryable.status.code);
+        try std.testing.expectEqualStrings(@errorName(err), retryable.body.?);
+    }
+    fake.recovering = null;
     var completed = try requestWithRetry(&client, client_io.io(), .POST, url, body, &headers, 20);
     defer completed.deinit();
     try std.testing.expectEqual(@as(u16, 200), completed.status.code);

@@ -720,6 +720,7 @@ def test_named_protected_tables_with_signed_grants(require_native, tmp_path, rel
             "file_envelope_cipher": "xchacha20-poly1305",
             "file_scope_cipher": "xchacha20-poly1305",
             "field_envelope_cipher": "xchacha20-poly1305",
+            "field_value_cipher": "xchacha20-poly1305",
         }
         with pytest.raises(af.errors.AntflyError):
             table.key_dependencies(operator_secret=secrets.token_bytes(32))
@@ -1265,6 +1266,7 @@ def test_named_protected_key_rotation_retries_from_durable_credentials(require_n
         assert before["file_envelope_cipher"] == "xchacha20-poly1305"
         assert before["file_scope_cipher"] == "xchacha20-poly1305"
         assert before["field_envelope_cipher"] == "xchacha20-poly1305"
+        assert before["field_value_cipher"] == "xchacha20-poly1305"
         expected = dict(before)
         for scope in keys:
             # The keys used for the preceding write are cached. The custody

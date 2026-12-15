@@ -2101,8 +2101,44 @@ pub const ManagedRotationAdminSource = struct {
     const wire = @import("../metadata/managed_table_file.zig");
 
     ptr: *anyopaque,
-    begin_fn: *const fn (*anyopaque, std.mem.Allocator, u64, wire.LocalRotationRequest, api_operation.RequestContext) anyerror!wire.Status,
-    cancel_fn: ?*const fn (*anyopaque, std.mem.Allocator, u64, wire.LocalRotationCancellation, api_operation.RequestContext) anyerror!wire.Status = null,
+    begin_fn: Callback(wire.LocalRotationRequest),
+    cancel_fn: ?Callback(wire.LocalRotationCancellation) = null,
+
+    // The distributed runtime and HTTP kernel are compiled separately.
+    // Zig error ordinals are local to a compilation. Resolve both the
+    // response code and the static error name in the callback's owner.
+    pub const Result = union(enum) {
+        success: wire.Status,
+        failure: struct { status: u16, name: []const u8 },
+    };
+
+    fn Callback(comptime Input: type) type {
+        return *const fn (*anyopaque, std.mem.Allocator, u64, Input, api_operation.RequestContext) Result;
+    }
+
+    fn adapt(comptime Input: type, comptime callback: anytype) Callback(Input) {
+        return struct {
+            fn invoke(ptr: *anyopaque, a: std.mem.Allocator, group: u64, input: Input, context: api_operation.RequestContext) Result {
+                const result = callback(ptr, a, group, input, context) catch |err| {
+                    const status: u16 = switch (@as(anyerror, err)) {
+                        error.StoreRootEnrollmentChanged, error.AppliedSnapshotIndexMismatch => 409,
+                        error.UnsupportedOperation, error.ReadUnavailable, error.GenerationDurabilityUncertain, error.TopologyChanged, error.MetadataUnavailable => 503,
+                        else => system_catalog.httpStatus(err),
+                    };
+                    return .{ .failure = .{ .status = status, .name = @errorName(err) } };
+                };
+                return .{ .success = result };
+            }
+        }.invoke;
+    }
+
+    pub fn bind(ptr: *anyopaque, comptime begin: anytype, comptime cancel: anytype) ManagedRotationAdminSource {
+        return .{
+            .ptr = ptr,
+            .begin_fn = adapt(wire.LocalRotationRequest, begin),
+            .cancel_fn = adapt(wire.LocalRotationCancellation, cancel),
+        };
+    }
 };
 
 pub const RaftQuarantineAdminSource = struct {

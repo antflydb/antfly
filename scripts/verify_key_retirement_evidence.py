@@ -60,6 +60,8 @@ from verify_gcs_retirement import (
 )
 from verify_retained_backup_keys import (
     MANAGED_CIPHERS,
+    MANAGED_PRIMARY_FORMAT,
+    PRIMARY_CIPHERS,
     ARCHIVE_CIPHERS,
     ARTIFACT_ROOTS,
     ROOT_EVIDENCE,
@@ -625,7 +627,13 @@ def retained_bindings(entry, report, scan):
             yield copy["expected_sha256"], (fmt, members)
             continue
         if local and (fmt in RAFT_ARTIFACT_FIELDS or fmt in RAFT_DIRECTORY_FORMATS):
-            yield copy["expected_sha256"], raft_binding(copy)
+            digest = copy["expected_sha256"]
+            yield digest, raft_binding(copy)
+            if fmt == MANAGED_PRIMARY_FORMAT:
+                for wrapper in copy["wrappers"]:
+                    for field, component in PRIMARY_CIPHERS[wrapper["role"]].items():
+                        if field in wrapper:
+                            yield (component, digest), wrapper[field]
             continue
         if fmt not in ("afe", "aflite", "managed_afe", NATIVE_PRIMARY_AFE_FORMAT):
             continue

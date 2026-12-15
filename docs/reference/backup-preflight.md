@@ -576,10 +576,11 @@ change the envelope while preserving all frames or pages. Either match
 blocks retirement. Rescan older copies if the verifier omitted either suite.
 For a `managed_afe` copy, the audit also checks each recovered table's
 pages (`file_cipher`), Lite envelope (`file_envelope_cipher`), nested
-table binding (`file_scope_cipher`) and field key record
-(`field_envelope_cipher`). These checks cover storage and key envelopes.
-They do not inventory individual encrypted field values. A missing suite
-leaves a cipher audit unverified. This option can run on its own or with
+table binding (`file_scope_cipher`), field key record
+(`field_envelope_cipher`) and required field codec (`field_value_cipher`).
+The current field format always requires XChaCha20-Poly1305. This
+dependency applies even to an empty table and survives a key rewrap.
+A missing suite leaves a cipher audit unverified. This option can run on its own or with
 `--retiring-key`. When selected, exit 1 also covers a verified copy that
 uses a listed cipher. The report includes the matching ciphers even when
 a wrapping key also matches. Older Lite inspectors and managed SDKs that
@@ -856,9 +857,14 @@ Use the returned ciphertext SHA-256 and the independently trusted
 `kind`, `primary_binding` and `file_id` for a
 `raft_managed_primary` inventory entry. Supply the same directory and
 field keyring flags or per-copy profiles as for a physical generation.
-The file entry reports the page cipher. The field entry reports the
-field-key envelope cipher. Include the ordinary Raft and apply data in
-the retirement inventory.
+The `primary_file` entry reports the page and redo cipher (`cipher`),
+Lite envelope (`envelope_cipher`) and scoped key record (`scope_cipher`).
+The `primary_field` entry reports the field-key envelope (`cipher`) and
+required field codec (`value_cipher`). A standalone primary audit with
+`--retiring-archive-cipher` checks all five. Older reports with only the
+two original ciphers can support key-only checks. Regenerate them before
+cipher retirement. Include the ordinary Raft and apply data separately in
+the retirement inventory. A standalone check cannot clear either tree.
 Audit the ordinary node's consensus WAL, apply state, and local snapshots
 under a stopped node copy.
 

@@ -36,8 +36,22 @@ from pathlib import Path
 MAX_REPOSITORY_MANIFEST_BYTES = 64 * 1024 * 1024
 ARCHIVE_CIPHERS = ("aes256-gcm", "xchacha20-poly1305")
 RETIREMENT_CIPHERS = (*ARCHIVE_CIPHERS, "chacha20-poly1305")
-MANAGED_FILE_CIPHERS = ("file_cipher", "file_envelope_cipher", "file_scope_cipher")
-MANAGED_CIPHERS = (*MANAGED_FILE_CIPHERS, "field_envelope_cipher")
+# The Raft CLI groups evidence by wrapper. SDK receipts flatten the same
+# components into a table record. Keep a single list of required layers.
+PRIMARY_CIPHERS = {
+    "primary_file": {
+        "cipher": "file_cipher",
+        "envelope_cipher": "file_envelope_cipher",
+        "scope_cipher": "file_scope_cipher",
+    },
+    "primary_field": {
+        "cipher": "field_envelope_cipher",
+        "value_cipher": "field_value_cipher",
+    },
+}
+MANAGED_CIPHERS = tuple(
+    field for fields in PRIMARY_CIPHERS.values() for field in fields.values()
+)
 RUN_CIPHERS = {
     "aes256_gcm_runs": "aes256-gcm",
     "chacha20_poly1305_runs": "chacha20-poly1305",
@@ -805,6 +819,23 @@ def local_archive_ciphers(protection, check_ciphers, *, require_payload=False):
     return suites
 
 
+def managed_suites(row, role, check_ciphers, *, flat=False):
+    suites = set()
+    for nested, field in PRIMARY_CIPHERS[role].items():
+        name = field if flat else nested
+        if not check_ciphers and name not in row:
+            continue
+        value = row.get(name)
+        # The managed field format requires this codec even when no rows
+        # remain. Changing a wrapping provider cannot change the value format.
+        if value not in ARCHIVE_CIPHERS or (
+            field == "field_value_cipher" and value != "xchacha20-poly1305"
+        ):
+            raise ValueError("invalid managed cipher evidence")
+        suites.add(value)
+    return suites
+
+
 def retained_dependencies(copy, check_ciphers):
     """Decode the authenticated components, never a reported retirement verdict."""
     fmt = copy["format"]
@@ -854,7 +885,6 @@ def retained_dependencies(copy, check_ciphers):
     if check_ciphers and fmt in (
         "directory_key",
         "raft_snapshot",
-        MANAGED_PRIMARY_FORMAT,
         *RAFT_DIRECTORY_FORMATS,
     ):
         raise ValueError("local artifact cannot establish cipher coverage")
@@ -893,9 +923,12 @@ def retained_dependencies(copy, check_ciphers):
             if len(roles) != len(wrappers) or roles != set(RAFT_WRAPPER_ROLES[fmt]):
                 raise ValueError("incomplete Raft wrapper evidence")
             for row in wrappers:
-                add(
-                    row["role"], row["wrapping_key_id"], suites=suite(row.get("cipher"))
+                suites = (
+                    managed_suites(row, row["role"], check_ciphers)
+                    if fmt == MANAGED_PRIMARY_FORMAT
+                    else suite(row.get("cipher"))
                 )
+                add(row["role"], row["wrapping_key_id"], suites=suites)
     elif fmt in BACKUP_FORMATS:
         suites = backup_suites(copy)
         add(
@@ -913,15 +946,13 @@ def retained_dependencies(copy, check_ciphers):
                     "file",
                     table["file_wrapping_key_id"],
                     table["table"],
-                    set().union(
-                        *(suite(table.get(name)) for name in MANAGED_FILE_CIPHERS)
-                    ),
+                    managed_suites(table, "primary_file", check_ciphers, flat=True),
                 )
                 add(
                     "field",
                     table["field_wrapping_key_id"],
                     table["table"],
-                    suite(table.get("field_envelope_cipher")),
+                    managed_suites(table, "primary_field", check_ciphers, flat=True),
                 )
         elif fmt == NATIVE_PRIMARY_AFE_FORMAT:
             primaries = evidence_rows(copy["native_primaries"])
@@ -1479,9 +1510,11 @@ def managed_dependencies(copy, staging_dir, source, deadline, profile, *, checks
             file_wrapping_key_id=file_key,
             field_wrapping_key_id=field_key,
         )
-        for field in MANAGED_CIPHERS:
-            if table.get(field) in ARCHIVE_CIPHERS:
-                entry[field] = table[field]
+        for role in PRIMARY_CIPHERS:
+            managed_suites(table, role, False, flat=True)
+        entry.update(
+            {field: table[field] for field in MANAGED_CIPHERS if field in table}
+        )
         results.append(entry)
     return results, observed
 
@@ -1949,7 +1982,23 @@ def verify_raft_retention_artifact(
             key, cipher = report[role]["wrapping_key_id"], report[role]["cipher"]
             if not isinstance(key, str) or not key or cipher not in ARCHIVE_CIPHERS:
                 return {"status": "unverified", "reason": "incomplete_scan"}
-            wrappers.append({"role": role, "wrapping_key_id": key, "cipher": cipher})
+            wrapper = {"role": role, "wrapping_key_id": key, "cipher": cipher}
+            if fmt == MANAGED_PRIMARY_FORMAT:
+                for field in PRIMARY_CIPHERS[role]:
+                    if field in report[role]:
+                        wrapper[field] = report[role][field]
+                try:
+                    managed_suites(
+                        wrapper,
+                        role,
+                        bool(getattr(args, "retiring_archive_ciphers", ())),
+                    )
+                except ValueError:
+                    return {
+                        "status": "unverified",
+                        "reason": "archive_cipher_unverified",
+                    }
+            wrappers.append(wrapper)
     except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
         return {"status": "unverified", "reason": "verification_failed"}
     verified_sources[copy["ref"]] = observed
@@ -2470,7 +2519,6 @@ def verify(copy, args, verified_sources, blob_reports=None):
     if wants_cipher and fmt in (
         "directory_key",
         *RAFT_DIRECTORY_FORMATS,
-        MANAGED_PRIMARY_FORMAT,
     ):
         return {"status": "unverified", "reason": "archive_cipher_unverified"}
     profile_name = copy.get("recovery_profile")

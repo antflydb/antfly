@@ -13,7 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Flag new direct file writers in SQL and lake operators during review."""
+"""Flag direct scratch writers and storage key envelope bypasses for review."""
 
 import unittest
 from collections import Counter
@@ -76,6 +76,69 @@ def operations(source, methods=WRITERS):
             i and ts[i - 1].value == "." and token.value in methods
         ):
             yield function, token.value
+
+
+def record_operations(source):
+    """Find direct module references and simple Zig aliases for the record API."""
+    if "secret_record" not in source:
+        return
+    values = [token.value for token in tokens(source)]
+    aliases = set()
+    for i, name in enumerate(values):
+        end = i + 1
+        if (
+            name == "@import"
+            and values[i + 1 : i + 2] == ["("]
+            and values[i + 2].endswith('secret_record.zig"')
+        ):
+            end = i + 4
+        elif name not in aliases and name != "common_secret_record":
+            continue
+        if values[end : end + 1] == ["."]:
+            method = values[end + 1]
+            if method in ("open", "seal", "KeyEnvelope"):
+                yield method
+        elif i >= 3 and values[i - 3] == "const" and values[i - 1] == "=":
+            aliases.add(values[i - 2])
+
+
+class StorageKeyPolicy(unittest.TestCase):
+    def test_lite_and_archive_keys_use_fixed_size_envelopes(self):
+        storage = ROOT / "antfly-embedded/src/storage"
+        paths = [storage / "encrypted_backup.zig", *(storage / "lite").rglob("*.zig")]
+        actual = Counter(
+            (path.relative_to(storage).as_posix(), method)
+            for path in paths
+            for method in record_operations(path.read_text())
+        )
+        # The secret store handles arbitrary user values. Only that path
+        # should need the variable-length record API in these modules.
+        self.assertEqual(
+            actual,
+            Counter(
+                {
+                    ("encrypted_backup.zig", "KeyEnvelope"): 1,
+                    ("lite/file_cipher.zig", "KeyEnvelope"): 1,
+                    ("lite/protected_documents.zig", "KeyEnvelope"): 1,
+                    ("lite/secret_store.zig", "open"): 1,
+                    ("lite/secret_store.zig", "seal"): 1,
+                }
+            ),
+        )
+
+    def test_direct_and_aliased_record_operations(self):
+        source = """
+        const records = @import("../common/secret_record.zig");
+        const alias = records;
+        const read = alias.@"open";
+        const write = @import("../common/secret_record.zig").seal;
+        const envelope = local.common_secret_record.KeyEnvelope;
+        // records.open
+        try db.open();
+        """
+        self.assertEqual(
+            list(record_operations(source)), ["open", "seal", "KeyEnvelope"]
+        )
 
 
 class ScratchPolicy(unittest.TestCase):

@@ -432,6 +432,7 @@ def _audit_pinned_managed_archive(monkeypatch, binary, archive, archive_key, opt
         assert table["file_envelope_cipher"] == "xchacha20-poly1305"
         assert table["file_scope_cipher"] == "xchacha20-poly1305"
         assert table["field_envelope_cipher"] == "xchacha20-poly1305"
+        assert table["field_value_cipher"] == "xchacha20-poly1305"
     assert all(table["field_wrapping_key_id"] == "retained-field" for table in tables.values())
 
     # Change only the recorded table classification, leaving the S3 object unchanged.

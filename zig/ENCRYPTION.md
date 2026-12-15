@@ -6461,6 +6461,23 @@ original managed primary and matched an independent digest of the
 original Raft log, managed apply and snapshot subtrees. The original
 consensus WAL and both apply owners still required the predecessor key.
 That fixture had no ordinary snapshots.
+
+Standalone managed primary checks use the same five cipher dependencies
+as the SDK. The verifier authenticates the scoped file key and field key
+against the operator's trusted binding, file ID and table kind. The fleet
+audit compares each component across copies with identical ciphertext
+digests. A missing component prevents cipher clearance. Complete physical
+and ordinary Raft directories still require independent coverage.
+
+On macOS, stripped Debug CLI `5c740c97ad0a` passed the six-process
+rotation drill with 4,097 additional protected documents. The drill
+checked the original primary on each stopped voter for both retirement
+suites, withdrew the old credentials, cold-restarted all data voters and
+verified the 4,097 history rows plus 64 later writes. A request sent to
+the wrong store returned HTTP 409 with `StoreRootEnrollmentChanged`.
+The distributed runtime now resolves the response code and error name
+before crossing into the separately compiled HTTP kernel. A voter still
+awaiting registration returns HTTP 503 before it can request a ticket.
 [Snapshot retirement evidence](../docs/reference/backup-preflight.md#check-a-retention-inventory-before-retiring-a-wrapping-key)
 [Packaged rotation drill](e2e/antfly/test_managed_enrollment.py)
 
@@ -6749,9 +6766,12 @@ and historical ciphertext retirement require separate work.
 
 For a retained `managed_afe` copy, the retirement audit cold-opens the
 restored child files. It checks the archive frames and envelope plus each
-child's pages, Lite envelope, scoped file key record and field key record.
-The [SDK dependency report](CAPI.md) describes the selected generation.
-It does not establish the cipher of every stored field value or predecessor.
+child's pages, Lite envelope, scoped file key record, field key record
+and field codec. The [SDK dependency report](CAPI.md) describes the
+selected generation. Both documents and relational columns require
+XChaCha20-Poly1305 for the value format, including after rewrapping
+the field key with AES. This reports a format requirement without
+scanning rows. Audit retained predecessors separately.
 An earlier macOS drill used the SDK library with
 SHA-256 prefix `9b3b513b1db4`. After deleting the source, the audit
 reported XChaCha20-Poly1305 in one historical child of an AES-256-GCM
