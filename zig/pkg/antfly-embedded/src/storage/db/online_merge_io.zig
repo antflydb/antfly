@@ -1215,6 +1215,7 @@ test "relational index system DAG authority handoff resumes on reopened LSM root
     const apply = @import("antfly_server_test_sources").local_test_sources.storage_server_db_adapter.applyOrdered;
     const authority = @import("../../graph/dag_authority.zig");
     const handoff = authority.AuthorityHandoff;
+    const transactions = @import("../transactions.zig");
     const namespaceBytes = @import("online_source_contract.zig").namespaceBytes;
     const Namespace = @import("doc_identity_namespace.zig").Namespace;
     const donor_ns: Namespace = .{ .table_id = 1, .shard_id = 2, .range_id = 3 };
@@ -1233,10 +1234,17 @@ test "relational index system DAG authority handoff resumes on reopened LSM root
         .transition = 12,
         .donor = namespaceBytes(donor_ns),
         .receiver = namespaceBytes(receiver_ns),
-        .catalog_incarnation = @splat(6),
+        .catalog_incarnation = @splat('6'),
         .owner_epoch = 3,
         .revision = 1,
     };
+    const decision_owner: transactions.ExternalDecisionOwner = .{
+        .metadata_incarnation = cut.catalog_incarnation,
+        .operation_id = @splat(9),
+        .admission_digest = @splat(10),
+        .expires_at_unix_ns = 100,
+    };
+    const foreign_archive_key = authority.TransactionParticipant.accepted_prefix.* ++ attempt.transaction ++ @as(authority.Digest, @splat(0x01));
     const Clock = struct {
         fn now(_: *anyopaque) u64 {
             return 0;
@@ -1298,6 +1306,14 @@ test "relational index system DAG authority handoff resumes on reopened LSM root
     {
         var donor = try DB.open(a, source_path, .{ .identity_namespace = donor_ns, .start_index_workers = false, .start_optional_runtimes = false });
         defer donor.close();
+        var manager = try transactions.TxnManager.init(a, donor.core.store);
+        defer manager.deinit();
+        const extra: transactions.MutationExtraBatch = .{ .external_decision_owner = decision_owner };
+        try manager.initTransactionWithParticipantsCreatedAtRoleAndRetentionExtraBatch(attempt.transaction, 10, 1, &.{"self"}, true, true, extra);
+        try manager.writeIntentsExtraBatch(attempt.transaction, &.{}, &.{}, extra);
+        try manager.activateExternalDecision(attempt.transaction, decision_owner, extra);
+        _ = try manager.resolveIntentsWithExtraBatch(attempt.transaction, .committed, 20, .{ .external_decision_owner = decision_owner });
+        try manager.markParticipantsResolvedExtraBatch(attempt.transaction, &.{"self"}, extra);
         var write = try donor.core.store.beginWriteTxn();
         errdefer write.abort();
         try authority.Storage.create(&write, id, cut.owner_epoch);
@@ -1307,20 +1323,44 @@ test "relational index system DAG authority handoff resumes on reopened LSM root
         var witness: authority.validation_kernel.Witness = .{};
         try authority.TransactionParticipant.prepare(a, &write, token, versions, replacements, &budget, &witness);
         _ = try authority.TransactionParticipant.resolveRetainingVote(a, &write, id, cut.owner_epoch, attempt, .accepted);
+        try write.put(&foreign_archive_key, "other domain");
         try handoff.seal(&write, cut);
         try write.commit();
     }
 
     var donor = try DB.open(a, source_path, .{ .identity_namespace = donor_ns, .start_index_workers = false, .start_optional_runtimes = false });
     defer donor.close();
+    var before_cleanup = blk: {
+        var scan = try donor.core.store.beginReadTxn();
+        defer scan.abort();
+        const page = try handoff.readPage(a, &scan, cut, null, .{ .scanned = 1, .bytes = 4096 });
+        break :blk page;
+    };
+    defer before_cleanup.deinit();
+    try std.testing.expectEqual(@as(usize, 0), before_cleanup.rows.len);
+    try std.testing.expectEqualSlices(u8, &foreign_archive_key, before_cleanup.next.?.after);
+    {
+        var manager = try transactions.TxnManager.init(a, donor.core.store);
+        defer manager.deinit();
+        try std.testing.expect(try manager.cleanupTransactionMetadataIfEligible(attempt.transaction, 101, 101));
+    }
     var read = try donor.core.store.beginReadTxn();
     defer read.abort();
+    try std.testing.expectError(error.NotFound, read.get(&foreign_archive_key));
+    var vote_scratch = std.heap.ArenaAllocator.init(a);
+    defer vote_scratch.deinit();
+    try std.testing.expect((try authority.TransactionParticipant.readAcceptedVote(vote_scratch.allocator(), &read, attempt.transaction, id)) != null);
     const donor_receipt = try authority.Storage.requireAccepted(&read, id, 0, attempt);
     var complete = try handoff.readPage(a, &read, cut, null, .{ .scanned = 16, .bytes = 4096 });
     defer complete.deinit();
     try std.testing.expect(complete.next == null);
     try std.testing.expectEqual(5, complete.rows.len);
+    var resumed = try handoff.readPage(a, &read, cut, before_cleanup.next.?, .{ .scanned = 16, .bytes = 4096 });
+    defer resumed.deinit();
+    try std.testing.expect(resumed.next == null);
     const initial = try handoff.Progress.start(cut, complete.activation_certificate);
+    const resumed_progress = try (try initial.advance(before_cleanup.rows)).advance(resumed.rows);
+    try std.testing.expectEqualDeep(try initial.advance(complete.rows), resumed_progress);
     const manifest: handoff.Manifest = .{
         .cut = cut,
         .activation_certificate = complete.activation_certificate,

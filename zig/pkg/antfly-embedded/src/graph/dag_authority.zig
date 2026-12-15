@@ -1152,6 +1152,22 @@ pub const AuthorityHandoff = struct {
         try txn.put(&key, &encoded);
     }
 
+    /// Transaction cleanup consults the donor seal inside the same writer
+    /// that would delete a vote. Retain sealed donor rows until the donor
+    /// root is retired and hold staged receiver rows through activation.
+    pub fn retainsArchive(txn: anytype, key: []const u8) !bool {
+        const archive_prefix = TransactionParticipant.accepted_prefix;
+        if (!std.mem.startsWith(u8, key, archive_prefix)) return false;
+        const domain_id = try archivedDomain(key);
+        const raw = txn.get(&(prefix.* ++ domain_id)) catch |err| if (err == error.NotFound) return Receiver.isInstalling(txn, domain_id) else return err;
+        if (raw.len != Cut.encoded_size or !std.mem.eql(u8, raw[0..4], "DAH1") or
+            !std.mem.eql(u8, raw[4..36], &domain_id)) return error.InvalidDagAuthority;
+        var digest: Digest = undefined;
+        Hash.hash(raw[0..Cut.payload_size], &digest, .{});
+        if (!std.mem.eql(u8, raw[Cut.payload_size..], &digest)) return error.InvalidDagAuthority;
+        return true;
+    }
+
     fn requireSealed(txn: anytype, cut: Cut) ![33]u8 {
         const encoded = try cut.encode();
         const saved = txn.get(&cut.key()) catch |err| if (err == error.NotFound) return error.GraphConstraintNotReady else return err;
@@ -1163,8 +1179,16 @@ pub const AuthorityHandoff = struct {
     }
 
     pub const Cursor = struct {
-        cut_digest: Digest,
+        digest: Digest,
         after: []const u8,
+
+        fn checksum(cut_digest: Digest, after: []const u8) Digest {
+            var hash = Hash.init(.{});
+            hash.update("antfly/dag-checkpoint-cursor/v1");
+            hash.update(&cut_digest);
+            hash.update(after);
+            return hash.finalResult();
+        }
     };
 
     pub const Page = struct {
@@ -1205,8 +1229,8 @@ pub const AuthorityHandoff = struct {
         const encoded = try cut.encode();
         const cut_digest = encoded[Cut.payload_size..].*;
         if (after) |position| {
-            if (!std.mem.eql(u8, &position.cut_digest, &cut_digest) or position.after.len == 0 or
-                position.after.len > TransactionParticipant.max_accepted_bytes)
+            if (position.after.len == 0 or position.after.len > TransactionParticipant.max_accepted_bytes or
+                !std.meta.eql(position.digest, Cursor.checksum(cut_digest, position.after)))
                 return error.GraphConstraintAttemptConflict;
         }
 
@@ -1243,9 +1267,14 @@ pub const AuthorityHandoff = struct {
                 if (pending == null) {
                     var item = try cursor.seekAtOrAfter(resume_at orelse &scoped);
                     if (resume_at) |previous| {
-                        if (item == null or !std.mem.eql(u8, item.?.key, previous))
-                            return error.GraphConstraintAttemptConflict;
-                        item = try cursor.next();
+                        if (item != null and std.mem.eql(u8, item.?.key, previous)) {
+                            item = try cursor.next();
+                        } else {
+                            // The transaction-first scan can stop on an
+                            // unrelated vote that cleanup later removes.
+                            if (index != 0 or std.meta.eql(try archivedDomain(previous), cut.domain))
+                                return error.GraphConstraintAttemptConflict;
+                        }
                     }
                     while (item) |entry| : (item = try cursor.next()) {
                         if (!std.mem.startsWith(u8, entry.key, &scoped)) break;
@@ -1253,7 +1282,7 @@ pub const AuthorityHandoff = struct {
                             more = true;
                             break;
                         }
-                        const include = if (index == 0) try archiveBelongsTo(entry.key, cut.domain) else true;
+                        const include = if (index == 0) std.meta.eql(try archivedDomain(entry.key), cut.domain) else true;
                         if (include) {
                             const size = entry.key.len +| entry.value.len;
                             if (size > limits.bytes - bytes) {
@@ -1272,7 +1301,7 @@ pub const AuthorityHandoff = struct {
             }
         }
         if (pending != null) return error.GraphConstraintAttemptConflict;
-        const next: ?Cursor = if (more) .{ .cut_digest = cut_digest, .after = try scratch.dupe(u8, last.items) } else null;
+        const next: ?Cursor = if (more) .{ .digest = Cursor.checksum(cut_digest, last.items), .after = try scratch.dupe(u8, last.items) } else null;
         return .{ .arena = arena, .activation_certificate = certificate, .rows = rows.items, .next = next };
     }
 
@@ -1385,14 +1414,19 @@ pub const AuthorityHandoff = struct {
             return progress_prefix.* ++ manifest.cut.domain;
         }
 
-        fn decode(raw: []const u8, tag: Digest) !Record {
+        fn isInstalling(txn: anytype, domain_id: Digest) !bool {
+            const raw = txn.get(&(progress_prefix.* ++ domain_id)) catch |err| if (err == error.NotFound) return false else return err;
+            return !(try decode(raw, null)).activated;
+        }
+
+        fn decode(raw: []const u8, tag: ?Digest) !Record {
             if (raw.len < header_size + @sizeOf(Digest) or !std.mem.eql(u8, raw[0..4], "DAI1") or raw[76] > 1)
                 return error.InvalidDagAuthority;
             const end = raw.len - @sizeOf(Digest);
             var checksum: Digest = undefined;
             Hash.hash(raw[0..end], &checksum, .{});
             if (!std.mem.eql(u8, &checksum, raw[end..])) return error.InvalidDagAuthority;
-            if (!std.mem.eql(u8, &tag, raw[4..36])) return error.GraphConstraintAttemptConflict;
+            if (tag) |expected| if (!std.mem.eql(u8, &expected, raw[4..36])) return error.GraphConstraintAttemptConflict;
             return .{
                 .progress = .{
                     .rows = std.mem.readInt(u64, raw[36..44], .little),
@@ -1499,7 +1533,7 @@ pub const AuthorityHandoff = struct {
         fn ownsLedgerKey(domain_id: Digest, raw: []const u8) !bool {
             inline for (families, 0..) |family, index| {
                 if (std.mem.startsWith(u8, raw, family)) {
-                    if (index == 0) return archiveBelongsTo(raw, domain_id);
+                    if (index == 0) return std.meta.eql(try archivedDomain(raw), domain_id);
                     if (index == families.len - 1) {
                         const receipt_prefix = family.* ++ std.fmt.bytesToHex(domain_id, .lower);
                         return raw.len == receipt_prefix.len + 64 and std.mem.startsWith(u8, raw, &receipt_prefix);
@@ -1512,10 +1546,10 @@ pub const AuthorityHandoff = struct {
         }
     };
 
-    fn archiveBelongsTo(key: []const u8, domain_id: Digest) !bool {
+    fn archivedDomain(key: []const u8) !Digest {
         const offset = TransactionParticipant.accepted_prefix.len + @sizeOf(TransactionId);
         if (key.len != offset + @sizeOf(Digest)) return error.InvalidDagAuthority;
-        return std.mem.eql(u8, key[offset..], &domain_id);
+        return key[offset..][0..@sizeOf(Digest)].*;
     }
 };
 
@@ -3028,8 +3062,15 @@ test "DAG authority handoff seals a quiescent ledger and pages its exact outcome
     defer page.deinit();
     try std.testing.expectEqual(@as(usize, 0), page.rows.len);
     var invalid_cursor = page.next.?;
-    invalid_cursor.cut_digest[0] ^= 1;
+    invalid_cursor.digest[0] ^= 1;
     try std.testing.expectError(error.GraphConstraintAttemptConflict, AuthorityHandoff.readPage(alloc, &donor, cut, invalid_cursor, limit));
+    const own_archive = TransactionParticipant.acceptedKey(accepted.transaction, id);
+    invalid_cursor = page.next.?;
+    invalid_cursor.after = &own_archive;
+    try std.testing.expectError(error.GraphConstraintAttemptConflict, AuthorityHandoff.readPage(alloc, &donor, cut, invalid_cursor, limit));
+    try std.testing.expect(try AuthorityHandoff.retainsArchive(&donor, &own_archive));
+    try std.testing.expect(!try AuthorityHandoff.retainsArchive(&donor, &foreign_archive));
+    try donor.delete(&foreign_archive);
     const certificate = page.activation_certificate;
     const start = try AuthorityHandoff.Progress.start(cut, certificate);
     var final = start;
@@ -3076,7 +3117,8 @@ test "DAG authority handoff seals a quiescent ledger and pages its exact outcome
     const first = try AuthorityHandoff.readPage(alloc, &donor, cut, null, limit);
     page.deinit();
     page = first;
-    var received = start;
+    var received = try Receiver.stage(alloc, &restored, manifest, start, page.rows);
+    try std.testing.expect(try AuthorityHandoff.retainsArchive(&restored, &own_archive));
     while (page.next) |cursor| {
         const next = try AuthorityHandoff.readPage(alloc, &donor, cut, cursor, limit);
         page.deinit();
@@ -3097,6 +3139,7 @@ test "DAG authority handoff seals a quiescent ledger and pages its exact outcome
     try std.testing.expectError(error.GraphConstraintNotReady, Storage.requireAccepted(&restored, id, 0, accepted));
     try std.testing.expectError(error.GraphConstraintNotReady, Storage.begin(&restored, id, new_epoch, cut.revision, accepted));
     try Receiver.activate(alloc, &restored, manifest);
+    try std.testing.expect(!try AuthorityHandoff.retainsArchive(&restored, &own_archive));
     try std.testing.expectError(error.GraphConstraintOwnerChanged, Storage.begin(&restored, id, epoch, cut.revision, accepted));
     try std.testing.expectEqualDeep(original, (try Storage.begin(&restored, id, new_epoch, cut.revision, accepted)).terminal);
     try std.testing.expectError(error.GraphCycle, Storage.requireAccepted(&restored, id, cut.revision, rejected));

@@ -5703,6 +5703,7 @@ pub const TxnManager = struct {
             }
         }
         for (deletes) |key| {
+            if (try dag.AuthorityHandoff.retainsArchive(batch, key)) continue;
             batch.delete(key) catch |err| switch (err) {
                 error.NotFound => {},
                 else => return err,
