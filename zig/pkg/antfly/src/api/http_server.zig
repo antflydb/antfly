@@ -20004,6 +20004,7 @@ pub const ApiHttpServer = struct {
         const table = (try self.queryTableDefinition(a, resolver, table_name, request)) orelse return;
         const selected = try scope.selectAlloc(a, table.indexes_json, query.*);
         if (selected.roots.len == 0 and !selected.all_artifacts) return;
+        try distributed_graph.requireArtifactGraphFilters(a, query.*);
         if (selected.index_fences.len != 0) {
             // Reuse the owner-side incarnation check for direct index names
             // as well as aliases. A replacement needs a new audience check.

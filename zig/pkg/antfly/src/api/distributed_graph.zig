@@ -2035,6 +2035,7 @@ pub fn requireArtifactTraversal(alloc: std.mem.Allocator, req: db_mod.types.Sear
         const query = named.query;
         if (query.metrics.len != 0 or graphMetricPostProcessingNeedsFullCandidateSet(query))
             return error.UnsupportedQueryRequest;
+        try requireStoredNodeFilter(alloc, query.params.node_filter);
         // Canonical MATCH enumerates snapshot-pinned source identities.
         // Its parser-generated placeholder never reads the public hit list.
         if (query.match_pattern == null) try requireArtifactSelector(req, query.start_nodes, ranked) else if (query.query_type != .pattern) return error.UnsupportedQueryRequest;
@@ -2073,18 +2074,36 @@ pub fn requireArtifactTraversal(alloc: std.mem.Allocator, req: db_mod.types.Sear
     }
 }
 
+// Single-shard retrieval can execute without a distributed coordinator.
+// Check the bound query at HTTP admission too, before any list is read.
+pub fn requireArtifactGraphFilters(alloc: std.mem.Allocator, req: db_mod.types.SearchRequest) !void {
+    if (req.query == .graph) try requireStoredNodeFilter(alloc, req.query.graph.params.node_filter);
+    for (req.graph_queries) |entry| try requireStoredNodeFilter(alloc, entry.query.params.node_filter);
+    for (req.graph_retrievers) |entry| try requireStoredNodeFilter(alloc, entry.query.params.node_filter);
+}
+
+fn requireStoredNodeFilter(alloc: std.mem.Allocator, node_filter: graph_pattern_mod.NodeFilter) !void {
+    const json = node_filter.filter_query_json orelse return;
+    var filter = graph_exec.PreparedPatternFilter.init(alloc, json) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => return error.UnsupportedQueryRequest,
+    };
+    defer filter.deinit();
+    try requireStoredNodePredicate(filter.compiled);
+}
+
 // Use the storage compiler's decoded paths, including JSON pointer escapes.
 // A source grant on an edge cannot authorize a different generated field
 // queried through the membership of the result set.
-fn requireStoredMatchPredicate(filter: graph_exec.CompiledPatternFilter) error{UnsupportedQueryRequest}!void {
+fn requireStoredNodePredicate(filter: graph_exec.CompiledPatternFilter) error{UnsupportedQueryRequest}!void {
     switch (filter) {
         .match_all, .match_none, .doc_id => {},
         .logical_value => return error.UnsupportedQueryRequest,
-        .conjuncts, .disjuncts => |children| for (children) |child| try requireStoredMatchPredicate(child),
+        .conjuncts, .disjuncts => |children| for (children) |child| try requireStoredNodePredicate(child),
         .bool_query => |query| {
-            for (query.must) |child| try requireStoredMatchPredicate(child);
-            for (query.should) |child| try requireStoredMatchPredicate(child);
-            for (query.must_not) |child| try requireStoredMatchPredicate(child);
+            for (query.must) |child| try requireStoredNodePredicate(child);
+            for (query.should) |child| try requireStoredNodePredicate(child);
+            for (query.must_not) |child| try requireStoredNodePredicate(child);
         },
         .field_matcher => |matcher| {
             const root = switch (matcher.path) {
@@ -2105,17 +2124,7 @@ fn requireArtifactPatternNodes(
     later: []const graph_pattern_mod.OptionalPattern,
 ) !void {
     for (group.nodes) |node| {
-        if (node.filter.filter_query_json) |json| {
-            // MATCH enumerates the authorized source snapshot and hydrates
-            // candidates through the target table's own admission context.
-            // Only stored document predicates have that authorization path.
-            var filter = graph_exec.PreparedPatternFilter.init(alloc, json) catch |err| switch (err) {
-                error.OutOfMemory => return err,
-                else => return error.UnsupportedQueryRequest,
-            };
-            defer filter.deinit();
-            try requireStoredMatchPredicate(filter.compiled);
-        }
+        try requireStoredNodeFilter(alloc, node.filter);
         if (node.table == null) continue;
         const anchor = anchor_alias orelse return error.UnsupportedQueryRequest;
         if (std.mem.eql(u8, node.alias, anchor)) return error.UnsupportedQueryRequest;
@@ -6250,8 +6259,16 @@ const DistributedPatternFilterEvaluator = struct {
     fn contextFor(self: *@This(), filter: graph_pattern_mod.NodeFilter) !*GraphNodeAdmissionContext {
         const encoded = filter.filter_query_json orelse return error.InvalidArgument;
         if (self.contexts.getPtr(encoded)) |context| return context;
-        var request = db_mod.types.SearchRequest{};
-        request.graph_table_read_authorizer = self.admission.table_authorizer;
+        // MATCH already narrowed the parent to its authorization predicate.
+        // Apply it again during predicate hydration under the same index fence.
+        const request = db_mod.types.SearchRequest{
+            .index_alias_fences = self.admission.source_index_alias_fences,
+            .filter_query_json = self.admission.source_filter_query_json,
+            .exclusion_query_json = self.admission.source_exclusion_query_json,
+            .resolved_doc_filter = self.admission.source_resolved_doc_filter,
+            .resolved_doc_filter_wire_context = self.admission.source_resolved_doc_filter_wire_context,
+            .graph_table_read_authorizer = self.admission.table_authorizer,
+        };
         var scoped = GraphNodeAdmissionContext.init(
             self.admission.alloc,
             self.admission.catalog,
@@ -15131,6 +15148,38 @@ test "artifact graph expansion scopes every named traversal before fanout" {
     try std.testing.expectError(error.UnsupportedQueryRequest, executeCrossRange(alloc, H.FakeCatalog.iface(), worker, "docs", request, base, .read_index));
     try std.testing.expect(!probe.seen[0] and !probe.seen[1]);
     queries[1].query.index_name = "canonical";
+    const stored_filter =
+        \\{"term":{"path":"/status","term":"open"}}
+    ;
+    queries[1].query.params.node_filter.filter_query_json =
+        \\{"bool":{"must_not":[{"term":{"path":"/\u005fartifacts/brief/value","term":"x"}}]}}
+    ;
+    try std.testing.expectError(error.UnsupportedQueryRequest, executeCrossRange(alloc, H.FakeCatalog.iface(), worker, "docs", request, base, .read_index));
+    try std.testing.expect(!probe.seen[0] and !probe.seen[1]);
+    queries[1].query.params.node_filter.filter_query_json = stored_filter;
+    try requireArtifactTraversal(alloc, request);
+    queries[1].query.params.node_filter = .{};
+
+    {
+        var authorized = request;
+        authorized.filter_query_json =
+            \\{"doc_id":["a"]}
+        ;
+        var parent = GraphNodeAdmissionContext.init(alloc, H.FakeCatalog.iface(), worker, "docs", "canonical", 1, authorized, null, &.{}, .{}, .read_index);
+        defer parent.deinit();
+        var evaluator = DistributedPatternFilterEvaluator{ .admission = &parent };
+        defer evaluator.deinit();
+        const child = try evaluator.contextFor(.{ .filter_query_json = stored_filter });
+        const state = try child.ensureTable("docs");
+        try std.testing.expectEqualStrings(
+            \\{"conjuncts":[{"doc_id":["a"]},{"term":{"path":"/status","term":"open"}}]}
+        , state.filter_query_json);
+        try std.testing.expectEqual(@as(?u64, 9), state.identity_read_generation);
+        parent.source_index_alias_fences = &.{.{ .name = "canonical", .incarnation = 48 }};
+        const stale = try evaluator.contextFor(.{ .filter_query_json = authorized.filter_query_json });
+        try std.testing.expectError(error.CatalogGenerationChanged, stale.ensureTable("docs"));
+    }
+
     // Even when both indexes have valid grants, a dependency cycle or
     // a binding on a non-MATCH producer must fail before opening an edge.
     queries[0].query.start_nodes = .{ .result_ref = .{ .ref = "$graph_results.second" } };
@@ -15164,6 +15213,12 @@ test "artifact graph expansion scopes every named traversal before fanout" {
     var fused = ranked;
     fused.graph_queries = &.{};
     const retriever = queries[0].query;
+    var filtered_retriever = retriever;
+    filtered_retriever.params.node_filter.filter_query_json =
+        \\{"term":{"path":"/_embeddings/dense","term":"x"}}
+    ;
+    try std.testing.expectError(error.UnsupportedQueryRequest, executeCrossRangeGraphRetriever(alloc, H.FakeCatalog.iface(), worker, "docs", fused, base, filtered_retriever, "near", "", &ranked_hits, .read_index));
+    try std.testing.expect(!probe.seen[0] and !probe.seen[1]);
     var reached = try executeCrossRangeGraphRetriever(alloc, H.FakeCatalog.iface(), worker, "docs", fused, base, retriever, "near", "", &ranked_hits, .read_index);
     defer reached.deinit(alloc);
     try std.testing.expect(probe.seen[0] and !probe.seen[1]);

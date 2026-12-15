@@ -24,6 +24,7 @@ lineage, so they honor the caller's table permissions and row policies.
 from __future__ import annotations
 
 import base64
+import copy
 import json
 import os
 from pathlib import Path
@@ -2419,6 +2420,18 @@ def test_generated_graph_and_ranked_index_recheck_source_grants(
         "limit": 10,
     }
 
+    def with_node_filter(query, path, prefix):
+        filtered = copy.deepcopy(query)
+        if "retrievers" in filtered:
+            traversal = filtered["retrievers"]["near"]["traverse"]
+        else:
+            traversal = filtered["graph_queries"]["walk"]["traverse"]
+        traversal["filter"] = {"path": path, "prefix": prefix}
+        return filtered
+
+    # The traversal checks its starting node and destination.
+    stored_walk = with_node_filter(graph, "/body", "public")
+
     def edge_published():
         response = api.request_raw("POST", query_path, json=reachable)
         if response.status_code == 503:
@@ -2434,6 +2447,13 @@ def test_generated_graph_and_ranked_index_recheck_source_grants(
         assert hits and {hit["_id"] for hit in hits} == {"fact"}, hits
         walk = api.post(query_path, graph)["responses"][0]["graph_results"]["walk"]
         assert {node["key"] for node in walk["nodes"]} == {"fact"}, walk
+        filtered = api.post(query_path, stored_walk)["responses"][0]["graph_results"]
+        assert [node["key"] for node in filtered["walk"]["nodes"]] == ["fact"]
+        for query in (graph, fused):
+            reserved = with_node_filter(query, "/_artifacts/brief/value", "public")
+            rejected = api.request_raw("POST", query_path, json=reserved)
+            assert rejected.status_code == 422, rejected.text
+            assert '"fact"' not in rejected.text
         for projection in (manual_public, manual_generated, manual_all):
             manual = api.post(query_path, projection)["responses"][0]["graph_results"][
                 "walk"
@@ -2515,6 +2535,7 @@ def test_generated_graph_and_ranked_index_recheck_source_grants(
             manual_generated,
             manual_all,
             graph,
+            stored_walk,
             *chains,
             reverse,
             paths,
