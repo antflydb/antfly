@@ -17274,7 +17274,13 @@ pub const ApiHttpServer = struct {
         };
         errdefer self.source.freeAdminSnapshot(&snapshot);
         var coordinated = integrity.metadataRequiresCoordination(alloc, snapshot.tables, tables) catch |err| blk: {
-            if (err != error.PreparedGenerationChanged) return err;
+            switch (err) {
+                // A newly published table can already have passed the
+                // authoritative write-validation read while the cached
+                // administrative snapshot still omits its definition.
+                error.PreparedGenerationChanged, error.TableNotFound => {},
+                else => return err,
+            }
             const authoritative = try self.authoritativeIntegritySnapshot(request);
             self.source.freeAdminSnapshot(&snapshot);
             snapshot = authoritative;

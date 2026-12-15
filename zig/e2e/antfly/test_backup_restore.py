@@ -573,7 +573,7 @@ def _create_cluster_table_when_admitted(
         cluster.assert_processes_alive()
         return last_observation
 
-    def await_observed_create(*, verify_definition):
+    def await_observed_create(*, verify_definition, expected_table_id=None):
         while True:
             try:
                 observed = observe_table()
@@ -587,6 +587,10 @@ def _create_cluster_table_when_admitted(
                     assert table.get("name") == table_name, (
                         "observed table name mismatch"
                     )
+                    if expected_table_id is not None:
+                        assert int(table["table_id"]) == expected_table_id, (
+                            "observed table does not match the reserved publication"
+                        )
                     return remember_table(table)
                 if observed.status_code not in (404, 503):
                     _check_response(observed)
@@ -631,6 +635,14 @@ def _create_cluster_table_when_admitted(
                 return await_observed_create(verify_definition=True)
             if last_response.status_code == 202:
                 result = _check_response(last_response)
+                if (
+                    result.get("code") == "fk_initial_create_publication"
+                    and result.get("state") == "pending"
+                ):
+                    return await_observed_create(
+                        verify_definition=False,
+                        expected_table_id=int(result["table_id"]),
+                    )
                 if result.get("status") in (
                     "committed_visibility_pending",
                     "committed_repair_required",
