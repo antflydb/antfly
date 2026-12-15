@@ -15,9 +15,11 @@
 
 from __future__ import annotations
 
+import base64
 import errno
 import hashlib
 import json
+import multiprocessing
 import os
 import shutil
 import subprocess
@@ -61,7 +63,8 @@ def assert_protected(path):
     assert files
     for file in files:
         data = file.read_bytes()
-        assert not any(marker in data for marker in MARKERS + POST_CUTOVER_MARKERS), file
+        for marker in MARKERS + POST_CUTOVER_MARKERS:
+            assert marker not in data and base64.b64encode(marker) not in data, file
 
 
 @pytest.fixture
@@ -363,6 +366,46 @@ def test_released_revisions_survive_current_backup_roundtrip(require_native, tmp
         assert_rows(db)
 
 
+def _write_after_cutover(writer):
+    # First writes after cutover must advance the released records, including
+    # the unique index. Reuse its former value on a different row.
+    writer.batch_json({"inserts": {"root": {"note": "currentrootindigo"}}})
+    with writer.open_table("notes") as notes:
+        notes.batch_json({"inserts": {"entry": {"note": "currentdocumentcerise"}}})
+    writer.sql("UPDATE entries SET code='currentcodeochre' WHERE _id='first'")
+    writer.sql(
+        "INSERT INTO entries (_id,id,code,summary) VALUES ('second',2,'legacycodevermilion','currentsummaryjade')"
+    )
+
+
+def _exit_during_rotation(destination, ring):
+    with af.open(
+        destination, storage=af.Storage.DIRECTORY, directory_owner="cutover", directory_keyring=ring
+    ) as writer:
+        _write_after_cutover(writer)
+        session = writer.sql_session()
+        session.execute("BEGIN")
+        assert session.execute("SELECT summary FROM entries WHERE code='legacycodevermilion'")["rows"] == [
+            ["currentsummaryjade"]
+        ]
+        session.execute("DELETE FROM entries WHERE _id='second'")
+        assert session.execute("SELECT summary FROM entries WHERE code='legacycodevermilion'")["rows"] == []
+        # Leave the delete uncommitted and skip SDK, SQL session and native
+        # handle cleanup. An ordinary process exit would drain the indexer.
+        os._exit(42)
+
+
+def _assert_updated_rows(db):
+    assert db.lookup("root") == {"note": "currentrootindigo"}
+    with db.open_table("notes") as notes:
+        assert notes.lookup("entry") == {"note": "currentdocumentcerise"}
+    assert db.sql("SELECT summary FROM entries WHERE code='currentcodeochre'")["rows"] == [["legacysummaryultramarine"]]
+    assert db.sql("SELECT summary FROM entries WHERE code='legacycodevermilion'")["rows"] == [["currentsummaryjade"]]
+
+    assert_code_hit(db, "currentcodeochre", "first")
+    assert_code_hit(db, "legacycodevermilion", "second")
+
+
 @pytest.mark.parametrize("source", ["directory", "source.afb"], ids=["directory", "lite-v7-export"])
 def test_released_cli_cutover_and_interrupted_rewrap(require_native, tmp_path, upgrade_cli, source):
     cli = upgrade_cli
@@ -470,32 +513,10 @@ def test_released_cli_cutover_and_interrupted_rewrap(require_native, tmp_path, u
     cold_read(replacement)
     assert_protected(destination)
 
-    # First writes after cutover must advance the released records, including
-    # the unique index. Reuse its former value on a different row.
     with af.open(
         destination, storage=af.Storage.DIRECTORY, directory_owner=owner, directory_keyring=replacement
     ) as writer:
-        writer.batch_json({"inserts": {"root": {"note": "currentrootindigo"}}})
-        with writer.open_table("notes") as notes:
-            notes.batch_json({"inserts": {"entry": {"note": "currentdocumentcerise"}}})
-        writer.sql("UPDATE entries SET code='currentcodeochre' WHERE _id='first'")
-        writer.sql(
-            "INSERT INTO entries (_id,id,code,summary) VALUES ('second',2,'legacycodevermilion','currentsummaryjade')"
-        )
-
-    def assert_updated_rows(db):
-        assert db.lookup("root") == {"note": "currentrootindigo"}
-        with db.open_table("notes") as notes:
-            assert notes.lookup("entry") == {"note": "currentdocumentcerise"}
-        assert db.sql("SELECT summary FROM entries WHERE code='currentcodeochre'")["rows"] == [
-            ["legacysummaryultramarine"]
-        ]
-        assert db.sql("SELECT summary FROM entries WHERE code='legacycodevermilion'")["rows"] == [
-            ["currentsummaryjade"]
-        ]
-
-        assert_code_hit(db, "currentcodeochre", "first")
-        assert_code_hit(db, "legacycodevermilion", "second")
+        _write_after_cutover(writer)
 
     # Verify the first post-cutover backup without access to any original
     # store or wrapping key. Use a new recovery key for the Lite destination.
@@ -508,7 +529,7 @@ def test_released_cli_cutover_and_interrupted_rewrap(require_native, tmp_path, u
         directory_owner=owner,
         directory_keyring=replacement,
     ) as reader:
-        assert_updated_rows(reader)
+        _assert_updated_rows(reader)
         reader.backup_to_file(backup, keyring=backup_ring)
     assert_protected(destination)
     assert_protected(backup)
@@ -521,7 +542,7 @@ def test_released_cli_cutover_and_interrupted_rewrap(require_native, tmp_path, u
     backup.unlink()
     backup_ring.unlink()
     with af.open(recovered, mode=af.OpenMode.READONLY, file_keyring=recovery) as reader:
-        assert_updated_rows(reader)
+        _assert_updated_rows(reader)
         assert reader.check()["valid"]
     assert_protected(recovered)
 
@@ -595,10 +616,22 @@ def test_released_directory_restart_during_staging(require_native, tmp_path, mon
 
 
 @pytest.mark.parametrize("source", ["directory", "source.afb"], ids=["directory", "lite-v7-export"])
-@pytest.mark.parametrize("retention", ["original", "rewrap", "rekey"])
-def test_released_cli_backup_during_partial_rotation(tmp_path, upgrade_cli, source, retention):
+@pytest.mark.parametrize(
+    ("retention", "abrupt"),
+    [
+        pytest.param("original", False, id="original"),
+        pytest.param("rewrap", False, id="rewrap"),
+        pytest.param("rekey", False, id="rekey"),
+        pytest.param("rewrap", True, id="rewrap-after-writer-exit"),
+        pytest.param("rekey", True, id="rekey-after-writer-exit"),
+    ],
+)
+def test_released_cli_backup_during_partial_rotation(request, tmp_path, upgrade_cli, source, retention, abrupt):
     """Recover a released store from the first backup made between table rewraps."""
     cli = upgrade_cli
+
+    if abrupt:
+        request.getfixturevalue("require_native")
 
     def primaries(root, owner, root_ring, relational_ring):
         identities = set()
@@ -638,6 +671,19 @@ def test_released_cli_backup_during_partial_rotation(tmp_path, upgrade_cli, sour
     cli("storage", "rewrap-directory-primary", live, "cutover", old, new)
     cli("storage", "rewrap-directory-primary", live / "embedded/tables/2", "cutover", old, new, "--table-id", "2")
     before = primaries(live, "cutover", new, old)
+    if abrupt:
+        child = multiprocessing.get_context("spawn").Process(target=_exit_during_rotation, args=(live, both))
+        child.start()
+        try:
+            child.join(timeout=60)
+            assert child.exitcode == 42
+        finally:
+            if child.is_alive():
+                child.kill()
+                child.join(timeout=10)
+        assert_protected(live)
+        # The first export must read the interrupted directory without a
+        # clean writable reopen repairing it on behalf of the backup tool.
     backup = tmp_path / "mid-rotation.afe"
     archive_ring = write_ring(tmp_path / "archive.json")
     export = ["storage", "export-encrypted-directory", live, backup, archive_ring, "--source-keyring", "cutover"]
@@ -692,16 +738,16 @@ def test_released_cli_backup_during_partial_rotation(tmp_path, upgrade_cli, sour
         assert rotated["payload_bytes"] == original["payload_bytes"]
         assert verify_retained(backup, archive_ring) == original
         assert_protected(retained)
-        cli(
-            "storage",
-            "restore-encrypted-directory",
-            retained,
-            restored,
-            archive_ring,
-            "recovery",
-            recovery,
-            failure=b"error.Unavailable",
-        )
+        # First try an absent recipient, then the old secret mounted
+        # under the correct ID. Neither may publish even a staging tree.
+        restore = ["storage", "restore-encrypted-directory", retained, restored, archive_ring, "recovery", recovery]
+        cli(*restore, failure=b"error.Unavailable")
+        assert not restored.exists()
+        assert not list(tmp_path.glob("restored.restore-stage-*"))
+        stale = json.loads(archive_ring.read_text())
+        stale["active"] = stale["keys"][0]["id"] = "retained"
+        archive_ring.write_text(json.dumps(stale))
+        cli(*restore, failure=b"error.CorruptInput")
         assert not restored.exists()
         assert not list(tmp_path.glob("restored.restore-stage-*"))
         backup.unlink()
@@ -728,5 +774,20 @@ def test_released_cli_backup_during_partial_rotation(tmp_path, upgrade_cli, sour
         directory_owner="recovery",
         directory_keyring=recovery,
     ) as reader:
-        assert_rows(reader)
-        assert_code_hit(reader)
+        if abrupt:
+            _assert_updated_rows(reader)
+        else:
+            assert_rows(reader)
+            assert_code_hit(reader)
+    if abrupt:
+        with af.open(
+            restored,
+            storage=af.Storage.DIRECTORY,
+            directory_owner="recovery",
+            directory_keyring=recovery,
+        ) as writer:
+            with pytest.raises(SQLStateError) as duplicate:
+                writer.sql("INSERT INTO entries (_id,id,code,summary) VALUES ('third',3,'legacycodevermilion','other')")
+            assert duplicate.value.sqlstate == "23505"
+            _assert_updated_rows(writer)
+        assert_protected(restored)

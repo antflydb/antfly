@@ -7409,6 +7409,13 @@ the original key and recovered with only the replacement key. Verification
 covered cold document and SQL reads, unique constraint enforcement and
 full-text search before and after a new insert.
 
+A subsequent run with stripped Debug CLI `75c9944c34b5` and SDK
+`df157cd7811b` passed 28 offline cases on encrypted APFS. Four additional
+cases interrupt a writer during directory key rotation after importing
+a released directory or Lite export. Recovery preserved committed writes
+and unique index changes, discarded an uncommitted delete and rejected
+stale or incorrect keys. These tests cover offline cutover only.
+
 [Released writer and recovery cases](../py/packages/embedded/tests/test_released_plaintext_upgrade.py)
 
 Keyring mounts for embedded databases and managed QuePaxa table directories require
