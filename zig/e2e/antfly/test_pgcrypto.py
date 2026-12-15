@@ -209,6 +209,35 @@ def assert_envelope_interoperability(antfly, reference, psycopg, text, password)
                 prepare=True,
             ).fetchone() == (b"test message",)
 
+    # PostgreSQL also accepts short partial lengths in session and
+    # protected-data packets. Keep the packet contents and MDC intact.
+    for suffix, value in (("", text), ("_bytea", bytes(range(64)))):
+        remaining = reference.execute(
+            f"SELECT pgp_sym_encrypt{suffix}(%s, %s, %s)",
+            (value, password, "s2k-count=1024,sess-key=1,cipher-algo=aes256"),
+            prepare=True,
+        ).fetchone()[0]
+        fragmented = bytearray()
+        for tag in (0xC3, 0xD2):
+            assert remaining[0] == tag and remaining[1] < 192
+            end = 2 + remaining[1]
+            fragmented.append(tag)
+            for byte in remaining[2:end]:
+                fragmented.extend((224, byte))
+            fragmented.append(0)
+            remaining = remaining[end:]
+        assert not remaining
+        statement = f"SELECT pgp_sym_decrypt{suffix}(%s, %s)"
+        for db in (reference, antfly):
+            assert db.execute(
+                statement, (bytes(fragmented), password), prepare=True
+            ).fetchone() == (value,)
+        fragmented[-2] ^= 1
+        for db in (reference, antfly):
+            with pytest.raises(psycopg.Error) as failure:
+                db.execute(statement, (bytes(fragmented), password), prepare=True)
+            assert failure.value.sqlstate == "39000"
+
     marker = b"\xca\x03PGP"
     for producer in (reference, antfly):
         for suffix, value in (("", text), ("_bytea", b"\x00\xff" * 4096)):

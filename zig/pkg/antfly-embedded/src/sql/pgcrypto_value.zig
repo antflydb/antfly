@@ -244,7 +244,7 @@ const Packet = struct {
     /// Definite-length packets borrow their input. PostgreSQL emits partial
     /// bodies for larger values. Bound the assembled body to the caller's
     /// value limit and reject a partial sequence without a final length.
-    fn read(alloc: Allocator, input: *[]const u8, tag: u6, max_bytes: usize) !Packet {
+    fn read(alloc: Allocator, input: *[]const u8, tag: u6, max_bytes: usize, work: *Context) !Packet {
         const header = (try consume(input, 1))[0];
         if (packetTag(header) != tag) return error.InvalidPgpMessage;
         // Old-format indeterminate lengths are meaningful only inside
@@ -256,25 +256,40 @@ const Packet = struct {
             try packetLength(input, header);
         if (len.n > max_bytes) return error.PgpValueTooLarge;
         if (!len.partial) return .{ .bytes = try consume(input, len.n) };
-        if (len.n < 512) return error.InvalidPgpMessage;
+        // PostgreSQL accepts short initial fragments even for session
+        // packets. Charge each length octet sequence before allocating,
+        // including runs of one-byte fragments.
         // Size in a first pass so realloc never leaves copies of plaintext
         // literal fragments in allocator-owned memory.
         const first = len;
         var scan = input.*;
         var total = len.n;
         while (len.partial) {
+            try work.charge(1 + len.n / 64);
             _ = try consume(&scan, len.n);
             len = try Length.read(&scan);
             if (len.n > max_bytes - total) return error.PgpValueTooLarge;
             total += len.n;
         }
         _ = try consume(&scan, len.n);
+        try work.charge(1 + len.n / 64);
         const bytes = try alloc.alloc(u8, total);
+        errdefer {
+            std.crypto.secureZero(u8, bytes);
+            alloc.free(bytes);
+        }
         len = first;
         var dst: usize = 0;
         var fragment = input.*;
         while (true) {
-            @memcpy(bytes[dst..][0..len.n], (consume(&fragment, len.n) catch unreachable));
+            const part = consume(&fragment, len.n) catch unreachable;
+            var offset: usize = 0;
+            while (offset < part.len) {
+                const n = @min(4096, part.len - offset);
+                try work.pollCheckpoint(n);
+                @memcpy(bytes[dst + offset ..][0..n], part[offset..][0..n]);
+                offset += n;
+            }
             dst += len.n;
             if (!len.partial) break;
             len = Length.read(&fragment) catch unreachable;
@@ -1025,7 +1040,7 @@ pub fn decryptWithOptions(alloc: Allocator, decode_options: Options, requested: 
     if (ciphertext.len > max_bytes or password.len > max_bytes) return error.PgpValueTooLarge;
     var input = ciphertext;
     try skipMarkers(&input, work);
-    const session = try Packet.read(alloc, &input, 3, s2k_packet_len + 33);
+    const session = try Packet.read(alloc, &input, 3, s2k_packet_len + 33, work);
     defer session.deinit(alloc);
     if (session.bytes.len < 4 or session.bytes[0] != 4) return error.UnsupportedPgpProfile;
     const descriptor_len: usize = switch (session.bytes[2]) {
@@ -1042,7 +1057,7 @@ pub fn decryptWithOptions(alloc: Allocator, decode_options: Options, requested: 
         .s2k_hash = std.enums.fromInt(S2kHash, session.bytes[3]) orelse return error.UnsupportedPgpProfile,
     };
     try skipMarkers(&input, work);
-    const packet = try Packet.read(alloc, &input, 18, max_bytes);
+    const packet = try Packet.read(alloc, &input, 18, max_bytes, work);
     defer packet.deinit(alloc);
     try skipMarkers(&input, work);
     if (input.len != 0 or packet.bytes.len < 1 + 18 + 22 or packet.bytes[0] != 1) return error.InvalidPgpMessage;
@@ -1083,7 +1098,7 @@ pub fn decryptWithOptions(alloc: Allocator, decode_options: Options, requested: 
     var container: Packet = .{ .bytes = &.{} };
     defer container.deinit(alloc);
     if (input.len != 0 and packetTag(input[0]) == 8) {
-        container = try Packet.read(alloc, &input, 8, max_bytes);
+        container = try Packet.read(alloc, &input, 8, max_bytes, work);
         if (input.len != 0 or container.bytes.len < 2) return error.InvalidPgpMessage;
         if (container.bytes[0] == @backingInt(Compression.none)) {
             input = container.bytes[1..];
@@ -1092,7 +1107,7 @@ pub fn decryptWithOptions(alloc: Allocator, decode_options: Options, requested: 
             input = inflated.writer.buffered();
         }
     }
-    const literal = try Packet.read(alloc, &input, 11, literal_body_limit);
+    const literal = try Packet.read(alloc, &input, 11, literal_body_limit, work);
     defer literal.deinit(alloc);
     if (input.len != 0 or literal.bytes.len < 6) return error.InvalidPgpMessage;
     const literal_kind = literal.bytes[0];
@@ -1398,9 +1413,9 @@ test "pgcrypto borrows a literal from an authenticated fragmented algorithm-zero
     const message = try encrypt(a, options, .text, &source ++ "xxxx", "fixture", &entropy, 1024, &work);
     defer a.free(message);
     var input: []const u8 = message;
-    const session = try Packet.read(a, &input, 3, s2k_packet_len);
+    const session = try Packet.read(a, &input, 3, s2k_packet_len, &work);
     defer session.deinit(a);
-    const encrypted = try Packet.read(a, &input, 18, 1024);
+    const encrypted = try Packet.read(a, &input, 18, 1024, &work);
     defer encrypted.deinit(a);
     const body = message[message.len - encrypted.bytes.len + 1 ..];
     var writer: std.Io.Writer = .fixed(body);
@@ -1461,6 +1476,38 @@ test "pgcrypto packet length boundaries round trip" {
     }
 }
 
+test "pgcrypto reads short PostgreSQL session and encrypted fragments with bounded work" {
+    const a = std.testing.allocator;
+    var work: Context = .{ .alloc = a };
+    const entropy: [entropy_size]u8 = @splat(9);
+    const opts = try parseOptions("s2k-count=1024,sess-key=1,cipher-algo=aes256");
+    const message = try encrypt(a, opts, .text, "original", "secret", &entropy, 1024, &work);
+    defer a.free(message);
+    var framed: std.Io.Writer.Allocating = .init(a);
+    defer framed.deinit();
+    var rest: []const u8 = message;
+    for ([_]u8{ 0xc3, 0xd2 }) |tag| {
+        try std.testing.expectEqual(tag, rest[0]);
+        const n = rest[1];
+        try std.testing.expect(n < 192);
+        try framed.writer.writeByte(tag);
+        for (rest[2..][0..n]) |byte| try framed.writer.writeAll(&.{ 224, byte });
+        try framed.writer.writeByte(0);
+        rest = rest[2 + n ..];
+    }
+    const clear = try decrypt(a, .text, framed.written(), "secret", 1024, &work);
+    defer a.free(clear);
+    try std.testing.expectEqualStrings("original", clear);
+    const bytes = framed.written();
+    try std.testing.expectError(error.InvalidPgpMessage, decrypt(a, .text, bytes[0 .. bytes.len - 1], "secret", 1024, &work));
+    bytes[bytes.len - 2] ^= 1;
+    try std.testing.expectError(error.InvalidPgpMessage, decrypt(a, .text, bytes, "secret", 1024, &work));
+    var limited: Context = .{ .alloc = std.testing.failing_allocator, .remaining = 4 };
+    try std.testing.expectError(error.SqlProgramLimitExceeded, decrypt(limited.alloc, .text, bytes, "secret", 1024, &limited));
+    var input: []const u8 = bytes;
+    try std.testing.expectError(error.PgpValueTooLarge, Packet.read(std.testing.failing_allocator, &input, 3, 12, &work));
+}
+
 test "pgcrypto accepts partial packet lengths and requires a terminal fragment" {
     var work: Context = .{ .alloc = std.testing.allocator };
     const alloc = std.testing.allocator;
@@ -1470,10 +1517,10 @@ test "pgcrypto accepts partial packet lengths and requires a terminal fragment" 
     const message = try encrypt(alloc, .{}, .binary, &source, "partial", &random, 1500, &work);
     defer alloc.free(message);
     var input: []const u8 = message;
-    const session = try Packet.read(alloc, &input, 3, 13);
+    const session = try Packet.read(alloc, &input, 3, 13, &work);
     defer session.deinit(alloc);
     const session_len = message.len - input.len;
-    const data = try Packet.read(alloc, &input, 18, 1500);
+    const data = try Packet.read(alloc, &input, 18, 1500, &work);
     defer data.deinit(alloc);
     var partial: std.Io.Writer.Allocating = .init(alloc);
     defer partial.deinit();
@@ -1488,6 +1535,16 @@ test "pgcrypto accepts partial packet lengths and requires a terminal fragment" 
     const encoded_len = 192 + ((last.len - 192) >> 8);
     try partial.writer.writeAll(&.{ @intCast(encoded_len), @truncate(last.len - 192) });
     try partial.writer.writeAll(last);
+    // The size pass costs fewer than 256 units. Cancellation here occurs
+    // after allocation, as the first 512-byte fragment is copied.
+    const Cancel = struct {
+        fn check(_: ?*anyopaque) !void {
+            return error.Canceled;
+        }
+    };
+    var canceled: Context = .{ .alloc = alloc, .since_poll = 0, .checkpoint = Cancel.check };
+    var packet: []const u8 = partial.written()[session_len..];
+    try std.testing.expectError(error.Canceled, Packet.read(alloc, &packet, 18, 1500, &canceled));
     // One contiguous authenticated packet and the result fit at once.
     var scratch: [2 * source.len + 128]u8 = undefined;
     var bounded = std.heap.FixedBufferAllocator.init(&scratch);
@@ -1543,14 +1600,14 @@ test "pgcrypto Unicode mode sets the literal type only for text" {
         const message = try encrypt(alloc, options, case.kind, "résumé", "pass", &entropy, 1024, &work);
         defer alloc.free(message);
         var input: []const u8 = message;
-        _ = try Packet.read(alloc, &input, 3, 13);
-        const encrypted = try Packet.read(alloc, &input, 18, 1024);
+        _ = try Packet.read(alloc, &input, 3, 13, &work);
+        const encrypted = try Packet.read(alloc, &input, 18, 1024, &work);
         defer encrypted.deinit(alloc);
         const payload = try alloc.dupe(u8, encrypted.bytes[1..]);
         defer alloc.free(payload);
         try crypt(true, options, payload, "pass", entropy[16..24], 0, &work);
         input = payload[18..];
-        const literal = try Packet.read(alloc, &input, 11, 1024);
+        const literal = try Packet.read(alloc, &input, 11, 1024, &work);
         defer literal.deinit(alloc);
         try std.testing.expectEqual(case.literal_type, literal.bytes[0]);
     }
