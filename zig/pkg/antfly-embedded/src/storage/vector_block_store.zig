@@ -2260,6 +2260,52 @@ pub const LocatedValue = union(enum) {
     }
 };
 
+/// One operation owns this buffer. Views expire on the next read or when
+/// the leased generation closes. Contiguous readers borrow their payload.
+pub const ExactReadBuffer = struct {
+    data: std.ArrayList(u8) = .empty,
+
+    fn clear(self: *ExactReadBuffer) void {
+        // Reset first because ArrayList marks the old items undefined.
+        self.data.clearRetainingCapacity();
+        std.crypto.secureZero(u8, self.data.allocatedSlice());
+    }
+
+    pub fn deinit(self: *ExactReadBuffer, alloc: Allocator) void {
+        self.clear();
+        self.data.deinit(alloc);
+    }
+
+    pub fn getDigest(self: *ExactReadBuffer, opened: *const Opened, alloc: Allocator, digest: *const [32]u8) !vector_block.Lookup {
+        return self.get(opened, alloc, digest, vector_block.keyHash(digest), std.math.maxInt(u64), 1);
+    }
+
+    pub fn get(self: *ExactReadBuffer, opened: *const Opened, alloc: Allocator, key: []const u8, hash: u64, sequence: u64, expected_revision: ?u64) !vector_block.Lookup {
+        // A reference map and its payload store can have different owners.
+        // Resolve through both generations before choosing how to read.
+        const found = try opened.locateHashed(key, hash, sequence, expected_revision);
+        return switch (found) {
+            .missing => .missing,
+            .tombstone => |value| .{ .tombstone = value },
+            .vector => |located| .{ .vector = try self.view(opened, alloc, located) },
+        };
+    }
+
+    pub fn view(self: *ExactReadBuffer, opened: *const Opened, alloc: Allocator, located: LocatedValue) !vector_block.Value {
+        return opened.viewExact(located) catch |err| switch (err) {
+            error.VectorPayloadRequiresScratch => blk: {
+                const needed = try located.exactScratchBytes();
+                if (needed > self.data.capacity) self.clear();
+                try self.data.resize(alloc, needed);
+                // An earlier page may already have decrypted successfully.
+                errdefer self.clear();
+                break :blk try opened.readExactInto(located, self.data.items);
+            },
+            else => return err,
+        };
+    }
+};
+
 /// Temporary locator plane for the read-only frozen DB benchmark.
 pub const FrozenPayloadAliases = struct {
     const planes = @import("benchmark_payload_aliases.zig");
@@ -3767,33 +3813,6 @@ pub const Opened = struct {
         };
     }
 
-    /// Grow one caller-owned buffer to the largest exact candidate seen by this
-    /// operation. Existing contiguous generations preserve their borrowed view.
-    pub fn getWithReadBuffer(self: *const Opened, key: []const u8, hash: u64, sequence: u64, expected_revision: ?u64, buffer: *std.ArrayList(u8), alloc: Allocator) !vector_block.Lookup {
-        if (self.store.blockOwner() == null and !self.store.storage.vtable.authenticated_immutable_ranges)
-            return self.getHashed(key, hash, sequence, expected_revision);
-        const found = try self.locateHashed(key, hash, sequence, expected_revision);
-        return switch (found) {
-            .missing => .missing,
-            .tombstone => |value| .{ .tombstone = value },
-            .vector => |located| .{ .vector = try self.viewExactWithReadBuffer(located, buffer, alloc) },
-        };
-    }
-
-    /// Resolves an already located value, borrowing resident bytes or reusing
-    /// caller-owned scratch when the backing requires an authenticated range read.
-    pub fn viewExactWithReadBuffer(self: *const Opened, located: LocatedValue, buffer: *std.ArrayList(u8), alloc: Allocator) !vector_block.Value {
-        return self.viewExact(located) catch |err| switch (err) {
-            error.VectorPayloadRequiresScratch => blk: {
-                const needed = try located.exactScratchBytes();
-                if (needed > buffer.capacity) std.crypto.secureZero(u8, buffer.allocatedSlice());
-                try buffer.resize(alloc, needed);
-                break :blk try self.readExactInto(located, buffer.items);
-            },
-            else => return err,
-        };
-    }
-
     /// Resolves a key once without touching either immutable payload plane.
     /// The returned location is valid only while this Opened generation is
     /// retained; read methods reject accidental use with a different reader.
@@ -3873,11 +3892,8 @@ pub const Opened = struct {
         if (digest) |out| {
             if (target.vector == .block) {
                 const loc = target.vector.block.location;
-                // The next authenticated read can overwrite or resize the
-                // caller's buffer. Only lend generation-owned payloads.
-                const store = &(target.vector.block.owner orelse source).store;
-                if (store.blockOwner() == null and !store.storage.vtable.authenticated_immutable_ranges and
-                    loc.encoding == .float32 and loc.scale == 1 and loc.dims == ref.dims)
+                if (loc.encoding == .float32 and loc.scale == 1 and loc.dims == ref.dims and
+                    source.canBorrowBlock(target.vector))
                     out.* = ref.bytes[0..32].*;
             }
         }
@@ -4463,11 +4479,19 @@ pub const Opened = struct {
         };
     }
 
+    // Mapped dispatch and split hints must agree about the physical
+    // owner. Neither may retain bytes from a reusable range buffer.
+    fn canBorrowBlock(self: *const Opened, located: LocatedValue) bool {
+        const block = located.block;
+        const owner = block.owner orelse self;
+        if (owner.store.blockOwner() != null or owner.store.storage.vtable.authenticated_immutable_ranges) return false;
+        const reader = owner.readerForLocated(block.reader_index, block.reader_generation, block.reader_shard_id) catch return false;
+        return !reader.range_backed;
+    }
+
     fn exactMappedEnabled(self: *const Opened, located: LocatedValue) bool {
         const manager = self.resource_manager orelse return false;
-        if (!manager.dense_exact_mapped or located != .block or located.block.location.encoding != .float32) return false;
-        const store = &(located.block.owner orelse self).store;
-        return store.blockOwner() == null and !store.storage.vtable.authenticated_immutable_ranges;
+        return manager.dense_exact_mapped and located == .block and located.block.location.encoding == .float32 and self.canBorrowBlock(located);
     }
 
     // Mapped float32 batches can range from already resident to one fault per
@@ -9618,6 +9642,74 @@ test "enrolled vector WAL protects sealed and active vectors and restores an exa
     try std.testing.expectError(error.AuthenticationFailed, Store.openReaders(a, storage, root, &parent, true, null));
 }
 
+test "enrolled vector block reads inherit the resolved payload owner across mixed reference maps" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var native = try lsm_backend.NativeStorage.init(a, .threaded);
+    defer native.deinit();
+    var protection = lsm_backend.WalProtection.initForDirectory(io, &@splat(42), @splat(17));
+    defer protection.deinit();
+    protection.index_format = .vector_blocks;
+    const key = "mixed-reference";
+    const vector = try a.alloc(f32, 65536);
+    defer a.free(vector);
+    for (vector, 0..) |*v, i| v.* = @floatFromInt(i);
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(std.mem.sliceAsBytes(vector), &digest, .{});
+    var manager = resource_manager_mod.ResourceManager.init(.{});
+    defer manager.deinit(a);
+    manager.dense_exact_mapped = true;
+    for ([_]bool{ true, false }) |protected_source| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+        defer a.free(root);
+        const map_path = try std.fs.path.join(a, &.{ root, "refs" });
+        defer a.free(map_path);
+        const source_path = try std.fs.path.join(a, &.{ root, "payloads" });
+        defer a.free(source_path);
+        const source_owner = if (protected_source) &protection else null;
+        const map_owner = if (protected_source) null else &protection;
+        for ([_]bool{ false, true }) |refs| {
+            var store = try Store.openWriter(a, native.storage(), if (refs) map_path else source_path, if (refs) map_owner else source_owner);
+            defer store.deinit();
+            var writer = try vector_block.Writer.initWithEncoding(a, 1, 0, 1, 1, if (refs) .artifact_reference else .float32);
+            defer writer.deinit();
+            if (refs) {
+                try writer.appendEncodedVector(key, 1, 7, @intCast(vector.len), &digest, 1);
+            } else {
+                try writer.appendVector(&digest, 1, 1, vector);
+            }
+            const bytes = try writer.build();
+            defer a.free(bytes);
+            store.covered_source_sequence = 1;
+            try store.publishGeneration(1, 1, &.{.{ .shard_id = 0, .bytes = bytes }}, true);
+        }
+        var source = try Store.openReaders(a, native.storage(), source_path, source_owner, true, null);
+        defer source.deinit();
+        var map = try Store.openReaders(a, native.storage(), map_path, map_owner, true, null);
+        defer map.deinit();
+        map.external_payloads = &source;
+        map.resource_manager = &manager;
+        var buffer: ExactReadBuffer = .{};
+        defer buffer.deinit(a);
+        const hash = vector_block.keyHash(key);
+        const found = (try buffer.get(&map, a, key, hash, 1, 7)).vector;
+        try std.testing.expectEqual(7, found.revision);
+        try std.testing.expectEqualSlices(f32, vector, found.vectorView().?);
+        try std.testing.expectEqual(protected_source, buffer.data.capacity != 0);
+        const capacity = buffer.data.capacity;
+        var no_heap = std.heap.FixedBufferAllocator.init(&.{});
+        const repeat = try buffer.get(&map, no_heap.allocator(), key, hash, 1, 7);
+        try std.testing.expectEqualSlices(f32, vector, repeat.vector.vectorView().?);
+        try std.testing.expectEqual(capacity, buffer.data.capacity);
+        var hint: ?[32]u8 = null;
+        const located = (try map.locateMatrixWithDigest(key, hash, null, &hint)).vector;
+        try std.testing.expectEqual(!protected_source, hint != null);
+        try std.testing.expectEqual(!protected_source, map.exactMappedEnabled(located));
+    }
+}
+
 test "enrolled immutable vector blocks authenticate compact metadata and decode only selected payload pages" {
     const a = std.testing.allocator;
     const io = std.testing.io;
@@ -9661,9 +9753,9 @@ test "enrolled immutable vector blocks authenticate compact metadata and decode 
         try std.testing.expect(block.directory.bytes.len < 1024);
         try std.testing.expectEqual(@as(usize, 0), block.tiny.len);
         try std.testing.expectEqualStrings(marker, valid.readers[0].sourceIdentityAt(0).key);
-        var buffer: std.ArrayList(u8) = .empty;
+        var buffer: ExactReadBuffer = .{};
         defer buffer.deinit(a);
-        const found = (try valid.getWithReadBuffer(marker, vector_block.keyHash(marker), 0, 1, &buffer, a)).vector;
+        const found = (try buffer.get(&valid, a, marker, vector_block.keyHash(marker), 0, 1)).vector;
         try std.testing.expectEqualSlices(f32, vector, found.vectorView().?);
         break :blk block.pages.length;
     };
@@ -9678,9 +9770,12 @@ test "enrolled immutable vector blocks authenticate compact metadata and decode 
     }
     var damaged = try Store.openReaders(a, storage, root, &owner, true, null);
     defer damaged.deinit();
-    var buffer: std.ArrayList(u8) = .empty;
+    var buffer: ExactReadBuffer = .{};
     defer buffer.deinit(a);
-    try std.testing.expectError(error.AuthenticationFailed, damaged.getWithReadBuffer(marker, vector_block.keyHash(marker), 0, 1, &buffer, a));
+    try std.testing.expectError(error.AuthenticationFailed, buffer.get(&damaged, a, marker, vector_block.keyHash(marker), 0, 1));
+    try std.testing.expect(buffer.data.capacity >= std.mem.sliceAsBytes(vector).len);
+    try std.testing.expectEqual(0, buffer.data.items.len);
+    try std.testing.expect(std.mem.allEqual(u8, buffer.data.allocatedSlice(), 0));
 }
 
 test "enrolled vector block tiered checkpoint seals both shards before publication" {
@@ -9719,11 +9814,8 @@ test "enrolled vector block tiered checkpoint seals both shards before publicati
     defer reopened.deinit();
     const manifest = reopened.store.manifest.?;
     try std.testing.expectEqual(@as(u64, 2), manifest.latest_generation);
-    var buffer: std.ArrayList(u8) = .empty;
-    defer {
-        std.crypto.secureZero(u8, buffer.allocatedSlice());
-        buffer.deinit(a);
-    }
+    var buffer: ExactReadBuffer = .{};
+    defer buffer.deinit(a);
     for ([_][]const u8{ first, second }, [_][]const f32{ &.{ 3, 5 }, &.{ 7, 11 } }) |key, expected| {
         const hash = vector_block.keyHash(key);
         const shard: u32 = @intCast(hash & 1);
@@ -9732,7 +9824,7 @@ test "enrolled vector block tiered checkpoint seals both shards before publicati
         const wire = try storage.readFileAlloc(a, path, 1024 * 1024);
         defer a.free(wire);
         try std.testing.expect(std.mem.indexOf(u8, wire, key) == null);
-        const lookup = try reopened.getWithReadBuffer(key, hash, 1, 1, &buffer, a);
+        const lookup = try buffer.get(&reopened, a, key, hash, 1, 1);
         try std.testing.expectEqualSlices(f32, expected, lookup.vector.vectorView().?);
     }
 }

@@ -774,7 +774,7 @@ pub const Store = struct {
         output: ?native.Store.StreamingBlock = null,
         sealed: ?native.SealedBlock = null,
         scratch: std.ArrayListUnmanaged(f32) = .empty,
-        read_buffer: ReadBuffer = .{},
+        read_buffer: native.ExactReadBuffer = .{},
         pos: usize = 0,
         shard: u32 = 0,
         bytes_read: u64 = 0,
@@ -2297,19 +2297,6 @@ pub const Store = struct {
         return result;
     }
 
-    const ReadBuffer = struct {
-        data: std.ArrayList(u8) = .empty,
-
-        fn get(self: *ReadBuffer, opened: *const native.Opened, a: Allocator, digest: *const payload.Digest) !vector_block.Lookup {
-            return opened.getWithReadBuffer(digest, vector_block.keyHash(digest), std.math.maxInt(u64), 1, &self.data, a);
-        }
-
-        fn deinit(self: *ReadBuffer, a: Allocator) void {
-            std.crypto.secureZero(u8, self.data.allocatedSlice());
-            self.data.deinit(a);
-        }
-    };
-
     fn resolveDenseBatch(ptr: *anyopaque, reads: []const payload.DenseRead, dims: usize, vectors: []f32, io: ?std.Io) !payload.DenseReadStats {
         if (dims == 0 or vectors.len != try std.math.mul(usize, reads.len, dims)) return error.InvalidVectorDimensions;
         const self = cast(ptr);
@@ -2323,11 +2310,11 @@ pub const Store = struct {
         const locked = time.monotonicNs();
         defer self.mutex.unlock();
         if (self.poisoned) return error.VectorPayloadStorePoisoned;
-        var buffer: ReadBuffer = .{};
+        var buffer: native.ExactReadBuffer = .{};
         defer buffer.deinit(self.alloc);
         for (reads, 0..) |read, i| {
             if (read.reference.dims != dims) return error.InvalidVectorDimensions;
-            const found = try buffer.get(&self.opened, self.alloc, &read.reference.digest);
+            const found = try buffer.getDigest(&self.opened, self.alloc, &read.reference.digest);
             if (found != .vector) return error.MissingCommittedVectorPayload;
             if (found.vector.dims != dims) return error.VectorReferenceIdentityMismatch;
             const destination = vectors[i * dims ..][0..dims];
@@ -2357,11 +2344,11 @@ pub const Store = struct {
         defer view.release();
         const lease = &view.opened;
         if (!self.positional_batch_reads or lease.payloadEncoding() != .float32) {
-            var buffer: ReadBuffer = .{};
+            var buffer: native.ExactReadBuffer = .{};
             defer buffer.deinit(self.alloc);
             for (reads, 0..) |read, i| {
                 if (read.reference.dims != dims) return error.InvalidVectorDimensions;
-                const found = try buffer.get(lease, self.alloc, &read.reference.digest);
+                const found = try buffer.getDigest(lease, self.alloc, &read.reference.digest);
                 if (found != .vector) return error.MissingCommittedVectorPayload;
                 if (found.vector.dims != dims) return error.VectorReferenceIdentityMismatch;
                 const destination = vectors[i * dims ..][0..dims];
@@ -2407,9 +2394,9 @@ pub const Store = struct {
     }
 
     fn resolveFrom(opened: *const native.Opened, alloc: Allocator, key: []const u8, reference: payload.Reference) ![]u8 {
-        var buffer: ReadBuffer = .{};
+        var buffer: native.ExactReadBuffer = .{};
         defer buffer.deinit(alloc);
-        const found = try buffer.get(opened, alloc, &reference.digest);
+        const found = try buffer.getDigest(opened, alloc, &reference.digest);
         if (found != .vector) return error.MissingCommittedVectorPayload;
         const value = found.vector;
         if (value.dims != reference.dims) return error.VectorReferenceIdentityMismatch;
@@ -3553,7 +3540,7 @@ pub const Store = struct {
             const output = &collection.output.?;
             while (collection.pos < collection.items.len and collection.items[collection.pos].shard == collection.shard) {
                 const item = collection.items[collection.pos];
-                const found = try collection.read_buffer.get(&collection.input, self.alloc, &item.digest);
+                const found = try collection.read_buffer.getDigest(&collection.input, self.alloc, &item.digest);
                 if (found != .vector or found.vector.dims != item.dims) return error.MissingCommittedVectorPayload;
                 try collection.scratch.resize(self.alloc, item.dims);
                 const exact = try found.vector.decodeExactInto(collection.scratch.items);

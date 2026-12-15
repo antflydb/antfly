@@ -8303,6 +8303,16 @@ sealed WALs and charge active ciphertext bytes to the copy budget. The
 portable backup reader resolves payload references against the pinned source
 store.
 
+[Exact vector reads](pkg/antfly-embedded/src/storage/vector_block_store.zig)
+resolve the reference map and source generation before selecting a read
+path. A plaintext map can point to encrypted source blocks. A protected
+map can also point to a resident source that supports borrowing. Point
+lookups, source collection and split processing share a buffer that grows
+to the largest range read. It wipes its allocation before growth, on
+failed payload reads and at release. A mixed-storage test reads 65,536
+float32 coordinates in both configurations and repeats the lookup with
+no allocation budget.
+
 During HBC leaf splits, duplicate detection can retain a borrowed vector
 only while its bytes remain stable under the generation lease. Authenticated
 range reads reuse a buffer that the next read can overwrite. The loader

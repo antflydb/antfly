@@ -335,6 +335,32 @@ class ScratchPolicy(unittest.TestCase):
             ],
         )
 
+    def test_exact_vector_readers_follow_the_resolved_storage_owner(self):
+        storage = ROOT / "antfly-embedded/src/storage"
+        blocks = (storage / "vector_block_store.zig").read_text()
+        # Borrowed payloads can outlive a point read in both of these paths.
+        self.assertCountEqual(
+            operations(blocks, {"canBorrowBlock"}),
+            [
+                ("locatePayload", "canBorrowBlock"),
+                ("exactMappedEnabled", "canBorrowBlock"),
+            ],
+        )
+        # Query and collection code must use the owner-aware buffer or
+        # bounded positional reads. Only these fixtures inspect raw views.
+        raw = {"getRawHashed", "getHashed", "viewExact", "resolveReference"}
+        for name in ("db/catalog/index_manager.zig", "vector_payload_store.zig"):
+            with self.subTest(path=name):
+                calls = operations((storage / name).read_text(), raw)
+                self.assertEqual(
+                    [
+                        (fn, method)
+                        for fn, method in calls
+                        if fn not in {"testAnnReferenceLeases", "measureLiveSharing"}
+                    ],
+                    [],
+                )
+
     def test_vector_spools_use_authenticated_io(self):
         vector = ROOT.parent / "lib/vectorindex/src"
         methods = WRITERS | {"openFile", "openFileAbsolute", "readFileAlloc"}
