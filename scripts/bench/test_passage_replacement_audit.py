@@ -1,0 +1,72 @@
+# Copyright 2026 Antfly, Inc.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+import unittest
+from passage_replacement_audit import audit
+
+
+def trial():
+    summary = "1 passed; 0 skipped; 0 failed; 0 leaked."
+    return f"""passage_replacement_quantization role=active bits=4
+passage_replacement_quantization role=replacement bits=4
+passage_replacement_schedule maintenance=true batch_size=128 batches=128
+split_reuse members=10 decoded=8 exact_suffix=2
+split_matching members=10 guarded=true groups=4 prefix=8 requested=3
+split_diagnostic matching_rows
+PASSAGE_REPLACEMENT batches=128 rows=16384 dims=768 frozen_shard=true accumulated=true applied_at_ack=20 writes_ns=1000 overlapping_reads=3 target=22 targeted_ns=108 catch_up_ns=110 broad_rank_one_ns=113
+passage_write_acks batch_ns=[{",".join(["1"] * 128)}] p95_ns=1 p99_ns=1 max_ns=1
+passage_replay_progress initial=20 last=22 target=22 advances=1 observed_ns=110 active_reads_to_last_advance=4
+passage_freshness_probe kind=targeted_read attempts=2 first_match_ns=108
+passage_freshness_probe kind=applied_sequence attempts=3 first_match_ns=110
+passage_freshness_probe kind=broad_read attempts=2 first_match_ns=113
+passage_active_reader successes=5 error=none
+passage_replacement_verified projected_hits=100
+passage_replay_io reads=123 bytes=503808
+passage_process_close evicted_pages=10
+passage_process_reopen open_ns=15 document_ns=10 applied=22 ordered_hbc_hits=100 default_hits=100
+{summary}
+{summary}
+"""
+
+
+class AuditTest(unittest.TestCase):
+    def test_diagnostic_is_never_default(self):
+        rows = trial()
+        self.assertEqual(audit(rows, "matching_rows")["budget"]["requested"], 3)
+        with self.assertRaises(ValueError):
+            audit(rows, "default")
+        default = rows.replace(
+            "split_matching members=10 guarded=true groups=4 prefix=8 requested=3",
+            "split_exact_routing members=10",
+        ).replace("split_diagnostic matching_rows", "")
+        self.assertEqual(audit(default, "default")["budget"]["requested"], 8)
+
+    def test_fail_closed(self):
+        for before, after in [
+            ("last=22", "last=21"),
+            ("applied=22", "applied=20"),
+            ("overlapping_reads=3", "overlapping_reads=0"),
+            ("active_reads_to_last_advance=4", "active_reads_to_last_advance=0"),
+            ("error=none", "error=timeout"),
+            ("113", "90000000001"),
+            ("bits=4", "bits=1"),
+            ("ordered_hbc_hits=100", "ordered_hbc_hits=99"),
+            ("projected_hits=100", "projected_hits=99"),
+            ("p95_ns=1", "p95_ns=0"),
+            ("[1,1,", "[1,"),
+            ("1 passed;", "FAIL (Deadline)"),
+        ]:
+            with self.subTest(before=before), self.assertRaises(ValueError):
+                audit(trial().replace(before, after), "matching_rows")

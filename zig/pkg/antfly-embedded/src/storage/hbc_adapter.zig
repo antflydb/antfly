@@ -5571,7 +5571,7 @@ pub const HBCIndex = struct {
         split_audit = .empty;
     }
 
-    pub fn splitDiagnosticMode(_: *HBCIndex) !enum { normal, exact_route, fresh_children, uniform_route, batch_route, guard_route, representative_route, all_groups, unguarded_route } {
+    pub fn splitDiagnosticMode(_: *HBCIndex) !enum { normal, exact_route, fresh_children, uniform_route, batch_route, guard_route, representative_route, all_groups, matching_rows, unguarded_route } {
         if (!builtin.is_test) return .normal;
         const mode = platform.env.getenv("ANTFLY_BENCH_SPLIT_DIAGNOSTIC") orelse return .normal;
         if (std.mem.eql(u8, mode, "exact_route")) return .exact_route;
@@ -5581,6 +5581,7 @@ pub const HBCIndex = struct {
         if (std.mem.eql(u8, mode, "guard_route")) return .guard_route;
         if (std.mem.eql(u8, mode, "representative_route")) return .representative_route;
         if (std.mem.eql(u8, mode, "all_groups")) return .all_groups;
+        if (std.mem.eql(u8, mode, "matching_rows")) return .matching_rows;
         if (std.mem.eql(u8, mode, "unguarded_route")) return .unguarded_route;
         return error.InvalidSplitDiagnostic;
     }

@@ -9604,6 +9604,112 @@ fn repetitiveSplitCodes(alloc: std.mem.Allocator, codes: *const proto.RaBitQuant
     return false;
 }
 
+// Only used to construct a routing matrix. Equal encoded rows cannot prove
+// float32 equality, authorize another document or substitute its scoring row.
+const SplitRowContext = struct {
+    set: *const proto.RaBitQuantizedVectorSet,
+
+    pub fn hash(ctx: @This(), i: usize) u64 {
+        return std.hash.Wyhash.hash(0, ctx.set.exCode(i));
+    }
+
+    pub fn eql(ctx: @This(), i: usize, j: usize) bool {
+        const s = ctx.set;
+        if (s.code_counts[i] != s.code_counts[j]) return false;
+        for ([_][]const f32{ s.centroid_distances, s.centroid_dot_products, s.quantized_dot_products }) |column| {
+            if (@as(u32, @bitCast(column[i])) != @as(u32, @bitCast(column[j]))) return false;
+        }
+        return std.mem.eql(u8, std.mem.sliceAsBytes(s.ex_factors[i * 2 ..][0..2]), std.mem.sliceAsBytes(s.ex_factors[j * 2 ..][0..2])) and
+            std.mem.eql(u64, s.codes.atConst(i), s.codes.atConst(j)) and
+            std.mem.eql(u8, s.exCode(i), s.exCode(j));
+    }
+};
+
+// prepareSplitReuse proves the old prefix and the exact batch suffix.
+// First reserve suffix representatives so they need no read. Assign every
+// other representative a compact slot at or before its first prefix member.
+fn planMatchingRows(alloc: std.mem.Allocator, codes: *const proto.RaBitQuantizedVectorSet, ids: []const u64, slots: []usize, requested: []u64) !struct { groups: usize, reads: usize } {
+    const prefix = slots.len;
+    const ctx = SplitRowContext{ .set = codes };
+    var map: std.HashMapUnmanaged(usize, usize, SplitRowContext, 80) = .empty;
+    defer map.deinit(alloc);
+    try map.ensureTotalCapacityContext(alloc, @intCast(ids.len), ctx);
+    for (prefix..ids.len) |i| {
+        const item = map.getOrPutAssumeCapacityContext(i, ctx);
+        if (!item.found_existing) item.value_ptr.* = i;
+    }
+    var reads: usize = 0;
+    for (slots, 0..) |*slot, i| {
+        const item = map.getOrPutAssumeCapacityContext(i, ctx);
+        if (!item.found_existing) {
+            requested[reads] = ids[i];
+            item.value_ptr.* = reads;
+            reads += 1;
+        }
+        slot.* = item.value_ptr.*;
+    }
+    return .{ .groups = map.count(), .reads = reads };
+}
+
+fn scatterMatchingRows(matrix: []f32, dims: usize, slots: []const usize) void {
+    var end = slots.len;
+    while (end > 0) {
+        end -= 1;
+        const src = slots[end];
+        std.debug.assert(src <= end or src >= slots.len);
+        if (src != end) @memcpy(matrix[end * dims ..][0..dims], matrix[src * dims ..][0..dims]);
+    }
+}
+
+fn matchingRowsExperiment(self: anytype, txn: anytype, options: hbc_runtime.BatchInsertOptions, ids: []const u64, matrix: []f32, codes: *const proto.RaBitQuantizedVectorSet) !void {
+    const batch = options.batch_vectors orelse return error.InvalidSplitDiagnostic;
+    var prefix = ids.len;
+    while (prefix > 0 and batch.get(ids[prefix - 1]) != null) prefix -= 1;
+    if (prefix == 0 or prefix == ids.len or ids.len > 8192) return error.InvalidSplitDiagnostic;
+    const guarded = repetitiveSplitCodes(self.alloc, codes);
+    var groups = ids.len;
+    var reads: usize = 0;
+    if (guarded) {
+        const slots = try self.alloc.alloc(usize, prefix);
+        defer self.alloc.free(slots);
+        const selected = try self.alloc.alloc(u64, prefix);
+        defer self.alloc.free(selected);
+        const plan = try planMatchingRows(self.alloc, codes, ids, slots, selected);
+        groups = plan.groups;
+        reads = plan.reads;
+        if (reads > 0) try loadTransformedVectorIdsIntoMatrix(self, txn, selected[0..reads], matrix[0 .. reads * self.config.dims], options);
+        scatterMatchingRows(matrix, self.config.dims, slots);
+    }
+    std.debug.print("split_matching members={} guarded={} groups={} prefix={} requested={}\nsplit_diagnostic matching_rows\n", .{ ids.len, guarded, groups, prefix, reads });
+}
+
+test "four bit split matching rows reuse batch and preserve independent equal-code rows" {
+    var center: [16]f32 = @splat(0);
+    var counts: [7]u32 = @splat(0);
+    var words = [_]u64{ 1, 2, 1, 2, 2, 2, 1 };
+    var signs: [7]u64 = @splat(0);
+    var scalars: [7]f32 = @splat(1);
+    var factors: [14]f32 = @splat(1);
+    factors[7] = 2;
+    signs[5] = 1;
+    const set = proto.RaBitQuantizedVectorSet{ .centroid = &center, .code_counts = &counts, .codes = .{ .width = 1, .count = 7, .data = &signs }, .centroid_distances = &scalars, .quantized_dot_products = &scalars, .centroid_dot_products = &scalars, .ex_bits = 4, .ex_codes = &words, .ex_factors = &factors };
+    var slots: [6]usize = undefined;
+    var requested: [6]u64 = undefined;
+    const plan = try planMatchingRows(std.testing.allocator, &set, &.{ 1, 2, 3, 4, 5, 6, 7 }, &slots, &requested);
+    try std.testing.expectEqual(4, plan.groups);
+    try std.testing.expectEqualSlices(u64, &.{ 2, 4, 6 }, requested[0..plan.reads]);
+    var rows = [_]f32{ 2, 4, 6, 0, 0, 0, 7 };
+    scatterMatchingRows(&rows, 1, &slots);
+    try std.testing.expectEqualSlices(f32, &.{ 7, 2, 7, 4, 2, 6, 7 }, &rows);
+    @memset(&words, 1);
+    @memset(&signs, 0);
+    @memset(&factors, 1);
+    const all_new = try planMatchingRows(std.testing.allocator, &set, &.{ 1, 2, 3, 4, 5, 6, 7 }, &slots, &requested);
+    try std.testing.expectEqual(0, all_new.reads);
+    scatterMatchingRows(&rows, 1, &slots);
+    try std.testing.expectEqualSlices(f32, &@as([7]f32, @splat(7)), &rows);
+}
+
 // Diagnostic only. Matching quantized rows are proxy locations for
 // partitioning. Never use them to infer exact payload identity or visibility.
 fn splitRouteExperiment(self: anytype, txn: anytype, options: hbc_runtime.BatchInsertOptions, ids: []const u64, matrix: []f32, codes: *const proto.RaBitQuantizedVectorSet, mode: anytype) !void {
@@ -9711,6 +9817,7 @@ pub fn splitLeafWithOptions(
         if (builtin.is_test) std.debug.print("split_exact_routing members={}\n", .{count});
     }
     if (builtin.is_test and can_reuse and reused != null) switch (diagnostic) {
+        .matching_rows => try matchingRowsExperiment(self, txn, options, leaf.members, vec_data, &reused.?.rabit),
         .unguarded_route => std.debug.print("split_diagnostic unguarded_route\n", .{}),
         .batch_route, .guard_route, .representative_route, .all_groups => try splitRouteExperiment(self, txn, options, leaf.members, vec_data, &reused.?.rabit, diagnostic),
         else => {},

@@ -20,6 +20,7 @@ from passage_split_quality import (
     compare,
     expand_questions,
     guarded_routing,
+    matching_budget,
     receipts,
     synthetic,
 )
@@ -82,6 +83,34 @@ class SplitQuality(unittest.TestCase):
         for invalid in (0, 513):
             with self.assertRaises(ValueError):
                 synthetic(invalid)
+
+    def test_matching_rows_are_never_default_receipts(self):
+        log = make_log(17, True)
+        row = "split_matching members=10 guarded=true groups=4 prefix=8 requested=2\n"
+        marker = "split_diagnostic matching_rows\n"
+        receipts(log + row + marker, 17, True, diagnostic="matching_rows")
+        self.assertEqual(matching_budget(log + row)["requested"], 2)
+        with self.assertRaises(ValueError):
+            receipts(log + row, 17, True)
+        for invalid in (
+            "",
+            row + row,
+            row.replace("true", "false"),
+            row.replace("requested=2", "requested=1"),
+            row.replace("groups=4", "groups=2"),
+        ):
+            with self.assertRaises(ValueError):
+                receipts(log + invalid + marker, 17, True, diagnostic="matching_rows")
+        receipts(
+            log
+            + row.replace("true groups=4", "false groups=10").replace(
+                "requested=2", "requested=0"
+            )
+            + marker,
+            17,
+            True,
+            diagnostic="matching_rows",
+        )
 
     def test_routing_requests_must_match_the_declared_mode(self):
         log = make_log(17, True)

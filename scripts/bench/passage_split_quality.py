@@ -282,6 +282,42 @@ def route_budget(text, diagnostic):
     return dict(activated=triggered, prefix=total, requested=requested)
 
 
+def matching_budget(text):
+    """Check complete-row representatives separately from extended-code groups."""
+    reused = re.findall(
+        r"split_reuse members=(\d+) decoded=(\d+) exact_suffix=(\d+)", text
+    )
+    matching = re.findall(
+        r"split_matching members=(\d+) guarded=(true|false) groups=(\d+) prefix=(\d+) requested=(\d+)(?=\n|$)",
+        text,
+    )
+    if (
+        not reused
+        or len(reused) != len(matching)
+        or text.count("split_matching ") != len(matching)
+    ):
+        raise ValueError("incomplete matching receipts")
+    triggered = total = requested = 0
+    for activation, record in zip(reused, matching, strict=True):
+        count, decoded, suffix = map(int, activation)
+        members, guarded, groups, prefix, reads = record
+        members, groups, prefix, reads = map(int, (members, groups, prefix, reads))
+        if not (
+            0 < groups <= members == count == decoded + suffix
+            and 0 < prefix == decoded < count
+        ):
+            raise ValueError("invalid matching population")
+        if guarded == "true":
+            triggered += 1
+            if not max(0, groups - suffix) <= reads <= min(prefix, groups - 1):
+                raise ValueError("impossible matching count")
+        elif reads or members != groups:
+            raise ValueError("inactive guard requested vectors")
+        total += prefix
+        requested += reads
+    return dict(activated=triggered, prefix=total, requested=requested)
+
+
 def receipts(
     text, order, reuse, *, mutations=False, probes=None, diagnostic=None, effort=None
 ):
@@ -308,10 +344,15 @@ def receipts(
             "fresh_children",
             "uniform_route",
             "unguarded_route",
+            "matching_rows",
             *ROUTE_MODES,
         )
     ):
         raise ValueError("invalid split diagnostic")
+    if diagnostic == "matching_rows":
+        matching_budget(text)
+    elif "split_matching " in text:
+        raise ValueError("unexpected matching diagnostic")
     if diagnostic in ROUTE_MODES:
         route_budget(text, diagnostic)
     elif "split_route_budget " in text:
