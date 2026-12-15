@@ -55,9 +55,10 @@ pub const Transport = struct {
             if (self.owned != .closed or self.value != .closed) return error.InvalidPrivateIndexClaimReceipt;
             const proof = self.owned.closed.proof orelse return error.InvalidPrivateIndexClaimReceipt;
             if (!std.meta.eql(self.value.closed.proof, self.owned.closed.proof) or self.value.closed.root_generation != self.owned.closed.root_generation) return error.InvalidPrivateIndexClaimReceipt;
-            try proof.verify(try self.owned.closed.owned.data.digest());
+            try self.owned.closed.owned.signed(proof).verify();
             const result: producer.SignedClosure = .{ .owned = self.owned.closed.owned, .proof = proof };
             self.owned.closed.owned.data.parts.items = &.{};
+            self.owned.closed.owned.closure_mldsa87 = null;
             return result;
         }
     };

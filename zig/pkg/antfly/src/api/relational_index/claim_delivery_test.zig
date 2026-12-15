@@ -190,7 +190,7 @@ fn splitDelivery(authority: progress.Authority) !void {
         const Authority = struct {
             pub fn verifyDelivery(_: @This(), _: anytype, _: u64, signed: source_delivery.Signed) !Digest {
                 try signed.verify();
-                return signed.proof.commitment(try signed.data.digest());
+                return signed.commitment();
             }
             pub fn verifyConsumption(_: @This(), _: anytype, _: u64, _: jobs.Binding, _: journal.Consumed) !void {
                 return error.InvalidPrivateIndexClaimReceipt;
@@ -379,7 +379,7 @@ test "relational index publication maximum typed delivery footprint fits its tra
         var parsed = try std.json.parseFromSlice(@TypeOf(value), std.testing.allocator, wire, .{ .allocate = .alloc_always });
         defer parsed.deinit();
     }
-    const signed = widestJson(complete.Signed, .{ .data = .{ .source = binding, .header = .{ .bytes = @splat(0) }, .routes_digest = @splat(1), .parts = .{ .items = &parts } }, .proof = proof });
+    const signed = widestJson(complete.Signed, .{ .closure_mldsa87 = &signature, .data = .{ .source = binding, .header = .{ .bytes = @splat(0) }, .routes_digest = @splat(1), .parts = .{ .items = &parts } }, .proof = proof });
     const bytes = try std.json.Stringify.valueAlloc(std.testing.allocator, signed, .{});
     defer std.testing.allocator.free(bytes);
     const command: journal.Request = .{ .signed = signed, .consumed = widestJson(journal.Consumed, .{ .metadata_incarnation = @splat(1), .binding_digest = @splat(1), .ordinal = 1, .batch_digest = @splat(1), .decision_digest = @splat(1), .rows = 1, .position = .{ .native = .{ .namespace = binding.fence.namespace, .sequence = 1 } }, .proof = proof }) };

@@ -268,10 +268,10 @@ pub const SignedClaimDelivery = struct {
 
     claim_mldsa87: ?[]const u8 = null,
 
-    pub const signature_bytes = @sizeOf(ClaimCountersignature.Encoded);
+    pub const signature_bytes = hybrid_proof.encoded_len;
 
     pub fn nativeJsonSkipField(self: @This(), comptime field: []const u8) bool {
-        return std.mem.eql(u8, field, "claim_mldsa87") and self.claim_mldsa87 == null;
+        return hybrid_proof.Family.index_target_claim.skipAbsent(self, field);
     }
 
     pub fn jsonStringify(self: @This(), writer: anytype) @TypeOf(writer.*).Error!void {
@@ -291,30 +291,15 @@ pub const SignedClaimDelivery = struct {
     pub fn countersign(self: *@This(), a: Allocator, pq: *const signing_keys.PqIdentity) !void {
         if (self.claim_mldsa87 != null or self.proof.identity.root_incarnation != pq.root_incarnation) return error.InvalidPrivateIndexClaimReceipt;
         const logical = try self.outcome.deliveryDigest();
-        try self.proof.verify(logical);
-        const encoded = try ClaimCountersignature.sign(pq, try self.proof.commitment(logical), logical);
-        self.claim_mldsa87 = try a.dupe(u8, &encoded);
+        self.claim_mldsa87 = try hybrid_proof.signAlloc(.index_target_claim, a, pq, self.proof, logical, logical);
     }
 
     fn verifySignatures(self: @This()) !void {
-        const logical = try self.outcome.deliveryDigest();
-        self.proof.verify(logical) catch return error.InvalidPrivateIndexClaimReceipt;
-        if (self.claim_mldsa87) |encoded| {
-            const binding = ClaimCountersignature.verify(encoded, try self.proof.commitment(logical)) catch return error.InvalidPrivateIndexClaimReceipt;
-            if (!std.mem.eql(u8, &logical, &binding.evidence)) return error.InvalidPrivateIndexClaimReceipt;
-        }
+        hybrid_proof.verifyDelivery(.index_target_claim, self.proof, try self.outcome.deliveryDigest(), self.claim_mldsa87) catch return error.InvalidPrivateIndexClaimReceipt;
     }
 
-    /// Compare the verified signer with metadata in the same transaction.
     pub fn requireVerifier(self: @This(), public: ?*const signing_keys.PqPublicKey) !void {
-        const trusted = public orelse {
-            if (self.claim_mldsa87 != null) return error.InvalidPrivateIndexClaimReceipt;
-            return;
-        };
-        const encoded = self.claim_mldsa87 orelse return error.InvalidPrivateIndexClaimReceipt;
-        if (encoded.len != signature_bytes) return error.InvalidPrivateIndexClaimReceipt;
-        const raw = ClaimCountersignature.decode(encoded[0..signature_bytes]) catch return error.InvalidPrivateIndexClaimReceipt;
-        if (!std.mem.eql(u8, trusted, raw[0..ClaimCountersignature.public_end])) return error.InvalidPrivateIndexClaimReceipt;
+        hybrid_proof.requireVerifier(self.claim_mldsa87, public) catch return error.InvalidPrivateIndexClaimReceipt;
     }
 
     pub fn verifyFor(self: SignedClaimDelivery, command: native_control.ClaimCommand) !void {
@@ -332,15 +317,7 @@ pub const SignedClaimDelivery = struct {
 
     pub fn commitment(self: SignedClaimDelivery) !Digest {
         const legacy = try self.proof.commitment(try self.outcome.deliveryDigest());
-        const encoded = self.claim_mldsa87 orelse return legacy;
-        if (encoded.len != signature_bytes) return error.InvalidPrivateIndexClaimReceipt;
-        var state = std.crypto.hash.Blake3.init(.{});
-        state.update("antfly/index-claim-delivery/accepted/v1");
-        state.update(&legacy);
-        state.update(encoded);
-        var result: Digest = undefined;
-        state.final(&result);
-        return result;
+        return hybrid_proof.deliveryCommitment(.index_target_claim, legacy, self.claim_mldsa87) catch return error.InvalidPrivateIndexClaimReceipt;
     }
 
     /// Use only within a source-root-signed complete delivery statement, which
@@ -364,57 +341,8 @@ pub const SignedClaimDelivery = struct {
 /// in the SAME transaction as its progress CAS. Never accept a service ACK or
 /// caller-supplied verification boolean in place of those reads.
 const signing_keys = local.storage_db_root_signing_identity;
-pub const OwnerPqBinding = struct { key_id: Digest, evidence: Digest };
-const OwnerCountersignature = IndexCountersignature("antfly/index-build-owner-ack/mldsa87/v1");
-const ClaimCountersignature = IndexCountersignature("antfly/index-claim-delivery/mldsa87/v1");
-
-fn IndexCountersignature(comptime context: []const u8) type {
-    return struct {
-        const b64 = std.base64.standard_no_pad;
-        const Raw = [@sizeOf(signing_keys.PqPublicKey) + @sizeOf(signing_keys.PqSignature) + 32]u8;
-        const Encoded = [b64.Encoder.calcSize(@sizeOf(Raw))]u8;
-        const public_end = @sizeOf(signing_keys.PqPublicKey);
-        const signature_end = public_end + @sizeOf(signing_keys.PqSignature);
-
-        fn message(legacy: Digest, key_id: Digest, evidence: Digest) [48]u8 {
-            var hash = std.crypto.hash.sha2.Sha384.init(.{});
-            hash.update(context ++ "\x00");
-            hash.update(&legacy);
-            hash.update(&key_id);
-            hash.update(&evidence);
-            return hash.finalResult();
-        }
-
-        fn sign(pq: *const signing_keys.PqIdentity, legacy: Digest, evidence: Digest) !Encoded {
-            var pair = try signing_keys.MLDSA87.KeyPair.generateDeterministic(pq.seed);
-            defer std.crypto.secureZero(u8, std.mem.asBytes(&pair.secret_key));
-            var raw: Raw = undefined;
-            raw[0..public_end].* = pair.public_key.toBytes();
-            if (!std.mem.eql(u8, &signing_keys.pqKeyId(raw[0..public_end]), &pq.key_id)) return error.InvalidIndexOwnerReceipt;
-            raw[public_end..signature_end].* = (try pair.signWithContext(&message(legacy, pq.key_id, evidence), null, context)).toBytes();
-            raw[signature_end..].* = evidence;
-            var encoded: Encoded = undefined;
-            _ = b64.Encoder.encode(&encoded, &raw);
-            return encoded;
-        }
-
-        fn decode(encoded: *const Encoded) !Raw {
-            var raw: Raw = undefined;
-            b64.Decoder.decode(&raw, encoded) catch return error.InvalidIndexOwnerReceipt;
-            return raw;
-        }
-
-        fn verify(encoded: []const u8, legacy: Digest) !OwnerPqBinding {
-            if (encoded.len != @sizeOf(Encoded)) return error.InvalidIndexOwnerReceipt;
-            const raw = try decode(encoded[0..@sizeOf(Encoded)]);
-            const public = raw[0..public_end];
-            const binding: OwnerPqBinding = .{ .key_id = signing_keys.pqKeyId(public), .evidence = raw[signature_end..].* };
-            const msg = message(legacy, binding.key_id, binding.evidence);
-            signing_keys.verifyPq(public, &msg, context, raw[public_end..signature_end]) catch return error.InvalidIndexOwnerReceipt;
-            return binding;
-        }
-    };
-}
+const hybrid_proof = @import("../hybrid_proof.zig");
+pub const OwnerPqBinding = hybrid_proof.Binding;
 
 pub const SignedReceipt = struct {
     pub const encoded_len = 512;
@@ -438,16 +366,11 @@ pub const SignedReceipt = struct {
     pub fn commitment(self: *const SignedReceipt) !Digest {
         const legacy = try self.classicalCommitment();
         const binding = self.mldsa87 orelse return legacy;
-        return digest(&OwnerCountersignature.message(legacy, binding.key_id, binding.evidence));
+        return digest(&hybrid_proof.message(.index_owner_ack, legacy, binding.key_id, binding.evidence));
     }
 
     pub fn requireVerifier(self: *const SignedReceipt, trusted: ?*const signing_keys.PqPublicKey) !void {
-        const expected = trusted orelse {
-            if (self.mldsa87 != null) return error.InvalidIndexOwnerReceipt;
-            return;
-        };
-        const binding = self.mldsa87 orelse return error.InvalidIndexOwnerReceipt;
-        if (!std.mem.eql(u8, &binding.key_id, &signing_keys.pqKeyId(expected))) return error.InvalidIndexOwnerReceipt;
+        hybrid_proof.requireBinding(self.mldsa87, trusted) catch return error.InvalidIndexOwnerReceipt;
     }
 
     fn validateShape(self: SignedReceipt) !void {
@@ -737,7 +660,7 @@ fn requireWitnesses(signed: SignedReceipt, validation: ?ValidationWitness, insta
 /// neither bare receipts nor older private witness formats are accepted.
 pub const StoredProof = struct {
     pub const hybrid_magic = "AIPQ\x01\x00\x00\x00";
-    const hybrid_prefix = hybrid_magic.len + @sizeOf(OwnerCountersignature.Encoded);
+    const hybrid_prefix = hybrid_magic.len + hybrid_proof.encoded_len;
     const magic = "AIVP\x05\x00\x00\x00";
     bytes: [max_ack_bytes]u8,
     len: usize,
@@ -775,8 +698,7 @@ pub const StoredProof = struct {
         const inner = raw[hybrid_prefix..];
         var decoded = try decodeClassical(alloc, inner);
         const legacy = decoded.signed.classicalCommitment() catch return error.InvalidCatalogRecord;
-        const binding = OwnerCountersignature.verify(raw[hybrid_magic.len..hybrid_prefix], legacy) catch return error.InvalidCatalogRecord;
-        if (!std.mem.eql(u8, &binding.evidence, &digest(inner))) return error.InvalidCatalogRecord;
+        const binding = hybrid_proof.verify(.index_owner_ack, raw[hybrid_magic.len..hybrid_prefix], legacy, digest(inner)) catch return error.InvalidCatalogRecord;
         decoded.signed.mldsa87 = binding;
         decoded.signed.verifySignature() catch return error.InvalidCatalogRecord;
         return decoded;
@@ -838,7 +760,7 @@ pub const Ack = struct {
     owner_mldsa87: ?[]const u8 = null,
 
     pub fn nativeJsonSkipField(self: @This(), comptime field: []const u8) bool {
-        return std.mem.eql(u8, field, "owner_mldsa87") and self.owner_mldsa87 == null;
+        return hybrid_proof.Family.index_owner_ack.skipAbsent(self, field);
     }
 
     pub fn jsonStringify(self: @This(), writer: anytype) @TypeOf(writer.*).Error!void {
@@ -852,8 +774,7 @@ pub const Ack = struct {
         const canonical = try StoredProof.encodeCanonical(self.signed, self.validation, self.installation, self.cancellation, self.terminal);
         if (canonical.len > max_ack_bytes - StoredProof.hybrid_prefix) return error.InvalidIndexOwnerReceipt;
         const evidence = digest(canonical.slice());
-        const encoded = try OwnerCountersignature.sign(pq, try self.signed.classicalCommitment(), evidence);
-        self.owner_mldsa87 = try a.dupe(u8, &encoded);
+        self.owner_mldsa87 = try hybrid_proof.signAlloc(.index_owner_ack, a, pq, self.signed.proof, try self.signed.receipt.digest(), evidence);
         self.signed.mldsa87 = .{ .key_id = pq.key_id, .evidence = evidence };
     }
 
@@ -894,8 +815,8 @@ pub const Ack = struct {
             var classical = self.signed;
             classical.mldsa87 = null;
             const canonical = try StoredProof.encodeCanonical(classical, self.validation, self.installation, self.cancellation, self.terminal);
-            if (!std.mem.eql(u8, &binding.evidence, &digest(canonical.slice()))) return error.InvalidIndexOwnerReceipt;
-            if (!std.meta.eql(binding, try OwnerCountersignature.verify(encoded, try self.signed.classicalCommitment()))) return error.InvalidIndexOwnerReceipt;
+            const verified = hybrid_proof.verify(.index_owner_ack, encoded, try self.signed.classicalCommitment(), digest(canonical.slice())) catch return error.InvalidIndexOwnerReceipt;
+            if (!std.meta.eql(binding, verified)) return error.InvalidIndexOwnerReceipt;
         } else if (self.owner_mldsa87 != null) return error.InvalidIndexOwnerReceipt;
     }
 
@@ -3239,15 +3160,8 @@ pub fn verifyOwned(a: Allocator, txn: anytype, group: u64, table: u64) !Verified
                 if (!enrolled.value.matchesClaim(signed.proof.identity)) return error.InvalidCatalogRecord;
                 cached_enrollment = enrolled.value;
             }
-            if (signed.mldsa87 != null) {
-                const enrollment = cached_enrollment.?;
-                const id = enrollment.pq_key_id orelse return error.InvalidCatalogRecord;
-                const bytes = try optionalGet(txn, try root_enrollment.pqKey(&buf, group, enrollment.store_id, enrollment.root_incarnation)) orelse return error.InvalidCatalogRecord;
-                if (bytes.len != @sizeOf(signing_keys.PqPublicKey)) return error.InvalidCatalogRecord;
-                const public = bytes[0..@sizeOf(signing_keys.PqPublicKey)];
-                if (!std.mem.eql(u8, &id, &signing_keys.pqKeyId(public))) return error.InvalidCatalogRecord;
-                signed.requireVerifier(public) catch return error.InvalidCatalogRecord;
-            }
+            const verifier = try hybrid_proof.retainedVerifier(txn, group, cached_enrollment.?, signed.mldsa87 != null);
+            signed.requireVerifier(verifier) catch return error.InvalidCatalogRecord;
             if (try owner.latestReceiptAction() == action and !std.meta.eql(signed.receipt.position, owner.position.?)) return error.InvalidCatalogRecord;
             receipt_count += 1;
         }
@@ -3948,6 +3862,22 @@ test "relational index publication Raft decisions bind immutable admission and e
     const closure_response: execution.ClaimResponse = .{ .closed = .{ .root_generation = source_scope.root_generation, .data = closed.data, .proof = closure_proof } };
     try closure_response.validate(closure_request);
     try (source_delivery.Signed{ .data = closed.data, .proof = closure_proof }).verify();
+    {
+        const public = (try signing_keys.MLDSA87.KeyPair.generateDeterministic(@splat(26))).public_key.toBytes();
+        const pq: signing_keys.PqIdentity = .{ .seed = @splat(26), .root_incarnation = root.root_incarnation, .key_id = signing_keys.pqKeyId(&public) };
+        const old_commitment = try closed.signed(closure_proof).commitment();
+        try closed.countersign(closure_proof, &pq);
+        const complete = closed.signed(closure_proof);
+        try complete.verify();
+        try complete.requireVerifier(&public);
+        try std.testing.expect(!std.mem.eql(u8, &old_commitment, &try complete.commitment()));
+        var hybrid = closure_response;
+        hybrid.closed.closure_mldsa87 = closed.closure_mldsa87;
+        try hybrid.validate(closure_request);
+        @constCast(closed.closure_mldsa87.?)[300] ^= 1;
+        try std.testing.expectError(error.InvalidPrivateIndexClaimReceipt, hybrid.validate(closure_request));
+        closed.clearSignature();
+    }
     source_scope.completed_index = 3;
     try std.testing.expectError(error.IndexOwnerReceiptChanged, source_permission.signRaftClosure(build_lookup, closed.data, source_scope, root));
     const journal = @import("delivery_journal.zig");

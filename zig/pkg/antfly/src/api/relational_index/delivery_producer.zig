@@ -136,7 +136,7 @@ pub const Producer = struct {
     }
     fn acceptance(self: *const Producer) journal.Request {
         const value = self.closed.?;
-        return .{ .signed = .{ .data = value.owned.data, .proof = value.proof }, .consumed = self.prefix };
+        return .{ .signed = value.owned.signed(value.proof), .consumed = self.prefix };
     }
     fn completion(self: *const Producer) journal.CompletionRequest {
         return .{ .query = self.query(), .consumed = self.prefix.? };
@@ -261,7 +261,10 @@ pub const Producer = struct {
                 if (response.value != .closed or !std.mem.eql(u8, &try response.value.closed.data.source.encode(), &try self.read.?.binding.encode()) or
                     !std.mem.eql(u8, &response.value.closed.data.header.bytes, &batch.header.bytes)) return error.InvalidPrivateIndexClaimReceipt;
                 self.closed = if (comptime @hasDecl(@TypeOf(response), "takeClosed")) try response.takeClosed() else blk: {
-                    break :blk .{ .owned = try closure.own(self.alloc, response.value.closed.data), .proof = response.value.closed.proof.? };
+                    var owned = try closure.own(self.alloc, response.value.closed.data);
+                    errdefer owned.deinit();
+                    if (response.value.closed.closure_mldsa87) |bytes| owned.closure_mldsa87 = try self.alloc.dupe(u8, bytes);
+                    break :blk .{ .owned = owned, .proof = response.value.closed.proof.? };
                 };
                 // The compact signed closure owns all subsequent authority.
                 // Drop decoded rows and target reply storage before proposing.
@@ -339,7 +342,7 @@ pub const testing = struct {
             .logical_digest = logical,
             .previous_decision = if (previous) |prior| prior.decision_digest else @splat(0),
             .decision_digest = @splat(0),
-            .accepted_root = try request.signed.proof.commitment(try data.digest()),
+            .accepted_root = try request.signed.commitment(),
             .provenance = @splat(0),
             .previous_rows = if (previous) |prior| prior.rows else 0,
             .previous_provenance = if (previous) |prior| prior.provenance else @splat(0),

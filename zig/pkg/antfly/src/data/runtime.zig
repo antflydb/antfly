@@ -21953,6 +21953,12 @@ pub const DataServer = struct {
             const root = try @import("antfly_local_sources").storage_db_root_signing_identity.load(alloc, io, self.write_source.replica_root_dir);
             const current_scope = try self.raftIndexLocalScope(group_id, rooted, context);
             result.raft_closed.proof = try permission.value.signRaftClosure(lookup, result.raft_closed.owned.data, current_scope, root);
+            const signing_view = permission.value.raft_signing orelse return error.IndexOwnerReceiptChanged;
+            if (signing_view.ack_pq_key_id) |expected| {
+                var pq = try self.loadIndexPqSigner(alloc, io, signing_view.identity.root_incarnation, expected);
+                defer std.crypto.secureZero(u8, &pq.seed);
+                try result.raft_closed.owned.countersign(result.raft_closed.proof.?, &pq);
+            }
             try result.response().validate(request);
             return result;
         }
@@ -21989,6 +21995,14 @@ pub const DataServer = struct {
         return decision.signRaftConsumption(request, binding, record, try self.raftIndexLocalScope(group_id, rooted, context), root);
     }
 
+    fn loadIndexPqSigner(self: *DataServer, alloc: std.mem.Allocator, io: std.Io, incarnation: u128, expected: [32]u8) !@import("antfly_local_sources").storage_db_root_signing_identity.PqIdentity {
+        const signing = @import("antfly_local_sources").storage_db_root_signing_identity;
+        var pq = (try signing.loadPqIdentity(alloc, io, self.write_source.replica_root_dir, incarnation)) orelse return error.IndexOwnerReceiptChanged;
+        errdefer std.crypto.secureZero(u8, &pq.seed);
+        if (!std.crypto.timing_safe.eql([32]u8, expected, pq.key_id)) return error.IndexOwnerReceiptChanged;
+        return pq;
+    }
+
     fn signRaftIndexClaims(self: *DataServer, alloc: std.mem.Allocator, group_id: u64, decision: *const @import("../metadata/relational_index/publication.zig").OwnerDecision, request: @import("../metadata/relational_index/publication.zig").OwnerRequest, command: @import("antfly_local_sources").storage_db_relational_index_owner_control.ClaimCommand, outcome: @import("antfly_local_sources").storage_db_relational_index_owner_control.DeliveredClaims, rooted: antfly.public_api.ProvisionedKernelOwnerSource.RootedRaftIndexOwnerObservation, context: antfly.public_api.operation.RequestContext) !@import("../metadata/relational_index/publication.zig").SignedClaimDelivery {
         const runtime = try self.ensureBackendRuntime();
         const io = runtime.apiIo() orelse return error.BackendRuntimeUnavailable;
@@ -21997,10 +22011,8 @@ pub const DataServer = struct {
         var signed: @import("../metadata/relational_index/publication.zig").SignedClaimDelivery = .{ .outcome = outcome, .proof = try decision.signRaftClaims(request, command, outcome, scope, root) };
         const view = decision.raft_signing orelse return error.IndexOwnerReceiptChanged;
         if (view.ack_pq_key_id) |expected| {
-            const signing = @import("antfly_local_sources").storage_db_root_signing_identity;
-            var pq = (try signing.loadPqIdentity(alloc, io, self.write_source.replica_root_dir, view.identity.root_incarnation)) orelse return error.IndexOwnerReceiptChanged;
+            var pq = try self.loadIndexPqSigner(alloc, io, view.identity.root_incarnation, expected);
             defer std.crypto.secureZero(u8, &pq.seed);
-            if (!std.crypto.timing_safe.eql([32]u8, expected, pq.key_id)) return error.IndexOwnerReceiptChanged;
             try signed.countersign(std.heap.page_allocator, &pq);
         }
         return signed;
@@ -22495,12 +22507,9 @@ pub const DataServer = struct {
         var ack = try result;
         const view = signing_view orelse return error.IndexOwnerReceiptChanged;
         const expected = view.ack_pq_key_id orelse return ack;
-        const signing = @import("antfly_local_sources").storage_db_root_signing_identity;
         if (!std.meta.eql(ack.signed.proof.identity, view.identity)) return error.IndexOwnerReceiptChanged;
-        var pq = (try signing.loadPqIdentity(alloc, io, self.write_source.replica_root_dir, view.identity.root_incarnation)) orelse
-            return error.IndexOwnerReceiptChanged;
+        var pq = try self.loadIndexPqSigner(alloc, io, view.identity.root_incarnation, expected);
         defer std.crypto.secureZero(u8, &pq.seed);
-        if (!std.crypto.timing_safe.eql([32]u8, expected, pq.key_id)) return error.IndexOwnerReceiptChanged;
         // Result owns the detached signature after response validation.
         try ack.countersign(std.heap.page_allocator, &pq);
         return ack;

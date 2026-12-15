@@ -83,7 +83,7 @@ pub fn sqlRelationBootDecoderVersion(bytes: []const u8) u16 {
 
 pub fn indexDeliveryDecoderVersion(bytes: []const u8) u16 {
     const protocol = @import("topology_protocol.zig");
-    return if (requiresMarker(bytes, "claim_mldsa87")) protocol.index_ack_pq_version else protocol.index_delivery_version;
+    return if (requiresMarker(bytes, "@index-delivery")) @import("hybrid_proof.zig").Family.index_source_closure.version() else protocol.index_delivery_version;
 }
 
 pub fn indexOwnerAckDecoderVersion(bytes: []const u8) u16 {
@@ -531,14 +531,19 @@ fn walk(comptime Requirements: type, comptime mode: Projection, comptime marker_
                             return .none;
                         }
                         // Presence, even explicit null, requires a decoder that recognizes the key.
+                        if (comptime std.mem.eql(u8, marker_name, "@index-delivery")) {
+                            const family = @import("hybrid_proof.zig").Family;
+                            if (std.mem.eql(u8, name, family.index_target_claim.property()) or std.mem.eql(u8, name, family.index_source_closure.property())) return .present;
+                            return .none;
+                        }
                         if (comptime std.mem.eql(u8, marker_name, "@index-owner-ack")) {
-                            inline for (.{ "mldsa87", "owner_mldsa87", "predecessor_pq" }) |key_name| {
+                            inline for (.{ "mldsa87", @import("hybrid_proof.zig").Family.index_owner_ack.property(), "predecessor_pq" }) |key_name| {
                                 if (std.mem.eql(u8, name, key_name)) return .present;
                             }
                             return .none;
                         }
                         if (!std.mem.eql(u8, name, marker_name)) return .none;
-                        return if (comptime std.mem.eql(u8, marker_name, "sql_binding_mldsa87") or std.mem.eql(u8, marker_name, "boot_mldsa87") or std.mem.eql(u8, marker_name, "claim_mldsa87")) .present else .non_null;
+                        return if (comptime std.mem.eql(u8, marker_name, "sql_binding_mldsa87") or std.mem.eql(u8, marker_name, "boot_mldsa87")) .present else .non_null;
                     }
                 };
                 const marker = switch (key) {

@@ -23,6 +23,8 @@ const jobs = local.storage_db_relational_index_owner_job;
 const delivery = jobs.private_claims.delivery;
 const Source = jobs.private_claims.SourceStream;
 const publication = @import("publication.zig");
+const hybrid_proof = @import("../hybrid_proof.zig");
+const keys = local.storage_db_root_signing_identity;
 const Digest = [32]u8;
 pub const max_parts = jobs.private_claims.max_claims;
 // Preserve the full ordinary 128-destination envelope, then account for the
@@ -43,7 +45,7 @@ const native_pin_property_bytes: usize = blk: {
     break :blk writer.buffered().len - 1;
 };
 pub const max_wire_bytes = 512 * 1024 + (max_parts + 1) * native_pin_property_bytes +
-    max_parts * (publication.SignedClaimDelivery.signature_bytes + ",\"claim_mldsa87\":\"\"".len);
+    max_parts * hybrid_proof.Family.index_target_claim.jsonBytes() + hybrid_proof.Family.index_source_closure.jsonBytes();
 
 pub const Delivered = struct { index: u16, signed: publication.SignedClaimDelivery };
 
@@ -194,7 +196,25 @@ pub const Data = struct {
 pub const Owned = struct {
     alloc: std.mem.Allocator,
     data: Data,
+    closure_mldsa87: ?[]const u8 = null,
+
+    pub fn countersign(self: *Owned, proof: publication.RootProof, pq: *const keys.PqIdentity) !void {
+        if (self.closure_mldsa87 != null) return error.InvalidPrivateIndexClaimReceipt;
+        const logical = try self.data.digest();
+        self.closure_mldsa87 = try hybrid_proof.signAlloc(.index_source_closure, self.alloc, pq, proof, logical, logical);
+    }
+
+    pub fn clearSignature(self: *Owned) void {
+        if (self.closure_mldsa87) |bytes| self.alloc.free(bytes);
+        self.closure_mldsa87 = null;
+    }
+
+    pub fn signed(self: *const Owned, proof: publication.RootProof) Signed {
+        return .{ .data = self.data, .proof = proof, .closure_mldsa87 = self.closure_mldsa87 };
+    }
+
     pub fn deinit(self: *Owned) void {
+        self.clearSignature();
         for (self.data.parts.items) |part| part.target.freeCountersignature(self.alloc);
         self.alloc.free(self.data.parts.items);
         self.* = undefined;
@@ -254,9 +274,28 @@ pub fn prepare(alloc: std.mem.Allocator, read: *const native.SourceRead, routes:
 pub const Signed = struct {
     data: Data,
     proof: publication.RootProof,
+    closure_mldsa87: ?[]const u8 = null,
+
+    pub fn nativeJsonSkipField(self: @This(), comptime field: []const u8) bool {
+        return hybrid_proof.Family.index_source_closure.skipAbsent(self, field);
+    }
+
+    pub fn jsonStringify(self: @This(), writer: anytype) @TypeOf(writer.*).Error!void {
+        try @import("../store_root_enrollment.zig").writeFields(self, writer);
+    }
+
+    pub fn commitment(self: Signed) !Digest {
+        const legacy = try self.proof.commitment(try self.data.digest());
+        return hybrid_proof.deliveryCommitment(.index_source_closure, legacy, self.closure_mldsa87) catch return error.InvalidPrivateIndexClaimReceipt;
+    }
+
+    pub fn requireVerifier(self: Signed, public: ?*const keys.PqPublicKey) !void {
+        hybrid_proof.requireVerifier(self.closure_mldsa87, public) catch return error.InvalidPrivateIndexClaimReceipt;
+    }
+
     pub fn verify(self: Signed) !void {
         if ((self.proof.authority == .native) != (self.data.source.authority == .native)) return error.InvalidPrivateIndexClaimReceipt;
         if (self.proof.authority == .native) (publication.NativeSigningView{ .identity = self.proof.identity, .reporter_incarnation = self.proof.reporter_incarnation, .binding_digest = self.proof.authority.native, .native_pin = self.proof.native_pin }).validate(self.proof.identity.metadata_incarnation) catch return error.InvalidPrivateIndexClaimReceipt;
-        self.proof.verify(try self.data.digest()) catch return error.InvalidPrivateIndexClaimReceipt;
+        hybrid_proof.verifyDelivery(.index_source_closure, self.proof, try self.data.digest(), self.closure_mldsa87) catch return error.InvalidPrivateIndexClaimReceipt;
     }
 };

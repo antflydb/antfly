@@ -262,7 +262,7 @@ pub const SourceRecord = struct {
             !equal(head.scope_digest, raw[40..72].*) or head.ordinal != std.mem.readInt(u64, raw[104..112], .little) or
             head.batch_rows != std.mem.readInt(u32, raw[96..100], .little) or head.source_sequence != orderedValue(try data.header.orderedPosition()) or
             @backingInt(head.state) != raw[184] or !equal(head.batch_digest, data.header.digest()) or !equal(head.logical_digest, try data.logicalDigest()) or
-            !equal(head.accepted_root, try signed.proof.commitment(try data.digest()))) return error.InvalidCatalogRecord;
+            !equal(head.accepted_root, try signed.commitment())) return error.InvalidCatalogRecord;
     }
     pub fn encode(alloc: std.mem.Allocator, head: Head, signed: delivery.Signed) ![]u8 {
         try requireHead(head, signed);
@@ -675,7 +675,7 @@ pub fn frozenTargetForRecovery(alloc: std.mem.Allocator, reader: anytype, group:
     try result.requireOwnerBinding(prefix_.binding);
     return .{ .expected = result, .source_members = complete.rows, .source_position = complete.position };
 }
-fn requireEnrollment(alloc: std.mem.Allocator, reader: anytype, group: u64, proof: publication.RootProof, incarnation: Digest, target: ?publication.SignedClaimDelivery) !void {
+fn requireEnrollment(alloc: std.mem.Allocator, reader: anytype, group: u64, proof: publication.RootProof, incarnation: Digest, encoded: ?[]const u8) !void {
     const enrollment = @import("../store_root_enrollment.zig");
     if (!equal(proof.identity.metadata_incarnation, incarnation)) return error.InvalidCatalogRecord;
     var buf: [192]u8 = undefined;
@@ -684,17 +684,9 @@ fn requireEnrollment(alloc: std.mem.Allocator, reader: anytype, group: u64, proo
     var identity = try std.json.parseFromSlice(enrollment.Identity, alloc, bytes, .{});
     defer identity.deinit();
     if (!identity.value.matchesClaim(proof.identity)) return error.InvalidCatalogRecord;
-    // Historical records remain valid after an enrollment upgrade. A retained
-    // hybrid proof must still match the exact enrolled verifier.
-    const signed = target orelse return;
-    if (signed.claim_mldsa87 == null) return;
-    const signing = local.storage_db_root_signing_identity;
-    const id = identity.value.pq_key_id orelse return error.InvalidCatalogRecord;
-    const raw = try reader.get(try enrollment.pqKey(&buf, group, identity.value.store_id, identity.value.root_incarnation));
-    if (raw.len != @sizeOf(signing.PqPublicKey)) return error.InvalidCatalogRecord;
-    const public = raw[0..@sizeOf(signing.PqPublicKey)];
-    if (!equal(id, signing.pqKeyId(public))) return error.InvalidCatalogRecord;
-    signed.requireVerifier(public) catch return error.InvalidCatalogRecord;
+    const hybrid_proof = @import("../hybrid_proof.zig");
+    const public = try hybrid_proof.retainedVerifier(reader, group, identity.value, encoded != null);
+    hybrid_proof.requireVerifier(encoded, public) catch return error.InvalidCatalogRecord;
 }
 pub const Counts = struct { sources: usize = 0, targets: usize = 0, completed: u16 = 0, source_rows: u64 = 0, target_rows: u64 = 0 };
 /// Complete forward checkpoint verification; online acceptance never scans the
@@ -712,10 +704,10 @@ pub fn verifyOwner(alloc: std.mem.Allocator, reader: anytype, group: u64, head: 
             result.completed = 1;
         }
         try requireRetainedBinding(alloc, reader, group, head, record.signed.value.data.source, incarnation);
-        try requireEnrollment(alloc, reader, group, record.signed.value.proof, incarnation, null);
+        try requireEnrollment(alloc, reader, group, record.signed.value.proof, incarnation, record.signed.value.closure_mldsa87);
         for (record.signed.value.data.parts.items) |part| {
             try requireRetainedBinding(alloc, reader, group, head, part.target.outcome.binding, incarnation);
-            try requireEnrollment(alloc, reader, group, part.target.proof, incarnation, part.target);
+            try requireEnrollment(alloc, reader, group, part.target.proof, incarnation, part.target.claim_mldsa87);
         }
         result.sources = 1;
         result.source_rows = record.head.rows;

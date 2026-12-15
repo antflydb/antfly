@@ -375,7 +375,7 @@ pub const ReleaseControlResponse = struct {
     owner_mldsa87: ?[]const u8 = null,
     signing_failure: ?SigningFailure = null,
     pub fn nativeJsonSkipField(self: @This(), comptime field: []const u8) bool {
-        return std.mem.eql(u8, field, "owner_mldsa87") and self.owner_mldsa87 == null;
+        return @import("../../metadata/hybrid_proof.zig").Family.index_owner_ack.skipAbsent(self, field);
     }
 
     pub fn jsonStringify(self: @This(), writer: anytype) @TypeOf(writer.*).Error!void {
@@ -447,7 +447,7 @@ pub const InstallationControlResponse = struct {
     owner_mldsa87: ?[]const u8 = null,
     signing_failure: ?SigningFailure = null,
     pub fn nativeJsonSkipField(self: @This(), comptime field: []const u8) bool {
-        return std.mem.eql(u8, field, "owner_mldsa87") and self.owner_mldsa87 == null;
+        return @import("../../metadata/hybrid_proof.zig").Family.index_owner_ack.skipAbsent(self, field);
     }
 
     pub fn jsonStringify(self: @This(), writer: anytype) @TypeOf(writer.*).Error!void {
@@ -756,7 +756,7 @@ pub const ControlResponse = union(enum) {
         owner_mldsa87: ?[]const u8 = null,
         signing_failure: ?SigningFailure = null,
         pub fn nativeJsonSkipField(self: @This(), comptime field: []const u8) bool {
-            return std.mem.eql(u8, field, "owner_mldsa87") and self.owner_mldsa87 == null;
+            return @import("../../metadata/hybrid_proof.zig").Family.index_owner_ack.skipAbsent(self, field);
         }
 
         pub fn jsonStringify(self: @This(), writer: anytype) @TypeOf(writer.*).Error!void {
@@ -1140,7 +1140,7 @@ pub const RaftClaimResponse = struct {
     claim_mldsa87: ?[]const u8 = null,
     signing_failure: ?SigningFailure = null,
     pub fn nativeJsonSkipField(self: @This(), comptime field: []const u8) bool {
-        return std.mem.eql(u8, field, "claim_mldsa87") and self.claim_mldsa87 == null;
+        return @import("../../metadata/hybrid_proof.zig").Family.index_target_claim.skipAbsent(self, field);
     }
     pub fn jsonStringify(self: @This(), writer: anytype) @TypeOf(writer.*).Error!void {
         try @import("../../metadata/store_root_enrollment.zig").writeFields(self, writer);
@@ -1160,7 +1160,19 @@ pub const ClaimResponse = union(enum) {
     raft_applied: RaftClaimResponse,
     raft_consumed: RaftConsumptionResponse,
     consumed: struct { root_generation: u64, outcome: native.ConsumeOutcome, proof: ?publication.RootProof = null, signing_failure: ?SigningFailure = null },
-    closed: struct { data: source_delivery.Data, root_generation: u64, proof: ?publication.RootProof = null, signing_failure: ?SigningFailure = null },
+    closed: struct {
+        data: source_delivery.Data,
+        root_generation: u64,
+        proof: ?publication.RootProof = null,
+        closure_mldsa87: ?[]const u8 = null,
+        signing_failure: ?SigningFailure = null,
+        pub fn nativeJsonSkipField(self: @This(), comptime field: []const u8) bool {
+            return @import("../../metadata/hybrid_proof.zig").Family.index_source_closure.skipAbsent(self, field);
+        }
+        pub fn jsonStringify(self: @This(), writer: anytype) @TypeOf(writer.*).Error!void {
+            try @import("../../metadata/store_root_enrollment.zig").writeFields(self, writer);
+        }
+    },
     applied: struct {
         root_generation: u64,
         outcome: native.ClaimOutcome,
@@ -1168,7 +1180,7 @@ pub const ClaimResponse = union(enum) {
         claim_mldsa87: ?[]const u8 = null,
         signing_failure: ?SigningFailure = null,
         pub fn nativeJsonSkipField(self: @This(), comptime field: []const u8) bool {
-            return std.mem.eql(u8, field, "claim_mldsa87") and self.claim_mldsa87 == null;
+            return @import("../../metadata/hybrid_proof.zig").Family.index_target_claim.skipAbsent(self, field);
         }
         pub fn jsonStringify(self: @This(), writer: anytype) @TypeOf(writer.*).Error!void {
             try @import("../../metadata/store_root_enrollment.zig").writeFields(self, writer);
@@ -1257,8 +1269,8 @@ pub const ClaimResponse = union(enum) {
                 }
                 if (value.proof) |proof| {
                     if (value.signing_failure != null or proof.root_generation != value.root_generation) return error.InvalidPrivateIndexClaimReceipt;
-                    try (source_delivery.Signed{ .data = value.data, .proof = proof }).verify();
-                }
+                    try (source_delivery.Signed{ .data = value.data, .proof = proof, .closure_mldsa87 = value.closure_mldsa87 }).verify();
+                } else if (value.closure_mldsa87 != null) return error.InvalidPrivateIndexClaimReceipt;
             },
             .applied => |value| {
                 if (request.closure != null or request.consume != null) return error.InvalidPrivateIndexClaimReceipt;
@@ -1329,6 +1341,7 @@ pub const ClaimResult = union(enum) {
     }
 
     pub fn nativeAckView(self: *const ClaimResult) ?publication.NativeSigningView {
+        if (self.* == .closed) return self.closed.view;
         if (self.* != .applied) return null;
         return if (self.applied.signing) |signing| signing.view else null;
     }
@@ -1339,6 +1352,12 @@ pub const ClaimResult = union(enum) {
         if (!std.crypto.timing_safe.eql([32]u8, expected, pq.key_id)) return error.IndexOwnerReceiptChanged;
         var next = self.*;
         try next.signClassical(root, node_id, store_id, reporter_incarnation);
+        if (next == .closed) {
+            try next.response().validate(request);
+            try next.closed.owned.countersign(next.closed.proof.?, pq);
+            self.* = next;
+            return;
+        }
         var signed = try next.response().requireSignedDelivery(request);
         try signed.countersign(next.applied.outcome.arena.allocator(), pq);
         next.applied.claim_mldsa87 = signed.claim_mldsa87;
@@ -1403,6 +1422,7 @@ pub const ClaimResult = union(enum) {
             self.consumed.signing_failure = failure;
         }
         if (self.* == .closed) {
+            self.closed.owned.clearSignature();
             self.closed.proof = null;
             self.closed.signing_failure = failure;
         }
@@ -1430,9 +1450,9 @@ pub const ClaimResult = union(enum) {
             .acknowledged => .acknowledged,
             .raft_applied => |value| .{ .raft_applied = value },
             .raft_consumed => |value| .{ .raft_consumed = value },
-            .raft_closed => |*value| .{ .closed = .{ .root_generation = value.root_generation, .data = value.owned.data, .proof = value.proof, .signing_failure = value.signing_failure } },
+            .raft_closed => |*value| .{ .closed = .{ .root_generation = value.root_generation, .data = value.owned.data, .closure_mldsa87 = value.owned.closure_mldsa87, .proof = value.proof, .signing_failure = value.signing_failure } },
             .consumed => |value| .{ .consumed = .{ .root_generation = value.root_generation, .outcome = value.outcome.value, .proof = value.proof, .signing_failure = value.signing_failure } },
-            .closed => |*value| .{ .closed = .{ .root_generation = value.root_generation, .data = value.owned.data, .proof = value.proof, .signing_failure = value.signing_failure } },
+            .closed => |*value| .{ .closed = .{ .root_generation = value.root_generation, .data = value.owned.data, .closure_mldsa87 = value.owned.closure_mldsa87, .proof = value.proof, .signing_failure = value.signing_failure } },
             .applied => |value| .{ .applied = .{ .root_generation = value.root_generation, .outcome = value.outcome.value, .signed_delivery = value.signed_delivery, .claim_mldsa87 = value.claim_mldsa87, .signing_failure = value.signing_failure } },
         };
     }
@@ -2603,13 +2623,24 @@ const TestDeliveryTransport = struct {
         }
         return result;
     }
+    fn testSigner(root: local.storage_db_root_signing_identity.State) !local.storage_db_root_signing_identity.PqIdentity {
+        const signing = local.storage_db_root_signing_identity;
+        const public = (try signing.MLDSA87.KeyPair.generateDeterministic(@splat(22))).public_key.toBytes();
+        return .{ .seed = @splat(22), .root_incarnation = root.root_incarnation, .key_id = signing.pqKeyId(&public) };
+    }
+
     fn claimsDirect(ptr: *anyopaque, alloc: std.mem.Allocator, table: []const u8, group: u64, request: ClaimRequest, context: operation.RequestContext) !ClaimResult {
         const self: *@This() = @ptrCast(@alignCast(ptr));
         try request.validate(group);
         self.calls += 1;
         var result = try claimStep(alloc, self.driver, self.driver, table, request, context);
         errdefer result.deinit();
-        if (result.needsSigning()) try result.signNative(self.root, 2, 3, 4);
+        if (result.needsSigning()) {
+            if (result.nativeAckView() != null and result.nativeAckView().?.ack_pq_key_id != null) {
+                const pq = try testSigner(self.root);
+                try result.signNativeHybrid(request, self.root, 2, 3, 4, &pq);
+            } else try result.signNative(self.root, 2, 3, 4);
+        }
         return result;
     }
     pub fn control(self: *@This(), alloc: std.mem.Allocator, table: []const u8, request: Request, context: operation.RequestContext) !std.json.Parsed(ControlResponse) {
@@ -2832,6 +2863,15 @@ fn testDeliveryProducerMode(alloc: std.mem.Allocator, permission: publication.Ow
             pending_target = true;
         }
         if (producer.phase == .resolve_accept) {
+            if (permission.native_signing.?.ack_pq_key_id != null) {
+                const retained = producer.closed orelse return error.MissingDeliveryProof;
+                try std.testing.expect(retained.owned.closure_mldsa87 != null);
+                try retained.owned.signed(retained.proof).verify();
+                for (retained.owned.data.parts.items) |part| {
+                    try std.testing.expect(part.target.claim_mldsa87 != null);
+                    try part.target.verifyRecorded(part.rows);
+                }
+            }
             resolved = true;
             try std.testing.expectEqual(@as(usize, 0), driver.consumption_calls);
             try std.testing.expect(producer.read == null and producer.plan == null and producer.delivered == null);
@@ -3325,6 +3365,23 @@ test "relational index publication claim receiver binds fresh build permission w
             closed.closed.root_generation += 1;
             try std.testing.expectError(error.IndexOwnerReceiptChanged, closed.signNative(root, 2, 3, 4));
             closed.closed.root_generation -= 1;
+            {
+                const signing = local.storage_db_root_signing_identity;
+                const public = (try signing.MLDSA87.KeyPair.generateDeterministic(@splat(22))).public_key.toBytes();
+                const pq: signing.PqIdentity = .{ .seed = @splat(22), .root_incarnation = root.root_incarnation, .key_id = signing.pqKeyId(&public) };
+                closed.closed.view.ack_pq_key_id = pq.key_id;
+                try std.testing.expectError(error.IndexOwnerReceiptChanged, closed.signNative(root, 2, 3, 4));
+                try closed.signNativeHybrid(close_request, root, 2, 3, 4, &pq);
+                const bytes = try std.json.Stringify.valueAlloc(alloc, closed.response(), .{});
+                defer alloc.free(bytes);
+                var decoded_close = try std.json.parseFromSlice(ClaimResponse, alloc, bytes, .{});
+                defer decoded_close.deinit();
+                try decoded_close.value.validate(close_request);
+                try closed.closed.owned.signed(closed.closed.proof.?).requireVerifier(&public);
+                closed.signingFailed(.signing_failed);
+                try std.testing.expect(closed.response().closed.closure_mldsa87 == null);
+                closed.closed.view.ack_pq_key_id = null;
+            }
             try closed.signNative(root, 2, 3, 4);
             try closed.response().validate(close_request);
             try std.testing.expectEqual(native.ClaimCommand.memberDigest(target_command.claims[0]), closed.closed.owned.data.parts.items[0].inventory_xor);
@@ -3335,6 +3392,12 @@ test "relational index publication claim receiver binds fresh build permission w
             bad_close.closure.?.batch_digest[0] ^= 1;
             try std.testing.expectError(error.InvalidPrivateIndexClaimReceipt, claimStep(alloc, &driver, &driver, plan.before.name, bad_close, .{}));
         }
+        // Ensure detached signatures survive local transfer and HTTP arena
+        // teardown through resolution of an ambiguous acceptance.
+        var protected_permission = permission;
+        protected_permission.native_signing.?.ack_pq_key_id = (try TestDeliveryTransport.testSigner(root)).key_id;
+        try testDeliveryProducer(alloc, protected_permission, binding.?, root);
+        try testDeliveryProducerLocal(alloc, protected_permission, binding.?, root);
         try testDeliveryProducer(alloc, permission, binding.?, root);
         try @import("antfly_platform").allocator.checkAllAllocationFailures(alloc, testDeliveryProducer, .{ permission, binding.?, root });
         try testDeliveryProducerLocal(alloc, permission, binding.?, root);

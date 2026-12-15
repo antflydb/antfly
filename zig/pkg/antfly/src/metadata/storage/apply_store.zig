@@ -7263,6 +7263,13 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
         var hybrid = classical;
         hybrid.data.parts.items = &.{part};
         hybrid.proof = try hybrid.proof.sign(root, try hybrid.data.digest());
+        const target_only = hybrid;
+        const hybrid_proof = @import("../hybrid_proof.zig");
+        const complete_digest = try hybrid.data.digest();
+        hybrid.closure_mldsa87 = try hybrid_proof.signAlloc(.index_source_closure, a, &pq, hybrid.proof, complete_digest, complete_digest);
+        var source_only = classical;
+        const historical_digest = try source_only.data.digest();
+        source_only.closure_mldsa87 = try hybrid_proof.signAlloc(.index_source_closure, a, &pq, source_only.proof, historical_digest, historical_digest);
         const wire = try std.json.Stringify.valueAlloc(a, index_delivery.Request{ .signed = hybrid }, .{});
         try std.testing.expectEqual(topology_protocol.index_ack_pq_version, @import("../schema_reader_wire.zig").indexDeliveryDecoderVersion(wire));
         for ([_]bool{ false, true }) |historical| {
@@ -7288,6 +7295,8 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
             } else {
                 try std.testing.expectError(error.IndexOwnerReceiptChanged, store.verifyStandbyIndexDeliveryTxn(&txn, group, source_key, legacy.source_bytes.?));
                 try std.testing.expectError(error.IndexOwnerReceiptChanged, store.verifyRelationalIndexSourceDeliveryTxn(&txn, group, classical));
+                try std.testing.expectError(error.IndexOwnerReceiptChanged, store.verifyRelationalIndexSourceDeliveryTxn(&txn, group, target_only));
+                try std.testing.expectError(error.IndexOwnerReceiptChanged, store.verifyRelationalIndexSourceDeliveryTxn(&txn, group, source_only));
                 var prepared = try store.parseRelationalIndexSourceAcceptanceTxn(&txn, group, wire);
                 defer prepared.deinit();
                 try store.verifyStandbyIndexDeliveryTxn(&txn, group, source_key, prepared.source_bytes.?);
@@ -33245,8 +33254,8 @@ pub const ApplyStore = struct {
         }
     };
 
-    fn requireIndexClaimVerifierTxn(self: *ApplyStore, txn: *docstore.DocStore.Txn, group: u64, signed: index_publication.SignedClaimDelivery) !void {
-        const public = self.indexAckVerifierTxn(txn, group, signed.proof.identity) catch |err| switch (err) {
+    fn requireIndexDeliveryVerifierTxn(self: *ApplyStore, txn: *docstore.DocStore.Txn, group: u64, signed: anytype) !void {
+        const public = self.indexProofVerifierTxn(txn, group, signed.proof.identity) catch |err| switch (err) {
             error.StoreRootEnrollmentChanged => return error.IndexOwnerReceiptChanged,
             else => return err,
         };
@@ -33267,7 +33276,8 @@ pub const ApplyStore = struct {
         const source = record.signed.value.data.source;
         var buf: [192]u8 = undefined;
         if (!std.mem.eql(u8, key, try index_delivery.sourceKey(&buf, group, source.fence.namespace.table_id, source.ordinal))) return error.InvalidMetadataHAEffect;
-        for (record.signed.value.data.parts.items) |part| try self.requireIndexClaimVerifierTxn(txn, group, part.target);
+        try self.requireIndexDeliveryVerifierTxn(txn, group, record.signed.value);
+        for (record.signed.value.data.parts.items) |part| try self.requireIndexDeliveryVerifierTxn(txn, group, part.target);
     }
 
     fn verifyStandbyIndexProofTxn(self: *ApplyStore, txn: *docstore.DocStore.Txn, group: u64, key: []const u8, raw: []const u8) !void {
@@ -33285,20 +33295,20 @@ pub const ApplyStore = struct {
         const receipt = retained.signed.receipt;
         var buf: [160]u8 = undefined;
         if (!std.mem.eql(u8, key, try index_publication.proofKey(&buf, group, receipt.owner.namespace.table_id, receipt.owner.ordinal, receipt.action))) return error.InvalidMetadataHAEffect;
-        const public = try self.indexAckVerifierTxn(txn, group, retained.signed.proof.identity);
+        const public = try self.indexProofVerifierTxn(txn, group, retained.signed.proof.identity);
         try retained.signed.requireVerifier(public);
     }
 
     /// Resolve the signer hint and admission policy from the same enrollment.
     /// Fetch the borrowed verifier last. Further txn reads can invalidate it.
-    fn indexAckVerifierTxn(self: *ApplyStore, txn: *docstore.DocStore.Txn, group: u64, identity: store_root_enrollment.Identity) !?*const StoreRootSigning.PqPublicKey {
+    fn indexProofVerifierTxn(self: *ApplyStore, txn: *docstore.DocStore.Txn, group: u64, identity: store_root_enrollment.Identity) !?*const StoreRootSigning.PqPublicKey {
         const enrolled = (try self.storeRootEnrollmentTxn(txn, group, identity)) orelse return error.StoreRootEnrollmentChanged;
         const id = enrolled.pq_key_id orelse return self.storeRootPqKeyTxn(txn, group, enrolled);
         const activation = try self.requireTopologyActivationTxn(txn, group, topology_protocol.pq_store_root_version);
         var buf: [256]u8 = undefined;
         const raw = try stagingGet(txn, try store_root_enrollment.pqKey(&buf, group, enrolled.store_id, enrolled.root_incarnation));
         const public = try storeRootPqVerifier(id, raw);
-        return if (activation.version >= topology_protocol.index_ack_pq_version) public else null;
+        return if (@import("../hybrid_proof.zig").Family.index_owner_ack.active(activation.version)) public else null;
     }
 
     fn prepareRelationalIndexOwnerAckTxn(self: *ApplyStore, txn: *docstore.DocStore.Txn, group_id: u64, bytes: []const u8) !IndexOwnerAck {
@@ -33347,7 +33357,7 @@ pub const ApplyStore = struct {
         } else if (retained != null) return error.InvalidCatalogRecord;
         const cleanup_refresh = head.phase == .canceling and logical_present and (action == .fenced or action == .reserved) and (try previous_owner.latestReceiptAction()) == action;
         try self.requireIndexOwnerRootProofTxn(txn, group_id, ack.signed.receipt.owner, ack.signed.receipt.position, ack.signed.proof, head.reader_requirements, action == .canceled or action == .cancel_released or cleanup_refresh);
-        const pq_public = self.indexAckVerifierTxn(txn, group_id, ack.signed.proof.identity) catch |err| switch (err) {
+        const pq_public = self.indexProofVerifierTxn(txn, group_id, ack.signed.proof.identity) catch |err| switch (err) {
             error.StoreRootEnrollmentChanged => return error.IndexOwnerReceiptChanged,
             else => return err,
         };
@@ -33704,7 +33714,7 @@ pub const ApplyStore = struct {
         try signed.verifyFor(command);
         const cut = try self.currentIndexBuildOwnerTxn(txn, group_id, command.binding, null);
         try self.requireIndexOwnerRootProofTxn(txn, group_id, cut.owner, signed.outcome.position, signed.proof, cut.head.reader_requirements, false);
-        try self.requireIndexClaimVerifierTxn(txn, group_id, signed);
+        try self.requireIndexDeliveryVerifierTxn(txn, group_id, signed);
         return signed.commitment();
     }
 
@@ -33759,13 +33769,14 @@ pub const ApplyStore = struct {
         const scope: Source.Scope = .{ .table_name = dispatch.value.table_name, .generation = raw[72..88].*, .schema_version = std.mem.readInt(u32, raw[88..92], .little), .tuple_fingerprint = raw[192..224].*, .nulls_not_distinct = raw[185] != 0 };
         if (scope.table_name.len != std.mem.readInt(u32, raw[92..96], .little) or !std.mem.eql(u8, &try scope.digest(), raw[40..72])) return error.PrivateIndexOwnerJobChanged;
         try self.requireIndexOwnerRootProofTxn(txn, group_id, source.owner, try data.header.orderedPosition(), signed.proof, source.head.reader_requirements, false);
+        try self.requireIndexDeliveryVerifierTxn(txn, group_id, signed);
         for (data.parts.items) |part| {
             try part.target.verifyRecorded(part.rows);
             const target = try self.currentIndexBuildOwnerTxn(txn, group_id, part.target.outcome.binding, null);
             try self.requireIndexOwnerRootProofTxn(txn, group_id, target.owner, part.target.outcome.position, part.target.proof, target.head.reader_requirements, false);
-            try self.requireIndexClaimVerifierTxn(txn, group_id, part.target);
+            try self.requireIndexDeliveryVerifierTxn(txn, group_id, part.target);
         }
-        return signed.proof.commitment(try data.digest());
+        return signed.commitment();
     }
 
     const SourceDeliveryAuthority = struct {
@@ -33949,7 +33960,7 @@ pub const ApplyStore = struct {
     /// view is also used by independent proof families.
     fn nativeIndexAckSigningViewTxn(self: *ApplyStore, txn: *docstore.DocStore.Txn, group: u64, incarnation: metadata_incarnation.MetadataClusterIncarnation, table_id: u64) !?index_publication.NativeSigningView {
         var view = (try self.nativeIndexSigningViewForTableTxn(txn, group, incarnation, table_id, null)) orelse return null;
-        const verifier = self.indexAckVerifierTxn(txn, group, view.identity) catch |err| switch (err) {
+        const verifier = self.indexProofVerifierTxn(txn, group, view.identity) catch |err| switch (err) {
             error.StoreRootEnrollmentChanged => return null,
             else => return err,
         };
@@ -34100,7 +34111,7 @@ pub const ApplyStore = struct {
             if (requirements) |required| if (!current.schema_reader.supports(required)) return null;
         }
         const identity: store_root_enrollment.Identity = .{ .metadata_incarnation = incarnation, .node_id = current.node_id, .store_id = current.store_id, .root_incarnation = current.replica_root_incarnation, .public_key = current.replica_root_public_key };
-        const verifier = self.indexAckVerifierTxn(txn, group_id, identity) catch |err| switch (err) {
+        const verifier = self.indexProofVerifierTxn(txn, group_id, identity) catch |err| switch (err) {
             error.StoreRootEnrollmentChanged => return null,
             else => return err,
         };
