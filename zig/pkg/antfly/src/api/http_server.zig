@@ -19987,6 +19987,37 @@ pub const ApiHttpServer = struct {
         return self.executePlainPublicTableQueryWithDelivery(alloc, source, table_name, body, row_filter_json, authenticated_identity, request_deadline_ns, query_embedding_security_scope, cancellation, response_label, catalog_resolver, null);
     }
 
+    /// Producer names and identity borrow the query arena until synchronous
+    /// delivery. Retain the exact sources that contributed to scoring, counts,
+    /// snippets and projections, including historical publications.
+    const ArtifactRead = struct {
+        server: *ApiHttpServer,
+        alloc: std.mem.Allocator,
+        request: api_operation.RequestContext,
+        caller: AuthenticatedIdentity,
+        physical: []const []const u8,
+        logical: []const []const u8,
+
+        fn checkGrants(self: *const ArtifactRead) !void {
+            for (self.logical) |source_table| {
+                try self.request.ensureActive();
+                // Corpus scores and counts require unrestricted row admission.
+                var grant = try authorizeDerivedRead(self.alloc, self.caller, source_table);
+                defer grant.deinit(self.alloc);
+                if (!grant.allowed or grant.filter_query_json != null) return error.Forbidden;
+            }
+        }
+
+        pub fn revalidate(self: *const ArtifactRead) !void {
+            try self.request.ensureActive();
+            const current = try self.server.logicalTableNamesInArena(self.alloc, self.request, self.physical);
+            for (current, self.logical) |name, admitted| {
+                if (!std.mem.eql(u8, name, admitted)) return error.CatalogGenerationChanged;
+            }
+            try self.checkGrants();
+        }
+    };
+
     fn requireContextIndexQueryRead(
         self: *ApiHttpServer,
         resolver: *CatalogQueryResolver,
@@ -19994,16 +20025,16 @@ pub const ApiHttpServer = struct {
         table_name: []const u8,
         query: *db_mod.types.SearchRequest,
         identity: AuthenticatedIdentity,
-    ) !void {
+    ) !?ArtifactRead {
         const scope = @import("context_index_access.zig");
         const a = resolver.arena;
         const request: api_operation.RequestContext = .{
             .deadline_ns = query.execution_deadline_ns,
             .cancellation = query.cancellation orelse .none,
         };
-        const table = (try self.queryTableDefinition(a, resolver, table_name, request)) orelse return;
+        const table = (try self.queryTableDefinition(a, resolver, table_name, request)) orelse return null;
         const selected = try scope.selectAlloc(a, table.indexes_json, query.*);
-        if (selected.roots.len == 0 and !selected.all_artifacts) return;
+        if (selected.roots.len == 0 and !selected.all_artifacts) return null;
         try distributed_graph.requireArtifactGraphFilters(a, query.*);
         if (selected.index_fences.len != 0) {
             // Reuse the owner-side incarnation check for direct index names
@@ -20030,15 +20061,15 @@ pub const ApiHttpServer = struct {
         }
         var caller = identity;
         caller.catalog_aliases = &.{};
-        const logical = try self.logicalTableNamesInArena(a, request, lineage.sources.keys());
-        for (logical) |source_table| {
-            try request.ensureActive();
-            // Corpus scoring and counts have no per-candidate lineage
-            // admission. A filtered reader has no unrestricted audience.
-            var grant = try authorizeDerivedRead(a, caller, source_table);
-            defer grant.deinit(a);
-            if (!grant.allowed or grant.filter_query_json != null) return error.Forbidden;
-        }
+        const read = ArtifactRead{
+            .server = self,
+            .alloc = a,
+            .request = request,
+            .caller = caller,
+            .physical = lineage.sources.keys(),
+            .logical = try self.logicalTableNamesInArena(a, request, lineage.sources.keys()),
+        };
+        try read.checkGrants();
         // Current declarations already have admission, even if a shard has
         // yet to publish their first historical membership.
         for (tables) |source_table| {
@@ -20054,6 +20085,7 @@ pub const ApiHttpServer = struct {
             .artifacts = owner_names orelse &.{},
             .allowed_source_ids = allowed.keys(),
         };
+        return if (read.physical.len == 0) null else read;
     }
 
     fn collectRecordedContextAudience(
@@ -20211,9 +20243,13 @@ pub const ApiHttpServer = struct {
             error.InvalidSchemaUpdateRequest, error.InvalidTableIndexMetadata => return error.InvalidQueryRequest,
             else => return err,
         };
-        if (authenticated_identity) |identity| {
-            try self.requireContextIndexQueryRead(resolver, source, table_name, &query_req.req, identity);
-        }
+        var release = @import("query_authorization.zig").Release(ArtifactRead){
+            .grant = if (authenticated_identity) |identity|
+                try self.requireContextIndexQueryRead(resolver, source, table_name, &query_req.req, identity)
+            else
+                null,
+        };
+        const guarded_delivery = release.wrap(delivery);
         self.validateQuerySortWithResolver(table_name, query_req.req, resolver) catch |err| switch (err) {
             error.TableNotFound => return error.TableNotFound,
             error.InvalidSchemaUpdateRequest => return error.InvalidQueryRequest,
@@ -20242,15 +20278,15 @@ pub const ApiHttpServer = struct {
         }
         const lake_request: api_operation.RequestContext = .{ .deadline_ns = request_deadline_ns, .cancellation = cancellation orelse .none };
         if (try self.queryTableDefinition(resolver.arena, resolver, table_name, lake_request)) |table| {
-            if (try @import("lake_index_text_query.zig").executeScopedWithDelivery(alloc, self, table, query_req.req, lake_request, delivery, resolver.lake_scope)) |result| return result;
+            if (try @import("lake_index_text_query.zig").executeScopedWithDelivery(alloc, self, table, query_req.req, lake_request, guarded_delivery, resolver.lake_scope)) |result| return release.finish(alloc, result);
         }
         if (query_req.req.remote_snapshot != null and query_req.req.native_query_cut == null) return error.InvalidQueryRequest;
         // Source-program preparation is a physical delivery choice, not a
         // change to every ordinary public query. Wire consumers keep the native
         // reader's owned-response shortcut; lake delivery was handled above.
-        const native_delivery = if (delivery) |sink| (if (sink.typed_result != null or sink.native_graph_result != null) sink else null) else null;
+        const native_delivery = if (guarded_delivery) |sink| (if (sink.typed_result != null or sink.native_graph_result != null) sink else null) else null;
         if (native_delivery != null) try query_req.prepareEncodedDelivery(alloc);
-        return (queryWithTransientReadRetryAndDelivery(
+        const result = (queryWithTransientReadRetryAndDelivery(
             alloc,
             self.sharedApiIo(),
             source,
@@ -20271,6 +20307,7 @@ pub const ApiHttpServer = struct {
             error.InvalidArgument => return error.InvalidQueryRequest,
             else => return err,
         }) orelse return error.TableNotFound;
+        return release.finish(alloc, result);
     }
 
     const CatalogGraphReadContext = struct {
@@ -20291,7 +20328,7 @@ pub const ApiHttpServer = struct {
             };
             // Resolve this owner's declarations and retained publications.
             // The source graph's grants have no authority on this owner.
-            try self.server.requireContextIndexQueryRead(self.resolver, self.reads orelse return error.UnsupportedQueryRequest, physical_name, &query, self.identity orelse return error.Forbidden);
+            _ = try self.server.requireContextIndexQueryRead(self.resolver, self.reads orelse return error.UnsupportedQueryRequest, physical_name, &query, self.identity orelse return error.Forbidden);
             return query.recorded_context_audience orelse error.Forbidden;
         }
 
@@ -58900,6 +58937,16 @@ test "artifact graph expansion rechecks historical target producers and rejects 
     binding.identity.?.permissions = &permissions;
     const audience = try authorize(&binding, "entities", fields);
     try std.testing.expectEqualDeep(db_mod.types.RecordedContextAudience{ .artifacts = &.{"summary"}, .allowed_source_ids = &.{"srv:9"} }, audience);
+    var query = db_mod.types.SearchRequest{ .fields = fields, .include_all_fields = false };
+    const read = (try server.requireContextIndexQueryRead(&resolver, binding.reads.?, "entities", &query, binding.identity.?)).?;
+    try read.revalidate();
+    // The query has already been admitted. Revoke access to the historical
+    // producer before the result is returned to the consumer.
+    const prior = permissions[1];
+    permissions[1] = permissions[0];
+    try std.testing.expectError(error.Forbidden, read.revalidate());
+    permissions[1] = prior;
+    try read.revalidate();
     var filters = [_]usermgr.RowFilterEntry{try usermgr.RowFilterEntry.initOwned(arena.allocator(), "private", "{\"term\":{\"tenant\":\"acme\"}}")};
     binding.identity.?.row_filter = &filters;
     try std.testing.expectError(error.Forbidden, authorize(&binding, "entities", fields));

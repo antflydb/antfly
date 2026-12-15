@@ -232,6 +232,24 @@ class HybridProofPolicy(unittest.TestCase):
 
 
 class QueryAuthorizationPolicy(unittest.TestCase):
+    def test_artifact_release_covers_native_and_lake_delivery(self):
+        source = (ROOT / "antfly/src/api/http_server.zig").read_text()
+        start = source.index("fn executePlainPublicTableQueryWithDelivery(")
+        ts = tokens(
+            source[start : source.index("const CatalogGraphReadContext", start)]
+        )
+        values = [token.value for token in ts]
+        body = values[values.index("{") + 1 :]
+        flow = "".join(body)
+        # Only the guard may see the original sink. Both engines can fall
+        # back to owned JSON after a typed or streaming sink was requested.
+        self.assertEqual(body.count("delivery"), 1)
+        self.assertIn("tryself.requireContextIndexQueryRead(", flow)
+        self.assertIn("constguarded_delivery=release.wrap(delivery);", flow)
+        self.assertIn("lake_request,guarded_delivery,resolver.lake_scope", flow)
+        self.assertIn("constnative_delivery=if(guarded_delivery)", flow)
+        self.assertEqual(flow.count("returnrelease.finish(alloc,result);"), 2)
+
     def test_graph_attempt_rechecks_foreign_grants_before_returning_results(self):
         source = (ROOT / "antfly/src/api/distributed_graph.zig").read_text()
         ts = tokens(source)

@@ -316,3 +316,130 @@ test "artifact graph expansion rechecks foreign ownership rows and borrowed audi
     fixture.allowed = false;
     try std.testing.expectError(error.Forbidden, reads.revalidate(a));
 }
+
+const response = @import("antfly_local_sources").api_query_response;
+
+/// Synchronous handoff for derived results. Producers can switch between
+/// owned JSON, wire, typed and graph delivery after planning. Recheck at the
+/// selected handoff, without buffering a stream or extending a borrowed view.
+pub fn Release(comptime Grant: type) type {
+    return struct {
+        grant: ?Grant,
+        original: ?response.Delivery = null,
+        started: bool = false,
+
+        const Self = @This();
+
+        pub fn wrap(self: *Self, requested: ?response.Delivery) ?response.Delivery {
+            if (self.grant == null) return requested;
+            var sink = requested orelse return null;
+            self.original = sink;
+            sink.ptr = self;
+            sink.start_fn = start;
+            sink.write_fn = write;
+            if (sink.typed_result != null) sink.typed_result = .{ .ptr = self, .consume = typed };
+            if (sink.native_graph_result != null) sink.native_graph_result = .{ .ptr = self, .consume = graph };
+            return sink;
+        }
+
+        fn start(ctx: *anyopaque, size: usize) anyerror!void {
+            const self: *Self = @ptrCast(@alignCast(ctx));
+            try self.grant.?.revalidate();
+            const sink = self.original.?;
+            try sink.start_fn(sink.ptr, size);
+            self.started = true;
+        }
+
+        fn write(ctx: *anyopaque, bytes: []const u8) anyerror!void {
+            const self: *Self = @ptrCast(@alignCast(ctx));
+            if (!self.started) return error.Forbidden;
+            const sink = self.original.?;
+            try sink.write_fn(sink.ptr, bytes);
+        }
+
+        fn typed(ctx: *anyopaque, view: response.ResultView) anyerror!void {
+            const self: *Self = @ptrCast(@alignCast(ctx));
+            try self.grant.?.revalidate();
+            const sink = self.original.?.typed_result.?;
+            try sink.consume(sink.ptr, view);
+        }
+
+        fn graph(ctx: *anyopaque, results: []const types.GraphSearchResult) anyerror!void {
+            const self: *Self = @ptrCast(@alignCast(ctx));
+            try self.grant.?.revalidate();
+            const sink = self.original.?.native_graph_result.?;
+            try sink.consume(sink.ptr, results);
+        }
+
+        pub fn finish(self: *const Self, alloc: std.mem.Allocator, value: response.QueryResponse) !response.QueryResponse {
+            var result = value;
+            errdefer result.deinit(alloc);
+            if (result.delivered_bytes == null) {
+                if (self.grant) |grant| try grant.revalidate();
+            }
+            return result;
+        }
+    };
+}
+
+test "artifact graph expansion checks release before every owned or synchronous result" {
+    const Access = struct {
+        allowed: *bool,
+
+        pub fn revalidate(self: @This()) !void {
+            if (!self.allowed.*) return error.Forbidden;
+        }
+    };
+    const Sink = struct {
+        calls: usize = 0,
+
+        fn record(raw: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.calls += 1;
+        }
+
+        fn start(raw: *anyopaque, _: usize) !void {
+            record(raw);
+        }
+        fn write(raw: *anyopaque, _: []const u8) !void {
+            record(raw);
+        }
+        fn typed(raw: *anyopaque, _: response.ResultView) !void {
+            record(raw);
+        }
+        fn graph(raw: *anyopaque, _: []const types.GraphSearchResult) !void {
+            record(raw);
+        }
+    };
+    const a = std.testing.allocator;
+    var allowed = true;
+    var gate = Release(Access){ .grant = .{ .allowed = &allowed } };
+    var wire = Sink{};
+    var typed = Sink{};
+    var graph = Sink{};
+    const sink = gate.wrap(.{
+        .ptr = &wire,
+        .start_fn = Sink.start,
+        .write_fn = Sink.write,
+        .typed_result = .{ .ptr = &typed, .consume = Sink.typed },
+        .native_graph_result = .{ .ptr = &graph, .consume = Sink.graph },
+    }).?;
+    const row = sink.typed_result.?;
+    const relation = sink.native_graph_result.?;
+    const view: response.ResultView = .{ .result = .{ .took = 0, .status = 200 } };
+    allowed = false;
+    try std.testing.expectError(error.Forbidden, sink.start_fn(sink.ptr, 2));
+    try std.testing.expectError(error.Forbidden, sink.write_fn(sink.ptr, "{}"));
+    try std.testing.expectError(error.Forbidden, row.consume(row.ptr, view));
+    try std.testing.expectError(error.Forbidden, relation.consume(relation.ptr, &.{}));
+    try std.testing.expectError(error.Forbidden, gate.finish(a, .{ .json = try a.dupe(u8, "{}") }));
+    try std.testing.expectEqual(0, wire.calls + typed.calls + graph.calls);
+    allowed = true;
+    try sink.start_fn(sink.ptr, 2);
+    try sink.write_fn(sink.ptr, "{}");
+    try row.consume(row.ptr, view);
+    try relation.consume(relation.ptr, &.{});
+    try std.testing.expectEqual(2, wire.calls);
+    try std.testing.expectEqual(1, typed.calls);
+    try std.testing.expectEqual(1, graph.calls);
+}

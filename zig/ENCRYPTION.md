@@ -40,8 +40,11 @@ verify recovery from a retained copy after rotation.
   [query authorization](pkg/antfly/src/api/query_authorization.zig).
   MATCH predicates borrow the admitted source and keep their own decision
   caches. Resolver candidates bind the target table grant before point,
-  bulk and ranked reads. Check revocation and source changes before
-  returning derived data.
+  bulk and ranked reads. For recorded context artifacts, keep the admitted
+  source names through execution. Recheck physical-to-logical mappings
+  and unrestricted producer grants before returning owned JSON, starting
+  a stream or handing off a typed or native graph result. A change during
+  an already started stream cannot retract bytes already delivered.
 - **Proofs.** The [shared policy](pkg/antfly/src/metadata/hybrid_proof.zig)
   negotiates managed file, initial foreign key retirement, SQL binding and
   relational index proof versions. A durable hybrid requirement blocks
@@ -4228,6 +4231,20 @@ producer checks compare the request predicate to the current credential's
 resolved row policy, including metadata references. A change requires a
 fresh query. This check runs at the graph result boundary. It does not
 establish an atomic policy snapshot through later response delivery.
+
+The public query coordinator retains the recorded artifact producers
+through native and lake execution. At handoff it resolves their logical
+names again and checks unrestricted read access against the admitted
+identity and live policy. The guard runs before the stream starts or a
+typed or native graph consumer receives a borrowed result. If execution
+falls back to owned JSON, a failed check discards the response. This
+covers producer access for the admitted artifact audience. Foreign graph
+targets still have their own graph result boundary.
+
+Stripped Debug CLI `3753f0812bbf` passed all 21 context source cases
+on local servers, including directory and encrypted APFS variants.
+The native tests separately exercise revocation after admission and all
+four result handoffs.
 
 Stripped Debug CLI `c0fe1b824af7` passed 18 [authorization cases](e2e/antfly/test_context_sources_auth.py)
 on directories and encrypted APFS, including one- and three-shard graph
