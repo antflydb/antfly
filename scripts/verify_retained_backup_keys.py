@@ -130,6 +130,16 @@ RAFT_CAPTURE_FILES = (
 )
 
 
+LAKE_CACHE_FORMAT = "lake_cache_key"
+LAKE_CACHE_EVIDENCE = (
+    "scope",
+    "revision",
+    "owner",
+    "wrapping_key_id",
+    "envelope_cipher",
+    "payload_cipher",
+    "recovery",
+)
 ARTIFACT_ROOTS = {
     "artifact_root": ("verify-artifacts", "artifact_keyring"),
     "pgwire_spool": ("verify-pgwire-spool", "spool_keyring"),
@@ -315,6 +325,14 @@ def valid_lsm_scope(copy):
     )
 
 
+def valid_cache_owner(owner):
+    return (
+        isinstance(owner, str)
+        and re.fullmatch("[0-9a-f]{64}", owner) is not None
+        and owner != "0" * 64
+    )
+
+
 def inventory(raw):
     manifest = json.loads(raw, object_pairs_hook=unique_fields)
     if (
@@ -337,6 +355,7 @@ def inventory(raw):
         if fmt not in (
             "aflite",
             "afe",
+            LAKE_CACHE_FORMAT,
             *ARTIFACT_ROOTS,
             "directory_key",
             "raft_snapshot",
@@ -445,6 +464,8 @@ def inventory(raw):
         for field in required.get(fmt, ()):
             if not isinstance(copy.get(field), str) or not copy[field].strip():
                 raise ValueError(f"{fmt} requires {field} at index {i}")
+        if fmt == LAKE_CACHE_FORMAT and not valid_cache_owner(copy.get("owner")):
+            raise ValueError(f"invalid lake cache owner at index {i}")
         if fmt in ARTIFACT_ROOTS and any(
             not isinstance(copy.get(field), str)
             or not re.fullmatch("[0-9a-f]{64}", copy[field])
@@ -1088,6 +1109,23 @@ def retained_dependencies(copy, check_ciphers):
             if check_ciphers:
                 unknown = copy["native_unclassified_artifacts"]
                 complete = complete and type(unknown) is int and unknown == 0
+    elif fmt == LAKE_CACHE_FORMAT:
+        if (
+            copy["scope"] != "antfly/lake-range-cache/v1"
+            or type(copy["revision"]) is not int
+            or copy["revision"] != 1
+            or not valid_cache_owner(copy["owner"])
+            or copy["envelope_cipher"] not in ARCHIVE_CIPHERS
+            or copy["payload_cipher"] != "xchacha20-poly1305"
+            or copy["recovery"] != "disposable"
+        ):
+            raise ValueError("invalid lake cache evidence")
+        add(
+            "cache_envelope",
+            copy["wrapping_key_id"],
+            copy["owner"],
+            {copy["envelope_cipher"], copy["payload_cipher"]},
+        )
     elif fmt in ARTIFACT_ROOTS:
         validate_root_evidence(copy)
         add(
@@ -2728,6 +2766,45 @@ def authenticate_artifact_root(
     return proof, observed
 
 
+def verify_cache_key(copy, args, root, keyring, profile_generation, verified_sources):
+    root = root.absolute()
+    marker = root / "encrypted-v1" / "lake-range.key"
+    ring = Path(keyring).absolute()
+    try:
+        info = marker.lstat()
+        if not stat.S_ISREG(info.st_mode):
+            raise ValueError("invalid cache marker")
+        if args.max_input_bytes is not None and info.st_size > args.max_input_bytes:
+            return {"status": "unverified", "reason": "input_limit_exceeded"}
+        observed = [(marker, file_generation(info)), recovery_generation(ring)]
+        if profile_generation is not None:
+            observed.append(profile_generation)
+        # The native verifier hashes exactly the bytes it unlocks under OWNER.lock.
+        report = native_report(
+            [args.antfly, "storage", "verify-lake-cache-key", root, ring], args.timeout
+        )
+        if not current_generations(observed):
+            return {"status": "unverified", "reason": "source_changed"}
+        if report["sha256"] != copy["sha256"] or report["owner"] != copy["owner"]:
+            return {"status": "unverified", "reason": "cache_inventory_mismatch"}
+        # The authenticated v1 scope fixes the range and inventory cipher.
+        evidence = {
+            "scope": report["scope"],
+            "revision": report["revision"],
+            "owner": report["owner"],
+            "wrapping_key_id": report["wrapping_key_id"],
+            "envelope_cipher": report["cipher"],
+            "payload_cipher": "xchacha20-poly1305",
+            "recovery": report["recovery"],
+        }
+        result = retirement_result(args, copy, evidence)
+    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+        return {"status": "unverified", "reason": "verification_failed"}
+    if result["status"] != "unverified":
+        verified_sources[copy["ref"]] = observed
+    return result
+
+
 def verify_artifact_root(
     copy, args, root, keyring, profile_generation, verified_sources
 ):
@@ -2778,6 +2855,8 @@ def verify(copy, args, verified_sources, blob_reports=None):
         keyring = args.keyring_profiles.get(profile_name, {}).get("keyring")
         if keyring is not None:
             profile_generation = args.keyring_profiles_generation
+    elif fmt == LAKE_CACHE_FORMAT:
+        keyring = getattr(args, "lake_cache_keyring", None)
     elif fmt in ARTIFACT_ROOTS:
         keyring = getattr(args, ARTIFACT_ROOTS[fmt][1], None)
     else:
@@ -2805,6 +2884,10 @@ def verify(copy, args, verified_sources, blob_reports=None):
         fmt in ("aflite", "managed_afe") and args.staging_dir is None
     ):
         return {"status": "unverified", "reason": "missing_recovery_configuration"}
+    if fmt == LAKE_CACHE_FORMAT:
+        return verify_cache_key(
+            copy, args, source_path, keyring, profile_generation, verified_sources
+        )
     if fmt in ARTIFACT_ROOTS:
         return verify_artifact_root(
             copy, args, source_path, keyring, profile_generation, verified_sources
@@ -3516,6 +3599,9 @@ def main(argv=None):
     )
     parser.add_argument(
         "--field-keyring", help="authorized managed Raft primary field keyring"
+    )
+    parser.add_argument(
+        "--lake-cache-keyring", help="external lake range cache wrapping keyring"
     )
     parser.add_argument(
         "--artifact-keyring", help="filesystem artifact root recovery keyring"

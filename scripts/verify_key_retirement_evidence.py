@@ -62,6 +62,8 @@ from verify_retained_backup_keys import (
     MANAGED_CIPHERS,
     ARCHIVE_CIPHERS,
     ARTIFACT_ROOTS,
+    LAKE_CACHE_EVIDENCE,
+    LAKE_CACHE_FORMAT,
     ROOT_EVIDENCE,
     BACKUP_FORMATS,
     BACKUP_RECOVERY_CHECKS,
@@ -532,6 +534,12 @@ def retained_bindings(entry, report, scan):
             for field in ("manifest_cipher", "run_cipher_counts"):
                 if field in copy:
                     yield (field, copy["expected_sha256"]), copy[field]
+            continue
+        if local and fmt == LAKE_CACHE_FORMAT:
+            # Different nodes may use the same cache root and owner. Only
+            # identical marker bytes must authenticate the same envelope.
+            proof = {k: copy[k] for k in LAKE_CACHE_EVIDENCE}
+            yield copy["expected_sha256"], (fmt, proof)
             continue
         if local and fmt in ARTIFACT_ROOTS:
             # Rewraps can change every envelope byte without changing the
@@ -1012,6 +1020,10 @@ def match_report(entry, report, start, end, now, fleet):
         raise ValueError("retirement targets differ from plan")
     if mode == LOCAL:
         status = local_status(report, scope, keys, ciphers, fleet)
+        if "inventory" not in entry and any(
+            copy.get("format") == LAKE_CACHE_FORMAT for copy in report["copies"]
+        ):
+            raise ValueError("lake cache owner requires a pinned inventory")
     else:
         if any(report.get(field) != value for field, value in scope.items()):
             raise ValueError("cloud scope or audit identity differs from plan")
@@ -1059,6 +1071,8 @@ def match_local_artifact(item, row):
             "fenced",
         ):
             raise ValueError("invalid retained selection phase")
+    elif fmt == LAKE_CACHE_FORMAT:
+        fields = ("owner",)
     elif fmt in ARTIFACT_ROOTS:
         fields = ("namespace", "envelope_sha256")
     elif fmt == "directory_index_checkpoint":

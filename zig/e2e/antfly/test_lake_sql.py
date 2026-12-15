@@ -24,6 +24,7 @@ import os
 import shutil
 import struct
 import subprocess
+import sys
 import time
 from dataclasses import dataclass
 from decimal import Decimal
@@ -7058,6 +7059,44 @@ def _write_cache_ring(path, key_id, cipher):
     )
 
 
+def _audit_lake_cache_retirement(binary, root, ring, pin, option, value, code):
+    inventory = root.with_suffix(".inventory.json")
+    copy = {
+        "format": "lake_cache_key",
+        "ref": root.name,
+        "path": str(root),
+        "owner": pin["owner"],
+        "sha256": pin["sha256"],
+    }
+    inventory.write_text(json.dumps({"version": 1, "copies": [copy]}))
+    audit = subprocess.run(
+        [
+            sys.executable,
+            Path(__file__).resolve().parents[3]
+            / "scripts/verify_retained_backup_keys.py",
+            inventory,
+            "--antfly",
+            binary,
+            "--lake-cache-keyring",
+            ring,
+            option,
+            value,
+        ],
+        check=False,
+        capture_output=True,
+        timeout=45,
+    )
+    assert audit.returncode == code, (audit.stdout, audit.stderr)
+    report = json.loads(audit.stdout)
+    assert (
+        report["status"]
+        == ("verified_clear", "retirement_dependency", "unverified")[code]
+    )
+    (result,) = report["copies"]
+    assert result["ref"] == root.name
+    return result
+
+
 def _check_lake_cache_keys(binary, caches, source, cache_kms):
     names = set()
     owners = set()
@@ -7109,6 +7148,11 @@ def _check_lake_cache_keys(binary, caches, source, cache_kms):
             assert marker.read_bytes() == original
             cache_kms.reject_decrypt.clear()
         else:
+            required = _audit_lake_cache_retirement(
+                binary, root, ring, before, "--retiring-key", "cache", 1
+            )
+            assert required["status"] == "requires_key"
+            assert required["wrapping_key_id"] == "cache"
             target_id = "cache-next"
             replacement = ring.with_suffix(".next")
             _write_cache_ring(replacement, target_id, "aes256-gcm")
@@ -7131,6 +7175,34 @@ def _check_lake_cache_keys(binary, caches, source, cache_kms):
             for path, digest in entries.items()
         )
         replacement.replace(ring)
+        if not cache_kms:
+            # Use the working replacement ring for both pins so the stale
+            # inventory fails independently of access to the retired key.
+            stale = _audit_lake_cache_retirement(
+                binary, root, ring, before, "--retiring-key", "cache", 2
+            )
+            assert stale["status"] == "unverified"
+            cleared = _audit_lake_cache_retirement(
+                binary, root, ring, after, "--retiring-key", "cache", 0
+            )
+            assert cleared["status"] == "verified_other_key"
+            for field in ("owner", "scope", "revision"):
+                assert cleared[field] == after[field]
+            assert cleared["wrapping_key_id"] == target_id
+            assert cleared["envelope_cipher"] == "aes256-gcm"
+            assert cleared["payload_cipher"] == "xchacha20-poly1305"
+            assert cleared["recovery"] == "disposable"
+            payload = _audit_lake_cache_retirement(
+                binary,
+                root,
+                ring,
+                after,
+                "--retiring-archive-cipher",
+                "xchacha20-poly1305",
+                1,
+            )
+            assert payload["status"] == "uses_retiring_archive_cipher"
+            assert payload["matched_archive_ciphers"] == ["xchacha20-poly1305"]
 
 
 def _protected_lake_cluster(binary, backend, config, cache_configs):

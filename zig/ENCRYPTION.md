@@ -3378,6 +3378,14 @@ marker atomically. If interrupted, run verification with each ring
 before retrying. Configure `lake_cache.keyring_path` to point at the
 verified ring before restarting. Check that the disk tier becomes ready
 on each reader. Successful source reads alone cannot prove recovery.
+
+Include externally keyed readers in the
+[local and fleet retirement inventory](../docs/reference/backup-preflight.md#disposable-lake-range-caches).
+The packaged standalone, Raft and QuePaxa cold restart tests check that
+the old wrapping key blocks retirement before rewrap, stale marker pins
+fail verification, and the replacement clears the old key while retaining
+the v1 payload cipher dependency.
+
 [Cache startup and cold-read tests](pkg/antfly/src/api/lake_sql_integration_test.zig)
 
 Stripped Debug CLI `92c040e49b55` passed the standalone, Raft and

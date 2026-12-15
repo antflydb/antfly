@@ -4473,3 +4473,86 @@ def test_root_generation_detects_mutation_during_enumeration(tmp_path, monkeypat
     monkeypatch.setattr(retention.os, "scandir", change_directory)
     with pytest.raises(ValueError, match="directory changed"):
         retention.root_generation(root, 100)
+
+
+def test_lake_cache_retirement_pins_and_profile(tmp_path, monkeypatch):
+    root = tmp_path / "cache"
+    marker = root / "encrypted-v1" / "lake-range.key"
+    marker.parent.mkdir(parents=True)
+    marker.write_bytes(b"marker")
+    ring = tmp_path / "ring"
+    ring.write_bytes(b"ring")
+    profiles = tmp_path / "profiles"
+    profiles.write_bytes(b"profiles")
+    copy = {
+        "format": "lake_cache_key",
+        "ref": "reader",
+        "path": "cache",
+        "sha256": hashlib.sha256(marker.read_bytes()).hexdigest(),
+        "owner": "ab" * 32,
+        "recovery_profile": "reader",
+    }
+    assert retention.inventory(json.dumps({"version": 1, "copies": [copy]})) == [copy]
+    for owner in (None, "0" * 64, "AB" * 32, "ab"):
+        with pytest.raises(ValueError, match="cache owner"):
+            retention.inventory(
+                json.dumps({"version": 1, "copies": [dict(copy, owner=owner)]})
+            )
+    args = SimpleNamespace(
+        inventory=tmp_path / "inventory",
+        timeout=1,
+        antfly="antfly",
+        retiring_keys={"old"},
+        max_input_bytes=6,
+        keyring_profiles={"reader": {"keyring": ring}},
+        keyring_profiles_generation=retention.recovery_generation(profiles),
+    )
+    proof = {
+        "scope": "antfly/lake-range-cache/v1",
+        "revision": 1,
+        "owner": copy["owner"],
+        "sha256": copy["sha256"],
+        "wrapping_key_id": "new",
+        "cipher": "aes256-gcm",
+        "recovery": "disposable",
+    }
+
+    def verify(command, timeout):
+        assert command == ["antfly", "storage", "verify-lake-cache-key", root, ring]
+        return proof
+
+    monkeypatch.setattr(retention, "native_report", verify)
+    sources = {}
+    result = retention.verify(copy, args, sources)
+    assert result["status"] == "verified_other_key"
+    assert {path for path, _ in sources["reader"]} == {profiles, ring, marker}
+    for field, bad in (
+        ("owner", "cd" * 32),
+        ("sha256", "ee" * 32),
+        ("revision", True),
+        ("scope", "antfly/lake-range-cache/v2"),
+        ("cipher", "unknown"),
+        ("wrapping_key_id", ""),
+        ("recovery", "required"),
+    ):
+        with monkeypatch.context() as patch:
+            patch.setitem(proof, field, bad)
+            observed = {}
+            assert retention.verify(copy, args, observed)["status"] == "unverified"
+            assert not observed
+
+    args.retiring_archive_ciphers = {"aes256-gcm", "xchacha20-poly1305"}
+    result = retention.verify(copy, args, {})
+    assert result["status"] == "uses_retiring_archive_cipher"
+    assert result["matched_archive_ciphers"] == sorted(args.retiring_archive_ciphers)
+    args.max_input_bytes = 5
+    assert retention.verify(copy, args, {})["reason"] == "input_limit_exceeded"
+    args.max_input_bytes = 6
+
+    def replace_marker(command, timeout):
+        marker.write_bytes(b"replacement")
+        return proof
+
+    monkeypatch.setattr(retention, "native_report", replace_marker)
+    assert retention.verify(copy, args, {})["reason"] == "source_changed"
+    assert not retention.current_generations(sources["reader"])

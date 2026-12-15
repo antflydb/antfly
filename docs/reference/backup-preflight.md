@@ -211,7 +211,7 @@ off-site copies and replicas. Stage those versions read-only. Supply a version
 1 JSON inventory with a nonempty `copies` array. Each entry contains a unique
 `ref` identifying the immutable version, its local `path` (relative to the
 inventory or absolute), `format` (`aflite`, `afe`, `managed_afe`, `directory_key`,
-`artifact_root`, `pgwire_spool`,
+`artifact_root`, `pgwire_spool`, `lake_cache_key`,
 `directory_primary_checkpoint`, `directory_wal_segment`, `directory_manifest_artifact`,
 `directory_index_artifact`, `raft_cohort_snapshot`, `raft_cohort_selection`,
 `raft_rotation_capture`, `raft_physical_generation`, `raft_ordinary_state`,
@@ -222,7 +222,7 @@ and its digests independently of the files being checked. For a retained
 `directory.key`, also supply the directory's enrolled `owner` from the
 catalog. Record each independently wrapped directory, including shard owners.
 
-For AFE, AFLite, artifact roots, replication spools or directory envelope copies that need different keyrings,
+For AFE, AFLite, artifact roots, replication spools, lake caches or directory envelope copies that need different keyrings,
 set `recovery_profile` on each inventory entry and supply a trusted
 `--keyring-profiles` JSON file. Each named profile contains `keyring` with an
 absolute path or a path relative to the profile file. An unknown profile
@@ -316,6 +316,37 @@ authenticated per-object cipher counts. A matching key or cipher returns
 exit 1 and incomplete verification returns exit 2. A clear result applies
 only to the inventoried copies. Check recovery of the catalog, upload
 fences, publication references and replication slots separately.
+
+#### Disposable lake range caches
+
+For each reader using an external cache keyring, stop the reader and run
+`antfly storage verify-lake-cache-key "$root" "$ring"` at the original
+configured cache root. The command needs exclusive access to the existing
+`encrypted-v1/OWNER.lock`. Moving a cache changes its owner identity.
+
+At enrollment, record a distinct `ref` per reader, `format` of
+`lake_cache_key`, the configured root as `path`, and the returned `owner`
+and `sha256` in a trusted inventory. The digest covers
+`encrypted-v1/lake-range.key`. Pin the inventory in the fleet plan.
+Readers on different hosts can share a path and owner digest while using
+different envelopes.
+
+```sh
+python3 scripts/verify_retained_backup_keys.py /retained/readers.json \
+  --lake-cache-keyring "$ring" --retiring-key "$OLD_KEY_ID"
+```
+
+A retained cache blocks retirement of its wrapping key. Rewrap it and
+record the verified replacement digest through the trusted catalog update
+process, or discard the disposable cache and record its destruction.
+An outdated digest makes the audit unverified even with the correct new
+keyring. The fleet check requires no backup replay for a disposable cache.
+
+The audit authenticates the envelope. Readers authenticate individual
+ranges on demand. Rewrap may change `envelope_cipher`. The v1 format
+still requires `xchacha20-poly1305` for ranges and the restart inventory,
+so `--retiring-archive-cipher xchacha20-poly1305` continues to report a
+dependency while that cache is retained.
 
 #### Directory envelopes
 

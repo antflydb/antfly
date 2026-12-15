@@ -4114,6 +4114,97 @@ def test_fleet_rejects_invalid_raft_transfer_pins(voter_plan, pins):
         evidence.reconcile(publish(), lambda: now)
 
 
+@pytest.fixture
+def lake_cache_plan(backup_plan, tmp_path):
+    plan, reports, _, _, _, publish, now = backup_plan
+
+    def add_node(node, digest="71" * 32):
+        entry = deepcopy(next(s for s in plan["scopes"] if s["id"] == "local"))
+        entry.update(id=node, report=f"{node}.json", inventory=f"{node}.inventory.json")
+        entry["scope"] = {"directory_envelope_roots": [], "repository_roots": []}
+        item = {"ref": node, "format": "lake_cache_key", "owner": "42" * 32}
+        inventory = tmp_path / entry["inventory"]
+        copies = [dict(**item, path="/var/cache/lake", sha256=digest)]
+        inventory.write_text(json.dumps({"version": 1, "copies": copies}))
+        row = dict(
+            **item,
+            expected_sha256=digest,
+            scope="antfly/lake-range-cache/v1",
+            revision=1,
+            wrapping_key_id="active",
+            envelope_cipher="aes256-gcm",
+            payload_cipher="xchacha20-poly1305",
+            recovery="disposable",
+            status="verified_other_key",
+        )
+        audit = deepcopy(reports["local"])
+        audit.update(directory_envelope_coverage=[], copies=[row])
+        audit["inventory_sha256"] = entry["inventory_sha256"] = hashlib.sha256(
+            inventory.read_bytes()
+        ).hexdigest()
+        reports[node] = audit
+        plan["scopes"].append(entry)
+        return row
+
+    def reconcile():
+        return evidence.reconcile(publish(), lambda: now)
+
+    return add_node, reconcile
+
+
+def test_lake_cache_requires_inventory_even_in_legacy_plans(
+    lake_cache_plan, backup_plan
+):
+    add_node, _ = lake_cache_plan
+    add_node("cache")
+    plan, reports, _, _, _, _, now = backup_plan
+    entry = next(s for s in plan["scopes"] if s["id"] == "cache")
+    del entry["inventory"]
+    start = evidence.timestamp(plan["not_before"])
+    with pytest.raises(ValueError, match="pinned inventory"):
+        evidence.match_report(entry, reports["cache"], start, now, now, None)
+
+
+def test_lake_cache_nodes_share_path_but_have_independent_keys(lake_cache_plan):
+    add_node, reconcile = lake_cache_plan
+    add_node("first")
+    second = add_node("second", digest="72" * 32)
+    second.update(wrapping_key_id="previous", envelope_cipher="xchacha20-poly1305")
+    result = reconcile()
+    assert result["status"] == evidence.DEPENDENCY, result
+    assert result["fleet"]["backup_recovery"]["copy_count"] == 3
+    previous = next(k for k in result["fleet"]["keys"] if k["key"] == "previous")
+    assert previous["dependencies"] == [
+        {"scope_id": "second", "ref": "second", "format": "lake_cache_key"}
+    ]
+
+
+@pytest.mark.parametrize(
+    "change",
+    [{"wrapping_key_id": "other"}, {"envelope_cipher": "xchacha20-poly1305"}],
+)
+def test_lake_cache_identical_markers_require_consistent_evidence(
+    lake_cache_plan, change
+):
+    add_node, reconcile = lake_cache_plan
+    add_node("first")
+    second = add_node("second")
+    assert reconcile()["status"] == evidence.CLEAR
+    second.update(change)
+    result = reconcile()
+    assert result["status"] == evidence.UNVERIFIED
+    assert result["fleet"]["unverified_scopes"] == ["first", "second"]
+
+
+def test_lake_cache_owner_must_match_inventory(lake_cache_plan):
+    add_node, reconcile = lake_cache_plan
+    row = add_node("first")
+    row["owner"] = "43" * 32
+    result = reconcile()
+    assert result["status"] == evidence.UNVERIFIED
+    assert result["fleet"]["unverified_scopes"] == ["first"]
+
+
 @pytest.mark.parametrize("fmt", ["artifact_root", "pgwire_spool"])
 @pytest.mark.parametrize(
     "change",
