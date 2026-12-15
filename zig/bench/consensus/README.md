@@ -583,6 +583,21 @@ All four trials recovered the indexed row state and exact catalog receipts on
 cold quorums. Both metadata builds used `-Dstrip=true`.
 [Per-trial results and executable digests](results/hosted-relation-rounds-2026-12-15-macos-arm64.jsonl)
 
+Two alternating Raft and QuePaxa pairs at `3aa978f955` ran the 32-client
+indexed lifecycle workload above, with 32 sequence creates from four
+catalog clients. Both runs used the same server executables, built with
+`-Dstrip=true`.
+
+| Stack | Data ops/s | Creates/s | Update p99 | Read-after-update p99 | DDL p99 | First cold read |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Raft | 339 | 16.78 | 911 ms | 229 ms | 1,699 ms | 3.69 s |
+| QuePaxa | 549 | 34.51 | 199 ms | 107 ms | 607 ms | 1.78 s |
+
+Table values are medians of individual trial summaries. All four trials
+verified 32 final counters and 32 deletions on a cold data quorum and
+all 32 catalog create receipts on a cold metadata quorum.
+[Per-trial results and executable digests](results/hosted-settled-proposals-2026-12-15-macos-arm64.jsonl)
+
 The same 64-client profile also exercised a temporary 25 ms wait for a
 buffered HTTP/1 request to obtain a handler permit. The experiment set
 `h1_request_admission_wait_ms` in the public data listener and kept its 32
@@ -1164,6 +1179,14 @@ Two earlier stripped loopback trials with eight clients recovered 1,798
 acknowledged traffic increments and 32 subsequent increments. They recorded
 longest acknowledgment gaps of 213 and 121 ms during the first cutover
 observation window and completed the follow-up compaction automatically.
+
+At `3aa978f955`, a four-client run built with `-Dstrip=true` recovered all
+3,051 acknowledged traffic writes and exact retry outcomes after two
+automatic compactions and a cold data quorum restart. The first compaction
+took 46.30 s to observe under load, with repeated local writer-admission
+deferrals and a longest acknowledgment gap of 1.29 s. The server reported
+cutover durations of 686 ms and 210 ms for the two generations.
+[Trial results and executable digests](results/hosted-settled-proposals-2026-12-15-macos-arm64.jsonl)
 
 A larger trial used 128 documents with 256 KiB of generated payload each.
 With two clients, both the buffered and streaming builds compacted roughly
