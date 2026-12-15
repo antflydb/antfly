@@ -757,15 +757,90 @@ test "a cold backup preserves an unannounced slow decision across a later round"
     }
 }
 
+test "two cold backups recover a slow decision at step fourteen" {
+    const Core = qp.Slot(u64, 3);
+    const Replica = qp.WalStore(u64, 3, TestWal);
+    const Schedule = struct {
+        const priorities: [2][3]u32 = .{ .{ 3, 1, 2 }, .{ 1, 3, 2 } };
+
+        fn send(p: *Core.Proposer, backup: usize, voter: usize, store: *Replica, random: std.Random) !Core.Action {
+            if (p.step % 4 == 0) p.priorities[voter] = priorities[backup][voter];
+            const req = try p.request(voter, random);
+            return p.receive(voter, try Core.Recorder.record(id, req, store));
+        }
+
+        fn pair(p: *Core.Proposer, backup: usize, first: usize, last: usize, stores: *[3]Replica, random: std.Random) !Core.Action {
+            try std.testing.expectEqual(.wait, try send(p, backup, first, &stores[first], random));
+            return send(p, backup, last, &stores[last], random);
+        }
+    };
+    const a = std.testing.allocator;
+    var wals: [3]TestWal = @splat(.{ .allocator = a });
+    defer for (&wals) |*wal| wal.deinit();
+    var rng = std.Random.DefaultPrng.init(33);
+    const random = rng.random();
+    const winner: Core.Proposal = .{ .priority = 3, .author = 1, .value = 42 };
+    const loser: Core.Proposal = .{ .priority = 1, .author = 2, .value = 43 };
+    var delayed: Core.Request = undefined;
+
+    for (0..2) |restart| {
+        var replicas: [3]Replica = undefined;
+        var opened: usize = 0;
+        defer for (replicas[0..opened]) |*replica| replica.deinit();
+        for (&replicas, &wals, 1..) |*replica, *wal, node| {
+            replica.* = try Replica.open(a, wal, node);
+            opened += 1;
+        }
+
+        if (restart == 0) {
+            // Establish the durable step-six decision in the model's
+            // initial state and keep the winner's last request in flight.
+            for (&replicas, 0..) |*replica, voter| {
+                const prior = if (voter == 2) loser else winner;
+                _ = try Core.Recorder.record(id, .{ .slot = id, .step = 5, .proposal = prior }, replica);
+            }
+            _ = try Core.Recorder.record(id, .{ .slot = id, .step = 6, .proposal = loser }, &replicas[2]);
+            var original: Core.Proposer = .{ .slot = id, .step = 6, .proposal = winner, .preferred = false };
+            delayed = try original.request(2, random);
+            try std.testing.expectEqualDeep(Core.Action{ .decide = winner.value }, try Schedule.pair(&original, 0, 0, 1, &replicas, random));
+            continue;
+        }
+
+        // Replay the later-round reachability trace from
+        // QuePaxaSlowRecovery with real proposer and WAL transitions.
+        _ = try Core.Recorder.record(id, delayed, &replicas[2]);
+        var first = try Core.Proposer.init(id, 1, 43, &replicas[1]);
+        var second = try Core.Proposer.init(id, 2, 43, &replicas[2]);
+        try std.testing.expectEqual(.wait, try Schedule.send(&first, 0, 0, &replicas[0], random));
+        try std.testing.expectEqual(.wait, try Schedule.send(&second, 1, 0, &replicas[0], random));
+        try std.testing.expectEqual(.broadcast, try Schedule.send(&first, 0, 2, &replicas[2], random));
+        for (6..9) |step| {
+            try std.testing.expectEqual(step, first.step);
+            try std.testing.expectEqual(.broadcast, try Schedule.pair(&first, 0, 0, 1, &replicas, random));
+        }
+        const step_nine = try first.request(0, random);
+        _ = try Core.Recorder.record(id, step_nine, &replicas[0]);
+        try std.testing.expectEqual(.broadcast, try Schedule.send(&second, 1, 1, &replicas[1], random));
+        try std.testing.expectEqual(8, second.step);
+        try std.testing.expectEqual(.broadcast, try Schedule.pair(&second, 1, 1, 2, &replicas, random));
+        for (9..14) |step| {
+            try std.testing.expectEqual(step, second.step);
+            try std.testing.expectEqual(.broadcast, try Schedule.pair(&second, 1, 0, 1, &replicas, random));
+        }
+        try std.testing.expectEqual(14, second.step);
+        try std.testing.expectEqualDeep(Core.Action{ .decide = winner.value }, try Schedule.pair(&second, 1, 0, 1, &replicas, random));
+    }
+}
+
 test "competing proposers agree after reordered traffic and repeated cold restarts" {
-    try exerciseReorderedRestarts(3, 96, 1200);
+    try exerciseReorderedRestarts(3, 96, 1200, 14);
 }
 
 test "five competing proposers preserve decisions on every cold majority" {
-    try exerciseReorderedRestarts(5, 256, 4800);
+    try exerciseReorderedRestarts(5, 1024, 4800, 18);
 }
 
-fn exerciseReorderedRestarts(comptime voters: usize, schedules: usize, ticks: usize) !void {
+fn exerciseReorderedRestarts(comptime voters: usize, schedules: usize, ticks: usize, minimum_decision_step: u64) !void {
     const Core = qp.Slot(u64, voters);
     const Replica = qp.WalStore(u64, voters, TestWal);
     const quorum = voters / 2 + 1;
@@ -901,10 +976,10 @@ fn exerciseReorderedRestarts(comptime voters: usize, schedules: usize, ticks: us
             } else return error.MajorityDidNotDecide;
         }
     }
-    // Ensure the schedules actually constrain agreement beyond the first
-    // two rounds and usually observe a decision before recovery branches.
+    // Require decisions deep enough in the protocol for the cold quorum
+    // recovery checks to exercise later rounds.
     try std.testing.expect(histories_with_a_decision > schedules * 9 / 10);
-    try std.testing.expect(latest_decision_step >= 14);
+    try std.testing.expect(latest_decision_step >= minimum_decision_step);
 }
 
 test "historical receipt hashes survive a gap spanning multiple hash anchors and cold reopen" {

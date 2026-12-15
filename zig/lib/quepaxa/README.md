@@ -14,27 +14,33 @@ The slot key contains the group, configuration epoch and log index. The host mus
 
 `WalStore` adapts this contract to Antfly's ordered WAL under one serialized owner per replica. It uses a dedicated WAL starting at LSN 1, with stable replica identity and a fixed value-ID width and voter count. Each frame includes a format version, group, configuration and slot. The underlying WAL supplies frame integrity. Before replying, the store requires the frame and its assigned LSN to be recoverable. On a persistent native WAL with synchronous commits, `appendSynced` uses the commit’s own durability boundary. With asynchronous commits it forces a sync. Adapters exposing only `append` and `sync` must complete both. An ambiguous write or sync failure stops the replica until recovery. Recovery checks every LSN before accepting requests. This first format replays the complete history into memory. Compaction and the format upgrade path must precede deployment.
 
-The [first-round agreement model](../../specs/tla/QuePaxaRound.tla) follows two competing proposers at three recorders through the fast decision at step 4 and the slow decision at step 6. It includes delayed and repeated requests, different quorums, catch-up to a higher step and every relative ordering of the backup's three priorities. A second set of initial states starts immediately after a fast quorum and a crash before announcement. The preferred proposer restarts with a different client value, and messages issued before the crash can still arrive. TLC explored 653,356 distinct states across both scenarios and found agreement throughout. Changing `Need` to 1, `FastAll` to `FALSE`, or `RememberBinding` to `FALSE` produced conflicting decisions. The Zig contract test replays the changed-quorum restart against three reopened WAL stores. A second Zig contract forces two backups to disagree at step four. One decides at step six and loses its announcement. After all recorders reopen, a different majority recovers that decision at step six or step ten depending on reply order. For each of the three intersection voters, the test also copies the recovered recorder states and tries every ordered two-voter quorum at each step of a single backup’s recovery through step ten. Every branch decides the original value. A negative control that omits the step-seven carry decides the competing value. Exhaustive later-round agreement, arbitrary crash schedules and liveness still require separate verification.
+The [first-round agreement model](../../specs/tla/QuePaxaRound.tla) follows two competing proposers at three recorders through the fast decision at step 4 and the slow decision at step 6. It includes delayed and repeated requests, different quorums, catch-up to a higher step and every relative ordering of the backup's three priorities. A second set of initial states starts immediately after a fast quorum and a crash before announcement. The preferred proposer restarts with a different client value, and messages issued before the crash can still arrive. TLC explored 653,356 distinct states across both scenarios and found agreement throughout. Changing `Need` to 1, `FastAll` to `FALSE`, or `RememberBinding` to `FALSE` produced conflicting decisions. The Zig contract test replays the changed-quorum restart against three reopened WAL stores. A second Zig contract forces two backups to disagree at step four. One decides at step six and loses its announcement. After all recorders reopen, a different majority recovers that decision at step six or step ten depending on reply order. For each of the three intersection voters, the test also copies the recovered recorder states and tries every ordered two-voter quorum at each step of a single backup’s recovery through step ten. Every branch decides the original value. A negative control that omits the step-seven carry decides the competing value. Agreement beyond bounded recovery schedules and liveness remain release gates.
 
 The repeated-recovery test interrupts the first recovery proposer at each step from 6 through 10. One recorder saves its request before it stops. Another request arrives after a fresh proposer starts with a different client value. Across three choices of the original quorum intersection and all six ordered surviving pairs per step, each of the 90 schedules decides the original value. The test copies recorder state from the recovered history at each interruption. [Single-slot recovery tests](src/contracts.zig)
 
 The packet-order tests run 96 fixed-seed schedules with three proposers and
-256 with five. They drop and reorder requests and replies and reopen each
-voter's WAL during the schedule. The runs observe decisions up to step 14.
-For each resulting history, every surviving majority gets an independent
-copy of its voters' WAL records and must recover a submitted value. If any
-proposer already decided, every recovery must return that value. This
-exercises all ten five-voter majorities, for 2,560 cold recovery branches.
+1,024 with five. They drop and reorder requests and replies and reopen each
+voter's WAL during the schedule. The tests require decisions at step 14 or
+later for three voters and step 18 or later for five. For each resulting
+history, every surviving majority gets an independent copy of its voters'
+WAL records and must recover a submitted value. If any proposer already
+decided, every recovery must return that value. This exercises all ten
+five-voter majorities, for 10,240 cold recovery branches.
 Disabling the previous-value carry after phase three produced conflicting
 decisions in the five-voter schedule at seed 8.
 [Single-slot recovery tests](src/contracts.zig)
 
 The [slow-decision recovery model](../../specs/tla/QuePaxaSlowRecovery.tla)
-starts with a durable step-six decision that has yet to be announced. It
-checks agreement through step ten as two cold backups run with fixed
-per-recorder priorities and delayed requests. TLC found agreement across
-6,353,385 distinct states. Turning off the phase-three carry allowed a
-second value to be decided. Run the model from `zig/` with
+starts with an unannounced durable decision at step six and follows two cold
+backups through step fourteen. It uses fixed per-recorder priorities and
+allows requests to arrive without their replies being counted. The model
+drops issued requests once every recorder is past their step and the
+originating proposer has stopped counting replies for it. Checking
+`BeforeLastStep` separately produces a reachability witness. The Zig test
+replays that schedule through reopened recorder WALs and decides the original
+value at step fourteen. TLC checked 8,580,473 distinct states with agreement
+throughout. Disabling the phase-three carry produced conflicting decisions.
+Run the agreement check from `zig/` with
 `make tla-check-quepaxa-slow-recovery`.
 
 ## Ordered log
@@ -157,7 +163,14 @@ slot-bound command. The command digest includes the position and an invocation
 nonce, so independent identical batches remain distinct. Voters reject the same
 scoped command in another slot and compaction preserves its original position
 and outcome without adding a reusable request key to the lookup index.
-Identified API requests continue to use their durable logical keys.
+Identified API requests continue to use their durable logical keys. The
+public batch key is scoped to the authenticated principal and shard group.
+For that group and catalog incarnation, a retry of the original batch
+recovers its result, and reuse for different contents conflicts. Compaction
+and voter replacement preserve this evidence. The client-supplied part of
+the key is opaque. A bounded retry contract needs a way to recognize expired
+requests and a durable admission fence that rejects them before execution,
+including after a cold restart.
 
 Hosted data workers also bind private split imports, restore staging, hidden
 foreign-key child mutations, schema publication, and retired merge source

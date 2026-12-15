@@ -9,16 +9,20 @@
   counted the higher-priority value at step six, and the remaining recorder
   counted a competing value. Both decisions and recorders concern one slot.
 
-  The state space separates delivery to a recorder from counting a reply.
-  Previously issued requests, including requests from before the restart, can
-  be delivered in a different order from the counted replies. Phase-zero draws
-  use one fixed set of per-recorder priorities. The model ends at step ten.
+  A request may reach a recorder without the proposer counting its reply.
+  A proposer counts a fresh reply to the same request on retransmission.
+  Uncounted requests, including requests from before the restart, can arrive
+  in any order. Phase-zero draws use fixed per-recorder priorities.
+  LastStep bounds the
+  model. Retire a posted request only when every recorder is already past
+  it and its proposer is no longer counting replies for that step.
 *)
 EXTENDS Naturals, FiniteSets
-CONSTANT CarryPrevious
+CONSTANTS CarryPrevious, LastStep
 Voters == 1..3
 Proposers == 1..2
-Steps == 4..10
+Steps == 4..LastStep
+Done == LastStep + 1
 Pack(priority, author, value) == 8 * priority + 2 * author + value
 Winner == Pack(3, 1, 0)
 Loser == Pack(1, 2, 1)
@@ -46,16 +50,24 @@ Record(r,s,v) ==
                       prev |-> IF s = r.s+1 THEN r.best ELSE 0]
     ELSE IF s = r.s THEN [r EXCEPT !.best = Max(@,v)] ELSE r
 
+RetainIssued(messages, recorders, proposers) ==
+    [i \in Proposers |-> [s \in Steps |->
+        IF s = proposers[i].s \/ (\E j \in Voters : s >= recorders[j].s)
+        THEN messages[i][s]
+        ELSE 0]]
+
 Post(i,j,s) ==
     /\ issued[i][s] # 0
     /\ LET r == Record(rec[j],s,Request(i,j,s))
        IN /\ r # rec[j] /\ rec' = [rec EXCEPT ![j] = r]
-    /\ UNCHANGED <<prop,issued,decisions>>
+    /\ issued' = RetainIssued(issued,rec',prop)
+    /\ UNCHANGED <<prop,decisions>>
 
 PostBeforeCrash(j,v) ==
     /\ LET r == Record(rec[j],6,v)
        IN /\ r # rec[j] /\ rec' = [rec EXCEPT ![j] = r]
-    /\ UNCHANGED <<prop,issued,decisions>>
+    /\ issued' = RetainIssued(issued,rec',prop)
+    /\ UNCHANGED <<prop,decisions>>
 
 Count(i,j,tie) ==
     LET p == prop[i]
@@ -71,14 +83,16 @@ Count(i,j,tie) ==
        /\ rec' = [rec EXCEPT ![j] = r]
        /\ IF p.seen = {}
           THEN /\ prop' = [prop EXCEPT ![i].seen = {j}, ![i].reply = Reply(r)]
-               /\ UNCHANGED <<issued,decisions>>
+               /\ issued' = RetainIssued(issued,rec',prop')
+               /\ UNCHANGED decisions
           ELSE /\ prop' = [prop EXCEPT ![i] =
-                   IF decide THEN Clear(11,0)
+                   IF decide THEN Clear(Done,0)
                    ELSE IF newest.s > p.s THEN Clear(newest.s,newest.first)
                    ELSE Clear(p.s+1,nextValue)]
-               /\ issued' = IF prop'[i].s \in Steps
-                            THEN [issued EXCEPT ![i][prop'[i].s] = prop'[i].v]
-                            ELSE issued
+               /\ LET messages == IF prop'[i].s \in Steps
+                                   THEN [issued EXCEPT ![i][prop'[i].s] = prop'[i].v]
+                                   ELSE issued
+                   IN issued' = RetainIssued(messages,rec',prop')
                /\ decisions' = IF decide THEN decisions \cup {Value(p.v)} ELSE decisions
 
 Next == (\E j \in Voters, v \in {Winner,Loser} : PostBeforeCrash(j,v))
@@ -86,4 +100,6 @@ Next == (\E j \in Voters, v \in {Winner,Loser} : PostBeforeCrash(j,v))
            (\E s \in Steps : Post(i,j,s)) \/ (\E tie \in BOOLEAN : Count(i,j,tie)))
 Spec == Init /\ [][Next]_vars
 Agreement == decisions = {Value(Winner)}
+ReachedLastStep == \E i \in Proposers : prop[i].s = LastStep
+BeforeLastStep == ~ReachedLastStep
 =========================================================================

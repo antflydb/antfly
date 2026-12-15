@@ -190,9 +190,9 @@ tla-check-quepaxa-round: tla-tools
 tla-check-quepaxa-slow-recovery: tla-tools
 	@mkdir -p .zig-cache/tlc
 	source ../scripts/tla-tools.sh && \
-	"$$TLA_JAVA" -Xmx320m -XX:+UseSerialGC -cp "$$TLA2TOOLS" tlc2.TLC \
+	"$$TLA_JAVA" -Xmx2g -XX:+UseParallelGC -cp "$$TLA2TOOLS" tlc2.TLC \
 	  -config specs/tla/QuePaxaSlowRecovery.cfg specs/tla/QuePaxaSlowRecovery.tla \
-	  -metadir .zig-cache/tlc/quepaxa-slow-recovery -workers 1 -deadlock
+	  -metadir .zig-cache/tlc/quepaxa-slow-recovery -workers 4 -deadlock
 
 tla-check-quepaxa-read: tla-tools
 	@mkdir -p .zig-cache/tlc
