@@ -25,6 +25,7 @@ import struct
 import sys
 import threading
 import time
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager, nullcontext
 from http.client import HTTPException
@@ -226,6 +227,9 @@ def serving_window(events):
     p99 = latencies[math.ceil(0.99 * n) - 1] if n else None
     maximum = latencies[-1] if n else None
     return dict(
+        failures=dict(Counter(e["failure"] for e in events if "failure" in e)),
+        skips=dict(Counter(e["reason"] for e in events if "reason" in e)),
+        http_503=sum(e.get("http_status") == 503 for e in events),
         arrivals=len(events),
         successful=n,
         failed=failed,
@@ -264,7 +268,10 @@ def _wait_until(stop, arrival, timer):
 
 
 class LifecycleProbes:
-    def __init__(self, path, *, interval=0.5, scheduled=False):
+    def __init__(self, path, *, interval=0.5, scheduled=False, frozen=None):
+        if frozen is not None and not scheduled:
+            raise ValueError("frozen reads require scheduling")
+        self.frozen = frozen
         if interval <= 0:
             raise ValueError("interval must be positive")
         self.path = path
@@ -295,7 +302,11 @@ class LifecycleProbes:
 
             def read(scheduled_at=None):
                 began = time.monotonic()
-                result = observe(query, expected, targeted=True)
+                if self.frozen is None:
+                    result = observe(query, expected, targeted=True)
+                else:
+                    slot = round((scheduled_at - first_arrival) / self.interval)
+                    result = self.frozen.read(slot)
                 ended = time.monotonic()
                 fields = {}
                 if scheduled_at is not None:
@@ -342,13 +353,17 @@ class LifecycleProbes:
                         failed=self.active_failed,
                     )
 
-    def run_schedule(self, stop, read, arrival):
+    def run_schedule(self, stop, read, arrival, *, count=None):
         # The coordinator owns the pending set. Workers never queue behind a
         # saturated client: every scheduled arrival is dispatched or counted.
         clock = closing(select.kqueue()) if sys.platform == "darwin" else nullcontext()
         with clock as timer, ThreadPoolExecutor(max_workers=8) as workers:
             pending = set()
-            while not _wait_until(stop, arrival, timer):
+            slot = 0
+            first = arrival
+            while (count is None or slot < count) and not _wait_until(
+                stop, arrival, timer
+            ):
                 now = time.monotonic()
                 for future in tuple(pending):
                     if future.done():
@@ -364,8 +379,9 @@ class LifecycleProbes:
                     )
                 else:
                     pending.add(workers.submit(read, arrival))
-                arrival += self.interval
-            while arrival <= self.schedule_end:
+                slot += 1
+                arrival = first + slot * self.interval
+            while count is None and arrival <= self.schedule_end:
                 self.record(
                     "active_skipped",
                     scheduled_s=arrival - self.start,
@@ -690,6 +706,7 @@ def run_http(
     expected_initial_target=None,
     profile_replacement=False,
     scheduled=False,
+    frozen=None,
 ):
     """Run one write on a disposable replacement table. Auth values are full headers."""
     from pathlib import Path
@@ -769,7 +786,7 @@ def run_http(
         freshness_deadline = time.monotonic() + timeout
 
     return qualify(
-        LifecycleProbes(Path(receipt), scheduled=scheduled),
+        LifecycleProbes(Path(receipt), scheduled=scheduled, frozen=frozen),
         active_row=source,
         active_query=lookup(a, source, active_auth, True),
         replacement_row=row,

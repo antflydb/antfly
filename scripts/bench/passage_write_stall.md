@@ -7172,3 +7172,39 @@ value is a live row count or a freshness target. Check persisted
 precision and applied and target sequences again in the running engine.
 The earlier cold benchmark's original snapshot has one-bit postings and
 requires a separate four-bit rebuild.
+
+### Retained HTTP schedule adapter
+
+Use `passage_frozen.py` inside the private VM. This module supplies the
+schedule and checks. The operator's launcher still owns the disposable
+volume, server process, auth, frozen inputs, cache reset and restart.
+Keep private inputs and event streams on that VM. Export only aggregates.
+
+Bind each of the 408 entries to a no-argument callable returning the
+outer HTTP status and inner Antfly query response, the authorized tenant,
+and an independent ordered list of (ID, page) pairs for this four-bit
+configuration. Bind the write callback to the disposable replacement
+batch endpoint. It takes encoded bytes and returns the HTTP status and
+decoded batch response. Construct both adapters before timing.
+
+```python
+reads = FrozenReads(entries)
+writes = FrozenWrites(post_batch, batches, plan["replacement_row"])
+serving = reads.serving_only(serving_events_path)
+replacement = run_http(
+    url, plan, replacement_events_path, scheduled=True, frozen=reads,
+    write_schedule=writes, expected_initial_target=initial_target,
+    active_auth=active_auth, replacement_auth=replacement_auth,
+    writer_auth=writer_auth, timeout=deadline_s,
+)
+ingestion = writes.report
+```
+
+Serving starts cold with no warm-up. Replacement retains the existing
+known-positive preflight and cycles through the frozen list from slot
+zero until observation ends. Each skipped arrival consumes its slot.
+Report successful arrival latency alongside failed and skipped counts.
+After a write exception, keep the partial acknowledgement totals and
+discard the disposable trial. Restart checks run separately after
+same-process convergence. These helpers do not establish that the
+retained qualification ran.
