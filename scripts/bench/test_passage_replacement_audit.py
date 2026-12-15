@@ -123,6 +123,43 @@ class AuditTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 audit(sample + bad, "matching_rows")
 
+    def test_committed_writes_must_fit_replay_boundaries(self):
+        log = (
+            trial()
+            .replace("target=22", "target=155")
+            .replace("last=22", "last=155")
+            .replace("applied=22", "applied=155")
+        )
+        cuts = "passage_replay_cuts pre_dispatch=20 ack=152 after_resume=155\n"
+        seq = [*range(22, 86), *range(88, 152)]
+
+        def record(values):
+            return (
+                "passage_write_sequences committed=["
+                + ",".join(map(str, values))
+                + "]\n"
+            )
+
+        observed = audit(log + cuts + record(seq), "matching_rows")
+        self.assertEqual(
+            observed["foreground"],
+            dict(
+                first=22, last=151, before_first=1, between=2, after_last=1, after_ack=3
+            ),
+        )
+        for invalid in (
+            seq[:-1],
+            [20, *seq[1:]],
+            [*seq[:-1], 153],
+            [*seq[:-1], 150],
+            seq[::-1],
+            ["true", *seq[1:]],
+        ):
+            with self.assertRaises(ValueError):
+                audit(log + cuts + record(invalid), "matching_rows")
+        with self.assertRaises(ValueError):
+            audit(log + record(seq), "matching_rows")
+
     def test_fail_closed(self):
         for before, after in [
             ("last=22", "last=21"),
