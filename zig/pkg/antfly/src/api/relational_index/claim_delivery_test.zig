@@ -382,7 +382,7 @@ test "relational index publication maximum typed delivery footprint fits its tra
     const signed = widestJson(complete.Signed, .{ .closure_mldsa87 = &signature, .data = .{ .source = binding, .header = .{ .bytes = @splat(0) }, .routes_digest = @splat(1), .parts = .{ .items = &parts } }, .proof = proof });
     const bytes = try std.json.Stringify.valueAlloc(std.testing.allocator, signed, .{});
     defer std.testing.allocator.free(bytes);
-    const command: journal.Request = .{ .signed = signed, .consumed = widestJson(journal.Consumed, .{ .metadata_incarnation = @splat(1), .binding_digest = @splat(1), .ordinal = 1, .batch_digest = @splat(1), .decision_digest = @splat(1), .rows = 1, .position = .{ .native = .{ .namespace = binding.fence.namespace, .sequence = 1 } }, .proof = proof }) };
+    const command: journal.Request = .{ .signed = signed, .consumed = widestJson(journal.Consumed, .{ .consumption_mldsa87 = &signature, .metadata_incarnation = @splat(1), .binding_digest = @splat(1), .ordinal = 1, .batch_digest = @splat(1), .decision_digest = @splat(1), .rows = 1, .position = .{ .native = .{ .namespace = binding.fence.namespace, .sequence = 1 } }, .proof = proof }) };
     const command_bytes = try std.json.Stringify.valueAlloc(std.testing.allocator, command, .{});
     defer std.testing.allocator.free(command_bytes);
     std.debug.print("typed delivery upper bound: {d} bytes; acceptance {d} bytes\n", .{ bytes.len, command_bytes.len });

@@ -2346,7 +2346,7 @@ pub fn acceptRelationalIndexSource(svc: anytype, alloc: std.mem.Allocator, conte
     if (!context.index_publication_authority) return error.Forbidden;
     try context.ensureActive();
     try request.signed.verify();
-    const required: u16 = if (request.signed.closure_mldsa87 != null) protocol.index_ack_pq_version else for (request.signed.data.parts.items) |part| {
+    const required: u16 = if (request.signed.closure_mldsa87 != null or (request.consumed != null and request.consumed.?.consumption_mldsa87 != null)) protocol.index_ack_pq_version else for (request.signed.data.parts.items) |part| {
         if (part.target.claim_mldsa87 != null) break protocol.index_ack_pq_version;
     } else protocol.index_delivery_version;
     const readiness = try svc.ensureTableTopologyProtocolReadyWithContext(context, required);
@@ -2378,7 +2378,7 @@ pub fn completeRelationalIndexSource(svc: anytype, alloc: std.mem.Allocator, con
     if (!context.index_publication_authority) return error.Forbidden;
     try context.ensureActive();
     try request.validate();
-    const readiness = try svc.ensureTableTopologyProtocolReadyWithContext(context, protocol.index_delivery_version);
+    const readiness = try svc.ensureTableTopologyProtocolReadyWithContext(context, if (request.consumed.consumption_mldsa87 != null) protocol.index_ack_pq_version else protocol.index_delivery_version);
     try svc.ensureLinearizableReadWithContext(context);
     svc.lockCatalogMutation();
     var gate_held = true;

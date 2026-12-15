@@ -4554,7 +4554,7 @@ fn baseRequiredCoordinatedDecoderVersion(a: std.mem.Allocator, command: metadata
     if (command == .accept_relational_index_delivery)
         return @import("schema_reader_wire.zig").indexDeliveryDecoderVersion(command.accept_relational_index_delivery);
     if (command == .complete_relational_index_source)
-        return metadata_topology_protocol.index_delivery_version;
+        return @import("schema_reader_wire.zig").indexDeliveryDecoderVersion(command.complete_relational_index_source);
     if (command == .ack_relational_index_publication)
         return @import("schema_reader_wire.zig").indexOwnerAckDecoderVersion(command.ack_relational_index_publication);
     if (command == .begin_relational_index_publication or command == .cancel_relational_index_publication)
@@ -4872,6 +4872,8 @@ test "relational index publication admission requires its own coordinated decode
     try std.testing.expectEqual(metadata_topology_protocol.index_delivery_version, (try transitionRequiredCoordinatedDecoderVersion(std.heap.page_allocator, delivery)));
     const hybrid_delivery: metadata_storage.TransitionCommand = .{ .accept_relational_index_delivery = "{\"parts\":[{\"target\":{\"claim_mldsa87\":\"proof\"}}]}" };
     try std.testing.expectEqual(metadata_topology_protocol.index_ack_pq_version, try transitionRequiredCoordinatedDecoderVersion(std.heap.page_allocator, hybrid_delivery));
+    const hybrid_completion: metadata_storage.TransitionCommand = .{ .complete_relational_index_source = "{\"consumed\":{\"consumption_mldsa87\":null}}" };
+    try std.testing.expectEqual(metadata_topology_protocol.index_ack_pq_version, try transitionRequiredCoordinatedDecoderVersion(std.heap.page_allocator, hybrid_completion));
     const completion: metadata_storage.TransitionCommand = .{ .complete_relational_index_source = "{}" };
     try std.testing.expectEqual(metadata_topology_protocol.index_delivery_version, (try transitionRequiredCoordinatedDecoderVersion(std.heap.page_allocator, completion)));
     try std.testing.expectEqual(metadata_topology_protocol.transaction_sessions_version, (try transitionRequiredCoordinatedDecoderVersion(std.heap.page_allocator, .{ .apply_transaction_sessions = &.{1} })));

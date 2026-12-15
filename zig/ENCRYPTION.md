@@ -9901,14 +9901,22 @@ blocks the acknowledgment. Earlier receipts remain readable under the
 historical policy.
 
 The [hybrid proof module](pkg/antfly/src/metadata/hybrid_proof.zig)
-also handles target claim receipts and signed source delivery closures.
-It separates the three domains and shares the encoding, enrollment and
-verification rules. Fresh closures and their target receipts must each
-satisfy the active policy. Retained receipts use their historical policy.
-The stripped Debug selection passed 90 tests including independent
-downgrade rejection, cross-domain verification and retained replay.
-Source consumption, standalone physical witnesses and peer transport
-still need separate qualification.
+also handles target claims, source delivery closures and [source consumption
+receipts](pkg/antfly/src/metadata/relational_index/delivery_journal.zig).
+The four families have distinct signature domains. Fresh claims, closures
+and consumption receipts each require the active enrollment policy.
+A source owner signs the consumed prefix from its committed journal.
+Metadata checks the signature and current owner before accepting the
+next batch or completing the source. If enrollment activates after a
+classical delivery, a new completion still requires the countersignature.
+Standby replay preserves previously accepted bytes and checks a new
+completion independently. Recovery verifies retained hybrid proofs
+against the enrolled key and preserves historical classical receipts.
+
+The stripped Debug publication suite covers native and Raft receipts,
+activation between delivery and completion, tampering, cross-domain
+substitution, standby replay and recovery. Standalone physical witnesses
+and deployed peer transport still need separate qualification.
 
 Native SQL relation initialization, empty replacement and adoption use
 [version 2 bindings](pkg/antfly/src/metadata/sql/relation_lifecycle/attestation.zig)

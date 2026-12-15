@@ -21928,10 +21928,13 @@ pub const DataServer = struct {
                 break :recovered committed;
             };
             var response: execution.RaftConsumptionResponse = .{ .root_generation = rooted.root_generation, .binding = wire.value.binding, .record = record };
-            response.proof = self.signRaftIndexConsumption(alloc, group_id, &permission.value, lookup, wire.value.binding, record, rooted, context) catch |err| failure: {
+            if (self.signRaftIndexConsumption(alloc, group_id, &permission.value, lookup, wire.value.binding, record, rooted, context)) |signed| {
+                response.proof = signed.proof;
+                response.consumption_mldsa87 = signed.consumption_mldsa87;
+            } else |err| {
                 response.signing_failure = if (err == error.IndexOwnerReceiptChanged) .authority_changed else .signing_failed;
-                break :failure null;
-            };
+            }
+            errdefer if (response.consumption_mldsa87) |signature| std.heap.page_allocator.free(signature);
             try (execution.ClaimResponse{ .raft_consumed = response }).validate(request);
             return .{ .raft_consumed = response };
         }
@@ -21988,11 +21991,19 @@ pub const DataServer = struct {
         return .{ .raft_applied = response };
     }
 
-    fn signRaftIndexConsumption(self: *DataServer, alloc: std.mem.Allocator, group_id: u64, decision: *const @import("../metadata/relational_index/publication.zig").OwnerDecision, request: @import("../metadata/relational_index/publication.zig").OwnerRequest, binding: @import("antfly_local_sources").storage_db_relational_index_owner_job.Binding, record: @import("antfly_local_sources").storage_db_relational_index_owner_job.private_claims.SourceStream.Consumption, rooted: antfly.public_api.ProvisionedKernelOwnerSource.RootedRaftIndexOwnerObservation, context: antfly.public_api.operation.RequestContext) !@import("../metadata/relational_index/publication.zig").RootProof {
+    fn signRaftIndexConsumption(self: *DataServer, alloc: std.mem.Allocator, group_id: u64, decision: *const @import("../metadata/relational_index/publication.zig").OwnerDecision, request: @import("../metadata/relational_index/publication.zig").OwnerRequest, binding: @import("antfly_local_sources").storage_db_relational_index_owner_job.Binding, record: @import("antfly_local_sources").storage_db_relational_index_owner_job.private_claims.SourceStream.Consumption, rooted: antfly.public_api.ProvisionedKernelOwnerSource.RootedRaftIndexOwnerObservation, context: antfly.public_api.operation.RequestContext) !@import("../metadata/relational_index/delivery_journal.zig").Consumed {
         const runtime = try self.ensureBackendRuntime();
         const io = runtime.apiIo() orelse return error.BackendRuntimeUnavailable;
         const root = try @import("antfly_local_sources").storage_db_root_signing_identity.load(alloc, io, self.write_source.replica_root_dir);
-        return decision.signRaftConsumption(request, binding, record, try self.raftIndexLocalScope(group_id, rooted, context), root);
+        const proof = try decision.signRaftConsumption(request, binding, record, try self.raftIndexLocalScope(group_id, rooted, context), root);
+        var signed = try @import("../metadata/relational_index/delivery_journal.zig").Consumed.fromRecord(record, proof);
+        const view = decision.raft_signing orelse return error.IndexOwnerReceiptChanged;
+        if (view.ack_pq_key_id) |expected| {
+            var pq = try self.loadIndexPqSigner(alloc, io, view.identity.root_incarnation, expected);
+            defer std.crypto.secureZero(u8, &pq.seed);
+            try signed.countersign(std.heap.page_allocator, &pq);
+        }
+        return signed;
     }
 
     fn loadIndexPqSigner(self: *DataServer, alloc: std.mem.Allocator, io: std.Io, incarnation: u128, expected: [32]u8) !@import("antfly_local_sources").storage_db_root_signing_identity.PqIdentity {

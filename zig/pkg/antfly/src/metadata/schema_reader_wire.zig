@@ -533,7 +533,9 @@ fn walk(comptime Requirements: type, comptime mode: Projection, comptime marker_
                         // Presence, even explicit null, requires a decoder that recognizes the key.
                         if (comptime std.mem.eql(u8, marker_name, "@index-delivery")) {
                             const family = @import("hybrid_proof.zig").Family;
-                            if (std.mem.eql(u8, name, family.index_target_claim.property()) or std.mem.eql(u8, name, family.index_source_closure.property())) return .present;
+                            inline for (comptime std.meta.tags(family).*) |kind| {
+                                if (kind != .index_owner_ack and std.mem.eql(u8, name, kind.property())) return .present;
+                            }
                             return .none;
                         }
                         if (comptime std.mem.eql(u8, marker_name, "@index-owner-ack")) {

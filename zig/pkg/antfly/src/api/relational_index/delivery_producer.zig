@@ -39,6 +39,7 @@ pub const SignedClosure = struct {
 };
 
 pub const Phase = enum { status, consume_prefix, source, target, close, accept, resolve_accept, consume_batch, complete, resolve_completion, done };
+/// Advanced evidence borrows its detached signature from the producer.
 pub const Result = union(enum) {
     pending: Phase,
     idle,
@@ -83,7 +84,12 @@ pub const Producer = struct {
     pub fn deinit(self: *Producer) void {
         self.releaseBatch();
         self.releaseClosure();
+        self.releasePrefix();
         self.* = undefined;
+    }
+    fn releasePrefix(self: *Producer) void {
+        if (self.prefix) |old| if (old.consumption_mldsa87) |signature| self.alloc.free(signature);
+        self.prefix = null;
     }
     fn releaseBatch(self: *Producer) void {
         if (self.read) |*read| read.deinit();
@@ -128,10 +134,12 @@ pub const Producer = struct {
             .raft_consumed => |value| if (value.proof == null) return null,
             else => return error.InvalidPrivateIndexClaimReceipt,
         }
-        const consumed = try response.value.requireSignedConsumption(request);
+        var consumed = try response.value.requireSignedConsumption(request);
         if (consumed.ordinal != head.ordinal or consumed.rows != head.rows or journal.orderedValue(consumed.position) <= head.source_sequence or
             !std.mem.eql(u8, &consumed.metadata_incarnation, &head.metadata_incarnation) or !std.mem.eql(u8, &consumed.binding_digest, &head.binding_digest) or
             !std.mem.eql(u8, &consumed.batch_digest, &head.batch_digest) or !std.mem.eql(u8, &consumed.decision_digest, &head.decision_digest)) return error.InvalidPrivateIndexClaimReceipt;
+        if (consumed.consumption_mldsa87) |bytes| consumed.consumption_mldsa87 = try self.alloc.dupe(u8, bytes);
+        self.releasePrefix();
         return consumed;
     }
     fn acceptance(self: *const Producer) journal.Request {

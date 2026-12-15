@@ -25,12 +25,14 @@ pub const Family = enum {
     index_owner_ack,
     index_target_claim,
     index_source_closure,
+    index_source_consumption,
 
     fn context(comptime self: Family) []const u8 {
         return switch (self) {
             .index_owner_ack => "antfly/index-build-owner-ack/mldsa87/v1",
             .index_target_claim => "antfly/index-claim-delivery/mldsa87/v1",
             .index_source_closure => "antfly/index-source-closure/mldsa87/v1",
+            .index_source_consumption => "antfly/index-source-consumption/mldsa87/v1",
         };
     }
 
@@ -39,6 +41,7 @@ pub const Family = enum {
             .index_owner_ack => "owner_mldsa87",
             .index_target_claim => "claim_mldsa87",
             .index_source_closure => "closure_mldsa87",
+            .index_source_consumption => "consumption_mldsa87",
         };
     }
 
@@ -53,7 +56,7 @@ pub const Family = enum {
 
     pub fn version(comptime self: Family) u16 {
         return switch (self) {
-            .index_owner_ack, .index_target_claim, .index_source_closure => @import("topology_protocol.zig").index_ack_pq_version,
+            .index_owner_ack, .index_target_claim, .index_source_closure, .index_source_consumption => @import("topology_protocol.zig").index_ack_pq_version,
         };
     }
 
@@ -129,7 +132,7 @@ pub fn deliveryCommitment(comptime family: Family, legacy: Digest, encoded: ?[]c
     state.update(switch (family) {
         .index_target_claim => "antfly/index-claim-delivery/accepted/v1",
         .index_source_closure => "antfly/index-source-closure/accepted/v1",
-        .index_owner_ack => @compileError("owner grants bind canonical evidence"),
+        .index_source_consumption, .index_owner_ack => @compileError("only delivery receipts form parent commitments"),
     });
     state.update(&legacy);
     state.update(bytes);
@@ -200,6 +203,7 @@ test "relational index publication hybrid proof policy covers every family on th
             .index_owner_ack => publication.Ack,
             .index_target_claim => publication.SignedClaimDelivery,
             .index_source_closure => delivery.Signed,
+            .index_source_consumption => @import("relational_index/delivery_journal.zig").Consumed,
         };
         const property = comptime family.property();
         try std.testing.expect(@FieldType(Record, property) == ?[]const u8);
@@ -220,7 +224,7 @@ test "relational index publication adapters delegate cryptography to the shared 
     };
     for (adapters) |adapter| {
         try std.testing.expect(std.mem.indexOf(u8, adapter, "@import(\"../hybrid_proof.zig\")") != null);
-        for ([_][]const u8{ ".signWithContext(", ".verifyPq(", ".verifyWithContext(", "antfly/index-claim-delivery/mldsa87/", "antfly/index-build-owner-ack/mldsa87/", "antfly/index-source-closure/mldsa87/" }) |primitive| {
+        for ([_][]const u8{ ".signWithContext(", ".verifyPq(", ".verifyWithContext(", "antfly/index-claim-delivery/mldsa87/", "antfly/index-build-owner-ack/mldsa87/", "antfly/index-source-closure/mldsa87/", "antfly/index-source-consumption/mldsa87/" }) |primitive| {
             try std.testing.expect(std.mem.indexOf(u8, adapter, primitive) == null);
         }
     }

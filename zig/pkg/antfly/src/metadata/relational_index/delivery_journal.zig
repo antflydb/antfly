@@ -27,8 +27,9 @@ const publication = @import("publication.zig");
 const progress = local.storage_db_relational_index_publication_progress;
 const Digest = [32]u8;
 const prefix = "\x00\x00__metadata__:relational_index_delivery:v1:";
-pub const max_command_bytes = delivery.max_wire_bytes + 16 * 1024;
-pub const max_completion_bytes = 16 * 1024;
+const consumption_family = @import("../hybrid_proof.zig").Family.index_source_consumption;
+pub const max_command_bytes = delivery.max_wire_bytes + max_completion_bytes;
+pub const max_completion_bytes = 16 * 1024 + consumption_family.jsonBytes();
 pub fn allGroupsPrefix() []const u8 {
     return prefix;
 }
@@ -101,6 +102,29 @@ pub const Consumed = struct {
     position: positions.Position,
     proof: publication.RootProof,
 
+    consumption_mldsa87: ?[]const u8 = null,
+
+    pub fn nativeJsonSkipField(self: @This(), comptime field: []const u8) bool {
+        return consumption_family.skipAbsent(self, field);
+    }
+    pub fn jsonStringify(self: @This(), writer: anytype) @TypeOf(writer.*).Error!void {
+        try @import("../store_root_enrollment.zig").writeFields(self, writer);
+    }
+    pub fn countersign(self: *Consumed, a: std.mem.Allocator, pq: *const local.storage_db_root_signing_identity.PqIdentity) !void {
+        if (self.consumption_mldsa87 != null) return error.InvalidPrivateIndexClaimReceipt;
+        const logical = try self.digest();
+        self.consumption_mldsa87 = try @import("../hybrid_proof.zig").signAlloc(.index_source_consumption, a, pq, self.proof, logical, logical);
+    }
+    pub fn requireVerifier(self: Consumed, public: ?*const local.storage_db_root_signing_identity.PqPublicKey) !void {
+        @import("../hybrid_proof.zig").requireVerifier(self.consumption_mldsa87, public) catch return error.InvalidPrivateIndexClaimReceipt;
+    }
+    pub fn fromSignedRecord(record: Source.Consumption, proof: publication.RootProof, encoded: ?[]const u8) !Consumed {
+        var result = try fromRecord(record, proof);
+        result.consumption_mldsa87 = encoded;
+        try result.verify();
+        return result;
+    }
+
     pub fn fromRecord(record: Source.Consumption, proof: publication.RootProof) !Consumed {
         const consumed_prefix = record.prefix();
         const result: Consumed = .{ .metadata_incarnation = consumed_prefix.metadata_incarnation, .binding_digest = consumed_prefix.binding_digest, .ordinal = consumed_prefix.ordinal, .batch_digest = consumed_prefix.batch_digest, .decision_digest = consumed_prefix.decision_digest, .rows = consumed_prefix.rows, .position = consumed_prefix.position, .proof = proof };
@@ -116,7 +140,7 @@ pub const Consumed = struct {
         return (Source.ConsumedPrefix{ .metadata_incarnation = self.metadata_incarnation, .binding_digest = self.binding_digest, .ordinal = self.ordinal, .batch_digest = self.batch_digest, .decision_digest = self.decision_digest, .rows = self.rows, .position = self.position }).digest();
     }
     pub fn verify(self: Consumed) !void {
-        self.proof.verify(try self.digest()) catch return error.InvalidPrivateIndexClaimReceipt;
+        @import("../hybrid_proof.zig").verifyDelivery(.index_source_consumption, self.proof, try self.digest(), self.consumption_mldsa87) catch return error.InvalidPrivateIndexClaimReceipt;
     }
     pub fn requireHead(self: Consumed, head: Head) !void {
         _ = try head.encode();
@@ -286,7 +310,7 @@ pub const SourceRecord = struct {
         if (len > max_completion_bytes or len >= bytes.len - prefix_len) return error.InvalidCatalogRecord;
         var complete: ?Consumed = null;
         if (len != 0) {
-            var parsed = try std.json.parseFromSlice(Consumed, alloc, bytes[prefix_len..][0..len], .{ .ignore_unknown_fields = false, .max_value_len = 128 });
+            var parsed = try std.json.parseFromSlice(Consumed, alloc, bytes[prefix_len..][0..len], .{ .ignore_unknown_fields = false, .max_value_len = @import("../hybrid_proof.zig").encoded_len });
             defer parsed.deinit();
             complete = parsed.value;
             try complete.?.verify();
@@ -294,7 +318,13 @@ pub const SourceRecord = struct {
             complete.?.requireSource(binding, header) catch return error.InvalidCatalogRecord;
             const canonical = try std.json.Stringify.valueAlloc(alloc, parsed.value, .{});
             defer alloc.free(canonical);
-            if (!std.mem.eql(u8, canonical, bytes[prefix_len..][0..len])) return error.InvalidCatalogRecord;
+            const original = bytes[prefix_len..][0..len];
+            if (!std.mem.eql(u8, canonical, original)) return error.InvalidCatalogRecord;
+            // A prefix borrows only the retained bytes, never the parser arena.
+            if (complete.?.consumption_mldsa87) |signature| {
+                const offset = std.mem.indexOf(u8, original, signature) orelse return error.InvalidCatalogRecord;
+                complete.?.consumption_mldsa87 = original[offset..][0..signature.len];
+            }
         }
         const signed_bytes = bytes[prefix_len + len ..];
         if (signed_bytes.len > delivery.max_wire_bytes) return error.InvalidCatalogRecord;
@@ -325,7 +355,11 @@ pub const SourceRecord = struct {
         const canonical = try std.json.Stringify.valueAlloc(alloc, signed.value, .{});
         defer alloc.free(canonical);
         if (!std.mem.eql(u8, canonical, prefix_.signed_bytes)) return error.InvalidCatalogRecord;
-        return .{ .head = head, .signed = signed, .completion = prefix_.completion };
+        var completion = prefix_.completion;
+        if (completion) |*item| if (item.consumption_mldsa87) |bytes_| {
+            item.consumption_mldsa87 = try signed.arena.allocator().dupe(u8, bytes_);
+        };
+        return .{ .head = head, .signed = signed, .completion = completion };
     }
 };
 
@@ -645,6 +679,9 @@ pub fn frozenTargetForRecovery(alloc: std.mem.Allocator, reader: anytype, group:
     const source = (try anchored(reader, try sourceKey(&buf, group, head.table_id, owner.owner.ordinal), owner.source_delivery)) orelse return error.InvalidCatalogRecord;
     const prefix_ = try SourceRecord.peek(alloc, source);
     const complete = prefix_.completion orelse return error.InvalidCatalogRecord;
+    // The next reader lookup can recycle the source row's backing buffer.
+    const signature = if (complete.consumption_mldsa87) |encoded| try alloc.dupe(u8, encoded) else null;
+    defer if (signature) |owned| alloc.free(owned);
     if (!equal(prefix_.head.metadata_incarnation, incarnation) or prefix_.binding.ordinal != owner.owner.ordinal or
         prefix_.binding.fence.owner_group_id != owner.owner.group_id or !std.mem.eql(u8, &prefix_.binding.id, &head.plan_id)) return error.InvalidCatalogRecord;
     var dispatch = try publication.readDispatch(alloc, reader, group, owner.owner);
@@ -652,7 +689,7 @@ pub fn frozenTargetForRecovery(alloc: std.mem.Allocator, reader: anytype, group:
     try dispatch.value.requireBinding(head, owner.owner, prefix_.binding, owner.owner.authority, incarnation);
     const source_scope: Source.Scope = .{ .table_name = dispatch.value.table_name, .generation = prefix_.header.bytes[72..88].*, .schema_version = std.mem.readInt(u32, prefix_.header.bytes[88..92], .little), .tuple_fingerprint = prefix_.header.bytes[192..224].*, .nulls_not_distinct = prefix_.header.bytes[185] != 0 };
     if (!equal(try source_scope.digest(), prefix_.head.scope_digest)) return error.InvalidCatalogRecord;
-    try requireEnrollment(alloc, reader, group, complete.proof, incarnation, null);
+    try requireEnrollment(alloc, reader, group, complete.proof, incarnation, signature);
     var result: jobs.private_claims.TargetExpectation = .{
         .metadata_incarnation = incarnation,
         .binding_digest = prefix_.head.binding_digest,
@@ -700,7 +737,7 @@ pub fn verifyOwner(alloc: std.mem.Allocator, reader: anytype, group: u64, head: 
         if (!equal(record.head.metadata_incarnation, incarnation) or record.signed.value.data.source.ordinal != owner.owner.ordinal) return error.InvalidCatalogRecord;
         if (owner.source_completed != (record.completion != null)) return error.InvalidCatalogRecord;
         if (record.completion) |complete| {
-            try requireEnrollment(alloc, reader, group, complete.proof, incarnation, null);
+            try requireEnrollment(alloc, reader, group, complete.proof, incarnation, complete.consumption_mldsa87);
             result.completed = 1;
         }
         try requireRetainedBinding(alloc, reader, group, head, record.signed.value.data.source, incarnation);

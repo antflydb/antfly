@@ -1153,13 +1153,32 @@ pub const RaftConsumptionResponse = struct {
     record: jobs.private_claims.SourceStream.Consumption,
     proof: ?publication.RootProof = null,
     signing_failure: ?SigningFailure = null,
+    consumption_mldsa87: ?[]const u8 = null,
+    pub fn nativeJsonSkipField(self: @This(), comptime field: []const u8) bool {
+        return @import("../../metadata/hybrid_proof.zig").Family.index_source_consumption.skipAbsent(self, field);
+    }
+    pub fn jsonStringify(self: @This(), writer: anytype) @TypeOf(writer.*).Error!void {
+        try @import("../../metadata/store_root_enrollment.zig").writeFields(self, writer);
+    }
 };
 
 pub const ClaimResponse = union(enum) {
     acknowledged,
     raft_applied: RaftClaimResponse,
     raft_consumed: RaftConsumptionResponse,
-    consumed: struct { root_generation: u64, outcome: native.ConsumeOutcome, proof: ?publication.RootProof = null, signing_failure: ?SigningFailure = null },
+    consumed: struct {
+        root_generation: u64,
+        outcome: native.ConsumeOutcome,
+        proof: ?publication.RootProof = null,
+        signing_failure: ?SigningFailure = null,
+        consumption_mldsa87: ?[]const u8 = null,
+        pub fn nativeJsonSkipField(self: @This(), comptime field: []const u8) bool {
+            return @import("../../metadata/hybrid_proof.zig").Family.index_source_consumption.skipAbsent(self, field);
+        }
+        pub fn jsonStringify(self: @This(), writer: anytype) @TypeOf(writer.*).Error!void {
+            try @import("../../metadata/store_root_enrollment.zig").writeFields(self, writer);
+        }
+    },
     closed: struct {
         data: source_delivery.Data,
         root_generation: u64,
@@ -1206,15 +1225,15 @@ pub const ClaimResponse = union(enum) {
         try self.validate(request);
         if (self == .raft_consumed) {
             const value = self.raft_consumed;
-            const result = try delivery_journal.Consumed.fromRecord(value.record, value.proof orelse return error.InvalidPrivateIndexClaimReceipt);
-            try result.verify();
+            var result = try delivery_journal.Consumed.fromRecord(value.record, value.proof orelse return error.InvalidPrivateIndexClaimReceipt);
+            result.consumption_mldsa87 = value.consumption_mldsa87;
             return result;
         }
         if (self != .consumed) return error.InvalidPrivateIndexClaimReceipt;
         const value = self.consumed;
         if (value.outcome.replication_pending or value.outcome.error_name != null) return error.InvalidPrivateIndexClaimReceipt;
-        const result = try delivery_journal.Consumed.fromRecord(value.outcome.record.?, value.proof orelse return error.InvalidPrivateIndexClaimReceipt);
-        try result.verify();
+        var result = try delivery_journal.Consumed.fromRecord(value.outcome.record.?, value.proof orelse return error.InvalidPrivateIndexClaimReceipt);
+        result.consumption_mldsa87 = value.consumption_mldsa87;
         return result;
     }
 
@@ -1231,8 +1250,8 @@ pub const ClaimResponse = union(enum) {
                     !std.mem.eql(u8, &value.record.accepted.batch_digest, &wanted.batch_digest)) return error.InvalidPrivateIndexClaimReceipt;
                 if (value.proof) |proof| {
                     if (value.signing_failure != null or proof.authority != .raft or proof.root_generation != value.root_generation) return error.InvalidPrivateIndexClaimReceipt;
-                    try (try delivery_journal.Consumed.fromRecord(value.record, proof)).verify();
-                }
+                    _ = try delivery_journal.Consumed.fromSignedRecord(value.record, proof, value.consumption_mldsa87);
+                } else if (value.consumption_mldsa87 != null) return error.InvalidPrivateIndexClaimReceipt;
             },
             .raft_applied => |value| {
                 const b = value.outcome.binding;
@@ -1255,8 +1274,8 @@ pub const ClaimResponse = union(enum) {
                     !std.mem.eql(u8, &value.outcome.accepted.batch_digest, &wanted.batch_digest)) return error.InvalidPrivateIndexClaimReceipt;
                 if (value.proof) |proof| {
                     if (value.signing_failure != null or proof.root_generation != value.root_generation or value.outcome.replication_pending or value.outcome.error_name != null) return error.InvalidPrivateIndexClaimReceipt;
-                    try (try delivery_journal.Consumed.fromRecord(value.outcome.record.?, proof)).verify();
-                }
+                    _ = try delivery_journal.Consumed.fromSignedRecord(value.outcome.record.?, proof, value.consumption_mldsa87);
+                } else if (value.consumption_mldsa87 != null) return error.InvalidPrivateIndexClaimReceipt;
             },
             .closed => |value| {
                 const wanted = request.closure orelse return error.InvalidPrivateIndexClaimReceipt;
@@ -1317,6 +1336,7 @@ pub const ClaimResult = union(enum) {
         outcome: std.json.Parsed(native.ConsumeOutcome),
         view: publication.NativeSigningView,
         expected_digest: ?[32]u8,
+        consumption_mldsa87: ?[]const u8 = null,
         proof: ?publication.RootProof = null,
         signing_failure: ?SigningFailure = null,
     },
@@ -1341,6 +1361,7 @@ pub const ClaimResult = union(enum) {
     }
 
     pub fn nativeAckView(self: *const ClaimResult) ?publication.NativeSigningView {
+        if (self.* == .consumed) return self.consumed.view;
         if (self.* == .closed) return self.closed.view;
         if (self.* != .applied) return null;
         return if (self.applied.signing) |signing| signing.view else null;
@@ -1352,6 +1373,13 @@ pub const ClaimResult = union(enum) {
         if (!std.crypto.timing_safe.eql([32]u8, expected, pq.key_id)) return error.IndexOwnerReceiptChanged;
         var next = self.*;
         try next.signClassical(root, node_id, store_id, reporter_incarnation);
+        if (next == .consumed) {
+            var signed = try next.response().requireSignedConsumption(request);
+            try signed.countersign(next.consumed.outcome.arena.allocator(), pq);
+            next.consumed.consumption_mldsa87 = signed.consumption_mldsa87;
+            self.* = next;
+            return;
+        }
         if (next == .closed) {
             try next.response().validate(request);
             try next.closed.owned.countersign(next.closed.proof.?, pq);
@@ -1419,6 +1447,7 @@ pub const ClaimResult = union(enum) {
     pub fn signingFailed(self: *ClaimResult, failure: SigningFailure) void {
         if (self.* == .consumed) {
             self.consumed.proof = null;
+            self.consumed.consumption_mldsa87 = null;
             self.consumed.signing_failure = failure;
         }
         if (self.* == .closed) {
@@ -1435,7 +1464,8 @@ pub const ClaimResult = union(enum) {
 
     pub fn deinit(self: *ClaimResult) void {
         switch (self.*) {
-            .acknowledged, .raft_consumed => {},
+            .acknowledged => {},
+            .raft_consumed => |value| if (value.consumption_mldsa87) |bytes| std.heap.page_allocator.free(bytes),
             .raft_applied => |value| if (value.claim_mldsa87) |bytes| std.heap.page_allocator.free(bytes),
             .raft_closed => |*value| value.owned.deinit(),
             .closed => |*value| value.owned.deinit(),
@@ -1451,7 +1481,7 @@ pub const ClaimResult = union(enum) {
             .raft_applied => |value| .{ .raft_applied = value },
             .raft_consumed => |value| .{ .raft_consumed = value },
             .raft_closed => |*value| .{ .closed = .{ .root_generation = value.root_generation, .data = value.owned.data, .closure_mldsa87 = value.owned.closure_mldsa87, .proof = value.proof, .signing_failure = value.signing_failure } },
-            .consumed => |value| .{ .consumed = .{ .root_generation = value.root_generation, .outcome = value.outcome.value, .proof = value.proof, .signing_failure = value.signing_failure } },
+            .consumed => |value| .{ .consumed = .{ .root_generation = value.root_generation, .outcome = value.outcome.value, .proof = value.proof, .consumption_mldsa87 = value.consumption_mldsa87, .signing_failure = value.signing_failure } },
             .closed => |*value| .{ .closed = .{ .root_generation = value.root_generation, .data = value.owned.data, .closure_mldsa87 = value.owned.closure_mldsa87, .proof = value.proof, .signing_failure = value.signing_failure } },
             .applied => |value| .{ .applied = .{ .root_generation = value.root_generation, .outcome = value.outcome.value, .signed_delivery = value.signed_delivery, .claim_mldsa87 = value.claim_mldsa87, .signing_failure = value.signing_failure } },
         };
@@ -2882,6 +2912,7 @@ fn testDeliveryProducerMode(alloc: std.mem.Allocator, permission: publication.Ow
     try std.testing.expect(observed == .advanced and observed.advanced.eof and observed.advanced.drained);
     try std.testing.expectEqual(@as(u64, 1), observed.advanced.consumed.rows);
     try observed.advanced.consumed.verify();
+    try std.testing.expectEqual(permission.native_signing.?.ack_pq_key_id != null, observed.advanced.consumed.consumption_mldsa87 != null);
     try std.testing.expectEqual(@as(usize, 2), driver.claim_batches);
     try std.testing.expectEqual(@as(usize, 1), driver.acceptance_calls);
     try std.testing.expectEqual(@as(usize, 1), driver.consumption_calls);

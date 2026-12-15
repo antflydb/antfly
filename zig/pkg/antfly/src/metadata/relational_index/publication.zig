@@ -3897,6 +3897,28 @@ test "relational index publication Raft decisions bind immutable admission and e
     const consume_response: execution.ClaimResponse = .{ .raft_consumed = .{ .root_generation = source_scope.root_generation, .binding = reserved, .record = consumed, .proof = consumed_proof } };
     try consume_response.validate(consume_request);
     try (try consume_response.requireSignedConsumption(consume_request)).verify();
+    {
+        const public = (try signing_keys.MLDSA87.KeyPair.generateDeterministic(@splat(26))).public_key.toBytes();
+        const pq: signing_keys.PqIdentity = .{ .seed = @splat(26), .root_incarnation = root.root_incarnation, .key_id = signing_keys.pqKeyId(&public) };
+        var evidence = try consume_response.requireSignedConsumption(consume_request);
+        try std.testing.expectError(error.InvalidPrivateIndexClaimReceipt, evidence.requireVerifier(&public));
+        try evidence.countersign(std.testing.allocator, &pq);
+        defer std.testing.allocator.free(evidence.consumption_mldsa87.?);
+        try evidence.requireVerifier(&public);
+        var hybrid = consume_response;
+        hybrid.raft_consumed.consumption_mldsa87 = evidence.consumption_mldsa87;
+        try hybrid.validate(consume_request);
+        const encoded = try std.json.Stringify.valueAlloc(std.testing.allocator, hybrid, .{});
+        defer std.testing.allocator.free(encoded);
+        var parsed_consumption = try std.json.parseFromSlice(execution.ClaimResponse, std.testing.allocator, encoded, .{});
+        defer parsed_consumption.deinit();
+        try (try parsed_consumption.value.requireSignedConsumption(consume_request)).requireVerifier(&public);
+        hybrid.raft_consumed.proof = null;
+        try std.testing.expectError(error.InvalidPrivateIndexClaimReceipt, hybrid.validate(consume_request));
+        hybrid.raft_consumed.proof = consumed_proof;
+        @constCast(evidence.consumption_mldsa87.?)[3000] ^= 1;
+        try std.testing.expectError(error.InvalidPrivateIndexClaimReceipt, hybrid.validate(consume_request));
+    }
     source_scope.completed_index = 4;
     try std.testing.expectError(error.IndexOwnerReceiptChanged, source_permission.signRaftConsumption(build_lookup, reserved, consumed, source_scope, root));
     decision.disposition = .acknowledged;
