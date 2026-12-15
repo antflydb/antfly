@@ -10047,7 +10047,12 @@ file key. It verifies a known document and checks the entire closed file.
 The [QuePaxa catalog drill](../scripts/kind_encrypted_voters.py) uses three
 voters on distinct nodes and rewraps the journal and metadata projection
 on each PVC. It checks catalog writes during each outage and compares
-table identities after rejoin. Stripped Linux arm64 Debug package
+table identities after rejoin. It then stops the entire catalog,
+removes the old key Secrets and reopens the three original PVCs in
+recovery mode. Every endpoint must return the same name-to-ID mapping
+before the drill creates one more table.
+
+Stripped Linux arm64 Debug package
 `32720b3e51d5` passed both drills on three kind nodes. All six catalog
 stores retained their IDs and rejected their former keys. Seven writes
 succeeded, including one during each voter outage. The Lite drill also
@@ -10063,32 +10068,45 @@ stops in turn while the surviving pair accepts a write. An init container
 rewraps the WAL, root and group apply stores, table primary and change
 journal on the original PVC. The replacement starts with the new keys.
 After each rejoin, the drill checks document reads through each online
-endpoint and verifies the final placement. Public reads can route to a
-different replica, so the drill also checks each physical shard through
-the internal local read endpoint before stopping all three data pods.
+endpoint and verifies the final placement. It then rewraps the three
+catalog voters one at a time, checking table identities at every step.
+Public reads can route to a different replica, so the drill also checks
+each physical shard through the internal local read endpoint before
+stopping all three data pods.
 
 For the isolated recovery phase, the drill deletes the generation-one
-data key Secrets. It then starts one data pod at a time with its original
-PVC and replacement keys, without the rotation init container. The
-catalog remains online. Each voter must read every expected document
-through its local group endpoint while both data peers are absent.
-The report records the PVC UID and row count per voter in
-`isolated_reopens`. Finally the drill reforms the data quorum, commits
-one more document and checks all three projections and shard placement.
-This exercises an intact catalog with a complete data-tier outage.
+data key Secrets. It then starts one data pod at a time with its
+original PVC and replacement keys, without the rotation init container.
+The catalog remains online. Each voter must read every expected document
+through its local group endpoint while both data peers are absent. The
+report records the PVC UID and row count per voter in
+`isolated_reopens`.
+
+With all data pods stopped, the drill stops all three catalog pods and
+checks that the namespace contains no pods. It deletes the old catalog
+key Secrets and starts the catalog alone in recovery mode. It checks
+each original PVC UID, all table identities and the shard placement
+before restarting the data tier. Finally it commits one more document
+and checks all three local projections and shard placement. The report
+separates `catalog_rotations` from data `rotations` and records the
+recovered catalog PVCs and table count in `cold_catalog`. This scenario
+retains the volumes, cluster credentials and snapshot transfer key. Loss
+of the volumes requires a separate backup restore.
 
 Stripped Linux arm64 Debug package `615c5863fcb1` passed the Lite drill
 and both rolling drills. The six catalog and fifteen data stores
-retained their identities.
-The verifier required the old key to report `error.Unavailable` followed
-by a successful open with the replacement. Each rolling drill completed
-seven writes, including three during outages. The extended data drill
-then recovered all seven rows independently from each of three distinct
-PVCs and verified the eighth write locally on all voters after rejoin.
-This build increases the private
-catalog HTTP handler stack reservation to 32 MiB on Linux Debug after a
-registration stack overflow on the six-pod fixture. Release settings
-retain their previous defaults.
+retained their identities. The verifier required the old key to report
+`error.Unavailable` followed by a successful open with the replacement.
+Each rolling drill completed seven writes, including three during
+outages. The extended data drill then recovered all seven rows
+independently from each of three distinct PVCs and verified the eighth
+write locally on all voters after rejoin. The standalone catalog
+recovered seven table identities and accepted an eighth table creation
+after restart.
+
+This build increases the private catalog HTTP handler stack reservation
+to 32 MiB on Linux Debug after a registration stack overflow on the
+six-pod fixture. Release settings retain their previous defaults.
 
 Keep these local results separate from operator reconciliation, fleet
 retirement, cloud volume encryption, IAM and retained provider backup

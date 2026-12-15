@@ -175,10 +175,69 @@ def test_cold_reopen_rejects_replaced_claim(monkeypatch):
 
     drill = data.DataDrill("unused", "fixture", "fixture")
     drill.claims = {4: "original"}
-    monkeypatch.setattr(data, "run", lambda args: "other")
+    monkeypatch.setattr(data, "run", lambda args: "")
+    monkeypatch.setattr(drill, "pvc_uid", lambda node: "other")
     monkeypatch.setattr(drill, "check_rows", lambda node, local: None)
     monkeypatch.setattr(drill, "launch", lambda node, generation: None)
     monkeypatch.setattr(drill, "connect", lambda node: None)
     monkeypatch.setattr(drill, "disconnect", lambda node: None)
     with pytest.raises(RuntimeError, match="PVC replaced"):
         drill.cold_reopen()
+
+
+@pytest.mark.parametrize(
+    "fault", ["live-pod", "new-claim", "changed-table", "missing-voter", None]
+)
+def test_cold_catalog_requires_outage_and_same_catalog(monkeypatch, fault):
+    import kind_encrypted_voters as voters
+
+    drill = voters.Drill("unused", "fixture", "fixture")
+    claims = {n: f"claim-{n}" for n in voters.NODES}
+    drill.receipts = {"docs": 41}
+    drill.forwards.update(dict.fromkeys(voters.NODES))
+    events = []
+
+    def run(args):
+        command = args[len(drill.kube) :]
+        events.append(command)
+        if command[:2] == ["get", "pods"]:
+            return json.dumps({"items": [{}] if fault == "live-pod" else []})
+        if command[:2] == ["get", "pvc"]:
+            node = int(command[2].split("-")[1])
+            return "replacement" if fault == "new-claim" and node == 2 else claims[node]
+        return ""
+
+    def connect(node):
+        if node != 3 or fault != "missing-voter":
+            drill.forwards[node] = True
+
+    def snapshot(node):
+        return {"docs": 42 if fault == "changed-table" and node == 3 else 41}
+
+    monkeypatch.setattr(voters, "run", run)
+    monkeypatch.setattr(drill, "disconnect", drill.forwards.pop)
+    monkeypatch.setattr(drill, "connect", connect)
+    monkeypatch.setattr(drill, "snapshot", snapshot)
+    monkeypatch.setattr(
+        drill,
+        "launch",
+        lambda node, generation: events.append(["launch", node, generation]),
+    )
+    if fault:
+        with pytest.raises(RuntimeError):
+            drill.recover_catalog(claims)
+        if fault == "live-pod":
+            assert len(events) == 2
+        return
+    assert drill.recover_catalog(claims) == {
+        "pvc_uids": list(claims.values()),
+        "tables": 1,
+    }
+    assert events[:6] == [
+        ["delete", "pod", "voter-1", "voter-2", "voter-3", "--wait=true"],
+        ["get", "pods", "-o", "json"],
+        ["delete", "secret", "voter-1-1", "voter-2-1", "voter-3-1", "--wait=true"],
+        ["launch", 1, 2],
+        ["launch", 2, 2],
+        ["launch", 3, 2],
+    ]

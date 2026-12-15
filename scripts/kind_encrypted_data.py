@@ -296,6 +296,8 @@ class DataDrill(Drill):
         ]
 
     def rotation(self, node):
+        if node in NODES:
+            return super().rotation(node)
         return rotation_script(CLI, self.targets, require_marker=False)
 
     def rotate(self, node):
@@ -311,15 +313,6 @@ class DataDrill(Drill):
         self.evidence.extend(rotation_evidence(log, node, self.targets))
         self.check_rows(node)
         self.write(node)
-
-    def pvc_uid(self, node):
-        uid = run(
-            self.kube
-            + ["get", "pvc", f"voter-{node}", "-o", "jsonpath={.metadata.uid}"]
-        ).strip()
-        if not uid:
-            raise RuntimeError("missing PVC identity")
-        return uid
 
     def cold_reopen(self):
         # Drain each projection before removing quorum. No peer can supply
@@ -365,7 +358,11 @@ class DataDrill(Drill):
             if time.monotonic() > deadline:
                 raise TimeoutError("data voter placement")
             time.sleep(0.5)
-        self.claims = {node: self.pvc_uid(node) for node in DATA}
+        self.claims = {node: self.pvc_uid(node) for node in self.diagnostic_nodes}
+        self.receipts = self.snapshot(1)
+        if int(self.receipts[self.physical]) != self.table_id:
+            raise RuntimeError("unexpected table identity")
+        self.check()
         self.write(4)
         for node in DATA:
             self.rotate(node)
@@ -374,7 +371,11 @@ class DataDrill(Drill):
             or self.placement() != self.group
         ):
             raise RuntimeError("inconsistent placement or reused store")
+        self.rotate_catalog(write_during_rotation=False)
         isolated = self.cold_reopen()
+        recovery = self.recover_catalog(self.claims)
+        if self.placement() != self.group:
+            raise RuntimeError("placement changed before data startup")
         # Restore quorum with only generation two mounted. Require a fresh
         # commit and local convergence after independent recovery.
         for node in DATA:
@@ -394,7 +395,9 @@ class DataDrill(Drill):
             "group": self.group,
             "writes": len(self.docs),
             "offline_writes": len(DATA),
-            "rotations": self.evidence,
+            "rotations": [e for e in self.evidence if e["voter"] in DATA],
+            "catalog_rotations": [e for e in self.evidence if e["voter"] in NODES],
+            "cold_catalog": recovery,
             "isolated_reopens": isolated,
             "post_recovery_writes": 1,
         }

@@ -143,7 +143,7 @@ class Drill:
         for node in NODES:
             self.launch(node, 1)
 
-    def stores(self, node):
+    def catalog_stores(self, node):
         return [
             (
                 role,
@@ -154,7 +154,7 @@ class Drill:
         ]
 
     def rotation(self, node):
-        return rotation_script(CLI, self.stores(node), require_marker=True)
+        return rotation_script(CLI, self.catalog_stores(node), require_marker=True)
 
     def launch(self, node, generation, *, rewrap=False):
         name = f"voter-{node}"
@@ -333,12 +333,14 @@ class Drill:
             time.sleep(0.4)
         raise TimeoutError(f"catalog snapshot on {node}")
 
-    def check(self):
-        for node in self.forwards:
-            if self.snapshot(node) != self.receipts:
+    def check(self, *, offline=None):
+        for node in NODES:
+            if node == offline:
+                continue
+            if node not in self.forwards or self.snapshot(node) != self.receipts:
                 raise RuntimeError(f"catalog mismatch on {node}")
 
-    def commit(self, node):
+    def commit(self, node, *, offline=None):
         table = "roll_" + secrets.token_hex(6)
         status, body = request(
             self.api, node, "POST", "/internal/v1/tables/" + table, {}
@@ -346,14 +348,18 @@ class Drill:
         if status != 201:
             raise RuntimeError((status, body))
         self.receipts[table] = self.snapshot(node)[table]
-        self.check()
+        self.check(offline=offline)
 
-    def exercise(self):
-        self.provision()
-        for node in NODES:
-            self.connect(node)
-        self.check()
-        self.commit(1)
+    def pvc_uid(self, node):
+        uid = run(
+            self.kube
+            + ["get", "pvc", f"voter-{node}", "-o", "jsonpath={.metadata.uid}"]
+        ).strip()
+        if not uid:
+            raise RuntimeError("missing PVC identity")
+        return uid
+
+    def rotate_catalog(self, *, write_during_rotation):
         for node in NODES:
             name = f"voter-{node}"
             print(f"Rotating {name}", file=sys.stderr, flush=True)
@@ -361,19 +367,59 @@ class Drill:
             # The successor mounts its PVC and must catch up before we advance.
             self.disconnect(node)
             run(self.kube + ["delete", "pod", name, "--wait=true"])
-            self.check()
-            self.commit(next(iter(self.forwards)))
+            self.check(offline=node)
+            if write_during_rotation:
+                self.commit(next(n for n in NODES if n in self.forwards), offline=node)
             self.launch(node, 2, rewrap=True)
             self.connect(node)
             # Kubernetes interleaves the CLI's stderr progress with its JSON reports.
             log = run(self.kube + ["logs", name, "-c", "rotate"])
-            self.evidence.extend(rotation_evidence(log, node, self.stores(node)))
+            self.evidence.extend(
+                rotation_evidence(log, node, self.catalog_stores(node))
+            )
             self.check()
-            self.commit(node)
-        if len({item["store_id"] for item in self.evidence}) != len(NODES) * len(
-            STORES
-        ):
+            if write_during_rotation:
+                self.commit(node)
+
+        expected = len(NODES) * len(STORES)
+        catalog = [item for item in self.evidence if item["voter"] in NODES]
+        if len(catalog) != expected or len(
+            {item["store_id"] for item in self.evidence}
+        ) != len(self.evidence):
             raise RuntimeError("expected a distinct store for each voter and role")
+
+    def recover_catalog(self, claims):
+        # All data pods (if configured) must already have stopped. Keep the
+        # recovered catalog isolated from data processes until verified.
+        for node in NODES:
+            self.disconnect(node)
+        names = [f"voter-{node}" for node in NODES]
+        run(self.kube + ["delete", "pod", *names, "--wait=true"])
+        if json.loads(run(self.kube + ["get", "pods", "-o", "json"]))["items"]:
+            raise RuntimeError("expected a complete cluster outage")
+        run(
+            self.kube
+            + ["delete", "secret", *(name + "-1" for name in names), "--wait=true"]
+        )
+        for node in NODES:
+            self.launch(node, 2)
+        for node in NODES:
+            self.connect(node)
+            if self.pvc_uid(node) != claims[node]:
+                raise RuntimeError("catalog PVC replaced")
+        self.check()
+        return {"pvc_uids": [claims[n] for n in NODES], "tables": len(self.receipts)}
+
+    def exercise(self):
+        self.provision()
+        for node in NODES:
+            self.connect(node)
+        self.check()
+        self.commit(1)
+        claims = {node: self.pvc_uid(node) for node in NODES}
+        self.rotate_catalog(write_during_rotation=True)
+        recovery = self.recover_catalog(claims)
+        self.commit(1)
         return {
             "audit": "kind-catalog-rotation",
             "status": "verified",
@@ -382,6 +428,7 @@ class Drill:
             "backend": "quepaxa-catalog",
             "rotations": self.evidence,
             "catalog_writes": len(self.receipts),
+            "cold_catalog": recovery,
         }
 
     def execute(self):
