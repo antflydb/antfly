@@ -3026,10 +3026,21 @@ supply a directory. The temporary file owns its key, descriptor, cleanup
 and logical length. A partial page stays in memory until filled.
 Sequential files and index blocks share the same in-place frame reader
 and writer. SQL can prepare batches before dispatching ciphertext writes.
-No path calls a key provider during I/O. Losing the process discards the keys, so these
-files cannot serve as checkpoints. The Lite atomic writer still selects
-its staging mode from the mounted file and permits mapped output on
-plaintext mounts.
+No path calls a key provider during I/O. Losing the process discards the
+keys, so these files cannot serve as checkpoints.
+
+[Lite artifact staging](pkg/antfly-embedded/src/storage/lite/artifact_staging.zig)
+inherits protection when an atomic writer opens. Small writes stay in
+memory. Protected spills reserve space for authentication tags and get a
+disposable key on the first disk write. An absent key never selects
+plaintext I/O. Publication rejects a change in protection and invalidates
+the cached block before importing from disk.
+
+Plaintext mounts support mapped artifacts. A protected mount disables
+mapping and direct scratch directory access. The pinned native file also
+rejects plaintext export of both inline and paged values, including when
+a reader retains an older generation after vacuum. Protected readers
+can still use authenticated range reads.
 
 Lite, portable backups and Raft snapshots use a common
 [fixed-size envelope](pkg/antfly-embedded/src/common/secret_record.zig).

@@ -183,6 +183,41 @@ class ScratchPolicy(unittest.TestCase):
                     checked = methods | {"file", "key"}
                 self.assertEqual(list(operations(path.read_text(), checked)), [])
 
+    def test_lite_index_staging_inherits_mount_protection(self):
+        lite = ROOT / "antfly-embedded/src/storage/lite"
+        methods = WRITERS | {
+            "copyIndexValueTo",
+            "mmap",
+            "page_cipher",
+            "writePositionalAll",
+            "writeStreamingAll",
+        }
+        # The index adapter must obtain the staging policy from the mount.
+        # Only the staging owner can select plaintext I/O or map a descriptor.
+        adapter = (lite / "index_storage.zig").read_text()
+        self.assertCountEqual(
+            operations(
+                adapter, methods | {"inherit", "mode", "plaintext", "prepareImport"}
+            ),
+            [
+                ("create", "inherit"),
+                ("publish", "prepareImport"),
+                ("checkAtomicWriteCacheAdmission", "writeFileAbsolute"),  # test helper
+            ],
+        )
+        staging = (lite / "artifact_staging.zig").read_text()
+        self.assertCountEqual(
+            operations(staging, methods),
+            [
+                ("open", "createFile"),
+                ("writeBlock", "writePositionalAll"),
+                ("patch", "writePositionalAll"),
+                ("privateArtifactFile", "createFile"),
+                ("mapArtifact", "mmap"),
+                ("mapSnapshot", "copyIndexValueTo"),
+            ],
+        )
+
     def test_operator_examples(self):
         source = """
         // dir.writeFile()

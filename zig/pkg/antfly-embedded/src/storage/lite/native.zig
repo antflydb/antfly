@@ -16976,9 +16976,18 @@ pub const NativeFile = struct {
         if (crc.final() != expected.?) return error.CrcMismatch;
     }
 
+    /// Index builders and readers must inherit the physical file's policy,
+    /// including readers pinned to a generation replaced by vacuum.
+    pub fn requiresArtifactProtection(self: *const NativeFile) bool {
+        return self.page_cipher != null;
+    }
+
     /// Export a pinned artifact with bounded scratch and one forward page
     /// traversal. The destination remains private until its caller publishes.
     pub fn copyIndexValueTo(self: *NativeFile, value: IndexValue, destination: std.Io.File, checkpoint: CheckpointSlot) !void {
+        // The descriptor receives plaintext. Check the pinned file itself
+        // before either inline bytes or the first page can be exported.
+        if (self.requiresArtifactProtection()) return error.MappedArtifactUnsupported;
         if (value.root == 0) return destination.writePositionalAll(self.runtimeIo(), value.inline_bytes, 0);
         var cursor: ValueChunkCursor = undefined;
         try cursor.initInto(self, value.root, value.length, checkpoint, false);
