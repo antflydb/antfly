@@ -27075,6 +27075,17 @@ pub const IndexManager = struct {
 
     const CatalogReaderStamp = struct { reader: u32, format: u32, projection_dictionary: bool };
 
+    /// Read the envelope staged by an ordered writer before it commits.
+    pub fn readCatalogReaderStamp(self: *IndexManager, txn: anytype) !CatalogReaderStamp {
+        const reader = try resolver_catalog.readMinimumReaderVersion(txn, resolver_catalog.supported_reader_version);
+        const data = txn.get(resolver_catalog_key) catch |err| switch (err) {
+            error.NotFound => return .{ .reader = reader, .format = 1, .projection_dictionary = false },
+            else => return err,
+        };
+        const encoding = try resolver_catalog.catalogEncoding(self.alloc, data);
+        return .{ .reader = @max(reader, encoding.minimum_reader_version), .format = encoding.minimum_reader_version, .projection_dictionary = encoding.projection_dictionary };
+    }
+
     /// Publish only after durability, while retaining the catalog publication fence.
     pub fn publishCatalogReaderStamp(self: *IndexManager, stamp: CatalogReaderStamp) void {
         self.resolver_catalog_format_version.store(stamp.format, .release);

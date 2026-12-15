@@ -305,6 +305,7 @@ pub fn stageDagReaderFloor(scratch: std.mem.Allocator, txn: anytype) !void {
     if (!std.mem.eql(u8, raw, envelope)) {
         try @import("relational/integrity/topology.zig").requireUnfencedOrUnchanged(txn, resolver_key, envelope);
         try txn.put(resolver_key, envelope);
+        try refresh(txn);
     }
 }
 

@@ -38347,6 +38347,10 @@ pub const DB = struct {
         if (!std.mem.eql(u8, &command.namespace, &@import("online_source_contract.zig").namespaceBytes(self.core.identity_namespace)))
             return error.GraphConstraintRevisionChanged;
 
+        const changes_catalog = command.action == .acquire or (command.action == .release and command.bindings != null);
+        const indexes = self.core.index_manager;
+        if (changes_catalog) indexes.catalog_mutex.lockExclusive();
+        defer if (changes_catalog) indexes.catalog_mutex.unlockExclusive();
         var txn = try self.core.store.beginWriteTxn();
         errdefer txn.abort();
         switch (command.action) {
@@ -38405,7 +38409,13 @@ pub const DB = struct {
         var marker_bytes: [ordered_apply_receipt_value_len]u8 = undefined;
         const marker = orderedApplyReceiptWrite(entry, &marker_bytes);
         try txn.put(marker.key, marker.value);
+        const reader_stamp = if (changes_catalog) try indexes.readCatalogReaderStamp(&txn) else null;
         try txn.commit();
+        if (reader_stamp) |stamp| {
+            indexes.publishCatalogReaderStamp(stamp);
+            indexes.invalidateWritePlanSnapshot();
+            self.local_execution.producer_catalog_generation.store(0, .release);
+        }
     }
 
     /// Inside an ordered publication's commit, on every replica: promote the
@@ -178263,6 +178273,14 @@ test "db ordered DAG source fence persists with the apply receipt" {
         var read = try db.core.store.beginReadTxn();
         defer read.abort();
         try std.testing.expectEqualDeep(fence, (try dag.SourceFence.read(&read)).?);
+        const inventory = @import("artifact_inventory.zig");
+        const persisted = try inventory.catalogs(&read);
+        const stamp = try db.core.index_manager.readCatalogReaderStamp(&read);
+        try std.testing.expectEqual(@import("catalog/resolver_catalog.zig").dag_constraint_reader_version, stamp.reader);
+        _ = try inventory.local(&read);
+        var plan = try db.core.index_manager.acquireWritePlanSnapshot();
+        defer plan.release();
+        try std.testing.expectEqualStrings(persisted.resolvers, plan.plan().artifact_catalogs.?.resolvers);
     }
     request.dag_source_fence = try manifest.beginScanCommand(domain, 1);
     try db.applyOrderedCommittedMutation(request, .{ .term = 1, .index = 2 }, true);
