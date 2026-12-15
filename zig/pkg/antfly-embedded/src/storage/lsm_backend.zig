@@ -1838,6 +1838,7 @@ pub const Backend = struct {
     bulk_snapshot_accounts: std.AutoHashMapUnmanaged(*state_mod.memory_account.Account, usize) = .empty,
     bulk_snapshot_unshared_bytes: u64 = 0,
     closing: std.atomic.Value(bool) = .init(false),
+    optional_merge_stopping: std.atomic.Value(bool) = .init(false),
     status_pins: std.atomic.Value(usize) = .init(0),
     recovery_replaying_wal: bool = false,
     runs: RunStore = .{ .destroy_run = destroyOwnedRun },
@@ -2032,7 +2033,14 @@ pub const Backend = struct {
         return true;
     }
 
+    /// The DB drains this owner's background lane before closing the store.
+    /// Cancel only speculative merge builds, leaving durable work admissible.
+    pub fn stopOptionalMerges(self: *Backend) void {
+        self.optional_merge_stopping.store(true, .release);
+    }
+
     pub fn close(self: *Backend) void {
+        self.stopOptionalMerges();
         self.drainStatus();
         self.closing.store(true, .release);
         self.detachLocalBlockCacheReclaimer();
@@ -5146,7 +5154,7 @@ pub const Backend = struct {
     }
 
     fn scheduleMaintenanceJobLocked(self: *Backend, after_reclamation: bool) void {
-        if (self.closing.load(.acquire)) return;
+        if (self.closing.load(.acquire) or self.optional_merge_stopping.load(.acquire)) return;
         const pending_ledger = self.retired_ledger_snapshots != null and !self.ledger_reclaim_in_flight;
         const pending_memory = @import("lsm_backend/memtable_reclamation.zig").pending(self);
         const ledger_cleanup = after_reclamation and (pending_ledger or pending_memory);
@@ -5180,8 +5188,11 @@ pub const Backend = struct {
         const max_steps = @max(@as(usize, 1), self.options.background_maintenance_max_steps);
         var steps: usize = 0;
         var made_progress = false;
-        while (steps < max_steps and !self.closing.load(.acquire)) : (steps += 1) {
-            const progressed = try self.runMaintenanceStep();
+        while (steps < max_steps and !self.closing.load(.acquire) and !self.optional_merge_stopping.load(.acquire)) : (steps += 1) {
+            const progressed = self.runMaintenanceStep() catch |err| {
+                if (err == error.Canceled and self.optional_merge_stopping.load(.acquire)) break;
+                return err;
+            };
             if (!progressed) break;
             made_progress = true;
         }
@@ -5191,7 +5202,7 @@ pub const Backend = struct {
         // Do not immediately resubmit that same no-op job forever. A later
         // write, flush, or a job that actually made progress will schedule the
         // next pass.
-        self.clearMaintenanceJobInFlight(made_progress);
+        self.clearMaintenanceJobInFlight(made_progress and !self.optional_merge_stopping.load(.acquire));
     }
 
     fn clearMaintenanceJobInFlight(self: *Backend, maybe_reschedule: bool) void {
@@ -8373,6 +8384,9 @@ pub const Backend = struct {
         var pressure = self.snapshotL0PressureLocked();
         if (!pressure.overHardLimit(hard_runs, hard_bytes)) return;
 
+        const trace_pressure = builtin.is_test and @import("db/write_stall_trace.zig").enabled();
+        if (trace_pressure) std.log.info("antfly_l0_pressure begin runs={d} bytes={d} at_ns={d}", .{ pressure.runs, pressure.bytes, platform.time.monotonicNs() });
+        defer if (trace_pressure) std.log.info("antfly_l0_pressure end runs={d} bytes={d} at_ns={d}", .{ pressure.runs, pressure.bytes, platform.time.monotonicNs() });
         const start_ns = self.writeStatsNowNs();
         self.write_stats.write_pressure_events += 1;
         self.write_stats.write_pressure_l0_run_debt +|= pressure.runDebt(hard_runs);
@@ -14992,6 +15006,11 @@ fn implementationTests() type {
         }
 
         test "lsm scheduled shutdown retains published runs and reopens acknowledged versions" {
+            try checkScheduledShutdown(false);
+            try checkScheduledShutdown(true);
+        }
+
+        fn checkScheduledShutdown(owner_only: bool) !void {
             const alloc = std.testing.allocator;
             const path = "/lsm-scheduled-shutdown";
             var files = storage_io.MemoryStorage.init(alloc);
@@ -15019,7 +15038,12 @@ fn implementationTests() type {
                 try backend.finalizeDeferredStorageWork();
                 try std.testing.expectEqual(@as(usize, 3), countLevelRuns(&backend.runs, 0));
                 const generation = backend.run_directory_generation;
-                manager.physical_maintenance_stopping.store(true, .release);
+                if (owner_only) {
+                    backend.stopOptionalMerges();
+                    try std.testing.expect(!manager.physical_maintenance_stopping.load(.acquire));
+                } else {
+                    manager.physical_maintenance_stopping.store(true, .release);
+                }
                 const canceled = blk: {
                     for (0..128) |_| {
                         _ = backend.runMaintenanceStep() catch |err| {

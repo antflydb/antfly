@@ -2022,6 +2022,9 @@ pub const PassageFilter = struct {
     }
 };
 pub threadlocal var passage_filter: ?*PassageFilter = null;
+// Only the post-timing reopen oracle uses this. Adaptive cost observations
+// can otherwise switch a small filtered search between exact and ANN.
+pub threadlocal var passage_verify_hbc: bool = false;
 
 test "passage cover retains exclusions and refuses stale generation, predicate or ordinal identity" {
     const a = std.testing.allocator;
@@ -19128,6 +19131,10 @@ fn searchDenseInternal(
             .exact_native_filter = false,
             .name = "leann",
             .reason = "leann_owns_transient_verification",
+        } else if (builtin.is_test and passage_verify_hbc) DenseSearchRoute{
+            .exact_native_filter = false,
+            .name = "hbc",
+            .reason = "reopen_verification",
         } else denseSearchRouteWithCosts(
             native_constraints.positive_filter,
             effective_native_filter_candidate_count,
@@ -19207,6 +19214,10 @@ fn searchDenseInternal(
             if (bench_query_profile) {
                 const h = &profiled.profile;
                 const misses = &h.native_leaf_misses;
+                std.log.info("antfly_bench_dense_artifact_source native_attempts={} native_ns={} block_hits={} block_misses={} primary_keys={} primary_ns={} primary_sequence_mismatch={} primary_no_sequence={}", .{
+                    h.rerank_native_attempts, h.rerank_native_ns,  h.rerank_vector_block_hits,         h.rerank_vector_block_misses,
+                    h.rerank_primary_keys,    h.rerank_primary_ns, h.rerank_primary_sequence_mismatch, h.rerank_primary_no_sequence,
+                });
                 std.log.info("antfly_bench_dense_reopen overlay={d} wal={d} delta={d} no_directory={d} no_row={d} ineligible={d} invalid={d} binding_hits={d} binding_misses={d} physical_reads={d} read_wall_ns={d} key_ns={d} score_ns={d}", .{
                     misses.get(.overlay),         misses.get(.wal),               misses.get(.delta),             misses.get(.no_directory),    misses.get(.no_row),      misses.get(.ineligible),       misses.get(.invalid),
                     h.rerank_member_binding_hits, h.rerank_member_binding_misses, h.rerank_vector_physical_reads, h.rerank_read_worker_wall_ns, h.rerank_artifact_key_ns, h.rerank_artifact_distance_ns,

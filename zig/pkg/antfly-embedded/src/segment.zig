@@ -1435,15 +1435,27 @@ pub const SegmentReader = struct {
     }
 
     pub fn init(alloc: Allocator, data: []const u8) !SegmentReader {
-        return initContiguous(alloc, data, null);
+        return initContiguous(alloc, data, null, false);
     }
 
     /// The physical segment owns this mapping for the entire reader lifetime.
     pub fn initMapped(alloc: Allocator, data: []const u8) !SegmentReader {
-        return initContiguous(alloc, data, true);
+        return initContiguous(alloc, data, true, false);
     }
 
-    fn initContiguous(alloc: Allocator, data: []const u8, page_advice: ?bool) !SegmentReader {
+    /// Local immutable mappings may already carry MADV_RANDOM. The two
+    /// mandatory admission checksums consume every byte of their ranges.
+    pub fn initLocalMapping(alloc: Allocator, data: []const u8, pages: bool, hints: bool) !SegmentReader {
+        var reader = try initContiguous(alloc, data, if (pages) true else null, hints);
+        reader.mapped_crc_hints = hints;
+        return reader;
+    }
+
+    fn admissionCrc(bytes: []const u8, hints: bool) u32 {
+        return if (hints and bytes.len >= std.heap.pageSize()) MappedSectionCrc.hash(bytes) else Crc32.hash(bytes);
+    }
+
+    fn initContiguous(alloc: Allocator, data: []const u8, page_advice: ?bool, hints: bool) !SegmentReader {
         if (data.len < footer_size) return error.InvalidSegment;
 
         // Validate the compact structural envelope before trusting any offsets.
@@ -1471,9 +1483,9 @@ pub const SegmentReader = struct {
         if (index_offset > footer_start) return error.InvalidSegment;
         if (stored_start > index_offset or stored_len > index_offset - stored_start) return error.InvalidSegment;
         if (stored_metadata_len > stored_len) return error.InvalidSegment;
-        const expected_metadata_crc = Crc32.hash(data[index_offset .. end - 8]);
+        const expected_metadata_crc = admissionCrc(data[index_offset .. end - 8], hints);
         if (metadata_crc != expected_metadata_crc) return error.CrcMismatch;
-        if (Crc32.hash(data[stored_start..][0..stored_metadata_len]) != stored_metadata_crc) return error.CrcMismatch;
+        if (admissionCrc(data[stored_start..][0..stored_metadata_len], hints) != stored_metadata_crc) return error.CrcMismatch;
 
         if (stored_metadata_len < 5) return error.InvalidSegment;
         const stored_mode = data[stored_start];
@@ -1668,7 +1680,7 @@ pub const SegmentReader = struct {
     /// query-time validations. Never mark an entire section valid from a seek.
     pub fn checkMappedIntegrity(self: *const SegmentReader, alloc: Allocator) !void {
         const pages = self.mapped_pages orelse return error.MissingPageDirectory;
-        var fresh = try initContiguous(alloc, self.data, pages.mapped);
+        var fresh = try initContiguous(alloc, self.data, pages.mapped, self.mapped_crc_hints);
         defer fresh.deinit();
         const scan = fresh.mapped_pages orelse return error.MissingPageDirectory;
         const checked = scan.source();
@@ -13697,7 +13709,7 @@ test "mapped v5 ordinal seeks validate touched pages and full scrub finds distan
     data[last] ^= 1;
     try std.testing.expectError(error.CrcMismatch, control.docOrdinal(0));
     {
-        var reader = try SegmentReader.initContiguous(a, data, false);
+        var reader = try SegmentReader.initContiguous(a, data, false, false);
         defer reader.deinit();
         try std.testing.expectEqual(@as(?u32, 1), try reader.docOrdinal(0));
         var cursor = try DocOrdinalCursor.init(&reader);
@@ -13711,7 +13723,7 @@ test "mapped v5 ordinal seeks validate touched pages and full scrub finds distan
         try std.testing.expectError(error.CrcMismatch, reader.docOrdinal(0));
     }
     data[last] ^= 1;
-    var clean = try SegmentReader.initContiguous(a, data, false);
+    var clean = try SegmentReader.initContiguous(a, data, false, false);
     defer clean.deinit();
     try clean.checkMappedIntegrity(a);
     try std.testing.expectEqual(@as(?u32, n), try clean.docOrdinal(n - 1));
@@ -13742,7 +13754,7 @@ test "mapped v5 scoped text and typed readers fail closed on damaged pages and v
     defer a.free(data);
     const legacy = try legacyV4Fixture(a, data);
     defer a.free(legacy);
-    var clean = try SegmentReader.initContiguous(a, data, false);
+    var clean = try SegmentReader.initContiguous(a, data, false, false);
     defer clean.deinit();
     const numeric = (try clean.pageView("value", .typed_doc_values)).?;
     const posting = (try clean.pageView("body", .inverted_text)).?;
@@ -13756,7 +13768,7 @@ test "mapped v5 scoped text and typed readers fail closed on damaged pages and v
     }
     data[@intCast(posting.offset)] ^= 1;
     {
-        var broken = try SegmentReader.initContiguous(a, data, false);
+        var broken = try SegmentReader.initContiguous(a, data, false, false);
         defer broken.deinit();
         var values = (try broken.typedDocValuesScoped(a, "value")).?;
         defer values.deinit();
@@ -13767,7 +13779,7 @@ test "mapped v5 scoped text and typed readers fail closed on damaged pages and v
     data[@intCast(posting.offset)] ^= 1;
     for ([_][]u8{ data, legacy }, 0..) |bytes, i| {
         bytes[@intCast(numeric.offset)] ^= 1;
-        var broken = try SegmentReader.initContiguous(a, bytes, false);
+        var broken = try SegmentReader.initContiguous(a, bytes, false, false);
         defer broken.deinit();
         try std.testing.expectEqual(i == 0, broken.mapped_pages != null);
         try std.testing.expectError(error.CrcMismatch, broken.typedDocValuesScoped(a, "value"));

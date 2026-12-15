@@ -1481,6 +1481,7 @@ pub const PersistentIndex = struct {
         errdefer if (segment_files) |*store| store.close();
 
         // Open WAL
+        var restart_trace = @import("benchmark_device_io.zig").RestartTrace.begin();
         var wal = try wal_mod.WAL.open(wal_path.ptr, .{
             .map_size = opts.wal_map_size,
             .no_sync = opts.wal_no_sync,
@@ -1498,6 +1499,7 @@ pub const PersistentIndex = struct {
         errdefer wal.close();
 
         // Open main backing store
+        if (restart_trace) |*trace| trace.mark("text_wal_open");
         var opened_main = try openMainStore(alloc, index_path_span, opts);
         errdefer {
             opened_main.store.deinit();
@@ -1511,6 +1513,7 @@ pub const PersistentIndex = struct {
             try setup_txn.commit();
         }
 
+        if (restart_trace) |*trace| trace.mark("text_main_open");
         var writer = try index_mod.IndexWriter.init(alloc);
         errdefer writer.deinit();
         var stale_active_ids = std.ArrayListUnmanaged(u64).empty;
@@ -1531,6 +1534,7 @@ pub const PersistentIndex = struct {
                 if (lb.len >= 8) committed_lsn = std.mem.readInt(u64, lb[0..8], .little);
             }
 
+            if (restart_trace) |*trace| trace.mark("text_begin_read");
             const active_ids = try loadActiveSegmentIdsFromTxn(&read_txn, alloc);
             defer alloc.free(active_ids);
             for (active_ids) |seg_id| {
@@ -1637,6 +1641,7 @@ pub const PersistentIndex = struct {
             }
         }
 
+        if (restart_trace) |*trace| trace.mark("text_segments");
         // Replay WAL entries after committed_lsn
         const wal_entries = try wal.iterateFrom(alloc, committed_lsn + 1);
         defer {
@@ -1685,6 +1690,7 @@ pub const PersistentIndex = struct {
             if (!opts.read_only) pi.reconcileRetiredSegmentFilesLocked();
         }
 
+        if (restart_trace) |*trace| trace.mark("text_replay");
         return pi;
     }
 

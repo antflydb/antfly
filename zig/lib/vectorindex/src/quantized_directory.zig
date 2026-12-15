@@ -34,6 +34,18 @@ const magic: [4]u8 = "AFQD".*;
 // still borrows a zero-filled plane, but mutation patches require byte-exact
 // reconstruction. Only the current, unreleased format is supported.
 const version: u16 = 3;
+// Byte 7 was zero in earlier v3 writers and is covered by the admission
+// CRC. Older readers ignore it. A zero or unknown value proves nothing.
+const all_rows_have_members: u8 = 1;
+// HBC also writes internal routing rows without member IDs. In a mixed
+// directory certify only the physical width of those rows. This constrains
+// the possible layouts without making a claim about any specific leaf.
+const canonical_routing_width: u8 = 2;
+
+fn noteRoutingWidth(hint: *u8, dims: usize, width: usize) void {
+    if (hint.* == 0) return;
+    hint.* = if (width == std.math.divCeil(usize, dims, 64) catch unreachable) canonical_routing_width else 0;
+}
 const header_size: usize = 64;
 const entry_header_size: usize = 32;
 // The compact index is authenticated eagerly and remains resident. Keep the
@@ -276,6 +288,7 @@ pub const Writer = struct {
     projection_ranges: std.ArrayListUnmanaged(ProjectionRange) = .empty,
     scan_bytes: std.ArrayListUnmanaged(ScanBytes) = .empty,
     admission_stats: AdmissionStats = .{},
+    membership_hint: u8 = all_rows_have_members,
     finished: bool = false,
 
     pub fn init(alloc: Allocator, dims: usize, metric: u8) !Writer {
@@ -378,6 +391,7 @@ pub const Writer = struct {
         }
 
         if (set.ex_bits != 0 and !set.hasEx()) return error.InvalidQuantizedDirectoryEntry;
+        if (member_id_bytes.len == 0) noteRoutingWidth(&self.membership_hint, self.dims, width);
         var serving_bytes = leafScanBytes(
             count,
             width,
@@ -504,6 +518,7 @@ pub const Writer = struct {
         @memcpy(self.out.items[0..4], &magic);
         writeU16(self.out.items, 4, version);
         self.out.items[6] = self.metric;
+        if (self.posting_ids.items.len != 0) self.out.items[7] = self.membership_hint;
         writeU32(self.out.items, 8, @intCast(self.dims));
         writeU32(self.out.items, 12, Crc32.hash(self.out.items[index_offset..]));
         writeU64(self.out.items, 16, @intCast(self.posting_ids.items.len));
@@ -530,6 +545,7 @@ pub const StreamingWriter = struct {
     checksums: std.ArrayListUnmanaged(u32) = .empty,
     scan_bytes: std.ArrayListUnmanaged(ScanBytes) = .empty,
     admission_stats: AdmissionStats = .{},
+    membership_hint: u8 = all_rows_have_members,
     active_crc: ?Crc32 = null,
     finished: bool = false,
 
@@ -595,6 +611,8 @@ pub const StreamingWriter = struct {
         const bytes = source.encoded[reader.indexOffset(0)..reader.index_offset];
         if (reader.projectionRange(0).len != 0 or Crc32.hash(bytes) != reader.indexChecksum(0))
             return error.QuantizedDirectoryChecksumMismatch;
+        if (bytes.len < entry_header_size or readU32(bytes, 20) & entry_flag_member_ids == 0)
+            return error.InvalidQuantizedDirectoryEntry;
         const cost = reader.indexScanBytes(0);
         try self.scan_bytes.append(self.alloc, cost);
         errdefer _ = self.scan_bytes.pop();
@@ -655,6 +673,7 @@ pub const StreamingWriter = struct {
         }
 
         if (set.ex_bits != 0 and !set.hasEx()) return error.InvalidQuantizedDirectoryEntry;
+        if (member_id_bytes.len == 0) noteRoutingWidth(&self.membership_hint, self.dims, width);
         var serving_bytes = leafScanBytes(
             count,
             width,
@@ -770,6 +789,7 @@ pub const StreamingWriter = struct {
         @memcpy(header[0..4], &magic);
         writeU16(&header, 4, version);
         header[6] = self.metric;
+        if (self.posting_ids.items.len != 0) header[7] = self.membership_hint;
         writeU32(&header, 8, @intCast(self.dims));
         writeU32(&header, 12, index_crc.final());
         writeU64(&header, 16, @intCast(self.posting_ids.items.len));
@@ -1032,6 +1052,11 @@ pub const Reader = struct {
         const width: usize = readU32(self.data, start + 12);
         if (count == 0 or width == 0) return error.InvalidQuantizedDirectory;
         const flags = readU32(self.data, start + 20);
+        if (flags & entry_flag_member_ids == 0) {
+            if (self.data[7] == all_rows_have_members) return error.InvalidQuantizedDirectory;
+            if (self.data[7] == canonical_routing_width and width != try std.math.divCeil(usize, self.dims, 64))
+                return error.InvalidQuantizedDirectory;
+        }
         const omitted_l2_centroid_dots = flags & entry_flag_omitted_l2_centroid_dots != 0;
         if (omitted_l2_centroid_dots and self.metric != 0)
             return error.InvalidQuantizedDirectory;
@@ -1317,18 +1342,31 @@ pub const VerifiedReader = struct {
             // per row, then less than one alignment unit of padding.
             const scalars = count * 4 * @sizeOf(f32);
             const column = count * @sizeOf(u64);
+            if (self.reader.data[7] == canonical_routing_width) {
+                const expected = scalars + column * ((dims + 63) / 64);
+                if (remaining >= expected and remaining - expected < entry_alignment) return true;
+                continue;
+            }
             if (remaining >= scalars + column and (remaining - scalars) % column < entry_alignment) return true;
         }
         return false;
     }
 
     pub fn hasScanMembers(self: *VerifiedReader, posting_id: u64, require_projection: bool) !bool {
+        return self.hasScanMembersDiagnosed(posting_id, require_projection, null);
+    }
+
+    pub fn hasScanMembersDiagnosed(self: *VerifiedReader, posting_id: u64, require_projection: bool, payload_checks: ?*u64) !bool {
         if (try self.hasProjectedMembers(posting_id)) return true;
         if (require_projection) return false;
         const index = self.resolveIndex(posting_id) orelse return false;
         const charge = self.scanBytesAt(index, false);
         if (charge == 0) return false;
+        // This hint only skips optional repair discovery. Serving still
+        // verifies the entire entry and checks its member column.
+        if (self.reader.data[7] == all_rows_have_members) return true;
         if (!try self.couldBeMemberless(index, charge)) return true;
+        if (payload_checks) |checks| checks.* += 1;
         const view = try self.getAt(index, posting_id);
         return view.member_ids.len == view.count;
     }
@@ -1451,7 +1489,16 @@ pub const VerifiedReader = struct {
                     pos += 1;
                 }
                 try source.check();
-                if (buf.len == 0) buf = alloc.alloc(u8, span_limit) catch return stats;
+                // Reserve the wider scratch only when a claimed range needs it.
+                // Drop the smaller allocation before growing so a worker never
+                // holds two buffers. A failed allocation leaves unverified slots
+                // available for ordinary mapped access or another caller.
+                if (length > buf.len) {
+                    alloc.free(buf);
+                    buf = &.{};
+                    const capacity = if (length <= ordered_limit) ordered_limit else span_limit;
+                    buf = alloc.alloc(u8, capacity) catch return stats;
+                }
                 try source.read(@intCast(loc.offset), buf[0..length]);
                 stats.calls += 1;
                 stats.bytes += length;
@@ -1528,6 +1575,7 @@ pub const VerifiedReader = struct {
         @memcpy(encoded[0..4], &magic);
         writeU16(encoded, 4, version);
         encoded[6] = self.reader.metric;
+        encoded[7] = self.reader.data[7];
         writeU32(encoded, 8, @intCast(self.reader.dims));
         writeU64(encoded, 16, 1);
         writeU64(encoded, 24, @intCast(index_offset));
@@ -2294,9 +2342,67 @@ test "quantized directory distinguishes memberless extended codes without warmin
         try std.testing.expect(!try reader.hasScanMembers(1, false));
         try std.testing.expect(!try reader.hasScanMembers(2, true));
         try std.testing.expect(try reader.hasScanMembers(2, false));
-        if (bits == 0) try std.testing.expect(reader.needsVerificationAt(1));
+        try std.testing.expect(reader.needsVerificationAt(1));
         try std.testing.expectEqualSlices(u64, &ids, (try reader.get(2)).?.member_ids);
     }
+}
+
+test "quantized directory discovers 4-bit maintenance coverage without decoding cold entries" {
+    const alloc = std.testing.allocator;
+    const dims = 768;
+    const n = 168;
+    var q = try @import("antfly_vector").quantizer.RaBitQuantizer.init(alloc, dims, 42, .cosine);
+    defer q.deinit();
+    q.ex_bits = 4;
+    const vectors = try alloc.alloc(f32, n * dims);
+    defer alloc.free(vectors);
+    var rng = std.Random.DefaultPrng.init(17);
+    for (vectors) |*v| v.* = rng.random().floatNorm(f32);
+    var set = try q.quantize(&@as([dims]f32, @splat(0.1)), vectors, n);
+    defer set.deinit(alloc);
+    var ids: [n]u64 = undefined;
+    for (&ids, 0..) |*id, i| id.* = i + 1;
+    var writer = try Writer.init(alloc, dims, 2);
+    defer writer.deinit();
+    var sink: TestingSink = .{ .alloc = alloc };
+    defer sink.deinit();
+    var streaming = try StreamingWriter.init(alloc, &sink, dims, 2);
+    defer streaming.deinit();
+    // The routing row has quantized codes but no member IDs.
+    for (1..9) |id| {
+        try writer.appendWithMemberBytes(id, &set, std.mem.sliceAsBytes(&ids));
+        try streaming.appendWithLeafPlanes(&sink, id, &set, std.mem.sliceAsBytes(&ids), &.{});
+    }
+    try writer.append(9, &set);
+    try streaming.appendWithLeafPlanes(&sink, 9, &set, &.{}, &.{});
+    _ = try streaming.finish(&sink);
+    const bytes = try writer.build();
+    defer alloc.free(bytes);
+    try std.testing.expectEqualSlices(u8, bytes, sink.out.items);
+    // Recreate the old header over the very same rows.
+    try std.testing.expectEqual(canonical_routing_width, bytes[7]);
+    const legacy = sink.out.items;
+    legacy[7] = 0;
+    try std.testing.expectError(error.QuantizedDirectoryAdmissionChecksumMismatch, Reader.init(legacy));
+    writeU32(legacy, 56, Crc32.hash(legacy[0..56]));
+    var old = try VerifiedReader.init(alloc, legacy);
+    defer old.deinit();
+    var current = try VerifiedReader.init(alloc, bytes);
+    defer current.deinit();
+    for (0..8) |i| {
+        try std.testing.expect(try old.hasScanMembers(i + 1, false));
+        try std.testing.expect(!old.needsVerificationAt(i));
+        try std.testing.expect(try current.hasScanMembers(i + 1, false));
+        try std.testing.expect(!try current.hasScanMembers(i + 1, true));
+        try std.testing.expect(current.needsVerificationAt(i));
+    }
+    try std.testing.expect(!try current.hasScanMembers(9, false));
+    try std.testing.expectEqualSlices(u64, &ids, (try current.get(1)).?.member_ids);
+    bytes[header_size + entry_header_size] ^= 1;
+    var damaged = try VerifiedReader.init(alloc, bytes);
+    defer damaged.deinit();
+    try std.testing.expectError(error.QuantizedDirectoryChecksumMismatch, damaged.get(1));
+    try std.testing.expectError(error.QuantizedDirectoryChecksumMismatch, damaged.hasScanMembers(1, false));
 }
 
 test "adjacent posting hints pair selected 4-bit leaves within the page budget" {
@@ -2452,6 +2558,33 @@ test "ordered posting reads widen contiguous spans without crossing a hole" {
     }
     try std.testing.expectEqual(stats[0].bytes, stats[1].bytes);
     try std.testing.expect(stats[1].calls < stats[0].calls);
+
+    // With just enough scratch for the original span, a wide reader must
+    // finish the short prefix, release all claims on OOM and allow retry.
+    var reader = try VerifiedReader.init(alloc, encoded);
+    defer reader.deinit();
+    reader.mapped_checksum_reads = true;
+    try reader.enableOrderedReads();
+    var bits = try std.DynamicBitSetUnmanaged.initFull(alloc, total);
+    defer bits.deinit(alloc);
+    bits.unset(2);
+    bits.unset(total / 2);
+    const scratch = try alloc.alloc(u8, VerifiedReader.ordered_limit);
+    defer alloc.free(scratch);
+    var fixed = std.heap.FixedBufferAllocator.init(scratch);
+    var src = Source{ .dir = &reader, .limit = 1024 * 1024 };
+    const partial = try reader.readOrderedBounded(fixed.allocator(), std.testing.io, &bits, &src, src.limit);
+    try std.testing.expectEqual(@as(usize, 1), partial.calls);
+    try std.testing.expectEqual(@as(usize, total - 4), bits.count());
+    try std.testing.expectEqual(@as(usize, 0), fixed.end_index);
+    for (reader.pending) |*claim| {
+        try std.testing.expect(claim.tryLock());
+        claim.unlock();
+    }
+    const retry = try reader.readOrderedBounded(alloc, std.testing.io, &bits, &src, src.limit);
+    try std.testing.expectEqual(@as(usize, 0), bits.count());
+    try std.testing.expectEqual(stats[1].bytes, partial.bytes + retry.bytes + reader.locationAt(2).?.len);
+    for (0..total) |n| try std.testing.expectEqual(n == 2 or n == total / 2, reader.needsVerificationAt(n));
 }
 
 test "ordered posting reads coordinate eight callers and release claims on failure" {

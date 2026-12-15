@@ -869,6 +869,7 @@ pub const BatchProfile = struct {
     hbc_split_internal_ns: u64 = 0,
     hbc_refresh_quantized_ns: u64 = 0,
     hbc_quantized_vector_load_ns: u64 = 0,
+    hbc_quantized_append_load_ns: u64 = 0,
     hbc_quantized_compute_ns: u64 = 0,
     hbc_quantized_store_ns: u64 = 0,
     hbc_quantized_encode_ns: u64 = 0,
