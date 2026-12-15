@@ -104,6 +104,11 @@ def _verify(text, mode, *, late_control, images=False):
         and run["frozen_shard"] == "true",
         "fixture",
     )
+    # Preserve older receipts as a distinct cohort. A fresh DB open and
+    # supplied writes can each change replay I/O independently of routing.
+    for field in ("cold_reopen", "supplied_plan"):
+        if field in run:
+            require(run[field] in ("true", "false"), "invalid " + field)
     cuts = None
     if "passage_replay_cuts" in text:
         cuts = record("passage_replay_cuts")
@@ -251,6 +256,8 @@ def _verify(text, mode, *, late_control, images=False):
     )
     return dict(
         deadline_passed=not late,
+        cold_reopen=run.get("cold_reopen"),
+        supplied_plan=run.get("supplied_plan"),
         applied_at_ack=run["applied_at_ack"],
         target=run["target"],
         primary_cuts=cuts,
@@ -357,6 +364,8 @@ def compare_images(controls, shared):
                 raise ValueError("wrong redirect treatment")
             signature = (
                 digests,
+                run["cold_reopen"],
+                run["supplied_plan"],
                 blocks,
                 size,
                 vectors,
@@ -417,7 +426,7 @@ def compare_matching(controls, candidates):
         raise ValueError("primary replay boundaries differ")
     if not _same_commits(controls + candidates):
         raise ValueError("foreground sequence observations differ")
-    for key in ("applied_at_ack", "target", "splits"):
+    for key in ("applied_at_ack", "target", "splits", "cold_reopen", "supplied_plan"):
         if len({r[key] for r in old + new}) != 1:
             raise ValueError(f"replacement observations differ at {key}")
     if len({r["budget"]["prefix"] for r in old + new}) != 1:

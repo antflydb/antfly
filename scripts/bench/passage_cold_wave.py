@@ -507,9 +507,9 @@ def ordered_posting_trial(
             raise ValueError("different admission, recovery or projection treatment")
     log = path.read_text()
     if cold["alias_preparation"] is not None or re.search(
-        r"passage_(?:filter_cover|cover|projection_served) ", log
+        r"passage_(?:filter_cover|cover|projection_served|route) ", log
     ):
-        raise ValueError("posting trial includes an unrelated cache treatment")
+        raise ValueError("posting trial includes an unrelated treatment")
     builds = re.findall(r"passage_db_rebuild bits=4 rows=(\d+) ns=\d+$", log, re.M)
     if len(builds) != log.count("passage_db_rebuild ") or len(builds) > 1:
         raise ValueError("invalid posting rebuild receipt")
