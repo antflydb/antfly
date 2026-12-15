@@ -1110,6 +1110,9 @@ const mappings = [_]Mapping{
     .{ .status = .invalid_native_backup_origin, .err = error.InvalidNativeBackupOrigin },
     .{ .status = .native_backup_origin_mismatch, .err = error.NativeBackupOriginMismatch },
     .{ .status = .native_backup_restore_keyring_unavailable, .err = error.NativeBackupRestoreKeyringUnavailable },
+    .{ .status = .invalid_artifact_key, .err = error.InvalidArtifactKey },
+    .{ .status = .artifact_key_required, .err = error.ArtifactKeyRequired },
+    .{ .status = .artifact_store_read_only, .err = error.ArtifactStoreReadOnly },
     .{ .status = .table_transition_active, .err = error.TableTransitionActive },
     .{ .status = .invalid_external_decision_owner, .err = error.InvalidExternalDecisionOwner },
     .{ .status = .external_transaction_decision_required, .err = error.ExternalTransactionDecisionRequired },
@@ -1561,6 +1564,9 @@ test "schema owner observation preserves exact conflict and runtime recovery fai
         error.InvalidNativeBackupOrigin,
         error.NativeBackupOriginMismatch,
         error.NativeBackupRestoreKeyringUnavailable,
+        error.InvalidArtifactKey,
+        error.ArtifactKeyRequired,
+        error.ArtifactStoreReadOnly,
     }) |err| {
         const failure = failureFromError(err, .storage_owner, abi.abi_version, 1);
         try std.testing.expect(failure.status != .internal);

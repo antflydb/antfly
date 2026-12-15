@@ -3203,6 +3203,30 @@ The last restart recovered that revision with the predecessor directory
 and keyring offline. The external Parquet source stayed online. Multi-host
 filesystem durability and locking still require separate qualification.
 
+#### Diagnosing a failed artifact mount
+
+Before retrying recovery, compare the configured mount, namespace and
+keyring with the verified inventory for the selected copy. Preserve the
+original envelope. The following startup errors were observed in isolated
+recovery tests with stripped Debug CLI `5f4f0273e7d9` on macOS arm64.
+
+| Error | Condition tested | Recovery check |
+|---|---|---|
+| `FileNotFound` | Active root offline | Check the volume mount and path before provisioning anything. |
+| `Unavailable` | Keyring lacks the envelope's wrapping key ID | Restore access to the required key version. |
+| `CorruptInput` | Matching key ID with different key bytes | Verify the key material and envelope integrity against the recovery inventory. |
+| `InvalidArtifactKey` | Authentic predecessor envelope and keyring paired with the active namespace | Restore the matching envelope for this root and verify its namespace. |
+
+These conditions can share errors with other startup failures. The test
+exercised each condition in standalone mode and on one metadata and one
+data process per cluster backend. It verified that startup failed without
+creating a missing root or changing any file hashes in the mounted root.
+After restoring the correct inputs, the same publication and ranked IDs
+were available. The standalone cases included upgrades from both the
+current plaintext writer and v0.3.10.
+
+#### Rotating the artifact wrapping key
+
 To rotate the wrapping key, quiesce owners, retain the old keyring for
 recovery, and run the following command once.
 

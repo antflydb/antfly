@@ -1123,6 +1123,9 @@ pub const Status = enum(u32) {
     unavailable = 1169,
     invalid_managed_apply_identity = 1170,
     native_backup_restore_keyring_unavailable = 1171,
+    invalid_artifact_key = 1172,
+    artifact_key_required = 1173,
+    artifact_store_read_only = 1174,
 };
 
 /// Lossless failure metadata for compiled operation and per-item boundaries.

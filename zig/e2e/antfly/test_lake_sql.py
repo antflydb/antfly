@@ -6953,6 +6953,89 @@ def test_prefix_compressed_repeated_predicates_without_statistics_survive_restar
         server.stop(test_failed=failed)
 
 
+def _assert_lake_recovery_fails_closed(server, directory, keyring, prior, prior_ring):
+    from conftest import REPO_ROOT, _standalone_stateful_command
+
+    def inventory():
+        return {
+            path: hashlib.sha256(path.read_bytes()).digest()
+            for path in directory.rglob("*")
+            if path.is_file()
+        }
+
+    def reject(command, ports, cwd, expected, env=None):
+        before = inventory()
+        result = server.port_reservations.handoff_to(
+            ports,
+            lambda: subprocess.run(
+                command, cwd=cwd, env=env, capture_output=True, timeout=20
+            ),
+        )
+        assert result.returncode > 0, result.stderr[-1000:]
+        assert expected in result.stderr, result.stderr[-1000:]
+        assert b"storage owner returned undeclared error" not in result.stderr
+        assert inventory() == before
+        if not before:
+            assert not directory.exists()
+
+    def probe(expected):
+        if isinstance(server, StandaloneAntflyServer):
+            command = _standalone_stateful_command(
+                server.binary,
+                host=server.host,
+                port=server.port,
+                root=server.root,
+                health_port=server.health_port,
+                config_path=server.config_path,
+            )
+            ports = [p for p in (server.port, server.health_port) if p is not None]
+            reject(command, ports, server.root, expected)
+            server.port_reservations.ensure_reserved(*ports)
+        else:
+            reject(
+                server._metadata_command(1, recover=True),
+                server._metadata_listener_ports(0),
+                REPO_ROOT,
+                expected,
+                server.process_env,
+            )
+            reject(
+                server._data_command(0),
+                server._data_listener_ports(0),
+                REPO_ROOT,
+                expected,
+                server.process_env,
+            )
+
+    # Keep the source online. No owner should create a fresh artifact store
+    # or serve the existing publication with the wrong data key.
+    offline = directory.with_name("active-offline")
+    directory.rename(offline)
+    try:
+        probe(b"error.FileNotFound")
+    finally:
+        offline.rename(directory)
+
+    envelope = directory / "artifact.key"
+    saved = keyring.read_bytes()
+    saved_envelope = envelope.read_bytes()
+    wrong = json.loads(saved)
+    wrong["keys"][0]["key"] = os.urandom(32).hex()
+    try:
+        keyring.write_text(json.dumps(wrong))
+        probe(b"error.CorruptInput")
+        # The previous keyring lacks the active wrapping key.
+        keyring.write_bytes(prior_ring.read_bytes())
+        probe(b"error.Unavailable")
+        # A valid predecessor envelope and its genuine wrapping key must
+        # still fail the active namespace check.
+        envelope.write_bytes((prior / "artifact.key").read_bytes())
+        probe(b"error.InvalidArtifactKey")
+    finally:
+        envelope.write_bytes(saved_envelope)
+        keyring.write_bytes(saved)
+
+
 def _protected_lake_cluster(binary, backend, config):
     from test_backup_restore import ThreeByThreeBackupCluster, wait_until
 
@@ -7291,8 +7374,11 @@ def test_protected_lake_index_survives_rewrap_and_cold_restart(tmp_path, mode):
         server.pause(crash=True)
         # Simulate an unavailable predecessor. A cold lookup of the new
         # publication must use only its own data key and object directory.
-        directory.rename(tmp_path / "old-offline")
-        current.rename(tmp_path / "old-offline.json")
+        offline = directory.rename(tmp_path / "old-offline")
+        offline_ring = current.rename(tmp_path / "old-offline.json")
+        _assert_lake_recovery_fails_closed(
+            server, copied_root, active, offline, offline_ring
+        )
         server.resume()
         assert search() == migrated
         if plaintext_upgrade:
