@@ -1387,6 +1387,14 @@ selected snapshot's packed receipts against the equivalent full-frame
 prefix and verifies final counters, exact retry outcomes, and seeded
 documents.
 
+The packed identified-record build published fingerprint-bearing records
+in the automatically compacted WAL and preserved exact outcomes through two
+compactions. The same build drained a compacted voter and recovered its
+original receipt on a cold successor quorum. The cold bootstrap workload
+verified all 264 retries and conflicting payload rejections with both the
+current and mixed data-voter builds.
+[Hosted results and executable digests](results/hosted-packed-identified-receipts-2026-12-15-macos-arm64.jsonl)
+
 Two earlier stripped loopback trials with eight clients recovered 1,798
 acknowledged traffic increments and 32 subsequent increments. They recorded
 longest acknowledgment gaps of 213 and 121 ms during the first cutover
