@@ -367,3 +367,32 @@ func TestFederationDisabledInferenceUsesRetrievalRecheck(t *testing.T) {
 	require.Equal(t, "decision_unavailable", out.AnswerStatus)
 	require.Len(t, out.Hits, 1)
 }
+
+func TestFederationRequiredGrantBeforeInference(t *testing.T) {
+	var calls, reads atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { calls.Add(1) }))
+	defer server.Close()
+	f := Federation{Scope: "assistant", RequiredSource: "grant", Inference: &SourceInference{AllowLive: true, DecisionModel: "judge", DecisionsURL: server.URL},
+		Resolve: func(context.Context) ([]SearchTarget, error) {
+			return []SearchTarget{
+				fixtureTarget("grant", liveFixture(func(context.Context, RankedQuery) (RankedPage, error) {
+					return RankedPage{}, &SearchFailure{Code: "needs_consent"}
+				})),
+				fixtureTarget("docs", liveFixture(func(context.Context, RankedQuery) (RankedPage, error) {
+					reads.Add(1)
+					return RankedPage{Hits: []management.RankedHit{{ItemId: "1", Title: "private"}}}, nil
+				})),
+			}, nil
+		}}
+	cat, err := f.RankedCatalog(t.Context(), 10, "")
+	require.NoError(t, err)
+	q := management.RankedRequest{Revision: cat.Revision, Task: "answer", Sources: []string{"docs"}, AllowLive: true, Text: "why?"}
+	_, err = f.RankedSearch(t.Context(), q)
+	require.Error(t, err)
+	require.Zero(t, reads.Load())
+	q.Sources = append(q.Sources, "grant")
+	out, err := f.RankedSearch(t.Context(), q)
+	require.Error(t, err)
+	require.Empty(t, out.Hits)
+	require.Zero(t, calls.Load())
+}

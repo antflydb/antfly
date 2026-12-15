@@ -36,10 +36,13 @@ import (
 // Federation is request-scoped. Resolve must read current authority, including
 // after the last provider returns. Scope binds catalog cursors to the principal.
 type Federation struct {
-	Inference *SourceInference
-	Models    func(context.Context, management.RankedRequest) (*SourceInference, error)
-	Scope     string
-	Resolve   func(context.Context) ([]SearchTarget, error)
+	// RequiredSource binds a host's delegated request to a successful provider
+	// check. Never forward other evidence to inference if that grant failed.
+	RequiredSource string
+	Inference      *SourceInference
+	Models         func(context.Context, management.RankedRequest) (*SourceInference, error)
+	Scope          string
+	Resolve        func(context.Context) ([]SearchTarget, error)
 }
 
 // SearchTarget binds a provider to one already-authorized source. Fence covers
@@ -197,6 +200,9 @@ func (f Federation) RankedSearch(ctx context.Context, r management.RankedRequest
 		}
 		selected = append(selected, t)
 	}
+	if f.RequiredSource != "" && !seen[f.RequiredSource] {
+		return out, management.Failure(403, "required_source_missing")
+	}
 	if r.Task != "" {
 		if f.Models != nil {
 			f.Inference, err = f.Models(ctx, r)
@@ -241,6 +247,9 @@ func (f Federation) RankedSearch(ctx context.Context, r management.RankedRequest
 			*o = management.RankedOutcome{SourceId: t.Source.Id, Status: "access_changed", ObservedAt: int(time.Now().Unix())}
 		}
 		if o.Status != "ok" {
+			if t.Source.Id == f.RequiredSource {
+				return management.RankedResponse{}, management.Failure(403, "required_source_failed")
+			}
 			pages[i] = RankedPage{}
 			out.Partial = true
 			continue
