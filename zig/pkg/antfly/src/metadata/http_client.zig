@@ -1930,6 +1930,8 @@ pub const MetadataHttpClient = struct {
                 error.TableTransitionActive
             else if ((input == .store_root_enroll or input == .store_root_enrollment_status) and std.mem.eql(u8, response.body, "StoreRootEnrollmentChanged"))
                 error.StoreRootEnrollmentChanged
+            else if (input == .store_root_enroll and std.mem.eql(u8, response.body, "StoreRootHasRaftPlacements"))
+                error.StoreRootHasRaftPlacements
             else
                 error.CatalogGenerationChanged,
             413 => if (input == .policy_definition_mutate and std.mem.eql(u8, response.body, "RowPolicyLimitExceeded"))

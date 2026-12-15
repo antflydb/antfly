@@ -2245,7 +2245,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         var uninitialized: ?ReadControls = null;
         if (replacement) |previous| {
             try previous.verify();
-            if (!boot.unclean_restart or provision == null or !std.meta.eql(previous.identity, boot.identity) or
+            if (!boot.unclean_restart or provision == null or !previous.identity.sameStore(boot.identity) or
                 previous.boot_generation >= boot.generation or !std.meta.eql(previous.creation_scope, creation_scope) or
                 descriptor.sql_persistence == null or !previous.binding.descriptor.eql(descriptor.sql_persistence.?)) return error.SqlRelationOwnerChanged;
         }

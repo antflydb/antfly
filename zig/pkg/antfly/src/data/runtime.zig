@@ -8031,7 +8031,7 @@ pub const DataServer = struct {
             try initialized.verify();
             const binding = initialized.binding;
             const scope = initialized.creation_scope orelse return error.InitialChildPublicationChanged;
-            if (page.after != binding.table_id or !std.meta.eql(initialized.identity, boot.identity) or initialized.boot_generation >= boot.generation)
+            if (page.after != binding.table_id or !initialized.identity.sameStore(boot.identity) or initialized.boot_generation >= boot.generation)
                 return error.InitialChildPublicationChanged;
             const journal = @import("native_initial_fk_retirement.zig");
             try journal.persist(a, io, self.write_source.replica_root_dir, .{
@@ -8190,7 +8190,7 @@ pub const DataServer = struct {
             .plan_id = marker.plan_id,
             .child_table_id = marker.namespace.table_id,
             .expected_revision = state.revision,
-            .action = if (replacement) .replace_native_child else if (boot.unclean_restart) .resume_native_child else if (recover_provision) .recover_native_child else .adopt_native_child,
+            .action = if (replacement and !std.meta.eql(before.identity, boot.identity)) .replace_native_child_store else if (replacement) .replace_native_child else if (boot.unclean_restart) .resume_native_child else if (recover_provision) .recover_native_child else .adopt_native_child,
             .child_receipt = if (recover_provision)
                 try antfly.public_api.relational_fk_generation_publication.InitialChildReceipt.fromNativeBootstrap(range.group_id, .provision, bootstrap, before, root)
             else
@@ -20579,7 +20579,27 @@ pub const DataServer = struct {
                 if (!forwarded_backup_control)
                     return table_host.forwardedWriter().write_fn(table_host, alloc, authority, group_id, table_name, req, forwarding, request);
             },
-            .unavailable => return error.StorageReadTemporarilyUnavailable,
+            .unavailable => {
+                if (authority != .transaction or req.sql_lock == null or forwarding.forwards_remaining == 0)
+                    return error.StorageReadTemporarilyUnavailable;
+                try @import("antfly_local_sources").storage_pessimistic_lock_control.validateBatch(req);
+                if (request.batch_identity != null or req.sync_level != .write) return error.InvalidBatchRequest;
+                if (forwarding.remaining_ms == 0) return error.DeadlineExceeded;
+                const budget = try request.platformDeadline();
+                const hop_deadline = self.dataRaftMonotonicNs() +| @as(u64, forwarding.remaining_ms) * std.time.ns_per_ms;
+                const deadline = @min(budget.deadline_ns orelse hop_deadline, hop_deadline);
+                var signal = antfly.raft.transport.http_common.RequestCancellation.fromToken(budget.cancellation);
+                const route: DataRaftBatchRoute = .{
+                    .discovery = .catalog,
+                    .allow_remote_forward = true,
+                    .campaign_allowed = false,
+                    .forwards_remaining = 1,
+                    .cancellation = &signal,
+                };
+                if (try self.forwardQuePaxaPlacementRequest(alloc, group_id, table_name, req, budget.cancellation, deadline, route, null))
+                    return {};
+                return error.StorageReadTemporarilyUnavailable;
+            },
             .raft => {},
         };
         if (request.batch_identity) |identity| {
@@ -20626,6 +20646,9 @@ pub const DataServer = struct {
         var cancellation = antfly.raft.transport.http_common.RequestCancellation.fromToken(cancellation_token);
         const leader_wait_ns = dataRaftForwardedLeaderWaitNs(forwarding);
         if (leader_wait_ns == 0) return error.LeaderUnavailable;
+        // A local SQL gateway can originate a lock for a group it does not
+        // host. Only the receiver of a forwarded request must avoid blind hops.
+        const origin_lock = authority == .transaction and req.sql_lock != null and request.sql_command_fence != null;
         try self.proposeRaftBatchGroupWithLeaderWait(
             alloc,
             group_id,
@@ -20633,8 +20656,8 @@ pub const DataServer = struct {
             req,
             .{
                 .admission_deadline_ns = received_at +| remaining,
-                .discovery = .cached,
-                .received_forwarded_request = true,
+                .discovery = if (origin_lock) .catalog else .cached,
+                .received_forwarded_request = !origin_lock,
                 .campaign_allowed = forwarding.campaign_allowed,
                 .forwards_remaining = forwarding.forwards_remaining,
                 .cancellation = if (cancellation_token.ptr != null) &cancellation else null,
@@ -23878,12 +23901,10 @@ pub const DataServer = struct {
             fence.admission_sql_relation_owner != null or fence.admission_relation_grant.len != 0 or
             fence.admission_trigger_grant.len != 0) return false;
         try fence.validate();
-        const remote = self.remote_metadata orelse return false;
         var rows = req;
         rows.seed_report = null;
         if (!rows.hasOnlyOrdinaryDocumentEffects()) return false;
 
-        const local_node_id = if (self.store_registration) |registration| registration.node_id else 0;
         const clock = antfly.public_api.table_catalog.RoutingBudget.initIo(null, self.dataRaftIo());
         const deadline = @min(
             clock.deadlineFrom(.{ .deadline_ns = fence.admission_deadline_ns, .io = fence.admission_deadline_io }) orelse std.math.maxInt(u64),
@@ -23900,10 +23921,27 @@ pub const DataServer = struct {
             .cancellation = &signal,
             .write_route_fence = fence,
         };
-        const group = fence.route.group_id;
+        return self.forwardQuePaxaPlacementRequest(alloc, fence.route.group_id, table_name, req, cancellation, deadline, route, id);
+    }
+
+    fn forwardQuePaxaPlacementRequest(
+        self: *DataServer,
+        alloc: std.mem.Allocator,
+        group: u64,
+        table_name: []const u8,
+        req: antfly.db.types.BatchRequest,
+        cancellation: antfly.db.types.CancellationToken,
+        deadline: u64,
+        route: DataRaftBatchRoute,
+        id: ?u128,
+    ) !bool {
+        if (self.api_server_cfg.internal_service_secret == null) return false;
+        const remote = self.remote_metadata orelse return false;
+        const local_node_id = if (self.store_registration) |registration| registration.node_id else 0;
+        const clock = antfly.public_api.table_catalog.RoutingBudget.initIo(deadline, self.dataRaftIo());
         const budget: antfly.public_api.table_router.RouteBudget = .{
-            .clock = antfly.public_api.table_catalog.RoutingBudget.initIo(deadline, self.dataRaftIo()),
-            .cancellation = signal.token(),
+            .clock = clock,
+            .cancellation = if (route.cancellation) |signal| signal.token() else cancellation,
         };
         var peers = try remote.acquireControlReadGeneration(budget);
         defer peers.release();
@@ -23915,7 +23953,7 @@ pub const DataServer = struct {
                     if (target == local_node_id) continue;
                     if (clock.nowNs() >= deadline) return false;
                     try cancellation.check();
-                    try fence.admission_cancellation.check();
+                    if (route.write_route_fence) |fence| try fence.admission_cancellation.check();
                     const uri = peers.nodes.get(target) orelse continue;
                     const forwarded = self.forwardBatchToReplica(
                         alloc,
@@ -29621,7 +29659,26 @@ pub const DataServer = struct {
             if (signing.root_incarnation != root_incarnation) return error.StoreRootSigningIdentityUnconfirmed;
             public_key = signing.public_key;
         }
-        try validatePreviousStoreRootSigning(previous_store, root_incarnation, public_key, signing_ready);
+        validatePreviousStoreRootSigning(previous_store, root_incarnation, public_key, signing_ready) catch |err| {
+            if (err != error.StoreRootSigningIdentityChanged or
+                previous_store.?.replica_root_incarnation == root_incarnation or
+                activated_version < @import("../metadata/topology_protocol.zig").store_root_replacement_version) return err;
+            const identity: @import("../metadata/store_root_enrollment.zig").Identity = .{
+                .metadata_incarnation = try RemoteMetadataSource.requireValidMetadataIncarnation(protocol_snapshot.status.metadata_incarnation),
+                .node_id = registration.node_id,
+                .store_id = registration.store_id,
+                .root_incarnation = root_incarnation,
+                .public_key = public_key,
+            };
+            // The local key must already exist. Metadata admits registration
+            // only for the exact successor authorized by the replacement.
+            const observed = remote_metadata.readSystemCatalog(self.alloc, .{ .setting_admin = true }, .{ .store_root_enrollment_status = identity }) catch
+                return error.StoreRootSigningIdentityUnconfirmed;
+            defer self.alloc.free(observed);
+            const enrolled = try std.json.parseFromSlice(@TypeOf(identity), self.alloc, observed, .{});
+            defer enrolled.deinit();
+            if (!std.meta.eql(enrolled.value, identity)) return error.StoreRootSigningIdentityChanged;
+        };
         const dense_native_capability = denseNativeCapabilityForRuntimeStatusVersion(
             protocol_snapshot.status.runtime_status_protocol_activated_version,
         );

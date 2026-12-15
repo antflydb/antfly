@@ -24241,6 +24241,16 @@ pub const ApplyStore = struct {
                 try self.applyStoreRootEnrollmentTxn(&txn, group_id, bytes);
                 return std.json.Stringify.valueAlloc(alloc, request.identity, .{});
             },
+            .replacement_status => |request| {
+                var txn = try self.store.beginReadTxn();
+                defer txn.abort();
+                try request.validate();
+                const old = request.replaces_root orelse return error.InvalidStoreRootEnrollment;
+                const prior = try self.storeRootAuthorityTxn(&txn, group_id, request.identity.store_id, old);
+                if (!std.meta.eql(prior.successor, @as(?store_root_enrollment.Identity, request.identity)))
+                    return error.MetadataMutationOutcomeUnknown;
+                return std.json.Stringify.valueAlloc(alloc, request.identity, .{});
+            },
             .preflight_ack, .ack_status => |request| {
                 var txn = try self.store.beginWriteTxn();
                 defer txn.abort();
@@ -24277,6 +24287,8 @@ pub const ApplyStore = struct {
 
     fn requireStoreRootEnrollmentTxn(self: *ApplyStore, txn: *docstore.DocStore.Txn, group_id: u64, identity: store_root_enrollment.Identity) !void {
         if (!try self.storeRootEnrollmentPresentTxn(txn, group_id, identity)) return error.StoreRootEnrollmentChanged;
+        if ((try self.storeRootAuthorityTxn(txn, group_id, identity.store_id, identity.root_incarnation)).successor != null)
+            return error.StoreRootEnrollmentChanged;
     }
 
     fn storeRootEnrollmentPresentTxn(self: *ApplyStore, txn: *docstore.DocStore.Txn, group_id: u64, identity: store_root_enrollment.Identity) !bool {
@@ -24287,6 +24299,27 @@ pub const ApplyStore = struct {
         defer parsed.deinit();
         if (!std.meta.eql(parsed.value, identity)) return error.StoreRootEnrollmentChanged;
         return true;
+    }
+
+    fn storeRootAuthorityTxn(self: *ApplyStore, txn: *docstore.DocStore.Txn, group: u64, store: u64, root: u128) !store_root_enrollment.Authority {
+        var key: [192]u8 = undefined;
+        const raw = (try stagingGet(txn, try store_root_enrollment.authorityKey(&key, group, store, root))) orelse return .{ .origin = root };
+        var value = try std.json.parseFromSlice(store_root_enrollment.Authority, self.alloc, raw, .{});
+        defer value.deinit();
+        if (value.value.origin == 0 or ((value.value.generation == 0) != (value.value.origin == root))) return error.InvalidStoreRootEnrollment;
+        if (value.value.successor) |next| {
+            try next.validate();
+            if (next.store_id != store or next.root_incarnation == root) return error.InvalidStoreRootEnrollment;
+        }
+        return value.value;
+    }
+
+    fn storeRootCanSucceedTxn(self: *ApplyStore, txn: *docstore.DocStore.Txn, group: u64, old: store_root_enrollment.Identity, new: store_root_enrollment.Identity) !bool {
+        if (!old.sameStore(new) or old.root_incarnation == new.root_incarnation) return false;
+        const before = try self.storeRootAuthorityTxn(txn, group, old.store_id, old.root_incarnation);
+        const after = try self.storeRootAuthorityTxn(txn, group, new.store_id, new.root_incarnation);
+        return before.successor != null and after.successor == null and
+            before.origin == after.origin and after.generation > before.generation;
     }
 
     fn requireNativeTablePlacementTxn(self: *ApplyStore, a: std.mem.Allocator, txn: *docstore.DocStore.Txn, group: u64, record: metadata.TableRecord) !void {
@@ -24449,7 +24482,7 @@ pub const ApplyStore = struct {
             if (boot.phase != .ready or !try self.sqlRelationRegistrationCurrentTxn(&txn, group, boot)) return error.SqlRelationOwnerChanged;
             var arena = std.heap.ArenaAllocator.init(alloc);
             defer arena.deinit();
-            const page = try sqlRelationInitialFkDiscoveryTxn(arena.allocator(), &txn, group, boot, after);
+            const page = try self.sqlRelationInitialFkDiscoveryTxn(arena.allocator(), &txn, group, boot, after);
             return std.json.Stringify.valueAlloc(alloc, sql_relation_boots.Observation{ .record = boot, .registration_current = true, .initial_fk_discovery = page }, .{});
         }
         if (query.published_restore) |selected| {
@@ -24793,8 +24826,8 @@ pub const ApplyStore = struct {
                         // binding mutation activates and checks its decoder.
                         if (!boot.unclean_restart or !initial.canResumeNativeChild()) return null;
                         const previous = initial.effectiveNativeChildBinding().?;
-                        if (!std.meta.eql(previous.identity, boot.identity) or previous.boot_generation >= boot.generation or
-                            !std.mem.eql(u8, &expected, &try previous.digest())) return error.InitialChildRootReceiptChanged;
+                        if (previous.boot_generation >= boot.generation or !std.mem.eql(u8, &expected, &try previous.digest()) or
+                            (!std.meta.eql(previous.identity, boot.identity) and !try self.storeRootCanSucceedTxn(txn, group, previous.identity, boot.identity))) return error.InitialChildRootReceiptChanged;
                         try initial.validateState(a);
                     } else {
                         // First provisioning cannot substitute for a child that
@@ -25398,15 +25431,45 @@ pub const ApplyStore = struct {
         if (!std.mem.eql(u8, &(try decodeMetadataIncarnationRecord(raw_incarnation)).incarnation, &identity.metadata_incarnation)) return error.StoreRootEnrollmentChanged;
         const current = (try self.loadStoreHeaderTxn(txn, group_id, identity.store_id)) orelse return error.UnknownStore;
         defer metadata_table_manager.freeStore(self.alloc, current);
-        if (current.node_id != identity.node_id or current.replica_root_incarnation != identity.root_incarnation or
-            !std.mem.eql(u8, &current.replica_root_public_key, &identity.public_key)) return error.StoreRootEnrollmentChanged;
+        if (current.node_id != identity.node_id) return error.StoreRootEnrollmentChanged;
+        const registration_matches = current.replica_root_incarnation == identity.root_incarnation and
+            std.mem.eql(u8, &current.replica_root_public_key, &identity.public_key);
+        // Once a replacement is enrolled, an older process can neither
+        // register its disk again nor obtain native publication authority.
+        const authority = try self.storeRootAuthorityTxn(txn, group_id, identity.store_id, identity.root_incarnation);
+        if (authority.successor != null) return error.StoreRootEnrollmentChanged;
         const enrollment_key = try store_root_enrollment.key(&key_buf, group_id, identity.store_id, identity.root_incarnation);
-        if (try stagingGet(txn, enrollment_key)) |prior| {
-            var old = try std.json.parseFromSlice(store_root_enrollment.Identity, self.alloc, prior, .{});
-            defer old.deinit();
-            if (!std.meta.eql(old.value, identity)) return error.StoreRootEnrollmentChanged;
-            return;
-        }
+        const enrolled = try self.storeRootEnrollmentPresentTxn(txn, group_id, identity);
+        if (request.replaces_root) |previous| {
+            _ = try self.requireTopologyActivationTxn(txn, group_id, topology_protocol.store_root_replacement_version);
+            var prior = try self.storeRootAuthorityTxn(txn, group_id, identity.store_id, previous);
+            if (prior.successor) |existing| {
+                if (!std.meta.eql(existing, identity) or (!registration_matches and current.replica_root_incarnation != previous))
+                    return error.StoreRootEnrollmentChanged;
+            } else {
+                const boot = (try sql_relation_boots.read(self.alloc, txn, group_id, identity.node_id)) orelse return error.StoreRootEnrollmentChanged;
+                if (!boot.identity.sameStore(identity) or boot.identity.root_incarnation != previous or authority.generation != 0 or
+                    current.replica_root_incarnation != previous or !std.mem.eql(u8, &current.replica_root_public_key, &boot.identity.public_key) or
+                    try initialFkStoreHasLivePlacementTxn(txn, group_id, identity.store_id)) return error.StoreRootEnrollmentChanged;
+                try self.requireStoreRootEnrollmentTxn(txn, group_id, boot.identity);
+                if (try self.storeRootHasRaftPlacementTxn(txn, group_id, identity))
+                    return error.StoreRootHasRaftPlacements;
+                prior.successor = identity;
+                var prior_key: [192]u8 = undefined;
+                const old_bytes = try std.json.Stringify.valueAlloc(self.alloc, prior, .{});
+                defer self.alloc.free(old_bytes);
+                const next: store_root_enrollment.Authority = .{
+                    .origin = prior.origin,
+                    .generation = std.math.add(u64, prior.generation, 1) catch return error.StoreRootEnrollmentChanged,
+                };
+                var next_key: [192]u8 = undefined;
+                const next_bytes = try std.json.Stringify.valueAlloc(self.alloc, next, .{});
+                defer self.alloc.free(next_bytes);
+                try txn.put(try store_root_enrollment.authorityKey(&prior_key, group_id, identity.store_id, previous), old_bytes);
+                try txn.put(try store_root_enrollment.authorityKey(&next_key, group_id, identity.store_id, identity.root_incarnation), next_bytes);
+            }
+        } else if (!registration_matches) return error.StoreRootEnrollmentChanged;
+        if (enrolled) return;
         const encoded = try std.json.Stringify.valueAlloc(self.alloc, identity, .{});
         defer self.alloc.free(encoded);
         try txn.put(enrollment_key, encoded);
@@ -25618,7 +25681,7 @@ pub const ApplyStore = struct {
         return self.sqlRelationRegistrationCurrentTxn(txn, group, boot);
     }
 
-    fn sqlRelationInitialFkDiscoveryTxn(a: std.mem.Allocator, txn: *docstore.DocStore.Txn, group: u64, boot: sql_relation_boots.Record, after: u64) !sql_relation_boots.InitialFkDiscovery {
+    fn sqlRelationInitialFkDiscoveryTxn(self: *ApplyStore, a: std.mem.Allocator, txn: *docstore.DocStore.Txn, group: u64, boot: sql_relation_boots.Record, after: u64) !sql_relation_boots.InitialFkDiscovery {
         if (after == std.math.maxInt(u64)) return .{};
         var prefix_buffer: [160]u8 = undefined;
         const prefix = try fk_generation_publication.initialWorkPrefixForGroup(&prefix_buffer, group);
@@ -25636,7 +25699,8 @@ pub const ApplyStore = struct {
         if (state.plan.child.table_id != table or !std.mem.eql(u8, row.value, &state.plan.id)) return error.InvalidGenerationPublication;
         if (!(if (boot.unclean_restart) state.canResumeNativeChild() else state.canAdoptNativeChild())) return page;
         const initialized = state.effectiveNativeChildBinding() orelse return error.InvalidGenerationPublication;
-        if (!std.meta.eql(initialized.identity, boot.identity) or initialized.boot_generation >= boot.generation) return page;
+        if (initialized.boot_generation >= boot.generation or
+            (!std.meta.eql(initialized.identity, boot.identity) and !try self.storeRootCanSucceedTxn(txn, group, initialized.identity, boot.identity))) return page;
         try state.validateState(a);
         const range = state.plan.child_ranges[0];
         try requireHiddenInitialChildReservationTxn(txn, group, state, range);
@@ -26018,14 +26082,21 @@ pub const ApplyStore = struct {
                 try requireHiddenInitialChildReservationTxn(txn, group_id, previous, previous.plan.child_ranges[0]);
             }
             if (command.native_child_adoption) |proof| {
+                const store_replacement = command.action == .replace_native_child_store;
+                const forward = command.action == .resume_native_child or command.action == .replace_native_child or store_replacement;
                 if (command.action == .recover_native_child) {
                     _ = try self.requireTopologyActivationTxn(txn, group_id, topology_protocol.native_initial_fk_provision_recovery_version);
-                } else if (command.action == .resume_native_child or command.action == .replace_native_child) {
-                    if (command.action == .replace_native_child)
-                        _ = try self.requireTopologyActivationTxn(txn, group_id, topology_protocol.native_initial_fk_image_replacement_version);
+                } else if (forward) {
                     if (!previous.canResumeNativeChild()) return error.InitialChildRootReceiptChanged;
+                    if (store_replacement) {
+                        _ = try self.requireTopologyActivationTxn(txn, group_id, topology_protocol.store_root_replacement_version);
+                        if (!try self.storeRootCanSucceedTxn(txn, group_id, previous.effectiveNativeChildBinding().?.identity, proof.identity))
+                            return error.InitialChildRootReceiptChanged;
+                    } else if (command.action == .replace_native_child) {
+                        _ = try self.requireTopologyActivationTxn(txn, group_id, topology_protocol.native_initial_fk_image_replacement_version);
+                    }
                 } else if (!previous.canAdoptNativeChild()) return error.InitialChildRootReceiptChanged;
-                try self.requireNativeInitialFkChildTxn(a, txn, group_id, previous, proof, command.action == .resume_native_child or command.action == .replace_native_child);
+                try self.requireNativeInitialFkChildTxn(a, txn, group_id, previous, proof, forward);
             }
             if (command.action != .recover_native_child) if (command.child_receipt) |receipt| {
                 if (receipt.native_attestation) |native| {
@@ -42015,7 +42086,7 @@ pub const ApplyStore = struct {
                 return err;
             },
             .apply_store_root_enrollment => |bytes| self.applyStoreRootEnrollmentTxn(txn, group_id, bytes) catch |err| switch (err) {
-                error.InvalidStoreRootEnrollment, error.StoreRootEnrollmentChanged, error.UnknownStore => {},
+                error.InvalidStoreRootEnrollment, error.StoreRootEnrollmentChanged, error.StoreRootHasRaftPlacements, error.UnknownStore => {},
                 else => return err,
             },
             .ack_initial_fk_retirement => |bytes| self.applyInitialFkRetirementAckTxn(txn, group_id, bytes) catch |err| switch (err) {
@@ -57251,6 +57322,9 @@ pub const ApplyStore = struct {
     /// transactional live-placement count is a point read even for a cluster
     /// with many unrelated placements.
     fn storeRootUpdateAllowedTxn(self: *ApplyStore, txn: *docstore.DocStore.Txn, metadata_group_id: u64, incoming: metadata.StoreRecord) !bool {
+        if (incoming.replica_root_incarnation != 0 and
+            (try self.storeRootAuthorityTxn(txn, metadata_group_id, incoming.store_id, incoming.replica_root_incarnation)).successor != null)
+            return false;
         const prior = (try self.loadStoreHeaderTxn(txn, metadata_group_id, incoming.store_id)) orelse
             // A missing header does not prove the physical root is new: a
             // truncated/corrupt header must not bypass an indexed live child.
@@ -57263,7 +57337,40 @@ pub const ApplyStore = struct {
                 !std.mem.eql(u8, &prior.replica_root_public_key, &incoming.replica_root_public_key)) return false;
             return true;
         }
+        if (!std.mem.allEqual(u8, &prior.replica_root_public_key, 0)) {
+            if (self.requireTopologyActivationTxn(txn, metadata_group_id, topology_protocol.store_root_replacement_version)) |_| {
+                const before = try self.storeRootAuthorityTxn(txn, metadata_group_id, prior.store_id, prior.replica_root_incarnation);
+                const successor = before.successor orelse return false;
+                if (successor.node_id != incoming.node_id or successor.root_incarnation != incoming.replica_root_incarnation or
+                    !std.mem.eql(u8, &successor.public_key, &incoming.replica_root_public_key)) return false;
+                try self.requireStoreRootEnrollmentTxn(txn, metadata_group_id, successor);
+                if (try self.storeRootHasRaftPlacementTxn(txn, metadata_group_id, successor)) return false;
+            } else |err| switch (err) {
+                error.TableTopologyProtocolUpgradeRequired => {},
+                else => return err,
+            }
+        }
         return !try initialFkStoreHasLivePlacementTxn(txn, metadata_group_id, incoming.store_id);
+    }
+
+    /// A replacement physical disk must not reopen an existing Raft voter
+    /// without its log and hard state. Reconfigure the placement first.
+    fn storeRootHasRaftPlacementTxn(self: *ApplyStore, txn: *docstore.DocStore.Txn, group: u64, root: store_root_enrollment.Identity) !bool {
+        var key: [160]u8 = undefined;
+        const prefix = try placementPrefixForGroup(&key, group);
+        var cursor = try txn.openCursor();
+        defer cursor.close();
+        var row = try cursor.seekAtOrAfter(prefix);
+        while (row) |entry| : (row = try cursor.next()) {
+            if (!std.mem.startsWith(u8, entry.key, prefix)) break;
+            const intent = try decodePlacementIntent(self.alloc, entry.value);
+            defer freePlacementIntent(self.alloc, intent);
+            if (intent.record.bootstrap_mode == .quepaxa_genesis) continue;
+            if (intent.store_id == root.store_id or intent.record.local_node_id == root.node_id or
+                std.mem.indexOfScalar(u64, intent.peer_node_ids, root.node_id) != null or
+                std.mem.indexOfScalar(u64, intent.learner_node_ids, root.node_id) != null) return true;
+        }
+        return false;
     }
 
     fn initialFkStoreHasLivePlacementTxn(txn: *docstore.DocStore.Txn, metadata_group_id: u64, store_id: u64) !bool {
@@ -65450,6 +65557,8 @@ fn validateSchemaReaderSnapshotCut(alloc: std.mem.Allocator, group_id: u64, rows
     const tables_prefix = try tablePrefixForGroup(&table_buf, group_id);
     var plan_buffers: [4][160]u8 = undefined;
     const initial_prefix = try fk_generation_publication.initialPrefixForGroup(&plan_buffers[2], group_id);
+    var root_authority_buffer: [160]u8 = undefined;
+    const root_authority_prefix = try store_root_enrollment.authorityPrefix(&root_authority_buffer, group_id);
     const plan_prefixes = [_][]const u8{
         try index_publication.planPrefix(&plan_buffers[0], group_id),
         try fk_generation_publication.prefixForGroup(&plan_buffers[1], group_id),
@@ -65598,6 +65707,8 @@ fn validateSchemaReaderSnapshotCut(alloc: std.mem.Allocator, group_id: u64, rows
                     required_version = @max(required_version, topology_protocol.sql_partition_membership_version);
             }
         } else {
+            if (std.mem.startsWith(u8, row.key, root_authority_prefix))
+                required_version = @max(required_version, topology_protocol.store_root_replacement_version);
             if (std.mem.startsWith(u8, row.key, initial_prefix)) {
                 if (@import("../schema_reader_wire.zig").requiresSqlCommandFence(row.value))
                     required_version = @max(required_version, topology_protocol.fenced_initial_create_version);
@@ -65609,6 +65720,8 @@ fn validateSchemaReaderSnapshotCut(alloc: std.mem.Allocator, group_id: u64, rows
                     required_version = @max(required_version, topology_protocol.native_initial_fk_forward_recovery_version);
                 if (@import("../schema_reader_wire.zig").hasNativeInitialFkReplacement(row.value))
                     required_version = @max(required_version, topology_protocol.native_initial_fk_image_replacement_version);
+                if (@import("../schema_reader_wire.zig").hasNativeInitialFkStoreReplacement(row.value))
+                    required_version = @max(required_version, topology_protocol.store_root_replacement_version);
                 if (@import("../schema_reader_wire.zig").hasNativeInitialFkCancellation(row.value))
                     required_version = @max(required_version, topology_protocol.native_initial_fk_cancel_version);
             }
@@ -88337,6 +88450,64 @@ test "SQL native initial foreign-key boot admission binds the unpublished reserv
     query.creation_scope = null;
     const published = try std.json.parseFromSliceLeaky(sql_relation_boots.Observation, a, try restored.sqlRelationBootJson(a, group, query), .{});
     try std.testing.expectEqual(try adopted.digest(), try published.initialized.?.digest());
+
+    // Registering another disk does not grant succession. The signed
+    // administrative transition must first fence the exact former root.
+    const replacement_seed: [32]u8 = @splat(17);
+    const replacement_pair = try std.crypto.sign.Ed25519.KeyPair.generateDeterministic(replacement_seed);
+    var replacement = identity;
+    replacement.root_incarnation += 1;
+    replacement.public_key = replacement_pair.public_key.toBytes();
+    const previous_header = header: {
+        var read = try restored.store.beginReadTxn();
+        defer read.abort();
+        break :header (try restored.loadStoreHeaderTxn(&read, group, identity.store_id)).?;
+    };
+    defer metadata_table_manager.freeStore(backing, previous_header);
+    var successor_header = previous_header;
+    successor_header.replica_root_incarnation = replacement.root_incarnation;
+    successor_header.replica_root_public_key = replacement.public_key;
+    {
+        var read = try restored.store.beginReadTxn();
+        defer read.abort();
+        try std.testing.expect(!try restored.storeRootUpdateAllowedTxn(&read, group, successor_header));
+        try std.testing.expect(!try restored.storeRootCanSucceedTxn(&read, group, identity, replacement));
+    }
+    const replacement_request = try store_root_enrollment.Request.signWithReplacement(replacement, replacement_seed, identity.root_incarnation);
+    const successor_enrollment_bytes = try std.json.Stringify.valueAlloc(a, replacement_request, .{});
+    try std.testing.expectEqual(topology_protocol.store_root_replacement_version, try @import("../service.zig").transitionRequiredCoordinatedDecoderVersion(a, .{ .apply_store_root_enrollment = successor_enrollment_bytes }));
+    {
+        var update = try restored.store.beginWriteTxn();
+        defer update.abort();
+        const raft_group: u64 = 841;
+        var key: [192]u8 = undefined;
+        const intent = try encodePlacementIntent(a, .{
+            .record = .{ .group_id = raft_group, .replica_id = 1, .local_node_id = identity.node_id, .bootstrap_mode = .empty },
+            .store_id = identity.store_id,
+            .peer_node_ids = &.{identity.node_id},
+        });
+        try update.put(try placementKeyForGroup(&key, group, raft_group, identity.node_id), intent);
+        try std.testing.expectError(error.StoreRootHasRaftPlacements, restored.applyStoreRootEnrollmentTxn(&update, group, successor_enrollment_bytes));
+        try restored.requireStoreRootEnrollmentTxn(&update, group, identity);
+    }
+    try restored.applyStandaloneCommand(group, .{ .apply_store_root_enrollment = successor_enrollment_bytes });
+    try restored.applyStandaloneCommand(group, .{ .apply_store_root_enrollment = successor_enrollment_bytes });
+    {
+        var read = try restored.store.beginReadTxn();
+        defer read.abort();
+        try std.testing.expect(try restored.storeRootCanSucceedTxn(&read, group, identity, replacement));
+        try restored.requireStoreRootEnrollmentTxn(&read, group, replacement);
+        try std.testing.expectError(error.StoreRootEnrollmentChanged, restored.requireStoreRootEnrollmentTxn(&read, group, identity));
+        try std.testing.expect(!try restored.storeRootUpdateAllowedTxn(&read, group, previous_header));
+        try std.testing.expect(try restored.storeRootUpdateAllowedTxn(&read, group, successor_header));
+    }
+    {
+        var update = try restored.store.beginWriteTxn();
+        errdefer update.abort();
+        _ = try restored.writeStoreComponentsTxn(&update, group, successor_header.store_id, successor_header, false, null, null);
+        try update.commit();
+    }
+    try restored.applyStandaloneCommand(group, .{ .apply_store_root_enrollment = successor_enrollment_bytes });
 }
 
 test "SQL native image publication captures recovering hidden proof before creating its public lifetime" {

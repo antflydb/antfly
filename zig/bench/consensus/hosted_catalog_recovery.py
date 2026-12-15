@@ -1622,8 +1622,9 @@ def assert_public_sql_sequence_recovery(cluster, apis):
 
 
 class NativeFkRecoveryFaults:
-    def __init__(self, *, lose_image=False):
-        self.lose_image = lose_image
+    def __init__(self, *, lose_image=False, lose_store=False):
+        self.lose_image = lose_image or lose_store
+        self.lose_store = lose_store
         self.pause_provision = Event()
         self.pause_publish = Event()
         self.pause_replacement = Event()
@@ -1662,7 +1663,8 @@ class NativeFkRecoveryFaults:
                         self.send_error(503)
                         return
                     if (
-                        command.get("action") == "replace_native_child"
+                        command.get("action")
+                        in ("replace_native_child", "replace_native_child_store")
                         and faults.pause_replacement.is_set()
                     ):
                         faults.interrupted_image = command["native_child_adoption"][
@@ -1756,7 +1758,8 @@ def assert_native_owner_recovery(
     )
     assert status == 200, (status, body)
     incarnation = json.loads(body)["status"]["metadata_incarnation"]
-    for node in apis:
+
+    def enroll_store_root(node, *, replaces=None):
         proof = json.loads(
             subprocess.check_output(
                 [
@@ -1773,22 +1776,29 @@ def assert_native_owner_recovery(
                     "--store-id",
                     str(node),
                 ]
+                + (["--replaces-root", str(replaces)] if replaces is not None else [])
             )
         )
         identity = proof["identity"]
         identity["root_incarnation"] = int(identity["root_incarnation"])
         identity["public_key"] = list(bytes.fromhex(identity["public_key"]))
+        if replaces is not None:
+            proof["replaces_root"] = int(proof["replaces_root"])
         proof["signature"] = list(bytes.fromhex(proof["signature"]))
-        catalog_call(cluster, voter, {"store_root_enroll": proof})
+        return catalog_call(cluster, catalog_voter(), {"store_root_enroll": proof})
+
+    for node in apis:
+        enroll_store_root(node)
 
     node = 100
-    boot_query = {"sql_relation_boot_read": {"node": node}}
     lifetimes = {"sql_relation_lifetime_page": {"selection": {"node": node}}}
 
-    def ready_boot(voter, previous=0, *, temporary_retired=False):
+    def ready_boot(voter, previous=0, *, temporary_retired=False, target_node=node):
         deadline = time.monotonic() + 65
         while True:
-            status, body = read_catalog(voter, boot_query)
+            status, body = read_catalog(
+                voter, {"sql_relation_boot_read": {"node": target_node}}
+            )
             if status == 200:
                 result = json.loads(body)
                 boot = result.get("record")
@@ -1804,7 +1814,7 @@ def assert_native_owner_recovery(
                             return boot
                     else:
                         return boot
-            assert time.monotonic() < deadline, (node, previous, status, body)
+            assert time.monotonic() < deadline, (target_node, previous, status, body)
             time.sleep(0.25)
 
     before = ready_boot(voter)
@@ -2212,6 +2222,33 @@ def assert_native_owner_recovery(
     status, reply = native_sql(gateway, "INSERT INTO forward_fk_parent VALUES (1)")
     assert status == 200 and reply["rows_affected"] == 1, (status, reply)
 
+    replacement_owner = None
+    if fk_faults.lose_store and placement_backend == "raft":
+        # Register the first eligible native owner after the replicated
+        # parent has placed its voters.
+        replacement_owner = min(processes) - 1
+        start_data(replacement_owner)
+        deadline = time.monotonic() + 30
+        while True:
+            status, body = request(
+                cluster,
+                catalog_voter(),
+                "POST",
+                "/internal/v1/catalog/linearizable-snapshot",
+                {},
+            )
+            if status == 200 and any(
+                store["node_id"] == replacement_owner
+                and store["replica_root_incarnation"]
+                for store in json.loads(body)["stores"]
+            ):
+                break
+            assert time.monotonic() < deadline, (status, body)
+            time.sleep(0.25)
+        enroll_store_root(replacement_owner)
+        ready_boot(catalog_voter(), target_node=replacement_owner)
+        gateway = current_sql_endpoint(replacement_owner)
+
     fk_faults.pause_publish.set()
     try:
         statement = (
@@ -2243,6 +2280,8 @@ def assert_native_owner_recovery(
         status, reply = native_sql(gateway, "SELECT id FROM forward_fk_child")
         assert status != 200 and reply["code"] == "42P01", (status, reply)
         owner = previous["plan"]["child"]["sql_persistence"]["owner_node_id"]
+        if replacement_owner is not None:
+            assert owner == replacement_owner, (owner, replacement_owner)
         if metadata_backend == "quepaxa":
             cluster.stop(1)
         processes[owner].kill()
@@ -2259,10 +2298,44 @@ def assert_native_owner_recovery(
         (journal / f"{child_group:016x}.binding").unlink()
         child_image = owner_root / f"group-{child_group}" / "table-db"
         assert child_image.is_dir(), child_image
-        if fk_faults.lose_image:
+        old_root = int(previous["native_child_binding"]["identity"]["root_incarnation"])
+        if fk_faults.lose_store:
+            owner_root.rename(owner_root.with_name("replicas.lost"))
+        elif fk_faults.lose_image:
             child_image.rename(child_image.with_name("table-db.lost"))
+        if fk_faults.lose_image:
             fk_faults.pause_replacement.set()
+        enrolled = (
+            enroll_store_root(owner, replaces=old_root)
+            if fk_faults.lose_store
+            else None
+        )
         start_data(owner)
+        if enrolled is not None:
+            deadline = time.monotonic() + 60
+            while True:
+                status, body = request(
+                    cluster,
+                    catalog_voter(),
+                    "POST",
+                    "/internal/v1/catalog/linearizable-snapshot",
+                    {},
+                )
+                if status == 200:
+                    owner_store = next(
+                        (
+                            store
+                            for store in json.loads(body)["stores"]
+                            if store["store_id"] == owner
+                        ),
+                        None,
+                    )
+                    if owner_store and int(
+                        owner_store["replica_root_incarnation"]
+                    ) == int(enrolled["root_incarnation"]):
+                        break
+                assert time.monotonic() < deadline, (status, body)
+                time.sleep(0.25)
         if fk_faults.lose_image:
             assert fk_faults.replacement_observed.wait(timeout=75), (
                 "owner never attempted to publish a replacement image"
@@ -2314,6 +2387,14 @@ def assert_native_owner_recovery(
                 == original["binding"]["physical_root_incarnation"]
             )
             assert same_image != fk_faults.lose_image, recovered
+            assert (
+                resumed["identity"]["root_incarnation"]
+                != original["identity"]["root_incarnation"]
+            ) == fk_faults.lose_store, recovered
+            assert (
+                recovered.get("native_child_store_replaced", False)
+                == fk_faults.lose_store
+            ), recovered
             if fk_faults.lose_image:
                 assert resumed["binding"]["physical_root_incarnation"] == (
                     fk_faults.interrupted_image
@@ -2357,8 +2438,41 @@ def assert_native_owner_recovery(
         ) and time.monotonic() < deadline, (status, reply)
         time.sleep(0.25)
 
+    if fk_faults.lose_store:
+        print(
+            "Recovered the hidden child on a newly enrolled root with unchanged parent receipts."
+        )
+
     session_endpoint = endpoint
-    if placement_backend == "raft":
+    if fk_faults.lose_store:
+        # Run distributed SQL through a serving parent voter while the
+        # freshly enrolled host remains the native child's only owner.
+        session_endpoint = current_sql_endpoint(
+            next(node for node in apis if node != owner)
+        )
+        deadline = time.monotonic() + 25
+        for relation, rows in (
+            ("forward_fk_parent", [["1"]]),
+            ("forward_fk_child", []),
+        ):
+            while True:
+                status, reply = native_sql(
+                    session_endpoint, f"SELECT id FROM {relation}"
+                )
+                if status == 200:
+                    assert reply["rows"] == rows, reply
+                    break
+                assert (
+                    status == 503
+                    and reply.get("retryable")
+                    or reply.get("code") == "42P01"
+                ) and time.monotonic() < deadline, (
+                    relation,
+                    status,
+                    reply,
+                )
+                time.sleep(0.25)
+    if placement_backend == "raft" and not fk_faults.lose_store:
         # Host the SQL shell on a follower of the replicated parent. The
         # accepting leader must fetch the durable failed root proof there.
         deadline = time.monotonic() + 25
@@ -2449,8 +2563,9 @@ def assert_native_owner_recovery(
         endpoint, "UPDATE forward_fk_child SET parent_id = 9 WHERE id = 4"
     )
     assert status != 200 and reply["code"] == "23503", (status, reply)
+    parent_endpoint = session_endpoint if fk_faults.lose_store else endpoint
     status, reply = native_sql(
-        endpoint, "UPDATE forward_fk_parent SET id = 5 WHERE id = 1"
+        parent_endpoint, "UPDATE forward_fk_parent SET id = 5 WHERE id = 1"
     )
     assert status in (200, 202) and reply["rows_affected"] == 1, (status, reply)
     deadline = time.monotonic() + 15
@@ -2462,7 +2577,9 @@ def assert_native_owner_recovery(
             break
         assert time.monotonic() < deadline, (status, reply)
         time.sleep(0.25)
-    status, reply = native_sql(endpoint, "DELETE FROM forward_fk_parent WHERE id = 5")
+    status, reply = native_sql(
+        parent_endpoint, "DELETE FROM forward_fk_parent WHERE id = 5"
+    )
     assert status != 200 and reply["code"] == "23503", (status, reply)
     print(
         "Resumed an FK with committed parent changes and verified stateless writes across the native child and replicated parent."
@@ -4126,6 +4243,7 @@ def assert_initial_placement(
     sql_session=False,
     sql_temp_cli=None,
     native_fk_image_loss=False,
+    native_fk_store_loss=False,
     sql_validation_cli=None,
     sql_unique_index_cli=None,
     mixed_rows=None,
@@ -4148,7 +4266,9 @@ def assert_initial_placement(
 ):
     processes = {}
     native_fk_recovery_faults = (
-        NativeFkRecoveryFaults(lose_image=native_fk_image_loss)
+        NativeFkRecoveryFaults(
+            lose_image=native_fk_image_loss, lose_store=native_fk_store_loss
+        )
         if sql_temp_cli
         else None
     )
@@ -9763,6 +9883,11 @@ if __name__ == "__main__":
         action="store_true",
         help="Remove the hidden child image before the --sql-temp owner restart",
     )
+    parser.add_argument(
+        "--native-fk-store-loss",
+        action="store_true",
+        help="Replace the registered replica root during the --sql-temp owner restart",
+    )
     qualification.add_argument(
         "--grouped-source",
         action="store_true",
@@ -9881,8 +10006,10 @@ if __name__ == "__main__":
         help="Kill the assigned QuePaxa partition parent voter after its ready receipt",
     )
     args = parser.parse_args()
-    if args.native_fk_image_loss and not args.sql_temp:
-        parser.error("--native-fk-image-loss requires --sql-temp")
+    if (args.native_fk_image_loss or args.native_fk_store_loss) and not args.sql_temp:
+        parser.error("native FK loss scenarios require --sql-temp")
+    if args.native_fk_image_loss and args.native_fk_store_loss:
+        parser.error("select one native FK loss scenario")
     if args.sql_temp:
         args.sql_session = True
     previous_replacement = (
@@ -10166,6 +10293,7 @@ if __name__ == "__main__":
                 sql_session=args.sql_session,
                 sql_temp_cli=args.sql_temp.resolve() if args.sql_temp else None,
                 native_fk_image_loss=args.native_fk_image_loss,
+                native_fk_store_loss=args.native_fk_store_loss,
                 sql_unique_index_cli=args.sql_unique_index.resolve()
                 if args.sql_unique_index
                 else None,

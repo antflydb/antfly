@@ -17516,6 +17516,36 @@ pub const StoreRootEnrollmentRequest = struct {
     identity: StoreRootEnrollmentIdentity,
     /// Ed25519 proof-of-possession signature in lowercase hex.
     signature: []const u8,
+    /// Decimal u128 incarnation of the former root to fence. The replacement proof binds this incarnation to the new root.
+    replaces_root: ?[]const u8 = null,
+
+    /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
+    pub const openApiFieldMetadata = .{
+        .{ "identity", "identity", false },
+        .{ "signature", "signature", false },
+        .{ "replaces_root", "replaces_root", true },
+    };
+
+    pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObject(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonParseFromValue(allocator: std.mem.Allocator, source: std.json.Value, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObjectFromValue(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonStringify(self: @This(), jw: anytype) !void {
+        try jw.beginObject();
+        try jw.objectField("identity");
+        try jw.write(self.identity);
+        try jw.objectField("signature");
+        try jw.write(self.signature);
+        if (self.replaces_root) |value| {
+            try jw.objectField("replaces_root");
+            try jw.write(value);
+        }
+        try jw.endObject();
+    }
 };
 
 /// Response acknowledgment/publication barrier, independent of commit_requires: - "propose": Wait for Raft proposal acceptance (fastest, default) - "write": Wait for durable application to the local key-value store - "query": Wait for durable application and document full-text query visibility - "full_text": Compatibility alias for query - "enrichments": Wait for this write's enrichment publication - "full_index": Wait for full-text, enrichment and vector-index publication A post-commit wait failure never rolls back the source. Terminal background failures may return committed_repair_required. During the embedded migration window, omitting commit_requires retains legacy precomputation for enrichments and full_index; explicit none disables that implicit admission prerequisite.

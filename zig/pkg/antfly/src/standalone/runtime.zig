@@ -3810,7 +3810,7 @@ const LocalStandaloneMetadata = struct {
                 } else self.reloadLifecycleProjectionLocked() catch return error.MetadataMutationOutcomeUnknown;
                 // Apply may safely discard a stale enrollment proposal. Only
                 // its exact durable identity proves a successful outcome.
-                return store.storeRootControlJson(alloc, group_ids.main_metadata_group_id, .{ .enrollment_status = request.identity }) catch
+                return store.storeRootControlJson(alloc, group_ids.main_metadata_group_id, if (request.replaces_root != null) .{ .replacement_status = request } else .{ .enrollment_status = request.identity }) catch
                     return error.MetadataMutationOutcomeUnknown;
             },
             .resolver_authority_mutate => |input| {

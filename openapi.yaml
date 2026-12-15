@@ -26571,6 +26571,11 @@ components:
           type: string
           pattern: ^[0-9a-f]{128}$
           description: Ed25519 proof-of-possession signature in lowercase hex.
+        replaces_root:
+          type: string
+          pattern: ^[1-9][0-9]{0,38}$
+          description: Decimal u128 incarnation of the former root to fence. The replacement proof binds
+            this incarnation to the new root.
     SQLRequest:
       type: object
       additionalProperties: false

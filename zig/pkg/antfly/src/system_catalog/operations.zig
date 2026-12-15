@@ -1016,7 +1016,8 @@ pub fn storeRootMutation(svc: anytype, alloc: std.mem.Allocator, context: operat
     if (enroll and !context.setting_admin) return error.Forbidden;
     if (!enroll and input != .fk_initial_retirement_ack) return error.InvalidArgument;
     try context.ensureActive();
-    const readiness = try svc.ensureTableTopologyProtocolReadyWithContext(context, protocol.store_root_enrollment_version);
+    const replacement = enroll and input.store_root_enroll.replaces_root != null;
+    const readiness = try svc.ensureTableTopologyProtocolReadyWithContext(context, if (replacement) protocol.store_root_replacement_version else protocol.store_root_enrollment_version);
     try svc.ensureLinearizableReadWithContext(context);
     svc.lockCatalogMutation();
     var gate_held = true;
@@ -1035,7 +1036,12 @@ pub fn storeRootMutation(svc: anytype, alloc: std.mem.Allocator, context: operat
     svc.unlockCatalogMutation();
     gate_held = false;
     svc.waitForTransitionAppliedWithContext(receipt, context) catch return error.MetadataMutationOutcomeUnknown;
-    const observed: wire.Control = if (enroll) .{ .enrollment_status = input.store_root_enroll.identity } else .{ .ack_status = input.fk_initial_retirement_ack };
+    const observed: wire.Control = if (replacement)
+        .{ .replacement_status = input.store_root_enroll }
+    else if (enroll)
+        .{ .enrollment_status = input.store_root_enroll.identity }
+    else
+        .{ .ack_status = input.fk_initial_retirement_ack };
     return store.storeRootControlJson(alloc, svc.metadata_group_id, observed) catch return error.MetadataMutationOutcomeUnknown;
 }
 
@@ -2806,7 +2812,7 @@ pub fn mutateFkInitialCreate(svc: anytype, alloc: std.mem.Allocator, context: op
     const cancel_minimum: u16 = if (command.action == .cancel_native_unpublished or command.action == .cancel_native_lost) protocol.native_initial_fk_cancel_version else 0;
     const native_begin_minimum: u16 = if (command.plan) |plan|
         if (plan.child.sql_persistence != null)
-            (if (plan.parents.len == 0) protocol.native_initial_fk_cancel_version else protocol.native_initial_fk_image_replacement_version)
+            (if (plan.parents.len == 0) protocol.native_initial_fk_cancel_version else protocol.store_root_replacement_version)
         else
             0
     else
@@ -2816,6 +2822,7 @@ pub fn mutateFkInitialCreate(svc: anytype, alloc: std.mem.Allocator, context: op
         .recover_native_child => protocol.native_initial_fk_provision_recovery_version,
         .resume_native_child => protocol.native_initial_fk_forward_recovery_version,
         .replace_native_child => protocol.native_initial_fk_image_replacement_version,
+        .replace_native_child_store => protocol.store_root_replacement_version,
         else => 0,
     };
     const minimum = @max(ordinary_minimum, owner_minimum, guarded_minimum, fence_minimum, receipt_minimum, cancel_minimum, native_begin_minimum, adoption_minimum);

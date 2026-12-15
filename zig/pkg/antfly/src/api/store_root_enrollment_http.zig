@@ -30,14 +30,9 @@ pub const Identity = struct {
 
     pub fn toDomain(self: @This()) !enrollment.Identity {
         if (self.node_id > std.math.maxInt(i64) or self.store_id > std.math.maxInt(i64) or
-            self.public_key.len != 64 or !canonicalLowerHex(self.public_key) or
-            self.root_incarnation.len == 0 or self.root_incarnation.len > 39 or
-            self.root_incarnation[0] < '1' or self.root_incarnation[0] > '9')
+            self.public_key.len != 64 or !canonicalLowerHex(self.public_key))
             return error.InvalidStoreRootEnrollment;
-        for (self.root_incarnation[1..]) |char| if (!std.ascii.isDigit(char))
-            return error.InvalidStoreRootEnrollment;
-        const root = std.fmt.parseInt(u128, self.root_incarnation, 10) catch
-            return error.InvalidStoreRootEnrollment;
+        const root = try parseRoot(self.root_incarnation);
         var public_key: [32]u8 = undefined;
         _ = std.fmt.hexToBytes(&public_key, self.public_key) catch return error.InvalidStoreRootEnrollment;
         const identity: enrollment.Identity = .{
@@ -55,6 +50,13 @@ pub const Identity = struct {
 pub const Request = struct {
     identity: Identity,
     signature: []const u8,
+    replaces_root: ?[]const u8 = null,
+
+    pub fn jsonStringify(self: @This(), writer: anytype) !void {
+        if (self.replaces_root) |old|
+            return writer.write(.{ .identity = self.identity, .signature = self.signature, .replaces_root = old });
+        return writer.write(.{ .identity = self.identity, .signature = self.signature });
+    }
 
     pub fn toDomain(self: @This()) !enrollment.Request {
         if (self.signature.len != 128 or !canonicalLowerHex(self.signature))
@@ -64,6 +66,7 @@ pub const Request = struct {
         const request: enrollment.Request = .{
             .identity = try self.identity.toDomain(),
             .signature = signature,
+            .replaces_root = if (self.replaces_root) |old| try parseRoot(old) else null,
         };
         try request.validate();
         return request;
@@ -74,6 +77,8 @@ pub fn encodeAlloc(alloc: std.mem.Allocator, request: enrollment.Request) ![]u8 
     try request.validate();
     const root = try std.fmt.allocPrint(alloc, "{d}", .{request.identity.root_incarnation});
     defer alloc.free(root);
+    var old_buffer: [39]u8 = undefined;
+    const old = if (request.replaces_root) |value| try std.fmt.bufPrint(&old_buffer, "{d}", .{value}) else null;
     const key = std.fmt.bytesToHex(request.identity.public_key, .lower);
     const sig = std.fmt.bytesToHex(request.signature, .lower);
     return std.json.Stringify.valueAlloc(alloc, Request{
@@ -85,6 +90,7 @@ pub fn encodeAlloc(alloc: std.mem.Allocator, request: enrollment.Request) ![]u8 
             .public_key = &key,
         },
         .signature = &sig,
+        .replaces_root = old,
     }, .{});
 }
 
@@ -100,6 +106,12 @@ pub fn encodeIdentityAlloc(alloc: std.mem.Allocator, identity: enrollment.Identi
         .root_incarnation = root,
         .public_key = &key,
     }, .{});
+}
+
+fn parseRoot(raw: []const u8) !u128 {
+    if (raw.len == 0 or raw.len > 39 or raw[0] < '1' or raw[0] > '9') return error.InvalidStoreRootEnrollment;
+    for (raw[1..]) |char| if (!std.ascii.isDigit(char)) return error.InvalidStoreRootEnrollment;
+    return std.fmt.parseInt(u128, raw, 10) catch error.InvalidStoreRootEnrollment;
 }
 
 fn canonicalLowerHex(raw: []const u8) bool {

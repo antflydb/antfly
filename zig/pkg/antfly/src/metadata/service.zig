@@ -3913,6 +3913,8 @@ pub fn transitionRequiredCoordinatedDecoderVersion(a: std.mem.Allocator, encoded
                 required = @max(required, metadata_topology_protocol.native_initial_fk_forward_recovery_version);
             if (std.mem.eql(u8, parsed.value.action, "replace_native_child"))
                 required = @max(required, metadata_topology_protocol.native_initial_fk_image_replacement_version);
+            if (std.mem.eql(u8, parsed.value.action, "replace_native_child_store"))
+                required = @max(required, metadata_topology_protocol.store_root_replacement_version);
             if (parsed.value.child_receipt) |receipt| if (receipt.native_attestation) |native| {
                 const adopted = if (native.binding) |binding| std.mem.eql(u8, binding.kind, "adopted") else false;
                 required = @max(required, if (adopted) metadata_topology_protocol.native_initial_fk_adoption_version else metadata_topology_protocol.native_initial_fk_receipt_version);
@@ -3922,7 +3924,7 @@ pub fn transitionRequiredCoordinatedDecoderVersion(a: std.mem.Allocator, encoded
                     required = @max(required, if (plan.parents.len == 0)
                         metadata_topology_protocol.native_initial_fk_cancel_version
                     else
-                        metadata_topology_protocol.native_initial_fk_image_replacement_version);
+                        metadata_topology_protocol.store_root_replacement_version);
                 if (plan.expected_incarnation != null) required = @max(required, metadata_topology_protocol.guarded_generation_admission_version);
                 if (plan.command_fence != null) required = @max(required, metadata_topology_protocol.fenced_initial_create_version);
                 if (plan.support_schema_format != null or fk_generation_publication.hasStampedSupport(plan.parents))
@@ -4653,7 +4655,11 @@ fn baseRequiredCoordinatedDecoderVersion(a: std.mem.Allocator, command: metadata
     if (has_lake_catalog) return metadata_topology_protocol.lake_index_catalog_version;
     const requires_v11 = switch (command) {
         .apply_sql_completion_reference => return metadata_topology_protocol.sql_completion_reference_version,
-        .apply_store_root_enrollment, .ack_initial_fk_retirement => return metadata_topology_protocol.store_root_enrollment_version,
+        .apply_store_root_enrollment => |bytes| return if (@import("schema_reader_wire.zig").hasStoreRootReplacement(bytes))
+            metadata_topology_protocol.store_root_replacement_version
+        else
+            metadata_topology_protocol.store_root_enrollment_version,
+        .ack_initial_fk_retirement => return metadata_topology_protocol.store_root_enrollment_version,
         .apply_fk_generation_publication => return metadata_topology_protocol.fk_generation_column_addition_version,
         // Initial CREATE carries the v2 reservation and retirement scope in
         // durable metadata. Its admission proof must survive through the

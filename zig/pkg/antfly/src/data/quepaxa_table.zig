@@ -104,9 +104,9 @@ pub const transaction_protocol = protocol.batch_nonhistory_producer_protocol_ver
 pub const retirement_protocol = protocol.batch_sql_drop_control_protocol_version;
 pub const five_voter_successor_decoder_version: u16 = 84;
 pub const decoder_version = protocol.batch_active_graph_merge_protocol_version;
-// The first hosted release includes schema controls, SQL DROP fencing, and
-// exact distributed transactions. A cold majority can activate these formats.
-const baseline_decoder_version = protocol.batch_external_transaction_protocol_version;
+// The first hosted release includes schema controls, SQL DROP fencing,
+// distributed transactions, and SQL locks. A decoding quorum can activate them.
+const baseline_decoder_version = protocol.batch_sql_lock_protocol_version;
 comptime {
     std.debug.assert(decoder_version >= baseline_decoder_version);
     std.debug.assert(baseline_decoder_version >= protocol.batch_schema_owner_control_protocol_version);
@@ -2550,10 +2550,15 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                         // Baseline transaction and retirement controls can
                         // first arrive after a voter stops.
                         const sql_drop = if (req.relational_topology) |control| control.sql_drop_control else false;
-                        if ((req.transaction != null or sql_drop) and required <= baseline_decoder_version)
-                            try quorum.run(.admission, Peer.requireDecoderQuorum, .{ self.peer, required })
+                        const baseline_control = (req.transaction != null or req.sql_lock != null or sql_drop) and required <= baseline_decoder_version;
+                        const readiness = if (baseline_control)
+                            quorum.run(.admission, Peer.requireDecoderQuorum, .{ self.peer, required })
                         else
-                            try quorum.run(.admission, Peer.requireDecoderVersion, .{ self.peer, required });
+                            quorum.run(.admission, Peer.requireDecoderVersion, .{ self.peer, required });
+                        readiness catch |err| switch (err) {
+                            error.ApplicationDecoderUnavailable => return error.StorageReadTemporarilyUnavailable,
+                            else => return err,
+                        };
                         const activation = try @import("raft_batch.zig").encodeProtocolBarrier(a, table, required);
                         defer a.free(activation);
                         _ = quorum.run(.admission, Peer.submitAfter, .{ self.peer, prefix, random.int(u128) | 1, activation, random, self.max_rounds }) catch |err| switch (err) {

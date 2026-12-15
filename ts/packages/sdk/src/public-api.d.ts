@@ -8232,6 +8232,8 @@ export interface components {
             identity: components["schemas"]["StoreRootEnrollmentIdentity"];
             /** @description Ed25519 proof-of-possession signature in lowercase hex. */
             signature: string;
+            /** @description Decimal u128 incarnation of the former root to fence. The replacement proof binds this incarnation to the new root. */
+            replaces_root?: string;
         };
         /**
          * @description Execute one SQL statement. Parameters are positional (`$1`, `$2`, ...),

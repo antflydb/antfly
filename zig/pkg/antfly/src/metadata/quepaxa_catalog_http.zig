@@ -490,6 +490,7 @@ fn AdapterFor(comptime Group: type) type {
                     required_version != topology_protocol.native_initial_fk_provision_recovery_version and
                     required_version != topology_protocol.native_initial_fk_forward_recovery_version and
                     required_version != topology_protocol.native_initial_fk_image_replacement_version and
+                    required_version != topology_protocol.store_root_replacement_version and
                     required_version != topology_protocol.sql_partition_membership_version and
                     required_version != topology_protocol.quepaxa_schema_prefix_version and
                     required_version != topology_protocol.quepaxa_schema_replay_version)
@@ -535,8 +536,9 @@ fn AdapterFor(comptime Group: type) type {
                 const fenced_fk_publication = (command == .apply_fk_generation_publication and
                     (required == topology_protocol.fenced_fk_generation_version or required == topology_protocol.native_fk_loss_version)) or
                     (command == .apply_fk_initial_create and
-                        (required == topology_protocol.fenced_initial_create_version or required == topology_protocol.native_initial_fk_receipt_version or required == topology_protocol.native_initial_fk_cancel_version or required == topology_protocol.native_initial_fk_adoption_version or required == topology_protocol.native_initial_fk_provision_recovery_version or required == topology_protocol.native_initial_fk_forward_recovery_version or required == topology_protocol.native_initial_fk_image_replacement_version));
-                if ((required > limit and !graph_receipt_admission and !graph_definition and !partition_membership and !schema_prefix and !index_delivery and !index_receipt and !fenced_fk_publication) or
+                        (required == topology_protocol.fenced_initial_create_version or required == topology_protocol.native_initial_fk_receipt_version or required == topology_protocol.native_initial_fk_cancel_version or required == topology_protocol.native_initial_fk_adoption_version or required == topology_protocol.native_initial_fk_provision_recovery_version or required == topology_protocol.native_initial_fk_forward_recovery_version or required == topology_protocol.native_initial_fk_image_replacement_version or required == topology_protocol.store_root_replacement_version));
+                const root_replacement = command == .apply_store_root_enrollment and required == topology_protocol.store_root_replacement_version;
+                if ((required > limit and !graph_receipt_admission and !graph_definition and !partition_membership and !schema_prefix and !index_delivery and !index_receipt and !fenced_fk_publication and !root_replacement) or
                     (activation != null and Catalog.topologyActivationDecoder(activation.?.version) == null)) return error.TableTopologyProtocolUpgradeRequired;
                 const entropy: std.Random.IoSource = .{ .io = self.group.peer.io };
                 const id = entropy.interface().int(u128) | 1;
@@ -959,7 +961,7 @@ fn AdapterFor(comptime Group: type) type {
         }
 
         fn submitStoreRootEnrollment(session: *CatalogMutation, a: std.mem.Allocator, request: operation.RequestContext, input: @import("../system_catalog/server_call.zig").Call) ![]u8 {
-            try session.ensureSubmissionDecoder(request, topology_protocol.store_root_enrollment_version);
+            try session.ensureSubmissionDecoder(request, if (input.store_root_enroll.replaces_root != null) topology_protocol.store_root_replacement_version else topology_protocol.store_root_enrollment_version);
             return @import("../system_catalog/operations.zig").storeRootMutation(session, a, request, input);
         }
 

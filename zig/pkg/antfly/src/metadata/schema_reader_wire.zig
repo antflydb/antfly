@@ -298,6 +298,14 @@ pub fn hasNativeInitialFkAdoption(bytes: []const u8) bool {
     return requiresMarker(bytes, "native_child_adoption");
 }
 
+pub fn hasStoreRootReplacement(bytes: []const u8) bool {
+    return requiresMarker(bytes, "replaces_root");
+}
+
+pub fn hasNativeInitialFkStoreReplacement(bytes: []const u8) bool {
+    return requiresMarker(bytes, "native_child_store_replaced");
+}
+
 pub fn hasNativeInitialFkReplacement(bytes: []const u8) bool {
     return requiresMarker(bytes, "native_child_replaced");
 }
