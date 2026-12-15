@@ -13,8 +13,12 @@ fn fingerprint(bytes: []const u8) !?Log.RequestFingerprint {
 }
 
 pub fn main(init: std.process.Init) !void {
+    try measure(init.gpa, true);
+    try measure(init.gpa, false);
+}
+
+fn measure(a: std.mem.Allocator, record_fingerprints: bool) !void {
     const count = 65_536;
-    const a = init.gpa;
     const config: Log.Config = .{ .node = 1, .group = 4, .epoch = 1, .members = .{ 1, 2, 3 }, .ordered_membership = true };
     const identities = try a.alloc(struct { value: u256, fingerprint: Log.RequestFingerprint }, count);
     defer a.free(identities);
@@ -34,7 +38,7 @@ pub fn main(init: std.process.Init) !void {
         const checkpoint: Log.Compaction = .{
             .snapshot = .{ .index = count, .hash = try source.prefixHash(count) },
             .key = @splat(18),
-            .fingerprint = fingerprint,
+            .fingerprint = if (record_fingerprints) fingerprint else null,
         };
         break :blk .{ checkpoint, try source.writeCompactedVoter(a, &compacted, checkpoint) };
     };
@@ -49,10 +53,13 @@ pub fn main(init: std.process.Init) !void {
     // The voter keeps the boundary payload. Measure the archived prefix.
     for (identities[0 .. count - 1], 1..) |identity, index| {
         if ((try voter.receipt(index, identity.value)) != index) return error.ReceiptMismatch;
-        const recovered = (try voter.requestFingerprint(measured, identity.value, fingerprint)) orelse return error.MissingFingerprint;
-        if (!std.mem.eql(u8, &recovered, &identity.fingerprint)) return error.FingerprintMismatch;
+        if (record_fingerprints) {
+            const recovered = (try voter.requestFingerprint(measured, identity.value, fingerprint)) orelse return error.MissingFingerprint;
+            if (!std.mem.eql(u8, &recovered, &identity.fingerprint)) return error.FingerprintMismatch;
+        }
     }
     const reads = compacted.reads - before;
     if (reads != 0) return error.ArchivedRetryReadWal;
-    std.debug.print("compacted_receipts={d} retained_voter_bytes={d} retry_wal_reads={d}\n", .{ count - 1, retained_bytes, reads });
+    const mode = if (record_fingerprints) "fingerprinted" else "exact_only";
+    std.debug.print("mode={s} compacted_receipts={d} retained_voter_bytes={d} retry_wal_reads={d}\n", .{ mode, count - 1, retained_bytes, reads });
 }

@@ -1555,7 +1555,8 @@ from `zig/` to measure the heap retained by a cold voter with 65,535 archived
 fingerprints. The benchmark counts consensus allocations separately from
 the in-memory WAL and checks every archived request and fingerprint with
 zero WAL reads. The dense representation reduced retained heap from
-26,749,968 bytes to 20,623,472 bytes on macOS arm64.
+26,749,968 bytes to 20,623,472 bytes on macOS arm64. The exact-only control
+retained 18,099,184 bytes on both builds.
 
 Use `--repeated-compacted-voter-replacement` to replace a compacted voter.
 Two catalog voters concurrently submit competing plans for the second
