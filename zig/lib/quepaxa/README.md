@@ -625,7 +625,7 @@ The metadata executable can start this catalog with `--quepaxa-catalog PROFILE.j
 
 Metadata discovery and node and store registration use the existing signed metadata routes. Store decoder readiness publishes an activation tied to the catalog incarnation and voter membership. Registration checks the same store admission rules as Raft, conditions each command on the observed prefix, and verifies the applied store identity before acknowledging the request. For a combined registration, the store command follows the committed node receipt. If the store phase loses authority, the client receives an uncertain outcome and can inspect the catalog before retrying.
 
-Store reports use the existing heartbeat, sparse update and chunked baseline routes. Both engines run the same update and baseline admission code and apply the same commands. QuePaxa conditions each write on the quorum-confirmed catalog prefix. An acknowledged retry returns the applied cursor. Reading the canonical report basis requires the same signed setting-authority grant as Raft. The volatile embedding-activity overlay remains open.
+Store reports use the existing heartbeat, sparse update and chunked baseline routes. Both engines run the same update and baseline admission code and apply the same commands. QuePaxa conditions each write on the quorum-confirmed catalog prefix. An acknowledged retry returns the applied cursor. Reading the canonical report basis requires the same signed setting-authority grant as Raft. Both engines accept sparse embedding activity without advancing the durable report cursor. The hosted QuePaxa case checks that an isolated voter can accept a local sample and that the sample disappears when that voter restarts. [Catalog resilience tests](../../e2e/antfly/test_catalog_resilience.py)
 
 A catalog profile can enable `"initial_placement": true` once every metadata voter runs a binary that supports the placement command. The hosted catalog uses Antfly's placement planner to select an initial voter set from registered stores. The complete set is published in one applied transaction, conditional on the planning prefix, and each replica receives a durable placement version. Existing placement history blocks a second bootstrap for the same shard. Initial placement waits for the configured replica count.
 
@@ -1087,7 +1087,12 @@ restarts its scan on a fresh catalog cut when a concurrent reservation or
 placement change invalidates its candidate.
 [Competing replacement scenarios](../../bench/consensus/README.md#quepaxa-voter-replacement)
 
-Recovery under sustained placement churn remains a release gate.
+The fixture now completes four consecutive replacements of one shard. The last
+two run with public writes and strong reads in flight. After each, a cold
+metadata quorum replays every activation and retains the newest roster. A
+cold data majority replays the old receipt and all acknowledged increments
+from the two cutovers. Recovery under sustained placement churn remains a
+release gate.
 
 The routed writer can coalesce distinct ordinary document mutations on
 default-schema tables with uncustomized full-text indexes, including

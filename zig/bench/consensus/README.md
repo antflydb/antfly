@@ -1491,9 +1491,21 @@ unread. Exactly one plan is reserved. The retiring voter publishes the
 sealed archive and application snapshot before reclaiming its WAL. After
 cold restart, both successor voters return the same receipt for the
 interrupted write, preserve its single effect, and reject a changed payload
-under that key. The losing plan still conflicts after activation. The third
-metadata voter remains offline throughout the second replacement and its
-cold recovery.
+under that key. The losing plan still conflicts after activation.
+
+The fixture performs two further replacements with four public clients
+issuing identified increments and strong reads during each cutover. After
+each cutover, the cold metadata quorum replays every earlier activation and
+still reports the newest roster. Only the two newest data voters restart.
+Both replay the original and cutover write receipts and return the expected
+counters before and after retry. The third metadata voter stays offline
+throughout these three replacements and their cold recoveries.
+
+In two runs with stripped Debug executables on arm64 macOS, the four
+cutovers with concurrent traffic acknowledged 51 increments in total. The
+longest acknowledgment gap per cutover was 578–622 ms. Both runs verified
+all acknowledged increments after the final cold restart.
+[Per-trial results and executable digests](results/hosted-placement-churn-2026-12-15-macos-arm64.jsonl)
 
 Use `--repeated-voter-replacement` with the same binaries to replace a
 second voter in that shard. The fixture drains each retiring node through
