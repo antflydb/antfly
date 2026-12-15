@@ -1,0 +1,83 @@
+# Copyright 2026 Antfly, Inc.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+import itertools
+import unittest
+
+from passage_layout import CODE, PAGE, adaptive, fixture, layout, replay
+
+
+class LayoutTest(unittest.TestCase):
+    def test_adaptive_matches_exhaustive(self):
+        for mask in itertools.product((False, True), repeat=8):
+            pages = [i for i, t in enumerate(mask) if t]
+            for seek in (0, 1, 5):
+                dp = [(0, 0)]
+                for j, p in enumerate(pages):
+                    dp.append(
+                        min(
+                            (dp[i][0] + p - q + 1 + seek, dp[i][1] + 1)
+                            for i, q in enumerate(pages[: j + 1])
+                            if p - q < 4
+                        )
+                    )
+                reads, transferred = adaptive(pages, seek, 4)
+                self.assertEqual(dp[-1], (reads * seek + transferred, reads))
+
+    def test_clustering(self):
+        data = fixture(False)
+        for width in (1, 8):
+            prior = layout(data, width, 16)
+            packed = layout(data, width, 16, data["partitions"])
+            self.assertEqual(prior["eligible_rows"], packed["eligible_rows"])
+            self.assertGreater(packed["pages_avoided"], prior["pages_avoided"])
+            self.assertGreaterEqual(
+                packed["adaptive_bytes"], packed["cold_bytes_after"]
+            )
+            self.assertEqual(packed["adaptive_bytes"] % PAGE, 0)
+
+    def test_bad_selection(self):
+        data = fixture(True)
+        data["queries"][0]["eligible"].append(-1)
+        with self.assertRaises(ValueError):
+            layout(data, 1, 8)
+        data = fixture(True)
+        data["queries"][0]["spans"].append([0, 192])
+        with self.assertRaises(ValueError):
+            layout(data, 1, 8)
+
+    def test_replay_routes_and_stamps(self):
+        data = fixture(False, leaves=12)
+        offsets = list(range(8))
+        for sparse in (False, True):
+            decisions = []
+            automatic = replay(data, 8, "auto", offsets, sparse, decisions)
+            for q, choice in enumerate(decisions):
+                caller = automatic["queries"][q]
+                self.assertEqual(
+                    caller, replay(data, 8, choice, offsets, sparse)["queries"][q]
+                )
+                self.assertEqual(caller["arrival_ns"], q)
+                pages = set()
+                for first, end in caller["intervals"]:
+                    self.assertLessEqual(end - first, 256)
+                    pages.update(range(first, end))
+                for row in caller["eligible"]:
+                    self.assertIn(row * CODE // PAGE, pages)
+                    self.assertIn(((row + 1) * CODE - 1) // PAGE, pages)
+                if sparse:
+                    self.assertNotEqual(choice, "broad")
+        with self.assertRaises(ValueError):
+            replay(data, 8, "auto", offsets[::-1])

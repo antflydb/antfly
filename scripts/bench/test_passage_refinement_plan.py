@@ -19,6 +19,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from passage_eligibility_plan import extract
 from passage_refinement_plan import footprint, plan, rankings, validate_replay
 
 
@@ -42,6 +43,24 @@ class RefinementPlanTest(unittest.TestCase):
                 self.lines.append(
                     f"passage_db_recall ordinal={q} bits=4 warm={warm} overlap=97 digest=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
                 )
+
+    def test_extent_requires_consistent_pinned_slots(self):
+        for q in range(8):
+            self.lines.extend(
+                [
+                    f"passage_eligible ordinal={q} posting=3 start=0 mask=400",
+                    f"passage_filter_total ordinal={q} eligible=1 candidates=11 rejected=10",
+                    f"passage_extent ordinal={q} posting=3 slot=5 offset=750 bytes=6800",
+                ]
+            )
+        data, _ = extract(self.lines)
+        self.assertEqual(data["queries"][0]["extents"], [[3, 5, 750, 6800]])
+        with self.assertRaises(ValueError):
+            extract(self.lines[:-1])
+        with self.assertRaises(ValueError):
+            extract(
+                [line.replace("slot=5 offset", "slot=2 offset") for line in self.lines]
+            )
 
     def test_shared_straddling_row(self):
         data, _ = plan(self.lines)
