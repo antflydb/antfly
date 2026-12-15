@@ -270,6 +270,7 @@ def archive_plan(provider, tmp_path, capsys):
                     "sha256": pin["archive_sha256"],
                     "stream_id": f"{index + 1:02x}" * 16,
                     "cipher": "aes256-gcm",
+                    "envelope_cipher": "aes256-gcm",
                     "payload_format": "other",
                     "wrapping_key_id": "prior" if index == 0 else "current",
                 },
@@ -342,7 +343,10 @@ def test_gcs_archive_recovery_checks_noncurrent_wrapping_keys(archive_plan):
     assert evidence.reconcile(publish(), lambda: now)["status"] == evidence.UNVERIFIED
 
 
-def test_gcs_retiring_cipher_requires_recovery_of_each_generation(archive_plan):
+@pytest.mark.parametrize(
+    "fields", [("cipher",), ("envelope_cipher",), ("cipher", "envelope_cipher")]
+)
+def test_gcs_retiring_cipher_requires_recovery_of_each_generation(archive_plan, fields):
     plan, _, reports, publish, now = archive_plan
     scope = plan["scopes"][0]
     scope["retiring_archive_ciphers"] = ["xchacha20-poly1305"]
@@ -351,7 +355,8 @@ def test_gcs_retiring_cipher_requires_recovery_of_each_generation(archive_plan):
     assert result["status"] == evidence.CLEAR
     assert result["scopes"][0]["archive_cipher_dependencies"] == []
 
-    reports[0]["archive"]["cipher"] = "xchacha20-poly1305"
+    for field in fields:
+        reports[0]["archive"][field] = "xchacha20-poly1305"
     result = evidence.reconcile(publish(), lambda: now)
     assert result["status"] == evidence.DEPENDENCY
     assert all(row["status"] == evidence.CLEAR for row in result["fleet"]["keys"])
@@ -369,6 +374,20 @@ def test_gcs_retiring_cipher_requires_recovery_of_each_generation(archive_plan):
     result = evidence.reconcile(publish(), lambda: now)
     assert result["status"] == evidence.UNVERIFIED
     assert result["scopes"][0]["archive_cipher_dependencies"] == dependencies
+
+
+def test_gcs_matches_each_distinct_archive_cipher_per_generation(archive_plan):
+    plan, _, reports, publish, now = archive_plan
+    plan["scopes"][0]["retiring_archive_ciphers"] = ["xchacha20-poly1305", "aes256-gcm"]
+    reports[0]["archive"]["envelope_cipher"] = "xchacha20-poly1305"
+    result = evidence.reconcile(publish(), lambda: now)
+    assert result["status"] == evidence.DEPENDENCY
+    dependencies = result["scopes"][0]["archive_cipher_dependencies"]
+    assert [(row["generation"], row["cipher"]) for row in dependencies] == [
+        ("1", "aes256-gcm"),
+        ("1", "xchacha20-poly1305"),
+        ("2", "aes256-gcm"),
+    ]
 
 
 def test_gcs_provider_listing_cannot_clear_archive_cipher(archive_plan):
@@ -406,6 +425,9 @@ def test_gcs_provider_listing_cannot_clear_archive_cipher(archive_plan):
         lambda r: r["archive"].update(stream_id="abc"),
         lambda r: r["archive"].update(wrapping_key_id=" "),
         lambda r: r["archive"].update(cipher="none"),
+        lambda r: r["archive"].pop("cipher"),
+        lambda r: r["archive"].update(envelope_cipher="none"),
+        lambda r: r["archive"].pop("envelope_cipher"),
         lambda r: r["lite_restore"].pop("file_protection"),
         lambda r: r["lite_restore"]["file_protection"].update(documents=True),
         lambda r: r["lite_restore"]["file_protection"].update(documents=0),
@@ -463,12 +485,22 @@ def test_gcs_soft_deleted_cannot_be_covered_by_a_readable_generation(archive_pla
     assert "soft-deleted" in result["scopes"][0]["reason"]
 
 
-def test_gcs_copies_of_identical_ciphertext_must_agree(archive_plan):
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"wrapping_key_id": "replacement"},
+        {"stream_id": "ef" * 16},
+        {"cipher": "xchacha20-poly1305"},
+        {"envelope_cipher": "xchacha20-poly1305"},
+    ],
+)
+def test_gcs_copies_of_identical_ciphertext_must_agree(archive_plan, change):
     plan, _, reports, publish, now = archive_plan
     pins = plan["scopes"][0]["archive_recoveries"]
-    reports[1]["archive"]["sha256"] = pins[1]["archive_sha256"] = pins[0][
-        "archive_sha256"
-    ]
+    pins[1]["archive_sha256"] = pins[0]["archive_sha256"]
+    reports[1]["archive"] = dict(reports[0]["archive"])
+    assert evidence.reconcile(publish(), lambda: now)["status"] == evidence.DEPENDENCY
+    reports[1]["archive"].update(change)
     result = evidence.reconcile(publish(), lambda: now)
     assert result["status"] == evidence.UNVERIFIED
     assert "conflicting fleet" in result["scopes"][0]["reason"]

@@ -196,6 +196,7 @@ fn inspectInput(allocator: Allocator, input_path: []const u8, options: preflight
             .stream_id = evidence.stream_id,
             .wrapping_key_id = try allocator.dupe(u8, evidence.wrapping_key_id),
             .cipher = evidence.cipher.name(),
+            .envelope_cipher = evidence.envelope_cipher.name(),
         };
         try finishInspection(io, input_path, initial, digest, report);
         return;

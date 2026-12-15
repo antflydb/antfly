@@ -31,16 +31,27 @@ WRITERS = {
     "atomicFile",
     "NativeStorage",
     "IoStorage",
+    "writePositional",
+    "writePositionalAll",
+    "writeStreaming",
+    "writeStreamingAll",
+    "writerStreaming",
 }
 # Each entry covers one operation. Adding another write in the same function
 # requires review too. Remove staging entries as storage takes ownership.
-REVIEWED = {
+REVIEWED = [
     ("antfly-embedded/src/sql/spill.zig", "create", "createFile"),  # sealed pages
+    # One background job and the contiguous and extent-backed ciphertext paths.
+    ("antfly-embedded/src/sql/spill.zig", "write", "writePositionalAll"),
+    ("antfly-embedded/src/sql/spill.zig", "writeStored", "writePositionalAll"),
+    ("antfly-embedded/src/sql/spill.zig", "writeStored", "writePositionalAll"),
+    ("antfly-embedded/src/sql/spill.zig", "writeStored", "writeStored"),
     ("antfly/src/api/sql/copy/io.zig", "open", "createFile"),  # explicit COPY output
+    ("antfly/src/api/sql/copy/server.zig", "write", "writerStreaming"),  # same endpoint
     ("antfly/src/api/lake_execution_qualification_support.zig", "set", "writeFile"),
     # Overlay forwards only to encrypted ScratchStorage.
     ("antfly/src/api/lake_index_native_files.zig", "write", "writeFileAbsolute"),
-}
+]
 
 
 def operations(source, methods=WRITERS):
@@ -83,7 +94,9 @@ class ScratchPolicy(unittest.TestCase):
             (path.relative_to(ROOT).as_posix(), function, operation)
             for path in paths
             if not path.name.endswith("_test.zig")
-            for function, operation in operations(path.read_text())
+            for function, operation in operations(
+                path.read_text(), WRITERS | {"writeStored"}
+            )
         )
         expected = Counter(REVIEWED)
         self.assertEqual(
@@ -153,12 +166,7 @@ class ScratchPolicy(unittest.TestCase):
 
     def test_private_index_runs_have_no_raw_io_fallback(self):
         embedded = ROOT / "antfly-embedded/src"
-        methods = WRITERS | {
-            "writePositionalAll",
-            "readPositionalAll",
-            "setLength",
-            "writeStreamingAll",
-        }
+        methods = WRITERS | {"readPositionalAll", "setLength"}
         methods.update({"fileForTest", "openFile", "openFileAbsolute", "readFileAlloc"})
         paths = {
             embedded / f"{name}.zig"
@@ -189,8 +197,6 @@ class ScratchPolicy(unittest.TestCase):
             "copyIndexValueTo",
             "mmap",
             "page_cipher",
-            "writePositionalAll",
-            "writeStreamingAll",
         }
         # The index adapter must obtain the staging policy from the mount.
         # Only the staging owner can select plaintext I/O or map a descriptor.
@@ -226,6 +232,8 @@ class ScratchPolicy(unittest.TestCase):
             const help = ".writeFile()";
             const open = dir.createFile;
             try dir.@"createFile"(io);
+            try existing.writePositionalAll(io, bytes, 0);
+            const write = existing.writeStreamingAll;
             opts.protect_pages = false;
             const host = local.storage_lsm_backend.NativeStorage;
         }
@@ -235,6 +243,8 @@ class ScratchPolicy(unittest.TestCase):
             [
                 ("sort", "createFile"),
                 ("sort", "createFile"),
+                ("sort", "writePositionalAll"),
+                ("sort", "writeStreamingAll"),
                 ("sort", "protect_pages"),
                 ("sort", "NativeStorage"),
             ],

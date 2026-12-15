@@ -59,6 +59,7 @@ from verify_gcs_retirement import (
     key_dependencies as gcs_key_dependencies,
 )
 from verify_retained_backup_keys import (
+    MANAGED_CIPHERS,
     ARCHIVE_CIPHERS,
     ARTIFACT_ROOTS,
     ROOT_EVIDENCE,
@@ -619,6 +620,8 @@ def retained_bindings(entry, report, scan):
                 yield ("stream", digest), wrapper["stream_id"]
                 if "archive_cipher" in wrapper:
                     yield ("cipher", digest), wrapper["archive_cipher"]
+                if "envelope_cipher" in wrapper:
+                    yield ("envelope_cipher", digest), wrapper["envelope_cipher"]
             yield copy["expected_sha256"], (fmt, members)
             continue
         if local and (fmt in RAFT_ARTIFACT_FIELDS or fmt in RAFT_DIRECTORY_FORMATS):
@@ -654,7 +657,7 @@ def retained_bindings(entry, report, scan):
         cipher_field = "archive_cipher" if local else "cipher"
         if cipher_field in copy:
             yield ("cipher", digest), copy[cipher_field]
-        if fmt == "aflite" and "envelope_cipher" in copy:
+        if "envelope_cipher" in copy:
             yield ("envelope_cipher", digest), copy["envelope_cipher"]
         if fmt == NATIVE_PRIMARY_AFE_FORMAT:
             # Match projections and WAL counts by physical shard, independent
@@ -673,8 +676,9 @@ def retained_bindings(entry, report, scan):
                         yield (field, digest, primary["group_id"]), primary[field]
         if fmt == "managed_afe":
             for table in tables:
-                if "file_cipher" in table:
-                    yield ("file_cipher", digest, table["table"]), table["file_cipher"]
+                for field in MANAGED_CIPHERS:
+                    if field in table:
+                        yield (field, digest, table["table"]), table[field]
 
 
 def fleet_status(targets, reports, results):
@@ -1552,6 +1556,7 @@ def match_gcs_restore(pin, audit, copy, sources, now):
         or archive["sha256"] != pin["archive_sha256"]
         or archive["payload_format"] not in PLAIN_AFE_PAYLOADS
         or archive["cipher"] not in ARCHIVE_CIPHERS
+        or archive["envelope_cipher"] not in ARCHIVE_CIPHERS
         or not re.fullmatch("[0-9a-f]{32}", archive["stream_id"])
         or not isinstance(archive["wrapping_key_id"], str)
         or not archive["wrapping_key_id"].strip()
@@ -1590,13 +1595,15 @@ def match_gcs_archives(entry, audit, scan, sources, result, now):
             errors.append(str(error))
             continue
         count += 1
-        if archive["cipher"] in ciphers:
+        for suite in sorted(
+            {archive["cipher"], archive["envelope_cipher"]}.intersection(ciphers)
+        ):
             dependencies.append(
                 {
                     "name": copy["name"],
                     "generation": copy["generation"],
                     "state": copy["state"],
-                    "cipher": archive["cipher"],
+                    "cipher": suite,
                 }
             )
         key = archive["wrapping_key_id"]
@@ -1617,6 +1624,7 @@ def match_gcs_archives(entry, audit, scan, sources, result, now):
                 (digest, ("afe", key, ())),
                 (("stream", digest), archive["stream_id"]),
                 (("cipher", digest), archive["cipher"]),
+                (("envelope_cipher", digest), archive["envelope_cipher"]),
                 (("payload_format", digest), archive["payload_format"]),
                 (("archive_size", digest), archive["size_bytes"]),
                 # Repeated restores may use fresh destination keys and check

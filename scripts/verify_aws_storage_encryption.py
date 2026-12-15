@@ -36,6 +36,7 @@ from backup_recovery_drill import (
 )
 from verify_retained_backup_keys import (
     ARCHIVE_CIPHERS,
+    archive_ciphers as authenticated_suites,
     PLAIN_AFE_PAYLOADS,
     audit_timestamp,
     current_generations,
@@ -879,6 +880,13 @@ def confirm_recovery_identity(recover, identity):
         raise VerificationError("recovery identity changed during verification")
 
 
+def archive_ciphers(protection, *, require_envelope):
+    suites = authenticated_suites(protection, require_envelope=require_envelope)
+    if suites is None:
+        raise VerificationError("unrecognized authenticated archive cipher")
+    return suites
+
+
 def verify_s3_recovery(
     audit,
     recover,
@@ -948,6 +956,7 @@ def verify_s3_lite_restore(audit, recover, args):
         protection = verify_recovery_archive(
             antfly, archive, archive_keyring, args.archive_size, args.archive_sha256
         )
+        suites = archive_ciphers(protection, require_envelope=True)
         restore_lite_document(
             antfly,
             archive,
@@ -964,7 +973,7 @@ def verify_s3_lite_restore(audit, recover, args):
         report["recovery_role_id"] = args.recovery_role_id
         report["archive"] = {
             "sha256": protection["sha256"],
-            "cipher": protection["cipher"],
+            **suites,
             "wrapping_key_id": protection["wrapping_key_id"],
         }
         report["lite_restore"] = {
@@ -1096,6 +1105,7 @@ def verify_s3_managed_restore(audit, recover, args):
             args.archive_size,
             args.archive_sha256,
         )
+        suites = archive_ciphers(protection, require_envelope=True)
         if protection.get("payload_format") != "managed_embedded":
             raise VerificationError(
                 "expected an authenticated managed S3 archive payload"
@@ -1122,8 +1132,9 @@ def verify_s3_managed_restore(audit, recover, args):
             "recovery_principal": identity["Arn"],
             "recovery_role_id": args.recovery_role_id,
             "archive": {
-                field: protection[field]
-                for field in ("sha256", "cipher", "wrapping_key_id")
+                "sha256": protection["sha256"],
+                **suites,
+                "wrapping_key_id": protection["wrapping_key_id"],
             },
             "managed_restore": {
                 "checks_sha256": checks_sha256,
@@ -1323,14 +1334,15 @@ def verify_s3_retirement(audit, recover, args):
                     "S3 retirement requires authenticated archive payload evidence"
                 )
             wrapping_key = protection["wrapping_key_id"]
-            cipher = protection["cipher"]
+            suites = archive_ciphers(
+                protection, require_envelope=bool(args.retiring_archive_cipher)
+            )
             stream = protection.get("stream_id")
             if (
                 not isinstance(stream, str)
                 or not re.fullmatch("[0-9a-f]{32}", stream)
                 or not isinstance(wrapping_key, str)
                 or not wrapping_key
-                or cipher not in ARCHIVE_CIPHERS
             ):
                 raise VerificationError("unrecognized authenticated archive protection")
             managed_evidence = {}
@@ -1351,16 +1363,15 @@ def verify_s3_retirement(audit, recover, args):
                     ) from None
                 observed.extend(recovery_sources)
                 managed_evidence["managed_tables"] = dependencies
+            evidence = {
+                **copy,
+                **managed_evidence,
+                "wrapping_key_id": wrapping_key,
+                **suites,
+                "object_id": stream,
+            }
             try:
-                retained = s3_dependencies(
-                    {
-                        **copy,
-                        **managed_evidence,
-                        "wrapping_key_id": wrapping_key,
-                        "cipher": cipher,
-                    },
-                    bool(args.retiring_archive_cipher),
-                )
+                retained = s3_dependencies(evidence, bool(args.retiring_archive_cipher))
             except (ValueError, KeyError, TypeError) as exc:
                 raise VerificationError(
                     "invalid S3 archive key or cipher evidence"
@@ -1375,11 +1386,7 @@ def verify_s3_retirement(audit, recover, args):
             in_use |= bool(required_keys) or uses_cipher
             results.append(
                 {
-                    **copy,
-                    **managed_evidence,
-                    "wrapping_key_id": wrapping_key,
-                    "cipher": cipher,
-                    "object_id": stream,
+                    **evidence,
                     "required_retiring_keys": required_keys,
                     "uses_retiring_archive_cipher": uses_cipher,
                 }

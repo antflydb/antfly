@@ -201,14 +201,19 @@ pub fn validateEnrollment(a: A, io: std.Io, config: Config, schema: ?[]const u8)
 }
 
 const FileKeys = struct {
+    const ScopeEnvelope = record.KeyEnvelope(@sizeOf(record.DataKey), error.CorruptInput);
+
     provider: record.KeyProvider,
-    alloc: A,
     io: std.Io,
     binding: [32]u8,
     relational: bool,
     rotation_key_id: ?[]const u8 = null,
     enrolled_file_id: ?[16]u8 = null,
     signed_enrollment: bool = false,
+
+    fn scopeEnvelope(self: *FileKeys, id: record.Identity, buffer: []u8) !ScopeEnvelope {
+        return .{ .provider = self.provider, .identity = try self.expected(id, buffer) };
+    }
 
     fn label(self: *FileKeys) []const u8 {
         if (self.signed_enrollment) return if (self.relational) "protected-column-v2" else "protected-document-v2";
@@ -239,14 +244,15 @@ const FileKeys = struct {
     fn wrap(ptr: *anyopaque, a: A, id: record.Identity, key: *const record.DataKey) !record.WrappedKey {
         const self: *FileKeys = @ptrCast(@alignCast(ptr));
         var buf: [97]u8 = undefined;
-        const owner = try self.expected(id, &buf);
-        const encoded = try record.seal(a, self.io, self.provider, owner, key);
+        const owner = try self.scopeEnvelope(id, &buf);
+        const encoded = try owner.wrap(a, self.io, key);
         errdefer a.free(encoded);
         if (self.rotation_key_id) |target| {
-            if (!std.mem.eql(u8, (try record.decode(encoded)).key_id, target)) return error.InvalidArgument;
-            var verified = try record.open(a, self.provider, owner, encoded);
-            defer verified.deinit(a);
-            if (verified.bytes.len != key.len or !std.crypto.timing_safe.eql(record.DataKey, verified.bytes[0..32].*, key.*)) return error.CorruptInput;
+            var verified: record.DataKey = undefined;
+            defer std.crypto.secureZero(u8, &verified);
+            const dependency = try owner.unlock(encoded, &verified);
+            if (!std.mem.eql(u8, dependency.key_id, target)) return error.InvalidArgument;
+            if (!std.crypto.timing_safe.eql(record.DataKey, verified, key.*)) return error.CorruptInput;
         }
         return .{ .key_id = try std.fmt.allocPrint(a, "{s}/{x}", .{ self.label(), &self.binding }), .bytes = encoded };
     }
@@ -258,10 +264,8 @@ const FileKeys = struct {
         const expected_id = try std.fmt.bufPrint(&id_buf, "{s}/{x}", .{ self.label(), &self.binding });
         if (!std.mem.eql(u8, key_id, expected_id)) return error.InvalidProtectedFieldPolicy;
         if (self.rotation_key_id) |target| if (!std.mem.eql(u8, (try record.decode(wrapped)).key_id, target)) return error.InvalidProtectedFieldPolicy;
-        var opened = try record.open(self.alloc, self.provider, try self.expected(id, &buf), wrapped);
-        defer opened.deinit(self.alloc);
-        if (opened.bytes.len != key.len) return error.CorruptInput;
-        key.* = opened.bytes[0..32].*;
+        const owner = try self.scopeEnvelope(id, &buf);
+        _ = try owner.unlock(wrapped, key);
     }
 
     fn scoped(self: *FileKeys) record.KeyProvider {
@@ -312,7 +316,6 @@ pub const ReplicaKeyEvidence = struct {
 pub fn auditReplicaKeys(a: A, io: std.Io, path: []const u8, input: ReplicaKeyAudit) !ReplicaKeyEvidence {
     const native = @import("native.zig");
     var scoped: FileKeys = .{
-        .alloc = a,
         .io = io,
         .provider = input.file_keys,
         .binding = input.binding,
@@ -386,7 +389,7 @@ const State = struct {
         }
         const state = try a.create(State);
         errdefer a.destroy(state);
-        state.* = .{ .alloc = a, .io = io, .arena = .init(a), .config = cfg, .file_keys = .{ .provider = cfg.file_keys, .alloc = a, .io = io, .binding = undefined, .relational = schema != null, .enrolled_file_id = cfg.enrolled_file_id, .signed_enrollment = cfg.enrollment != .legacy } };
+        state.* = .{ .alloc = a, .io = io, .arena = .init(a), .config = cfg, .file_keys = .{ .provider = cfg.file_keys, .io = io, .binding = undefined, .relational = schema != null, .enrolled_file_id = cfg.enrolled_file_id, .signed_enrollment = cfg.enrollment != .legacy } };
         errdefer state.arena.deinit();
         const scratch = state.arena.allocator();
         if (cfg.file_wrapping_key_id) |id| {
@@ -1991,12 +1994,20 @@ pub const Table = opaque {
         defer generation.deinit(s.alloc);
         const field = try s.authenticatedFieldRecord();
         defer s.alloc.free(field);
+        // Both file layers and the field record are already authenticated.
+        // Read their metadata without another provider call.
+        const file_record = try record.decode(generation.envelope);
+        const scope_record = try record.decode(file_record.wrapped_key);
+        const field_record = try record.decode(field);
         return std.json.Stringify.valueAlloc(a, .{
             .file_id = std.fmt.bytesToHex(generation.cipher.file_id, .lower)[0..],
             .policy_id = std.fmt.bytesToHex(s.config.policy.id, .lower)[0..],
             .file_cipher = generation.cipher.suite.name(),
-            .file_wrapping_key_id = try State.fileWrappingId(generation.envelope),
-            .field_wrapping_key_id = (try record.decode(field)).key_id,
+            .file_envelope_cipher = file_record.cipher.name(),
+            .file_scope_cipher = scope_record.cipher.name(),
+            .field_envelope_cipher = field_record.cipher.name(),
+            .file_wrapping_key_id = scope_record.key_id,
+            .field_wrapping_key_id = field_record.key_id,
         }, .{});
     }
 

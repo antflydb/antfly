@@ -717,6 +717,9 @@ def test_named_protected_tables_with_signed_grants(require_native, tmp_path, rel
             "file_wrapping_key_id": "key",
             "field_wrapping_key_id": "key",
             "file_cipher": "xchacha20-poly1305",
+            "file_envelope_cipher": "xchacha20-poly1305",
+            "file_scope_cipher": "xchacha20-poly1305",
+            "field_envelope_cipher": "xchacha20-poly1305",
         }
         with pytest.raises(af.errors.AntflyError):
             table.key_dependencies(operator_secret=secrets.token_bytes(32))
@@ -1228,7 +1231,11 @@ def test_named_protected_key_rotation_retries_from_durable_credentials(require_n
         location = tmp_path / (scope + ".json")
         temporary = tmp_path / (scope + ".next")
         with os.fdopen(os.open(temporary, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), "w") as stream:
-            json.dump({"active": active, "keys": [{"id": i, "key": keys[scope][i]} for i in ids]}, stream)
+            entries = [{"id": i, "key": keys[scope][i]} for i in ids]
+            for entry in entries:
+                if entry["id"] == "new":
+                    entry["cipher"] = "aes256-gcm"
+            json.dump({"active": active, "keys": entries}, stream)
         temporary.replace(location)
         options[scope + "_keyring"] = str(location)
 
@@ -1252,6 +1259,12 @@ def test_named_protected_key_rotation_retries_from_durable_credentials(require_n
         policy = enrolled["policy"]
         table.put(_proof(secret, policy, ["writer"], "write", relational=False), "one", {"notes": "secret", "v": 9})
         before = table.key_dependencies(operator_secret=secret)
+        # The outer Lite envelope keeps its own suite as each inner key
+        # record moves to AES, independently of the data page cipher.
+        assert before["file_cipher"] == (file_cipher or "xchacha20-poly1305")
+        assert before["file_envelope_cipher"] == "xchacha20-poly1305"
+        assert before["file_scope_cipher"] == "xchacha20-poly1305"
+        assert before["field_envelope_cipher"] == "xchacha20-poly1305"
         expected = dict(before)
         for scope in keys:
             # The keys used for the preceding write are cached. The custody
@@ -1275,6 +1288,7 @@ def test_named_protected_key_rotation_retries_from_durable_credentials(require_n
             assert json.loads(Path(options[scope + "_keyring"]).read_text())["active"] == "old"
             deploy(scope, "new", ["new"])
             expected[scope + "_wrapping_key_id"] = "new"
+            expected["file_scope_cipher" if scope == "file" else "field_envelope_cipher"] = "aes256-gcm"
             assert table.key_dependencies(operator_secret=secret) == expected
             assert not table.rewrap_key(scope, "new", operator_secret=secret)
         enrollment = table.policy()
@@ -1312,6 +1326,11 @@ def test_named_protected_key_rotation_retries_from_durable_credentials(require_n
         db.configure_protected_tables(options, signing_secret=secret)
         table = db.protected_table("reports")
         assert table.rewrap_key("file", "old", operator_secret=secret)
+        assert table.key_dependencies(operator_secret=secret) == {
+            **expected,
+            "file_wrapping_key_id": "old",
+            "file_scope_cipher": "xchacha20-poly1305",
+        }
         first, second = table.policy()["retired_generations"]["files"]
         assert first == predecessor
         assert second["version"] == enrollment["file_rotation"]["version"]

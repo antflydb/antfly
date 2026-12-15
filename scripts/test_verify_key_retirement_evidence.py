@@ -126,6 +126,7 @@ def retirement(tmp_path):
         kms_key_arn="current",
         wrapping_key_id="current",
         cipher="aes256-gcm",
+        envelope_cipher="aes256-gcm",
         format="managed_afe",
         tables=["documents", "relations"],
         ordinary_tables=["ordinary"],
@@ -137,6 +138,9 @@ def retirement(tmp_path):
                 file_wrapping_key_id="current",
                 field_wrapping_key_id="current",
                 file_cipher="aes256-gcm",
+                file_envelope_cipher="aes256-gcm",
+                file_scope_cipher="aes256-gcm",
+                field_envelope_cipher="aes256-gcm",
             )
             for name in ("documents", "relations")
         ],
@@ -159,14 +163,29 @@ def retirement(tmp_path):
     return plan, reports, write, now
 
 
-def test_all_scopes_clear_or_report_dependency(retirement, capsys):
+MANAGED_TABLE_CIPHERS = (
+    "file_cipher",
+    "file_envelope_cipher",
+    "file_scope_cipher",
+    "field_envelope_cipher",
+)
+
+
+@pytest.mark.parametrize("field", MANAGED_TABLE_CIPHERS)
+def test_all_scopes_clear_or_report_dependency(retirement, capsys, field):
     _, reports, write, _ = retirement
     assert evidence.main([str(write())]) == 0
     verified = json.loads(capsys.readouterr().out)
     assert len(verified["scopes"]) == 5
     assert all(row["status"] == "verified_clear" for row in verified["scopes"])
     copy = reports["s3"]["copies"][0]
-    copy["managed_tables"][0]["file_cipher"] = "xchacha20-poly1305"
+    table = copy["managed_tables"][0]
+    del table[field]
+    assert evidence.main([str(write())]) == 2
+    assert json.loads(capsys.readouterr().out)["status"] == evidence.UNVERIFIED
+    table[field] = "xchacha20-poly1305"
+    assert evidence.main([str(write())]) == 2
+    assert json.loads(capsys.readouterr().out)["status"] == evidence.UNVERIFIED
     copy["uses_retiring_archive_cipher"] = True
     reports["s3"]["status"] = "retirement_dependency"
     assert evidence.main([str(write())]) == 1
@@ -227,6 +246,19 @@ def test_s3_requires_complete_managed_table_evidence(retirement, change):
         row["id"] for row in reconciled["scopes"] if row["status"] == "unverified"
     ]
     assert rejected == ["s3"]
+
+
+def test_s3_key_only_audit_accepts_managed_tables_without_cipher_evidence(retirement):
+    plan, reports, write, now = retirement
+    scope = next(s for s in plan["scopes"] if s["id"] == "s3")
+    scope["retiring_archive_ciphers"] = []
+    reports["s3"]["retiring_archive_ciphers"] = []
+    copy = reports["s3"]["copies"][0]
+    del copy["envelope_cipher"]
+    for table in copy["managed_tables"]:
+        for field in MANAGED_TABLE_CIPHERS:
+            del table[field]
+    assert evidence.reconcile(write(), lambda: now)["status"] == evidence.CLEAR
 
 
 def test_s3_retains_support_for_plain_archive_evidence(retirement):
@@ -370,7 +402,21 @@ def test_local_clear_requires_consistent_wrappers(retirement, details):
     assert evidence.reconcile(write(), lambda: now)["status"] == "unverified"
 
 
-def test_lite_envelope_dependency_is_recomputed_from_both_suites(retirement):
+def test_s3_archive_envelope_is_recomputed(retirement):
+    _, reports, write, now = retirement
+    s3 = reports["s3"]
+    copy = s3["copies"][0]
+    del copy["envelope_cipher"]
+    assert evidence.reconcile(write(), lambda: now)["status"] == evidence.UNVERIFIED
+    copy["envelope_cipher"] = "xchacha20-poly1305"
+    assert evidence.reconcile(write(), lambda: now)["status"] == evidence.UNVERIFIED
+    copy["uses_retiring_archive_cipher"] = True
+    s3["status"] = evidence.DEPENDENCY
+    assert evidence.reconcile(write(), lambda: now)["status"] == evidence.DEPENDENCY
+
+
+@pytest.mark.parametrize("fmt", ["aflite", "afe"])
+def test_envelope_dependency_is_recomputed_from_both_suites(retirement, fmt):
     plan, reports, write, now = retirement
     cipher = "xchacha20-poly1305"
     local = reports["local"]
@@ -379,7 +425,7 @@ def test_lite_envelope_dependency_is_recomputed_from_both_suites(retirement):
     ] = [cipher]
     copy = dict(
         ref="physical",
-        format="aflite",
+        format=fmt,
         wrapping_key_id="current",
         archive_cipher="aes256-gcm",
         matched_archive_ciphers=[],
@@ -443,6 +489,7 @@ def test_partial_native_cipher_scan_only_establishes_positive_dependency(retirem
         format="native_primary_afe",
         wrapping_key_id="current",
         archive_cipher="aes256-gcm",
+        envelope_cipher="aes256-gcm",
         native_unclassified_artifacts=1,
         cipher_scope_complete=False,
         native_primaries=[
@@ -774,6 +821,7 @@ def inventories(retirement, tmp_path):
                         "managed_tables",
                         "object_id",
                         "cipher",
+                        "envelope_cipher",
                         "wrapping_key_id",
                     }
                 }
@@ -1898,7 +1946,8 @@ def test_voter_requires_complete_audited_root(voter_plan):
         "different-bytes",
         "stream",
         "cipher",
-        "table-cipher",
+        "envelope-cipher",
+        *MANAGED_TABLE_CIPHERS,
     ],
 )
 def test_local_and_s3_archive_bindings(inventories, tmp_path, change):
@@ -1913,6 +1962,7 @@ def test_local_and_s3_archive_bindings(inventories, tmp_path, change):
         expected_sha256=remote["sha256"],
         object_id=remote["object_id"],
         archive_cipher=remote["cipher"],
+        envelope_cipher=remote["envelope_cipher"],
         wrapping_key_id=remote["wrapping_key_id"],
         ordinary_tables=remote["ordinary_tables"],
         tables=[dict(t) for t in reversed(remote["managed_tables"])],
@@ -1942,8 +1992,10 @@ def test_local_and_s3_archive_bindings(inventories, tmp_path, change):
         local["object_id"] = "ee" * 16
     elif change == "cipher":
         local["archive_cipher"] = "xchacha20-poly1305"
-    elif change == "table-cipher":
-        local["tables"][0]["file_cipher"] = "xchacha20-poly1305"
+    elif change == "envelope-cipher":
+        local["envelope_cipher"] = "xchacha20-poly1305"
+    elif change in MANAGED_TABLE_CIPHERS:
+        local["tables"][0][change] = "xchacha20-poly1305"
     elif change == "missing-layer":
         for row in (local, item):
             row.update(format="afe")
@@ -2231,6 +2283,7 @@ def test_raft_mirrors_bind_the_same_wrappers(inventories, tmp_path, fmt, change)
         "duplicate",
         "blob-stream",
         "blob-cipher",
+        "blob-envelope-cipher",
     ],
 )
 def test_native_repository_blobs_reconcile_with_independent_afe(
@@ -2247,6 +2300,7 @@ def test_native_repository_blobs_reconcile_with_independent_afe(
         content_sha256="bb" * 32,
         stream_id="ab" * 16,
         archive_cipher="aes256-gcm",
+        envelope_cipher="aes256-gcm",
         wrapping_key_id="current",
     )
     catalog = dict(
@@ -2290,6 +2344,7 @@ def test_native_repository_blobs_reconcile_with_independent_afe(
             expected_sha256=shard["content_sha256"],
             object_id=shard["stream_id"],
             archive_cipher=shard["archive_cipher"],
+            envelope_cipher=shard["envelope_cipher"],
             wrapping_key_id=shard["wrapping_key_id"],
             status="verified_other_key",
         )
@@ -2309,6 +2364,8 @@ def test_native_repository_blobs_reconcile_with_independent_afe(
         shard["content_sha256"] = catalog["content_sha256"]
     elif change == "blob-stream":
         rows[-1]["object_id"] = "fe" * 16
+    elif change == "blob-envelope-cipher":
+        rows[-1]["envelope_cipher"] = "xchacha20-poly1305"
     elif change == "blob-cipher":
         rows[-1]["archive_cipher"] = "xchacha20-poly1305"
     elif change == "stream":

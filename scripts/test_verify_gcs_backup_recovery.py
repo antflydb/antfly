@@ -26,6 +26,7 @@ from pathlib import Path
 import pytest
 import verify_gcs_backup_recovery as gcs
 import verify_gcs_retirement as generations
+from verify_retained_backup_keys import ARCHIVE_CIPHERS
 import verify_key_retirement_evidence as fleet
 
 BUCKET = "/storage/v1/b/tenant-backups"
@@ -196,6 +197,8 @@ def test_invalid_gcs_media_never_reaches_archive_restore(
         ("wrapping_key_id", "  "),
         ("wrapping_key_id", 1),
         ("cipher", "unknown"),
+        ("envelope_cipher", "unknown"),
+        ("envelope_cipher", None),
     ],
 )
 def test_incomplete_archive_identity_stops_before_restore(
@@ -207,6 +210,7 @@ def test_incomplete_archive_identity_stops_before_restore(
             "stream_id": "ab" * 16,
             "wrapping_key_id": "archive",
             "cipher": "aes256-gcm",
+            "envelope_cipher": "xchacha20-poly1305",
             "size_bytes": len(provider.payload),
             field: value,
         }
@@ -253,6 +257,7 @@ def test_no_evidence_if_recovery_changes_after_download(
             "stream_id": "ab" * 16,
             "wrapping_key_id": "archive",
             "cipher": "aes256-gcm",
+            "envelope_cipher": "xchacha20-poly1305",
             "size_bytes": len(provider.payload),
             "sha256": hashlib.sha256(provider.payload).hexdigest(),
         },
@@ -407,6 +412,7 @@ def test_recover_pinned_generation_with_packaged_antfly(
     receipt.write_text(capsys.readouterr().out)
     report = json.loads(receipt.read_bytes())
     assert report["archive"]["cipher"] == "aes256-gcm"
+    assert report["archive"]["envelope_cipher"] == "xchacha20-poly1305"
     assert report["archive"]["wrapping_key_id"] == "archive"
     assert report["archive"]["payload_format"] in ("other", "embedded")
     stream = report["archive"]["stream_id"]
@@ -421,8 +427,8 @@ def test_recover_pinned_generation_with_packaged_antfly(
     protection = lite["file_protection"]
     assert protection["documents"] == len(documents)
     assert protection["wrapping_key_id"] == "file"
-    assert protection["cipher"] in gcs.ARCHIVE_CIPHERS
-    assert protection["envelope_cipher"] in gcs.ARCHIVE_CIPHERS
+    assert protection["cipher"] in ARCHIVE_CIPHERS
+    assert protection["envelope_cipher"] in ARCHIVE_CIPHERS
     assert len(bytes.fromhex(protection["file_id"])) == 16
     assert len(bytes.fromhex(protection["sha256"])) == 32
     assert row["id"] not in str(report)

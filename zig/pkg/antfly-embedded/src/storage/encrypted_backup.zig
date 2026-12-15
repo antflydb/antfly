@@ -174,6 +174,7 @@ const KeyEnvelope = record.KeyEnvelope(@sizeOf(record.DataKey), error.InvalidEnc
 
 const Header = struct {
     prefix: Prefix,
+    envelope_cipher: record.Cipher,
     cipher: Cipher,
     key: record.SecretBytes,
 
@@ -196,7 +197,7 @@ const Header = struct {
         errdefer key.deinit(alloc);
         const dependency = try owner.unlock(envelope, key.bytes[0..@sizeOf(record.DataKey)]);
         if (wrapping_key_id) |id_out| id_out.* = try alloc.dupe(u8, dependency.key_id);
-        return .{ .prefix = prefix, .cipher = cipher, .key = key };
+        return .{ .prefix = prefix, .cipher = cipher, .envelope_cipher = dependency.cipher, .key = key };
     }
 };
 
@@ -375,6 +376,7 @@ const PayloadPrefix = struct {
 
 pub const Verification = struct {
     stream_id: [32]u8,
+    envelope_cipher: record.Cipher,
     cipher: Cipher,
     wrapping_key_id: []u8,
     manifest_bytes: u64,
@@ -407,6 +409,7 @@ pub fn verifyScoped(alloc: Allocator, provider: record.KeyProvider, input: *std.
     return .{
         .stream_id = std.fmt.bytesToHex(header.prefix[magic.len + 2 ..].*, .lower),
         .cipher = header.cipher,
+        .envelope_cipher = header.envelope_cipher,
         .wrapping_key_id = key_id,
         .manifest_bytes = manifest_len,
         .payload_bytes = payload_bytes,
@@ -563,6 +566,7 @@ pub const IndexedFile = struct {
         ciphertext: CiphertextIdentity,
         stream_id: [32]u8,
         wrapping_key_id: []u8,
+        envelope_cipher: record.Cipher,
         cipher: Cipher,
     };
     const ScanOptions = struct {
@@ -734,6 +738,7 @@ pub const IndexedFile = struct {
             .stream_id = std.fmt.bytesToHex(header.prefix[magic.len + 2 ..].*, .lower),
             .wrapping_key_id = wrapping_key_id,
             .cipher = header.cipher,
+            .envelope_cipher = header.envelope_cipher,
         };
         if (body_hash) |*hash| self.sha256 = hash.finalResult();
         if (self.resident == null) self.cache = try alloc.alloc(u8, max_group);
@@ -962,6 +967,17 @@ test "encrypted backup rewrap with AES local recovery key preserves the archived
             return .{ .envelope = bytes[prefix_length + 4 .. end], .frames = bytes[end..] };
         }
     };
+    var old_input = std.Io.Reader.fixed(original.buffered());
+    const old_evidence = try verify(a, old.provider(), &old_input, 4096);
+    defer old_evidence.deinit(a);
+    var new_input = std.Io.Reader.fixed(rotated.buffered());
+    const new_evidence = try verify(a, new.provider(), &new_input, 4096);
+    defer new_evidence.deinit(a);
+    try std.testing.expectEqual(.aes256_gcm, old_evidence.cipher);
+    try std.testing.expectEqual(old_evidence.cipher, new_evidence.cipher);
+    try std.testing.expectEqual(.xchacha20_poly1305, old_evidence.envelope_cipher);
+    try std.testing.expectEqual(.aes256_gcm, new_evidence.envelope_cipher);
+    try std.testing.expectEqualSlices(u8, &old_evidence.stream_id, &new_evidence.stream_id);
     const before = Records.split(original.buffered());
     const after = Records.split(rotated.buffered());
     try std.testing.expectEqual(.xchacha20_poly1305, (try record.decode(before.envelope)).cipher);

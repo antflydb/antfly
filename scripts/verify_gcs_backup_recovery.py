@@ -39,7 +39,7 @@ from verify_gcs_retirement import (
     gcs_response,
 )
 from verify_retained_backup_keys import (
-    ARCHIVE_CIPHERS,
+    archive_ciphers,
     PLAIN_AFE_PAYLOADS,
     audit_timestamp,
     current_generations,
@@ -201,12 +201,13 @@ def verify(args):
         protection = verify_recovery_archive(
             antfly, archive, archive_keyring, args.archive_size, args.archive_sha256
         )
+        suites = archive_ciphers(protection)
         # Lite backups can be classified as "other" by the archive reader.
         # Require the actual encrypted Lite restore and known document read
         # below before attesting any such payload.
         if (
             protection.get("payload_format") not in PLAIN_AFE_PAYLOADS
-            or protection.get("cipher") not in ARCHIVE_CIPHERS
+            or suites is None
             or not isinstance(protection.get("wrapping_key_id"), str)
             or not protection["wrapping_key_id"].strip()
             or not isinstance(protection.get("stream_id"), str)
@@ -246,7 +247,7 @@ def verify(args):
         "archive": {
             "sha256": protection["sha256"],
             "size_bytes": protection["size_bytes"],
-            "cipher": protection["cipher"],
+            **suites,
             "stream_id": protection["stream_id"],
             "payload_format": protection["payload_format"],
             "wrapping_key_id": protection["wrapping_key_id"],

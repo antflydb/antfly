@@ -681,6 +681,81 @@ def test_lite_retirement_tracks_page_and_rewrapped_envelope_ciphers(
     original.unlink()
     row = lite_cli(binary, tmp_path, "lookup", retained, "--key", "row", key=recovery)
     assert json.loads(row.stdout)["_source"]["value"] == 9
+    check_mixed_cipher_retirement(binary, tmp_path, retained, recovery, "aflite")
+
+
+@pytest.mark.e2e_resource("antfly_process")
+def test_afe_retirement_tracks_payload_and_rewrapped_envelope_ciphers(
+    tmp_path, monkeypatch
+):
+    monkeypatch.delenv("ANTFLY_BACKUP_WRITE_CIPHER", raising=False)
+    binary = resolve_binary_path(os.environ.get("ANTFLY_BIN", str(DEFAULT_ANTFLY_BIN)))
+    writer = keyring(tmp_path / "writer.json", "writer")
+    recovery = keyring(tmp_path / "recovery.json", "recovery")
+    ring = json.loads(recovery.read_text())
+    ring["keys"][0]["cipher"] = "aes256-gcm"
+    recovery.write_text(json.dumps(ring))
+    file_key = keyring(tmp_path / "database.json", "database")
+    db = tmp_path / "source.aflite"
+    original = tmp_path / "original.afe"
+    retained = tmp_path / "retained.afe"
+    restored = tmp_path / "restored.aflite"
+    batch = tmp_path / "batch.json"
+    batch.write_text(json.dumps({"inserts": {"row": {"value": 9}}}))
+
+    def cli(*args):
+        return subprocess.run(
+            [binary, *map(str, args)],
+            cwd=tmp_path,
+            capture_output=True,
+            timeout=45,
+            check=True,
+        ).stdout
+
+    lite = ("lite", "--file-keyring", file_key)
+    cli(*lite, "init", db)
+    cli(*lite, "batch", db, "--file", batch)
+    cli(
+        *lite,
+        "backup",
+        db,
+        "--out",
+        original,
+        "--keyring",
+        writer,
+        "--cipher",
+        "xchacha20-poly1305",
+    )
+    before = json.loads(
+        cli("backup", "verify", "--input", original, "--keyring", writer)
+    )
+    cli(
+        "backup",
+        "rewrap",
+        "--input",
+        original,
+        "--out",
+        retained,
+        "--keyring",
+        writer,
+        "--new-keyring",
+        recovery,
+    )
+    writer.unlink()
+    original.unlink()
+    after = json.loads(
+        cli("backup", "verify", "--input", retained, "--keyring", recovery)
+    )
+    assert before["stream_id"] == after["stream_id"]
+    assert before["cipher"] == before["envelope_cipher"] == after["cipher"]
+    assert after["envelope_cipher"] == "aes256-gcm"
+    cli(*lite, "restore", retained, "--out", restored, "--keyring", recovery)
+    row = json.loads(cli(*lite, "lookup", restored, "--key", "row"))
+    assert row["_source"]["value"] == 9
+    check_mixed_cipher_retirement(binary, tmp_path, retained, recovery, "afe")
+
+
+def check_mixed_cipher_retirement(binary, tmp_path, retained, recovery, fmt):
     inventory = tmp_path / "retention.json"
     with retained.open("rb") as source:
         digest = hashlib.file_digest(source, "sha256").hexdigest()
@@ -692,7 +767,7 @@ def test_lite_retirement_tracks_page_and_rewrapped_envelope_ciphers(
                     {
                         "ref": "retained",
                         "path": retained.name,
-                        "format": "aflite",
+                        "format": fmt,
                         "sha256": digest,
                     }
                 ],
@@ -710,7 +785,7 @@ def test_lite_retirement_tracks_page_and_rewrapped_envelope_ciphers(
                 inventory,
                 "--antfly",
                 binary,
-                "--file-keyring",
+                "--file-keyring" if fmt == "aflite" else "--archive-keyring",
                 recovery,
                 "--staging-dir",
                 tmp_path,

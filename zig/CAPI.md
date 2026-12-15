@@ -669,7 +669,11 @@ To check which keys a recovered managed table still needs, call
 `table.key_dependencies(operator_secret=secret)`. The owner reopens the
 active file and field key envelopes with the mounted providers and returns
 `file_wrapping_key_id`, `field_wrapping_key_id`, `file_id`, `policy_id` and
-the file's authenticated `file_cipher`.
+four authenticated cipher names. The page cipher is `file_cipher`.
+The Lite key envelope uses `file_envelope_cipher`. Its nested record
+binds the key to the managed table and uses `file_scope_cipher`.
+The field key record uses `field_envelope_cipher`. Rewrapping can
+change these independently of the page cipher.
 Keep this evidence with the digest and version of the archive used in the
 recovery drill. A separately retained copy or predecessor file has its own
 key dependencies.

@@ -25,6 +25,7 @@ from unittest.mock import Mock, patch
 
 from verify_aws_storage_encryption import (
     VerificationError,
+    archive_ciphers,
     main,
     recovery_cli,
     verify_kms_tls,
@@ -38,6 +39,21 @@ from verify_aws_storage_encryption import (
 
 
 class AwsEncryptionTest(unittest.TestCase):
+    def test_s3_archive_cipher_evidence(self):
+        legacy = {"cipher": "aes256-gcm"}
+        self.assertEqual(archive_ciphers(legacy, require_envelope=False), legacy)
+        with self.assertRaises(VerificationError):
+            archive_ciphers(legacy, require_envelope=True)
+        mixed = {**legacy, "envelope_cipher": "xchacha20-poly1305"}
+        for required in (True, False):
+            self.assertEqual(archive_ciphers(mixed, require_envelope=required), mixed)
+            for invalid in (None, "unknown"):
+                with self.assertRaises(VerificationError):
+                    archive_ciphers(
+                        {**legacy, "envelope_cipher": invalid},
+                        require_envelope=required,
+                    )
+
     def test_ebs_retirement_reconciles_account_inventory_and_all_key_references(self):
         account = "123456789012"
         region = "us-west-2"
@@ -1499,6 +1515,7 @@ class AwsEncryptionTest(unittest.TestCase):
                 {
                     "sha256": digest,
                     "cipher": "aes256-gcm",
+                    "envelope_cipher": "xchacha20-poly1305",
                     "wrapping_key_id": "archive",
                 },
             )
@@ -1734,7 +1751,11 @@ class AwsEncryptionTest(unittest.TestCase):
             status, report, _ = retire(
                 "--retiring-archive-cipher", "xchacha20-poly1305"
             )
-            self.assertEqual((status, report["status"]), (0, "verified_clear"))
+            self.assertEqual((status, report["status"]), (1, "retirement_dependency"))
+            for copy in report["copies"]:
+                self.assertEqual(copy["cipher"], "aes256-gcm")
+                self.assertEqual(copy["envelope_cipher"], "xchacha20-poly1305")
+                self.assertTrue(copy["uses_retiring_archive_cipher"])
             empty = {"Versions": [], "DeleteMarkers": []}
             status, report, _ = retire(
                 "--retiring-key", current_key, copies=(), initial=empty, final=empty

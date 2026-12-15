@@ -36,6 +36,8 @@ from pathlib import Path
 MAX_REPOSITORY_MANIFEST_BYTES = 64 * 1024 * 1024
 ARCHIVE_CIPHERS = ("aes256-gcm", "xchacha20-poly1305")
 RETIREMENT_CIPHERS = (*ARCHIVE_CIPHERS, "chacha20-poly1305")
+MANAGED_FILE_CIPHERS = ("file_cipher", "file_envelope_cipher", "file_scope_cipher")
+MANAGED_CIPHERS = (*MANAGED_FILE_CIPHERS, "field_envelope_cipher")
 RUN_CIPHERS = {
     "aes256_gcm_runs": "aes256-gcm",
     "chacha20_poly1305_runs": "chacha20-poly1305",
@@ -777,6 +779,32 @@ def evidence_rows(rows):
     return rows
 
 
+def archive_ciphers(protection, *, require_envelope=True, require_payload=True):
+    """Project only authenticated suites. Older key-only reports can omit them."""
+    suites = {}
+    for field, required in (
+        ("cipher", require_payload),
+        ("envelope_cipher", require_envelope),
+    ):
+        if field in protection or required:
+            value = protection.get(field)
+            if value not in ARCHIVE_CIPHERS:
+                return None
+            suites[field] = value
+    return suites
+
+
+def local_archive_ciphers(protection, check_ciphers, *, require_payload=False):
+    suites = archive_ciphers(
+        protection,
+        require_envelope=check_ciphers,
+        require_payload=require_payload or check_ciphers,
+    )
+    if suites is not None and "cipher" in suites:
+        suites["archive_cipher"] = suites.pop("cipher")
+    return suites
+
+
 def retained_dependencies(copy, check_ciphers):
     """Decode the authenticated components, never a reported retirement verdict."""
     fmt = copy["format"]
@@ -796,6 +824,10 @@ def retained_dependencies(copy, check_ciphers):
         if check_ciphers:
             raise ValueError("invalid local cipher evidence")
         return set()
+
+    def backup_suites(row):
+        # Rewrap can change the envelope without touching payload frames or pages.
+        return suite(row.get("archive_cipher")) | suite(row.get("envelope_cipher"))
 
     def counts(field, names):
         if not check_ciphers and field not in copy:
@@ -854,7 +886,7 @@ def retained_dependencies(copy, check_ciphers):
                     row.get("role"),
                     row["wrapping_key_id"],
                     row["path"],
-                    suite(row.get("archive_cipher")),
+                    backup_suites(row),
                 )
         else:
             roles = {row["role"] for row in wrappers}
@@ -865,11 +897,7 @@ def retained_dependencies(copy, check_ciphers):
                     row["role"], row["wrapping_key_id"], suites=suite(row.get("cipher"))
                 )
     elif fmt in BACKUP_FORMATS:
-        suites = suite(copy.get("archive_cipher"))
-        if fmt == "aflite":
-            # Rewrapping a file can change the envelope suite while
-            # preserving the data key and every page's original suite.
-            suites |= suite(copy.get("envelope_cipher"))
+        suites = backup_suites(copy)
         add(
             "file" if fmt == "aflite" else "archive",
             copy["wrapping_key_id"],
@@ -885,9 +913,16 @@ def retained_dependencies(copy, check_ciphers):
                     "file",
                     table["file_wrapping_key_id"],
                     table["table"],
-                    suite(table.get("file_cipher")),
+                    set().union(
+                        *(suite(table.get(name)) for name in MANAGED_FILE_CIPHERS)
+                    ),
                 )
-                add("field", table["field_wrapping_key_id"], table["table"])
+                add(
+                    "field",
+                    table["field_wrapping_key_id"],
+                    table["table"],
+                    suite(table.get("field_envelope_cipher")),
+                )
         elif fmt == NATIVE_PRIMARY_AFE_FORMAT:
             primaries = evidence_rows(copy["native_primaries"])
             groups = [row["group_id"] for row in primaries]
@@ -969,6 +1004,7 @@ def s3_dependencies(copy, check_ciphers):
         "format": fmt,
         "wrapping_key_id": copy["wrapping_key_id"],
         "archive_cipher": copy["cipher"],
+        "envelope_cipher": copy.get("envelope_cipher"),
     }
     if fmt == "managed_afe":
         tables, _ = managed_table_inventory(copy)
@@ -1171,11 +1207,10 @@ def verify_native_repository(copy, args, root, verified_sources, blob_reports):
                 or not re.fullmatch("[0-9a-f]{32}", stream)
             ):
                 return {"status": "unverified", "reason": "invalid_identity"}
-            cipher = archive.get("cipher")
-            if (
-                getattr(args, "retiring_archive_ciphers", ())
-                and cipher not in ARCHIVE_CIPHERS
-            ):
+            suites = local_archive_ciphers(
+                archive, bool(getattr(args, "retiring_archive_ciphers", ()))
+            )
+            if suites is None:
                 return {"status": "unverified", "reason": "archive_cipher_unverified"}
             new_reports[cache_key] = archive
             entry = {
@@ -1185,9 +1220,7 @@ def verify_native_repository(copy, args, root, verified_sources, blob_reports):
                 "wrapping_key_id": key,
                 "stream_id": stream,
             }
-            if cipher in ARCHIVE_CIPHERS:
-                entry["archive_cipher"] = cipher
-            wrappers.append(entry)
+            wrappers.append({**entry, **suites})
         if not current_generations(sources):
             return {"status": "unverified", "reason": "source_changed"}
         if time.monotonic() >= deadline:
@@ -1446,8 +1479,9 @@ def managed_dependencies(copy, staging_dir, source, deadline, profile, *, checks
             file_wrapping_key_id=file_key,
             field_wrapping_key_id=field_key,
         )
-        if table.get("file_cipher") in ARCHIVE_CIPHERS:
-            entry["file_cipher"] = table["file_cipher"]
+        for field in MANAGED_CIPHERS:
+            if table.get(field) in ARCHIVE_CIPHERS:
+                entry[field] = table[field]
         results.append(entry)
     return results, observed
 
@@ -2204,12 +2238,13 @@ def verify_native_primary_archive(copy, args, source, verified_sources):
         ):
             return {"status": "unverified", "reason": "digest_mismatch"}
         key, stream = archive["wrapping_key_id"], archive["stream_id"]
-        cipher = archive["cipher"]
+        suites = local_archive_ciphers(archive, wants_cipher, require_payload=True)
+        if suites is None:
+            return {"status": "unverified", "reason": "archive_cipher_unverified"}
         if (
             not isinstance(key, str)
             or not key
             or not re.fullmatch("[0-9a-f]{32}", stream)
-            or cipher not in ARCHIVE_CIPHERS
         ):
             raise ValueError("invalid authenticated archive identity")
         primaries = inspected["native_primary_protection"]
@@ -2252,7 +2287,7 @@ def verify_native_primary_archive(copy, args, source, verified_sources):
             ),
             "wrapping_key_id": key,
             "object_id": stream,
-            "archive_cipher": cipher,
+            **suites,
             "native_primaries": primaries,
         },
     )
@@ -2572,7 +2607,7 @@ def verify(copy, args, verified_sources, blob_reports=None):
         else:
             command.extend(("--keyring", keyring))
         append_limits(command, args)
-    cipher = None
+    protection = {}
     try:
         initial = source_path.stat()
         if not stat.S_ISREG(initial.st_mode):
@@ -2678,16 +2713,12 @@ def verify(copy, args, verified_sources, blob_reports=None):
             source = report["source"]
             protection = source["file_protection"]
             object_id, key = protection["file_id"], protection["wrapping_key_id"]
-            cipher = protection.get("cipher")
-            envelope_cipher = protection.get("envelope_cipher")
-            if wants_cipher and envelope_cipher not in ARCHIVE_CIPHERS:
-                return {"status": "unverified", "reason": "archive_cipher_unverified"}
         else:
             if report["format"] != "afe":
                 return {"status": "unverified", "reason": "unexpected_format"}
             source = report
             object_id, key = source["stream_id"], source["wrapping_key_id"]
-            cipher = source.get("cipher")
+            protection = source
         if source["sha256"] != copy["sha256"]:
             return {"status": "unverified", "reason": "digest_mismatch"}
         if fmt == "afe":
@@ -2707,7 +2738,8 @@ def verify(copy, args, verified_sources, blob_reports=None):
             return {"status": "unverified", "reason": "invalid_identity"}
     except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
         return {"status": "unverified", "reason": "verification_failed"}
-    if wants_cipher and cipher not in ARCHIVE_CIPHERS:
+    suites = local_archive_ciphers(protection, wants_cipher)
+    if suites is None:
         return {"status": "unverified", "reason": "archive_cipher_unverified"}
     managed_report = {"quepaxa_history": history} if history is not None else {}
     if managed:
@@ -2720,7 +2752,9 @@ def verify(copy, args, verified_sources, blob_reports=None):
                 return {"status": "unverified", "reason": "source_changed"}
         except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
             return {"status": "unverified", "reason": "managed_recovery_failed"}
-        if wants_cipher and any(t.get("file_cipher") is None for t in dependencies):
+        if wants_cipher and any(
+            field not in table for table in dependencies for field in MANAGED_CIPHERS
+        ):
             return {"status": "unverified", "reason": "archive_cipher_unverified"}
         managed_report = {
             "scope": "archive_and_managed_table_wrapping_keys",
@@ -2734,10 +2768,7 @@ def verify(copy, args, verified_sources, blob_reports=None):
         "wrapping_key_id": key,
         "object_id": object_id,
     }
-    if cipher in ARCHIVE_CIPHERS:
-        result["archive_cipher"] = cipher
-    if fmt == "aflite" and envelope_cipher in ARCHIVE_CIPHERS:
-        result["envelope_cipher"] = envelope_cipher
+    result.update(suites)
     return retirement_result(args, copy, result)
 
 

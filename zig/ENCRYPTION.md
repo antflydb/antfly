@@ -2914,8 +2914,14 @@ passed on macOS with stripped Debug CLI `c17a3dc701fe`. It rewrapped an
 XChaCha20-Poly1305 file with an AES-256-GCM envelope, removed the original
 file and keyring, and read the document with the recovery key. Separate
 retirement checks identified both suites. This evidence covers physical
-Lite copies. A portable AFE payload cipher alone cannot establish the
-suite used by its key envelope.
+Lite copies.
+
+For portable AFE backups, `backup verify` reports the frame suite in
+`cipher` and the authenticated key-envelope suite in `envelope_cipher`.
+Both come from the same archive open. Rewrapping can preserve the stream
+ID and all frames while changing the envelope. Reconcile reports for
+identical ciphertext digests and retain both suites in retirement checks
+for local copies, native repository members, S3 versions and GCS generations.
 
 Before removing a wrapping key, check each retained Lite file, portable
 archive and directory key envelope against its immutable catalog digest.
@@ -3008,8 +3014,8 @@ ciphertext. It accounts for the resident page table separately from
 on-disk bytes.
 
 A [CI source check](../scripts/ci/test_zig_scratch_policy.py) flags new
-direct file writers and caller-controlled `protect_pages` settings in
-the covered SQL and lake operators. It also checks bulk vector builders
+file creation, direct positional and streaming writes, and caller-controlled
+`protect_pages` settings in the covered SQL and lake operators. It also checks bulk vector builders
 for direct file reads and writes and checks private index runs, spill sort
 and source capture for raw I/O across section, sparse and search code.
 It counts reviewed operations by file and function. It cannot follow
@@ -6742,8 +6748,11 @@ and historical ciphertext retirement require separate work.
 [Catalog coordination](pkg/antfly-embedded/src/capi/field_rekey.zig)
 
 For a retained `managed_afe` copy, the retirement audit cold-opens the
-restored child files and checks their authenticated Lite ciphers along
-with the outer archive cipher. A macOS drill used the SDK library with
+restored child files. It checks the archive frames and envelope plus each
+child's pages, Lite envelope, scoped file key record and field key record.
+The [SDK dependency report](CAPI.md) describes the selected generation.
+It does not establish the cipher of every stored field value or predecessor.
+An earlier macOS drill used the SDK library with
 SHA-256 prefix `9b3b513b1db4`. After deleting the source, the audit
 reported XChaCha20-Poly1305 in one historical child of an AES-256-GCM
 archive. It also authenticated the other child as AES-256-GCM.

@@ -65,6 +65,7 @@ def native_inventory(tmp_path, monkeypatch):
             format="afe",
             payload_format="other",
             cipher="aes256-gcm" if role == "catalog" else "xchacha20-poly1305",
+            envelope_cipher="aes256-gcm",
             sha256=digest,
             size_bytes=len(wire),
             wrapping_key_id=key,
@@ -221,6 +222,7 @@ def test_exhaustive_native_repository_audit_requires_every_retained_member(
                 sha256=digest,
                 size_bytes=len(extra),
                 cipher="xchacha20-poly1305",
+                envelope_cipher="aes256-gcm",
                 wrapping_key_id="retiring",
                 stream_id="ab" * 16,
             )
@@ -543,13 +545,24 @@ def test_native_profiles_bind_each_copy_to_its_policy_and_role_keyrings(
     assert result[-1]["reason"] == "missing_recovery_configuration"
 
 
-@pytest.mark.parametrize("missing_cipher", [False, True])
-def test_native_audit_checks_payload_ciphers_across_all_signed_objects(
-    native_inventory, capsys, missing_cipher
+@pytest.mark.parametrize(
+    "scenario", ["payload", "envelope", "missing_payload", "missing_envelope"]
+)
+def test_native_audit_checks_both_ciphers_across_all_signed_objects(
+    native_inventory, capsys, scenario
 ):
     inventory, reports, _, _ = native_inventory
+    missing_cipher = scenario.startswith("missing")
     if missing_cipher:
-        reports[next(iter(reports))].pop("cipher")
+        reports[next(iter(reports))].pop(
+            "cipher" if scenario == "missing_payload" else "envelope_cipher"
+        )
+    elif scenario == "envelope":
+        for report in reports.values():
+            report["cipher"], report["envelope_cipher"] = (
+                report["envelope_cipher"],
+                report["cipher"],
+            )
     args = [
         *native_audit_args(inventory, None),
         "--retiring-archive-cipher",
@@ -564,10 +577,14 @@ def test_native_audit_checks_payload_ciphers_across_all_signed_objects(
     else:
         assert copy["status"] == "uses_retiring_archive_cipher"
         assert copy["matched_archive_ciphers"] == ["xchacha20-poly1305"]
-        assert [wrapper["archive_cipher"] for wrapper in copy["wrappers"]] == [
-            "aes256-gcm",
-            "xchacha20-poly1305",
-        ]
+        for field, source in (
+            ("archive_cipher", "payload"),
+            ("envelope_cipher", "envelope"),
+        ):
+            assert [wrapper[field] for wrapper in copy["wrappers"]] == [
+                "aes256-gcm",
+                "xchacha20-poly1305" if scenario == source else "aes256-gcm",
+            ]
 
 
 @pytest.mark.parametrize(
@@ -636,6 +653,7 @@ def test_file_cipher_audit_uses_native_evidence_and_fails_closed_for_other_forma
     digest = hashlib.sha256(source.read_bytes()).hexdigest()
     manifest = tmp_path / "inventory.json"
     copy = dict(ref="copy:1", path=source.name, format="afe", sha256=digest)
+    archive = dict(cipher="aes256-gcm", envelope_cipher="aes256-gcm")
     lite_cipher = {
         "cipher": "xchacha20-poly1305",
         "envelope_cipher": "xchacha20-poly1305",
@@ -662,7 +680,7 @@ def test_file_cipher_audit_uses_native_evidence_and_fails_closed_for_other_forma
                 sha256=digest,
                 stream_id="ab" * 16,
                 wrapping_key_id="active-key",
-                cipher="aes256-gcm",
+                **archive,
             )
         return subprocess.CompletedProcess(command, 0, stdout=json.dumps(report))
 
@@ -680,6 +698,20 @@ def test_file_cipher_audit_uses_native_evidence_and_fails_closed_for_other_forma
     result = json.loads(capsys.readouterr().out)["copies"][0]
     assert result["status"] == "requires_key"
     assert result["matched_archive_ciphers"] == ["aes256-gcm"]
+    archive["envelope_cipher"] = "xchacha20-poly1305"
+    assert retention.main([*args, "xchacha20-poly1305"]) == 1
+    entry = json.loads(capsys.readouterr().out)["copies"][0]
+    assert entry["archive_cipher"] == "aes256-gcm"
+    assert entry["envelope_cipher"] == "xchacha20-poly1305"
+    assert entry["matched_archive_ciphers"] == ["xchacha20-poly1305"]
+    del archive["envelope_cipher"]
+    assert retention.main([*args, "xchacha20-poly1305"]) == 2
+    assert (
+        json.loads(capsys.readouterr().out)["copies"][0]["reason"]
+        == "archive_cipher_unverified"
+    )
+    assert retention.main([*args[:-1], "--retiring-key", "active-key"]) == 1
+    assert json.loads(capsys.readouterr().out)["copies"][0]["status"] == "requires_key"
     copy["format"] = "aflite"
     manifest.write_text(json.dumps(dict(version=1, copies=[copy])))
     physical_args = [
@@ -1584,6 +1616,14 @@ def test_mixed_archive_inventory_rejects_invalid_classification(
         retention.inventory(json.dumps(dict(version=1, copies=[copy])))
 
 
+MANAGED_TABLE_CIPHERS = (
+    "file_cipher",
+    "file_envelope_cipher",
+    "file_scope_cipher",
+    "field_envelope_cipher",
+)
+
+
 @pytest.mark.parametrize(
     ("mode", "exit_code", "status"),
     [
@@ -1591,9 +1631,15 @@ def test_mixed_archive_inventory_rejects_invalid_classification(
         ("changed_keyring", 2, "unverified"),
         ("failed_restore", 2, "unverified"),
         ("unexpected_tables", 2, "unverified"),
-        ("retiring_file_cipher", 1, "uses_retiring_archive_cipher"),
         ("other_file_cipher", 0, "verified"),
-        ("missing_file_cipher", 2, "unverified"),
+        *[
+            case
+            for field in ("envelope_cipher", *MANAGED_TABLE_CIPHERS)
+            for case in (
+                (f"retiring_{field}", 1, "uses_retiring_archive_cipher"),
+                (f"missing_{field}", 2, "unverified"),
+            )
+        ],
     ],
 )
 def test_managed_archive_audits_restored_keys_and_cleans_scratch(
@@ -1649,10 +1695,14 @@ def test_managed_archive_audits_restored_keys_and_cleans_scratch(
                     )
                 ]
             )
-            if mode == "retiring_file_cipher":
-                report[0]["file_cipher"] = "xchacha20-poly1305"
-            elif mode == "other_file_cipher":
-                report[0]["file_cipher"] = "aes256-gcm"
+            if cipher_audit:
+                for field in MANAGED_TABLE_CIPHERS:
+                    if mode != f"missing_{field}":
+                        report[0][field] = (
+                            "xchacha20-poly1305"
+                            if mode == f"retiring_{field}"
+                            else "aes256-gcm"
+                        )
         else:
             report = dict(
                 format="afe",
@@ -1661,14 +1711,16 @@ def test_managed_archive_audits_restored_keys_and_cleans_scratch(
                 wrapping_key_id="archive",
                 cipher="aes256-gcm",
             )
+            if mode != "missing_envelope_cipher":
+                report["envelope_cipher"] = (
+                    "xchacha20-poly1305"
+                    if mode == "retiring_envelope_cipher"
+                    else "aes256-gcm"
+                )
         return subprocess.CompletedProcess(command, 0, stdout=json.dumps(report))
 
     monkeypatch.setattr(retention.subprocess, "run", scan)
-    cipher_audit = mode in (
-        "retiring_file_cipher",
-        "other_file_cipher",
-        "missing_file_cipher",
-    )
+    cipher_audit = mode.endswith("_cipher")
     retirement = (
         ["--retiring-archive-cipher", "xchacha20-poly1305"]
         if cipher_audit
@@ -1705,14 +1757,19 @@ def test_managed_archive_audits_restored_keys_and_cleans_scratch(
                 field_wrapping_key_id="retiring",
             )
         ]
-    elif mode == "missing_file_cipher":
+    elif mode.startswith("missing_"):
         assert result["reason"] == "archive_cipher_unverified"
     elif cipher_audit:
-        expected_cipher = "xchacha20-poly1305" if exit_code == 1 else "aes256-gcm"
         assert result["archive_cipher"] == "aes256-gcm"
-        assert result["tables"][0]["file_cipher"] == expected_cipher
+        assert result["envelope_cipher"] == (
+            "xchacha20-poly1305" if mode == "retiring_envelope_cipher" else "aes256-gcm"
+        )
+        for field in MANAGED_TABLE_CIPHERS:
+            assert result["tables"][0][field] == (
+                "xchacha20-poly1305" if mode == f"retiring_{field}" else "aes256-gcm"
+            )
         assert result["matched_archive_ciphers"] == (
-            [expected_cipher] if exit_code == 1 else []
+            ["xchacha20-poly1305"] if exit_code == 1 else []
         )
     else:
         assert "tables" not in result and "wrapping_key_id" not in result
@@ -2719,6 +2776,7 @@ def test_ordinary_raft_retirement_checks_wal_apply_and_snapshots(
         ("digest_mismatch", 2, "unverified", "digest_mismatch"),
         ("incomplete_scan", 2, "unverified", "incomplete_scan"),
         ("cipher_run", 1, "uses_retiring_archive_cipher", None),
+        ("cipher_outer_envelope", 1, "uses_retiring_archive_cipher", None),
         ("cipher_projection", 1, "uses_retiring_archive_cipher", None),
         ("cipher_wal", 1, "uses_retiring_archive_cipher", None),
         ("cipher_zero_extents", 1, "uses_retiring_archive_cipher", None),
@@ -2858,6 +2916,9 @@ def test_native_primary_archive_checks_inner_keys(
                     "stream_id": "22" * 16,
                     "wrapping_key_id": "outer",
                     "cipher": "aes256-gcm",
+                    "envelope_cipher": "xchacha20-poly1305"
+                    if receipt_change == "cipher_outer_envelope"
+                    else "aes256-gcm",
                 },
                 "native_cipher_unclassified_artifacts": (
                     2 if receipt_change in ("cipher_unclassified", "cipher_run") else 0
@@ -2906,6 +2967,7 @@ def test_native_primary_archive_checks_inner_keys(
             if receipt_change
             in (
                 "cipher_wal",
+                "cipher_outer_envelope",
                 "cipher_zero_extents",
                 "cipher_missing_extents",
                 "cipher_invalid_extents",
@@ -2921,7 +2983,13 @@ def test_native_primary_archive_checks_inner_keys(
     if cipher_audit:
         assert copy["cipher_scope_complete"] is (
             receipt_change
-            in ("cipher_complete", "cipher_projection", "cipher_wal", "cipher_control")
+            in (
+                "cipher_complete",
+                "cipher_projection",
+                "cipher_wal",
+                "cipher_control",
+                "cipher_outer_envelope",
+            )
         )
         assert copy["matched_archive_ciphers"] == (
             [target] if status == "uses_retiring_archive_cipher" else []
@@ -3402,25 +3470,29 @@ def test_raft_snapshot_transfer_inventory_requires_complete_scopes():
         retention.inventory(json.dumps({"version": 1, "copies": [copy, link]}))
 
 
-def test_managed_keys_keep_role_and_cipher_across_local_and_s3_reports():
+@pytest.mark.parametrize("changed_cipher", MANAGED_TABLE_CIPHERS)
+def test_managed_keys_keep_role_and_cipher_across_local_and_s3_reports(changed_cipher):
     tables = [
         dict(
             table="invoices",
             file_wrapping_key_id="shared",
             field_wrapping_key_id="shared",
-            file_cipher="xchacha20-poly1305",
+            **dict.fromkeys(MANAGED_TABLE_CIPHERS, "aes256-gcm"),
         )
     ]
+    tables[0][changed_cipher] = "xchacha20-poly1305"
     local = dict(
         format="managed_afe",
         wrapping_key_id="archive-v12",
         archive_cipher="aes256-gcm",
+        envelope_cipher="xchacha20-poly1305",
         tables=tables,
     )
     cloud = dict(
         format="managed_afe",
         wrapping_key_id="archive-v12",
         cipher="aes256-gcm",
+        envelope_cipher="xchacha20-poly1305",
         tables=["invoices"],
         managed_tables=tables,
         kms_key_arn="provider",
@@ -3438,11 +3510,16 @@ def test_managed_keys_keep_role_and_cipher_across_local_and_s3_reports():
         item.recovery_checks == {"restored", "cold_reopen", "data_verified"}
         for item in uploaded.components
     )
-    assert archive.ciphers == {"aes256-gcm"}
+    assert archive.ciphers == {"aes256-gcm", "xchacha20-poly1305"}
     assert file.member == field.member == "invoices"
     assert (file.role, field.role, provider.role) == ("file", "field", "s3_kms")
-    assert file.ciphers == {"xchacha20-poly1305"}
-    assert not field.ciphers and not provider.ciphers
+    if changed_cipher == "field_envelope_cipher":
+        assert file.ciphers == {"aes256-gcm"}
+        assert field.ciphers == {"xchacha20-poly1305"}
+    else:
+        assert file.ciphers == {"aes256-gcm", "xchacha20-poly1305"}
+        assert field.ciphers == {"aes256-gcm"}
+    assert not provider.ciphers
     # The object version and the suffix of the opaque archive ID are
     # independent of the wrapping key version.
     assert archive.key_reference == "archive-v12"
@@ -3487,6 +3564,7 @@ def test_partial_cipher_evidence_stays_with_the_correct_native_primary():
         format="native_primary_afe",
         wrapping_key_id="archive",
         archive_cipher="aes256-gcm",
+        envelope_cipher="aes256-gcm",
         native_unclassified_artifacts=1,
         native_primaries=[
             dict(
@@ -3498,6 +3576,10 @@ def test_partial_cipher_evidence_stays_with_the_correct_native_primary():
         ],
     )
     deps = retention.retained_dependencies(evidence, True)
+    with pytest.raises(ValueError):
+        retention.retained_dependencies(
+            {k: v for k, v in evidence.items() if k != "envelope_cipher"}, True
+        )
     _, first, second = deps.components
     assert first.member == 3 and first.ciphers == {"xchacha20-poly1305"}
     assert second.member == 5 and not second.ciphers

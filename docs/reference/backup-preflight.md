@@ -408,8 +408,8 @@ through direct reads from AFE. Legacy logical shards use an encrypted temporary
 database in the configured `--staging-dir`. A match on either
 layer returns exit 1. An incomplete scan or mismatched digest returns exit 2.
 This entry covers wrapping keys for the archive and native primaries.
-For `--retiring-archive-cipher`, the audit also checks the archive payload,
-primary envelopes, each primary manifest and run, and the classified
+For `--retiring-archive-cipher`, the audit also checks the archive payload
+and key envelope, primary envelopes, each primary manifest and run, and the classified
 projection and vector artifacts, including committed WAL records named
 by authenticated controls. Backup inspection reports the HBC posting
 `AUTHORITY` marker under `projection_ciphers.cipher_free_controls` after
@@ -566,15 +566,20 @@ include any aliases still referenced by older copies.
 
 Use `--retiring-archive-cipher aes256-gcm` or
 `--retiring-archive-cipher xchacha20-poly1305` to check the authenticated
-payload cipher of an AFE object, including the catalog and shards in a
-signed native repository backup. For a physical `aflite` copy the audit
-checks both the page cipher (`archive_cipher` in the retention report)
-and the file-key envelope cipher (`envelope_cipher`). A rewrap can change
-the latter while preserving all page keys. Either match blocks retirement.
-Rescan older physical copies if the inspector omitted either cipher.
-For a `managed_afe` copy,
-the audit checks the outer AFE and the authenticated physical Lite file of
-each recovered managed table. This option can run on its own or with
+payload and key-envelope ciphers of each AFE object, including the catalog
+and shards in a signed native repository backup. For a physical `aflite`
+copy the audit checks the page and key-envelope ciphers. The local
+retention report calls these fields `archive_cipher` and `envelope_cipher`.
+The CLI reports them as `cipher` and `envelope_cipher` in `backup verify`
+and in native inspection's `source.archive_protection`. A rewrap can
+change the envelope while preserving all frames or pages. Either match
+blocks retirement. Rescan older copies if the verifier omitted either suite.
+For a `managed_afe` copy, the audit also checks each recovered table's
+pages (`file_cipher`), Lite envelope (`file_envelope_cipher`), nested
+table binding (`file_scope_cipher`) and field key record
+(`field_envelope_cipher`). These checks cover storage and key envelopes.
+They do not inventory individual encrypted field values. A missing suite
+leaves a cipher audit unverified. This option can run on its own or with
 `--retiring-key`. When selected, exit 1 also covers a verified copy that
 uses a listed cipher. The report includes the matching ciphers even when
 a wrapping key also matches. Older Lite inspectors and managed SDKs that
@@ -1040,8 +1045,8 @@ To check archive ciphers in the same plan, set the GCS scope's
 `retiring_archive_ciphers` to the suites being retired, choosing from
 `aes256-gcm` and `xchacha20-poly1305`. Each generation needs a pinned
 restore report because the provider listing cannot establish the AFE
-cipher. Inspect `archive_cipher_dependencies` on that scope for matching
-generations. A match blocks retirement even when all selected keys are
+payload and envelope ciphers. Inspect `archive_cipher_dependencies` on
+that scope for one entry per distinct matching suite per generation. A match blocks retirement even when all selected keys are
 clear. An incomplete recovery leaves the scope unverified and preserves
 known cipher dependencies.
 

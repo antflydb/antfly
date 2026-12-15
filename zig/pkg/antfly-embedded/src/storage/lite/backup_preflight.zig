@@ -114,6 +114,7 @@ pub const NativePrimaryProtection = struct {
 };
 
 pub const ArchiveProtection = struct {
+    envelope_cipher: []const u8,
     ciphertext_sha256: Digest,
     ciphertext_size_bytes: u64,
     stream_id: [32]u8,
