@@ -1632,7 +1632,7 @@ test "QuePaxa routed rows survive a linked owner restart" {
                 // Use the old advertised decoder to prove that admission is
                 // closed until this membership can activate cancellation.
                 initial_split_replica.peer.config.decoder_version = protocol.batch_document_retirement_protocol_version;
-                try std.testing.expectError(error.ApplicationDecoderUnavailable, Split.submit(&table_host, a, route, cancel, owner));
+                try std.testing.expectError(error.StorageReadTemporarilyUnavailable, Split.submit(&table_host, a, route, cancel, owner));
                 try std.testing.expectEqual(prior_index, try initial_split_replica.appliedIndex());
                 try std.testing.expectEqual(mounted.row_protocol, try projection.raftBatchProtocolVersionForRequest(split_group));
                 initial_split_replica.peer.config.decoder_version = mounted.decoder_version;
