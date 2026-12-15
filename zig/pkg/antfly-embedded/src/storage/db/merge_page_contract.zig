@@ -138,7 +138,7 @@ pub const Source = struct {
         const namespaces = @import("online_source_contract.zig");
         const target = namespaces.namespaceBytes(receiver);
         if (transition_id == 0 or self.namespace.eql(receiver) or !std.mem.eql(u8, &target, &expected.authority_namespace))
-            return error.MergeCopyFenced;
+            return error.OnlineSourceScopeChanged;
         const observed = inventory.dagMergeEnrollmentForTransition(alloc, txn, target, transition_id, namespaces.namespaceBytes(self.namespace), target) catch |err| switch (err) {
             error.GraphConstraintBusy,
             error.GraphConstraintNotReady,
@@ -146,10 +146,10 @@ pub const Source = struct {
             error.GraphConstraintRevisionChanged,
             error.InvalidArtifactCatalogCommand,
             error.ArtifactCatalogDrift,
-            => return error.MergeCopyFenced,
+            => return error.OnlineSourceScopeChanged,
             else => return err,
         };
-        if (!std.meta.eql(observed, self.dag_enrollment)) return error.MergeCopyFenced;
+        if (!std.meta.eql(observed, self.dag_enrollment)) return error.OnlineSourceScopeChanged;
     }
 };
 

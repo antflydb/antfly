@@ -1161,7 +1161,7 @@ test "relational index system online merge verifies a DAG enrollment on both roo
         try pages.requireDagCheckpoint(a, &txn, finalize, decoded.value, receiver_ns);
         var forged_source = page_source;
         forged_source.dag_enrollment.?.digest[0] ^= 1;
-        try std.testing.expectError(error.MergeCopyFenced, forged_source.requireDagReceiver(a, &txn, receiving.transition_id, receiver_ns));
+        try std.testing.expectError(error.OnlineSourceScopeChanged, forged_source.requireDagReceiver(a, &txn, receiving.transition_id, receiver_ns));
     }
 
     const held: authority.SourceFence = .{ .activation = @splat(12), .snapshot = @splat(13) };
@@ -1174,7 +1174,7 @@ test "relational index system online merge verifies a DAG enrollment on both roo
     try std.testing.expectError(error.GraphConstraintBusy, Enroll.evidence(&survivor, receiver_ns, scope));
     var txn = try survivor.core.store.beginReadTxn();
     defer txn.abort();
-    try std.testing.expectError(error.MergeCopyFenced, pages.requireDagCheckpoint(a, &txn, finalize, decoded.value, receiver_ns));
+    try std.testing.expectError(error.OnlineSourceScopeChanged, pages.requireDagCheckpoint(a, &txn, finalize, decoded.value, receiver_ns));
     finalize.copy_attempt.sequence -= 1;
     try pages.requireDagCheckpoint(a, &txn, finalize, decoded.value, receiver_ns);
 }

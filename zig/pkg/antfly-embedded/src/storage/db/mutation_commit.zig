@@ -3635,7 +3635,15 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 var page_progress = if (page_raw) |value| try pages.decode(S.ownerField(self, "alloc").*, value) else null;
                 defer if (page_progress) |*value| value.deinit();
                 const page_plan = try pages.checkpointPlan(merge_existing_state, plan.state, checkpoint, if (page_progress) |value| value.value else null);
-                try pages.requireDagCheckpoint(S.ownerField(self, "alloc").*, try batchProbe(&batch_probe, self), checkpoint, if (page_progress) |value| value.value else null, S.ownerField(self, "core").*.identity_namespace);
+                const has_dag_source = if (checkpoint.page_source) |source| source.dag_enrollment != null else false;
+                const has_dag_progress = if (page_progress) |value| value.value.source.dag_enrollment != null else false;
+                if (has_dag_source or has_dag_progress) {
+                    // Checking for pending DAG activation needs a cursor.
+                    // The apply lock keeps this read at the checkpoint cut.
+                    var dag_read = try S.ownerField(self, "core").*.store.beginReadTxn();
+                    defer dag_read.abort();
+                    try pages.requireDagCheckpoint(S.ownerField(self, "alloc").*, &dag_read, checkpoint, if (page_progress) |value| value.value else null, S.ownerField(self, "core").*.identity_namespace);
+                }
                 switch (page_plan) {
                     .unchanged => {},
                     .clear => {
