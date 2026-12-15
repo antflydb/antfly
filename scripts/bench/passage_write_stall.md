@@ -7072,3 +7072,51 @@ ordered HBC hits against its own pre-close result. These runs did
 not record cross-arm ranking digests. Cold DB open and public
 document readiness are separate measurements. This bounded trial
 does not qualify full-corpus serving latency.
+
+### Comparing ranked results during split payload reuse
+
+The earlier receipts preserve order across each restart. To compare
+across runs, use the same populated four-bit fixture and set
+`ANTFLY_BENCH_SPLIT_RECALL=32`. Enable
+`ANTFLY_BENCH_DISABLE_SPLIT_PROOF=1` only in the control. Keep the
+receipts on the private host and run the following for each pair.
+
+```sh
+python3 passage_replacement_audit.py --compare-proof control.log enabled.log
+```
+
+The check requires the same automatically chosen route, the same ordered
+IDs and projected pages for both the first successful broad probe and
+a forced HBC probe, and the same ordered IDs on 32 additional scoped
+queries. Each additional query checks page, tenant and uniqueness and
+measures recall against exhaustive cosine over the eligible new rows.
+Those queries exercise the 16,384 synthetic writes within a populated
+shard. They do not measure OfficeQA retrieval accuracy. The control may
+miss the observation deadline only if it subsequently passes the
+same-process convergence, rank, scope and restart checks.
+
+In 12 local four-query smoke runs across both branches, the adaptive
+planner sometimes chose exact scoring and sometimes HBC. Within each
+route the broad result order was stable. The two routes produced
+different orders. The auditor rejects a change of route.
+
+On Wolfspider the v0.3.x ReleaseFast binary at `72c5c1a9ef` had SHA-256
+`00b74d21f8f23a0b667c14350743c2298fe083b492dbb363f454790e20135acc`.
+The 4-vCPU, 8 GiB VM used the same 300-read-IOPS cap. Times are seconds
+from final acknowledgement. Rows follow execution order.
+
+| Arm | Deferred reservations | Reads | Applied s | Rank one s | Write p95 ms | Active reads |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Control A | 1 | 27,876 | 95.79 | 97.84 | 266.0 | 8,868 |
+| Enabled A | 0 | 22,173 | 78.20 | 78.47 | 243.9 | 7,117 |
+| Enabled B | 1 | 23,403 | 80.25 | 81.93 | 206.9 | 7,642 |
+| Control B | 2 | 28,552 | 99.19 | 100.48 | 264.4 | 9,332 |
+
+All four runs selected HBC. Each enabled run verified 7,862 payloads.
+All four pairings matched on ordered results and recall counts
+(123/320 at ten and 1,153/3,200 at 100). There were zero errors in
+32,959 active-reader checks. Each restarted process reproduced its
+100 ordered HBC hits. Both controls missed the 90-second deadline.
+No pair had identical commit and source-deferral positions, including
+the two runs with one deferral. Treat these as observed ranges.
+The strict timing comparison remains unqualified.
