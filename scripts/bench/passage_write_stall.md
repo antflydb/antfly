@@ -7120,3 +7120,35 @@ All four pairings matched on ordered results and recall counts
 No pair had identical commit and source-deferral positions, including
 the two runs with one deferral. Treat these as observed ranges.
 The strict timing comparison remains unqualified.
+
+### Reproducing a successful point read followed by four HTTP 503s
+
+Run the linked HTTP handler tests from `zig/`. The narrow filter runs
+the positive and negative cases against the same two-tenant fixture.
+
+```sh
+ANTFLY_BENCH_WRITE_STALL_TRACE=1 zig build antfly-storage-owner-source-test \
+  '-Dstorage-owner-source-test-filter=query joins cold owner recovery during the first successful transient inspection'
+zig build antfly-storage-owner-source-test \
+  '-Dstorage-owner-source-test-filter=restored primary fences old tenant'
+```
+
+Both cases pause the first transient inspection after its primary opens.
+The handler verifies both tenants' acknowledged documents, foreign-key
+denial and missing-key 404s through default and stale reads. The control
+then clears only the recorded foreground demand under the registry lock.
+The real idle inspection releases the last lease and enters physical
+close. Hold it there. Each present and absent request in both modes must
+wait at least five seconds and return the temporary storage error with
+HTTP 503 and Retry-After 1. Default requests acquired a consistency proof
+before the storage wait. Stale requests made no barrier calls. All four
+wait records had positive closing counts, zero saturated attempts and zero
+transient reads on both branches. Both modes worked again after close.
+
+The unmodified handoff kept the owner resident. Both tenants continued
+reading through the next six seconds with no additional owner open.
+The separate borrower saturation control had positive saturated attempts
+and zero closing observations. These are distinct reproducible paths to
+the same response. The historical logs lack the counters needed to
+identify a particular failed request. This test excludes network startup,
+and the separate numeric filter contention test exercises dense queries.

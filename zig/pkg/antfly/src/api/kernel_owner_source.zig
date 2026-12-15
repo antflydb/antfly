@@ -450,18 +450,26 @@ fn expectDenseCatchUp(owner: *ProvisionedKernelOwnerSource) !void {
 }
 
 test "query joins cold owner recovery and reads its acknowledged document before dense open returns" {
-    try exerciseRecoveringPointReader(false, false);
+    try exerciseRecoveringPointReader(false, .ordinary);
 }
 
 test "restored primary fences old tenant point reads while dense recovery remains paused" {
-    try exerciseRecoveringPointReader(true, false);
+    try exerciseRecoveringPointReader(true, .ordinary);
 }
 
 test "query joins cold owner recovery during the first successful transient inspection" {
-    try exerciseRecoveringPointReader(false, true);
+    try exerciseRecoveringPointReader(false, .retain);
 }
 
-fn exerciseRecoveringPointReader(comptime publish_restore: bool, comptime startup: bool) !void {
+test "query joins cold owner recovery during the first successful transient inspection without demand handoff" {
+    try exerciseRecoveringPointReader(false, .discard);
+}
+
+fn exerciseRecoveringPointReader(comptime publish_restore: bool, comptime handoff: enum { ordinary, retain, discard }) !void {
+    const previous_log_level = std.testing.log_level;
+    if (db_types.write_stall_trace.enabled()) std.testing.log_level = .info;
+    defer std.testing.log_level = previous_log_level;
+    const startup = handoff != .ordinary;
     const Source = ProvisionedKernelOwnerSource;
     const a = std.testing.allocator;
     const io = std.testing.io;
@@ -476,11 +484,19 @@ fn exerciseRecoveringPointReader(comptime publish_restore: bool, comptime startu
         expired: std.atomic.Value(bool) = .init(false),
         published: std.atomic.Value(bool) = .init(false),
         paused_once: std.atomic.Value(bool) = .init(false),
+        closing: std.Io.Event = .unset,
+        resume_close: std.Io.Event = .unset,
         proof_calls: usize = 0,
         proof_available: bool = true,
         release_borrowers: std.Io.Event = .unset,
         saturated: std.atomic.Value(usize) = .init(0),
         release_on_retry: std.atomic.Value(bool) = .init(false),
+
+        fn pauseClose(ptr: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.closing.set(std.testing.io);
+            self.resume_close.waitTimeout(std.testing.io, .{ .duration = .{ .raw = .fromSeconds(45), .clock = .awake } }) catch self.expired.store(true, .release);
+        }
 
         fn onSaturation(ptr: *anyopaque) void {
             const self: *@This() = @ptrCast(@alignCast(ptr));
@@ -588,7 +604,7 @@ fn exerciseRecoveringPointReader(comptime publish_restore: bool, comptime startu
     defer a.destroy(probe);
     try probe.init(routed.source());
     defer probe.deinit();
-    reader.test_apply_control_hooks = .{ .ptr = &f, .primary_available = Fixture.pause, .primary_saturated = Fixture.onSaturation };
+    reader.test_apply_control_hooks = .{ .ptr = &f, .primary_available = Fixture.pause, .primary_saturated = Fixture.onSaturation, .before_close = if (handoff == .discard) Fixture.pauseClose else null };
     defer f.done.set(io);
     if (startup) {
         const Inspection = struct {
@@ -606,17 +622,54 @@ fn exerciseRecoveringPointReader(comptime publish_restore: bool, comptime startu
         var inspection = try io.concurrent(Inspection.run, .{&reader});
         defer {
             f.done.set(io);
+            f.resume_close.set(io);
             _ = inspection.await(io) catch {};
         }
         try f.entered.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(2), .clock = .awake } });
         try probe.check("", false);
         try probe.check("?consistency=stale", false);
+        {
+            // Restore the former disposition in the negative control. Only
+            // forget demand after both read modes have served the real primary.
+            Source.lock(&reader.mutex.state);
+            defer reader.mutex.unlock();
+            const opening = reader.mutex.reservations.forGroup(2).?.lookup.?;
+            try std.testing.expect(opening.resident_requested);
+            if (handoff == .discard) opening.resident_requested = false;
+        }
         f.done.set(io);
+        if (handoff == .discard) {
+            try f.closing.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } });
+            // The handler has a valid route and can complete a consistency
+            // barrier, but the closing root cannot admit another point read.
+            for ([_][]const u8{ "", "?consistency=stale" }) |mode| {
+                for ([_][]const u8{ "last", "absent" }) |key| {
+                    const calls = f.proof_calls;
+                    const started = platform_time.monotonicNs();
+                    try probe.checkStorageBusy(key, mode);
+                    try std.testing.expect(platform_time.monotonicNs() -| started >= 5 * std.time.ns_per_s);
+                    if (mode.len == 0) try std.testing.expect(f.proof_calls > calls) else try std.testing.expectEqual(calls, f.proof_calls);
+                }
+            }
+            try std.testing.expect(!f.expired.load(.acquire));
+            f.resume_close.set(io);
+            try inspection.await(io);
+            try probe.check("", false);
+            try probe.check("?consistency=stale", false);
+            return;
+        }
         try inspection.await(io);
         // A reopen can mask the outage when close is fast on the tiny fixture.
         try std.testing.expectEqual(@as(usize, 1), reader.ownerCountForTest());
-        try probe.check("", false);
-        try probe.check("?consistency=stale", false);
+        const opens = reader.owner_cache_misses.load(.monotonic);
+        const until = platform_time.monotonicNs() + 6 * std.time.ns_per_s;
+        while (true) {
+            try probe.check("", false);
+            try probe.check("?consistency=stale", false);
+            try std.testing.expectEqual(opens, reader.owner_cache_misses.load(.monotonic));
+            if (platform_time.monotonicNs() >= until) break;
+            try std.Io.sleep(io, .fromMilliseconds(500), .awake);
+        }
         return;
     }
     var doc = (try Source.lookupGroupLocal(&reader, a, 2, "docs", "last", .{ .include_all_fields = true }, .stale)) orelse return error.MissingAcknowledgedDocument;
@@ -689,9 +742,6 @@ fn exerciseRecoveringPointReader(comptime publish_restore: bool, comptime startu
         defer unexpected.deinit(a);
         return error.UnexpectedDocument;
     }
-    const previous_log_level = std.testing.log_level;
-    if (db_types.write_stall_trace.enabled()) std.testing.log_level = .info;
-    defer std.testing.log_level = previous_log_level;
     // Exercise the status cache miss while recovery still owns the slot.
     // The observer must yield to the opening-group report before the watchdog.
     {
@@ -755,7 +805,7 @@ fn exerciseRecoveringPointReader(comptime publish_restore: bool, comptime startu
         }
         try pool.full.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(2), .clock = .awake } });
         const before = platform_time.monotonicNs();
-        try probe.checkStorageBusy();
+        try probe.checkStorageBusy("last", "");
         try std.testing.expect(platform_time.monotonicNs() -| before >= 5 * std.time.ns_per_s);
         const observed = f.saturated.load(.acquire);
         try std.testing.expect(observed > 1);
