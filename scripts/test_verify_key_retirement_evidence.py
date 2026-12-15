@@ -2339,6 +2339,9 @@ def test_same_lite_file_requires_one_key_and_identity(inventories, tmp_path, fie
 @pytest.mark.parametrize(
     "fmt,change",
     [
+        ("raft_cohort_snapshot", "descriptor"),
+        ("raft_rotation_capture", "descriptor"),
+        ("raft_cohort_selection", "descriptor"),
         ("raft_cohort_snapshot", "role"),
         ("raft_cohort_snapshot", "cipher"),
         ("raft_cohort_snapshot", "stream_envelope"),
@@ -2484,6 +2487,36 @@ def test_raft_mirrors_bind_the_same_wrappers(inventories, tmp_path, fmt, change)
         item["descriptor"]["snapshots"].reverse()
     pin()
     assert evidence.reconcile(write(), lambda: now)["status"] == evidence.CLEAR
+    if change == "descriptor":
+        from recovery.key_dependency import cohort_identity
+
+        mirror["key_dependency_version"] = 1
+        assert evidence.reconcile(write(), lambda: now)["status"] == evidence.UNVERIFIED
+        for wrapper in row["wrappers"]:
+            role = wrapper["role"]
+            if role in ("projection", "primary", "snapshot"):
+                wrapper["envelope_cipher"] = "aes256-gcm"
+                next(
+                    w
+                    for w in reports["local"]["copies"][-1]["wrappers"]
+                    if w["role"] == role
+                )["envelope_cipher"] = "aes256-gcm"
+            native_scope, member = cohort_identity(item, role)
+            wrapper["key_dependency"] = dict(
+                version=1,
+                scope=native_scope,
+                member=member,
+                revision=1,
+                role="raft_" + role,
+                key_reference=wrapper["wrapping_key_id"],
+                key_version=None,
+                cipher="aes256-gcm",
+                recovery="cold_reopen_and_read",
+            )
+        assert evidence.reconcile(write(), lambda: now)["status"] == evidence.CLEAR
+        row["wrappers"][0]["key_dependency"]["member"] = "wrong"
+        assert evidence.reconcile(write(), lambda: now)["status"] == evidence.UNVERIFIED
+        return
     if change == "stream_envelope":
         wrapper = next(w for w in row["wrappers"] if w["role"] == "projection")
         wrapper["envelope_cipher"] = "xchacha20-poly1305"

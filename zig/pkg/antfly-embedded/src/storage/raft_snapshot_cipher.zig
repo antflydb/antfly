@@ -64,8 +64,12 @@ fn binding(config: Config, index: u64, term: u64) ![64]u8 {
 
 const Envelope = record.KeyEnvelope(48, error.InvalidSnapshotPayloadHeader);
 
+pub fn fileIdentity(id: *const [64]u8) record.Identity {
+    return .{ .scope = "antfly/raft/snapshot/file-key/v1", .key = id, .revision = 1 };
+}
+
 fn keyEnvelope(provider: record.KeyProvider, id: *const [64]u8) Envelope {
-    return .{ .provider = provider, .identity = .{ .scope = "antfly/raft/snapshot/file-key/v1", .key = id, .revision = 1 } };
+    return .{ .provider = provider, .identity = fileIdentity(id) };
 }
 
 pub fn wrap(a: std.mem.Allocator, io: std.Io, config: Config, index: u64, term: u64, cipher: *const Cipher) ![]u8 {

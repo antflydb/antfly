@@ -15,6 +15,7 @@
 
 """Shared key inventory model and the Zig KeyDependency.Descriptor v1 contract."""
 
+import hashlib
 import re
 from dataclasses import dataclass, fields
 
@@ -42,6 +43,69 @@ ROOT_MEMBERS = {
     "artifact_root": "antfly/filesystem-objects/root/v1",
     "pgwire_spool": "antfly/pgwire/replication-spool/v1",
 }
+
+
+RAFT_COHORT_COMPONENTS = {
+    "raft_cohort_snapshot": ("snapshot", "manifest", "projection", "primary"),
+    "raft_cohort_selection": ("selection",),
+    "raft_rotation_capture": ("manifest", "projection", "primary"),
+}
+
+
+def cut_number(copy, name):
+    value = copy[name]
+    if type(value) is not int or not 0 < value < 2**64:
+        raise ValueError("invalid Raft cut")
+    return value
+
+
+def snapshot_identity(copy):
+    if not valid_name(copy["owner"]):
+        raise ValueError("invalid snapshot owner")
+    digest = hashlib.sha256(
+        b"antfly/raft/snapshot/replica-cut/v1\x00"
+        + cut_number(copy, "index").to_bytes(8, "little")
+        + cut_number(copy, "term").to_bytes(8, "little")
+        + copy["owner"].encode()
+    )
+    return "antfly/raft/snapshot/file-key/v1", digest.hexdigest()
+
+
+def cohort_identity(copy, role):
+    """Reconstruct the AFSE member from the independently pinned Raft cut."""
+    if role not in RAFT_COHORT_COMPONENTS[copy["format"]]:
+        raise ValueError("unexpected cohort role")
+
+    def hexadecimal(name, size):
+        value = copy[name]
+        if (
+            not isinstance(value, str)
+            or len(value) != size * 2
+            or not re.fullmatch("[0-9a-f]+", value)
+            or not int(value, 16)
+        ):
+            raise ValueError("invalid cohort binding")
+        return value
+
+    group = cut_number(copy, "group")
+    cohort = hexadecimal("cohort", 32)
+    if role == "selection":
+        return (
+            "antfly/managed-cohort/local-selection/v1",
+            f"group-{group}/{hexadecimal('enrollment', 32)}/{cohort}/{hexadecimal('file_id', 16)}",
+        )
+    index, donor = cut_number(copy, "index"), cut_number(copy, "donor")
+    term = cut_number(copy, "term")
+    scope = hexadecimal("scope", 16)
+    if role == "snapshot":
+        return snapshot_identity(copy)
+    member = f"{scope}/group-{group}/index-{index}"
+    if role == "projection":
+        return "antfly/data-raft/apply-snapshot/v1", member
+    member += f"/term-{term}/donor-{donor}"
+    if role == "manifest":
+        return "antfly/data-raft/cohort-checkpoint/v1", member
+    return "antfly/data-raft/cohort-primary/v1", f"{member}/{cohort}"
 
 
 def descriptor_fields(row):
@@ -73,7 +137,7 @@ class EnvelopeDependency:
     recovery: str
 
     @classmethod
-    def read(cls, row, fmt, *, owner=None, required=False):
+    def read(cls, row, fmt, *, owner=None, required=False, cohort=None):
         if "key_dependency" not in row:
             if required:
                 raise ValueError("missing required native key dependency")
@@ -84,6 +148,11 @@ class EnvelopeDependency:
         }:
             raise ValueError("invalid native key dependency fields")
         value = cls(**raw)
+        cipher_field = "envelope_cipher"
+        if cohort is not None and row["role"] in ("manifest", "selection"):
+            cipher_field = "cipher"
+            if "envelope_cipher" in row:
+                raise ValueError("ambiguous single-record cipher")
         # AFSE v1 and v2 store opaque provider IDs. An object revision cannot
         # establish a separate key version, even for a numeric identifier.
         if (
@@ -96,11 +165,17 @@ class EnvelopeDependency:
             or not valid_name(value.member)
             or value.key_reference != row["wrapping_key_id"]
             or value.cipher not in ARCHIVE_CIPHERS
-            or value.cipher != row["envelope_cipher"]
+            or value.cipher != row.get(cipher_field)
         ):
             raise ValueError("inconsistent native key dependency")
         recovery = "cold_reopen_and_read"
-        if fmt in DIRECTORY_REPORTS:
+        if cohort is not None:
+            scope, member = cohort_identity(cohort, row["role"])
+            role = "raft_" + row["role"]
+        elif fmt == "raft_snapshot":
+            scope, member = snapshot_identity(row)
+            role = "raft_snapshot"
+        elif fmt in DIRECTORY_REPORTS:
             scope, role = "antfly/directory-primary-key/v1", "directory"
             # The owner comes from the separate inventory at collection
             # and again at v3+ fleet reconciliation.
@@ -165,15 +240,37 @@ class KeyDependency:
         return BACKUP_RECOVERY_CHECKS if self.scope in BACKUP_FORMATS else frozenset()
 
 
+def cohort_descriptors(copy, *, required=False):
+    """Legacy reports may omit the entire set. Never accept a partial set."""
+    roles = RAFT_COHORT_COMPONENTS[copy["format"]]
+    rows = copy["wrappers"]
+    if (
+        not isinstance(rows, list)
+        or len(rows) != len(roles)
+        or any(not isinstance(row, dict) for row in rows)
+        or {row["role"] for row in rows} != set(roles)
+    ):
+        raise ValueError("incomplete cohort dependencies")
+    required = required or any("key_dependency" in row for row in rows)
+    return {
+        row["role"]: EnvelopeDependency.read(
+            row, copy["format"], required=required, cohort=copy
+        )
+        for row in rows
+    }
+
+
 def require_descriptors(copy):
-    """Require v1 on precisely the paths with a single verified AFSE envelope."""
+    """Require v1 on each supported authenticated envelope."""
     fmt = copy.get("format", "afe")
-    if fmt == "native_repository":
+    if fmt in RAFT_COHORT_COMPONENTS:
+        cohort_descriptors(copy, required=True)
+    elif fmt == "native_repository":
         for row in copy["wrappers"]:
             EnvelopeDependency.read(row, "afe", required=True)
     elif (
         fmt in DIRECTORY_REPORTS
         or fmt in ROOT_MEMBERS
-        or fmt in ("afe", "managed_afe", "lake_cache_key")
+        or fmt in ("afe", "managed_afe", "lake_cache_key", "raft_snapshot")
     ):
         EnvelopeDependency.read(copy, fmt, required=True)

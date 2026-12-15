@@ -10234,13 +10234,31 @@ for projects that store replicas or retained disks. Pin the independent
 resource inventory and the full list of snapshot regions. Report recovery
 of the snapshots separately from their key dependencies.
 
-For single-envelope inventories, use the version 1 `key_dependency`
+For supported envelopes, use the version 1 `key_dependency`
 [descriptor](pkg/antfly-embedded/src/common/secret_record.zig). It records
 the role, scope, member, revision, key reference, provider version when
 known, wrapping cipher and recovery requirement. A null provider version
 means that the authenticated key ID is opaque. The artifact revision does
 not identify a provider key version. Retain the separate payload cipher
 because a rewrap preserves the payload.
+
+Ordinary Raft snapshot verification and rewrap expose the outer
+snapshot descriptor. Keep the transfer key evidence and payload cipher
+checks separate. An outer descriptor alone cannot establish full
+transfer coverage.
+
+Raft cohort snapshots expose separate descriptors for the outer snapshot,
+manifest, projection and primary. Rotation captures contain the latter
+three. Selection records carry one selection descriptor. The retained
+key verifier checks every role against its own authenticated member.
+The outer member commits to owner, index and term. The projection uses
+scope, group and index. The manifest adds term and donor, and the primary
+also includes the cohort digest. Selection binds the group, enrollment,
+cohort and file ID. Use `--require-key-descriptors` and the fleet
+`key_dependency_version` pin after updating readers. Legacy reports
+without descriptors require an unpinned policy. A partially described
+cohort always fails. Whole physical generation and ordinary-state reports
+still use their existing path inventories.
 
 For rolling rotation, include `voter_recovery.rolling` in the
 [fleet plan](../docs/reference/s3-storage.md) starting at version 4.

@@ -457,14 +457,19 @@ other copies before retiring a key.
 
 ### Reconciling retirement evidence across storage scopes
 
-For upgraded single-envelope readers, pass `--require-key-descriptors`
+For upgraded readers, pass `--require-key-descriptors`
 to `scripts/verify_retained_backup_keys.py`. Pin `"key_dependency_version": 1`
 on each applicable local, S3 or GCS archive scope in a version 3 or later
 plan. The pin makes a missing descriptor fail reconciliation. The verifier
 also checks any descriptor present without a pin. It compares the wrapping
 key and cipher against the flat report, verifies the role and scope, and
 checks the member against the independently expected directory owner
-or archive stream ID. Keep the payload cipher checks independent.
+or archive stream ID. Ordinary Raft snapshot descriptors cover the
+outer envelope. For retained Raft cohort snapshots, rotation
+captures and selections, the verifier checks every wrapper against its
+role and the corresponding member derived from the pinned artifact
+identity. A partial set of descriptors fails even without a version pin.
+Keep the payload cipher checks independent.
 
 The descriptor covers the authenticated envelope. A provider key version
 can remain unknown for opaque IDs, and protected tables can have additional

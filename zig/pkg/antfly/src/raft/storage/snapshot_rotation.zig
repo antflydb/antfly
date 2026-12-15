@@ -58,18 +58,16 @@ fn openSource(dir: Dir, io: std.Io, name: []const u8, limit: u64, original: *Fil
 }
 
 fn encode(a: A, input: Input, result: *const encrypted.Verification, size: u64, keys: ?apply_snapshot.TransferKeys) ![]u8 {
-    return std.json.Stringify.valueAlloc(a, .{
+    const fields = .{
         .format = "raft_snapshot",
         .owner = input.owner,
         .index = result.receipt.identity.index,
         .term = result.receipt.identity.term,
         .size_bytes = size,
-        .wrapping_key_id = result.keyId(),
         .sha256 = std.fmt.bytesToHex(result.sha256, .lower),
         .digest = std.fmt.bytesToHex(result.receipt.digest, .lower),
         .ciphertext_digest = std.fmt.bytesToHex(result.ciphertext_digest, .lower),
         .cipher = result.cipher,
-        .envelope_cipher = result.envelope_cipher,
         .changed = result.changed,
         .transfer_scope = if (input.transfer) |transfer| std.fmt.bytesToHex(transfer.scope, .lower) else null,
         .transfer_ciphers = if (keys) |ids| ids.ciphers else null,
@@ -77,7 +75,10 @@ fn encode(a: A, input: Input, result: *const encrypted.Verification, size: u64, 
         .witness_key_id = if (keys) |ids| ids.witness_key_id else null,
         .primary_key_id = if (keys) |ids| ids.primary_key_id else null,
         .frozen_key_id = if (keys) |ids| ids.frozen_key_id else null,
-    }, .{ .emit_null_optional_fields = keys != null });
+    };
+    const dep = result.dependency();
+    if (keys != null) return dep.reportJson(a, .raft_snapshot, fields, .{});
+    return dep.reportJson(a, .raft_snapshot, fields, .{ .emit_null_optional_fields = false });
 }
 
 fn groupFromOwner(owner: []const u8) !u64 {

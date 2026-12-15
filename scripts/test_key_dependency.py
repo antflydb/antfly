@@ -268,3 +268,120 @@ def test_packaged_archive_descriptor_or_legacy_projection(tmp_path):
         print("packaged archive verified with native descriptor v1")
     else:
         print("packaged archive verified with legacy flat fields")
+
+
+def cohort_snapshot():
+    # Match the Zig retained cohort fixture, independently of the verifier.
+    group = 12345
+    base = "07" * 16 + "/group-12345/index-27"
+    cut = base + "/term-8/donor-7"
+    snapshot_member = hashlib.sha256(
+        b"antfly/raft/snapshot/replica-cut/v1\0"
+        + bytes.fromhex("1b000000000000000800000000000000")
+        + b"local-consensus-wal"
+    ).hexdigest()
+    wrappers = []
+    for role, scope, member in [
+        ("snapshot", "raft/snapshot/file-key", snapshot_member),
+        ("manifest", "data-raft/cohort-checkpoint", cut),
+        ("projection", "data-raft/apply-snapshot", base),
+        ("primary", "data-raft/cohort-primary", cut + "/" + "09" * 32),
+    ]:
+        key = role + "-key"
+        row = dict(role=role, wrapping_key_id=key, cipher="aes256-gcm")
+        if role != "manifest":
+            row["envelope_cipher"] = "xchacha20-poly1305"
+        row["key_dependency"] = envelope(
+            role="raft_" + role,
+            scope="antfly/" + scope + "/v1",
+            member=member,
+            key_reference=key,
+            cipher=row.get("envelope_cipher", row["cipher"]),
+            recovery="cold_reopen_and_read",
+        )
+        wrappers.append(row)
+    return dict(
+        format="raft_cohort_snapshot",
+        owner="local-consensus-wal",
+        group=group,
+        index=27,
+        term=8,
+        donor=7,
+        cohort="09" * 32,
+        scope="07" * 16,
+        wrappers=wrappers,
+    )
+
+
+@pytest.mark.parametrize(
+    "field,replacement",
+    [
+        ("owner", "other"),
+        ("index", 28),
+        ("term", 9),
+        ("donor", 8),
+        ("cohort", "0a" * 32),
+        ("group", 12346),
+        ("scope", "08" * 16),
+    ],
+)
+def test_cohort_members_bound_to_pinned_snapshot(field, replacement):
+    row = cohort_snapshot()
+    require_descriptors(row)
+    keys = local.retained_dependencies(row, True)
+    assert all(component.envelope is not None for component in keys.components)
+    assert keys.ciphers == {"aes256-gcm", "xchacha20-poly1305"}
+    row[field] = replacement
+    with pytest.raises(ValueError):
+        local.retained_dependencies(row, False)
+
+
+@pytest.mark.parametrize(
+    "field,replacement",
+    [
+        ("role", "raft_manifest"),
+        ("member", "other"),
+        ("key_reference", "new"),
+        ("scope", "antfly/raft/snapshot/file-key/v1"),
+        ("cipher", "aes256-gcm"),
+        ("recovery", "disposable"),
+    ],
+)
+def test_nested_descriptor_rejects_inconsistent_projection(field, replacement):
+    row = cohort_snapshot()
+    row["wrappers"][2]["key_dependency"][field] = replacement
+    with pytest.raises(ValueError):
+        local.retained_dependencies(row, False)
+
+
+@pytest.mark.parametrize(
+    "field,wrong",
+    [
+        ("term", 9),
+        ("index", 28),
+        ("owner", "another"),
+        ("wrapping_key_id", "other"),
+        ("envelope_cipher", "aes256-gcm"),
+    ],
+)
+def test_ordinary_raft_snapshot_pins_outer_envelope_but_needs_transfer_audit(
+    field, wrong
+):
+    cohort = cohort_snapshot()
+    row = dict(
+        cohort["wrappers"][0],
+        format="raft_snapshot",
+        owner=cohort["owner"],
+        term=cohort["term"],
+        index=cohort["index"],
+    )
+    del row["role"]
+    require_descriptors(row)
+    observed = local.retained_dependencies(row, True)
+    assert observed.cipher_scope_complete is False
+    assert observed.components[0].envelope.role == "raft_snapshot"
+    with pytest.raises(ValueError):
+        local.retained_dependencies({**row, field: wrong}, False)
+    del row["key_dependency"]
+    with pytest.raises(ValueError):
+        require_descriptors(row)

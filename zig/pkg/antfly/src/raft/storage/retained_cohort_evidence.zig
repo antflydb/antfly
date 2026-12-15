@@ -28,6 +28,15 @@ const record = local.common_secret_record;
 const Sha256 = std.crypto.hash.sha2.Sha256;
 const A = std.mem.Allocator;
 
+fn single(role: record.KeyDependency.Role, view: record.View) struct { wrapping_key_id: []const u8, cipher: []const u8, key_dependency: record.KeyDependency.Descriptor } {
+    const dep: record.KeyDependency = .{ .identity = view.identity, .key_id = view.key_id, .cipher = view.cipher };
+    return .{ .wrapping_key_id = dep.key_id, .cipher = dep.cipher.name(), .key_dependency = dep.describe(role) };
+}
+
+fn stream(role: record.KeyDependency.Role, dep: record.KeyDependency, payload: []const u8) struct { wrapping_key_id: []const u8, cipher: []const u8, envelope_cipher: []const u8, key_dependency: record.KeyDependency.Descriptor } {
+    return .{ .wrapping_key_id = dep.key_id, .cipher = payload, .envelope_cipher = dep.cipher.name(), .key_dependency = dep.describe(role) };
+}
+
 pub const Input = struct {
     path: []const u8,
     owner: []const u8,
@@ -65,10 +74,12 @@ pub fn verify(a: A, io: std.Io, input: Input) ![]u8 {
     transferred = true;
     defer body.deinit();
     var projection_key: [96]u8 = undefined;
-    const projection = try verifyComponent(a, &body.interface, manifest.projection, authority.provider, try authority.cohortProjectionIdentity(input.cut, &projection_key));
+    const projection_identity = try authority.cohortProjectionIdentity(input.cut, &projection_key);
+    const projection = try verifyComponent(a, &body.interface, manifest.projection, authority.provider, projection_identity);
     defer projection.deinit(a);
     var primary_key: [224]u8 = undefined;
-    const primary = try verifyComponent(a, &body.interface, manifest.primary, authority.provider, try authority.cohortPrimaryIdentity(input.cut, &primary_key));
+    const primary_identity = try authority.cohortPrimaryIdentity(input.cut, &primary_key);
+    const primary = try verifyComponent(a, &body.interface, manifest.primary, authority.provider, primary_identity);
     defer primary.deinit(a);
     try body.finish();
     if (!sameVersion(before, try file.stat(io))) return error.SnapshotPayloadIdentityConflict;
@@ -83,10 +94,10 @@ pub fn verify(a: A, io: std.Io, input: Input) ![]u8 {
         .donor = input.cut.donor,
         .cohort = std.fmt.bytesToHex(input.cut.cohort, .lower),
         .scope = std.fmt.bytesToHex(input.scope, .lower),
-        .snapshot = .{ .wrapping_key_id = audit.keyId(), .cipher = opened.cipher.suite.name(), .envelope_cipher = audit.envelope_cipher },
-        .manifest = .{ .wrapping_key_id = manifest_record.key_id, .cipher = cipherName(manifest_record.cipher) },
-        .projection = .{ .wrapping_key_id = projection.wrapping_key_id, .cipher = cipherName(projection.cipher), .envelope_cipher = cipherName(projection.envelope_cipher) },
-        .primary = .{ .wrapping_key_id = primary.wrapping_key_id, .cipher = cipherName(primary.cipher), .envelope_cipher = cipherName(primary.envelope_cipher) },
+        .snapshot = stream(.raft_snapshot, audit.dependency(), opened.cipher.suite.name()),
+        .manifest = single(.raft_manifest, manifest_record),
+        .projection = stream(.raft_projection, .{ .identity = projection_identity, .key_id = projection.wrapping_key_id, .cipher = projection.envelope_cipher }, cipherName(projection.cipher)),
+        .primary = stream(.raft_primary, .{ .identity = primary_identity, .key_id = primary.wrapping_key_id, .cipher = primary.envelope_cipher }, cipherName(primary.cipher)),
     }, .{});
 }
 
@@ -119,7 +130,7 @@ pub fn verifySelection(a: A, io: std.Io, input: SelectionInput) ![]u8 {
         .term = value.cut.term,
         .manifest_sha256 = std.fmt.bytesToHex(value.manifest_sha256, .lower),
         .rotation_sequence = if (value.rotation) |rotation| rotation.sequence else null,
-        .selection = .{ .wrapping_key_id = envelope.key_id, .cipher = cipherName(envelope.cipher) },
+        .selection = single(.raft_selection, envelope),
     }, .{});
 }
 
@@ -171,10 +182,12 @@ pub fn verifyCapture(a: A, io: std.Io, input: CaptureInput) ![]u8 {
     var primary_key: [224]u8 = undefined;
     var buffer: [32 * 1024]u8 = undefined;
     var projection_reader = projection_file.file.reader(io, &buffer);
-    const projection = try verifyComponent(a, &projection_reader.interface, manifest.projection, authority.provider, try authority.cohortProjectionIdentity(input.cut, &projection_key));
+    const projection_identity = try authority.cohortProjectionIdentity(input.cut, &projection_key);
+    const projection = try verifyComponent(a, &projection_reader.interface, manifest.projection, authority.provider, projection_identity);
     defer projection.deinit(a);
     var primary_reader = primary_file.file.reader(io, &buffer);
-    const primary = try verifyComponent(a, &primary_reader.interface, manifest.primary, authority.provider, try authority.cohortPrimaryIdentity(input.cut, &primary_key));
+    const primary_identity = try authority.cohortPrimaryIdentity(input.cut, &primary_key);
+    const primary = try verifyComponent(a, &primary_reader.interface, manifest.primary, authority.provider, primary_identity);
     defer primary.deinit(a);
     for ([_]Artifact{ intent_file, manifest_file, projection_file, primary_file }) |part| try part.requireSameVersion(io);
 
@@ -194,9 +207,9 @@ pub fn verifyCapture(a: A, io: std.Io, input: CaptureInput) ![]u8 {
         .cohort = std.fmt.bytesToHex(input.cut.cohort, .lower),
         .scope = std.fmt.bytesToHex(input.scope, .lower),
         .sequence = input.sequence,
-        .manifest = .{ .wrapping_key_id = manifest_record.key_id, .cipher = cipherName(manifest_record.cipher) },
-        .projection = .{ .wrapping_key_id = projection.wrapping_key_id, .cipher = cipherName(projection.cipher), .envelope_cipher = cipherName(projection.envelope_cipher) },
-        .primary = .{ .wrapping_key_id = primary.wrapping_key_id, .cipher = cipherName(primary.cipher), .envelope_cipher = cipherName(primary.envelope_cipher) },
+        .manifest = single(.raft_manifest, manifest_record),
+        .projection = stream(.raft_projection, .{ .identity = projection_identity, .key_id = projection.wrapping_key_id, .cipher = projection.envelope_cipher }, cipherName(projection.cipher)),
+        .primary = stream(.raft_primary, .{ .identity = primary_identity, .key_id = primary.wrapping_key_id, .cipher = primary.envelope_cipher }, cipherName(primary.cipher)),
     }, .{});
 }
 
@@ -252,6 +265,15 @@ pub fn cipherName(cipher: anytype) []const u8 {
 fn sameVersion(before: std.Io.File.Stat, after: std.Io.File.Stat) bool {
     return before.inode == after.inode and before.size == after.size and
         std.meta.eql(before.mtime, after.mtime) and std.meta.eql(before.ctime, after.ctime);
+}
+
+fn expectDependency(part: std.json.ObjectMap, role: []const u8) !void {
+    const dep = part.get("key_dependency").?.object;
+    try std.testing.expectEqualStrings(part.get("wrapping_key_id").?.string, dep.get("key_reference").?.string);
+    try std.testing.expectEqualStrings((part.get("envelope_cipher") orelse part.get("cipher").?).string, dep.get("cipher").?.string);
+    try std.testing.expect(std.mem.startsWith(u8, dep.get("role").?.string, "raft_"));
+    try std.testing.expectEqualStrings(role, dep.get("role").?.string[5..]);
+    try std.testing.expect(dep.get("member").?.string.len != 0);
 }
 
 test "retained cohort snapshot authenticates all four wrapping dependencies" {
@@ -374,6 +396,7 @@ test "retained cohort snapshot authenticates all four wrapping dependencies" {
         defer capture_report.deinit();
         for ([_][]const u8{ "manifest", "projection", "primary" }, [_][]const u8{ "manifest-key", "projection-key", "primary-key" }) |role, expected| {
             const part = capture_report.value.object.get(role).?.object;
+            try expectDependency(part, role);
             try std.testing.expectEqualStrings(expected, part.get("wrapping_key_id").?.string);
         }
         var capture_digest = Sha256.init(.{});
@@ -389,6 +412,7 @@ test "retained cohort snapshot authenticates all four wrapping dependencies" {
         defer parsed.deinit();
         for ([_][]const u8{ "snapshot", "manifest", "projection", "primary" }, [_][]const u8{ "snapshot-key", "manifest-key", "projection-key", "primary-key" }) |kind, expected| {
             const result = parsed.value.object.get(kind).?.object;
+            try expectDependency(result, kind);
             try std.testing.expectEqualStrings(expected, result.get("wrapping_key_id").?.string);
         }
         const bytes = try tmp.dir.readFileAlloc(io, "copy.snap", a, .limited(2 * 1024 * 1024));
@@ -452,6 +476,7 @@ test "retained cohort selection binds the actual wrapper and validated fence" {
         defer parsed.deinit();
         const object = parsed.value.object;
         try std.testing.expectEqualStrings("fenced", object.get("phase").?.string);
+        try expectDependency(object.get("selection").?.object, "selection");
         try std.testing.expectEqualStrings("old-key", object.get("selection").?.object.get("wrapping_key_id").?.string);
         try std.testing.expectEqualStrings(&std.fmt.bytesToHex(digest(sealed), .lower), object.get("sha256").?.string);
         var wrong = input;

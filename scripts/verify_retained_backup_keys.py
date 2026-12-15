@@ -37,6 +37,8 @@ from recovery.key_dependency import (
     BACKUP_FORMATS,
     BACKUP_RECOVERY_CHECKS as BACKUP_RECOVERY_CHECKS,
     NATIVE_PRIMARY_AFE_FORMAT,
+    RAFT_COHORT_COMPONENTS,
+    cohort_descriptors,
     EnvelopeDependency,
     KeyDependency,
     descriptor_fields,
@@ -106,12 +108,8 @@ RAFT_SNAPSHOT_OWNER = re.compile(
     r"antfly/data-raft/wal/v1/([0-9a-f]{32})/([1-9][0-9]*)/([1-9][0-9]*)"
 )
 RAFT_COHORT_IDS = ("group", "term", "index", "donor")
-RAFT_COHORT_ROLES = ("snapshot", "manifest", "projection", "primary")
-RAFT_RETENTION_ARTIFACTS = (
-    "raft_cohort_snapshot",
-    "raft_cohort_selection",
-    "raft_rotation_capture",
-)
+RAFT_COHORT_ROLES = RAFT_COHORT_COMPONENTS["raft_cohort_snapshot"]
+RAFT_RETENTION_ARTIFACTS = tuple(RAFT_COHORT_COMPONENTS)
 PHYSICAL_FORMAT = "raft_physical_generation"
 ORDINARY_STATE_FORMAT = "raft_ordinary_state"
 RAFT_DIRECTORY_FORMATS = (PHYSICAL_FORMAT, ORDINARY_STATE_FORMAT)
@@ -774,9 +772,7 @@ def current_generations(sources):
 
 RAFT_WRAPPER_ROLES = {
     MANAGED_PRIMARY_FORMAT: ("primary_file", "primary_field"),
-    "raft_cohort_snapshot": RAFT_COHORT_ROLES,
-    "raft_cohort_selection": ("selection",),
-    "raft_rotation_capture": ("manifest", "projection", "primary"),
+    **RAFT_COHORT_COMPONENTS,
 }
 
 
@@ -1010,7 +1006,10 @@ def retained_dependencies(copy, check_ciphers, *, owner=None):
         wrappers = evidence_rows(copy["wrappers"])
         if not wrappers:
             raise ValueError("missing retained wrappers")
-        if fmt != "native_repository" and any(
+        descriptors = {}
+        if fmt in RAFT_COHORT_COMPONENTS:
+            descriptors = cohort_descriptors(copy)
+        elif fmt != "native_repository" and any(
             "key_dependency" in row for row in wrappers
         ):
             raise ValueError("unexpected nested key dependency")
@@ -1057,6 +1056,7 @@ def retained_dependencies(copy, check_ciphers, *, owner=None):
                     row["role"],
                     row["wrapping_key_id"],
                     suites=raft_wrapper_suites(row, check_ciphers),
+                    descriptor=descriptors.get(row["role"]),
                 )
     elif fmt in BACKUP_FORMATS:
         suites = backup_suites(copy)
@@ -1138,7 +1138,7 @@ def retained_dependencies(copy, check_ciphers, *, owner=None):
         outer = archive_ciphers(copy, require_envelope=check_ciphers)
         if outer is None:
             raise ValueError("Raft WAL cannot establish cipher coverage")
-        add("wal", copy["wrapping_key_id"], suites=outer.values())
+        add("wal", copy["wrapping_key_id"], suites=outer.values(), descriptor=envelope)
         roles = raft_transfer_roles(copy)
         transfer = raft_transfer_ciphers(copy, roles, check_ciphers)
         if check_ciphers:
@@ -2196,7 +2196,11 @@ def verify_raft_retention_artifact(
             key, cipher = report[role]["wrapping_key_id"], report[role]["cipher"]
             if not isinstance(key, str) or not key or cipher not in ARCHIVE_CIPHERS:
                 return {"status": "unverified", "reason": "incomplete_scan"}
-            wrapper = {"role": role, "wrapping_key_id": key}
+            wrapper = {
+                "role": role,
+                "wrapping_key_id": key,
+                **descriptor_fields(report[role]),
+            }
             for field in raft_wrapper_cipher_fields(role):
                 if field in report[role]:
                     wrapper[field] = report[role][field]
@@ -3079,7 +3083,10 @@ def verify(copy, args, verified_sources, blob_reports=None):
                         "wrapping_key_id",
                         "cipher",
                         *(RAFT_TRANSFER_FIELDS if transfer_keys else ()),
-                        *(report.keys() & {"envelope_cipher", "transfer_ciphers"}),
+                        *(
+                            report.keys()
+                            & {"envelope_cipher", "transfer_ciphers", "key_dependency"}
+                        ),
                     )
                 },
             )
@@ -3589,7 +3596,7 @@ def main(argv=None):
     parser.add_argument(
         "--require-key-descriptors",
         action="store_true",
-        help="require native v1 descriptors for verified archive, directory, artifact root and lake cache envelopes",
+        help="require native v1 descriptors for verified archive, directory, artifact root, lake cache, Raft snapshot and Raft cohort envelopes",
     )
     parser.add_argument("--archive-keyring", help="authorized AFE recovery keyring")
     parser.add_argument(

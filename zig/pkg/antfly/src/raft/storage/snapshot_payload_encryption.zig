@@ -110,7 +110,12 @@ pub const CiphertextAudit = struct {
 
     key_id: [local.common_secret_contract.max_identity_bytes]u8 = undefined,
     key_id_len: usize = 0,
-    envelope_cipher: []const u8 = "",
+    envelope_cipher: local.common_secret_record.Cipher = undefined,
+    member: [64]u8 = undefined,
+
+    pub fn dependency(self: *const CiphertextAudit) local.common_secret_record.KeyDependency {
+        return .{ .identity = crypto.fileIdentity(&self.member), .key_id = self.keyId(), .cipher = self.envelope_cipher };
+    }
 
     fn frame(self: *CiphertextAudit, io: std.Io, sealed: []const u8) !void {
         self.hasher.update(sealed);
@@ -157,7 +162,8 @@ pub const Open = struct {
         if (audit) |state| {
             const envelope = try local.common_secret_record.decode(wrapped);
             const key_id = envelope.key_id;
-            state.* = .{ .envelope_cipher = envelope.cipher.name() };
+            if (envelope.identity.key.len != 64) return error.InvalidSnapshotPayloadHeader;
+            state.* = .{ .envelope_cipher = envelope.cipher, .member = envelope.identity.key[0..64].* };
             state.hasher.update(&h.encode());
             state.hasher.update(wrapped);
             @memcpy(state.key_id[0..key_id.len], key_id);
@@ -374,10 +380,15 @@ pub const Verification = struct {
     sha256: [32]u8,
     ciphertext_digest: [32]u8,
     cipher: []const u8,
-    envelope_cipher: []const u8,
+    envelope_cipher: local.common_secret_record.Cipher,
+    member: [64]u8,
     changed: bool = false,
     key_id: [local.common_secret_contract.max_identity_bytes]u8,
     key_id_len: usize,
+
+    pub fn dependency(self: *const Verification) local.common_secret_record.KeyDependency {
+        return .{ .identity = crypto.fileIdentity(&self.member), .key_id = self.keyId(), .cipher = self.envelope_cipher };
+    }
 
     pub fn keyId(self: *const Verification) []const u8 {
         return self.key_id[0..self.key_id_len];
@@ -407,6 +418,7 @@ pub fn finishAudit(opened: *const Open) !Verification {
         .sha256 = audit.hasher.finalResult(),
         .cipher = opened.cipher.suite.name(),
         .envelope_cipher = audit.envelope_cipher,
+        .member = audit.member,
         .ciphertext_digest = opened.h.ciphertext_digest,
         .key_id = audit.key_id,
         .key_id_len = audit.key_id_len,
@@ -503,8 +515,21 @@ test "raft snapshot rewrap authenticates source and retry without rewriting fram
     const before = try verify(a, io, source, 72, 4, old);
     const after = try rewrap(a, io, source, staged, 72, 4, old, next);
     try std.testing.expect(after.changed);
-    try std.testing.expectEqualStrings("xchacha20-poly1305", before.envelope_cipher);
-    try std.testing.expectEqualStrings("aes256-gcm", after.envelope_cipher);
+    try std.testing.expectEqualStrings("xchacha20-poly1305", before.envelope_cipher.name());
+    try std.testing.expectEqualStrings("aes256-gcm", after.envelope_cipher.name());
+    const staged_path = try tmp.dir.realPathFileAlloc(io, "staged", a);
+    defer a.free(staged_path);
+    const json = try @import("snapshot_rotation.zig").run(a, io, .{ .path = staged_path, .owner = next.owner, .keyring = next_path, .replacement = null, .index = 72, .term = 4, .max_bytes = 1 << 20 });
+    defer a.free(json);
+    var parsed = try std.json.parseFromSlice(std.json.Value, a, json, .{});
+    defer parsed.deinit();
+    const dep = parsed.value.object.get("key_dependency").?.object;
+    try std.testing.expectEqualStrings("raft_snapshot", dep.get("role").?.string);
+    try std.testing.expectEqualStrings("replacement", dep.get("key_reference").?.string);
+    try std.testing.expectEqualStrings(&before.member, dep.get("member").?.string);
+    try std.testing.expectEqualStrings("aes256-gcm", dep.get("cipher").?.string);
+    try std.testing.expect(dep.get("key_version").? == .null);
+    try std.testing.expect(!parsed.value.object.contains("transfer_scope"));
     try std.testing.expectEqualStrings(before.cipher, after.cipher);
     try std.testing.expectEqualDeep(receipt, after.receipt);
     try std.testing.expectEqualStrings("replacement", after.keyId());

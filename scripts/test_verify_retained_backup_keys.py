@@ -25,6 +25,7 @@ from types import SimpleNamespace
 import pytest
 import verify_key_retirement_evidence as fleet
 import verify_retained_backup_keys as retention
+from recovery.key_dependency import cohort_identity, snapshot_identity
 
 
 @pytest.fixture
@@ -2511,6 +2512,21 @@ def test_raft_cohort_snapshot_checks_every_wrapper(
             assert wrapper["cipher"] == "xchacha20-poly1305"
             report[role]["envelope_cipher"] = "xchacha20-poly1305"
 
+    strict = [*args, "--require-key-descriptors"]
+    assert retention.main(strict) == 2
+    capsys.readouterr()
+    for role in retention.RAFT_COHORT_ROLES:
+        if role in streams:
+            report[role]["envelope_cipher"] = "xchacha20-poly1305"
+        add_cohort_descriptor(report, role)
+    assert retention.main(strict) == (expected_code if retiring else 0)
+    strict_copy = json.loads(capsys.readouterr().out)["copies"][0]
+    for row in strict_copy["wrappers"]:
+        assert row["key_dependency"] == report[row["role"]]["key_dependency"]
+    del report["primary"]["key_dependency"]
+    assert retention.main(args) == 2
+    capsys.readouterr()
+
     report["index"] = 28
     assert retention.main(args) == 2
     assert (
@@ -2539,6 +2555,22 @@ def test_raft_cohort_snapshot_checks_every_wrapper(
     inventory.write_text(json.dumps({"version": 1, "copies": [{**copy, "term": True}]}))
     assert retention.main(args) == 2
     assert "invalid Raft cohort snapshot identity" in capsys.readouterr().err
+
+
+def add_cohort_descriptor(report, role):
+    scope, member = cohort_identity(report, role)
+    row = report[role]
+    row["key_dependency"] = dict(
+        version=1,
+        role="raft_" + role,
+        scope=scope,
+        member=member,
+        revision=1,
+        key_reference=row["wrapping_key_id"],
+        key_version=None,
+        cipher=row.get("envelope_cipher", row["cipher"]),
+        recovery="cold_reopen_and_read",
+    )
 
 
 @pytest.mark.parametrize("fmt", ["raft_cohort_selection", "raft_rotation_capture"])
@@ -2619,6 +2651,14 @@ def test_raft_rotation_control_audit_checks_wrapper_and_retained_identity(
         row = json.loads(capsys.readouterr().out)["copies"][0]
         assert row["matched_archive_ciphers"] == ["xchacha20-poly1305"]
         report["primary"]["envelope_cipher"] = "aes256-gcm"
+    for role in roles:
+        add_cohort_descriptor(report, role)
+    assert retention.main([*args, "--require-key-descriptors"]) == 1
+    strict_copy = json.loads(capsys.readouterr().out)["copies"][0]
+    assert all(
+        row["key_dependency"] == report[row["role"]]["key_dependency"]
+        for row in strict_copy["wrappers"]
+    )
     assert retention.main(cipher_args) == 0
     capsys.readouterr()
 
@@ -3994,9 +4034,23 @@ def test_raft_snapshot_cipher_retirement(
         "--retiring-archive-cipher",
         target,
     ]
+    scope_name, member = snapshot_identity(identity)
+    receipt["key_dependency"] = dict(
+        version=1,
+        role="raft_snapshot",
+        scope=scope_name,
+        member=member,
+        revision=1,
+        key_reference="wal",
+        key_version=None,
+        cipher=receipt["envelope_cipher"],
+        recovery="cold_reopen_and_read",
+    )
+    args.append("--require-key-descriptors")
     assert retention.main(args) == code
     report = json.loads(capsys.readouterr().out)
     (row,) = report["copies"]
+    assert row["key_dependency"] == receipt["key_dependency"]
     assert row["cipher_scope_complete"] is (layer != "wal")
     assert row["matched_archive_ciphers"] == ([target] if code == 1 else [])
     with pytest.raises(ValueError):
