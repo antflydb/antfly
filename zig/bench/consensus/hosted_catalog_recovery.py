@@ -4277,6 +4277,7 @@ def assert_initial_placement(
     mixed_profile="custom_schema",
     mixed_voter_crash=False,
     wal_disk_full=False,
+    wal_disk_full_scope="wal",
     mixed_row_lifecycle=False,
     mixed_catalog_creates=0,
     mixed_catalog_concurrency=1,
@@ -4717,11 +4718,19 @@ def assert_initial_placement(
         home = cluster.root / f"data-{full}"
         batch_path = "/db/v1/tables/placed/batch"
         read_path = "/db/v1/tables/placed/documents/first?consistency=read_index"
-        wal_dir = home / "data" / "replicas" / f"group-{group}" / f"node-{full}" / "wal"
+        group_dir = home / "data" / "replicas" / f"group-{group}"
+        pressure_volume = {
+            "wal": group_dir / f"node-{full}" / "wal",
+            "projection": group_dir / "table-db",
+            "voter": home,
+        }[wal_disk_full_scope]
+        projection_only = wal_disk_full_scope == "projection"
         processes[full].kill()
         processes[full].wait(timeout=15)
         wal_pressure.enter_context(
-            isolate_initialized_store(wal_dir, cluster.root / "data-wal-before-mount")
+            isolate_initialized_store(
+                pressure_volume, cluster.root / "data-before-mount"
+            )
         )
         start_data(full)
         stores = await_data_restarts(stores, (full,), read_path)
@@ -4732,7 +4741,7 @@ def assert_initial_placement(
         full_log_offset = logs[full].stat().st_size
         # Leave reported free space so the test can detect a reopen based
         # solely on the logical record size while the volume is still full.
-        filler = exhaust_scratch_volume(wal_dir, reserve=4 * 1024 * 1024)
+        filler = exhaust_scratch_volume(pressure_volume, reserve=4 * 1024 * 1024)
         payload = base64.b64encode(os.urandom(704 * 1024)).decode()
         increment = {
             "transforms": [
@@ -4758,27 +4767,43 @@ def assert_initial_placement(
         status, body = json_request(
             endpoint + batch_path, "POST", increment, headers=headers, timeout=35
         )
-        failed_write = status
-        expect_unavailable_write(status, body)
+        write_status = status
+        read_statuses = []
+        failed_direct_write = None
+        if projection_only:
+            assert status == 201 and json.loads(body)["status"] == "committed", (
+                status,
+                body,
+            )
+            status, body = json_request(full_endpoint + read_path, "GET", timeout=12)
+            assert status in (503, 504), (status, body[:500])
+            read_statuses.append(status)
+        else:
+            expect_unavailable_write(status, body)
+            for gateway in (endpoint, full_endpoint):
+                status, body = json_request(gateway + read_path, "GET", timeout=12)
+                assert status in (503, 504), (gateway, status, body)
+                read_statuses.append(status)
+            status, body = json_request(
+                full_endpoint + batch_path,
+                "POST",
+                increment,
+                headers=headers,
+                timeout=35,
+            )
+            expect_unavailable_write(status, body)
+            failed_direct_write = status
+
         with logs[full].open("rb") as log:
             log.seek(full_log_offset)
             fault_log = log.read()
+        expected_path = b"/table-db/wal/" if projection_only else b"/wal/wal/"
         assert any(
             b"lsm appendFileAbsolute" in line
-            and b"/wal/wal/" in line
+            and expected_path in line
             and b"err=NoSpaceLeft" in line
             for line in fault_log.splitlines()
-        ), fault_log
-        read_statuses = []
-        for gateway in (endpoint, full_endpoint):
-            status, body = json_request(gateway + read_path, "GET", timeout=12)
-            assert status in (503, 504), (gateway, status, body)
-            read_statuses.append(status)
-        status, body = json_request(
-            full_endpoint + batch_path, "POST", increment, headers=headers, timeout=35
-        )
-        expect_unavailable_write(status, body)
-        failed_direct_write = status
+        ), (status, body[:500], fault_log)
         # The full voter must stay online throughout the fault. Recover a
         # writable quorum by restarting the other healthy voter first.
         assert processes[full].poll() is None
@@ -4828,7 +4853,7 @@ def assert_initial_placement(
                 )
             time.sleep(0.1)
         reserved_bytes = filler.stat().st_size
-        available_bytes_under_pressure = shutil.disk_usage(wal_dir).free
+        available_bytes_under_pressure = shutil.disk_usage(pressure_volume).free
         processes[writer].kill()
         processes[writer].wait(timeout=15)
         full_process = processes[full]
@@ -4843,16 +4868,19 @@ def assert_initial_placement(
                 remaining = deadline - time.monotonic()
                 assert remaining > 0, (gateway, status, body)
                 assert full_process.poll() is None and processes[full] is full_process
-                status, body = json_request(
-                    gateway + read_path, "GET", timeout=min(12, remaining)
-                )
+                try:
+                    status, body = json_request(
+                        gateway + read_path, "GET", timeout=min(12, remaining)
+                    )
+                except TimeoutError:
+                    continue
                 if status == 200:
                     document = json.loads(body)
                     assert document["count"] == 2 and document["payload"] == payload
                     break
                 assert status in (503, 504), (gateway, status, body)
                 time.sleep(0.1)
-        assert reopened in logs[full].read_text()
+        assert (reopened in logs[full].read_text()) == (not projection_only)
         status, body = json_request(
             full_endpoint + batch_path, "POST", increment, headers=headers, timeout=35
         )
@@ -4927,9 +4955,13 @@ def assert_initial_placement(
             json.dumps(
                 {
                     "phase": "quepaxa_wal_disk_full_recovery",
+                    "pressure_scope": wal_disk_full_scope,
                     "isolated_volume_bytes_written": reserved_bytes,
                     "available_bytes_under_pressure": available_bytes_under_pressure,
-                    "unavailable_write_status": failed_write,
+                    "write_status_during_pressure": write_status,
+                    "unavailable_write_status": None
+                    if projection_only
+                    else write_status,
                     "unavailable_read_statuses": read_statuses,
                     "unavailable_full_voter_write_status": failed_direct_write,
                     "live_recovered_voters": [full, stopped],
@@ -10243,6 +10275,11 @@ if __name__ == "__main__":
         help="Exhaust an isolated macOS disk image mounted for one QuePaxa data voter.",
     )
     parser.add_argument(
+        "--quepaxa-wal-disk-full-scope",
+        choices=("wal", "projection", "voter"),
+        help="Put the WAL, table store, or full voter on the scratch volume (default: wal).",
+    )
+    parser.add_argument(
         "--mixed-voter-crash",
         action="store_true",
         help="Kill the initial writer during matched public inserts and strong reads, then verify the cold majority",
@@ -10405,6 +10442,8 @@ if __name__ == "__main__":
             "--quepaxa-catalog-disk-full requires macOS, an empty --root, and a "
             "dedicated QuePaxa metadata workload."
         )
+    if args.quepaxa_wal_disk_full_scope and not args.quepaxa_wal_disk_full:
+        parser.error("--quepaxa-wal-disk-full-scope requires --quepaxa-wal-disk-full")
     if args.quepaxa_wal_disk_full and (
         sys.platform != "darwin"
         or args.root is None
@@ -10660,6 +10699,7 @@ if __name__ == "__main__":
                 else 3,
                 mixed_voter_crash=args.mixed_voter_crash,
                 wal_disk_full=args.quepaxa_wal_disk_full,
+                wal_disk_full_scope=args.quepaxa_wal_disk_full_scope or "wal",
                 previous_replacement_metadata_binary=args.replacement_previous_metadata_binary.resolve()
                 if args.replacement_previous_metadata_binary
                 else None,

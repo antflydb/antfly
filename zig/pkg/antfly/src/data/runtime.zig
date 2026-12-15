@@ -2811,7 +2811,7 @@ pub const RaftTableApplyStateMachine = struct {
 
         fn normalizeProjectionRetry(err: anyerror) anyerror {
             return switch (err) {
-                error.SplitSourceProjectionNotReady, error.WriterLocked, error.ArtifactCatalogDrift, error.RetainedEffectsFull, error.HistoryFull, error.RowPolicyReadersActive, error.OnlineSourcePinPending, error.StorageBusy, error.StorageReadTemporarilyUnavailable, error.ResourceBudgetExceeded, error.RestoreProjectionCatchUpPending => error.RaftApplyWriterUnavailable,
+                error.SplitSourceProjectionNotReady, error.WriterLocked, error.ArtifactCatalogDrift, error.RetainedEffectsFull, error.HistoryFull, error.RowPolicyReadersActive, error.OnlineSourcePinPending, error.StorageBusy, error.StorageReadTemporarilyUnavailable, error.ResourceBudgetExceeded, error.NoSpaceLeft, error.RestoreProjectionCatchUpPending => error.RaftApplyWriterUnavailable,
                 else => err,
             };
         }
@@ -3082,6 +3082,7 @@ pub const RaftTableApplyStateMachine = struct {
                             err == error.StorageBusy or
                             err == error.StorageReadTemporarilyUnavailable or
                             err == error.ResourceBudgetExceeded or
+                            err == error.NoSpaceLeft or
                             err == error.RestoreProjectionCatchUpPending)
                         {
                             // Owner publication/lease and resource admission

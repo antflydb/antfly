@@ -714,7 +714,9 @@ On macOS, run this scenario with both production server roles built with
 `-Dstrip=true`. The fixture mounts the initialized consensus WAL of
 data voter 100 on a private 256 MiB APFS disk image and ejects it on exit.
 The application store and process logs stay outside the image. Use a
-fresh root for each run.
+fresh root for each run. Pass `--quepaxa-wal-disk-full-scope voter` to put
+both the WAL and application files on the image, or
+`--quepaxa-wal-disk-full-scope projection` to put just the table store on it.
 
 ```sh
 python3 -u bench/consensus/hosted_catalog_recovery.py zig-out/bin/antfly-metadata \
@@ -737,6 +739,22 @@ to form a majority with the other survivor and commit a new identified
 update in the same process. It then cold-restarts that majority, verifies
 that both identified writes replay exactly once, and checks a fresh update
 through point reads, scans, and queries.
+
+In the table-store case, the healthy writer acknowledges the mutation
+with quorum while the affected voter's table WAL fails to append it.
+A strong read through the affected voter fails until space returns. Its
+consensus WAL remains usable, and the same process must retry the committed
+entry and make it visible. The fixture checks that it can commit a new
+identified write and that both requests replay after a cold restart
+without applying either increment twice. Before apply treated
+`NoSpaceLeft` as retryable, the voter could not complete a strong read
+after the test restored capacity.
+
+On macOS 27.0.1, the three-layout run with stripped binaries measured
+265 ms from freeing space to a new acknowledged write for the table store,
+548 ms for the full voter volume, and 471 ms for the dedicated WAL.
+Each cold majority recovered both identified writes and committed a
+fresh update.
 
 With the dedicated WAL on macOS 27.0.1, the previous binary attempted a
 reopen under pressure and encountered `NoSpaceLeft` again. The updated
