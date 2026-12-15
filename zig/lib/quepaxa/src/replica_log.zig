@@ -214,7 +214,10 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
         // the page offset, so each retained decision occupies one digest.
         decision_pages: std.ArrayList(*DecisionPage) = .empty,
         sparse_decisions: std.AutoHashMapUnmanaged(u64, u256) = .{},
-        first_requests: std.AutoHashMapUnmanaged(u128, u64) = .{},
+        // An ordered log can recover the full key from the first decided
+        // slot. The index stores only that slot and hash-table metadata.
+        ordered_requests: std.HashMapUnmanaged(u64, void, OrderedRequestContext, 80) = .{},
+        sparse_requests: std.AutoHashMapUnmanaged(u128, u64) = .{},
         committed: u64 = 0,
         // An ordered voter cannot record the next unresolved slot before
         // the preceding decision (or an inherited prefix's activation).
@@ -1109,7 +1112,8 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
             const a = self.store.a;
             self.prefix_anchors.deinit(a);
             self.inherited_cuts.deinit(a);
-            self.first_requests.deinit(a);
+            self.ordered_requests.deinit(a);
+            self.sparse_requests.deinit(a);
             for (self.decision_pages.items) |page| a.destroy(page);
             self.decision_pages.deinit(a);
             self.sparse_decisions.deinit(a);
@@ -1523,6 +1527,40 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
             return self.decision_pages.items[offset / decision_page_slots][offset % decision_page_slots];
         }
 
+        fn requestAt(self: *const Self, index: u64) u128 {
+            return self.payloads.get(self.decisionValue(index).?).?.request;
+        }
+
+        const RequestLookup = struct {
+            log: *const Self,
+
+            pub fn hash(_: RequestLookup, request: u128) u64 {
+                return std.hash.Wyhash.hash(0, std.mem.asBytes(&request));
+            }
+
+            pub fn eql(ctx: RequestLookup, request: u128, index: u64) bool {
+                return request == ctx.log.requestAt(index);
+            }
+        };
+
+        const OrderedRequestContext = struct {
+            log: *const Self,
+
+            pub fn hash(ctx: OrderedRequestContext, index: u64) u64 {
+                const lookup: RequestLookup = .{ .log = ctx.log };
+                return lookup.hash(ctx.log.requestAt(index));
+            }
+
+            pub fn eql(_: OrderedRequestContext, a: u64, b: u64) bool {
+                return a == b;
+            }
+        };
+
+        fn firstRequest(self: *const Self, request: u128) ?u64 {
+            if (!self.config.ordered_membership) return self.sparse_requests.get(request);
+            return self.ordered_requests.getKeyAdapted(request, RequestLookup{ .log = self });
+        }
+
         fn reserveDecision(self: *Self, payload: Payload) !void {
             const a = self.store.a;
             if (self.config.ordered_membership) {
@@ -1540,8 +1578,12 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
                 try self.prefix_anchors.ensureTotalCapacity(a, next_count / hash_stride);
                 try self.sparse_decisions.ensureUnusedCapacity(a, 1);
             }
-            if (payload.successor_epoch == 0 and !payload.slot_bound and !self.first_requests.contains(payload.request))
-                try self.first_requests.ensureUnusedCapacity(a, 1);
+            if (payload.successor_epoch != 0 or payload.slot_bound) return;
+            if (self.config.ordered_membership) {
+                try self.ordered_requests.ensureUnusedCapacityContext(a, 1, .{ .log = self });
+            } else if (!self.sparse_requests.contains(payload.request)) {
+                try self.sparse_requests.ensureUnusedCapacity(a, 1);
+            }
         }
 
         fn installNativeDecision(self: *Self, index: u64, value: u256, request: u128, lsn: u64) void {
@@ -1552,17 +1594,22 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
         fn installDecision(self: *Self, index: u64, value: u256, request: u128, epoch: u64) void {
             self.highest_observed = @max(self.highest_observed, index);
             const payload = self.payloads.get(value).?;
-            if (payload.successor_epoch == 0 and !payload.slot_bound) {
-                const first = self.first_requests.get(request) orelse index;
-                self.first_requests.putAssumeCapacity(request, @min(first, index));
-            }
+            const indexed = payload.successor_epoch == 0 and !payload.slot_bound;
             if (self.config.ordered_membership) {
                 std.debug.assert(index == self.committed + 1);
                 if (payload.successor_epoch != 0 and self.activated) self.sealed = index;
                 const offset: usize = @intCast(index - self.baseIndex() - 1);
                 self.decision_pages.items[offset / decision_page_slots][offset % decision_page_slots] = value;
                 self.advanceCommitted(epoch, value);
+                if (indexed) {
+                    const entry = self.ordered_requests.getOrPutAssumeCapacityAdapted(request, RequestLookup{ .log = self });
+                    if (!entry.found_existing) entry.key_ptr.* = index;
+                }
             } else {
+                if (indexed) {
+                    const first = self.sparse_requests.get(request) orelse index;
+                    self.sparse_requests.putAssumeCapacity(request, @min(first, index));
+                }
                 self.sparse_decisions.putAssumeCapacity(index, value);
                 while (self.committed != std.math.maxInt(u64)) {
                     const next_index = self.committed + 1;
@@ -1604,11 +1651,16 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
 
         pub const RequestReceipt = struct { index: u64, value: u256 };
 
+        pub fn indexedRequestCount(self: *const Self) usize {
+            if (self.config.ordered_membership) return self.ordered_requests.count();
+            return self.sparse_requests.count();
+        }
+
         /// Find the original decision for a request in the durable contiguous
         /// prefix. The application must verify the command before using it.
         pub fn committedRequest(self: *const Self, request: u128) !?RequestReceipt {
             try self.checkReady();
-            const first = self.first_requests.get(request) orelse return null;
+            const first = self.firstRequest(request) orelse return null;
             if (first > self.committed) return null;
             return .{ .index = first, .value = self.decisionValue(first).? };
         }
@@ -1650,7 +1702,7 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
             const content = try self.fetch(a, value);
             const payload = self.payloads.get(value).?;
             const control = payload.successor_epoch != 0;
-            const first = if (control or payload.slot_bound) index else self.first_requests.get(content.request).?;
+            const first = if (control or payload.slot_bound) index else self.firstRequest(content.request).?;
             var original = try self.slot(index);
             original.configuration = self.originalEpoch(index);
             return .{
@@ -1748,7 +1800,7 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
             if (payload.successor_epoch != 0) return null;
             if (payload.slot_bound) {
                 if (slotBoundDigest(payload.request, bytes) != position.value) return null;
-            } else if (self.first_requests.get(payload.request) != @as(?u64, index) or
+            } else if (self.firstRequest(payload.request) != @as(?u64, index) or
                 digest(payload.request, bytes) != position.value) return null;
             return position;
         }

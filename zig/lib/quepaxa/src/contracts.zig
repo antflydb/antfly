@@ -1416,7 +1416,7 @@ test "slot-bound invocations preserve positions without retaining reusable reque
     defer entry.content.deinit(a);
     try std.testing.expectEqual(.execute, entry.disposition);
     try std.testing.expectEqual(1, entry.first_index);
-    try std.testing.expectEqual(1, source.first_requests.count());
+    try std.testing.expectEqual(1, source.indexedRequestCount());
 
     const options: Log.Compaction = .{ .snapshot = .{ .index = 2, .hash = try source.prefixHash(2) }, .key = @splat(49) };
     var donor_wal: TestWal = .{ .allocator = a };
@@ -1466,7 +1466,7 @@ test "slot-bound invocations preserve positions without retaining reusable reque
     const pending_content = try recovered.fetch(a, pending_value);
     defer pending_content.deinit(a);
     try std.testing.expectEqual(pending_request, pending_content.request);
-    try std.testing.expectEqual(1, recovered.first_requests.count());
+    try std.testing.expectEqual(1, recovered.indexedRequestCount());
     try std.testing.expectEqual(@as(?u64, 2), try recovered.receipt(first, legacy));
     try std.testing.expectEqual(value, (try recovered.executedCommand(1, command)).?.value);
     try std.testing.expectEqual(null, try recovered.executedCommand(1, "changed"));

@@ -1561,6 +1561,13 @@ Cold bootstrap, repeated replacement, live compaction, and mixed data
 builds also passed the exact retry checks.
 [Heap measurements and hosted recovery results](results/hosted-dense-receipt-fingerprints-2026-12-15-macos-arm64.jsonl)
 
+Storing only the first slot in the ordered retry index reduced the same
+fingerprinted workload from 20,623,472 to 18,526,312 bytes on stripped
+ReleaseFast macOS arm64. The exact-only control fell from 18,099,184 to
+16,002,024 bytes. The updated benchmark also checks each original key
+against a conflicting digest and a missing key with the same low 64 bits.
+All checks complete with zero WAL reads.
+
 Use `--repeated-compacted-voter-replacement` to replace a compacted voter.
 Two catalog voters concurrently submit competing plans for the second
 cutover while the original response to an identified increment remains

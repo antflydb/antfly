@@ -142,6 +142,10 @@ the in-memory fingerprint array. Each archived fingerprint occupies one
 command bytes preserves the original fingerprint or authenticated absence.
 Readers accept the earlier zero-filled absence records. Exact request IDs
 and their original decisions remain available through the compacted history.
+For an ordered voter, the retry index stores the first slot for a request.
+The lookup compares the entire request key against the payload metadata
+already resident at that slot. WAL replay rebuilds the index, including
+decisions inherited from predecessor epochs.
 
 An active successor advertises the compaction boundary of its inherited
 history. A retained voter that missed sealing can install the successor's

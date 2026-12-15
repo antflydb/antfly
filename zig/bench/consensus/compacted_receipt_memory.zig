@@ -53,6 +53,12 @@ fn measure(a: std.mem.Allocator, record_fingerprints: bool) !void {
     // The voter keeps the boundary payload. Measure the archived prefix.
     for (identities[0 .. count - 1], 1..) |identity, index| {
         if ((try voter.receipt(index, identity.value)) != index) return error.ReceiptMismatch;
+        if (try voter.committedRequest(@as(u128, 1) << 64 | index) != null) return error.UnexpectedRequestReceipt;
+        if (voter.receipt(index, identity.value ^ 1)) |_| {
+            return error.RequestConflictNotDetected;
+        } else |err| {
+            if (err != error.RequestConflict) return err;
+        }
         if (record_fingerprints) {
             const recovered = (try voter.requestFingerprint(measured, identity.value, fingerprint)) orelse return error.MissingFingerprint;
             if (!std.mem.eql(u8, &recovered, &identity.fingerprint)) return error.FingerprintMismatch;

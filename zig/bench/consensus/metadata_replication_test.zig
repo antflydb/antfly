@@ -242,7 +242,7 @@ test "QuePaxa HTTP catalog recovers guarded relation changes and index publicati
     } } });
     _ = try first.waitForApplied(indexed);
 
-    const receipt_count = first.peer.log.first_requests.count();
+    const receipt_count = first.peer.log.indexedRequestCount();
     var prefer_gc = false;
     for (0..32) |_| {
         const result = first.reconcileRelations(&prefer_gc, antfly.platform_time.monotonicNs()) catch |err| switch (err) {
@@ -252,7 +252,7 @@ test "QuePaxa HTTP catalog recovers guarded relation changes and index publicati
         if (result == .idle) break;
     } else return error.TestRelationCatalogDidNotSettle;
     try std.testing.expect(first.peer.log.committed > indexed.index);
-    try std.testing.expectEqual(receipt_count, first.peer.log.first_requests.count());
+    try std.testing.expectEqual(receipt_count, first.peer.log.indexedRequestCount());
     try std.testing.expectEqual(indexed.index, (try first.waitForApplied(indexed)).applied_index);
     const owners = try first_store.resolveSystemCatalogIdentities(tmp, group, .{ .relations = &.{.{ .name = table.name }} });
     const bound = owners.relations[0] orelse return error.TestMissingRelation;
@@ -2023,10 +2023,10 @@ test "QuePaxa HTTP online merge catalog mutations require the current worker and
             .live = true,
         } });
     }
-    const before_placement_receipts = first.peer.log.first_requests.count();
+    const before_placement_receipts = first.peer.log.indexedRequestCount();
     try std.testing.expectEqual(null, try first.reconcileInitialPlacements(null, .quepaxa));
     try std.testing.expectEqual(null, try first.reconcileInitialPlacements(null, .quepaxa));
-    try std.testing.expectEqual(before_placement_receipts, first.peer.log.first_requests.count());
+    try std.testing.expectEqual(before_placement_receipts, first.peer.log.indexedRequestCount());
     const donor = record.donor_group_id;
     try std.testing.expect((try first_store.quepaxaPlacementGenesis(temp, group, donor)) != null);
     const request: metadata.QuePaxaReplicaAdmissionRequest = .{
@@ -2249,10 +2249,10 @@ test "QuePaxa HTTP catalog work publication fences a resumed owner after handoff
     }, maintenance);
     const enrolling = try feed_port.read(tmp, feed_id, maintenance);
     const before_handoff = try second.readCut();
-    const before_handoff_receipts = second.peer.log.first_requests.count();
+    const before_handoff_receipts = second.peer.log.indexedRequestCount();
     const successor = try second.claimWork(initial.generation);
     try std.testing.expectEqual(before_handoff.index + 1, successor.generation);
-    try std.testing.expectEqual(before_handoff_receipts, second.peer.log.first_requests.count());
+    try std.testing.expectEqual(before_handoff_receipts, second.peer.log.indexedRequestCount());
     const expire = antfly.metadata.quepaxa_catalog_http.expireChangefeeds;
     try std.testing.expectError(error.NotLeader, expire(&first, initial, 20, null, maintenance));
     try std.testing.expectEqualStrings(enrolling, try feed_port.read(tmp, feed_id, maintenance));
@@ -2706,7 +2706,7 @@ test "QuePaxa HTTP catalog runtime serves signed requests with an exclusive engi
         try std.testing.expectEqualStrings("InitialFkRetirementPublicationChanged", rejected.body);
         try std.testing.expectEqualDeep(before_ack, try catalog.readCut());
     }
-    const report_receipt_count = catalog.peer.log.first_requests.count();
+    const report_receipt_count = catalog.peer.log.indexedRequestCount();
     const before_reports = try catalog.readCut();
     var group_facts = [_]antfly.metadata.table_manager.GroupStatusReport{.{ .group_id = 700, .raft_term = 1 }};
     var report: antfly.metadata.table_manager.StoreStatusReport = .{
@@ -2790,7 +2790,7 @@ test "QuePaxa HTTP catalog runtime serves signed requests with an exclusive engi
     try std.testing.expectEqualDeep(replacement, progress.cursor);
     const baseline_cut = try catalog.readCut();
     try std.testing.expectEqual(before_reports.index + 5, baseline_cut.index);
-    try std.testing.expectEqual(report_receipt_count, catalog.peer.log.first_requests.count());
+    try std.testing.expectEqual(report_receipt_count, catalog.peer.log.indexedRequestCount());
     try std.testing.expectEqualDeep(progress, try client.reportNodeBaseline(follower_uri, registration.store_id, activate));
     try std.testing.expectEqualDeep(baseline_cut, try catalog.readCut());
     // Closing the serving process must free a retained transfer even if its

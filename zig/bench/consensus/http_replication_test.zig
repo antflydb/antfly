@@ -528,7 +528,7 @@ test "QuePaxa HTTP slot-bound retries recover by position and distinguish identi
     try std.testing.expectEqual(1, try second.submitSlotBoundAfter(0, 11, command, random, 32));
     try std.testing.expectError(error.PrefixChanged, second.submitSlotBoundAfter(0, 12, command, random, 32));
     try std.testing.expectEqual(2, try second.submitSlotBoundAfter(1, 12, command, random, 32));
-    try std.testing.expectEqual(0, second.log.first_requests.count());
+    try std.testing.expectEqual(0, second.log.indexedRequestCount());
     try std.testing.expectEqual(Log.slotBoundDigest(Log.slotBoundRequest(2, 12), command), (try second.log.committedPosition(2)).value);
     cluster.stop(2);
     const stable = second.log.store.last_lsn;
