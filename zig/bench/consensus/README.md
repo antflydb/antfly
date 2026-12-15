@@ -1270,6 +1270,19 @@ reported cutover was longer in both candidate trials. All four runs preserved
 every acknowledged increment on a cold quorum of the compacted voters.
 [Per-trial results and executable digests](results/hosted-compaction-apply-progress-2026-12-15-macos-arm64.jsonl)
 
+At `857057b5c4`, a data voter selects the compacted generation and resumes
+from its verified WAL state and apply cursor. Cold startup still validates
+the selected files. One scheduled four-client pair measured server cutovers
+of 102 and 47 ms before the change and 72 and less than 1 ms after it.
+In two alternating eight-client pairs with competing voter cutovers, median
+client time to observe both voters reopen fell from 2.55 s to 2.02 s, and the
+median longest write acknowledgment gap per run fell from 246 ms to 118 ms.
+Median server drain through reopen rose from 200 ms to 361 ms across the
+four cutovers per build. All six trials recovered acknowledged writes on a
+cold quorum, and the scheduled trials also replayed exact receipts.
+Live voter snapshot repair passed with the same candidate binary.
+[Per-trial results and executable digests](results/hosted-compaction-remount-2026-12-15-macos-arm64.jsonl)
+
 Use `--five-voter-replacement` to qualify a live five-voter drain with the same
 stripped binaries. The catalog worker reserves and activates the successor.
 The fixture checks the retired voter's work authority and the sealed archive,
