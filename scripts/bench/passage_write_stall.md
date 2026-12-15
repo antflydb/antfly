@@ -6936,3 +6936,49 @@ scopes. The active reader completed 9,602 checks without error. The
 reopened process reproduced 100 ordered HBC hits. This diagnostic
 supports routing equivalence for the observed splits only. Exclude
 its timings from performance comparisons.
+
+### Isolating exact payload redirection with a populated reader
+
+Use the writer-image comparison above, with the scoped reader on the
+replacement seed and the default repetitive split guard. Compare the
+receipts privately with
+`python3 scripts/bench/passage_replacement_audit.py --compare-images CONTROL_A SHARED_A`.
+For two repeats supply `CONTROL_A CONTROL_B SHARED_A SHARED_B`. Keep the
+binary, original snapshot, inputs and VM settings fixed. The checker
+requires matching ordered result and page digests for each route, full
+image coverage, matching split work and verified redirect activity. It
+returns only aggregate observations. Run the ordinary release audit
+without writer images. It rejects both image treatments.
+
+The matched 4-bit Linux run at `8f4705bc1b` reconstructed 146,275,056
+bytes in 2,688 compact blocks per trial. Each run processed 14,539
+native matrix vectors. Both returned the same ordered results on each
+route, verified tenant scope and projections, and reopened at 8844 with
+100 ordered HBC hits. Preparation is outside the replay interval.
+
+| Run order | Preparation s | Redirects | Replay reads | Payload s | Write p95 ms | Catch-up s | Rank one s | DB open s |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Shared | 80.43 | 8,161 | 15,124 | 34.63 | 207 | 56.16 | 57.25 | 37.43 |
+| Control | 56.12 | 0 | 23,806 | 65.96 | 280 | 87.27 | 88.26 | 30.52 |
+
+Both runs acknowledged all 128 batches and started at 8715. Each had
+one unassigned journal position, after batch 111 with sharing and 115
+in the control. The checker reports different replay windows. These
+single observations cannot establish a repeated improvement.
+
+New receipts include `passage_source_deferrals`. Each counter records
+a reservation deferred before primary publication during source WAL
+admission. Counters cannot exceed the observed gaps before their
+respective commits. The checker reports any remaining positions as
+unassigned and compares the complete commit and deferral schedules.
+This collection adds no journal reads.
+
+The subsequent streaming collector reuses the open writer page's CRC
+to find one candidate per checksum. It requires identical length and
+bytes before recording a redirect. A collision loses a sharing
+opportunity. The collector releases its sample dictionary once the
+131,072-entry hit list fills and continues counting rows for admission.
+The measurements above predate this change. Sharing remains opt-in.
+Run `zig build antfly-cold-storage-test` locally or build the standalone
+Linux suite with `zig build install-cold-storage-tests -Dtarget=aarch64-linux-musl`
+and run `cold-storage-tests --require-no-skips` on the matched VM.
