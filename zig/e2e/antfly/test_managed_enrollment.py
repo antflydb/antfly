@@ -5575,6 +5575,41 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
             assert cursor.description[2].type_code == 17
             return sorted(cursor.fetchall())
 
+        # Only the managed input has notes. A bare reference must resolve
+        # identically in projections, join residuals and hidden filters.
+        def bare_projection():
+            return reads.execute(
+                "SELECT id, notes FROM range_counts c JOIN range_records r "
+                "ON c.visits = r.visits",
+                binary=True,
+                prepare=True,
+            ).fetchall()
+
+        def bare_residual(marker):
+            return reads.execute(
+                "SELECT c.id, r._id FROM range_counts c LEFT JOIN range_records r "
+                "ON c.visits = r.visits AND notes = %s",
+                (marker,),
+                prepare=True,
+            ).fetchall()
+
+        def bare_filter():
+            return reads.execute(
+                "SELECT count(*) FROM range_records r JOIN range_counts c "
+                "ON r.visits = c.visits WHERE notes IS NOT NULL",
+                prepare=True,
+            ).fetchone()
+
+        def check_bare_denied():
+            for query in (
+                bare_projection,
+                lambda: bare_residual(rows[0][2]),
+                bare_filter,
+            ):
+                with pytest.raises(psycopg.errors.InsufficientPrivilege):
+                    query()
+
+        check_bare_denied()
         assert public_rows() == [("z-upper", 5)]
         # A nonshared protected column is never a NATURAL key. The reader
         # has neither decrypt role at this point.
@@ -5595,6 +5630,11 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
 
         change_grant(f"GRANT {role_names[2]} TO {reader[0]}")
         assert private_rows() == rows
+
+        assert bare_projection() == [("three", rows[0][2])]
+        assert bare_residual(rows[0][2]) == [("three", "0-lower")]
+        assert bare_residual(b"miss") == [("three", None)]
+        assert bare_filter() == (1,)
 
         joined = "FROM range_records r JOIN range_labels l ON r._id = l._id"
         for key, expected in (("0-lower", [(13,)]), (split_key, [])):
@@ -5681,6 +5721,13 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
                     prepare=True,
                 ).fetchall()
             )
+
+        def ambiguous_private():
+            return reads.execute(
+                "SELECT notes FROM range_records r JOIN range_labels l "
+                "ON r._id = l._id",
+                prepare=True,
+            ).fetchall()
 
         def ambiguous_key():
             return reads.execute(
@@ -6010,8 +6057,11 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
             ).fetchone()
 
         def check_distinct():
-            with pytest.raises(psycopg.errors.InsufficientPrivilege):
-                ambiguous_key()
+            # With decryption authorized, both the native and managed
+            # columns participate in standard SQL ambiguity checks.
+            for query in (ambiguous_key, ambiguous_private):
+                with pytest.raises(psycopg.errors.AmbiguousColumn):
+                    query()
             assert distinct_values() == sorted(
                 [(label_marker,), (rows[0][2],), (b"public-code",)]
             )
@@ -6235,6 +6285,7 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
             shadowed_order,
             distinct_count,
             ambiguous_key,
+            ambiguous_private,
         ):
             with pytest.raises(psycopg.errors.InsufficientPrivilege):
                 query()
@@ -6340,6 +6391,7 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
             shadowed_order,
             distinct_count,
             ambiguous_key,
+            ambiguous_private,
         ):
             with pytest.raises(psycopg.errors.InsufficientPrivilege):
                 query()
@@ -6866,6 +6918,9 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
             assert wide_partition() == expected_partition
             assert wide_conditional() == expected_conditional
         change_grant(f"REVOKE {role_names[2]} FROM {reader[0]}")
+        check_bare_denied()
+        with pytest.raises(psycopg.errors.InsufficientPrivilege):
+            ambiguous_private()
         with pytest.raises(psycopg.errors.InsufficientPrivilege):
             matched_ids()
         with pytest.raises(psycopg.errors.InsufficientPrivilege):

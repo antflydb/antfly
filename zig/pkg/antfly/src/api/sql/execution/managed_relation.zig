@@ -79,7 +79,7 @@ const ScalarInputs = struct {
         if (depth == 0) return error.Forbidden;
         switch (predicate.*) {
             inline .comparison, .is_null => |condition| if (inputs) |binding| {
-                try selectInputKey(binding.source, binding.target, binding.names, condition.field, binding.selected);
+                selectInputKey(binding.source, binding.target, binding.names, condition.field, binding.selected);
             },
             .conjunction, .disjunction => |pair| {
                 try visitFilter(inputs, pair.left, depth - 1);
@@ -106,7 +106,7 @@ const ScalarInputs = struct {
         switch (node.*) {
             .literal => {},
             .column => |field| if (inputs) |binding| {
-                try selectInputKey(binding.source, binding.target, binding.names, field, binding.selected);
+                selectInputKey(binding.source, binding.target, binding.names, field, binding.selected);
             },
             .binary => |pair| switch (pair.op) {
                 .eq, .neq, .lt, .lte, .gt, .gte, .@"and", .@"or", .is_distinct, .is_not_distinct => {
@@ -218,10 +218,7 @@ pub fn configureJoinedRead(root: *Adapter, statement: local.sql_ast.Statement) b
             ScalarInputs.visitProjection(null, expr) catch return false;
             continue;
         }
-        // A USING or NATURAL output can name a merged key. Both inputs
-        // already participate in the same grant checks as hidden keys.
-        if (source.join.keys != .natural and std.mem.indexOfScalar(u8, column.field, 0) == null and
-            (source.join.keys != .using or columnOrdinal(source.join.keys.using, column.field) == null)) return false;
+        if (column.field.len == 0) return false;
     }
     root.managed_join = source;
     root.managed_group_keys = select.group_by;
@@ -245,11 +242,6 @@ fn directJoin(source: *const local.sql_ast.Relation, depth: usize) bool {
         },
         else => return false,
     }
-}
-
-fn projectsFrom(source: *const local.sql_ast.Relation, target: domain.Target, field: []const u8) bool {
-    const end = std.mem.lastIndexOfScalar(u8, field, 0) orelse return false;
-    return containsTable(source, target, field[0..end]);
 }
 
 fn containsTable(source: *const local.sql_ast.Relation, target: domain.Target, qualifier: ?[]const u8) bool {
@@ -368,30 +360,25 @@ fn selectJoinKeys(source: *const local.sql_ast.Relation, target: domain.Target, 
 
 // DISTINCT ON and ORDER BY both resolve a complete output alias before
 // looking up an input column. Projections already carry their own grants.
-fn selectReadKey(root: *const Adapter, target: domain.Target, names: []const []const u8, field: []const u8, selected: *PrivateColumns) !void {
+fn selectReadKey(root: *const Adapter, target: domain.Target, names: []const []const u8, field: []const u8, selected: *PrivateColumns) void {
     for (root.managed_plaintext_projections) |projection| {
         if (projection.wildcard) continue;
         if (std.mem.eql(u8, projection.alias orelse projection.field, field)) return;
     }
-    return selectInputKey(root.managed_join, target, names, field, selected);
+    selectInputKey(root.managed_join, target, names, field, selected);
 }
 
 // GROUP BY and aggregate arguments resolve input names before output
 // aliases. A public projection alias must never mask a protected input.
-fn selectInputKey(join: ?*const local.sql_ast.Relation, target: domain.Target, names: []const []const u8, field: []const u8, selected: *PrivateColumns) !void {
+fn selectInputKey(join: ?*const local.sql_ast.Relation, target: domain.Target, names: []const []const u8, field: []const u8, selected: *PrivateColumns) void {
     const ordinal = columnOrdinal(names, unqualified(field)) orelse return;
     if (join) |source| {
-        if (std.mem.indexOfScalar(u8, field, 0) == null) {
-            // Omitted private inputs must not make a bare key resolve to a
-            // different relation. NATURAL also allows nonshared inputs.
-            if (source.join.keys == .natural) {
-                selected.set(ordinal);
-                return;
-            }
-            if (source.join.keys == .using and columnOrdinal(source.join.keys.using, field) != null) return;
-            return error.Forbidden;
-        }
-        if (!projectsFrom(source, target, field)) return;
+        // Include every in-scope candidate for a bare name. Omitting a
+        // private candidate could silently bind the name to a public peer.
+        // The SQL binder resolves merged keys and rejects ambiguities once
+        // each managed input has checked its own grants.
+        const qualifier = if (std.mem.lastIndexOfScalar(u8, field, 0)) |end| field[0..end] else null;
+        if (!containsTable(source, target, qualifier)) return;
     }
     selected.set(ordinal);
 }
@@ -743,13 +730,7 @@ pub fn bind(root: *Adapter, a: A, target: domain.Target, table: domain.ResolvedT
             try ScalarInputs.visitProjection(inputs, expr);
             continue;
         }
-        if (natural_peer_id != null) {
-            try selectInputKey(root.managed_join, target, protected_names, projection.field, &selected);
-            continue;
-        }
-        if (root.managed_join) |source| if (!projectsFrom(source, target, projection.field)) continue;
-        const ordinal = columnOrdinal(protected_names, unqualified(projection.field)) orelse continue;
-        selected.set(ordinal);
+        selectInputKey(root.managed_join, target, protected_names, projection.field, &selected);
     };
     if (action == .read) {
         for (root.managed_group_keys) |key| {
@@ -757,7 +738,7 @@ pub fn bind(root: *Adapter, a: A, target: domain.Target, table: domain.ResolvedT
         }
         for (root.managed_distinct_keys orelse &.{}) |key| {
             if (key.* == .column) {
-                try selectReadKey(root, target, protected_names, key.column, &selected);
+                selectReadKey(root, target, protected_names, key.column, &selected);
             } else try ScalarInputs.visit(inputs, key, false, 32);
         }
         for (root.managed_plaintext_order) |order| {
@@ -766,7 +747,7 @@ pub fn bind(root: *Adapter, a: A, target: domain.Target, table: domain.ResolvedT
             if (order.expression) |expr| {
                 try ScalarInputs.visitProjection(inputs, expr);
             } else if (order.position == null) {
-                try selectReadKey(root, target, protected_names, order.field, &selected);
+                selectReadKey(root, target, protected_names, order.field, &selected);
             }
         }
     }
