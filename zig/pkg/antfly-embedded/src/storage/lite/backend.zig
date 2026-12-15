@@ -391,7 +391,6 @@ pub const Handle = struct {
                 // Lite file -- never the virtual `native_index_base_path`
                 // used for index namespacing below.
                 opts.index_backends.native_catalog_scratch_dir = std.fs.path.dirname(self.native_docstore.?.file.path) orelse ".";
-                opts.index_backends.native_catalog_scratch_encrypted = self.native_docstore.?.file.page_cipher != null;
                 opts.index_backends.text_lsm_storage = storage;
                 opts.index_backends.dense_lsm_storage = storage;
                 opts.index_backends.vector_block_storage = storage;
@@ -486,7 +485,6 @@ pub const Handle = struct {
         // large-payload typed staging to the real host directory, not the
         // virtual per-namespace `index_base_path` set below.
         opts.index_backends.native_catalog_scratch_dir = std.fs.path.dirname(self.native_docstore.?.file.path) orelse ".";
-        opts.index_backends.native_catalog_scratch_encrypted = self.native_docstore.?.file.page_cipher != null;
         opts.index_backends.text_lsm_storage = storage;
         opts.index_backends.dense_lsm_storage = storage;
         opts.index_backends.vector_block_storage = storage;
@@ -2205,7 +2203,17 @@ test "encrypted sparse scratch compacts and cold reopens directory and named Lit
             opts.primary_backend.lsm.directory_key = .{ .io = io, .provider = ring.provider(), .owner = "sparse-owner", .index_format = if (text_enrolled) .text else .primary };
             var db = try db_mod.DB.open(a, if (text_enrolled) directory.path() else historical.path(), opts);
             defer db.close();
-            try std.testing.expectEqual(text_enrolled, db.core.index_manager.directory_text_owner != null);
+            try std.testing.expectEqual(text_enrolled, db.core.index_manager.protection.owner(.text) != null);
+            // Even a primary-only enrollment must protect temporary text
+            // runs without changing the durable enrollment during reopen.
+            if (!reopened) try db.addIndex(.{ .name = "text", .kind = .full_text, .config_json = "{}" });
+            const text = &db.core.index_manager.textIndexEntry("text").?.persistent;
+            try std.testing.expectEqual(text_enrolled, text.text_scopes != null);
+            try std.testing.expect(text.scratch_requires_encryption);
+            try std.testing.expect(text.privateScratchDirectory("untrusted fallback") == null);
+            const scratch = text.mergeScratch() orelse return error.MissingProtectedScratch;
+            try std.testing.expect(scratch.encrypted_runs);
+            try std.testing.expectEqualStrings(text.segment_files.?.root_dir, scratch.directory);
             try exerciseSparseScratch(&db, io, reopened, null);
         }
         var handle = if (reopened) try Handle.open(a, path, .{ .file_key_provider = ring.provider(), .io = io }) else try Handle.createWithOptions(a, path, .{ .file_key_provider = ring.provider(), .io = io, .reclamation = .{ .enabled = false } });
@@ -2224,6 +2232,7 @@ fn exerciseSparseScratch(db: *db_mod.DB, io: std.Io, reopened: bool, lite_direct
     const a = std.testing.allocator;
     const sparse = @import("../../sparse/sparse.zig");
     const manager = db.core.index_manager;
+    if (lite_directory != null) try std.testing.expect(manager.protection == .scratch_only);
     const score = manager.sparseScratchOptions(io, "/unused-sparse-fallback").?;
     try std.testing.expect(score.encrypted_runs);
     try std.testing.expectEqualStrings(lite_directory orelse manager.base_path, score.directory);

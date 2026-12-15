@@ -377,6 +377,12 @@ pub const PrimaryStoreOwner = union(enum) {
         };
     }
 
+    pub fn indexProtection(self: *PrimaryStoreOwner) db_config.IndexProtection {
+        const backend = self.lsmBackend() orelse return .plaintext;
+        if (backend.owned_directory_protection) |parent| return .{ .directory = parent };
+        return if (backend.options.wal_protection != null) .scratch_only else .plaintext;
+    }
+
     /// Reopen an immutable native cut with the credentials its format requires.
     /// Managed cuts retain the wrapped DEK that was current when the cut was pinned.
     pub fn openSealedPrimary(self: *PrimaryStoreOwner, alloc: Allocator, io: std.Io, path: []const u8, artifact_version: u32) !lsm_backend_mod.Backend {

@@ -311,10 +311,41 @@ pub const sparse_lsm_options_default = graph_reverse_lsm_options_default;
 /// remains closed until every possible shard owner advertises support.
 pub const DenseNativeMigrationPolicySource = @import("runtime_callbacks.zig").DenseNativeMigrationPolicySource;
 
+/// Resolved once per mount. A WAL-only key protects no durable index
+/// domain. It still requires disposable encrypted scratch. Directory
+/// enrollment comes exclusively from the authenticated mounted root.
+pub const IndexProtection = union(enum) {
+    plaintext,
+    scratch_only,
+    directory: *const lsm_backend_mod.WalProtection,
+
+    pub fn owner(self: IndexProtection, minimum: @import("../../common/directory_key.zig").IndexFormat) ?*const lsm_backend_mod.WalProtection {
+        const parent = switch (self) {
+            .plaintext, .scratch_only => return null,
+            .directory => |parent| parent,
+        };
+        return if (parent.index_format.includes(minimum)) parent else null;
+    }
+
+    pub fn protectScratch(self: IndexProtection) bool {
+        return self != .plaintext;
+    }
+};
+
 pub const IndexBackendOptions = struct {
-    /// Borrowed from this database's mounted primary and rebound on every open.
-    directory_text_owner: ?*const lsm_backend_mod.WalProtection = null,
-    directory_primary_encrypted: bool = false,
+    /// Scratch can mix inputs across indexes. Resolve the strongest
+    /// requirement once, even if only one native sink is present.
+    pub fn resolveProtection(self: *const IndexBackendOptions, mounted: IndexProtection) IndexProtection {
+        if (mounted != .plaintext) return mounted;
+        const Sink = persistent_mod.NativeCatalogSink;
+        if (Sink.protectScratch(self.text_main_native_catalog_sink) or
+            Sink.protectScratch(self.sparse_main_native_catalog_sink) or
+            Sink.protectScratch(self.dense_main_native_catalog_sink) or
+            Sink.protectScratch(self.graph_native_catalog_sink)) return .scratch_only;
+        return .plaintext;
+    }
+
+    protection: IndexProtection = .plaintext,
     text_main_backend: persistent_mod.MainBackend = .lsm,
     /// Required when `text_main_backend == .native_catalog` (Lite only). See
     /// `storage/native_catalog_backend.zig:Sink`.
@@ -334,7 +365,6 @@ pub const IndexBackendOptions = struct {
     /// to the directory containing its own on-disk file. See
     /// `persistent.PersistentIndexOptions.scratch_dir`.
     native_catalog_scratch_dir: ?[]const u8 = null,
-    native_catalog_scratch_encrypted: bool = false,
     graph_reverse_backend: graph_mod.ReverseBackend = .lsm,
     /// Required when `graph_reverse_backend == .native_catalog` (Lite only).
     /// See `graph/graph.zig:NativeCatalogSink` and `storage/
@@ -581,7 +611,6 @@ pub fn indexBackendOptionsForPrimary(
         .graph_reverse_backend = if (graph_storage_override) overrides.graph_reverse_backend else graphReverseBackendForPrimary(kind),
         .graph_native_catalog_sink = overrides.graph_native_catalog_sink,
         .native_catalog_scratch_dir = overrides.native_catalog_scratch_dir,
-        .native_catalog_scratch_encrypted = overrides.native_catalog_scratch_encrypted,
         .text_lsm_storage = overrides.text_lsm_storage orelse if (kind == .lsm) primary_lsm_storage else null,
         .dense_lsm_storage = overrides.dense_lsm_storage orelse if (kind == .lsm) primary_lsm_storage else null,
         .vector_block_storage = overrides.vector_block_storage orelse if (kind == .lsm) primary_lsm_storage else null,
@@ -825,6 +854,20 @@ test "index backend resolver forwards the native catalog sink override" {
     try std.testing.expectEqual(persistent_mod.MainBackend.native_catalog, opts.text_main_backend);
     try std.testing.expect(opts.text_main_native_catalog_sink != null);
     try std.testing.expectEqual(@as(*anyopaque, &marker), opts.text_main_native_catalog_sink.?.ptr);
+
+    // Exercise every native sink independently. A new sink must survive
+    // primary resolution and require protected scratch by default.
+    inline for (@typeInfo(IndexBackendOptions).@"struct".field_names) |field| {
+        if (@FieldType(IndexBackendOptions, field) == ?persistent_mod.NativeCatalogSink) {
+            var input: IndexBackendOptions = .{};
+            @field(input, field) = sink;
+            const mounted = indexBackendOptionsForPrimary(.mem, null, null, null, 0, null, true, input);
+            try std.testing.expect(mounted.resolveProtection(.plaintext) == .scratch_only);
+            @field(input, field).?.scratch_policy = .plaintext;
+            try std.testing.expect(input.resolveProtection(.plaintext) == .plaintext);
+            try std.testing.expect(input.resolveProtection(.scratch_only) == .scratch_only);
+        }
+    }
 }
 
 test "index lsm profiles inherit shared cache root generation and overrides" {

@@ -2765,7 +2765,8 @@ pub const SparseIndex = struct {
         var result: SparseIndex = .{
             .alloc = alloc,
             .directory_scope = scope,
-            .scratch_requires_encryption = opts.scratch_requires_encryption or opts.lsm_options.wal_protection != null or opts.lsm_options.directory_key != null,
+            .scratch_requires_encryption = opts.scratch_requires_encryption or opts.lsm_options.wal_protection != null or opts.lsm_options.directory_key != null or
+                NativeCatalogSink.protectScratch(opts.main_native_catalog_sink),
             .store = opened.store,
             .owner = opened.owner,
             .chunk_size = opts.chunk_size,

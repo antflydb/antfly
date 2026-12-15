@@ -4610,12 +4610,7 @@ pub const DB = struct {
             var opened_primary = try openPrimaryStore(alloc, path, core_opts);
             // Child and shadow owners must take the key of their own mounted
             // primary. Input options can have originated on another table.
-            const directory_protection = switch (opened_primary.owner) {
-                .lsm => |mounted| mounted.handle.backend.owned_directory_protection,
-                else => null,
-            };
-            resolved_config.index_backends.directory_primary_encrypted = directory_protection != null;
-            resolved_config.index_backends.directory_text_owner = if (directory_protection) |scope| if (scope.index_format.includes(.text)) scope else null else null;
+            resolved_config.index_backends.protection = resolved_config.index_backends.resolveProtection(opened_primary.owner.indexProtection());
             var opened_primary_owned = true;
             errdefer if (opened_primary_owned) {
                 var failed_primary = opened_primary;
@@ -5984,7 +5979,7 @@ pub const DB = struct {
         const source = try self.alloc.create(vector_payload_store_mod.Store);
         errdefer self.alloc.destroy(source);
         var source_policy = vector_payload_store_mod.Store.OpenPolicy.fromEnvironment();
-        source_policy.directory_parent = self.core.index_manager.directory_text_owner;
+        source_policy.directory_parent = self.core.index_manager.protection.owner(.vector_wal);
         source_policy.inventory_read_only = self.open_mode != .query_readonly;
         source_policy.managed_checkpoint = !builtin.single_threaded and builtin.os.tag != .freestanding and
             self.start_index_workers and self.start_independent_maintenance;
@@ -28005,7 +28000,7 @@ pub const DB = struct {
             defer self.alloc.free(vector_current);
             if (try snapshotPathExists(io, vector_current)) {
                 var source_policy = vector_payload_store_mod.Store.OpenPolicy.fromEnvironment();
-                source_policy.directory_parent = self.core.index_manager.directory_text_owner;
+                source_policy.directory_parent = self.core.index_manager.protection.owner(.vector_wal);
                 vector_source = try vector_payload_store_mod.Store.openManagedWithPolicy(self.alloc, null, vector_storage.storage(), vector_root, true, source_policy);
                 store.configurePayloadPolicy(vector_source.?.interface(), false, null);
             }
@@ -106163,6 +106158,51 @@ test "db document extraction transcript segments time chunk artifacts" {
     try std.testing.expectEqual(@as(f64, 2500), last_end_ms);
 }
 
+test "db directory encryption binds index protection to the mounted primary across every enrollment" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    const Format = @import("../../common/directory_key.zig").IndexFormat;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "ring", .data =
+        \\{"active":"a","keys":[{"id":"a","key":"abababababababababababababababababababababababababababababababab"}]}
+    });
+    const key_path = try tmp.dir.realPathFileAlloc(io, "ring", a);
+    defer a.free(key_path);
+    var ring = @import("../../common/secret_keyring.zig").Keyring{ .alloc = a, .io = io, .path = key_path };
+    var foreign = lsm_backend_mod.WalProtection.initForDirectory(io, &@splat(4), @splat(1));
+    defer foreign.deinit();
+    foreign.index_format = .paged_vector_metadata;
+    var opts = OpenOptions{ .start_optional_runtimes = false, .start_index_workers = false };
+    opts.primary_backend = .{ .lsm = db_config.primary_lsm_options_default };
+    opts.index_backends.protection = .{ .directory = &foreign };
+    for (std.enums.values(Format)) |format| {
+        var dir = try TestDirectory.init("mounted-index-protection");
+        defer dir.cleanup();
+        for ([_]bool{ false, true }) |reopen| {
+            // A new creation preference on a later open must never change
+            // the enrollment authenticated by the original directory.
+            opts.primary_backend.lsm.directory_key = .{ .io = io, .provider = ring.provider(), .owner = @tagName(format), .index_format = if (reopen) .paged_vector_metadata else format };
+            var db = try DB.open(a, dir.path(), opts);
+            defer db.close();
+            const mounted = db.core.primary_store_owner.lsmBackend().?.owned_directory_protection.?;
+            const protection = db.core.index_manager.protection;
+            try std.testing.expect(protection.protectScratch());
+            for (std.enums.values(Format)) |minimum| {
+                const expected = if (format.includes(minimum)) mounted else null;
+                try std.testing.expect(protection.owner(minimum) == expected);
+                try std.testing.expect(db.index_backends.protection.owner(minimum) == expected);
+            }
+        }
+    }
+    var dir = try TestDirectory.init("unmanaged-index-protection");
+    defer dir.cleanup();
+    opts.primary_backend.lsm.directory_key = null;
+    var plain = try DB.open(a, dir.path(), opts);
+    defer plain.close();
+    try std.testing.expect(plain.core.index_manager.protection == .plaintext);
+}
+
 test "db directory encryption splits primary data under an independent child key" {
     const a = std.testing.allocator;
     var source = try TestDirectory.init("parent");
@@ -106187,6 +106227,8 @@ test "db directory encryption splits primary data under an independent child key
     {
         var parent = try DB.open(a, source.path(), parent_opts);
         defer parent.close();
+        try std.testing.expect(parent.core.index_manager.protection == .scratch_only);
+        try std.testing.expect(parent.core.index_manager.protection.owner(.text) == null);
         try parent.batch(.{ .writes = &.{
             .{ .key = "doc:a", .value = "{\"side\":\"left\"}" },
             .{ .key = "doc:z", .value = "{\"side\":\"right\"}" },

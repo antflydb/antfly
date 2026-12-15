@@ -106,6 +106,12 @@ pub const ScopedMutations = struct {
 };
 
 pub const Sink = struct {
+    pub fn protectScratch(sink: ?Sink) bool {
+        return if (sink) |catalog| catalog.scratch_policy == .encrypted else false;
+    }
+
+    /// A new catalog adapter must explicitly opt into plaintext scratch.
+    scratch_policy: enum { encrypted, plaintext } = .encrypted,
     ptr: *anyopaque,
     /// Apply every mutation in `mutations`, in order, as ONE native
     /// transaction (one `syncData`/checkpoint publication if `durable`, or

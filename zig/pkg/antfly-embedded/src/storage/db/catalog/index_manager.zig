@@ -1499,9 +1499,7 @@ pub const IndexManager = struct {
     /// Owned copy of `IndexBackendOptions.native_catalog_scratch_dir`. See
     /// `persistent.PersistentIndexOptions.scratch_dir`.
     native_catalog_scratch_dir: ?[]u8 = null,
-    native_catalog_scratch_encrypted: bool = false,
-    directory_text_owner: ?*const lsm_backend_mod.WalProtection = null,
-    directory_primary_encrypted: bool = false,
+    protection: db_config.IndexProtection = .plaintext,
     /// #1216 (creation side): borrowed, set only by `addWithOptions`
     /// (never by anything reopen uses) for the duration of its one call
     /// into `openConfiguredIndexWithAuthorization`, and cleared
@@ -3848,9 +3846,7 @@ pub const IndexManager = struct {
             .alloc = alloc,
             .base_path = try alloc.dupe(u8, base_path),
             .native_catalog_scratch_dir = native_catalog_scratch_dir,
-            .native_catalog_scratch_encrypted = opts.native_catalog_scratch_encrypted,
-            .directory_text_owner = opts.directory_text_owner,
-            .directory_primary_encrypted = opts.directory_primary_encrypted,
+            .protection = opts.resolveProtection(opts.protection),
             .byte_range = .{ .start = "", .end = "" },
             .relaxed_split_durability = false,
             .leann_replication = opts.leann_replication,
@@ -7826,23 +7822,17 @@ pub const IndexManager = struct {
     }
 
     fn postingScope(self: *const IndexManager, name: []const u8) ?@import("../../posting_segment_store.zig").DirectoryScope {
-        const parent = self.vectorWalOwner() orelse return null;
-        if (!parent.index_format.includes(.posting_segments)) return null;
+        const parent = self.protection.owner(.posting_segments) orelse return null;
         return .init(parent, name);
     }
 
     fn vectorWalOwner(self: *const IndexManager) ?*const lsm_backend_mod.WalProtection {
-        const owner = self.directory_text_owner orelse return null;
-        return if (owner.index_format.includes(.vector_wal)) owner else null;
-    }
-
-    fn sparseScratchEncrypted(self: *const IndexManager) bool {
-        return self.native_catalog_scratch_encrypted or self.directory_primary_encrypted;
+        return self.protection.owner(.vector_wal);
     }
 
     fn sparseDirectoryOptions(self: *IndexManager, name: []const u8) @FieldType(sparse_mod.SparseIndexOptions, "directory_index") {
-        const owner = self.directory_text_owner orelse return null;
-        return if (owner.index_format.includes(.sparse)) .{ .parent = owner, .index_name = name } else null;
+        const owner = self.protection.owner(.sparse) orelse return null;
+        return .{ .parent = owner, .index_name = name };
     }
 
     pub fn resetSparseIndexForArtifactRebuild(self: *IndexManager, index_name: []const u8) !void {
@@ -7859,7 +7849,7 @@ pub const IndexManager = struct {
         defer self.alloc.free(zpath);
         entry.index = try sparse_mod.SparseIndex.open(self.alloc, zpath, .{
             .directory_index = self.sparseDirectoryOptions(index_name),
-            .scratch_requires_encryption = self.sparseScratchEncrypted(),
+            .scratch_requires_encryption = self.protection.protectScratch(),
             .no_sync = self.relaxed_split_durability,
             .no_meta_sync = self.relaxed_split_durability,
             .backend = self.sparse_backend,
@@ -23118,7 +23108,7 @@ pub const IndexManager = struct {
     /// their runs on the primary volume with a disposable per-run key.
     pub fn sparseScratchOptions(self: *IndexManager, runtime: ?std.Io, fallback: []const u8) ?@import("../../../spill_sort.zig").Options {
         const io = runtime orelse return null;
-        const encrypted = self.sparseScratchEncrypted();
+        const encrypted = self.protection.protectScratch();
         const directory = if (self.sparse_backend == .native_catalog)
             self.native_catalog_scratch_dir orelse return null
         else if (self.effectiveSparseStorage()) |storage|
@@ -25703,7 +25693,7 @@ pub const IndexManager = struct {
                     .io = self.io,
                     .main_backend = self.text_main_backend,
                     .main_native_catalog_sink = self.text_main_native_catalog_sink,
-                    .directory_text = if (self.directory_text_owner) |parent| .{ .parent = parent, .index_name = cfg.name } else null,
+                    .directory_text = if (self.protection.owner(.text)) |parent| .{ .parent = parent, .index_name = cfg.name } else null,
                     .main_lsm_storage = self.effectiveTextMainStorage(),
                     .wal_storage = self.effectiveTextWalStorage(),
                     .main_lsm_options = self.text_main_lsm_options,
@@ -25715,7 +25705,7 @@ pub const IndexManager = struct {
                     .main_no_meta_sync = self.relaxed_split_durability,
                     .wal_no_sync = self.relaxed_split_durability,
                     .scratch_dir = if (self.text_main_backend == .native_catalog) self.native_catalog_scratch_dir else null,
-                    .scratch_requires_encryption = self.native_catalog_scratch_encrypted,
+                    .scratch_requires_encryption = self.protection.protectScratch(),
                 };
                 var restart_trace = @import("../../benchmark_device_io.zig").RestartTrace.begin();
                 var persistent = openTextPersistentIndexWithRetry(self.alloc, persistent_opts) catch |err| {
@@ -26047,7 +26037,7 @@ pub const IndexManager = struct {
                     // LEANN persists its graph beside the empty HBC root
                     // through the configured storage provider.
                     const leann_store = try leann_store_mod.LeannStore.open(self.alloc, self.checkpointIo(), path, .{
-                        .directory_index = if (self.directory_text_owner) |owner| if (owner.index_format.includes(.leann)) .{ .parent = owner, .name = cfg.name } else null else null,
+                        .directory_index = if (self.protection.owner(.leann)) |owner| .{ .parent = owner, .name = cfg.name } else null,
                         .dims = dense_cfg.dims,
                         .metric = dense_cfg.metric,
                         .max_degree = leann_opts.max_degree,
@@ -26287,7 +26277,7 @@ pub const IndexManager = struct {
 
                 var index = try sparse_mod.SparseIndex.open(self.alloc, zpath, .{
                     .directory_index = self.sparseDirectoryOptions(cfg.name),
-                    .scratch_requires_encryption = self.sparseScratchEncrypted(),
+                    .scratch_requires_encryption = self.protection.protectScratch(),
                     .no_sync = self.relaxed_split_durability,
                     .no_meta_sync = self.relaxed_split_durability,
                     .backend = self.sparse_backend,

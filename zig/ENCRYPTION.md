@@ -2934,6 +2934,34 @@ A portable `.afb` export contains plaintext. For encrypted portable archives, se
 
 ## Shared storage protection
 
+At database open, the [mounted primary](pkg/antfly-embedded/src/storage/db/core.zig)
+supplies the [index protection context](pkg/antfly-embedded/src/storage/db/config.zig).
+The database discards any directory key pointer copied from another
+table's index options. Text, sparse, LEANN, vector WAL, posting segments
+and source vector stores check the authenticated enrollment of this mount.
+Index repair and shadow managers reuse the resolved options. The context
+borrows the open primary's key for its lifetime. These checks require no
+provider calls during index reads or writes.
+
+A protected primary requires encrypted text and sparse scratch even if
+its durable enrollment only covers the primary. A standalone WAL key
+also protects scratch without authorizing durable index key derivation.
+This leaves the durable enrollment unchanged. For Lite, the native
+catalog sink derives the scratch requirement from the mounted file.
+A new native catalog sink defaults to encrypted scratch. A single
+protected sink requires protected scratch across the index manager.
+An explicit plaintext sink cannot weaken the mounted primary's policy.
+
+Stripped Debug tests opened and reopened all 12 directory enrollment
+levels with a different owner's context in the supplied options. They
+checked each permitted key scope against the mounted owner. Separate
+tests covered the four native catalog sinks, text and sparse scratch
+on a primary-only directory, split keys, source vector replacement and
+native checkpoint recovery. These scope checks do not establish byte
+coverage for every artifact. The macOS arm64 CLI `bad287d1ee05` passed
+six Lite checks covering independent keys, legacy wide keys, AFB and
+AFE restore, historical cipher reads and deferred index reopen.
+
 The [SQL spill manager](pkg/antfly-embedded/src/sql/spill.zig) owns the
 protection decision for all its files. Query operators, lake segment
 builders, distributed workers and search callers supply budgets and
@@ -2976,8 +3004,8 @@ retirement.
 
 These guarantees apply to the owners listed here. Separate lake staging
 directories and native index builders still need encrypted volumes.
-A common durable table context and shared streaming readers across
-engines remain open work.
+Extending the mounted context to every durable artifact and checkpoint
+owner and sharing streaming readers across engines remain open work.
 
 ## Proposed native protection
 

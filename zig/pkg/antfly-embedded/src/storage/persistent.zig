@@ -1170,7 +1170,7 @@ pub const PersistentIndex = struct {
     main_store_owner: MainStoreOwner,
     text_scopes: ?*TextScopes = null,
     segment_files: ?SegmentFileStore,
-    /// Set only when `segment_files == null` (the `.native_catalog` case).
+    /// Native catalog host directory or private staging for a protected owner.
     /// See `PersistentIndexOptions.scratch_dir` and `privateScratchDirectory`.
     scratch_dir: ?[]const u8 = null,
     scratch_requires_encryption: bool = false,
@@ -1956,6 +1956,8 @@ pub const PersistentIndex = struct {
             alloc.free(wal_entries);
         }
 
+        const protected_scratch = opts.scratch_requires_encryption or scopes != null or
+            NativeCatalogSink.protectScratch(opts.main_native_catalog_sink);
         var pi = PersistentIndex{
             .storage_mu = storage_mu,
             .io = opts.io,
@@ -1965,8 +1967,11 @@ pub const PersistentIndex = struct {
             .main_store_owner = opened_main.owner,
             .segment_files = segment_files,
             .text_scopes = scopes,
-            .scratch_dir = if (scopes != null) segment_files.?.root_dir else if (segment_files == null) opts.scratch_dir else null,
-            .scratch_requires_encryption = opts.scratch_requires_encryption or scopes != null,
+            .scratch_dir = if (segment_files) |store|
+                if (protected_scratch) store.storage.privateScratchDirectory(store.root_dir) else null
+            else
+                opts.scratch_dir,
+            .scratch_requires_encryption = protected_scratch,
             .wal = wal,
             .committed_lsn = committed_lsn,
             .main_backend = opts.main_backend,
