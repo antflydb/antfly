@@ -3360,8 +3360,18 @@ the filter was removed.
 Stripped Debug CLI `1f140b0d533c` passed the combined full-text,
 highlight and traversal checks in directories and on encrypted APFS
 with one and three shards. The cases included revocation, restart,
-regrant and denial by a source row policy. The dense and sparse list
-checks have focused test coverage only.
+regrant and denial by a source row policy.
+
+Stripped Debug CLI `93e2745e12f8` passed combined dense ranking and
+public text search on both storage
+profiles. An authorized reader saw both semantic candidates and highlighted
+text. A missing source grant or a restrictive source row policy denied
+the combined ranking and count. The row policy remained effective after
+restart. An audience covering protected artifacts now pins ordinary ranked
+and membership indexes with generation metadata, even without traversal.
+Focused tests check changed generations. The same CLI passed the
+artifact source grant checks across standby promotion. Sparse list
+checks still have focused test coverage only.
 [Graph and ranked access tests](e2e/antfly/test_context_sources_auth.py)
 
 Forward artifact dependency reports require read access to the configured
@@ -6585,6 +6595,29 @@ Stripped Debug CLI `1f9fb185d8b9` repeated all four replacement cases,
 including both retirement decisions in the two-group outage drill.
 [Encrypted replacement test](e2e/antfly/test_backup_restore.py)
 
+With the ordinary Raft WAL keyring enabled, stripped Debug CLI
+`af254d246378` passed all four replacement cases on encrypted APFS.
+Stripped Debug CLI `93e2745e12f8` repeated those cases with node WAL
+encryption advertised to the descriptor factory before opening a group.
+The two-shard outage case rewrapped 27 live directories on three
+successors, including six WALs. Nine directories on the stopped outgoing
+disk still depended on the three previous wrapping keys. Rewrapping those
+nine and repeating the inventory and cold recovery cleared the directory
+dependencies across all four disks. A retained `raft-log/state-wal`
+with a protection marker but no envelope fails the local retirement audit.
+
+Each local Raft snapshot payload carries a separate wrapped key. Keep
+its historical WAL wrapping key until every dependent snapshot has been
+retired or independently migrated and verified. Directory rewrap alone
+does not update snapshot files. The rolling directory drill excludes
+external snapshot payloads. Separate checkpoint drills forced three-
+and five-voter groups to compact twice with lagging voters offline.
+After installation, the stopped laggards had version 3 snapshot envelopes
+and authenticated WAL directory keys. Reopening served the rows without
+another checkpoint install. Document split and merge on five voters
+and indexed relational split and merge on three and five voters also
+passed with replica-wide plaintext marker scans.
+
 #### Replacing an encrypted QuePaxa data voter
 
 Provision the incoming voter with its local journal, data apply, and table
@@ -7240,6 +7273,23 @@ including the interval with current data voters and released metadata.
 All nine rejected keys stayed absent after encrypted recovery. The other
 orders checked six rejected keys. Independent per-shard writes continued
 during the transition. This does not qualify uninterrupted atomic writes.
+
+With ordinary WAL protection added to the Raft recipient, stripped
+Debug CLI `af254d246378` passed native and encrypted portable restore
+from released v0.3.10 for documents and indexed relational tables on
+encrypted APFS. The metadata-first rolling document transfer checked
+39 distinct store identities across three recipient voters, including
+nine WALs. These checks restore into fresh protected directories.
+
+Two data-first document runs with that build stalled while current
+voters reported to v0.3.10 metadata. Its JSON reader rejects unknown
+capacity fields, even when they carry defaults. Stripped Debug CLI
+`17a2ee3df80b` omitted the false capacity flag and absent shortfall,
+keeping actual observations. Data-first encrypted transfers then passed
+for three-shard document and indexed relational tables, including
+recovery with all 39 recipient identities. The document case passed a
+second time on a fresh volume. This drill does not qualify
+a mixed-version cluster under an active capacity block.
 
 All four v0.3.10 transfers to encrypted QuePaxa passed. Six of eight
 transfers to encrypted Raft passed initially. Both portable relational

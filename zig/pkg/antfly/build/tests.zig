@@ -5029,7 +5029,10 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         "metadata http server returns retryable authority response when reconcile lease is not held",
     };
     const lib_metadata_logic_runtime_filters = selectTestFilters(b, &lib_metadata_logic_default_filters);
-    const lib_metadata_logic_tests = b.addTest(.{
+    // Metadata recovery reaches the storage ABI. Keep the provider link on
+    // this executable so other users of antfly_test_mod stay independent.
+    const lib_metadata_logic_tests = @import("linked_tests.zig").add(b, .{
+        .name = "metadata-logic-tests",
         .root_module = antfly_test_mod,
         .filters = compileFiltersWithAnchors(
             b,
@@ -5043,7 +5046,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     });
     const run_lib_metadata_logic_tests = addFilteredTestRunArtifactWithRuntimeFilters(
         b,
-        lib_metadata_logic_tests,
+        lib_metadata_logic_tests.executable,
         lib_metadata_logic_runtime_filters,
     );
     const lib_metadata_logic_test_step = b.step("antfly-metadata-logic-test", "Run metadata logic/state/planner tests");
@@ -10740,7 +10743,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         // enrichment-compute, and inference provider archives onto that whole family.
         // The metadata storage rotation test opens a checkpoint through the
         // kernel ABI. Both lane A and its storage inventory need the providers.
-        .linked_consumer_tests = std.mem.concat(b.allocator, *std.Build.Step.Compile, &.{ api_tests_addTests_result.linked_consumer_tests, data_tests_addTests_result.linked_consumer_tests, &.{ unit_metadata_tests[0], unit_metadata_baseline_tests[8], managed_raft_recovery_tests, quepaxa_mounted_tests.executable, mounted_batch_tests.executable, lite_cmd_tests, provisioned_query_visibility_tests.consumer.executable, graph_metric_remote_wire_tests.consumer.executable, lib_standalone_runtime_tests, native_schema_submission_tests.executable, standalone_restore_tests, system_catalog_standalone_tests, vopr_cli, vopr_runtime_regression_tests } }) catch @panic("OOM"),
+        .linked_consumer_tests = std.mem.concat(b.allocator, *std.Build.Step.Compile, &.{ api_tests_addTests_result.linked_consumer_tests, data_tests_addTests_result.linked_consumer_tests, &.{ unit_metadata_tests[0], unit_metadata_baseline_tests[8], lib_metadata_logic_tests.executable, managed_raft_recovery_tests, quepaxa_mounted_tests.executable, mounted_batch_tests.executable, lite_cmd_tests, provisioned_query_visibility_tests.consumer.executable, graph_metric_remote_wire_tests.consumer.executable, lib_standalone_runtime_tests, native_schema_submission_tests.executable, standalone_restore_tests, system_catalog_standalone_tests, vopr_cli, vopr_runtime_regression_tests } }) catch @panic("OOM"),
     };
 }
 
