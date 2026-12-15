@@ -22,6 +22,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -251,7 +252,7 @@ func indexedPage(raw []byte, r SearchRequest, fields *DocumentFields, memberFiel
 				snippet = projectedString(matches[0].Source, "$")
 			}
 		}
-		page.Hits = append(page.Hits, management.RankedHit{ItemId: h.ID, Title: shorten(title, 512), Uri: projectedString(h.Source, fields.URI), Snippet: shorten(snippet, 2048)})
+		page.Hits = append(page.Hits, management.RankedHit{ItemId: h.ID, ActivityAt: activityTime(h.Source, fields.Metadata), Title: shorten(title, 512), Uri: projectedString(h.Source, fields.URI), Snippet: shorten(snippet, 2048)})
 	}
 	return page, nil
 }
@@ -264,4 +265,36 @@ func shorten(s string, limit int) string {
 		i--
 	}
 	return strings.Clone(s[:i])
+}
+
+// Only project documented provider times. No other metadata is returned.
+func activityTime(raw json.RawMessage, metadata string) string {
+	if metadata == "" {
+		return ""
+	}
+	get := func(k string) string { return projectedString(raw, metadata+"."+k) }
+	var stamp string
+	switch get("resource") {
+	case "gmail":
+		ms, err := strconv.ParseInt(get("internal_date"), 10, 64)
+		if err != nil || ms <= 0 || ms > 253402300799999 {
+			return ""
+		}
+		return time.UnixMilli(ms).UTC().Format(time.RFC3339Nano)
+	case "calendar":
+		stamp = get("start.dateTime")
+		if stamp == "" {
+			if d, err := time.Parse(time.DateOnly, get("start.date")); err == nil {
+				return d.Format(time.DateOnly)
+			}
+		}
+	case "drive":
+		stamp = get("modified_at")
+	default:
+		return ""
+	}
+	if t, err := time.Parse(time.RFC3339, stamp); err == nil {
+		return t.UTC().Format(time.RFC3339Nano)
+	}
+	return ""
 }

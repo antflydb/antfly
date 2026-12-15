@@ -2032,6 +2032,10 @@
           "source_id": {
             "type": "string"
           },
+          "activity_at": {
+            "type": "string",
+            "description": "Optional provider activity time as RFC 3339 or an all-day calendar date (YYYY-MM-DD). Never the indexing time."
+          },
           "item_id": {
             "type": "string"
           },
