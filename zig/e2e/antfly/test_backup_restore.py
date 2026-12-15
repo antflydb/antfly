@@ -4875,6 +4875,8 @@ def _raft_snapshot_command(
         assert report["payload_key_id"] == key_id
         manifest_len = int.from_bytes(header[40:48], "little")
         assert report["witness_key_id"] == (key_id if manifest_len else None)
+        assert report["primary_key_id"] == key_id
+        assert report["frozen_key_id"] is None
     return report
 
 
@@ -4888,7 +4890,17 @@ def _raft_snapshot_frames(path):
 
 
 def _audit_snapshot_keys(
-    binary, wal, owner, old, new, reference, transfer, scope, *, old_paths
+    binary,
+    wal,
+    owner,
+    old,
+    new,
+    reference,
+    transfer,
+    scope,
+    *,
+    old_paths,
+    rotated=False,
 ):
     root = wal.parent.parent
     copies = []
@@ -4955,18 +4967,27 @@ def _audit_snapshot_keys(
     required = {c["ref"] for c in report["copies"] if c["status"] == "requires_key"}
     assert required == {str(path.relative_to(root)) for path in old_paths}
 
-    _check_snapshot_fleet(inventory, root, report, "test", expected)
+    _check_snapshot_fleet(inventory, root, report, scope, "test", expected)
 
-    # Even when all WAL keys are replaced, current and retained snapshots
-    # still need their original transfer key to open the inner checkpoint.
-    key_id = json.loads(transfer.read_text())["active"]
-    report = audit(copies, 1, key_id)
-    required = {c["ref"] for c in report["copies"] if c["status"] == "requires_key"}
-    assert required == {c["ref"] for c in copies if c["format"] == "raft_snapshot"}
-    _check_snapshot_fleet(inventory, root, report, key_id, 1)
+    # After rollover only the retained cut should depend on the old
+    # transfer key. Both cuts now use the replacement WAL key.
+    snapshots = {c["ref"] for c in copies if c["format"] == "raft_snapshot"}
+    assert snapshots
+    historical = {str(reference.relative_to(root))} if reference is not None else set()
+    if not rotated:
+        historical = snapshots
+    for key_id, dependencies in (
+        ("initial-transfer", historical),
+        ("next-transfer", snapshots - historical),
+    ):
+        expected = int(bool(dependencies))
+        report = audit(copies, expected, key_id)
+        required = {c["ref"] for c in report["copies"] if c["status"] == "requires_key"}
+        assert required == dependencies
+        _check_snapshot_fleet(inventory, root, report, scope, key_id, expected)
 
 
-def _check_snapshot_fleet(inventory, root, report, retiring, expected):
+def _check_snapshot_fleet(inventory, root, report, scope, retiring, expected):
     # Verify that the independently pinned inventory and receipt set yield
     # the same retirement decision when consumed by the fleet verifier.
     audit_file = inventory.parent / "snapshot-audit.json"
@@ -4985,6 +5006,7 @@ def _check_snapshot_fleet(inventory, root, report, retiring, expected):
                     {
                         "id": "voter",
                         "audit": "retained-backup-keys",
+                        "raft_snapshot_transfer_scopes": [scope],
                         "scope": {
                             "repository_roots": [],
                             "directory_envelope_roots": [str(root)],
@@ -5233,6 +5255,7 @@ def test_raft_encrypted_checkpoint_catches_up_offline_voter(monkeypatch, data_vo
             markers += [base64.b64encode(marker) for marker in markers]
             scope = cluster.process_env["ANTFLY_RAFT_DATA_SNAPSHOT_SCOPE"]
             wrong = keyring(work / "wrong-transfer.json", "initial-transfer")
+            references = {}
             for i in laggards:
                 replica, wal, owner, snapshots = voter_paths(i)
                 snapshot = next(snapshots.glob("state-*.snap"))
@@ -5294,6 +5317,7 @@ def test_raft_encrypted_checkpoint_catches_up_offline_voter(monkeypatch, data_vo
                 ]
                 _raft_snapshot_command(binary, reference, owner, old, reject=True)
                 audit(old_paths=set())
+                references[i] = reference
                 _assert_markers_absent(replica, markers)
             with monkeypatch.context() as keys:
                 keys.setitem(cluster.process_env, setting, str(new))
@@ -5329,13 +5353,49 @@ def test_raft_encrypted_checkpoint_catches_up_offline_voter(monkeypatch, data_vo
                     proc = cluster.data_procs[i]
                     proc.kill()
                     proc.wait(timeout=10)
-                    _, _, owner, snapshots = voter_paths(i)
+                    _, wal, owner, snapshots = voter_paths(i)
                     current = max(
                         snapshots.glob("state-*.snap"),
                         key=lambda path: int(path.name.split("-")[1]),
                     )
                     _raft_snapshot_command(
                         binary, current, owner, new, transfer=recipient, scope=scope
+                    )
+                    _raft_snapshot_command(
+                        binary,
+                        references[i],
+                        owner,
+                        new,
+                        transfer=recipient,
+                        scope=scope,
+                        reject=True,
+                    )
+                    _audit_snapshot_keys(
+                        binary,
+                        wal,
+                        owner,
+                        old,
+                        new,
+                        references[i],
+                        transfer,
+                        scope,
+                        old_paths=set(),
+                        rotated=True,
+                    )
+                    # Expire only the hard link created by this drill. Recheck
+                    # every remaining copy with the replacement key alone.
+                    references[i].unlink()
+                    _audit_snapshot_keys(
+                        binary,
+                        wal,
+                        owner,
+                        old,
+                        new,
+                        None,
+                        recipient,
+                        scope,
+                        old_paths=set(),
+                        rotated=True,
                     )
                 cluster.restart_crashed_nodes(metadata=False, indices=laggards)
                 _assert_group_local_rows(cluster, topology, docs, voters=laggards)

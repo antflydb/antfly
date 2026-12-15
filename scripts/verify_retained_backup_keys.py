@@ -1865,21 +1865,32 @@ def verify_native_primary_archive(copy, args, source, verified_sources):
     }
 
 
-RAFT_TRANSFER_FIELDS = ("transfer_scope", "payload_key_id", "witness_key_id")
+RAFT_TRANSFER_FIELDS = (
+    "transfer_scope",
+    "payload_key_id",
+    "witness_key_id",
+    "primary_key_id",
+    "frozen_key_id",
+)
 
 
 def raft_transfer_keys(receipt):
-    """A logical snapshot can lack a witness. Its payload always has a key."""
+    """Check the role of every transfer key before deduplicating dependencies."""
     if not any(field in receipt for field in RAFT_TRANSFER_FIELDS):
         return ()
     if not valid_transfer_scope(receipt.get("transfer_scope")):
         raise ValueError("invalid Raft snapshot transfer scope")
-    keys = (receipt["payload_key_id"],)
-    if receipt["witness_key_id"] is not None:
-        keys += (receipt["witness_key_id"],)
+    # Explicit nulls distinguish absent native stores from incomplete evidence.
+    primary = receipt["primary_key_id"]
+    frozen = receipt["frozen_key_id"]
+    witness = receipt["witness_key_id"]
+    if primary is None and (frozen is not None or witness is not None):
+        raise ValueError("Raft snapshot native evidence lacks a primary")
+    keys = [receipt["payload_key_id"]]
+    keys.extend(key for key in (primary, frozen, witness) if key is not None)
     if any(not isinstance(key, str) or not key.strip() for key in keys):
         raise ValueError("invalid Raft snapshot transfer key evidence")
-    return keys
+    return tuple(dict.fromkeys(keys))
 
 
 def match_raft_snapshot(item, receipt):

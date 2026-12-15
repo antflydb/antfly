@@ -66,6 +66,7 @@ from verify_retained_backup_keys import (
     RAFT_ARTIFACT_FIELDS,
     RAFT_COHORT_ROLES,
     RAFT_DIRECTORY_FORMATS,
+    RAFT_TRANSFER_FIELDS,
     RETIREMENT_CIPHERS,
     RUN_CIPHERS,
     WAL_CIPHERS,
@@ -87,6 +88,7 @@ from verify_retained_backup_keys import (
     recovery_generation,
     unique_fields,
     valid_lite_recovery,
+    valid_transfer_scope,
 )
 
 LOCAL = "retained-backup-keys"
@@ -224,6 +226,15 @@ def read_plan(raw, base):
             ):
                 raise ValueError("invalid destruction registry path or digest")
             entry["destruction_records"] = (base / records_path).absolute()
+        if (
+            plan["version"] >= 3
+            and entry.get("audit") == LOCAL
+            and "raft_snapshot_transfer_scopes" in entry
+        ):
+            expected = expected | {"raft_snapshot_transfer_scopes"}
+            pins = string_set(entry["raft_snapshot_transfer_scopes"])
+            if not pins or not all(valid_transfer_scope(pin) for pin in pins):
+                raise ValueError("invalid Raft snapshot transfer scope pins")
         if entry.keys() != expected:
             raise ValueError("invalid retirement scope")
         identity, mode, scope, report_path = (
@@ -632,9 +643,7 @@ def retained_bindings(entry, report, scan):
                 copy["term"],
                 copy["digest"],
                 copy["cipher"],
-                copy.get("transfer_scope"),
-                copy.get("payload_key_id"),
-                copy.get("witness_key_id"),
+                *(copy.get(field) for field in RAFT_TRANSFER_FIELDS),
             )
             yield (
                 copy["expected_sha256"],
@@ -1350,6 +1359,17 @@ def match_inventory(entry, report, raw, directory_paths=None):
         raise ValueError("independent inventory digest differs from plan")
     mode, scope = entry["audit"], entry["scope"]
     if mode == LOCAL:
+        if "raft_snapshot_transfer_scopes" in entry:
+            # A separately approved plan must still reject an inventory and
+            # report that both omitted every historical transfer dependency.
+            observed = {
+                row.get("transfer_scope")
+                for row in report["copies"]
+                if row["format"] == "raft_snapshot"
+                and row["status"] != "destruction_confirmed"
+            }
+            if observed != set(entry["raft_snapshot_transfer_scopes"]):
+                raise ValueError("Raft transfer coverage differs from retirement plan")
         return match_local_inventory(
             raw, report, directory_paths, inventory_dir=entry["inventory"].parent
         )

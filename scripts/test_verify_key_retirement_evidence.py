@@ -3389,6 +3389,16 @@ def test_missing_snapshot_audit_preserves_known_dependencies(snapshot_plan):
         ("hidden_dependency", evidence.DEPENDENCY),
         ("transfer_payload", evidence.DEPENDENCY),
         ("transfer_witness", evidence.DEPENDENCY),
+        ("transfer_primary", evidence.DEPENDENCY),
+        ("transfer_frozen", evidence.DEPENDENCY),
+        ("transfer_shared", evidence.DEPENDENCY),
+        ("transfer_swap", evidence.UNVERIFIED),
+        ("transfer_pinned", evidence.CLEAR),
+        ("transfer_wrong_pin", evidence.UNVERIFIED),
+        ("transfer_missing_cut", evidence.UNVERIFIED),
+        ("outer_only_pinned", evidence.UNVERIFIED),
+        ("transfer_missing_frozen", evidence.UNVERIFIED),
+        ("transfer_missing_primary", evidence.UNVERIFIED),
         ("transfer_mismatch", evidence.UNVERIFIED),
         ("transfer_omission", evidence.UNVERIFIED),
         ("transfer_scope", evidence.UNVERIFIED),
@@ -3409,6 +3419,12 @@ def test_raft_snapshot_evidence_cross_checks_retained_voter_copies(
     scope = next(s for s in plan["scopes"] if s["id"] == "local")
     inventory = path.parent / scope["inventory"]
     document = json.loads(inventory.read_bytes())
+    if change in ("transfer_pinned", "outer_only_pinned"):
+        scope["raft_snapshot_transfer_scopes"] = ["ba" * 16]
+    if change == "transfer_wrong_pin":
+        scope["raft_snapshot_transfer_scopes"] = ["bc" * 16]
+    if change == "transfer_missing_cut":
+        scope["raft_snapshot_transfer_scopes"] = ["ba" * 16, "bc" * 16]
     node = "replica/group-17/node-1"
     owner = f"antfly/data-raft/wal/v1/{'ef' * 16}/17/1"
     document["copies"][1].update(
@@ -3467,7 +3483,20 @@ def test_raft_snapshot_evidence_cross_checks_retained_voter_copies(
                     if change == "transfer_payload"
                     else "current",
                     witness_key_id="previous" if change == "transfer_witness" else None,
+                    primary_key_id="previous"
+                    if change in ("transfer_primary", "transfer_shared")
+                    else "live",
+                    frozen_key_id="previous"
+                    if change in ("transfer_frozen", "transfer_shared")
+                    else "archive",
                 )
+                if link and change == "transfer_swap":
+                    row.update(primary_key_id="archive", frozen_key_id="live")
+                if link and change in (
+                    "transfer_missing_frozen",
+                    "transfer_missing_primary",
+                ):
+                    del row[change.removeprefix("transfer_missing_") + "_key_id"]
                 if link and change == "transfer_mismatch":
                     row["witness_key_id"] = "other"
                 if link and change == "transfer_omission":
@@ -3488,6 +3517,9 @@ def test_raft_snapshot_evidence_cross_checks_retained_voter_copies(
     assert outcome["status"] == status, outcome
     if status != evidence.UNVERIFIED:
         assert outcome["fleet"]["voter_recovery"]["store_count"] == 3
+    if change in ("transfer_primary", "transfer_frozen", "transfer_shared"):
+        previous = next(k for k in outcome["fleet"]["keys"] if k["key"] == "previous")
+        assert sorted(d["ref"] for d in previous["dependencies"]) == ["active", "link"]
     if change == "hidden_dependency":
         previous = next(k for k in outcome["fleet"]["keys"] if k["key"] == "previous")
         assert previous["dependencies"] == [
@@ -3515,7 +3547,11 @@ def test_fleet_rejects_outer_only_offline_voter_even_at_a_different_cut():
         }
         if name == "live":
             snapshot.update(
-                transfer_scope="ab" * 16, payload_key_id="new", witness_key_id=None
+                transfer_scope="ab" * 16,
+                payload_key_id="new",
+                witness_key_id=None,
+                primary_key_id=None,
+                frozen_key_id=None,
             )
         reports[name] = (
             {"audit": evidence.LOCAL, "inventory": name},
@@ -3526,3 +3562,15 @@ def test_fleet_rejects_outer_only_offline_voter_even_at_a_different_cut():
     fleet = evidence.fleet_status(targets, reports, results)
     assert fleet["keys"][0]["status"] == evidence.UNVERIFIED
     assert set(fleet["unverified_scopes"]) == {"live", "offline"}
+
+
+@pytest.mark.parametrize(
+    "pins",
+    [None, [], "ab" * 16, ["00" * 16], ["AB" * 16], ["ab" * 16] * 2, ["ab" * 15]],
+)
+def test_fleet_rejects_invalid_raft_transfer_pins(voter_plan, pins):
+    plan, _, _, _, publish, now = voter_plan
+    scope = next(s for s in plan["scopes"] if s["id"] == "local")
+    scope["raft_snapshot_transfer_scopes"] = pins
+    with pytest.raises(ValueError):
+        evidence.reconcile(publish(), lambda: now)

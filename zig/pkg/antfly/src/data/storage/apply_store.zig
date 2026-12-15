@@ -4257,8 +4257,37 @@ test "data raft apply store managed snapshot seals spool and logical export for 
     try std.testing.expectError(error.CorruptInput, authority.verifyTransferKeys(a, io, 31, cut, 2, &donor_reader, native_file.application_manifest, wire.len));
     const donor = try sender.managed_keys.?.directory(a, 31);
     defer a.free(donor.owner);
+    // Capture both physical stores under different historical transfer keys.
+    // The payload and witness continue using the active key.
+    const archive_root = try std.fs.path.join(a, &.{ base, "archive" });
+    defer a.free(archive_root);
+    var archive_key = donor;
+    archive_key.owner = "group-31-frozen";
+    var archive = try lsm_backend.Backend.open(a, archive_root, .{ .directory_key = archive_key });
+    defer archive.close();
+    try archive.ingestSortedTableEntries(&.{.{ .key = "old-row", .value = "previous" }});
+    const ns: @import("antfly_local_sources").storage_db_doc_identity.Namespace = .{ .table_id = 21, .shard_id = 31, .range_id = 23 };
+    @import("antfly_local_sources").storage_db_doc_identity.encodeNamespace(&capture.capture.identity.namespace, ns);
+    capture.capture.identity.origin.?.namespace = ns;
+    capture.capture.identity.frozen_base = .{ .scope = @splat(1), .population = @splat(2), .content = @splat(3), .rows = 1, .namespace = ns };
+    capture.capture.archive = .{ .primary = .{ .lsm = try archive.pinNativeCheckpoint() }, .owner = &archive, .release = Native.close };
+    defer {
+        capture.capture.archive.?.primary.deinit();
+        capture.capture.archive = null;
+    }
+    const active = "{\"active\":\"k\",\"keys\":[{\"id\":\"k\",\"key\":\"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc\"}";
+    const primary_entry = ",{\"id\":\"primary\",\"key\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}";
+    const frozen_entry = ",{\"id\":\"frozen\",\"key\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"}";
+    try tmp.dir.writeFile(io, .{ .sub_path = "keys.json", .data = active ++ primary_entry ++ frozen_entry ++ "]}" });
+    var primary_ring = ring;
+    primary_ring.wrapping_key_id = "primary";
+    var frozen_ring = ring;
+    frozen_ring.wrapping_key_id = "frozen";
     var scope: apply_snapshot.Authority.PortableNativeScope = undefined;
-    try capture.capture.makePortable(.{ .primary = donor }, try authority.transferNativeKeys(io, 31, cut, false, &scope, true));
+    var destination = try authority.transferNativeKeys(io, 31, cut, true, &scope, true);
+    destination.primary.provider = primary_ring.provider();
+    destination.frozen.?.provider = frozen_ring.provider();
+    try capture.capture.makePortable(.{ .primary = donor, .frozen = archive_key }, destination);
     with_native.native.?.size = try capture.capture.encodedSize();
     var portable: std.Io.Writer.Allocating = .init(a);
     defer portable.deinit();
@@ -4269,8 +4298,15 @@ test "data raft apply store managed snapshot seals spool and logical export for 
     defer keys.deinit(a);
     try std.testing.expectEqualStrings("k", keys.payload_key_id);
     try std.testing.expectEqualStrings("k", keys.witness_key_id.?);
+    try std.testing.expectEqualStrings("primary", keys.primary_key_id.?);
+    try std.testing.expectEqualStrings("frozen", keys.frozen_key_id.?);
     reader = .fixed(portable.written());
     try std.testing.expectError(error.CorruptInput, authority.verifyTransferKeys(a, io, 31, cut, 2, &reader, native_file.application_manifest, portable.written().len));
+    for ([_][]const u8{ active ++ primary_entry ++ "]}", active ++ frozen_entry ++ "]}" }) |incomplete| {
+        try tmp.dir.writeFile(io, .{ .sub_path = "keys.json", .data = incomplete });
+        reader = .fixed(portable.written());
+        try std.testing.expectError(error.Unavailable, authority.verifyTransferKeys(a, io, 31, cut, 2, &reader, proof, portable.written().len));
+    }
 }
 
 /// Model the activated peer format, which the current consensus command gate

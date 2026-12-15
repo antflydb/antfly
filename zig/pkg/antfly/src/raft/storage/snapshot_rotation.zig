@@ -73,6 +73,8 @@ fn encode(a: A, input: Input, result: *const encrypted.Verification, size: u64, 
         .transfer_scope = if (input.transfer) |transfer| std.fmt.bytesToHex(transfer.scope, .lower) else null,
         .payload_key_id = if (keys) |ids| ids.payload_key_id else null,
         .witness_key_id = if (keys) |ids| ids.witness_key_id else null,
+        .primary_key_id = if (keys) |ids| ids.primary_key_id else null,
+        .frozen_key_id = if (keys) |ids| ids.frozen_key_id else null,
     }, .{ .emit_null_optional_fields = keys != null });
 }
 

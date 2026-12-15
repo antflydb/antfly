@@ -6680,10 +6680,12 @@ Use the 32 lowercase hex digits from `ANTFLY_RAFT_DATA_SNAPSHOT_SCOPE`.
 The verifier derives the group from the WAL owner. In one pass it checks
 the WAL envelope, scoped transfer frames, native file hashes and footer,
 and any sealed witness. It authenticates the primary and optional frozen
-store envelopes against their respective manifests. If either needs a
-different key ID from the transfer payload, verification stops. A witness
-may have its own key. The receipt adds `transfer_scope`, `payload_key_id`
-and `witness_key_id`. An absent witness has a null ID.
+store envelopes against their respective manifests. The receipt records
+`transfer_scope`, `payload_key_id`, `witness_key_id`, `primary_key_id`
+and `frozen_key_id` separately. A missing witness or store has a null
+ID. The recovery ring must contain every required key. A logical
+snapshot has only a payload key inside its WAL envelope. When several
+roles share a key ID, the audit counts one dependency per copy.
 
 Set `transfer_scope` on every live `raft_snapshot` in the inventory,
 including retained links. Pass `--snapshot-transfer-keyring` to
@@ -6691,9 +6693,15 @@ including retained links. Pass `--snapshot-transfer-keyring` to
 `transfer_recovery_profile` on each copy. Both local and fleet decisions
 include the transfer key IDs. Once one live snapshot opts in, the fleet
 verifier rejects WAL-only evidence for any other live snapshot in the
-plan, including unrelated cuts on offline voters. An entirely WAL-only
-plan cannot establish transfer-key retirement. Keep the original
-keys until all dependent cuts have expired or been replaced and the
+plan, including unrelated cuts on offline voters.
+
+On each local scope entry in a version 3 or newer retirement plan that
+covers live snapshots, set `raft_snapshot_transfer_scopes` to the
+nonempty list of expected deployment scopes. Pin these independently
+of the audit output. The verifier requires an exact match and rejects
+WAL-only reports even if the inventory also omitted the transfer checks.
+Without this pin, an entirely WAL-only plan checks only outer keys.
+Keep the original keys until all dependent cuts have expired or been replaced and the
 replacement has passed a recovery drill. WAL rewrap preserves the
 transfer ciphertext. These checks do not qualify payload cipher
 migration or catalog-managed cohort rotation.
@@ -6726,6 +6734,16 @@ wrong key material under the original ID failed verification. A fresh
 checkpoint verified with the replacement transfer key alone. The focused
 native test separately rejected a donor-bound primary and a witness
 copied from an earlier materialization.
+
+Stripped Debug CLI `07c499b5f570` passed both drills with transfer
+scopes pinned in the retirement plan. After rollover, only the retained
+link still required the old transfer key. Expiring that test link and
+repeating the local and fleet checks with the replacement ring cleared
+the old key for the audited copies. Each returning voter reopened all
+84 rows without installing another checkpoint. A separate native test
+used three different IDs for the payload, primary and frozen store.
+Removing either historical store key prevented verification. These
+tests do not establish that copies outside the inventory have expired.
 
 #### Replacing an encrypted QuePaxa data voter
 

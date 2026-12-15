@@ -3207,7 +3207,16 @@ def test_raft_snapshot_audit_includes_current_and_retained_paths(
     [
         ("payload", 1),
         ("witness", 1),
+        ("primary", 1),
+        ("frozen", 1),
+        ("shared", 1),
         ("logical", 0),
+        ("missing_primary", 2),
+        ("missing_frozen", 2),
+        ("invalid_primary", 2),
+        ("invalid_frozen", 2),
+        ("orphan_witness", 2),
+        ("orphan_frozen", 2),
         ("named", 0),
         ("unknown_profile", 2),
         ("missing_keyring", 2),
@@ -3280,12 +3289,23 @@ def test_raft_snapshot_transfer_keys(tmp_path, monkeypatch, capsys, change, expe
             receipt.update(
                 transfer_scope=scope if change != "wrong_scope" else "ef" * 16,
                 payload_key_id="old" if change == "payload" else "new",
-                witness_key_id="old" if change == "witness" else None,
+                witness_key_id=None,
+                primary_key_id=None,
+                frozen_key_id=None,
             )
-        if change == "missing_witness":
-            del receipt["witness_key_id"]
-        if change == "invalid_witness":
-            receipt["witness_key_id"] = False
+        if change in ("primary", "witness", "frozen", "shared"):
+            receipt.update(
+                primary_key_id="old" if change in ("primary", "shared") else "live",
+                frozen_key_id="old" if change in ("frozen", "shared") else None,
+                witness_key_id="old" if change in ("witness", "shared") else None,
+            )
+        if change in ("orphan_witness", "orphan_frozen"):
+            receipt[change.removeprefix("orphan_") + "_key_id"] = "other"
+        if change in ("missing_witness", "missing_primary", "missing_frozen"):
+            del receipt[change.removeprefix("missing_") + "_key_id"]
+        if change in ("invalid_witness", "invalid_primary", "invalid_frozen"):
+            receipt["primary_key_id"] = "live"
+            receipt[change.removeprefix("invalid_") + "_key_id"] = False
         if change == "invalid_payload":
             receipt["payload_key_id"] = " "
         if change == "changed_keyring":
@@ -3303,11 +3323,16 @@ def test_raft_snapshot_transfer_keys(tmp_path, monkeypatch, capsys, change, expe
     else:
         fleet.match_local_inventory(inventory.read_bytes(), report)
         references, _, _ = fleet.local_dependencies(row, False)
+        if change == "shared":
+            assert retention.raft_transfer_keys(row) == ("new", "old")
         assert (
             references
             == {
                 "payload": {"wal", "old"},
-                "witness": {"wal", "old", "new"},
+                "witness": {"wal", "old", "new", "live"},
+                "primary": {"wal", "old", "new"},
+                "frozen": {"wal", "old", "new", "live"},
+                "shared": {"wal", "old", "new"},
                 "logical": {"wal", "new"},
                 "named": {"wal", "new"},
             }[change]

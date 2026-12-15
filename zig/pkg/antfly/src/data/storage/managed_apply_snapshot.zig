@@ -305,10 +305,14 @@ pub const RetainedEvidence = struct {
 pub const TransferKeys = struct {
     payload_key_id: []u8,
     witness_key_id: ?[]u8 = null,
+    primary_key_id: ?[]u8 = null,
+    frozen_key_id: ?[]u8 = null,
 
     pub fn deinit(self: TransferKeys, a: Allocator) void {
         a.free(self.payload_key_id);
         if (self.witness_key_id) |id| a.free(id);
+        if (self.primary_key_id) |id| a.free(id);
+        if (self.frozen_key_id) |id| a.free(id);
     }
 };
 
@@ -531,12 +535,12 @@ pub const Authority = struct {
             hash.update(prefix[0..n]);
             var scope: PortableNativeScope = undefined;
             const native = try self.transferNativeKeys(io, group, index, identity.frozen_base != null, &scope, true);
-            try input.checkpointKeys(a, &hash, std.mem.readInt(u64, header[64..72], .little), native.primary, keys.payload_key_id);
+            keys.primary_key_id = try input.checkpointKeyId(a, &hash, std.mem.readInt(u64, header[64..72], .little), native.primary);
             if (native.frozen) |frozen| {
                 var count: [8]u8 = undefined;
                 try input.read(&count);
                 hash.update(&count);
-                try input.checkpointKeys(a, &hash, std.mem.readInt(u64, &count, .little), frozen, keys.payload_key_id);
+                keys.frozen_key_id = try input.checkpointKeyId(a, &hash, std.mem.readInt(u64, &count, .little), frozen);
             }
             const digest = hash.finalResult();
             if (!try input.matches(digest.len, &digest) or input.position != total) return error.InvalidSnapshot;
@@ -669,8 +673,10 @@ const FrameInput = struct {
     }
 
     /// Validate the NRSP4 controls and file digests without staging any runs.
-    /// A mixed-key checkpoint cannot be represented by a single payload ID.
-    fn checkpointKeys(self: *FrameInput, a: Allocator, overall: *std.crypto.hash.sha2.Sha256, count: u64, owner: local.storage_lsm_backend.DirectoryKey, payload_id: []const u8) !void {
+    /// Each envelope can predate the payload and have a distinct wrapping key.
+    fn checkpointKeyId(self: *FrameInput, a: Allocator, overall: *std.crypto.hash.sha2.Sha256, count: u64, owner: local.storage_lsm_backend.DirectoryKey) ![]u8 {
+        var key_id: ?[]u8 = null;
+        errdefer if (key_id) |id| a.free(id);
         const format = local.storage_lsm_backend.checkpoint_format;
         if (count < 2 or count > native_snapshot.max_files) return error.InvalidSnapshot;
         var manifest: []u8 = &.{};
@@ -702,11 +708,12 @@ const FrameInput = struct {
             overall.update(&digest);
             if (i == 1) {
                 try format.verifyManagedControls(a, owner, control.?, manifest);
-                if (!std.mem.eql(u8, (try record.decode(control.?)).key_id, payload_id)) return error.UnsupportedSnapshotFormat;
+                key_id = try a.dupe(u8, (try record.decode(control.?)).key_id);
                 a.free(manifest);
                 manifest = &.{};
             }
         }
+        return key_id orelse error.InvalidSnapshot;
     }
 
     fn requireNativeProjection(self: *FrameInput, a: Allocator, group: u64, byte_range: shard_state.AppliedDataRange, witness: native_snapshot.MaterializationWitness) !void {
@@ -876,6 +883,7 @@ test "data raft apply store verifies transfer keys only after the complete scope
     defer keys.deinit(a);
     try std.testing.expectEqualStrings("transfer", keys.payload_key_id);
     try std.testing.expect(keys.witness_key_id == null);
+    try std.testing.expect(keys.primary_key_id == null and keys.frozen_key_id == null);
     reader = .fixed(encoded);
     try std.testing.expectError(error.CorruptInput, authority.verifyTransferKeys(a, io, 18, 29, 3, &reader, "", encoded.len));
     reader = .fixed(encoded);
