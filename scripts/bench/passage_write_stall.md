@@ -6754,3 +6754,20 @@ The aggregate hits at 10 and 100 were 164 and 1,483. Repeating with
 1,691 hits for each method. Each arm checked its own ordering on reopen.
 These are paired recall checks, not a guarantee of identical ANN rankings
 across routing algorithms.
+
+### Bounded matching-row experiment
+
+In a single matched four-bit run with 128 batches of 128 rows, complete
+encoded-row matching requested 5,445 of 14,385 old coordinates across
+90 guarded splits. The cgroup issued 20,435 reads (271,032,320 bytes).
+Write p95 was 235 ms. Targeted visibility took 70.48 seconds, applied
+sequence reached 8845 of 8845 in 70.90 seconds and broad rank one took
+72.58 seconds from the last acknowledgement. The active reader completed
+6,663 checks without an error. The evicted child took 55.49 seconds to
+open and reproduced the 100 ordered hits.
+
+The repeated shipping control issued 28,392 reads and reached the target
+in 100.20 seconds, again missing the 90-second gate. The diagnostic
+passed once. Treat its result as provisional pending replication and
+paired recall. Neither an embedded open nor a diagnostic run qualifies
+the public service.
