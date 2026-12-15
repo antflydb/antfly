@@ -564,6 +564,12 @@ lost reply, loss of quorum, and two cold majority restarts. It checks
 the physical table IDs and descriptions through both recovered voters.
 [Catalog receipt recovery](../../bench/consensus/README.md#metadata-catalog-replies-after-writer-loss)
 
+The shared rolling restart test runs the full metadata and data stack on
+each engine. It requires a document commit, SQL DDL commit, and strong read
+while each voter is offline, then verifies acknowledged state and exact
+catalog receipts after reopening cold majorities.
+[Distributed rolling restarts](../../bench/consensus/README.md#rolling-restarts-of-the-distributed-servers)
+
 The public transaction suite runs the same cross-table optimistic transaction on three metadata voters and three data voters, with Raft or QuePaxa in both roles. It verifies two separate shard groups and checks that each publishes its committed row at the default sync level and at `write`. It also submits a write-level transaction through an API process that hosts neither group. [Public transaction suite](../../e2e/antfly/test_transactions.py)
 
 A shared foreign-key cascade test passes for both engines when a participant voter crashes after the coordinator commits or when the proxy drops the reply to an applied participant decision. QuePaxa also passes when the submitting API process is killed after the durable decision with participant delivery still blocked. The test checks that the original rows disappear on all voters and that the same key can be reused with UNIQUE and foreign-key enforcement active. In QuePaxa, a recovery attempt holds one committed shard ownership token through delivery, acknowledgement, and cleanup. A stale token is rejected at publication and the current owner can finish the work. [Foreign-key recovery suite](../../e2e/antfly/test_relational_integrity_recovery.py) · [Shard work handoff test](../../pkg/antfly/src/data_runtime_test_root.zig)

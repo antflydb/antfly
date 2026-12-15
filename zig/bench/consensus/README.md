@@ -920,6 +920,33 @@ signed receipt read using ReadIndex and the same catalog identity checks as
 the leader.
 [Catalog results and executable digests](results/hosted-metadata-catalog-lost-replies-2026-12-15-macos-arm64.jsonl)
 
+#### Rolling restarts of the distributed servers
+
+Build both server roles from the release source and run the shared recovery
+suite from `zig/`. Use the Antfly CLI from the e2e setup.
+
+```sh
+zig build runtime-artifact -Dstrip=true -Doptimize=ReleaseFast -Druntime-artifact-role=data
+zig build runtime-artifact -Dstrip=true -Doptimize=ReleaseFast -Druntime-artifact-role=metadata
+ANTFLY_E2E_QUEPAXA=1 \
+  ANTFLY_E2E_METADATA_BIN="$PWD/zig-out/bin/antfly-metadata" \
+  ANTFLY_E2E_DATA_BIN="$PWD/zig-out/bin/antfly-data" \
+  ANTFLY_CLI_BIN="$PWD/zig-out/bin/antfly-cli" \
+  e2e/antfly/.venv/bin/python -m pytest -o junit_family=xunit1 \
+    --junitxml=.zig-cache/rolling-recovery.xml e2e/antfly/test_replication_recovery.py
+```
+
+For each engine, the rolling test restarts three metadata and three data
+voters one at a time from their original disks, starting with the metadata
+leader or work owner. While each voter is offline, the survivors acknowledge
+a document batch, commit SQL DDL, and serve strong reads. The final cold
+majorities verify the documents, deletion, full-text postings, SQL rows, and
+all six original catalog receipts and enum types. QuePaxa also returns the
+original receipt for an identified request whose response was withheld. The
+JUnit report records the elapsed time from issuing each process kill to
+receiving the first committed batch response.
+[Shared recovery suite](../../e2e/antfly/test_replication_recovery.py)
+
 #### A full disk on a QuePaxa metadata voter
 
 On macOS, use the production metadata binary built with `-Dstrip=true`. The

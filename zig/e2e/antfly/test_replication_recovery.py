@@ -13,12 +13,15 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Run the standby document recovery workload against both distributed engines."""
+"""Run document and catalog recovery workloads against both distributed engines."""
+
+import time
 
 import requests
 import test_backup_restore as backups
 from helpers import wait_until
 from replication_recovery_workload import (
+    DELETED_KEYS,
     INITIAL_ROWS,
     RECOVERY_SCHEMA,
     UPDATED_ROWS,
@@ -31,6 +34,10 @@ from replication_recovery_workload import (
     read_recovery_sql,
     withhold_batch_reply,
     withhold_recovery_batch_reply,
+)
+from test_system_catalog import (
+    _committed_sql_catalog_receipt,
+    _execute_distributed_sql,
 )
 
 three_by_three_backup_cluster = backups.three_by_three_backup_cluster
@@ -153,4 +160,169 @@ def test_document_mutations_survive_cold_catalog_and_data_quorums(
             )
             assert_recovery_sql_rows(
                 session, cluster.data_api_urls[voter], table, UPDATED_ROWS
+            )
+
+
+@backups.both_replication_backends
+def test_rolling_restarts_preserve_live_writes_and_catalog_receipts(
+    three_by_three_backup_cluster, record_property
+):
+    cluster = three_by_three_backup_cluster
+    table = "rolling_recovery"
+    rows = dict(INITIAL_ROWS)
+    deleted = DELETED_KEYS
+    catalog_receipts = {}
+    cluster._enroll_store_roots()
+
+    with requests.Session() as session:
+        definition = backups._create_cluster_table_when_admitted(
+            cluster, session, table, {"num_shards": 1, "schema": RECOVERY_SCHEMA}
+        )
+        table_id = int(definition["table_id"])
+        assert wait_until(
+            lambda: cluster.fully_replicated_topology(table, shard_count=1),
+            timeout_s=90,
+        ), cluster.debug_logs()
+        receipt = backups._batch_cluster_docs_when_writable(
+            cluster, session, table, inserts=rows
+        )
+        assert receipt is not None and receipt["status"] == "committed", receipt
+        create_recovery_index(session, cluster.data_api_urls[0], table)
+        assert_recovery_index(
+            session,
+            cluster.data_api_urls[0],
+            table,
+            expected={"first": ["doc:first"], "delete": ["doc:deleted"]},
+        )
+        identified_reply = (
+            _withhold_identified_reply(session, cluster, table, table_id)
+            if cluster.backend == "quepaxa"
+            else None
+        )
+
+        if cluster.backend == "quepaxa":
+            first_metadata = wait_until(
+                cluster.quepaxa_metadata_work_owner_once,
+                timeout_s=30,
+                ready_when=lambda owner: owner is not None,
+            )
+        else:
+            leader = cluster.metadata_leader_id(timeout_s=30)
+            first_metadata = None if leader is None else leader - 1
+        assert first_metadata is not None, cluster.debug_logs()
+
+        stage = 0
+        for metadata, processes, first in (
+            (True, cluster.metadata_procs, first_metadata),
+            (False, cluster.data_procs, 0),
+        ):
+            for offset in range(len(processes)):
+                index = (first + offset) % len(processes)
+                stopped_at = time.monotonic()
+                processes[index].kill()
+                processes[index].wait(timeout=10)
+                offline_data = () if metadata else (index,)
+                offline_metadata = index if metadata else None
+                writer, reader = [
+                    voter
+                    for voter in range(len(cluster.data_procs))
+                    if voter not in offline_data
+                ][:2]
+                origin = cluster.data_api_urls[writer]
+
+                inserted = {
+                    "doc:first": {"title": f"checkpoint stage {stage}"},
+                    f"doc:roll-{stage}": {"title": f"checkpoint write {stage}"},
+                }
+                receipt = backups._batch_cluster_docs_when_writable(
+                    cluster,
+                    session,
+                    table,
+                    inserts=inserted,
+                    deletes=deleted if stage == 0 else (),
+                    offline_data=offline_data,
+                    offline_metadata=offline_metadata,
+                )
+                assert receipt is not None and receipt["status"] == "committed", receipt
+                role = "metadata" if metadata else "data"
+                record_property(
+                    f"{role}_{index + 1}_first_write_ack_ms",
+                    round((time.monotonic() - stopped_at) * 1000, 1),
+                )
+                ddl = _execute_distributed_sql(
+                    cluster,
+                    session,
+                    origin,
+                    f"CREATE TYPE rolling_catalog_{stage} AS ENUM ('ready')",
+                )
+                token = ddl["catalog_receipt"]["recovery_token"]
+                catalog_receipts[token] = _committed_sql_catalog_receipt(
+                    cluster, session, origin, token
+                )
+                rows.pop(deleted[0], None)
+                rows.update(inserted)
+                assert_workload_state(
+                    session,
+                    cluster.data_api_urls[reader],
+                    table,
+                    table_id,
+                    rows=inserted,
+                    deleted_keys=deleted,
+                )
+
+                cluster.restart_crashed_node(metadata=metadata, index=index)
+                assert wait_until(
+                    lambda: cluster.fully_replicated_topology(table, shard_count=1),
+                    timeout_s=90,
+                ), cluster.debug_logs()
+                if not metadata:
+                    assert_workload_state(
+                        session,
+                        cluster.data_api_urls[index],
+                        table,
+                        table_id,
+                        rows=rows,
+                        deleted_keys=deleted,
+                    )
+                stage += 1
+
+        # Recover without the initial metadata owner or the last data ingress.
+        metadata_survivors = tuple(
+            voter
+            for voter in range(len(cluster.metadata_procs))
+            if voter != first_metadata
+        )
+        data_survivors = tuple(
+            voter for voter in range(len(cluster.data_procs)) if voter != writer
+        )
+        cluster.restart_cold_majority(metadata=True, voters=metadata_survivors)
+        cluster.restart_cold_majority(metadata=False, voters=data_survivors)
+        assert len(catalog_receipts) == stage
+        enum_casts = ", ".join(
+            f"'ready'::rolling_catalog_{number}" for number in range(stage)
+        )
+        for voter in data_survivors:
+            origin = cluster.data_api_urls[voter]
+            if identified_reply is not None:
+                _assert_identified_replay(
+                    session, cluster, voter, table, identified_reply
+                )
+            for token, expected in catalog_receipts.items():
+                assert (
+                    _committed_sql_catalog_receipt(cluster, session, origin, token)
+                    == expected
+                )
+            types = _execute_distributed_sql(
+                cluster, session, origin, f"SELECT {enum_casts}"
+            )
+            assert types["rows"] == [["ready"] * stage], types
+            assert_workload_state(
+                session, origin, table, table_id, rows=rows, deleted_keys=deleted
+            )
+            assert_recovery_sql_rows(session, origin, table, rows)
+            assert_recovery_index(
+                session,
+                origin,
+                table,
+                expected={"checkpoint": list(rows), "delete": []},
             )
