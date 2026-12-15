@@ -39,6 +39,15 @@ from recovery.key_dependency import (
     NATIVE_PRIMARY_AFE_FORMAT,
     RAFT_COHORT_COMPONENTS,
     cohort_descriptors,
+    physical_descriptors,
+    physical_wrapper_locations,
+    evidence_rows,
+    RAFT_COHORT_ROLES as RAFT_COHORT_ROLES,
+    RAFT_RETENTION_ARTIFACTS,
+    PHYSICAL_FORMAT,
+    ORDINARY_STATE_FORMAT,
+    RAFT_DIRECTORY_FORMATS,
+    MANAGED_PRIMARY_FORMAT,
     EnvelopeDependency,
     KeyDependency,
     descriptor_fields,
@@ -108,28 +117,12 @@ RAFT_SNAPSHOT_OWNER = re.compile(
     r"antfly/data-raft/wal/v1/([0-9a-f]{32})/([1-9][0-9]*)/([1-9][0-9]*)"
 )
 RAFT_COHORT_IDS = ("group", "term", "index", "donor")
-RAFT_COHORT_ROLES = RAFT_COHORT_COMPONENTS["raft_cohort_snapshot"]
-RAFT_RETENTION_ARTIFACTS = tuple(RAFT_COHORT_COMPONENTS)
-PHYSICAL_FORMAT = "raft_physical_generation"
-ORDINARY_STATE_FORMAT = "raft_ordinary_state"
-RAFT_DIRECTORY_FORMATS = (PHYSICAL_FORMAT, ORDINARY_STATE_FORMAT)
 RAFT_DIRECTORY_SCANS = {
     "wal_ciphers": "--audit-wal-ciphers",
     "manifest_ciphers": "--audit-manifest-ciphers",
     "run_ciphers": "--audit-run-ciphers",
 }
 ORDINARY_STATE_TREES = ("raft-log", "managed-apply", "snapshots")
-MANAGED_PRIMARY_FORMAT = "raft_managed_primary"
-RAFT_STATE_LOCAL_ROLES = {
-    "consensus_wal": "raft-log/state-wal/directory.key",
-    "apply_sentinel": "managed-apply/data-apply-store/directory.key",
-}
-PHYSICAL_LOCAL_ROLES = {
-    **RAFT_STATE_LOCAL_ROLES,
-    "cohort_manifest": "cohort.manifest",
-    "primary_file": "primary.aflite",
-    "primary_field": "primary.aflite",
-}
 RAFT_CAPTURE_FILES = (
     "rotation.json",
     "cohort.manifest",
@@ -797,12 +790,6 @@ class RetainedDependencies:
         } | self.directory_ciphers
 
 
-def evidence_rows(rows):
-    if not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows):
-        raise ValueError("expected an evidence array")
-    return rows
-
-
 def archive_ciphers(protection, *, require_envelope=True, require_payload=True):
     """Project only authenticated suites. Older key-only reports can omit them."""
     suites = {}
@@ -1009,17 +996,13 @@ def retained_dependencies(copy, check_ciphers, *, owner=None):
         descriptors = {}
         if fmt in RAFT_COHORT_COMPONENTS:
             descriptors = cohort_descriptors(copy)
+        elif fmt in RAFT_DIRECTORY_FORMATS or fmt == MANAGED_PRIMARY_FORMAT:
+            descriptors = physical_descriptors(copy)
         elif fmt != "native_repository" and any(
             "key_dependency" in row for row in wrappers
         ):
             raise ValueError("unexpected nested key dependency")
         if fmt in RAFT_DIRECTORY_FORMATS:
-            expected = physical_wrapper_locations(
-                copy["descriptor"], ordinary=fmt == ORDINARY_STATE_FORMAT
-            )
-            actual = {(row["role"], row["path"]) for row in wrappers}
-            if actual != expected or len(actual) != len(wrappers):
-                raise ValueError("incomplete Raft generation evidence")
             if check_ciphers:
                 directory_ciphers, complete = raft_directory_ciphers(copy)
             for row in wrappers:
@@ -1028,6 +1011,7 @@ def retained_dependencies(copy, check_ciphers, *, owner=None):
                     row["wrapping_key_id"],
                     row["path"],
                     raft_wrapper_suites(row, check_ciphers),
+                    descriptor=descriptors.get((row["role"], row["path"])),
                 )
         elif fmt == "native_repository":
             if type(copy["verified_object_count"]) is not int or copy[
@@ -2223,61 +2207,6 @@ def verify_raft_retention_artifact(
             "wrappers": wrappers,
         },
     )
-
-
-def physical_wrapper_locations(descriptor, *, ordinary=False):
-    if not isinstance(descriptor, dict):
-        raise ValueError("expected physical generation descriptor")
-    group = descriptor.get("group")
-    snapshots = descriptor.get("snapshots")
-    if (
-        type(group) is not int
-        or group <= 0
-        or not isinstance(snapshots, list)
-        or (not ordinary and not snapshots)
-    ):
-        raise ValueError("invalid physical Raft group or snapshots")
-    if (
-        ordinary
-        and not snapshots
-        and (
-            descriptor.get("cohort") is not None or descriptor.get("scope") is not None
-        )
-    ):
-        raise ValueError("snapshot identity requires an ordinary snapshot")
-    paths = set()
-    for snapshot in snapshots:
-        path = snapshot.get("path") if isinstance(snapshot, dict) else None
-        if not isinstance(path, str) or not path or path in paths:
-            raise ValueError("invalid physical snapshot path")
-        paths.add(path)
-    if "historical_checkpoints" in descriptor:
-        pins = evidence_rows(descriptor["historical_checkpoints"])
-        if not pins or len(pins) > 65_536:
-            raise ValueError("invalid historical checkpoint inventory")
-        checkpoint_paths = set()
-        for pin in pins:
-            path = pin.get("path")
-            sequence = pin.get("sequence")
-            if (
-                set(pin) != {"path", "sequence"}
-                or type(sequence) is not int
-                or not 0 <= sequence < 2**64
-                or not isinstance(path, str)
-                or path in checkpoint_paths
-                or not re.fullmatch(
-                    rf"(raft-log/state-wal|managed-apply/data-apply-store|managed-apply/data-apply-groups/group-{group})/manifest-[0-9]+\.checkpoint",
-                    path,
-                )
-            ):
-                raise ValueError("invalid historical checkpoint identity")
-            checkpoint_paths.add(path)
-    local_roles = RAFT_STATE_LOCAL_ROLES if ordinary else PHYSICAL_LOCAL_ROLES
-    return {
-        *local_roles.items(),
-        ("apply_group", f"managed-apply/data-apply-groups/group-{group}/directory.key"),
-        *((role, path) for path in paths for role in RAFT_COHORT_ROLES),
-    }
 
 
 def physical_generations(source, *, ordinary=False):
@@ -3596,7 +3525,7 @@ def main(argv=None):
     parser.add_argument(
         "--require-key-descriptors",
         action="store_true",
-        help="require native v1 descriptors for verified archive, directory, artifact root, lake cache, Raft snapshot and Raft cohort envelopes",
+        help="require native v1 descriptors for verified archive, directory, artifact root, lake cache, Raft snapshot, cohort, managed primary and physical generation envelopes",
     )
     parser.add_argument("--archive-keyring", help="authorized AFE recovery keyring")
     parser.add_argument(

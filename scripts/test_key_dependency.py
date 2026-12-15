@@ -385,3 +385,198 @@ def test_ordinary_raft_snapshot_pins_outer_envelope_but_needs_transfer_audit(
     del row["key_dependency"]
     with pytest.raises(ValueError):
         require_descriptors(row)
+
+
+def physical_fixture(ordinary=False, relational=False):
+    snapshot = cohort_snapshot()
+    cut = {name: snapshot[name] for name in ("index", "term", "donor")}
+    path = "snapshots/state-27-8.snap"
+    desc = dict(
+        group=snapshot["group"],
+        wal_owner=snapshot["owner"],
+        apply_scope="11" * 16,
+        scope=snapshot["scope"],
+        cohort=snapshot["cohort"],
+        snapshots=[dict(path=path, cut=cut)],
+    )
+    wrappers = [dict(row, path=path) for row in snapshot["wrappers"]]
+    root = "antfly/data-raft/apply/v1/" + "11" * 16
+    for role, owner, member in [
+        ("consensus_wal", snapshot["owner"], "raft-log/state-wal"),
+        ("apply_sentinel", root + "/root", "managed-apply/data-apply-store"),
+        (
+            "apply_group",
+            root + "/group-12345",
+            "managed-apply/data-apply-groups/group-12345",
+        ),
+    ]:
+        wrappers.append(
+            dict(
+                role=role,
+                path=member + "/directory.key",
+                wrapping_key_id=role,
+                cipher="aes256-gcm",
+                key_dependency=envelope(
+                    role="directory",
+                    member=owner,
+                    scope="antfly/directory-primary-key/v1",
+                    key_reference=role,
+                    cipher="aes256-gcm",
+                    recovery="cold_reopen_and_read",
+                ),
+            )
+        )
+    if ordinary:
+        return dict(format="raft_ordinary_state", descriptor=desc, wrappers=wrappers)
+    desc.update(
+        base_cut=dict(cut),
+        primary_binding="22" * 32,
+        file_id="33" * 16,
+        kind="relational" if relational else "document",
+    )
+    manifest = snapshot["wrappers"][1]
+    wrappers.append(
+        dict(
+            manifest,
+            path="cohort.manifest",
+            role="cohort_manifest",
+            key_dependency=dict(manifest["key_dependency"]),
+        )
+    )
+    kind = "column" if relational else "document"
+    field_scope = f"antfly/protected-{kind}/field-key/v1"
+    field_id = hashlib.sha256(
+        field_scope.encode() + b"\0" + bytes([34]) * 32 + bytes([51]) * 16
+    ).hexdigest()
+    wrappers.extend(
+        [
+            dict(
+                role="primary_file",
+                path="primary.aflite",
+                wrapping_key_id="disk",
+                cipher="aes256-gcm",
+                envelope_cipher="aes256-gcm",
+                scope_cipher="xchacha20-poly1305",
+                key_dependency=envelope(
+                    role="file",
+                    revision=2,
+                    member="22" * 32 + "/" + "33" * 16,
+                    scope=f"antfly/lite/protected-{kind}-file/v2",
+                    key_reference="disk",
+                    recovery="cold_reopen_and_read",
+                ),
+            ),
+            dict(
+                role="primary_field",
+                path="primary.aflite",
+                wrapping_key_id="field",
+                cipher="aes256-gcm",
+                value_cipher="xchacha20-poly1305",
+                key_dependency=envelope(
+                    role="field",
+                    member=field_id,
+                    scope=field_scope,
+                    cipher="aes256-gcm",
+                    key_reference="field",
+                    recovery="cold_reopen_and_read",
+                ),
+            ),
+        ]
+    )
+    return dict(format="raft_physical_generation", descriptor=desc, wrappers=wrappers)
+
+
+@pytest.mark.parametrize("ordinary", [False, True])
+def test_retained_generation_requires_complete_authenticated_members(ordinary):
+    copy = physical_fixture(ordinary)
+    require_descriptors(copy)
+    components = local.retained_dependencies(copy, False).components
+    assert len(components) == (7 if ordinary else 10)
+    assert all(dep.envelope for dep in components)
+    for wrapper in copy["wrappers"]:
+        dep = wrapper.pop("key_dependency")
+        with pytest.raises(ValueError):
+            local.retained_dependencies(copy, False)
+        wrapper["key_dependency"] = dict(dep, member="wrong")
+        with pytest.raises(ValueError):
+            require_descriptors(copy)
+        wrapper["key_dependency"] = dep
+    for row in copy["wrappers"]:
+        del row["key_dependency"]
+    local.retained_dependencies(copy, False)
+    with pytest.raises(ValueError):
+        require_descriptors(copy)
+
+
+@pytest.mark.parametrize("relational", [True, False])
+@pytest.mark.parametrize(
+    "change", ["revision", "page", "scope", "file_id", "kind", "binding", "field"]
+)
+def test_managed_primary_descriptor_tracks_inner_provider(relational, change):
+    copy = physical_fixture(relational=relational)
+    file, field = copy["wrappers"][-2:]
+    primary = dict(
+        copy["descriptor"], format="raft_managed_primary", wrappers=[file, field]
+    )
+    require_descriptors(primary)
+    disk, values = local.retained_dependencies(primary, True).components
+    assert disk.envelope.cipher == file["scope_cipher"] and disk.envelope.revision == 2
+    assert values.envelope.cipher == field["cipher"]
+    if change == "revision":
+        file["key_dependency"]["revision"] = 1
+    elif change == "page":
+        file["cipher"] = "xchacha20-poly1305"
+    elif change == "scope":
+        file["scope_cipher"] = "aes256-gcm"
+    elif change == "file_id":
+        primary["file_id"] = "55" * 16
+    elif change == "kind":
+        primary["kind"] = "document" if relational else "relational"
+    elif change == "binding":
+        primary["primary_binding"] = "99" * 32
+    elif change == "field":
+        field["key_dependency"]["cipher"] = field["value_cipher"]
+    with pytest.raises(ValueError):
+        local.retained_dependencies(primary, False)
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        "cut",
+        "wrong_path",
+        "duplicate",
+        "null_owner",
+        "base_cut",
+        "apply_scope",
+        "substitution",
+    ],
+)
+def test_generation_descriptor_rejects_misbound_inventory(change):
+    copy = physical_fixture()
+    desc = copy["descriptor"]
+    snapshot = desc["snapshots"][0]
+    if change == "cut":
+        snapshot["cut"]["donor"] += 1
+    elif change == "wrong_path":
+        wrong = "snapshots/state-28-8.snap"
+        for wrapper in copy["wrappers"]:
+            if wrapper["path"] == snapshot["path"]:
+                wrapper["path"] = wrong
+        snapshot["path"] = wrong
+    elif change == "duplicate":
+        copy["wrappers"].append(copy["wrappers"][0])
+    elif change == "null_owner":
+        desc["wal_owner"] = None
+    elif change == "base_cut":
+        desc["base_cut"]["term"] += 1
+    elif change == "apply_scope":
+        desc["apply_scope"] = "12" * 16
+    elif change == "substitution":
+        rows = {row["role"]: row for row in copy["wrappers"]}
+        rows["apply_group"]["key_dependency"] = rows["apply_sentinel"]["key_dependency"]
+        rows["apply_group"]["wrapping_key_id"] = rows["apply_sentinel"][
+            "wrapping_key_id"
+        ]
+    with pytest.raises(ValueError):
+        require_descriptors(copy)

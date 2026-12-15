@@ -167,20 +167,23 @@ pub fn verifyPrimary(a: A, io: std.Io, input: PrimaryInput) ![]u8 {
         .file_id = std.fmt.bytesToHex(input.file_id, .lower),
         .kind = @tagName(input.kind),
         .primary_file = .{
-            .wrapping_key_id = keys.file_key,
+            .key_dependency = keys.file.describe(.file),
+            .wrapping_key_id = keys.file.key_id,
             .cipher = keys.file_cipher.name(),
             .envelope_cipher = keys.file_envelope_cipher.name(),
-            .scope_cipher = keys.file_scope_cipher.name(),
+            .scope_cipher = keys.file.cipher.name(),
         },
         .primary_field = .{
-            .wrapping_key_id = keys.field_key,
-            .cipher = keys.field_cipher.name(),
+            .key_dependency = keys.field.describe(.field),
+            .wrapping_key_id = keys.field.key_id,
+            .cipher = keys.field.cipher.name(),
             .value_cipher = keys.field_value_cipher.name(),
         },
     }, .{});
 }
 
 const Wrapper = struct {
+    key_dependency: record.KeyDependency.Descriptor,
     role: []const u8,
     wrapping_key_id: []const u8,
     path: []const u8,
@@ -189,9 +192,10 @@ const Wrapper = struct {
     scope_cipher: ?[]const u8 = null,
     value_cipher: ?[]const u8 = null,
 
-    fn authenticatedRecord(role: []const u8, path: []const u8, encoded: []const u8) !Wrapper {
+    fn authenticatedManifest(path: []const u8, encoded: []const u8) !Wrapper {
         const view = try record.decode(encoded);
-        return .{ .role = role, .path = path, .wrapping_key_id = view.key_id, .cipher = view.cipher.name() };
+        const dep: record.KeyDependency = .{ .identity = view.identity, .key_id = view.key_id, .cipher = view.cipher };
+        return .{ .role = "cohort_manifest", .path = path, .wrapping_key_id = view.key_id, .cipher = view.cipher.name(), .key_dependency = dep.describe(.raft_manifest) };
     }
 
     pub fn jsonStringify(self: Wrapper, writer: anytype) !void {
@@ -321,17 +325,19 @@ pub fn verify(alloc: A, io: std.Io, input: Input) ![]u8 {
     try scan.wrappers.appendSlice(a, &.{
         .{
             .role = "primary_file",
-            .wrapping_key_id = primary.file_key,
+            .key_dependency = primary.file.describe(.file),
+            .wrapping_key_id = primary.file.key_id,
             .path = primary_member.path,
             .cipher = primary.file_cipher.name(),
             .envelope_cipher = primary.file_envelope_cipher.name(),
-            .scope_cipher = primary.file_scope_cipher.name(),
+            .scope_cipher = primary.file.cipher.name(),
         },
         .{
             .role = "primary_field",
-            .wrapping_key_id = primary.field_key,
+            .key_dependency = primary.field.describe(.field),
+            .wrapping_key_id = primary.field.key_id,
             .path = primary_member.path,
-            .cipher = primary.field_cipher.name(),
+            .cipher = primary.field.cipher.name(),
             .value_cipher = primary.field_value_cipher.name(),
         },
     });
@@ -543,13 +549,13 @@ const Scan = struct {
         if (material.index_format != .primary) return error.UnsupportedSnapshotFormat;
         if (self.wal_ciphers != null or self.manifest_ciphers != null or self.run_ciphers != null)
             owner_key.* = lsm_wal.Protection.initForManaged(self.io, &material);
-        try self.wrappers.append(self.a, .{ .role = role, .path = member, .wrapping_key_id = dependency.key_id, .cipher = dependency.cipher.name() });
+        try self.wrappers.append(self.a, .{ .role = role, .path = member, .key_dependency = dependency.describe(.directory), .wrapping_key_id = dependency.key_id, .cipher = dependency.cipher.name() });
     }
 
     fn auditManifest(self: *Scan, root: std.Io.Dir, cut: checkpoint.CohortCut, transfer: checkpoint.Authority) !void {
         const encoded = try self.readMember(self.a, root, Paths.manifest, @import("snapshot_payload_store.zig").max_application_manifest_bytes);
         _ = try transfer.openCohortManifest(self.a, cut, encoded);
-        try self.wrappers.append(self.a, try Wrapper.authenticatedRecord("cohort_manifest", Paths.manifest, encoded));
+        try self.wrappers.append(self.a, try Wrapper.authenticatedManifest(Paths.manifest, encoded));
     }
 
     fn beginMember(self: *Scan, file: std.Io.File) !std.Io.File.Stat {
@@ -732,7 +738,7 @@ const Scan = struct {
             .max_bytes = size,
         });
         defer self.scratch.free(report);
-        const Dependency = struct { wrapping_key_id: []const u8, cipher: []const u8, envelope_cipher: ?[]const u8 = null };
+        const Dependency = struct { key_dependency: record.KeyDependency.Descriptor, cipher: []const u8, envelope_cipher: ?[]const u8 = null };
         const Evidence = struct {
             sha256: []const u8,
             snapshot: Dependency,
@@ -740,15 +746,17 @@ const Scan = struct {
             projection: Dependency,
             primary: Dependency,
         };
-        const parsed = try std.json.parseFromSlice(Evidence, self.scratch, report, .{ .ignore_unknown_fields = true });
-        defer parsed.deinit();
-        const verified = parsed.value;
+        // The scratch report is released after this call. Own all decoded
+        // strings in the scan arena, including nested envelope identities.
+        const verified = try std.json.parseFromSliceLeaky(Evidence, self.a, report, .{ .ignore_unknown_fields = true, .allocate = .alloc_always });
         inline for (.{ "snapshot", "manifest", "projection", "primary" }) |role| {
+            const part = @field(verified, role);
             try self.wrappers.append(self.a, .{
                 .role = role,
-                .wrapping_key_id = try self.a.dupe(u8, @field(verified, role).wrapping_key_id),
-                .cipher = try self.a.dupe(u8, @field(verified, role).cipher),
-                .envelope_cipher = if (@field(verified, role).envelope_cipher) |suite| try self.a.dupe(u8, suite) else null,
+                .key_dependency = part.key_dependency,
+                .wrapping_key_id = part.key_dependency.key_reference,
+                .cipher = part.cipher,
+                .envelope_cipher = part.envelope_cipher,
                 .path = path,
             });
         }
@@ -938,6 +946,10 @@ test "retained ordinary Raft state audits all three owners and rejects unlisted 
     try std.testing.expectEqual(@as(usize, 3), parsed.value.wrappers.len);
     for (parsed.value.wrappers, owners) |wrapper, owner| {
         try std.testing.expectEqualStrings(owner.key, wrapper.wrapping_key_id);
+        try std.testing.expectEqualStrings(owner.key, wrapper.key_dependency.key_reference);
+        try std.testing.expectEqualStrings(owner.managed.owner, wrapper.key_dependency.member);
+        try std.testing.expectEqual(.directory, wrapper.key_dependency.role);
+        try std.testing.expectEqualStrings(wrapper.cipher, wrapper.key_dependency.cipher);
         try std.testing.expectEqualStrings("xchacha20-poly1305", wrapper.cipher);
     }
 

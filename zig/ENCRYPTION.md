@@ -10257,8 +10257,25 @@ also includes the cohort digest. Selection binds the group, enrollment,
 cohort and file ID. Use `--require-key-descriptors` and the fleet
 `key_dependency_version` pin after updating readers. Legacy reports
 without descriptors require an unpinned policy. A partially described
-cohort always fails. Whole physical generation and ordinary-state reports
-still use their existing path inventories.
+cohort always fails.
+
+Physical generation and ordinary-state reports identify wrappers by both
+role and path. Match the WAL owner and both apply-directory owners to
+the independent inventory. Match each snapshot's four descriptors to
+that path's cut, and the generation manifest to its base cut. Reject
+duplicate or missing paths and partial sets of descriptors. A generation
+with one snapshot has ten wrappers. An ordinary state without snapshots
+has three. Each additional snapshot contributes four.
+
+A managed primary has file and field dependencies, both when retained
+separately and when included in a physical generation. The file key
+reference belongs to the inner provider envelope and its cipher is
+`scope_cipher`. The file identity binds the primary binding and file ID.
+Its revision selects the page suite, 1 for XChaCha20-Poly1305 and 2 for
+AES-256-GCM. The field member hashes the document or column scope, a
+zero byte, the binary binding and the binary file ID. Keep the outer
+envelope, page and field-value cipher checks separate from both provider
+dependencies.
 
 For rolling rotation, include `voter_recovery.rolling` in the
 [fleet plan](../docs/reference/s3-storage.md) starting at version 4.

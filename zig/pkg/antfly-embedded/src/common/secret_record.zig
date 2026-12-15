@@ -266,6 +266,26 @@ pub const KeyDependency = struct {
         recovery: Recovery,
     };
 
+    /// Keep the authenticated identity after the backing AFSE buffer is released.
+    pub fn dupe(self: KeyDependency, a: std.mem.Allocator) !KeyDependency {
+        const scope = try a.dupe(u8, self.identity.scope);
+        errdefer a.free(scope);
+        const member = try a.dupe(u8, self.identity.key);
+        errdefer a.free(member);
+        return .{
+            .identity = .{ .scope = scope, .key = member, .revision = self.identity.revision },
+            .key_id = try a.dupe(u8, self.key_id),
+            .cipher = self.cipher,
+        };
+    }
+
+    /// Only for owned dependencies returned by dupe.
+    pub fn free(self: KeyDependency, a: std.mem.Allocator) void {
+        a.free(self.identity.scope);
+        a.free(self.identity.key);
+        a.free(self.key_id);
+    }
+
     pub fn describe(self: KeyDependency, role: Role) Descriptor {
         return .{
             .role = role,

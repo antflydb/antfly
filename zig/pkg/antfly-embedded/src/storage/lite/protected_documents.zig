@@ -331,17 +331,15 @@ const FileProtection = struct {
 };
 
 pub const ReplicaKeyEvidence = struct {
+    file: record.KeyDependency,
+    field: record.KeyDependency,
     file_envelope_cipher: record.Cipher,
-    file_scope_cipher: record.Cipher,
     field_value_cipher: record.Cipher,
-    file_key: []u8,
     file_cipher: @import("file_cipher.zig").Suite,
-    field_key: []u8,
-    field_cipher: record.Cipher,
 
     pub fn deinit(self: ReplicaKeyEvidence, a: A) void {
-        a.free(self.file_key);
-        a.free(self.field_key);
+        self.file.free(a);
+        self.field.free(a);
     }
 };
 
@@ -374,16 +372,14 @@ pub fn auditReplicaKeys(a: A, io: std.Io, path: []const u8, input: ReplicaKeyAud
     defer std.crypto.secureZero(u8, &material);
     const view = try owner.unlock(field, &material);
     const protection = try FileProtection.fromAuthenticated(generation.envelope);
-    const file_key = try a.dupe(u8, protection.dependency.key_id);
-    errdefer a.free(file_key);
+    const file_dependency = try protection.dependency.dupe(a);
+    errdefer file_dependency.free(a);
     return .{
-        .file_key = file_key,
+        .file = file_dependency,
+        .field = try view.dupe(a),
         .file_cipher = generation.cipher.suite,
         .file_envelope_cipher = protection.envelope_cipher,
-        .file_scope_cipher = protection.dependency.cipher,
         .field_value_cipher = value_suite,
-        .field_key = try a.dupe(u8, view.key_id),
-        .field_cipher = view.cipher,
     };
 }
 
@@ -4593,12 +4589,20 @@ test "protected Lite relational columns and public indexes enforce live SQL gran
             };
             const keys = try auditReplicaKeys(a, io, replica_path, audit_input);
             defer keys.deinit(a);
-            try std.testing.expectEqualStrings("disk", keys.file_key);
-            try std.testing.expectEqualStrings("private", keys.field_key);
+            try std.testing.expectEqualStrings("disk", keys.file.key_id);
+            try std.testing.expectEqualStrings("private", keys.field.key_id);
             try std.testing.expectEqual(.xchacha20_poly1305, keys.file_envelope_cipher);
-            try std.testing.expectEqual(.aes256_gcm, keys.file_scope_cipher);
-            try std.testing.expectEqual(.xchacha20_poly1305, keys.field_cipher);
+            try std.testing.expectEqual(.aes256_gcm, keys.file.cipher);
+            try std.testing.expectEqual(.xchacha20_poly1305, keys.field.cipher);
             try std.testing.expectEqual(.xchacha20_poly1305, keys.field_value_cipher);
+            const file_dep = keys.file.describe(.file);
+            const field_dep = keys.field.describe(.field);
+            try std.testing.expectEqualStrings("antfly/lite/protected-column-file/v2", file_dep.scope);
+            const expected_member = try std.fmt.allocPrint(a, "{x}/{x}", .{ &binding, &audit_input.file_id });
+            defer a.free(expected_member);
+            try std.testing.expectEqualStrings(expected_member, file_dep.member);
+            try std.testing.expectEqualStrings(protectedFieldScope(true), field_dep.scope);
+            try std.testing.expectEqualStrings(&fieldIdentityId(field_dep.scope, binding, audit_input.file_id), field_dep.member);
             var wrong_identity = audit_input;
             wrong_identity.relational = false;
             try std.testing.expectError(error.InvalidProtectedFieldPolicy, auditReplicaKeys(a, io, replica_path, wrong_identity));

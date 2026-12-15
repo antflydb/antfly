@@ -2339,6 +2339,9 @@ def test_same_lite_file_requires_one_key_and_identity(inventories, tmp_path, fie
 @pytest.mark.parametrize(
     "fmt,change",
     [
+        ("raft_ordinary_state", "descriptor"),
+        ("raft_physical_generation", "descriptor"),
+        ("raft_managed_primary", "descriptor"),
         ("raft_cohort_snapshot", "descriptor"),
         ("raft_rotation_capture", "descriptor"),
         ("raft_cohort_selection", "descriptor"),
@@ -2488,7 +2491,7 @@ def test_raft_mirrors_bind_the_same_wrappers(inventories, tmp_path, fmt, change)
     pin()
     assert evidence.reconcile(write(), lambda: now)["status"] == evidence.CLEAR
     if change == "descriptor":
-        from recovery.key_dependency import cohort_identity
+        from recovery.key_dependency import cohort_identity, primary_identity
 
         mirror["key_dependency_version"] = 1
         assert evidence.reconcile(write(), lambda: now)["status"] == evidence.UNVERIFIED
@@ -2499,15 +2502,47 @@ def test_raft_mirrors_bind_the_same_wrappers(inventories, tmp_path, fmt, change)
                 next(
                     w
                     for w in reports["local"]["copies"][-1]["wrappers"]
-                    if w["role"] == role
+                    if w["role"] == role and w.get("path") == wrapper.get("path")
                 )["envelope_cipher"] = "aes256-gcm"
-            native_scope, member = cohort_identity(item, role)
+            revision = 1
+            if role in ("primary_file", "primary_field"):
+                native_scope, native_role, member = primary_identity(primary, role)
+                if role == "primary_file":
+                    revision = 2
+            elif role in ("consensus_wal", "apply_sentinel", "apply_group"):
+                native_scope, native_role = (
+                    "antfly/directory-primary-key/v1",
+                    "directory",
+                )
+                prefix = "antfly/data-raft/apply/v1/" + "ab" * 16
+                member = {
+                    "consensus_wal": "node",
+                    "apply_sentinel": prefix + "/root",
+                    "apply_group": prefix + "/group-1",
+                }[role]
+            else:
+                source = item
+                if fmt in evidence.RAFT_DIRECTORY_FORMATS:
+                    if role == "cohort_manifest":
+                        role = "manifest"
+                        point = descriptor["base_cut"]
+                    else:
+                        point = next(
+                            s["cut"]
+                            for s in descriptor["snapshots"]
+                            if s["path"] == wrapper["path"]
+                        )
+                    source = dict(
+                        format="raft_cohort_snapshot", owner="node", **common, **point
+                    )
+                native_scope, member = cohort_identity(source, role)
+                native_role = "raft_" + role
             wrapper["key_dependency"] = dict(
                 version=1,
                 scope=native_scope,
                 member=member,
-                revision=1,
-                role="raft_" + role,
+                revision=revision,
+                role=native_role,
                 key_reference=wrapper["wrapping_key_id"],
                 key_version=None,
                 cipher="aes256-gcm",

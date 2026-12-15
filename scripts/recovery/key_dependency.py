@@ -52,6 +52,85 @@ RAFT_COHORT_COMPONENTS = {
 }
 
 
+RAFT_COHORT_ROLES = RAFT_COHORT_COMPONENTS["raft_cohort_snapshot"]
+RAFT_RETENTION_ARTIFACTS = tuple(RAFT_COHORT_COMPONENTS)
+PHYSICAL_FORMAT = "raft_physical_generation"
+ORDINARY_STATE_FORMAT = "raft_ordinary_state"
+RAFT_DIRECTORY_FORMATS = (PHYSICAL_FORMAT, ORDINARY_STATE_FORMAT)
+MANAGED_PRIMARY_FORMAT = "raft_managed_primary"
+RAFT_STATE_LOCAL_ROLES = {
+    "consensus_wal": "raft-log/state-wal/directory.key",
+    "apply_sentinel": "managed-apply/data-apply-store/directory.key",
+}
+PHYSICAL_LOCAL_ROLES = {
+    **RAFT_STATE_LOCAL_ROLES,
+    "cohort_manifest": "cohort.manifest",
+    "primary_file": "primary.aflite",
+    "primary_field": "primary.aflite",
+}
+
+
+def evidence_rows(rows):
+    if not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows):
+        raise ValueError("expected an evidence array")
+    return rows
+
+
+def physical_wrapper_locations(descriptor, *, ordinary=False):
+    if not isinstance(descriptor, dict):
+        raise ValueError("expected physical generation descriptor")
+    group = descriptor.get("group")
+    snapshots = descriptor.get("snapshots")
+    if (
+        type(group) is not int
+        or group <= 0
+        or not isinstance(snapshots, list)
+        or (not ordinary and not snapshots)
+    ):
+        raise ValueError("invalid physical Raft group or snapshots")
+    if (
+        ordinary
+        and not snapshots
+        and (
+            descriptor.get("cohort") is not None or descriptor.get("scope") is not None
+        )
+    ):
+        raise ValueError("snapshot identity requires an ordinary snapshot")
+    paths = set()
+    for snapshot in snapshots:
+        path = snapshot.get("path") if isinstance(snapshot, dict) else None
+        if not isinstance(path, str) or not path or path in paths:
+            raise ValueError("invalid physical snapshot path")
+        paths.add(path)
+    if "historical_checkpoints" in descriptor:
+        pins = evidence_rows(descriptor["historical_checkpoints"])
+        if not pins or len(pins) > 65_536:
+            raise ValueError("invalid historical checkpoint inventory")
+        checkpoint_paths = set()
+        for pin in pins:
+            path = pin.get("path")
+            sequence = pin.get("sequence")
+            if (
+                set(pin) != {"path", "sequence"}
+                or type(sequence) is not int
+                or not 0 <= sequence < 2**64
+                or not isinstance(path, str)
+                or path in checkpoint_paths
+                or not re.fullmatch(
+                    rf"(raft-log/state-wal|managed-apply/data-apply-store|managed-apply/data-apply-groups/group-{group})/manifest-[0-9]+\.checkpoint",
+                    path,
+                )
+            ):
+                raise ValueError("invalid historical checkpoint identity")
+            checkpoint_paths.add(path)
+    local_roles = RAFT_STATE_LOCAL_ROLES if ordinary else PHYSICAL_LOCAL_ROLES
+    return {
+        *local_roles.items(),
+        ("apply_group", f"managed-apply/data-apply-groups/group-{group}/directory.key"),
+        *((role, path) for path in paths for role in RAFT_COHORT_ROLES),
+    }
+
+
 def cut_number(copy, name):
     value = copy[name]
     if type(value) is not int or not 0 < value < 2**64:
@@ -137,7 +216,7 @@ class EnvelopeDependency:
     recovery: str
 
     @classmethod
-    def read(cls, row, fmt, *, owner=None, required=False, cohort=None):
+    def read(cls, row, fmt, *, owner=None, required=False, cohort=None, primary=None):
         if "key_dependency" not in row:
             if required:
                 raise ValueError("missing required native key dependency")
@@ -149,7 +228,14 @@ class EnvelopeDependency:
             raise ValueError("invalid native key dependency fields")
         value = cls(**raw)
         cipher_field = "envelope_cipher"
-        if cohort is not None and row["role"] in ("manifest", "selection"):
+        revision = 1
+        if primary is not None:
+            if row["role"] == "primary_file":
+                cipher_field = "scope_cipher"
+                revision = {"xchacha20-poly1305": 1, "aes256-gcm": 2}[row["cipher"]]
+            else:
+                cipher_field = "cipher"
+        elif cohort is not None and row["role"] in ("manifest", "selection"):
             cipher_field = "cipher"
             if "envelope_cipher" in row:
                 raise ValueError("ambiguous single-record cipher")
@@ -159,7 +245,7 @@ class EnvelopeDependency:
             type(value.version) is not int
             or value.version != 1
             or type(value.revision) is not int
-            or value.revision != 1
+            or value.revision != revision
             or value.key_version is not None
             or not valid_name(value.key_reference)
             or not valid_name(value.member)
@@ -169,7 +255,9 @@ class EnvelopeDependency:
         ):
             raise ValueError("inconsistent native key dependency")
         recovery = "cold_reopen_and_read"
-        if cohort is not None:
+        if primary is not None:
+            scope, role, member = primary_identity(primary, row["role"])
+        elif cohort is not None:
             scope, member = cohort_identity(cohort, row["role"])
             role = "raft_" + row["role"]
         elif fmt == "raft_snapshot":
@@ -260,11 +348,113 @@ def cohort_descriptors(copy, *, required=False):
     }
 
 
+def primary_identity(primary, role):
+    kind = {"relational": "column", "document": "document"}[primary["kind"]]
+    binding, file_id = primary["primary_binding"], primary["file_id"]
+    if (
+        not re.fullmatch("[a-f0-9]{64}", binding)
+        or not re.fullmatch("[a-f0-9]{32}", file_id)
+        or not int(binding, 16)
+        or not int(file_id, 16)
+    ):
+        raise ValueError("invalid primary identity")
+    if role == "primary_file":
+        return f"antfly/lite/protected-{kind}-file/v2", "file", f"{binding}/{file_id}"
+    if role != "primary_field":
+        raise ValueError("invalid primary component")
+    scope = f"antfly/protected-{kind}/field-key/v1"
+    member = hashlib.sha256(
+        scope.encode() + b"\0" + bytes.fromhex(binding + file_id)
+    ).hexdigest()
+    return scope, "field", member
+
+
+def physical_descriptors(copy, *, required=False):
+    """Resolve each envelope against its pinned owner, base cut or snapshot path."""
+    fmt = copy["format"]
+    rows = evidence_rows(copy["wrappers"])
+    standalone = fmt == MANAGED_PRIMARY_FORMAT
+    desc = copy if standalone else copy["descriptor"]
+    if standalone:
+        expected = {"primary_file", "primary_field"}
+        actual = {row["role"] for row in rows}
+    else:
+        expected = physical_wrapper_locations(
+            desc, ordinary=fmt == ORDINARY_STATE_FORMAT
+        )
+        actual = {(row["role"], row["path"]) for row in rows}
+    if expected != actual or len(rows) != len(expected):
+        raise ValueError("incomplete Raft generation evidence")
+    if not required and not any("key_dependency" in row for row in rows):
+        return {}
+    cuts = {}
+    if not standalone:
+        if not valid_name(desc["wal_owner"]):
+            raise ValueError("invalid WAL owner")
+        for entry in desc["snapshots"]:
+            cut = entry["cut"]
+            path = entry["path"]
+            expected_path = f"snapshots/state-{cut_number(cut, 'index')}-{cut_number(cut, 'term')}.snap"
+            retained = re.fullmatch(r"snapshots/retained/([0-9a-f]{64})\.snap", path)
+            if path != expected_path and not (retained and int(retained[1], 16)):
+                raise ValueError("invalid snapshot path for Raft cut")
+            cuts[path] = cut
+    result = {}
+    for row in rows:
+        role = row["role"]
+        key = role if standalone else (role, row["path"])
+        if role in ("primary_file", "primary_field"):
+            dep = EnvelopeDependency.read(row, fmt, primary=desc, required=True)
+        elif role in ("consensus_wal", "apply_sentinel", "apply_group"):
+            if "envelope_cipher" in row:
+                raise ValueError("ambiguous directory cipher")
+            owner = desc["wal_owner"]
+            if role != "consensus_wal":
+                scope = desc["apply_scope"]
+                if not re.fullmatch("[a-f0-9]{32}", scope) or not int(scope, 16):
+                    raise ValueError("invalid apply scope")
+                leaf = (
+                    "root"
+                    if role == "apply_sentinel"
+                    else f"group-{cut_number(desc, 'group')}"
+                )
+                owner = f"antfly/data-raft/apply/v1/{scope}/{leaf}"
+            dep = EnvelopeDependency.read(
+                dict(row, envelope_cipher=row["cipher"]),
+                "directory_key",
+                owner=owner,
+                required=True,
+            )
+        else:
+            base = role == "cohort_manifest"
+            cut = desc["base_cut"] if base else cuts[row["path"]]
+            identity = dict(
+                format="raft_cohort_snapshot",
+                owner=desc["wal_owner"],
+                group=desc["group"],
+                scope=desc["scope"],
+                cohort=desc["cohort"],
+                index=cut["index"],
+                term=cut["term"],
+                donor=cut["donor"],
+            )
+            dep = EnvelopeDependency.read(
+                dict(row, role="manifest") if base else row,
+                fmt,
+                cohort=identity,
+                required=True,
+            )
+        result[key] = dep
+    return result
+
+
 def require_descriptors(copy):
     """Require v1 on each supported authenticated envelope."""
     fmt = copy.get("format", "afe")
     if fmt in RAFT_COHORT_COMPONENTS:
         cohort_descriptors(copy, required=True)
+    elif fmt in RAFT_DIRECTORY_FORMATS or fmt == MANAGED_PRIMARY_FORMAT:
+        physical_descriptors(copy, required=True)
     elif fmt == "native_repository":
         for row in copy["wrappers"]:
             EnvelopeDependency.read(row, "afe", required=True)

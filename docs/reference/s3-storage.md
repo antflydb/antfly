@@ -468,7 +468,12 @@ or archive stream ID. Ordinary Raft snapshot descriptors cover the
 outer envelope. For retained Raft cohort snapshots, rotation
 captures and selections, the verifier checks every wrapper against its
 role and the corresponding member derived from the pinned artifact
-identity. A partial set of descriptors fails even without a version pin.
+identity. For local physical generations and ordinary Raft state, each
+wrapper must match the pinned role and path, including repeated roles
+from different snapshot cuts. Managed primary evidence includes both the
+provider wrapping the file key and the provider wrapping the field key.
+The file descriptor binds the inner `scope_cipher` and the page suite
+revision. A partial set of descriptors fails even without a version pin.
 Keep the payload cipher checks independent.
 
 The descriptor covers the authenticated envelope. A provider key version
