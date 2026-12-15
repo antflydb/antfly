@@ -1,0 +1,147 @@
+// Copyright 2026 Antfly, Inc.
+// SPDX-License-Identifier: Apache-2.0
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Validate OCR table geometry without materializing cell text.
+const std = @import("std");
+const xml = @import("ooxml.zig");
+const A = std.mem.Allocator;
+
+fn span(tag: xml.Tag, name: []const u8) !usize {
+    var i = tag.name.len;
+    var value: ?usize = null;
+    while (i < tag.raw.len) {
+        while (i < tag.raw.len and std.ascii.isWhitespace(tag.raw[i])) i += 1;
+        if (i == tag.raw.len) break;
+        const start = i;
+        while (i < tag.raw.len and !std.ascii.isWhitespace(tag.raw[i]) and tag.raw[i] != '=') i += 1;
+        if (i == start) return error.InvalidDocumentTable;
+        const key = tag.raw[start..i];
+        while (i < tag.raw.len and std.ascii.isWhitespace(tag.raw[i])) i += 1;
+        if (i >= tag.raw.len or tag.raw[i] != '=') continue;
+        i += 1;
+        while (i < tag.raw.len and std.ascii.isWhitespace(tag.raw[i])) i += 1;
+        if (i == tag.raw.len) return error.InvalidDocumentTable;
+        const quote = tag.raw[i];
+        const quoted = quote == '"' or quote == 39;
+        i += @intFromBool(quoted);
+        const begin = i;
+        while (i < tag.raw.len and (if (quoted) tag.raw[i] != quote else !std.ascii.isWhitespace(tag.raw[i]))) i += 1;
+        if (std.ascii.eqlIgnoreCase(key, name)) {
+            const n = std.fmt.parseInt(usize, tag.raw[begin..i], 10) catch return error.InvalidDocumentTable;
+            if (value != null or n == 0 or n > 65536) return error.InvalidDocumentTable;
+            value = n;
+        }
+        i += @intFromBool(quoted);
+    }
+    return value orelse 1;
+}
+
+fn tableOpening(bytes: []const u8) ?usize {
+    var pos: usize = 0;
+    while (std.ascii.findIgnoreCase(bytes[pos..], "<table")) |offset| {
+        pos += offset + "<table".len;
+        if (pos < bytes.len and (bytes[pos] == '>' or std.ascii.isWhitespace(bytes[pos]))) return pos - "<table".len;
+    }
+    return null;
+}
+
+pub fn hasInvalidTable(a: A, bytes: []const u8) !bool {
+    if (tableOpening(bytes) == null) return false;
+    var pos: usize = 0;
+    while (pos < bytes.len) {
+        const start = pos;
+        pos = lineEnd(bytes, pos);
+        const line = std.mem.trim(u8, bytes[start..pos], " \r\n\t");
+        if (std.mem.startsWith(u8, line, "```") or std.mem.startsWith(u8, line, "~~~")) {
+            const fence = line[0 .. line.len - std.mem.trimStart(u8, line, line[0..1]).len];
+            while (pos < bytes.len) {
+                const next = lineEnd(bytes, pos);
+                const closing = std.mem.trim(u8, bytes[pos..next], " \r\n\t");
+                pos = next;
+                if (std.mem.startsWith(u8, closing, fence)) break;
+            }
+            continue;
+        }
+        const open = start + (tableOpening(bytes[start..pos]) orelse continue);
+        const close = std.ascii.findIgnoreCase(bytes[open..], "</table>") orelse return true;
+        pos = open + close + "</table>".len;
+        validate(a, bytes[open..pos]) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => return true,
+        };
+    }
+    return false;
+}
+
+fn lineEnd(bytes: []const u8, start: usize) usize {
+    return if (std.mem.indexOfScalarPos(u8, bytes, start, '\n')) |i| i + 1 else bytes.len;
+}
+
+fn validate(a: A, raw: []const u8) !void {
+    var parser: xml.Xml = .{ .bytes = raw, .html = true };
+    var occupied: std.ArrayList(usize) = .empty;
+    defer occupied.deinit(a);
+    var area: u64 = 0;
+    var rows: usize = 0;
+    var col: usize = 0;
+    var in_row = false;
+    var active = false;
+    var cells: usize = 0;
+    while (try parser.next()) |tok| switch (tok) {
+        .text => {},
+        .tag => |tag| {
+            const name = tag.local();
+            if (std.ascii.eqlIgnoreCase(name, "tr")) {
+                if (active or in_row == !tag.closing or tag.empty) return error.InvalidDocumentTable;
+                in_row = !tag.closing;
+                if (in_row) {
+                    rows += 1;
+                    col = 0;
+                }
+            } else if (std.ascii.eqlIgnoreCase(name, "th") or std.ascii.eqlIgnoreCase(name, "td")) {
+                if (!in_row) return error.InvalidDocumentTable;
+                if (!tag.closing) {
+                    if (active or cells >= 1_000_000) return error.InvalidDocumentTable;
+                    while (col < occupied.items.len and occupied.items[col] >= rows) col += 1;
+                    const width = try span(tag, "colspan");
+                    if (col + width > 65536) return error.InvalidDocumentTable;
+                    if (occupied.items.len < col + width) try occupied.appendNTimes(a, 0, col + width - occupied.items.len);
+                    const height = try span(tag, "rowspan");
+                    for (occupied.items[col..][0..width]) |*until| {
+                        if (until.* >= rows) return error.InvalidDocumentTable;
+                        until.* = rows + height - 1;
+                    }
+                    cells += 1;
+                    area += @as(u64, height) * width;
+                    col += width;
+                }
+                active = !tag.closing and !tag.empty;
+            }
+        },
+    };
+    for (occupied.items) |until| if (until > rows) return error.InvalidDocumentTable;
+    if (area == 0 or area != @as(u64, rows) * occupied.items.len) return error.InvalidDocumentTable;
+}
+
+test "OCR grid requires explicit gaps and respects merged cells" {
+    const a = std.testing.allocator;
+    const header = "<table><tr><th>Hidden</th><th>Date</th></tr>";
+    try std.testing.expect(try hasInvalidTable(a, header ++ "<tr><td>Monday</td></tr></table>"));
+    try std.testing.expect(!try hasInvalidTable(a, header ++ "<tr><td></td><td>Monday</td></tr></table>"));
+    try std.testing.expect(!try hasInvalidTable(a, header ++ "<tr><td colspan=2>Monday</td></tr></table>"));
+    try std.testing.expect(!try hasInvalidTable(a, "<TABLE><tr><th rowspan=2>A<th>B<tr><td>C</TABLE>"));
+    try std.testing.expect(try hasInvalidTable(a, "<table><tr><td rowspan=2>A</table>"));
+    try std.testing.expect(try hasInvalidTable(a, header));
+}
