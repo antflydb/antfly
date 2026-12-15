@@ -81,7 +81,11 @@ pub fn save(a: A, provider: *Provider, store: *stores.ArtifactStore, name: []con
     }
     try provider.checkpointWork(.{ .name = name, .manifest = .{ .kind = .doc_values, .metadata_version = 1, .artifact_id = uploaded.artifact_id, .checksum = uploaded.checksum, .byte_len = uploaded.byte_len } });
 }
-pub fn publishPartition(a: A, store: *stores.ArtifactStore, source: local.storage_lsm_backend.Storage, root: files.Root, path: []const u8, partition: local.storage_hbc_adapter.HBCIndex.BulkSpool.Partition, token: Token, budget: files.OutputBudget, sample_only: bool) !files.Root {
+pub fn publishPartition(a: A, store: *stores.ArtifactStore, spool: *const local.storage_hbc_adapter.HBCIndex.BulkSpool, root: files.Root, path: []const u8, partition: local.storage_hbc_adapter.HBCIndex.BulkSpool.Partition, token: Token, budget: files.OutputBudget, sample_only: bool) !files.Root {
+    // Bulk partitions belong to the vector builder, outside the candidate
+    // LSM namespace. Read them using the same I/O owner as their writer.
+    var host = local.storage_lsm_backend_storage_io.IoStorage.init(spool.io);
+    const source = host.storage();
     var result = root;
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();

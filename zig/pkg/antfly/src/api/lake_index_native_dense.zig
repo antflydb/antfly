@@ -337,9 +337,10 @@ pub fn buildIncremental(a: A, out: A, table: local.common_topology_records.Table
             }
         };
         const resuming_source = source_work != null;
-        const overlay = if (local_stage != null) null else if (seed) |root| try files.Overlay.create(a, root.generation, store.*, path, provider.context, cancellation) else if (source_work) |root| try files.Overlay.create(a, root.generation, store.*, path, provider.context, cancellation) else null;
-        defer if (overlay) |candidate| candidate.release();
-        const candidate_storage = if (overlay) |candidate| candidate.storage() else null;
+        const candidate_base = if (seed) |root| root.generation else if (source_work) |root| root.generation else null;
+        var candidate = if (local_stage) |stage| try stage.candidate.view.acquireLease() else try files.candidateStorage(budget.allocator(), candidate_base, store.*, path, provider.context, cancellation);
+        defer candidate.deinit();
+        const candidate_storage = candidate.view;
         if (build_options != null) {
             // Construction consumes each source vector once per partition.
             // Keep retained HBC caches within the shared builder allocator.
@@ -566,7 +567,7 @@ pub fn buildIncremental(a: A, out: A, table: local.common_topology_records.Table
                     var phase_bytes: u64 = bulk_input_limit *| 3;
                     const phase_budget: files.OutputBudget = .{ .generation = &phase_bytes };
                     var generation = try files.publishCheckpointPaged(a, &cut, .{ .version = 2, .domain = store.upload_scope.?.domain }, "vectors/", store, cancellation, phase_budget, null);
-                    generation = try bulk_work.publishPartition(a, store, cut.storage, generation, spool_path, root, cancellation, phase_budget, true);
+                    generation = try bulk_work.publishPartition(a, store, &spool, generation, spool_path, root, cancellation, phase_budget, true);
                     source_work = .{ .spool_from_exact = true, .census_order = plan.selection != null, .binding = binding, .recipe = bulk_work.codecRecipe(recipe, index.config.quantization_bits), .dims = dims, .algorithm = @tagName(build_options.?.algorithm), .input_allowance = bulk_input_limit, .generation = generation, .partition = root, .file_directory = try plan.publishDirectory(a, store, generation.domain, cancellation), .rng_hi = index.rng.hi, .rng_lo = index.rng.lo };
                     try bulk_work.save(a, provider, store, wanted.name, source_work.?, cancellation);
                 }

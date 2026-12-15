@@ -756,36 +756,17 @@ pub const Reader = struct {
     const vtable: Storage.VTable = .{ .list_file_names_alloc = list, .list_directory_names_alloc = directories, .create_dir_path = create, .read_file_alloc = readAll, .read_file_range_alloc = readRange, .read_file_range_into = readInto, .file_size = size, .sync_contents_absolute = syncContents, .write_file_absolute = write, .rename_absolute = rename, .delete_file_absolute = erase, .delete_tree = erase, .now_ns = now, .root_identity_alloc = identity };
 };
 
-/// Restore a private mutable candidate through authenticated bounded reads.
-/// Final publication still pins a new native checkpoint and catalog CAS.
-pub fn materialize(a: A, io: std.Io, root: Root, store: stores.ArtifactStore, target: []const u8, context: local.serverless_query_lake_read_context.Context, cancellation: Cancellation) !void {
-    try root.validate();
-    var reader: Reader = .{ .root = root, .prefix = "/native-lake-seed", .store = store, .context = context, .cancellation = cancellation, .scratch = a };
-    defer reader.deinit();
-    const buffer = try a.alloc(u8, chunk_bytes);
-    defer a.free(buffer);
-    var budget: u64 = 1024 * 1024 * 1024;
-    var metadata = std.heap.ArenaAllocator.init(a);
-    defer metadata.deinit();
-    for (try native_directory.entries(metadata.allocator(), root, store, cancellation)) |file| {
-        try context.ensureActive();
-        try cancellation.check();
-        try stores.chargeReadBudget(&budget, file.bytes);
-        const destination = try std.fmt.allocPrint(a, "{s}/{s}", .{ target, file.path });
-        defer a.free(destination);
-        if (std.fs.path.dirname(destination)) |parent| try std.Io.Dir.cwd().createDirPath(io, parent);
-        const output = try std.Io.Dir.cwd().createFile(io, destination, .{ .permissions = .fromMode(0o600) });
-        defer output.close(io);
-        const input = try std.fmt.allocPrint(a, "{s}/{s}", .{ reader.prefix, file.path });
-        defer a.free(input);
-        var offset: u64 = 0;
-        while (offset < file.bytes) {
-            const bytes = buffer[0..@min(buffer.len, file.bytes - offset)];
-            try reader.storage().readFileRangeInto(a, input, offset, bytes);
-            try output.writePositionalAll(io, bytes, offset);
-            offset += bytes.len;
-        }
+/// Every writable native build owns disposable encrypted local storage.
+/// Only a seeded candidate can read from the immutable generation.
+pub fn candidateStorage(a: A, seed: ?Root, store: stores.ArtifactStore, path: []const u8, context: local.serverless_query_lake_read_context.Context, cancellation: Cancellation) !Storage.Lease {
+    if (seed) |root| {
+        const overlay = try Overlay.create(a, root, store, path, context, cancellation);
+        defer overlay.release();
+        return overlay.storage().acquireLease();
     }
+    const scratch = try local.storage_lsm_backend.ScratchStorage.init(a, context.io orelse return error.UnsupportedSqlExecution);
+    defer scratch.deinit();
+    return scratch.storage().acquireLease();
 }
 
 test "external lake managed directory checkpoint retains the wrapped key in inline and paged roots" {
@@ -874,8 +855,13 @@ test "external lake immutable native files reopen sparse checkpoints through aut
     {
         const candidate_path = try std.fmt.allocPrint(ca, "{s}/candidate", .{directory.path()});
         try std.Io.Dir.cwd().createDirPath(std.testing.io, candidate_path);
-        const candidate = try Overlay.create(a, range_root, store, candidate_path, .{}, .none);
+        const candidate = try Overlay.create(a, range_root, store, candidate_path, .{ .io = std.testing.io }, .none);
         defer candidate.release();
+        try std.testing.expect(candidate.storage().privateScratchDirectory("fallback") == null);
+        const parent = std.fs.path.dirname(candidate_path).?;
+        try candidate.storage().syncParentAbsolute(parent);
+        try std.testing.expectError(error.InvalidNativeLakeFileRoot, candidate.storage().fileSize(parent));
+        try std.testing.expectError(error.InvalidNativeLakeFileRoot, candidate.storage().syncParentAbsolute("/unrelated"));
         const remote_file = try std.fmt.allocPrint(ca, "{s}/range.bin", .{candidate_path});
         const moved_file = try std.fmt.allocPrint(ca, "{s}/moved.bin", .{candidate_path});
         try std.testing.expectError(error.FileNotFound, candidate.native.storage().fileSize(remote_file));
@@ -888,6 +874,14 @@ test "external lake immutable native files reopen sparse checkpoints through aut
         try candidate.storage().appendFileAbsolute(a, remote_file, "tail", false);
         try std.testing.expectEqual(payload.len + 4, try candidate.storage().fileSize(remote_file));
         try candidate.storage().renameAbsolute(remote_file, moved_file);
+        const sealed = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, moved_file, a, .limited(payload.len + 4096));
+        defer a.free(sealed);
+        try std.testing.expect(sealed.len > payload.len + 4);
+        try std.testing.expect(std.mem.indexOf(u8, sealed, payload[0..128]) == null);
+        const moved_tail = try candidate.storage().readFileRangeAlloc(a, moved_file, payload.len - 2, 6);
+        defer a.free(moved_tail);
+        try std.testing.expectEqualSlices(u8, payload[payload.len - 2 ..], moved_tail[0..2]);
+        try std.testing.expectEqualStrings("tail", moved_tail[2..]);
         try std.testing.expectError(error.FileNotFound, candidate.storage().fileSize(remote_file));
         try candidate.storage().deleteFileAbsolute(moved_file);
         try std.testing.expectError(error.FileNotFound, candidate.storage().fileSize(moved_file));
@@ -1070,7 +1064,7 @@ test "external lake immutable native files reopen dense posting authority withou
 /// namespace. Every base read still checks the current producer's proof.
 pub const Overlay = struct {
     allocator: A,
-    native: local.storage_lsm_backend.NativeStorage,
+    native: *local.storage_lsm_backend.ScratchStorage,
     base: Reader,
     mutex: std.atomic.Mutex = .unlocked,
     references: std.atomic.Value(usize) = .init(1),
@@ -1081,7 +1075,7 @@ pub const Overlay = struct {
         try root.validate();
         const self = try a.create(Overlay);
         errdefer a.destroy(self);
-        self.* = .{ .allocator = a, .native = try .init(a, .threaded), .base = .{ .root = root, .prefix = path, .store = store, .context = context, .cancellation = cancellation, .scratch = a, .navigation = .{ .allocator = a }, .max_block_bytes = 8 * 1024 * 1024 } };
+        self.* = .{ .allocator = a, .native = try local.storage_lsm_backend.ScratchStorage.init(a, context.io orelse return error.UnsupportedSqlExecution), .base = .{ .root = root, .prefix = path, .store = store, .context = context, .cancellation = cancellation, .scratch = a, .navigation = .{ .allocator = a }, .max_block_bytes = 8 * 1024 * 1024 } };
         return self;
     }
     pub fn release(self: *Overlay) void {
@@ -1110,7 +1104,9 @@ pub const Overlay = struct {
     }
     fn check(self: *Overlay, path: []const u8) !void {
         try self.base.check();
-        if (!std.mem.startsWith(u8, path, self.base.prefix) or (path.len != self.base.prefix.len and path[self.base.prefix.len] != '/') or std.mem.indexOf(u8, path, "/../") != null) return error.InvalidNativeLakeFileRoot;
+        const root = self.base.prefix;
+        if (std.mem.eql(u8, path, root)) return;
+        if (!std.mem.startsWith(u8, path, root) or path[root.len] != '/' or !validPath(path[root.len + 1 ..])) return error.InvalidNativeLakeFileRoot;
     }
     fn hidden(self: *Overlay, path: []const u8) bool {
         var iterator = self.deleted.keyIterator();
@@ -1142,15 +1138,19 @@ pub const Overlay = struct {
         const len = try source.fileSize(path);
         try stores.chargeReadBudget(&self.materialized_bytes, len);
         if (std.fs.path.dirname(path)) |parent| try self.native.storage().createDirPath(parent);
-        try self.native.storage().writeFileAbsolute(path, "");
-        errdefer self.native.storage().deleteFileAbsolute(path) catch {};
+        var sink = try self.native.storage().beginAtomicWrite(self.allocator, path);
+        try self.copyInto(source, path, len, &sink);
+        try sink.finish();
+    }
+    fn copyInto(self: *Overlay, source: Storage, path: []const u8, len: u64, sink: *local.storage_lsm_backend_storage_io.AtomicWriteSink) !void {
+        errdefer sink.abort();
         const buffer = try self.allocator.alloc(u8, chunk_bytes);
         defer self.allocator.free(buffer);
         var offset: u64 = 0;
         while (offset < len) {
             const bytes = buffer[0..@min(buffer.len, len - offset)];
             try source.readFileRangeInto(self.allocator, path, offset, bytes);
-            try self.native.storage().appendFileAbsolute(self.allocator, path, bytes, false);
+            try sink.appendSlice(bytes);
             offset += bytes.len;
         }
     }
@@ -1241,6 +1241,16 @@ pub const Overlay = struct {
     }
     fn syncParent(raw: *anyopaque, path: []const u8) !void {
         const self = from(raw);
+        // LSM syncRootParents walks up to the filesystem root. The private
+        // candidate is disposable. Its parent and ancestors have no entries
+        // to publish on its behalf. Never forward those paths to the host.
+        if (path.len <= self.base.prefix.len) {
+            try self.base.check();
+            var ancestor: ?[]const u8 = self.base.prefix;
+            while (ancestor) |dir| : (ancestor = std.fs.path.dirname(dir)) {
+                if (std.mem.eql(u8, path, dir)) return;
+            }
+        }
         try self.check(path);
         try self.native.storage().syncParentAbsolute(path);
     }
@@ -1309,7 +1319,7 @@ pub const Overlay = struct {
     fn now(raw: *anyopaque) u64 {
         return from(raw).native.storage().nowNs();
     }
-    const vtable: Storage.VTable = .{ .begin_atomic_write = atomicWrite, .list_file_names_alloc = list, .list_directory_names_alloc = directories, .acquire_lease = acquire, .create_dir_path = createDir, .read_file_alloc = readAll, .read_file_range_alloc = readRange, .read_file_range_into = readInto, .file_size = size, .write_file_absolute = write, .append_file_absolute = append, .rename_absolute = rename, .delete_file_absolute = erase, .delete_tree = eraseTree, .sync_contents_absolute = syncContents, .sync_parent_absolute = syncParent, .root_identity_alloc = identity, .now_ns = now, .rename_is_atomic = true, .supports_native_path_locks = true };
+    const vtable: Storage.VTable = .{ .private_scratch_directory = local.storage_lsm_backend.ScratchStorage.noDirectScratch, .begin_atomic_write = atomicWrite, .list_file_names_alloc = list, .list_directory_names_alloc = directories, .acquire_lease = acquire, .create_dir_path = createDir, .read_file_alloc = readAll, .read_file_range_alloc = readRange, .read_file_range_into = readInto, .file_size = size, .write_file_absolute = write, .append_file_absolute = append, .rename_absolute = rename, .delete_file_absolute = erase, .delete_tree = eraseTree, .sync_contents_absolute = syncContents, .sync_parent_absolute = syncParent, .root_identity_alloc = identity, .now_ns = now, .rename_is_atomic = true, .supports_native_path_locks = true };
 };
 
 test "external lake native chunk flights overlap distinct loads and share identical loads" {

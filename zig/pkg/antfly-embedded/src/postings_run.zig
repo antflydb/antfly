@@ -449,7 +449,7 @@ const NativeRun = struct {
     }
     fn resident(raw: *anyopaque) usize {
         const run = owner(raw);
-        const cipher_bytes = if (run.cipher) |cipher| @sizeOf(crypto_spool.RunFile) + cipher.spool.rewrites.capacity * @sizeOf(u32) else 0;
+        const cipher_bytes = if (run.cipher) |cipher| @sizeOf(crypto_spool.RunFile) + cipher.spool.state.rewrites.capacity * @sizeOf(u32) else 0;
         return run.buffer.capacity + run.read_buffer.len + cipher_bytes;
     }
     const sink_vtable = @import("segment.zig").SegmentSink.VTable{ .len = sinkLen, .append_slice = sinkAppend, .append_byte = sinkByte, .append_ntimes = sinkRepeat, .write_at = sinkWrite, .crc32_prefix = sinkCrcPrefix, .crc32_range = sinkCrcRange, .resident_bytes = resident };

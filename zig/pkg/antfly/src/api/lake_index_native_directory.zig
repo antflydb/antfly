@@ -696,7 +696,7 @@ test "external lake paged native generations retain chunk prefixes without repea
     try std.testing.expectEqual(2 * (length + 1), try virtual.storage().treeBytes(a, "/virtual"));
     const candidate_path = try std.fs.path.join(a, &.{ temporary.path(), "candidate" });
     defer a.free(candidate_path);
-    const overlay = try files.Overlay.create(a, nested, store, candidate_path, .{}, .none);
+    const overlay = try files.Overlay.create(a, nested, store, candidate_path, .{ .io = std.testing.io }, .none);
     defer overlay.release();
     try std.testing.expectEqual(2 * (length + 1), try overlay.storage().treeBytes(a, candidate_path));
     const subtree = try std.fs.path.join(a, &.{ candidate_path, "nested" });

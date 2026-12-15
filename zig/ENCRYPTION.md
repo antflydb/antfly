@@ -3038,10 +3038,34 @@ when available. Object generations and storage revisions cannot establish
 a provider version. Incomplete cipher evidence cannot clear a cipher for
 retirement.
 
-These guarantees apply to the owners listed here. Separate lake staging
-directories and native index builders still need encrypted volumes.
-Extending the mounted context to every durable artifact and checkpoint
-owner and sharing streaming readers across engines remain open work.
+[Native lake candidates](pkg/antfly/src/api/lake_index_native_files.zig)
+use [disposable LSM storage](pkg/antfly-embedded/src/storage/lsm_backend/scratch_storage.zig)
+for sparse and dense builds. A fresh candidate and an overlay of an
+immutable checkpoint use the same authenticated local file implementation.
+The fused vector source builder passes its storage lease into clustering.
+A restarted process must rebuild from the published checkpoint. No key
+for the discarded staging directory is required during recovery.
+
+The local writer seals 64 KiB blocks, including the final short block,
+and authenticates rewritten offsets with new generations. A replacement
+gets a new key. A rename retains the original key. An atomic writer holds
+one plaintext tail and a block buffer. The namespace shares one read
+buffer across files and retains lengths, keys and rewrite counters until
+the last lease closes. The storage interface exposes logical offsets and
+lengths for checkpoint publication. It disables direct scratch path fallback.
+
+Stripped Debug tests verified atomic aborts, cross-block patches, replacement
+key isolation, missing or damaged ciphertext and LSM reopen under a live
+lease. Lake integration tests checked the physical overlay file after
+copy, append and rename. They also resumed a fused vector build after
+interruptions at the source and clustering checkpoints.
+
+These guarantees cover writes routed through the candidate storage interface.
+[Bulk vector partitions and samples](lib/vectorindex/src/bulk_spool.zig)
+and the identity census use separate temporary files and still require
+encrypted volumes. Protect published lake objects independently. Extending
+the mounted context to every durable artifact and checkpoint owner and
+sharing streaming readers across engines remain open work.
 
 ## Proposed native protection
 

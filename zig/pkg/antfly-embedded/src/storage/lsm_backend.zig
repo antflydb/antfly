@@ -546,6 +546,7 @@ fn writePressureDuringBulkIngestEnvEnabled() bool {
 
 pub const IoRuntime = storage_io.RuntimeKind;
 pub const Storage = storage_io.Storage;
+pub const ScratchStorage = @import("lsm_backend/scratch_storage.zig").ScratchStorage;
 pub const HostStorage = storage_io.HostStorage;
 pub const NativeStorageStats = storage_io.NativeStorageStats;
 pub const NativeStorage = storage_io.NativeStorage;
@@ -10276,6 +10277,33 @@ fn implementationTests() type {
     const test_owner_root = @import("antfly_source_root");
     if (@hasDecl(test_owner_root, "consumer_tests_only") and test_owner_root.consumer_tests_only) return struct {};
     const Suite = struct {
+        test "scratch storage supports encrypted candidate LSM flush and reopen" {
+            const a = std.testing.allocator;
+            const io = std.testing.io;
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+            defer a.free(root);
+            const scratch = try ScratchStorage.init(a, io);
+            defer scratch.deinit();
+            const marker = "private candidate row 75e932";
+            {
+                var backend = try Backend.open(a, root, .{ .storage = scratch.storage() });
+                defer backend.close();
+                try backend.ingestSortedTableEntries(&.{.{ .key = "row", .value = marker }});
+                const path = backend.runs.at(0).path.?;
+                const physical = try std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(8 << 20));
+                defer a.free(physical);
+                try std.testing.expect(physical.len > try scratch.storage().fileSize(path));
+                try std.testing.expect(std.mem.indexOf(u8, physical, marker) == null);
+            }
+            var reopened = try Backend.open(a, root, .{ .storage = scratch.storage() });
+            defer reopened.close();
+            var read = try reopened.beginRead();
+            defer read.abort();
+            try std.testing.expectEqualStrings(marker, try read.get(.{}, "row"));
+        }
+
         test "lsm backend aggregates compaction totals and preserves per-job maxima" {
             var aggregate: Backend.WriteStats = .{
                 .compactions = 2,

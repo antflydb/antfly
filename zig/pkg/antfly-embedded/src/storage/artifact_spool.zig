@@ -27,19 +27,30 @@ pub fn wireLength(length: u64) u64 {
 
 pub const Spool = struct {
     allocator: std.mem.Allocator,
-    key: ScratchKey,
-    // An old page at the same offset still has a valid tag under this key.
-    // Keep its expected generation outside the file, including offsets
-    // reclaimed by compaction. Append-only runs need no generation array.
-    high_water_blocks: usize = 0,
-    rewrites: std.ArrayListUnmanaged(u32) = .empty,
+    state: State,
     block: [wire_size]u8 = undefined,
     cached_start: ?usize = null,
+    /// Retain the key and rewrite counters without retaining a block buffer
+    /// for every closed file in a scratch namespace.
+    pub const State = struct {
+        key: ScratchKey,
+
+        // An old page at the same offset still has a valid tag under this key.
+        // Keep its expected generation outside the file, including offsets
+        // reclaimed by compaction. Append-only runs need no generation array.
+        high_water_blocks: usize = 0,
+        rewrites: std.ArrayListUnmanaged(u32) = .empty,
+
+        pub fn deinit(self: *State, a: std.mem.Allocator) void {
+            self.key.deinit();
+            self.rewrites.deinit(a);
+        }
+    };
 
     pub fn create(allocator: std.mem.Allocator, io: std.Io) !*Spool {
         const spool = try allocator.create(Spool);
         errdefer allocator.destroy(spool);
-        spool.* = .{ .allocator = allocator, .key = try ScratchKey.init(io) };
+        spool.* = .{ .allocator = allocator, .state = .{ .key = try ScratchKey.init(io) } };
         return spool;
     }
 
@@ -49,28 +60,27 @@ pub const Spool = struct {
     }
 
     fn deinit(self: *Spool) void {
-        self.key.deinit();
+        self.state.deinit(self.allocator);
         std.crypto.secureZero(u8, &self.block);
-        self.rewrites.deinit(self.allocator);
     }
 
     fn generation(self: *const Spool, index: usize) u64 {
-        return if (index < self.rewrites.items.len) self.rewrites.items[index] else 0;
+        return if (index < self.state.rewrites.items.len) self.state.rewrites.items[index] else 0;
     }
 
     fn beginWrite(self: *Spool, index: usize) !void {
-        if (index > self.high_water_blocks) return error.InvalidAtomicWriteOffset;
-        if (index == self.high_water_blocks) {
-            self.high_water_blocks += 1;
+        if (index > self.state.high_water_blocks) return error.InvalidAtomicWriteOffset;
+        if (index == self.state.high_water_blocks) {
+            self.state.high_water_blocks += 1;
             return;
         }
-        const old = self.rewrites.items.len;
+        const old = self.state.rewrites.items.len;
         if (old <= index) {
-            try self.rewrites.resize(self.allocator, index + 1);
-            @memset(self.rewrites.items[old..], 0);
+            try self.state.rewrites.resize(self.allocator, index + 1);
+            @memset(self.state.rewrites.items[old..], 0);
         }
         // Never reuse a nonce, even when the file write subsequently fails.
-        self.rewrites.items[index] = try std.math.add(u32, self.rewrites.items[index], 1);
+        self.state.rewrites.items[index] = try std.math.add(u32, self.state.rewrites.items[index], 1);
     }
 
     fn physical(start: usize) u64 {
@@ -86,9 +96,28 @@ pub const Spool = struct {
         try self.beginWrite(index);
         // The offset and in-memory generation identify the write under
         // this run's key. Only ciphertext and its tag go to the file.
-        const tag = self.key.seal(start, self.generation(index), data, wire[0..data.len]);
+        const tag = self.state.key.seal(start, self.generation(index), data, wire[0..data.len]);
         wire[data.len..][0..ScratchKey.tag_len].* = tag;
         try file.writePositionalAll(io, wire, physical(start));
+    }
+
+    /// Seal a partial tail before publishing a file to other readers.
+    pub fn appendSealed(self: *Spool, file: std.Io.File, io: std.Io, total: usize, bytes: []const u8) !void {
+        var rest = bytes;
+        var pos = total;
+        while (rest.len > 0) {
+            const used = pos % block_size;
+            const n = @min(rest.len, block_size - used);
+            if (used == 0) {
+                try self.writeBlock(file, io, pos, rest[0..n]);
+            } else {
+                _ = try self.load(file, io, pos, pos - used);
+                @memcpy(self.block[used..][0..n], rest[0..n]);
+                try self.writeBlock(file, io, pos - used, self.block[0 .. used + n]);
+            }
+            pos += n;
+            rest = rest[n..];
+        }
     }
 
     fn load(self: *Spool, file: std.Io.File, io: std.Io, total: usize, start: usize) ![]u8 {
@@ -99,7 +128,7 @@ pub const Spool = struct {
         const wire = self.block[0 .. size + ScratchKey.tag_len];
         if (try file.readPositionalAll(io, wire, physical(start)) != wire.len) return error.EndOfStream;
         const tag = wire[size..][0..ScratchKey.tag_len].*;
-        try self.key.open(start, self.generation(start / block_size), wire[0..size], tag, plain);
+        try self.state.key.open(start, self.generation(start / block_size), wire[0..size], tag, plain);
         self.cached_start = start;
         return plain;
     }
@@ -143,7 +172,7 @@ pub const RunFile = struct {
     pub fn create(a: std.mem.Allocator, io: std.Io) !*RunFile {
         const self = try a.create(RunFile);
         errdefer a.destroy(self);
-        self.* = .{ .spool = .{ .allocator = a, .key = try ScratchKey.init(io) } };
+        self.* = .{ .spool = .{ .allocator = a, .state = .{ .key = try ScratchKey.init(io) } } };
         return self;
     }
 
@@ -211,7 +240,7 @@ test "encrypted full text scratch rejects replay after truncation and regrowth" 
     defer a.free(bytes);
     @memset(bytes, 'x');
     try run.append(file, io, 0, bytes);
-    try std.testing.expectEqual(0, run.spool.rewrites.capacity);
+    try std.testing.expectEqual(0, run.spool.state.rewrites.capacity);
     try std.testing.expectEqual(3 * (block_size + 16), (try file.stat(io)).size);
     const previous = try a.alloc(u8, wire_size);
     defer a.free(previous);

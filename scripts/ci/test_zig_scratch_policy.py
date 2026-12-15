@@ -29,6 +29,8 @@ WRITERS = {
     "writeFile",
     "writeFileAbsolute",
     "atomicFile",
+    "NativeStorage",
+    "IoStorage",
 }
 # Each entry covers one operation. Adding another write in the same function
 # requires review too. Remove staging entries as storage takes ownership.
@@ -38,8 +40,8 @@ REVIEWED = {
     ("antfly/src/api/lake_execution_qualification_support.zig", "set", "writeFile"),
     # Lake staging still requires volume encryption.
     ("antfly/src/api/lake_bulk_work.zig", "restorePartition", "createFile"),
-    ("antfly/src/api/lake_index_native_files.zig", "materialize", "createFile"),
-    ("antfly/src/api/lake_index_native_files.zig", "copy", "writeFileAbsolute"),
+    ("antfly/src/api/lake_bulk_work.zig", "publishPartition", "IoStorage"),
+    # Overlay forwards only to encrypted ScratchStorage.
     ("antfly/src/api/lake_index_native_files.zig", "write", "writeFileAbsolute"),
 }
 
@@ -103,9 +105,15 @@ class ScratchPolicy(unittest.TestCase):
             const open = dir.createFile;
             try dir.@"createFile"(io);
             opts.protect_pages = false;
+            const host = local.storage_lsm_backend.NativeStorage;
         }
         """
         self.assertEqual(
             list(operations(source)),
-            [("sort", "createFile"), ("sort", "createFile"), ("sort", "protect_pages")],
+            [
+                ("sort", "createFile"),
+                ("sort", "createFile"),
+                ("sort", "protect_pages"),
+                ("sort", "NativeStorage"),
+            ],
         )

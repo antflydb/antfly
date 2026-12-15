@@ -50,6 +50,7 @@ pub const Stage = struct {
     left: u64,
     plan: state.Plan,
     tracker: state.Tracker,
+    candidate: local.storage_lsm_backend.Storage.Lease,
     vectors: local.storage_lsm_backend.Backend,
     fresh: dense.FreshVectors,
     index: Hbc.HBCIndex,
@@ -111,7 +112,7 @@ pub const Stage = struct {
         errdefer dir.close(io);
         var plan = try state.Plan.initPaged(a, ca, provider, &.{}, null, false, false);
         errdefer plan.deinit();
-        self.* = .{ .a = a, .arena = arena, .budget = .{ .backing = a, .limit = 256 * 1024 * 1024 }, .path = path, .spool_path = spool_path, .io = io, .store = store, .context = provider.context, .token = token, .name = try ca.dupe(u8, wanted.name), .column = try ca.dupe(u8, wanted.build_spec.?.vector.vector_column), .config = try std.json.parseFromSliceLeaky(std.json.Value, ca, public, .{ .allocate = .alloc_always }), .binding = try std.json.parseFromSliceLeaky(@TypeOf(wanted.binding), ca, try std.json.Stringify.valueAlloc(ca, wanted.binding, .{}), .{ .allocate = .alloc_always }), .recipe = try state.recipe(ca, table, public, wanted.binding.column_bindings), .algorithm = try ca.dupe(u8, algorithm.string), .dims = dims, .allowance = allowance, .left = allowance, .plan = plan, .tracker = undefined, .vectors = undefined, .fresh = undefined, .index = undefined, .dir = dir, .spool = .{ .dir = dir, .io = io, .dims = dims } };
+        self.* = .{ .a = a, .arena = arena, .budget = .{ .backing = a, .limit = 256 * 1024 * 1024 }, .path = path, .spool_path = spool_path, .io = io, .store = store, .context = provider.context, .token = token, .name = try ca.dupe(u8, wanted.name), .column = try ca.dupe(u8, wanted.build_spec.?.vector.vector_column), .config = try std.json.parseFromSliceLeaky(std.json.Value, ca, public, .{ .allocate = .alloc_always }), .binding = try std.json.parseFromSliceLeaky(@TypeOf(wanted.binding), ca, try std.json.Stringify.valueAlloc(ca, wanted.binding, .{}), .{ .allocate = .alloc_always }), .recipe = try state.recipe(ca, table, public, wanted.binding.column_bindings), .algorithm = try ca.dupe(u8, algorithm.string), .dims = dims, .allowance = allowance, .left = allowance, .plan = plan, .tracker = undefined, .candidate = undefined, .vectors = undefined, .fresh = undefined, .index = undefined, .dir = dir, .spool = .{ .dir = dir, .io = io, .dims = dims } };
         // The source phase uses exactly the serving binding, including its native
         // implementation epoch. No generated vector or expression bypasses it.
         self.binding.index_config_hash = try std.fmt.allocPrint(ca, "native-dense-checkpoint-v2:{s}", .{self.binding.index_config_hash});
@@ -122,13 +123,15 @@ pub const Stage = struct {
         errdefer self.tracker.deinit();
         self.tracker.output_bytes = allowance;
         self.tracker.directory_bytes = allowance;
-        var vector_options = dense.bulkVectorStoreOptions(null);
+        self.candidate = try files.candidateStorage(self.budget.allocator(), null, store.*, path, provider.context, token);
+        errdefer self.candidate.deinit();
+        var vector_options = dense.bulkVectorStoreOptions(self.candidate.view);
         vector_options.bulk_cancellation = .{ .ptr = self, .check_fn = checkStorage };
         self.vectors = try local.storage_lsm_backend.Backend.open(self.budget.allocator(), try std.fmt.allocPrint(ca, "{s}/vectors", .{path}), vector_options);
         errdefer self.vectors.close();
         self.fresh = dense.FreshVectors.init(self.budget.allocator());
         errdefer self.fresh.deinit();
-        self.index = try Hbc.HBCIndex.open(self.budget.allocator(), path, options);
+        self.index = try Hbc.HBCIndex.openWithLsmStorage(self.budget.allocator(), path, options, self.candidate.view);
         errdefer self.index.close();
         self.index.setIo(io);
         try self.vectors.beginBulkIngestSession();
@@ -158,6 +161,7 @@ pub const Stage = struct {
             self.fresh.deinit();
             self.vectors.close();
         }
+        self.candidate.deinit();
         self.tracker.deinit();
         self.plan.deinit();
         self.dir.close(self.io);
@@ -237,7 +241,7 @@ pub const Stage = struct {
         defer publication_io.deinit();
         if (provider.bulk_checkpoints) {
             generation = try probe.call("source_checkpoint_publish", files.publishCheckpointPaged, .{ self.a, &checkpoint, generation, "vectors/", self.store, self.token, budget, @as(?files.Reuse, null) });
-            generation = try probe.call("source_sample_publish", work.publishPartition, .{ self.a, self.store, checkpoint.storage, generation, self.spool_path, partition, self.token, budget, true });
+            generation = try probe.call("source_sample_publish", work.publishPartition, .{ self.a, self.store, &self.spool, generation, self.spool_path, partition, self.token, budget, true });
         }
         const root: work.Root = .{ .spool_from_exact = true, .binding = self.binding, .recipe = work.codecRecipe(self.recipe, self.index.config.quantization_bits), .dims = self.dims, .algorithm = self.algorithm, .input_allowance = self.allowance, .generation = generation, .partition = partition, .file_directory = try probe.call("source_identity_directory", state.Plan.publishDirectory, .{ &self.plan, self.a, self.store, generation.domain, self.token }), .rng_hi = self.index.rng.hi, .rng_lo = self.index.rng.lo };
         if (provider.bulk_checkpoints) try probe.call("source_receipt_save", work.save, .{ self.a, provider, self.store, self.name, root, self.token });
