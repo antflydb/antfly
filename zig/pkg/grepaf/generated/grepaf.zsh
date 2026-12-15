@@ -5,7 +5,7 @@ _arguments -s \
  '--agent[agent]:value:(codex claude-code opencode)' \
  '--all-artifacts[all-artifacts]' \
  '--allow-live[allow-live]' \
- '--answer[answer]:value:' \
+ '--answer[answer]' \
  '--artifact[artifact]:value:' \
  '--ask[ask]:value:' \
  '--auto-hybrid-regex[auto-hybrid-regex]' \
