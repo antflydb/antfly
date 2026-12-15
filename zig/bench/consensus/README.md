@@ -863,13 +863,14 @@ python3 -u bench/consensus/hosted_catalog_recovery.py zig-out/bin/antfly-metadat
 The fixture sends a signed, prepared table creation and drops the
 response after the server commits it. It kills the writer and leaves
 one voter reachable. In the matched runs, that voter returned HTTP 503
-for a strong catalog read and reported `not-proposed-v1` for the next
-prepared creation. A cold majority returned the exact original receipt
-on replay and committed the second creation. After a second cold
-restart, both survivors agreed on the table IDs and descriptions.
-The signed receipt route returned both original outcomes through the
-Raft leader and through both QuePaxa survivors.
-[Catalog results and executable digest](results/hosted-metadata-catalog-lost-replies-2026-12-15-macos-arm64.jsonl)
+for the strong catalog snapshot and the exact receipt read. It reported
+`not-proposed-v1` for the next prepared creation. A cold majority returned
+the exact original receipt on replay and committed the second creation.
+After a second cold restart, both survivors returned both original receipts
+and agreed on the table IDs and descriptions. The Raft follower serves the
+signed receipt read using ReadIndex and the same catalog identity checks as
+the leader.
+[Catalog results and executable digests](results/hosted-metadata-catalog-lost-replies-2026-12-15-macos-arm64.jsonl)
 
 #### A full disk on a QuePaxa metadata voter
 
