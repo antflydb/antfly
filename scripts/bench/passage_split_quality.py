@@ -98,7 +98,7 @@ def prepare(plan, payload, *, duplicate_sample=False):
     return label_sample(rows, questions, tenants, held, duplicate_sample)
 
 
-def synthetic(copies):
+def synthetic(copies, *, mirrored=False):
     """Deterministic duplicate stress fixture independent of private source files."""
     if not 1 <= copies <= 512:
         raise ValueError("copies must be in [1, 512]")
@@ -116,6 +116,13 @@ def synthetic(copies):
             if i % copies == 0:
                 vector = unit()
             rows.append(dict(tenant=scope % 2, scopes=1 << scope, vector=vector))
+    if mirrored:
+        # Give each tenant the same vector distribution and query, but
+        # separate document keys. A foreign hit can have the perfect score.
+        for scope in range(1, 8, 2):
+            questions[scope]["vector"] = questions[scope - 1]["vector"]
+            for i in range(scope * 512, (scope + 1) * 512):
+                rows[i]["vector"] = rows[i - 512]["vector"]
     rng.shuffle(rows)
     return label_sample(rows, questions, [0, 1], [[] for _ in questions], True)
 
@@ -567,13 +574,20 @@ if __name__ == "__main__":
         action="store_true",
         help="sample 16,384 members without deduplicating vectors",
     )
+    parser.add_argument(
+        "--mirror-tenants",
+        action="store_true",
+        help="pair equal synthetic payloads and queries across distinct tenants",
+    )
     args = parser.parse_args()
+    if args.mirror_tenants and args.synthetic_copies is None:
+        parser.error("--mirror-tenants requires --synthetic-copies")
     if args.duplicate_sample and not args.questions:
         parser.error("--duplicate-sample requires --questions")
     if args.synthetic_copies is not None:
         if args.scoped or args.payload or args.questions:
             parser.error("synthetic mode accepts only the output path")
-        fixture = synthetic(args.synthetic_copies)
+        fixture = synthetic(args.synthetic_copies, mirrored=args.mirror_tenants)
     else:
         if not args.scoped or not args.payload:
             parser.error("supply scoped and payload files or --synthetic-copies")

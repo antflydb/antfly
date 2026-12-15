@@ -14,6 +14,7 @@
 # limitations under the License.
 
 import unittest
+from passage_split_mirror import verify as verify_mirrors
 from passage_split_quality import (
     boundary_ties,
     clustered_recall,
@@ -63,6 +64,24 @@ class SplitQuality(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "effort"):
                 receipts(bad, 17, True, effort=0.55)
 
+    def test_mirrored_oracles_separate_foreign_exact_ties(self):
+        sample = synthetic(7, mirrored=True)
+        rows = sample["rows"]
+        for scope in range(0, 8, 2):
+            left, right = sample["probes"][scope : scope + 2]
+            self.assertEqual(left["vector"], right["vector"])
+            self.assertNotEqual(left["tenant"], right["tenant"])
+            for key in ("oracle", "ties10", "ties100"):
+                self.assertTrue(set(left[key]).isdisjoint(right[key]))
+                for probe in (left, right):
+                    self.assertTrue(
+                        all(rows[i]["tenant"] == probe["tenant"] for i in probe[key])
+                    )
+                self.assertEqual(
+                    [rows[i]["vector"] for i in left[key]],
+                    [rows[i]["vector"] for i in right[key]],
+                )
+
     def test_synthetic_scopes_and_cutoffs(self):
         sample = synthetic(512)
         self.assertEqual(len(sample["rows"]), 4096)
@@ -83,6 +102,33 @@ class SplitQuality(unittest.TestCase):
         for invalid in (0, 513):
             with self.assertRaises(ValueError):
                 synthetic(invalid)
+
+    def test_mirrored_comparison_requires_three_distinct_treatments(self):
+        log = make_log(17, True)
+        logs = {
+            "exact": make_log(17, False),
+            "default": log + "split_exact_routing members=10\n",
+            "matching_rows": log
+            + "split_matching members=10 guarded=true groups=4 prefix=8 requested=2\nsplit_diagnostic matching_rows\n",
+        }
+
+        def check():
+            return verify_mirrors(logs, 17, False, None, "a" * 64)
+
+        self.assertEqual(check()["changed_from_default"], 0)
+        original = logs["matching_rows"]
+        logs["matching_rows"] = original.replace("hits10=7", "hits10=6")
+        self.assertEqual(check()["changed_from_default"], 72)
+        for bad in (
+            logs["default"],
+            original.replace("a" * 64, "f" * 64),
+            original.replace(
+                "guarded=true groups=4", "guarded=false groups=10"
+            ).replace("requested=2", "requested=0"),
+        ):
+            logs["matching_rows"] = bad
+            with self.assertRaises(ValueError):
+                check()
 
     def test_matching_rows_are_never_default_receipts(self):
         log = make_log(17, True)
