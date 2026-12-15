@@ -58,7 +58,7 @@ fn directKeys(keys: []const *const local.sql_ast.Scalar) bool {
     for (keys) |key| switch (key.*) {
         .column => {},
         .literal => |value| if (value != .integer) return false,
-        .binary, .unary, .case_when, .in_list => ScalarInputs.visit(null, key, false, 32) catch return false,
+        .binary, .unary, .case_when, .in_list, .call => ScalarInputs.visit(null, key, false, 32) catch return false,
         else => return false,
     };
     return true;
@@ -67,6 +67,13 @@ fn directKeys(keys: []const *const local.sql_ast.Scalar) bool {
 // Use the same bounded walk at admission and when collecting private
 // inputs. An aggregate FILTER sees the input row, never another aggregate.
 const ScalarInputs = struct {
+    fn conditional(name: []const u8) bool {
+        for ([_][]const u8{ "coalesce", "nullif", "greatest", "least" }) |builtin| {
+            if (std.mem.eql(u8, name, builtin)) return true;
+        }
+        return false;
+    }
+
     source: ?*const local.sql_ast.Relation,
     target: domain.Target,
     names: []const []const u8,
@@ -142,8 +149,17 @@ const ScalarInputs = struct {
                 for (list.values) |value| try visit(inputs, value, allow_aggregate, depth - 1);
             },
             .call => |call| {
-                if (!allow_aggregate or call.operator or call.aggregate != null or call.window != null or
+                if (call.operator or call.aggregate != null or call.window != null or
                     call.subquery != null or call.within_group != null) return error.Forbidden;
+                if (conditional(call.name)) {
+                    if (call.star or call.distinct or call.filter != null or call.args.len == 0 or
+                        (std.mem.eql(u8, call.name, "nullif") and call.args.len != 2)) return error.Forbidden;
+                    // Bind all operands, even after a non-null COALESCE input.
+                    // Aggregates remain top-level for materialization and spill.
+                    for (call.args) |arg| try visit(inputs, arg, false, depth - 1);
+                    return;
+                }
+                if (!allow_aggregate) return error.Forbidden;
                 if (call.star) {
                     if (call.distinct or call.args.len != 0 or !std.mem.eql(u8, call.name, "count")) return error.Forbidden;
                 } else {
@@ -168,7 +184,7 @@ fn directHaving(having: ?*const local.sql_ast.Scalar) bool {
 }
 
 fn directAggregate(node: *const local.sql_ast.Scalar) bool {
-    return node.* == .call and directHaving(node);
+    return node.* == .call and !ScalarInputs.conditional(node.call.name) and directHaving(node);
 }
 
 fn hasAggregate(columns: []const local.sql_ast.Projection) bool {

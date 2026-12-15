@@ -5784,6 +5784,38 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
                 prepare=True,
             ).fetchall()
 
+        def conditional_values():
+            return reads.execute(
+                "SELECT r._id, coalesce(nullif(l.notes, %s), r.notes), "
+                "least(r.notes, l.notes), greatest(r.notes, l.notes) "
+                "FROM range_records r LEFT JOIN range_labels l ON r._id = l._id "
+                "WHERE r.visits > 0 ORDER BY r.visits",
+                (label_marker,),
+                binary=True,
+                prepare=True,
+            ).fetchall()
+
+        def conditional_fallback():
+            # A non-null parameter skips both private values at execution.
+            # A prepared plan still needs both roles before opening the scans.
+            return reads.execute(
+                "SELECT count(coalesce(%s, r.notes, l.notes)) "
+                + joined
+                + " WHERE r.visits > 0",
+                (b"public-code",),
+                prepare=True,
+            ).fetchone()
+
+        def mixed_fallback():
+            return reads.execute(
+                "SELECT n.score, coalesce(l.notes, n.notes) FROM range_native n "
+                "LEFT JOIN range_labels l ON n.id = l._id "
+                "AND nullif(l.notes, %s) IS NOT NULL ORDER BY n.score",
+                (rows[0][2],),
+                binary=True,
+                prepare=True,
+            ).fetchall()
+
         def conditional_unreachable():
             # Even with a matching first entry and a public true condition,
             # the final list item and the ELSE branch require both grants.
@@ -6103,6 +6135,13 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
                 (split_key, rows[1][2], None, None),
                 ("z-upper", rows[-1][2], False, None),
             ]
+            assert conditional_values() == [
+                ("0-lower", rows[0][2], label_marker, rows[0][2]),
+                (split_key, rows[1][2], rows[1][2], rows[1][2]),
+                ("z-upper", rows[0][2], rows[0][2], rows[-1][2]),
+            ]
+            assert conditional_fallback() == (2,)
+            assert mixed_fallback() == [(9, label_marker), (11, b"unrelated")]
             assert conditional_unreachable() == [(True,), (True,)]
             assert conditional_aggregate() == (13, 1)
             assert mixed_conditional() == [(11, None), (9, 13)]
@@ -6280,9 +6319,12 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
             filtered_join,
             projected_comparisons,
             conditional_projection,
+            conditional_values,
+            conditional_fallback,
             conditional_unreachable,
             conditional_aggregate,
             mixed_conditional,
+            mixed_fallback,
             projected_truth_tests,
             projected_branch,
             projected_label,
@@ -6387,9 +6429,12 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
             filtered_join,
             projected_comparisons,
             conditional_projection,
+            conditional_values,
+            conditional_fallback,
             conditional_unreachable,
             conditional_aggregate,
             mixed_conditional,
+            mixed_fallback,
             projected_truth_tests,
             projected_branch,
             projected_label,
@@ -6811,7 +6856,8 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
                 def wide_conditional():
                     return reads.execute(
                         "SELECT sum(CASE WHEN r.notes IN (l.notes, NULL) THEN 1 ELSE 0 END), "
-                        "count(CASE WHEN r.notes NOT IN (l.notes, NULL) THEN 1 END) "
+                        "count(CASE WHEN r.notes NOT IN (l.notes, NULL) THEN 1 END), "
+                        "count(nullif(r.notes, l.notes)) "
                         "FROM range_records r JOIN range_labels l ON r.visits = l.visits "
                         "WHERE r.visits < 0",
                         prepare=True,
@@ -6819,7 +6865,8 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
 
                 # A nonmatch against a list containing NULL is unknown, so
                 # the second expression contributes no rows even in sparse runs.
-                expected_conditional = (load_rows if dense_join else 1, 0)
+                equal_rows = load_rows if dense_join else 1
+                expected_conditional = (equal_rows, 0, load_rows - equal_rows)
                 expected_partition = (
                     [(load_rows, -1)]
                     if dense_join
@@ -6918,11 +6965,11 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
         assert public_rows() == [("z-upper", 5)]
         assert private_rows() == rows
 
-        # Native scores have their own Raft election. The managed leader
-        # probes above do not establish read readiness for that group.
-        # A native route can change again after the first successful read.
+        # Native scores and managed labels have their own Raft elections.
+        # Probing range_records does not establish read readiness for
+        # those groups. Routes can change after the first successful read.
         # Only retry whole read-only statements explicitly marked retryable.
-        def mixed_after_election(query):
+        def read_after_election(query):
             def attempt():
                 try:
                     return query()
@@ -6940,9 +6987,9 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
                 timeout_s=30,
             )
 
-        assert mixed_after_election(mixed_rows) == expected_mixed
-        assert joined_private() == expected_private
-        assert joined_rows() == expected_join
+        assert read_after_election(mixed_rows) == expected_mixed
+        assert read_after_election(joined_private) == expected_private
+        assert read_after_election(joined_rows) == expected_join
         change_grant(f"GRANT {role_names[4]} TO {reader[0]}")
         assert matched_ids() == expected_matches
         check_distinct()
@@ -6966,12 +7013,14 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
             projected_comparisons()
         for query in (
             conditional_projection,
+            conditional_values,
+            conditional_fallback,
             conditional_unreachable,
             conditional_aggregate,
         ):
             with pytest.raises(psycopg.errors.InsufficientPrivilege):
                 query()
-        assert mixed_after_election(mixed_conditional) == [(11, None), (9, 13)]
+        assert read_after_election(mixed_conditional) == [(11, None), (9, 13)]
         with pytest.raises(psycopg.errors.InsufficientPrivilege):
             projected_truth_tests()
         with pytest.raises(psycopg.errors.InsufficientPrivilege):
@@ -6991,11 +7040,11 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
         for query in (grouped_predicate, distinct_predicate, ordered_predicate):
             with pytest.raises(psycopg.errors.InsufficientPrivilege):
                 query()
-        assert mixed_after_election(mixed_predicate_order) == [(11,), (9,)]
+        assert read_after_election(mixed_predicate_order) == [(11,), (9,)]
         assert shadowed_order() == [(9,), (15,), (13,), (42,)]
-        assert mixed_after_election(mixed_boolean_filter) == [(9,)]
+        assert read_after_election(mixed_boolean_filter) == [(9,)]
         assert branch_residual() == [("0-lower",), ("z-upper",)]
-        assert mixed_after_election(mixed_residual) == [(11,)]
+        assert read_after_election(mixed_residual) == [(11,)]
         with pytest.raises(psycopg.errors.InsufficientPrivilege):
             mixed_rows()
         with pytest.raises(psycopg.errors.InsufficientPrivilege):

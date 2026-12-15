@@ -4384,6 +4384,22 @@ checks all branches and list elements before opening a scan, including
 branches that SQL evaluation would skip. A list containing NULL
 produces unknown for an unmatched non-null value, even with `NOT IN`.
 
+Managed reads also support `COALESCE`, `NULLIF`, `GREATEST` and `LEAST`
+on row expressions. All arguments require their own grants, even when
+the first argument to `COALESCE` is a non-null public parameter. The
+[prepared Pgwire test](e2e/antfly/test_managed_enrollment.py) checked
+binary values, missing outer-join rows, a mixed-storage join condition,
+and revocation on either side. After leader replacement the records and
+labels groups can become readable at different times. A first run hit
+a retryable read error. The test retries those complete read-only joins
+for up to 30 seconds when the server explicitly marks the error retryable.
+
+Stripped Debug CLI `df539a299884` passed the normal and wide tests on
+encrypted APFS. With 256 added 60 KiB values per input, the wide join
+observed spill and cleanup. The expression `count(nullif(r.notes, l.notes))`
+returned 255 for 256 pairs with one equal pair, including after leader
+replacement. These are correctness checks.
+
 Stripped Debug CLI `75c9944c34b5` passed the prepared cluster test
 on encrypted APFS. It checked conditional bytea projections across
 a left join, hidden inputs in conditional aggregates, mixed native
