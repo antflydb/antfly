@@ -1252,12 +1252,24 @@ Drain through reopen took 690, 609, and 775 ms for the baseline and 419,
 before bringing the peer back, so the amount of tail work varies with load.
 Earlier small-shard trials measured 10 ms from drain through reopen.
 
+At `81330ca035`, a compaction deferred at an unapplied cut could retry as
+soon as the durable application checkpoint advanced. Two alternating
+eight-client pairs used the same stripped metadata executable. Median time
+to observe both voters reopen went from 3.57 s to 2.71 s. The median of the
+longest write acknowledgment gap per trial went from 704 ms to 119 ms.
+Both builds encountered snapshot-index deferrals. The first voter's own
+reported cutover was longer in both candidate trials. All four runs preserved
+every acknowledged increment on a cold quorum of the compacted voters.
+[Per-trial results and executable digests](results/hosted-compaction-apply-progress-2026-12-15-macos-arm64.jsonl)
+
 Use `--five-voter-replacement` to qualify a live five-voter drain with the same
 stripped binaries. The catalog worker reserves and activates the successor.
 The fixture checks the retired voter's work authority and the sealed archive,
 then reopens a metadata majority and a data majority that includes the spare.
 The data majority must recover the exact original receipt, reject a changed
 payload under the same key, and serve a fresh write.
+This scenario passed with the stripped executables used for the compaction
+retry trials at `81330ca035`.
 Use `--five-voter-outage-replacement` to trigger the same handoff by killing
 the old data process and waiting for automatic failure detection.
 
