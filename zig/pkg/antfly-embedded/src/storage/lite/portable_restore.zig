@@ -189,6 +189,7 @@ pub fn importStagedIntoLiteDb(
     comptime stage: anytype,
     comptime populate: anytype,
 ) !void {
+    var profile = RestoreWorkProfile.init();
     if (!(try db.isPortableImportTargetEmpty(allocator))) return error.LiteImportTargetNotEmpty;
     if (lite_backend.engine != .native_single_file) return error.UnsupportedOperation;
 
@@ -242,8 +243,10 @@ pub fn importStagedIntoLiteDb(
     errdefer if (staged_backend_owned) staged_backend.deinit();
     var staged_opts = db_mod.OpenOptions{ .identity_namespace = root_identity, .prefer_existing_identity_namespace = false };
     try staged_backend.configureDbOpenOptions(&staged_opts);
+    profile.markTime("prepare_generation");
     if (comptime @TypeOf(stage) != @TypeOf(null)) {
         try stage(context, allocator, &staged_backend, tmp_path, staged_opts);
+        profile.markFile("stage_primary", &staged_backend);
         deferStagedBackfill(&staged_opts);
     }
     const can_reactivate = @TypeOf(stage) != @TypeOf(null);
@@ -260,6 +263,7 @@ pub fn importStagedIntoLiteDb(
             .backend = staged_backend,
             .open_mode = .writer,
         };
+        profile.markTime("open_generation");
         const failure: ?anyerror = if (populate(context, allocator, &candidate)) |_| null else |err| err;
         const overflow = store.file.page_payload_overflow.load(.acquire);
         if (failure != null or (can_reactivate and overflow)) {
@@ -272,6 +276,7 @@ pub fn importStagedIntoLiteDb(
             }
             return failure orelse error.PageTooLarge;
         }
+        profile.markTime("populate_generation");
         break :activated candidate;
     };
     staged_backend_owned = false;
@@ -290,6 +295,7 @@ pub fn importStagedIntoLiteDb(
     prepared_live = false;
     prepared = undefined;
     defer prepared_backend.deinit();
+    profile.markFile("close_generation", &prepared_backend);
 
     try db.adoptPreparedPortableGenerationIfEmpty(
         allocator,
@@ -301,6 +307,7 @@ pub fn importStagedIntoLiteDb(
         },
         PreparedGenerationAdoption.adopt,
     );
+    profile.markTime("publish_generation");
 }
 
 fn widenAfterActivationOverflow(store: *@import("docstore.zig").Store, failure: ?anyerror) !bool {
@@ -420,18 +427,48 @@ pub fn scavengePortableRestoreGenerations(
 
 pub const RestoreWorkProfile = struct {
     started: u64,
+    phases: bool,
+
     pub fn init() RestoreWorkProfile {
-        return .{ .started = if (builtin.is_test and @import("antfly_platform").env.getenvBool("ANTFLY_TEST_WORK_PROFILE")) platform_time.monotonicNs() else 0 };
+        const env = @import("antfly_platform").env;
+        const phases = env.getenvBool("ANTFLY_LITE_RESTORE_PROFILE");
+        const enabled = phases or (builtin.is_test and env.getenvBool("ANTFLY_TEST_WORK_PROFILE"));
+        return .{ .started = if (enabled) platform_time.monotonicNs() else 0, .phases = phases };
     }
-    pub fn markTime(self: *RestoreWorkProfile, label: []const u8) void {
+
+    // Emit only static labels and process counters. Generation phases include
+    // nested index work. Peak RSS is cumulative for the entire process.
+    fn sample(self: *RestoreWorkProfile, comptime label: []const u8, file_bytes: ?u64) void {
+        const elapsed = platform_time.monotonicNs() -| self.started;
+        const memory = @import("antfly_platform").process_memory.pressureSnapshot();
+        std.debug.print("antfly_lite_restore phase={s} ns={d} rss_bytes={d} peak_rss_bytes={d} file_bytes={?d}\n", .{
+            label, elapsed, memory.resident_bytes, memory.peak_resident_bytes, file_bytes,
+        });
+        self.started = platform_time.monotonicNs();
+    }
+
+    fn markFile(self: *RestoreWorkProfile, comptime label: []const u8, backend: *@import("backend.zig").Handle) void {
+        if (!self.phases) return;
+        // Sample only the exclusive staged file, before its descriptor moves.
+        const file = &backend.native_docstore.?.file;
+        const io = file.runtime();
+        const old = io.swapCancelProtection(.blocked);
+        defer _ = io.swapCancelProtection(old);
+        const size = if (file.file.stat(io)) |stat| stat.size else |_| null;
+        self.sample(label, size);
+    }
+
+    pub fn markTime(self: *RestoreWorkProfile, comptime label: []const u8) void {
         if (self.started == 0) return;
+        if (self.phases) return self.sample(label, null);
         const now = platform_time.monotonicNs();
         std.debug.print("\nWORK restore {s} ns={d}\n", .{ label, now - self.started });
         self.started = now;
     }
 
-    pub fn mark(self: *RestoreWorkProfile, db: *db_mod.DB, label: []const u8) void {
+    pub fn mark(self: *RestoreWorkProfile, db: *db_mod.DB, comptime label: []const u8) void {
         if (self.started == 0) return;
+        if (self.phases) return self.sample(label, null);
         const now = platform_time.monotonicNs();
         const stats = db.core.index_manager.snapshotLsmWriteStats();
         std.debug.print("\nWORK restore {s} ns={d} manifest_writes={d} manifest_bytes={d} wal_resets={d}\n", .{ label, now - self.started, stats.manifest_writes, stats.manifest_bytes, stats.wal_resets });

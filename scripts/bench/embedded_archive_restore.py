@@ -20,8 +20,10 @@ import argparse
 import base64
 import json
 import multiprocessing
+import os
 import random
 import resource
+import subprocess
 import sys
 import tempfile
 import time
@@ -29,7 +31,6 @@ from concurrent.futures import ProcessPoolExecutor
 from itertools import islice
 from pathlib import Path
 
-import antfly_embedded as af
 from directory_primary_encryption import write_keyring
 from lite_backup_encryption import DEFAULT_TEXT_INDEX, index_term, measure_index_reads
 
@@ -44,6 +45,8 @@ def peak_rss_bytes():
 
 
 def measure_export(source, source_key, archive, archive_key):
+    import antfly_embedded as af
+
     started = time.monotonic()
     with af.open_readonly(source, file_keyring=source_key) as db:
         db.backup_to_file(archive, keyring=archive_key)
@@ -52,6 +55,7 @@ def measure_export(source, source_key, archive, archive_key):
     return {
         "archive_bytes": archive.stat().st_size,
         "export_seconds": elapsed,
+        "archive_export_bytes_per_second": archive.stat().st_size / elapsed,
         "peak_rss_bytes": peak,
     }
 
@@ -72,6 +76,8 @@ def indexed_rows(rows, size):
 def prepare(
     root, rows, size, *, encrypted_source=False, without_text=False, index_searches=0
 ):
+    import antfly_embedded as af
+
     root.mkdir(mode=0o700, parents=True)
     info = {"rows": rows, "value_bytes": size, "without_text": without_text}
     if index_searches:
@@ -144,6 +150,8 @@ def verify_index(table, expected):
 
 
 def restore(root):
+    import antfly_embedded as af
+
     info = json.loads((root / "fixture.json").read_text())
     archive = root / "backup.afe"
     recovery = root / "restore-key.json"
@@ -193,6 +201,8 @@ def restore(root):
                     **verification,
                     "archive_bytes": archive.stat().st_size,
                     "restore_seconds": closed - start,
+                    "archive_restore_bytes_per_second": archive.stat().st_size
+                    / (closed - start),
                     "create_seconds": ready - start,
                     "import_seconds": imported - ready,
                     "close_seconds": closed - imported,
@@ -202,6 +212,56 @@ def restore(root):
                 }
             )
         )
+
+
+def parse_profile(stderr):
+    """Keep nested index measurements in execution order, including retries."""
+    events = []
+    for line in stderr.splitlines():
+        if not line.startswith("antfly_lite_restore "):
+            print(line, file=sys.stderr)
+            continue
+        fields = dict(item.split("=", 1) for item in line.split()[1:])
+        event = {"phase": fields["phase"]}
+        for key in ("ns", "rss_bytes", "peak_rss_bytes", "file_bytes"):
+            value = fields[key]
+            if value == "null" and key == "file_bytes":
+                continue
+            if not value.isdecimal():
+                raise ValueError(f"invalid restore profile counter {key}")
+            event[key] = int(value)
+        events.append(event)
+
+    labels = [event["phase"] for event in events]
+    if (
+        labels[:2] != ["prepare_generation", "stage_primary"]
+        or labels[-3:]
+        != ["populate_generation", "close_generation", "publish_generation"]
+        or "open_generation" not in labels
+        or "activate_image" not in labels
+        or "runUntilIdle" not in labels
+    ):
+        raise ValueError("incomplete native restore profile, check ANTFLY_LIBRARY")
+    if any("file_bytes" not in events[i] for i in (1, -2)):
+        raise ValueError("missing staged generation file size")
+    return events
+
+
+def profiled_restore(root):
+    # Use a separate process so native diagnostics and RSS belong to one
+    # restore. Its internal timer still excludes startup and verification.
+    result = subprocess.run(
+        [sys.executable, __file__, "restore", str(root)],
+        capture_output=True,
+        text=True,
+        env={**os.environ, "ANTFLY_LITE_RESTORE_PROFILE": "1"},
+    )
+    if result.returncode:
+        print(result.stderr, file=sys.stderr, end="")
+        result.check_returncode()
+    report = json.loads(result.stdout)
+    report["restore_phases"] = parse_profile(result.stderr)
+    print(json.dumps(report))
 
 
 def main():
@@ -227,8 +287,12 @@ def main():
     )
     create.add_argument("--rows", type=int, default=512)
     create.add_argument("--value-bytes", type=int, default=32768)
-    commands.add_parser("restore", help="measure one restore").add_argument(
-        "directory", type=Path
+    read = commands.add_parser("restore", help="measure one restore")
+    read.add_argument("directory", type=Path)
+    read.add_argument(
+        "--profile",
+        action="store_true",
+        help="include native phase times, process memory and staged file sizes",
     )
     args = parser.parse_args()
     if args.command == "prepare":
@@ -248,6 +312,8 @@ def main():
             without_text=args.without_text,
             index_searches=args.index_searches,
         )
+    elif args.profile:
+        profiled_restore(args.directory)
     else:
         restore(args.directory)
 

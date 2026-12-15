@@ -565,11 +565,13 @@ const ImageAction = enum { stage, activate, stage_and_activate };
 
 fn applyImage(db: *h.db_mod.DB, alloc: std.mem.Allocator, image: Image, comptime action: ImageAction, reader: anytype, require_indexes: bool) !void {
     const identity: h.db_mod.DocIdentityNamespace = .{ .table_id = image.id, .shard_id = image.shard_id, .range_id = image.range_id };
+    var profile = lite_restore.RestoreWorkProfile.init();
     switch (action) {
         .stage => return db.stageEmbeddedImageIntoUnpublishedEmpty(alloc, reader, identity),
         .activate => try db.activateStagedEmbeddedImage(identity),
         .stage_and_activate => try db.importEmbeddedImageIntoUnpublishedEmpty(alloc, reader, identity),
     }
+    profile.markTime("activate_image");
     try lite_restore.finalizeRestoredLiteDb(alloc, db);
     if (require_indexes and db.core.index_manager.hasLoadFailures()) return error.RestoreProjectionCorrupt;
     if (db.core.relational_indexes.acquire()) |snapshot| {

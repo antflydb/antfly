@@ -319,6 +319,48 @@ def test_encrypted_multitable_archive_recovers_under_independent_keys(
         assert marker[:64].encode() not in dest.read_bytes()
 
 
+def test_lite_restore_profile_is_opt_in_and_reports_only_completed_phases(require_native, tmp_path, monkeypatch, capfd):
+    transfer = write_ring(tmp_path / "transfer")
+    recovery = write_ring(tmp_path / "recovery")
+    archive = tmp_path / "backup.afe"
+    damaged = tmp_path / "damaged.afe"
+    marker = secrets.token_hex(24)
+    with af.create(tmp_path / "source.aflite", file_keyring=recovery) as db:
+        db.batch_json({"inserts": {"row": {"note": marker}}})
+        db.backup_to_file(archive, keyring=transfer)
+    damaged.write_bytes(archive.read_bytes()[:-1])
+
+    def events():
+        return [line for line in capfd.readouterr().err.splitlines() if line.startswith("antfly_lite_restore ")]
+
+    monkeypatch.delenv("ANTFLY_LITE_RESTORE_PROFILE", raising=False)
+    with af.create(tmp_path / "silent.aflite", file_keyring=recovery) as db:
+        db.import_encrypted_file(archive, keyring=transfer)
+        assert not events()
+
+    monkeypatch.setenv("ANTFLY_LITE_RESTORE_PROFILE", "1")
+    with af.create(tmp_path / "target.aflite", file_keyring=recovery) as db:
+        before = (tmp_path / "target.aflite").read_bytes()
+        with pytest.raises(af.errors.AntflyError):
+            db.import_encrypted_file(damaged, keyring=transfer)
+        assert not any("phase=publish_generation " in event for event in events())
+        assert (tmp_path / "target.aflite").read_bytes() == before
+        db.import_encrypted_file(archive, keyring=transfer)
+        assert db.lookup("row") == {"note": marker}
+        report = events()
+        assert "phase=prepare_generation " in report[0]
+        assert "phase=stage_primary " in report[1]
+        assert "phase=publish_generation " in report[-1]
+        for line in report:
+            assert marker not in line and str(tmp_path) not in line
+            fields = dict(pair.split("=", 1) for pair in line.split()[1:])
+            assert fields.keys() == {"phase", "ns", "rss_bytes", "peak_rss_bytes", "file_bytes"}
+            for key in ("ns", "rss_bytes", "peak_rss_bytes"):
+                assert int(fields[key]) >= 0
+            if fields["phase"] in {"stage_primary", "close_generation"}:
+                assert int(fields["file_bytes"]) > 0
+
+
 def test_streamed_lite_indexes_are_searchable_at_activation_and_after_reopen(require_native, tmp_path):
     source = tmp_path / "source.aflite"
     target = tmp_path / "target.aflite"
