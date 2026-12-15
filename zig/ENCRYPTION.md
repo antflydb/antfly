@@ -3007,13 +3007,25 @@ and source capture for raw I/O. It counts reviewed operations by file
 and function. It cannot follow arbitrary helper calls or prove
 what reached disk. Physical spill tests check the stored bytes.
 
-[Authenticated scratch](lib/platform/src/scratch.zig)
-owns disposable XChaCha20-Poly1305 keys and binds each write to its offset
-and version. The [artifact spool](pkg/antfly-embedded/src/storage/artifact_spool.zig)
-shares that primitive with SQL. It stores a 16-byte tag alongside each
-64 KiB block. SQL keeps tags in memory to preserve file offsets. Neither
-path needs a key provider during reads or writes. Losing the process
-discards the keys, so these files cannot serve as checkpoints.
+[Authenticated scratch](lib/platform/src/scratch.zig) owns disposable
+XChaCha20-Poly1305 keys, nonces and authentication tags. Choose the API
+by access pattern. None of these interfaces accepts a plaintext switch.
+
+| Access pattern | Platform API | Resource accounting |
+|---|---|---|
+| Sequential vector partitions | `Files` | Caller buffers include the 16-byte tag. Only a finished file can be opened. |
+| Rewritable index blocks | `BlockSpool` | Reserve `wireLength` bytes on disk. Rewriting a block allocates generation counters through that block. |
+| Index runs with short appends | `BufferedFile` | Budget a partial tail in addition to the block buffer. Truncation preserves generation counters. |
+| SQL spills with fixed offsets | `ProtectedPages` | Keep counters and tags in memory. Charge `residentBytes` separately from file bytes. |
+
+The [index adapter](pkg/antfly-embedded/src/storage/artifact_spool.zig)
+chooses 8 KiB run pages and 64 KiB artifact pages. Sequential files and
+index blocks share the same in-place frame reader and writer. SQL can
+prepare batches before dispatching ciphertext writes. No path calls a
+key provider during I/O. Losing the process discards the keys, so these
+files cannot serve as checkpoints. The Lite atomic writer still selects
+its staging mode from the mounted file and permits mapped output on
+plaintext mounts.
 
 Lite, portable backups and Raft snapshots use a common
 [fixed-size envelope](pkg/antfly-embedded/src/common/secret_record.zig).

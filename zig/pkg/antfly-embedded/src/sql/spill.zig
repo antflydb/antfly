@@ -570,7 +570,7 @@ pub const Decoded = struct { row: Row, next: u64, matched: bool, following: u64 
 /// Only ciphertext reaches disk. The statement retains current page tags
 /// to reject stale writes without expanding shared-run offsets or quotas.
 /// Each logical file has its own key, including runs reusing an extent.
-const ProtectedPages = @import("../storage/authenticated_scratch.zig").ProtectedPages(error.InvalidSqlSpill, error.SqlProgramLimitExceeded);
+const ProtectedPages = @import("antfly_platform").scratch.ProtectedPages(error.InvalidSqlSpill, error.SqlProgramLimitExceeded);
 
 pub const File = struct {
     manager: *Manager,

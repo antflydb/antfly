@@ -160,6 +160,7 @@ class ScratchPolicy(unittest.TestCase):
             "writeStreamingAll",
         }
         for name in (
+            "storage/artifact_spool",
             "postings_run",
             "spill_sort",
             "section/source_token_spool",

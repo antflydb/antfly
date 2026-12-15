@@ -13,7 +13,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Process-local scratch keys and sequential files. No key material or
+//! Process-local scratch sequential files and random-access pages. No key material or
 //! file length metadata is recovered from the backing directory.
 const std = @import("std");
 const A = std.mem.Allocator;
@@ -21,19 +21,19 @@ const A = std.mem.Allocator;
 /// One disposable key per logical scratch file. The owner must advance
 /// the version on every rewrite, including reuse after truncation. Offset
 /// and version occupy disjoint nonce fields. Neither is read from disk.
-pub const ScratchKey = struct {
+const ScratchKey = struct {
     const Aead = std.crypto.aead.chacha_poly.XChaCha20Poly1305;
-    pub const tag_len = Aead.tag_length;
+    const tag_len = Aead.tag_length;
     bytes: [Aead.key_length]u8,
 
-    pub fn init(io: std.Io) !ScratchKey {
+    fn init(io: std.Io) !ScratchKey {
         var key: ScratchKey = undefined;
         errdefer key.deinit();
         try io.randomSecure(&key.bytes);
         return key;
     }
 
-    pub fn deinit(self: *ScratchKey) void {
+    fn deinit(self: *ScratchKey) void {
         std.crypto.secureZero(u8, &self.bytes);
     }
 
@@ -45,15 +45,32 @@ pub const ScratchKey = struct {
         return result;
     }
 
-    pub fn seal(self: *const ScratchKey, offset: u64, version: u64, plaintext: []const u8, cipher: []u8) [tag_len]u8 {
+    fn seal(self: *const ScratchKey, offset: u64, version: u64, plaintext: []const u8, cipher: []u8) [tag_len]u8 {
         var tag: [tag_len]u8 = undefined;
         Aead.encrypt(cipher, &tag, plaintext, "", nonce(offset, version), self.bytes);
         return tag;
     }
 
-    pub fn open(self: *const ScratchKey, offset: u64, version: u64, cipher: []const u8, tag: [tag_len]u8, plaintext: []u8) error{AuthenticationFailed}!void {
+    fn open(self: *const ScratchKey, offset: u64, version: u64, cipher: []const u8, tag: [tag_len]u8, plaintext: []u8) error{AuthenticationFailed}!void {
         errdefer std.crypto.secureZero(u8, plaintext);
         try Aead.decrypt(plaintext, cipher, tag, "", nonce(offset, version), self.bytes);
+    }
+
+    // The caller supplies the expected logical length and generation from
+    // process memory. The buffer may alias the input for in-place writes.
+    fn writeFrame(self: *const ScratchKey, file: std.Io.File, io: std.Io, physical_offset: u64, offset: u64, version: u64, data: []const u8, buffer: []u8) !void {
+        const wire = buffer[0 .. data.len + tag_len];
+        const tag = self.seal(offset, version, data, wire[0..data.len]);
+        wire[data.len..][0..tag_len].* = tag;
+        try file.writePositionalAll(io, wire, physical_offset);
+    }
+
+    fn readFrame(self: *const ScratchKey, file: std.Io.File, io: std.Io, physical_offset: u64, offset: u64, version: u64, size: usize, buffer: []u8, comptime truncated: anyerror) ![]u8 {
+        const wire = buffer[0 .. size + tag_len];
+        if (try file.readPositionalAll(io, wire, physical_offset) != wire.len) return truncated;
+        const data = wire[0..size];
+        try self.open(offset, version, data, wire[size..][0..tag_len].*, data);
+        return data;
     }
 };
 
@@ -141,7 +158,10 @@ pub const Files = struct {
         defer input.close();
         input.pos = offset;
         const out = try a.alloc(u8, length);
-        errdefer a.free(out);
+        errdefer {
+            std.crypto.secureZero(u8, out);
+            a.free(out);
+        }
         try input.readSliceAll(out);
         return out;
     }
@@ -160,9 +180,7 @@ pub const Files = struct {
             const bytes = self.interface.buffered();
             const offset = self.entry.length;
             const end = try std.math.add(u64, offset, bytes.len);
-            const tag = self.entry.key.seal(offset, 0, bytes, bytes);
-            self.wire[bytes.len..][0..ScratchKey.tag_len].* = tag;
-            try self.file.writePositionalAll(self.io, self.wire[0 .. bytes.len + ScratchKey.tag_len], try self.entry.physical(offset));
+            try self.entry.key.writeFrame(self.file, self.io, try self.entry.physical(offset), offset, 0, bytes, self.wire);
             self.entry.length = end;
         }
 
@@ -195,10 +213,8 @@ pub const Files = struct {
             const skip: usize = @intCast(self.pos % self.entry.block);
             const start = self.pos - skip;
             const n: usize = @intCast(@min(self.entry.block, self.entry.length - start));
-            const wire = self.wire[0 .. n + ScratchKey.tag_len];
-            if (try self.file.readPositionalAll(self.io, wire, try self.entry.physical(start)) != wire.len) return error.AuthenticationFailed;
-            try self.entry.key.open(start, 0, wire[0..n], wire[n..][0..ScratchKey.tag_len].*, wire[0..n]);
-            self.pending = wire[skip..n];
+            const plain = try self.entry.key.readFrame(self.file, self.io, try self.entry.physical(start), start, 0, n, self.wire, error.AuthenticationFailed);
+            self.pending = plain[skip..];
         }
 
         pub fn readSliceAll(self: *Reader, out: []u8) !void {
@@ -214,3 +230,402 @@ pub const Files = struct {
         }
     };
 };
+
+/// Random access with inline tags and lazily allocated rewrite counters.
+pub fn BlockSpool(comptime page_size: usize) type {
+    return struct {
+        const Self = @This();
+        const wire_size = page_size + ScratchKey.tag_len;
+
+        pub fn wireLength(length: u64) u64 {
+            return length + (std.math.divCeil(u64, length, page_size) catch unreachable) * ScratchKey.tag_len;
+        }
+
+        allocator: std.mem.Allocator,
+        state: State,
+        block: [wire_size]u8 = undefined,
+        cached_start: ?usize = null,
+        /// Retain the key and rewrite counters without retaining a block buffer
+        /// for every closed file in a scratch namespace.
+        pub const State = struct {
+            key: ScratchKey,
+
+            // An old page at the same offset still has a valid tag under this key.
+            // Keep its expected generation outside the file, including offsets
+            // reclaimed by compaction. Append-only runs need no generation array.
+            high_water_blocks: usize = 0,
+            rewrites: std.ArrayListUnmanaged(u32) = .empty,
+
+            pub fn deinit(self: *State, a: std.mem.Allocator) void {
+                self.key.deinit();
+                self.rewrites.deinit(a);
+            }
+        };
+
+        pub fn create(allocator: std.mem.Allocator, io: std.Io) !*Self {
+            const spool = try allocator.create(Self);
+            errdefer allocator.destroy(spool);
+            spool.* = .{ .allocator = allocator, .state = .{ .key = try ScratchKey.init(io) } };
+            return spool;
+        }
+
+        pub fn destroy(self: *Self, allocator: std.mem.Allocator) void {
+            self.deinit();
+            allocator.destroy(self);
+        }
+
+        fn deinit(self: *Self) void {
+            self.state.deinit(self.allocator);
+            std.crypto.secureZero(u8, &self.block);
+        }
+
+        fn generation(self: *const Self, index: usize) u64 {
+            return if (index < self.state.rewrites.items.len) self.state.rewrites.items[index] else 0;
+        }
+
+        fn beginWrite(self: *Self, index: usize) !void {
+            if (index > self.state.high_water_blocks) return error.InvalidAtomicWriteOffset;
+            if (index == self.state.high_water_blocks) {
+                self.state.high_water_blocks += 1;
+                return;
+            }
+            const old = self.state.rewrites.items.len;
+            if (old <= index) {
+                try self.state.rewrites.resize(self.allocator, index + 1);
+                @memset(self.state.rewrites.items[old..], 0);
+            }
+            // Never reuse a nonce, even when the file write subsequently fails.
+            self.state.rewrites.items[index] = try std.math.add(u32, self.state.rewrites.items[index], 1);
+        }
+
+        fn physical(start: usize) u64 {
+            std.debug.assert(start % page_size == 0);
+            return @as(u64, start / page_size) * wire_size;
+        }
+
+        pub fn writeBlock(self: *Self, file: std.Io.File, io: std.Io, start: usize, data: []const u8) !void {
+            std.debug.assert(data.len != 0 and data.len <= page_size);
+            self.cached_start = null;
+            const index = start / page_size;
+            try self.beginWrite(index);
+            try self.state.key.writeFrame(file, io, physical(start), start, self.generation(index), data, &self.block);
+        }
+
+        /// Seal a partial tail before publishing a file to other readers.
+        pub fn appendSealed(self: *Self, file: std.Io.File, io: std.Io, total: usize, bytes: []const u8) !void {
+            var rest = bytes;
+            var pos = total;
+            while (rest.len > 0) {
+                const used = pos % page_size;
+                const n = @min(rest.len, page_size - used);
+                if (used == 0) {
+                    try self.writeBlock(file, io, pos, rest[0..n]);
+                } else {
+                    _ = try self.load(file, io, pos, pos - used);
+                    @memcpy(self.block[used..][0..n], rest[0..n]);
+                    try self.writeBlock(file, io, pos - used, self.block[0 .. used + n]);
+                }
+                pos += n;
+                rest = rest[n..];
+            }
+        }
+
+        fn load(self: *Self, file: std.Io.File, io: std.Io, total: usize, start: usize) ![]u8 {
+            const size = @min(total - start, page_size);
+            const plain = self.block[0..size];
+            if (self.cached_start == start) return plain;
+            self.cached_start = null;
+            const decoded = try self.state.key.readFrame(file, io, physical(start), start, self.generation(start / page_size), size, &self.block, error.EndOfStream);
+            self.cached_start = start;
+            return decoded;
+        }
+
+        pub fn read(self: *Self, file: std.Io.File, io: std.Io, total: usize, offset: usize, out: []u8) !void {
+            if (offset > total or out.len > total - offset) return error.EndOfStream;
+            var done: usize = 0;
+            while (done < out.len) {
+                const at = offset + done;
+                const start = at - at % page_size;
+                const block = try self.load(file, io, total, start);
+                const part = block[at - start ..];
+                const amount = @min(part.len, out.len - done);
+                @memcpy(out[done..][0..amount], part[0..amount]);
+                done += amount;
+            }
+        }
+
+        pub fn patch(self: *Self, file: std.Io.File, io: std.Io, total: usize, offset: usize, data: []const u8) !void {
+            if (offset > total or data.len > total - offset) return error.InvalidAtomicWriteOffset;
+            var done: usize = 0;
+            while (done < data.len) {
+                const at = offset + done;
+                const start = at - at % page_size;
+                const block = try self.load(file, io, total, start);
+                const part = block[at - start ..];
+                const amount = @min(part.len, data.len - done);
+                @memcpy(part[0..amount], data[done..][0..amount]);
+                try self.writeBlock(file, io, start, block);
+                done += amount;
+            }
+        }
+    };
+}
+
+/// Keep the partial final block in memory so short appends do not
+/// repeatedly encrypt the same page.
+pub fn BufferedFile(comptime size: usize) type {
+    return struct {
+        const Self = @This();
+        pub const page_size = size;
+        const Pages = BlockSpool(page_size);
+        pub const wireLength = Pages.wireLength;
+        spool: Pages,
+        tail: [page_size]u8 = undefined,
+
+        pub fn create(a: std.mem.Allocator, io: std.Io) !*Self {
+            const self = try a.create(Self);
+            errdefer a.destroy(self);
+            self.* = .{ .spool = .{ .allocator = a, .state = .{ .key = try ScratchKey.init(io) } } };
+            return self;
+        }
+
+        pub fn destroy(self: *Self, a: std.mem.Allocator) void {
+            self.spool.deinit();
+            std.crypto.secureZero(u8, &self.tail);
+            a.destroy(self);
+        }
+
+        pub fn append(self: *Self, file: std.Io.File, io: std.Io, total: usize, data: []const u8) !void {
+            var pos = total;
+            var remaining = data;
+            while (remaining.len != 0) {
+                const used = pos % page_size;
+                const take = @min(page_size - used, remaining.len);
+                if (take == page_size) {
+                    try self.spool.writeBlock(file, io, pos, remaining[0..take]);
+                } else {
+                    @memcpy(self.tail[used..][0..take], remaining[0..take]);
+                    if (used + take == page_size) try self.spool.writeBlock(file, io, pos - used, &self.tail);
+                }
+                pos += take;
+                remaining = remaining[take..];
+            }
+        }
+
+        pub fn read(self: *Self, file: std.Io.File, io: std.Io, total: usize, offset: usize, out: []u8) !void {
+            if (offset > total or out.len > total - offset) return error.EndOfStream;
+            const tail_start = total - total % page_size;
+            const from_disk = @min(tail_start -| offset, out.len);
+            if (from_disk != 0) try self.spool.read(file, io, tail_start, offset, out[0..from_disk]);
+            if (from_disk != out.len) @memcpy(out[from_disk..], self.tail[offset + from_disk - tail_start ..][0 .. out.len - from_disk]);
+        }
+
+        pub fn patch(self: *Self, file: std.Io.File, io: std.Io, total: usize, offset: usize, data: []const u8) !void {
+            if (offset > total or data.len > total - offset) return error.EndOfStream;
+            const tail_start = total - total % page_size;
+            const on_disk = @min(tail_start -| offset, data.len);
+            if (on_disk != 0) try self.spool.patch(file, io, tail_start, offset, data[0..on_disk]);
+            if (on_disk != data.len) @memcpy(self.tail[offset + on_disk - tail_start ..][0 .. data.len - on_disk], data[on_disk..]);
+        }
+
+        pub fn truncate(self: *Self, file: std.Io.File, io: std.Io, total: usize, length: usize) !void {
+            if (length > total) return error.EndOfStream;
+            const tail_bytes = length % page_size;
+            const start = length - tail_bytes;
+            if (tail_bytes != 0 and start < total - total % page_size)
+                try self.spool.read(file, io, total - total % page_size, start, self.tail[0..tail_bytes]);
+            self.spool.cached_start = null;
+            try file.setLength(io, Pages.wireLength(start));
+        }
+    };
+}
+
+/// Random-access authenticated scratch for one temporary logical file.
+/// Each file owns its key, even when the backing store recycles an extent.
+/// Tags and the latest page counters stay in memory, so physical offsets
+/// and byte quotas need no adjustment and stale ciphertext fails to open.
+/// Supply the owning subsystem's errors for invalid or exhausted storage.
+/// Use the same allocator for the entire lifetime. The backing file must
+/// provide readStored([]u8, u64) !usize and writeStored([]const u8, u64) !void.
+/// Only the owner accesses this state. A background writer needs only the
+/// prepared ciphertext and its offset.
+pub fn ProtectedPages(comptime invalid: anyerror, comptime exhausted: anyerror) type {
+    return struct {
+        const Self = @This();
+        pub const page_size = 4096;
+        pub const Page = struct { counter: u64, tag: [ScratchKey.tag_len]u8 };
+
+        key: ScratchKey,
+        counter: u64 = 0,
+        length: u64 = 0,
+        pages: std.ArrayList(Page) = .empty,
+
+        pub fn init(a: A, io: std.Io) !*Self {
+            const state = try a.create(Self);
+            errdefer a.destroy(state);
+            state.* = .{ .key = try ScratchKey.init(io) };
+            return state;
+        }
+
+        pub fn deinit(self: *Self, a: A) void {
+            self.key.deinit();
+            self.pages.deinit(a);
+            a.destroy(self);
+        }
+
+        pub fn residentBytes(self: *const Self) usize {
+            return @sizeOf(Self) + self.pages.capacity * @sizeOf(Page);
+        }
+
+        fn reserve(self: *Self, a: A, end: u64) !void {
+            const count = std.math.divCeil(u64, end, page_size) catch unreachable;
+            try self.pages.ensureTotalCapacity(a, std.math.cast(usize, count) orelse return exhausted);
+        }
+
+        // Callers check counter space before sealing. A nonce is consumed
+        // even if the subsequent write fails or is interrupted.
+        fn seal(self: *Self, start: u64, plain: []const u8, cipher: []u8) Page {
+            self.counter += 1;
+            return .{ .counter = self.counter, .tag = self.key.seal(start, self.counter, plain, cipher) };
+        }
+
+        /// Seal an aligned batch of complete new pages in place. All checks
+        /// and allocations precede mutation. On success the caller must write
+        /// the resulting bytes verbatim and wait for completion before access.
+        /// Discard the file and its state if the write cannot be completed.
+        pub fn prepareAppend(self: *Self, a: A, bytes: []u8, offset: u64) !void {
+            if (offset != self.length or offset % page_size != 0 or bytes.len % page_size != 0) return invalid;
+            const end = std.math.add(u64, offset, bytes.len) catch return exhausted;
+            if (bytes.len / page_size > std.math.maxInt(u64) - self.counter) return exhausted;
+            try self.reserve(a, end);
+            var pos: usize = 0;
+            while (pos < bytes.len) : (pos += page_size) {
+                const part = bytes[pos..][0..page_size];
+                const page = self.seal(offset + pos, part, part);
+                self.pages.appendAssumeCapacity(page);
+            }
+            self.length = end;
+        }
+
+        pub fn transfer(self: *Self, a: A, file: anytype, comptime writing: bool, bytes: if (writing) []const u8 else []u8, offset: u64) !void {
+            errdefer if (!writing) std.crypto.secureZero(u8, bytes);
+            const end = std.math.add(u64, offset, bytes.len) catch return exhausted;
+            if (offset > self.length or (!writing and end > self.length)) return invalid;
+            if (writing) try self.reserve(a, end);
+            var plain: [page_size]u8 = undefined;
+            defer std.crypto.secureZero(u8, &plain);
+            var cipher: [page_size]u8 = undefined;
+            var pos: usize = 0;
+            while (pos < bytes.len) {
+                const at = offset + pos;
+                const start = at - at % page_size;
+                const within: usize = @intCast(at - start);
+                const index: usize = @intCast(start / page_size);
+                const n = @min(page_size - within, bytes.len - pos);
+                const old: usize = @intCast(@min(page_size, self.length - start));
+                const part = bytes[pos..][0..n];
+                const partial = within != 0 or n < old;
+                if (!writing or partial) {
+                    const page = self.pages.items[index];
+                    if (try file.readStored(cipher[0..old], start) != old) return invalid;
+                    const dest = if (!writing and !partial) part else plain[0..old];
+                    self.key.open(start, page.counter, cipher[0..old], page.tag, dest) catch return invalid;
+                }
+                if (writing) {
+                    const len = @max(old, within + n);
+                    if (partial) @memcpy(plain[within..][0..n], part);
+                    if (self.counter == std.math.maxInt(u64)) return exhausted;
+                    const page = self.seal(start, if (partial) plain[0..len] else part, cipher[0..len]);
+                    try file.writeStored(cipher[0..len], start);
+                    if (index == self.pages.items.len) self.pages.appendAssumeCapacity(page) else self.pages.items[index] = page;
+                    self.length = @max(self.length, start + len);
+                } else if (partial) @memcpy(part, plain[within..][0..n]);
+                pos += n;
+            }
+        }
+    };
+}
+
+test "protected spill batch preparation consumes counters and authenticates full pages" {
+    const Pages = ProtectedPages(error.InvalidScratch, error.ScratchLimit);
+    const size = Pages.page_size;
+    const Backing = struct {
+        disk: [2 * size]u8 = undefined,
+        reject: bool = false,
+
+        pub fn readStored(self: *@This(), out: []u8, offset: u64) !usize {
+            @memcpy(out, self.disk[@intCast(offset)..][0..out.len]);
+            return out.len;
+        }
+
+        pub fn writeStored(self: *@This(), data: []const u8, offset: u64) !void {
+            if (self.reject) return error.WriteFailed;
+            @memcpy(self.disk[@intCast(offset)..][0..data.len], data);
+        }
+    };
+    const a = std.testing.allocator;
+    const state = try Pages.init(a, std.testing.io);
+    defer state.deinit(a);
+    var batch: [2 * size]u8 = @splat('b');
+    try std.testing.expectError(error.InvalidScratch, state.prepareAppend(a, batch[0 .. size - 1], 0));
+    try std.testing.expectError(error.InvalidScratch, state.prepareAppend(a, &batch, size));
+    state.counter = std.math.maxInt(u64) - 1;
+    try std.testing.expectError(error.ScratchLimit, state.prepareAppend(a, &batch, 0));
+    try std.testing.expect(std.mem.allEqual(u8, &batch, 'b'));
+    try std.testing.expectEqual(0, state.length);
+    try std.testing.expectEqual(0, state.pages.items.len);
+    state.counter = 0;
+
+    var storage: Backing = .{ .reject = true };
+    try std.testing.expectError(error.WriteFailed, state.transfer(a, &storage, true, batch[0..size], 0));
+    try std.testing.expectEqual(1, state.counter);
+    try std.testing.expectEqual(0, state.length);
+    try state.prepareAppend(a, &batch, 0);
+    try std.testing.expectEqual(3, state.counter);
+    try std.testing.expectEqual(batch.len, state.length);
+    try std.testing.expect(!std.mem.eql(u8, batch[0..size], batch[size..]));
+    storage.reject = false;
+    try storage.writeStored(&batch, 0);
+
+    var out: [2 * size]u8 = undefined;
+    try state.transfer(a, &storage, false, &out, 0);
+    try std.testing.expect(std.mem.allEqual(u8, &out, 'b'));
+    try state.transfer(a, &storage, true, "xy", size - 1);
+    try std.testing.expectEqual(5, state.counter);
+    try state.transfer(a, &storage, false, &out, 0);
+    try std.testing.expectEqualStrings("xy", out[size - 1 .. size + 1]);
+    try storage.writeStored(batch[size..], size);
+    try std.testing.expectError(error.InvalidScratch, state.transfer(a, &storage, false, &out, 0));
+    try std.testing.expect(std.mem.allEqual(u8, &out, 0));
+}
+
+test "sequential scratch authenticates a range spanning full blocks and a short tail" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var files: Files = .{ .a = a, .io = io, .dir = tmp.dir };
+    defer files.deinit();
+    const data = "abcdefghABCDEFGHend";
+    var buf: [8 + ScratchKey.tag_len]u8 = undefined;
+    {
+        var writer = try files.create("range", &buf);
+        defer writer.close();
+        try writer.interface.writeAll(data);
+        try writer.finish();
+    }
+    try std.testing.expectEqualSlices(u8, &@as([buf.len]u8, @splat(0)), &buf);
+    const range = try files.readFileRangeAlloc(a, "range", 6, data.len - 6);
+    defer a.free(range);
+    try std.testing.expectEqualSlices(u8, data[6..], range);
+    {
+        const file = try tmp.dir.openFile(io, "range", .{ .mode = .read_write });
+        defer file.close(io);
+        var wire: [data.len + 3 * ScratchKey.tag_len]u8 = undefined;
+        try std.testing.expectEqual(wire.len, try file.readPositionalAll(io, &wire, 0));
+        try std.testing.expect(std.mem.indexOf(u8, &wire, data[0..8]) == null);
+        wire[wire.len - 1] ^= 1;
+        try file.writePositionalAll(io, &wire, 0);
+    }
+    try std.testing.expectError(error.AuthenticationFailed, files.readFileRangeAlloc(a, "range", 6, data.len - 6));
+}
