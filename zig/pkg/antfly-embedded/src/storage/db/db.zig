@@ -36936,6 +36936,7 @@ pub const DB = struct {
             var progress = if (page_raw) |bytes| try pages.decode(self.alloc, bytes) else null;
             defer if (progress) |*value| value.deinit();
             _ = try pages.checkpointPlan(existing, plan.state, checkpoint, if (progress) |value| value.value else null);
+            try pages.requireDagCheckpoint(self.alloc, &txn, checkpoint, if (progress) |value| value.value else null, self.core.identity_namespace);
             if (checkpoint.page_receiver_namespace) |namespace| if (!namespace.eql(self.core.identity_namespace)) return error.DocIdentityNamespaceMismatch;
         }
         // Discard the speculative admission writes, then reserve its exact
@@ -37521,7 +37522,7 @@ pub const DB = struct {
                 std.mem.eql(u8, &candidate.candidate.donor.record_digest, &command.record_digest) and
                 try current.matchesStored(&txn) and
                 (candidate.candidate.donor.producer_kind != .graph or
-                    !try @import("artifact_inventory.zig").requiresDagCohort(preparation_alloc, &txn)) and
+                    try adoption.graphEnrollmentCurrent(preparation_alloc, &txn, current.progress.value)) and
                 try proof_batch.revalidateReceiverCandidate(preparation_alloc, &txn, candidate.candidate.receiver.namespace, candidate.candidate))
             {
                 // No donor receipt, sequence or physical position is trusted.

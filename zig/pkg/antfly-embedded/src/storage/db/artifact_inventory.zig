@@ -896,6 +896,10 @@ pub fn dagMergeEnrollment(alloc: std.mem.Allocator, txn: anytype, namespace: [24
     if (scope.authority != .raft or scope.fence.role != .merge_source or scope.fence.transition_id == 0 or
         std.mem.eql(u8, &donor, &receiver) or
         (!std.mem.eql(u8, &namespace, &donor) and !std.mem.eql(u8, &namespace, &receiver))) return error.InvalidOnlineSourceCommand;
+    return dagMergeEnrollmentForTransition(alloc, txn, namespace, scope.fence.transition_id, donor, receiver);
+}
+
+pub fn dagMergeEnrollmentForTransition(alloc: std.mem.Allocator, txn: anytype, namespace: [24]u8, transition_id: u64, donor: [24]u8, receiver: [24]u8) !?DagMergeEnrollment {
     if (!try @import("artifact_publication.zig").LocalDagBinding.hasBindings(txn)) return null;
     const dag = @import("../../graph/dag_authority.zig");
     if (try dag.SourceFence.read(txn) != null or try dag.ActivationJobUpdate.hasPending(txn) or try awaitingDagProjection(txn))
@@ -918,7 +922,7 @@ pub fn dagMergeEnrollment(alloc: std.mem.Allocator, txn: anytype, namespace: [24
     var hash = std.crypto.hash.sha2.Sha256.init(.{});
     hash.update("antfly/dag-merge-enrollment/v1");
     var transition: [8]u8 = undefined;
-    std.mem.writeInt(u64, &transition, scope.fence.transition_id, .big);
+    std.mem.writeInt(u64, &transition, transition_id, .big);
     hash.update(&transition);
     hash.update(&donor);
     hash.update(&receiver);

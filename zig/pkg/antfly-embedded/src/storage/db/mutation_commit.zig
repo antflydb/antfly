@@ -3635,6 +3635,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 var page_progress = if (page_raw) |value| try pages.decode(S.ownerField(self, "alloc").*, value) else null;
                 defer if (page_progress) |*value| value.deinit();
                 const page_plan = try pages.checkpointPlan(merge_existing_state, plan.state, checkpoint, if (page_progress) |value| value.value else null);
+                try pages.requireDagCheckpoint(S.ownerField(self, "alloc").*, try batchProbe(&batch_probe, self), checkpoint, if (page_progress) |value| value.value else null, S.ownerField(self, "core").*.identity_namespace);
                 switch (page_plan) {
                     .unchanged => {},
                     .clear => {

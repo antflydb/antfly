@@ -21109,9 +21109,15 @@ pub const DataServer = struct {
     pub fn requiredRaftBatchProtocolVersion(alloc: std.mem.Allocator, req: antfly.db.types.BatchRequest) !u16 {
         const forwarding = @import("../api/internal_batch_forwarding.zig");
         var required = try baseRequiredRaftBatchProtocolVersion(alloc, req);
+        const dag_merge_version = @import("../common/data_raft_protocol.zig").batch_dag_merge_enrollment_protocol_version;
         if (req.online_source) |command| {
-            if (command == .admit and command.admit.dag_enrollment != null)
-                required = @max(required, @import("../common/data_raft_protocol.zig").batch_dag_merge_enrollment_protocol_version);
+            if (command == .admit and command.admit.dag_enrollment != null) required = @max(required, dag_merge_version);
+        }
+        if (req.merge_checkpoint) |checkpoint| if (checkpoint.page_source) |source| {
+            if (source.dag_enrollment != null) required = @max(required, dag_merge_version);
+        };
+        if (req.merge_page) |page| {
+            if (page.source.dag_enrollment != null) required = @max(required, dag_merge_version);
         }
         if (req.artifact_catalog) |command| {
             if (onlineMergeRaftBatchRequiresArtifactBarrier(req) and try command.catalogs.hasGraph())

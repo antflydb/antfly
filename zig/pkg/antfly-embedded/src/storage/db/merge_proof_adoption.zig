@@ -342,11 +342,21 @@ pub fn prepare(alloc: std.mem.Allocator, txn: anytype, current: *const Fence, co
     identity.encodeNamespace(&donor_namespace, current.progress.value.source.namespace);
     var candidate = (try proof_batch.prepareAdoption(alloc, txn, receiver_namespace, try current.donorRange(), command.source_pin, donor_namespace, command.proof_digest, &mapping)) orelse return null;
     errdefer candidate.deinit(alloc);
-    // A live DAG enrollment also owns cross-shard cycle and visibility state.
-    // Matching artifact bytes alone cannot adopt that authority.
-    if (candidate.candidate.donor.producer_kind == .graph and try @import("artifact_inventory.zig").requiresDagCohort(alloc, txn))
+    if (candidate.candidate.donor.producer_kind == .graph and !try graphEnrollmentCurrent(alloc, txn, current.progress.value))
         return error.ArtifactAdoptionUnsupported;
     return candidate;
+}
+
+/// A copied output proof can be adopted only while the same receiver owns
+/// the active DAG domains certified for this copy attempt.
+pub fn graphEnrollmentCurrent(alloc: std.mem.Allocator, txn: anytype, progress: pages.Progress) !bool {
+    if (progress.source.dag_enrollment == null)
+        return !try @import("artifact_inventory.zig").requiresDagCohort(alloc, txn);
+    progress.source.requireDagReceiver(alloc, txn, progress.transition_id, progress.receiver_namespace) catch |err| switch (err) {
+        error.MergeCopyFenced => return false,
+        else => return err,
+    };
+    return true;
 }
 
 /// A proof-adoption log entry is its own bounded control. Mixing it with row,

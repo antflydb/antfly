@@ -106,13 +106,18 @@ pub const Source = struct {
     integrity: ?IntegrityBinding = null,
     artifact_catalog: ?@import("artifact_inventory.zig").Binding = null,
     provenance_required: bool = false,
+    dag_enrollment: ?@import("artifact_inventory.zig").DagMergeEnrollment = null,
+
+    pub fn nativeJsonSkipField(self: Source, comptime field: []const u8) bool {
+        return (comptime std.mem.eql(u8, field, "dag_enrollment")) and self.dag_enrollment == null;
+    }
 
     pub fn jsonStringify(self: @This(), stream: anytype) !void {
         try @import("relational/integrity/json.zig").write(self, stream);
     }
 
     pub fn eql(a: Source, b: Source) bool {
-        return a.namespace.eql(b.namespace) and a.applied_index == b.applied_index and std.mem.eql(u8, &a.pin_digest, &b.pin_digest) and std.meta.eql(a.retention, b.retention) and std.meta.eql(a.integrity, b.integrity) and std.meta.eql(a.artifact_catalog, b.artifact_catalog) and a.provenance_required == b.provenance_required;
+        return a.namespace.eql(b.namespace) and a.applied_index == b.applied_index and std.mem.eql(u8, &a.pin_digest, &b.pin_digest) and std.meta.eql(a.retention, b.retention) and std.meta.eql(a.integrity, b.integrity) and std.meta.eql(a.artifact_catalog, b.artifact_catalog) and a.provenance_required == b.provenance_required and std.meta.eql(a.dag_enrollment, b.dag_enrollment);
     }
     pub fn validate(self: Source) !void {
         if (self.namespace.table_id == 0 or self.namespace.shard_id == 0 or self.namespace.range_id == 0 or
@@ -121,6 +126,30 @@ pub const Source = struct {
         if (self.artifact_catalog) |binding| if (!binding.valid() or self.retention == null) return error.InvalidMergePage;
         if (self.integrity) |binding| if (self.retention == null or std.mem.allEqual(u8, &binding.catalog_digest, 0) or std.mem.allEqual(u8, &binding.generation_set, 0)) return error.InvalidMergePage;
         if (self.provenance_required and self.retention == null) return error.InvalidMergePage;
+        if (self.dag_enrollment) |enrollment| {
+            if (!enrollment.valid() or self.artifact_catalog == null or !self.artifact_catalog.?.supportsProducerWitnesses())
+                return error.InvalidMergePage;
+        }
+    }
+
+    pub fn requireDagReceiver(self: Source, alloc: std.mem.Allocator, txn: anytype, transition_id: u64, receiver: Namespace) !void {
+        const expected = self.dag_enrollment orelse return;
+        const inventory = @import("artifact_inventory.zig");
+        const namespaces = @import("online_source_contract.zig");
+        const target = namespaces.namespaceBytes(receiver);
+        if (transition_id == 0 or self.namespace.eql(receiver) or !std.mem.eql(u8, &target, &expected.authority_namespace))
+            return error.MergeCopyFenced;
+        const observed = inventory.dagMergeEnrollmentForTransition(alloc, txn, target, transition_id, namespaces.namespaceBytes(self.namespace), target) catch |err| switch (err) {
+            error.GraphConstraintBusy,
+            error.GraphConstraintNotReady,
+            error.GraphConstraintOwnerChanged,
+            error.GraphConstraintRevisionChanged,
+            error.InvalidArtifactCatalogCommand,
+            error.ArtifactCatalogDrift,
+            => return error.MergeCopyFenced,
+            else => return err,
+        };
+        if (!std.meta.eql(observed, self.dag_enrollment)) return error.MergeCopyFenced;
     }
 };
 
@@ -242,6 +271,10 @@ pub const Progress = struct {
         if (self.source.provenance_required != (self.provenance_pending or self.adoption_end != null)) return error.InvalidMergePage;
         if (self.adoption_end) |proof| if (self.phase != .complete or std.mem.allEqual(u8, &proof, 0)) return error.InvalidMergePage;
         try self.source.validate();
+        if (self.source.dag_enrollment) |enrollment| {
+            const namespace = @import("online_source_contract.zig").namespaceBytes(self.receiver_namespace);
+            if (!std.mem.eql(u8, &enrollment.authority_namespace, &namespace)) return error.InvalidMergePage;
+        }
         if (self.source.retention) |retention| {
             if (self.tail_sequence < retention.after_sequence or self.tail_offset > self.tail_total_effects or
                 self.tail_total_effects > 65536 or (self.tail_offset != 0 and std.mem.allEqual(u8, &self.tail_frame_digest, 0))) return error.InvalidMergePage;
@@ -300,6 +333,12 @@ pub fn commandDigest(request: anytype) Digest {
         hash.update(&binding.digest);
         hash.update(&binding.semantic_digest);
         hashCount(&hash, binding.effect_protocol);
+    }
+    if (command.source.dag_enrollment) |enrollment| {
+        bytes(&hash, "dag-merge-enrollment-v1");
+        hash.update(&enrollment.authority_namespace);
+        hashCount(&hash, enrollment.domain_count);
+        hash.update(&enrollment.digest);
     }
     if (command.source.retention) |retention| {
         bytes(&hash, "retained-tail-v1");
@@ -683,6 +722,24 @@ pub fn checkpointPlan(prior: anytype, next: anytype, checkpoint: anytype, progre
         if (progress.?.phase != .complete or checkpoint.bootstrap_applied_index != expected_index) return error.MergePageIncomplete;
     }
     return .unchanged;
+}
+
+/// Recheck the live receiver catalog under ordered apply on admission and
+/// before publishing any exact-attempt cutover receipt.
+pub fn requireDagCheckpoint(alloc: std.mem.Allocator, txn: anytype, checkpoint: anytype, progress: ?Progress, receiver: Namespace) !void {
+    if (checkpoint.page_source) |source| {
+        try source.requireDagReceiver(alloc, txn, checkpoint.transition_id, receiver);
+    }
+    if (checkpoint.kind != .bootstrap_complete and checkpoint.kind != .finalize and checkpoint.kind != .qualify_cutover) return;
+    const current = progress orelse return;
+    if (!current.matches(.{
+        .transition_id = checkpoint.transition_id,
+        .donor_group_id = checkpoint.donor_group_id,
+        .receiver_group_id = checkpoint.receiver_group_id,
+        .identity_namespace = receiver,
+        .copy_attempt = checkpoint.copy_attempt,
+    })) return;
+    try current.source.requireDagReceiver(alloc, txn, current.transition_id, receiver);
 }
 
 pub fn validateRange(alloc: std.mem.Allocator, state: anytype, request: anytype) !void {

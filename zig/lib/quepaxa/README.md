@@ -805,9 +805,10 @@ is paused, then checks another write after cutover. For an enabled DAG, each own
 ordered catalog, the active domain generations, and the receiver's authority
 namespace. Admission compares those digests for the same transition. The donor
 can persist that proof with its exact source pin and recheck it at snapshot
-export and the final source fence. Enabling active DAG merges in the runtime
-still requires ordered receiver acceptance and cutover of cycle and visibility
-state.
+export and the final source fence. The receiver binds the enrollment to its
+copy receipt and rechecks it before accepting the copy, adopting graph
+producer proofs, or recording cutover. Public active DAG merge admission
+remains gated pending hosted qualification of cycle and visibility state.
 [Active graph merge test](../../e2e/antfly/test_online_merge_recovery.py)
 
 The release gates include broader shard merge and relocation coverage, production

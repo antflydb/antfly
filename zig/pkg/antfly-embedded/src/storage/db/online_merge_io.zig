@@ -1122,6 +1122,47 @@ test "relational index system online merge verifies a DAG enrollment on both roo
         .source_certificate = .{ .cut = .{ .namespace = donor_ns, .applied_index = 8, .retained_start = progress.start }, .output = &certificate },
     });
     try std.testing.expect(certificate != null);
+    const page_source: pages.Source = .{
+        .namespace = donor_ns,
+        .pin_digest = try certificate.?.digest(),
+        .applied_index = 8,
+        .retention = .{ .epoch = admitted.consumer_epoch, .after_sequence = progress.start },
+        .artifact_catalog = binding,
+        .dag_enrollment = proof,
+    };
+    const receiving: pages.Progress = .{
+        .version = 2,
+        .transition_id = admitted.fence.transition_id,
+        .donor_group_id = admitted.fence.owner_group_id,
+        .receiver_group_id = admitted.fence.peer_group_id,
+        .receiver_namespace = receiver_ns,
+        .attempt = admitted.copy_attempt,
+        .source = page_source,
+    };
+    var finalize: types.MergeReplicationCheckpoint = .{
+        .kind = .finalize,
+        .transition_id = receiving.transition_id,
+        .donor_group_id = receiving.donor_group_id,
+        .receiver_group_id = receiving.receiver_group_id,
+        .receiver_base_start = "m",
+        .receiver_base_end = "",
+        .merged_start = "",
+        .merged_end = "",
+        .copy_attempt = receiving.attempt,
+    };
+    const encoded = try pages.encode(a, receiving);
+    defer a.free(encoded);
+    var decoded = try pages.decode(a, encoded);
+    defer decoded.deinit();
+    try std.testing.expect(page_source.eql(decoded.value.source));
+    {
+        var txn = try survivor.core.store.beginReadTxn();
+        defer txn.abort();
+        try pages.requireDagCheckpoint(a, &txn, finalize, decoded.value, receiver_ns);
+        var forged_source = page_source;
+        forged_source.dag_enrollment.?.digest[0] ^= 1;
+        try std.testing.expectError(error.MergeCopyFenced, forged_source.requireDagReceiver(a, &txn, receiving.transition_id, receiver_ns));
+    }
 
     const held: authority.SourceFence = .{ .activation = @splat(12), .snapshot = @splat(13) };
     {
@@ -1131,6 +1172,11 @@ test "relational index system online merge verifies a DAG enrollment on both roo
         try txn.commit();
     }
     try std.testing.expectError(error.GraphConstraintBusy, Enroll.evidence(&survivor, receiver_ns, scope));
+    var txn = try survivor.core.store.beginReadTxn();
+    defer txn.abort();
+    try std.testing.expectError(error.MergeCopyFenced, pages.requireDagCheckpoint(a, &txn, finalize, decoded.value, receiver_ns));
+    finalize.copy_attempt.sequence -= 1;
+    try pages.requireDagCheckpoint(a, &txn, finalize, decoded.value, receiver_ns);
 }
 
 fn graphCatalogTransferable(alloc: Allocator, catalogs: @import("artifact_inventory.zig").Catalogs, preserve_dag: bool) !bool {
@@ -1267,7 +1313,7 @@ pub fn requireSnapshotIndexes(db: *DB, alloc: Allocator, scope: source.Scope, id
     var read = try db.core.store.beginReadTxn();
     defer read.abort();
     const progress = try source.status(&read, scope);
-    if (!identity.namespace.eql(scope.fence.namespace) or !std.meta.eql(identity.artifact_catalog, progress.artifact_catalog) or
+    if (!identity.namespace.eql(scope.fence.namespace) or !std.meta.eql(identity.artifact_catalog, progress.artifact_catalog) or !std.meta.eql(identity.dag_enrollment, progress.dag_enrollment) or
         progress.published_certificate == null or !progress.published_certificate.?.eql(certificate)) return error.SourceSnapshotCutMismatch;
     const preserve_dag = if (progress.dag_enrollment) |enrollment| dag: {
         try source.requireDagEnrollment(alloc, &read, scope, enrollment);
@@ -1316,7 +1362,7 @@ fn receiverStatusJson(db: *DB, alloc: Allocator, scope: source.Scope, cancellati
 }
 
 fn validatePublished(scope: source.Scope, progress: source.Progress, identity: pages.Source) !void {
-    if (!std.meta.eql(progress.artifact_catalog, identity.artifact_catalog)) return error.SourceSnapshotCutMismatch;
+    if (!std.meta.eql(progress.artifact_catalog, identity.artifact_catalog) or !std.meta.eql(progress.dag_enrollment, identity.dag_enrollment)) return error.SourceSnapshotCutMismatch;
     if (progress.phase == .released or progress.snapshot_phase != .published or identity.retention == null or
         !identity.namespace.eql(scope.fence.namespace) or identity.retention.?.epoch != scope.consumer_epoch or identity.retention.?.after_sequence != progress.start or
         identity.applied_index != progress.admitted_applied_index or !std.mem.eql(u8, &identity.pin_digest, &progress.snapshot_certificate)) return error.SourceSnapshotCutMismatch;
