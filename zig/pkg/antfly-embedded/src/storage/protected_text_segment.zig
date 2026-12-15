@@ -276,6 +276,28 @@ test "protected directory text builder authenticates spill pages and pins replac
     const corrupt = try a.dupe(u8, physical);
     defer a.free(corrupt);
     corrupt[4096] ^= 1;
+    // Replaying a pre-patch scratch page must abort publication. The last
+    // successfully published segment remains available to new readers.
+    {
+        var pending = try begin(a, a, storage.storage(), target, &protection, 5);
+        var pending_active = true;
+        defer if (pending_active) pending.abort();
+        try pending.appendSlice(data);
+        const builder = Builder.from(pending.ptr);
+        const snapshot = try a.alloc(u8, @intCast((try builder.file.stat(io)).size));
+        defer a.free(snapshot);
+        try std.testing.expect(snapshot.len > 0);
+        try std.testing.expectEqual(snapshot.len, try builder.file.readPositionalAll(io, snapshot, 0));
+        try std.testing.expect(std.mem.indexOf(u8, snapshot, patch) == null);
+        try pending.writeAt(patch_offset, "updated marker");
+        try builder.file.writePositionalAll(io, snapshot, 0);
+        pending_active = false;
+        try std.testing.expectError(error.AuthenticationFailed, pending.finish());
+        var retained = try open(a, storage.storage(), target, &protection, 5);
+        defer retained.close();
+        try retained.readInto(0, part[0.."new contents".len]);
+        try std.testing.expectEqualStrings("new contents", part[0.."new contents".len]);
+    }
     var replacement = try storage.storage().beginAtomicWrite(a, target);
     replacement.appendSlice(corrupt) catch |err| {
         replacement.abort();

@@ -1518,7 +1518,7 @@ test "lite encrypted index spills patch and verify blocks before publication" {
     @memset(bytes, 's');
     const marker = "sensitive index payload";
     @memcpy(bytes[7..][0..marker.len], marker);
-    for ([_]bool{ false, true }) |damage| {
+    for ([_]enum { publish, corrupt, replay }{ .publish, .corrupt, .replay }) |mode| {
         var sink = try storage.beginAtomicWrite(a, "/index-run");
         var owned = true;
         defer if (owned) sink.abort();
@@ -1538,13 +1538,18 @@ test "lite encrypted index spills patch and verify blocks before publication" {
         try std.testing.expect(std.mem.indexOf(u8, wire, marker) == null);
         try std.testing.expectError(error.MappedArtifactUnsupported, sink.finishMapped());
         try std.testing.expect(storage.privateScratchDirectory(".") == null);
-        if (damage) {
+        if (mode != .publish) {
             try sink.writeAt(block + 10, "unpublished");
-            wire[0] ^= 1;
-            try fd.writePositionalAll(io, wire[0..1], 0);
+            if (mode == .corrupt) {
+                wire[0] ^= 1;
+                try fd.writePositionalAll(io, wire[0..1], 0);
+            } else {
+                // This was valid ciphertext at the same offset before the patch.
+                try fd.writePositionalAll(io, wire, 0);
+            }
         }
         owned = false;
-        if (damage) {
+        if (mode != .publish) {
             try std.testing.expectError(error.AuthenticationFailed, sink.finish());
         } else try sink.finish();
         const published = try storage.readFileAlloc(a, "/index-run", bytes.len);

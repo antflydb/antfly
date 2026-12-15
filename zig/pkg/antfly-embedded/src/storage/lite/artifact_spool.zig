@@ -20,28 +20,59 @@ const FileCipher = @import("file_cipher.zig").FileCipher;
 
 pub const block_size = 64 * 1024;
 const wire_size = block_size + FileCipher.overhead;
-const domain = "antfly/lite/artifact-spool/v1";
+const domain = "antfly/lite/artifact-spool/v2";
 
 pub fn wireLength(length: u64) u64 {
     return length + (std.math.divCeil(u64, length, block_size) catch unreachable) * FileCipher.overhead;
 }
 
 pub const Spool = struct {
+    allocator: std.mem.Allocator,
     key: FileCipher,
+    // An old page at the same offset still has a valid tag under this key.
+    // Keep its expected generation outside the file, including offsets
+    // reclaimed by compaction. Append-only runs need no generation array.
+    high_water_blocks: usize = 0,
+    rewrites: std.ArrayListUnmanaged(u32) = .empty,
     block: [wire_size]u8 = undefined,
     cached_start: ?usize = null,
 
     pub fn create(allocator: std.mem.Allocator, io: std.Io) !*Spool {
         const spool = try allocator.create(Spool);
         errdefer allocator.destroy(spool);
-        spool.* = .{ .key = try FileCipher.create(io) };
+        spool.* = .{ .allocator = allocator, .key = try FileCipher.create(io) };
         return spool;
     }
 
     pub fn destroy(self: *Spool, allocator: std.mem.Allocator) void {
+        self.deinit();
+        allocator.destroy(self);
+    }
+
+    fn deinit(self: *Spool) void {
         self.key.deinit();
         std.crypto.secureZero(u8, &self.block);
-        allocator.destroy(self);
+        self.rewrites.deinit(self.allocator);
+    }
+
+    fn generation(self: *const Spool, index: usize) [4]u8 {
+        const value: u32 = if (index < self.rewrites.items.len) self.rewrites.items[index] else 0;
+        return std.mem.toBytes(std.mem.nativeToLittle(u32, value));
+    }
+
+    fn beginWrite(self: *Spool, index: usize) !void {
+        if (index > self.high_water_blocks) return error.InvalidAtomicWriteOffset;
+        if (index == self.high_water_blocks) {
+            self.high_water_blocks += 1;
+            return;
+        }
+        const old = self.rewrites.items.len;
+        if (old <= index) {
+            try self.rewrites.resize(self.allocator, index + 1);
+            @memset(self.rewrites.items[old..], 0);
+        }
+        // Consume the generation even if sealing or writing subsequently fails.
+        self.rewrites.items[index] = try std.math.add(u32, self.rewrites.items[index], 1);
     }
 
     fn physical(start: usize) u64 {
@@ -53,7 +84,9 @@ pub const Spool = struct {
         std.debug.assert(data.len != 0 and data.len <= block_size);
         self.cached_start = null;
         const wire = self.block[0 .. data.len + FileCipher.overhead];
-        try self.key.sealAt(io, domain, start, &[0]u8{}, data, wire);
+        const index = start / block_size;
+        try self.beginWrite(index);
+        try self.key.sealAt(io, domain, start, &self.generation(index), data, wire);
         try file.writePositionalAll(io, wire, physical(start));
     }
 
@@ -64,7 +97,7 @@ pub const Spool = struct {
         self.cached_start = null;
         const wire = self.block[0 .. size + FileCipher.overhead];
         if (try file.readPositionalAll(io, wire, physical(start)) != wire.len) return error.EndOfStream;
-        try self.key.openAt(domain, start, &[0]u8{}, wire, plain);
+        try self.key.openAt(domain, start, &self.generation(start / block_size), wire, plain);
         self.cached_start = start;
         return plain;
     }
@@ -108,13 +141,12 @@ pub const RunFile = struct {
     pub fn create(a: std.mem.Allocator, io: std.Io) !*RunFile {
         const self = try a.create(RunFile);
         errdefer a.destroy(self);
-        self.* = .{ .spool = .{ .key = try FileCipher.create(io) } };
+        self.* = .{ .spool = .{ .allocator = a, .key = try FileCipher.create(io) } };
         return self;
     }
 
     pub fn destroy(self: *RunFile, a: std.mem.Allocator) void {
-        self.spool.key.deinit();
-        std.crypto.secureZero(u8, &self.spool.block);
+        self.spool.deinit();
         std.crypto.secureZero(u8, &self.tail);
         a.destroy(self);
     }
@@ -162,3 +194,38 @@ pub const RunFile = struct {
         try file.setLength(io, wireLength(start));
     }
 };
+
+test "encrypted full text scratch rejects replay after truncation and regrowth" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const file = try tmp.dir.createFile(io, "run", .{ .read = true });
+    defer file.close(io);
+    const run = try RunFile.create(a, io);
+    defer run.destroy(a);
+
+    const bytes = try a.alloc(u8, 3 * block_size);
+    defer a.free(bytes);
+    @memset(bytes, 'x');
+    try run.append(file, io, 0, bytes);
+    try std.testing.expectEqual(0, run.spool.rewrites.capacity);
+    const previous = try a.alloc(u8, wire_size);
+    defer a.free(previous);
+    try std.testing.expectEqual(previous.len, try file.readPositionalAll(io, previous, 2 * wire_size));
+
+    // The partial second block moves into the tail. Both the second and
+    // third offsets are reused when the compacted run grows again.
+    const retained = block_size + 37;
+    try run.truncate(file, io, bytes.len, retained);
+    @memset(bytes[retained..], 'y');
+    try run.append(file, io, retained, bytes[retained..]);
+    const out = try a.alloc(u8, bytes.len);
+    defer a.free(out);
+    try run.read(file, io, bytes.len, 0, out);
+    try std.testing.expectEqualSlices(u8, bytes, out);
+    // Reading the first block evicts the cached third block.
+    try run.read(file, io, bytes.len, 0, out[0..1]);
+    try file.writePositionalAll(io, previous, 2 * wire_size);
+    try std.testing.expectError(error.AuthenticationFailed, run.read(file, io, bytes.len, 2 * block_size, out[0..1]));
+}

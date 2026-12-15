@@ -903,6 +903,15 @@ and compaction use the same authenticated block offsets. Root and named
 Lite tables use this path. Native-catalog segment merges use the
 resource-managed heap path. [Full-text scratch owner](pkg/antfly-embedded/src/postings_run.zig)
 
+A temporary block can be rewritten during patching or reused after
+compaction. The scratch owner authenticates the generation as well as
+the offset and keeps the latest generation in memory across truncation
+and regrowth. Append-only runs allocate no generation array. Rewrites
+use a four-byte counter per block through the highest rewritten offset,
+plus allocator capacity. Seven distinct stripped Debug checks covered
+Lite, sparse and text scratch, including rejection of an older block at
+the same offset during publication. The persistent format is unchanged.
+
 Protected directory text indexes with a configured scratch directory can
 spill sorted compaction runs under disposable keys. The same policy covers
 sort keys, source coordinates, inverse mappings, spans and postings.
