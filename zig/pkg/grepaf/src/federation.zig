@@ -36,8 +36,10 @@ const Source = struct {
 };
 const Page = struct { revision: Str, data: []const Source, next_cursor: Str = "" };
 const Response = struct {
-    hits: []const struct { source_id: Str, item_id: Str, title: Str, uri: Str = "", snippet: Str = "" },
+    hits: []const struct { source_id: Str, item_id: Str, title: Str, uri: Str = "", snippet: Str = "", probability: ?f64 = null },
     outcomes: []const struct { source_id: Str, status: Str, truncated: bool = false, retry_after: u32 = 0, method: Str = "" },
+    answer: Str = "",
+    answer_status: Str = "",
     partial: bool,
     truncated: bool,
 };
@@ -166,7 +168,7 @@ pub fn run(a: A, io: std.Io, env: *const std.process.Environ.Map, profile: conne
     const query = o.search orelse return null;
     if (live and !o.allow_live) return error.LiveSearchRequiresAllowLive;
     if (ids.items.len > 16) return error.TooManyRankedSources;
-    const body = try std.json.Stringify.valueAlloc(a, .{ .sources = ids.items, .revision = rev, .text = query, .allow_live = o.allow_live }, .{});
+    const body = try std.json.Stringify.valueAlloc(a, .{ .sources = ids.items, .revision = rev, .text = query, .allow_live = o.allow_live, .task = o.source_task, .threshold = if (o.source_task != null) @as(?f64, o.threshold) else null }, .{ .emit_null_optional_fields = false });
     const url = try std.mem.concat(a, u8, &.{ base, "/search" });
     const raw_response = try request(a, &http, &session, url, o.timeout_ms, body);
     const response = try std.json.parseFromSliceLeaky(Response, a, raw_response, .{ .ignore_unknown_fields = true });
@@ -177,13 +179,25 @@ pub fn run(a: A, io: std.Io, env: *const std.process.Environ.Map, profile: conne
         if (!eq(item.status, "ok")) partial = true;
     }
     if (response.partial != partial) return error.InvalidSourceResponse;
+    const unavailable = eq(response.answer_status, "decision_unavailable") or eq(response.answer_status, "generation_unavailable");
+    if (eq(o.source_task orelse "", "answer")) {
+        const generated = eq(response.answer_status, "generated");
+        if (generated != (response.answer.len > 0) or (generated and (partial or response.hits.len == 0))) return error.InvalidSourceResponse;
+        if (!unavailable and !generated and (!eq(response.answer_status, "insufficient_evidence") or response.hits.len != 0)) return error.InvalidSourceResponse;
+    } else if (response.answer.len != 0 or response.answer_status.len != 0) return error.InvalidSourceResponse;
     for (response.hits) |hit| {
+        if (o.source_task != null and !eq(response.answer_status, "decision_unavailable")) {
+            const p = hit.probability orelse return error.InvalidSourceResponse;
+            if (!std.math.isFinite(p) or p < o.threshold or p > 1) return error.InvalidSourceResponse;
+        }
         for (response.outcomes) |item| {
             if (eq(item.source_id, hit.source_id) and eq(item.status, "ok")) break;
         } else return error.InvalidSourceResponse;
     }
     if (o.json) try writer.print("{s}\n", .{raw_response}) else {
+        if (response.answer.len != 0) try writer.print("{s}\n\n", .{try clean(a, response.answer)}) else if (response.answer_status.len != 0) std.debug.print("Answer unavailable ({s}).\n", .{try clean(a, response.answer_status)});
         for (response.hits, 1..) |h, i| {
+            if (h.probability) |prob| try writer.print("({d:.3}) ", .{prob});
             try writer.print("{d}. {s} [{s}] {s}\n", .{ i, try clean(a, h.title), try clean(a, try label(rows, h.source_id)), try clean(a, h.uri) });
             if (h.snippet.len != 0) try writer.print("   {s}\n", .{try clean(a, h.snippet)});
         }
@@ -197,5 +211,5 @@ pub fn run(a: A, io: std.Io, env: *const std.process.Environ.Map, profile: conne
     }
     if (output.written().len > o.max_output_bytes) return error.OutputLimitExceeded;
     try stdout.writeStreamingAll(io, output.written());
-    return if (response.partial) 2 else if (response.hits.len == 0) 1 else 0;
+    return if (response.partial or unavailable) 2 else if (response.hits.len == 0) 1 else 0;
 }

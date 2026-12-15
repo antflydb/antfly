@@ -35,6 +35,7 @@ class FederationTests(unittest.TestCase):
         self.requests = []
         self.changed = False
         self.partial = False
+        self.fallback = False
         self.live_only = False
         self.mode = "live"
         owner = self
@@ -85,6 +86,7 @@ class FederationTests(unittest.TestCase):
                     dict(
                         hits=[
                             dict(
+                                probability=0.9 if data.get("task") else None,
                                 item_id="1",
                                 source_id="a",
                                 title="Decision\u001b",
@@ -99,6 +101,14 @@ class FederationTests(unittest.TestCase):
                                 truncated=owner.partial,
                             ),
                         ],
+                        answer="Supported [1]"
+                        if data.get("task") == "answer" and not owner.fallback
+                        else "",
+                        answer_status="generation_unavailable"
+                        if owner.fallback
+                        else "generated"
+                        if data.get("task") == "answer"
+                        else "",
                         partial=owner.partial,
                         truncated=True,
                     )
@@ -144,6 +154,31 @@ class FederationTests(unittest.TestCase):
         result = self.cli("--allow-live", "--search=why?", "--source=all", "--json")
         self.assertEqual(result.returncode, 2, result.stderr)
         self.assertTrue(json.loads(result.stdout)["partial"])
+
+    def test_decisions_and_answers(self):
+        for task in ("ask", "answer"):
+            r = self.cli(
+                "--source",
+                "all",
+                "--" + task,
+                "why?",
+                "--allow-live",
+                "--threshold",
+                "0.7",
+            )
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertEqual(self.requests[-1]["task"], task)
+            self.assertEqual(self.requests[-1]["threshold"], 0.7)
+            self.assertIn("0.900", r.stdout)
+            self.assertEqual("Supported [1]" in r.stdout, task == "answer")
+        self.fallback = True
+        r = self.cli("--source", "all", "--answer", "why?", "--allow-live")
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("Decision", r.stdout)
+        self.assertIn("generation_unavailable", r.stderr)
+        r = self.cli("--source", "all", "--answer", "private")
+        self.assertEqual(r.returncode, 2)
+        self.assertIsInstance(self.requests[-1], str)
 
     def test_no_disclosure(self):
         for args in [

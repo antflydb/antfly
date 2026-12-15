@@ -31,9 +31,10 @@ import (
 // Client targets an explicit source-management mount, not a database listener.
 // Credential installation remains a hosting-runtime operation.
 type Client struct {
-	base  string
-	token func(context.Context) (string, error)
-	http  *http.Client
+	base          string
+	token         func(context.Context) (string, error)
+	http          *http.Client
+	inferenceHTTP *http.Client
 }
 
 func NewClient(base, token string) (*Client, error) {
@@ -75,7 +76,11 @@ func (c *Client) call(ctx context.Context, method, path, key string, input, outp
 			}
 		}
 	}
-	response, err := c.http.Do(r)
+	client := c.http
+	if q, ok := input.(RankedRequest); ok && q.Task != "" && c.inferenceHTTP != nil {
+		client = c.inferenceHTTP
+	}
+	response, err := client.Do(r)
 	if err != nil {
 		return transportFailure(ctx, err)
 	}

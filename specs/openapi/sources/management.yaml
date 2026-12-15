@@ -1938,6 +1938,17 @@
             "additionalProperties": {
               "type": "string"
             }
+          },
+          "task": {
+            "type": "string",
+            "description": "Omit for ranked retrieval. ask filters evidence with decisions. answer also requests a cited generation."
+          },
+          "threshold": {
+            "type": "number",
+            "format": "double",
+            "minimum": 0,
+            "maximum": 1,
+            "x-go-type-skip-optional-pointer": false
           }
         }
       },
@@ -1964,6 +1975,13 @@
           },
           "snippet": {
             "type": "string"
+          },
+          "probability": {
+            "type": "number",
+            "format": "double",
+            "minimum": 0,
+            "maximum": 1,
+            "x-go-type-skip-optional-pointer": false
           }
         }
       },
@@ -2026,6 +2044,12 @@
           },
           "truncated": {
             "type": "boolean"
+          },
+          "answer": {
+            "type": "string"
+          },
+          "answer_status": {
+            "type": "string"
           }
         }
       }

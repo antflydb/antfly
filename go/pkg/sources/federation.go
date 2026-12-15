@@ -35,8 +35,9 @@ import (
 // Federation is request-scoped. Resolve must read current authority, including
 // after the last provider returns. Scope binds catalog cursors to the principal.
 type Federation struct {
-	Scope   string
-	Resolve func(context.Context) ([]SearchTarget, error)
+	Inference *SourceInference
+	Scope     string
+	Resolve   func(context.Context) ([]SearchTarget, error)
 }
 
 // SearchTarget binds a provider to one already-authorized source. Fence covers
@@ -141,6 +142,9 @@ func (f Federation) RankedCatalog(ctx context.Context, limit int, cursor string)
 }
 
 func (f Federation) RankedSearch(ctx context.Context, r management.RankedRequest) (out management.RankedResponse, err error) {
+	if !validTask(r) {
+		return out, management.Failure(400, "invalid_task")
+	}
 	if r.Limit == 0 {
 		r.Limit = 10
 	}
@@ -152,7 +156,11 @@ func (f Federation) RankedSearch(ctx context.Context, r management.RankedRequest
 			return out, management.Failure(400, "invalid_filter")
 		}
 	}
-	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	budget := 20 * time.Second
+	if r.Task != "" {
+		budget = 48 * time.Second
+	}
+	ctx, cancel := context.WithTimeout(ctx, budget)
 	defer cancel()
 	targets, rev, err := f.resolve(ctx)
 	if err != nil {
@@ -246,6 +254,9 @@ func (f Federation) RankedSearch(ctx context.Context, r management.RankedRequest
 	hits := mergeRanks(pages)
 	out.Truncated = out.Truncated || len(hits) > r.Limit
 	out.Hits = hits[:min(r.Limit, len(hits))]
+	if r.Task != "" {
+		return f.infer(ctx, r, selected, out)
+	}
 	return out, nil
 }
 func compareID(t SearchTarget, id string) int { return strings.Compare(t.Source.Id, id) }
@@ -280,6 +291,7 @@ func runRanked(ctx context.Context, t SearchTarget, q RankedQuery) (RankedPage, 
 			return RankedPage{}, o
 		}
 		h.SourceId = t.Source.Id
+		h.Probability = nil
 	}
 	o.Method = p.Method
 	o.Consistency = p.Consistency

@@ -4,6 +4,8 @@ _arguments -s \
  '--after-context[after-context]:value:' \
  '--agent[agent]:value:(codex claude-code opencode)' \
  '--all-artifacts[all-artifacts]' \
+ '--allow-live[allow-live]' \
+ '--answer[answer]:value:' \
  '--artifact[artifact]:value:' \
  '--ask[ask]:value:' \
  '--auto-hybrid-regex[auto-hybrid-regex]' \
@@ -166,6 +168,7 @@ _arguments -s \
  '--require-complete[require-complete]' \
  '--require-git[require-git]' \
  '--retries[retries]:value:' \
+ '--search[search]:value:' \
  '--search-zip[search-zip]' \
  '--smart-case[smart-case]' \
  '--sort[sort]:value:(none path modified accessed created)' \

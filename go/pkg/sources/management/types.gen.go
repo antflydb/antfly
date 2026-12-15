@@ -716,11 +716,12 @@ type RankedCatalog struct {
 
 // RankedHit defines model for RankedHit.
 type RankedHit struct {
-	ItemId   string `json:"item_id"`
-	Snippet  string `json:"snippet,omitempty,omitzero"`
-	SourceId string `json:"source_id"`
-	Title    string `json:"title"`
-	Uri      string `json:"uri,omitempty,omitzero"`
+	ItemId      string   `json:"item_id"`
+	Probability *float64 `json:"probability,omitempty"`
+	Snippet     string   `json:"snippet,omitempty,omitzero"`
+	SourceId    string   `json:"source_id"`
+	Title       string   `json:"title"`
+	Uri         string   `json:"uri,omitempty,omitzero"`
 }
 
 // RankedOutcome defines model for RankedOutcome.
@@ -743,15 +744,21 @@ type RankedRequest struct {
 	RequireSnapshot bool              `json:"require_snapshot,omitempty,omitzero"`
 	Revision        string            `json:"revision"`
 	Sources         []string          `json:"sources"`
-	Text            string            `json:"text"`
+
+	// Task Omit for ranked retrieval. ask filters evidence with decisions. answer also requests a cited generation.
+	Task      string   `json:"task,omitempty,omitzero"`
+	Text      string   `json:"text"`
+	Threshold *float64 `json:"threshold,omitempty"`
 }
 
 // RankedResponse defines model for RankedResponse.
 type RankedResponse struct {
-	Hits      []RankedHit     `json:"hits"`
-	Outcomes  []RankedOutcome `json:"outcomes"`
-	Partial   bool            `json:"partial"`
-	Truncated bool            `json:"truncated"`
+	Answer       string          `json:"answer,omitempty,omitzero"`
+	AnswerStatus string          `json:"answer_status,omitempty,omitzero"`
+	Hits         []RankedHit     `json:"hits"`
+	Outcomes     []RankedOutcome `json:"outcomes"`
+	Partial      bool            `json:"partial"`
+	Truncated    bool            `json:"truncated"`
 }
 
 // RankedSource defines model for RankedSource.

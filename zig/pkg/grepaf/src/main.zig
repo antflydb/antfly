@@ -96,6 +96,8 @@ const help =
     \\      --debug / --trace      Search/discovery diagnostics
     \\
     \\      --ask QUESTION        Judge source regions using Antfly decisions
+    \\      --ask Q --allow-live  Judge ranked source results at the source service
+    \\      --answer QUESTION     Generate a cited answer from ranked source evidence
     \\      --decision-context shared-v1  Share context with supporting Decision APIs
     \\      --backend local       In-process native libantfly inference
     \\      --library PATH        Native inference shared library

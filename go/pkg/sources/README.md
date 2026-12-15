@@ -278,6 +278,46 @@ work. Provider reads still verify pinned content on each publication. Calendar s
 refreshes previously imported Drive attachments, whose files can change without a
 Calendar event update.
 
+## Decision filtering and cited answers
+
+On the same ranked search request, set `task` to `ask` for predicate filtering,
+or `answer` for filtering followed by grounded generation. Omit it for retrieval
+alone. Optional `threshold` is inclusive and defaults to 0.5. This judges a
+bounded ranked window. No score or generation is cached by the source service.
+
+Configure these variables on the source service. Use HTTPS or a loopback
+HTTP listener. Credentials are independent and never derived from a catalog.
+
+```sh
+export ANTFLY_SOURCE_DECISIONS_URL=http://127.0.0.1:8080/ai/v1/decisions
+export ANTFLY_SOURCE_DECISION_MODEL=your-predicate-model
+export ANTFLY_SOURCE_AGENT_URL=http://127.0.0.1:8080/db/v1/agents/retrieval
+export ANTFLY_SOURCE_GENERATOR='{"provider":"antfly","model":"your-generator"}'
+```
+
+Supply `ANTFLY_SOURCE_DECISIONS_TOKEN` and `ANTFLY_SOURCE_AGENT_TOKEN` to
+authenticated routes via the host secret store. Use a decision endpoint with
+batch predicate support and a retrieval agent supporting completed
+`source_search` tool messages. Configure the agent's own inference provider.
+For live or hybrid content, inference is disabled unless the operator sets
+`ANTFLY_SOURCE_LIVE_INFERENCE=true`. Enable it only on authorized routes
+that do not retain or train on requests or responses, including downstream
+model providers, logs and traces. Clients cannot override these routes.
+
+The service resolves current grants and publications around model calls.
+The agent receives the question and numbered titles and snippets, without
+the provider credentials or source URLs. The indexed and live providers
+are called by the source service. The agent runs its generation pipeline
+with no table queries or additional tools. Model citations use one-based
+positions in the returned hits. The service checks citation indices, not
+whether each claim follows logically from its citation.
+
+`answer_status` distinguishes `generated`, `insufficient_evidence`,
+`decision_unavailable` (original excerpts), and `generation_unavailable`
+(filtered excerpts). Partial retrieval suppresses synthesis. Failed decisions
+on an `ask` request return an error. Changed grants or publications can
+invalidate the whole response. Callers should allow up to 48 seconds.
+
 ## Hybrid views
 
 A host can supply `ServiceOptions.HybridView` to attach a live provider to a
