@@ -20,6 +20,7 @@ const std = @import("std");
 const online = @import("online_merge.zig");
 const table = @import("table_manager.zig");
 const state_mod = @import("transition_state.zig");
+const online_source = @import("antfly_local_sources").storage_db_online_source_contract;
 const io_contract = @import("antfly_local_sources").storage_db_online_merge_io_contract;
 const types = @import("antfly_local_sources").storage_db_types;
 const page = @import("antfly_local_sources").storage_db_merge_page_contract;
@@ -391,6 +392,11 @@ const Adapter = struct {
         const donor = try self.fetch(io_contract.AdmissionFacts, owned, initial, .{ .admission = .donor });
         const receiver = try self.fetch(io_contract.AdmissionFacts, owned, initial, .{ .admission = .receiver });
         if (!donor.namespace.eql(initial.scope.fence.namespace) or !receiver.namespace.eql(initial.scope.receiver_namespace)) return error.OnlineMergeReceiptMismatch;
+        if (donor.dag_enrollment != null or receiver.dag_enrollment != null) {
+            const donor_enrollment = donor.dag_enrollment orelse return null;
+            if (!donor_enrollment.valid() or !std.meta.eql(donor_enrollment.authority_namespace, online_source.namespaceBytes(initial.scope.receiver_namespace)) or
+                !std.meta.eql(donor.dag_enrollment, receiver.dag_enrollment)) return null;
+        }
         if (!donor.eligible or !receiver.eligible) return null;
         // Older owners can report row-derived eligibility but cannot
         // manufacture the ordered inventory proof added by protocol 13.

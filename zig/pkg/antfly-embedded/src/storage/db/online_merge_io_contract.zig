@@ -155,6 +155,21 @@ pub const AdmissionFacts = struct {
     /// replaces this with its current Raft term, including an empty owner.
     donor_term: u64,
     next_copy_sequence: u64,
+
+    /// Candidate evidence for retaining cycle authority on the receiver. The
+    /// normal copy eligibility flag still requires an ordered handoff.
+    dag_enrollment: ?@import("artifact_inventory.zig").DagMergeEnrollment = null,
+
+    pub fn jsonStringify(self: AdmissionFacts, stream: anytype) @TypeOf(stream.*).Error!void {
+        try stream.beginObject();
+        inline for (@typeInfo(AdmissionFacts).@"struct".field_names) |name| {
+            if ((comptime !std.mem.eql(u8, name, "dag_enrollment")) or self.dag_enrollment != null) {
+                try stream.objectField(name);
+                try stream.write(@field(self, name));
+            }
+        }
+        try stream.endObject();
+    }
 };
 
 pub const SourceStatus = struct {

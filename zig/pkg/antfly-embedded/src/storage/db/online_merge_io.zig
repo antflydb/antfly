@@ -181,6 +181,22 @@ fn admissionFactsJson(db: *DB, alloc: Allocator, request: wire.Request, cancella
             (try footprint.load(&txn)).epochs[@backingInt(footprint.Family.graph)] != proof.epoch)
             return error.StorageReadTemporarilyUnavailable;
     }
+    const dag_enrollment = if (request.scope.authority == .raft and request.scope.fence.role == .merge_source and
+        artifact_ready and graph_proof == null)
+    dag: {
+        const inventory = @import("artifact_inventory.zig");
+        const contract = @import("online_source_contract.zig");
+        break :dag inventory.dagMergeEnrollment(alloc, &txn, contract.namespaceBytes(expectedNamespace(request)), request.scope) catch |err| switch (err) {
+            error.GraphConstraintBusy,
+            error.GraphConstraintNotReady,
+            error.GraphConstraintOwnerChanged,
+            error.GraphConstraintRevisionChanged,
+            error.InvalidArtifactCatalogCommand,
+            error.ArtifactCatalogDrift,
+            => null,
+            else => return err,
+        };
+    } else null;
     const transferable_graph = graph_proof != null;
     var eligible = table_facts.mode_initialized and
         integrity_ready and !try @import("relational/integrity/retirement.zig").active(&txn) and
@@ -255,6 +271,7 @@ fn admissionFactsJson(db: *DB, alloc: Allocator, request: wire.Request, cancella
         .eligible = eligible,
         .catalog_digest = digest,
         .integrity = integrity_binding,
+        .dag_enrollment = dag_enrollment,
         .artifact_catalog = if (artifact_ready) artifact_preview.?.binding else null,
         .next_topology_epoch = try topology.nextEpoch(&txn),
         .next_consumer_epoch = next_consumer,
@@ -953,6 +970,111 @@ test "relational index system online merge proves active graph footprint against
     try std.testing.expect(!try Fetch.eligible(&db, request));
     try db.core.store.delete(unbound);
     try std.testing.expect(try Fetch.eligible(&db, request));
+}
+
+test "relational index system online merge verifies a DAG enrollment on both roots" {
+    const a = std.testing.allocator;
+    const inventory = @import("artifact_inventory.zig");
+    const authority = @import("../../graph/dag_authority.zig");
+    const publication = @import("artifact_publication.zig");
+    const doc_identity = @import("doc_identity.zig");
+    const contract = @import("online_source_contract.zig");
+    const physical = @import("catalog/index_manager.zig");
+    const Namespace = @import("doc_identity_namespace.zig").Namespace;
+    const donor_ns: Namespace = .{ .table_id = 1, .shard_id = 2, .range_id = 2 };
+    const receiver_ns: Namespace = .{ .table_id = 1, .shard_id = 3, .range_id = 3 };
+    const receiver = contract.namespaceBytes(receiver_ns);
+    const scope: contract.Scope = .{
+        .fence = .{ .transition_id = 11, .attempt = 0, .admission_epoch = 0, .owner_group_id = 2, .peer_group_id = 3, .role = .merge_source, .namespace = donor_ns, .catalog_digest = @splat(0) },
+        .receiver_namespace = receiver_ns,
+        .consumer_epoch = 0,
+        .copy_attempt = .{},
+    };
+    const fence: authority.SourceFence = .{ .activation = @splat(7), .snapshot = @splat(8) };
+    const Enroll = struct {
+        fn root(db: *DB, namespace: Namespace, generation: u64, remote: ?[24]u8) !void {
+            const encoded_ns = contract.namespaceBytes(namespace);
+            const config = "{\"edge_types\":[{\"name\":\"parents\",\"topology\":\"dag\",\"field\":\"parents\"}]}";
+            const indexes = try physical.catalogWithGraphDeclaration(a, "", .{ .name = "g", .config_json = config, .kind = .graph, .coverage_generation = generation });
+            defer a.free(indexes);
+            var txn = try db.core.store.beginWriteTxn();
+            errdefer txn.abort();
+            try doc_identity.writeNamespaceTxn(&txn, namespace);
+            try txn.put(inventory.index_key, indexes);
+            const value: publication.LocalDagBinding = .{ .table_identity = @splat(1), .edge_types = &.{"parents"}, .fields = &.{.{ .edge_type = "parents", .field_name = "parents" }}, .authority_namespace = remote };
+            if (remote != null) {
+                try fence.acquire(&txn);
+                try value.stageRemoteSource(a, &txn, encoded_ns, "g", generation, fence);
+                try fence.release(&txn);
+            } else {
+                const id = try authority.domain(value.table_identity, generation, "g", "parents");
+                try authority.Storage.create(&txn, id, 1);
+                try authority.Storage.activateNewIncarnation(&txn, id, 1);
+                try value.stage(a, &txn, .{
+                    .producer_kind = .graph,
+                    .namespace = encoded_ns,
+                    .authority_epoch = 1,
+                    .catalog_digest = @splat(1),
+                    .producer_name = "g",
+                    .producer_generation = generation,
+                    .sources = &.{},
+                    .mutations = &.{},
+                    .publication_digest = @splat(0),
+                });
+            }
+            const observed = try inventory.status(a, &txn, encoded_ns);
+            const command = try inventory.desiredCommand(a, &txn, encoded_ns, try inventory.catalogs(&txn), observed, 16);
+            try inventory.stageOrdered(a, &txn, command, 1);
+            try txn.commit();
+        }
+
+        fn evidence(db: *DB, namespace: Namespace, attempt: contract.Scope) !?inventory.DagMergeEnrollment {
+            var txn = try db.core.store.beginReadTxn();
+            defer txn.abort();
+            return inventory.dagMergeEnrollment(a, &txn, contract.namespaceBytes(namespace), attempt);
+        }
+    };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const donor_path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/dag-donor", .{tmp.sub_path});
+    defer a.free(donor_path);
+    const receiver_path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/dag-receiver", .{tmp.sub_path});
+    defer a.free(receiver_path);
+    const other_path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/dag-stale", .{tmp.sub_path});
+    defer a.free(other_path);
+    var donor = try DB.open(a, donor_path, .{ .identity_namespace = donor_ns, .start_index_workers = false, .start_optional_runtimes = false });
+    defer donor.close();
+    var survivor = try DB.open(a, receiver_path, .{ .identity_namespace = receiver_ns, .start_index_workers = false, .start_optional_runtimes = false });
+    defer survivor.close();
+    var stale = try DB.open(a, other_path, .{ .identity_namespace = donor_ns, .start_index_workers = false, .start_optional_runtimes = false });
+    defer stale.close();
+    try Enroll.root(&survivor, receiver_ns, 5, null);
+    try Enroll.root(&donor, donor_ns, 5, receiver);
+    try Enroll.root(&stale, donor_ns, 4, receiver);
+
+    const proof = (try Enroll.evidence(&survivor, receiver_ns, scope)).?;
+    try std.testing.expect(proof.valid());
+    try std.testing.expectEqualDeep(@as(?inventory.DagMergeEnrollment, proof), try Enroll.evidence(&donor, donor_ns, scope));
+    try std.testing.expect(!std.meta.eql(proof, (try Enroll.evidence(&stale, donor_ns, scope)).?));
+    var reverse = scope;
+    reverse.fence.namespace = receiver_ns;
+    reverse.fence.owner_group_id = 3;
+    reverse.fence.peer_group_id = 2;
+    reverse.receiver_namespace = donor_ns;
+    try std.testing.expectError(error.GraphConstraintOwnerChanged, Enroll.evidence(&survivor, receiver_ns, reverse));
+
+    var next = scope;
+    next.fence.transition_id += 1;
+    try std.testing.expect(!std.meta.eql(proof, (try Enroll.evidence(&survivor, receiver_ns, next)).?));
+
+    const held: authority.SourceFence = .{ .activation = @splat(12), .snapshot = @splat(13) };
+    {
+        var txn = try donor.core.store.beginWriteTxn();
+        errdefer txn.abort();
+        try held.acquire(&txn);
+        try txn.commit();
+    }
+    try std.testing.expectError(error.GraphConstraintBusy, Enroll.evidence(&donor, donor_ns, scope));
 }
 
 fn graphCatalogTransferable(alloc: Allocator, catalogs: @import("artifact_inventory.zig").Catalogs) !bool {

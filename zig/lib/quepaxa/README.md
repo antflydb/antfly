@@ -801,8 +801,10 @@ donor proof before adopting it. The ordered apply test covers
 a changed postimage, the receiver revision, a cold reopen, and completion
 using the adopted proof. The shared Raft and QuePaxa merge test moves an
 active graph index and verifies a graph write made while snapshot transfer
-is paused, then checks another write after cutover. Enabled DAG cohorts
-still require a handoff for their shared cycle and visibility state.
+is paused, then checks another write after cutover. For an enabled DAG, each owner can derive an enrollment digest from its
+ordered catalog, the active domain generations, and the receiver's authority
+namespace. Admission compares those digests for the same transition. Active
+DAG cohorts still require the ordered handoff for cycle and visibility state.
 [Active graph merge test](../../e2e/antfly/test_online_merge_recovery.py)
 
 The release gates include broader shard merge and relocation coverage, production

@@ -868,6 +868,68 @@ pub fn boundDagDomains(scratch: std.mem.Allocator, txn: anytype, namespace: [24]
     return result.toOwnedSlice(scratch);
 }
 
+/// Membership of an activated cohort whose cycle authority survives a merge.
+/// The same digest is derived independently by the donor and receiver.
+/// Graph decisions may advance while the merge copies rows, so the digest
+/// binds domain incarnations and definitions rather than decision revisions.
+pub const DagMergeEnrollment = struct {
+    authority_namespace: [24]u8,
+    domain_count: u8,
+    digest: [32]u8,
+
+    pub fn valid(self: DagMergeEnrollment) bool {
+        return self.domain_count > 0 and self.domain_count <= 64 and
+            !std.mem.allEqual(u8, &self.digest, 0) and
+            !std.mem.allEqual(u8, self.authority_namespace[0..8], 0) and
+            !std.mem.allEqual(u8, self.authority_namespace[8..16], 0) and
+            !std.mem.allEqual(u8, self.authority_namespace[16..24], 0);
+    }
+};
+
+/// Read one immutable owner transaction. Missing, partially activated or
+/// pending source bindings cannot certify a survivor. In particular, a donor
+/// cannot claim that its own authority follows the rows into a new namespace.
+pub fn dagMergeEnrollment(alloc: std.mem.Allocator, txn: anytype, namespace: [24]u8, scope: @import("online_source_contract.zig").Scope) !?DagMergeEnrollment {
+    const contract = @import("online_source_contract.zig");
+    const donor = scope.namespace();
+    const receiver = contract.namespaceBytes(scope.receiver_namespace);
+    if (scope.authority != .raft or scope.fence.role != .merge_source or scope.fence.transition_id == 0 or
+        std.mem.eql(u8, &donor, &receiver) or
+        (!std.mem.eql(u8, &namespace, &donor) and !std.mem.eql(u8, &namespace, &receiver))) return error.InvalidOnlineSourceCommand;
+    if (!try @import("artifact_publication.zig").LocalDagBinding.hasBindings(txn)) return null;
+    const dag = @import("../../graph/dag_authority.zig");
+    if (try dag.SourceFence.read(txn) != null or try dag.ActivationJobUpdate.hasPending(txn) or try awaitingDagProjection(txn))
+        return error.GraphConstraintBusy;
+    const ordered = (try load(alloc, txn)) orelse return error.GraphConstraintNotReady;
+    defer ordered.deinit();
+    const command = ordered.value.command;
+    if (!std.mem.eql(u8, &namespace, &command.namespace)) return error.GraphConstraintRevisionChanged;
+
+    // Check every declaration, including generations that currently have no
+    // artifacts. Iterating only the present bindings could certify a partial
+    // activation by silently skipping another declared edge type.
+    try checkDagCatalog(alloc, txn, command, &.{}, false);
+    const domains = try boundDagDomains(alloc, txn, namespace);
+    defer if (domains.len != 0) alloc.free(domains);
+    if (domains.len == 0) return null;
+    try requireReady(alloc, txn, namespace, command.binding);
+    if (!command.binding.supportsProducerWitnesses()) return error.GraphConstraintNotReady;
+
+    var hash = std.crypto.hash.sha2.Sha256.init(.{});
+    hash.update("antfly/dag-merge-enrollment/v1");
+    var transition: [8]u8 = undefined;
+    std.mem.writeInt(u64, &transition, scope.fence.transition_id, .big);
+    hash.update(&transition);
+    hash.update(&donor);
+    hash.update(&receiver);
+    hash.update(&command.binding.semantic_digest);
+    for (domains) |domain| {
+        if (!std.mem.eql(u8, &domain.authority_namespace, &receiver)) return error.GraphConstraintOwnerChanged;
+        hash.update(&domain.id);
+    }
+    return .{ .authority_namespace = receiver, .domain_count = @intCast(domains.len), .digest = hash.finalResult() };
+}
+
 /// Independent historical imports cannot restore other roots at the same cut.
 pub fn requiresDagCohort(alloc: std.mem.Allocator, txn: anytype) !bool {
     const dag = @import("../../graph/dag_authority.zig");
