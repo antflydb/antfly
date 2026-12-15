@@ -350,6 +350,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
 
     const lib_data_storage_default_filters = [_][]const u8{
         "db ordered source scope",
+        "data state machine defers unavailable durable projections",
         "privacy data raft apply batches WAL-durable commands without one SST per entry",
         "privacy data raft apply compaction families are contiguous and separate hot metadata from history",
         "membership reducer",
