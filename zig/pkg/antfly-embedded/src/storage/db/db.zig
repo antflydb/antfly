@@ -28021,12 +28021,9 @@ pub const DB = struct {
             // Logical-backend pins are already a bounded KV stream. Decode
             // into disposable LSM storage, never an in-memory corpus buffer.
             const parent = std.fs.path.dirname(root) orelse return error.InvalidBackupSeal;
-            const temporary = try createSnapshotStagingRoot(self.alloc, io, parent, "portable-decoder");
-            defer self.alloc.free(temporary);
-            defer snapshot_staging.cleanup(io, temporary);
-            var backend = try @import("../lsm_backend.zig").Backend.open(self.alloc, temporary, .{ .read_runtime = @import("../lsm_backend/storage_io.zig").ReadRuntime.init(io) });
-            defer backend.close();
-            var store = try docstore_mod.DocStore.openRuntime(self.alloc, try backend.runtimeStore(self.alloc, .{ .name = "docs" }));
+            var decoder = try snapshot_staging.ScratchDatabase.open(self.alloc, io, parent);
+            defer decoder.deinit();
+            var store = try docstore_mod.DocStore.openRuntime(self.alloc, try decoder.backend.runtimeStore(self.alloc, .{ .name = "docs" }));
             defer store.close();
             _ = try db_core.importStoreSnapshotWithIo(self.alloc, io, &store, root, cancellation);
             try portable_backup.exportPortableToWriterWithOptions(self.alloc, &store, writer, export_options);
@@ -177279,6 +177276,90 @@ test "analyzed contributions workload survives reordered sparse updates and comp
         try std.testing.expectEqual(expected_hits, matches.hits.len);
     };
     if (benchmark) std.debug.print("DOCUMENT_CONTRIBUTIONS fast={d} code={d} entropy={d} reference={d} rows={d} payload={d} sparse={d} changing={d} rounds={d} elapsed_ns={d} sync_ns={d} initial_compaction_ns={d} compaction_ns={d} wal_syncs={d} wal_bytes={d} cache_hits={d} reused_tokens={d}\n", .{ @intFromBool(builtin.mode == .fast), @intFromBool(corpus != null), @intFromBool(entropy), @intFromBool(reference), count, length, @intFromBool(sparse), @intFromBool(changing), rounds, elapsed_ns, sync_ns, initial_compaction_ns, compaction_ns, stats_after.wal_sync_records - stats_before.wal_sync_records, stats_after.wal_append_bytes - stats_before.wal_append_bytes, if (!reference and held_cache != null) held_cache.?.hits.load(.monotonic) - hits_before else 0, if (!reference and held_cache != null) held_cache.?.tokens_reused.load(.monotonic) - tokens_before else 0 });
+}
+
+test "portable logical decoder encrypts scratch files and removes its private root" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const parent = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(parent);
+    var path: []u8 = undefined;
+    {
+        var decoder = try snapshot_staging.ScratchDatabase.open(a, io, parent);
+        defer decoder.deinit();
+        const marker = "logical-backup-scratch-private-e670b2";
+        try decoder.backend.ingestSortedTableEntries(&.{.{ .key = "row", .value = marker }});
+        const run = decoder.backend.runs.at(0).path.?;
+        const physical = try std.Io.Dir.cwd().readFileAlloc(io, run, a, .limited(8 << 20));
+        defer a.free(physical);
+        try std.testing.expect(physical.len > try decoder.scratch.storage().fileSize(run));
+        try std.testing.expect(std.mem.indexOf(u8, physical, marker) == null);
+        var read = try decoder.backend.beginRead();
+        defer read.abort();
+        try std.testing.expectEqualStrings(marker, try read.get(.{}, "row"));
+        path = try a.dupe(u8, decoder.root);
+    }
+    defer a.free(path);
+    try std.testing.expect(!try snapshotPathExists(io, path));
+}
+
+test "portable logical decoder exports a sealed logical pin after live replacement" {
+    const a = std.testing.allocator;
+    var source_root = try TestDirectory.init("logical-source");
+    defer source_root.cleanup();
+    var target_root = try TestDirectory.init("logical-recipient");
+    defer target_root.cleanup();
+    const options: OpenOptions = .{
+        .identity_namespace = .{ .table_id = 7, .shard_id = 1 },
+        .start_optional_runtimes = false,
+        .start_index_workers = false,
+    };
+    var source = try DB.open(a, source_root.path(), options);
+    defer source.close();
+    const key = try expectedDocumentEmbeddingArtifactKeyAlloc(a, "doc", "model");
+    defer a.free(key);
+    const original = try enrichment_artifact_codec.encodeDenseEmbeddingAlloc(a, 17, &.{ 0.159, 0.265, 0.358 });
+    defer a.free(original);
+    const changed = try enrichment_artifact_codec.encodeDenseEmbeddingAlloc(a, 21, &.{ 0.789, 0.321, 0.745 });
+    defer a.free(changed);
+    try source.core.store.put(key, original);
+    const identity = try source.relationalTopologyIdentity();
+    const fence: @import("relational/integrity/topology.zig").Fence = .{ .role = .backup_snapshot, .transition_id = 701, .attempt = 1, .peer_group_id = 1, .owner_group_id = 1, .admission_epoch = identity.next_epoch, .namespace = identity.namespace, .catalog_digest = identity.catalog_digest };
+    try source.applyRelationalTopologyControl(.{ .fence = fence, .action = .begin }, null);
+    // The normal filesystem writer prefers a physical checkpoint. Capture
+    // the logical representation explicitly to exercise its export path.
+    const seal = @import("native_backup_seal.zig");
+    const io = std.testing.io;
+    const root = try seal.pathAlloc(a, source.core.path, fence);
+    defer a.free(root);
+    try fs_paths.createDirPathPortable(io, root);
+    const handle = blk: {
+        var pin = try source.core.pinPortableSnapshot();
+        defer pin.deinit();
+        _ = try pin.materialize(a, io, root, .none);
+        break :blk try seal.finish(a, io, root, fence, 1, .{
+            .artifact_format = pin.artifactFormat(),
+            .artifact_version = pin.artifactVersion(),
+            .source_backend = "lsm",
+        }, &.{}, .none);
+    };
+    try source.applyRelationalTopologyControl(.{ .fence = fence, .action = .release }, null);
+    try source.core.store.put(key, changed);
+    var output = std.Io.Writer.Allocating.init(a);
+    defer output.deinit();
+    try source.exportBackupCohortPortable(handle, &output.writer, .{}, .none);
+    var restored = try DB.open(a, target_root.path(), options);
+    defer restored.close();
+    _ = try portable_backup.importPortableWithOptions(a, restored.core.store, output.written(), .{ .unpublished_staging = true, .cohort = .{ .seal = handle, .namespace = identity.namespace } });
+    const got = try restored.core.store.get(a, key);
+    defer a.free(got);
+    // Without a source document the importer clears the source hash.
+    const expected = try enrichment_artifact_codec.encodeDenseEmbeddingAlloc(a, null, &.{ 0.159, 0.265, 0.358 });
+    defer a.free(expected);
+    try std.testing.expectEqualSlices(u8, expected, got);
+    try source.releaseBackupCohort(handle);
 }
 
 test "enrolled source vector database exports the protected pinned payload after live replacement" {

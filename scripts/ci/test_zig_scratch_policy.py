@@ -222,6 +222,22 @@ class ScratchPolicy(unittest.TestCase):
             actual, expected, f"Review filesystem access {actual - expected}"
         )
 
+    def test_portable_cohort_export_uses_private_decoder(self):
+        db = ROOT / "antfly-embedded/src/storage/db"
+        source = (db / "db.zig").read_text()
+        start = source.index("    pub fn exportBackupCohortPortable(")
+        export = source[start : source.index("\n    pub fn ", start + 1)]
+        # Durable snapshots can outlive the exporting process. Only the
+        # disposable decoder should be able to create private LSM files.
+        methods = WRITERS | {"Backend", "ScratchDatabase", "createRoot"}
+        self.assertEqual(
+            list(operations(export, methods)),
+            [
+                ("exportBackupCohortPortable", "NativeStorage"),  # sealed vector reader
+                ("exportBackupCohortPortable", "ScratchDatabase"),
+            ],
+        )
+
     def test_vector_spools_use_authenticated_io(self):
         vector = ROOT.parent / "lib/vectorindex/src"
         methods = WRITERS | {"openFile", "openFileAbsolute", "readFileAlloc"}

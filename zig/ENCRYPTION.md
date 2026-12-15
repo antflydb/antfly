@@ -3111,6 +3111,14 @@ The fused vector source builder passes its storage lease into clustering.
 A restarted process must rebuild from the published checkpoint. No key
 for the discarded staging directory is required during recovery.
 
+[Portable cohort export](pkg/antfly-embedded/src/storage/db/snapshot_staging.zig)
+uses the same encrypted scratch storage when decoding a sealed logical
+snapshot. The decoder owns the temporary LSM, its process-local keys
+and its private directory. It closes the LSM before dropping the keys
+and deleting the directory. A crash requires restarting the export from
+the sealed snapshot. The source pin and the destination archive still
+need their own protection.
+
 The local writer seals 64 KiB blocks, including the final short block,
 and authenticates rewritten offsets with new generations. A replacement
 gets a new key. A rename retains the original key. An atomic writer holds

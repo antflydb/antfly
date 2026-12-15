@@ -26,7 +26,6 @@ comptime {
     _ = @import("antfly_local_sources").storage_db_relational_schema_apply_outcome;
     _ = @import("antfly_local_sources").storage_db_relational_schema_audit_cache;
     _ = @import("antfly_local_sources").storage_db_relational_schema_owner_contract;
-    _ = @import("antfly_local_sources").storage_control_field_defaults;
     _ = @import("antfly_local_sources").storage_document_projection;
     _ = @import("antfly_local_sources").storage_db_mutation_commit_disposition_test;
     _ = @import("antfly_local_sources").storage_db_commit_requirements;
@@ -522,6 +521,7 @@ comptime {
     _ = @import("lsm/table_layout.zig");
     _ = @import("lsm/zig_zag_merge.zig");
     _ = @import("antfly_local_sources").storage_lsm_backend;
+    _ = @import("antfly_local_sources").storage_lsm_backend_scratch_storage;
     _ = @import("antfly_local_sources").storage_lsm_backend_background;
     _ = @import("antfly_local_sources").storage_lsm_backend_cache;
     _ = @import("antfly_local_sources").storage_lsm_backend_closure_job;
@@ -604,6 +604,8 @@ comptime {
     // Ordered-artifact and transfer modules are included in the same audited
     // shard inventory as the older storage tests.
     _ = @import("antfly_local_sources").storage_artifact_footprint;
+    _ = @import("antfly_local_sources").storage_artifact_spool;
+    _ = @import("antfly_local_sources").storage_authenticated_stream;
     _ = @import("antfly_local_sources").storage_artifact_input_capture;
     _ = @import("artifact_publication_dispatch.zig");
     _ = @import("antfly_local_sources").storage_db_artifact_activation_boundary;

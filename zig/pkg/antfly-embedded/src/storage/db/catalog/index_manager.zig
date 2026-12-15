@@ -52873,12 +52873,20 @@ test "text merge file provenance resolves deletion races off lock and retries re
     try std.testing.expect(entry.mergeDeletionStateCurrent(task.deletion_state));
 
     const mapping = result.source_map.?.file.?.mapping;
-    var original: [16]u8 = undefined;
-    try std.testing.expectEqual(@as(usize, original.len), try mapping.file.readPositionalAll(mapping.io, &original, 0));
-    try mapping.file.setLength(mapping.io, 0);
-    try std.testing.expectError(error.EndOfStream, IndexManager.prepareTextMergeTaskPublicationLookup(&task, &result));
+    // Four coordinates fit in the plaintext tail. Seal a separate extent
+    // so the first mapping must actually be authenticated from disk.
+    const padding: [@import("../../artifact_spool.zig").RunFile.page_size]u8 = @splat(0);
+    const end = mapping.len();
+    try mapping.appendSlice(&padding);
+    try mapping.seal(end);
+    const file = mapping.scratch.fileForTest();
+    const io = std.testing.io;
+    var original: [1]u8 = undefined;
+    try std.testing.expectEqual(original.len, try file.readPositionalAll(io, &original, 0));
+    try file.writePositionalAll(io, &.{original[0] ^ 1}, 0);
+    try std.testing.expectError(error.AuthenticationFailed, IndexManager.prepareTextMergeTaskPublicationLookup(&task, &result));
     try std.testing.expectEqual(@as(usize, 0), result.prepared_delta_counts.len);
-    try mapping.file.writePositionalAll(mapping.io, &original, 0);
+    try file.writePositionalAll(io, &original, 0);
     try IndexManager.prepareTextMergeTaskPublicationLookup(&task, &result);
     try std.testing.expectEqual(@as(usize, 1), result.prepared_output_deletes[0].?.cardinality());
 
