@@ -3153,10 +3153,14 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             const group = self.peer.log.config.group;
             const record = catalog.findTableByName(routing.snapshot.value.tables, table) orelse return error.TopologyChanged;
             if (routing.has_dag and !isDagActivationCommand(req) and req.leann_record == null and req.relational_generation_gc == null) {
-                // Multi-shard graph effects use the shared transaction
-                // coordinator. Fenced artifact commands stage the input on
-                // the source shard and finalize co-located effects.
-                if (!routing.coversKeyspace() or (req.transaction == null and !isDagPublicationCommand(req)))
+                // New graph effects still require the transaction coordinator
+                // or fenced publication. An authenticated merge copies effects
+                // whose DAG authority already resides on the surviving shard.
+                const enrolled_merge = if (control) |private|
+                    private.* == .merge and private.merge.state.dag_enrollment != null
+                else
+                    false;
+                if (!routing.coversKeyspace() or (!enrolled_merge and req.transaction == null and !isDagPublicationCommand(req)))
                     return error.UnsupportedTableCommand;
             }
             if (record.sql_persistence != null or (record.sql_materialized_view_id != null and !materialized_refresh) or

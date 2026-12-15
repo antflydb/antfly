@@ -396,6 +396,7 @@ const Adapter = struct {
             const donor_enrollment = donor.dag_enrollment orelse return null;
             if (!donor_enrollment.valid() or !std.meta.eql(donor_enrollment.authority_namespace, online_source.namespaceBytes(initial.scope.receiver_namespace)) or
                 !std.meta.eql(donor.dag_enrollment, receiver.dag_enrollment)) return null;
+            initial.dag_enrollment = donor_enrollment;
         }
         if (!donor.eligible or !receiver.eligible) return null;
         // Older owners can report row-derived eligibility but cannot
@@ -585,7 +586,10 @@ const Adapter = struct {
             return .{ .owned_arena = owned.arena, .scope = state.scope, .source_progress = donor.progress, .ordinary_conflict = true };
         }
         if (!std.meta.eql(donor.scope, state.scope)) return error.OnlineMergeReceiptMismatch;
-        if (!donor.row_derived_indexes and owned.context.record.rollback_reason == null and
+        // Status can authorize DAG export only after the donor has recorded
+        // the proof. The admission command itself rechecks it under apply.
+        const awaiting_dag_admission = state.phase == .admit and state.dag_enrollment != null and donor.progress == null;
+        if (!donor.row_derived_indexes and !awaiting_dag_admission and owned.context.record.rollback_reason == null and
             state.phase != .cancel_receiver and state.phase != .cancel_release and state.phase != .release and !state.terminal())
             return error.OnlineMergeArtifactTailsUnsupported;
         const receiver_state = if (owned.receiver_status) |receiver| receiver.state else null;

@@ -2910,6 +2910,7 @@ def _exercise_online_document_merge(
     after_accept=None,
     before_merge=None,
     expect_online=True,
+    reverse_merge=False,
     table_name=None,
     schema=None,
     indexes=None,
@@ -3014,7 +3015,10 @@ def _exercise_online_document_merge(
         (value for value in snapshot["ranges"] if int(value["table_id"]) == table_id),
         key=lambda value: value["start_key"],
     )
-    donor, receiver = (int(value["group_id"]) for value in ranges[:2])
+    pair = ranges[:2]
+    if reverse_merge:
+        pair.reverse()
+    donor, receiver = (int(value["group_id"]) for value in pair)
     for key, expected_range in (
         ("0:large", ranges[0]),
         ("0:small", ranges[0]),

@@ -156,8 +156,8 @@ pub const AdmissionFacts = struct {
     donor_term: u64,
     next_copy_sequence: u64,
 
-    /// Candidate evidence for retaining cycle authority on the receiver. The
-    /// normal copy eligibility flag still requires an ordered handoff.
+    /// Candidate evidence for retaining cycle authority on the receiver.
+    /// Admission requires matching evidence and eligibility on both owners.
     dag_enrollment: ?@import("artifact_inventory.zig").DagMergeEnrollment = null,
 
     pub fn jsonStringify(self: AdmissionFacts, stream: anytype) @TypeOf(stream.*).Error!void {

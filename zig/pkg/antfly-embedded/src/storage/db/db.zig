@@ -37104,7 +37104,8 @@ pub const DB = struct {
         {
             var read = try self.core.store.beginReadTxn();
             defer read.abort();
-            if (try @import("artifact_inventory.zig").awaitingDagProjection(&read)) return;
+            const dag_fence = @import("../../graph/dag_authority.zig").SourceFence;
+            if (try dag_fence.read(&read) != null or try @import("artifact_inventory.zig").awaitingDagProjection(&read)) return;
         }
         var desired = try self.artifactInventoryDesired(self.alloc, 15);
         const command = &desired.command;

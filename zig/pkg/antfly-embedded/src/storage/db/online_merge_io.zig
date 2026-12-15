@@ -132,7 +132,7 @@ fn admissionFactsJson(db: *DB, alloc: Allocator, request: wire.Request, cancella
     // Scan an immutable read view without holding the apply lock. Below, the
     // graph-family epoch and exact catalog binding must still match the scan.
     const graph_proof = if (request.scope.authority == .raft and request.scope.fence.role == .merge_source)
-        try graphFootprintProof(db, alloc, cancellation)
+        try graphFootprintProof(db, alloc, request.scope, cancellation)
     else
         null;
     db.core.lockApplyShared();
@@ -175,32 +175,21 @@ fn admissionFactsJson(db: *DB, alloc: Allocator, request: wire.Request, cancella
     };
     defer if (artifact_preview) |*preview| preview.catalogs.deinit(alloc);
     const artifact_ready = if (artifact_preview) |preview| try db.artifactMaterializationsReady(&txn, preview.catalogs) else false;
+    const dag_enrollment = if (request.scope.authority == .raft and request.scope.fence.role == .merge_source and artifact_ready)
+        try discoverDagEnrollment(alloc, &txn, expectedNamespace(request), request.scope)
+    else
+        null;
     if (graph_proof) |proof| {
         const footprint = @import("../artifact_footprint.zig");
         if (!artifact_ready or !std.meta.eql(proof.binding, artifact_preview.?.binding) or
+            !std.meta.eql(proof.dag_enrollment, dag_enrollment) or
             (try footprint.load(&txn)).epochs[@backingInt(footprint.Family.graph)] != proof.epoch)
             return error.StorageReadTemporarilyUnavailable;
     }
-    const dag_enrollment = if (request.scope.authority == .raft and request.scope.fence.role == .merge_source and
-        artifact_ready and graph_proof == null)
-    dag: {
-        const inventory = @import("artifact_inventory.zig");
-        const contract = @import("online_source_contract.zig");
-        break :dag inventory.dagMergeEnrollment(alloc, &txn, contract.namespaceBytes(expectedNamespace(request)), request.scope) catch |err| switch (err) {
-            error.GraphConstraintBusy,
-            error.GraphConstraintNotReady,
-            error.GraphConstraintOwnerChanged,
-            error.GraphConstraintRevisionChanged,
-            error.InvalidArtifactCatalogCommand,
-            error.ArtifactCatalogDrift,
-            => null,
-            else => return err,
-        };
-    } else null;
     const transferable_graph = graph_proof != null;
     var eligible = table_facts.mode_initialized and
         integrity_ready and !try @import("relational/integrity/retirement.zig").active(&txn) and
-        try transferIndexesAssumeApply(db, alloc, request.scope.authority == .raft, transferable_graph, false);
+        try transferIndexesAssumeApply(db, alloc, request.scope.authority == .raft, transferable_graph, transferable_graph and dag_enrollment != null);
     if (eligible and request.scope.authority == .raft and request.scope.fence.role == .merge_source) {
         if (artifact_preview) |preview| {
             // Catalog withdrawal and the successor baseline can finish in
@@ -889,18 +878,31 @@ fn rowDerivedTransferIndexesAssumeApply(db: *DB, alloc: Allocator, coordinated: 
 const GraphFootprintProof = struct {
     binding: @import("artifact_inventory.zig").Binding,
     epoch: u64,
+    dag_enrollment: ?@import("artifact_inventory.zig").DagMergeEnrollment,
 };
 
-fn graphFootprintProof(db: *DB, alloc: Allocator, cancellation: types.CancellationToken) !?GraphFootprintProof {
+fn discoverDagEnrollment(alloc: Allocator, txn: anytype, namespace: @import("doc_identity_namespace.zig").Namespace, scope: source.Scope) !?@import("artifact_inventory.zig").DagMergeEnrollment {
+    return @import("artifact_inventory.zig").dagMergeEnrollment(alloc, txn, @import("online_source_contract.zig").namespaceBytes(namespace), scope) catch |err| switch (err) {
+        error.GraphConstraintBusy,
+        error.GraphConstraintNotReady,
+        error.GraphConstraintOwnerChanged,
+        error.GraphConstraintRevisionChanged,
+        error.InvalidArtifactCatalogCommand,
+        error.ArtifactCatalogDrift,
+        => null,
+        else => return err,
+    };
+}
+
+fn graphFootprintProof(db: *DB, alloc: Allocator, scope: source.Scope, cancellation: types.CancellationToken) !?GraphFootprintProof {
     const footprint = @import("../artifact_footprint.zig");
     const inventory = @import("artifact_inventory.zig");
     var read = try db.core.store.beginReadTxnWithBlockCacheAdmission(.transient);
     defer read.abort();
-    if (try inventory.requiresDagCohort(alloc, &read)) return null;
+    const dag_enrollment = try discoverDagEnrollment(alloc, &read, db.core.identity_namespace, scope);
+    if (dag_enrollment == null and try inventory.requiresDagCohort(alloc, &read)) return null;
     const catalogs = try inventory.catalogs(&read);
-    // The export format binds each graph record to a declared index
-    // generation. Table-wide DAG state requires its own recovery cohort.
-    if (!try graphCatalogTransferable(alloc, catalogs, false)) return null;
+    if (!try graphCatalogTransferable(alloc, catalogs, dag_enrollment != null)) return null;
     const namespace = @import("online_source_contract.zig").namespaceBytes(db.core.identity_namespace);
     const observed = try inventory.status(alloc, &read, namespace);
     // A first transfer may order the binding together with source admission.
@@ -926,7 +928,7 @@ fn graphFootprintProof(db: *DB, alloc: Allocator, cancellation: types.Cancellati
         if (item.key.len > limits.max_key_bytes or value.len +| item.key.len +| 12 > limits.max_bytes) return null;
     }
     const facts = try footprint.load(&read);
-    return .{ .binding = binding, .epoch = facts.epochs[@backingInt(footprint.Family.graph)] };
+    return .{ .binding = binding, .epoch = facts.epochs[@backingInt(footprint.Family.graph)], .dag_enrollment = dag_enrollment };
 }
 
 test "relational index system online merge proves active graph footprint against the ordered catalog" {

@@ -51553,6 +51553,41 @@ pub const ApplyStore = struct {
         };
     }
 
+    /// A graph cohort may pin the existing routes while a certified merge
+    /// copies an immutable donor image. The same table participant counter
+    /// prevents merge advancement until every native terminal handoff is done.
+    fn dagCommitDuringOnlineCopy(
+        a: std.mem.Allocator,
+        txn: *docstore.DocStore.Txn,
+        group: u64,
+        table: u64,
+        participants: []const PreparedTransactions.Participant,
+    ) !bool {
+        for (participants) |participant| {
+            if (participant.route.table_id != table or participant.dag == null) continue;
+            const owner = participant.route.route.group_id;
+            var prefix_buffer: [192]u8 = undefined;
+            const prefix = try ownerMergePrefix(&prefix_buffer, group, owner);
+            var cursor = try txn.openCursor();
+            defer cursor.close();
+            const entry = (try cursor.seekAtOrAfter(prefix)) orelse continue;
+            if (!std.mem.startsWith(u8, entry.key, prefix)) continue;
+            if (entry.value.len != 9) return error.InvalidDerivedCatalogIndex;
+            const id = std.mem.readInt(u64, entry.value[0..8], .little);
+            var key: [160]u8 = undefined;
+            const raw = (try stagingGet(txn, try mergeTransitionKeyForGroup(&key, group, id))) orelse return error.InvalidDerivedCatalogIndex;
+            const transition = try decodeMergeTransitionRecord(a, raw);
+            if (transition.table_contract.table_id != table or transition.rollback_reason != null) return false;
+            const online = transition.online orelse return false;
+            if (online.dag_enrollment == null) return false;
+            return switch (online.phase) {
+                .snapshot, .tail => true,
+                else => false,
+            };
+        }
+        return false;
+    }
+
     fn planSqlPreparedTxn(self: *ApplyStore, a: std.mem.Allocator, txn: *docstore.DocStore.Txn, group: u64, request: PreparedTransactions.Mutation) !PreparedTransactions.Plan {
         const Trace = struct {
             var reported: std.atomic.Value(u32) = .init(0);
@@ -51833,7 +51868,11 @@ pub const ApplyStore = struct {
                     if (seen and (database.sql_all_publications == null or relation == null)) continue;
                 }
                 phase = .transition;
-                if ((try self.loadTableTransitionFenceTxn(txn, group, participant.route.table_id)).active()) return error.CatalogGenerationChanged;
+                const topology_fence = try self.loadTableTransitionFenceTxn(txn, group, participant.route.table_id);
+                if (topology_fence.active() and
+                    (identity.kind != .graph_commit or topology_fence.active_count != 1 or
+                        !try dagCommitDuringOnlineCopy(a, txn, group, participant.route.table_id, admission.participants)))
+                    return error.CatalogGenerationChanged;
                 var replacement_key: [256]u8 = undefined;
                 if (try stagingGet(txn, try restore_staging.identityKey(&replacement_key, group, .old_table, participant.route.table_id))) |reserved| {
                     const catalog_owner = identity.catalog_participant orelse return error.CatalogGenerationChanged;

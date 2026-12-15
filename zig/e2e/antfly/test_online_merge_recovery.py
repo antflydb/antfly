@@ -2480,11 +2480,22 @@ def test_online_merge_recovers_after_owner_link_outage_and_crash(
 
 @backups.both_replication_backends
 @pytest.mark.parametrize("owner_link_fault", ["snapshot"], indirect=True)
-def test_online_merge_moves_active_graph_index(faulted_merge_cluster, owner_link_fault):
+@pytest.mark.parametrize("dag", [False, True], ids=["graph", "dag"])
+def test_online_merge_moves_active_graph_index(
+    faulted_merge_cluster, owner_link_fault, dag
+):
     cluster = faulted_merge_cluster
     if cluster.backend == "quepaxa":
         cluster._enroll_store_roots()
-    source, target, replacement = "0:small", "0:large", "8:base"
+    # The leftmost shard owns the active DAG authority. Merge its right-hand
+    # neighbor into it so the committed authority remains live throughout.
+    source, target, replacement = (
+        ("8:base", "0:large", "0:small") if dag else ("0:small", "0:large", "8:base")
+    )
+    edge = {"name": "links", "field": "neighbors"}
+    if dag:
+        edge["topology"] = "dag"
+    index = {"type": "graph", "edge_types": [edge]}
     documents = {
         source: {"neighbors": [target]},
         target: {"label": "donor target"},
@@ -2519,6 +2530,20 @@ def test_online_merge_moves_active_graph_index(faulted_merge_cluster, owner_link
         return True
 
     def require_seeded_edge(cluster, session, table, seeded):
+        if dag:
+            index_url = f"{cluster.data_api_urls[0]}/tables/{table}/indexes/network"
+            response = session.post(index_url, json=index, timeout=30)
+            assert response.status_code == 201, (response.text, cluster.debug_logs())
+
+            # These rows existed before activation. The actual traversal must
+            # serve those edges from every gateway before we submit the merge.
+            assert wait_until(
+                lambda: has_edge(cluster, session, table, target), timeout_s=90
+            ), (
+                session.get(index_url, timeout=5).text,
+                cluster.debug_logs(),
+            )
+            return
         backups._batch_cluster_docs_when_writable(
             cluster,
             session,
@@ -2530,9 +2555,41 @@ def test_online_merge_moves_active_graph_index(faulted_merge_cluster, owner_link
             lambda: has_edge(cluster, session, table, target), timeout_s=90
         ), cluster.debug_logs()
 
-    def write_after_snapshot(cluster, _table_id, _donor, _receiver, table, seeded):
+    def write_after_snapshot(cluster, _table_id, donor, receiver, table, seeded):
         assert wait_until(owner_link_fault.observed, timeout_s=90), cluster.debug_logs()
+
+        def donor_retained_head():
+            with owner_link_fault.lock:
+                return max(
+                    (
+                        int(progress["retained_head"])
+                        for _, side, progress in owner_link_fault.merge_progress
+                        if side == "donor" and progress["retained_head"] is not None
+                    ),
+                    default=0,
+                )
+
+        online = None
         try:
+            if dag:
+
+                def admitted():
+                    for snapshot in cluster.metadata_snapshots():
+                        if snapshot is None:
+                            continue
+                        for transition in snapshot["merge_transitions"]:
+                            if (
+                                int(transition["donor_group_id"]) == donor
+                                and int(transition["receiver_group_id"]) == receiver
+                                and transition.get("online")
+                            ):
+                                return transition["online"]
+                    return None
+
+                online = wait_until(admitted, timeout_s=15)
+                assert online is not None, cluster.debug_logs()
+                assert online["dag_enrollment"]["domain_count"] == 1, online
+            starting_head = donor_retained_head()
             with requests.Session() as session:
                 updated = {"neighbors": [replacement]}
                 backups._batch_cluster_docs_when_writable(
@@ -2542,22 +2599,28 @@ def test_online_merge_moves_active_graph_index(faulted_merge_cluster, owner_link
                     inserts={source: updated},
                     sync_level="full_index",
                 )
-                assert wait_until(
-                    lambda: has_edge(cluster, session, table, replacement), timeout_s=45
-                ), cluster.debug_logs()
+                if dag:
+                    # Prove that this mutation was retained while the snapshot
+                    # was paused. The traversal is checked after cutover, when
+                    # the receiver must serve the replayed graph effects.
+                    assert wait_until(
+                        lambda: donor_retained_head() > starting_head, timeout_s=30
+                    ), cluster.debug_logs()
+                else:
+                    assert wait_until(
+                        lambda: has_edge(cluster, session, table, replacement),
+                        timeout_s=45,
+                    ), cluster.debug_logs()
                 seeded[source] = updated
         finally:
             owner_link_fault.heal()
+        return online
 
     table = backups._exercise_online_document_merge(
         cluster,
         documents=documents,
-        indexes={
-            "network": {
-                "type": "graph",
-                "edge_types": [{"name": "links", "field": "neighbors"}],
-            },
-        },
+        indexes=None if dag else {"network": index},
+        reverse_merge=dag,
         before_merge=require_seeded_edge,
         after_accept=write_after_snapshot,
     )
@@ -2571,6 +2634,16 @@ def test_online_merge_moves_active_graph_index(faulted_merge_cluster, owner_link
         assert wait_until(
             lambda: has_edge(cluster, session, table, target), timeout_s=45
         ), cluster.debug_logs()
+
+        if dag:
+            response = session.post(
+                f"{cluster.data_api_urls[0]}/tables/{table}/batch",
+                json={"inserts": {target: {"neighbors": [source]}}},
+                timeout=30,
+            )
+            assert response.status_code == 409, (response.text, cluster.debug_logs())
+            assert response.json()["code"] == "graph_cycle", response.text
+            assert has_edge(cluster, session, table, target), cluster.debug_logs()
 
 
 @backups.both_replication_backends

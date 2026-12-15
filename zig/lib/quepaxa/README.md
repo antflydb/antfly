@@ -801,14 +801,17 @@ donor proof before adopting it. The ordered apply test covers
 a changed postimage, the receiver revision, a cold reopen, and completion
 using the adopted proof. The shared Raft and QuePaxa merge test moves an
 active graph index and verifies a graph write made while snapshot transfer
-is paused, then checks another write after cutover. For an enabled DAG, each owner can derive an enrollment digest from its
-ordered catalog, the active domain generations, and the receiver's authority
-namespace. Admission compares those digests for the same transition. The donor
-can persist that proof with its exact source pin and recheck it at snapshot
-export and the final source fence. The receiver binds the enrollment to its
-copy receipt and rechecks it before accepting the copy, adopting graph
-producer proofs, or recording cutover. Public active DAG merge admission
-remains gated pending hosted qualification of cycle and visibility state.
+is paused, then checks another write after cutover. It also covers active DAG
+indexes when the surviving shard owns cycle authority. Each owner derives an
+enrollment digest from its ordered catalog, the active domain generations,
+and the receiver's authority namespace. Admission requires matching digests
+for the same transition. The donor persists that proof with its exact source
+pin and rechecks it at snapshot export and the final source fence. The receiver
+rechecks the enrollment before accepting the copy, adopting graph producer
+proofs, or recording cutover. During snapshot and tail transfer, graph
+transactions can pin the existing routes until native handoff completes.
+The test verifies retention of a graph write during the paused snapshot,
+traversal of the replayed edge after cutover, and rejection of a new cycle.
 [Active graph merge test](../../e2e/antfly/test_online_merge_recovery.py)
 
 The release gates include broader shard merge and relocation coverage, production
