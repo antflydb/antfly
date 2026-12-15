@@ -6168,7 +6168,9 @@ encoding and compression options as the symmetric functions.
 
 This compatibility profile requires one encryption-capable RSA subkey
 under a version 4 RSA, DSA, Ed25519 or ECDSA signing primary. RSA keys
-must have a 3,072-bit or 4,096-bit modulus and public exponent 65,537.
+must have a 3,072-, 4,096-, 6,144- or 8,192-bit modulus and public
+exponent 65,537. Above 4,096 bits, the work charged for wrapping the
+session key grows with the square of the modulus width.
 Antfly checks the packet structure of DSA-3072 primaries with a 256-bit
 subgroup. For legacy OpenPGP Ed25519 and ECDSA signing primaries,
 Antfly checks the curve identifier and point framing only. Supported
@@ -6193,6 +6195,11 @@ signing primaries with RSA-3072 encryption subkeys. Stripped Debug CLI
 cases checked malformed-input redaction, scanned the stopped directory
 for a plaintext marker, reopened the table, matched ciphertext and
 recipient ID, and decrypted the recovered bytes in PostgreSQL.
+Stripped Debug CLI `ce3db24451f2` passed all 14 Pgwire cases against
+PostgreSQL 18.7. For the two larger widths the test uses disposable
+OpenSSL-generated keys framed as version 4 OpenPGP packets. PostgreSQL
+decrypted Antfly ciphertext for both widths after restart. These fixtures
+exercise packet compatibility without establishing certificate trust.
 [Pgwire interoperability tests](e2e/antfly/test_pgcrypto.py)
 
 This classical OpenPGP profile provides no post-quantum protection.

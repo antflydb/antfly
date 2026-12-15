@@ -773,10 +773,12 @@ fn deflateLiteral(alloc: Allocator, output: *SecretWriter, options: Options, kin
 
 // PostgreSQL compatibility only. The caller supplies a trusted binary
 // public certificate. Do not infer trust from self-signatures or key IDs.
+const max_modulus_bytes = 8192 / 8;
+const PublicSessionPacket = [12 + max_modulus_bytes]u8;
 const Recipient = struct {
     id: [8]u8,
     // A later signing-only subkey can reuse the packet scratch.
-    modulus: [512]u8 = undefined,
+    modulus: [max_modulus_bytes]u8 = undefined,
     width: usize,
     algorithm: u8,
 };
@@ -786,7 +788,10 @@ fn rsaPublicParts(body: []const u8) ![]const u8 {
     const prefix = try consume(&rest, 6);
     if (prefix[0] != 4 or (prefix[5] != 1 and prefix[5] != 2 and prefix[5] != 3)) return error.UnsupportedPgpProfile;
     const bits = std.mem.readInt(u16, (try consume(&rest, 2))[0..2], .big);
-    if (bits != 3072 and bits != 4096) return error.UnsupportedPgpProfile;
+    switch (bits) {
+        3072, 4096, 6144, 8192 => {},
+        else => return error.UnsupportedPgpProfile,
+    }
     const modulus = try consume(&rest, bits / 8);
     // Canonical positive MPI followed by the public exponent 65537.
     if (modulus[0] < 128 or modulus[modulus.len - 1] & 1 == 0 or
@@ -855,6 +860,8 @@ fn publicRecipient(key: []const u8, work: *Context) !Recipient {
     var result: ?Recipient = null;
     // The largest supported key is a DSA signing packet with 3072-bit
     // p, g and y and a 256-bit q, each with a two-byte MPI length.
+    // Even an 8192-bit RSA packet fits, given the fixed exponent.
+    comptime std.debug.assert(6 + 2 + max_modulus_bytes + 5 <= 6 + 4 * 2 + 3 * 384 + 32);
     var scratch: [6 + 4 * 2 + 3 * 384 + 32]u8 = undefined;
     while (input.len != 0) {
         const header = (try consume(&input, 1))[0];
@@ -886,9 +893,12 @@ fn publicRecipient(key: []const u8, work: *Context) !Recipient {
 
 // RFC 4880 section 5.1. Keep RSA confined to public exponentiation
 // of a freshly padded session key. No secret RSA material enters SQL.
-fn publicSession(packet: *[524]u8, recipient: *const Recipient, cipher: Cipher, session: []const u8, io: std.Io, work: *Context) ![]const u8 {
-    try work.charge(8192);
-    var scratch: [512]u8 = undefined;
+fn publicSession(packet: *PublicSessionPacket, recipient: *const Recipient, cipher: Cipher, session: []const u8, io: std.Io, work: *Context) ![]const u8 {
+    // The exponent is fixed. Account for quadratic multiplication cost
+    // before requesting padding entropy or doing any public-key arithmetic.
+    const width = @max(512, recipient.width);
+    try work.charge(width * width / 32);
+    var scratch: [max_modulus_bytes]u8 = undefined;
     defer std.crypto.secureZero(u8, &scratch);
     const block = scratch[0..recipient.width];
     block[0] = 0;
@@ -916,14 +926,12 @@ fn publicSession(packet: *[524]u8, recipient: *const Recipient, cipher: Cipher, 
     for (session) |byte| checksum += byte;
     std.mem.writeInt(u16, block[block.len - 2 ..][0..2], checksum, .big);
 
-    const M = std.crypto.ff.Modulus(4096);
-    const modulus = M.fromBytes(recipient.modulus[0..recipient.width], .big) catch return error.InvalidPgpMessage;
-    var encoded = M.Fe.fromBytes(modulus, block, .big) catch return error.InvalidPgpMessage;
-    defer std.crypto.secureZero(u8, std.mem.asBytes(&encoded));
-    const ciphertext = modulus.powWithEncodedPublicExponent(encoded, &.{ 1, 0, 1 }, .big) catch return error.InvalidPgpMessage;
+    if (recipient.width <= 512)
+        try wrapRsa(4096, recipient, block)
+    else
+        try wrapRsa(8192, recipient, block);
     try work.poll();
-    ciphertext.toBytes(&scratch, .big) catch return error.InvalidPgpMessage;
-    const mpi = std.mem.trimStart(u8, &scratch, &.{0});
+    const mpi = std.mem.trimStart(u8, block, &.{0});
     if (mpi.len == 0) return error.InvalidPgpMessage;
     packet[0] = 3;
     packet[1..9].* = recipient.id;
@@ -933,10 +941,19 @@ fn publicSession(packet: *[524]u8, recipient: *const Recipient, cipher: Cipher, 
     return packet[0 .. 12 + mpi.len];
 }
 
+fn wrapRsa(comptime bits: comptime_int, recipient: *const Recipient, block: []u8) !void {
+    const M = std.crypto.ff.Modulus(bits);
+    const modulus = M.fromBytes(recipient.modulus[0..recipient.width], .big) catch return error.InvalidPgpMessage;
+    var encoded = M.Fe.fromBytes(modulus, block, .big) catch return error.InvalidPgpMessage;
+    defer std.crypto.secureZero(u8, std.mem.asBytes(&encoded));
+    const ciphertext = modulus.powWithEncodedPublicExponent(encoded, &.{ 1, 0, 1 }, .big) catch return error.InvalidPgpMessage;
+    ciphertext.toBytes(block, .big) catch return error.InvalidPgpMessage;
+}
+
 pub fn encryptPublic(alloc: Allocator, options: Options, kind: Kind, data: []const u8, key: []const u8, entropy: *const [entropy_size]u8, io: std.Io, max_bytes: usize, work: *Context) ![]u8 {
     if (key.len > max_bytes or data.len > max_bytes or data.len > std.math.maxInt(u32) - 128) return error.PgpValueTooLarge;
     const recipient = try publicRecipient(key, work);
-    var packet: [524]u8 = undefined;
+    var packet: PublicSessionPacket = undefined;
     const body = try publicSession(&packet, &recipient, options.cipher, entropy[25..][0..options.cipher.keyLen()], io, work);
     return encryptMessage(alloc, options, kind, data, "", body, entropy, max_bytes, work);
 }
@@ -1762,4 +1779,33 @@ test "pgcrypto public encryption reads fragmented PostgreSQL certificates with b
     try std.testing.expectError(error.InvalidPgpMessage, publicRecipient(&(primary ++ oversized), &work));
     work.remaining = 10;
     try std.testing.expectError(error.SqlProgramLimitExceeded, publicRecipient(&(primary ++ user ++ subkey), &work));
+}
+
+test "pgcrypto large RSA recipients match PostgreSQL packet identifiers and charge before wrapping" {
+    const alloc = std.testing.allocator;
+    const primary = [_]u8{ 0x98, 51, 4, 0, 0, 0, 1, 22, 9, 0x2b, 6, 1, 4, 1, 0xda, 0x47, 15, 1 } ++
+        [_]u8{ 1, 7, 0x40 } ++ @as([32]u8, @splat('c'));
+    const entropy: [entropy_size]u8 = @splat(19);
+    var id: [16]u8 = undefined;
+    inline for (.{ 6144, 8192 }, .{ "D360D58F198906B7", "D92D6ECEB279A77D" }) |width, expected| {
+        const body = [_]u8{ 4, 0, 0, 0, 1, 1, width >> 8, 0 } ++ @as([width / 8]u8, @splat(255)) ++ [_]u8{ 0, 17, 1, 0, 1 };
+        const cert = primary ++ [_]u8{ 0xb9, body.len >> 8, body.len & 255 } ++ body;
+        var work: Context = .{ .alloc = alloc };
+        const encrypted = try encryptPublic(alloc, .{}, .binary, "fixture", &cert, &entropy, std.testing.io, 4096, &work);
+        defer alloc.free(encrypted);
+        try std.testing.expectEqualStrings(expected, try keyId(encrypted, &id, &work));
+        // The 6144-bit packet needs two octets for the final fragment.
+        const split = if (width == 6144) 512 else 1024;
+        const partial = if (width == 6144) [_]u8{ 0xce, 233 } else [_]u8{ 0xce, 234 };
+        const last = if (width == 6144) [_]u8{ 192, 77 } else [_]u8{13};
+        const fragmented = primary ++ partial ++ body[0..split].* ++ last ++ body[split..].*;
+        const wrapped = try encryptPublic(alloc, .{}, .text, "fixture", &fragmented, &entropy, std.testing.io, 4096, &work);
+        defer alloc.free(wrapped);
+        try std.testing.expectEqualStrings(expected, try keyId(wrapped, &id, &work));
+        var invalid = cert;
+        invalid[primary.len + 9] = 36; // Oversized modulus cannot select the largest provider.
+        try std.testing.expectError(error.UnsupportedPgpProfile, publicRecipient(&invalid, &work));
+        work.remaining = 10000;
+        try std.testing.expectError(error.SqlProgramLimitExceeded, encryptPublic(alloc, .{}, .binary, "fixture", &cert, &entropy, std.testing.io, 4096, &work));
+    }
 }

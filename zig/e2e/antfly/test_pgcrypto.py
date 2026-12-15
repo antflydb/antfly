@@ -920,7 +920,58 @@ def test_pgcrypto_symmetric_values_through_pgwire(monkeypatch):
         server.stop(test_failed=not success)
 
 
+def _large_recipient_keys(width):
+    # GnuPG builds without a large secure memory pool silently clamp RSA
+    # to 4096 bits. Generate a disposable RSA key with OpenSSL and frame
+    # it as v4 test packets for the PostgreSQL oracle. There is no trust
+    # chain here. Only the public packets go to Antfly.
+    if not shutil.which("openssl"):
+        pytest.skip("requires OpenSSL for large RSA fixtures")
+    key = subprocess.run(
+        ["openssl", "genrsa", str(width)],
+        capture_output=True,
+        check=True,
+        timeout=300,
+    ).stdout
+    parts = (
+        subprocess.run(
+            ["openssl", "rsa", "-text", "-noout"],
+            input=key,
+            capture_output=True,
+            check=True,
+            timeout=15,
+        )
+        .stdout.decode("ascii")
+        .replace("\n    ", "")
+    )
+    fields = dict(line.split(":", 1) for line in parts.splitlines() if ":" in line)
+
+    def integer(name):
+        return int(fields[name].replace(":", ""), 16)
+
+    def mpi(n):
+        bits = n.bit_length()
+        return bits.to_bytes(2, "big") + n.to_bytes((bits + 7) // 8, "big")
+
+    def packet(tag, body):
+        return bytes([0x81 | (tag << 2)]) + len(body).to_bytes(2, "big") + body
+
+    assert int(fields["publicExponent"].split()[0]) == 65537
+    assert integer("modulus").bit_length() == width
+    params = mpi(integer("modulus")) + mpi(65537)
+    primary = bytes([4, 0, 0, 0, 1, 3]) + params
+    subkey = bytes([4, 0, 0, 0, 2, 1]) + params
+    p, q = integer("prime1"), integer("prime2")
+    secret = mpi(integer("privateExponent")) + mpi(p) + mpi(q) + mpi(pow(p, -1, q))
+    suffix = b"\x00" + secret + (sum(secret) % 65536).to_bytes(2, "big")
+    public = packet(6, primary) + packet(14, subkey)
+    private = packet(5, primary + suffix) + packet(7, subkey + suffix)
+    return public, private, None
+
+
 def _recipient_keys(primary, width):
+    if width > 4096:
+        return _large_recipient_keys(width)
     with tempfile.TemporaryDirectory(prefix="afpg-") as home:
         command = ["gpg", "--homedir", home, "--no-options", "--batch"]
         if primary in ("DSA", "RSA"):
@@ -964,7 +1015,7 @@ Expire-Date: 0
 
 
 def _fragment_rsa_subkey(public, width):
-    # The disposable GnuPG fixture has one v4 RSA encryption subkey with
+    # The disposable fixture has one v4 RSA encryption subkey with
     # exponent 65537. Reframe its packet, leaving the signed bytes intact.
     size = 6 + 2 + width // 8 + 5
     header = b"\xb9" + size.to_bytes(2, "big")
@@ -975,12 +1026,18 @@ def _fragment_rsa_subkey(public, width):
     body = public[start + len(header) : end]
     assert body[5] in (1, 2) and int.from_bytes(body[6:8], "big") == width
     assert body.endswith(b"\x00\x11\x01\x00\x01")
-    split = 512 if width == 4096 else 256
+    split = 1 << ((width // 8).bit_length() - 1)
+    tail = size - split
+    final_length = (
+        bytes([tail])
+        if tail < 192
+        else bytes([192 + ((tail - 192) >> 8), (tail - 192) & 255])
+    )
     return (
         public[:start]
         + bytes([0xCE, 224 + split.bit_length() - 1])
         + body[:split]
-        + bytes([size - split])
+        + final_length
         + body[split:]
         + public[end:]
     )
@@ -995,6 +1052,8 @@ def _fragment_rsa_subkey(public, width):
         ("RSA", 4096),
         ("DSA", 3072),
         ("Ed25519", 3072),
+        ("RSA", 6144),
+        ("RSA", 8192),
         ("nistp256", 3072),
         ("nistp384", 3072),
         ("nistp521", 3072),
@@ -1005,9 +1064,9 @@ def _fragment_rsa_subkey(public, width):
     ],
 )
 def test_pgcrypto_public_recipient_through_pgwire(monkeypatch, primary, width):
-    """Use a disposable GnuPG certificate. Only PostgreSQL sees the private key."""
+    """Use a disposable recipient. Only PostgreSQL receives the private key."""
     psycopg = pytest.importorskip("psycopg")
-    if not shutil.which("gpg") or not shutil.which("gpgconf"):
+    if width <= 4096 and (not shutil.which("gpg") or not shutil.which("gpgconf")):
         pytest.skip("requires GnuPG for disposable recipient keys")
     postgres = _postgres_reference(monkeypatch)
 
@@ -1029,6 +1088,10 @@ def test_pgcrypto_public_recipient_through_pgwire(monkeypatch, primary, width):
     try:
         with postgres() as reference, psycopg.connect(**connection) as antfly:
             reference.execute("CREATE EXTENSION pgcrypto")
+            if certificate is None:
+                certificate = reference.execute(
+                    "SELECT armor(%s)", (public,)
+                ).fetchone()[0]
             expected = reference.execute("SELECT pgp_key_id(%s)", (public,)).fetchone()
             fragmented = _fragment_rsa_subkey(public, width)
             for db in (reference, antfly):
