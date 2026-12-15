@@ -279,6 +279,12 @@ fn htmlTable(a: A, raw: []const u8, id: usize, origin: types.Origin) !Table {
     };
     const table: Table = .{ .id = id, .rows = rows, .columns = occupied.items.len, .cells = cells.items, .origin = origin };
     try table.validate();
+    // The placement pass already rejects overlaps. A smaller covered area
+    // means that at least one row lost cells. Never guess where to insert
+    // blanks, especially when redacted columns precede visible content.
+    var area: u64 = 0;
+    for (table.cells) |cell| area += @as(u64, cell.row_span) * cell.column_span;
+    if (area != @as(u64, table.rows) * table.columns) return error.InvalidDocumentTable;
     return table;
 }
 
@@ -384,6 +390,16 @@ fn tableOpening(bytes: []const u8) ?usize {
         if (pos < bytes.len and (bytes[pos] == '>' or std.ascii.isWhitespace(bytes[pos]))) return pos - "<table".len;
     }
     return null;
+}
+
+/// Check OCR before a candidate can replace the accepted text. Avoid
+/// materializing blocks on the common path without HTML table markup.
+pub fn hasInvalidTable(a: A, bytes: []const u8) !bool {
+    if (tableOpening(bytes) == null) return false;
+    var scratch = std.heap.ArenaAllocator.init(a);
+    defer scratch.deinit();
+    const parsed = try transcription(scratch.allocator(), bytes);
+    return parsed.findings.len != 0;
 }
 
 pub fn transcription(a: A, bytes: []const u8) !Structure {
@@ -575,4 +591,19 @@ test "oversized Markdown keeps text offsets and later valid tables" {
     try std.testing.expectEqual(@as(usize, 1), parsed.tables.len);
     try std.testing.expectEqualStrings("c", parsed.tables[0].cells[0].text);
     try std.testing.expectEqualStrings("a|b\n-| -\none\ntwo\n", source[parsed.blocks[0].start..parsed.blocks[0].end]);
+}
+
+test "OCR rejects missing cells without shifting data across redacted columns" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const header = "<table><tr><th>Redacted</th><th>Date</th></tr>";
+    const short = try transcription(a, header ++ "<tr><td>Monday</td></tr></table>");
+    try std.testing.expectEqual(0, short.tables.len);
+    try std.testing.expectEqualStrings("unresolved_table_markup", short.findings[0]);
+    const explicit = try transcription(a, header ++ "<tr><td></td><td>Monday</td></tr></table>");
+    try std.testing.expectEqual(0, explicit.findings.len);
+    try std.testing.expectEqual(1, explicit.tables[0].cells[3].column);
+    const merged = try transcription(a, header ++ "<tr><td colspan='2'>Monday</td></tr></table>");
+    try std.testing.expectEqual(0, merged.findings.len);
 }

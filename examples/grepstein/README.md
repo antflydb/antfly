@@ -272,6 +272,29 @@ run at the coordinator through its default endpoint or `--inference-url`.
 The existing 4B profile remains the default until the accuracy and throughput
 comparison passes on the same pages.
 
+For a reproducible local comparison, `lightonocr-coordinator.example.json`
+pins the four reader revisions tested with v0.3.10. Run the coordinator
+from the directory containing `models/` and serve the pinned models on a
+separate local process at `http://127.0.0.1:18971/ai/v1`. The E2B verifier
+and E4B fallback share a model family and can make correlated errors.
+Check the replacement against the original image before promotion.
+
+Save the single-image coordinator response from `/ai/v1/read` privately.
+Check the image digest, reader identities, events and expected literals.
+For a known flat HTML table, supply both dimensions including header rows.
+
+```sh
+python3 check_ocr_pilot.py page.png response.json \
+  --require EFTA00006821 --rows 64 --columns 10
+```
+
+This example checks a specific call-detail page. Its footer and all 64 rows
+can survive even when the reader drops redacted cells and shifts the values.
+The dimension check expects one table with explicit cell tags and no merged
+cells. Omit both dimensions for a text page. Compare the reported definition
+and runtime with the intended deployment and inspect cell values separately.
+A successful check alone does not qualify a backfill.
+
 Use `--reader-max-output-tokens 8192` with
 `zig/tools/qualify_reader_generator_pools.py` to exercise its exact rejection
 boundary. The synthetic probe does not establish corpus coverage.

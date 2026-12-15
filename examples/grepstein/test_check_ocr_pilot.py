@@ -1,0 +1,104 @@
+# Copyright 2026 Antfly, Inc.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+import hashlib
+import unittest
+
+from check_ocr_pilot import ALIAS, ROLES, check
+
+
+class PilotEvidence(unittest.TestCase):
+    def setUp(self):
+        self.result = {
+            "model": "antfly/grepstein-ocr",
+            "document": {
+                "status": "complete",
+                "sources": [{"sha256": hashlib.sha256(b"image").hexdigest()}],
+                "models": [
+                    {
+                        "model": ALIAS + r,
+                        "identity": hashlib.sha256(r.encode()).hexdigest(),
+                    }
+                    for r in ROLES
+                ],
+                "definition_sha256": "a" * 64,
+                "runtime_version": "0.3.10",
+            },
+            "usage": {
+                "visited_pages": 1,
+                "completed_pages": 1,
+                "physical_model_calls": 1,
+            },
+            "events": [
+                {"phase": "reading", "model": ALIAS + "fast"},
+                {"phase": "decision", "action": "accept"},
+            ],
+            "data": [
+                {
+                    "text": '<table><tr style="x"><td>42</td></tr></table> footer',
+                    "model": ALIAS + "fast",
+                    "status": "complete",
+                }
+            ],
+        }
+
+    def verify(self):
+        return check(b"image", self.result, ["footer"], 1, 1)
+
+    def test_fast(self):
+        self.assertEqual(self.verify()["calls"], 1)
+
+    def test_unrelated_source(self):
+        with self.assertRaisesRegex(ValueError, "source"):
+            check(b"other", self.result, ["footer"])
+
+    def test_truncated(self):
+        self.result["data"][0]["status"] = "truncated"
+        with self.assertRaisesRegex(ValueError, "incomplete"):
+            self.verify()
+
+    def test_missing_row(self):
+        with self.assertRaisesRegex(ValueError, "table"):
+            check(b"image", self.result, ["footer"], 2, 1)
+
+    def test_shifted_columns(self):
+        header = "<th>Heading</th>" * 10
+        for width in (7, 9, 10):
+            row = "<td></td>" * (width - 1) + "<td>Monday</td>"
+            self.result["data"][0]["text"] = (
+                f"<table><thead><tr>{header}</tr></thead><tbody><tr>{row}</tr></tbody></table> footer"
+            )
+            if width == 10:
+                check(b"image", self.result, ["footer"], 2, 10)
+            else:
+                with self.assertRaisesRegex(ValueError, "width"):
+                    check(b"image", self.result, ["footer"], 2, 10)
+
+    def test_duplicate_binding(self):
+        models = self.result["document"]["models"]
+        models[-1]["identity"] = models[1]["identity"]
+        with self.assertRaisesRegex(ValueError, "identity"):
+            self.verify()
+
+    def test_replacement(self):
+        self.result["data"][0]["model"] = ALIAS + "accurate"
+        self.result["events"][1]["action"] = "accurate"
+        with self.assertRaisesRegex(ValueError, "replacement"):
+            self.verify()
+        self.result["events"].append(
+            {"phase": "verification", "model": ALIAS + "accurate"}
+        )
+        self.result["usage"]["physical_model_calls"] = 3
+        self.assertEqual(self.verify()["producer"], ALIAS + "accurate")
