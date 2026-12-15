@@ -100,6 +100,10 @@ fn fastGqaDecodeDisabled() bool {
     return platform.env.getenvBoolDefault("ANTFLY_CUDA_DISABLE_FAST_GQA_DECODE", false);
 }
 
+fn sharedDecodeDisabled() bool {
+    return platform.env.getenvBool("ANTFLY_CUDA_DISABLE_SHARED_DECODE");
+}
+
 fn wideGqaDecodeDisabled() bool {
     return platform.env.getenvBoolDefault("ANTFLY_CUDA_DISABLE_WIDE_GQA_DECODE", false);
 }
@@ -1148,6 +1152,9 @@ pub const GqaAttentionRequest = struct {
     format: u32 = 0,
     value_format: u32 = 0,
     physical_token_capacity: usize = 0,
+    /// Chunk partials of the shared decode attention (`sharedDecodeScratchBytes`);
+    /// empty keeps the wide kernel.
+    shared_scratch: buffer_mod.DeviceBuffer = .{},
 
     inline fn wire(self: *const @This(), comptime omit_mask: bool) driver_mod.Error!Wire {
         const Args = Wire;
@@ -1291,6 +1298,8 @@ pub const GqaAttentionLaunchKind = enum {
 pub const GqaAttentionLaunchResult = struct {
     kind: GqaAttentionLaunchKind,
     splitk_online_fallback: ?GqaAttentionLaunchKind = null,
+    /// The wide route ran the shared decode schedule (`launchSharedDecode`).
+    shared: bool = false,
 };
 
 const GqaSplitkOnlineDecodeEligibility = enum {
@@ -2839,6 +2848,9 @@ pub const KernelModule = struct {
     kv_write_suffix_decode_scalars_f32: driver_mod.CUfunction = null,
     gqa_attention_decode_turboquant_fast_f32: driver_mod.CUfunction = null,
     gqa_attention_decode_turboquant_wide_f32: driver_mod.CUfunction = null,
+    /// The decode attention every backend shares (lib/tile/src/decode_attention.zig).
+    decode_attention_f16_partial: driver_mod.CUfunction = null,
+    decode_attention_f16_combine: driver_mod.CUfunction = null,
     gqa_attention_prefill_turboquant_fast_f32: driver_mod.CUfunction = null,
     gqa_attention_prefill_turboquant_tiled_f32: driver_mod.CUfunction = null,
     gqa_attention_prefill_turboquant_mma_f32: driver_mod.CUfunction = null,
@@ -10530,6 +10542,69 @@ pub const KernelModule = struct {
         return @min(32 * 1024 * 1024, r.q_seq_len * r.num_heads * (r.kv_seq_len + 1) * @sizeOf(f32));
     }
 
+    pub const shared_decode_chunk_keys: usize = 128;
+    pub const shared_decode_threads: c_uint = 256;
+
+    /// Scratch the shared decode attention needs for `heads` over a cache
+    /// whose longest length is `tokens`.
+    pub fn sharedDecodeScratchBytes(heads: usize, head_dim: usize, tokens: usize) usize {
+        const chunks = @max(1, (tokens + shared_decode_chunk_keys - 1) / shared_decode_chunk_keys);
+        return if (chunks <= 1) 16 else heads * chunks * (head_dim + 2) * @sizeOf(f32);
+    }
+
+    /// The single-query F16 paged case of the wide route, through the shared
+    /// decode schedule. With device step words (`decode_scalars`) the length
+    /// is read on the device and the grid covers the cache's capacity, so a
+    /// relaunched step keeps its arguments. False where it does not apply.
+    fn launchSharedDecode(self: *KernelModule, ctx: *context_mod.CudaContext, r: *const GqaAttentionRequest) driver_mod.Error!bool {
+        const partial = self.decode_attention_f16_partial orelse return false;
+        const combine = self.decode_attention_f16_combine orelse return false;
+        if (sharedDecodeDisabled() or r.shared_scratch.ptr == 0 or r.batch != 1 or r.q_seq_len != 1 or r.format != 2 or r.value_format != 2 or
+            r.base_key_row_bytes != r.key_row_bytes or r.mask_len != 0 or r.bias_mode != 0 or r.num_kv_heads == 0 or r.num_heads % r.num_kv_heads != 0 or
+            r.head_dim < 32 or r.head_dim > 512 or !std.math.isPowerOfTwo(r.head_dim) or r.kv_position_offset != 0) return false;
+        const row = r.num_kv_heads * r.head_dim * 2;
+        if (r.key_row_bytes != row or r.value_row_bytes != row) return false;
+        const device_len = r.decode_scalars.ptr != 0;
+        // A host length is the newest query's view of the whole cache.
+        if (!device_len and (r.kv_seq_len == 0 or r.query_position_offset + 1 != r.kv_seq_len)) return false;
+        const longest = if (device_len) r.physical_token_capacity else r.kv_seq_len;
+        const chunks = @max(1, (longest + shared_decode_chunk_keys - 1) / shared_decode_chunk_keys);
+        if (r.shared_scratch.len < sharedDecodeScratchBytes(r.num_heads, r.head_dim, longest)) return false;
+        const Params = extern struct { kv_len: u32, heads: u32, kv_heads: u32, head_dim: u32, key_row: u32, value_row: u32, page_size: u32, page_unit: u32, window: u32, chunks: u32, scale: f32, device_len: u32 };
+        var params: Params = .{
+            .kv_len = try toU32(if (device_len) 0 else r.kv_seq_len),
+            .heads = try toU32(r.num_heads),
+            .kv_heads = try toU32(r.num_kv_heads),
+            .head_dim = try toU32(r.head_dim),
+            .key_row = try toU32(r.num_kv_heads * r.head_dim),
+            .value_row = try toU32(r.num_kv_heads * r.head_dim),
+            // An identity table maps every key to its own row.
+            .page_size = if (r.block_table.ptr == 0) 0 else try toU32(r.page_size_tokens),
+            .page_unit = 0,
+            .window = try toU32(r.sliding_window),
+            .chunks = try toU32(chunks),
+            .scale = 1.0 / @sqrt(@as(f32, @floatFromInt(r.head_dim))),
+            .device_len = @intFromBool(device_len),
+        };
+        var q = r.q.ptr;
+        var k = r.k.ptr;
+        var v = r.v.ptr;
+        var pages = r.block_table.ptr;
+        var out = r.dst.ptr;
+        var scratch = r.shared_scratch.ptr;
+        var steps = r.decode_scalars.ptr;
+        var partial_args = [_]?*anyopaque{ @ptrCast(&q), @ptrCast(&k), @ptrCast(&v), @ptrCast(&pages), @ptrCast(&out), @ptrCast(&scratch), @ptrCast(&steps), @ptrCast(&params) };
+        try ctx.makeCurrent();
+        try ctx.launchKernel(partial, try toU32(chunks), try toU32(r.num_heads), 1, shared_decode_threads, 1, 1, 0, ctx.stream, &partial_args, null);
+        ctx.noteKernelLaunch();
+        if (chunks > 1) {
+            var combine_args = [_]?*anyopaque{ @ptrCast(&scratch), @ptrCast(&out), @ptrCast(&params) };
+            try ctx.launchKernel(combine, 1, try toU32(r.num_heads), 1, shared_decode_threads, 1, 1, 0, ctx.stream, &combine_args, null);
+            ctx.noteKernelLaunch();
+        }
+        return true;
+    }
+
     pub fn launchGqaAttentionDecodeTurboquantF32(
         self: *KernelModule,
         ctx: *context_mod.CudaContext,
@@ -10760,6 +10835,7 @@ pub const KernelModule = struct {
                 // Generation decodes over the paged cache, so this is the wide
                 // kernel a decode step actually launches.
                 if (!wideGqaDecodeDisabled()) {
+                    if (try self.launchSharedDecode(ctx, r)) return .{ .kind = .decode_wide, .splitk_online_fallback = splitk_online_fallback, .shared = true };
                     if (self.gqa_attention_decode_turboquant_wide_f32) |wide_function| {
                         function = wide_function;
                         launch_kind = .decode_wide;

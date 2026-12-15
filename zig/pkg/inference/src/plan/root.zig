@@ -30,6 +30,7 @@ pub const traits = @import("traits.zig");
 pub const PlanCompute = compute.PlanCompute;
 pub const Guides = compute.Guides;
 pub const Options = compute.Options;
+pub const RegionPolicy = compute.RegionPolicy;
 pub const Executor = compute.Executor;
 pub const Stats = compute.Stats;
 
@@ -192,11 +193,14 @@ pub const Session = struct {
 /// calls recorded in `guides`. For a backend made per request, where a
 /// long-lived `Session` cannot hold the plan. Reruns follow `Session.run`.
 /// Null when the forward needs an entry plans cannot represent: nothing of
-/// it is kept, and the caller runs it eagerly.
-pub fn runOnce(allocator: std.mem.Allocator, backend: ops.ComputeBackend, guides: *compute.Guides, plan_key: u64, comptime Forward: type, context: anytype) !?@typeInfo(@typeInfo(@TypeOf(Forward.run)).@"fn".return_type.?).error_union.payload {
+/// it is kept, and the caller runs it eagerly. `regions` is what the forward
+/// sees of the backend's regions: `hidden` for an architecture converted to
+/// plans, `fallback` for one that may rely on a region's fast path.
+pub fn runOnce(allocator: std.mem.Allocator, backend: ops.ComputeBackend, guides: *compute.Guides, plan_key: u64, regions: compute.RegionPolicy, comptime Forward: type, context: anytype) !?@typeInfo(@typeInfo(@TypeOf(Forward.run)).@"fn".return_type.?).error_union.payload {
     var options = optionsFor(&backend);
     options.guides = guides;
-    options.regions = .fallback;
+    options.regions = regions;
+    if (regions == .hidden) options.rewrites = rewrites.forConverted(&backend);
     const plan = try PlanCompute.create(allocator, backend, options);
     defer plan.destroy();
     var forward = plan.backend();
@@ -236,10 +240,11 @@ pub fn runOnce(allocator: std.mem.Allocator, backend: ops.ComputeBackend, guides
 /// as `backend`'s own tensor, detached from the plan, for the caller to free
 /// on `backend`. Null when the forward needs an entry plans cannot
 /// represent.
-pub fn runDetached(allocator: std.mem.Allocator, backend: ops.ComputeBackend, guides: *compute.Guides, plan_key: u64, comptime Forward: type, context: anytype) !?ops.CT {
+pub fn runDetached(allocator: std.mem.Allocator, backend: ops.ComputeBackend, guides: *compute.Guides, plan_key: u64, regions: compute.RegionPolicy, comptime Forward: type, context: anytype) !?ops.CT {
     var options = optionsFor(&backend);
     options.guides = guides;
-    options.regions = .fallback;
+    options.regions = regions;
+    if (regions == .hidden) options.rewrites = rewrites.forConverted(&backend);
     const plan = try PlanCompute.create(allocator, backend, options);
     defer plan.destroy();
     var forward = plan.backend();
@@ -1271,7 +1276,7 @@ test "plan compute shares recorded plans across plans made per call" {
         }
     };
     for (0..3) |_| {
-        const out = (try runOnce(a, native.cb, &guides, 4, Forward, Forward{ .input = &input })).?;
+        const out = (try runOnce(a, native.cb, &guides, 4, .fallback, Forward, Forward{ .input = &input })).?;
         defer a.free(out);
         try std.testing.expectEqualSlices(f32, expected, out);
         try std.testing.expectEqual(@as(usize, 1), guides.count());
@@ -1423,14 +1428,19 @@ test "plan compute falls back to eager when a forward relies on a region" {
     };
     var saw = false;
     // A forward that never touches a region runs through the plan.
-    const planned = (try runOnce(a, capable, &guides, 11, Forward, Forward{ .input = &input, .ask_region = false, .saw_region = &saw })).?;
+    const planned = (try runOnce(a, capable, &guides, 11, .fallback, Forward, Forward{ .input = &input, .ask_region = false, .saw_region = &saw })).?;
     defer a.free(planned);
     try std.testing.expectEqualSlices(f32, expected, planned);
     // One that relies on a region the backend has comes back for eager.
-    try std.testing.expect((try runOnce(a, capable, &guides, 12, Forward, Forward{ .input = &input, .ask_region = true, .saw_region = &saw })) == null);
+    try std.testing.expect((try runOnce(a, capable, &guides, 12, .fallback, Forward, Forward{ .input = &input, .ask_region = true, .saw_region = &saw })) == null);
     try std.testing.expect(saw);
-    // Hidden regions (converted models): the same forward sees none.
+    // Hidden regions (converted models): the same forward sees none and
+    // runs through the plan.
     saw = false;
+    const converted = (try runOnce(a, capable, &guides, 14, .hidden, Forward, Forward{ .input = &input, .ask_region = true, .saw_region = &saw })).?;
+    defer a.free(converted);
+    try std.testing.expectEqualSlices(f32, expected, converted);
+    try std.testing.expect(!saw);
     const plan = try PlanCompute.create(a, capable, .{});
     defer plan.destroy();
     const cb = plan.backend();

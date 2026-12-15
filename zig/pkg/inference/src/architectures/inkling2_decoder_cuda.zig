@@ -18,6 +18,8 @@ const std = @import("std");
 const checkpoint = @import("inkling2_checkpoint.zig");
 const MmapRegion = @import("../util/c_file.zig").MmapRegion;
 const attention = @import("inkling2_attention_cuda.zig");
+const resident_plan = @import("resident_plan.zig");
+const plan_mod = @import("../plan/root.zig");
 const moe = @import("inkling2_moe_cuda.zig");
 const dspark = @import("inkling2_dspark_cuda.zig");
 const buffer = @import("../ops/cuda/buffer.zig");
@@ -913,6 +915,12 @@ pub const Request = struct {
     use_reference_head: bool = false,
     use_packed_weights: bool = true,
     use_separate_controllers: bool = false,
+    /// Replayed steps as planned forwards of the 48 visits
+    /// (`resident_plan.zig`); null keeps the request's own graphs.
+    planner: ?*resident_plan.Planner = null,
+    planned_step: ?resident_plan.Step = null,
+    planned_replay: ?attention.Replay = null,
+    planned_cursor: VisitCursor = .{},
 
     pub fn init(self: *Request, allocator: std.mem.Allocator, model: *Decoder, max_tokens: u32) !void {
         try self.initWithPrefill(allocator, model, max_tokens, 1);
@@ -953,6 +961,8 @@ pub const Request = struct {
     pub fn deinit(self: *Request) !void {
         const ctx = self.model.ctx;
         const done = try cache.Cache.Completion.wait(ctx);
+        if (self.planner) |planner| if (self.planned_step) |registered| planner.unregister(registered);
+        self.planned_step = null;
         for (&self.replay_graphs) |*phase| for (phase) |*owner| try owner.deinitChecked(ctx);
         self.kv.deinitCompleted(done);
         self.freeBuffers();
@@ -1647,6 +1657,11 @@ pub const Request = struct {
             self.use_native_prefill or self.draft != null)) return false;
         if (rolling and (!self.rolling_replay or self.position() < relative.shared_decode_replay_min_position)) return false;
         const ctx = self.model.ctx;
+        if (self.planner) |planner| {
+            try self.plannedVisits(planner, rolling, if (rolling) self.max_tokens else @min(self.max_tokens, window));
+            try self.kv.markReplaySubmitted();
+            return true;
+        }
         const owner = &self.replay_graphs[@intFromBool(rolling)][self.history_side];
         if (owner.exec == null) {
             owner.* = self.captureVisits(if (rolling) self.max_tokens else @min(self.max_tokens, window)) catch |err| {
@@ -1661,6 +1676,41 @@ pub const Request = struct {
         try owner.launch(ctx);
         try self.kv.markReplaySubmitted();
         return true;
+    }
+
+    /// A replayed step as a planned forward: the visits `captureVisits`
+    /// records, one stage each, on the planner's stream. The plan's key
+    /// holds what a recording bakes in (the rolling mode, the history side
+    /// and the capture bound), so each recording is relaunched only where
+    /// the request's own graph would be.
+    fn plannedVisits(self: *Request, planner: *resident_plan.Planner, rolling: bool, end: u32) !void {
+        planner.lock();
+        defer planner.unlock();
+        const ctx = self.model.ctx;
+        // The planner runs on this model's stream (`Planner.create`).
+        std.debug.assert(planner.stream() == ctx.stream);
+        // Stream ordered, ahead of the step's frame.
+        const stage = self.replay_position.bytes();
+        std.mem.writeInt(u32, stage[0..4], @intCast(self.position()), .little);
+        try self.get(.position).copyFromHost(ctx, stage);
+        const registered = self.planned_step orelse made: {
+            self.planned_step = try planner.register(self, plannedVisit, self.get(.position).ptr);
+            break :made self.planned_step.?;
+        };
+        self.planned_replay = .{ .position = self.get(.position), .end = end };
+        defer self.planned_replay = null;
+        try planner.run(registered, @intCast(self.model.schedule.len), plan_mod.key("inkling2-step", &.{ @intFromBool(rolling), self.history_side, end, @intCast(registered.id) }));
+    }
+
+    fn plannedVisit(context: *anyopaque, stage: u32) anyerror!void {
+        const self: *Request = @ptrCast(@alignCast(context));
+        const replay = self.planned_replay orelse return error.InvalidExecutionPlan;
+        if (stage == 0) self.planned_cursor = .{};
+        const ordinal: usize = stage;
+        const visit = self.model.schedule[ordinal];
+        try self.advanceVisit(visit, ordinal, &self.planned_cursor);
+        self.planned_cursor.depth = try self.runVisit(visit, ordinal, self.planned_cursor.depth, replay);
+        if (ordinal + 1 == self.model.schedule.len and self.planned_cursor.depth != block_slots - 1) return error.InvalidInkling2Layer;
     }
 
     fn projectLogits(self: *Request, logits: DeviceBuffer, normalized: DeviceBuffer) !void {

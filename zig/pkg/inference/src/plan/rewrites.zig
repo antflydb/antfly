@@ -31,6 +31,38 @@ pub fn forBackend(backend: *const ops.ComputeBackend) []const Rewrite {
     return &.{};
 }
 
+/// The rules for an architecture converted to plans, which sees none of the
+/// backend's regions: `forBackend`'s, plus multi-row linears through the
+/// backend's resident weight slots (on Metal an F16 MPS mirror per weight),
+/// the fast path its eager encoder takes through the slot region.
+pub fn forConverted(backend: *const ops.ComputeBackend) []const Rewrite {
+    const decoder = backend.vtable.regions.decoder;
+    const slots = decoder.ensureLinearSlot != null and decoder.applyLinear != null;
+    const heads = backend.vtable.rmsNormHeadsRope != null;
+    if (slots and heads) return &(head_norm_rope_rules ++ resident_linear_rules);
+    if (slots) return &resident_linear_rules;
+    return forBackend(backend);
+}
+
+/// Rows below this stay on the backend's own linear (a matrix-vector shape
+/// gains nothing from a mirror).
+const resident_linear_min_rows = 16;
+
+const resident_linear_rules = [_]Rewrite{.{
+    .name = "resident-linear",
+    .pattern = &.{.{ .op = .linear }},
+    .apply = applyResidentLinear,
+}};
+
+fn applyResidentLinear(match: *const Match) anyerror!?ops.CT {
+    const args = try match.args(.linear, 0);
+    const rows: usize, const in_dim: usize, const out_dim: usize = .{ args[4], args[5], args[6] };
+    if (rows < resident_linear_min_rows) return null;
+    const backend = match.backend();
+    const slot = (try backend.decoderRuntimeEnsureLinearSlot(&.{ .weight = args[2], .bias = args[3], .in_dim = in_dim, .out_dim = out_dim, .prefer_dense_mirror = true })) orelse return null;
+    return backend.decoderRuntimeApplyLinear(&.{ .slot = slot, .input = args[1], .in_dim = in_dim, .out_dim = out_dim });
+}
+
 /// A head-wise RMS norm followed by RoPE, as the query and key norms of
 /// Qwen3 and Gemma write it: split one token row into heads, normalize each,
 /// join them, rotate. A backend with `rmsNormHeadsRope` runs the four as one

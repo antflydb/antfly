@@ -4580,7 +4580,7 @@ fn plannedResidentEncoder(self: *ArchSession, cb: *ops.ComputeBackend, allocator
         }
     };
     const forward = Forward{ .session = self, .allocator = allocator, .bert_inputs = bert_inputs, .control = control };
-    if (try plan_mod.runDetached(allocator, cb.*, guides, planKey(self, inputs), Forward, forward)) |hidden| return hidden;
+    if (try plan_mod.runDetached(allocator, cb.*, guides, planKey(self, inputs), planRegions(self), Forward, forward)) |hidden| return hidden;
     self.plans_unsupported.store(true, .monotonic);
     return null;
 }
@@ -9215,10 +9215,23 @@ fn archRunImplWithContext(ptr: *anyopaque, inputs: []const Tensor, allocator: st
 /// for trials; `ANTFLY_INFERENCE_PLAN=0` turns plans off.
 const plan_safe_architectures = [_][]const u8{};
 
-fn planEnabled(self: *ArchSession) bool {
-    if (self.plans_unsupported.load(.monotonic) or !plan_mod.requested()) return false;
+fn planSafe(self: *const ArchSession) bool {
     const name = @tagName(self.arch_config);
     for (plan_safe_architectures) |safe| if (std.mem.eql(u8, safe, name)) return true;
+    return false;
+}
+
+/// A plan-safe architecture sees no regions and takes its generic paths;
+/// a trial one keeps them visible, so a forward that relies on one runs
+/// eagerly with its fast path.
+fn planRegions(self: *const ArchSession) plan_mod.RegionPolicy {
+    return if (planSafe(self)) .hidden else .fallback;
+}
+
+fn planEnabled(self: *ArchSession) bool {
+    if (self.plans_unsupported.load(.monotonic) or !plan_mod.requested()) return false;
+    if (planSafe(self)) return true;
+    const name = @tagName(self.arch_config);
     const trial = platform.env.getenv("ANTFLY_INFERENCE_PLAN_ARCHITECTURES") orelse return false;
     var it = std.mem.tokenizeScalar(u8, trial, ',');
     while (it.next()) |entry| if (std.mem.eql(u8, std.mem.trim(u8, entry, " "), name)) return true;
@@ -9270,7 +9283,7 @@ fn runPlannedDispatch(self: *ArchSession, cb: *ops.ComputeBackend, allocator: st
         }
     };
     const forward = Forward{ .session = self, .allocator = allocator, .inputs = inputs, .control = control, .debug = debug_cuda_session };
-    if (try plan_mod.runOnce(allocator, cb.*, guides, planKey(self, inputs), Forward, forward)) |result| return result;
+    if (try plan_mod.runOnce(allocator, cb.*, guides, planKey(self, inputs), planRegions(self), Forward, forward)) |result| return result;
     self.plans_unsupported.store(true, .monotonic);
     return null;
 }

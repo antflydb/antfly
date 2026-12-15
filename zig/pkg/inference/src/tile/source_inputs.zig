@@ -18,6 +18,7 @@ pub const paths = [_][]const u8{
     "../../lib/tile/src/attention.zig",
     "../../lib/tile/src/conformance.zig",
     "../../lib/tile/src/cpu.zig",
+    "../../lib/tile/src/decode_attention.zig",
     "../../lib/tile/src/fexpr.zig",
     "../../lib/tile/src/gemm.zig",
     "../../lib/tile/src/gpu.zig",

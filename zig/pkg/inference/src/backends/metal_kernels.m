@@ -2495,6 +2495,11 @@ typedef struct antfly_metal_decode_runtime {
     id<MTLComputePipelineState> dense_gemv_pipelines[3];
     bool decode_wide_initialization_attempted;
     id<MTLComputePipelineState> decode_wide_pipelines[4];
+    bool shared_decode_initialization_attempted;
+    id<MTLComputePipelineState> shared_decode_partial_pipeline;
+    id<MTLComputePipelineState> shared_decode_combine_pipeline;
+    id<MTLBuffer> shared_decode_scratch;
+    uint64_t shared_decode_calls;
     bool quant_row_gemv_initialization_attempted;
     id<MTLComputePipelineState> quant_row_gemv_pipelines[4];
     bool resident_scalar_norm_simdgroup;
@@ -3729,6 +3734,7 @@ typedef struct antfly_metal_decode_runtime_memory_stats {
     uint64_t decode_gqa_split_below_min_kv_calls;
     uint64_t generated_attention_decode_1x_calls;
     uint64_t attention_decode_wide_calls;
+    uint64_t shared_decode_attention_calls;
     uint64_t quant_row_gemv_calls;
     uint64_t generated_attention_flash_prefill_calls;
     uint64_t generated_attention_flash_prefill_hd512_calls;
@@ -23725,6 +23731,184 @@ static NSString *antfly_metal_shader_source(void) {
            "    antfly_paged_decode_wide_body<1024u, true>(q, encoded_key, v_bytes, block_table, output, p, shmem, uint(tid), uint(lane), uint(sgitg), tg);\n"
            "}\n"
            // tile-codegen:end attention.decode_wide family
+           // tile-codegen:begin attention.decode_shared.0 family (do not edit; run: zig build tile-kernel-codegen -- --write)
+           "struct AntflyDecodeParams {\n"
+           "    unsigned int kv_len, heads, kv_heads, head_dim;\n"
+           "    unsigned int key_row, value_row, page_size, page_unit;\n"
+           "    unsigned int window, chunks;\n"
+           "    float scale;\n"
+           "    unsigned int device_len;\n"
+           "};\n"
+           "inline float antfly_dw_exp(float x) {\n"
+           "    if (x < -87.3f) { return 0.0f; }\n"
+           "    const float xc = min(max(x, -87.3f), 88.37f);\n"
+           "    const float n = floor(fma(xc, 1.44269504088896341f, 0.5f));\n"
+           "    const float r = fma(n, 2.12194440e-4f, fma(n, -0.693359375f, xc));\n"
+           "    float p = 1.9875691500e-4f;\n"
+           "    p = fma(p, r, 1.3981999507e-3f);\n"
+           "    p = fma(p, r, 8.3334519073e-3f);\n"
+           "    p = fma(p, r, 4.1665795894e-2f);\n"
+           "    p = fma(p, r, 1.6666665459e-1f);\n"
+           "    p = fma(p, r, 5.0000001201e-1f);\n"
+           "    const float y = (fma((p * r), r, r) + 1.0f);\n"
+           "    const float scale = as_type<float>(uint((int(n) + 127) << 23));\n"
+           "    return (y * scale);\n"
+           "}\n"
+           "inline uint antfly_dw_row(device const uint *pages, constant AntflyDecodeParams &p, uint j) {\n"
+           "    if (p.page_size == 0u) return j;\n"
+           "    const unsigned int entry = pages[j / p.page_size];\n"
+           "    const unsigned int base = p.page_unit == 0u ? entry * p.page_size : entry;\n"
+           "    return base + j % p.page_size;\n"
+           "}\n"
+           "kernel void antfly_decode_attention_f16_partial(device const float *q [[buffer(0)]], device const half *k [[buffer(1)]], device const half *v [[buffer(2)]],\n"
+           "    device const uint *pages [[buffer(3)]], device float *out [[buffer(4)]], device float *scratch [[buffer(5)]],\n"
+           "    device const uint *steps [[buffer(6)]], constant AntflyDecodeParams &p [[buffer(7)]], uint3 group [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {\n"
+           "    threadgroup float sq[512];\n"
+           "    threadgroup float sp[128];\n"
+           "    threadgroup uint kr[128];\n"
+           "    threadgroup float lanes[8];\n"
+           "    const uint chunk = group.x, h = group.y;\n"
+           "    const uint hd = p.head_dim;\n"
+           "    const uint g = h / (p.heads / p.kv_heads); const uint kv_len = p.device_len != 0u ? steps[2] : p.kv_len;\n"
+           "    const uint lo = (p.window != 0u && kv_len > p.window) ? kv_len - p.window : 0u;\n"
+           "    const uint begin = max(chunk * 128u, lo);\n"
+           "    const uint end = min((chunk + 1u) * 128u, kv_len);\n"
+           "    const uint n = end > begin ? end - begin : 0u;\n"
+           "    for (unsigned int e = tid; e < hd; e += 256u) { sq[e] = q[h * hd + e]; }\n"
+           "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+           "    { const uint lane = tid & 31u; const uint warp = tid >> 5;\n"
+           "      const uint kl = min(32u, max(2u, hd / 64u)); const uint key_sub = lane / kl; const uint sl = lane % kl; const uint per = 32u / kl;\n"
+           "      for (unsigned int first = warp * per; first < n; first += 8u * per) {\n"
+           "        const uint slot = first + key_sub;\n"
+           "        float s = 0.0f;\n"
+           "        uint kr_keep = 0u;\n"
+           "        if (slot < n) {\n"
+           "          const uint kr_row = antfly_dw_row(pages, p, begin + slot); const uint kb = kr_row * p.key_row + g * hd;\n"
+           "          kr_keep = kr_row;\n"
+           "          for (unsigned int quad = sl; quad < hd / 4u; quad += kl) { const unsigned int e = quad * 4u; const float4 k4 = float4(*reinterpret_cast<device const packed_half4 *>(k + kb + e)); s = fma(sq[e], k4.x, s); s = fma(sq[e + 1u], k4.y, s); s = fma(sq[e + 2u], k4.z, s); s = fma(sq[e + 3u], k4.w, s); }\n"
+           "        }\n"
+           "        for (unsigned int off = kl >> 1; off > 0u; off >>= 1) s = (s + simd_shuffle_xor(s, off));\n"
+           "        if (sl == 0u && slot < n) { sp[slot] = (s * p.scale); kr[slot] = kr_keep; }\n"
+           "      }\n"
+           "    }\n"
+           "\n"
+           "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+           "    float local_max = (-0x1.fffffep+127f);\n"
+           "    for (unsigned int slot = tid; slot < n; slot += 256u) {\n"
+           "        local_max = max(local_max, sp[slot]);\n"
+           "    }\n"
+           "    { float v = local_max;\n"
+           "      v = max(v, simd_shuffle_xor(v, 16u));\n"
+           "      v = max(v, simd_shuffle_xor(v, 8u));\n"
+           "      v = max(v, simd_shuffle_xor(v, 4u));\n"
+           "      v = max(v, simd_shuffle_xor(v, 2u));\n"
+           "      v = max(v, simd_shuffle_xor(v, 1u));\n"
+           "      if ((tid & 31u) == 0u) lanes[tid >> 5] = v; }\n"
+           "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+           "    float chunk_max = lanes[0];\n"
+           "    for (unsigned int w = 1u; w < 8u; ++w) { chunk_max = max(chunk_max, lanes[w]); }\n"
+           "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+           "\n"
+           "    float local_sum = 0.0f;\n"
+           "    for (unsigned int slot = tid; slot < n; slot += 256u) {\n"
+           "        const float pe = antfly_dw_exp((sp[slot] - chunk_max));\n"
+           "        sp[slot] = pe;\n"
+           "        local_sum = (local_sum + pe);\n"
+           "    }\n"
+           "    { float v = local_sum;\n"
+           "      v = (v + simd_shuffle_xor(v, 16u));\n"
+           "      v = (v + simd_shuffle_xor(v, 8u));\n"
+           "      v = (v + simd_shuffle_xor(v, 4u));\n"
+           "      v = (v + simd_shuffle_xor(v, 2u));\n"
+           "      v = (v + simd_shuffle_xor(v, 1u));\n"
+           "      if ((tid & 31u) == 0u) lanes[tid >> 5] = v; }\n"
+           "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+           "    float chunk_sum = lanes[0];\n"
+           "    for (unsigned int w = 1u; w < 8u; ++w) { chunk_sum = (chunk_sum + lanes[w]); }\n"
+           "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+           "    const uint blocks = hd / 4u;\n"
+           "    const uint groups = 256u / blocks;\n"
+           "    const uint blk = tid / groups;\n"
+           "    const uint grp = tid % groups;\n"
+           "    const uint e0 = blk * 4u;\n"
+           "    float acc0 = 0.0f;\n"
+           "    float acc1 = 0.0f;\n"
+           "    float acc2 = 0.0f;\n"
+           "    float acc3 = 0.0f;\n"
+           "    unsigned int value_slot = grp;\n"
+           "    for (; value_slot + 3u * groups < n; value_slot += 4u * groups) {\n"
+           "            const uint vb0 = kr[value_slot + 0u * groups] * p.value_row + g * hd + e0; const float4 v4_0 = float4(*reinterpret_cast<device const packed_half4 *>(v + vb0));\n"
+           "            const float w0 = sp[value_slot + 0u * groups];\n"
+           "            const uint vb1 = kr[value_slot + 1u * groups] * p.value_row + g * hd + e0; const float4 v4_1 = float4(*reinterpret_cast<device const packed_half4 *>(v + vb1));\n"
+           "            const float w1 = sp[value_slot + 1u * groups];\n"
+           "            const uint vb2 = kr[value_slot + 2u * groups] * p.value_row + g * hd + e0; const float4 v4_2 = float4(*reinterpret_cast<device const packed_half4 *>(v + vb2));\n"
+           "            const float w2 = sp[value_slot + 2u * groups];\n"
+           "            const uint vb3 = kr[value_slot + 3u * groups] * p.value_row + g * hd + e0; const float4 v4_3 = float4(*reinterpret_cast<device const packed_half4 *>(v + vb3));\n"
+           "            const float w3 = sp[value_slot + 3u * groups];\n"
+           "            acc0 = fma(w0, v4_0.x, acc0);\n"
+           "            acc1 = fma(w0, v4_0.y, acc1);\n"
+           "            acc2 = fma(w0, v4_0.z, acc2);\n"
+           "            acc3 = fma(w0, v4_0.w, acc3);\n"
+           "            acc0 = fma(w1, v4_1.x, acc0);\n"
+           "            acc1 = fma(w1, v4_1.y, acc1);\n"
+           "            acc2 = fma(w1, v4_1.z, acc2);\n"
+           "            acc3 = fma(w1, v4_1.w, acc3);\n"
+           "            acc0 = fma(w2, v4_2.x, acc0);\n"
+           "            acc1 = fma(w2, v4_2.y, acc1);\n"
+           "            acc2 = fma(w2, v4_2.z, acc2);\n"
+           "            acc3 = fma(w2, v4_2.w, acc3);\n"
+           "            acc0 = fma(w3, v4_3.x, acc0);\n"
+           "            acc1 = fma(w3, v4_3.y, acc1);\n"
+           "            acc2 = fma(w3, v4_3.z, acc2);\n"
+           "            acc3 = fma(w3, v4_3.w, acc3);\n"
+           "    }\n"
+           "    for (unsigned int slot = value_slot; slot < n; slot += groups) {\n"
+           "        const uint vb = kr[slot] * p.value_row + g * hd + e0;\n"
+           "        const float w = sp[slot];\n"
+           "        const float4 v4 = float4(*reinterpret_cast<device const packed_half4 *>(v + vb));\n"
+           "        acc0 = fma(w, v4.x, acc0);\n"
+           "        acc1 = fma(w, v4.y, acc1);\n"
+           "        acc2 = fma(w, v4.z, acc2);\n"
+           "        acc3 = fma(w, v4.w, acc3);\n"
+           "    }\n"
+           "    for (unsigned int off = groups >> 1; off > 0u; off >>= 1) { acc0 = (acc0 + simd_shuffle_xor(acc0, off)); acc1 = (acc1 + simd_shuffle_xor(acc1, off)); acc2 = (acc2 + simd_shuffle_xor(acc2, off)); acc3 = (acc3 + simd_shuffle_xor(acc3, off)); }\n"
+           "    if (grp == 0u) {\n"
+           "        if (p.chunks <= 1u) {\n"
+           "            out[h * hd + e0] = (acc0 / chunk_sum);\n"
+           "            out[h * hd + e0 + 1u] = (acc1 / chunk_sum);\n"
+           "            out[h * hd + e0 + 2u] = (acc2 / chunk_sum);\n"
+           "            out[h * hd + e0 + 3u] = (acc3 / chunk_sum);\n"
+           "        } else {\n"
+           "            const uint sb = (h * p.chunks + chunk) * (hd + 2u) + e0;\n"
+           "            scratch[sb] = acc0;\n"
+           "            scratch[sb + 1u] = acc1;\n"
+           "            scratch[sb + 2u] = acc2;\n"
+           "            scratch[sb + 3u] = acc3;\n"
+           "        }\n"
+           "    }\n"
+           "    if (tid == 0u && p.chunks > 1u) {\n"
+           "        scratch[(h * p.chunks + chunk) * (hd + 2u) + hd] = chunk_max;\n"
+           "        scratch[(h * p.chunks + chunk) * (hd + 2u) + hd + 1u] = chunk_sum;\n"
+           "    }\n"
+           "}\n"
+           // tile-codegen:end attention.decode_shared.0 family
+           // tile-codegen:begin attention.decode_shared.1 family (do not edit; run: zig build tile-kernel-codegen -- --write)
+           "kernel void antfly_decode_attention_f16_combine(device const float *scratch [[buffer(0)]], device float *out [[buffer(1)]],\n"
+           "    constant AntflyDecodeParams &p [[buffer(2)]], uint3 group [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {\n"
+           "    const uint h = group.y;\n"
+           "    const uint hd = p.head_dim;\n"
+           "    const uint base = h * p.chunks * (p.head_dim + 2u);\n"
+           "    float big = (-0x1.fffffep+127f);\n"
+           "    for (unsigned int c = 0u; c < p.chunks; ++c) { big = max(big, scratch[base + c * (hd + 2u) + hd]); }\n"
+           "    float total = 0.0f;\n"
+           "    for (unsigned int c = 0u; c < p.chunks; ++c) { total = fma(scratch[base + c * (hd + 2u) + hd + 1u], antfly_dw_exp((scratch[base + c * (hd + 2u) + hd] - big)), total); }\n"
+           "    for (unsigned int e = tid; e < hd; e += 256u) {\n"
+           "        float value = 0.0f;\n"
+           "        for (unsigned int c = 0u; c < p.chunks; ++c) { value = fma(scratch[base + c * (hd + 2u) + e], antfly_dw_exp((scratch[base + c * (hd + 2u) + hd] - big)), value); }\n"
+           "        out[h * hd + e] = (value / total);\n"
+           "    }\n"
+           "}\n"
+           // tile-codegen:end attention.decode_shared.1 family
            "// Stage 1 of small-row split-K GQA attention. The z grid partitions\n"
            "// context while each TG reuses one KV head across four or eight query heads.\n"
            "template<bool RegisterPartials = false, uint FixedKvHeads = 0u> __attribute__((always_inline)) inline void antfly_paged_gqa_split_stage_body(device const float *q, device const uchar *encoded_key, device const uchar *v_bytes, device const uint *block_table, device float4 *partial_o, constant antfly_metal_paged_attention_params &p, constant antfly_metal_decode_gqa_split_params &schedule, threadgroup char *shmem, ushort tid, ushort lane, ushort sgitg, uint qi, uint kv_h, uint split, uint hd, uint split_count) {\n"
@@ -36159,6 +36343,106 @@ static int antfly_metal_encode_decode_gqa_split_dispatch(
     return 0;
 }
 
+// The decode attention every backend shares (lib/tile/src/decode_attention.zig):
+// params in the order its kernels take them.
+typedef struct {
+    uint32_t kv_len, heads, kv_heads, head_dim;
+    uint32_t key_row, value_row, page_size, page_unit;
+    uint32_t window, chunks;
+    float scale;
+    uint32_t device_len;
+} antfly_metal_shared_decode_params;
+_Static_assert(sizeof(antfly_metal_shared_decode_params) == 48, "shared decode params ABI drift");
+
+#define ANTFLY_METAL_SHARED_DECODE_CHUNK_KEYS 128u
+#define ANTFLY_METAL_SHARED_DECODE_THREADS 256u
+
+// One query over an F16 paged cache through the shared decode schedule, for
+// single-query frames that opted into parallel row kernels (the frames the
+// wide kernel served). The query is the newest position. Returns -1 when the
+// call does not fit, before encoding anything; the caller keeps its route.
+static int antfly_metal_encode_shared_decode(
+    antfly_metal_decode_runtime *runtime,
+    antfly_metal_decode_runtime *frame_runtime,
+    id<MTLComputeCommandEncoder> encoder,
+    const antfly_metal_paged_attention_params *params,
+    uint32_t format, float softcap, const float *sinks,
+    id<MTLBuffer> q_buffer, size_t q_offset,
+    id<MTLBuffer> key_buffer, id<MTLBuffer> value_buffer,
+    const uint32_t *block_table, size_t block_table_bytes, id<MTLBuffer> block_table_buffer,
+    id<MTLBuffer> output_buffer, size_t output_offset, size_t output_bytes,
+    int failure_code
+) {
+    if (!antfly_metal_parallel_row_kernels(runtime) || getenv("ANTFLY_METAL_DISABLE_SHARED_DECODE") != NULL) return -1;
+    if (params->q_len != 1u || format != 3u || softcap != 0.0f || sinks != NULL || params->num_kv_heads == 0u ||
+        params->num_heads % params->num_kv_heads != 0u || params->head_dim < 32u || params->head_dim > 512u ||
+        (params->head_dim & (params->head_dim - 1u)) != 0u || params->kv_tokens == 0u || params->page_size == 0u ||
+        params->kv_position_offset != 0u || params->query_position_offset + 1u != params->kv_tokens ||
+        params->key_row_bytes != params->num_kv_heads * params->head_dim * 2u ||
+        (block_table_bytes > 4096u && block_table_buffer == nil)) return -1;
+    if (!runtime->shared_decode_initialization_attempted) {
+        runtime->shared_decode_initialization_attempted = true;
+        runtime->shared_decode_partial_pipeline = antfly_metal_make_pipeline(runtime->device, runtime->precise_library, @"antfly_decode_attention_f16_partial");
+        runtime->shared_decode_combine_pipeline = antfly_metal_make_pipeline(runtime->device, runtime->precise_library, @"antfly_decode_attention_f16_combine");
+    }
+    id<MTLComputePipelineState> partial = runtime->shared_decode_partial_pipeline;
+    id<MTLComputePipelineState> combine = runtime->shared_decode_combine_pipeline;
+    if (partial == nil || combine == nil || partial.threadExecutionWidth != 32u ||
+        partial.maxTotalThreadsPerThreadgroup < ANTFLY_METAL_SHARED_DECODE_THREADS ||
+        combine.maxTotalThreadsPerThreadgroup < ANTFLY_METAL_SHARED_DECODE_THREADS) return -1;
+    const uint32_t chunks = (params->kv_tokens + ANTFLY_METAL_SHARED_DECODE_CHUNK_KEYS - 1u) / ANTFLY_METAL_SHARED_DECODE_CHUNK_KEYS;
+    const size_t scratch_bytes = chunks > 1u ? (size_t)params->num_heads * chunks * (params->head_dim + 2u) * sizeof(float) : 16u;
+    id<MTLBuffer> scratch = frame_runtime->shared_decode_scratch;
+    if (scratch == nil || scratch.length < scratch_bytes) {
+        scratch = antfly_observe_metal_buffer_purpose([runtime->device newBufferWithLength:scratch_bytes options:MTLResourceStorageModePrivate], ANTFLY_BUFFER_OWNED, ANTFLY_PURPOSE_COMMAND_WORKSPACE);
+        if (scratch == nil) return failure_code;
+        // A replaced scratch may still be read by an earlier frame.
+        if (frame_runtime->active_frame_cb != nil && frame_runtime->shared_decode_scratch != nil &&
+            antfly_metal_decode_runtime_retain_frame_resource(frame_runtime, frame_runtime->shared_decode_scratch) != 0) return failure_code;
+        frame_runtime->shared_decode_scratch = scratch;
+    }
+    const antfly_metal_shared_decode_params shared = {
+        .kv_len = params->kv_tokens, .heads = params->num_heads, .kv_heads = params->num_kv_heads, .head_dim = params->head_dim,
+        .key_row = params->num_kv_heads * params->head_dim, .value_row = params->v_row_stride,
+        .page_size = params->page_size, .page_unit = 1u, .window = params->sliding_window, .chunks = chunks,
+        .scale = 1.0f / sqrtf((float)params->head_dim), .device_len = 0u,
+    };
+    static const uint32_t no_steps[4] = {0u, 0u, 0u, 0u};
+    if (chunks > 1u) {
+        antfly_metal_planned_encoder_range scratch_write;
+        if (antfly_metal_planned_range_make(scratch, 0, scratch_bytes, ANTFLY_METAL_PLANNED_RANGE_WRITE, &scratch_write, failure_code) != 0 ||
+            antfly_metal_decode_runtime_prepare_planned_compute_accesses(frame_runtime, &scratch_write, 1, failure_code) != 0) return failure_code;
+    }
+    antfly_metal_set_compute_pipeline(encoder, partial);
+    [encoder setBuffer:q_buffer offset:q_offset atIndex:0];
+    [encoder setBuffer:key_buffer offset:0 atIndex:1];
+    [encoder setBuffer:value_buffer offset:0 atIndex:2];
+    if (block_table_buffer != nil) [encoder setBuffer:block_table_buffer offset:0 atIndex:3];
+    else [encoder setBytes:block_table length:(block_table_bytes == 0u ? sizeof(no_steps) : block_table_bytes) atIndex:3];
+    [encoder setBuffer:output_buffer offset:output_offset atIndex:4];
+    [encoder setBuffer:scratch offset:0 atIndex:5];
+    [encoder setBytes:no_steps length:sizeof(no_steps) atIndex:6];
+    [encoder setBytes:&shared length:sizeof(shared) atIndex:7];
+    antfly_metal_dispatch_threadgroups(encoder, MTLSizeMake(chunks, params->num_heads, 1), MTLSizeMake(ANTFLY_METAL_SHARED_DECODE_THREADS, 1, 1));
+    if (chunks > 1u) {
+        const bool explicit_barrier = frame_runtime->active_planned_compute_encoder != encoder ||
+            !antfly_metal_planned_compute_barriers_enabled(frame_runtime);
+        antfly_metal_planned_encoder_range combine_accesses[2];
+        if (antfly_metal_planned_range_make(scratch, 0, scratch_bytes, ANTFLY_METAL_PLANNED_RANGE_READ, &combine_accesses[0], failure_code) != 0 ||
+            antfly_metal_planned_range_make(output_buffer, output_offset, output_bytes, ANTFLY_METAL_PLANNED_RANGE_WRITE, &combine_accesses[1], failure_code) != 0 ||
+            antfly_metal_decode_runtime_prepare_planned_compute_accesses(frame_runtime, combine_accesses, 2, failure_code) != 0) return failure_code;
+        if (explicit_barrier) [encoder memoryBarrierWithScope:MTLBarrierScopeBuffers];
+        antfly_metal_set_compute_pipeline(encoder, combine);
+        [encoder setBuffer:scratch offset:0 atIndex:0];
+        [encoder setBuffer:output_buffer offset:output_offset atIndex:1];
+        [encoder setBytes:&shared length:sizeof(shared) atIndex:2];
+        antfly_metal_dispatch_threadgroups(encoder, MTLSizeMake(1, params->num_heads, 1), MTLSizeMake(ANTFLY_METAL_SHARED_DECODE_THREADS, 1, 1));
+    }
+    runtime->shared_decode_calls += 1;
+    runtime->attention_decode_wide_calls += 1;
+    return 0;
+}
+
 // One key per thread, for single-query frames that opted into parallel row
 // kernels. Returns the thread count, or zero to keep the ordered kernels.
 static size_t antfly_metal_decode_wide_threads(
@@ -36507,6 +36791,12 @@ static int antfly_metal_encode_paged_attention_slot_on_encoder(
         softcap == 0.0f &&
         antfly_metal_paged_attention_1x_enabled() &&
         decode_1x_pipeline != nil;
+    if (decode_1x_shape) {
+        const int shared_rc = antfly_metal_encode_shared_decode(runtime, runtime, encoder, &params, format, softcap, sinks, q_buffer, q_offset,
+            runtime->attention_span_encoded_key_buffers[slot], runtime->attention_span_v_buffers[slot], block_table, block_table_bytes, nil,
+            output_buffer, output_offset, output_bytes, failure_code);
+        if (shared_rc != -1) return shared_rc;
+    }
     size_t scratch_tokens = kv_tokens;
     const size_t decode_threads = antfly_metal_short_decode_threads(runtime, &params, decode_1x_shape, extent, block_table[0], &decode_1x_pipeline, &scratch_tokens);
     const bool use_decode_1x = decode_threads != 0u;
@@ -75376,6 +75666,13 @@ static int antfly_metal_decode_runtime_encode_paged_attention_slot_ex(
         softcap == 0.0f &&
         antfly_metal_paged_attention_1x_enabled() &&
         decode_1x_pipeline != nil;
+    if (decode_1x_shape && !has_explicit_positions && !params.contiguous_blocks) {
+        const int shared_rc = antfly_metal_encode_shared_decode(runtime, frame_runtime, encoder, &params, format, softcap, sinks, q_buffer, q_offset,
+            runtime->attention_span_encoded_key_buffers[slot], runtime->attention_span_v_buffers[slot], block_table, block_table_bytes, block_table_buffer,
+            output_buffer, output_offset, q_bytes, -15);
+        if (shared_rc == 0 && !planned_encoder) [encoder endEncoding];
+        if (shared_rc != -1) return shared_rc;
+    }
     size_t scratch_tokens = kv_tokens;
     const size_t decode_threads = antfly_metal_short_decode_threads(runtime, &params, decode_1x_shape, extent, block_table[0], &decode_1x_pipeline, &scratch_tokens);
     const bool use_decode_1x = decode_threads != 0u;
@@ -80108,6 +80405,7 @@ int antfly_metal_decode_runtime_memory_snapshot(
     snapshot->decode_gqa_split_below_min_kv_calls = runtime->decode_gqa_split_below_min_kv_calls;
     snapshot->generated_attention_decode_1x_calls = runtime->generated_attention_decode_1x_calls;
     snapshot->attention_decode_wide_calls = runtime->attention_decode_wide_calls;
+    snapshot->shared_decode_attention_calls = runtime->shared_decode_calls;
     snapshot->quant_row_gemv_calls = runtime->quant_row_gemv_calls;
     snapshot->generated_attention_flash_prefill_calls = runtime->generated_attention_flash_prefill_calls;
     snapshot->generated_attention_flash_prefill_hd512_calls = runtime->generated_attention_flash_prefill_hd512_calls;

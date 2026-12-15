@@ -1019,7 +1019,7 @@ test "parakeet windowed TDT decoding matches the step loop" {
     // On each backend this build has: the decode loop syncs with the device
     // per joint call, so windows pay off where a sync costs.
     var checked: usize = 0;
-    inline for (.{ Backend.native, Backend.cuda }) |backend| {
+    inline for (.{ Backend.native, Backend.metal, Backend.cuda }) |backend| {
         if (Model.load(a, null, model_dir, weights, backend, false)) |loaded| {
             var model = loaded;
             defer model.deinit();

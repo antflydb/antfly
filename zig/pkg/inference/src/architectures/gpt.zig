@@ -949,6 +949,11 @@ test "GPT plain KV caches step several sequences as one batch" {
     try helper.onNative(@import("../execution/testing/decoder.zig").populate, checkPlainKvBatchSteps);
 }
 
+test "GPT plain KV caches step several sequences as one batch on Metal" {
+    const helper = @import("../ops/media_residency_test.zig");
+    try helper.onMetal(@import("../execution/testing/decoder.zig").populate, checkPlainKvBatchSteps);
+}
+
 fn checkPlainKvBatchSteps(cb: ComputeBackend, reference: ComputeBackend) !void {
     _ = reference;
     const a = std.testing.allocator;

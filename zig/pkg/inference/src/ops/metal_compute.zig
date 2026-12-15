@@ -7751,7 +7751,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
     }
 
     pub fn ensureDynamicLinearSlot(self: *MetalCompute, weight: CT, bias: CT, in_dim: usize, out_dim: usize) !?usize {
-        return self.ensureDynamicLinearSlotForPreparation(weight, bias, in_dim, out_dim, 0);
+        return self.ensureDynamicLinearSlotForPreparation(weight, bias, in_dim, out_dim, 0, false);
     }
 
     fn ensureDynamicLinearSlotForPreparation(
@@ -7761,6 +7761,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         in_dim: usize,
         out_dim: usize,
         preparation_scope: u64,
+        prefer_dense_mirror: bool,
     ) !?usize {
         if (!self.provider_impl.hasDecoderRuntime()) return null;
         // Paging expert slices through the finite slot pool would switch
@@ -7775,13 +7776,13 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         if (prior) |entry| if (reusable or (preparation_scope != 0 and entry.preparation_scope == preparation_scope)) return entry.slot;
         const weight_buf = toBuf(weight);
         const bias_buf = toBuf(bias);
-        const retain_dense_fallback = weight_buf.quantized_storage != null or weight_buf.runtime_quantized_storage != null;
+        const retain_dense_fallback = prefer_dense_mirror or weight_buf.quantized_storage != null or weight_buf.runtime_quantized_storage != null;
         // Eager-path quantized weights (e.g. the GLiNER head span MLPs, which
         // run at rows = batch*num_spans in the thousands) want the same dense
         // f16 MPS mirror the preplanned encoder slots get; without it they run
         // the handwritten large-row quant reduce. Per-weight 32 MB cap keeps
         // pathological weights (embeddings/vocab) on the quantized path.
-        const dense_mirror = retain_dense_fallback and self.eager_quant_mirrors_preferred and
+        const dense_mirror = (prefer_dense_mirror or (retain_dense_fallback and self.eager_quant_mirrors_preferred)) and
             !getenvBool("ANTFLY_METAL_DISABLE_DYNAMIC_SLOT_MIRRORS");
         const immutable_f32 = self.preferImmutableGlinerF32Mps(weight, bias, in_dim, out_dim);
         const provider = self.provider_impl;
@@ -39074,6 +39075,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
             stats.metal_runtime_decode_gqa_split_fallback_calls = schedule_stats.fallback_calls;
         } else |_| {}
         stats.metal_runtime_generated_attention_decode_1x_calls = runtime_stats.generated_attention_decode_1x_calls;
+        stats.metal_runtime_shared_decode_attention_calls = runtime_stats.shared_decode_attention_calls;
         stats.metal_runtime_generated_attention_flash_prefill_calls = runtime_stats.generated_attention_flash_prefill_calls;
         stats.metal_runtime_generated_attention_flash_prefill_hd512_calls = runtime_stats.generated_attention_flash_prefill_hd512_calls;
         stats.metal_runtime_attention_prefill_direct_kv_calls = runtime_stats.attention_prefill_direct_kv_calls;
@@ -39518,7 +39520,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
             if (try self.ensureModelDenseLinearSlot(request.weight, bias, request.in_dim, request.out_dim, request.model_slot == .publish)) |slot| return slot;
             if (request.model_slot == .publish) return null;
         }
-        return self.ensureDynamicLinearSlotForPreparation(request.weight, bias, request.in_dim, request.out_dim, request.preparation_scope);
+        return self.ensureDynamicLinearSlotForPreparation(request.weight, bias, request.in_dim, request.out_dim, request.preparation_scope, request.prefer_dense_mirror);
     }
 
     fn decoderRuntimePrepareLinearOp(ctx: *anyopaque, request: *const ops.DecoderRuntimePrepareLinearRequest) anyerror!bool {
@@ -58080,9 +58082,9 @@ test "Metal unknown prepared parameters refresh once per explicit invocation and
     const zero = try compute.cachedZeroBiasBuf(64);
     defer cb.free(zero);
     const first_scope = nextPreparationNonce();
-    const slot = (try compute.ensureDynamicLinearSlotForPreparation(weight, zero, 64, 64, first_scope)) orelse return error.ExpectedPreparedSlot;
+    const slot = (try compute.ensureDynamicLinearSlotForPreparation(weight, zero, 64, 64, first_scope, false)) orelse return error.ExpectedPreparedSlot;
     const first = MetalCompute.preparedBindingStamp(&cb, .linear, slot).?;
-    const reused_slot = (try compute.ensureDynamicLinearSlotForPreparation(weight, zero, 64, 64, first_scope)) orelse return error.ExpectedPreparedSlot;
+    const reused_slot = (try compute.ensureDynamicLinearSlotForPreparation(weight, zero, 64, 64, first_scope, false)) orelse return error.ExpectedPreparedSlot;
     const reused = MetalCompute.preparedBindingStamp(&cb, .linear, reused_slot).?;
     try std.testing.expectEqual(slot, reused_slot);
     try std.testing.expectEqual(first.generation, reused.generation);
@@ -58096,7 +58098,7 @@ test "Metal unknown prepared parameters refresh once per explicit invocation and
         if (metal_runtime_mod.antfly_metal_slot_mutation_needs_drain(runtime) == 0) return error.ExpectedActualUnretainedPreparedFrame;
     }
     queued = (try cb.decoderRuntimeApplyLinear(&.{ .slot = slot, .input = input, .in_dim = 64, .out_dim = 64 })) orelse return error.ExpectedQueuedProjection;
-    const next_slot = (try compute.ensureDynamicLinearSlotForPreparation(weight, zero, 64, 64, nextPreparationNonce())) orelse return error.ExpectedPreparedSlot;
+    const next_slot = (try compute.ensureDynamicLinearSlotForPreparation(weight, zero, 64, 64, nextPreparationNonce(), false)) orelse return error.ExpectedPreparedSlot;
     const refreshed = MetalCompute.preparedBindingStamp(&cb, .linear, next_slot).?;
     try std.testing.expect(first.generation != refreshed.generation);
     const values = try cb.toFloat32(queued.?, a);

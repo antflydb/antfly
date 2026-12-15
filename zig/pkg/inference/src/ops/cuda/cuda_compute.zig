@@ -1347,6 +1347,7 @@ pub const RuntimeStats = struct {
     launch_attention_gqa_decode_score_prework_tiled64_symbol_fallbacks: usize = 0,
     launch_attention_gqa_decode_fast: usize = 0,
     launch_attention_gqa_decode_wide: usize = 0,
+    launch_attention_gqa_decode_shared: usize = 0,
     launch_attention_gqa_decode_fast_fallbacks: usize = 0,
     launch_attention_gqa_prefill_fast: usize = 0,
     launch_attention_gqa_prefill_tiled: usize = 0,
@@ -5188,6 +5189,11 @@ pub const CudaCompute = struct {
     debug_cuda_graph_prepared_output_kind: CudaGraphReplayOutputKind = .tensor,
     debug_cuda_graph_next_evict_slot: usize = 0,
     debug_cuda_decode_scalars: buffer_mod.DeviceBuffer = .{},
+    /// Chunk partials of the shared decode attention. It grows outside
+    /// capture only; a recorded graph may still name an outgrown buffer, so
+    /// those stay allocated until teardown.
+    shared_decode_scratch: buffer_mod.DeviceBuffer = .{},
+    shared_decode_outgrown: std.ArrayListUnmanaged(buffer_mod.DeviceBuffer) = .empty,
     debug_cuda_decode_scalars_host: [5]u32 = .{ 0, 0, 0, 0, 0 },
     debug_cuda_decode_scalars_host_valid: bool = false,
     debug_cuda_decode_scalars_device: [5]u32 = .{ 0, 0, 0, 0, 0 },
@@ -7624,6 +7630,9 @@ pub const CudaCompute = struct {
             self.gemma4.a4b_runtime = null;
         }
         self.debug_cuda_decode_scalars.free(&self.ctx);
+        self.shared_decode_scratch.free(&self.ctx);
+        for (self.shared_decode_outgrown.items) |*outgrown| outgrown.free(&self.ctx);
+        self.shared_decode_outgrown.deinit(self.allocator);
         self.pinned_scalar_upload_ring.host.free(&self.ctx);
         self.pinned_upload_arena.host.free(&self.ctx);
         self.pinned_scalar_download_buffer.host.free(&self.ctx);
@@ -16360,6 +16369,24 @@ pub fn allocDeviceBufferOrdinary(self: *CudaCompute, len: usize) !buffer_mod.Dev
 }
 
 const TempAllocPolicy = enum { required, optional, scoped };
+
+/// The shared decode attention's partials for `tokens` keys, or an empty
+/// buffer (the launch takes another kernel) when it would have to grow
+/// during capture.
+/// The shortest cache the shared decode scratch is sized for, so a step
+/// recorded before the cache grows past it still has its partials.
+const shared_decode_min_tokens: usize = 8192;
+
+fn sharedDecodeScratch(self: *CudaCompute, heads: usize, head_dim: usize, tokens: usize) !buffer_mod.DeviceBuffer {
+    const bytes = kernels_mod.KernelModule.sharedDecodeScratchBytes(heads, head_dim, tokens);
+    if (self.shared_decode_scratch.len >= bytes) return self.shared_decode_scratch;
+    if (self.debug_cuda_graph_capture_active or self.ctx.debug_graph_capture_active) return .{};
+    try self.shared_decode_outgrown.ensureUnusedCapacity(self.allocator, 1);
+    const grown = try buffer_mod.DeviceBuffer.alloc(&self.ctx, @max(bytes, self.shared_decode_scratch.len * 2));
+    if (self.shared_decode_scratch.ptr != 0) self.shared_decode_outgrown.appendAssumeCapacity(self.shared_decode_scratch);
+    self.shared_decode_scratch = grown;
+    return grown;
+}
 
 fn allocDeviceBufferOrdinaryWithPolicy(self: *CudaCompute, len: usize, policy: TempAllocPolicy) !buffer_mod.DeviceBuffer {
     if (self.projector_audio_execution and self.execution_scope != null) return error.CudaGraphCaptureUnsafeTempAlloc;
@@ -31718,6 +31745,10 @@ fn gqaPagedAttentionWithCompressedDeviceKv(
         prefill_or_decode.total_sequence_len = 1;
         prefill_or_decode.decode_scalars = bank;
     }
+    // Prefill sizes the scratch too: it runs before any captured step,
+    // which could not allocate it.
+    const shared_scratch = try sharedDecodeScratch(self, num_heads, head_dim, @max(attention.kv_sequence_len, layer.capacity_tokens, shared_decode_min_tokens));
+    if (attention.query_sequence_len == 1) prefill_or_decode.shared_scratch = shared_scratch;
     var weight_scratch: buffer_mod.DeviceBuffer = .{};
     defer if (weight_scratch.ptr != 0) releaseDeviceBuffer(self, &weight_scratch);
     if (self.execution_scope == null and !self.debug_cuda_graph_capture_active and !self.ctx.debug_graph_capture_active) {
@@ -31732,6 +31763,7 @@ fn gqaPagedAttentionWithCompressedDeviceKv(
     }
     const launch_result = try self.kernels.launchGqaAttentionDecodeTurboquantF32(&self.ctx, &prefill_or_decode);
     const launch_kind = launch_result.kind;
+    if (launch_result.shared) self.stats.launch_attention_gqa_decode_shared += 1;
     // Only the wide decode kernel is known to take every value from the words.
     if (step_scalars != null and launch_kind != .decode_wide) plan_frame_mod.breakStep(self);
     if (launch_result.splitk_online_fallback) |fallback| {

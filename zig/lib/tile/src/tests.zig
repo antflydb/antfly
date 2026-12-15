@@ -328,6 +328,7 @@ test "GEMM gate/up input and residual are independent in the CPU lowering" {
 
 test {
     _ = @import("native_math.zig");
+    _ = @import("decode_attention.zig");
 }
 
 test "normalization profiles preserve affine association, explicit FMA and algorithm ownership" {

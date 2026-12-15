@@ -1542,6 +1542,7 @@ pub const NativeQuantTimingStats = struct {
     metal_runtime_decode_gqa_split_below_min_kv_calls: u64 = 0,
     metal_runtime_decode_gqa_split_fallback_calls: u64 = 0,
     metal_runtime_generated_attention_decode_1x_calls: u64 = 0,
+    metal_runtime_shared_decode_attention_calls: u64 = 0,
     metal_runtime_generated_attention_flash_prefill_calls: u64 = 0,
     metal_runtime_generated_attention_flash_prefill_hd512_calls: u64 = 0,
     metal_runtime_attention_prefill_direct_kv_calls: u64 = 0,

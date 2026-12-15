@@ -5337,8 +5337,9 @@ pub const NativeGenerationPipeline = struct {
         );
         // The plain KV decode replaces the device decode loops it is asked
         // to stand in for.
-        // Its views stand for the sequence's paged KV.
-        const plain_kv = self.plainKvEnabled() and decode_state.kv_manager != null and
+        // Its views stand for the sequence's paged KV, which a compiled
+        // whole-model prefill does not fill (that runtime keeps its own).
+        const plain_kv = self.plainKvEnabled() and !self.compiledWholeModel() and decode_state.kv_manager != null and
             decode_state.sequence_id != null and decode_state.pool_id != null;
         if (!plain_kv and initial_tokens_generated == 0 and self.execution_lock == null) {
             if (try self.standardDecodeCudaPendingTokenReadback(
@@ -7754,6 +7755,12 @@ pub const NativeGenerationPipeline = struct {
     /// Unset, a model whose step is its cache and nothing else takes planned
     /// steps while it has the backend to itself: a shared model's steps
     /// belong to the scheduler, which batches them across requests.
+    /// A compiled whole-model runtime keeps its own KV, so its sequences'
+    /// paged storage holds no rows for planned steps to read.
+    fn compiledWholeModel(self: *const NativeGenerationPipeline) bool {
+        return self.compiled_partition_backend != null and self.compiled_attachment_target == .whole_model and self.graph_cache != null;
+    }
+
     fn plainKvEnabled(self: *const NativeGenerationPipeline) bool {
         return PlainKvDecode.enabled(&self.cb, gpt_arch.plainKvServes(&self.gpt_config), self.execution_lock == null);
     }
@@ -8077,7 +8084,7 @@ pub const NativeGenerationPipeline = struct {
     /// this does not ask for it alone.
     fn plannedBatch(self: *NativeGenerationPipeline) ?*@import("../execution/planned_batch.zig").PlannedBatch {
         if (self.planned_batch) |batch| return batch;
-        if (!PlainKvDecode.enabled(&self.cb, gpt_arch.plainKvServes(&self.gpt_config), true)) return null;
+        if (self.compiledWholeModel() or !PlainKvDecode.enabled(&self.cb, gpt_arch.plainKvServes(&self.gpt_config), true)) return null;
         self.planned_batch = @import("../execution/planned_batch.zig").PlannedBatch.create(self.allocator, self.cb) catch return null;
         return self.planned_batch;
     }

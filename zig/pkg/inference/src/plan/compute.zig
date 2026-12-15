@@ -300,6 +300,10 @@ pub const Executor = struct {
 /// Time spent in one backend entry, summed over the plan's lifetime.
 pub const OpProfile = struct { op: Op, calls: u64, ns: u64 };
 
+/// What architecture code sees of the wrapped backend's `VTable.regions`
+/// (`Options.regions`).
+pub const RegionPolicy = enum { hidden, fallback };
+
 pub const Options = struct {
     executor: Executor = .{},
     /// Submit each segment as one command frame of the wrapped backend
@@ -335,7 +339,7 @@ pub const Options = struct {
     /// the backend has, each of which marks the forward unsupported, so an
     /// architecture that relies on one runs eagerly with its fast path
     /// instead of silently losing it under the plan.
-    regions: enum { hidden, fallback } = .hidden,
+    regions: RegionPolicy = .hidden,
     /// Drop pure nodes whose result is never read.
     eliminate_dead: bool = true,
 };
@@ -1248,7 +1252,7 @@ pub const PlanCompute = struct {
             if (root.dead or root.done or root.absorbed or root.rewrite != null) continue;
             for (self.options.rewrites) |*rule| {
                 const pattern = rule.pattern;
-                if (pattern.len < 2 or pattern.len > max_pattern_nodes or pattern[pattern.len - 1].op != root.op) continue;
+                if (pattern.len == 0 or pattern.len > max_pattern_nodes or pattern[pattern.len - 1].op != root.op) continue;
                 if (!matchPattern(pattern, root, &producers, matched[0..pattern.len])) continue;
                 const found = try allocator.alloc(*Node, pattern.len);
                 for (found, matched[0..pattern.len]) |*slot, node| slot.* = node.?;

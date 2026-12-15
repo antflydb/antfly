@@ -166,11 +166,15 @@ pub const regions = r.regions(&.{
     r.metalFamily("attention.dense_causal_sg", @import("native/metal_attention_dense_causal_sg.zig")),
     r.metalFamily("attention.gqa_split", @import("native/metal_attention_gqa_split.zig")),
     r.metalFamily("attention.decode_wide", @import("native/metal_attention_decode_wide.zig")),
+    // Single-query decode attention as the schedule every backend shares
+    // (lib/tile/src/decode_attention.zig).
+    r.metalSourceFamily("attention.decode_shared", @import("antfly_tile").decode_attention.renderEntries(.{ .name = "antfly_decode_attention_f16" }, .metal)),
     r.cudaFamily("attention.block", @import("native/cuda_attention_block.zig")),
     r.cudaFamily("attention.f32_hd64_prefill", @import("native/cuda_attention_f32_hd64_prefill.zig")),
     r.cudaFamily("attention.gqa_fast", @import("native/cuda_attention_gqa_fast.zig")),
     r.cudaFamily("attention.gqa_decode", @import("native/cuda_attention_gqa_decode.zig")),
     r.cudaFamily("attention.gqa_decode_wide", @import("native/cuda_attention_decode_wide.zig")),
+    r.cudaSourceFamily("attention.decode_shared_cuda", @import("antfly_tile").decode_attention.renderEntries(.{ .name = "antfly_decode_attention_f16" }, .cuda)),
     r.cudaFamily("attention.qkv_tiled", @import("native/cuda_attention_qkv_tiled.zig")),
     r.cudaFamily("attention.warp", @import("native/cuda_attention_warp.zig")),
     r.cudaFamily("attention.ragged_tc", @import("native/cuda_attention_ragged_tc.zig")),
