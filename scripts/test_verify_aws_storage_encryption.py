@@ -1526,6 +1526,52 @@ class AwsEncryptionTest(unittest.TestCase):
             report = json.loads(message)
             self.assertEqual(report["version"], "v2")
             self.assertEqual(report["verified_recovery_bytes"], len(retained))
+            if os.getenv("ANTFLY_REQUIRE_KEY_DESCRIPTORS") == "1":
+                import verify_key_retirement_evidence as fleet
+
+                receipt = root / "restore.json"
+                receipt.write_text(message)
+                pin = dict(
+                    report=receipt,
+                    report_sha256=hashlib.sha256(receipt.read_bytes()).hexdigest(),
+                    document_sha256=document_hash,
+                    object_key="retained.afe",
+                    version_id="v2",
+                )
+                archive = report["archive"]
+                audit = dict(
+                    bucket="backups",
+                    bucket_owner="123456789012",
+                    bucket_key_arn="current",
+                    recovery_role_id=role_id,
+                    recovery_principal=identity["Arn"],
+                    region="us-west-2",
+                    completed_at=report["started_at"],
+                    copies=[
+                        dict(
+                            object_key="retained.afe",
+                            version_id="v2",
+                            kms_key_arn="historical",
+                            size_bytes=len(retained),
+                            sha256=digest,
+                            object_id=archive["stream_id"],
+                            wrapping_key_id="archive",
+                            cipher="aes256-gcm",
+                            envelope_cipher="xchacha20-poly1305",
+                            key_dependency=archive["key_dependency"],
+                        )
+                    ],
+                )
+                result = {}
+                fleet.match_s3_archives(
+                    dict(archive_recoveries=[pin]),
+                    audit,
+                    fleet.FleetEvidence(set()),
+                    [],
+                    result,
+                    fleet.timestamp(report["completed_at"]),
+                )
+                self.assertEqual(result, {"archive_recovery_count": 1})
             archive = report["archive"]
             if (
                 "key_dependency" in archive

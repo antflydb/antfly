@@ -1794,7 +1794,8 @@ def main(argv=None):
         "ebs-retirement",
         "s3-retirement",
     )
-    started_at = audit_timestamp() if retirement_mode else None
+    restore_mode = args.mode in ("s3-restore", "s3-managed-restore")
+    started_at = audit_timestamp() if retirement_mode or restore_mode else None
     try:
         if args.mode == "ebs":
             report = verify_node(audit, args.instance_id, set(args.key_arn))
@@ -1873,9 +1874,7 @@ def main(argv=None):
         OSError,
         subprocess.TimeoutExpired,
     ) as error:
-        if args.mode in ("s3-restore", "s3-managed-restore") and not isinstance(
-            error, VerificationError
-        ):
+        if restore_mode and not isinstance(error, VerificationError):
             # Subprocess errors can include private document keys and paths.
             error = "recovery evidence unavailable or invalid"
         print(f"Storage encryption verification failed ({error})", file=sys.stderr)
@@ -1883,7 +1882,9 @@ def main(argv=None):
             print(json.dumps({"status": "unverified"}))
             return 2
         return 1
-    if retirement_mode:
+    if restore_mode:
+        report["status"] = "verified"
+    if retirement_mode or restore_mode:
         report.update(
             audit=args.mode, started_at=started_at, completed_at=audit_timestamp()
         )

@@ -4578,11 +4578,17 @@ def test_mixed_rollouts_cannot_establish_one_cluster_recovery(voter_plan):
 
 @pytest.fixture
 def rolling_plan(voter_plan):
+    return make_rolling_plan(voter_plan, "gcs")
+
+
+def make_rolling_plan(voter_plan, cloud):
     plan, reports, voters, _, publish, now = voter_plan
     plan["scopes"] = [
-        scope for scope in plan["scopes"] if scope["id"] in ("local", "gcs")
+        scope for scope in plan["scopes"] if scope["id"] in ("local", cloud)
     ]
-    plan["fleet_retiring_keys"].remove("previous")
+    plan["fleet_retiring_keys"] = sorted(
+        {key for scope in plan["scopes"] for key in scope["retiring_keys"]}
+    )
     membership = "ab" * 32
     ids = ["1", "2", "3"]
     pin = dict(
@@ -5236,3 +5242,155 @@ def test_pinned_native_descriptors_replayed_against_each_fleet_inventory(
     entry["key_dependency_version"] = True
     with pytest.raises(ValueError, match="dependency version"):
         verdict()
+
+
+def test_pinned_managed_s3_drill_replaces_summary_for_exact_version(
+    voter_plan, tmp_path
+):
+    plan, reports, _, reconcile = make_rolling_plan(voter_plan, "s3")
+    entry = next(scope for scope in plan["scopes"] if scope["audit"] == evidence.S3)
+    audit = reports["s3"]
+    role = "arn:aws:sts::111111111111:assumed-role/recovery/"
+    audit["recovery_principal"] = role + "inventory"
+    copy = audit["copies"][0]
+    copy["key_dependency"] = dict(
+        version=1,
+        role="backup_stream",
+        scope="antfly/backup-stream-key/v1",
+        member=copy["object_id"],
+        key_reference=copy["wrapping_key_id"],
+        key_version=None,
+        revision=1,
+        cipher=copy["envelope_cipher"],
+        recovery="restore_and_read",
+    )
+    for i, table in enumerate(copy["managed_tables"], 1):
+        describe_managed_table(table, i)
+    path = tmp_path / "managed-s3.json"
+    pin = dict(
+        object_key=copy["object_key"],
+        version_id=copy["version_id"],
+        managed_checks_sha256="ef" * 32,
+        probe_count=2,
+        report=path.name,
+    )
+    summary = tmp_path / "backup-recovery.json"
+    plan.update(
+        version=5, backup_recovery=dict(path=summary.name, recovery_identity="operator")
+    )
+
+    def write_summary(copies):
+        summary.write_text(
+            json.dumps(dict(version=1, recovery_identity="operator", copies=copies))
+        )
+        plan["backup_recovery"]["sha256"] = hashlib.sha256(
+            summary.read_bytes()
+        ).hexdigest()
+
+    write_summary(
+        [
+            dict(
+                scope_id="s3",
+                inventory_sha256=entry["inventory_sha256"],
+                source=dict(
+                    object_key=copy["object_key"],
+                    version_id=copy["version_id"],
+                    recovery_role_id=audit["recovery_role_id"],
+                ),
+                sha256=copy["sha256"],
+                recovered_at=audit["completed_at"],
+                restored=True,
+                cold_reopen=True,
+                data_verified=True,
+            )
+        ]
+    )
+    missing = reconcile()
+    assert missing["status"] == evidence.UNVERIFIED
+    assert (
+        "incomplete S3 archive recovery"
+        in missing["fleet"]["backup_recovery"]["reason"]
+    )
+    entry["archive_recoveries"] = [pin]
+    report = dict(
+        audit="s3-managed-restore",
+        status="verified",
+        started_at=audit["completed_at"],
+        completed_at=audit["completed_at"],
+        **{
+            k: audit[k]
+            for k in (
+                "region",
+                "bucket",
+                "bucket_owner",
+                "bucket_key_arn",
+                "recovery_role_id",
+            )
+        },
+        recovery_principal=role + "drill",
+        object_key=copy["object_key"],
+        version=copy["version_id"],
+        object_key_arn=copy["kms_key_arn"],
+        object_encryption="aws:kms",
+        verified_recovery_bytes=copy["size_bytes"],
+        archive=dict(
+            **{
+                k: copy[k]
+                for k in (
+                    "size_bytes",
+                    "sha256",
+                    "cipher",
+                    "envelope_cipher",
+                    "wrapping_key_id",
+                    "key_dependency",
+                )
+            },
+            stream_id=copy["object_id"],
+            payload_format="managed_embedded",
+        ),
+        managed_restore=dict(
+            checks_sha256=pin["managed_checks_sha256"],
+            verified_probe_count=2,
+            ordinary_tables=copy["ordinary_tables"],
+            tables=deepcopy(copy["managed_tables"][::-1]),
+        ),
+    )
+
+    def verify(receipt):
+        path.write_text(json.dumps(receipt))
+        pin["report_sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
+        return reconcile()
+
+    # The version is already accounted for by the drill and must not be double counted.
+    assert verify(report)["status"] == evidence.UNVERIFIED
+    write_summary([])
+    result = verify(report)
+    assert result["status"] == evidence.CLEAR, result
+    outcome = result["fleet"]["backup_recovery"]
+    assert outcome["copy_count"] == 0 and outcome["s3_archive_count"] == 1
+    for key, value in [
+        ("version", "different"),
+        ("bucket_owner", "000000000000"),
+        ("recovery_role_id", "wrong"),
+        ("recovery_principal", role.replace("/recovery/", "/writer/") + "drill"),
+        ("started_at", "2000-01-01T00:00:00Z"),
+        ("verified_recovery_bytes", True),
+        ("object_key_arn", "other"),
+        ("status", "unverified"),
+        ("audit", "s3-restore"),
+    ]:
+        assert verify(dict(report, **{key: value}))["status"] == evidence.UNVERIFIED, (
+            key
+        )
+    changed = deepcopy(report)
+    describe_managed_table(changed["managed_restore"]["tables"][0], 3)
+    assert verify(changed)["status"] == evidence.UNVERIFIED
+    changed = deepcopy(report)
+    changed["managed_restore"]["checks_sha256"] = "ab" * 32
+    assert verify(changed)["status"] == evidence.UNVERIFIED
+    entry["archive_recoveries"].append(pin)
+    assert verify(report)["status"] == evidence.UNVERIFIED
+    entry["archive_recoveries"].pop()
+    assert verify(report)["status"] == evidence.CLEAR
+    path.write_bytes(b"{}")
+    assert reconcile()["status"] == evidence.UNVERIFIED

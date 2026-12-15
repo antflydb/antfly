@@ -56,6 +56,7 @@ from verify_aws_storage_encryption import (
     backup_vault_inventory,
     ebs_retirement_inventory,
     s3_retirement_inventory,
+    S3_KMS_ALGORITHMS,
 )
 from verify_gcp_disk_retirement import (
     AUDIT as GCP_DISK,
@@ -157,6 +158,61 @@ def string_set(values):
     return result
 
 
+def read_archive_pins(entry, base):
+    """S3 inventory already pins size, digest and table names for each version."""
+    gcs = entry["audit"] == GCS
+    pins = evidence_rows(entry["archive_recoveries"])
+    if not pins:
+        raise ValueError("expected archive recovery pins")
+    for pin in pins:
+        fields = {"report", "report_sha256"}
+        digests = {"report_sha256"}
+        if gcs:
+            fields.update(("name", "generation", "archive_sha256", "archive_size"))
+            digests.add("archive_sha256")
+            if (
+                not isinstance(pin.get("name"), str)
+                or not pin["name"]
+                or not isinstance(pin.get("generation"), str)
+                or not GCS_NUMBER.fullmatch(pin["generation"])
+                or type(pin.get("archive_size")) is not int
+                or pin["archive_size"] <= 0
+            ):
+                raise ValueError("invalid GCS archive recovery pin")
+        else:
+            fields.update(("object_key", "version_id"))
+            if (
+                any(
+                    not isinstance(pin.get(k), str) or not pin[k]
+                    for k in ("object_key", "version_id")
+                )
+                or pin["version_id"] == "null"
+            ):
+                raise ValueError("invalid S3 archive recovery pin")
+        if "managed_checks_sha256" in pin:
+            digests.add("managed_checks_sha256")
+            fields.add("probe_count")
+            minimum = 1
+            if gcs:
+                fields.update(("tables", "ordinary_tables"))
+                minimum = len(managed_table_inventory(pin)[0])
+            if type(pin.get("probe_count")) is not int or pin["probe_count"] < minimum:
+                raise ValueError("invalid managed recovery probe count")
+        else:
+            digests.add("document_sha256")
+        if (
+            pin.keys() != fields | digests
+            or not isinstance(pin["report"], str)
+            or not pin["report"].strip()
+            or any(
+                not isinstance(pin[k], str) or not re.fullmatch("[0-9a-f]{64}", pin[k])
+                for k in digests
+            )
+        ):
+            raise ValueError("invalid archive recovery pin")
+        pin["report"] = (base / pin["report"]).absolute()
+
+
 def read_plan(raw, base):
     plan = json.loads(raw, object_pairs_hook=unique_fields)
     fields = {"version", "not_before", "valid_until", "scopes"}
@@ -212,55 +268,15 @@ def read_plan(raw, base):
             expected = required | {"report_sha256"}
         if (
             plan["version"] >= 3
-            and entry.get("audit") == GCS
+            and entry.get("audit") in (GCS, S3)
             and "archive_recoveries" in entry
         ):
             expected = required | {"archive_recoveries"}
-            if "retiring_archive_keys" in entry:
+            if entry["audit"] == GCS and "retiring_archive_keys" in entry:
                 expected.add("retiring_archive_keys")
                 if not string_set(entry["retiring_archive_keys"]):
                     raise ValueError("expected GCS archive wrapping keys")
-            pins = evidence_rows(entry["archive_recoveries"])
-            if not pins:
-                raise ValueError("expected GCS archive recovery pins")
-            for pin in pins:
-                digest_field = "document_sha256"
-                fields = {"document_sha256"}
-                if "managed_checks_sha256" in pin:
-                    digest_field = "managed_checks_sha256"
-                    fields = {digest_field, "tables", "ordinary_tables", "probe_count"}
-                    tables, _ = managed_table_inventory(pin)
-                    if type(pin.get("probe_count")) is not int or pin[
-                        "probe_count"
-                    ] < len(tables):
-                        raise ValueError("invalid managed recovery probe count")
-                if (
-                    pin.keys()
-                    != fields
-                    | {
-                        "name",
-                        "generation",
-                        "archive_sha256",
-                        "archive_size",
-                        "report",
-                        "report_sha256",
-                    }
-                    or not isinstance(pin["name"], str)
-                    or not pin["name"]
-                    or not isinstance(pin["generation"], str)
-                    or not GCS_NUMBER.fullmatch(pin["generation"])
-                    or type(pin["archive_size"]) is not int
-                    or pin["archive_size"] <= 0
-                    or not isinstance(pin["report"], str)
-                    or not pin["report"].strip()
-                    or any(
-                        not isinstance(pin[k], str)
-                        or not re.fullmatch("[0-9a-f]{64}", pin[k])
-                        for k in ("archive_sha256", digest_field, "report_sha256")
-                    )
-                ):
-                    raise ValueError("invalid GCS archive recovery pin")
-                pin["report"] = (base / pin["report"]).absolute()
+            read_archive_pins(entry, base)
         if (
             plan["version"] >= 3
             and entry.get("audit") == LOCAL
@@ -1857,25 +1873,30 @@ def match_voter_recovery(recovery, raw, reports, targets, now):
     return result
 
 
-def match_gcs_restore(pin, audit, copy, sources, now):
-    """Bind a trusted CLI restore to the exact generation in the KMS audit."""
+def read_restore_receipt(pin, audit, sources, now):
     source = recovery_generation(pin["report"])
     sources.append(source)
     raw = source[0].read_bytes()
     if hashlib.sha256(raw).hexdigest() != pin["report_sha256"]:
-        raise ValueError("GCS restore report digest differs from plan")
+        raise ValueError("restore report digest differs from plan")
     report = json.loads(raw, object_pairs_hook=unique_fields)
-    if not isinstance(report, dict) or report.get("status") != "verified":
-        raise ValueError("missing successful GCS restore")
-    archive = report["archive"]
-    managed = "managed_checks_sha256" in pin
     if (
-        report["audit"] != "gcs-restore"
-        or report["credential_source"] != "google_application_default"
+        not isinstance(report, dict)
+        or report.get("status") != "verified"
         or not timestamp(audit["completed_at"])
         <= timestamp(report["started_at"])
         <= timestamp(report["completed_at"])
         <= now
+    ):
+        raise ValueError("missing or stale successful archive restore")
+    return report
+
+
+def match_gcs_restore(pin, audit, copy, sources, now):
+    report = read_restore_receipt(pin, audit, sources, now)
+    if (
+        report["audit"] != "gcs-restore"
+        or report["credential_source"] != "google_application_default"
         or any(
             report[k] != audit[k]
             for k in (
@@ -1894,7 +1915,16 @@ def match_gcs_restore(pin, audit, copy, sources, now):
         or not GCS_NUMBER.fullmatch(report["metageneration"])
         or report["kms_key_name"] != copy["kms_key_name"]
         or not GCS_KMS_KEY.fullmatch(report["kms_key_name"])
-        or type(archive["size_bytes"]) is not int
+    ):
+        raise ValueError("GCS recovery differs from audited generation")
+    return match_archive_payload(pin, report, copy)
+
+
+def match_archive_payload(pin, report, copy):
+    archive = report["archive"]
+    managed = "managed_checks_sha256" in pin
+    if (
+        type(archive["size_bytes"]) is not int
         or type(copy["size_bytes"]) is not int
         or not archive["size_bytes"] == copy["size_bytes"] == pin["archive_size"]
         or archive["sha256"] != pin["archive_sha256"]
@@ -1904,7 +1934,9 @@ def match_gcs_restore(pin, audit, copy, sources, now):
         or not isinstance(archive["wrapping_key_id"], str)
         or not archive["wrapping_key_id"].strip()
     ):
-        raise ValueError("GCS recovery differs from inventory, audit or pinned data")
+        raise ValueError(
+            "archive recovery differs from inventory, audit or pinned data"
+        )
     retained = {
         "format": "managed_afe" if managed else "afe",
         "expected_sha256": archive["sha256"],
@@ -1933,7 +1965,7 @@ def match_gcs_restore(pin, audit, copy, sources, now):
             )
             != managed_table_inventory(pin)
         ):
-            raise ValueError("GCS managed restore differs from pinned checks or tables")
+            raise ValueError("managed restore differs from pinned checks or tables")
         retained.update(
             tables=recovery["tables"], ordinary_tables=recovery["ordinary_tables"]
         )
@@ -1948,8 +1980,109 @@ def match_gcs_restore(pin, audit, copy, sources, now):
         or lite["file_key_required"] is not True
         or lite["document_sha256"] != pin["document_sha256"]
     ):
-        raise ValueError("GCS recovery differs from inventory, audit or pinned data")
+        raise ValueError(
+            "archive recovery differs from inventory, audit or pinned data"
+        )
     return archive, retained, lite["file_protection"]
+
+
+def record_lite_restore(scan, digest, lite):
+    scan.envelope_bindings.extend(
+        (
+            # Repeated restores may use fresh destination keys and check
+            # different canaries. The full scan must count the same rows.
+            (("restored_documents", digest), lite["documents"]),
+            # Reconcile identical Lite bytes with other drills and local
+            # inventories. The drill deletes its temporary destination,
+            # so its wrapping key is not itself a retained dependency.
+            (
+                lite["sha256"],
+                ("aflite", lite["wrapping_key_id"], (lite["file_id"],)),
+            ),
+            (("cipher", lite["sha256"]), lite["cipher"]),
+            (("envelope_cipher", lite["sha256"]), lite["envelope_cipher"]),
+            (("lite_documents", lite["sha256"]), lite["documents"]),
+        )
+    )
+
+
+def match_s3_restore(pin, audit, copy, sources, now):
+    """Compare the archive observed during recovery with the independent S3 audit."""
+    report = read_restore_receipt(pin, audit, sources, now)
+    managed = "managed_checks_sha256" in pin
+    fmt = "managed_afe" if managed else "afe"
+    if (
+        copy.get("format", "afe") != fmt
+        or report["audit"] != ("s3-managed-restore" if managed else "s3-restore")
+        or any(
+            report[k] != audit[k]
+            for k in (
+                "bucket",
+                "bucket_owner",
+                "bucket_key_arn",
+                "region",
+                "recovery_role_id",
+            )
+        )
+        or report["object_key"] != copy["object_key"]
+        or report["version"] != copy["version_id"]
+        or report["object_key_arn"] != copy["kms_key_arn"]
+        or report["object_encryption"] not in S3_KMS_ALGORITHMS
+        or type(report["verified_recovery_bytes"]) is not int
+        or report["verified_recovery_bytes"] != copy["size_bytes"]
+    ):
+        raise ValueError("S3 restore differs from audited version or role")
+    # The stable role ID is pinned by the plan. STS session names can change
+    # between the listing and the subsequent recovery job.
+    role = r"(arn:[^:]+:sts::[0-9]{12}:assumed-role/[^/]+)/[^/]+"
+    principal = re.fullmatch(role, report["recovery_principal"])
+    audited = re.fullmatch(role, audit["recovery_principal"])
+    if not principal or not audited or principal[1] != audited[1]:
+        raise ValueError("S3 recovery principal differs from audited role")
+    expected = dict(pin, archive_size=copy["size_bytes"], archive_sha256=copy["sha256"])
+    if managed:
+        tables, ordinary = managed_table_inventory(copy)
+        if pin["probe_count"] < len(tables):
+            raise ValueError("missing S3 managed table probes")
+        expected.update(tables=tables, ordinary_tables=ordinary)
+    _, retained, lite = match_archive_payload(expected, report, copy)
+    # Both observations must be complete. Reject different table generations,
+    # wrapper identities or cipher requirements even for identical ciphertext.
+    require_descriptors(copy)
+    require_descriptors(retained)
+    local_dependencies(retained, True)
+    s3_dependencies(copy, True)
+    if dict(archive_bindings(copy, fmt, local=False)) != dict(
+        archive_bindings(retained, fmt, local=True)
+    ):
+        raise ValueError("S3 restored archive differs from audited dependencies")
+    if lite is not None:
+        EnvelopeDependency.read(lite, "aflite", required=True)
+    return lite
+
+
+def match_s3_archives(entry, audit, scan, sources, result, now):
+    remaining = {(row["object_key"], row["version_id"]): row for row in audit["copies"]}
+    count = 0
+    errors = []
+    for pin in entry["archive_recoveries"]:
+        copy = remaining.pop((pin["object_key"], pin["version_id"]), None)
+        if copy is None:
+            errors.append("unexpected or duplicate S3 restore")
+            continue
+        try:
+            lite = match_s3_restore(pin, audit, copy, sources, now)
+            if lite is not None:
+                record_lite_restore(scan, copy["sha256"], lite)
+        except (OSError, ValueError, TypeError, KeyError) as error:
+            errors.append(str(error))
+            continue
+        count += 1
+    result["archive_recovery_count"] = count
+    if remaining:
+        errors.append("missing S3 version restore")
+    if errors:
+        result.update(status=UNVERIFIED, reason=errors[0])
 
 
 def match_gcs_archives(entry, audit, scan, sources, result, now):
@@ -2015,23 +2148,7 @@ def match_gcs_archives(entry, audit, scan, sources, result, now):
         )
         if lite is None:
             continue
-        scan.envelope_bindings.extend(
-            (
-                # Repeated restores may use fresh destination keys and check
-                # different canaries. The full scan must count the same rows.
-                (("restored_documents", digest), lite["documents"]),
-                # Reconcile identical Lite bytes with other drills and local
-                # inventories. The drill deletes its temporary destination,
-                # so its wrapping key is not itself a retained dependency.
-                (
-                    lite["sha256"],
-                    ("aflite", lite["wrapping_key_id"], (lite["file_id"],)),
-                ),
-                (("cipher", lite["sha256"]), lite["cipher"]),
-                (("envelope_cipher", lite["sha256"]), lite["envelope_cipher"]),
-                (("lite_documents", lite["sha256"]), lite["documents"]),
-            )
-        )
+        record_lite_restore(scan, digest, lite)
     if required:
         errors.append("missing GCS generation restore")
     result["archive_recovery_count"] = count
@@ -2232,6 +2349,39 @@ def match_artifact_recovery(recovery, raw, reports, now):
     return {"status": "verified", "copy_count": len(rows)}
 
 
+def cloud_archive_counts(entries, reports, results, *, rolling):
+    """Count pinned cloud receipts separately from generic backup observations."""
+    counts = {}
+    for audit, field in ((S3, "s3_archive_count"), (GCS, "gcs_archive_count")):
+        total = 0
+        for entry in entries:
+            if entry["audit"] != audit:
+                continue
+            scope = entry["id"]
+            result = results[scope]
+            count = result.get("archive_recovery_count", 0)
+            if (
+                scope not in reports
+                or result["status"] == UNVERIFIED
+                or count != len(reports[scope][1]["copies"])
+            ):
+                if rolling:
+                    provider = "S3" if audit == S3 else "GCS"
+                    raise ValueError(
+                        f"incomplete {provider} archive recovery for rotation"
+                    )
+                # A non-rolling S3 plan can use generic receipts for an
+                # unpinned scope. GCS has no generic recovery representation.
+                if audit == GCS:
+                    total = 0
+                    break
+                continue
+            total += count
+        if total:
+            counts[field] = total
+    return counts
+
+
 def match_backup_recovery(recovery, raw, reports, now, *, allow_empty=False):
     """Require a restore for every audited backup, even byte-identical copies."""
     copies = recovery_rows(recovery, raw)
@@ -2239,7 +2389,7 @@ def match_backup_recovery(recovery, raw, reports, now, *, allow_empty=False):
     # A manifest represents the complete repository restore, not one blob.
     required = {}
     for scope_id, (entry, report, _) in reports.items():
-        if entry["audit"] not in (LOCAL, S3):
+        if entry["audit"] not in (LOCAL, S3) or "archive_recoveries" in entry:
             continue
         completed = timestamp(report["completed_at"])
         for copy in report["copies"]:
@@ -2335,7 +2485,10 @@ def reconcile(plan_path, clock):
             result["status"] = status
             if "archive_recoveries" in entry:
                 result["audit_status"] = report["status"]
-                match_gcs_archives(entry, report, fleet, sources, result, clock())
+                match = (
+                    match_gcs_archives if entry["audit"] == GCS else match_s3_archives
+                )
+                match(entry, report, fleet, sources, result, clock())
             reports[identity] = (entry, report, fleet)
             observed[identity] = sources
         except (OSError, ValueError, TypeError, KeyError, VerificationError) as error:
@@ -2347,7 +2500,7 @@ def reconcile(plan_path, clock):
         except OSError:
             pass
         if "archive_recoveries" in reports[identity][0]:
-            reason = "GCS audit, inventory or recovery report changed"
+            reason = "cloud audit, inventory or recovery report changed"
         elif len(sources) > 2:
             reason = (
                 "evidence report, inventory, destruction registry or receipt changed"
@@ -2433,35 +2586,21 @@ def reconcile(plan_path, clock):
                     raise ValueError(
                         "missing or inconsistent backup audit for recovery"
                     )
-                # GCS reports are pinned per generation in each bucket scope.
-                # A GCS-only fleet can have zero local/S3 backup receipts.
-                gcs = [entry["id"] for entry in entries if entry["audit"] == GCS]
-                complete_gcs = all(
-                    scope in reports
-                    and results[scope]["status"] != UNVERIFIED
-                    and results[scope].get("archive_recovery_count", 0)
-                    == len(reports[scope][1]["copies"])
-                    for scope in gcs
-                )
-                if "rolling" in recoveries["voter_recovery"] and not complete_gcs:
-                    raise ValueError("incomplete GCS archive recovery for rotation")
-                gcs_count = (
-                    sum(
-                        results[scope].get("archive_recovery_count", 0) for scope in gcs
-                    )
-                    if complete_gcs
-                    else 0
+                cloud = cloud_archive_counts(
+                    entries,
+                    reports,
+                    results,
+                    rolling="rolling" in recoveries["voter_recovery"],
                 )
                 outcome = match_backup_recovery(
                     recovery,
                     evidence,
                     reports,
                     clock(),
-                    allow_empty="snapshot_recovery" in recoveries or gcs_count > 0,
+                    allow_empty="snapshot_recovery" in recoveries or bool(cloud),
                 )
-                if gcs_count:
-                    outcome["gcs_archive_count"] = gcs_count
-                    outcome["status"] = "verified"
+                if cloud:
+                    outcome.update(cloud, status="verified")
         except (OSError, ValueError, TypeError, KeyError) as error:
             outcome = {"status": UNVERIFIED, "reason": str(error)}
             # Preserve known dependencies even when a recovery check fails.

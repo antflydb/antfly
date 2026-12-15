@@ -403,7 +403,7 @@ def _audit_pinned_managed_archive(monkeypatch, binary, archive, archive_key, opt
         timeout_seconds=30,
         retiring_key=["retained-field"],
         retiring_archive_cipher=["aes256-gcm"],
-        recovery_role_id="test-role",
+        recovery_role_id="RecoveryRoleId",
         archive_keyring=None,
         scratch_dir=scratch,
         antfly=binary,
@@ -412,7 +412,11 @@ def _audit_pinned_managed_archive(monkeypatch, binary, archive, archive_key, opt
     monkeypatch.setattr(
         storage_audit, "list_s3_retirement_versions", lambda *_: ({(key, version): (True, len(ciphertext), etag)}, {})
     )
-    monkeypatch.setattr(storage_audit, "recovery_identity", lambda *_: {"Arn": "recovery"})
+    monkeypatch.setattr(
+        storage_audit,
+        "recovery_identity",
+        lambda *_: {"Arn": "arn:aws:sts::123456789012:assumed-role/recovery/inventory"},
+    )
     monkeypatch.setattr(storage_audit, "confirm_recovery_identity", lambda *_: None)
     downloads = []
 
@@ -432,6 +436,7 @@ def _audit_pinned_managed_archive(monkeypatch, binary, archive, archive_key, opt
     report = storage_audit.verify_s3_retirement(audit, None, args)
     assert report["status"] == "retirement_dependency"
     assert downloads == [version]
+    report["completed_at"] = storage_audit.audit_timestamp()
     (verified,) = report["copies"]
     assert verified["cipher"] == "xchacha20-poly1305"
     assert verified["uses_retiring_archive_cipher"] is True
@@ -477,10 +482,12 @@ def _audit_pinned_managed_archive(monkeypatch, binary, archive, archive_key, opt
     with pytest.raises(storage_audit.VerificationError, match="recovery credentials changed"):
         storage_audit.verify_s3_retirement(audit, None, args)
     assert not list(scratch.iterdir())
+    options.write_bytes(recovery_options)
+    return report
 
 
 def _drill_pinned_managed_rows(
-    monkeypatch, binary, archive, archive_key, directory_key, config, operator, scratch, probes
+    monkeypatch, binary, archive, archive_key, directory_key, config, operator, scratch, probes, inventory_audit
 ):
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[4] / "scripts"))
     import verify_aws_storage_encryption as storage_audit
@@ -511,7 +518,7 @@ def _drill_pinned_managed_rows(
         )
     checks_path.write_text(json.dumps(checks))
     key = "vault/mixed.afe"
-    version = "retained+1"
+    version = "historical+1"
     kms_key = "arn:aws:kms:us-west-2:123456789012:key/retained"
     role = "RecoveryRoleId"
     args = SimpleNamespace(
@@ -546,10 +553,24 @@ def _drill_pinned_managed_rows(
         if operation[:2] == ("s3api", "get-bucket-encryption"):
             default = {"SSEAlgorithm": "aws:kms", "KMSMasterKeyID": kms_key}
             return {"ServerSideEncryptionConfiguration": {"Rules": [{"ApplyServerSideEncryptionByDefault": default}]}}
-        if operation[:2] == ("s3api", "head-object"):
-            assert operation[-2:] == ("--version-id", version)
+        if operation[:2] in (("s3api", "head-object"), ("s3api", "get-object")):
+            selection = (
+                "--bucket",
+                args.bucket,
+                "--expected-bucket-owner",
+                args.bucket_owner,
+                "--key",
+                key,
+                "--version-id",
+                version,
+            )
+            if operation[1] == "get-object":
+                assert operation[2:-1] == (*selection, "--if-match", '"retained"')
+                Path(operation[-1]).write_bytes(ciphertext)
+            else:
+                assert operation[2:] == selection
             return {
-                "ETag": '"pinned"',
+                "ETag": '"retained"',
                 "VersionId": version,
                 "ContentLength": len(ciphertext),
                 "ServerSideEncryption": "aws:kms",
@@ -559,25 +580,10 @@ def _drill_pinned_managed_rows(
         identity_reads.append(operation)
         return identity
 
-    def download(audit, recovery, bucket, owner, object_key, version_id, bucket_key, object_key_arn, *, download):
-        assert (bucket, owner, object_key, version_id, bucket_key, object_key_arn) == (
-            args.bucket,
-            args.bucket_owner,
-            key,
-            version,
-            kms_key,
-            kms_key,
-        )
-        path, size = download
-        assert size == len(ciphertext)
-        path.write_bytes(ciphertext)
-        return {"version": version, "etag": '"pinned"', "object_encryption": "aws:kms"}
-
     def aws(region, profile, *operation, timeout):
         assert region == args.region and profile is None
         return recover(*operation)
 
-    monkeypatch.setattr(storage_audit, "verify_object", download)
     monkeypatch.setattr(storage_audit, "aws", aws)
     flags = [
         item
@@ -596,6 +602,29 @@ def _drill_pinned_managed_rows(
     assert len(identity_reads) == 2
     assert not list(scratch.iterdir())
 
+    import verify_key_retirement_evidence as fleet
+
+    receipt_path = archive.parent / "s3-restore.json"
+    receipt_path.write_text(output.getvalue())
+    pin = dict(
+        report=receipt_path,
+        report_sha256=hashlib.sha256(receipt_path.read_bytes()).hexdigest(),
+        object_key=key,
+        version_id=version,
+        probe_count=2,
+        managed_checks_sha256=hashlib.sha256(checks_path.read_bytes()).hexdigest(),
+    )
+    result = {}
+    fleet.match_s3_archives(
+        dict(archive_recoveries=[pin]),
+        inventory_audit,
+        fleet.FleetEvidence(set()),
+        [],
+        result,
+        fleet.timestamp(receipt["completed_at"]),
+    )
+    assert result == {"archive_recovery_count": 1}
+
     rerun_gcs = _drill_managed_gcs(monkeypatch, args, archive, checks, ciphertext, receipt)
     tampered = json.loads(checks_path.read_bytes())
     tampered["probes"][1]["private_columns_sha256"]["reading"] = "00" * 32
@@ -605,7 +634,7 @@ def _drill_pinned_managed_rows(
     assert "managed_restore" not in json.loads(output.getvalue())
     assert not list(scratch.iterdir())
     with pytest.raises(storage_audit.VerificationError, match="could not verify protected rows"):
-        storage_audit.verify_s3_managed_restore(None, recover, args)
+        storage_audit.verify_s3_managed_restore(recover, recover, args)
     checks_path.write_text(json.dumps(checks))
     table, (policy, roles, _, _, _) = next(iter(probes.items()))
     (archive.parent / f"{table}.proof").write_bytes(
@@ -615,7 +644,7 @@ def _drill_pinned_managed_rows(
         assert rerun_gcs() == 2
     assert "managed_restore" not in json.loads(output.getvalue())
     with pytest.raises(storage_audit.VerificationError, match="could not verify protected rows"):
-        storage_audit.verify_s3_managed_restore(None, recover, args)
+        storage_audit.verify_s3_managed_restore(recover, recover, args)
     assert not list(scratch.iterdir())
 
 
@@ -932,6 +961,8 @@ def test_packaged_managed_directory_restore_requires_destination_authority(requi
     )
     assert reconciled.returncode == 1, reconciled.stderr
     assert json.loads(reconciled.stdout)["scopes"][0]["status"] == "retirement_dependency"
+    with monkeypatch.context() as audit:
+        inventory_audit = _audit_pinned_managed_archive(audit, binary, archive, archive_key, config, operator, scratch)
     _drill_pinned_managed_rows(
         monkeypatch,
         binary,
@@ -945,8 +976,8 @@ def test_packaged_managed_directory_restore_requires_destination_authority(requi
             "reports": (policies["reports"], document_roles, public_document, document, None),
             "vitals": (policies["vitals"], relational_roles, public_row, public_row, private_columns),
         },
+        inventory_audit,
     )
-    _audit_pinned_managed_archive(monkeypatch, binary, archive, archive_key, config, operator, scratch)
     archive.unlink()
     archive_key.unlink()
     with af.open(

@@ -769,7 +769,8 @@ to the plan. A report for one local backup looks like this.
 }
 ```
 
-For S3, replace `source` with an object containing the exact `object_key`,
+For an S3 scope without pinned drills in a non-rolling plan, replace
+`source` with an object containing the exact `object_key`,
 `version_id` and `recovery_role_id` from the audited scope and version.
 Use the digest of the downloaded archive. For local copies, supply the
 inventory reference and digest for every retained `afe`, `managed_afe`,
@@ -787,17 +788,52 @@ A successful restore that used an old key still leaves the dependency
 in force. Keep the key until every dependent copy has been replaced or
 retired and the inventories and recovery evidence have been refreshed.
 
-The verifier trusts the operator to attest the identity, restore and
-read checks. It does not contact the provider. For dedicated GCS
-prefixes, use the
-[per-generation archive report checks](backup-preflight.md#reconcile-gcs-archive-recoveries-with-fleet-keys)
-in the GCS scope. Rolling plans with backup recovery require these checks
-for every retained GCS generation, even when local or S3 backups exist.
-For a fleet with backups only in GCS, pin a local/S3 report with
-`"copies": []` and the designated recovery identity. The verifier requires
-at least one verified GCS archive for this version 5 exception and reports
-`gcs_archive_count` separately from the local/S3 `copy_count`. Metadata
-alone cannot establish recovery. Soft-deleted generations block this check.
+The verifier reads operator evidence offline. For a rolling rotation
+with backup recovery (versions 5–7), pin a successful restore report for
+every audited S3 version and GCS generation. Version 3 and later plans
+can also opt in per scope. The [GCS recovery procedure](backup-preflight.md#reconcile-gcs-archive-recoveries-with-fleet-keys)
+covers GCS generations. Soft-deleted generations block that check.
+
+For S3, run `s3-retirement` first. Then run `s3-restore` for each Lite
+archive or `s3-managed-restore` for each managed archive using the same
+recovery role. A new STS session for that role is permitted. Keep each
+successful JSON report intact and pin its digest in the corresponding
+`s3-retirement` scope. The example shows two retained versions.
+
+```json
+{
+  "archive_recoveries": [
+    {
+      "object_key": "vault/lite.afe",
+      "version_id": "version-one",
+      "document_sha256": "<expected canonical document digest>",
+      "report": "lite-restore.json",
+      "report_sha256": "<SHA-256 of lite-restore.json>"
+    },
+    {
+      "object_key": "vault/managed.afe",
+      "version_id": "version-two",
+      "managed_checks_sha256": "<SHA-256 of the trusted checks file>",
+      "probe_count": 2,
+      "report": "managed-restore.json",
+      "report_sha256": "<SHA-256 of managed-restore.json>"
+    }
+  ]
+}
+```
+
+Use the independently approved canary digest or checks file and probe
+count. The S3 inventory supplies the size, ciphertext digest, KMS key and
+table names. The audit and restore reports must include matching version 1
+key descriptors. Regenerate older reports that omit these fields or the
+restore timestamps. The verifier checks the recovery role, bucket owner,
+region, bucket default key, object version, archive identity, ciphers and
+managed table generations. It rejects missing or duplicate version reports.
+
+Omit those S3 versions from the generic backup report. If all backup
+copies have pinned cloud reports, keep the designated recovery identity
+and use `"copies": []`. The verifier reports `s3_archive_count` and
+`gcs_archive_count` separately from the generic `copy_count`.
 
 EBS, AWS Backup, Raft generations and individual
 directory artifacts remain in the dependency audit and require separate recovery drills. Version 5

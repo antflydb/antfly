@@ -10456,7 +10456,12 @@ copy and staging repository, removed the historical key from the target
 primary keyring and restarted all three data voters. Direct local reads
 verified the restored row on each voter. Version 5 then cleared the old
 transport key while retaining both dependencies on the old table key.
-The S3 version and recovery role comparisons used simulated evidence.
+Rolling plans with backup recovery require a pinned drill for every
+retained S3 version. The verifier compares the recovery role, provider
+metadata, stream, ciphers and managed table generations with the separate
+inventory audit. Pinned S3 reports replace generic observations for those
+versions. Local tests used simulated AWS responses and real encrypted
+Lite and managed archives. Hosted AWS recovery remains unqualified.
 
 Version 6 joins every EBS snapshot and AWS Backup recovery point to a
 separate local retirement audit of the restored directory stores. Each
