@@ -1232,7 +1232,7 @@ test "snapshot-compacted history authenticates receipts and retains replay after
     defer fingerprint_archive.deinit();
     try std.testing.expectEqual(@as(?Log.RequestFingerprint, @as(Log.RequestFingerprint, @splat(0))), try fingerprint_archive.requestFingerprint(a, pruned, Fingerprint.fail));
     try std.testing.expectEqual(null, try fingerprint_archive.requestFingerprint(a, conflict, Fingerprint.fail));
-    try std.testing.expectEqual(1, fingerprint_archive.compacted_fingerprints.count());
+    try std.testing.expectEqual(1, fingerprint_archive.compacted_fingerprints.items.len);
 
     var recopied: TestWal = .{ .allocator = a };
     defer recopied.deinit();
@@ -1339,6 +1339,8 @@ test "snapshot-compacted history authenticates receipts and retains replay after
         try successor.retain(conflict, 9, "conflicting identity");
         try std.testing.expectEqual(null, try successor.requestFingerprint(a, conflict, Fingerprint.fail));
         try successor.catchUp(3, next_slot, pruned, 9, command);
+        try std.testing.expectEqual(try Fingerprint.extract(command), try successor.requestFingerprint(a, pruned, Fingerprint.fail));
+        try std.testing.expectEqual(1, successor.compacted_fingerprints.items.len);
         const rehydrated = (try successor.next(a, sealed.index)).?;
         defer rehydrated.content.deinit(a);
         try std.testing.expectEqual(.duplicate, rehydrated.disposition);
@@ -1351,8 +1353,11 @@ test "snapshot-compacted history authenticates receipts and retains replay after
     try recovered_successor.confirmCompactedApplication(sealed);
     try std.testing.expectEqual(sealed.index + 1, try recovered_successor.readUpperBound());
     try std.testing.expectEqual(@as(?u64, 1), try recovered_successor.receipt(9, pruned));
+    const reads_before_retry = successor_wal.reads;
     try std.testing.expectEqual(try Fingerprint.extract(command), try recovered_successor.requestFingerprint(a, pruned, Fingerprint.fail));
     try std.testing.expectEqual(null, try recovered_successor.requestFingerprint(a, conflict, Fingerprint.fail));
+    try std.testing.expectEqual(reads_before_retry, successor_wal.reads);
+    try std.testing.expectEqual(1, recovered_successor.compacted_fingerprints.items.len);
     const duplicate = (try reopened.next(a, compaction.snapshot.index)).?;
     defer duplicate.content.deinit(a);
     try std.testing.expectEqual(.duplicate, duplicate.disposition);
@@ -1588,6 +1593,9 @@ test "compacting an ordered voter preserves receipts and unresolved recorder sta
     try std.testing.expectEqual(@as(?u64, 1), try rewritten.receipt(1, pruned));
     try std.testing.expectEqual(@as(?u64, 4), try rewritten.receipt(4, retained));
     try std.testing.expectEqual(try Fingerprint.hash(command), try rewritten.requestFingerprint(a, pruned, Fingerprint.hash));
+    try std.testing.expectEqual(try Fingerprint.hash("referenced by an unresolved vote"), try rewritten.requestFingerprint(a, shared, Fingerprint.hash));
+    try std.testing.expectEqual(try Fingerprint.hash("needed after snapshot"), try rewritten.requestFingerprint(a, suffix, Fingerprint.hash));
+    try std.testing.expectEqual(3, rewritten.compacted_fingerprints.items.len);
 }
 
 test "a staged voter rewrite catches up concurrent decisions and votes" {

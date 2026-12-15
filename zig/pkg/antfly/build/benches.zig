@@ -99,6 +99,18 @@ pub fn addBenchmarks(b: *std.Build, options: AddBenchmarksOptions) AddBenchmarks
     const quepaxa_mod = options.quepaxa;
     const quepaxa_tests = b.addRunArtifact(b.addTest(.{ .root_module = quepaxa_mod }));
     b.step("quepaxa-test", "Run QuePaxa protocol contracts").dependOn(&quepaxa_tests.step);
+    const receipt_memory = b.createModule(.{
+        .root_source_file = b.path("bench/consensus/compacted_receipt_memory.zig"),
+        .target = target,
+        .optimize = optimize,
+        .strip = options.strip,
+    });
+    receipt_memory.addImport("quepaxa", quepaxa_mod);
+    const receipt_memory_run = b.addRunArtifact(b.addExecutable(.{
+        .name = "quepaxa-receipt-memory",
+        .root_module = receipt_memory,
+    }));
+    b.step("quepaxa-receipt-memory-bench", "Measure heap retained by recovered compacted receipts").dependOn(&receipt_memory_run.step);
     shard_comparison.addImport("quepaxa", quepaxa_mod);
     shard_comparison.addImport("raft_engine", raft_engine_mod);
     shard_comparison.addImport("vopr", options.vopr);

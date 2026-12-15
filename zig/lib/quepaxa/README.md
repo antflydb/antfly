@@ -137,7 +137,9 @@ projection's claim against its original decision digest, request, and epoch.
 That check survives compaction of the claim's payload. Fingerprint-aware archives
 authenticate whether each pruned command carried a logical retry fingerprint.
 The absence record saves 33 bytes per such command and requires no entry in
-the in-memory fingerprint index while the command body remains pruned.
+the in-memory fingerprint array. Each archived fingerprint occupies one
+32-byte array entry referenced by its existing payload entry. Rehydrating
+command bytes preserves the original fingerprint or authenticated absence.
 Readers accept the earlier zero-filled absence records. Exact request IDs
 and their original decisions remain available through the compacted history.
 

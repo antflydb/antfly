@@ -22,11 +22,19 @@ const qp = @import("root.zig");
 pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
     const Core = qp.Slot(u256, voters);
     const Store = qp.WalStore(u256, voters, Wal);
+    const ArchivedFingerprint = enum(u64) {
+        unrecorded = 0,
+        absent = 1,
+        _,
+
+        const first_index = 2;
+    };
     const Payload = struct {
         lsn: u64,
         request: u128,
         successor_epoch: u64,
         raft_cut: ?u64 = null,
+        archived_fingerprint: ArchivedFingerprint = .unrecorded,
         slot_bound: bool = false,
     };
     const PayloadKind = enum { command, control, slot_bound };
@@ -224,9 +232,9 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
         compacted_snapshot: ?qp.membership.Anchor = null,
         compacted_application_confirmed: bool = false,
         archive_records_fingerprints: bool = false,
-        // Store actual fingerprints and remember certified absence when
-        // rehydration replaces a compacted payload with the command bytes.
-        compacted_fingerprints: std.AutoHashMapUnmanaged(u256, ?RequestFingerprint) = .{},
+        // Payloads index only the actual fingerprints. The payload itself
+        // preserves authenticated absence when command bytes are rehydrated.
+        compacted_fingerprints: std.ArrayList(RequestFingerprint) = .empty,
         voter_compaction_cut: ?qp.membership.Anchor = null,
         voter_compaction_complete: bool = false,
 
@@ -872,7 +880,7 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
                 queued.content_len = 0;
                 // A zero LSN identifies an authenticated digest and request ID
                 // whose command bytes are supplied only by snapshot recovery.
-                const payload: Payload = .{ .lsn = 0, .request = request, .successor_epoch = 0, .slot_bound = slot_bound };
+                var payload: Payload = .{ .lsn = 0, .request = request, .successor_epoch = 0, .slot_bound = slot_bound };
                 if (slot_bound and (request >> 64 != entry.index or fingerprint != null)) return error.WrongSlot;
                 const new_payload = !self.payloads.contains(entry.value);
                 const pack_native = batch.kind == .voter and self.activated and new_payload;
@@ -902,7 +910,7 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
                 }
                 if (new_payload) {
                     try self.payloads.ensureUnusedCapacity(self.store.a, 1);
-                    if (fingerprint != null) try self.compacted_fingerprints.ensureUnusedCapacity(self.store.a, 1);
+                    payload.archived_fingerprint = try self.storeArchivedFingerprint(fingerprint, slot_bound);
                     if (!pack_native and !pack_inherited) {
                         const frame = &queued.content;
                         frame[0..4].* = if (slot_bound)
@@ -924,7 +932,6 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
                         queued.content_len = end + Mac.mac_length;
                     }
                     self.payloads.putAssumeCapacity(entry.value, payload);
-                    if (fingerprint) |known| self.compacted_fingerprints.putAssumeCapacity(entry.value, known);
                 }
                 if (self.activated) {
                     self.installDecision(entry.index, entry.value, request, entry.epoch);
@@ -968,7 +975,7 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
                         const fingerprint = if (identity == .fingerprint) identity.fingerprint else null;
                         if (self.payloads.get(entry.value)) |payload| {
                             if (payload.lsn != 0 or payload.request != next_entry.request or payload.slot_bound != slot_bound or
-                                (recorded and !std.meta.eql(self.compacted_fingerprints.get(entry.value) orelse null, fingerprint)))
+                                (recorded and !std.meta.eql(self.archivedFingerprint(payload.archived_fingerprint), fingerprint)))
                                 return error.ConflictingDecision;
                         }
                         try batch.copyDecision(entry, next_entry.request, key, fingerprint, slot_bound);
@@ -1228,11 +1235,12 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
                 }
             }
             const terminal = try self.terminalPayload(kind == .control, data);
+            var archived_fingerprint: ArchivedFingerprint = .unrecorded;
             if (self.payloads.get(expected)) |existing| {
                 if (existing.lsn != 0) return null;
                 if (!self.mayRestoreCompactedPayload() or existing.request != request or kind == .control or
                     existing.slot_bound != (kind == .slot_bound)) return error.InvalidConsensusRecord;
-                if (!existing.slot_bound) try self.preserveArchivedFingerprint(expected);
+                archived_fingerprint = existing.archived_fingerprint;
             }
             const a = self.store.a;
             try self.payloads.ensureUnusedCapacity(a, 1);
@@ -1247,15 +1255,24 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
             @memcpy(frame[content_header..], data);
             return .{
                 .frame = frame,
-                .payload = .{ .lsn = 0, .request = request, .successor_epoch = terminal.epoch, .raft_cut = terminal.raft_cut, .slot_bound = kind == .slot_bound },
+                .payload = .{ .lsn = 0, .request = request, .successor_epoch = terminal.epoch, .raft_cut = terminal.raft_cut, .archived_fingerprint = archived_fingerprint, .slot_bound = kind == .slot_bound },
             };
         }
 
-        fn preserveArchivedFingerprint(self: *Self, value: u256) !void {
-            if (self.archive_records_fingerprints) {
-                const entry = try self.compacted_fingerprints.getOrPut(self.store.a, value);
-                if (!entry.found_existing) entry.value_ptr.* = null;
+        fn storeArchivedFingerprint(self: *Self, fingerprint: ?RequestFingerprint, slot_bound: bool) !ArchivedFingerprint {
+            if (fingerprint) |known| {
+                const index = try std.math.add(u64, self.compacted_fingerprints.items.len, ArchivedFingerprint.first_index);
+                try self.compacted_fingerprints.append(self.store.a, known);
+                return @fromBackingInt(@intCast(index));
             }
+            return if (self.archive_records_fingerprints and !slot_bound) .absent else .unrecorded;
+        }
+
+        fn archivedFingerprint(self: *const Self, ref: ArchivedFingerprint) ?RequestFingerprint {
+            return switch (ref) {
+                .unrecorded, .absent => null,
+                else => self.compacted_fingerprints.items[@intCast(@backingInt(ref) - ArchivedFingerprint.first_index)],
+            };
         }
 
         pub fn fetch(self: *Self, a: std.mem.Allocator, value: u256) !Content {
@@ -1601,14 +1618,10 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
         /// cannot be treated as evidence that a fingerprint was absent.
         pub fn requestFingerprint(self: *Self, a: std.mem.Allocator, value: u256, extract: FingerprintExtractor) !?RequestFingerprint {
             try self.checkReady();
-            if (self.payloads.get(value)) |payload| if (payload.slot_bound) return null;
-            if (self.compacted_fingerprints.get(value)) |fingerprint| return fingerprint;
-            if (self.archive_records_fingerprints) {
-                // The manifest distinguishes authenticated absence from an
-                // older archive that never examined the command.
-                if (self.payloads.get(value)) |payload| {
-                    if (payload.lsn == 0) return null;
-                }
+            if (self.payloads.get(value)) |payload| {
+                if (payload.slot_bound) return null;
+                if (payload.archived_fingerprint != .unrecorded)
+                    return self.archivedFingerprint(payload.archived_fingerprint);
             }
             const content = try self.fetch(a, value);
             defer content.deinit(a);
@@ -1993,9 +2006,9 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
                 .payload = if (payload.lsn == 0)
                     .{ .compacted = if (payload.slot_bound)
                         .slot_bound
-                    else if (!self.archive_records_fingerprints)
+                    else if (payload.archived_fingerprint == .unrecorded)
                         .unrecorded
-                    else if (self.compacted_fingerprints.get(position.value) orelse null) |fingerprint|
+                    else if (self.archivedFingerprint(payload.archived_fingerprint)) |fingerprint|
                         .{ .fingerprint = fingerprint }
                     else
                         .absent }
@@ -2282,11 +2295,12 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
             }
             if (isPayloadFrame(frame)) {
                 const content = try decodePayload(frame);
+                var archived_fingerprint: ArchivedFingerprint = .unrecorded;
                 if (self.payloads.get(content.value)) |existing| {
                     if (existing.lsn != 0 or !self.mayRestoreCompactedPayload() or
                         existing.request != content.request or content.kind == .control or
                         existing.slot_bound != (content.kind == .slot_bound)) return error.InvalidConsensusRecord;
-                    if (!existing.slot_bound) try self.preserveArchivedFingerprint(content.value);
+                    archived_fingerprint = existing.archived_fingerprint;
                 }
                 const terminal = try self.terminalPayload(content.kind == .control, frame[content_header..]);
                 try self.payloads.put(self.store.a, content.value, .{
@@ -2294,6 +2308,7 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
                     .request = content.request,
                     .successor_epoch = terminal.epoch,
                     .raft_cut = terminal.raft_cut,
+                    .archived_fingerprint = archived_fingerprint,
                     .slot_bound = content.kind == .slot_bound,
                 });
             } else if (std.mem.startsWith(u8, frame, "QPC")) {
@@ -2319,17 +2334,18 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
                     return error.InvalidConsensusRecord;
                 const value = std.mem.readInt(u256, frame[4..36], .big);
                 if (self.payloads.contains(value)) return error.InvalidConsensusRecord;
-                if (includes_field) {
+                const metadata: ?RequestFingerprint = if (includes_field) blk: {
                     const fingerprint: RequestFingerprint = frame[content_header + 1 .. fingerprint_record_end].*;
-                    const metadata: ?RequestFingerprint = switch (frame[content_header]) {
+                    break :blk switch (frame[content_header]) {
                         0 => if (std.mem.allEqual(u8, &fingerprint, 0)) null else return error.InvalidConsensusRecord,
                         1 => fingerprint,
                         else => return error.InvalidConsensusRecord,
                     };
-                    if (metadata) |known| try self.compacted_fingerprints.put(self.store.a, value, known);
-                }
+                } else null;
                 const request = std.mem.readInt(u128, frame[36..content_header], .little);
-                try self.payloads.put(self.store.a, value, .{ .lsn = 0, .request = request, .successor_epoch = 0, .slot_bound = slot_bound });
+                try self.payloads.ensureUnusedCapacity(self.store.a, 1);
+                const archived_fingerprint = try self.storeArchivedFingerprint(metadata, slot_bound);
+                self.payloads.putAssumeCapacity(value, .{ .lsn = 0, .request = request, .successor_epoch = 0, .archived_fingerprint = archived_fingerprint, .slot_bound = slot_bound });
             } else if (std.mem.startsWith(u8, frame, "QPJ1") or std.mem.startsWith(u8, frame, "QPJ2") or std.mem.startsWith(u8, frame, "QPJ3")) {
                 // Only the authenticated, unpublished compaction prefix
                 // can contain a decision with no separate payload record.
@@ -2342,7 +2358,7 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
                 try self.checkFrontier(index);
                 const value = std.mem.readInt(u256, if (slot_bound) frame[12..44] else frame[4..36], .big);
                 if (self.payloads.contains(value)) return error.InvalidConsensusRecord;
-                const payload: Payload = .{
+                var payload: Payload = .{
                     .lsn = 0,
                     .request = if (slot_bound) slotBoundRequest(index, std.mem.readInt(u64, frame[4..12], .little)) else std.mem.readInt(u128, frame[36..content_header], .little),
                     .successor_epoch = 0,
@@ -2351,7 +2367,8 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
                 try self.checkCompactedDecision(index, payload);
                 try self.payloads.ensureUnusedCapacity(self.store.a, 1);
                 try self.reserveDecision(payload);
-                if (has_fingerprint) try self.compacted_fingerprints.put(self.store.a, value, frame[content_header..][0..@sizeOf(RequestFingerprint)].*);
+                const fingerprint = if (has_fingerprint) frame[content_header..][0..@sizeOf(RequestFingerprint)].* else null;
+                payload.archived_fingerprint = try self.storeArchivedFingerprint(fingerprint, slot_bound);
                 self.payloads.putAssumeCapacity(value, payload);
                 self.installNativeDecision(index, value, payload.request, lsn);
             } else if (std.mem.startsWith(u8, frame, "QPK1") or std.mem.startsWith(u8, frame, "QPK2")) {
@@ -2368,7 +2385,7 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
                 const value = std.mem.readInt(u256, frame[4..36], .big);
                 if (self.payloads.contains(value)) return error.InvalidConsensusRecord;
                 const entry: InheritedDecision = .{ .index = index, .epoch = epoch, .value = value };
-                const payload: Payload = .{
+                var payload: Payload = .{
                     .lsn = 0,
                     .request = std.mem.readInt(u128, frame[36..content_header], .little),
                     .successor_epoch = 0,
@@ -2376,7 +2393,8 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
                 try self.checkCompactedDecision(index, payload);
                 try self.payloads.ensureUnusedCapacity(self.store.a, 1);
                 try self.reserveInheritedDecision(entry, payload);
-                if (has_fingerprint) try self.compacted_fingerprints.put(self.store.a, value, frame[content_header..][0..@sizeOf(RequestFingerprint)].*);
+                const fingerprint = if (has_fingerprint) frame[content_header..][0..@sizeOf(RequestFingerprint)].* else null;
+                payload.archived_fingerprint = try self.storeArchivedFingerprint(fingerprint, false);
                 self.payloads.putAssumeCapacity(value, payload);
                 self.installInheritedDecision(entry, payload);
             } else if (std.mem.startsWith(u8, frame, "QPH1")) {
