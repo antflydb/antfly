@@ -2149,10 +2149,13 @@ test "encrypted full text scratch uses protected runs for root and named Lite bu
     var rng = std.Random.DefaultPrng.init(71043);
     rng.random().bytes(payload);
     for ([_]bool{ false, true }) |reopened| {
+        // Keep the absolute reserve without scaling this small fixture to the host disk.
+        var resources = resource_manager_mod.ResourceManager.init(.{ .disk_safety_floor_divisor = 0 });
+        defer resources.deinit(a);
         var handle = if (reopened)
-            try Handle.open(a, path, .{ .file_key_provider = ring.provider(), .io = io })
+            try Handle.open(a, path, .{ .resource_manager = &resources, .file_key_provider = ring.provider(), .io = io })
         else
-            try Handle.createWithOptions(a, path, .{ .file_key_provider = ring.provider(), .io = io, .reclamation = .{ .enabled = false } });
+            try Handle.createWithOptions(a, path, .{ .resource_manager = &resources, .file_key_provider = ring.provider(), .io = io, .reclamation = .{ .enabled = false } });
         defer handle.deinit();
         for ([_]?[]const u8{ null, "tables/patients" }) |namespace| {
             var opts = db_mod.OpenOptions{ .start_index_workers = false, .start_optional_runtimes = false, .ttl_cleanup = .{ .enabled = false } };

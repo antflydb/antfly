@@ -21,7 +21,7 @@ const Allocator = std.mem.Allocator;
 const sources = @import("../segment_source.zig");
 const cipher = @import("lsm_backend/run_cipher.zig");
 const storage_io = @import("lsm_backend/storage_io.zig");
-const ArtifactFile = @import("artifact_spool.zig").ArtifactFile;
+const TemporaryArtifact = @import("artifact_spool.zig").TemporaryArtifact;
 pub const Protection = cipher.Protection;
 const DirectoryProtection = @import("lsm_backend/wal_cipher.zig").Protection;
 
@@ -104,30 +104,34 @@ const Builder = struct {
     scope: *const Protection,
     id: u64,
     path: []const u8,
-    cleanup_path: ?[]const u8,
-    file: std.Io.File,
     permit: storage_io.ProcessNativeFdPermit,
-    spool: *ArtifactFile,
-    length: usize = 0,
+    spool: TemporaryArtifact,
+    failure: ?anyerror = null,
 
     fn from(raw: *anyopaque) *Builder {
         return @ptrCast(@alignCast(raw));
     }
 
     fn len(raw: *anyopaque) usize {
-        return from(raw).length;
+        return from(raw).spool.length;
     }
 
     fn append(raw: *anyopaque, data: []const u8) !void {
         const self = from(raw);
-        const end = try std.math.add(usize, self.length, data.len);
-        try self.spool.append(self.file, self.scope.io, self.length, data);
-        self.length = end;
+        if (self.failure) |err| return err;
+        return self.spool.append(data) catch |err| {
+            self.failure = err;
+            return err;
+        };
     }
 
     fn patch(raw: *anyopaque, offset: usize, data: []const u8) !void {
         const self = from(raw);
-        try self.spool.patch(self.file, self.scope.io, self.length, offset, data);
+        if (self.failure) |err| return err;
+        return self.spool.patch(offset, data) catch |err| {
+            self.failure = err;
+            return err;
+        };
     }
 
     fn prefix(raw: *anyopaque, length: usize) !u32 {
@@ -136,33 +140,17 @@ const Builder = struct {
 
     fn checksum(raw: *anyopaque, offset: usize, length: usize) !u32 {
         const self = from(raw);
-        if (offset > self.length or length > self.length - offset) return error.EndOfStream;
-        var scratch: [16 * 1024]u8 = undefined;
-        defer std.crypto.secureZero(u8, &scratch);
-        var crc = std.hash.Crc32.init();
-        var pos = offset;
-        const end = offset + length;
-        while (pos < end) {
-            const part = scratch[0..@min(scratch.len, end - pos)];
-            try self.spool.read(self.file, self.scope.io, self.length, pos, part);
-            crc.update(part);
-            pos += part.len;
-        }
-        return crc.final();
+        if (self.failure) |err| return err;
+        return self.spool.checksum(offset, length, std.hash.Crc32) catch |err| {
+            self.failure = err;
+            return err;
+        };
     }
 
     fn destroy(raw: *anyopaque) void {
         const self = from(raw);
-        const io = self.scope.io;
-        self.file.close(io);
+        self.spool.deinit();
         self.permit.release();
-        if (self.cleanup_path) |path| {
-            const previous = io.swapCancelProtection(.blocked);
-            defer _ = io.swapCancelProtection(previous);
-            std.Io.Dir.cwd().deleteFile(io, path) catch {};
-            self.allocator.free(path);
-        }
-        self.spool.destroy(self.allocator);
         self.allocator.free(self.path);
         self.allocator.destroy(self);
     }
@@ -170,6 +158,7 @@ const Builder = struct {
     fn finishSource(raw: *anyopaque) !Source {
         const self = from(raw);
         defer destroy(raw);
+        if (self.failure) |err| return err;
         var atomic = try self.storage.beginAtomicWrite(self.allocator, self.path);
         var active = true;
         defer if (active) atomic.abort();
@@ -179,15 +168,7 @@ const Builder = struct {
         try encoder.init(&atomic, self.scope, self.id);
         defer encoder.deinit();
         var sink = encoder.sink();
-        var scratch: [64 * 1024]u8 = undefined;
-        defer std.crypto.secureZero(u8, &scratch);
-        var pos: usize = 0;
-        while (pos < self.length) {
-            const part = scratch[0..@min(scratch.len, self.length - pos)];
-            try self.spool.read(self.file, self.scope.io, self.length, pos, part);
-            try sink.appendSlice(part);
-            pos += part.len;
-        }
+        try self.spool.replay(&sink);
         try encoder.finish();
         active = false;
         try atomic.finish();
@@ -217,23 +198,18 @@ pub fn begin(allocator: Allocator, source_allocator: Allocator, storage: storage
     errdefer allocator.destroy(builder);
     const target = try allocator.dupe(u8, path);
     errdefer allocator.free(target);
-    const spool = try ArtifactFile.create(allocator, scope.io);
-    errdefer spool.destroy(allocator);
-    var nonce: [16]u8 = undefined;
-    try scope.io.randomSecure(&nonce);
-    const temporary = try std.fmt.allocPrint(allocator, "{s}/.text-spool-{x}", .{ std.fs.path.dirname(path) orelse ".", nonce });
-    errdefer allocator.free(temporary);
     var permit = try storage_io.ProcessNativeFdPermit.acquire(scope.io);
     errdefer permit.release();
-    const dir = std.Io.Dir.cwd();
-    const file = try dir.createFile(scope.io, temporary, .{ .exclusive = true, .read = true, .permissions = .fromMode(0o600) });
-    builder.* = .{ .allocator = allocator, .source_allocator = source_allocator, .path = target, .storage = storage, .scope = scope, .id = id, .cleanup_path = temporary, .file = file, .permit = permit, .spool = spool };
-    if (comptime @import("builtin").os.tag != .windows) {
-        if (dir.deleteFile(scope.io, temporary)) |_| {
-            allocator.free(temporary);
-            builder.cleanup_path = null;
-        } else |_| {}
-    }
+    builder.* = .{
+        .allocator = allocator,
+        .source_allocator = source_allocator,
+        .path = target,
+        .storage = storage,
+        .scope = scope,
+        .id = id,
+        .permit = permit,
+        .spool = try TemporaryArtifact.create(allocator, scope.io, std.fs.path.dirname(path) orelse "."),
+    };
     return .{ .ptr = builder, .vtable = &Builder.vtable };
 }
 
@@ -284,14 +260,39 @@ test "protected directory text builder authenticates spill pages and pins replac
         var pending_active = true;
         defer if (pending_active) pending.abort();
         try pending.appendSlice(data);
-        const builder = Builder.from(pending.ptr);
-        const snapshot = try a.alloc(u8, @intCast((try builder.file.stat(io)).size));
+        const file = Builder.from(pending.ptr).spool.fileForTest();
+        const snapshot = try a.alloc(u8, @intCast((try file.stat(io)).size));
         defer a.free(snapshot);
         try std.testing.expect(snapshot.len > 0);
-        try std.testing.expectEqual(snapshot.len, try builder.file.readPositionalAll(io, snapshot, 0));
+        try std.testing.expectEqual(snapshot.len, try file.readPositionalAll(io, snapshot, 0));
         try std.testing.expect(std.mem.indexOf(u8, snapshot, patch) == null);
         try pending.writeAt(patch_offset, "updated marker");
-        try builder.file.writePositionalAll(io, snapshot, 0);
+        // A checksum can leave the first page cached. Publication must
+        // reauthenticate that page even when it is the next page requested.
+        _ = try pending.crc32Prefix(128);
+        try file.writePositionalAll(io, snapshot[0..TemporaryArtifact.diskLength(64 * 1024)], 0);
+        pending_active = false;
+        try std.testing.expectError(error.AuthenticationFailed, pending.finish());
+        var retained = try open(a, storage.storage(), target, &protection, 5);
+        defer retained.close();
+        try retained.readInto(0, part[0.."new contents".len]);
+        try std.testing.expectEqualStrings("new contents", part[0.."new contents".len]);
+    }
+    // A failed read during a cross-page patch can leave its first page
+    // updated. Restoring the damaged second frame cannot permit publication.
+    {
+        var pending = try begin(a, a, storage.storage(), target, &protection, 5);
+        var pending_active = true;
+        defer if (pending_active) pending.abort();
+        try pending.appendSlice(data);
+        const file = Builder.from(pending.ptr).spool.fileForTest();
+        const second = TemporaryArtifact.diskLength(64 * 1024);
+        var byte: [1]u8 = undefined;
+        try std.testing.expectEqual(1, try file.readPositionalAll(io, &byte, second));
+        try file.writePositionalAll(io, &.{byte[0] ^ 1}, second);
+        try std.testing.expectError(error.AuthenticationFailed, pending.writeAt(patch_offset, "partial replacement"));
+        try file.writePositionalAll(io, &byte, second);
+        try std.testing.expectError(error.AuthenticationFailed, pending.appendSlice("retry"));
         pending_active = false;
         try std.testing.expectError(error.AuthenticationFailed, pending.finish());
         var retained = try open(a, storage.storage(), target, &protection, 5);

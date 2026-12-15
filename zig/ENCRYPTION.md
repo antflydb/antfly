@@ -3086,7 +3086,7 @@ two-pass output byte for byte and rejected a modified inventory page.
 The data-sync suite verified cross-page archive reads, detected changed
 vector bytes and refused a spill whose final tag exceeded the budget.
 Both shared storage linkage probes checked that the caller's one-byte
-limit reaches the owner. Five platform scratch tests also passed with
+limit reaches the owner. Six platform scratch tests also passed with
 `-Dstrip=true` in Debug and with `-fstrip` in ReleaseFast. These are
 correctness checks. They do not measure backup throughput.
 
@@ -3104,6 +3104,16 @@ Sequential files and index blocks share the same in-place frame reader
 and writer. SQL can prepare batches before dispatching ciphertext writes.
 No path calls a key provider during I/O. Losing the process discards the
 keys, so these files cannot serve as checkpoints.
+
+The [protected text segment builder](pkg/antfly-embedded/src/storage/protected_text_segment.zig)
+and [HBC posting builder](pkg/antfly-embedded/src/storage/protected_posting_segment.zig)
+share a temporary artifact file. Checksums consume authenticated page
+slices directly. Publication discards the cached page and authenticates
+each disk page again as it feeds the durable segment encoder. This removes
+the separate 16 KiB checksum buffer and 64 KiB publication buffer. A
+failed append, patch or checksum prevents publication even if the damaged
+bytes are subsequently repaired. A reader holding a lease on the previous
+generation can continue reading it.
 
 [Lite artifact staging](pkg/antfly-embedded/src/storage/lite/artifact_staging.zig)
 inherits protection when an atomic writer opens. Small writes stay in

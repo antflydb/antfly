@@ -325,17 +325,7 @@ const Writer = struct {
         const self = from(raw);
         if (self.failed or offset > self.length or length > self.length - offset) return error.InvalidAtomicWriteOffset;
         errdefer self.failed = true;
-        var buffer: [8192]u8 = undefined;
-        defer std.crypto.secureZero(u8, &buffer);
-        var crc = Crc32.init();
-        var pos: usize = 0;
-        while (pos < length) {
-            const bytes = buffer[0..@min(buffer.len, length - pos)];
-            try self.run.read(self.file, self.owner.io, self.length, offset + pos, bytes);
-            crc.update(bytes);
-            pos += bytes.len;
-        }
-        return crc.final();
+        return self.run.checksum(self.file, self.owner.io, self.length, offset, length, Crc32);
     }
     // Called with the namespace locked. Allocate all metadata before rename.
     fn publish(self: *Writer, sync: bool) !void {

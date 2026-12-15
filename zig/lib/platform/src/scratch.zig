@@ -412,12 +412,43 @@ pub fn BufferedFile(comptime size: usize) type {
             }
         }
 
-        pub fn read(self: *Self, file: std.Io.File, io: std.Io, total: usize, offset: usize, out: []u8) !void {
-            if (offset > total or out.len > total - offset) return error.EndOfStream;
+        /// The callback borrows each authenticated slice until it returns.
+        /// It must not access the file recursively or retain a slice.
+        fn visitRange(self: *Self, file: std.Io.File, io: std.Io, total: usize, offset: usize, length: usize, context: anytype, comptime visit: anytype) !void {
+            if (offset > total or length > total - offset) return error.EndOfStream;
             const tail_start = total - total % page_size;
-            const from_disk = @min(tail_start -| offset, out.len);
-            if (from_disk != 0) try self.spool.read(file, io, tail_start, offset, out[0..from_disk]);
-            if (from_disk != out.len) @memcpy(out[from_disk..], self.tail[offset + from_disk - tail_start ..][0 .. out.len - from_disk]);
+            const end = offset + length;
+            var pos = offset;
+            while (pos < end and pos < tail_start) {
+                const start = pos - pos % page_size;
+                const page = try self.spool.load(file, io, tail_start, start);
+                const next = @min(end, start + page_size);
+                try visit(context, page[pos - start .. next - start]);
+                pos = next;
+            }
+            if (pos < end) try visit(context, self.tail[pos - tail_start .. end - tail_start]);
+        }
+
+        pub fn read(self: *Self, file: std.Io.File, io: std.Io, total: usize, offset: usize, out: []u8) !void {
+            const Copy = struct {
+                fn write(dest: *[]u8, bytes: []const u8) !void {
+                    @memcpy(dest.*[0..bytes.len], bytes);
+                    dest.* = dest.*[bytes.len..];
+                }
+            };
+            var remaining = out;
+            try self.visitRange(file, io, total, offset, out.len, &remaining, Copy.write);
+        }
+
+        pub fn checksum(self: *Self, file: std.Io.File, io: std.Io, total: usize, offset: usize, length: usize, comptime Crc: type) !u32 {
+            const Update = struct {
+                fn write(crc: *Crc, bytes: []const u8) !void {
+                    crc.update(bytes);
+                }
+            };
+            var crc = Crc.init();
+            try self.visitRange(file, io, total, offset, length, &crc, Update.write);
+            return crc.final();
         }
 
         pub fn patch(self: *Self, file: std.Io.File, io: std.Io, total: usize, offset: usize, data: []const u8) !void {
@@ -603,6 +634,22 @@ pub fn TemporaryFile(comptime size: usize) type {
 
         pub fn read(self: *Self, offset: usize, out: []u8) !void {
             try self.buffer.read(self.backing.file, self.backing.io, self.length, offset, out);
+        }
+
+        pub fn checksum(self: *Self, offset: usize, length: usize, comptime Crc: type) !u32 {
+            return self.buffer.checksum(self.backing.file, self.backing.io, self.length, offset, length, Crc);
+        }
+
+        /// Reauthenticate every disk page before forwarding it for publication.
+        /// The caller must abort the unpublished destination on any error.
+        pub fn replay(self: *Self, sink: anytype) !void {
+            const Forward = struct {
+                fn write(dest: @TypeOf(sink), bytes: []const u8) !void {
+                    try dest.appendSlice(bytes);
+                }
+            };
+            self.buffer.spool.cached_start = null;
+            try self.buffer.visitRange(self.backing.file, self.backing.io, self.length, 0, self.length, sink, Forward.write);
         }
 
         pub fn truncate(self: *Self, length: usize) !void {
@@ -914,4 +961,58 @@ test "scratch writer accounts for tags at exact disk boundaries and authenticate
     try std.testing.expectEqualSlices(u8, &input, &output);
     try file.fileForTest().writePositionalAll(std.testing.io, &@as([80]u8, @splat(0)), 0);
     try std.testing.expectError(error.AuthenticationFailed, file.read(0, &output));
+}
+
+test "authenticated scratch visits bounded ranges and rechecks cached pages on publication" {
+    if (comptime @import("builtin").os.tag == .freestanding) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    defer a.free(path);
+    const File = TemporaryFile(64);
+    var file = try File.create(a, io, path);
+    defer file.deinit();
+    const Sink = struct {
+        bytes: [147]u8 = undefined,
+        used: usize = 0,
+        limit: usize = 147,
+
+        fn appendSlice(self: *@This(), data: []const u8) !void {
+            if (self.used + data.len > self.limit) return error.NoSpaceLeft;
+            @memcpy(self.bytes[self.used..][0..data.len], data);
+            self.used += data.len;
+        }
+    };
+    var input: [147]u8 = undefined;
+    for (&input, 0..) |*byte, i| byte.* = @intCast(i);
+    var sink = Sink{};
+    try file.replay(&sink);
+    try std.testing.expectEqual(0, sink.used);
+    try file.append(&input);
+    for ([_]usize{ 0, 1, 63, 64, 65, 127, 128, 129, input.len }) |start| {
+        for ([_]usize{ start, @min(start + 1, input.len), input.len }) |end| {
+            const n = end - start;
+            const crc = try file.checksum(start, n, std.hash.Crc32);
+            try std.testing.expectEqual(std.hash.Crc32.hash(input[start..end]), crc);
+            var out: [input.len]u8 = undefined;
+            try file.read(start, out[0..n]);
+            try std.testing.expectEqualSlices(u8, input[start..end], out[0..n]);
+        }
+    }
+    try std.testing.expectError(error.EndOfStream, file.checksum(input.len, 1, std.hash.Crc32));
+    try std.testing.expectError(error.EndOfStream, file.checksum(1, std.math.maxInt(usize), std.hash.Crc32));
+    sink.limit = 64;
+    try std.testing.expectError(error.NoSpaceLeft, file.replay(&sink));
+    try std.testing.expectEqual(64, sink.used);
+    sink = .{};
+    try file.replay(&sink);
+    try std.testing.expectEqualSlices(u8, &input, sink.bytes[0..sink.used]);
+
+    _ = try file.checksum(0, 1, std.hash.Crc32);
+    try file.fileForTest().writePositionalAll(io, &@as([80]u8, @splat(0)), 0);
+    sink = .{};
+    try std.testing.expectError(error.AuthenticationFailed, file.replay(&sink));
+    try std.testing.expectEqual(0, sink.used);
 }

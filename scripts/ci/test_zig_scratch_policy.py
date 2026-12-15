@@ -345,6 +345,25 @@ class ScratchPolicy(unittest.TestCase):
             with self.subTest(path=path.name):
                 self.assertEqual(list(operations(path.read_text(), methods)), [])
 
+    def test_protected_segment_builders_replay_shared_scratch(self):
+        storage = ROOT / "antfly-embedded/src/storage"
+        text = (storage / "protected_text_segment.zig").read_text()
+        builder = text[text.index("const Builder = struct") :]
+        methods = OPERATOR_IO | {
+            "readPositionalAll",
+            "fileForTest",
+            "backing",
+            "file",
+            "buffer",
+            "key",
+            "replay",
+        }
+        self.assertEqual(
+            list(operations(builder, methods)), [("finishSource", "replay")]
+        )
+        posting = (storage / "protected_posting_segment.zig").read_text()
+        self.assertEqual(list(operations(posting, OPERATOR_IO)), [])
+
     def test_private_index_runs_have_no_raw_io_fallback(self):
         embedded = ROOT / "antfly-embedded/src"
         methods = WRITERS | {"readPositionalAll", "setLength"}
