@@ -8043,16 +8043,20 @@ direction requires repair before serving the projection.
 [Graph storage](pkg/antfly-embedded/src/graph/graph.zig) ·
 [Directory graph tests](../py/packages/embedded/tests/test_directory_graph_encryption.py)
 
-Stripped Debug CLI `dff479699e67` passed the three-voter [graph recovery
+Stripped Debug CLI `d82a3a57b777` passed the three-voter [graph recovery
 drills](e2e/antfly/test_backup_restore.py) with QuePaxa and with Raft on
 encrypted APFS. The drills queried both directions through each voter,
 killed all data processes, checked each stopped replica for the source
 and target identifiers, verified the directional WALs with the parent
-keyring, then repeated the queries after restart. QuePaxa used
-`full_index` acknowledgment. Raft used `write` and explicit visibility
-checks. Raft `full_index` timed out both through a forwarding peer and
-in a separate request directed at the reported leader. That acknowledgment
-remains unqualified. The embedded library `fdae6ca31d97` passed cold
+keyring, then repeated the queries after restart. Both backends acknowledged
+`full_index` for a single batch containing an edge-only source and a
+searchable destination. The journal records the edge artifact without
+requiring a primary row for its source. This prevents the text worker
+from waiting indefinitely for a document that the write never creates.
+The test requires the batch response even when document reads could
+otherwise confirm a commit.
+
+The embedded library `fdae6ca31d97` passed cold
 reopen and encrypted portable restore with independent keyrings, including
 a plaintext graph source. The interrupted reverse rebuild test recovered
 all 1,500 incoming edges after reopening an encrypted cursor.

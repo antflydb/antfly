@@ -3743,7 +3743,7 @@ def _exercise_graph_cold_restart(cluster):
             "links",
             "graph",
         )
-        _batch_cluster_docs_when_writable(
+        batch = _batch_cluster_docs_when_writable(
             cluster,
             session,
             table,
@@ -3751,10 +3751,12 @@ def _exercise_graph_cold_restart(cluster):
                 start: {"_edges": {"links": {"cites": [{"target": end}]}}},
                 end: {"title": "destination"},
             },
-            # Raft acknowledges the committed write. Require both graph
-            # projections to be queryable through every voter before shutdown.
-            sync_level="write" if cluster.backend == "raft" else "full_index",
+            sync_level="full_index",
         )
+
+        # Document reads can reconcile a lost write response, but cannot
+        # establish that the requested index barrier was acknowledged.
+        assert batch is not None and batch["inserted"] == 2, cluster.debug_logs()
 
         def visible(api_url):
             response = session.post(

@@ -7341,8 +7341,9 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 }
             }
 
+            // Match recordFromDerivedBatch. Direct edge mutations identify
+            // artifacts and do not imply a primary upsert for their owner.
             for (req.graph_writes) |write| {
-                try appendUniqueReplayRecordKeyWithSet(alloc, &changed_doc_keys, &changed_doc_key_set, if (write.owner_document.len > 0) write.owner_document else if (write.owner.len > 0) write.owner else write.source);
                 const artifact_key = try internal_keys.graphRelationshipArtifactKeyAlloc(alloc, if (write.owner_document.len > 0) write.owner_document else if (write.owner.len > 0) write.owner else write.source, write.index_name, write.edge_type, write.target, write.source, write.edge_id);
                 defer alloc.free(artifact_key);
                 try appendUniqueReplayRecordKeyWithSet(alloc, &thin_changed_artifact_keys, &thin_changed_artifact_key_set, artifact_key);
@@ -7353,7 +7354,6 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 // does not delete the source document. Classifying it as a document
                 // deletion makes graph replay clear every source edge before applying
                 // the targeted artifact delta.
-                try appendUniqueReplayRecordKeyWithSet(alloc, &changed_doc_keys, &changed_doc_key_set, if (delete.owner_document.len > 0) delete.owner_document else if (delete.owner.len > 0) delete.owner else delete.source);
                 const artifact_key = try internal_keys.graphRelationshipArtifactKeyAlloc(alloc, if (delete.owner_document.len > 0) delete.owner_document else if (delete.owner.len > 0) delete.owner else delete.source, delete.index_name, delete.edge_type, delete.target, delete.source, delete.edge_id);
                 defer alloc.free(artifact_key);
                 try appendUniqueReplayRecordKeyWithSet(alloc, &thin_changed_artifact_keys, &thin_changed_artifact_key_set, artifact_key);
