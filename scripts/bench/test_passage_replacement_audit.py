@@ -53,6 +53,22 @@ class AuditTest(unittest.TestCase):
         ).replace("split_diagnostic matching_rows", "")
         self.assertEqual(audit(default, "default")["budget"]["requested"], 8)
 
+    def test_exact_fallback_cannot_qualify_either_arm(self):
+        fallback = (
+            trial()
+            .replace(
+                "split_matching members=10 guarded=true groups=4 prefix=8 requested=3",
+                "split_exact_routing members=10",
+            )
+            .replace(
+                "split_diagnostic matching_rows",
+                "split_diagnostic matching_rows_fallback",
+            )
+        )
+        for mode in ("default", "matching_rows"):
+            with self.subTest(mode=mode), self.assertRaises(ValueError):
+                audit(fallback, mode)
+
     def test_fail_closed(self):
         for before, after in [
             ("last=22", "last=21"),

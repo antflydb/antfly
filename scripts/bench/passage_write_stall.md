@@ -6730,3 +6730,64 @@ in 100.20 seconds, again missing the 90-second gate. The diagnostic
 passed once. Treat its result as provisional pending replication and
 paired recall. Neither an embedded open nor a diagnostic run qualifies
 the public service.
+
+### Cross-tenant split control
+
+Use Python 3.11 or later from `zig/` with the local DB test binary.
+
+```sh
+zig build install-passage-replacement-bench
+python3.13 ../scripts/bench/passage_split_mirror.py zig-out/bin/passage-replacement-bench
+```
+
+This generates a public synthetic fixture without a corpus or server.
+It pairs eight scopes across two tenants. Each pair shares a query and
+identical seven-copy vector groups with distinct document identities.
+The filter ID list includes foreign keys, so an incorrect result can
+have a perfect score. Exhaustive scoped cosine labels include boundary
+ties. Each run checks tenant, page, uniqueness and ordered hits after
+reopening its own DB. The comparison reports differences in per-query
+hit counts across treatments. It cannot prove that all treatments
+returned the same IDs.
+
+For each of three insertion orders, build with exact splits, current
+defaults and the matching-row diagnostic. Repeat after moving 128
+documents between tenants, deleting 64 and inserting 64. The receipt
+requires the observed diagnostic markers, the fixture digest, both
+search passes and the targeted mutation checks. Compare requested
+prefix rows separately from physical reads. A matching-row plan
+declined for size or allocation pressure falls back to exact routing
+and emits a distinct diagnostic so neither arm can count it as a pass.
+A real vector load failure still propagates to the caller.
+
+On both local Debug builds the three insertion orders agreed across
+all three treatments on each of 24 query/order hit counts at both
+cutoffs, separately before and after mutations. They scored 208 of
+240 hits at 10 and 1,756 of 2,400 at 100 before mutation. The mutated
+builds scored 220 and 1,800. The 96 guarded splits requested 2,128
+old vectors with matching rows versus 15,246 with the default in
+each comparison. The broad search checks reject foreign IDs even
+when an identical vector belongs to the other tenant.
+
+### Matching-row recall on the frozen sample
+
+The v0.3.x Linux diagnostic used 16,384 sampled members with natural
+duplicates, 408 scoped variants of 90 questions, orders 17, 31 and 83
+and balanced effort. Each fresh process checked the ordering again on
+reopen. The 1,224 query/order pairs matched the corresponding earlier
+shipping guard's hit counts at both cutoffs on the same fixture digest.
+The 12 guarded events out of 427 eligible splits requested 424 old
+vectors versus 1,997 for the guard. Across all eligible splits there
+were 70,563 old rows. The sample has much less repetition than the
+populated replacement shard.
+
+| Cutoff | Exact splits | Matching rows | Difference in percentage points | Paired 95% interval |
+| --- | ---: | ---: | ---: | ---: |
+| 10 | 98.791% | 98.325% | −0.466 | [−0.703, −0.235] |
+| 100 | 95.063% | 94.573% | −0.490 | [−0.685, −0.302] |
+
+The bootstrap resamples whole questions with their variants and
+insertion orders. Both intervals include losses beyond 0.5 points
+relative to exact splits. Matching an earlier approximate control
+does not establish that budget or generalize to other corpora.
+The Linux trial preceded the collision and allocation hardening.

@@ -9759,7 +9759,17 @@ const SplitRowContext = struct {
     set: *const proto.RaBitQuantizedVectorSet,
 
     pub fn hash(ctx: @This(), i: usize) u64 {
-        return std.hash.Wyhash.hash(0, ctx.set.exCode(i));
+        // Repeated extended codes trigger the guard. Mixing the other
+        // columns avoids a long collision chain for distinct residuals.
+        const s = ctx.set;
+        var h = std.hash.Wyhash.init(s.code_counts[i]);
+        h.update(s.exCode(i));
+        h.update(std.mem.sliceAsBytes(s.codes.atConst(i)));
+        h.update(std.mem.sliceAsBytes(s.ex_factors[i * 2 ..][0..2]));
+        for ([_][]const f32{ s.centroid_distances, s.centroid_dot_products, s.quantized_dot_products }) |column| {
+            h.update(std.mem.asBytes(&column[i]));
+        }
+        return h.final();
     }
 
     pub fn eql(ctx: @This(), i: usize, j: usize) bool {
@@ -9810,24 +9820,56 @@ fn scatterMatchingRows(matrix: []f32, dims: usize, slots: []const usize) void {
     }
 }
 
+const SplitRowPlan = struct {
+    slots: []usize,
+    selected: []u64,
+    groups: usize,
+    reads: usize,
+
+    fn deinit(self: @This(), alloc: std.mem.Allocator) void {
+        alloc.free(self.selected);
+        alloc.free(self.slots);
+    }
+
+    // All optional allocations precede the first load or matrix change.
+    // A declined plan can safely fall back to the existing exact guard.
+    fn init(alloc: std.mem.Allocator, codes: *const proto.RaBitQuantizedVectorSet, ids: []const u64, prefix: usize) ?@This() {
+        if (ids.len > 8192 or prefix == 0 or prefix >= ids.len) return null;
+        const slots = alloc.alloc(usize, prefix) catch return null;
+        const selected = alloc.alloc(u64, prefix) catch {
+            alloc.free(slots);
+            return null;
+        };
+        const result = planMatchingRows(alloc, codes, ids, slots, selected) catch {
+            alloc.free(selected);
+            alloc.free(slots);
+            return null;
+        };
+        return .{ .slots = slots, .selected = selected, .groups = result.groups, .reads = result.reads };
+    }
+};
+
 fn matchingRowsExperiment(self: anytype, txn: anytype, options: hbc_runtime.BatchInsertOptions, ids: []const u64, matrix: []f32, codes: *const proto.RaBitQuantizedVectorSet) !void {
     const batch = options.batch_vectors orelse return error.InvalidSplitDiagnostic;
     var prefix = ids.len;
     while (prefix > 0 and batch.get(ids[prefix - 1]) != null) prefix -= 1;
-    if (prefix == 0 or prefix == ids.len or ids.len > 8192) return error.InvalidSplitDiagnostic;
+    if (prefix == 0 or prefix == ids.len) return error.InvalidSplitDiagnostic;
     const guarded = repetitiveSplitCodes(self.alloc, codes);
     var groups = ids.len;
     var reads: usize = 0;
     if (guarded) {
-        const slots = try self.alloc.alloc(usize, prefix);
-        defer self.alloc.free(slots);
-        const selected = try self.alloc.alloc(u64, prefix);
-        defer self.alloc.free(selected);
-        const plan = try planMatchingRows(self.alloc, codes, ids, slots, selected);
+        const plan = SplitRowPlan.init(self.alloc, codes, ids, prefix) orelse {
+            // A fallback is valid for serving, but must fail a benchmark
+            // claiming complete representative coverage.
+            try loadTransformedVectorIdsIntoMatrix(self, txn, ids, matrix, options);
+            std.debug.print("split_exact_routing members={}\nsplit_diagnostic matching_rows_fallback\n", .{ids.len});
+            return;
+        };
+        defer plan.deinit(self.alloc);
         groups = plan.groups;
         reads = plan.reads;
-        if (reads > 0) try loadTransformedVectorIdsIntoMatrix(self, txn, selected[0..reads], matrix[0 .. reads * self.config.dims], options);
-        scatterMatchingRows(matrix, self.config.dims, slots);
+        if (reads > 0) try loadTransformedVectorIdsIntoMatrix(self, txn, plan.selected[0..reads], matrix[0 .. reads * self.config.dims], options);
+        scatterMatchingRows(matrix, self.config.dims, plan.slots);
     }
     std.debug.print("split_matching members={} guarded={} groups={} prefix={} requested={}\nsplit_diagnostic matching_rows\n", .{ ids.len, guarded, groups, prefix, reads });
 }
@@ -9842,6 +9884,35 @@ test "four bit split matching rows reuse batch and preserve independent equal-co
     factors[7] = 2;
     signs[5] = 1;
     const set = proto.RaBitQuantizedVectorSet{ .centroid = &center, .code_counts = &counts, .codes = .{ .width = 1, .count = 7, .data = &signs }, .centroid_distances = &scalars, .quantized_dot_products = &scalars, .centroid_dot_products = &scalars, .ex_bits = 4, .ex_codes = &words, .ex_factors = &factors };
+    const ids = [_]u64{ 1, 2, 3, 4, 5, 6, 7 };
+    for (0..3) |fail_at| {
+        var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = fail_at });
+        try std.testing.expect(SplitRowPlan.init(failing.allocator(), &set, &ids, 6) == null);
+        try std.testing.expect(failing.has_induced_failure);
+    }
+    try std.testing.expect(SplitRowPlan.init(std.testing.allocator, &set, &ids, 0) == null);
+    try std.testing.expect(SplitRowPlan.init(std.testing.allocator, &set, &ids, ids.len) == null);
+    const oversized: [8193]u64 = undefined;
+    try std.testing.expect(SplitRowPlan.init(std.testing.allocator, &set, &oversized, 6) == null);
+    // Force every row into the same bucket. A hash alone must never
+    // substitute a vector with different sign words or refinement factors.
+    const Collision = struct {
+        ctx: SplitRowContext,
+        pub fn hash(_: @This(), _: usize) u64 {
+            return 0;
+        }
+        pub fn eql(c: @This(), a: usize, b: usize) bool {
+            return c.ctx.eql(a, b);
+        }
+    };
+    const collision = Collision{ .ctx = .{ .set = &set } };
+    var map: std.HashMapUnmanaged(usize, void, Collision, 80) = .empty;
+    defer map.deinit(std.testing.allocator);
+    for (0..ids.len) |i| try map.putContext(std.testing.allocator, i, {}, collision);
+    try std.testing.expectEqual(4, map.count());
+    const bounded = SplitRowPlan.init(std.testing.allocator, &set, &ids, 6) orelse return error.MissingSplitPlan;
+    defer bounded.deinit(std.testing.allocator);
+    try std.testing.expectEqualSlices(u64, &.{ 2, 4, 6 }, bounded.selected[0..bounded.reads]);
     var slots: [6]usize = undefined;
     var requested: [6]u64 = undefined;
     const plan = try planMatchingRows(std.testing.allocator, &set, &.{ 1, 2, 3, 4, 5, 6, 7 }, &slots, &requested);
