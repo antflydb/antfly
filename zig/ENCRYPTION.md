@@ -754,6 +754,25 @@ index is absent. Both archives rounded to 64.4 MiB.
 | Absent | 6.70 s | 226 MiB | 80.4 MiB |
 | Default on both tables | 30.50 s | 1,906 MiB | 424.5 MiB |
 
+Staged Lite restore now builds the text indexes at activation. This avoids
+reopening populated indexes immediately after building them. The restore
+also reserves replay sequences before backfill so the first update or
+delete supersedes the restored version. The [file tests](../py/packages/embedded/tests/test_file_encryption.py)
+check this in both namespaces after indexing and after a cold reopen.
+
+Six fresh processes restored the same indexed 64.4 MiB archive in the
+order A, B, C, C, B, A with stripped ReleaseFast libraries on encrypted
+APFS. Each run verified both index counts and all documents.
+
+| Library | Peak RSS (MiB) | Create, import and close (s) |
+| --- | ---: | ---: |
+| A · original `f9304ebdfd11` | 1,869 / 1,597 | 14.38 / 26.66 |
+| B · deferred backfill only `df8970dc0c06` | 1,253 / 1,122 | 23.93 / 45.12 |
+| C · deferred backfill and replay reservation `f84b108cb214` | 1,204 / 1,270 | 14.23 / 45.98 |
+
+Both C runs used less peak memory than either A run. File size remained
+418–431 MiB across builds. These runs establish no throughput improvement.
+
 The shared host showed substantial timing variability. Each sweep point
 is a single observation. The high-water marks include Python and native
 memory. Restore memory and file growth need profiling within import before
@@ -3166,9 +3185,9 @@ evaluation also checks generated fields used only for computation or
 filtering. The owner loads the combined set of inputs under the same
 grants. The response projects only the requested return fields.
 A qualified terminal target can use a single outward hop with an
-explicit anchor. Optional branches may bind additional source-table
-nodes, but cannot declare a qualified target or expand an edge to or
-from the required remote terminal. MATCH can compare bound identities
+explicit anchor. Required and optional branches may bind qualified
+targets. Later branches cannot expand an edge to or from an already
+bound remote terminal. MATCH can compare bound identities
 with `not_equal` and test for an absent edge with `not_exists`. A probe
 involving the qualified target must follow a single outward hop from
 the source. The target cannot start another expansion. The target's
@@ -3180,6 +3199,12 @@ verified incoming and outgoing MATCH bindings on one and three shards in
 directories and on encrypted APFS. Revoking source access denied both
 directions through restart. Regrant restored the bindings, and a source
 row policy excluding an input denied the query.
+
+Stripped Debug CLI `2f9261657806` verified optional remote bindings
+on one and three shards in directories and on encrypted APFS. A missing
+target returned null. A local match with the same key could not substitute
+for the remote document. Revocation denied the query through restart
+and regrant restored the remote artifact.
 
 Stripped Debug CLI `814d1c428e66` passed four cross-table tests with
 optional source branches on one and three shards in ordinary directories
@@ -5920,6 +5945,11 @@ pgwire, Antfly decrypts a fragmented PostgreSQL `unicode-mode=1` message as
 both UTF-8 text and the original bytes. PostgreSQL also verifies the literal
 packet type emitted by Antfly for Unicode text and for binary values.
 The pgwire test also verifies PostgreSQL's optional CRLF conversion.
+Stripped Debug CLI `2f9261657806` and PostgreSQL 18.7 both decrypted
+text and binary values with one-byte fragments in the symmetric session
+key and integrity-protected data packets. Both rejected damaged ciphertext
+with SQLSTATE `39000`. Antfly charges the SQL work budget while measuring
+the packet and checks for cancellation during reassembly.
 After verifying OpenPGP integrity, Antfly accepts ZIP, ZLIB and
 algorithm-zero containers. Algorithm zero carries an uncompressed
 literal packet. PostgreSQL 18.7 also decoded both definite-length and
@@ -7252,6 +7282,14 @@ The old archive key failed without publishing a restore or leaving staging
 files. Cold recovery with only the replacement copy and keys verified
 documents, SQL rows and the released full-text index. Rolling cluster
 upgrades require separate qualification.
+
+Stripped Debug CLI `2f9261657806` and stripped ReleaseFast SDK
+`f84b108cb214` passed all 24 offline cases on encrypted APFS. Four cases
+rotate the encrypted Lite file after importing a v0.3.10 directory or
+v7 export. Rewrap retained the file ID and rekey changed it. Both rejected
+the original key and recovered with only the replacement key. Verification
+covered cold document and SQL reads, unique constraint enforcement and
+full-text search before and after a new insert.
 
 [Released writer and recovery cases](../py/packages/embedded/tests/test_released_plaintext_upgrade.py)
 
