@@ -6861,3 +6861,44 @@ This diagnostic reads journal pages and the performance audit rejects
 its receipts. Use `--suite-filter 'passage replay inventory'` on the
 standalone binary to test skipped reservations, unrelated commits,
 missing acknowledgements and incorrect lane attribution.
+
+### Repeat with three primary sequence observations
+
+The four-bit standalone fixture at `7d5f865eed` ran on the matched
+4-vCPU, 8 GiB Linux VM at 300 read IOPS. Each fresh copy began at
+8715 and acknowledged 128 batches of 128 rows while replay was paused.
+The primary sequence after worker resume always equaled the sequence at
+acknowledgement. All four reopened with 100 ordered HBC matches.
+
+| Run order | Ack sequence | Physical reads | Write p95 ms | Targeted s | Caught up s | Rank one s | Active checks |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Default A | 8845 | 30,968 | 284 | 108.35 | 108.90 | 111.34 | 10,444 |
+| Matching A | 8843 | 19,725 | 267 | 68.90 | 69.57 | 70.79 | 6,472 |
+| Matching B | 8843 | 20,183 | 290 | 70.52 | 71.86 | 72.93 | 6,579 |
+| Default B | 8843 | 29,083 | 279 | 100.30 | 100.77 | 103.08 | 9,419 |
+
+Both controls exceeded the 90-second deadline. All runs split 91 leaves
+with 90 guarded and 14,385 prefix rows. Matching requested 5,445 old
+vectors versus 14,247. The strict paired comparison still fails.
+Default A had already advanced two additional positions before worker
+resume. The binary predates per-batch sequence and journal diagnostics.
+An individual run cannot attribute those two positions retrospectively.
+
+Run the standalone binary with
+`--suite-filter 'document write progresses while vector writer'` for
+a deterministic example. The vector writer reserves a position, defers
+payload preparation under WAL pressure and releases admission. Another
+document commits before the vector retries. The snapshot then contains
+two committed records and one absent position. After reopen both
+documents are visible and the vector ranks first.
+
+A separate populated diagnostic at `ffee23ab61` enabled both inventory
+and `ANTFLY_BENCH_WRITE_STALL_TRACE=1`. It advanced from 8715 to 8844
+with 128 foreground records, one absent position and zero additional
+records. Restrict phase counts to the final 128 completed submissions
+before inventory, excluding setup writes. The batch after 108 commits
+crossed the gap. It entered primary submission twice, deferred and
+completed source preparation once and committed once. Every other batch
+submitted once and committed once. This identifies the cause in this
+diagnostic. The default again exceeded the deadline. Inventory timing
+is excluded from performance comparisons.
