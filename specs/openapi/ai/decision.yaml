@@ -91,6 +91,10 @@ components:
         to these levels.
     ChoiceDecisionQuestion:
       type: object
+      description: >-
+        GLiNER reserves parentheses and the schema markers [P], [L], [C], [E], [R],
+        [DESCRIPTION], [EXAMPLE], [OUTPUT], [SEP_TEXT] and [SEP_STRUCT] in names,
+        instructions, choice values and descriptions. Input text is unrestricted.
       additionalProperties: false
       required:
       - type

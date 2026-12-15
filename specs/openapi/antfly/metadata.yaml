@@ -3873,6 +3873,32 @@ components:
           description: Human-readable last extraction or materialization error summary, when available.
         reprocess:
           $ref: "#/components/schemas/DocumentArtifactReprocessStatus"
+        resolution:
+          type: object
+          description: Document-scoped resolver output when fetched by the configured resolution_artifact name. Reprocessing this alias refreshes its source artifact.
+          properties:
+            config_generation:
+              type: integer
+            skipped_mentions:
+              type: integer
+            entities:
+              type: array
+              items:
+                type: object
+                properties:
+                  local_id:
+                    type: string
+                  decision:
+                    type: string
+                  confidence:
+                    type: number
+                  doc_ref:
+                    type: object
+                    properties:
+                      table:
+                        type: string
+                      key:
+                        type: string
         manifest_json:
           type: string
           description: "Opaque JSON manifest for the artifact units and provenance. Present only for raw detail responses. Newly produced document-extraction generations include the declared execution policy under execution, including on failed generations; it is not a measured provider budget. Older manifests may omit it."

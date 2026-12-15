@@ -67,6 +67,7 @@ const Worker = struct {
     catch_up_active: bool = false,
     last_replay_tail_records: u64 = 0,
     recoverable_retry_backoff: catch_up_policy.RecoverableRetryBackoff = .{},
+    capacity_blocked: std.atomic.Value(bool) = .init(false),
     retry_not_before_ns: u64 = 0,
     dependency_wait_epoch: ?u64 = null,
     dispatch_notification_epoch: u64 = 0,
@@ -293,6 +294,7 @@ pub const DerivedRuntime = if (builtin.os.tag == .freestanding) struct {
     applied_sequence_advanced_fn: ?AppliedSequenceAdvancedFn,
     mutex: Io.Mutex = .init,
     cond: Io.Condition = .init,
+    capacity_blocks: std.atomic.Value(usize) = .init(0),
     workers: std.ArrayListUnmanaged(*Worker) = .empty,
     shutdown: bool = false,
     last_error_name: ?[]const u8 = null,
@@ -648,8 +650,20 @@ pub const DerivedRuntime = if (builtin.os.tag == .freestanding) struct {
         _ = closeWorkerCatchUpState(self, worker, null, true) catch |err| {
             std.log.warn("derived worker final catch-up close failed worker={s}: {s}", .{ worker.name, @errorName(err) });
         };
+        setCapacityBlocked(worker, false);
         self.alloc.free(worker.name);
         self.alloc.destroy(worker);
+    }
+
+    pub fn capacityBlocked(self: *DerivedRuntime, name: []const u8) bool {
+        if (self.capacity_blocks.load(.acquire) == 0) return false;
+        const io = self.ioContext();
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        for (self.workers.items) |worker| {
+            if (std.mem.eql(u8, worker.name, name)) return worker.applied_sequence < worker.target_sequence and worker.capacity_blocked.load(.acquire);
+        }
+        return false;
     }
 
     pub fn appliedSequence(self: *DerivedRuntime, name: []const u8) ?u64 {
@@ -1238,6 +1252,7 @@ fn workerMain(worker: *Worker) void {
                     runtime.recordError(io, worker, "idle_persist", err);
                     return;
                 };
+                setCapacityBlocked(worker, false);
                 worker.recoverable_retry_backoff.reset();
                 worker.retry_not_before_ns = 0;
                 runtime.mutex.lockUncancelable(io);
@@ -1507,6 +1522,7 @@ fn workerMain(worker: *Worker) void {
                 return;
             };
         }
+        setCapacityBlocked(worker, false);
         worker.recoverable_retry_backoff.reset();
         worker.retry_not_before_ns = 0;
         if (pace_start) |start| {
@@ -1814,6 +1830,7 @@ fn workerIsStopping(runtime: *DerivedRuntime, worker: *const Worker, io: Io) boo
 /// clock says the deadline passed, burning real wall-clock seconds a
 /// virtual clock was supposed to let the caller skip.
 fn scheduleRecoverableCatchUpRetry(worker: *Worker, err: anyerror) bool {
+    setCapacityBlocked(worker, err == error.CapacityUnavailable);
     const delay_ns = catch_up_policy.recordRecoverableRetry(
         &worker.runtime.recoverable_retry_counters,
         worker.runtime.backlog.resource_manager,
@@ -2961,6 +2978,11 @@ test "derived worker pause retains registration watermark and allocation-free re
     try std.testing.expectEqual(@as(u64, 1), runtime.computeMinPersistedLocked());
     runtime.notifyIndexes(1, &.{"paused"});
     try std.testing.expectError(error.EnrichmentWaitTimeout, runtime.waitForIndexesWithVisibilityWait(4, &.{"paused"}, .{ .deadline_ns = 0 }));
+    setCapacityBlocked(worker, true);
+    try std.testing.expect(runtime.capacityBlocked("paused"));
+    try std.testing.expect(!runtime.capacityBlocked("other"));
+    setCapacityBlocked(worker, false);
+    try std.testing.expect(!runtime.capacityBlocked("paused"));
     // The visibility wait retains its target. Reset it only because this unit
     // test has no replay source; the DB regressions exercise that pending debt.
     const io = runtime.ioContext();
@@ -3845,4 +3867,15 @@ test "io threaded dense apply budget respects complete records and catches up" {
     try std.testing.expectEqual(@as(u64, 97), worker.applied_sequence);
     try std.testing.expectEqual(@as(u64, 97), worker.persisted_sequence);
     try runtime.failIfUnhealthy();
+}
+
+// Keep the ordinary read path lock-free when no worker is blocked.
+fn setCapacityBlocked(worker: *Worker, blocked: bool) void {
+    if (worker.capacity_blocked.load(.monotonic) == blocked) return;
+    worker.capacity_blocked.store(blocked, .release);
+    if (blocked) {
+        _ = worker.runtime.capacity_blocks.fetchAdd(1, .release);
+    } else {
+        _ = worker.runtime.capacity_blocks.fetchSub(1, .release);
+    }
 }
