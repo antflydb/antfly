@@ -681,6 +681,8 @@ type NativeIndexDeclaration struct {
 
 // Permissions defines model for Permissions.
 type Permissions struct {
+	// Mode Omit for static readers. provider requires delegated per-item authorization with public false and no readers.
+	Mode    string   `json:"mode,omitempty,omitzero"`
 	Public  bool     `json:"public"`
 	Readers []string `json:"readers"`
 }

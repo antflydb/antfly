@@ -1035,6 +1035,11 @@
           "readers"
         ],
         "properties": {
+          "mode": {
+            "type": "string",
+            "description": "Omit for static readers. provider requires delegated per-item authorization with public false and no readers.",
+            "pattern": "^provider$"
+          },
           "public": {
             "type": "boolean"
           },

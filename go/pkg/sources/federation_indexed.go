@@ -108,6 +108,7 @@ func (b localManagement) rankedTargets(ctx context.Context) ([]SearchTarget, err
 }
 
 type indexedProvider struct {
+	viewer  ViewerAuthorizer
 	methods []string
 	client  IndexedSearchClient
 	binding Binding
@@ -116,6 +117,12 @@ type indexedProvider struct {
 // IndexedTarget uses the host's authorized binding, including any per-reader
 // filter. Caller-supplied tables and predicates are never accepted over the wire.
 func IndexedTarget(rec CatalogRecord, client IndexedSearchClient, fence string) SearchTarget {
+	return ViewerIndexedTarget(rec, client, fence, nil)
+}
+
+// ViewerIndexedTarget is the only indexed target that can expose a provider
+// publication. Ordinary targets fail closed even when the caller is an admin.
+func ViewerIndexedTarget(rec CatalogRecord, client IndexedSearchClient, fence string, viewer ViewerAuthorizer) SearchTarget {
 	b := rec.Source
 	s := management.RankedSource{Id: b.ID, Name: b.Alias, Mode: "indexed", Provider: rec.Provider, Status: b.Status, LastSync: int(b.LastSync)}
 	if s.Name == "" {
@@ -124,8 +131,12 @@ func IndexedTarget(rec CatalogRecord, client IndexedSearchClient, fence string) 
 	if b.ValidUntil == nil || *b.ValidUntil <= time.Now().Unix() || rec.PublishedRevision == "" {
 		s.Status = "stale"
 	}
+	if rec.Permissions.Mode != "" && (rec.Permissions.Mode != "provider" || rec.Permissions.Public || len(rec.Permissions.Readers) != 0 || viewer == nil) {
+		s.Status = "unavailable"
+		return SearchTarget{Source: s, Fence: fence}
+	}
 	s.Methods = rankedTextMethods(b)
-	return SearchTarget{Source: s, Fence: fence + ":" + rec.PublishedRevision, Provider: indexedProvider{s.Methods, client, b}}
+	return SearchTarget{Source: s, Fence: fence + ":" + rec.PublishedRevision, Provider: indexedProvider{viewer, s.Methods, client, b}}
 }
 
 // Discovery and every policy recheck inspect the entire catalog. Validate
@@ -173,7 +184,7 @@ func (p indexedProvider) Search(ctx context.Context, q RankedQuery) (RankedPage,
 	if r.Mode == "semantic" {
 		field = stream.Retrieval.Semantic.MemberField
 	}
-	return indexedPage(raw, r, p.binding.Fields, field)
+	return viewerPage(ctx, raw, r, p.binding.Fields, field, p.viewer)
 }
 
 // Native projections may return a field either as a literal dotted key or
@@ -201,6 +212,9 @@ func projectedString(raw json.RawMessage, path string) string {
 }
 
 func indexedPage(raw []byte, r SearchRequest, fields *DocumentFields, memberField string) (RankedPage, error) {
+	return viewerPage(context.Background(), raw, r, fields, memberField, nil)
+}
+func viewerPage(ctx context.Context, raw []byte, r SearchRequest, fields *DocumentFields, memberField string, viewer ViewerAuthorizer) (RankedPage, error) {
 	if fields == nil {
 		fields = CanonicalDocumentFields()
 	}
@@ -237,8 +251,39 @@ func indexedPage(raw []byte, r SearchRequest, fields *DocumentFields, memberFiel
 		return RankedPage{}, fmt.Errorf("invalid ranked hits")
 	}
 	page := RankedPage{Method: r.Mode, Consistency: env.Info.Consistency, Truncated: env.Hits.Total.Value > uint64(len(env.Hits.Hits)) || env.Hits.Total.Relation == "gte"}
-	for _, h := range env.Hits.Hits {
+	var allowed []bool
+	if viewer != nil {
+		items := make([]ViewerItem, len(env.Hits.Hits))
+		for i, h := range env.Hits.Hits {
+			get := func(key string) string { return projectedString(h.Source, fields.Metadata+"."+key) }
+			if get("resource") != "drive" {
+				continue
+			}
+			drive := get("drive_id")
+			if get("provider") == ProviderGoogleWorkspace {
+				drive = get("shared_drive_id")
+			}
+			items[i] = ViewerItem{Provider: get("provider"), FileID: get("file_id"), DriveID: drive, Revision: projectedString(h.Source, fields.Revision), ContentRevision: get("content_revision"), ETag: get("viewer_etag")}
+		}
+		var err error
+		allowed, err = viewer(ctx, items)
+		if failure, ok := err.(*SearchFailure); ok && failure.Code == "throttled" {
+			return RankedPage{}, failure
+		}
+		if err != nil || len(allowed) != len(items) || ctx.Err() != nil {
+			return RankedPage{}, &SearchFailure{Code: "unavailable"}
+		}
+		// Native totals include denied items. Never forward them.
+		page.Truncated = false
+	}
+	for i, h := range env.Hits.Hits {
+		if viewer != nil && !allowed[i] {
+			continue
+		}
 		title := projectedString(h.Source, fields.Path)
+		if viewer != nil && title != "" {
+			title = filepath.Base(title)
+		}
 		if title == "" {
 			title = h.ID
 		}

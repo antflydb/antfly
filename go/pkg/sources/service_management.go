@@ -141,6 +141,9 @@ func (b localManagement) legacy(ctx context.Context, method, path string, input 
 	return out.body.Bytes(), nil
 }
 func (b localManagement) PutSource(ctx context.Context, input management.Source) (management.Source, error) {
+	if input.Permissions.Mode != "" {
+		return management.Source{}, management.Failure(400, "viewer_authorization_required")
+	}
 	if input.SearchStatus != nil || input.KnowledgeStatus != nil {
 		return management.Source{}, management.Failure(400, "read_only_search_status")
 	}

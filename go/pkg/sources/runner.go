@@ -381,7 +381,7 @@ func (r *Runner) validate() error {
 		if s.Table == catalogTable {
 			return fmt.Errorf("catalog cannot be a content destination")
 		}
-		if !canonicalID(s.ID) || seen[s.ID] || s.Table == "" || strings.ContainsAny(s.Table, "\x00\r\n") || s.Table == "." || s.Table == ".." || s.Permissions == nil {
+		if !canonicalID(s.ID) || seen[s.ID] || s.Table == "" || strings.ContainsAny(s.Table, "\x00\r\n") || s.Table == "." || s.Table == ".." || s.Permissions == nil || s.Permissions.Mode != "" {
 			return fmt.Errorf("source needs a unique UUID, destination and explicit permissions")
 		}
 		if err := ValidateKnowledgeProcessing(s.Knowledge, s.Processing, r.KnowledgeAudience); err != nil {

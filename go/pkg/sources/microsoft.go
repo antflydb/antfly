@@ -177,11 +177,23 @@ func (c *CollaborationConnector) microsoftSourceItem(r Request, config Collabora
 	if !modified.IsZero() {
 		modifiedText = modified.UTC().Format(time.RFC3339Nano)
 	}
-	raw, _ := json.Marshal([]string{identity, content, path, file.Name, canonical.String(), file.File.MIME, version, modifiedText})
+	parts := []string{identity, content, path, file.Name, canonical.String(), file.File.MIME, version, modifiedText}
+	viewer := config.Permissions != nil && config.Permissions.Mode == "provider"
+	if viewer {
+		if file.ETag == "" {
+			return Item{}, ErrInventoryIncomplete
+		}
+		parts = append(parts, file.ETag)
+	}
+	raw, _ := json.Marshal(parts)
 	digest := sha256.Sum256(raw)
-	return Item{ID: identity, Path: path, Filename: file.Name, URL: canonical.String(), Revision: hex.EncodeToString(digest[:]), SourceKind: ProviderMicrosoft365, ReadMode: sourceReadBytes, Size: maxImportSourceObjectBytes, Metadata: map[string]any{
+	out := Item{ID: identity, Path: path, Filename: file.Name, URL: canonical.String(), Revision: hex.EncodeToString(digest[:]), SourceKind: ProviderMicrosoft365, ReadMode: sourceReadBytes, Size: maxImportSourceObjectBytes, Metadata: map[string]any{
 		"resource": "drive", "file_id": file.ID, "drive_id": config.DriveID, "site_id": config.SiteID, "content_revision": content, "mime_type": file.File.MIME, "native_size": file.Size, "size_is_upper_bound": true, "extraction_version": version, "modified_at": modifiedText,
-	}}, nil
+	}}
+	if viewer {
+		out.Metadata["viewer_etag"] = file.ETag
+	}
+	return out, nil
 }
 
 func (c *CollaborationConnector) microsoftInventory(ctx context.Context, r Request, config CollaborationConfig) (Inventory, error) {
