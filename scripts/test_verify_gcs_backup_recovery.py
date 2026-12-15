@@ -43,6 +43,7 @@ def provider(monkeypatch):
         project_number = "12345"
         key = KEY_VERSION
         error = None
+        changes = None
         downloads = 0
 
         def metadata(self, path, params):
@@ -62,6 +63,7 @@ def provider(monkeypatch):
                 "size": str(len(self.payload)),
                 "metageneration": "2",
                 "kmsKeyName": self.key,
+                **(self.changes or {}),
             }
 
         def listing(self, path, params):
@@ -143,7 +145,16 @@ def arguments(root, payload, archive_keyring, file_keyring, **overrides):
 
 
 @pytest.mark.parametrize(
-    "fault", ["generation", "project", "key", "overlong", "truncated", "changed"]
+    "fault",
+    [
+        "generation",
+        "project",
+        "key",
+        "soft-deleted",
+        "overlong",
+        "truncated",
+        "changed",
+    ],
 )
 def test_invalid_gcs_media_never_reaches_archive_restore(
     tmp_path, capsys, provider, monkeypatch, fault
@@ -152,6 +163,8 @@ def test_invalid_gcs_media_never_reaches_archive_restore(
         provider.generation = "1746201600000001"
     elif fault == "project":
         provider.project_number = "56789"
+    elif fault == "soft-deleted":
+        provider.changes = {"softDeleteTime": "2026-05-03T12:00:00Z"}
     elif fault == "key":
         provider.key = KEY.replace("/storage", "/other")
     else:
@@ -213,10 +226,118 @@ def test_incomplete_archive_identity_stops_before_restore(
     assert not list((tmp_path / "scratch").iterdir())
 
 
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "bucket",
+        "generation",
+        "noncurrent",
+        "version",
+        "mounted-keyring",
+        "destination",
+        "timeout",
+    ],
+)
+def test_no_evidence_if_recovery_changes_after_download(
+    tmp_path, capsys, monkeypatch, provider, fault
+):
+    mounted = tmp_path / "mounted.json"
+    mounted.symlink_to(keyring(tmp_path, "first"))
+    replacement = keyring(tmp_path, "second")
+    args = arguments(tmp_path, provider.payload, keyring(tmp_path, "archive"), mounted)
+    monkeypatch.setattr(
+        gcs,
+        "verify_recovery_archive",
+        lambda *_: {
+            "payload_format": "embedded",
+            "stream_id": "ab" * 16,
+            "wrapping_key_id": "archive",
+            "cipher": "aes256-gcm",
+            "size_bytes": len(provider.payload),
+            "sha256": hashlib.sha256(provider.payload).hexdigest(),
+        },
+    )
+
+    def restore(_cli, _archive, _keys, destination, *_):
+        destination.write_bytes(b"closed-Lite")
+
+    def inspect(_cli, destination, _keys):
+        if fault == "bucket":
+            provider.project_number = "34567"
+        elif fault == "generation":
+            provider.generation = "1234"
+        elif fault == "noncurrent":
+            provider.changes = {"timeDeleted": "2026-05-03T12:00:00Z"}
+        elif fault == "version":
+            provider.key = KEY + "/cryptoKeyVersions/4"
+        elif fault == "mounted-keyring":
+            mounted.unlink()
+            mounted.symlink_to(replacement)
+        elif fault == "destination":
+            destination.write_bytes(b"replacement")
+        else:
+            raise subprocess.TimeoutExpired(["antfly", "--key", "secret-canary"], 10)
+        return {}
+
+    monkeypatch.setattr(gcs, "restore_lite_document", restore)
+    monkeypatch.setattr(gcs, "inspect_destination", inspect)
+    assert gcs.main(args) == 2
+    report = json.loads(capsys.readouterr().out)
+    assert report["status"] == "unverified"
+    if fault == "timeout":
+        assert report["reason"] == "recovery command timed out"
+    else:
+        assert "changed" in report["reason"]
+    assert "secret-canary" not in str(report)
+    assert "lite_restore" not in report
+    assert provider.downloads == 1
+    assert not list((tmp_path / "scratch").iterdir())
+
+
+@pytest.mark.parametrize(
+    "section,field,value",
+    [
+        ("completeness", "scan_complete", False),
+        ("inventory", "documents", True),
+        ("inventory", "documents", 0),
+        ("source", "format", "afe"),
+        ("source", "sha256", "1234"),
+        ("file_protection", "file_id", "AB" * 16),
+        ("file_protection", "wrapping_key_id", " "),
+        ("file_protection", "cipher", "plaintext"),
+    ],
+)
+def test_invalid_lite_inventory_cannot_prove_recovery(tmp_path, section, field, value):
+    protection = {
+        "file_id": "ab" * 16,
+        "wrapping_key_id": "file",
+        "cipher": "aes256-gcm",
+    }
+    report = {
+        "source": {
+            "format": "lite",
+            "sha256": "cd" * 32,
+            "file_protection": protection,
+        },
+        "inventory": {"documents": 1},
+        "completeness": {"scan_complete": True},
+    }
+    part = protection if section == "file_protection" else report[section]
+    part[field] = value
+
+    def inspect(*command):
+        return subprocess.CompletedProcess(command, 0, stdout=json.dumps(report))
+
+    with pytest.raises(gcs.VerificationError, match="incomplete encrypted Lite"):
+        gcs.inspect_destination(inspect, tmp_path / "db", tmp_path / "keys")
+
+
 @pytest.mark.skipif(
     not os.environ.get("ANTFLY_BIN"), reason="requires the packaged Antfly CLI"
 )
-def test_recover_pinned_generation_with_packaged_antfly(tmp_path, capsys, provider):
+def test_recover_pinned_generation_with_packaged_antfly(
+    tmp_path, capsys, provider, monkeypatch
+):
     cli = Path(os.environ["ANTFLY_BIN"]).resolve()
     writer, archive_key, file_key = (
         keyring(tmp_path, name) for name in ("writer", "archive", "file")
@@ -224,7 +345,9 @@ def test_recover_pinned_generation_with_packaged_antfly(tmp_path, capsys, provid
     source, backup = tmp_path / "source.aflite", tmp_path / "captured.afe"
     row = {"body": "café", "id": secrets.token_hex(16)}
     batch = tmp_path / "write.json"
-    batch.write_text(json.dumps({"inserts": {"canary": row}}))
+    documents = {f"doc-{i}": {"sequence": i} for i in range(256)}
+    documents["canary"] = row
+    batch.write_text(json.dumps({"inserts": documents}))
     for command in (
         ("init", source),
         ("batch", source, "--file", batch),
@@ -290,10 +413,34 @@ def test_recover_pinned_generation_with_packaged_antfly(tmp_path, capsys, provid
     assert report["bucket_metageneration"] == "1"
     assert report["generation"] == GENERATION
     assert report["kms_key_name"] == KEY_VERSION
-    assert report["lite_restore"] == {
-        "document_sha256": digest,
-        "file_key_required": True,
-    }
+    lite = report["lite_restore"]
+    assert lite["document_sha256"] == digest
+    assert lite["file_key_required"] is True
+    protection = lite["file_protection"]
+    assert protection["documents"] == len(documents)
+    assert protection["wrapping_key_id"] == "file"
+    assert protection["cipher"] in gcs.ARCHIVE_CIPHERS
+    assert len(bytes.fromhex(protection["file_id"])) == 16
+    assert len(bytes.fromhex(protection["sha256"])) == 32
+    assert row["id"] not in str(report)
+    assert not list((tmp_path / "scratch").iterdir())
+
+    # A noncurrent copy has the same bytes. Its destination should be a
+    # fresh encrypted file, even under a new keyring following a rotation.
+    provider.changes = {"timeDeleted": "2026-05-03T12:00:00Z"}
+    fresh = keyring(tmp_path, "successor")
+    assert (
+        gcs.main(arguments(tmp_path, provider.payload, archive_key, fresh, **overrides))
+        == 0
+    )
+    successor = json.loads(capsys.readouterr().out)
+    assert successor["archive"] == report["archive"]
+    recovered = successor["lite_restore"]["file_protection"]
+    assert recovered["documents"] == len(documents)
+    assert recovered["wrapping_key_id"] == "successor"
+    assert recovered["file_id"] != protection["file_id"]
+    assert recovered["sha256"] != protection["sha256"]
+    provider.changes = None
     assert not list((tmp_path / "scratch").iterdir())
 
     plan = tmp_path / "plan.json"
@@ -353,6 +500,34 @@ def test_recover_pinned_generation_with_packaged_antfly(tmp_path, capsys, provid
             "state": "live",
         }
     ]
+
+    # Model damage occurring after the canary process returned but before
+    # the inventory opened the encrypted destination.
+    restore = gcs.restore_lite_document
+
+    def corrupt_after_read(cli, archive, keys, destination, *args):
+        restore(cli, archive, keys, destination, *args)
+        with destination.open("r+b") as recovered_file:
+            recovered_file.seek(8)
+            identity = recovered_file.read(16)
+            recovered_file.seek(8)
+            recovered_file.write(bytes([identity[0] ^ 1]) + identity[1:])
+
+    with monkeypatch.context() as fault:
+        fault.setattr(gcs, "restore_lite_document", corrupt_after_read)
+        assert (
+            gcs.main(
+                arguments(
+                    tmp_path, provider.payload, archive_key, file_key, **overrides
+                )
+            )
+            == 2
+        )
+        failed = json.loads(capsys.readouterr().out)
+        assert failed["status"] == "unverified"
+        assert "lite_restore" not in failed
+        assert "archive" not in failed
+        assert not list((tmp_path / "scratch").iterdir())
 
     wrong_key = keyring(tmp_path, "wrong")
     assert (

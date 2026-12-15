@@ -83,6 +83,7 @@ from verify_retained_backup_keys import (
     reconcile_index_control_members,
     recovery_generation,
     unique_fields,
+    valid_lite_recovery,
 )
 
 LOCAL = "retained-backup-keys"
@@ -1286,6 +1287,10 @@ def match_local_inventory(raw, report, directory_paths=None, *, inventory_dir=No
     for digest, owner, store_id, key_id in envelopes:
         bindings.append((digest, ("directory_key", owner, key_id)))
         bindings.append((("store_id", digest), store_id))
+        # A rewrap preserves both physical identity and authenticated owner.
+        # Transferring to a different owner creates a fresh store and key.
+        # The reverse is not unique: an owner can have retained generations.
+        bindings.append((("store_owner", store_id), owner))
     return bindings
 
 
@@ -1598,6 +1603,8 @@ def match_gcs_restore(pin, audit, copy, sources, now):
         or not re.fullmatch("[0-9a-f]{32}", archive["stream_id"])
         or not isinstance(archive["wrapping_key_id"], str)
         or not archive["wrapping_key_id"].strip()
+        or not isinstance(lite, dict)
+        or not valid_lite_recovery(lite.get("file_protection"))
         or lite["file_key_required"] is not True
         or lite["document_sha256"] != pin["document_sha256"]
     ):

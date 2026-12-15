@@ -8820,6 +8820,15 @@ ciphertext before restoring a document to encrypted Lite. It passed with
 simulated GCS responses and stripped macOS arm64 CLI `689aea8fdf26`,
 including rejection of changed ciphertext and a wrong recovery key. Hosted GCS
 identity and restore qualification remain deployment gates.
+
+The recovery drill now scans the closed encrypted Lite destination after
+the canary read and rechecks object metadata and both keyring mounts.
+A simulated GCS recovery with stripped CLI `75c9944c34b5` covered 257
+documents and two destination keys. Fleet verification requires a complete
+Lite inspection for each requested recovery. It also rejects conflicting
+owners for the same physical directory store ID across retained copies
+and voter inventories, including copies with rewrapped keys.
+
 For dedicated portable AFE prefixes, version 3 through 6 fleet plans can
 pin a restore report for every GCS generation. Reconciliation checks
 provider metadata, the known document digest and the authenticated

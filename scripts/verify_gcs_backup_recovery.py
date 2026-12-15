@@ -44,6 +44,8 @@ from verify_retained_backup_keys import (
     audit_timestamp,
     current_generations,
     recovery_generation,
+    unique_fields,
+    valid_lite_recovery,
 )
 
 
@@ -63,6 +65,41 @@ def download(token, path, selector, archive, size, timeout):
                 raise VerificationError("GCS media exceeds the retained archive size")
 
 
+def inspect_destination(antfly, destination, file_keyring):
+    # A point lookup alone exercises only the pages needed for the canary.
+    # Reopen the closed file in a separate process for the full inventory.
+    inspected = antfly(
+        "--no-agent",
+        "backup",
+        "inspect",
+        "--input",
+        destination,
+        "--file-keyring",
+        file_keyring,
+        "--staging-dir",
+        destination.parent,
+    )
+    if inspected.returncode:
+        raise VerificationError("Antfly could not inspect the recovered Lite file")
+    report = json.loads(inspected.stdout, object_pairs_hook=unique_fields)
+    source = report["source"]
+    protection = source["file_protection"]
+    proof = {
+        "sha256": source["sha256"],
+        "file_id": protection["file_id"],
+        "cipher": protection["cipher"],
+        "wrapping_key_id": protection["wrapping_key_id"],
+        "documents": report["inventory"]["documents"],
+    }
+    if (
+        report["completeness"]["scan_complete"] is not True
+        or source["format"] != "lite"
+        or not valid_lite_recovery(proof)
+    ):
+        raise VerificationError("incomplete encrypted Lite recovery inventory")
+    return proof
+
+
 def verify(args):
     for identifier in (args.project_number, args.generation):
         if not NUMBER.fullmatch(identifier):
@@ -77,13 +114,21 @@ def verify(args):
     if args.archive_size <= 0 or args.timeout_seconds <= 0:
         raise VerificationError("archive size and timeout must be positive")
 
+    # Mounted credentials can rotate by replacing the symlink while the
+    # original file remains unchanged. Track the configured names as well.
+    observed = [
+        recovery_generation(args.archive_keyring.absolute()),
+        recovery_generation(args.file_keyring.absolute()),
+    ]
     archive_keyring = args.archive_keyring.resolve(strict=True)
     file_keyring = args.file_keyring.resolve(strict=True)
     if archive_keyring.samefile(file_keyring):
         raise VerificationError(
             "archive and Lite recovery require separate keyring files"
         )
-    observed = [recovery_generation(archive_keyring), recovery_generation(file_keyring)]
+    observed.extend(
+        (recovery_generation(archive_keyring), recovery_generation(file_keyring))
+    )
 
     token = gcs_access_token()
     meta = gcs_client(token)
@@ -104,13 +149,14 @@ def verify(args):
     selector = {"generation": args.generation, "ifGenerationMatch": args.generation}
     metadata_query = {
         **selector,
-        "fields": "bucket,name,generation,metageneration,size,kmsKeyName",
+        "fields": "bucket,name,generation,metageneration,size,kmsKeyName,timeDeleted,softDeleteTime",
     }
     obj = meta(path, metadata_query)
     key = obj.get("kmsKeyName")
     if (
         obj["bucket"] != args.bucket
         or obj["name"] != args.object
+        or obj.get("softDeleteTime")
         or obj["generation"] != args.generation
         or obj["size"] != str(args.archive_size)
         or not NUMBER.fullmatch(obj["metageneration"])
@@ -121,6 +167,15 @@ def verify(args):
         raise VerificationError(
             "GCS object identity, size or KMS key differs from inventory"
         )
+
+    def check_provider():
+        if (
+            meta(path, metadata_query) != obj
+            or meta(bucket_path, bucket_fields) != bucket
+        ):
+            raise VerificationError(
+                "GCS bucket or object metadata changed during recovery"
+            )
 
     with tempfile.TemporaryDirectory(
         prefix="antfly-gcs-restore-", dir=args.scratch_dir.resolve(strict=True)
@@ -139,13 +194,7 @@ def verify(args):
             args.archive_size,
             args.timeout_seconds,
         )
-        if (
-            meta(path, metadata_query) != obj
-            or meta(bucket_path, bucket_fields) != bucket
-        ):
-            raise VerificationError(
-                "GCS bucket or object metadata changed during recovery read"
-            )
+        check_provider()
         observed.append(recovery_generation(archive))
         antfly = recovery_cli(args, work)
         protection = verify_recovery_archive(
@@ -164,17 +213,25 @@ def verify(args):
             or type(protection["size_bytes"]) is not int
         ):
             raise VerificationError("expected an authenticated plain AFE archive")
+        destination = work / "recovered.aflite"
         restore_lite_document(
             antfly,
             archive,
             archive_keyring,
-            work / "recovered.aflite",
+            destination,
             file_keyring,
             args.document_key,
             args.document_sha256,
         )
+        observed.append(recovery_generation(destination))
+        file_protection = inspect_destination(antfly, destination, file_keyring)
+        # A long local restore can outlive the generation's retention
+        # window. Confirm provider state again before issuing evidence.
+        check_provider()
         if not current_generations(observed):
-            raise VerificationError("archive or keyrings changed during verification")
+            raise VerificationError(
+                "recovery inputs or destination changed during verification"
+            )
     return {
         "project_number": args.project_number,
         "bucket": args.bucket,
@@ -195,6 +252,7 @@ def verify(args):
         },
         "lite_restore": {
             "file_key_required": True,
+            "file_protection": file_protection,
             "document_sha256": args.document_sha256,
         },
     }
@@ -221,16 +279,22 @@ def main(argv=None):
     report = {"audit": "gcs-restore", "started_at": audit_timestamp()}
     try:
         report.update(verify(args), status="verified")
+    except VerificationError as error:
+        report.update(status="unverified", reason=str(error))
+    except subprocess.TimeoutExpired:
+        # TimeoutExpired includes the command line with the document key,
+        # local keyring paths and potentially other private arguments.
+        report.update(status="unverified", reason="recovery command timed out")
     except (
-        VerificationError,
         OSError,
         ValueError,
         TypeError,
         KeyError,
-        subprocess.TimeoutExpired,
         http.client.HTTPException,
-    ) as error:
-        report.update(status="unverified", reason=str(error))
+    ):
+        report.update(
+            status="unverified", reason="recovery evidence unavailable or invalid"
+        )
     report["completed_at"] = audit_timestamp()
     print(json.dumps(report, sort_keys=True))
     return 0 if report["status"] == "verified" else 2

@@ -99,6 +99,22 @@ NATIVE_PRIMARY_AFE_FORMAT = "native_primary_afe"
 PLAIN_AFE_PAYLOADS = frozenset({"embedded", "other"})
 
 
+def valid_lite_recovery(proof):
+    """The closed recovery destination was authenticated and fully scanned."""
+    return (
+        isinstance(proof, dict)
+        and type(proof.get("documents")) is int
+        and proof["documents"] > 0
+        and isinstance(proof.get("sha256"), str)
+        and re.fullmatch("[0-9a-f]{64}", proof["sha256"]) is not None
+        and isinstance(proof.get("file_id"), str)
+        and re.fullmatch("[0-9a-f]{32}", proof["file_id"]) is not None
+        and proof.get("cipher") in ARCHIVE_CIPHERS
+        and isinstance(proof.get("wrapping_key_id"), str)
+        and bool(proof["wrapping_key_id"].strip())
+    )
+
+
 def unique_fields(pairs):
     fields = dict(pairs)
     if len(fields) != len(pairs):

@@ -873,7 +873,12 @@ python3 scripts/verify_gcs_backup_recovery.py \
 
 The drill streams the pinned generation to private scratch, verifies the
 archive before restore, and checks the document after reopening the Lite file.
-It also verifies that the restored file rejects an unkeyed open. It returns
+It verifies that the restored file rejects an unkeyed open, then scans the
+entire closed file with the destination keyring. The report records the
+file ID, digest, cipher, wrapping key ID and document count under
+`lite_restore.file_protection`. Rerun older canary-only drills before
+using their reports for retirement. The scratch file's wrapping key
+does not become a dependency of the retained archive. The drill returns
 exit 0 with the authenticated archive and document evidence or exit 2 with
 an unverified result. Retain the recovery workload's identity evidence
 alongside the report. The Cloud Storage media API reads live and noncurrent

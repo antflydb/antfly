@@ -2996,7 +2996,9 @@ def test_quepaxa_archives_reconcile_predecessor_across_scopes(
     assert previous["dependencies"] == [
         dict(scope_id="remote", ref=copy["ref"], format="directory_key")
     ]
-    # A different catalog can independently reuse a group and epoch.
+    # A different catalog can independently reuse a group and epoch,
+    # but its archive has its own physical store identity.
+    copy["object_id"] = "ed" * 16
     second["manifest_sha256"] = "dc" * 32
     pin(remote, second, catalog="ca" * 32)
     assert evidence.reconcile(write(), lambda: now)["status"] == evidence.DEPENDENCY
@@ -3195,6 +3197,52 @@ def test_same_recovery_point_in_two_vaults_requires_identical_restores(
     result = evidence.reconcile(publish(), lambda: now)
     assert result["status"] == evidence.UNVERIFIED
     assert "conflicting envelope" in result["fleet"]["snapshot_recovery"]["reason"]
+
+
+def test_restored_store_reconciles_owner_across_rewraps(snapshot_plan):
+    plan, reports, report, publish, now = snapshot_plan
+    mounted = "restored-ebs"
+    scope = next(s for s in plan["scopes"] if s["id"] == mounted)
+    inventory = publish().parent / scope["inventory"]
+    document = json.loads(inventory.read_bytes())
+    local = reports["local"]["copies"]
+    live = next(row for row in local if row["ref"] == "live-1")
+    restored = reports[mounted]["copies"][0]
+    restored["object_id"] = live["object_id"]
+    assert restored["expected_sha256"] != live["expected_sha256"]
+
+    def reconcile(owner):
+        document["copies"][0]["owner"] = owner
+        inventory.write_text(json.dumps(document))
+        digest = hashlib.sha256(inventory.read_bytes()).hexdigest()
+        scope["inventory_sha256"] = reports[mounted]["inventory_sha256"] = digest
+        report["copies"][0]["local_inventory_sha256"] = digest
+        return evidence.reconcile(publish(), lambda: now)
+
+    # A historical wrapper and its live successor can share a store ID
+    # under the same owner even though both key ID and envelope changed.
+    restored["wrapping_key_id"] = "historical"
+    assert reconcile("node-1")["status"] == evidence.CLEAR
+    assert reconcile("node-2")["status"] == evidence.UNVERIFIED
+
+    # A conflict must not discard a known dependency from either scope.
+    restored.update(wrapping_key_id="old", status="requires_key")
+    reports[mounted]["status"] = evidence.DEPENDENCY
+    result = reconcile("node-2")
+    fleet = result["fleet"]
+    assert set(fleet["unverified_scopes"]) == {"local", mounted}
+    assert fleet["voter_recovery"]["status"] == evidence.UNVERIFIED
+    assert fleet["snapshot_recovery"]["status"] == evidence.UNVERIFIED
+    assert all(key["status"] == evidence.UNVERIFIED for key in fleet["keys"])
+    old = next(key for key in fleet["keys"] if key["key"] == "old")
+    assert old["dependencies"] == [
+        {"scope_id": mounted, "ref": "primary", "format": "directory_key"}
+    ]
+
+    # Data-key replacement creates a fresh store ID. It may have its own
+    # owner, and a single owner can have several historical generations.
+    restored["object_id"] = "a1" * 16
+    assert reconcile("node-2")["status"] == evidence.DEPENDENCY
 
 
 def test_snapshot_drills_retain_inner_dependencies(snapshot_plan, capsys):

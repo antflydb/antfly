@@ -275,6 +275,13 @@ def archive_plan(provider, tmp_path, capsys):
                 },
                 "lite_restore": {
                     "file_key_required": True,
+                    "file_protection": {
+                        "sha256": "cd" * 32,
+                        "file_id": "12" * 16,
+                        "cipher": "aes256-gcm",
+                        "wrapping_key_id": "scratch",
+                        "documents": 257,
+                    },
                     "document_sha256": pin["document_sha256"],
                 },
             }
@@ -398,6 +405,13 @@ def test_gcs_provider_listing_cannot_clear_archive_cipher(archive_plan):
         lambda r: r["archive"].update(stream_id="abc"),
         lambda r: r["archive"].update(wrapping_key_id=" "),
         lambda r: r["archive"].update(cipher="none"),
+        lambda r: r["lite_restore"].pop("file_protection"),
+        lambda r: r["lite_restore"]["file_protection"].update(documents=True),
+        lambda r: r["lite_restore"]["file_protection"].update(documents=0),
+        lambda r: r["lite_restore"]["file_protection"].update(file_id="abc"),
+        lambda r: r["lite_restore"]["file_protection"].update(sha256="cd"),
+        lambda r: r["lite_restore"]["file_protection"].update(cipher="none"),
+        lambda r: r["lite_restore"]["file_protection"].update(wrapping_key_id=" "),
         lambda r: r["lite_restore"].update(file_key_required=1),
         lambda r: r["lite_restore"].update(document_sha256="ab" * 32),
     ],
