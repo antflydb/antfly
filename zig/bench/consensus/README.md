@@ -1619,10 +1619,26 @@ versions read before replacement. After that transaction changes a row on
 one shard, reusing its old version aborts a second transaction and leaves
 both of its writes absent.
 
-Three runs with stripped production binaries on December 11, 2026 verified
-183 acknowledged commits and three explicit aborts across both shards. The
-cold survivors agreed on both rows for each of the 84 requests whose outcome
-was unconfirmed in the client response.
+The fixture restarts metadata reconciliation on the cold catalog and drains
+a second store from both shards while a fresh transaction stream runs. The
+new cold metadata quorum replays both activation receipts for each shard
+and returns the newest rosters. The new cold data quorum verifies both
+rounds of transaction history, recovers the original write receipt, and
+commits another cross-shard write using versions read before the second
+drain. Each stateless attempt uses a fresh row pair so strong reads can
+reconcile ambiguous responses independently.
+
+Two runs with stripped Debug executables on arm64 macOS completed both
+drains and verified 18 acknowledged commits and three explicit aborts
+from the traffic streams. Both cold voters agreed on every row pair for
+the 74 requests whose outcomes were unconfirmed in the client response.
+Activation of both shard rosters took 0.84–4.92 s across four cutovers.
+[Per-trial results and executable digests](results/hosted-cross-shard-replacement-2026-12-15-macos-arm64.jsonl)
+
+Three earlier runs of the single-drain scenario with stripped production
+binaries on December 11, 2026 verified 183 acknowledged commits and three
+explicit aborts across both shards. The cold survivors agreed on both rows
+for each of 84 requests with unconfirmed client responses.
 
 Use `--outage-voter-replacement` to exercise
 `"repair_failed_stores": true`. The fixture kills a voter without

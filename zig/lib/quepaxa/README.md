@@ -1091,8 +1091,12 @@ The fixture now completes four consecutive replacements of one shard. The last
 two run with public writes and strong reads in flight. After each, a cold
 metadata quorum replays every activation and retains the newest roster. A
 cold data majority replays the old receipt and all acknowledged increments
-from the two cutovers. Recovery under sustained placement churn remains a
-release gate.
+from the two cutovers. The cross-shard scenario also runs two consecutive
+automatic drains across the same pair of transaction shards with cold recovery
+between drains. Both newly recovered data voters agree on the terminal row pairs
+for the full transaction history. Recovery under sustained placement churn
+at deployment scale remains a release gate.
+[Cross-shard replacement](../../bench/consensus/README.md#quepaxa-voter-replacement)
 
 The routed writer can coalesce distinct ordinary document mutations on
 default-schema tables with uncustomized full-text indexes, including
