@@ -236,7 +236,7 @@ pub const Command = union(enum) {
                 if (value.limit < 16 * 1024 * 1024) return error.InvalidOnlineSourceCommand;
                 if (value.artifact_catalog) |binding| if (!binding.valid()) return error.InvalidOnlineSourceCommand;
                 if (value.dag_enrollment) |enrollment| {
-                    if (!enrollment.survives(value.scope.fence.namespace, value.scope.receiver_namespace) or
+                    if (!enrollment.matchesMerge(value.scope.fence.namespace, value.scope.receiver_namespace) or
                         value.scope.authority != .raft or value.scope.fence.role != .merge_source or
                         value.artifact_catalog == null or !value.artifact_catalog.?.supportsProducerWitnesses())
                         return error.InvalidOnlineSourceCommand;

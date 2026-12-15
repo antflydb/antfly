@@ -900,7 +900,12 @@ pub fn stageDagAuthorityPublication(alloc: std.mem.Allocator, txn: anytype, comm
     try requireDagHandoffCatalog(scratch, txn, catalog, command.namespace, publication, cut.donor);
 
     if (std.meta.eql(command.namespace, cut.receiver)) {
-        for (publication.manifests) |manifest| try dag.AuthorityHandoff.Receiver.activate(scratch, txn, manifest);
+        var enrollment = beginDagEnrollment(cut.transition, cut.donor, cut.receiver, cut.donor, publication.catalog_semantics);
+        for (publication.manifests) |manifest| {
+            try dag.AuthorityHandoff.Receiver.activate(scratch, txn, manifest);
+            enrollment.update(&manifest.cut.domain);
+        }
+        try txn.put(&dagReceiverQualificationKey(cut.transition), &enrollment.finalResult());
     }
     const BindingRecord = @import("artifact_publication.zig").LocalDagBinding;
     var indexes = try @import("artifact_catalog_view.zig").Iterator.init(catalog.catalogs.indexes);
@@ -1042,6 +1047,11 @@ pub const DagMergeEnrollment = struct {
             owner.shard_id != donor.shard_id and (owner.shard_id != receiver.shard_id or owner.eql(receiver));
     }
 
+    pub fn matchesMerge(self: DagMergeEnrollment, donor: @import("doc_identity_namespace.zig").Namespace, receiver: @import("doc_identity_namespace.zig").Namespace) bool {
+        return self.survives(donor, receiver) or
+            (self.valid() and self.authority().eql(donor) and donor.table_id == receiver.table_id and donor.shard_id != receiver.shard_id);
+    }
+
     pub fn valid(self: DagMergeEnrollment) bool {
         return self.domain_count > 0 and self.domain_count <= 64 and
             !std.mem.allEqual(u8, &self.digest, 0) and
@@ -1056,8 +1066,8 @@ pub const DagMergeEnrollment = struct {
 pub const DagMergeCatalogCheck = enum { materialized, ordered };
 
 /// Read one immutable owner transaction. Missing, partially activated or
-/// pending source bindings cannot certify a survivor. In particular, a donor
-/// cannot claim that its own authority follows the rows into a new namespace.
+/// pending source bindings cannot certify an authority. A donor-owned
+/// enrollment preserves the old owner until the ordered ledger handoff.
 pub fn dagMergeEnrollment(alloc: std.mem.Allocator, txn: anytype, namespace: [24]u8, scope: @import("online_source_contract.zig").Scope, check: DagMergeCatalogCheck) !?DagMergeEnrollment {
     const contract = @import("online_source_contract.zig");
     const donor = scope.namespace();
@@ -1088,27 +1098,50 @@ pub fn dagMergeEnrollmentForTransition(alloc: std.mem.Allocator, txn: anytype, n
     if (check == .materialized) try requireReady(alloc, txn, namespace, command.binding);
     if (!command.binding.supportsProducerWitnesses()) return error.GraphConstraintNotReady;
 
-    var hash = std.crypto.hash.sha2.Sha256.init(.{});
     const owner = domains[0].authority_namespace;
     if (!std.mem.eql(u8, owner[0..8], donor[0..8]) or
         !std.mem.eql(u8, owner[0..8], receiver[0..8]) or
-        std.mem.eql(u8, owner[8..16], donor[8..16]) or
+        (std.mem.eql(u8, owner[8..16], donor[8..16]) and !std.mem.eql(u8, &owner, &donor)) or
         (std.mem.eql(u8, owner[8..16], receiver[8..16]) and !std.mem.eql(u8, &owner, &receiver)))
         return error.GraphConstraintOwnerChanged;
-    const third_shard = !std.mem.eql(u8, &owner, &receiver);
-    hash.update(if (third_shard) "antfly/dag-merge-enrollment/v2" else "antfly/dag-merge-enrollment/v1");
+    var hash = beginDagEnrollment(transition_id, donor, receiver, owner, command.binding.semantic_digest);
+    for (domains) |domain| {
+        if (!std.meta.eql(domain.authority_namespace, owner)) return error.GraphConstraintOwnerChanged;
+        if (std.meta.eql(namespace, owner)) _ = try dag.Storage.requireActive(txn, domain.id);
+        hash.update(&domain.id);
+    }
+    return .{ .authority_namespace = owner, .domain_count = @intCast(domains.len), .digest = hash.finalResult() };
+}
+
+fn beginDagEnrollment(transition_id: u64, donor: [24]u8, receiver: [24]u8, owner: [24]u8, semantics: [32]u8) std.crypto.hash.sha2.Sha256 {
+    var hash = std.crypto.hash.sha2.Sha256.init(.{});
+    const on_receiver = std.meta.eql(owner, receiver);
+    hash.update(if (on_receiver) "antfly/dag-merge-enrollment/v1" else if (std.meta.eql(owner, donor))
+        "antfly/dag-merge-enrollment/v3"
+    else
+        "antfly/dag-merge-enrollment/v2");
     var transition: [8]u8 = undefined;
     std.mem.writeInt(u64, &transition, transition_id, .big);
     hash.update(&transition);
     hash.update(&donor);
     hash.update(&receiver);
-    if (third_shard) hash.update(&owner);
-    hash.update(&command.binding.semantic_digest);
-    for (domains) |domain| {
-        if (!std.mem.eql(u8, &domain.authority_namespace, &owner)) return error.GraphConstraintOwnerChanged;
-        hash.update(&domain.id);
-    }
-    return .{ .authority_namespace = owner, .domain_count = @intCast(domains.len), .digest = hash.finalResult() };
+    if (!on_receiver) hash.update(&owner);
+    hash.update(&semantics);
+    return hash;
+}
+
+const dag_receiver_qualification_prefix = "\x00\x00__metadata__:dag-merge-receiver-qualified:";
+
+fn dagReceiverQualificationKey(transition: u64) [dag_receiver_qualification_prefix.len + 8]u8 {
+    var encoded: [8]u8 = undefined;
+    std.mem.writeInt(u64, &encoded, transition, .big);
+    return dag_receiver_qualification_prefix.* ++ encoded;
+}
+
+pub fn requireDagReceiverPublication(txn: anytype, transition_id: u64, expected: DagMergeEnrollment) !void {
+    const saved = txn.get(&dagReceiverQualificationKey(transition_id)) catch |err|
+        if (err == error.NotFound) return error.OnlineSourceScopeChanged else return err;
+    if (!std.mem.eql(u8, saved, &expected.digest)) return error.OnlineSourceScopeChanged;
 }
 
 /// Independent historical imports cannot restore other roots at the same cut.

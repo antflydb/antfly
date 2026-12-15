@@ -398,9 +398,10 @@ const Adapter = struct {
         if (!donor.namespace.eql(initial.scope.fence.namespace) or !receiver.namespace.eql(initial.scope.receiver_namespace)) return error.OnlineMergeReceiptMismatch;
         if (donor.dag_enrollment != null or receiver.dag_enrollment != null) {
             const donor_enrollment = donor.dag_enrollment orelse return null;
-            if (!donor_enrollment.survives(initial.scope.fence.namespace, initial.scope.receiver_namespace) or
+            if (!donor_enrollment.matchesMerge(initial.scope.fence.namespace, initial.scope.receiver_namespace) or
                 !std.meta.eql(donor.dag_enrollment, receiver.dag_enrollment)) return null;
             initial.dag_enrollment = donor_enrollment;
+            if (initial.movesDagAuthority() and context.authority != .quepaxa) return null;
         }
         if (!donor.eligible or !receiver.eligible) return null;
         // Older owners can report row-derived eligibility but cannot

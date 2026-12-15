@@ -1168,13 +1168,15 @@ fn testDagMergeEnrollment(third_shard: bool) !void {
     reverse.fence.owner_group_id = 3;
     reverse.fence.peer_group_id = 2;
     reverse.receiver_namespace = donor_ns;
-    if (third_shard) {
-        const reversed = (try Enroll.evidence(&survivor, receiver_ns, reverse)).?;
-        try std.testing.expectEqual(authority_namespace, reversed.authority_namespace);
-        try std.testing.expect(!std.meta.eql(proof, reversed));
-    } else {
-        try std.testing.expectError(error.GraphConstraintOwnerChanged, Enroll.evidence(&survivor, receiver_ns, reverse));
-    }
+    const reversed = (try Enroll.evidence(&survivor, receiver_ns, reverse)).?;
+    try std.testing.expectEqual(authority_namespace, reversed.authority_namespace);
+    try std.testing.expectEqual(third_shard, reversed.survives(receiver_ns, donor_ns));
+    try std.testing.expect(reversed.matchesMerge(receiver_ns, donor_ns));
+    try std.testing.expect(!std.meta.eql(proof, reversed));
+    try std.testing.expectEqualDeep(@as(?inventory.DagMergeEnrollment, reversed), try Enroll.evidence(&donor, donor_ns, reverse));
+    var old_identity = receiver_ns;
+    old_identity.range_id += 1;
+    try std.testing.expectEqual(third_shard, reversed.matchesMerge(old_identity, donor_ns));
 
     var next = scope;
     next.fence.transition_id += 1;
@@ -1641,6 +1643,7 @@ test "relational index system DAG authority handoff resumes on reopened LSM root
     const donor_progress = try donor.onlineSourceStatus(donor_scope);
     const final_cut_digest = donor_progress.cut_digest;
     var import_request: types.BatchRequest = undefined;
+    var receiver_enrollment: inventory.DagMergeEnrollment = undefined;
     const first_result = try initial.advance(first.rows);
     {
         var receiver = try DB.open(a, receiver_path, .{ .identity_namespace = receiver_ns, .start_index_workers = false, .start_optional_runtimes = false });
@@ -1649,6 +1652,8 @@ test "relational index system DAG authority handoff resumes on reopened LSM root
             var write = try receiver.core.store.beginWriteTxn();
             errdefer write.abort();
             publication.catalog_semantics = try Enroll.seed(&write, receiver_ns, cut.donor);
+            receiver_enrollment = (try inventory.dagMergeEnrollment(a, &write, cut.receiver, donor_scope, .materialized)).?;
+            try std.testing.expectError(error.OnlineSourceScopeChanged, inventory.requireDagReceiverPublication(&write, cut.transition, receiver_enrollment));
             try write.commit();
         }
         import_request = .{ .dag_source_fence = .{
@@ -1785,6 +1790,10 @@ test "relational index system DAG authority handoff resumes on reopened LSM root
     try std.testing.expectEqual(try cut.successorEpoch(), state.owner_epoch);
     try std.testing.expectEqual(cut.revision, state.revision);
     try Enroll.check(&receiver_read, receiver_ns, id, cut.receiver);
+    try inventory.requireDagReceiverPublication(&receiver_read, cut.transition, receiver_enrollment);
+    var foreign_enrollment = receiver_enrollment;
+    foreign_enrollment.digest[0] ^= 1;
+    try std.testing.expectError(error.OnlineSourceScopeChanged, inventory.requireDagReceiverPublication(&receiver_read, cut.transition, foreign_enrollment));
     try std.testing.expect((try authority.SourceFence.read(&receiver_read)) == null);
 
     const other_path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/dag-other-producer", .{tmp.sub_path});

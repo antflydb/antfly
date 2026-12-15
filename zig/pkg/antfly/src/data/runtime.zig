@@ -15850,7 +15850,7 @@ pub const DataServer = struct {
                 // the inventory's effect language as well as the basic row
                 // and copy commands. Retry an unreachable voter.
                 const minimum = if (parsed.value.dag_enrollment) |enrollment|
-                    dagMergeBatchProtocolVersion(enrollment, request.scope.receiver_namespace)
+                    dagMergeBatchProtocolVersion(enrollment, request.scope.fence.namespace, request.scope.receiver_namespace)
                 else switch (binding.effect_protocol) {
                     15 => versions.batch_active_graph_merge_protocol_version,
                     16 => versions.batch_group_source_protocol_version,
@@ -16018,7 +16018,7 @@ pub const DataServer = struct {
                 protocol_supported = false;
         }
         if (parsed.value.dag_enrollment) |enrollment| {
-            if (minimum_decoder < dagMergeBatchProtocolVersion(enrollment, request.scope.receiver_namespace))
+            if (minimum_decoder < dagMergeBatchProtocolVersion(enrollment, request.scope.fence.namespace, request.scope.receiver_namespace))
                 protocol_supported = false;
         }
         parsed.value.eligible = parsed.value.eligible and protocol_supported;
@@ -21221,9 +21221,11 @@ pub const DataServer = struct {
 
     fn dagMergeBatchProtocolVersion(
         enrollment: @import("antfly_local_sources").storage_db_online_source_contract.DagEnrollment,
+        donor: @FieldType(@import("antfly_local_sources").storage_db_online_source_contract.Scope, "receiver_namespace"),
         receiver: @FieldType(@import("antfly_local_sources").storage_db_online_source_contract.Scope, "receiver_namespace"),
     ) u16 {
         const versions = @import("../common/data_raft_protocol.zig");
+        if (enrollment.authority().eql(donor)) return versions.batch_dag_donor_merge_protocol_version;
         return if (enrollment.authority().eql(receiver))
             versions.batch_dag_merge_enrollment_protocol_version
         else
@@ -21239,18 +21241,18 @@ pub const DataServer = struct {
             if (command == .scan_dag_handoff_manifest)
                 required = @max(required, @import("../common/data_raft_protocol.zig").batch_dag_manifest_scan_protocol_version);
             if (command == .admit) if (command.admit.dag_enrollment) |enrollment| {
-                required = @max(required, dagMergeBatchProtocolVersion(enrollment, command.admit.scope.receiver_namespace));
+                required = @max(required, dagMergeBatchProtocolVersion(enrollment, command.admit.scope.fence.namespace, command.admit.scope.receiver_namespace));
             };
         }
         if (req.merge_checkpoint) |checkpoint| if (checkpoint.page_source) |source| {
             if (source.dag_enrollment) |enrollment| {
                 const receiver = checkpoint.page_receiver_namespace orelse return error.InvalidMergePage;
-                required = @max(required, dagMergeBatchProtocolVersion(enrollment, receiver));
+                required = @max(required, dagMergeBatchProtocolVersion(enrollment, source.namespace, receiver));
             }
         };
         if (req.merge_page) |page| if (page.source.dag_enrollment) |enrollment| {
             const copy = req.merge_replication orelse return error.InvalidMergePage;
-            required = @max(required, dagMergeBatchProtocolVersion(enrollment, copy.identity_namespace));
+            required = @max(required, dagMergeBatchProtocolVersion(enrollment, page.source.namespace, copy.identity_namespace));
         };
         if (req.artifact_catalog) |command| {
             if (onlineMergeRaftBatchRequiresArtifactBarrier(req) and try command.catalogs.hasGraph())

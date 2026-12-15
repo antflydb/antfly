@@ -125,7 +125,7 @@ pub const State = struct {
     pub fn dagDecoderVersion(self: State) ?u16 {
         const enrollment = self.dag_enrollment orelse return null;
         const protocol = @import("topology_protocol.zig");
-        if (self.movesDagAuthority()) return protocol.dag_merge_producer_progress_version;
+        if (self.movesDagAuthority()) return protocol.dag_donor_merge_admission_version;
         return if (enrollment.authority().eql(self.scope.receiver_namespace))
             protocol.dag_merge_enrollment_version
         else
@@ -147,7 +147,7 @@ pub const State = struct {
         if (self.artifact_catalog) |binding| if (!binding.valid()) return error.InvalidOnlineMergeState;
         if (self.receiver_artifact_catalog) |binding| if (binding.epoch == 0 or self.artifact_catalog == null or !binding.compatible(self.artifact_catalog.?)) return error.InvalidOnlineMergeState;
         if (self.dag_enrollment) |enrollment| {
-            if (!enrollment.valid() or (!enrollment.survives(self.scope.fence.namespace, self.scope.receiver_namespace) and !self.movesDagAuthority()) or
+            if (!enrollment.matchesMerge(self.scope.fence.namespace, self.scope.receiver_namespace) or
                 self.scope.authority != .raft or self.scope.fence.role != .merge_source or
                 self.artifact_catalog == null or !self.artifact_catalog.?.supportsProducerWitnesses() or self.receiver_artifact_catalog == null)
                 return error.InvalidOnlineMergeState;

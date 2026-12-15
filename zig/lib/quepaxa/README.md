@@ -827,8 +827,9 @@ enrollment and leaves cycle state on its existing owner. During snapshot and
 tail transfer, graph transactions can pin the existing routes until native
 handoff completes.
 The test verifies retention of a graph write during the paused snapshot and
-traversal of the replayed edge after cutover. The DAG case stops all data voters
-and reopens a quorum on its original disks, leaving the last reported Raft
+traversal of the replayed edge after cutover. The QuePaxa donor-owned case also
+moves cycle authority into the receiver. The DAG cases stop all data voters
+and reopen a quorum on their original disks, leaving the last reported Raft
 leader offline in the Raft case. The recovered quorum serves the replayed edge
 and rejects a new cycle.
 [Active graph merge test](../../e2e/antfly/test_online_merge_recovery.py)
@@ -866,8 +867,10 @@ activation. It reads the surviving ranges from an authoritative catalog cut
 and persists a digest of their confirmed publication receipts. A restarted
 coordinator rechecks that prefix against the current roster and resumes at
 the first unconfirmed range. The catalog verifies the full receipt set when
-it publishes the range change. Public admission of donor-owned merges is
-still gated on qualifying the donor-owned enrollment and copy path.
+it publishes the range change. Donor-owned admission requires the QuePaxa
+work assignment and matching enrollment from both owners. The receiver
+qualifies cutover against its durable activation receipt after
+rebinding the graph writers to the new owner.
 
 The release gates include broader shard merge and relocation coverage, production
 worker fencing across every publishing path, larger membership and

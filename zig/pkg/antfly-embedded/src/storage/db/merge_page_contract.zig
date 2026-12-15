@@ -137,7 +137,7 @@ pub const Source = struct {
         const inventory = @import("artifact_inventory.zig");
         const namespaces = @import("online_source_contract.zig");
         const target = namespaces.namespaceBytes(receiver);
-        if (transition_id == 0 or self.namespace.eql(receiver) or !expected.survives(self.namespace, receiver))
+        if (transition_id == 0 or self.namespace.eql(receiver) or !expected.matchesMerge(self.namespace, receiver))
             return error.OnlineSourceScopeChanged;
         const observed = inventory.dagMergeEnrollmentForTransition(alloc, txn, target, transition_id, namespaces.namespaceBytes(self.namespace), target, check) catch |err| switch (err) {
             error.GraphConstraintBusy,
@@ -271,7 +271,7 @@ pub const Progress = struct {
         if (self.adoption_end) |proof| if (self.phase != .complete or std.mem.allEqual(u8, &proof, 0)) return error.InvalidMergePage;
         try self.source.validate();
         if (self.source.dag_enrollment) |enrollment| {
-            if (!enrollment.survives(self.source.namespace, self.receiver_namespace)) return error.InvalidMergePage;
+            if (!enrollment.matchesMerge(self.source.namespace, self.receiver_namespace)) return error.InvalidMergePage;
         }
         if (self.source.retention) |retention| {
             if (self.tail_sequence < retention.after_sequence or self.tail_offset > self.tail_total_effects or
@@ -737,6 +737,12 @@ pub fn requireDagCheckpoint(alloc: std.mem.Allocator, txn: anytype, checkpoint: 
         .identity_namespace = receiver,
         .copy_attempt = checkpoint.copy_attempt,
     })) return;
+    if (checkpoint.kind == .qualify_cutover) {
+        if (current.source.dag_enrollment) |enrollment| {
+            if (enrollment.authority().eql(current.source.namespace))
+                return @import("artifact_inventory.zig").requireDagReceiverPublication(txn, current.transition_id, enrollment);
+        }
+    }
     try current.source.requireDagReceiver(alloc, txn, current.transition_id, receiver, check);
 }
 

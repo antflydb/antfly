@@ -2483,11 +2483,12 @@ def test_online_merge_recovers_after_owner_link_outage_and_crash(
 @pytest.mark.parametrize("owner_link_fault", ["snapshot"], indirect=True)
 @pytest.mark.parametrize(
     "authority",
-    [None, "receiver", "third-shard"],
+    [None, "receiver", "third-shard", "donor"],
     ids=[
         "graph",
         "dag",
         "dag-third-shard",
+        "dag-donor",
     ],
 )
 def test_online_merge_moves_active_graph_index(
@@ -2497,12 +2498,15 @@ def test_online_merge_moves_active_graph_index(
     cluster = faulted_merge_cluster
     if cluster.backend == "quepaxa":
         cluster._enroll_store_roots()
-    # Activation selects the leftmost shard. Exercise it both as the
-    # receiver and as an independent authority outside the merging pair.
+    if authority == "donor" and cluster.backend != "quepaxa":
+        pytest.skip("donor-owned DAG merge requires QuePaxa shard work")
+    # Activation selects the leftmost shard. Exercise the three placements
+    # of that authority relative to the merging pair.
     source, target, replacement = {
         None: ("0:small", "0:large", "8:base"),
         "receiver": ("8:base", "0:large", "0:small"),
         "third-shard": ("8:base", "0:large", "z:receiver"),
+        "donor": ("0:small", "0:large", "8:base"),
     }[authority]
     edge = {"name": "links", "field": "neighbors"}
     if dag:
@@ -2621,9 +2625,11 @@ def test_online_merge_moves_active_graph_index(
                 authority_group = int.from_bytes(namespace_bytes[8:16], "big")
                 if authority == "third-shard":
                     assert authority_group not in (donor, receiver), online
+                elif authority == "donor":
+                    assert authority_group == donor, online
                 else:
                     assert authority_group == receiver, online
-                surviving_group = authority_group
+                surviving_group = receiver if authority == "donor" else authority_group
             starting_head = donor_retained_head()
             with requests.Session() as session:
                 updated = {"neighbors": [replacement]}

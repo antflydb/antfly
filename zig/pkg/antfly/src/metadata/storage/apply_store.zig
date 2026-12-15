@@ -14144,6 +14144,12 @@ pub const TransitionCommand = union(enum) {
                     admission.record,
                 );
             },
+            .compare_and_set_online_merge => |update| {
+                if (update.cutover_bounds) |bounds| if (bounds.dag_proof) |proof| {
+                    alloc.free(proof.publication.manifests);
+                    alloc.free(proof.producers);
+                };
+            },
             .upsert_merge_transition => |*record| {
                 metadata_table_manager.freeMergeTransitionRecord(
                     alloc,
@@ -54694,6 +54700,7 @@ pub const ApplyStore = struct {
         replacement.online = admission.next;
         admission.next.validateRecord(replacement) catch return;
         if (!try onlineMergeAuthorityMatchesTxn(txn, group_id, admission.lease, admission.work)) return;
+        if (admission.next.movesDagAuthority() and admission.work == null) return;
         if (!try self.mergeTransitionAdmissionMatchesTxn(txn, group_id, replacement) or
             try backupCohortLocksTableTxn(txn, group_id, current.table_contract.table_id) or
             try restoreStagingLocksTableTxn(txn, group_id, current.table_contract.table_id)) return;
@@ -55194,7 +55201,7 @@ pub const ApplyStore = struct {
     ) !bool {
         if (record.online) |online| {
             online.validateRecord(record) catch return false;
-            if (online.phase != .admit or online.revision != 1 or online.certificate != null or online.movesDagAuthority()) return false;
+            if (online.phase != .admit or online.revision != 1 or online.certificate != null) return false;
             if (!try self.dagMergeAuthorityMatchesTxn(txn, group_id, online)) return false;
         }
         if (record.phase != .prepare or
@@ -59962,13 +59969,22 @@ pub fn decodeTransitionCommand(alloc: std.mem.Allocator, encoded: []const u8) !?
             .upsert_merge_transition = try decodeMergeTransitionRecord(alloc, encoded[pos..]),
         },
         .compare_and_set_online_merge => blk: {
-            if (encoded.len - pos > 16 * 1024) return error.InvalidMetadataTransitionEncoding;
-            var parsed = std.json.parseFromSlice(OnlineMergeUpdate, alloc, encoded[pos..], .{}) catch |err| switch (err) {
+            if (encoded.len > @import("../topology_protocol.zig").max_transition_command_bytes) return error.InvalidMetadataTransitionEncoding;
+            const parsed = std.json.parseFromSlice(OnlineMergeUpdate, alloc, encoded[pos..], .{}) catch |err| switch (err) {
                 error.OutOfMemory => return err,
                 else => return error.InvalidMetadataTransitionEncoding,
             };
             defer parsed.deinit();
-            break :blk .{ .compare_and_set_online_merge = parsed.value };
+            var update = parsed.value;
+            if (update.cutover_bounds != null and update.cutover_bounds.?.dag_proof != null) {
+                const proof = &update.cutover_bounds.?.dag_proof.?;
+                proof.validate(update.expected) catch return error.InvalidMetadataTransitionEncoding;
+                const manifests = try alloc.dupe(@TypeOf(proof.publication.manifests[0]), proof.publication.manifests);
+                errdefer alloc.free(manifests);
+                proof.producers = try alloc.dupe(@TypeOf(proof.producers[0]), proof.producers);
+                proof.publication.manifests = manifests;
+            } else if (encoded.len - pos > 16 * 1024) return error.InvalidMetadataTransitionEncoding;
+            break :blk .{ .compare_and_set_online_merge = update };
         },
         .admit_online_merge => blk: {
             if (encoded.len - pos > 16 * 1024) return error.InvalidMetadataTransitionEncoding;
@@ -67877,7 +67893,12 @@ test "metadata raft apply store online merge DAG cutover requires every live pro
     const unchanged = (try store.getRange(alloc, metadata_group, donor_record.group_id)).?;
     defer metadata_table_manager.freeRange(alloc, unchanged);
     update.cutover_bounds.?.dag_proof.?.producers = &producers;
-    try store.applyStandaloneCommand(metadata_group, .{ .compare_and_set_online_merge = update });
+    const wire = try encodeTransitionCommand(alloc, .{ .compare_and_set_online_merge = update });
+    defer alloc.free(wire);
+    var decoded = (try decodeTransitionCommand(alloc, wire)).?;
+    defer decoded.deinit(alloc);
+    try std.testing.expectEqualDeep(update, decoded.compare_and_set_online_merge);
+    try store.applyStandaloneCommand(metadata_group, decoded);
     try std.testing.expect((try store.getRange(alloc, metadata_group, donor_record.group_id)) == null);
     const published = (try store.getMergeTransition(alloc, metadata_group, record.transition_id)).?;
     defer metadata_table_manager.freeMergeTransitionRecord(alloc, published);
