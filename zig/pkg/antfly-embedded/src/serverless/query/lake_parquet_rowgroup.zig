@@ -352,7 +352,7 @@ pub const PersistentObjectRangeCache = struct {
         errdefer internal_alloc.destroy(state);
         // Never admit or overwrite a legacy plaintext inventory on enrollment.
         const owned_root = if (resources.keyring_path != null)
-            try std.fs.path.join(internal_alloc, &.{ root_dir, "encrypted-v1" })
+            try std.fs.path.join(internal_alloc, &.{ root_dir, cache_key_mount.directory_name })
         else
             try internal_alloc.dupe(u8, root_dir);
         errdefer internal_alloc.free(owned_root);
@@ -617,6 +617,7 @@ fn persistentObjectRangeEntryAgeOrder(
     return if (std.mem.lessThan(u8, lhs.filename, rhs.filename)) .lt else .gt;
 }
 
+const cache_key_mount = @import("../../common/lake_cache_key.zig");
 const RangeFrame = @import("antfly_platform").authenticated_stream.DetachedFrame;
 const encrypted_range_magic = "AFORC03\n";
 const encrypted_range_overhead = encrypted_range_magic.len + @sizeOf(RangeFrame.Header);
@@ -629,7 +630,7 @@ const RangeKeys = struct {
     fn mount(a: Allocator, io: std.Io, root: []const u8, path: []const u8, out: *RangeKeys) !void {
         var master: [32]u8 = undefined;
         defer std.crypto.secureZero(u8, &master);
-        try @import("../../common/lake_cache_key.zig").mount(a, io, root, path, &master);
+        try cache_key_mount.mount(a, io, root, path, &master);
         const Hmac = std.crypto.auth.hmac.sha2.HmacSha256;
         Hmac.create(&out.payload, "antfly/lake-cache/range/v1", &master);
         Hmac.create(&out.inventory, "antfly/lake-cache/inventory/v1", &master);
@@ -701,7 +702,7 @@ const PersistentObjectRangeCacheState = struct {
         // Coordinate inventory cleanup/eviction across API owners/processes.
         // Contention disables the optional serving tier instead of blocking a
         // request or mutating another owner's pinned entries.
-        self.owner_lock = try dir.createFile(io, "OWNER.lock", .{
+        self.owner_lock = try dir.createFile(io, cache_key_mount.lock_name, .{
             .truncate = false,
             .lock = .exclusive,
             .lock_nonblocking = true,

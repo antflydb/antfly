@@ -17299,8 +17299,12 @@ pub const ApiHttpServer = struct {
                 self.lake_read_cache.recordDiskUnavailable(err);
                 return;
             };
-            // One restoration task plus the persistent write worker it starts.
-            io_impl.* = std.Io.Threaded.init(self.owner_alloc, .{ .async_limit = .nothing, .concurrent_limit = .limited(2) });
+            // The restore task occupies a slot while unwrapping the cache
+            // key. KMS and credential discovery can each dispatch an HTTP
+            // request and watchdog, with nested connect and TLS work. Keep
+            // that admission independent of the foreground request pool.
+            const slots: usize = if (self.lake_read_cache.persistence == .encrypted) 8 else 2;
+            io_impl.* = std.Io.Threaded.init(self.owner_alloc, .{ .async_limit = .nothing, .concurrent_limit = .limited(slots) });
             self.lake_cache_io = io_impl;
         }
         const cache_io = self.lake_cache_io.?.io();

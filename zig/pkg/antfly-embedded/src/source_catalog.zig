@@ -112,6 +112,7 @@ pub const common_secret_contract = @import("common/secret_contract.zig");
 pub const common_backup_files = @import("common/backup_files.zig");
 pub const common_directory_key = @import("common/directory_key.zig");
 pub const common_directory_key_mount = @import("common/directory_key_mount.zig");
+pub const common_lake_cache_key = @import("common/lake_cache_key.zig");
 pub const common_secret_keyring = @import("common/secret_keyring.zig");
 pub const common_authenticated_pages = @import("common/authenticated_pages.zig");
 pub const common_secret_record = @import("common/secret_record.zig");

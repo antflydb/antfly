@@ -67,8 +67,9 @@ REVIEWED = [
     ("antfly/src/api/lake_execution_qualification_support.zig", "set", "writeFile"),
     # Cursor.openFile selects an ordered tree range by file number.
     *[("antfly/src/api/lake_index_public_order.zig", "next", "openFile")] * 3,
-    ("antfly-embedded/src/common/lake_cache_key.zig", "mount", "createFileAtomic"),
-    ("antfly-embedded/src/common/lake_cache_key.zig", "mount", "writeStreamingAll"),
+    ("antfly-embedded/src/common/lake_cache_key.zig", "publish", "createFileAtomic"),
+    ("antfly-embedded/src/common/lake_cache_key.zig", "publish", "writeStreamingAll"),
+    ("antfly-embedded/src/common/lake_cache_key.zig", "audit", "openFile"),
     # The runtime probe inherits the same node policy as the HTTP server.
     (
         "antfly-embedded/src/serverless/query/lake_serving_cache.zig",

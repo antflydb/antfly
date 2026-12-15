@@ -25,6 +25,7 @@ import shutil
 import struct
 import subprocess
 import time
+from dataclasses import dataclass
 from decimal import Decimal
 from pathlib import Path
 
@@ -7036,7 +7037,103 @@ def _assert_lake_recovery_fails_closed(server, directory, keyring, prior, prior_
         keyring.write_bytes(saved)
 
 
-def _protected_lake_cluster(binary, backend, config):
+@dataclass
+class _LakeCacheKms:
+    replacement: Path
+    key_id: str
+    calls: list
+    reject_decrypt: set
+    classical: Path | None
+
+
+def _write_cache_ring(path, key_id, cipher):
+    path.touch(mode=0o600)
+    path.write_text(
+        json.dumps(
+            {
+                "active": key_id,
+                "keys": [{"id": key_id, "key": os.urandom(32).hex(), "cipher": cipher}],
+            }
+        )
+    )
+
+
+def _check_lake_cache_keys(binary, caches, source, cache_kms):
+    names = set()
+    owners = set()
+    for cache in caches:
+        root = Path(cache["root"])
+        ring = Path(cache["keyring_path"])
+        directory = root / "encrypted-v1"
+        marker = directory / "lake-range.key"
+        original = marker.read_bytes()
+
+        def inspect(action, *rings):
+            return json.loads(
+                subprocess.check_output(
+                    [binary, "storage", action, root, *rings], timeout=20
+                )
+            )
+
+        before = inspect("verify-lake-cache-key", ring)
+        assert before["sha256"] == hashlib.sha256(original).hexdigest()
+        assert before["scope"] == "antfly/lake-range-cache/v1"
+        assert before["wrapping_key_id"] == "cache"
+        assert before["cipher"] == "xchacha20-poly1305"
+        assert before["recovery"] == "disposable"
+        assert before["owner"] not in owners
+        owners.add(before["owner"])
+        entries = {}
+        for entry in directory.iterdir():
+            if len(entry.name) != 64:
+                continue
+            assert entry.name not in names
+            names.add(entry.name)
+            wire = entry.read_bytes()
+            assert wire.startswith(b"AFORC03\n")
+            assert b"prefix-" not in wire and b"encrypted-labels" not in wire
+            assert source.as_uri().encode() not in wire
+            entries[entry] = hashlib.sha256(wire).digest()
+        assert entries
+        if cache_kms:
+            replacement, target_id = cache_kms.replacement, cache_kms.key_id
+            # Encryption permission alone cannot prove recovery. Withhold
+            # Decrypt and require the original envelope to survive intact.
+            cache_kms.reject_decrypt.add(target_id)
+            with pytest.raises(subprocess.CalledProcessError):
+                inspect("rewrap-lake-cache-key", ring, replacement)
+            assert cache_kms.calls == [
+                ("TrentService.Encrypt", target_id),
+                ("TrentService.Decrypt", target_id),
+            ]
+            assert marker.read_bytes() == original
+            cache_kms.reject_decrypt.clear()
+        else:
+            target_id = "cache-next"
+            replacement = ring.with_suffix(".next")
+            _write_cache_ring(replacement, target_id, "aes256-gcm")
+        after = inspect("rewrap-lake-cache-key", ring, replacement)
+        if cache_kms and cache_kms.classical:
+            count = len(cache_kms.calls)
+            with pytest.raises(subprocess.CalledProcessError):
+                inspect("verify-lake-cache-key", cache_kms.classical)
+            assert len(cache_kms.calls) == count
+        assert after == inspect("verify-lake-cache-key", replacement)
+        assert after["sha256"] == hashlib.sha256(marker.read_bytes()).hexdigest()
+        assert after["sha256"] != before["sha256"]
+        assert after["owner"] == before["owner"]
+        assert after["wrapping_key_id"] == target_id
+        assert after["cipher"] == "aes256-gcm"
+        with pytest.raises(subprocess.CalledProcessError):
+            inspect("verify-lake-cache-key", ring)
+        assert all(
+            hashlib.sha256(path.read_bytes()).digest() == digest
+            for path, digest in entries.items()
+        )
+        replacement.replace(ring)
+
+
+def _protected_lake_cluster(binary, backend, config, cache_configs):
     from test_backup_restore import ThreeByThreeBackupCluster, wait_until
 
     class LakeCluster(ThreeByThreeBackupCluster):
@@ -7053,6 +7150,17 @@ def _protected_lake_cluster(binary, backend, config):
             settings["connections"].update(policy.pop("connections"))
             settings.update(policy)
             self.config_path.write_text(json.dumps(settings))
+            self.data_configs = []
+            for index, cache in enumerate(cache_configs):
+                path = self.root / f"lake-reader-{index}.json"
+                path.write_text(json.dumps({**settings, "lake_cache": cache}))
+                self.data_configs.append(path)
+
+        def _data_command(self, index):
+            command = super()._data_command(index)
+            if self.data_configs:
+                command[command.index("--config") + 1] = str(self.data_configs[index])
+            return command
 
         def pause(self, *, crash):
             assert crash
@@ -7075,6 +7183,7 @@ def _protected_lake_cluster(binary, backend, config):
     return LakeCluster(
         binary,
         backend=backend,
+        data_health=bool(cache_configs),
         protect_primary=True,
         protect_raft_transfer=backend == "raft",
         protect_raft_wal=backend == "raft",
@@ -7088,6 +7197,14 @@ def _protected_lake_cluster(binary, backend, config):
         "protected",
         "encrypted-cache",
         "raft",
+        "raft-cache",
+        pytest.param(
+            "quepaxa-cache",
+            marks=pytest.mark.skipif(
+                os.environ.get("ANTFLY_E2E_QUEPAXA") != "1",
+                reason="set ANTFLY_E2E_QUEPAXA=1 to run QuePaxa qualification",
+            ),
+        ),
         pytest.param(
             "quepaxa",
             marks=pytest.mark.skipif(
@@ -7123,7 +7240,42 @@ def test_lake_kms_mount_reuses_authenticated_unwrap(tmp_path, monkeypatch, tls_m
             assert log.count("POST SecP384r1MLKEM1024") == len(calls)
 
 
-def _exercise_lake_recovery(tmp_path, mode, kms=None):
+@pytest.mark.parametrize("tls_mode", [None, "strict_pq"], ids=["https", "strict-pq"])
+def test_lake_cache_kms_rotation(tmp_path, monkeypatch, tls_mode):
+    tests = Path(__file__).resolve().parents[3] / "py/packages/embedded/tests"
+    monkeypatch.syspath_prepend(str(tests))
+    from kms_fixture import RECOVERY, kms_server
+
+    reject_decrypt = set()
+
+    def reject(operation, key_id):
+        return operation == "TrentService.Decrypt" and key_id in reject_decrypt
+
+    with kms_server(tmp_path, monkeypatch, kms_reject=[reject], mode=tls_mode) as (
+        ring,
+        calls,
+        *_,
+    ):
+        replacement = ring("cache-recovery", RECOVERY, cipher="aes256-gcm")
+        _exercise_lake_recovery(
+            tmp_path,
+            "encrypted-cache",
+            cache_kms=_LakeCacheKms(
+                replacement,
+                RECOVERY,
+                calls,
+                reject_decrypt,
+                ring("cache-classical", RECOVERY, cipher="aes256-gcm", classical=True)
+                if tls_mode == "strict_pq"
+                else None,
+            ),
+        )
+        if tls_mode == "strict_pq":
+            log = (tmp_path / "hybrid-tls.log").read_text()
+            assert log.count("POST SecP384r1MLKEM1024") == len(calls)
+
+
+def _exercise_lake_recovery(tmp_path, mode, kms=None, *, cache_kms=None):
     from retained_root import check_retained_root
 
     plaintext_upgrade = mode in ("released-upgrade", "plaintext-upgrade")
@@ -7197,35 +7349,23 @@ def _exercise_lake_recovery(tmp_path, mode, kms=None):
             }
         )
     )
-    if mode == "encrypted-cache":
-        cache_ring = tmp_path / "cache-key.json"
-        cache_ring.touch(mode=0o600)
-        cache_ring.write_text(
-            json.dumps(
+    backend = mode.removesuffix("-cache")
+    clustered = backend in ("raft", "quepaxa")
+    cache_configs = []
+    if mode.endswith("-cache"):
+        for index in range(3 if clustered else 1):
+            cache_ring = tmp_path / f"cache-key-{index}.json"
+            _write_cache_ring(cache_ring, "cache", "xchacha20-poly1305")
+            cache_configs.append(
                 {
-                    "active": "cache",
-                    "keys": [{"id": "cache", "key": os.urandom(32).hex()}],
+                    "root": str(tmp_path / f"range-cache-{index}"),
+                    "keyring_path": str(cache_ring),
                 }
             )
-        )
-        cache_root = tmp_path / "range-cache"
-        settings = json.loads(config.read_text())
-        settings["lake_cache"] = {
-            "root": str(cache_root),
-            "keyring_path": str(cache_ring),
-        }
-        config.write_text(json.dumps(settings))
-
-        def cache_metrics():
-            response = requests.get(server.health_url + "/metrics", timeout=10)
-            assert response.ok
-            return {
-                key: float(value)
-                for line in response.text.splitlines()
-                if line.startswith(("antfly_lake_cache_", "antfly_lake_disk_cache_"))
-                for key, value in [line.split()]
-                if "{" not in key
-            }
+        if not clustered:
+            settings = json.loads(config.read_text())
+            settings["lake_cache"] = cache_configs[0]
+            config.write_text(json.dumps(settings))
 
     protected_settings = json.loads(config.read_text())
     if plaintext_upgrade:
@@ -7235,8 +7375,8 @@ def _exercise_lake_recovery(tmp_path, mode, kms=None):
         writer = resolve_binary_path(os.environ["ANTFLY_RELEASED_LAKE_BIN"])
         assert not os.path.samefile(writer, binary)
     server = (
-        _protected_lake_cluster(binary, mode, config)
-        if mode in ("raft", "quepaxa")
+        _protected_lake_cluster(binary, backend, config, cache_configs)
+        if clustered
         else StandaloneAntflyServer(
             writer,
             "127.0.0.1",
@@ -7304,15 +7444,67 @@ def _exercise_lake_recovery(tmp_path, mode, kms=None):
             ), result
             return status["published_revision"], [hit["_id"] for hit in hits]
 
+        def cache_metrics(index):
+            url = (
+                f"http://{server.host}:{server.data_health_ports[index]}"
+                if clustered
+                else server.health_url
+            )
+            response = requests.get(url + "/metrics", timeout=10)
+            response.raise_for_status()
+            return {
+                key: float(value)
+                for line in response.text.splitlines()
+                if line.startswith(("antfly_lake_cache_", "antfly_lake_disk_cache_"))
+                for key, value in [line.split()]
+                if "{" not in key
+            }
+
+        def check_readers(*, cold):
+            # Exercise every API listener before polling. A cached response
+            # from one reader cannot satisfy another reader's disk counter.
+            first = server.reader if clustered else 0
+            pending = set(range(len(cache_configs)))
+            try:
+                for index in sorted(pending):
+                    if clustered:
+                        server.reader = index
+                    assert search() == before
+                metric = (
+                    "antfly_lake_cache_disk_hits_total"
+                    if cold
+                    else "antfly_lake_disk_cache_writes_completed_total"
+                )
+                deadline = time.monotonic() + 20
+                while pending:
+                    for index in sorted(pending):
+                        stats = cache_metrics(index)
+                        if stats.get(metric, 0) > 0:
+                            assert (
+                                stats.get("antfly_lake_cache_mapping_hits_total") == 0
+                            ), stats
+                            pending.remove(index)
+                            continue
+                        assert time.monotonic() < deadline, (
+                            index,
+                            json.dumps(stats),
+                            server.debug_logs(),
+                        )
+                        # Startup is asynchronous. Warm until writes are visible,
+                        # then require cold hits without issuing another query.
+                        if not cold:
+                            if clustered:
+                                server.reader = index
+                            assert search() == before
+                    if pending:
+                        time.sleep(0.2)
+            finally:
+                if clustered:
+                    server.reader = first
+
         before = search()
-        if mode == "encrypted-cache":
-            deadline = time.monotonic() + 15
-            while not (metrics := cache_metrics()).get(
-                "antfly_lake_disk_cache_writes_completed_total"
-            ):
-                assert time.monotonic() < deadline, (metrics, server.debug_logs())
-                time.sleep(0.1)
-                assert search() == before
+        if cache_configs:
+            check_readers(cold=False)
 
         if kms:
             # Each query rechecks index readiness and opens independent
@@ -7438,16 +7630,7 @@ def _exercise_lake_recovery(tmp_path, mode, kms=None):
             failed = False
             return
         server.pause(crash=True)
-        if mode == "encrypted-cache":
-            entries = [
-                p for p in (cache_root / "encrypted-v1").iterdir() if len(p.name) == 64
-            ]
-            assert entries
-            for entry in entries:
-                wire = entry.read_bytes()
-                assert wire.startswith(b"AFORC03\n")
-                assert b"prefix-" not in wire and b"encrypted-labels" not in wire
-                assert source.as_uri().encode() not in wire
+        _check_lake_cache_keys(binary, cache_configs, source, cache_kms)
         if plaintext_upgrade:
             original = server.root / "artifacts"
             bucket = "native-lake-indexes"
@@ -7555,18 +7738,19 @@ def _exercise_lake_recovery(tmp_path, mode, kms=None):
         assert new["object_cipher_counts"] == old["object_cipher_counts"]
         assert new["data_key_id"] == old["data_key_id"]
         assert new["sha256"] != old["sha256"]
+        if cache_kms:
+            start_calls = len(cache_kms.calls)
         server.resume()
-        assert search() == before
-        if mode == "encrypted-cache":
-            # Health metrics refresh asynchronously. Observe the first cold
-            # query without sending more reads that could hide a cache miss.
-            deadline = time.monotonic() + 15
-            while not (metrics := cache_metrics()).get(
-                "antfly_lake_cache_disk_hits_total"
-            ):
-                assert time.monotonic() < deadline, json.dumps(metrics)
-                time.sleep(0.2)
-            assert metrics.get("antfly_lake_cache_mapping_hits_total") == 0, metrics
+        if cache_configs:
+            check_readers(cold=True)
+            if cache_kms:
+                for _ in range(5):
+                    assert search() == before
+                assert cache_kms.calls[start_calls:] == [
+                    ("TrentService.Decrypt", cache_kms.key_id)
+                ]
+        else:
+            assert search() == before
 
         # Switch authority without editing the persisted catalog. Readiness
         # must republish against the new identity, using a new upload domain.

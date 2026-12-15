@@ -457,6 +457,17 @@ pub fn runFromIterator(init: std.process.Init, iterator: *std.process.Args.Itera
         defer init.gpa.free(report);
         return printVerification(init.io, report);
     }
+    const rewrap_cache = std.mem.eql(u8, kind, "rewrap-lake-cache-key");
+    if (rewrap_cache or std.mem.eql(u8, kind, "verify-lake-cache-key")) {
+        const root = iterator.next() orelse return error.InvalidArguments;
+        const current = iterator.next() orelse return error.InvalidArguments;
+        const replacement: ?[]const u8 = if (rewrap_cache) iterator.next() orelse return error.InvalidArguments else null;
+        if (!std.fs.path.isAbsolute(root) or !std.fs.path.isAbsolute(current) or iterator.next() != null) return error.InvalidArguments;
+        if (replacement) |path| if (!std.fs.path.isAbsolute(path)) return error.InvalidArguments;
+        const report = try @import("antfly_local_sources").common_lake_cache_key.audit(init.gpa, init.io, root, current, replacement);
+        defer init.gpa.free(report);
+        return printVerification(init.io, report);
+    }
     if (std.mem.eql(u8, kind, "verify-artifacts") or std.mem.eql(u8, kind, "verify-pgwire-spool")) {
         const directory = iterator.next() orelse return error.InvalidArguments;
         const namespace = try readHexIdentity(32, iterator);
@@ -781,6 +792,8 @@ fn printUsage() void {
     std.debug.print("Usage: antfly storage rewrap-directory-primary <stopped-primary-directory> <owner-id> <current-keyring> <new-keyring> [--table-id N]\n", .{});
     std.debug.print("Usage: antfly storage migrate-quepaxa-metadata <voter-directory> <catalog|agent> <node-id> <group-id> <incarnation> <comma-separated-voters> <wal-keyring> <metadata-keyring>\n", .{});
     std.debug.print("Usage: antfly storage recover-vector-block <damaged.afvb> <vector-blocks-dir> <source-vectors-dir> <new-output-file>\n", .{});
+    std.debug.print("Usage: antfly storage verify-lake-cache-key <absolute-cache-root> <absolute-current-keyring>\n", .{});
+    std.debug.print("Usage: antfly storage rewrap-lake-cache-key <absolute-cache-root> <absolute-current-keyring> <absolute-replacement-keyring>\n", .{});
     std.debug.print("Usage: antfly storage <verify-artifacts|verify-pgwire-spool> <directory> <namespace> <keyring> [--max-input-bytes N]\n", .{});
     std.debug.print("Usage: antfly storage encrypt-artifacts <plaintext-root> <new-root> <new-keyring> [--max-input-bytes N]\n", .{});
     std.debug.print("Usage: antfly storage rekey-artifacts <protected-root> <namespace> <current-keyring> <new-root> <new-keyring> [--max-input-bytes N]\n", .{});

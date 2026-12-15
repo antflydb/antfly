@@ -3350,19 +3350,54 @@ separately after stopping their owners.
 
 The cache is disposable. Exclude it from backups. Changing the active
 wrapping key alone leaves an existing envelope dependent on its former
-key. To retire that key or move a cache, stop the owner, discard just
-the encrypted cache directory and let the node rebuild from source.
-Stopping the owner also clears its mounted keys. Revoking provider
-access alone does not invalidate a running cache.
+key. Revoking provider access alone does not invalidate a running cache.
+Stop the owner to clear its mounted keys. To change the data key or move
+the cache, discard just the encrypted cache directory while stopped and
+let the node rebuild from source.
+
+To rotate only the wrapping key, stop the reader and use the absolute
+configured cache root. Keep the old and new keyrings available until
+verification and restart succeed.
+
+```sh
+root=/var/lib/antfly/cache/lake-ranges
+old=/run/antfly/keys/lake-cache.json
+new=/run/antfly/keys/lake-cache-next.json
+antfly storage verify-lake-cache-key "$root" "$old"
+antfly storage rewrap-lake-cache-key "$root" "$old" "$new"
+antfly storage verify-lake-cache-key "$root" "$new"
+```
+
+Both commands require the existing owner's exclusive lock. The JSON
+report identifies the root by its authenticated owner digest, reports
+the envelope scope, revision, wrapping key ID, cipher and SHA-256, and
+classifies recovery as `disposable`. This verifies the key envelope.
+Readers authenticate individual ranges on demand. Rewrap checks that
+the new provider recovers the same cache master before replacing the
+marker atomically. If interrupted, run verification with each ring
+before retrying. Configure `lake_cache.keyring_path` to point at the
+verified ring before restarting. Check that the disk tier becomes ready
+on each reader. Successful source reads alone cannot prove recovery.
 [Cache startup and cold-read tests](pkg/antfly/src/api/lake_sql_integration_test.zig)
 
-Stripped Debug CLI `6e52e44ecebe` passed all six
-[lake recovery cases](e2e/antfly/test_lake_sql.py) on macOS arm64.
-The standalone `encrypted-cache` case inspected the stopped cache files
-after a crash and observed a disk hit with zero mapping hits on restart
-after the artifact key was rewrapped. The Raft, QuePaxa and v0.3.10
-upgrade cases exercised artifact recovery without a disk cache keyring.
-They do not establish encrypted disk reuse on every clustered reader.
+Stripped Debug CLI `92c040e49b55` passed the standalone, Raft and
+QuePaxa [encrypted cache drills](e2e/antfly/test_lake_sql.py) on macOS
+arm64. Each clustered run used three metadata nodes and three readers
+with separate cache roots and keyrings on one host. After killing all
+processes, the test rewrapped each cache from XChaCha20-Poly1305 to
+AES-256-GCM, rejected its old ring and compared every cached range
+against its original ciphertext digest. The payload cipher stayed
+XChaCha20-Poly1305. After the artifact key was also rewrapped, each
+reader returned the original ranked results, recorded a disk hit and
+reported zero mapping hits. The external Parquet source stayed online.
+
+The `test_lake_cache_kms_rotation` cases used the local signed KMS
+emulator over HTTPS and strict hybrid TLS. Denying Decrypt while
+allowing Encrypt left the old envelope intact. Once authorized, a cold
+restart and six ranked searches needed one cache-key decrypt in total.
+The strict case used ML-DSA-87 certificates and SecP384r1MLKEM1024.
+The classical-only endpoint received no key request. These tests use
+synthetic identities. Verify production IAM and mount access separately.
 
 #### Diagnosing a failed artifact mount
 
