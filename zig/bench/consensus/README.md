@@ -666,6 +666,40 @@ all 16 receipts and counters and verified that all 16 deleted documents
 remained absent. The first new catalog commit after the crash took 65 ms
 on QuePaxa and 5,383 ms on Raft in this pair.
 
+#### Public register history across a consensus partition
+
+Use stripped server binaries and set `engine` to `raft` or `quepaxa`.
+Run from `zig/` with a fresh root for each stack.
+
+```sh
+python3 -u bench/consensus/hosted_catalog_recovery.py zig-out/bin/antfly-metadata \
+  --data-binary zig-out/bin/antfly-data \
+  --metadata-backend "$engine" --data-backend "$engine" --public-read-history \
+  --root ".zig-cache/public-read-history-$engine"
+```
+
+A serial writer assigns increasing document versions while two readers
+fetch the same document through the public `read_index` API. The fixture
+blocks every advertised consensus endpoint while leaving the public APIs
+reachable. Every voter must now reject a strong read. The fixture kills
+the initial writing process before restoring the links, continues the
+workload on the surviving majority, and checks that the restarted voter
+catches up. It then cold-restarts the majority and records another round
+of writes and strong reads.
+
+The checker requires each read of version `v` to follow its write and
+precede the write of version `v+1`. The resulting order must respect
+every observed non-overlapping pair of requests. The recorded histories
+use one key and one writer, with concurrent readers throughout the
+traffic phases.
+
+On macOS 27.0.1, each stack passed with 25 acknowledged versions and
+53 successful strong reads, including 48 that overlapped writes.
+During the partition, Raft returned HTTP 504 and QuePaxa returned
+HTTP 503 for all three strong reads. Both recovered version 17 on a
+cold majority and reached version 25 afterward.
+[Histories and executable digests](results/hosted-public-register-history-2026-12-15-macos-arm64.jsonl)
+
 #### Indexed inserts during a data writer crash
 
 Run the same public API workload against either full stack by setting

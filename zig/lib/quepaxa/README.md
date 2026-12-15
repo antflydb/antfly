@@ -504,6 +504,12 @@ are outside this release qualification.
 
 Compare both engines on matched acknowledged outcomes and consistency settings. Measure independent and contended data writes, mixed reads and writes, catalog changes under data load, and the duration of interruptions during topology and ownership changes.
 
+The public register history test checks the same strong read and write
+operations across a consensus network cut, writer loss, and a cold
+restart on both stacks. It checks real-time ordering for one serial
+writer and concurrent readers of a single document.
+[Public register history](../../bench/consensus/README.md#public-register-history-across-a-consensus-partition)
+
 The public transaction suite runs the same cross-table optimistic transaction on three metadata voters and three data voters, with Raft or QuePaxa in both roles. It verifies two separate shard groups and checks that each publishes its committed row at the default sync level and at `write`. It also submits a write-level transaction through an API process that hosts neither group. [Public transaction suite](../../e2e/antfly/test_transactions.py)
 
 A shared foreign-key cascade test passes for both engines when a participant voter crashes after the coordinator commits or when the proxy drops the reply to an applied participant decision. QuePaxa also passes when the submitting API process is killed after the durable decision with participant delivery still blocked. The test checks that the original rows disappear on all voters and that the same key can be reused with UNIQUE and foreign-key enforcement active. In QuePaxa, a recovery attempt holds one committed shard ownership token through delivery, acknowledgement, and cleanup. A stale token is rejected at publication and the current owner can finish the work. [Foreign-key recovery suite](../../e2e/antfly/test_relational_integrity_recovery.py) · [Shard work handoff test](../../pkg/antfly/src/data_runtime_test_root.zig)

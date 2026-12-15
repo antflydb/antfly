@@ -4252,6 +4252,108 @@ def exhaust_scratch_volume(home, *, reserve=0):
     return filler
 
 
+class ConsensusLinkCut:
+    """Proxy the advertised consensus listeners while clients use the API ports."""
+
+    def __init__(self, cleanup):
+        self.cleanup = cleanup
+        self.cut = Event()
+        self.blocked = Event()
+        self.links = {}
+
+    def arguments(self, node):
+        if node in self.links:
+            return self.links[node]
+        with closing(socket.socket()) as reservation:
+            reservation.bind(("127.0.0.1", 0))
+            upstream_port = reservation.getsockname()[1]
+        fault = self
+
+        class Link(BaseHTTPRequestHandler):
+            def log_message(self, *_):
+                pass
+
+            def forward(self):
+                try:
+                    self.forward_request()
+                except (OSError, http.client.HTTPException):
+                    self.close_connection = True
+
+            do_GET = do_POST = forward
+
+            def forward_request(self):
+                if fault.cut.is_set():
+                    fault.blocked.set()
+                    self.send_error(503)
+                    return
+                body = self.rfile.read(int(self.headers.get("Content-Length", "0")))
+                headers = {
+                    key: value
+                    for key, value in self.headers.items()
+                    if key.lower() not in ("host", "connection")
+                }
+                with closing(
+                    http.client.HTTPConnection("127.0.0.1", upstream_port, timeout=5)
+                ) as upstream:
+                    upstream.request(self.command, self.path, body, headers)
+                    reply = upstream.getresponse()
+                    status = reply.status
+                    payload = reply.read()
+                    response_headers = reply.getheaders()
+                self.send_response_only(status)
+                for key, value in response_headers:
+                    if key.lower() not in {
+                        "connection",
+                        "transfer-encoding",
+                        "content-length",
+                    }:
+                        self.send_header(key, value)
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+        proxy = ThreadingHTTPServer(("127.0.0.1", 0), Link)
+        thread = Thread(target=proxy.serve_forever, daemon=True)
+        thread.start()
+        self.cleanup.callback(thread.join)
+        self.cleanup.callback(proxy.server_close)
+        self.cleanup.callback(proxy.shutdown)
+        args = (
+            "--raft-host",
+            "127.0.0.1",
+            "--raft-port",
+            str(upstream_port),
+            "--raft-advertise-url",
+            f"http://127.0.0.1:{proxy.server_port}",
+            "--raft-tick-ms",
+            "50",
+        )
+        self.links[node] = args
+        return args
+
+
+def check_register_history(operations):
+    """Check a serial writer and concurrent readers of a uniquely versioned register."""
+    writes = sorted(
+        (op for op in operations if op["kind"] == "write"),
+        key=lambda op: op["start"],
+    )
+    assert [op["version"] for op in writes] == list(range(1, len(writes) + 1))
+    assert all(
+        before["end"] <= after["start"] for before, after in zip(writes, writes[1:])
+    )
+    for op in operations:
+        assert op["start"] <= op["end"] and 1 <= op["version"] <= len(writes), op
+    # A read of v follows write v and precedes write v+1. The total ordering
+    # of these positions is legal exactly when it respects real-time edges.
+    for before in operations:
+        for after in operations:
+            if before["end"] <= after["start"]:
+                left = 2 * before["version"] + (before["kind"] == "read")
+                right = 2 * after["version"] + (after["kind"] == "read")
+                assert left <= right, (before, after)
+
+
 def assert_initial_placement(
     cluster,
     binary,
@@ -4276,6 +4378,7 @@ def assert_initial_placement(
     mixed_rows=None,
     mixed_profile="custom_schema",
     mixed_voter_crash=False,
+    public_read_history=False,
     wal_disk_full=False,
     wal_disk_full_scope="wal",
     mixed_row_lifecycle=False,
@@ -4651,6 +4754,8 @@ def assert_initial_placement(
             if native_fk_recovery_faults is not None:
                 endpoint = native_fk_recovery_faults.proxy(endpoint)
             args.extend(("--metadata-api", endpoint))
+        if consensus_link_cut is not None:
+            args.extend(consensus_link_cut.arguments(node_id))
         if quepaxa_data:
             args.append("--quepaxa-data")
         if compact_group is not None:
@@ -4713,6 +4818,161 @@ def assert_initial_placement(
             time.sleep(0.2)
         raise AssertionError("Cold data quorum did not recover the committed row")
 
+    def assert_public_read_history(stores, initial_writer):
+        operations = []
+        read_path = "/db/v1/tables/placed/documents/first?consistency=read_index"
+        batch_path = "/db/v1/tables/placed/batch"
+        deadline_header = {"X-Antfly-Timeout-Ms": "2500"}
+
+        def observe(voter, *, unavailable=False):
+            start = time.monotonic_ns()
+            status, body = json_request(
+                stores[voter]["api_url"] + read_path,
+                "GET",
+                headers=deadline_header,
+                timeout=8,
+            )
+            end = time.monotonic_ns()
+            if unavailable:
+                assert status in (503, 504), (voter, status, body[:300])
+                return status
+            assert status == 200, (voter, status, body[:300])
+            version = json.loads(body)["count"]
+            operations.append(
+                dict(kind="read", voter=voter, version=version, start=start, end=end)
+            )
+            return version
+
+        def traffic(writer, readers, versions):
+            ready = Barrier(len(readers) + 1)
+
+            def read_series(voter):
+                ready.wait(timeout=10)
+                for _ in versions:
+                    observe(voter)
+
+            with ThreadPoolExecutor(max_workers=len(readers)) as pool:
+                tasks = [pool.submit(read_series, voter) for voter in readers]
+                ready.wait(timeout=10)
+                for version in versions:
+                    start = time.monotonic_ns()
+                    status, body = json_request(
+                        stores[writer]["api_url"] + batch_path,
+                        "POST",
+                        {
+                            "transforms": [
+                                {
+                                    "key": "first",
+                                    "operations": [
+                                        {
+                                            "op": "$set",
+                                            "path": "count",
+                                            "value": version,
+                                        }
+                                    ],
+                                }
+                            ],
+                            "sync_level": "write",
+                        },
+                        timeout=12,
+                    )
+                    end = time.monotonic_ns()
+                    assert (
+                        status == 201 and json.loads(body)["status"] == "committed"
+                    ), (
+                        writer,
+                        status,
+                        body[:300],
+                    )
+                    operations.append(
+                        dict(
+                            kind="write",
+                            voter=writer,
+                            version=version,
+                            start=start,
+                            end=end,
+                        )
+                    )
+                for task in tasks:
+                    task.result()
+
+        # The fixture acknowledged version 1 before invoking this checker.
+        seeded_at = time.monotonic_ns()
+        operations.append(
+            dict(
+                kind="write",
+                voter=initial_writer,
+                version=1,
+                start=seeded_at,
+                end=seeded_at,
+            )
+        )
+        survivors = tuple(voter for voter in ids if voter != initial_writer)
+        traffic(initial_writer, survivors, range(2, 10))
+
+        consensus_link_cut.cut.set()
+        partition_start = time.monotonic_ns()
+        with ThreadPoolExecutor(max_workers=len(ids)) as pool:
+            blocked_read_statuses = list(
+                pool.map(lambda voter: observe(voter, unavailable=True), ids)
+            )
+        assert consensus_link_cut.blocked.is_set(), (
+            "no consensus traffic reached the partition"
+        )
+        processes[initial_writer].kill()
+        processes[initial_writer].wait(timeout=15)
+        consensus_link_cut.cut.clear()
+        partition_end = time.monotonic_ns()
+
+        # The survivor read must get a fresh quorum before running traffic
+        # after the loss of the initial writer.
+        assert_mixed_document(
+            stores[survivors[0]]["api_url"], "first", 9, False, cold=True
+        )
+        traffic(survivors[0], survivors, range(10, 18))
+
+        start_data(initial_writer)
+        stores = await_data_restarts(
+            stores, (initial_writer,), read_path, expected_count=17
+        )
+        for voter in ids:
+            assert observe(voter) == 17
+        stores = cold_open_data_majority(
+            stores, survivors, read_path, expected_count=17
+        )
+        traffic(survivors[1], survivors, range(18, 26))
+        for voter in survivors:
+            assert observe(voter) == 25
+
+        check_register_history(operations)
+        writes = [op for op in operations if op["kind"] == "write"]
+        reads = [op for op in operations if op["kind"] == "read"]
+        overlapping_reads = sum(
+            any(
+                write["start"] < read["end"] and read["start"] < write["end"]
+                for write in writes
+            )
+            for read in reads
+        )
+        assert overlapping_reads > 0, "history did not exercise concurrent reads"
+        print(
+            json.dumps(
+                {
+                    "phase": "public_register_history",
+                    "backend": metadata_backend,
+                    "partition": {"start": partition_start, "end": partition_end},
+                    "killed_writer": initial_writer,
+                    "blocked_read_statuses": blocked_read_statuses,
+                    "writes": len(writes),
+                    "reads": len(reads),
+                    "reads_overlapping_writes": overlapping_reads,
+                    "cold_voters": survivors,
+                    "operations": operations,
+                }
+            ),
+            flush=True,
+        )
+
     def assert_public_wal_disk_full(stores, group):
         full, writer, stopped = ids
         home = cluster.root / f"data-{full}"
@@ -4727,7 +4987,7 @@ def assert_initial_placement(
         projection_only = wal_disk_full_scope == "projection"
         processes[full].kill()
         processes[full].wait(timeout=15)
-        wal_pressure.enter_context(
+        fault_resources.enter_context(
             isolate_initialized_store(
                 pressure_volume, cluster.root / "data-before-mount"
             )
@@ -8048,7 +8308,10 @@ def assert_initial_placement(
                 kind=mixed_catalog_kind,
             )
 
-    wal_pressure = ExitStack()
+    fault_resources = ExitStack()
+    consensus_link_cut = (
+        ConsensusLinkCut(fault_resources) if public_read_history else None
+    )
     try:
         if data_voters == 5:
             tablespace = catalog_call(
@@ -8310,6 +8573,9 @@ def assert_initial_placement(
                         if wal_disk_full:
                             assert_public_wal_disk_full(stores, next(iter(groups)))
                             return intents
+                        if public_read_history:
+                            assert_public_read_history(stores, 100)
+                            return intents
                         if mixed_voter_crash:
                             assert_public_voter_crash(stores, 100, next(iter(groups)))
                             return intents
@@ -8499,6 +8765,9 @@ def assert_initial_placement(
                         status,
                         body,
                     )
+                    if public_read_history:
+                        assert_public_read_history(stores, leader)
+                        return intents
                     if mixed_voter_crash:
                         assert_public_voter_crash(stores, leader, next(iter(groups)))
                         return intents
@@ -8586,7 +8855,7 @@ def assert_initial_placement(
             if native_fk_recovery_faults is not None:
                 native_fk_recovery_faults.close()
         finally:
-            wal_pressure.close()
+            fault_resources.close()
 
 
 def await_catalog_work_generation(cluster, node):
@@ -10264,6 +10533,11 @@ if __name__ == "__main__":
         metavar=("CLIENTS", "PAIRS_PER_CLIENT"),
         help="Measure concurrent durable updates and strong point reads on the placed shard",
     )
+    qualification.add_argument(
+        "--public-read-history",
+        action="store_true",
+        help="Check a public register history across loss of quorum, writer loss, and cold restart.",
+    )
     parser.add_argument(
         "--quepaxa-catalog-disk-full",
         action="store_true",
@@ -10426,6 +10700,7 @@ if __name__ == "__main__":
         or args.sql_session
         or args.voter_rejoin
         or args.voter_replacement
+        or args.public_read_history
     )
     if args.quepaxa_catalog_disk_full and (
         sys.platform != "darwin"
@@ -10698,6 +10973,7 @@ if __name__ == "__main__":
                 if args.voter_replacement in five_voter_modes
                 else 3,
                 mixed_voter_crash=args.mixed_voter_crash,
+                public_read_history=args.public_read_history,
                 wal_disk_full=args.quepaxa_wal_disk_full,
                 wal_disk_full_scope=args.quepaxa_wal_disk_full_scope or "wal",
                 previous_replacement_metadata_binary=args.replacement_previous_metadata_binary.resolve()
@@ -10742,6 +11018,7 @@ if __name__ == "__main__":
                 or args.voter_rejoin
                 or args.voter_replacement
                 or args.quepaxa_wal_disk_full
+                or args.public_read_history
             ):
                 raise SystemExit(0)
         else:
