@@ -319,6 +319,52 @@ def test_encrypted_multitable_archive_recovers_under_independent_keys(
         assert marker[:64].encode() not in dest.read_bytes()
 
 
+def test_streamed_lite_indexes_are_searchable_at_activation_and_after_reopen(require_native, tmp_path):
+    source = tmp_path / "source.aflite"
+    target = tmp_path / "target.aflite"
+    archive = tmp_path / "backup.afe"
+    writer, transfer, recovery = (write_ring(tmp_path / name) for name in ("writer", "transfer", "reader"))
+
+    def hits(table, term):
+        result = table.search({"full_text_search": {"match": term, "field": "term"}, "limit": 5})
+        return [hit["_id"] for hit in result["responses"][0]["hits"]["hits"]]
+
+    with af.create(source, file_keyring=writer) as db:
+        db.create_table("named", {})
+        with db.open_table("named") as named:
+            for prefix, table in (("root", db), ("child", named)):
+                # Cross the native backfill document limit in each namespace.
+                rows = {str(i): {"term": f"{prefix}word{i}"} for i in range(257)}
+                table.batch_json({"inserts": rows})
+        db.backup_to_file(archive, keyring=transfer)
+    source.unlink()
+    writer.unlink()
+
+    with af.create(target, file_keyring=recovery) as db:
+        db.import_encrypted_file(archive, keyring=transfer)
+        with db.open_table("named") as named:
+            for prefix, table in (("root", db), ("child", named)):
+                for i in (0, 128, 256):
+                    assert hits(table, f"{prefix}word{i}") == [str(i)]
+                # Both operations must supersede the rebuild in the very first journal entry.
+                table.batch_json({"inserts": {"128": {"term": f"{prefix}updated"}}, "deletes": ["256"]})
+                table.run_until_idle()
+                assert hits(table, f"{prefix}word128") == []
+                assert hits(table, f"{prefix}updated") == ["128"]
+                assert hits(table, f"{prefix}word256") == []
+    archive.unlink()
+    transfer.unlink()
+
+    with af.open_readonly(target, file_keyring=recovery) as db, db.open_table("named") as named:
+        for prefix, table in (("root", db), ("child", named)):
+            assert hits(table, f"{prefix}word128") == []
+            assert hits(table, f"{prefix}updated") == ["128"]
+            assert hits(table, f"{prefix}word256") == []
+            assert hits(table, f"{prefix}word0") == ["0"]
+        assert hits(db, "childupdated") == []
+        assert hits(named, "rootupdated") == []
+
+
 def test_directory_keys_recover_root_and_table_primaries(require_native, tmp_path):
     root = tmp_path / "directory"
     ring = write_ring(tmp_path / "directory.json")

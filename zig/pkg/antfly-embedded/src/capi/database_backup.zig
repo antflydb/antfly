@@ -596,6 +596,7 @@ fn populateImage(alloc: std.mem.Allocator, root: *h.db_mod.DB, backend: ?*h.lite
     if (directory_keys) |keys| opts.primary_backend.lsm.directory_key = keys.table(image.id, &owner);
     if (backend) |selected| try selected.configureDbOpenOptionsForNamespace(&opts, namespace);
     if (action == .stage) configureDormant(&opts);
+    if (action == .activate and backend != null) lite_restore.deferStagedBackfill(&opts);
     var db = try h.db_mod.DB.open(alloc, child_path, opts);
     defer db.close();
     try applyImage(&db, alloc, image, action, reader, directory_keys != null);

@@ -170,6 +170,14 @@ pub fn importPreparedIntoLiteDb(
     return importStagedIntoLiteDb(allocator, db, lite_backend, root_identity, context, null, populate);
 }
 
+/// The staged primary already contains every row. Activation resets the
+/// catalog and builds the projections. Building them on open would force
+/// activation to reopen and materialize the newly populated indexes.
+pub fn deferStagedBackfill(opts: *db_mod.OpenOptions) void {
+    opts.defer_index_backfill_on_open = true;
+    opts.defer_derived_replay_on_open = true;
+}
+
 /// A supplied stage consumes and authenticates the input. Populate then reads
 /// the stored records and may run again if index activation needs wider pages.
 pub fn importStagedIntoLiteDb(
@@ -234,8 +242,10 @@ pub fn importStagedIntoLiteDb(
     errdefer if (staged_backend_owned) staged_backend.deinit();
     var staged_opts = db_mod.OpenOptions{ .identity_namespace = root_identity, .prefer_existing_identity_namespace = false };
     try staged_backend.configureDbOpenOptions(&staged_opts);
-    if (comptime @TypeOf(stage) != @TypeOf(null))
+    if (comptime @TypeOf(stage) != @TypeOf(null)) {
         try stage(context, allocator, &staged_backend, tmp_path, staged_opts);
+        deferStagedBackfill(&staged_opts);
+    }
     const can_reactivate = @TypeOf(stage) != @TypeOf(null);
     var prepared = activated: while (true) {
         const store = staged_backend.native_docstore.?;

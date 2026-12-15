@@ -52508,6 +52508,7 @@ pub const DB = struct {
         var scratch = std.heap.ArenaAllocator.init(alloc);
         defer scratch.deinit();
         var bytes: usize = 0;
+        var record_count: u64 = 0;
         var revisions: @import("../document_mutation_revision.zig").ArchiveRevisions = .{};
         while (try reader.next()) |raw| {
             // Older archives included build progress without the corresponding
@@ -52522,6 +52523,7 @@ pub const DB = struct {
                         entry.key = rebound;
                 }
                 try entries.append(alloc, entry);
+                record_count += 1;
             }
             bytes += raw.key.len + raw.value.len;
             if (bytes >= 1024 * 1024 or entries.items.len >= 1024) {
@@ -52549,6 +52551,15 @@ pub const DB = struct {
         const namespace = try doc_identity.loadOrInitNamespace(store, target_identity, true);
         if (!namespace.eql(target_identity)) return error.IdentityNamespaceMismatch;
         try portable_backup.fenceMissingRestoredContextAudiences(alloc, store, &.{}, .none);
+        // Embedded images omit the replay journal. A versioned text rebuild
+        // uses sequence 1 even at an empty cut, so the first real mutation
+        // must start strictly above it. Reserve enough sequences for every
+        // position in a large rebuild, using staged records as an upper bound
+        // on rows per index without scanning the restored store again.
+        if (store.sharedReplayLane() and record_count != 0) {
+            const cut = 1 + ((record_count - 1) >> persistent_mod.DocVersion.position_bits);
+            try ensureReplayFloor(store, cut + 1);
+        }
     }
 
     fn stageEmbeddedImageBatch(store: *docstore_mod.DocStore, reader: anytype, entries: []const docstore_mod.KVPair) !void {
