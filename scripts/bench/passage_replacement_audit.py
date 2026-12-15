@@ -297,6 +297,104 @@ def _same_commits(logs):
     return len(windows) == 1
 
 
+def compare_proof(control, candidate):
+    """Check order independently of timing. Keep digests on the private host."""
+    marker = "passage_split_proof disabled=true"
+    reference = None
+    runs = []
+    for disabled, text in ((True, control), (False, candidate)):
+        if re.findall(r"^passage_split_proof.*$", text, re.M) != (
+            [marker] if disabled else []
+        ):
+            raise ValueError("wrong proof arm")
+        run = _verify(
+            text.replace(marker, "") if disabled else text,
+            "default",
+            late_control=disabled
+            and "FAIL (ReplacementObservationExceededDeadline)" in text,
+        )
+        if run["foreground"] is None or run["reservation_summary"] is None:
+            raise ValueError("missing foreground history")
+        rows = re.findall(
+            r"^antfly_bench_split_proof attempts=(\d+) hits=(\d+)$", text, re.M
+        )
+        if len(rows) != text.count("antfly_bench_split_proof ") or any(
+            int(hits) > int(attempts) for attempts, hits in rows
+        ):
+            raise ValueError("invalid proof counts")
+        hits = sum(int(hits) for _, hits in rows)
+        if (disabled and rows) or (not disabled and hits == 0):
+            raise ValueError("proof treatment did not execute as declared")
+        order = re.findall(
+            r"^passage_replacement_order ordered_hbc=([a-f0-9]{64}) timed=([a-f0-9]{64})$",
+            text,
+            re.M,
+        )
+        oracle = re.findall(
+            r"^passage_oracle_order queries=32 digest=([a-f0-9]{64})$", text, re.M
+        )
+        if not (
+            len(order) == text.count("passage_replacement_order ") == 1
+            and len(oracle) == text.count("passage_oracle_order ") == 1
+        ):
+            raise ValueError("missing or repeated ranking receipt")
+        probes = [
+            tuple(map(int, row))
+            for row in re.findall(
+                r"^split_recall ordinal=(\d+) eligible=(\d+) returned=100 hits10=(\d+) hits100=(\d+) search_ns=\d+$",
+                text,
+                re.M,
+            )
+        ]
+        if (
+            len(probes) != 32
+            or text.count("split_recall ordinal=") != 32
+            or any(
+                ordinal != i
+                or eligible != (7680 if i % 2 else 8704)
+                or not 0 <= top <= 10
+                or not top <= broad <= 100
+                for i, (ordinal, eligible, top, broad) in enumerate(probes)
+            )
+        ):
+            raise ValueError("incomplete scoped probes")
+        top10 = sum(p[2] for p in probes)
+        top100 = sum(p[3] for p in probes)
+        if re.findall(r"^split_recall_total .*$", text, re.M) != [
+            f"split_recall_total queries=32 hits10={top10} hits100={top100}"
+        ]:
+            raise ValueError("recall counts disagree")
+        choices = re.findall(
+            r"^passage_replacement_route timed=(hbc|exact_native_filter)$", text, re.M
+        )
+        if len(choices) != 1 or text.count("passage_replacement_route ") != 1:
+            raise ValueError("missing or invalid timed route")
+        signature = order, oracle, probes
+        if reference is not None and reference != signature:
+            raise ValueError("ordered rankings or scoped recall changed")
+        reference = signature
+        runs.append(dict(run, proof_hits=hits, timed_route=choices[0]))
+    for key in (
+        "cold_reopen",
+        "supplied_plan",
+        "splits",
+        "budget",
+        "applied_at_ack",
+        "timed_route",
+    ):
+        if runs[0][key] != runs[1][key]:
+            raise ValueError(f"workload differs at {key}")
+    return dict(
+        ordered_match=True,
+        scoped_queries=32,
+        hits10=top10,
+        hits100=top100,
+        same_replay_window=_same_commits([control, candidate])
+        and runs[0]["primary_cuts"] == runs[1]["primary_cuts"],
+        arms=runs,
+    )
+
+
 def compare_images(controls, shared):
     """Diagnose matching writer images. Never qualify an image retrofit as a release."""
     if len(controls) != len(shared) or len(controls) not in (1, 2):
@@ -462,8 +560,20 @@ if __name__ == "__main__":
         type=Path,
         help="one or two controls followed by the same number of shared runs",
     )
+    parser.add_argument(
+        "--compare-proof", nargs=2, type=Path, metavar=("DISABLED", "ENABLED")
+    )
     args = parser.parse_args()
-    if args.compare_images:
+    if args.compare_proof:
+        if (
+            args.receipt
+            or args.mode != "default"
+            or args.compare_matching
+            or args.compare_images
+        ):
+            parser.error("supply only split proof receipts")
+        print(json.dumps(compare_proof(*(p.read_text() for p in args.compare_proof))))
+    elif args.compare_images:
         if args.receipt or args.mode != "default" or args.compare_matching:
             parser.error("supply only image receipts")
         logs = [path.read_text() for path in args.compare_images]
