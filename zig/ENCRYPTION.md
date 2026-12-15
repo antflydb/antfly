@@ -3204,6 +3204,14 @@ original text index after local manifest or vector metadata loss. These
 checks cover a local filesystem. Shared-volume and multi-host recovery
 still require qualification.
 
+Use [retained root verification](../docs/reference/backup-preflight.md#filesystem-artifact-and-logical-replication-roots)
+for both filesystem artifact stores and replication spools. The read-only
+commands authenticate the configured namespace and report the concrete
+wrapping key, envelope cipher and observed page ciphers. The local and
+fleet retirement tools reconcile those dependencies against independently
+pinned inventories. The operator still needs to account for every live
+owner, retained copy and cloud snapshot.
+
 #### Replication spools
 
 [Replication spool encryption](CDC.md#replication-spool-encryption) uses

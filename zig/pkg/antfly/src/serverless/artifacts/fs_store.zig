@@ -337,6 +337,21 @@ pub const FsStore = struct {
         // Keep the incarnation with the upload fence inventory. Recreating
         // the inventory, even if payload bytes survive, invalidates old slots.
         try self.durable_dirs.ensure(self.alloc, io, self.inventory_root);
+        const id = try self.spoolIdentity(io, expected, cancellation);
+        try cancellation.check();
+        var store = self.artifactStore();
+        store.namespace_identity = id;
+        store.shared_across_owners = expected != null;
+        return store;
+    }
+
+    /// Immutable recovery copies must not be repaired, fenced or created by
+    /// an audit. A non-null expected incarnation disables provisioning.
+    pub fn verifySpoolIdentity(self: *const FsStore, io: std.Io, expected: [32]u8) !void {
+        _ = try self.spoolIdentity(io, expected, .none);
+    }
+
+    fn spoolIdentity(self: *const FsStore, io: std.Io, expected: ?[32]u8, cancellation: CancellationToken) ![32]u8 {
         const path = try std.fs.path.join(self.alloc, &.{ self.inventory_root, ".spool-identity-v1" });
         defer self.alloc.free(path);
         var id: [32]u8 = undefined;
@@ -378,11 +393,7 @@ pub const FsStore = struct {
         if (expected) |incarnation| {
             if (!std.meta.eql(id, incarnation)) return error.PgSpoolStorageUnsupported;
         }
-        try cancellation.check();
-        var store = self.artifactStore();
-        store.namespace_identity = id;
-        store.shared_across_owners = expected != null;
-        return store;
+        return id;
     }
 
     pub fn put(self: *FsStore, alloc: Allocator, contents: []const u8) !artifact_store.ArtifactMetadata {
@@ -798,6 +809,10 @@ pub const FsStore = struct {
             else => return err,
         };
         defer file.close(io);
+        return readScopeFloorFile(io, file, domain);
+    }
+
+    pub fn readScopeFloorFile(io: std.Io, file: std.Io.File, domain: [32]u8) !u64 {
         var bytes: [76]u8 = undefined;
         if (try file.length(io) != bytes.len or try file.readPositionalAll(io, &bytes, 0) != bytes.len or !std.mem.eql(u8, bytes[0..4], "ASF1")) return error.ArtifactUploadFenceCorrupt;
         var hash: [32]u8 = undefined;

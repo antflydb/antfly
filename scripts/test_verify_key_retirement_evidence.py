@@ -3656,3 +3656,50 @@ def test_fleet_rejects_invalid_raft_transfer_pins(voter_plan, pins):
     scope["raft_snapshot_transfer_scopes"] = pins
     with pytest.raises(ValueError):
         evidence.reconcile(publish(), lambda: now)
+
+
+@pytest.mark.parametrize("fmt", ["artifact_root", "pgwire_spool"])
+@pytest.mark.parametrize(
+    "change",
+    [
+        dict(namespace="ac" * 32),
+        dict(envelope_sha256="ab" * 32),
+        dict(wrapping_key_id="other"),
+        dict(envelope_cipher="xchacha20-poly1305"),
+        dict(object_cipher_counts={"aes256-gcm": 0, "chacha20-poly1305": 1}),
+        dict(verified_object_count=0),
+    ],
+)
+def test_retained_artifact_mirrors_agree(inventories, tmp_path, fmt, change):
+    plan, reports, write, now = inventories
+    scope = next(s for s in plan["scopes"] if s["id"] == "local")
+    inventory = tmp_path / scope["inventory"]
+    document = json.loads(inventory.read_bytes())
+    for ref in ("live", "retained"):
+        identity = dict(
+            ref=ref, format=fmt, namespace="cb" * 32, envelope_sha256="bc" * 32
+        )
+        document["copies"].append(dict(**identity, path=ref, sha256="ea" * 32))
+        reports["local"]["copies"].append(
+            dict(
+                **identity,
+                expected_sha256="ea" * 32,
+                status="verified_other_key",
+                wrapping_key_id="active",
+                envelope_cipher="aes256-gcm",
+                object_cipher_counts={"aes256-gcm": 1, "chacha20-poly1305": 0},
+                verified_object_count=1,
+                file_count=4,
+                logical_bytes=123,
+                physical_bytes=900,
+            )
+        )
+    inventory.write_text(json.dumps(document))
+    scope["inventory_sha256"] = reports["local"]["inventory_sha256"] = hashlib.sha256(
+        inventory.read_bytes()
+    ).hexdigest()
+    assert evidence.reconcile(write(), lambda: now)["status"] == evidence.CLEAR
+    reports["local"]["copies"][-1].update(change)
+    result = evidence.reconcile(write(), lambda: now)
+    assert result["status"] == evidence.UNVERIFIED
+    assert result["fleet"]["unverified_scopes"] == ["local"]

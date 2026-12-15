@@ -210,6 +210,7 @@ off-site copies and replicas. Stage those versions read-only. Supply a version
 1 JSON inventory with a nonempty `copies` array. Each entry contains a unique
 `ref` identifying the immutable version, its local `path` (relative to the
 inventory or absolute), `format` (`aflite`, `afe`, `managed_afe`, `directory_key`,
+`artifact_root`, `pgwire_spool`,
 `directory_primary_checkpoint`, `directory_wal_segment`, `directory_manifest_artifact`,
 `directory_index_artifact`, `raft_cohort_snapshot`, `raft_cohort_selection`,
 `raft_rotation_capture`, `raft_physical_generation`, `raft_ordinary_state`,
@@ -220,7 +221,7 @@ and its digests independently of the files being checked. For a retained
 `directory.key`, also supply the directory's enrolled `owner` from the
 catalog. Record each independently wrapped directory, including shard owners.
 
-For AFE, AFLite or directory envelope copies that need different keyrings,
+For AFE, AFLite, artifact roots, replication spools or directory envelope copies that need different keyrings,
 set `recovery_profile` on each inventory entry and supply a trusted
 `--keyring-profiles` JSON file. Each named profile contains `keyring` with an
 absolute path or a path relative to the profile file. An unknown profile
@@ -239,6 +240,58 @@ repository entry it checks absence of the named manifest within the
 repository. A missing copy with no valid record remains unverified even
 after the retention deadline. The report records both the receipt digest and
 the digest of the supplied records file.
+
+#### Filesystem artifact and logical replication roots
+
+Stop the writers or take a consistent immutable snapshot. Include the whole
+directory, including hidden files and the empty `artifact.key.lock`. Supply
+the namespace from provisioning and the keyring authorized for this copy.
+The native commands take a shared lock against envelope rotation. They do
+not stop publishers or fence collection.
+
+```sh
+antfly storage verify-artifacts /retained/indexes "$INDEX_NAMESPACE" /keys/indexes.json
+antfly storage verify-pgwire-spool /retained/spool "$SPOOL_NAMESPACE" /keys/replication.json
+```
+
+At capture time, record `format`, `namespace`, `sha256` and
+`envelope_sha256` from each JSON result alongside its `ref` and `path`.
+Keep these pins in an independently trusted inventory. Use `artifact_root`
+for the provisioned filesystem object directory and `pgwire_spool` for the
+replication spool. Pinning an already incomplete directory cannot detect
+a prior deletion. Confirm the required publications and slots against the
+catalog before accepting a recovery copy.
+
+```sh
+python3 scripts/verify_retained_backup_keys.py /retained/inventory.json \
+  --artifact-keyring /keys/indexes.json --spool-keyring /keys/replication.json \
+  --retiring-key "$OLD_KEY_ID"
+```
+
+The verifier authenticates the envelope, checks its namespace, reads every
+object through authenticated pages and compares its logical SHA-256 to
+the stored ETag or spool identity. It hashes all regular files, including
+the envelope, locks and upload inventory. For each file the leaf is
+SHA-256 over its relative path bytes followed by the 32-byte file digest.
+The tree digest is SHA-256 over `antfly/artifact-inventory/v1`, a zero byte
+and the sorted binary leaf hashes. No keys or decrypted payloads are
+included in the report. Empty directories do not affect this digest.
+
+The default input bound is 64 GiB of files per root. Use
+`--max-input-bytes` for larger snapshots. The scan supports up to 2,097,152
+files per root. It rejects symlinks, unknown payload paths and unfinished
+object uploads. The audit reads ciphertext separately from payload
+verification and tracks file generations until the end of the local audit.
+Keep evidence for each independent copy. A rewrap changes both digests.
+A previously captured copy still depends on its own envelope.
+
+`--retiring-archive-cipher` checks both the envelope cipher and the
+authenticated per-object cipher counts. A matching key or cipher returns
+exit 1 and incomplete verification returns exit 2. A clear result applies
+only to the inventoried copies. Check recovery of the catalog, upload
+fences, publication references and replication slots separately.
+
+#### Directory envelopes
 
 A single directory envelope can be checked directly with
 `antfly storage verify-directory-key <directory.key> <owner-id> <keyring>`.

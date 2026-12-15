@@ -107,6 +107,21 @@ RAFT_CAPTURE_FILES = (
 )
 
 
+ARTIFACT_ROOTS = {
+    "artifact_root": ("verify-artifacts", "artifact_keyring"),
+    "pgwire_spool": ("verify-pgwire-spool", "spool_keyring"),
+}
+ROOT_EVIDENCE = (
+    "namespace",
+    "envelope_sha256",
+    "wrapping_key_id",
+    "envelope_cipher",
+    "verified_object_count",
+    "object_cipher_counts",
+    "file_count",
+    "logical_bytes",
+    "physical_bytes",
+)
 NATIVE_PRIMARY_AFE_FORMAT = "native_primary_afe"
 PLAIN_AFE_PAYLOADS = frozenset({"embedded", "other"})
 
@@ -291,6 +306,7 @@ def inventory(raw):
         if fmt not in (
             "aflite",
             "afe",
+            *ARTIFACT_ROOTS,
             "directory_key",
             "raft_snapshot",
             "directory_primary_checkpoint",
@@ -398,6 +414,13 @@ def inventory(raw):
         for field in required.get(fmt, ()):
             if not isinstance(copy.get(field), str) or not copy[field].strip():
                 raise ValueError(f"{fmt} requires {field} at index {i}")
+        if fmt in ARTIFACT_ROOTS and any(
+            not isinstance(copy.get(field), str)
+            or not re.fullmatch("[0-9a-f]{64}", copy[field])
+            or not int(copy[field], 16)
+            for field in ("namespace", "envelope_sha256")
+        ):
+            raise ValueError(f"invalid retained root identity at index {i}")
         if fmt == "raft_snapshot":
             owner = RAFT_SNAPSHOT_OWNER.fullmatch(copy["owner"])
             if (
@@ -794,6 +817,14 @@ def retained_dependencies(copy, check_ciphers):
             if check_ciphers:
                 unknown = copy["native_unclassified_artifacts"]
                 complete = complete and type(unknown) is int and unknown == 0
+    elif fmt in ARTIFACT_ROOTS:
+        validate_root_evidence(copy)
+        add(
+            "root_envelope",
+            copy["wrapping_key_id"],
+            copy["namespace"],
+            {copy["envelope_cipher"]} | counts("object_cipher_counts", RUN_CIPHERS),
+        )
     elif fmt == "raft_snapshot":
         add("wal", copy["wrapping_key_id"], suites=suite(copy.get("cipher")))
         for role, reference in raft_transfer_roles(copy):
@@ -2197,6 +2228,92 @@ def match_raft_snapshot(item, receipt):
     return raft_transfer_keys(receipt)
 
 
+def validate_root_evidence(row):
+    if (
+        any(
+            not isinstance(row.get(field), str)
+            or not re.fullmatch("[0-9a-f]{64}", row[field])
+            or not int(row[field], 16)
+            for field in ("namespace", "envelope_sha256")
+        )
+        or row.get("envelope_cipher") not in ARCHIVE_CIPHERS
+    ):
+        raise ValueError("invalid authenticated root envelope")
+    counts = row.get("object_cipher_counts")
+    if (
+        not isinstance(counts, dict)
+        or counts.keys() != set(RUN_CIPHERS.values())
+        or any(type(n) is not int or n < 0 for n in counts.values())
+        or any(
+            type(row.get(field)) is not int or not 0 <= row[field] < 2**64
+            for field in (
+                "file_count",
+                "verified_object_count",
+                "logical_bytes",
+                "physical_bytes",
+            )
+        )
+        or sum(counts.values()) != row["verified_object_count"]
+        or row["file_count"]
+        < row["verified_object_count"] + (3 if row["format"] == "pgwire_spool" else 2)
+        or row["logical_bytes"] >= row["physical_bytes"]
+        or (not row["verified_object_count"] and row["logical_bytes"])
+    ):
+        raise ValueError("incomplete authenticated root inventory")
+
+
+def verify_artifact_root(
+    copy, args, root, keyring, profile_generation, verified_sources
+):
+    # Pin membership as well as content. A changed directory invalidates
+    # earlier evidence even if the change happens during a later copy's scan.
+    try:
+        observed = [recovery_generation(Path(keyring).absolute())]
+        if profile_generation is not None:
+            observed.append(profile_generation)
+        pending = [root.absolute()]
+        files = size = 0
+        while pending:
+            path = pending.pop()
+            info = path.lstat()
+            observed.append((path, file_generation(info)))
+            if stat.S_ISDIR(info.st_mode):
+                pending.extend(path.iterdir())
+            elif stat.S_ISREG(info.st_mode):
+                files += 1
+                size += info.st_size
+            else:
+                raise ValueError("unexpected artifact root member")
+        command = [
+            args.antfly,
+            "storage",
+            ARTIFACT_ROOTS[copy["format"]][0],
+            root,
+            copy["namespace"],
+            keyring,
+        ]
+        if args.max_input_bytes is not None:
+            command.extend(("--max-input-bytes", str(args.max_input_bytes)))
+        report = native_report(command, args.timeout)
+        if not current_generations(observed):
+            return {"status": "unverified", "reason": "source_changed"}
+        if (
+            any(
+                report[field] != copy[field]
+                for field in ("format", "sha256", "namespace", "envelope_sha256")
+            )
+            or report["file_count"] != files
+            or report["physical_bytes"] != size
+        ):
+            return {"status": "unverified", "reason": "root_inventory_mismatch"}
+        evidence = {field: report[field] for field in ROOT_EVIDENCE}
+        validate_root_evidence({"format": copy["format"], **evidence})
+    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+        return {"status": "unverified", "reason": "verification_failed"}
+    verified_sources[copy["ref"]] = observed
+    return retirement_result(args, copy, evidence)
+
+
 def verify(copy, args, verified_sources, blob_reports=None):
     fmt = copy["format"]
     source_path = args.inventory.parent / copy["path"]
@@ -2236,6 +2353,8 @@ def verify(copy, args, verified_sources, blob_reports=None):
         keyring = args.keyring_profiles.get(profile_name, {}).get("keyring")
         if keyring is not None:
             profile_generation = args.keyring_profiles_generation
+    elif fmt in ARTIFACT_ROOTS:
+        keyring = getattr(args, ARTIFACT_ROOTS[fmt][1], None)
     else:
         keyring = {
             "aflite": args.file_keyring,
@@ -2261,6 +2380,10 @@ def verify(copy, args, verified_sources, blob_reports=None):
         fmt in ("aflite", "managed_afe") and args.staging_dir is None
     ):
         return {"status": "unverified", "reason": "missing_recovery_configuration"}
+    if fmt in ARTIFACT_ROOTS:
+        return verify_artifact_root(
+            copy, args, source_path, keyring, profile_generation, verified_sources
+        )
     if fmt in RAFT_DIRECTORY_FORMATS:
         return verify_physical_generation(
             copy, args, source_path, keyring, profile_generation, verified_sources
@@ -2960,6 +3083,12 @@ def main(argv=None):
     )
     parser.add_argument(
         "--field-keyring", help="authorized managed Raft primary field keyring"
+    )
+    parser.add_argument(
+        "--artifact-keyring", help="filesystem artifact root recovery keyring"
+    )
+    parser.add_argument(
+        "--spool-keyring", help="logical replication spool recovery keyring"
     )
     parser.add_argument("--file-keyring", help="authorized Lite recovery keyring")
     parser.add_argument(

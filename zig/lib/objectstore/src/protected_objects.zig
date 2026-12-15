@@ -38,6 +38,7 @@ pub const Input = union(enum) {
 pub const Reader = struct {
     file: File,
     length: u64,
+    aes256_gcm: bool = false,
     state: ?*anyopaque = null,
     read_fn: *const fn (*anyopaque, u64, []u8) anyerror!void = undefined,
     close_fn: *const fn (A, *anyopaque) void = undefined,
@@ -123,7 +124,7 @@ pub const Codec = struct {
                 const input = try alloc.create(Pinned);
                 errdefer alloc.destroy(input);
                 input.* = try Pinned.open(source, &scope, 0);
-                return .{ .file = source.file, .length = input.length, .state = input, .read_fn = read, .close_fn = close };
+                return .{ .file = source.file, .length = input.length, .aes256_gcm = input.suite == .aes_256_gcm, .state = input, .read_fn = read, .close_fn = close };
             }
             fn write(alloc: A, io: std.Io, root: *const Key, binding: Binding, out: *std.Io.Writer, input: Input, content_type: []const u8, cancellation: Token) ![64]u8 {
                 var scope = pages.Protection{ .io = io, .key = undefined };

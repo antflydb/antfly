@@ -1,0 +1,183 @@
+// Copyright 2026 Antfly, Inc.
+// SPDX-License-Identifier: Apache-2.0
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Read-only audit of a quiescent filesystem artifact or logical replication
+//! root. Bind all files (including non-secret fences) to the inventory hash.
+//! The separately trusted namespace is required before any payload is read.
+const std = @import("std");
+const Fs = @import("fs_store.zig").FsStore;
+const store = @import("store.zig");
+const pages = @import("antfly_local_sources").common_authenticated_pages;
+const Sha = std.crypto.hash.sha2.Sha256;
+const Digest = [32]u8;
+const Allocator = std.mem.Allocator;
+
+const Counts = struct {
+    aes: u64 = 0,
+    chacha: u64 = 0,
+    logical: u64 = 0,
+    physical: u64 = 0,
+
+    fn record(self: *Counts, size: u64, aes: bool) !void {
+        if (aes) self.aes += 1 else self.chacha += 1;
+        self.logical = try std.math.add(u64, self.logical, size);
+    }
+};
+
+fn less(_: void, a: Digest, b: Digest) bool {
+    return std.mem.lessThan(u8, &a, &b);
+}
+
+fn fileDigest(file: std.Io.File, io: std.Io, size: u64, scratch: []u8) !Digest {
+    var hash = Sha.init(.{});
+    var offset: u64 = 0;
+    while (offset < size) {
+        const buf = scratch[0..@min(scratch.len, size - offset)];
+        if (try file.readPositionalAll(io, buf, offset) != buf.len) return error.SourceFileChanged;
+        hash.update(buf);
+        offset += buf.len;
+    }
+    return hash.finalResult();
+}
+
+fn verifyFloor(io: std.Io, file: std.Io.File, name: []const u8) !void {
+    var domain: Digest = undefined;
+    if (name.len != 64) return error.ArtifactUploadFenceCorrupt;
+    _ = try std.fmt.hexToBytes(&domain, name);
+    if (!std.mem.eql(u8, name, &std.fmt.bytesToHex(domain, .lower))) return error.ArtifactUploadFenceCorrupt;
+    _ = try Fs.readScopeFloorFile(io, file, domain);
+}
+
+const floor_prefix = ".upload-fences-v1/floors/";
+
+fn spoolPayload(fs: *const Fs, io: std.Io, file: std.Io.File, path: []const u8, counts: *Counts, scratch: []u8) !void {
+    if (std.mem.startsWith(u8, path, ".upload-inventory/")) return;
+    if (std.mem.startsWith(u8, path, ".upload-fences-v1/locks/") and try file.length(io) == 0) return;
+    if (std.mem.startsWith(u8, path, floor_prefix)) return verifyFloor(io, file, path[floor_prefix.len..]);
+    var encoded: [175]u8 = undefined;
+    var parts = std.mem.splitScalar(u8, path, '/');
+    const family = parts.next().?;
+    const first = parts.next() orelse return error.InvalidArtifactId;
+    const second = parts.next() orelse return error.InvalidArtifactId;
+    const id = if (std.mem.eql(u8, family, "sha256") and first.len == 2 and second.len == 62)
+        try std.fmt.bufPrint(&encoded, "sha256:{s}{s}", .{ first, second })
+    else if (std.mem.eql(u8, family, "graph") and first.len == 64 and second.len == 32)
+        try std.fmt.bufPrint(&encoded, "sha256:{s}:graph:{s}:{s}", .{ parts.next() orelse return error.InvalidArtifactId, first, second })
+    else
+        return error.InvalidArtifactId;
+    if (parts.next() != null) return error.InvalidArtifactId;
+    const checksum = try store.sha256ChecksumFromArtifactId(id);
+    var reader = try fs.mount.?.reader(file, io, id, .none);
+    defer reader.deinit();
+    var hash = Sha.init(.{});
+    var offset: u64 = 0;
+    while (offset < reader.length) {
+        const buf = scratch[0..@min(scratch.len, reader.length - offset)];
+        try reader.readInto(offset, buf);
+        hash.update(buf);
+        offset += buf.len;
+    }
+    if (!std.mem.eql(u8, checksum, &std.fmt.bytesToHex(hash.finalResult(), .lower))) return error.ArtifactIntegrityMismatch;
+    try counts.record(reader.length, reader.suite == .aes_256_gcm);
+}
+
+fn objectPayload(a: Allocator, fs: *const Fs, io: std.Io, file: std.Io.File, path: []const u8, counts: *Counts, scratch: []u8) !void {
+    var parts = std.mem.splitScalar(u8, path, '/');
+    if (!std.mem.eql(u8, parts.next().?, "buckets")) return error.InvalidArtifactId;
+    const bucket = parts.next() orelse return error.InvalidArtifactId;
+    const kind = parts.next() orelse return error.InvalidArtifactId;
+    const key = parts.rest();
+    if (std.mem.eql(u8, kind, "artifact-inventory")) return;
+    if ((std.mem.eql(u8, kind, "locks") or (std.mem.eql(u8, kind, "objects") and std.mem.startsWith(u8, key, ".upload-fences-v1/locks/"))) and try file.length(io) == 0) return;
+    if (std.mem.eql(u8, kind, "objects") and std.mem.startsWith(u8, key, floor_prefix)) return verifyFloor(io, file, key[floor_prefix.len..]);
+    // A leftover staging file has no committed object binding. Do not accept
+    // it as evidence of a fully authenticated copy.
+    if (!std.mem.eql(u8, kind, "objects")) return error.InvalidArtifactId;
+    const result = try @import("objectstore").FilesystemClient.verifyProtectedObject(a, io, pages, &fs.mount.?.key, file, bucket, key, scratch);
+    try counts.record(result.length, result.aes256_gcm);
+}
+
+pub fn run(a: Allocator, io: std.Io, directory: []const u8, namespace: Digest, keyring: []const u8, spool: bool, limit: u64) ![]u8 {
+    const dir = try std.Io.Dir.cwd().openDir(io, directory, .{ .iterate = true, .follow_symlinks = false });
+    defer dir.close(io);
+    const lock = try dir.openFile(io, "artifact.key.lock", .{ .follow_symlinks = false });
+    defer lock.close(io);
+    try lock.lock(io, .shared);
+    defer lock.unlock(io);
+    const marker = try dir.statFile(io, "artifact.key", .{ .follow_symlinks = false });
+    if (marker.kind != .file or marker.size > limit) return error.InvalidArtifactKey;
+    var fs = if (spool) try Fs.openReplicationSpool(a, directory, keyring) else try Fs.openArtifacts(a, directory, keyring, namespace);
+    defer fs.deinit();
+    if (spool) try fs.verifySpoolIdentity(io, namespace);
+    const dependency = fs.keyDependency().?;
+    var envelope: Digest = undefined;
+    Sha.hash(fs.mount.?.encoded, &envelope, .{});
+    var counts: Counts = .{};
+    var leaves: std.ArrayList(Digest) = .empty;
+    defer leaves.deinit(a);
+    const scratch = try a.alloc(u8, 256 * 1024);
+    defer {
+        std.crypto.secureZero(u8, scratch);
+        a.free(scratch);
+    }
+    var found_key = false;
+    var found_lock = false;
+    var walker = try dir.walk(a);
+    defer walker.deinit();
+    while (try walker.next(io)) |entry| {
+        if (entry.kind == .directory) continue;
+        if (entry.kind != .file or leaves.items.len >= 2 * 1024 * 1024) return error.InvalidArtifactInventory;
+        const file = try dir.openFile(io, entry.path, .{ .follow_symlinks = false });
+        defer file.close(io);
+        const before = try file.stat(io);
+        if (before.kind != .file or before.size > limit - counts.physical) return error.BackupInputLimitExceeded;
+        counts.physical += before.size;
+        const digest = try fileDigest(file, io, before.size, scratch);
+        if (std.mem.eql(u8, entry.path, "artifact.key")) {
+            if (!std.meta.eql(digest, envelope)) return error.SourceFileChanged;
+            found_key = true;
+        } else if (std.mem.eql(u8, entry.path, "artifact.key.lock")) {
+            if (before.size != 0 or before.inode != (try lock.stat(io)).inode) return error.SourceFileChanged;
+            found_lock = true;
+        } else if (spool) try spoolPayload(&fs, io, file, entry.path, &counts, scratch) else try objectPayload(a, &fs, io, file, entry.path, &counts, scratch);
+        const after = try dir.statFile(io, entry.path, .{ .follow_symlinks = false });
+        if (after.kind != .file or before.inode != after.inode or before.size != after.size or before.ctime.toNanoseconds() != after.ctime.toNanoseconds()) return error.SourceFileChanged;
+        var leaf = Sha.init(.{});
+        leaf.update(entry.path);
+        leaf.update(&digest);
+        try leaves.append(a, leaf.finalResult());
+    }
+    if (!found_key or !found_lock) return error.InvalidArtifactInventory;
+    std.mem.sortUnstable(Digest, leaves.items, {}, less);
+    var tree = Sha.init(.{});
+    tree.update("antfly/artifact-inventory/v1\x00");
+    tree.update(std.mem.sliceAsBytes(leaves.items));
+    return std.json.Stringify.valueAlloc(a, .{
+        .format = if (spool) @as([]const u8, "pgwire_spool") else "artifact_root",
+        .namespace = &std.fmt.bytesToHex(&namespace, .lower),
+        .sha256 = &std.fmt.bytesToHex(tree.finalResult(), .lower),
+        .envelope_sha256 = &std.fmt.bytesToHex(&envelope, .lower),
+        .wrapping_key_id = dependency.key_id,
+        .envelope_cipher = @as([]const u8, switch (dependency.cipher) {
+            .aes256_gcm => "aes256-gcm",
+            .xchacha20_poly1305 => "xchacha20-poly1305",
+        }),
+        .verified_object_count = counts.aes + counts.chacha,
+        .file_count = leaves.items.len,
+        .logical_bytes = counts.logical,
+        .physical_bytes = counts.physical,
+        .object_cipher_counts = .{ .@"aes256-gcm" = counts.aes, .@"chacha20-poly1305" = counts.chacha },
+    }, .{});
+}

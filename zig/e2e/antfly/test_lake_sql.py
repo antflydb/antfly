@@ -6954,6 +6954,8 @@ def test_prefix_compressed_repeated_predicates_without_statistics_survive_restar
 
 
 def test_protected_lake_index_survives_rewrap_and_cold_restart(tmp_path):
+    from retained_root import check_retained_root
+
     binary = resolve_binary_path(os.environ.get("ANTFLY_BIN", str(DEFAULT_ANTFLY_BIN)))
     fixture = (
         Path(__file__).resolve().parents[2]
@@ -7088,6 +7090,8 @@ def test_protected_lake_index_survives_rewrap_and_cold_restart(tmp_path):
                 continue
             assert data[-84:-80] == b"AFSR", path
             assert b"prefix-00001" not in data and b"AFOBJ001" not in data
+        old = check_retained_root(binary, directory, namespace, current, "first")
+        assert old["verified_object_count"] > 0
         envelope = directory / "artifact.key"
         old_envelope = envelope.read_bytes()
         wrong_namespace = bytes(b ^ 1 for b in bytes.fromhex(namespace)).hex()
@@ -7098,6 +7102,9 @@ def test_protected_lake_index_survives_rewrap_and_cold_restart(tmp_path):
         assert envelope.read_bytes() != old_envelope
         assert all(path.read_bytes() == data for path, data in sealed.items())
         successor.replace(current)
+        new = check_retained_root(binary, directory, namespace, current, "next")
+        assert new["object_cipher_counts"] == old["object_cipher_counts"]
+        assert new["sha256"] != old["sha256"]
         server.resume()
         assert search() == before
         failed = False

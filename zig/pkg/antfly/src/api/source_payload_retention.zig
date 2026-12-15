@@ -231,6 +231,16 @@ fn exerciseSharedSpool(encrypted: bool) !void {
     defer a.free(physical);
     if (!encrypted) try std.testing.expectEqualSlices(u8, &bytes, physical);
     if (encrypted) {
+        const audit = @import("../serverless/artifacts/root_audit.zig");
+        const report = try audit.run(a, io, path, namespace, current, true, std.math.maxInt(u64));
+        defer a.free(report);
+        const parsed = try std.json.parseFromSlice(struct {
+            logical_bytes: u64,
+            verified_object_count: u64,
+        }, a, report, .{ .ignore_unknown_fields = true });
+        defer parsed.deinit();
+        try std.testing.expectEqual(@as(u64, 1), parsed.value.verified_object_count);
+        try std.testing.expectEqual(@as(u64, bytes.len), parsed.value.logical_bytes);
         try std.testing.expect(physical.len > bytes.len);
         try std.testing.expect(std.mem.indexOf(u8, physical, &bytes) == null);
         try std.testing.expectError(error.ArtifactKeyRequired, FsStore.openReplicationSpool(a, path, null));

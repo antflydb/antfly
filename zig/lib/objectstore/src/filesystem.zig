@@ -58,6 +58,28 @@ pub const FilesystemClient = struct {
         return try initWithIoOwned(alloc, root_dir, io, null, null);
     }
 
+    /// Offline inspection must not create buckets or clean staging files.
+    /// Read the complete payload through the same pinned reader as serving.
+    pub fn verifyProtectedObject(alloc: Allocator, io: std.Io, comptime pages: type, root_key: *const [32]u8, file: std.Io.File, bucket: []const u8, key: []const u8, scratch: []u8) !struct { length: u64, aes256_gcm: bool } {
+        try validateBucket(bucket);
+        try validateKey(key);
+        if (scratch.len == 0) return error.InvalidArgument;
+        const codec = try sealed.Codec.create(alloc, pages, object_header_len, encodeObjectHeader, root_key);
+        defer codec.destroy(alloc);
+        var header = try readObjectHeader(alloc, io, file, try file.length(io), codec, .{ .bucket = bucket, .key = key }, null, null);
+        defer header.deinit(alloc);
+        var digest = std.crypto.hash.sha2.Sha256.init(.{});
+        var offset: u64 = 0;
+        while (offset < header.content_length) {
+            const chunk = scratch[0..@min(scratch.len, header.content_length - offset)];
+            if (try header.reader.readPositionalAll(io, chunk, offset) != chunk.len) return error.CorruptObject;
+            digest.update(chunk);
+            offset += chunk.len;
+        }
+        if (!std.meta.eql(std.fmt.bytesToHex(digest.finalResult(), .lower), header.etag)) return error.ChecksumMismatch;
+        return .{ .length = header.content_length, .aes256_gcm = header.reader.aes256_gcm };
+    }
+
     pub fn initProtected(alloc: Allocator, root_dir: []const u8, comptime pages: type, key: *const [32]u8) !FilesystemClient {
         const impl = try alloc.create(std.Io.Threaded);
         errdefer alloc.destroy(impl);

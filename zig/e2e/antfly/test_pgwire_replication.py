@@ -999,6 +999,11 @@ def test_pg_recvlogical_resume_after_restart(
             assert b"retained-prepared-after-crash" not in first.read_bytes()
             server.pause(crash=True)
             if protected_spool:
+                from retained_root import check_retained_root
+
+                old = check_retained_root(
+                    binary, spool, namespace, keyring, "first", spool=True
+                )
                 successor = tmp_path / "successor.json"
                 _write_spool_keyring(successor, "second")
                 subprocess.run(
@@ -1015,6 +1020,11 @@ def test_pg_recvlogical_resume_after_restart(
                     timeout=15,
                 )
                 successor.replace(keyring)
+                new = check_retained_root(
+                    binary, spool, namespace, keyring, "second", spool=True
+                )
+                assert old["object_cipher_counts"] == new["object_cipher_counts"]
+                assert old["sha256"] != new["sha256"]
             server.resume()
         else:
             server.restart()

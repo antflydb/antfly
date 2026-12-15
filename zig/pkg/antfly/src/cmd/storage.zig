@@ -440,6 +440,15 @@ pub fn runFromIterator(init: std.process.Init, iterator: *std.process.Args.Itera
         std.debug.print("Recovered {d} authenticated source vectors. Output: {s}\n", .{ repaired, output });
         return;
     }
+    if (std.mem.eql(u8, kind, "verify-artifacts") or std.mem.eql(u8, kind, "verify-pgwire-spool")) {
+        const directory = iterator.next() orelse return error.InvalidArguments;
+        const namespace = try readHexIdentity(32, iterator);
+        const keyring = iterator.next() orelse return error.InvalidArguments;
+        const limit = try parseInputLimit(iterator);
+        const report = try @import("../serverless/artifacts/root_audit.zig").run(init.gpa, init.io, directory, namespace, keyring, std.mem.eql(u8, kind, "verify-pgwire-spool"), limit);
+        defer init.gpa.free(report);
+        return printVerification(init.io, report);
+    }
     const ArtifactFiles = @import("../serverless/artifacts/fs_store.zig").FsStore;
     if (std.mem.eql(u8, kind, "rewrap-pgwire-spool") or std.mem.eql(u8, kind, "rewrap-artifacts")) {
         const directory = iterator.next() orelse return error.InvalidArguments;
@@ -755,6 +764,7 @@ fn printUsage() void {
     std.debug.print("Usage: antfly storage rewrap-directory-primary <stopped-primary-directory> <owner-id> <current-keyring> <new-keyring> [--table-id N]\n", .{});
     std.debug.print("Usage: antfly storage migrate-quepaxa-metadata <voter-directory> <catalog|agent> <node-id> <group-id> <incarnation> <comma-separated-voters> <wal-keyring> <metadata-keyring>\n", .{});
     std.debug.print("Usage: antfly storage recover-vector-block <damaged.afvb> <vector-blocks-dir> <source-vectors-dir> <new-output-file>\n", .{});
+    std.debug.print("Usage: antfly storage <verify-artifacts|verify-pgwire-spool> <directory> <namespace> <keyring> [--max-input-bytes N]\n", .{});
     std.debug.print("Usage: antfly storage provision-artifacts <absolute-directory> --keyring <absolute-keyring>\n", .{});
     std.debug.print("Usage: antfly storage rewrap-artifacts <absolute-directory> <namespace> <absolute-current-keyring> <absolute-new-keyring>\n", .{});
     std.debug.print("Usage: antfly storage provision-pgwire-spool <absolute-directory> [--keyring <absolute-keyring>]\n", .{});

@@ -58,6 +58,8 @@ from verify_gcs_retirement import (
 )
 from verify_retained_backup_keys import (
     ARCHIVE_CIPHERS,
+    ARTIFACT_ROOTS,
+    ROOT_EVIDENCE,
     BACKUP_FORMATS,
     BACKUP_RECOVERY_CHECKS,
     NATIVE_PRIMARY_AFE_FORMAT,
@@ -503,6 +505,20 @@ def retained_bindings(entry, report, scan):
             for field in ("manifest_cipher", "run_cipher_counts"):
                 if field in copy:
                     yield (field, copy["expected_sha256"]), copy[field]
+            continue
+        if local and fmt in ARTIFACT_ROOTS:
+            # An envelope may span many generations. Only a complete tree
+            # digest pins the payload counts and observed page ciphers.
+            yield (
+                copy["envelope_sha256"],
+                (
+                    fmt,
+                    copy["namespace"],
+                    copy["wrapping_key_id"],
+                    copy["envelope_cipher"],
+                ),
+            )
+            yield copy["expected_sha256"], (fmt, {k: copy[k] for k in ROOT_EVIDENCE})
             continue
         if local and fmt == "raft_snapshot":
             # An offline voter can retain a different cut. A fleet cannot
@@ -981,6 +997,8 @@ def match_local_artifact(item, row):
             "fenced",
         ):
             raise ValueError("invalid retained selection phase")
+    elif fmt in ARTIFACT_ROOTS:
+        fields = ("namespace", "envelope_sha256")
     elif fmt == "directory_index_checkpoint":
         fields = ("envelope_sha256", "lsm_scope", "index_name")
     elif fmt.startswith("directory_") and fmt not in (

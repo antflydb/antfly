@@ -3489,3 +3489,123 @@ def test_partial_cipher_evidence_stays_with_the_correct_native_primary():
     report["cipher_scope_complete"] = True
     with pytest.raises(ValueError, match="inconsistent native cipher coverage"):
         fleet.local_dependencies(report, True)
+
+
+@pytest.mark.parametrize("fmt", ["artifact_root", "pgwire_spool"])
+def test_retained_root_reconciliation(tmp_path, monkeypatch, fmt):
+    root = tmp_path / "root"
+    root.mkdir()
+    for name in ("artifact.key", "artifact.key.lock", "identity", "payload"):
+        (root / name).write_bytes(b"example")
+    ring = tmp_path / "keyring"
+    ring.write_text("{}")
+    copy = dict(
+        ref="daily",
+        format=fmt,
+        path="root",
+        sha256="ab" * 32,
+        namespace="cd" * 32,
+        envelope_sha256="ee" * 32,
+    )
+    raw = json.dumps(dict(version=1, copies=[copy]))
+    assert retention.inventory(raw) == [copy]
+    for field in ("namespace", "envelope_sha256"):
+        with pytest.raises(ValueError):
+            retention.inventory(
+                json.dumps(dict(version=1, copies=[{**copy, field: "00" * 32}]))
+            )
+    args = SimpleNamespace(
+        inventory=tmp_path / "inventory",
+        timeout=1,
+        antfly="antfly",
+        max_input_bytes=35,
+        retiring_keys={"old"},
+        retiring_archive_ciphers=["chacha20-poly1305"],
+        keyring_profiles={},
+        artifact_keyring=None,
+        spool_keyring=None,
+    )
+    assert retention.verify(copy, args, {})["status"] == "unverified"
+    command, option = retention.ARTIFACT_ROOTS[fmt]
+    setattr(args, option, ring)
+    report = dict(
+        copy,
+        wrapping_key_id="old",
+        envelope_cipher="aes256-gcm",
+        object_cipher_counts={"aes256-gcm": 0, "chacha20-poly1305": 1},
+        verified_object_count=1,
+        file_count=4,
+        logical_bytes=3,
+        physical_bytes=28,
+    )
+
+    def native(argv, timeout):
+        assert argv == [
+            "antfly",
+            "storage",
+            command,
+            root,
+            copy["namespace"],
+            ring,
+            "--max-input-bytes",
+            "35",
+        ]
+        return report
+
+    monkeypatch.setattr(retention, "native_report", native)
+    sources = {}
+    row = {
+        **copy,
+        "expected_sha256": copy["sha256"],
+        **retention.verify(copy, args, sources),
+    }
+    assert row["status"] == "requires_key"
+    assert row["matched_archive_ciphers"] == ["chacha20-poly1305"]
+    assert retention.current_generations(sources["daily"])
+    fleet.match_local_artifact(copy, row)
+    with pytest.raises(ValueError):
+        fleet.match_local_artifact(copy, dict(row, namespace="ff" * 32))
+    bindings = dict(
+        fleet.retained_bindings(
+            {"audit": fleet.LOCAL, "inventory": "plan"},
+            {"copies": [row]},
+            SimpleNamespace(envelope_bindings=[]),
+        )
+    )
+    assert bindings[copy["envelope_sha256"]] == (
+        fmt,
+        copy["namespace"],
+        "old",
+        "aes256-gcm",
+    )
+    assert bindings[copy["sha256"]][1]["verified_object_count"] == 1
+    args.retiring_keys = {"other"}
+    assert retention.verify(copy, args, {})["status"] == "uses_retiring_archive_cipher"
+    args.retiring_archive_ciphers = []
+    assert retention.verify(copy, args, {})["status"] == "verified_other_key"
+    for field, value in (
+        ("verified_object_count", True),
+        ("object_cipher_counts", {"aes256-gcm": 1}),
+        ("file_count", 5),
+        ("physical_bytes", 29),
+        ("sha256", "ff" * 32),
+        ("namespace", "ff" * 32),
+        ("envelope_sha256", "ff" * 32),
+        ("format", "other"),
+        ("envelope_cipher", "unknown"),
+    ):
+        with monkeypatch.context() as patch:
+            patch.setitem(report, field, value)
+            assert retention.verify(copy, args, {})["status"] == "unverified"
+    (root / "late").write_bytes(b"late")
+    assert not retention.current_generations(sources["daily"])
+    (root / "late").unlink()
+
+    def mutate(argv, timeout):
+        (root / "payload").write_bytes(b"changed")
+        return report
+
+    monkeypatch.setattr(retention, "native_report", mutate)
+    assert retention.verify(copy, args, {})["reason"] == "source_changed"
+    (root / "link").symlink_to(ring)
+    assert retention.verify(copy, args, {})["status"] == "unverified"
