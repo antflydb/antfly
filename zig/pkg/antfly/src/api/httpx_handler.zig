@@ -2092,6 +2092,11 @@ pub const AntflyApiHandler = struct {
             try server.postWithBodyLimit(group_prefix ++ shard_work.suffix, shard_work.max_request_bytes, httpx.Handler.bind(self, internalShardWorkOwner))
         else
             try server.post(group_prefix ++ shard_work.suffix, httpx.Handler.bind(self, internalShardWorkOwner));
+        const data_locks = @import("sql/session/data_locks.zig");
+        if (comptime @hasDecl(@TypeOf(server.*), "postWithBodyLimit"))
+            try server.postWithBodyLimit(data_locks.failed_root_path, data_locks.failed_root_max_bytes, httpx.Handler.bind(self, internalSqlFailedRootProof))
+        else
+            try server.post(data_locks.failed_root_path, httpx.Handler.bind(self, internalSqlFailedRootProof));
         try server.post(table_prefix ++ routes.batch_suffix, httpx.Handler.bind(self, internalGroupBatch));
         try server.post(table_prefix ++ routes.backup_shard_suffix, httpx.Handler.bind(self, internalGroupBackupShard));
         try server.post(table_prefix ++ routes.restore_owner_suffix, httpx.Handler.bind(self, internalGroupRestoreOwner));
@@ -4728,6 +4733,25 @@ pub const AntflyApiHandler = struct {
             record,
         ) catch |err| return internalTransitionErrorResponse(ctx, err, "group does not match transition");
         return ctx.json(observation);
+    }
+
+    fn internalSqlFailedRootProof(self: *AntflyApiHandler, ctx: *httpx.Context) !httpx.Response {
+        // The legacy unsigned forwarding exception cannot read session proof.
+        const credential = ctx.header(internal_service_auth.header_name) orelse return unauthorizedResponse(ctx);
+        var identity = self.api_server.authenticateInternalServiceRequest(credential) catch return unauthorizedResponse(ctx);
+        defer identity.deinit(self.api_server.alloc);
+        if (!identity.is_internal_service) return textResponse(ctx, 403, "internal service credential required");
+        const data_locks = @import("sql/session/data_locks.zig");
+        const body = (try ctx.body()) orelse return textResponse(ctx, 400, "SQL failed root proof request required");
+        if (body.len > data_locks.failed_root_max_bytes) return textResponse(ctx, 413, "SQL failed root proof request too large");
+        const parsed = std.json.parseFromSlice(data_locks.FailedRootProof, ctx.allocator, body, .{}) catch
+            return textResponse(ctx, 400, "invalid SQL failed root proof request");
+        defer parsed.deinit();
+        const proven = data_locks.proveLocalFailedRoot(self.api_server, ctx.allocator, parsed.value) catch |err| return switch (err) {
+            error.InvalidLockOwner, error.InvalidLockEffect => textResponse(ctx, 400, "invalid SQL failed root proof request"),
+            else => textResponse(ctx, 503, "SQL failed root proof unavailable"),
+        };
+        return ctx.json(proven);
     }
 
     fn internalShardWorkOwner(self: *AntflyApiHandler, ctx: *httpx.Context) !httpx.Response {

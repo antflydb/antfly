@@ -50887,14 +50887,6 @@ pub const ApplyStore = struct {
         const part = participant orelse return false;
         if (!std.mem.eql(u8, &part.admission.transaction, &request.transaction) or
             !std.meta.eql(part.admission.parent_command, request.command)) return false;
-        const sessions = @import("../../api/transactions.zig");
-        const raw = (try stagingGet(txn, try transaction_session_record.keyAlloc(a, group, try sessions.makeSessionKey(a, request.transaction)))) orelse return false;
-        var session = try sessions.decodeSessionRecord(a, request.transaction, raw);
-        defer session.deinit(a);
-        const sql = session.sql orelse return false;
-        const connection = root_scope.registration.connection;
-        if (!sql.failed or session.current_subtransaction != 0 or session.external_preparation != null or session.commit_execution_started or
-            session.connection_id == null or !std.mem.eql(u8, &session.connection_id.?, &connection)) return false;
         const View = struct {
             a: std.mem.Allocator,
             txn: *docstore.DocStore.Txn,
@@ -50903,14 +50895,13 @@ pub const ApplyStore = struct {
                 return self.txn.get(try transaction_session_record.keyAlloc(self.a, self.group, key));
             }
         };
-        const producer = @import("../../api/sql/session/command_producer.zig");
-        var command = (try producer.readTxn(a, View{ .a = a, .txn = txn, .group = group }, connection)) orelse return false;
-        defer command.deinit();
-        const effect = command.value.control_effect orelse return false;
-        return std.meta.eql(command.value.failure_control, @as(?[16]u8, request.transaction)) and
-            command.value.ticket != null and std.meta.eql(command.value.ticket.?.command, request.command) and
-            std.mem.eql(u8, &effect.nonce, &request.nonce) and effect.action == .control and
-            effect.action.control == .rollback and effect.action.control.rollback.first_aborted == 0;
+        const proof: @import("../../api/sql/session/command_producer.zig").FailedRootProof = .{
+            .registration = root_scope.registration,
+            .transaction = request.transaction,
+            .command = request.command,
+            .nonce = request.nonce,
+        };
+        return proof.verifyTxn(a, View{ .a = a, .txn = txn, .group = group });
     }
 
     /// Every route/schema check shares the enrollment's native metadata

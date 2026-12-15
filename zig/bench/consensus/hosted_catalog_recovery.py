@@ -2178,6 +2178,7 @@ def assert_native_owner_recovery(
             )
         ) and time.monotonic() < deadline, (status, reply)
         time.sleep(0.25)
+    parent_table_id = int(reply["ddl_receipt"]["table_id"])
     # Wait for the parent shard to serve a read before issuing the seed write.
     # A pending placement can leave the outcome of a write ambiguous.
     while True:
@@ -2285,13 +2286,56 @@ def assert_native_owner_recovery(
         ) and time.monotonic() < deadline, (status, reply)
         time.sleep(0.25)
 
-    status, body = json_request(endpoint + "/connections", "POST", {}, timeout=20)
+    session_endpoint = endpoint
+    if placement_backend == "raft":
+        # Host the SQL shell on a follower of the replicated parent. The
+        # accepting leader must fetch the durable failed root proof there.
+        deadline = time.monotonic() + 25
+        while True:
+            status, body = request(
+                cluster,
+                catalog_voter(),
+                "POST",
+                "/internal/v1/catalog/linearizable-snapshot",
+                {},
+            )
+            assert status == 200, (status, body)
+            snapshot = json.loads(body)
+            (group,) = (
+                row["group_id"]
+                for row in snapshot["ranges"]
+                if int(row["table_id"]) == parent_table_id
+            )
+            voters = {
+                store["node_id"]: (store["api_url"], report["local_leader"])
+                for store in snapshot["stores"]
+                for report in store.get("group_statuses", [])
+                if report["group_id"] == group and report["local_voter"]
+            }
+            leaders = [node for node, (_, leader) in voters.items() if leader]
+            if len(voters) == 3 and len(leaders) == 1:
+                follower = (
+                    owner
+                    if owner in voters and owner != leaders[0]
+                    else next(node for node in voters if node != leaders[0])
+                )
+                session_endpoint = voters[follower][0] + "/db/v1/sql"
+                print(
+                    f"Running SQL rollback on Raft follower {follower} with parent leader {leaders[0]}."
+                )
+                break
+            assert time.monotonic() < deadline, voters
+            time.sleep(0.25)
+
+    status, body = json_request(
+        session_endpoint + "/connections", "POST", {}, timeout=20
+    )
     assert status == 200, (status, body)
     connection = json.loads(body)["connection_id"]
 
     def session_sql(statement):
         status, body = json_request(
-            endpoint,
+            session_endpoint,
             "POST",
             {"statement": statement, "connection_id": connection},
             timeout=25,
@@ -2321,6 +2365,13 @@ def assert_native_owner_recovery(
             )
         else:
             assert status == 200, (statement, status, reply)
+    if placement_backend == "raft":
+        proof_url = (
+            session_endpoint.removesuffix("/db/v1/sql")
+            + "/internal/v1/sql/failed-root-proof"
+        )
+        status, body = json_request(proof_url, "POST", {})
+        assert status == 401, (status, body)
     status, reply = native_sql(endpoint, "INSERT INTO forward_fk_child VALUES (4, 1)")
     assert status in (200, 202) and reply["rows_affected"] == 1, (status, reply)
     status, reply = native_sql(

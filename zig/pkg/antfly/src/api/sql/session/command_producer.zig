@@ -295,6 +295,62 @@ fn stageControlTxn(a: A, txn: anytype, plan: ControlPlan, connection: [32]u8, sc
     }
 }
 
+pub const FailedRootProof = struct {
+    registration: authority.scopes.Registration,
+    transaction: Id,
+    command: authority.scopes.Command,
+    nonce: Id,
+
+    pub fn validate(self: FailedRootProof) !void {
+        try self.registration.validate(.{
+            .home = .metadata,
+            .group = self.registration.group,
+            .incarnation = self.registration.lease.backend.incarnation,
+        });
+        try self.command.validate();
+        if (std.mem.allEqual(u8, &self.transaction, 0) or std.mem.allEqual(u8, &self.nonce, 0)) return error.InvalidLockEffect;
+    }
+
+    pub fn read(self: FailedRootProof, store: *transactions.DurableSessionStore, a: A) !bool {
+        return switch (store.backend) {
+            .docstore => |backend| blk: {
+                var txn = try backend.beginReadTxn();
+                defer txn.abort();
+                break :blk try self.verifyTxn(a, &txn);
+            },
+            .runtime => |backend| blk: {
+                var txn = try backend.beginRead();
+                defer txn.abort();
+                break :blk try self.verifyTxn(a, &txn);
+            },
+        };
+    }
+
+    /// The failed shell and exact control intent are published in one writer
+    /// transaction. Read them from the same snapshot.
+    pub fn verifyTxn(self: FailedRootProof, a: A, txn: anytype) !bool {
+        const key_bytes = try transactions.makeSessionKey(a, self.transaction);
+        defer a.free(key_bytes);
+        const raw = txn.get(key_bytes) catch |err| switch (err) {
+            error.NotFound => return false,
+            else => return err,
+        };
+        var session = try transactions.decodeSessionRecord(a, self.transaction, raw);
+        defer session.deinit(a);
+        const sql = session.sql orelse return false;
+        if (!sql.failed or session.current_subtransaction != 0 or session.external_preparation != null or session.commit_execution_started or
+            session.connection_id == null or !std.mem.eql(u8, &session.connection_id.?, &self.registration.connection)) return false;
+        var intent = (try readTxn(a, txn, self.registration.connection)) orelse return false;
+        defer intent.deinit();
+        if (!sameRegistration(self.registration, intent.value.registration)) return false;
+        const effect = intent.value.control_effect orelse return false;
+        return std.meta.eql(intent.value.failure_control, @as(?Id, self.transaction)) and
+            intent.value.ticket != null and std.meta.eql(intent.value.ticket.?.command, self.command) and
+            std.mem.eql(u8, &effect.nonce, &self.nonce) and effect.action == .control and
+            effect.action.control == .rollback and effect.action.control.rollback.first_aborted == 0;
+    }
+};
+
 pub fn readTxn(a: A, txn: anytype, id: [32]u8) !?std.json.Parsed(Record) {
     const raw = txn.get(&key(prefix, id)) catch |err| switch (err) {
         error.NotFound => return null,

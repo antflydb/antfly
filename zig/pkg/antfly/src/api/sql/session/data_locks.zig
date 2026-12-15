@@ -24,6 +24,38 @@ const Server = @import("../../http_server.zig").ApiHttpServer;
 const operation = local.api_operation;
 const A = std.mem.Allocator;
 
+pub const FailedRootProof = @import("command_producer.zig").FailedRootProof;
+pub const failed_root_path = @import("../../../internal/routes.zig").base ++ "/sql/failed-root-proof";
+pub const failed_root_max_bytes = 4096;
+
+pub fn proveLocalFailedRoot(server: *Server, a: A, proof: FailedRootProof) !bool {
+    try proof.validate();
+    if (proof.registration.lease.node != server.localSessionNodeId()) return false;
+    const store = server.txn_sessions.durable orelse return error.SqlConnectionUnavailable;
+    return proof.read(store, a);
+}
+
+fn proveFailedRoot(server: *Server, a: A, context: operation.RequestContext, proof: FailedRootProof) !bool {
+    const origin = proof.registration.lease.node;
+    if (origin == server.localSessionNodeId()) return proveLocalFailedRoot(server, a, proof);
+    // The active SQL shell and its control intent may belong to the ingress
+    // node's persistent session store. A receiving data leader has a fresh
+    // catalog cut, but has to ask that exact issuer for the local half.
+    const routes = @import("../../table_router.zig");
+    var fallback = routes.CatalogBackedGroupRouter.init(server.catalogSource(), server.localSessionNodeId());
+    const router = server.cfg.session_router orelse fallback.router();
+    const uri = (try router.nodeBaseUri(a, origin)) orelse return error.GroupLeaderUnavailable;
+    defer a.free(uri);
+    var client = @import("../../http_client.zig").ApiHttpClient.init(a, server.cfg.session_executor orelse return error.Unavailable);
+    _ = client.withInternalServiceAuth(server.cfg.internal_service_secret, server.cfg.internal_service_issuer);
+    var cancellation = @import("../../../raft/transport/http_common.zig").RequestCancellation.fromToken(context.cancellation);
+    const timeout = @min((try context.remainingTimeoutMs()) orelse 3_000, 3_000);
+    return client.fetchInternalControlReceipt(bool, uri, failed_root_path, failed_root_max_bytes, proof, timeout, &cancellation) catch |err| switch (err) {
+        error.Canceled, error.Cancelled, error.DeadlineExceeded, error.OutOfMemory, error.Forbidden => return err,
+        else => return error.GroupLeaderUnavailable,
+    };
+}
+
 /// The API kernel owns both metadata authorization and failed-command/session
 /// custody. Data runtimes borrow this operation through the opaque API boundary.
 pub const AuthorizationInput = struct {
@@ -85,27 +117,22 @@ pub fn authorize(server: *Server, a: A, context: operation.RequestContext, group
     const enrolled = cut.participant orelse return error.LockOwnerChanged;
     if (!std.mem.eql(u8, enrolled.spec.table_name, table) or enrolled.spec.route.route.group_id != group) return error.IdentityNamespaceMismatch;
     result.checked = .{ .source = cut.scope orelse return error.LockOwnerChanged, .participant = enrolled, .admitted_at_ms = @intCast(@max(1, @divFloor(@import("antfly_platform").time.realtimeNs(), std.time.ns_per_ms))) };
-    if (input.operation == .bound_control and input.operation.bound_control.failed_root) {
-        if (cut.failed_root_verified == true) {
-            result.checked.?.failed_transaction = true;
-        } else {
-            const store = server.txn_sessions.durable orelse return error.SqlConnectionUnavailable;
-            var session = (try store.loadInto(a, input.admission.transaction)) orelse return error.SqlTransactionNotActive;
-            defer session.deinit(a);
-            const metadata = session.sql orelse return error.SqlTransactionNotActive;
-            if (!metadata.failed or session.current_subtransaction != 0 or session.external_preparation != null or session.commit_execution_started or
-                session.connection_id == null or !std.mem.eql(u8, &session.connection_id.?, &source.connection)) return error.InvalidLockScope;
-            var intent = (try @import("command_producer.zig").load(store, a, source.connection)) orelse return error.SqlConnectionNotFound;
-            defer intent.deinit();
-            const effect = intent.value.control_effect orelse return error.InvalidLockScope;
-            if (!std.meta.eql(intent.value.failure_control, @as(?[16]u8, input.admission.transaction)) or intent.value.ticket == null or
-                !std.meta.eql(intent.value.ticket.?.command, input.admission.parent_command) or
-                !std.mem.eql(u8, &effect.nonce, &input.operation.bound_control.nonce) or effect.action != .control or effect.action.control != .rollback or effect.action.control.rollback.first_aborted != 0) return error.InvalidLockScope;
-            result.checked.?.failed_transaction = true;
-        }
-    }
     try result.checked.?.validate(input.admission);
     if (input.operation != .close) try result.checked.?.requireExecuting(input.admission);
+    if (input.operation == .bound_control and input.operation.bound_control.failed_root) {
+        if (cut.failed_root_verified != true and !try proveFailedRoot(server, a, control_context, .{
+            .registration = result.checked.?.source.registration,
+            .transaction = input.admission.transaction,
+            .command = input.admission.parent_command,
+            .nonce = input.operation.bound_control.nonce,
+        })) return error.InvalidLockScope;
+        try control_context.ensureActive();
+        // Sample after the owner read so the command cannot borrow an expired
+        // source lease from the earlier catalog cut.
+        result.checked.?.admitted_at_ms = @intCast(@max(1, @divFloor(@import("antfly_platform").time.realtimeNs(), std.time.ns_per_ms)));
+        try result.checked.?.requireExecuting(input.admission);
+        result.checked.?.failed_transaction = true;
+    }
     return result;
 }
 
