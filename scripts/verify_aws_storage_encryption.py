@@ -28,6 +28,7 @@ import tempfile
 import time
 from pathlib import Path
 
+from recovery.key_dependency import descriptor_fields
 from backup_recovery_drill import (
     VerificationError,
     inspect_destination,
@@ -1393,6 +1394,7 @@ def verify_s3_retirement(audit, recover, args):
             evidence = {
                 **copy,
                 **managed_evidence,
+                **descriptor_fields(protection),
                 "wrapping_key_id": wrapping_key,
                 **suites,
                 "object_id": stream,

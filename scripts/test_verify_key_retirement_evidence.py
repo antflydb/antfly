@@ -4716,6 +4716,31 @@ def test_gcs_only_rolling_rotation_requires_complete_generation_recovery(
         gcs_archive_count=1,
         sha256=plan["backup_recovery"]["sha256"],
     )
+    entry["key_dependency_version"] = 1
+    assert reconcile()["status"] == evidence.UNVERIFIED
+    archive = restore["archive"]
+    descriptor = archive["key_dependency"] = dict(
+        version=1,
+        role="backup_stream",
+        scope="antfly/backup-stream-key/v1",
+        member=archive["stream_id"],
+        key_reference=archive["wrapping_key_id"],
+        key_version=None,
+        revision=1,
+        cipher=archive["envelope_cipher"],
+        recovery="restore_and_read",
+    )
+
+    def repin():
+        receipt.write_text(json.dumps(restore))
+        entry["archive_recoveries"][0]["report_sha256"] = hashlib.sha256(
+            receipt.read_bytes()
+        ).hexdigest()
+        return reconcile()["status"]
+
+    assert repin() == evidence.CLEAR
+    descriptor["key_reference"] = "substituted"
+    assert repin() == evidence.UNVERIFIED
     receipt.write_text("{}")
     result = reconcile()
     assert (
@@ -4939,3 +4964,43 @@ def test_compute_family_cannot_clear_an_exact_version_selected_in_another_scope(
     assert key["unresolved"][0]["resource"] == row["resource"]
     row["kms_key_name"] = family + "/cryptoKeyVersions/43"
     assert evidence.reconcile(publish(), lambda: now)["status"] == evidence.CLEAR
+
+
+@pytest.mark.parametrize("fmt", ["directory_key", "managed_afe"])
+def test_pinned_native_descriptors_replayed_against_each_fleet_inventory(
+    inventories, fmt
+):
+    plan, reports, write, now = inventories
+    scope = "local" if fmt == "directory_key" else "s3"
+    entry = next(s for s in plan["scopes"] if s["id"] == scope)
+    entry["key_dependency_version"] = 1
+    row = reports[scope]["copies"][0]
+
+    def verdict():
+        return evidence.reconcile(write(), lambda: now)["status"]
+
+    assert verdict() == evidence.UNVERIFIED
+    row["envelope_cipher"] = (
+        "aes256-gcm" if scope == "local" else row["envelope_cipher"]
+    )
+    descriptor = row["key_dependency"] = dict(
+        version=1,
+        revision=1,
+        role="directory" if scope == "local" else "backup_stream",
+        scope="antfly/directory-primary-key/v1"
+        if scope == "local"
+        else "antfly/backup-stream-key/v1",
+        member="node" if scope == "local" else row["object_id"],
+        key_reference=row["wrapping_key_id"],
+        key_version=None,
+        cipher=row["envelope_cipher"],
+        recovery="cold_reopen_and_read" if scope == "local" else "restore_and_read",
+    )
+    assert verdict() == evidence.CLEAR
+    descriptor["member"] = "another-owner" if scope == "local" else "fe" * 16
+    assert verdict() == evidence.UNVERIFIED
+    del entry["key_dependency_version"]
+    assert verdict() == evidence.UNVERIFIED
+    entry["key_dependency_version"] = True
+    with pytest.raises(ValueError, match="dependency version"):
+        verdict()

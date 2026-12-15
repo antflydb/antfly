@@ -1,0 +1,270 @@
+# Copyright 2026 Antfly, Inc.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+import hashlib
+import json
+import os
+import re
+import secrets
+import subprocess
+from pathlib import Path
+
+import pytest
+
+import backup_recovery_drill as recovery
+import verify_retained_backup_keys as local
+from recovery.key_dependency import (
+    DIRECTORY_REPORTS,
+    EnvelopeDependency,
+    KeyDependency,
+    require_descriptors,
+)
+
+STREAM = "ab" * 16
+
+
+def envelope(**change):
+    return {
+        "version": 1,
+        "role": "backup_stream",
+        "scope": "antfly/backup-stream-key/v1",
+        "member": STREAM,
+        "revision": 1,
+        "key_reference": "historical-9",
+        "key_version": None,
+        "cipher": "xchacha20-poly1305",
+        "recovery": "restore_and_read",
+        **change,
+    }
+
+
+def archive():
+    return dict(
+        format="afe",
+        payload_format="embedded",
+        size_bytes=7,
+        stream_id=STREAM,
+        cipher="aes256-gcm",
+        envelope_cipher="xchacha20-poly1305",
+        wrapping_key_id="historical-9",
+        key_dependency=envelope(),
+        sha256=hashlib.sha256(b"archive").hexdigest(),
+    )
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"version": True},
+        {"version": 2},
+        {"version": 1.0},
+        {"revision": True},
+        {"revision": 2},
+        {"scope": "antfly/directory-primary-key/v1"},
+        {"member": "cd" * 16},
+        {"key_reference": "successor"},
+        {"key_version": "9"},
+        {"role": "directory"},
+        {"recovery": "disposable"},
+        {"cipher": "aes256-gcm"},
+        {"unexpected": False},
+    ],
+)
+def test_conflicting_native_archive_claim_blocks_local_cloud_and_restore(change):
+    row = archive()
+    row["key_dependency"].update(change)
+    with pytest.raises(ValueError):
+        local.retained_dependencies(row, False)
+    with pytest.raises(ValueError):
+        local.s3_dependencies(
+            dict(row, object_id=STREAM, version_id="1", kms_key_arn="provider"), False
+        )
+
+    def cli(*args):
+        return subprocess.CompletedProcess(args, 0, stdout=json.dumps(row))
+
+    with pytest.raises(recovery.VerificationError):
+        recovery.verify_recovery_archive(cli, "copy", "ring", 7, row["sha256"])
+
+
+def test_versioned_archive_lifecycle_separates_provider_versions_and_payload_cipher():
+    row = archive()
+    archive_key, kms = local.s3_dependencies(
+        dict(row, object_id=STREAM, version_id="99", kms_key_arn="provider"), True
+    ).components
+    assert isinstance(archive_key, KeyDependency)
+    assert archive_key.envelope == EnvelopeDependency(**envelope())
+    assert archive_key.envelope.key_version is None
+    assert kms.member == "99" and kms.envelope is None
+    assert archive_key.ciphers == {"aes256-gcm", "xchacha20-poly1305"}
+    assert recovery.lite_archive_evidence(row)["key_dependency"] == envelope()
+    repository = dict(
+        format="native_repository",
+        wrappers=[
+            dict(row, path="catalog.afe", role="catalog", archive_cipher=row["cipher"])
+        ],
+        verified_object_count=1,
+    )
+    require_descriptors(repository)
+    (dependency,) = local.retained_dependencies(repository, True).components
+    assert dependency.envelope == archive_key.envelope
+    assert dependency.member == "catalog.afe" and dependency.role == "catalog"
+    del repository["wrappers"][0]["key_dependency"]
+    with pytest.raises(ValueError, match="missing required"):
+        require_descriptors(repository)
+
+
+def test_cannot_strip_or_replace_descriptor_with_null_under_version_pin(
+    tmp_path, monkeypatch, capsys
+):
+    row = archive()
+
+    def cli(command, **kwargs):
+        return subprocess.CompletedProcess(command, 0, stdout=json.dumps(row))
+
+    monkeypatch.setattr(local.subprocess, "run", cli)
+    inventory = tmp_path / "inventory"
+    (tmp_path / "file.afe").write_bytes(b"archive")
+    ring = tmp_path / "ring"
+    ring.write_text("{}")
+    inventory.write_text(
+        json.dumps(
+            dict(
+                version=1,
+                copies=[
+                    dict(ref="a", format="afe", path="file.afe", sha256=row["sha256"])
+                ],
+            )
+        )
+    )
+    args = [
+        str(inventory),
+        "--archive-keyring",
+        str(ring),
+        "--retiring-key",
+        "historical-9",
+    ]
+
+    def verify(code, *flags):
+        assert local.main([*args, *flags]) == code
+        return json.loads(capsys.readouterr().out)["copies"][0]
+
+    result = verify(1, "--require-key-descriptors")
+    assert result["key_dependency"] == envelope()
+    assert result["status"] == "requires_key"
+    row["key_dependency"] = None
+    assert verify(2)["status"] == "unverified"
+    del row["key_dependency"]
+    assert verify(2, "--require-key-descriptors")["status"] == "unverified"
+    assert "key_dependency" not in verify(1)
+
+
+def test_descriptor_owner_and_scope_are_bound_even_without_cipher_retirement():
+    for fmt in DIRECTORY_REPORTS:
+        row = dict(
+            format=fmt,
+            wrapping_key_id="historical-9",
+            envelope_cipher="xchacha20-poly1305",
+            key_dependency=envelope(
+                scope="antfly/directory-primary-key/v1",
+                member="node",
+                role="directory",
+                recovery="cold_reopen_and_read",
+            ),
+        )
+        require_descriptors(row)
+        assert EnvelopeDependency.read(row, fmt, owner="node").member == "node"
+        with pytest.raises(ValueError):
+            EnvelopeDependency.read(row, fmt, owner="other")
+    row["key_dependency"].update(
+        role="root_envelope",
+        scope="antfly/artifact-store/root/v1",
+        member="antfly/filesystem-objects/root/v1",
+    )
+    assert EnvelopeDependency.read(row, "artifact_root").role == "root_envelope"
+    with pytest.raises(ValueError):
+        EnvelopeDependency.read(row, "pgwire_spool")
+    row["key_dependency"].update(
+        role="cache_envelope",
+        scope="antfly/lake-range-cache/v1",
+        member="cache",
+        recovery="disposable",
+    )
+    row["owner"] = "cache"
+    assert EnvelopeDependency.read(row, "lake_cache_key").recovery == "disposable"
+
+
+def test_zig_inventory_writers_and_python_directory_formats_stay_in_sync():
+    root = Path(__file__).resolve().parents[1] / "zig/pkg"
+    embedded = root / "antfly-embedded/src"
+    # The versioned serializer owns wrapping_key_id. Adding a new retained
+    # directory format also requires teaching the reader its envelope scope.
+    writers = [
+        embedded / "common/backup_files.zig",
+        embedded / "common/directory_key.zig",
+        embedded / "storage/db/managed_primary_transfer.zig",
+    ]
+    formats = set()
+    for path in writers:
+        text = path.read_text()
+        formats.update(re.findall(r'"(directory_[a-z_]+)"', text))
+        assert ".reportJson(" in text
+        assert ".wrapping_key_id =" not in text
+    assert formats == DIRECTORY_REPORTS
+    assert "result.reportJson(" in (root / "antfly/src/cmd/cli/backup.zig").read_text()
+    assert (
+        ".root_envelope,"
+        in (root / "antfly/src/serverless/artifacts/root_audit.zig").read_text()
+    )
+    assert ".cache_envelope," in (embedded / "common/lake_cache_key.zig").read_text()
+
+
+@pytest.mark.skipif(
+    not os.environ.get("ANTFLY_BIN"), reason="requires the packaged CLI"
+)
+def test_packaged_archive_descriptor_or_legacy_projection(tmp_path):
+    cli = Path(os.environ["ANTFLY_BIN"]).resolve()
+    db = tmp_path / "source.aflite"
+    output = tmp_path / "backup.afe"
+    ring = tmp_path / "ring.json"
+    ring.touch(mode=0o600)
+    ring.write_text(
+        json.dumps(
+            dict(active="test", keys=[dict(id="test", key=secrets.token_hex(32))])
+        )
+    )
+    for command in (
+        ("init", db),
+        ("backup", db, "--out", output, "--keyring", ring, "--cipher", "aes256-gcm"),
+    ):
+        subprocess.run(
+            [cli, "lite", "--file-keyring", ring, *command],
+            check=True,
+            capture_output=True,
+        )
+    row = local.native_report(
+        [cli, "backup", "verify", "--input", output, "--keyring", ring], 30
+    )
+    descriptor = EnvelopeDependency.read(
+        row, "afe", required=os.environ.get("ANTFLY_REQUIRE_KEY_DESCRIPTORS") == "1"
+    )
+    assert row["wrapping_key_id"] == "test"
+    if descriptor:
+        assert (
+            descriptor.key_reference == "test" and descriptor.member == row["stream_id"]
+        )
+        print("packaged archive verified with native descriptor v1")
+    else:
+        print("packaged archive verified with legacy flat fields")

@@ -1526,6 +1526,25 @@ class AwsEncryptionTest(unittest.TestCase):
             report = json.loads(message)
             self.assertEqual(report["version"], "v2")
             self.assertEqual(report["verified_recovery_bytes"], len(retained))
+            archive = report["archive"]
+            if (
+                "key_dependency" in archive
+                or os.getenv("ANTFLY_REQUIRE_KEY_DESCRIPTORS") == "1"
+            ):
+                self.assertEqual(
+                    archive.pop("key_dependency"),
+                    {
+                        "version": 1,
+                        "role": "backup_stream",
+                        "scope": "antfly/backup-stream-key/v1",
+                        "member": archive["stream_id"],
+                        "revision": 1,
+                        "key_reference": "archive",
+                        "key_version": None,
+                        "cipher": "xchacha20-poly1305",
+                        "recovery": "restore_and_read",
+                    },
+                )
             self.assertRegex(report["archive"].pop("stream_id"), "^[a-f0-9]{32}$")
             self.assertIn(
                 report["archive"].pop("payload_format"), ("other", "embedded")

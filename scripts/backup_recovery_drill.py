@@ -22,6 +22,7 @@ import re
 import subprocess
 from pathlib import Path
 
+from recovery.key_dependency import EnvelopeDependency, descriptor_fields
 from verify_retained_backup_keys import (
     archive_ciphers,
     PLAIN_AFE_PAYLOADS,
@@ -79,6 +80,10 @@ def verify_recovery_archive(antfly, archive, archive_keyring, size, digest):
         raise VerificationError(
             "authenticated archive differs from the retained inventory"
         )
+    try:
+        EnvelopeDependency.read(protection, "afe")
+    except (ValueError, TypeError, KeyError) as exc:
+        raise VerificationError("invalid authenticated archive dependency") from exc
     return protection
 
 
@@ -175,6 +180,7 @@ def lite_archive_evidence(protection):
         "sha256": protection["sha256"],
         "size_bytes": protection["size_bytes"],
         **suites,
+        **descriptor_fields(protection),
         "stream_id": protection["stream_id"],
         "payload_format": protection["payload_format"],
         "wrapping_key_id": protection["wrapping_key_id"],

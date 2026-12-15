@@ -32,9 +32,19 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 
+from recovery.key_dependency import (
+    ARCHIVE_CIPHERS,
+    BACKUP_FORMATS,
+    BACKUP_RECOVERY_CHECKS as BACKUP_RECOVERY_CHECKS,
+    NATIVE_PRIMARY_AFE_FORMAT,
+    EnvelopeDependency,
+    KeyDependency,
+    descriptor_fields,
+    require_descriptors,
+)
+
 
 MAX_REPOSITORY_MANIFEST_BYTES = 64 * 1024 * 1024
-ARCHIVE_CIPHERS = ("aes256-gcm", "xchacha20-poly1305")
 RETIREMENT_CIPHERS = (*ARCHIVE_CIPHERS, "chacha20-poly1305")
 # The Raft CLI groups evidence by wrapper. SDK receipts flatten the same
 # components into a table record. Keep a single list of required layers.
@@ -156,7 +166,6 @@ ROOT_EVIDENCE = (
     "logical_bytes",
     "physical_bytes",
 )
-NATIVE_PRIMARY_AFE_FORMAT = "native_primary_afe"
 PARTIAL_CIPHER_FORMATS = (
     NATIVE_PRIMARY_AFE_FORMAT,
     *RAFT_DIRECTORY_FORMATS,
@@ -655,7 +664,7 @@ def native_report(command, timeout, *, request=None):
         timeout=timeout,
         check=True,
     )
-    return json.loads(run.stdout)
+    return json.loads(run.stdout, object_pairs_hook=unique_fields)
 
 
 def append_limits(command, args):
@@ -769,40 +778,6 @@ RAFT_WRAPPER_ROLES = {
     "raft_cohort_selection": ("selection",),
     "raft_rotation_capture": ("manifest", "projection", "primary"),
 }
-BACKUP_FORMATS = frozenset(
-    {"afe", "aflite", "managed_afe", NATIVE_PRIMARY_AFE_FORMAT, "native_repository"}
-)
-BACKUP_RECOVERY_CHECKS = frozenset({"restored", "cold_reopen", "data_verified"})
-
-
-@dataclass(frozen=True)
-class KeyDependency:
-    """One evidence-backed key use. Keep roles separate until matching targets.
-
-    A provider key version is independent of a storage generation, stream ID,
-    policy revision or S3 object version. Local wrapping IDs are opaque.
-    Only record cipher suites actually observed for this component.
-    """
-
-    scope: str
-    role: str | None
-    key_reference: str
-    member: str | int | None = None
-    key_version: str | None = None
-    ciphers: frozenset[str] = frozenset()
-
-    def __post_init__(self):
-        if self.role is not None and (
-            not isinstance(self.role, str) or not self.role.strip()
-        ):
-            raise ValueError("invalid key role")
-        if not isinstance(self.key_reference, str) or not self.key_reference.strip():
-            raise ValueError("invalid wrapping key evidence")
-
-    @property
-    def recovery_checks(self):
-        """Per-copy checks required for backup recovery in fleet plans v5+."""
-        return BACKUP_RECOVERY_CHECKS if self.scope in BACKUP_FORMATS else frozenset()
 
 
 @dataclass(frozen=True)
@@ -853,8 +828,10 @@ def local_archive_ciphers(protection, check_ciphers, *, require_payload=False):
         require_envelope=check_ciphers,
         require_payload=require_payload or check_ciphers,
     )
-    if suites is not None and "cipher" in suites:
-        suites["archive_cipher"] = suites.pop("cipher")
+    if suites is not None:
+        suites.update(descriptor_fields(protection))
+        if "cipher" in suites:
+            suites["archive_cipher"] = suites.pop("cipher")
     return suites
 
 
@@ -973,7 +950,7 @@ def raft_directory_ciphers(copy):
     return frozenset(suites), manifest["unverified_checkpoints"] == 0
 
 
-def retained_dependencies(copy, check_ciphers):
+def retained_dependencies(copy, check_ciphers, *, owner=None):
     """Decode the authenticated components, never a reported retirement verdict."""
     fmt = copy["format"]
     if "lsm_scope" in copy and not valid_lsm_scope(copy):
@@ -982,9 +959,18 @@ def retained_dependencies(copy, check_ciphers):
     directory_ciphers = frozenset()
     complete = True if check_ciphers else None
 
-    def add(role, key, member=None, suites=()):
+    envelope = EnvelopeDependency.read(copy, fmt, owner=owner)
+
+    def add(role, key, member=None, suites=(), *, descriptor=None):
         components.append(
-            KeyDependency(fmt, role, key, member, ciphers=frozenset(suites))
+            KeyDependency(
+                fmt,
+                role,
+                descriptor.key_reference if descriptor else key,
+                member,
+                ciphers=frozenset(suites),
+                envelope=descriptor,
+            )
         )
 
     def suite(value, allowed=ARCHIVE_CIPHERS):
@@ -1024,6 +1010,10 @@ def retained_dependencies(copy, check_ciphers):
         wrappers = evidence_rows(copy["wrappers"])
         if not wrappers:
             raise ValueError("missing retained wrappers")
+        if fmt != "native_repository" and any(
+            "key_dependency" in row for row in wrappers
+        ):
+            raise ValueError("unexpected nested key dependency")
         if fmt in RAFT_DIRECTORY_FORMATS:
             expected = physical_wrapper_locations(
                 copy["descriptor"], ordinary=fmt == ORDINARY_STATE_FORMAT
@@ -1056,6 +1046,7 @@ def retained_dependencies(copy, check_ciphers):
                     row["wrapping_key_id"],
                     row["path"],
                     backup_suites(row),
+                    descriptor=EnvelopeDependency.read(row, "afe"),
                 )
         else:
             roles = {row["role"] for row in wrappers}
@@ -1073,6 +1064,7 @@ def retained_dependencies(copy, check_ciphers):
             "file" if fmt == "aflite" else "archive",
             copy["wrapping_key_id"],
             suites=suites,
+            descriptor=envelope,
         )
         if fmt == "managed_afe":
             tables = evidence_rows(copy["tables"])
@@ -1125,6 +1117,7 @@ def retained_dependencies(copy, check_ciphers):
             copy["wrapping_key_id"],
             copy["owner"],
             {copy["envelope_cipher"], copy["payload_cipher"]},
+            descriptor=envelope,
         )
     elif fmt in ARTIFACT_ROOTS:
         validate_root_evidence(copy)
@@ -1133,6 +1126,7 @@ def retained_dependencies(copy, check_ciphers):
             copy["wrapping_key_id"],
             copy["namespace"],
             {copy["envelope_cipher"]},
+            descriptor=envelope,
         )
         add(
             "root_data",
@@ -1187,7 +1181,13 @@ def retained_dependencies(copy, check_ciphers):
             "change_journal",
         ):
             role = copy["lsm_scope"]
-        add(role, copy["wrapping_key_id"], copy.get("index_name"), suites)
+        add(
+            role,
+            copy["wrapping_key_id"],
+            copy.get("index_name"),
+            suites,
+            descriptor=envelope,
+        )
     return RetainedDependencies(tuple(components), complete, directory_ciphers)
 
 
@@ -1212,6 +1212,8 @@ def s3_dependencies(copy, check_ciphers):
     archive = {
         "format": fmt,
         "wrapping_key_id": copy["wrapping_key_id"],
+        **descriptor_fields(copy),
+        "object_id": copy.get("object_id"),
         "archive_cipher": copy["cipher"],
         "envelope_cipher": copy.get("envelope_cipher"),
     }
@@ -1237,8 +1239,11 @@ def s3_dependencies(copy, check_ciphers):
 def retirement_result(args, copy, evidence):
     retiring_ciphers = getattr(args, "retiring_archive_ciphers", ())
     try:
+        row = {"format": copy["format"], **evidence}
+        if getattr(args, "require_key_descriptors", False):
+            require_descriptors(row)
         dependencies = retained_dependencies(
-            {"format": copy["format"], **evidence}, bool(retiring_ciphers)
+            row, bool(retiring_ciphers), owner=copy.get("owner")
         )
     except (ValueError, TypeError, KeyError):
         return {"status": "unverified", "reason": "verification_failed"}
@@ -1700,11 +1705,15 @@ def managed_dependencies(copy, staging_dir, source, deadline, profile, *, checks
 def directory_envelope_ciphers(report, required):
     # Older receipts remain valid for key-only audits. A writer policy
     # cannot stand in for the authenticated envelope suite.
-    if "envelope_cipher" not in report and not required:
+    if (
+        "envelope_cipher" not in report
+        and not required
+        and "key_dependency" not in report
+    ):
         return {}
     if report.get("envelope_cipher") not in ARCHIVE_CIPHERS:
         return None
-    return {"envelope_cipher": report["envelope_cipher"]}
+    return {"envelope_cipher": report["envelope_cipher"], **descriptor_fields(report)}
 
 
 def verify_directory_checkpoint(
@@ -2762,6 +2771,7 @@ def authenticate_artifact_root(
     ):
         raise RootVerificationError("root_inventory_mismatch")
     proof = {field: report[field] for field in ("format", "sha256", *ROOT_EVIDENCE)}
+    proof.update(descriptor_fields(report))
     retained_dependencies(proof, False)
     return proof, observed
 
@@ -2789,6 +2799,7 @@ def verify_cache_key(copy, args, root, keyring, profile_generation, verified_sou
             return {"status": "unverified", "reason": "cache_inventory_mismatch"}
         # The authenticated v1 scope fixes the range and inventory cipher.
         evidence = {
+            **descriptor_fields(report),
             "scope": report["scope"],
             "revision": report["revision"],
             "owner": report["owner"],
@@ -2818,7 +2829,12 @@ def verify_artifact_root(
         return {"status": "unverified", "reason": "verification_failed"}
     verified_sources[copy["ref"]] = observed
     return retirement_result(
-        args, copy, {field: proof[field] for field in ROOT_EVIDENCE}
+        args,
+        copy,
+        {
+            **descriptor_fields(proof),
+            **{field: proof[field] for field in ROOT_EVIDENCE},
+        },
     )
 
 
@@ -3569,6 +3585,11 @@ def main(argv=None):
         choices=RETIREMENT_CIPHERS,
         default=[],
         help="authenticated backup payload cipher to retire (repeat for each cipher)",
+    )
+    parser.add_argument(
+        "--require-key-descriptors",
+        action="store_true",
+        help="require native v1 descriptors for verified archive, directory, artifact root and lake cache envelopes",
     )
     parser.add_argument("--archive-keyring", help="authorized AFE recovery keyring")
     parser.add_argument(

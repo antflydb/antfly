@@ -45,6 +45,11 @@ from collections import Counter
 from datetime import UTC, datetime
 from pathlib import Path
 
+from recovery.key_dependency import (
+    EnvelopeDependency,
+    descriptor_fields,
+    require_descriptors,
+)
 from verify_aws_storage_encryption import (
     VerificationError,
     backup_vault_inventory,
@@ -270,6 +275,18 @@ def read_plan(raw, base):
             pins = string_set(entry["raft_snapshot_transfer_scopes"])
             if not pins or not all(valid_transfer_scope(pin) for pin in pins):
                 raise ValueError("invalid Raft snapshot transfer scope pins")
+        if "key_dependency_version" in entry:
+            if (
+                plan["version"] < 3
+                or type(entry["key_dependency_version"]) is not int
+                or entry["key_dependency_version"] != 1
+                or not (
+                    entry.get("audit") in (LOCAL, S3)
+                    or (entry.get("audit") == GCS and "archive_recoveries" in entry)
+                )
+            ):
+                raise ValueError("invalid native key dependency version pin")
+            expected = expected | {"key_dependency_version"}
         if entry.keys() != expected:
             raise ValueError("invalid retirement scope")
         identity, mode, scope, report_path = (
@@ -870,7 +887,13 @@ def local_status(report, scope, keys, ciphers, fleet):
                 or timestamp(copy["destruction_confirmed_at"])
                 > timestamp(report["completed_at"])
                 or copy.keys()
-                & {"wrapping_key_id", "wrappers", "tables", "native_primaries"}
+                & {
+                    "wrapping_key_id",
+                    "wrappers",
+                    "tables",
+                    "native_primaries",
+                    "key_dependency",
+                }
             ):
                 raise ValueError("invalid destruction evidence")
             continue
@@ -1119,6 +1142,10 @@ def match_report(entry, report, start, end, now, fleet):
         if any(report.get(field) != value for field, value in scope.items()):
             raise ValueError("cloud scope or audit identity differs from plan")
         status = cloud_status(mode, report, keys, ciphers, fleet)
+    if mode in (LOCAL, S3) and "key_dependency_version" in entry:
+        for copy in report["copies"]:
+            if mode != LOCAL or copy["status"] != "destruction_confirmed":
+                require_descriptors(copy)
     expected_status = "inventory_verified" if mode == GCS and not keys else status
     if report["status"] != expected_status:
         raise ValueError("audit status differs from its evidence")
@@ -1128,6 +1155,7 @@ def match_report(entry, report, start, end, now, fleet):
 def match_local_artifact(item, row):
     """Compare authenticated identifiers without coercing boolean or float IDs."""
     fmt = item["format"]
+    EnvelopeDependency.read(row, fmt, owner=item.get("owner"))
     match_history_pin(item, row)
     if fmt == "raft_snapshot":
         match_raft_snapshot(item, row)
@@ -1874,6 +1902,9 @@ def match_gcs_archives(entry, audit, scan, sources, result, now):
             continue
         try:
             archive, lite = match_gcs_restore(pin, audit, copy, sources, now)
+            descriptor = EnvelopeDependency.read(
+                archive, "afe", required="key_dependency_version" in entry
+            )
         except (OSError, ValueError, TypeError, KeyError) as error:
             errors.append(str(error))
             continue
@@ -1889,7 +1920,7 @@ def match_gcs_archives(entry, audit, scan, sources, result, now):
                     "cipher": suite,
                 }
             )
-        key = archive["wrapping_key_id"]
+        key = descriptor.key_reference if descriptor else archive["wrapping_key_id"]
         scan.record(
             [key],
             name=copy["name"],
@@ -2098,6 +2129,7 @@ def match_artifact_recovery(recovery, raw, reports, now):
                 {
                     "format": copy["format"],
                     "sha256": copy["expected_sha256"],
+                    **descriptor_fields(copy),
                     **{field: copy[field] for field in ROOT_EVIDENCE},
                 },
             )
@@ -2114,6 +2146,7 @@ def match_artifact_recovery(recovery, raw, reports, now):
         verification = row["verification"]
         # Validate independently before comparison: JSON true equals 1 in Python.
         validate_root_evidence(verification)
+        EnvelopeDependency.read(verification, proof["format"])
         if (
             row["inventory_sha256"] != digest
             or not completed <= timestamp(row["recovered_at"]) <= now
