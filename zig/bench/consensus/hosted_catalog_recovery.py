@@ -6508,7 +6508,9 @@ def assert_initial_placement(
                 sorted(str(path.relative_to(wal_root)) for path in wal_root.rglob("*")),
             )
             content_tags = (
-                (b"QPC2",) if require_fingerprint else (b"QPC2", b"QPC3", b"QPC4")
+                (b"QPC2", b"QPJ3")
+                if require_fingerprint
+                else (b"QPC2", b"QPC3", b"QPC4", b"QPJ1", b"QPJ2", b"QPJ3")
             )
             assert any(
                 tag in segment for _, segment in frames for tag in content_tags
@@ -6664,8 +6666,7 @@ def assert_initial_placement(
                     status,
                     body,
                 )
-                if step in (0, 255, streamed_count - 1):
-                    streamed_receipts.append((headers, json.loads(body)))
+                streamed_receipts.append((headers, json.loads(body)))
 
         def physical_root(voter):
             store = stores[voter]
@@ -8127,7 +8128,8 @@ def assert_initial_placement(
             assert journal.stat().st_size == 128 * (applied - archived), journal
             print(
                 f"The cold voter kept {archived} archived receipts and "
-                f"{applied - archived} journal receipts. Sampled retries preserved the counter.",
+                f"{applied - archived} journal receipts. All {len(streamed_receipts)} "
+                "identified retries preserved the counter and rejected conflicting payloads.",
                 flush=True,
             )
 

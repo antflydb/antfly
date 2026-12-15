@@ -1509,6 +1509,16 @@ test "compacting an ordered voter preserves receipts and unresolved recorder sta
     var partial: TestWal = .{ .allocator = a };
     defer partial.deinit();
     const frames = compacted.rows.items;
+    const packed_receipt = frames[1];
+    try std.testing.expectEqualStrings("QPJ3", packed_receipt[0..4]);
+    try std.testing.expectEqual(84, packed_receipt.len);
+    // Altering a request ID or fingerprint leaves the committed digest and
+    // prefix unchanged. Both edits must still invalidate the voter cut.
+    for ([_]usize{ 36, 52 }) |offset| {
+        packed_receipt[offset] ^= 1;
+        try std.testing.expectError(error.InvalidConsensusRecord, Log.recoverCompactedVoter(a, &compacted, config, cut, options));
+        packed_receipt[offset] ^= 1;
+    }
     for (frames[0 .. frames.len - 1]) |frame| _ = try partial.append(frame);
     try std.testing.expectError(error.IncompleteVoterCompaction, Log.recoverCompactedVoter(a, &partial, config, cut, options));
     var missing_vote: TestWal = .{ .allocator = a };
@@ -1599,6 +1609,9 @@ test "a staged voter rewrite catches up concurrent decisions and votes" {
     var prepared = try pinned.prepare(a, &destination, compaction);
     defer prepared.deinit();
     try std.testing.expectEqual(2, prepared.log.committed);
+    const packed_receipt = destination.rows.items[1];
+    try std.testing.expectEqualStrings("QPJ2", packed_receipt[0..4]);
+    try std.testing.expectEqual(52, packed_receipt.len);
     try std.testing.expectError(error.SnapshotRequired, prepared.log.fetch(a, reused));
     try std.testing.expectError(error.SnapshotRequired, prepared.log.readUpperBound());
 

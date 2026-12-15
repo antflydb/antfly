@@ -176,6 +176,13 @@ record before opening the voter. Current readers also open the earlier
 two-frame representation. Reopening a disk generation that contains packed
 frames requires a reader that supports them.
 
+When voter compaction discards an identified command's payload in the current
+epoch, it packs the request ID and decision digest into one 52-byte frame.
+A retained logical fingerprint brings the frame to 84 bytes. The previous
+representation used 128 and 161 bytes across the identity and decision frames.
+Compacted voter recovery authenticates the whole prefix before exposing
+the receipt. Transfer between voters carries the same receipt fields.
+
 The data host can stage and verify a WAL and native snapshot for an offline
 single voter under its replica-root lock. It syncs both before replacing the
 generation pointer. Restart verifies the selected generation and its application
