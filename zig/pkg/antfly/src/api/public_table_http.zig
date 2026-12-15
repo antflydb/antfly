@@ -157,6 +157,7 @@ pub const TableApi = struct {
     };
 
     pub const ExecuteQueryError = error{
+        CapacityUnavailable,
         RowPolicyAuthenticationRequired,
         RowPolicyCatalogChanged,
         RowPolicyUnsupported,
@@ -338,6 +339,7 @@ pub const TableApi = struct {
     };
 
     pub const ExecuteCreateIndexError = error{
+        ResolverMergeNamespaceChange,
         Canceled,
         DeadlineExceeded,
         MetadataMutationOutcomeUnknown,
@@ -897,6 +899,7 @@ pub const QueryTemporarilyUnavailableReason = enum {
     standby_read_unavailable,
     distributed_query_unavailable,
     storage_read_temporarily_unavailable,
+    capacity_unavailable,
     index_rebuilding,
     metric_not_ready,
     metric_stale,
@@ -915,6 +918,7 @@ pub fn queryTemporarilyUnavailableOwnedResponse(
         .standby_read_unavailable => "standby read unavailable",
         .distributed_query_unavailable => "distributed query unavailable",
         .storage_read_temporarily_unavailable => "storage read temporarily unavailable",
+        .capacity_unavailable => "Insufficient disk capacity for the storage reservation. Check available space and the disk safety floor.",
         .index_rebuilding => "required index is rebuilding",
         .metric_not_ready => "graph metric has no published generation",
         .metric_stale => "graph metric is awaiting a fresh generation",
@@ -925,9 +929,10 @@ pub fn queryTemporarilyUnavailableOwnedResponse(
         .status = 503,
         .body = try std.json.Stringify.valueAlloc(alloc, .{
             .code = @tagName(reason),
+            .@"error" = if (reason == .capacity_unavailable) "CapacityUnavailable" else null,
             .message = message,
             .retryable = true,
-        }, .{}),
+        }, .{ .emit_null_optional_fields = false }),
         .json = true,
         .retry_after_seconds = storage_read_temporarily_unavailable_retry_after_seconds,
     };
@@ -2231,6 +2236,7 @@ pub fn handleTableQueryRequest(
                 return .{ .status = 422, .body = try graphQueryCapabilityUnsupportedBody(alloc, body, "reverse_variable_path_not_supported"), .json = true };
             },
             error.ReadReceiptGenerationMismatch => return .{ .status = 409, .body = try alloc.dupe(u8, read_receipt_generation_mismatch_body), .json = true },
+            error.CapacityUnavailable => return try queryTemporarilyUnavailableOwnedResponse(alloc, .capacity_unavailable),
             error.RetainedQuerySnapshotUnavailable => return .{ .status = 409, .body = try alloc.dupe(u8, retained_snapshot_unavailable_body), .json = true },
             error.HierarchyCursorStale => {
                 std.log.info("public hierarchy traversal cursor stale table={s}", .{table_name});
@@ -2708,6 +2714,16 @@ pub fn handleTableCreateIndex(
         error.MetadataMutationNotApplied => return try indexMutationNotAppliedResponse(alloc, "index creation was superseded before application"),
         error.NotLeader => return err,
         error.NotFound => return .{ .status = 404, .body = try alloc.dupe(u8, "{\"error\":\"not_found\",\"message\":\"not found\",\"retryable\":false}"), .json = true },
+        error.ResolverMergeNamespaceChange => {
+            const parsed = try std.json.parseFromSlice(struct { resolvers: []const struct { name: []const u8 } = &.{} }, alloc, body, .{ .ignore_unknown_fields = true });
+            defer parsed.deinit();
+            return .{ .status = 409, .json = true, .body = try std.json.Stringify.valueAlloc(alloc, .{
+                .@"error" = "resolver_namespace_conflict",
+                .resolvers = parsed.value.resolvers,
+                .message = "An existing or retired resolver has a different table or key_template. Reuse the namespace, choose a new resolver name, or explicitly migrate via POST /db/v1/tables/{table}/resolvers/{resolver}:namespace. reset_merges discards existing merges.",
+                .retryable = false,
+            }, .{}) };
+        },
         error.Conflict => return .{ .status = 409, .body = try alloc.dupe(u8, "{\"error\":\"table_mutation_conflict\",\"message\":\"table mutation conflict; retry request\",\"retryable\":true}"), .json = true },
         error.MethodNotAllowed => return .{ .status = 405, .body = try alloc.dupe(u8, "{\"error\":\"method_not_allowed\",\"message\":\"method not allowed\",\"retryable\":false}"), .json = true },
         error.InferenceEndpointAccessDenied => return .{ .status = 400, .body = try alloc.dupe(u8, "{\"error\":\"invalid_index_request\",\"message\":\"embedder.api_url denied inference access; check endpoint credentials and permissions. For local Antfly inference omit embedder.api_url. An HTTP /ai/v1 endpoint requires public_inference.enabled and inference permissions.\",\"retryable\":false}"), .json = true },
@@ -2925,6 +2941,11 @@ pub fn handleDocumentArtifactManifest(
     };
     defer manifest.deinit(alloc);
 
+    var resolution: ?std.json.Parsed(std.json.Value) = if (std.mem.eql(u8, manifest.content_type, "application/vnd.antfly.resolution+json"))
+        try std.json.parseFromSlice(std.json.Value, alloc, manifest.manifest_json, .{})
+    else
+        null;
+    defer if (resolution) |*parsed| parsed.deinit();
     const ChildRangeResponse = struct {
         range_id: []const u8,
         range_kind: []const u8,
@@ -2969,6 +2990,7 @@ pub fn handleDocumentArtifactManifest(
         merge_operation_count: usize,
         last_error_code: ?[]const u8,
         last_error_message: ?[]const u8,
+        resolution: ?std.json.Value = null,
         manifest_json: ?[]const u8 = null,
         state_json: ?[]const u8,
         reprocess: ?db_mod.types.DocumentArtifactReprocessStatus,
@@ -3024,6 +3046,7 @@ pub fn handleDocumentArtifactManifest(
             .last_error_code = manifest.last_error_code,
             .last_error_message = manifest.last_error_message,
             .reprocess = manifest.reprocess,
+            .resolution = if (resolution) |parsed| parsed.value else null,
             .manifest_json = if (opts.detail == .raw and (manifest.manifest_json.len != 0 or manifest.reprocess == null)) manifest.manifest_json else null,
             .state_json = if (opts.detail == .raw) manifest.state_json else null,
         }, .{ .emit_null_optional_fields = false }),
@@ -4751,6 +4774,7 @@ test "public table query handler preserves retryable failure status" {
         .{ .err = error.DistributedQueryUnavailable, .status = 503, .body = "", .json = true, .retry_after_seconds = 1, .unavailable_code = "distributed_query_unavailable", .unavailable_message = "distributed query unavailable" },
         .{ .err = error.DecisionLimitExceeded, .status = 422, .body = "{\"code\":\"decision_limit_exceeded\",\"message\":\"decision evaluation budget exceeded\",\"retryable\":false}", .json = true },
         .{ .err = error.EmbedUpstreamFailure, .status = 502, .body = "{\"code\":\"query_embedding_upstream_failure\",\"message\":\"query embedding provider failed\",\"retryable\":false}", .json = true },
+        .{ .err = error.CapacityUnavailable, .status = 503, .body = "", .json = true, .retry_after_seconds = 1, .unavailable_code = "capacity_unavailable", .unavailable_message = "Insufficient disk capacity for the storage reservation. Check available space and the disk safety floor." },
         .{ .err = error.IndexRebuilding, .status = 503, .body = "", .json = true, .retry_after_seconds = 1, .unavailable_code = "index_rebuilding", .unavailable_message = "required index is rebuilding" },
         .{ .err = error.StorageReadTemporarilyUnavailable, .status = 503, .body = "", .json = true, .retry_after_seconds = 1, .unavailable_code = "storage_read_temporarily_unavailable", .unavailable_message = "storage read temporarily unavailable" },
         .{ .err = error.RetainedQuerySnapshotUnavailable, .status = 409, .body = "{\"error\":\"retained_query_snapshot_unavailable\"}", .json = true },

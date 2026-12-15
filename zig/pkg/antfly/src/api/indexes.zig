@@ -2354,6 +2354,8 @@ const AggregatedIndexStatus = struct {
     replay_target_sequence: u64 = 0,
     source_replay: [64]db_mod.types.IndexSourceReplayStatus = @as([64]db_mod.types.IndexSourceReplayStatus, @splat(.{ .artifact_name = "" })),
     source_replay_count: usize = 0,
+    capacity_blocked: bool = false,
+    floor_shortfall_bytes: ?u64 = null,
     replay_catch_up_required: bool = false,
     // All observed physical consumers retain their own checkpoint fence;
     // shard-wide producer telemetry cannot establish this proof.
@@ -2975,6 +2977,10 @@ fn aggregateIndexStatusIndexed(
         aggregate.replay_applied_sequence += public_item.replay_applied_sequence;
         aggregate.replay_target_sequence += public_item.replay_target_sequence;
         for (public_item.source_replay) |source| accumulateSourceReplayStatus(&aggregate, source);
+        if (item.capacity_blocked) {
+            aggregate.capacity_blocked = true;
+            if (item.floor_shortfall_bytes) |n| aggregate.floor_shortfall_bytes = @max(aggregate.floor_shortfall_bytes orelse 0, n);
+        }
         if (public_item.replay_catch_up_required) aggregate.replay_catch_up_required = true;
         if (item.enrichment_failed) aggregate.enrichment_failed = true;
         if (item.repair_degraded) aggregate.repair_degraded = true;
@@ -4141,12 +4147,12 @@ fn appendSingleIndexRuntimeStatusWithGraphMetricRuntime(
         (if (readiness_enrichment) |stats| stats.worker_failed else false);
     const terminal_load_failure = load_error != null and raw_load_error_matches_desired_incarnation;
     // Progress is a completion fraction, not merely a pulse from an active
-    // worker. Full-text runtime snapshots can legitimately retain their last
+    // worker. Graph and full-text snapshots can retain their last
     // cursor value after the worker settles; once the exact incarnation is
     // authoritative and every lifecycle fence is clear, expose the completed
     // state as 1.0. This keeps `ready`, indexed cardinality, and progress
     // mutually consistent for CLI/UI consumers.
-    if (index_type == .full_text and
+    if ((index_type == .full_text or (index_type == .graph and !item.graph_counts_pending)) and
         readiness_observation.completionFencesClear() and
         !backfill_active and
         !replay_catch_up_required and
@@ -4198,6 +4204,14 @@ fn appendSingleIndexRuntimeStatusWithGraphMetricRuntime(
     try out.append(alloc, ',');
     try appendJsonString(alloc, out, "backfill_active");
     try out.appendSlice(alloc, if (backfill_active) ":true" else ":false");
+    if (@hasField(@TypeOf(item), "capacity_blocked") and item.capacity_blocked) {
+        try out.appendSlice(alloc, ",\"blocked_reason\":\"CapacityUnavailable\"");
+        if (item.floor_shortfall_bytes) |n| {
+            const amount = try std.fmt.allocPrint(alloc, ",\"floor_shortfall_bytes\":{d}", .{n});
+            defer alloc.free(amount);
+            try out.appendSlice(alloc, amount);
+        }
+    }
     try out.appendSlice(alloc, ",\"backfill_progress\":");
     const progress = try std.fmt.allocPrint(alloc, "{d:.3}", .{backfill_progress});
     defer alloc.free(progress);

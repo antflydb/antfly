@@ -380,6 +380,21 @@ def db_wave(path, plan, width, *, warm=False, precision=None):
     ):
         raise ValueError(f"{path}: invalid request or wave clock")
     offsets = [row.get("arrival_offset_ns", 0) for row in expected]
+    admission = None
+    if records("passage_wave_admission") or any("queue_ns" in r for r in rows):
+        gate_row = only("passage_wave_admission")
+        limit = int(gate_row["inflight"])
+        queues = [int(r.get("queue_ns", -1)) for r in rows]
+        if (
+            not 1 <= limit <= width
+            or min(queues) < 0
+            or max(queues) != int(gate_row["max_queue_ns"])
+            or any(
+                int(r["db_ns"]) + q > end for r, q, end in zip(rows, queues, elapsed)
+            )
+        ):
+            raise ValueError(f"{path}: invalid admission receipt")
+        admission = dict(inflight=limit, max_queue_ns=max(queues))
     arrivals = records("passage_arrival")
     max_lateness = None
     if arrivals or any("arrival_offset_ns" in row for row in expected):
@@ -391,7 +406,7 @@ def db_wave(path, plan, width, *, warm=False, precision=None):
             if (
                 type(offset) is not int
                 or not 0 <= offset == int(event["planned_ns"]) <= actual
-                or actual + int(row["db_ns"]) > end
+                or actual + int(row.get("queue_ns", 0)) + int(row["db_ns"]) > end
                 or event["ordinal"] != row["ordinal"]
             ):
                 raise ValueError(f"{path}: invalid arrival receipt")
@@ -428,6 +443,7 @@ def db_wave(path, plan, width, *, warm=False, precision=None):
             dict(
                 ordinal=int(row["ordinal"]),
                 service_ns=int(row["db_ns"]),
+                **(dict(queue_ns=int(row["queue_ns"])) if admission else {}),
                 profile=profile,
             )
         )
@@ -453,6 +469,7 @@ def db_wave(path, plan, width, *, warm=False, precision=None):
                 else {}
             ),
             caller_timings=caller_timings,
+            **(dict(admission=admission) if admission else {}),
             arrival_offsets_s=[offset / 1e9 for offset in offsets],
             completion_spread_s=(max(elapsed) - min(elapsed)) / 1e9,
             profiled_ordinals=profiled_ids,
@@ -469,6 +486,139 @@ def db_wave(path, plan, width, *, warm=False, precision=None):
             max_dispatch_lateness_s=max_lateness,
         ),
     )
+
+
+def ordered_posting_trial(
+    path, plan, width, span, rounds=10, *, recovery_metered=True, sparse_cap=None
+):
+    """Verify a cold 4-bit posting trial with a separate sustained warm phase."""
+    cold, warm = [
+        db_wave(path, plan, width, warm=w, precision=4)[2] for w in (False, True)
+    ]
+    if cold["ordered"] != warm["ordered"] or cold["overlap"] != warm["overlap"]:
+        raise ValueError("ordered results changed after warming")
+    expected_io = {"reads": 0, "bytes": 0} if recovery_metered else None
+    for wave in (cold, warm):
+        if (
+            wave.get("admission", {}).get("inflight") != width
+            or wave["concurrent_recovery_io"] != expected_io
+            or wave.get("projection_image") is not None
+        ):
+            raise ValueError("different admission, recovery or projection treatment")
+    log = path.read_text()
+    if cold["alias_preparation"] is not None or re.search(
+        r"passage_(?:filter_cover|cover|projection_served|route) ", log
+    ):
+        raise ValueError("posting trial includes an unrelated treatment")
+    builds = re.findall(r"passage_db_rebuild bits=4 rows=(\d+) ns=\d+$", log, re.M)
+    if len(builds) != log.count("passage_db_rebuild ") or len(builds) > 1:
+        raise ValueError("invalid posting rebuild receipt")
+    if sparse_cap is None:
+        traffic = posting_traffic(log, span)
+    else:
+        # Only the runner can attest the span when selection bypasses the
+        # ordered path. Require its container configuration receipt.
+        marker = f"passage_sparse_config mid_cap={sparse_cap} span={span}"
+        if (
+            type(sparse_cap) is not int
+            or sparse_cap <= 0
+            or span not in (262144, 1048576)
+            or log.count("passage_sparse_config ") != 1
+            or marker not in log.splitlines()
+            or "passage_ordered_reads " in log
+        ):
+            raise ValueError("invalid sparse posting control")
+        for wave in (cold, warm):
+            for caller in wave["caller_timings"]:
+                leaves = (caller["profile"] or {}).get("hbc_leaves_explored")
+                if type(leaves) is not int or not 0 < leaves <= sparse_cap:
+                    raise ValueError("missing or excessive sparse leaf count")
+        traffic = dict(calls=0, bytes=0, span=span, sparse_cap=sparse_cap)
+    warm_runs = re.findall(
+        r"^passage_sustained width=(\d+) samples=(\d+) p50_ns=(\d+) "
+        r"p95_ns=(\d+) p99_ns=(\d+) max_ns=(\d+) reads=0 bytes=0$",
+        log,
+        re.M,
+    )
+    if len(warm_runs) != 1 or log.count("passage_sustained ") != 1:
+        raise ValueError("missing clean sustained warm phase")
+    w, samples, median, p95, p99, worst = map(int, warm_runs[0])
+    if w != width or samples != width * rounds or not 0 < median <= p95 <= p99 <= worst:
+        raise ValueError("invalid sustained warm timings")
+    return dict(
+        cold=cold,
+        warm=warm,
+        posting=traffic,
+        rebuilt_rows=int(builds[0]) if builds else None,
+        warm_p95_ns=p95,
+        recovery_metered=recovery_metered,
+    )
+
+
+def compare_posting_trials(
+    paths, plan, width, oracle, *, recovery_metered=True, sparse_cap=None
+):
+    """Compare two span sizes in ABBA order against independent shortlist digests."""
+    if len(paths) != 4 or len({p.resolve() for p in paths}) != 4:
+        raise ValueError("four distinct posting receipts required")
+    expected = [oracle.get(str(q["ordinal"])) for q in plan[:width]]
+    trials = []
+    for path, span in zip(paths, (262144, 1048576, 1048576, 262144)):
+        trial = ordered_posting_trial(
+            path,
+            plan,
+            width,
+            span,
+            recovery_metered=recovery_metered,
+            sparse_cap=sparse_cap,
+        )
+        if trials and trial["rebuilt_rows"] != trials[0]["rebuilt_rows"]:
+            raise ValueError("posting rebuild population changed")
+        baseline = trials[0]["cold"] if trials else trial["cold"]
+        for wave in (trial["cold"], trial["warm"]):
+            if wave["ordered"] != expected:
+                raise ValueError("posting ranking differs from scoped oracle")
+            if any(
+                wave[k] != baseline[k]
+                for k in ("profiled_ordinals", "profiled_candidates", "overlap")
+            ):
+                raise ValueError("posting workload changed")
+        if not trial["cold"]["primary_pages_evicted_by_fixture"]:
+            raise ValueError("missing primary eviction")
+        if trials and trial["posting"]["bytes"] != trials[0]["posting"]["bytes"]:
+            raise ValueError("ordered posting byte count changed")
+        trials.append(trial)
+    improvements = {}
+    for metric in ("wave_s", "slowest_s", "physical_reads"):
+        a, b, c, d = [trial["cold"][metric] for trial in trials]
+        improvements[metric] = max(b, c) < min(a, d)
+    return {"trials": trials, "improvements": improvements}
+
+
+def posting_traffic(log, span):
+    """Logical ordered read calls are distinct from physical device operations."""
+    if "passage_sparse_config " in log:
+        raise ValueError("unexpected sparse posting control")
+    if span not in (256 * 1024, 1024 * 1024):
+        raise ValueError("invalid posting span")
+    before, marker, after = log.partition("passage_page_io ")
+    if not marker or "passage_ordered_reads " in after:
+        raise ValueError("missing cold boundary or late ordered reads")
+    samples = re.findall(
+        r"^passage_ordered_reads calls=(\d+) bytes=(\d+) span=(\d+)$", before, re.M
+    )
+    if not samples or len(samples) != before.count("passage_ordered_reads "):
+        raise ValueError("missing or malformed ordered reads")
+    calls = size = 0
+    for entry in samples:
+        count, length, reported_span = map(int, entry)
+        if reported_span != span or not count <= length <= count * span:
+            raise ValueError("invalid ordered read treatment")
+        calls += count
+        size += length
+    if not calls:
+        raise ValueError("ordered path inactive")
+    return dict(calls=calls, bytes=size, span=span)
 
 
 def compare(
@@ -531,8 +681,15 @@ def compare(
                 raise ValueError("cold waves used different profile mixes")
             if metrics.get("arrival_offsets_s") != schedule:
                 raise ValueError("cold waves used different arrival schedules")
+            limit = metrics.get("admission", {}).get("inflight")
+            if waves and waves[0].get("admission", {}).get("inflight") != limit:
+                raise ValueError("different admission limits within a trial arm")
             if check_warm:
                 warm_ids, _, repeat = sample(path, warm=True)
+                if repeat.get("admission", {}).get("inflight") != limit:
+                    raise ValueError(
+                        "cold and warm waves used different admission limits"
+                    )
                 if repeat.get("profiled_ordinals") != profile_mix:
                     raise ValueError("cold and warm waves used different profile mixes")
                 if warm_ids != ids:

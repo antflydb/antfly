@@ -56,6 +56,7 @@ const fields = [_]FieldSpec{
     .{ .name = "hbc_split_internal_ns", .kind = .timing_ns },
     .{ .name = "hbc_refresh_quantized_ns", .kind = .timing_ns },
     .{ .name = "hbc_quantized_vector_load_ns", .kind = .timing_ns },
+    .{ .name = "hbc_quantized_append_load_ns", .kind = .timing_ns },
     .{ .name = "hbc_quantized_compute_ns", .kind = .timing_ns },
     .{ .name = "hbc_quantized_store_ns", .kind = .timing_ns },
     .{ .name = "hbc_quantized_encode_ns", .kind = .timing_ns },
@@ -384,6 +385,7 @@ const rollups = [_]RollupSpec{
         .name = "hbc_quantized_detail_ns",
         .members = &.{
             "hbc_quantized_vector_load_ns",
+            "hbc_quantized_append_load_ns",
             "hbc_quantized_compute_ns",
             "hbc_quantized_store_ns",
             "hbc_quantized_encode_ns",

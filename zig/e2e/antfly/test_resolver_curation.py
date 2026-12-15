@@ -22,7 +22,6 @@ from uuid import uuid4
 import pytest
 import requests
 
-
 # Server ownership is dynamic/direct, outside static fixture inference.
 pytestmark = pytest.mark.e2e_resource("antfly_process")
 
@@ -806,3 +805,109 @@ def test_runtime_entity_curation_preserves_future_promotion(
     assert wait_until(graph_complete, timeout_s=30), api.get(
         f"/tables/{source}/indexes/knowledge"
     )
+
+
+def test_retired_resolver_requires_explicit_namespace_migration(stateful_api):
+    api = stateful_api
+    suffix = uuid4().hex[:8]
+    destination = f"namespace_entities_{suffix}"
+    source = f"namespace_docs_{suffix}"
+    api.create_table(destination)
+    resolver = {
+        "name": "entities",
+        "table": destination,
+        "source_artifact": "kg",
+        "resolution_artifact": "resolved",
+        "key_template": "entity/{{ slug _entity.text }}",
+    }
+    graph = {
+        "type": "graph",
+        "artifact": {
+            "name": "kg",
+            "kind": "asset",
+            "source": {"type": "field", "value": "kg"},
+            "content_type": "application/json",
+        },
+        "source": {
+            "artifact": "kg",
+            "format": "extraction_relation",
+            "path": "$.relations[*]",
+            "mention_edge_type": "mentions",
+        },
+        "edge_types": [{"name": "mentions"}, {"name": "uses"}],
+        "resolvers": [resolver],
+    }
+    api.create_table(source, indexes={"knowledge": graph})
+    path = f"/tables/{source}/indexes/knowledge"
+    extraction = {
+        "entities": [
+            {"label": "company", "text": "Juniper", "score": 0.9},
+            {"label": "product", "text": "Ledger", "score": 0.9},
+        ],
+        "relations": [
+            {
+                "type": "uses",
+                "source": {"entity_index": 0},
+                "target": {"entity_index": 1},
+                "score": 0.9,
+            }
+        ],
+    }
+    api.post(f"/tables/{source}/batch", {"inserts": {"note": {"kg": extraction}}})
+
+    def wait_for_graph(prefix):
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline:
+            status = api.get(path)["status"]
+            if status["total_edges"] == 3 and not status["rebuilding"]:
+                traversal = {
+                    "index": "knowledge",
+                    "traverse": {
+                        "start": {"keys": ["note"]},
+                        "direction": "out",
+                        "max_depth": 1,
+                    },
+                }
+                result = api.post(
+                    f"/tables/{source}/query",
+                    {"limit": 0, "graph_queries": {"n": traversal}},
+                )
+                nodes = result["responses"][0]["graph_results"]["n"]["nodes"]
+                if prefix + "/juniper" in {node["key"] for node in nodes}:
+                    return
+            time.sleep(0.25)
+        pytest.fail(f"Graph did not converge for {prefix}: {status}")
+
+    wait_for_graph("entity")
+    api._request("DELETE", path).raise_for_status()
+    resolver["key_template"] = "{{ lower _entity.label }}/{{ slug _entity.text }}"
+    conflict = api._request("POST", path, graph)
+    assert conflict.status_code == 409, conflict.text
+    assert conflict.json()["error"] == "resolver_namespace_conflict"
+    assert {"name": "entities"} in conflict.json()["resolvers"]
+    assert ":namespace" in conflict.json()["message"]
+    migration = api.post(
+        f"/tables/{source}/resolvers/entities:namespace",
+        {
+            "table": destination,
+            "key_template": resolver["key_template"],
+            "reset_merges": True,
+        },
+    )
+    assert migration["changed"]
+    assert api._request("POST", path, graph).status_code == 201
+    wait_for_graph("company")
+
+    artifact = f"/tables/{source}/documents/note/artifacts/resolved"
+    records = api.get(artifact)["resolution"]["entities"]
+    assert {item["doc_ref"]["key"] for item in records} == {
+        "company/juniper",
+        "product/ledger",
+    }
+    assert all("decision" in item and "confidence" in item for item in records)
+    raw = api.get(artifact + "?detail=raw")
+    assert raw["resolution"]["entities"] == records
+    response = api._request(
+        "POST", f"/tables/{source}/artifacts/resolved/reprocess", {"limit": 10}
+    )
+    assert response.status_code == 202, response.text

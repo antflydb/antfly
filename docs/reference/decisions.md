@@ -15,6 +15,13 @@ trained checkpoints, embedding decisions and the browser use text.
 Choice values are strings and
 every question needs a unique name. See the [decision schema](../../specs/openapi/ai/decision.yaml).
 
+**Choose a stable, descriptive question name.** GLiNER2.5-Decide receives
+`name` as its classification task and `instructions` as its prompt. Changing
+either can change the answer and probabilities. For “How did this member
+vote?”, use `vote`. A name like `voted_against` suggests a different question.
+Keep tracking IDs in the caller and map them to question names. Recheck
+thresholds on representative data whenever you rename a task.
+
 `/extract` retains entities, relations, attributes, structured records and
 ordinary classification. Standalone GLiDE, Laya, OpenDecider and EmbeddingGemma
 workflows use `/decisions`. The unreleased extraction decision output and
@@ -420,3 +427,17 @@ Probabilities from different models are not calibrated against each other, so
 set each band on labelled examples for the models involved and measure how
 often inputs escalate. The trace has what an evaluation needs: the answering
 stage, whether each answer escalated, and per-stage usage.
+
+### GLiNER schema characters and validation
+
+GLiNER reserves `(` and `)` in classification schema strings, including
+question names, instructions, choice values, and descriptions. For an aside,
+write `yes [in favor]`. Ordinary input text can contain parentheses.
+GLiNER also reserves `[P]`, `[L]`, `[C]`, `[E]`, `[R]`, `[DESCRIPTION]`,
+`[EXAMPLE]`, `[OUTPUT]`, `[SEP_TEXT]`, and `[SEP_STRUCT]` in schema strings.
+
+For a choice question, supply `instructions` and an array of objects such
+as `[{"value":"yes"},{"value":"no"}]`. Check the HTTP 400 response's
+`path` for a JSON Pointer such as `/questions/0/choices/1/description`.
+A reserved marker appears in `reserved`. Trained models that reject choice
+examples report `UNSUPPORTED_FEATURE` with the model and examples path.

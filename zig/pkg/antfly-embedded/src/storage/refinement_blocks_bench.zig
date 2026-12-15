@@ -23,9 +23,9 @@ const hints = @import("antfly_vectorindex").mapped_checksum_read;
 
 // Synthetic records pack the existing extended 768-d code and two factors
 // together. This is a proposed layout, not the on-disk posting format.
-const Column = enum { refinement, sign, directory };
+const Column = enum { refinement, sign, directory, combined_codes };
 const refinement_bytes = 384 + 8;
-const Query = struct { spans: []const [2]usize, selected: []const usize, eligible: ?[]const usize = null };
+const Query = struct { spans: []const [2]usize, selected: []const usize, eligible: ?[]const usize = null, extents: ?[]const [4]u64 = null, intervals: ?[]const [2]usize = null, arrival_ns: u64 = 0 };
 const Plan = struct { rows: usize, queries: [8]Query };
 const Mode = enum { eager, selective, sparse };
 
@@ -105,12 +105,18 @@ const Caller = struct {
     stride: usize,
     required: std.DynamicBitSetUnmanaged,
     size: usize,
+    arrival_ns: u64 = 0,
+    file: ?std.Io.File = null,
     elapsed: u64 = 0,
     checked: usize = 0,
     hash_ns: u64 = 0,
     failure: ?anyerror = null,
 
     fn read(self: *Caller) !void {
+        // Planned intervals issue explicit cold reads. Warm callers verify and
+        // consume the same pinned mapping without copying it a second time.
+        const scratch = if (self.file != null) try a.alloc(u8, 1024 * 1024) else null;
+        defer if (scratch) |buf| a.free(buf);
         // Optimistic lower bound on calls: the private trace provides the
         // entire query selection up front. Never bridge an unselected block.
         var i: usize = 0;
@@ -120,9 +126,12 @@ const Caller = struct {
                 continue;
             }
             const first = i;
-            while (i < self.blocks.len and i - first < hints.max_advice_bytes / self.size and self.required.isSet(i)) i += 1;
+            while (i < self.blocks.len and i - first < (if (scratch) |buf| buf.len else hints.max_advice_bytes) / self.size and self.required.isSet(i)) i += 1;
             const region = self.data[first * self.size .. @min(i * self.size, self.data.len)];
-            var hint = hints.advise(region);
+            if (self.file) |file| {
+                if (try file.readPositionalAll(io, scratch.?[0..region.len], first * self.size) != region.len) return error.ShortRead;
+            }
+            var hint = hints.advise(if (self.file != null) region[0..0] else region);
             defer hint.release();
             for (first..i) |b| {
                 const bytes = self.data[b * self.size .. @min((b + 1) * self.size, self.data.len)];
@@ -149,6 +158,10 @@ const Caller = struct {
     fn run(self: *Caller, ready: *std.atomic.Value(usize), gate: *std.Io.Event) void {
         _ = ready.fetchAdd(1, .release);
         gate.waitUncancelable(io);
+        if (self.arrival_ns > 0) io.sleep(.fromNanoseconds(self.arrival_ns), .awake) catch |err| {
+            self.failure = err;
+            return;
+        };
         const start = clock.monotonicNs();
         if (self.shared) |plan| {
             if (self.worker) {
@@ -235,6 +248,7 @@ test "independent refinement block trace replay" {
     std.debug.print("\nREFINE_PLAN sha256={s} column={s}\n", .{ std.fmt.bytesToHex(plan_digest, .lower), @tagName(column) });
     const row_bytes: usize = switch (column) {
         .directory => 12,
+        .combined_codes => 504,
         .sign => 96,
         .refinement => refinement_bytes,
     };
@@ -272,6 +286,20 @@ test "independent refinement block trace replay" {
         const selected = if (mode == .sparse) positions[0..1] else positions;
         c.* = .{ .data = data, .blocks = blocks, .size = size, .stride = row_bytes, .selected = selected, .required = try std.DynamicBitSetUnmanaged.initEmpty(a, blocks.len) };
         initialized += 1;
+        if (column == .combined_codes) {
+            if (size != 4096 or mode != .selective or pin or q.arrival_ns > 60 * std.time.ns_per_s or std.c.getenv("ANTFLY_BENCH_REFINEMENT_SHARED") != null) return error.InvalidLayoutMode;
+            c.arrival_ns = q.arrival_ns;
+            c.file = file;
+            var last: usize = 0;
+            for (q.intervals orelse return error.MissingIntervals) |span| {
+                if (span[0] < last or span[0] >= span[1] or span[1] > blocks.len or span[1] - span[0] > 256) return error.InvalidInterval;
+                c.required.setRangeValue(.{ .start = span[0], .end = span[1] }, true);
+                last = span[1];
+            }
+            for (selected) |row| {
+                if (row >= rows or !c.required.isSet(row * row_bytes / size) or !c.required.isSet(((row + 1) * row_bytes - 1) / size)) return error.UncoveredSelection;
+            }
+        }
         if (mode == .eager) for (q.spans) |span| try include(&c.required, size, row_bytes, rows, span[0], span[1]);
         for (selected) |row| try include(&c.required, size, row_bytes, rows, row, 1);
         combined.setUnion(c.required);
@@ -305,10 +333,16 @@ test "independent refinement block trace replay" {
         const duration = clock.monotonicNs() - begin;
         const after = (try device.Device.sample()).?;
         std.debug.print("COLUMN_PIN column={s} bytes={d} ns={d} reads={d} physical={d}\n", .{ @tagName(column), std.mem.alignForward(usize, len, std.heap.pageSize()), duration, after.reads - before.reads, after.bytes - before.bytes });
-        for (callers[0..width]) |*c| c.shared = null;
+        for (callers[0..width]) |*c| {
+            c.shared = null;
+            c.file = null;
+        }
     }
     try wave(callers[0..width], mode, false, if (pin) 0 else expected);
-    for (callers[0..width]) |*c| c.shared = null;
+    for (callers[0..width]) |*c| {
+        c.shared = null;
+        c.file = null;
+    }
     try wave(callers[0..width], mode, true, 0);
     if (pin) {
         if (std.os.linux.munlock(data.ptr, len) != 0) return error.UnlockFailed;

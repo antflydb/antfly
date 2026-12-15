@@ -25,6 +25,7 @@ import struct
 import sys
 import threading
 import time
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager, nullcontext
 from http.client import HTTPException
@@ -226,6 +227,9 @@ def serving_window(events):
     p99 = latencies[math.ceil(0.99 * n) - 1] if n else None
     maximum = latencies[-1] if n else None
     return dict(
+        failures=dict(Counter(e["failure"] for e in events if "failure" in e)),
+        skips=dict(Counter(e["reason"] for e in events if "reason" in e)),
+        http_503=sum(e.get("http_status") == 503 for e in events),
         arrivals=len(events),
         successful=n,
         failed=failed,
@@ -264,7 +268,10 @@ def _wait_until(stop, arrival, timer):
 
 
 class LifecycleProbes:
-    def __init__(self, path, *, interval=0.5, scheduled=False):
+    def __init__(self, path, *, interval=0.5, scheduled=False, frozen=None):
+        if frozen is not None and not scheduled:
+            raise ValueError("frozen reads require scheduling")
+        self.frozen = frozen
         if interval <= 0:
             raise ValueError("interval must be positive")
         self.path = path
@@ -295,7 +302,11 @@ class LifecycleProbes:
 
             def read(scheduled_at=None):
                 began = time.monotonic()
-                result = observe(query, expected, targeted=True)
+                if self.frozen is None:
+                    result = observe(query, expected, targeted=True)
+                else:
+                    slot = round((scheduled_at - first_arrival) / self.interval)
+                    result = self.frozen.read(slot)
                 ended = time.monotonic()
                 fields = {}
                 if scheduled_at is not None:
@@ -342,13 +353,17 @@ class LifecycleProbes:
                         failed=self.active_failed,
                     )
 
-    def run_schedule(self, stop, read, arrival):
+    def run_schedule(self, stop, read, arrival, *, count=None):
         # The coordinator owns the pending set. Workers never queue behind a
         # saturated client: every scheduled arrival is dispatched or counted.
         clock = closing(select.kqueue()) if sys.platform == "darwin" else nullcontext()
         with clock as timer, ThreadPoolExecutor(max_workers=8) as workers:
             pending = set()
-            while not _wait_until(stop, arrival, timer):
+            slot = 0
+            first = arrival
+            while (count is None or slot < count) and not _wait_until(
+                stop, arrival, timer
+            ):
                 now = time.monotonic()
                 for future in tuple(pending):
                     if future.done():
@@ -364,8 +379,9 @@ class LifecycleProbes:
                     )
                 else:
                     pending.add(workers.submit(read, arrival))
-                arrival += self.interval
-            while arrival <= self.schedule_end:
+                slot += 1
+                arrival = first + slot * self.interval
+            while count is None and arrival <= self.schedule_end:
                 self.record(
                     "active_skipped",
                     scheduled_s=arrival - self.start,
@@ -385,6 +401,7 @@ class LifecycleProbes:
         ack_time,
         deadline,
         before_write_target=None,
+        before_write_applied=0,
     ):
         """Report first observed matching targeted hit and broad rank one separately."""
         self.record("ack", ack_seconds=ack_time - self.start)
@@ -392,6 +409,8 @@ class LifecycleProbes:
         visible = threading.Event()
 
         def sample_catch_up():
+            highest_target = before_write_target
+            highest_applied = before_write_applied
             # On this single-writer replacement, observing the unique final row
             # proves the sequence sample that follows is from after its replay.
             while time.monotonic() < deadline:
@@ -408,8 +427,14 @@ class LifecycleProbes:
                     self.record("replacement_sequence", error_type=type(exc).__name__)
                 else:
                     end = time.monotonic()
+                    # This probe follows one replacement in one process.
+                    # A reset or stale status must never shrink the proof.
+                    regression = target < highest_target or applied < highest_applied
+                    highest_target = max(highest_target, target)
+                    highest_applied = max(highest_applied, applied)
                     self.record(
                         "replacement_sequence",
+                        sequence_regression=regression,
                         applied=applied,
                         target=target,
                         final_row_witnessed=witnessed,
@@ -417,7 +442,8 @@ class LifecycleProbes:
                     )
                     if (
                         witnessed
-                        and applied == target
+                        and not regression
+                        and applied == target == highest_target
                         and target > before_write_target
                         and end <= deadline
                     ):
@@ -517,11 +543,21 @@ def qualify(
                 "replacement preflight requires a successful empty result"
             )
         before_write_target = None
+        before_write_applied = 0
         if probes.scheduled or expected_initial_target is not None:
-            before_write_target = index_status()["dense_replay_target_sequence"]
+            initial = index_status()
+            before_write_target = initial["dense_replay_target_sequence"]
             if type(before_write_target) is not int or before_write_target < 0:
                 raise ValueError("invalid pre-write replacement target")
-            probes.record("sequence_preflight", target=before_write_target)
+            # Older preflight responses expose only the target.
+            before_write_applied = initial.get("dense_replay_applied_sequence", 0)
+            if type(before_write_applied) is not int or before_write_applied < 0:
+                raise ValueError("invalid pre-write applied sequence")
+            probes.record(
+                "sequence_preflight",
+                target=before_write_target,
+                applied=initial.get("dense_replay_applied_sequence"),
+            )
             if expected_initial_target is not None and (
                 type(expected_initial_target) is not int
                 or before_write_target != expected_initial_target
@@ -548,16 +584,24 @@ def qualify(
             ack_time=ack,
             deadline=ack + timeout,
             before_write_target=before_write_target,
+            before_write_applied=before_write_applied,
         )
     skipped = overlapping = completed_during_write = sequence_samples = 0
     replacement_errors = {"targeted": 0, "broad": 0, "status": 0}
     scheduled_events = []
+    highest_target = before_write_target
+    last_applied = None
+    sequence_regressions = 0
     ack_s = ack - probes.start
     with probes.path.open() as events:
         for event in map(json.loads, events):
             kind = event["probe"]
             if kind == "replacement_sequence" and "applied" in event:
                 sequence_samples += 1
+                highest_target = max(highest_target, event["target"])
+                last_applied = event["applied"]
+                if event["sequence_regression"]:
+                    sequence_regressions += 1
             if kind in ("replacement_broad", "replacement_targeted"):
                 # A missing marker is expected until replay catches up. Once
                 # returned, it must be unique and have the acknowledged contents.
@@ -614,7 +658,12 @@ def qualify(
                 [e for e in scheduled_events if e["scheduled_s"] > ack_s]
             ),
             scheduled_replacement_window=serving_window(scheduled_events),
+            initial_target=before_write_target,
+            highest_target=highest_target,
+            last_applied=last_applied,
+            sequence_regressions=sequence_regressions,
             freshness_passed=freshness["scope_violations"] == 0
+            and sequence_regressions == 0
             and not any(replacement_errors.values())
             and all(t is not None and t <= limit for t, limit in milestones),
             first_caught_up_s=freshness["first_caught_up_s"],
@@ -657,6 +706,7 @@ def run_http(
     expected_initial_target=None,
     profile_replacement=False,
     scheduled=False,
+    frozen=None,
 ):
     """Run one write on a disposable replacement table. Auth values are full headers."""
     from pathlib import Path
@@ -736,7 +786,7 @@ def run_http(
         freshness_deadline = time.monotonic() + timeout
 
     return qualify(
-        LifecycleProbes(Path(receipt), scheduled=scheduled),
+        LifecycleProbes(Path(receipt), scheduled=scheduled, frozen=frozen),
         active_row=source,
         active_query=lookup(a, source, active_auth, True),
         replacement_row=row,

@@ -223,6 +223,51 @@ class StagedFormattingTests(unittest.TestCase):
             )
         self.assertEqual(self.git("show", ":document.md"), b"unchanged\n")
 
+    def test_merge_formats_resolution_but_preserves_inherited_typescript(self):
+        self.base()
+        self.git("branch", "incoming")
+        self.write("example.py", b"value = 2\n")
+        self.git("commit", "-qam", "local")
+        self.git("checkout", "-q", "incoming")
+        name = "ts/apps/antfarm/tests/routes.spec.ts"
+        original = b"const value=1;\n"
+        self.write(name, original)
+        self.write("example.py", b"value = 3\n")
+        self.git("add", ".")
+        self.git("commit", "-qm", "incoming")
+        self.git("checkout", "-q", "-")
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.git("merge", "--no-commit", "incoming")
+        self.write("example.py", b"value=1\n")
+        self.git("add", "example.py")
+        self.write(name, b"unstaged edit\n")
+
+        def resolve(path, data):
+            self.assertEqual(path, "example.py")
+            return self.format(path, data)
+
+        format_staged.format_staged(self.root, resolve)
+        self.assertEqual(self.git("show", ":example.py"), b"value = 1\n")
+        self.assertEqual(self.git("show", f":{name}"), original)
+        self.assertEqual((self.root / name).read_bytes(), b"unstaged edit\n")
+
+        self.write(name, b"const value=2;\n")
+        self.git("add", name)
+        seen = []
+        format_staged.format_staged(
+            self.root, lambda path, data: seen.append(path) or data
+        )
+        self.assertIn(name, seen)
+
+    def test_pnpm_dependency_error_explains_worktree_setup(self):
+        _, command = format_staged.formatter(self.root, "ts/example.ts")
+        failure = subprocess.CalledProcessError(
+            1, command, output=b"[ERR_PNPM_VERIFY_DEPS_BEFORE_RUN] Run pnpm install"
+        )
+        with patch.object(subprocess, "run", side_effect=failure):
+            with self.assertRaisesRegex(format_staged.HookError, "pnpm install"):
+                format_staged.run(command, cwd=self.root)
+
     def test_missing_tool_reports_actionable_error(self):
         with self.assertRaisesRegex(
             format_staged.HookError, "Required formatting tool"

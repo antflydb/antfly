@@ -1854,6 +1854,9 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
         .root_module = index_document_producer_mod,
         .filters = &.{
+            "asset producer runtime routes antfly extractor without url",
+            "unit extraction preserves byte offsets",
+            "unit decision gates",
             "asset producer runtime resolves native extraction",
             "asset producer runtime retains shared extractor attribution",
             "asset producer runtime single extractor response",
@@ -3350,6 +3353,8 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         "db reverse graph probe rejects a deleted or replaced index incarnation",
         "api http client preserves group doc identity conflicts",
         "typed internal group reads preserve retryable resident storage failures",
+        "api http client preserves remote storage read contention",
+        "httpx antfly reads preserve availability and terminal failures",
         "typed routed batch preserves forwarding cancellation and identity conflicts",
         "db graph search filters result nodes and hidden traversal intermediates",
         "internal transaction HTTP responses prove not-proposed only before decision",
@@ -5357,7 +5362,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         .dependOn(&addFilteredTestRunArtifact(b, passage_page_tests).step);
     const passage_replacement_tests = b.addTest(.{
         .root_module = antfly_test_mod,
-        .filters = &.{ "passage replacement times final acknowledgement", "passage replacement distinguishes a prior primary acknowledgement", "dense metadata prefetch includes legacy ordinal" },
+        .filters = &.{ "document write progresses while vector writer waits for WAL capacity", "passage replay inventory", "passage replacement times final acknowledgement", "passage replacement distinguishes a prior primary acknowledgement", "dense metadata prefetch includes legacy ordinal", "split matrix payload proof", "replay matrix reads exact native base", "production external scorers use bounded cache-first artifact batches", "native member bindings preserve updates deletes old readers and restart", "persisted merge bounds fan-in across split streams", "lsm scheduled shutdown retains published runs", "native suffix checkpoint preserves pinned readers", "shutdown cancels an optional posting checkpoint", "mapped text CRC", "cold mapped vector blocks validate every shard before admission", "cold reconstructed files", "native posting initial acceleration", "immutable posting delta embeds exact centroid replacements", "cold mapped vector blocks retain digest metadata", "source vector payloads published readers and WAL suffix progress with streaming payload sharing" },
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
     });
     @import("../../../build_support/antfly/test_partitions.zig").installLocalArtifact(b, passage_replacement_tests, "install-passage-replacement-bench", "Install the standalone dense catch-up benchmark", "passage-replacement-bench");
@@ -5379,7 +5384,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         .dependOn(&addFilteredTestRunArtifact(b, split_matrix_tests).step);
     const cold_split_tests = b.addTest(.{
         .root_module = antfly_test_mod,
-        .filters = &.{ "hbc defaults to four bits and reopens one-bit indexes", "hbc search charges estimated quantized scan bytes", "streaming split vector workspace", "replay matrix reads exact native base", "dense split matrix reads inline primary", "dense vector block physical order", "independent maintenance", "cold dense ordinal fills", "dense bulk-ingest populates primary ordinal", "dense mapping commit failure rolls back", "resident writer resumes derived embeddings", "document write progresses while vector writer waits for WAL capacity", "owner schema reconciliation yields group admission", "prepared owner schema permits a durable vector write", "dense replacement publishes a vector acknowledged", "native member bindings preserve updates deletes old readers and restart", "detached posting metadata batch survives mutations tombstones and index destruction", "hbc external rerank completes saved locations before metadata fallback", "cold exact advice merges adjacent pages", "adaptive reads detect cold pages", "read dispatch profiling preserves request ownership", "bounded read workers process every request once", "adaptive read cost and available work", "cold algebraic schema reconciliation shares unchanged catalog", "idle graph directory discovery", "query snapshot retains ANN membership", "dense scoped snapshot keeps two tenant rankings", "DB query snapshot activates for public single-dense", "query snapshot eligibility declines residual", "idle artifact metadata maintenance admits new readers", "dense search bandwidth admission is FIFO and work weighted", "db apply fences wait through their borrowed runtime", "idle sparse compaction leaves shared admission", "sparse compaction discovery requires a full cohort", "posting WAL restart replays repeated base and quantized patches", "partitioned posting WAL recovery preserves patch order", "immutable posting delta embeds exact centroid replacements", "native posting initial acceleration is distinct" },
+        .filters = &.{ "hbc defaults to four bits and reopens one-bit indexes", "hbc search charges estimated quantized scan bytes", "native posting row integration survives mutation checkpoint and reopen", "streaming split vector workspace", "replay matrix reads exact native base", "dense split matrix reads inline primary", "dense vector block physical order", "independent maintenance", "cold dense ordinal fills", "dense bulk-ingest populates primary ordinal", "dense mapping commit failure rolls back", "resident writer resumes derived embeddings", "document write progresses while vector writer waits for WAL capacity", "owner schema reconciliation yields group admission", "prepared owner schema permits a durable vector write", "dense replacement publishes a vector acknowledged", "native member bindings preserve updates deletes old readers and restart", "detached posting metadata batch survives mutations tombstones and index destruction", "hbc external rerank completes saved locations before metadata fallback", "cold exact advice merges adjacent pages", "adaptive reads detect cold pages", "read dispatch profiling preserves request ownership", "bounded read workers process every request once", "adaptive read cost and available work", "cold algebraic schema reconciliation shares unchanged catalog", "idle graph directory discovery", "query snapshot retains ANN membership", "dense scoped snapshot keeps two tenant rankings", "DB query snapshot activates for public single-dense", "query snapshot eligibility declines residual", "idle artifact metadata maintenance admits new readers", "dense search bandwidth admission is FIFO and work weighted", "db apply fences wait through their borrowed runtime", "idle sparse compaction leaves shared admission", "sparse compaction discovery requires a full cohort", "posting WAL restart replays repeated base and quantized patches", "partitioned posting WAL recovery preserves patch order", "immutable posting delta embeds exact centroid replacements", "cold mapped vector blocks retain digest metadata", "native posting initial acceleration is distinct" },
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
     });
     b.step("antfly-cold-split-test", "Check dense maintenance reads and replay generation fences")
@@ -7766,6 +7771,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         .filters = &.{ "background collection admission preserves debt", "source vector payloads background checkpoint starts", "sealed vector WAL recovers multiple extents", "source vector payloads published readers and WAL suffix progress", "source vector payloads preparation rechecks eligibility", "vector WAL tail repair unwinds allocation failures", "cold mapped vector blocks validate every shard", "mapped exact batches validate CRC", "vector block tiered checkpoints preserve", "source vector payloads checkpoint inventory reuses", "source vector payloads retain online consolidation output", "source vector payloads failed prepare leaves primary unchanged", "source vector payloads recover both outcomes of an ambiguous primary commit", "source vector payloads group commit batches waiting preparations" },
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
     });
+    @import("../../../build_support/antfly/test_partitions.zig").installLocalArtifact(b, cold_storage_tests, "install-cold-storage-tests", "Install cold storage and WAL recovery tests for a matched host", "cold-storage-tests");
     b.step("antfly-cold-storage-test", "Check sealed WAL recovery and foreground writes during checkpoint staging")
         .dependOn(&addFilteredTestRunArtifact(b, cold_storage_tests).step);
     const retained_split_bench = b.addTest(.{
@@ -9104,7 +9110,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
 
     const resolver_candidate_tests = b.addTest(.{
         .root_module = db_test_mod,
-        .filters = &.{ "SourceCandidateProvider", "resolver diagnostics cloning" },
+        .filters = &.{ "SourceCandidateProvider", "resolver diagnostics cloning", "document mapper normalizes qualified direct edges" },
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
     });
     b.step("antfly-resolver-candidate-test", "Verify bounded resolver candidate retrieval and provider batches")
@@ -9781,6 +9787,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "storage.document_mutation_revision.",
             "storage.source_authority.",
             "storage.committed_frame.",
+            "storage.control_field_defaults.",
             "storage.committed_history.",
             "storage.history_admission_wire.",
             "storage.history_decision_wire.",

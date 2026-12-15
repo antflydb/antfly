@@ -1,0 +1,398 @@
+// Copyright 2026 Antfly, Inc.
+// SPDX-License-Identifier: Apache-2.0
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package sources
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"os/exec"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/antflydb/antfly/go/pkg/sources/management"
+	"github.com/stretchr/testify/require"
+)
+
+type liveFixture func(context.Context, RankedQuery) (RankedPage, error)
+
+func (f liveFixture) Search(ctx context.Context, q RankedQuery) (RankedPage, error) { return f(ctx, q) }
+
+func fixtureTarget(id string, p RankedProvider) SearchTarget {
+	return SearchTarget{Source: management.RankedSource{Id: id, Name: id, Provider: "fixture", Mode: "live", Status: "connected", Methods: []string{"keyword"}}, Provider: p, Fence: "first"}
+}
+func TestFederationStandaloneHTTP(t *testing.T) {
+	var calls atomic.Int32
+	target := fixtureTarget("docs", liveFixture(func(_ context.Context, q RankedQuery) (RankedPage, error) {
+		calls.Add(1)
+		if q.Text != "protocol" || q.Limit != 10 {
+			return RankedPage{}, errors.New("wrong query")
+		}
+		return RankedPage{Method: "keyword", Hits: []management.RankedHit{{Title: "decision", ItemId: "1", SourceId: "other"}}}, nil
+	}))
+	svc := &Service{token: strings.Repeat("s", 32), liveTargets: func(context.Context) ([]SearchTarget, error) { return []SearchTarget{target}, nil }}
+	server := httptest.NewServer(svc)
+	defer server.Close()
+	client, err := management.NewClient(server.URL+"/sources/v1", svc.token)
+	require.NoError(t, err)
+	ctx := t.Context()
+	caps, err := client.Capabilities(ctx)
+	require.NoError(t, err)
+	require.True(t, caps.FederatedSearch)
+	page, err := client.RankedCatalog(ctx, 10, "")
+	require.NoError(t, err)
+	require.Len(t, page.Data, 1)
+	q := management.RankedRequest{Sources: []string{"docs"}, Text: "protocol", Revision: page.Revision}
+	_, err = client.RankedSearch(ctx, q)
+	require.Error(t, err)
+	q.AllowLive = true
+	for _, mutate := range []func(*management.RankedRequest){
+		func(q *management.RankedRequest) { q.RequireSnapshot = true },
+		func(q *management.RankedRequest) { q.Revision = "stale" },
+		func(q *management.RankedRequest) { q.Sources = []string{"docs", "missing"} },
+		func(q *management.RankedRequest) { q.Sources = []string{"docs", "docs"} },
+		func(q *management.RankedRequest) { q.Filters = map[string]string{"channel": "wrong"} },
+		func(q *management.RankedRequest) { q.Method = "semantic" },
+		func(q *management.RankedRequest) { q.Limit = 21 },
+	} {
+		bad := q
+		mutate(&bad)
+		_, err = client.RankedSearch(ctx, bad)
+		require.Error(t, err)
+	}
+	require.Zero(t, calls.Load())
+	out, err := client.RankedSearch(ctx, q)
+	require.NoError(t, err)
+	require.Equal(t, int32(1), calls.Load())
+	require.Len(t, out.Hits, 1)
+	require.Equal(t, "docs", out.Hits[0].SourceId)
+	if bin := os.Getenv("GREPAF_TEST_BINARY"); bin != "" {
+		cmd := exec.CommandContext(ctx, bin, "--source", "docs", "--search", "protocol", "--allow-live", "--json")
+		cmd.Env = []string{"HOME=" + t.TempDir(), "ANTFLY_SOURCES_URL=" + server.URL + "/sources/v1", "ANTFLY_SOURCES_TOKEN=" + svc.token}
+		raw, err := cmd.CombinedOutput()
+		require.NoError(t, err, "%s", raw)
+		var got management.RankedResponse
+		require.NoError(t, json.Unmarshal(raw, &got))
+		require.Equal(t, out.Hits, got.Hits)
+		require.Equal(t, int32(2), calls.Load())
+	}
+	req, _ := http.NewRequest("GET", server.URL+"/sources/v1/search/catalog", nil)
+	w := httptest.NewRecorder()
+	svc.ServeHTTP(w, req)
+	require.Equal(t, 401, w.Code)
+}
+
+func TestFederationRecheckAndPartial(t *testing.T) {
+	var changed atomic.Bool
+	f := Federation{Scope: "alice", Resolve: func(ctx context.Context) ([]SearchTarget, error) {
+		live := fixtureTarget("slack", liveFixture(func(context.Context, RankedQuery) (RankedPage, error) {
+			changed.Store(true)
+			return RankedPage{Hits: []management.RankedHit{{ItemId: "private", Title: "secret"}}}, nil
+		}))
+		if changed.Load() {
+			live.Fence = "replaced"
+		}
+		drive := fixtureTarget("drive", liveFixture(func(context.Context, RankedQuery) (RankedPage, error) {
+			return RankedPage{Truncated: true, Hits: []management.RankedHit{{ItemId: "1", Title: "visible"}}}, nil
+		}))
+		drive.Source.Mode = "indexed"
+		drive.Source.Status = "searchable"
+		busy := fixtureTarget("busy", liveFixture(func(context.Context, RankedQuery) (RankedPage, error) {
+			return RankedPage{}, &SearchFailure{Code: "throttled", RetryAfter: 8}
+		}))
+		return []SearchTarget{live, drive, busy}, nil
+	}}
+	ctx := t.Context()
+	p, err := f.RankedCatalog(ctx, 1, "")
+	require.NoError(t, err)
+	require.Equal(t, "busy", p.Data[0].Id)
+	other := f
+	other.Scope = "bob"
+	_, err = other.RankedCatalog(ctx, 1, p.NextCursor)
+	require.Error(t, err)
+	page, err := f.RankedCatalog(ctx, 2, p.NextCursor)
+	require.NoError(t, err)
+	require.Len(t, page.Data, 2)
+	q := management.RankedRequest{Text: "test", Sources: []string{"slack", "drive", "busy"}, Revision: p.Revision, AllowLive: true}
+	out, err := f.RankedSearch(ctx, q)
+	require.NoError(t, err)
+	require.True(t, out.Partial)
+	require.True(t, out.Truncated)
+	require.Len(t, out.Hits, 1)
+	require.Equal(t, "drive", out.Hits[0].SourceId)
+	require.Equal(t, "access_changed", out.Outcomes[0].Status)
+	require.Equal(t, 8, out.Outcomes[2].RetryAfter)
+	_, err = f.RankedCatalog(ctx, 1, p.NextCursor)
+	require.Error(t, err)
+	encoded, _ := json.Marshal(out)
+	require.NotContains(t, string(encoded), "secret")
+}
+
+func TestFederationCombinedWindow(t *testing.T) {
+	provider := liveFixture(func(context.Context, RankedQuery) (RankedPage, error) {
+		return RankedPage{Hits: []management.RankedHit{{ItemId: "same"}}}, nil
+	})
+	f := Federation{Scope: "user", Resolve: func(context.Context) ([]SearchTarget, error) {
+		return []SearchTarget{fixtureTarget("a", provider), fixtureTarget("b", provider)}, nil
+	}}
+	pg, err := f.RankedCatalog(t.Context(), 100, "")
+	require.NoError(t, err)
+	for _, limit := range []int{1, 2} {
+		out, err := f.RankedSearch(t.Context(), management.RankedRequest{Sources: []string{"b", "a"}, Revision: pg.Revision, Text: "test", AllowLive: true, Limit: limit})
+		require.NoError(t, err)
+		require.Len(t, out.Hits, limit)
+		require.Equal(t, "a", out.Hits[0].SourceId)
+		require.Equal(t, limit == 1, out.Truncated)
+		for _, o := range out.Outcomes {
+			require.False(t, o.Truncated)
+		}
+	}
+}
+
+func TestFederationBoundedAndCanceled(t *testing.T) {
+	var active, peak atomic.Int32
+	ctx, stop := context.WithCancel(t.Context())
+	defer stop()
+	f := Federation{Scope: "reader"}
+	var ts []SearchTarget
+	var ids []string
+	for i := range maxTargets {
+		id := fmt.Sprint(i)
+		ids = append(ids, id)
+		ts = append(ts, fixtureTarget(id, liveFixture(func(ctx context.Context, _ RankedQuery) (RankedPage, error) {
+			n := active.Add(1)
+			defer active.Add(-1)
+			if n == 4 {
+				peak.Store(n)
+				stop()
+			}
+			<-ctx.Done()
+			return RankedPage{}, ctx.Err()
+		})))
+	}
+	f.Resolve = func(context.Context) ([]SearchTarget, error) { return ts, nil }
+	pg, err := f.RankedCatalog(ctx, 100, "")
+	require.NoError(t, err)
+	_, err = f.RankedSearch(ctx, management.RankedRequest{Sources: ids, Revision: pg.Revision, Text: "test", AllowLive: true})
+	require.Error(t, err)
+	require.Zero(t, active.Load())
+	require.Equal(t, int32(4), peak.Load())
+}
+
+func TestFederationNativeProjectionAndFusion(t *testing.T) {
+	raw := []byte(`{"responses":[{"hits":{"total":{"value":2,"relation":"eq"},"hits":[{"_id":"k","hierarchy":{"matches":[{"_source":{"$":"original text"}}]},"_source":{"source":{"uri":"gdrive://doc","path":"ADR"},"metadata":{"ignored":"secret"}}}]}}],"source_search":{"consistency":"retained_snapshot"}}`)
+	page, err := indexedPage(raw, SearchRequest{Limit: 1, Mode: "full_text"}, nil, "content.text")
+	require.NoError(t, err)
+	require.True(t, page.Truncated)
+	require.Equal(t, "ADR", page.Hits[0].Title)
+	require.Equal(t, "original text", page.Hits[0].Snippet)
+	require.Equal(t, "gdrive://doc", page.Hits[0].Uri)
+	a := management.RankedHit{ItemId: "1", SourceId: "a"}
+	b := management.RankedHit{ItemId: "1", SourceId: "b"}
+	c := management.RankedHit{ItemId: "2", SourceId: "a"}
+	for _, pages := range [][]RankedPage{{{Hits: []management.RankedHit{b, b}}, {Hits: []management.RankedHit{a, c}}}, {{Hits: []management.RankedHit{a, c}}, {Hits: []management.RankedHit{b, b}}}} {
+		require.Equal(t, []management.RankedHit{a, b, c}, mergeRanks(pages))
+	}
+}
+
+func TestFederationMixedNativeAndLive(t *testing.T) {
+	plan, stream, _, err := BuildTextProcessing(TextProcessingPreset{Name: "content", Field: "content.text"})
+	require.NoError(t, err)
+	native := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == "GET" {
+			json.NewEncoder(w).Encode(map[string]any{"config": plan.Indexes[0].Config, "status": map[string]any{"readiness": map[string]bool{"queryable": true, "complete": true}}})
+			return
+		}
+		var query map[string]json.RawMessage
+		if json.NewDecoder(r.Body).Decode(&query) != nil || !strings.Contains(string(query["filter_query"]), testSourceID) {
+			http.Error(w, "unscoped", 400)
+			return
+		}
+		fmt.Fprint(w, `{"responses":[{"status":200,"live_read":true,"hits":{"total":{"value":1,"relation":"eq"},"hits":[{"_id":"k","_source":{"source":{"uri":"gdrive://adr","path":"Decision record"}},"hierarchy":{"matches":[{"_source":{"$":"first match"}}]}}]}}]}`)
+	}))
+	defer native.Close()
+	until := time.Now().Add(time.Minute).Unix()
+	rec := NewCatalogRecord(Binding{ID: testSourceID, Alias: "drive", Table: "docs", Filter: SourceFilter(testSourceID), SearchVersion: 2, Streams: []SearchStream{stream}, Status: "searchable", ValidUntil: &until}, ProviderGoogleDrive, "revision", Permissions{})
+	f := Federation{Scope: "caller", Resolve: func(context.Context) ([]SearchTarget, error) {
+		return []SearchTarget{IndexedTarget(rec, &Publisher{Endpoint: native.URL}, "policy"), fixtureTarget("chat", liveFixture(func(_ context.Context, q RankedQuery) (RankedPage, error) {
+			return RankedPage{Method: "keyword", Hits: []management.RankedHit{{ItemId: "message", Title: q.Text}}}, nil
+		}))}, nil
+	}}
+	pg, err := f.RankedCatalog(t.Context(), 100, "")
+	require.NoError(t, err)
+	out, err := f.RankedSearch(t.Context(), management.RankedRequest{Text: "replication", Revision: pg.Revision, Sources: []string{testSourceID, "chat"}, AllowLive: true})
+	require.NoError(t, err)
+	require.False(t, out.Partial, "%+v", out.Outcomes)
+	require.Len(t, out.Hits, 2)
+	require.Equal(t, "live_read", out.Outcomes[0].Consistency)
+	require.Equal(t, "full_text", out.Outcomes[0].Method)
+}
+
+func TestHybridSearch(t *testing.T) {
+	var calls atomic.Int32
+	view := func(id string) SearchTarget {
+		return fixtureTarget("repo", liveFixture(func(context.Context, RankedQuery) (RankedPage, error) {
+			calls.Add(1)
+			return RankedPage{Hits: []management.RankedHit{{ItemId: id}, {ItemId: "both"}}}, nil
+		}))
+	}
+	a, b := view("indexed"), view("live")
+	a.Source.Mode = "indexed"
+	a.Source.Status = "searchable"
+	target, err := HybridTarget(a, b, func(_ string, h management.RankedHit) string { return h.ItemId })
+	require.NoError(t, err)
+	f := Federation{Scope: "u", Resolve: func(context.Context) ([]SearchTarget, error) { return []SearchTarget{target}, nil }}
+	c, err := f.RankedCatalog(t.Context(), 10, "")
+	require.NoError(t, err)
+	q := management.RankedRequest{Text: "find", Sources: []string{"repo"}, Revision: c.Revision, Limit: 2}
+	_, err = f.RankedSearch(t.Context(), q)
+	require.Error(t, err)
+	q.AllowLive = true
+	q.RequireSnapshot = true
+	_, err = f.RankedSearch(t.Context(), q)
+	require.Error(t, err)
+	require.Zero(t, calls.Load())
+	q.RequireSnapshot = false
+	r, err := f.RankedSearch(t.Context(), q)
+	require.NoError(t, err)
+	require.Len(t, r.Hits, 2)
+	require.True(t, r.Truncated)
+	require.Equal(t, "both", r.Hits[0].ItemId)
+	require.Equal(t, int32(2), calls.Load())
+}
+
+func TestProjectedRankedEvidence(t *testing.T) {
+	raw := []byte(`{"hits":{"hits":[{"_id":"1","_source":{"custom":{"title":"Design"},"custom.url":"https://example.org/doc"},"hierarchy":{"matches":[{"_source":{"passage":{"body":"Grounded evidence"},"text":"wrong"}}]}}]}}`)
+	page, err := indexedPage(raw, SearchRequest{Limit: 1, Mode: "semantic"}, &DocumentFields{Path: "custom.title", URI: "custom.url"}, "passage.body")
+	require.NoError(t, err)
+	require.Len(t, page.Hits, 1)
+	require.Equal(t, "Design", page.Hits[0].Title)
+	require.Equal(t, "https://example.org/doc", page.Hits[0].Uri)
+	require.Equal(t, "Grounded evidence", page.Hits[0].Snippet)
+}
+
+func TestFederationIsolatesProviderFilters(t *testing.T) {
+	filters := map[string]string{"channel": "shared"}
+	f := Federation{Scope: "reader", Resolve: func(context.Context) ([]SearchTarget, error) {
+		var targets []SearchTarget
+		for _, id := range []string{"a", "b"} {
+			t := fixtureTarget(id, liveFixture(func(_ context.Context, q RankedQuery) (RankedPage, error) {
+				if q.Filters["channel"] != "shared" {
+					return RankedPage{}, errors.New("filter changed")
+				}
+				delete(q.Filters, "channel")
+				return RankedPage{}, nil
+			}))
+			t.Source.Filters = []string{"channel"}
+			targets = append(targets, t)
+		}
+		return targets, nil
+	}}
+	pg, err := f.RankedCatalog(t.Context(), 10, "")
+	require.NoError(t, err)
+	out, err := f.RankedSearch(t.Context(), management.RankedRequest{Sources: []string{"a", "b"}, Text: "test", Revision: pg.Revision, AllowLive: true, Filters: filters})
+	require.NoError(t, err)
+	require.False(t, out.Partial)
+	require.Equal(t, "shared", filters["channel"])
+}
+
+func TestQueuedSearchTimeout(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	_, o := runRanked(ctx, fixtureTarget("queued", liveFixture(func(context.Context, RankedQuery) (RankedPage, error) {
+		t.Fatal("started expired query")
+		return RankedPage{}, nil
+	})), RankedQuery{})
+	require.Equal(t, "timeout", o.Status)
+}
+
+func TestFederationAdvertisesExecutableMethods(t *testing.T) {
+	_, stream, _, err := BuildTextProcessing(TextProcessingPreset{Name: "content", Field: "content.text"})
+	require.NoError(t, err)
+	b := Binding{SearchVersion: SearchVersion, Streams: []SearchStream{stream}, Filter: SourceFilter(testSourceID)}
+	require.Equal(t, []string{"full_text"}, rankedTextMethods(b))
+	check := func() {
+		var want []string
+		for _, mode := range []string{"full_text", "semantic"} {
+			if _, err := BuildSearchQuery(b, SearchRequest{Mode: mode, Text: "question"}); err == nil {
+				want = append(want, mode)
+			}
+		}
+		require.Equal(t, want, rankedTextMethods(b))
+	}
+	check()
+	b.Filter = nil
+	check()
+	b.Filter = SourceFilter(testSourceID)
+	stream.Name = "duplicate-default"
+	b.Streams = append(b.Streams, stream)
+	check()
+}
+
+func TestFederationDisabledInferenceUsesRetrievalRecheck(t *testing.T) {
+	calls := 0
+	f := Federation{Scope: "user", Inference: &SourceInference{}, Resolve: func(context.Context) ([]SearchTarget, error) {
+		calls++
+		if calls > 3 {
+			return nil, errors.New("unexpected extra resolution")
+		}
+		return []SearchTarget{fixtureTarget("chat", liveFixture(func(context.Context, RankedQuery) (RankedPage, error) {
+			return RankedPage{Hits: []management.RankedHit{{ItemId: "1"}}}, nil
+		}))}, nil
+	}}
+	catalog, err := f.RankedCatalog(t.Context(), 10, "")
+	require.NoError(t, err)
+	out, err := f.RankedSearch(t.Context(), management.RankedRequest{Task: "answer", AllowLive: true, Text: "question", Sources: []string{"chat"}, Revision: catalog.Revision})
+	require.NoError(t, err)
+	require.Equal(t, 3, calls)
+	require.Equal(t, "decision_unavailable", out.AnswerStatus)
+	require.Len(t, out.Hits, 1)
+}
+
+func TestFederationRequiredGrantBeforeInference(t *testing.T) {
+	var calls, reads atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { calls.Add(1) }))
+	defer server.Close()
+	f := Federation{Scope: "assistant", RequiredSource: "grant", Inference: &SourceInference{AllowLive: true, DecisionModel: "judge", DecisionsURL: server.URL},
+		Resolve: func(context.Context) ([]SearchTarget, error) {
+			return []SearchTarget{
+				fixtureTarget("grant", liveFixture(func(context.Context, RankedQuery) (RankedPage, error) {
+					return RankedPage{}, &SearchFailure{Code: "needs_consent"}
+				})),
+				fixtureTarget("docs", liveFixture(func(context.Context, RankedQuery) (RankedPage, error) {
+					reads.Add(1)
+					return RankedPage{Hits: []management.RankedHit{{ItemId: "1", Title: "private"}}}, nil
+				})),
+			}, nil
+		}}
+	cat, err := f.RankedCatalog(t.Context(), 10, "")
+	require.NoError(t, err)
+	q := management.RankedRequest{Revision: cat.Revision, Task: "answer", Sources: []string{"docs"}, AllowLive: true, Text: "why?"}
+	_, err = f.RankedSearch(t.Context(), q)
+	require.Error(t, err)
+	require.Zero(t, reads.Load())
+	q.Sources = append(q.Sources, "grant")
+	out, err := f.RankedSearch(t.Context(), q)
+	require.Error(t, err)
+	require.Empty(t, out.Hits)
+	require.Zero(t, calls.Load())
+}
