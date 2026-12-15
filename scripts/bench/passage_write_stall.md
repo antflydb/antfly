@@ -6832,3 +6832,33 @@ insertion orders. Both intervals include losses beyond 0.5 points
 relative to exact splits. Matching an earlier approximate control
 does not establish that budget or generalize to other corpora.
 The Linux trial preceded the collision and allocation hardening.
+
+### Comparing the repeated replay
+
+Use `passage_replacement_audit.py --compare-matching LATE_A LATE_B MATCH_A MATCH_B`
+on the private host. Only the two historical controls may have a
+deadline failure. Both must otherwise pass the reader, sequencing,
+maintenance, restart, write and scope checks. Each diagnostic must pass
+individually and beat both controls on reads, old vectors requested and
+all three milestones. The comparison also checks sequence observations,
+split counts, guard activations and prefix population. Keep the binary,
+input snapshot and device settings fixed within each arm independently
+of this receipt check.
+
+| Treatment | Applied at ack | Target | Physical reads | Write p95 ms | Targeted s | Caught up s | Rank one s | Active checks |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Default A | 8715 | 8845 | 28,763 | 326 | 100.52 | 100.86 | 102.09 | 9,372 |
+| Default B | 8715 | 8845 | 28,392 | 262 | 99.89 | 100.20 | 101.20 | 9,299 |
+| Matching A | 8715 | 8845 | 20,435 | 235 | 70.48 | 70.90 | 72.58 | 6,663 |
+| Matching B | 8715 | 8844 | 19,856 | 269 | 69.07 | 69.51 | 71.27 | 6,460 |
+
+Each diagnostic independently covered its target and reproduced 100
+ordered HBC hits on reopen. Both requested 5,445 prefix vectors versus
+14,247 for each default. The strict comparison **fails** because the
+second diagnostic observed a different target. All four acknowledged
+128 batches of 128 writes. The target comes from the primary store's
+last replay sequence sampled after resuming the worker. That number
+alone cannot tell when the difference arose. New receipts record
+`passage_replay_cuts` immediately before dispatch, after the last
+acknowledgement and after resuming. Do not mix those receipts with
+older ones for a paired pass. The production default remains unchanged.

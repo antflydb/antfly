@@ -123353,6 +123353,9 @@ test "passage replacement times final acknowledgement through autonomous dense c
         const device_before = try bench_io.Device.baseline();
         if (min_replay_reads != 0 and device_before == null) return error.MissingBenchmarkDevice;
         const batch_ack_ns = try allocator.alloc(u64, batch_count);
+        // The applied cut can lag the primary before dispatch. Record
+        // both edges of the write window independently of worker resume.
+        const pre_dispatch = replacement.core.nextDerivedSequence();
         const started = monotonicTimeNs();
         // Both samples are inside dispatch. The lower bound excludes
         // preflight, device sampling, worker release and post-ack reads.
@@ -123366,6 +123369,7 @@ test "passage replacement times final acknowledgement through autonomous dense c
             ack = monotonicTimeNs();
             duration.* = ack - dispatched;
         }
+        const ack_cut = replacement.core.nextDerivedSequence();
         const applied_at_ack = replacement.executor.appliedSequence("vec") orelse 0;
         // With the worker paused, this snapshot separates dispatch I/O from
         // replay and the three concurrent probes, without moving the ack clock.
@@ -123377,6 +123381,8 @@ test "passage replacement times final acknowledgement through autonomous dense c
         }
         try std.testing.expect(overlapping != 0);
         const target = replacement.core.nextDerivedSequence();
+        if (timing) std.debug.print("passage_replay_cuts pre_dispatch={} ack={} after_resume={}\n", .{ pre_dispatch, ack_cut, target });
+        try std.testing.expect(pre_dispatch < ack_cut and ack_cut <= target);
         try std.testing.expect(target > before);
         if (accumulate) try std.testing.expect(applied_at_ack < target);
         // A read dispatched before the deadline can finish after it.
