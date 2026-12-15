@@ -853,12 +853,17 @@ pub fn requireDagHandoffProducer(alloc: std.mem.Allocator, txn: anytype, command
     try requireDagHandoffCatalog(alloc, txn, ordered.value.command, command.namespace, publication, publication.manifests[0].cut.donor);
 }
 
-pub fn readDagHandoffPublication(alloc: std.mem.Allocator, txn: anytype, namespace: [24]u8, publication: DagHandoff.Publication) !?DagHandoff.PublicationReceipt {
+pub fn readDagHandoffPublication(alloc: std.mem.Allocator, txn: anytype, namespace: [24]u8, publication: DagHandoff.Publication) !DagHandoff.ProducerStatus {
     const dag = @import("../../graph/dag_authority.zig");
     const fence = try publication.fence();
     try publication.validateSource(namespace, fence);
     const command: dag.SourceFenceCommand = .{ .namespace = namespace, .fence = fence, .action = .release };
-    if (!try command.alreadyReleased(txn)) return null;
+    if (!try command.alreadyReleased(txn)) {
+        if (try dag.SourceFence.read(txn)) |active| {
+            if (std.meta.eql(active, fence)) return .fenced;
+        }
+        return .unbound;
+    }
     const receiver = publication.manifests[0].cut.receiver;
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
@@ -872,7 +877,7 @@ pub fn readDagHandoffPublication(alloc: std.mem.Allocator, txn: anytype, namespa
             if (!installation.activated or !std.meta.eql(installation.progress, manifest.final)) return error.GraphConstraintNotReady;
         }
     }
-    return .{ .namespace = namespace, .fence = fence };
+    return .{ .published = .{ .namespace = namespace, .fence = fence } };
 }
 
 /// Publish new authority bindings and the field-write projection in the

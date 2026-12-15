@@ -67809,6 +67809,10 @@ test "metadata raft apply store online merge DAG cutover requires every live pro
     };
     const fence = try publication.fence();
     state.dag_publication = fence;
+    const producers = [_]online.DagCutoverProof.Producer{
+        .{ .group_id = 30, .receipt = .{ .namespace = cut.receiver, .fence = fence } },
+        .{ .group_id = 32, .receipt = .{ .namespace = namespaceBytes(.{ .table_id = 7, .shard_id = 32, .range_id = 702 }), .fence = fence } },
+    };
     const record: metadata.MergeTransitionRecord = .{
         .transition_id = cut.transition,
         .donor_group_id = 31,
@@ -67827,10 +67831,24 @@ test "metadata raft apply store online merge DAG cutover requires every live pro
         try txn.put(try mergeTransitionKeyForGroup(&key, metadata_group, record.transition_id), encoded);
         try txn.commit();
     }
-    const producers = [_]online.DagCutoverProof.Producer{
-        .{ .group_id = 30, .receipt = .{ .namespace = cut.receiver, .fence = fence } },
-        .{ .group_id = 32, .receipt = .{ .namespace = namespaceBytes(.{ .table_id = 7, .shard_id = 32, .range_id = 702 }), .fence = fence } },
-    };
+    var progress: online.DagProducerProgress = .{};
+    for (producers) |producer| {
+        progress = try progress.append(producer.group_id, producer.receipt.namespace, fence);
+        var recorded = state;
+        recorded.revision += 1;
+        recorded.dag_producers = progress;
+        try store.applyStandaloneCommand(metadata_group, .{ .compare_and_set_online_merge = .{
+            .expected = state,
+            .next = recorded,
+            .expected_cancel = false,
+            .lease = lease,
+            .publish_cutover = false,
+        } });
+        const committed = (try store.getMergeTransition(alloc, metadata_group, record.transition_id)).?;
+        defer metadata_table_manager.freeMergeTransitionRecord(alloc, committed);
+        try std.testing.expect(committed.online.?.eql(recorded));
+        state = recorded;
+    }
     var next = state;
     next.phase = .release;
     next.revision += 1;

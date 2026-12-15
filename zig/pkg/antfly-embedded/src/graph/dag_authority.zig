@@ -1504,6 +1504,12 @@ pub const AuthorityHandoff = struct {
         fence: SourceFence,
     };
 
+    pub const ProducerStatus = union(enum) {
+        unbound: void,
+        fenced: void,
+        published: PublicationReceipt,
+    };
+
     pub const Import = struct {
         pub const max_page_bytes = 512 * 1024;
 

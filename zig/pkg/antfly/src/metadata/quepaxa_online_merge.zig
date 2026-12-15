@@ -79,6 +79,7 @@ pub fn Adapter(comptime Group: type) type {
                     .context = context,
                     .admission = admission,
                     .routes = routes,
+                    .dag_producers = dagProducers,
                     .admit = admit,
                     .compare_and_set = compareAndSet,
                     .io = io,
@@ -153,6 +154,17 @@ pub fn Adapter(comptime Group: type) type {
                     return resolveRoutes(alloc, &snapshot, table_id, donor, receiver, &client, request);
                 },
             }
+        }
+
+        fn dagProducers(ptr: *anyopaque, alloc: Allocator, state: online.State, request: operation.RequestContext) ![]online.DagProducer {
+            const self = owner(ptr);
+            var cut: ?catalog.ReadCut = null;
+            const source = catalog_http.catalogSource(self.group);
+            var snapshot = try catalog_http.captureAdminSnapshot(self.group, request, &cut);
+            defer source.freeAdminSnapshot(&snapshot);
+            const owned = try catalog_http.runCatalogRequest(catalog.ReadCut, self.group, request, Group.readWorkCut, .{ self.group, self.work });
+            if (cut == null or !std.meta.eql(cut.?, owned)) return error.PrefixChanged;
+            return dagProducerRoster(alloc, &snapshot, state);
         }
 
         fn publishAdmission(self: *Self, observed: driver.Context, next: online.State) !void {
@@ -274,6 +286,48 @@ pub const Reconciler = struct {
         return true;
     }
 };
+
+fn dagProducerRoster(alloc: Allocator, snapshot: *const api.AdminSnapshot, expected: online.State) ![]online.DagProducer {
+    if (snapshot.peer_view or snapshot.planning_view) return error.MetadataSnapshotUnavailable;
+    const transition = expected.scope.fence;
+    const table_id = transition.namespace.table_id;
+    const record = for (snapshot.merge_transitions) |record| {
+        if (record.transition_id == transition.transition_id and record.table_contract.table_id == table_id)
+            break record;
+    } else return error.OnlineMergeRevisionChanged;
+    if (record.rollback_reason != null or record.online == null or !record.online.?.eql(expected)) return error.OnlineMergeRevisionChanged;
+
+    var producers: std.ArrayList(online.DagProducer) = .empty;
+    defer producers.deinit(alloc);
+    var found_donor = false;
+    var found_receiver = false;
+    for (snapshot.ranges) |range| {
+        if (range.table_id != table_id) continue;
+        const namespace: @FieldType(online.DagProducer, "namespace") = .{
+            .table_id = table_id,
+            .shard_id = metadata.rangeDocIdentityShardId(range),
+            .range_id = metadata.rangeDocIdentityRangeId(range),
+        };
+        if (range.group_id == transition.owner_group_id) {
+            if (found_donor or !namespace.eql(transition.namespace)) return error.OnlineMergeReceiptMismatch;
+            found_donor = true;
+            continue;
+        }
+        if (range.group_id == transition.peer_group_id) {
+            if (found_receiver or !namespace.eql(expected.scope.receiver_namespace)) return error.OnlineMergeReceiptMismatch;
+            found_receiver = true;
+        }
+        if (producers.items.len == online.DagProducerProgress.limit) return error.OnlineMergeUnavailable;
+        try producers.append(alloc, .{ .group_id = range.group_id, .namespace = namespace });
+    }
+    if (!found_donor or !found_receiver) return error.OnlineMergeReceiptMismatch;
+    std.mem.sortUnstable(online.DagProducer, producers.items, {}, struct {
+        fn less(_: void, a: online.DagProducer, b: online.DagProducer) bool {
+            return a.group_id < b.group_id;
+        }
+    }.less);
+    return producers.toOwnedSlice(alloc);
+}
 
 pub fn resolveRoutes(alloc: Allocator, snapshot: *const api.AdminSnapshot, table_id: u64, donor: u64, receiver: ?u64, client: anytype, context: operation.RequestContext) !Routes {
     if (snapshot.peer_view or snapshot.planning_view) return error.MetadataSnapshotUnavailable;

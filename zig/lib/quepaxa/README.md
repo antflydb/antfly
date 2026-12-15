@@ -862,9 +862,12 @@ catalog. Surviving producers fence that publication before rebinding.
 The catalog range update requires matching publication receipts from the
 receiver and every other surviving range at its current incarnation.
 The coordinator drives the donor seal and manifest scan through receiver
-activation. Public admission of donor-owned merges still requires
-coordinating the surviving producers and collecting their receipts before
-submitting the verified cutover.
+activation. It reads the surviving ranges from an authoritative catalog cut
+and persists a digest of their confirmed publication receipts. A restarted
+coordinator rechecks that prefix against the current roster and resumes at
+the first unconfirmed range. The catalog verifies the full receipt set when
+it publishes the range change. Public admission of donor-owned merges is
+still gated on qualifying the donor-owned enrollment and copy path.
 
 The release gates include broader shard merge and relocation coverage, production
 worker fencing across every publishing path, larger membership and

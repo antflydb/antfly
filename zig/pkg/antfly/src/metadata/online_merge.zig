@@ -26,6 +26,33 @@ pub const Phase = enum { admit, publish, snapshot, tail, freeze, final_tail, cut
 const DagAuthority = @import("antfly_local_sources").storage_db_dag_activation_contract.authority;
 const Handoff = DagAuthority.AuthorityHandoff;
 
+pub const DagProducer = struct {
+    group_id: u64,
+    namespace: @FieldType(source.Scope, "receiver_namespace"),
+};
+
+pub const DagProducerProgress = struct {
+    count: u32 = 0,
+    last_group: u64 = 0,
+    digest: [32]u8 = @splat(0),
+
+    pub const limit: u32 = 4096;
+
+    pub fn append(self: DagProducerProgress, group: u64, namespace: [24]u8, fence: DagAuthority.SourceFence) !DagProducerProgress {
+        if (group <= self.last_group or self.count >= limit) return error.OnlineMergeReceiptMismatch;
+        var hash = std.crypto.hash.sha2.Sha256.init(.{});
+        hash.update("antfly/dag-producer-receipts/v1");
+        hash.update(&self.digest);
+        var encoded: [8]u8 = undefined;
+        std.mem.writeInt(u64, &encoded, group, .big);
+        hash.update(&encoded);
+        hash.update(&namespace);
+        hash.update(&fence.activation);
+        hash.update(&fence.snapshot);
+        return .{ .count = self.count + 1, .last_group = group, .digest = hash.finalResult() };
+    }
+};
+
 pub const DagCutoverProof = struct {
     publication: Handoff.Publication,
     producers: []const Producer,
@@ -44,6 +71,7 @@ pub const DagCutoverProof = struct {
             first.transition != state.scope.fence.transition_id) return error.OnlineMergeReceiptMismatch;
         var last: u64 = 0;
         var receiver_seen = false;
+        var progress: DagProducerProgress = .{};
         for (self.producers) |producer| {
             const group = producer.group_id;
             if (group <= last or group == state.scope.fence.owner_group_id or
@@ -53,9 +81,11 @@ pub const DagCutoverProof = struct {
                 if (!std.meta.eql(producer.receipt.namespace, first.receiver)) return error.OnlineMergeReceiptMismatch;
                 receiver_seen = true;
             }
+            progress = try progress.append(group, producer.receipt.namespace, fence);
             last = group;
         }
-        if (!receiver_seen) return error.OnlineMergeReceiptMismatch;
+        const recorded = state.dag_producers orelse return error.OnlineMergeReceiptMismatch;
+        if (!receiver_seen or !std.meta.eql(recorded, progress)) return error.OnlineMergeReceiptMismatch;
     }
 };
 
@@ -67,6 +97,7 @@ pub const State = struct {
     receiver_artifact_catalog: ?@import("antfly_local_sources").storage_db_artifact_inventory.Binding = null,
     dag_enrollment: ?source.DagEnrollment = null,
     dag_publication: ?DagAuthority.SourceFence = null,
+    dag_producers: ?DagProducerProgress = null,
     phase: Phase = .admit,
     certificate: ?snapshot.Certificate = null,
     acknowledged: u64 = 0,
@@ -77,7 +108,7 @@ pub const State = struct {
     pub fn jsonStringify(self: State, stream: anytype) @TypeOf(stream.*).Error!void {
         try stream.beginObject();
         inline for (@typeInfo(State).@"struct".field_names) |name| {
-            const proof = comptime std.mem.eql(u8, name, "dag_enrollment") or std.mem.eql(u8, name, "dag_publication");
+            const proof = comptime std.mem.eql(u8, name, "dag_enrollment") or std.mem.eql(u8, name, "dag_publication") or std.mem.eql(u8, name, "dag_producers");
             if (!proof or @field(self, name) != null) {
                 try stream.objectField(name);
                 try stream.write(@field(self, name));
@@ -94,7 +125,7 @@ pub const State = struct {
     pub fn dagDecoderVersion(self: State) ?u16 {
         const enrollment = self.dag_enrollment orelse return null;
         const protocol = @import("topology_protocol.zig");
-        if (self.movesDagAuthority()) return protocol.dag_merge_handoff_cutover_version;
+        if (self.movesDagAuthority()) return protocol.dag_merge_producer_progress_version;
         return if (enrollment.authority().eql(self.scope.receiver_namespace))
             protocol.dag_merge_enrollment_version
         else
@@ -125,6 +156,11 @@ pub const State = struct {
             if (!self.movesDagAuthority() or (self.phase != .cutover and self.phase != .release and self.phase != .complete) or
                 std.mem.allEqual(u8, &proof.activation, 0) or std.mem.allEqual(u8, &proof.snapshot, 0))
                 return error.InvalidOnlineMergeState;
+        } else if (self.movesDagAuthority() and (self.phase == .release or self.phase == .complete))
+            return error.InvalidOnlineMergeState;
+        if (self.dag_producers) |progress| {
+            if (self.dag_publication == null or progress.count == 0 or progress.count > DagProducerProgress.limit or
+                progress.last_group == 0 or std.mem.allEqual(u8, &progress.digest, 0)) return error.InvalidOnlineMergeState;
         } else if (self.movesDagAuthority() and (self.phase == .release or self.phase == .complete))
             return error.InvalidOnlineMergeState;
         if (self.certificate) |certificate| {
@@ -196,6 +232,17 @@ pub fn updateAllowed(previous: State, next: State) bool {
         bound.dag_publication = next.dag_publication;
         bound.revision = next.revision;
         return bound.eql(next);
+    }
+    if (!std.meta.eql(previous.dag_producers, next.dag_producers)) {
+        if (previous.phase != .cutover or previous.dag_publication == null) return false;
+        if (next.dag_producers) |progress| {
+            const completed = previous.dag_producers orelse DagProducerProgress{};
+            if (progress.count != completed.count + 1 or progress.last_group <= completed.last_group) return false;
+        }
+        var updated = previous;
+        updated.revision = next.revision;
+        updated.dag_producers = next.dag_producers;
+        return updated.eql(next);
     }
     if (next.phase == previous.phase) return (previous.phase == .tail or previous.phase == .final_tail) and next.acknowledged > previous.acknowledged;
     if (next.phase == .cancel_receiver) return @backingInt(previous.phase) < @backingInt(Phase.cutover);
@@ -535,7 +582,27 @@ test "metadata transition driver DAG cutover requires exact producer receipts" {
     try testing.expectEqual(.cutover, (try decide(bound, observed, false)).execute);
     const proof: DagCutoverProof = .{ .publication = publication, .producers = &receipts };
     observed.dag_cutover = proof;
-    try testing.expectEqual(.release, (try decide(bound, observed, false)).advance.phase);
+    try testing.expectError(error.OnlineMergeReceiptMismatch, decide(bound, observed, false));
+    var progress: DagProducerProgress = .{};
+    for (receipts) |item| {
+        progress = try progress.append(item.group_id, item.receipt.namespace, fence);
+        var received = bound;
+        received.revision += 1;
+        received.dag_producers = progress;
+        try testing.expect(updateAllowed(bound, received));
+        try testing.expect(!updateAllowed(received, bound));
+        bound = received;
+    }
+    var reset = bound;
+    reset.revision += 1;
+    reset.dag_producers = null;
+    try testing.expect(updateAllowed(bound, reset));
+    const encoded = try std.json.Stringify.valueAlloc(testing.allocator, bound, .{ .emit_strings_as_arrays = true });
+    defer testing.allocator.free(encoded);
+    const reopened = try std.json.parseFromSlice(State, testing.allocator, encoded, .{});
+    defer reopened.deinit();
+    try testing.expect(bound.eql(reopened.value));
+    try testing.expectEqual(.release, (try decide(reopened.value, observed, false)).advance.phase);
 
     var wrong = receipts;
     wrong[1].receipt.fence.snapshot[0] ^= 1;

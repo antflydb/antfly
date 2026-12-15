@@ -28,6 +28,7 @@ const http = @import("antfly_local_sources").common_http_http_common;
 const operation = @import("antfly_local_sources").api_operation;
 const Allocator = std.mem.Allocator;
 const merge_write = @import("../replication/online_merge_write.zig");
+const DagHandoff = @import("antfly_local_sources").storage_db_dag_activation_contract.authority.AuthorityHandoff;
 const Assignment = @import("../replication/shard_work_routing.zig").Assignment;
 
 fn artifactCatalogsCompatible(donor: ?@import("antfly_local_sources").storage_db_artifact_inventory.Binding, receiver: ?@import("antfly_local_sources").storage_db_artifact_inventory.Binding) bool {
@@ -189,6 +190,7 @@ pub const Catalog = struct {
         context: *const fn (*anyopaque, Allocator, online.State, operation.RequestContext) anyerror!Context,
         admission: *const fn (*anyopaque, Allocator, state_mod.MergeTransitionRecord, operation.RequestContext) anyerror!Context,
         routes: *const fn (*anyopaque, Allocator, u64, u64, ?u64, operation.RequestContext) anyerror!Routes,
+        dag_producers: ?*const fn (*anyopaque, Allocator, online.State, operation.RequestContext) anyerror![]online.DagProducer = null,
         admit: *const fn (*anyopaque, Context, online.State, operation.RequestContext) anyerror!void,
         compare_and_set: *const fn (*anyopaque, online.State, online.State, bool, ?@import("storage/apply_store.zig").OnlineMergeCutoverBounds) anyerror!bool,
         io: *const fn (*anyopaque) anyerror!std.Io,
@@ -338,11 +340,14 @@ const Adapter = struct {
         donor_work: ?Assignment,
         receiver_work: ?Assignment,
         receiver_status: ?io_contract.ReceiverStatus = null,
+        producer_route: ?struct { group: u64, uri: []const u8, assignment: Assignment } = null,
         fn work(self: Owned, group: u64) ?Assignment {
+            if (self.producer_route) |route| if (route.group == group) return route.assignment;
             return if (group == self.context.record.donor_group_id) self.donor_work else self.receiver_work;
         }
 
         fn uri(self: Owned, group: u64) ![]const u8 {
+            if (self.producer_route) |route| if (route.group == group) return route.uri;
             if (group == self.context.record.donor_group_id) return self.donor_uri;
             if (group == self.context.record.receiver_group_id) return self.receiver_uri;
             return error.OnlineSourceScopeChanged;
@@ -650,7 +655,6 @@ const Adapter = struct {
             .raft => return error.InvalidOnlineMergeCommand,
         };
         const source = @import("antfly_local_sources").storage_db_online_source;
-        const handoff = @import("antfly_local_sources").storage_db_dag_activation_contract.authority.AuthorityHandoff;
         const plan = try self.fetch(source.DagHandoffPlan, owned, state, .{ .dag_handoff_plan = .{
             .catalog_incarnation = cut.incarnation,
             .final_cut_digest = state.final_cut_digest,
@@ -667,7 +671,7 @@ const Adapter = struct {
             if (state.dag_publication != null) return error.OnlineMergeReceiptMismatch;
             return self.submit(owned, state, donor, .{ .online_source = .{ .seal_dag_handoff = plan.seal } });
         }
-        var manifests: [64]handoff.Manifest = undefined;
+        var manifests: [64]DagHandoff.Manifest = undefined;
         for (plan.domains, plan.seal.cuts, 0..) |domain, domain_cut, index| {
             if (domain.manifest) |manifest| {
                 if (!std.meta.eql(domain_cut, manifest.cut)) return error.OnlineMergeReceiptMismatch;
@@ -683,7 +687,7 @@ const Adapter = struct {
                 return error.OnlineMergeReceiptMismatch;
             return self.submit(owned, state, donor, .{ .online_source = .{ .scan_dag_handoff_manifest = scan } });
         }
-        const publication: handoff.Publication = .{ .catalog_semantics = plan.catalog_semantics, .manifests = manifests[0..plan.domains.len] };
+        const publication: DagHandoff.Publication = .{ .catalog_semantics = plan.catalog_semantics, .manifests = manifests[0..plan.domains.len] };
         const fence = try publication.fence();
         if (state.dag_publication) |bound| {
             if (!std.meta.eql(bound, fence)) return error.OnlineMergeReceiptMismatch;
@@ -696,13 +700,13 @@ const Adapter = struct {
             return;
         }
 
-        const statuses = try self.fetch([]const ?handoff.Receiver.Status, owned, state, .{
+        const statuses = try self.fetch([]const ?DagHandoff.Receiver.Status, owned, state, .{
             .dag_handoff_import_status = .{ .publication = publication, .final_cut_digest = state.final_cut_digest },
         });
         if (statuses.len != publication.manifests.len) return error.OnlineMergeReceiptMismatch;
         const receiver = state.scope.fence.peer_group_id;
         const namespace = plan.seal.cuts[0].receiver;
-        var import: handoff.Import = .{ .publication = publication, .final_cut_digest = state.final_cut_digest, .step = .begin };
+        var import: DagHandoff.Import = .{ .publication = publication, .final_cut_digest = state.final_cut_digest, .step = .begin };
         const commit: types.BatchRequest = .{ .dag_source_fence = .{ .namespace = namespace, .fence = fence, .action = .handoff_import, .handoff_import = import } };
         for (statuses) |status| if (status == null) return self.submit(owned, state, receiver, commit);
         for (statuses, publication.manifests, 0..) |optional, manifest, index| {
@@ -743,7 +747,80 @@ const Adapter = struct {
             .action = .release,
             .authority_handoff = publication,
         } });
-        return error.OnlineMergePublicationPending;
+        return self.publishDagProducers(owned, state, publication);
+    }
+
+    fn recordDagProducerProgress(self: *Self, state: online.State, progress: ?online.DagProducerProgress) !void {
+        var next = state;
+        next.revision = try std.math.add(u64, state.revision, 1);
+        next.dag_producers = progress;
+        if (!online.updateAllowed(state, next) or !try self.catalog.vtable.compare_and_set(self.catalog.ptr, state, next, false, null))
+            return error.OnlineMergeRevisionChanged;
+    }
+
+    fn publishDagProducers(self: *Self, owned: Owned, state: online.State, publication: DagHandoff.Publication) !void {
+        const load_roster = self.catalog.vtable.dag_producers orelse return error.OnlineMergeUnavailable;
+        const alloc = owned.arena.allocator();
+        const roster = try load_roster(self.catalog.ptr, alloc, state, owned.request);
+        const fence = state.dag_publication orelse return error.OnlineMergeReceiptMismatch;
+        const saved = state.dag_producers orelse online.DagProducerProgress{};
+        const prefix_len = @min(saved.count, roster.len);
+        var prefix: online.DagProducerProgress = .{};
+        for (roster[0..prefix_len]) |producer| {
+            prefix = try prefix.append(producer.group_id, dagNamespace(producer), fence);
+        }
+        if (!std.meta.eql(prefix, saved)) return self.recordDagProducerProgress(state, null);
+
+        if (prefix_len == roster.len) {
+            const receipts = try alloc.alloc(online.DagCutoverProof.Producer, roster.len);
+            for (receipts, roster) |*result, producer| {
+                result.* = .{ .group_id = producer.group_id, .receipt = .{ .namespace = dagNamespace(producer), .fence = fence } };
+            }
+            const proof: online.DagCutoverProof = .{ .publication = publication, .producers = receipts };
+            try proof.validate(state);
+            var next = state;
+            next.revision = try std.math.add(u64, state.revision, 1);
+            next.phase = .release;
+            if (!online.updateAllowed(state, next) or !try cas(self, state, next, false, proof))
+                return error.OnlineMergeRevisionChanged;
+            return;
+        }
+
+        const producer = roster[prefix_len];
+        const receiver = state.scope.fence.peer_group_id;
+        const group = producer.group_id;
+        var routed = owned;
+        if (group != receiver) {
+            const route = try self.catalog.vtable.routes(self.catalog.ptr, alloc, producer.namespace.table_id, group, null, owned.request);
+            routed.producer_route = .{ .group = group, .uri = route.donor_uri, .assignment = route.donor_work orelse return error.GroupLeaderUnavailable };
+        }
+        const status = try self.fetch(DagHandoff.ProducerStatus, routed, state, .{ .dag_handoff_publication_status = .{
+            .group_id = group,
+            .namespace = producer.namespace,
+            .publication = publication,
+            .final_cut_digest = state.final_cut_digest,
+        } });
+        const namespace = dagNamespace(producer);
+        switch (status) {
+            .published => |receipt| {
+                if (!std.meta.eql(receipt.namespace, namespace) or !std.meta.eql(receipt.fence, fence))
+                    return error.OnlineMergeReceiptMismatch;
+                return self.recordDagProducerProgress(state, try saved.append(group, namespace, fence));
+            },
+            .fenced, .unbound => {
+                if (group == receiver) return error.OnlineMergeReceiptMismatch;
+                return self.submit(routed, state, group, .{ .dag_source_fence = .{
+                    .namespace = namespace,
+                    .fence = fence,
+                    .action = if (status == .unbound) .acquire else .release,
+                    .authority_handoff = publication,
+                } });
+            },
+        }
+    }
+
+    fn dagNamespace(producer: online.DagProducer) [24]u8 {
+        return @import("antfly_local_sources").storage_db_online_source_contract.namespaceBytes(producer.namespace);
     }
 
     fn execute(ptr: *anyopaque, state: online.State, action: online.Action, observation: *const online.Observation) !void {

@@ -247,7 +247,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         .dependOn(&addFilteredTestRunArtifact(b, query_artifact_tests).step);
     const online_merge_driver_tests = b.addTest(.{
         .root_module = antfly_test_mod,
-        .filters = &.{ "metadata.online_merge_driver.", "metadata module compiles" },
+        .filters = &.{ "metadata.online_merge_driver.", "metadata transition driver DAG cutover", "metadata raft apply store online merge DAG cutover", "metadata module compiles" },
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
     });
     b.step("antfly-metadata-online-merge-driver-test", "Run bounded online merge probes, authority and preparation contracts")

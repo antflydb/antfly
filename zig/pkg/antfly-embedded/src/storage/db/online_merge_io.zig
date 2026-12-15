@@ -1789,8 +1789,10 @@ test "relational index system DAG authority handoff resumes on reopened LSM root
 
     const other_path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/dag-other-producer", .{tmp.sub_path});
     defer a.free(other_path);
-    var other = try DB.open(a, other_path, .{ .identity_namespace = source_ns, .start_index_workers = false, .start_optional_runtimes = false });
-    defer other.close();
+    const producer_options: @import("antfly_source_root").antfly_sources.physical_db.OpenOptions = .{ .identity_namespace = source_ns, .start_index_workers = false, .start_optional_runtimes = false };
+    var other = try DB.open(a, other_path, producer_options);
+    var other_open = true;
+    defer if (other_open) other.close();
     {
         var write = try other.core.store.beginWriteTxn();
         errdefer write.abort();
@@ -1807,18 +1809,29 @@ test "relational index system DAG authority handoff resumes on reopened LSM root
     } } };
     const before = try executeJson(&other, a, query, .none);
     defer a.free(before);
-    try std.testing.expectEqualStrings("null", before);
+    const unbound = try std.json.parseFromSlice(handoff.ProducerStatus, a, before, .{});
+    defer unbound.deinit();
+    try std.testing.expectEqual(.unbound, std.meta.activeTag(unbound.value));
     try std.testing.expectError(error.GraphConstraintNotReady, apply(&other, source_release, .{ .term = 1, .index = 1 }));
     var acquire = source_release;
     acquire.dag_source_fence.?.action = .acquire;
     try apply(&other, acquire, .{ .term = 1, .index = 1 });
+    other.close();
+    other_open = false;
+    other = try DB.open(a, other_path, producer_options);
+    other_open = true;
+    const fenced = try executeJson(&other, a, query, .none);
+    defer a.free(fenced);
+    const fenced_status = try std.json.parseFromSlice(handoff.ProducerStatus, a, fenced, .{});
+    defer fenced_status.deinit();
+    try std.testing.expectEqual(.fenced, std.meta.activeTag(fenced_status.value));
     try apply(&other, source_release, .{ .term = 1, .index = 2 });
     try apply(&other, acquire, .{ .term = 1, .index = 3 });
     const raw = try executeJson(&other, a, query, .none);
     defer a.free(raw);
-    const parsed = try std.json.parseFromSlice(?handoff.PublicationReceipt, a, raw, .{});
+    const parsed = try std.json.parseFromSlice(handoff.ProducerStatus, a, raw, .{});
     defer parsed.deinit();
-    try std.testing.expectEqualDeep(handoff.PublicationReceipt{ .namespace = namespaceBytes(source_ns), .fence = try publication.fence() }, parsed.value.?);
+    try std.testing.expectEqualDeep(handoff.PublicationReceipt{ .namespace = namespaceBytes(source_ns), .fence = try publication.fence() }, parsed.value.published);
     var wrong = query;
     wrong.operation.dag_handoff_publication_status.publication.catalog_semantics[0] ^= 1;
     try std.testing.expectError(error.GraphConstraintAttemptConflict, executeJson(&other, a, wrong, .none));
@@ -1827,9 +1840,9 @@ test "relational index system DAG authority handoff resumes on reopened LSM root
     receiver_query.operation.dag_handoff_publication_status.namespace = receiver_ns;
     const receiver_raw = try executeJson(&receiver, a, receiver_query, .none);
     defer a.free(receiver_raw);
-    const receiver_proof = try std.json.parseFromSlice(?handoff.PublicationReceipt, a, receiver_raw, .{});
+    const receiver_proof = try std.json.parseFromSlice(handoff.ProducerStatus, a, receiver_raw, .{});
     defer receiver_proof.deinit();
-    try std.testing.expectEqual(namespaceBytes(receiver_ns), receiver_proof.value.?.namespace);
+    try std.testing.expectEqual(namespaceBytes(receiver_ns), receiver_proof.value.published.namespace);
     var other_read = try other.core.store.beginReadTxn();
     defer other_read.abort();
     try Enroll.check(&other_read, source_ns, id, cut.receiver);
