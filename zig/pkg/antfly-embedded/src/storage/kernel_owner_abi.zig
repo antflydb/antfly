@@ -3022,6 +3022,7 @@ pub extern fn antfly_storage_wal_open(
 ) callconv(.c) Status;
 
 pub extern fn antfly_storage_wal_close(wal: ?*anyopaque) callconv(.c) void;
+pub extern fn antfly_storage_wal_abandon(wal: ?*anyopaque) callconv(.c) void;
 
 /// Static append admission; does not reserve space or advance the WAL.
 pub extern fn antfly_storage_wal_admit_append_bytes(

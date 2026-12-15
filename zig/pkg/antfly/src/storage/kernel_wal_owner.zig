@@ -72,6 +72,12 @@ pub fn close(raw: ?*anyopaque) callconv(.c) void {
     alloc.destroy(handle);
 }
 
+pub fn abandon(raw: ?*anyopaque) callconv(.c) void {
+    const handle = asHandle(raw) orelse return;
+    handle.wal.abandonAfterCrash();
+    alloc.destroy(handle);
+}
+
 pub fn admitAppendBytes(raw: ?*anyopaque, version: u32, data_len: u64) callconv(.c) abi.Status {
     if (version != abi.abi_version) return .invalid_abi;
     const handle = asHandle(raw) orelse return .invalid_argument;

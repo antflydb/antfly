@@ -109,6 +109,7 @@ pub const kernel_wal_owner = antfly.kernel_wal_owner;
 
 pub const storageWalOpen = kernel_wal_owner.open;
 pub const storageWalClose = kernel_wal_owner.close;
+pub const storageWalAbandon = kernel_wal_owner.abandon;
 pub const storageWalAppend = kernel_wal_owner.append;
 pub const storageWalAdmitAppendBytes = kernel_wal_owner.admitAppendBytes;
 pub const storageWalAppendIdempotent = kernel_wal_owner.appendIdempotent;

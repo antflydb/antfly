@@ -287,6 +287,7 @@ comptime {
     exportInternal(&storage_kernel_exports.storageOwnerMaintenance, "antfly_storage_owner_maintenance");
     exportInternal(&storage_kernel_exports.storageWalOpen, "antfly_storage_wal_open");
     exportInternal(&storage_kernel_exports.storageWalClose, "antfly_storage_wal_close");
+    exportInternal(&storage_kernel_exports.storageWalAbandon, "antfly_storage_wal_abandon");
     exportInternal(&storage_kernel_exports.storageWalAppend, "antfly_storage_wal_append");
     exportInternal(&storage_kernel_exports.storageWalAdmitAppendBytes, "antfly_storage_wal_admit_append_bytes");
     exportInternal(&storage_kernel_exports.storageWalAppendIdempotent, "antfly_storage_wal_append_idempotent");

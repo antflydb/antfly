@@ -31635,6 +31635,7 @@ pub const DataServer = struct {
             const intent = desired.get(id) orelse break true;
             const replica = host.mountedReplica(id) orelse break true;
             if (replica.placementVersion() != intent.record.metadata_version or host.retainedMerge(id) != retained.get(id)) break true;
+            if (replica.diskSpaceAllowsWalRecovery()) break true;
             if (!replica.publicServing() and findRangeByGroupId(snapshot.ranges, id) != null) break true;
             if (replica.publicServing() and retained.get(id) == null and
                 findRangeByGroupId(snapshot.ranges, id) != null and
@@ -31706,19 +31707,23 @@ pub const DataServer = struct {
         while (it.next()) |entry| {
             const id = entry.key_ptr;
             try host.remember(id.*);
+            const observed = entry.value_ptr.*;
+            const placement_version = observed.record.metadata_version;
+            const retry = host.walRecovery(id.*, placement_version);
+            if (retry) |pending| if (std.Io.Clock.now(.awake, host.io).nanoseconds < pending.retry_at) continue;
             if (host.snapshotRepairRunning(id.*)) continue;
             const finishing_snapshot = if (host.snapshotRepairTarget()) |repair| repair.group == id.* else false;
             var existing = host.mountedReplica(id.*);
             const public_range = findRangeByGroupId(snapshot.ranges, id.*);
-            const needs_snapshot = !finishing_snapshot and existing != null and existing.?.publicServing() and
+            const needs_wal_recovery = if (existing) |replica| replica.diskSpaceAllowsWalRecovery() else false;
+            const needs_snapshot = !needs_wal_recovery and !finishing_snapshot and existing != null and existing.?.publicServing() and
                 existing.?.hasSnapshotHint() and public_range != null and retained.get(id.*) == null;
-            const needs_compaction = !finishing_snapshot and !needs_snapshot and existing != null and existing.?.publicServing() and
+            const needs_compaction = !needs_wal_recovery and !finishing_snapshot and !needs_snapshot and existing != null and existing.?.publicServing() and
                 public_range != null and retained.get(id.*) == null and host.compactionNeedsReconciliation(id.*, existing.?);
             if (existing) |replica| {
-                if (replica.publicServing() and !needs_snapshot and !needs_compaction and !finishing_snapshot) continue;
+                if (!needs_wal_recovery and replica.publicServing() and !needs_snapshot and !needs_compaction and !finishing_snapshot) continue;
             }
-            if (existing != null and public_range == null) continue;
-            const observed = entry.value_ptr.*;
+            if (!needs_wal_recovery and existing != null and public_range == null) continue;
             const retained_merge = retained.get(id.*);
             const private_split = if (public_range == null and retained_merge == null) splits.get(id.*) else null;
             var request: placement.AdmissionRequest = .{
@@ -31757,6 +31762,15 @@ pub const DataServer = struct {
                 },
             };
             try placement_authority.requireLocalRoot(registration.node_id);
+            const recovering_wal = needs_wal_recovery or retry != null;
+            if (needs_wal_recovery) {
+                // Drain the poisoned owner before any new handle can replay
+                // its WAL. Keep the existing route identity reserved.
+                host.retire(id.*);
+                existing = null;
+                self.markStoreStatusDirtyImmediate();
+            }
+            if (recovering_wal) host.deferWalRecovery(id.*, placement_version);
             if (needs_compaction) {
                 const compacted = host.reconcileCompaction(id.*, placement_authority) catch |err| failed: {
                     std.log.warn("QuePaxa compaction deferred group_id={d} err={s}", .{ id.*, @errorName(err) });
@@ -31860,7 +31874,7 @@ pub const DataServer = struct {
                 layout.root_dir;
             const options: local_host.Host.Replica.Options = .{
                 .root = replica_path,
-                .mode = if (successor != null or retained_merge != null) .recover else .provision,
+                .mode = if (recovering_wal or successor != null or retained_merge != null) .recover else .provision,
                 .admission_root = root,
                 .authority = placement_authority,
                 .binding = .{
@@ -31908,7 +31922,12 @@ pub const DataServer = struct {
                         std.log.warn("QuePaxa shard unavailable group_id={d} err={s}", .{ id.*, @errorName(err) });
                     continue;
                 },
-                else => return err,
+                else => {
+                    if (!recovering_wal or err == error.Canceled or err == error.OutOfMemory) return err;
+                    if (host.reportMissingLog(id.*))
+                        std.log.warn("QuePaxa disk-full WAL reopen deferred group_id={d} err={s}", .{ id.*, @errorName(err) });
+                    continue;
+                },
             };
             errdefer opened.deinit();
             if (admission.retained_range) |range| {
@@ -31927,6 +31946,8 @@ pub const DataServer = struct {
             }
             try host.scheduleFollowing(opened);
             host.publish(id.*, opened, retained_merge);
+            if (recovering_wal)
+                std.log.info("QuePaxa disk-full WAL reopened group_id={d}", .{id.*});
             if (deferred_archives.get(id.*)) |archive| {
                 const elapsed = std.Io.Clock.now(.awake, host.io).nanoseconds - archive.detached_ns;
                 std.log.info("QuePaxa successor reopened group_id={d} cutover_ms={d}", .{ id.*, @divTrunc(elapsed, std.time.ns_per_ms) });

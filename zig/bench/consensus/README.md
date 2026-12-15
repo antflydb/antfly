@@ -727,12 +727,20 @@ mounted voter reports `NoSpaceLeft` in a consensus WAL append. With only
 one writable voter, public writes and strong reads through both gateways
 must report unavailability or an uncertain write outcome. The fixture
 restarts the other healthy voter and retries the same identified mutation.
-It checks the payload and the single increment on the healthy pair, frees
-space, and cold-restarts a majority that includes the formerly full voter.
-That majority must preserve the receipt and commit a fresh update whose
-result is visible through point reads, scans, and queries.
+It checks the payload and the single increment on the healthy pair. The
+fixture stops the writer, frees space, and requires the formerly full voter
+to form a majority with the other survivor and commit a new identified
+update in the same process. It then cold-restarts that majority, verifies
+that both identified writes replay exactly once, and checks a fresh update
+through point reads, scans, and queries.
 
-Two runs on macOS 27.0.1 logged `NoSpaceLeft` while appending to the
+Two live recovery runs on macOS 27.0.1 acknowledged a fresh write 976 ms
+and 690 ms after space was freed. While the disk was full, both gateways
+returned HTTP 503 for strong reads. Both cold majorities recovered the
+live write and replayed the identified requests without incrementing
+the row again.
+
+Two earlier cold-recovery runs on macOS 27.0.1 logged `NoSpaceLeft` while appending to the
 consensus WAL. During loss of a writable majority, both gateways returned
 HTTP 503 for strong reads. The healthy gateway reported HTTP 409 for the
 submitted write with an uncertain outcome. The full voter returned HTTP

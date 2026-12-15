@@ -39,6 +39,9 @@ pub fn WalStore(comptime Value: type, comptime voters: usize, comptime Wal: type
         images: std.AutoHashMapUnmanaged(SlotId, Image) = .{},
         last_lsn: u64 = 0,
         poisoned: bool = false,
+        // Only a failed write for lack of space can trigger automatic
+        // reopening. Read corruption and other I/O faults require diagnosis.
+        disk_full_bytes: ?usize = null,
         batch_unsupported: bool = false,
 
         pub fn open(a: std.mem.Allocator, wal: *Wal, node: u64) !Self {
@@ -164,7 +167,10 @@ pub fn WalStore(comptime Value: type, comptime voters: usize, comptime Wal: type
                     return;
                 } else |err| switch (@as(anyerror, err)) {
                     error.SyncedBatchUnsupported => self.batch_unsupported = true,
-                    else => return err,
+                    else => {
+                        self.noteDiskFull(err, frames);
+                        return err;
+                    },
                 }
             }
             var rest = frames;
@@ -179,13 +185,17 @@ pub fn WalStore(comptime Value: type, comptime voters: usize, comptime Wal: type
             const expected = try std.math.add(u64, self.last_lsn, 1);
             const last = try std.math.add(u64, self.last_lsn, frames.len);
             errdefer self.poisoned = true;
-            const assigned = if (@hasDecl(Wal, "appendSyncedTriple") and frames.len == 3)
-                try self.wal.appendSyncedTriple(frames[0], frames[1], frames[2])
+            const persisted = if (@hasDecl(Wal, "appendSyncedTriple") and frames.len == 3)
+                self.wal.appendSyncedTriple(frames[0], frames[1], frames[2])
             else if (@hasDecl(Wal, "appendSyncedPair") and frames.len == 2)
-                try self.wal.appendSyncedPair(frames[0], frames[1])
+                self.wal.appendSyncedPair(frames[0], frames[1])
             else {
                 for (frames) |frame| _ = try self.appendFrame(frame);
                 return expected;
+            };
+            const assigned = persisted catch |err| {
+                self.noteDiskFull(err, frames);
+                return err;
             };
             if (assigned != expected) return error.WrongLogSequence;
             self.last_lsn = last;
@@ -201,11 +211,25 @@ pub fn WalStore(comptime Value: type, comptime voters: usize, comptime Wal: type
             // appendSynced covers both the bytes and their replay position.
             // Older adapters require an explicit barrier before any reply.
             const synced_append = @hasDecl(Wal, "appendSynced");
-            const lsn = if (synced_append) try self.wal.appendSynced(frame) else try self.wal.append(frame);
+            const persisted = if (synced_append) self.wal.appendSynced(frame) else self.wal.append(frame);
+            const lsn = persisted catch |err| {
+                self.noteDiskFull(err, &.{frame});
+                return err;
+            };
             if (lsn != expected) return error.WrongLogSequence;
-            if (!synced_append) try self.wal.sync(true);
+            if (!synced_append) self.wal.sync(true) catch |err| {
+                self.noteDiskFull(err, &.{frame});
+                return err;
+            };
             self.last_lsn = expected;
             return expected;
+        }
+
+        fn noteDiskFull(self: *Self, err: anyerror, frames: []const []const u8) void {
+            if (err != error.NoSpaceLeft) return;
+            var bytes_needed: usize = 0;
+            for (frames) |frame| bytes_needed +|= frame.len;
+            self.disk_full_bytes = bytes_needed;
         }
 
         pub fn replay(self: *Self, data: []const u8) !struct { slot: SlotId, value: Value } {
@@ -280,4 +304,12 @@ test "history WAL fallback preserves order and fences ambiguous batch failures" 
     try std.testing.expectError(error.RecoveryRequired, poisoned.appendHistoryFrames(frames));
     try std.testing.expectEqual(1, failing.attempts);
     try std.testing.expectEqual(0, failing.memory.rows.items.len);
+    try std.testing.expectEqual(null, poisoned.disk_full_bytes);
+
+    failing.failure = error.NoSpaceLeft;
+    var exhausted: Store = .{ .a = a, .wal = &failing, .node = 1 };
+    defer exhausted.deinit();
+    try std.testing.expectError(error.NoSpaceLeft, exhausted.appendHistoryFrames(frames));
+    try std.testing.expectError(error.RecoveryRequired, exhausted.appendFrame("later"));
+    try std.testing.expectEqual(@as(?usize, 15), exhausted.disk_full_bytes);
 }

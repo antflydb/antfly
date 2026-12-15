@@ -101,6 +101,12 @@ pub const Host = struct {
             };
         }
 
+        pub fn diskSpaceAllowsWalRecovery(self: MountedReplica) bool {
+            return switch (self) {
+                inline else => |opened| opened.diskSpaceAllowsWalRecovery(),
+            };
+        }
+
         pub fn hasSnapshotHint(self: MountedReplica) bool {
             return switch (self) {
                 inline else => |opened| opened.hasSnapshotHint(),
@@ -232,6 +238,12 @@ pub const Host = struct {
         missing_log_reported: bool = false,
         retained_merge: ?u64 = null,
         compaction_retry: CompactionRetry = .{},
+        wal_recovery: ?WalRecovery = null,
+    };
+
+    const WalRecovery = struct {
+        placement_version: u64,
+        retry_at: i96,
     };
 
     const CompactionRetryReason = union(enum) {
@@ -800,6 +812,22 @@ pub const Host = struct {
         const opened = entry.replica;
         entry.* = .{};
         return opened;
+    }
+
+    pub fn walRecovery(self: *Host, group: u64, placement_version: u64) ?WalRecovery {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        const recovery = (self.groups.get(group) orelse return null).wal_recovery orelse return null;
+        return if (recovery.placement_version == placement_version) recovery else null;
+    }
+
+    pub fn deferWalRecovery(self: *Host, group: u64, placement_version: u64) void {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        self.groups.getPtr(group).?.wal_recovery = .{
+            .placement_version = placement_version,
+            .retry_at = std.Io.Clock.now(.awake, self.io).nanoseconds + std.time.ns_per_s,
+        };
     }
 
     pub fn retire(self: *Host, group: u64) void {

@@ -86,6 +86,12 @@ pub const WAL = struct {
         self.* = undefined;
     }
 
+    /// Release a fenced WAL owner without flushing its in-memory state.
+    pub fn abandonAfterCrash(self: *WAL) void {
+        abi.antfly_storage_wal_abandon(self.handle);
+        self.* = undefined;
+    }
+
     pub fn admitAppendBytes(self: *const WAL, data_len: usize) !void {
         try statusToError(abi.antfly_storage_wal_admit_append_bytes(self.handle, abi.abi_version, @intCast(data_len)));
     }

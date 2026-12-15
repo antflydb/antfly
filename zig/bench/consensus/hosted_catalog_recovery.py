@@ -4710,6 +4710,7 @@ def assert_initial_placement(
             assert_mixed_document(stores[voter]["api_url"], "first", 1, False)
         processes[stopped].kill()
         processes[stopped].wait(timeout=15)
+        full_log_offset = logs[full].stat().st_size
         filler = exhaust_scratch_volume(home)
         # A small record can still fit in a block already allocated to the WAL.
         payload = base64.b64encode(os.urandom(256 * 1024)).decode()
@@ -4728,7 +4729,6 @@ def assert_initial_placement(
         headers = {"Idempotency-Key": f"{group}:full-disk"}
         endpoint = stores[writer]["api_url"]
         full_endpoint = stores[full]["api_url"]
-        full_log_offset = logs[full].stat().st_size
 
         def expect_unavailable_write(status, body):
             assert status in (409, 503, 504), (status, body)
@@ -4743,7 +4743,12 @@ def assert_initial_placement(
         with logs[full].open("rb") as log:
             log.seek(full_log_offset)
             fault_log = log.read()
-        assert any(
+        # A background write can hit the limit during fill. The recovery
+        # marker also proves a typed no-space failure in this voter's WAL.
+        recovery_marker = (
+            f"QuePaxa disk-full WAL reopen deferred group_id={group} err=NoSpaceLeft"
+        )
+        assert recovery_marker.encode() in fault_log or any(
             b"lsm appendFileAbsolute write failed" in line
             and b"/wal/wal/" in line
             and b"err=NoSpaceLeft" in line
@@ -4781,8 +4786,8 @@ def assert_initial_placement(
             expect_unavailable_write(status, body)
             time.sleep(0.1)
 
-        def expect_recovered_row(gateway):
-            assert_mixed_document(gateway, "first", 2, False, cold=True)
+        def expect_recovered_row(gateway, count=2):
+            assert_mixed_document(gateway, "first", count, False, cold=True)
             status, body = json_request(gateway + read_path, "GET")
             assert status == 200, status
             assert json.loads(body)["payload"] == payload, "recovered payload differs"
@@ -4791,45 +4796,101 @@ def assert_initial_placement(
             expect_recovered_row(healthy[voter]["api_url"])
 
         reserved_bytes = filler.stat().st_size
+        processes[writer].kill()
+        processes[writer].wait(timeout=15)
+        full_process = processes[full]
+        space_restored_at = time.monotonic()
         filler.unlink()
-        restarted = cold_open_data_majority(
-            healthy, (full, stopped), read_path, expected_count=2
+
+        # The only surviving quorum includes the formerly full voter. Both
+        # public gateways must recover the exact row before any cold restart.
+        deadline = time.monotonic() + 60
+        for gateway in (full_endpoint, healthy[stopped]["api_url"]):
+            while True:
+                remaining = deadline - time.monotonic()
+                assert remaining > 0, (gateway, status, body)
+                assert full_process.poll() is None and processes[full] is full_process
+                status, body = json_request(
+                    gateway + read_path, "GET", timeout=min(12, remaining)
+                )
+                if status == 200:
+                    document = json.loads(body)
+                    assert document["count"] == 2 and document["payload"] == payload
+                    break
+                assert status in (503, 504), (gateway, status, body)
+                time.sleep(0.1)
+        assert (
+            f"QuePaxa disk-full WAL reopened group_id={group}" in logs[full].read_text()
         )
-        for voter in (full, stopped):
-            status, body = json_request(
-                restarted[voter]["api_url"] + batch_path,
-                "POST",
-                increment,
-                headers=headers,
-                timeout=35,
-            )
-            assert status == 201 and json.loads(body)["status"] == "committed", (
-                voter,
-                status,
-                body,
-            )
-            expect_recovered_row(restarted[voter]["api_url"])
         status, body = json_request(
-            restarted[full]["api_url"] + batch_path,
+            full_endpoint + batch_path, "POST", increment, headers=headers, timeout=35
+        )
+        assert status == 201 and json.loads(body)["status"] == "committed", (
+            status,
+            body,
+        )
+        expect_recovered_row(full_endpoint)
+
+        fresh_increment = {
+            "transforms": [
+                {
+                    "key": "first",
+                    "operations": [{"op": "$inc", "path": "count", "value": 1}],
+                }
+            ],
+            "sync_level": "write",
+        }
+        live_headers = {"Idempotency-Key": f"{group}:after-live-wal-reopen"}
+        status, body = json_request(
+            full_endpoint + batch_path,
             "POST",
-            {
-                "transforms": [
-                    {
-                        "key": "first",
-                        "operations": [{"op": "$inc", "path": "count", "value": 1}],
-                    }
-                ],
-                "sync_level": "write",
-            },
+            fresh_increment,
+            headers=live_headers,
             timeout=35,
         )
         assert status == 201 and json.loads(body)["status"] == "committed", (
             status,
             body,
         )
-        assert_mixed_document(restarted[stopped]["api_url"], "first", 3, False)
+        assert full_process.poll() is None and processes[full] is full_process
+        live_recovery_ms = round((time.monotonic() - space_restored_at) * 1000, 3)
+        expect_recovered_row(healthy[stopped]["api_url"], 3)
+
+        restarted = cold_open_data_majority(
+            healthy, (full, stopped), read_path, expected_count=3
+        )
+        for voter in (full, stopped):
+            gateway = restarted[voter]["api_url"]
+            for batch, batch_headers in (
+                (increment, headers),
+                (fresh_increment, live_headers),
+            ):
+                status, body = json_request(
+                    gateway + batch_path,
+                    "POST",
+                    batch,
+                    headers=batch_headers,
+                    timeout=35,
+                )
+                assert status == 201 and json.loads(body)["status"] == "committed", (
+                    voter,
+                    status,
+                    body,
+                )
+            expect_recovered_row(gateway, 3)
+        status, body = json_request(
+            restarted[full]["api_url"] + batch_path,
+            "POST",
+            fresh_increment,
+            timeout=35,
+        )
+        assert status == 201 and json.loads(body)["status"] == "committed", (
+            status,
+            body,
+        )
+        expect_recovered_row(restarted[stopped]["api_url"], 4)
         assert_scan_and_query(
-            restarted[full]["api_url"], restarted[stopped]["api_url"], 3
+            restarted[full]["api_url"], restarted[stopped]["api_url"], 4
         )
         print(
             json.dumps(
@@ -4839,9 +4900,12 @@ def assert_initial_placement(
                     "unavailable_write_status": failed_write,
                     "unavailable_read_statuses": read_statuses,
                     "unavailable_full_voter_write_status": failed_direct_write,
+                    "live_recovered_voters": [full, stopped],
+                    "space_restored_to_write_ms": live_recovery_ms,
                     "cold_voters": [full, stopped],
-                    "recovered_count": 2,
-                    "count_after_fresh_write": 3,
+                    "count_after_live_recovery_write": 3,
+                    "cold_recovered_count": 3,
+                    "count_after_fresh_write": 4,
                 }
             ),
             flush=True,

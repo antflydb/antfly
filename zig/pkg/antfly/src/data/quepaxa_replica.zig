@@ -1017,7 +1017,9 @@ pub fn Replica(comptime voters: usize) type {
                 try std.fmt.allocPrintSentinel(a, "{s}/wal", .{options.root}, 0);
             defer a.free(wal_path);
             self.journal = try wal.WAL.open(wal_path.ptr, wal.WalOptions{ .backend = .lsm });
-            errdefer self.journal.close();
+            // Opening has no live owner to flush if verification or admission
+            // fails. Preserve the durable WAL for the next attempt.
+            errdefer self.journal.abandonAfterCrash();
             const compacted = if (generation != null) null else if (successor) |input|
                 try self.selectCompactedSuccessor(input, config, peer_config, admitted)
             else
@@ -1569,6 +1571,25 @@ pub fn Replica(comptime voters: usize) type {
             return self.checkpoint.appliedIndex(self.log.config.group);
         }
 
+        /// The failure was recorded under the peer lock. A local capacity
+        /// observation only schedules recovery. The durable WAL still has
+        /// to reopen and validate before the new mount can vote.
+        pub fn diskSpaceAllowsWalRecovery(self: *Self) bool {
+            const fs = @import("antfly_platform").filesystem;
+            if (!fs.capacity_supported or !self.peer.mutex.tryLock()) return false;
+            const required = self.log.store.disk_full_bytes;
+            self.peer.mutex.unlock(self.peer.io);
+            const bytes_needed = required orelse return false;
+            const selected = voter_wal.Generation.read(self.peer.io, self.genesis.dir) catch return false;
+            const path = if (selected) |generation|
+                generation.walPath(self.alloc, self.root_path) catch return false
+            else
+                std.fmt.allocPrintSentinel(self.alloc, "{s}/{s}", .{ self.root_path, voter_wal.wal_name }, 0) catch return false;
+            defer self.alloc.free(path);
+            const capacity = fs.capacity(path) catch return false;
+            return capacity.available_bytes > bytes_needed;
+        }
+
         pub fn drainRoutes(self: *Self) void {
             self.follower.stop();
             if (self.registration) |registration| {
@@ -1587,8 +1608,11 @@ pub fn Replica(comptime voters: usize) type {
             self.checkpoint.deinit();
             if (self.peer.voter_snapshot_dir) |dir| dir.close(self.peer.io);
             self.results.deinit();
+            const wal_poisoned = self.log.store.poisoned;
             self.log.deinit();
-            self.journal.close();
+            // An ambiguous append must be resolved by WAL replay. Closing
+            // normally could flush the failed owner's in-memory state.
+            if (wal_poisoned) self.journal.abandonAfterCrash() else self.journal.close();
             self.genesis.deinit();
             for (self.peer.config.endpoints) |endpoint| self.alloc.free(endpoint);
             self.alloc.free(self.mount.binding.table);

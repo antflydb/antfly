@@ -787,10 +787,13 @@ asynchronous modes. A full device or a torn write during a grouped predecessor
 decision, payload, and vote suppresses the reply and fences the local replica.
 Cold recovery preserves the acknowledged prefix. After the fault clears, the
 same request succeeds and a second crash preserves the new decision, vote,
-and payload. The [production data-voter test](../../bench/consensus/README.md#a-full-disk-on-a-quepaxa-data-voter)
-also exercises real disk exhaustion on an isolated macOS filesystem,
-including public error handling and a cold majority with the formerly
-full voter. The [production metadata-voter test](../../bench/consensus/README.md#a-full-disk-on-a-quepaxa-metadata-voter)
+and payload. A data voter fenced by a full WAL filesystem can reopen in
+the running server after space returns. The host checks current catalog
+placement, drains the old routes, and releases the fenced WAL owner
+without flushing its in-memory state. It replays the selected generation
+before registering a fresh mount. The [production data-voter test](../../bench/consensus/README.md#a-full-disk-on-a-quepaxa-data-voter)
+exercises real disk exhaustion on an isolated macOS filesystem and checks
+writes through the recovered voter before and after a cold restart. The [production metadata-voter test](../../bench/consensus/README.md#a-full-disk-on-a-quepaxa-metadata-voter)
 checks real WAL exhaustion, mutation outcome headers, and exact receipt
 and catalog recovery through the cold majority.
 
