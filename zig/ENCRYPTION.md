@@ -3003,9 +3003,10 @@ A [CI source check](../scripts/ci/test_zig_scratch_policy.py) flags new
 direct file writers and caller-controlled `protect_pages` settings in
 the covered SQL and lake operators. It also checks bulk vector builders
 for direct file reads and writes and checks private index runs, spill sort
-and source capture for raw I/O. It counts reviewed operations by file
-and function. It cannot follow arbitrary helper calls or prove
-what reached disk. Physical spill tests check the stored bytes.
+and source capture for raw I/O across section, sparse and search code.
+It counts reviewed operations by file and function. It cannot follow
+arbitrary helper calls or prove what reached disk. Physical spill tests
+check the stored bytes.
 
 [Authenticated scratch](lib/platform/src/scratch.zig) owns disposable
 XChaCha20-Poly1305 keys, nonces and authentication tags. Choose the API
@@ -3015,14 +3016,17 @@ by access pattern. None of these interfaces accepts a plaintext switch.
 |---|---|---|
 | Sequential vector partitions | `Files` | Caller buffers include the 16-byte tag. Only a finished file can be opened. |
 | Rewritable index blocks | `BlockSpool` | Reserve `wireLength` bytes on disk. Rewriting a block allocates generation counters through that block. |
-| Index runs with short appends | `BufferedFile` | Budget a partial tail in addition to the block buffer. Truncation preserves generation counters. |
+| Private index runs | `TemporaryFile` | Use `diskLength` for complete frames and `residentBytes` for buffers, counters and retained paths. |
+| Buffered artifacts with externally managed files | `BufferedFile` | Budget a partial tail in addition to the block buffer. Truncation preserves generation counters. |
 | SQL spills with fixed offsets | `ProtectedPages` | Keep counters and tags in memory. Charge `residentBytes` separately from file bytes. |
 
 The [index adapter](pkg/antfly-embedded/src/storage/artifact_spool.zig)
-chooses 8 KiB run pages and 64 KiB artifact pages. Sequential files and
-index blocks share the same in-place frame reader and writer. SQL can
-prepare batches before dispatching ciphertext writes. No path calls a
-key provider during I/O. Losing the process discards the keys, so these
+chooses 8 KiB run pages and 64 KiB artifact pages. Postings builders
+supply a directory. The temporary file owns its key, descriptor, cleanup
+and logical length. A partial page stays in memory until filled.
+Sequential files and index blocks share the same in-place frame reader
+and writer. SQL can prepare batches before dispatching ciphertext writes.
+No path calls a key provider during I/O. Losing the process discards the keys, so these
 files cannot serve as checkpoints. The Lite atomic writer still selects
 its staging mode from the mounted file and permits mapped output on
 plaintext mounts.

@@ -440,6 +440,88 @@ pub fn BufferedFile(comptime size: usize) type {
     };
 }
 
+/// A disposable, seekable file. The owner supplies placement only. Keep the
+/// key, file, and logical end together across rewrites and truncation.
+pub fn TemporaryFile(comptime size: usize) type {
+    return struct {
+        const Self = @This();
+        const Buffer = BufferedFile(size);
+        allocator: A,
+        io: std.Io,
+        file: std.Io.File,
+        path: ?[]u8,
+        buffer: *Buffer,
+        length: usize = 0,
+
+        pub fn create(a: A, io: std.Io, directory: []const u8) !Self {
+            const buffer = try Buffer.create(a, io);
+            errdefer buffer.destroy(a);
+            var random: [16]u8 = undefined;
+            try io.randomSecure(&random);
+            var name_buf: [64]u8 = undefined;
+            const name = try std.fmt.bufPrint(&name_buf, ".antfly-scratch-{x}", .{random});
+            const path = try std.fs.path.join(a, &.{ directory, name });
+            errdefer a.free(path);
+            const cwd = std.Io.Dir.cwd();
+            const file = try cwd.createFile(io, path, .{ .read = true, .exclusive = true, .permissions = .fromMode(0o600) });
+            var result: Self = .{ .allocator = a, .io = io, .file = file, .path = path, .buffer = buffer };
+            if (comptime @import("builtin").os.tag != .windows) {
+                cwd.deleteFile(io, path) catch return result;
+                a.free(path);
+                result.path = null;
+            }
+            return result;
+        }
+
+        pub fn deinit(self: *Self) void {
+            self.buffer.destroy(self.allocator);
+            self.file.close(self.io);
+            if (self.path) |path| {
+                std.Io.Dir.cwd().deleteFile(self.io, path) catch {};
+                self.allocator.free(path);
+            }
+            self.* = undefined;
+        }
+
+        pub fn residentBytes(self: *const Self) usize {
+            return @sizeOf(Buffer) + self.buffer.spool.state.rewrites.capacity * @sizeOf(u32) + if (self.path) |p| p.len else 0;
+        }
+
+        pub fn diskLength(length: usize) usize {
+            return @intCast(Buffer.wireLength(length - length % size));
+        }
+
+        pub fn append(self: *Self, data: []const u8) !void {
+            const next = try std.math.add(usize, self.length, data.len);
+            try self.buffer.append(self.file, self.io, self.length, data);
+            self.length = next;
+        }
+
+        pub fn patch(self: *Self, offset: usize, data: []const u8) !void {
+            try self.buffer.patch(self.file, self.io, self.length, offset, data);
+        }
+
+        pub fn read(self: *Self, offset: usize, out: []u8) !void {
+            try self.buffer.read(self.file, self.io, self.length, offset, out);
+        }
+
+        pub fn truncate(self: *Self, length: usize) !void {
+            try self.buffer.truncate(self.file, self.io, self.length, length);
+            self.length = length;
+        }
+
+        pub fn sharesKeyForTest(self: *const Self, other: *const Self) bool {
+            if (!@import("builtin").is_test) @compileError("scratch key comparison is test-only");
+            return std.mem.eql(u8, &self.buffer.spool.state.key.bytes, &other.buffer.spool.state.key.bytes);
+        }
+
+        pub fn fileForTest(self: *const Self) std.Io.File {
+            if (!@import("builtin").is_test) @compileError("raw scratch access is test-only");
+            return self.file;
+        }
+    };
+}
+
 /// Random-access authenticated scratch for one temporary logical file.
 /// Each file owns its key, even when the backing store recycles an extent.
 /// Tags and the latest page counters stay in memory, so physical offsets
@@ -628,4 +710,38 @@ test "sequential scratch authenticates a range spanning full blocks and a short 
         try file.writePositionalAll(io, &wire, 0);
     }
     try std.testing.expectError(error.AuthenticationFailed, files.readFileRangeAlloc(a, "range", 6, data.len - 6));
+}
+
+test "temporary scratch binds matching offsets to independent files and owns the logical end" {
+    if (comptime @import("builtin").os.tag == .freestanding) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    defer a.free(path);
+    const File = TemporaryFile(64);
+    var first = try File.create(a, io, path);
+    defer first.deinit();
+    var second = try File.create(a, io, path);
+    defer second.deinit();
+    const data: [83]u8 = @splat('a');
+    try first.append(&data);
+    try second.append(&data);
+    try first.patch(63, "xyz");
+    var out: [3]u8 = undefined;
+    try first.read(63, &out);
+    try std.testing.expectEqualStrings("xyz", &out);
+    try std.testing.expectError(error.EndOfStream, first.truncate(84));
+    try std.testing.expectEqual(83, first.length);
+    try first.truncate(64);
+    try std.testing.expectError(error.EndOfStream, first.read(63, &out));
+    try first.append("bc");
+    try first.read(63, &out);
+    try std.testing.expectEqualStrings("xbc", &out);
+
+    var wire: [File.diskLength(data.len)]u8 = undefined;
+    try std.testing.expectEqual(wire.len, try first.fileForTest().readPositionalAll(io, &wire, 0));
+    try second.fileForTest().writePositionalAll(io, &wire, 0);
+    try std.testing.expectError(error.AuthenticationFailed, second.read(0, &out));
 }

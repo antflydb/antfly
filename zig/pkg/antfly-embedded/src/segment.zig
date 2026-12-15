@@ -10789,7 +10789,7 @@ test "encrypted sorted merge authenticates coordinates and protects all nested r
     var plan = try buildSortedMergePlanWithScratch(a, &inputs, &fields, scratch);
     defer plan.deinit(a);
     const file = plan.file.?;
-    try std.testing.expect(!std.mem.eql(u8, &file.records.cipher.spool.state.key.bytes, &file.mapping.cipher.spool.state.key.bytes));
+    try std.testing.expect(!file.records.scratch.sharesKeyForTest(&file.mapping.scratch));
     try std.testing.expectEqualStrings(directory, file.maps[0].scratch.?.directory);
     const prepared = try SortedPreparation.init(a, plan.ordered(), &inputs);
     plan.statistics = prepared.statistics;
@@ -10798,10 +10798,10 @@ test "encrypted sorted merge authenticates coordinates and protects all nested r
     // This mapping has not been read yet. A changed page must fail before
     // publication can use a retained inverse-map coordinate.
     var raw: [16]u8 = undefined;
-    try std.testing.expectEqual(raw.len, try file.mapping.file.readPositionalAll(io, &raw, 0));
+    try std.testing.expectEqual(raw.len, try file.mapping.scratch.fileForTest().readPositionalAll(io, &raw, 0));
     try std.testing.expect(!std.mem.eql(u8, &raw, &.{ 0, 0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0, 3, 0, 0, 0 }));
     raw[0] ^= 1;
-    try file.mapping.file.writePositionalAll(io, &raw, 0);
+    try file.mapping.scratch.fileForTest().writePositionalAll(io, &raw, 0);
     var coordinate: [4]u8 = undefined;
     try std.testing.expectError(error.AuthenticationFailed, file.maps[0].ids.readInto(0, &coordinate));
 }

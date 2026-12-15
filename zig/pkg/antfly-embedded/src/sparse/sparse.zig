@@ -10689,10 +10689,10 @@ test "encrypted sparse scratch scores spill to authenticated file blocks" {
     }
     try scores.finish();
     const run = scores.sort.?.run;
-    const wire_bytes = (try run.file.stat(io)).size;
+    const wire_bytes = (try run.scratch.fileForTest().stat(io)).size;
     const spool = @import("../storage/artifact_spool.zig");
     try std.testing.expect(wire_bytes >= spool.RunFile.wireLength(spool.RunFile.page_size));
-    try std.testing.expectEqual(spool.RunFile.wireLength(run.persisted - run.persisted % spool.RunFile.page_size), wire_bytes);
+    try std.testing.expectEqual(spool.RunFile.wireLength(run.scratch.length - run.scratch.length % spool.RunFile.page_size), wire_bytes);
     for (0..10000) |i| {
         const scored = (try scores.next(null)).?;
         try std.testing.expectEqual(@as(u32, @intCast(i)), scored.doc_num);
@@ -10734,7 +10734,7 @@ test "enrolled sparse index encrypts live compaction runs even with ordinary cal
     const run = result.map_sort.?.run;
     const runs = [_]*@TypeOf(run.*){ run, result.pages.?, result.directory_run.?, result.proofs.?.run };
     for (runs, 0..) |live, i| {
-        for (runs[0..i]) |other| try std.testing.expect(!std.mem.eql(u8, &live.cipher.spool.state.key.bytes, &other.cipher.spool.state.key.bytes));
+        for (runs[0..i]) |other| try std.testing.expect(!live.scratch.sharesKeyForTest(&other.scratch));
     }
     // POSIX unlinks the runs on open. Inspect the still-live descriptor
     // and prove the marker belongs to a complete block, not the memory tail.
@@ -10743,15 +10743,15 @@ test "enrolled sparse index encrypts live compaction runs even with ordinary cal
     var first: [spool.block_size]u8 = undefined;
     try logical.readInto(0, &first);
     try std.testing.expect(std.mem.indexOf(u8, &first, marker) != null);
-    const wire_len = (try run.file.stat(io)).size;
+    const wire_len = (try run.scratch.fileForTest().stat(io)).size;
     try std.testing.expect(wire_len >= spool.RunFile.wireLength(2 * spool.block_size));
     const wire = try a.alloc(u8, @intCast(wire_len));
     defer a.free(wire);
-    try std.testing.expectEqual(wire.len, try run.file.readPositionalAll(io, wire, 0));
+    try std.testing.expectEqual(wire.len, try run.scratch.fileForTest().readPositionalAll(io, wire, 0));
     try std.testing.expect(std.mem.indexOf(u8, wire, marker) == null);
     try logical.readInto(spool.block_size, &first);
     wire[12] ^= 1;
-    try run.file.writePositionalAll(io, wire[12..13], 12);
+    try run.scratch.fileForTest().writePositionalAll(io, wire[12..13], 12);
     try std.testing.expectError(error.AuthenticationFailed, logical.readInto(0, &first));
 }
 

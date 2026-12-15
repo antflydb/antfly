@@ -24,6 +24,7 @@ pub const wireLength = Spool.wireLength;
 
 /// Leave room for the four-way 64 KiB read cache under a 96 KiB limit.
 pub const RunFile = scratch.BufferedFile(8 * 1024);
+pub const TemporaryRun = scratch.TemporaryFile(RunFile.page_size);
 /// Atomic artifacts transfer their state to a reader with the same geometry.
 pub const ArtifactFile = scratch.BufferedFile(block_size);
 

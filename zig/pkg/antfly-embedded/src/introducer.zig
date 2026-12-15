@@ -4810,9 +4810,9 @@ test "sparse late postings keep local run norms and bounded physical spool" {
     const peak = backing.peak;
     const options = BuildTextOptions{ .postings_run_io = std.testing.io, .postings_run_directory = directory };
     for (&builders) |*builder| try builder.spill(alloc, options, 50_000, &spool);
-    std.debug.print("sparse local runs scratch={d} spool={d} (old 19288832 / 3207680)\n", .{ peak, spool.?.persisted });
+    std.debug.print("sparse local runs scratch={d} spool={d} (old 19288832 / 3207680)\n", .{ peak, spool.?.scratch.length });
     try std.testing.expect(peak < 128 * 1024);
-    try std.testing.expect(spool.?.persisted < 32 * 1024);
+    try std.testing.expect(spool.?.scratch.length < 32 * 1024);
     var output = segment_mod.MemorySegmentSink.init(a);
     defer output.deinit();
     var sink = output.sink();
@@ -4883,8 +4883,8 @@ test "postings spool reclaims dead physical ranges without invalidating logical 
     spool.releaseRange(offsets[0]);
     spool.releaseRange(offsets[2]);
     try spool.compact();
-    try std.testing.expectEqual(logical_end / 2, spool.persisted);
-    try std.testing.expectEqual(logical_end / 2, (try spool.file.stat(std.testing.io)).size);
+    try std.testing.expectEqual(logical_end / 2, spool.scratch.length);
+    try std.testing.expectEqual(@as(u64, @TypeOf(spool.scratch).diskLength(logical_end / 2)), (try spool.scratch.fileForTest().stat(std.testing.io)).size);
     var out: [73]u8 = undefined;
     try std.testing.expectError(error.EndOfStream, source.readInto(offsets[0], &out));
     try std.testing.expectError(error.EndOfStream, source.readInto(offsets[2], &out));
@@ -4911,9 +4911,17 @@ test "private spool reserves filesystem headroom before writing" {
     defer manager.deinit(a);
     const spool = try PostingRun.createWithResources(a, std.testing.io, directory, &manager);
     defer spool.deinit();
-    try std.testing.expectError(error.CapacityUnavailable, spool.appendSlice("denied"));
-    try std.testing.expectEqual(@as(usize, 0), spool.len());
-    try std.testing.expectEqual(@as(u64, 0), (try spool.file.stat(std.testing.io)).size);
+    // Only complete authenticated pages consume filesystem capacity.
+    const page_size = @import("storage/artifact_spool.zig").RunFile.page_size;
+    const tail: [page_size - 1]u8 = @splat('x');
+    try spool.appendSlice(&tail);
+    try spool.flush();
+    try std.testing.expectError(error.CapacityUnavailable, spool.appendSlice("y"));
+    try std.testing.expectEqual(tail.len, spool.len());
+    var restored: [tail.len]u8 = undefined;
+    try spool.scratch.read(0, &restored);
+    try std.testing.expectEqualSlices(u8, &tail, &restored);
+    try std.testing.expectEqual(@as(u64, 0), (try spool.scratch.fileForTest().stat(std.testing.io)).size);
 }
 
 test "typed staging allocation failures release pending chunks and private extents" {

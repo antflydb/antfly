@@ -159,24 +159,29 @@ class ScratchPolicy(unittest.TestCase):
             "setLength",
             "writeStreamingAll",
         }
-        for name in (
-            "storage/artifact_spool",
-            "postings_run",
-            "spill_sort",
-            "section/source_token_spool",
-            "section/source_capture",
-            "section/analysis_reuse",
-            "sparse/compaction_proofs",
-            "sparse/posting_pages",
-        ):
-            source = (embedded / f"{name}.zig").read_text()
-            with self.subTest(name=name):
-                expected = (
-                    [("createWithResources", "createFile")]
-                    if name == "postings_run"
-                    else []
-                )
-                self.assertEqual(list(operations(source, methods)), expected)
+        methods.update({"fileForTest", "openFile", "openFileAbsolute", "readFileAlloc"})
+        paths = {
+            embedded / f"{name}.zig"
+            for name in (
+                "storage/artifact_spool",
+                "postings_run",
+                "spill_sort",
+                "segment",
+                "introducer",
+            )
+        }
+        for name in ("section", "sparse", "search"):
+            directory = embedded / name
+            self.assertTrue(directory.is_dir())
+            paths.update(directory.rglob("*.zig"))
+        for path in sorted(paths):
+            with self.subTest(path=path.relative_to(embedded)):
+                # Zig struct fields are public. Also flag extracting the backing
+                # descriptor or key from a private run for use by a helper.
+                checked = methods
+                if path.name == "postings_run.zig":
+                    checked = methods | {"file", "key"}
+                self.assertEqual(list(operations(path.read_text(), checked)), [])
 
     def test_operator_examples(self):
         source = """
