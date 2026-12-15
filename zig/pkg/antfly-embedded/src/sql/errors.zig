@@ -156,7 +156,7 @@ pub fn describe(err: anyerror) Diagnostic {
         error.InvalidPgcryptoHash => .{ .code = "22023", .message = "Unsupported digest algorithm." },
         error.PgcryptoRandomByteCount => .{ .code = "39000", .message = "Random byte count must be between 1 and 1024." },
         error.InvalidPgpArmor => .{ .code = "39000", .message = "Corrupt OpenPGP ASCII armor." },
-        error.InvalidPgpArmorHeader => .{ .code = "22023", .message = "OpenPGP armor headers must be ASCII without line feeds." },
+        error.InvalidPgpArmorHeader => .{ .code = "22023", .message = "OpenPGP armor headers require ASCII without NUL or line feeds. Keys cannot contain a colon followed by a space." },
         error.InvalidPgpMessage, error.UnsupportedPgpProfile => .{ .code = "39000", .message = "Wrong key, corrupt data, or unsupported OpenPGP message." },
         error.PgpUnsupportedDigest => .{ .code = "39000", .message = "Unsupported digest algorithm" },
         error.PgpUnsupportedCipher => .{ .code = "39000", .message = "Unsupported cipher algorithm" },

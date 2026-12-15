@@ -73,8 +73,8 @@ def assert_armor_interoperability(antfly, reference, psycopg, plaintext, passwor
                 "SELECT dearmor(%s)", (envelope.format(body),), prepare=True
             ).fetchone() == (value,)
 
-    headers = ["Version", "Comment", "Comment"]
-    values = ["Application 1", "", "second header"]
+    headers = ["Version", "Comment", "Comment", "X:Label", "X:"]
+    values = ["Application 1", "", "second header", "a: b", "c"]
     statement = "SELECT armor(%s, %s::text[], %s::text[])"
     expected = reference.execute(statement, (ciphertext, headers, values)).fetchone()[0]
     armored = antfly.execute(
@@ -148,6 +148,8 @@ def assert_armor_interoperability(antfly, reference, psycopg, plaintext, passwor
             "39000",
         ),
         (statement, (ciphertext, ["Comment"], ["雪"]), "22023"),
+        (statement, (ciphertext, ["Comment: hidden"], ["note"]), "22023"),
+        (statement, (ciphertext, ["A", ": "], ["x", "y"]), "22023"),
         (statement, (ciphertext, ["Comment"], [None]), "22004"),
         (statement, (ciphertext, ["Comment"], []), "2202E"),
         (statement, (ciphertext, [["Comment"]], [["note"]]), "2202E"),

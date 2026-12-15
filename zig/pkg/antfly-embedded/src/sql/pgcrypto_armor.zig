@@ -54,12 +54,24 @@ fn add(left: usize, right: usize, max_bytes: usize) !usize {
     return n;
 }
 
-fn validateHeader(bytes: []const u8, work: *Context) !void {
+fn validateHeader(part: enum { key, value }, bytes: []const u8, work: *Context) !void {
     try work.charge(1 + bytes.len / 64);
     for (bytes, 0..) |byte, i| {
         if (i % 4096 == 0) try work.pollCheckpoint(@min(bytes.len - i, 4096));
+        // pgp_armor_headers splits on the first colon-space. A key
+        // containing that delimiter would round-trip as a different key.
+        if (part == .key and byte == ' ' and i != 0 and bytes[i - 1] == ':') return error.InvalidPgpArmorHeader;
         if (byte == 0 or byte == '\n' or !std.ascii.isAscii(byte)) return error.InvalidPgpArmorHeader;
     }
+}
+
+test "pgcrypto armor rejects a header separator only inside keys" {
+    var work: Context = .{ .alloc = std.testing.failing_allocator };
+    for ([_][]const u8{ ": ", "Comment: hidden", "a:b: ", "x" ++ @as([4094]u8, @splat('a')) ++ ": x" }) |bytes| {
+        try std.testing.expectError(error.InvalidPgpArmorHeader, validateHeader(.key, bytes, &work));
+        try validateHeader(.value, bytes, &work);
+    }
+    for ([_][]const u8{ "", "A:B", "A:", "A:\tB" }) |key| try validateHeader(.key, key, &work);
 }
 
 pub fn encode(a: Alloc, data: []const u8, headers: ?Headers, max_bytes: usize, work: *Context) ![]u8 {
@@ -72,8 +84,8 @@ pub fn encode(a: Alloc, data: []const u8, headers: ?Headers, max_bytes: usize, w
     for (0..count) |i| {
         const key = try Headers.part(headers.?.keys, i);
         const value = try Headers.part(headers.?.values, i);
-        try validateHeader(key, work);
-        try validateHeader(value, work);
+        try validateHeader(.key, key, work);
+        try validateHeader(.value, value, work);
         size = try add(size, key.len, max_bytes);
         size = try add(size, value.len, max_bytes);
         size = try add(size, 3, max_bytes);
