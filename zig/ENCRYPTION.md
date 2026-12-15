@@ -1062,7 +1062,7 @@ python3 scripts/bench/lite_backup_encryption.py --rotation \
 ## Volumes and backups today
 
 - **Local and distributed storage.** Provision encrypted volumes on every metadata and data node. Include the primary data directory, secondary indexes and vector stores, write-ahead logs (WAL), Raft logs and snapshots, and any separate volumes used for spills, compaction or backup staging. Apply the same policy to replacement nodes and persistent volumes allocated during failover. The local JSON secret store also relies on filesystem permissions and deployment encryption. [Storage architecture](../docs/architecture.mdx) · [Secrets](../docs/reference/secrets.md)
-- **SQL spill.** Set `ANTFLY_SQL_SPILL_DIR` to an absolute directory on an encrypted volume for standalone, metadata, and data processes that execute native SQL. The HTTP and PostgreSQL wire paths share this setting. Provision the directory on the mounted volume before starting Antfly. Native operators that need spill fail if the directory cannot be opened. Without this setting they use `/tmp`. Protected SQL executions that disable spill keep that restriction. Serverless query workers also use this variable for their independently configured spill.
+- **SQL spill.** Set `ANTFLY_SQL_SPILL_DIR` to an absolute directory on an encrypted volume for standalone, metadata, and data processes that execute native SQL. The HTTP and PostgreSQL wire paths share this setting. The spill manager encrypts files regardless of directory selection. Provision the directory on the mounted volume before starting Antfly. Native operators that need spill fail if the directory cannot be opened. Without this setting they use `/tmp`. Protected SQL executions that disable spill keep that restriction. Serverless query workers also use this variable for their independently configured spill.
 - **Lite.** An encrypted host volume protects a closed `.aflite` file on that volume. An ordinary file copy reads the unlocked contents. Treat the destination as another copy of the database. Lite already encrypts scoped secret records in its private catalog. For protection that travels with the file, supply a file keyring to standalone, the Lite CLI, or an embedded client. Native Zig hosts can implement a key provider. [Lite storage](LITE.md) · [Scoped secret storage](pkg/antfly-embedded/src/storage/lite/secret_store.zig)
 - **Object storage.** Apply provider-side encryption and access policies to every configured bucket or prefix containing artifacts, manifests, WAL, progress or catalog state. Include replicas and backup destinations. Verify which key protects a newly written object and which identities can download it. An authorized download can produce a plaintext copy. [Object storage configuration](../docs/reference/s3-storage.md)
 - **Backups.** Protect staging, transfer and destination independently. Give the backup writer and recovery operator the permissions each needs, and keep recovery keys available through the full retention period. Exercise a restore into an isolated deployment with its own identity. For a retained AFB that must stay confidential after download, use `antfly backup encrypt` while the plaintext archive is still on trusted storage. Track any surviving plaintext copies through their retention period.
@@ -2932,6 +2932,53 @@ Both commands publish a new file containing a consistent snapshot. Rewrap keeps 
 
 A portable `.afb` export contains plaintext. For encrypted portable archives, server input restore and offline inspection read the AFB and its table manifest from authenticated frames. Plaintext multi-shard bundles also use direct reads from the open archive. Multi-shard restore validates all logical shards before copying them into the backup repository, which needs its own at-rest encryption. Server input restore of a full native AFE bundle verifies its shard trees directly from authenticated frames and writes files to the destination repository. Offline inspection reads ordinary and managed native checkpoints directly from full AFE bundles. Legacy logical AFE inspection reads the shard directly from authenticated frames and decodes it into a private database with a task-local data key. Plaintext native restore materializes component files under `--staging-dir`. The single-table Lite CLI authenticates the source once and reopens bounded groups of encrypted frames as the AFB reader seeks. Native tests recovered a Go-produced AFB1 fixture and a released server AFB2 fixture through this path. Promoting an encrypted Lite database stages an ordinary portable backup for the server. Put both the promotion scratch (`--staging-dir`, defaulting to the encrypted source file's directory when a file keyring is supplied) and the shared backup destination on encrypted storage. [Backup formats and keys](BACKUPS.md#encrypted-afb-exports)
 
+## Shared storage protection
+
+The [SQL spill manager](pkg/antfly-embedded/src/sql/spill.zig) owns the
+protection decision for all its files. Query operators, lake segment
+builders, distributed workers and search callers supply budgets and
+placement. They cannot request a plaintext spill. The manager seals
+aligned batches before dispatch, so background writers only receive
+ciphertext. It accounts for the resident page table separately from
+on-disk bytes.
+
+[Authenticated scratch](pkg/antfly-embedded/src/storage/authenticated_scratch.zig)
+owns disposable XChaCha20-Poly1305 keys and binds each write to its offset
+and version. The [artifact spool](pkg/antfly-embedded/src/storage/artifact_spool.zig)
+shares that primitive with SQL. It stores a 16-byte tag alongside each
+64 KiB block. SQL keeps tags in memory to preserve file offsets. Neither
+path needs a key provider during reads or writes. Losing the process
+discards the keys, so these files cannot serve as checkpoints.
+
+Lite, portable backups and Raft snapshots use a common
+[fixed-size envelope](pkg/antfly-embedded/src/common/secret_record.zig).
+The owner supplies the expected identity independently of the file.
+Opening the envelope authenticates that identity and returns the concrete
+wrapping key ID and cipher. The storage engine retains the data key for
+I/O and controls its own record encoding. The envelope does not grant
+field access, verify signatures or supply keys to pgcrypto.
+
+The [stream writer](pkg/antfly-embedded/src/storage/authenticated_stream.zig)
+handles buffering, flush and finalization for portable backups and Raft
+snapshot payloads. The framing mode is selected at compile time. Raft
+holds partial blocks across flushes and verifies the expected total length.
+Backups allow short frames on flush and seal an empty terminal frame.
+An output error stops the stream even if it occurs during finalization.
+The owner still selects the identity binding, nonce and cipher for each
+record.
+
+[Retirement checks](../scripts/verify_retained_backup_keys.py) preserve
+the scope, role, member, key reference, observed ciphers and required
+recovery checks for each component. A provider version is recorded only
+when available. Object generations and storage revisions cannot establish
+a provider version. Incomplete cipher evidence cannot clear a cipher for
+retirement.
+
+These guarantees apply to the owners listed here. Separate lake staging
+directories and native index builders still need encrypted volumes.
+A common durable table context and shared streaming readers across
+engines remain open work.
+
 ## Proposed native protection
 
 | Selection | What Antfly would persist | Query and recovery behavior |
@@ -4578,7 +4625,7 @@ wide workload exercised spill and checked cleanup.
 Protected joins and ordered protected reads can use authenticated
 temporary files, including the result spool for paged delivery. The streaming and materialized executors both check the
 bound scans, including protected keys omitted from the output. Each
-logical run gets a fresh ChaCha20-Poly1305 key from the operating
+logical run gets a fresh XChaCha20-Poly1305 key from the operating
 system. Only ciphertext reaches the unlinked file. The executor keeps
 the key, length, and current tag and counter for each 4 KiB page in
 memory, charged to the statement. A partial write authenticates the
@@ -4589,8 +4636,8 @@ The statement retains its disk and memory limits. A zero spill allowance
 still prohibits disk use. Failure to obtain randomness, open the directory
 or authenticate a page stops the operation. Spill file sizes and access
 patterns remain visible. Continue to provision `ANTFLY_SQL_SPILL_DIR` on
-an encrypted volume for all SQL workers. Ordinary SQL and search scratch
-files do not inherit a managed join’s key.
+an encrypted volume for all SQL workers. Ordinary SQL and search runs using the spill
+manager also receive independent disposable keys.
 
 Stripped Debug CLI `b69f23745ee2` passed the expanded clustered
 Pgwire case on encrypted APFS with 256 additional protected rows per

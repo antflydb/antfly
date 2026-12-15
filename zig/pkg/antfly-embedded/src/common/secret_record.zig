@@ -176,21 +176,61 @@ pub fn decode(encoded: []const u8) !View {
     };
 }
 
+/// A fixed-size storage key payload. The engine constructs the identity
+/// from the trusted owner and generation. Framing, key resolution and
+/// authenticated key metadata stay at the provider boundary.
+pub fn KeyEnvelope(comptime size: usize, comptime bad_size: anyerror) type {
+    comptime std.debug.assert(size > 0 and size <= contract.max_value_bytes);
+    return struct {
+        const Self = @This();
+        provider: KeyProvider,
+        identity: Identity,
+
+        pub fn wrap(self: Self, a: std.mem.Allocator, io: std.Io, payload: *const [size]u8) ![]u8 {
+            return seal(a, io, self.provider, self.identity, payload);
+        }
+
+        /// The returned descriptor borrows the encoded envelope. No
+        /// provider is retained by the unwrapped key or consulted per page.
+        pub fn unlock(self: Self, encoded: []const u8, out: *[size]u8) !KeyDependency {
+            errdefer std.crypto.secureZero(u8, out);
+            try self.identity.validate();
+            const view = try decode(encoded);
+            if (view.ciphertext.len != size) return bad_size;
+            try authenticate(self.provider, self.identity, view, out);
+            return .{ .identity = view.identity, .key_id = view.key_id, .cipher = view.cipher };
+        }
+    };
+}
+
+/// Only returned after authentication. The revision identifies the
+/// enclosed object. The concrete provider key ID identifies its wrapper.
+pub const KeyDependency = struct {
+    identity: Identity,
+    key_id: []const u8,
+    cipher: Cipher,
+};
+
+fn authenticate(provider: KeyProvider, expected: Identity, view: View, out: []u8) !void {
+    if (!expected.eql(view.identity) or out.len != view.ciphertext.len) return error.CorruptInput;
+    var key: DataKey = undefined;
+    defer std.crypto.secureZero(u8, &key);
+    try provider.unwrap(expected, view.key_id, view.wrapped_key, &key);
+    switch (view.cipher) {
+        .xchacha20_poly1305 => Aead.decrypt(out, view.ciphertext, view.tag, view.associated_data, view.nonce, key) catch return error.CorruptInput,
+        .aes256_gcm => Aes.decrypt(out, view.ciphertext, view.tag, view.associated_data, view.nonce[0..Aes.nonce_length].*, key) catch return error.CorruptInput,
+    }
+}
+
 /// `expected` must come from the trusted storage index/committed revision, not
 /// decode(encoded). AEAD alone cannot detect replay of an older valid record.
 pub fn open(alloc: std.mem.Allocator, provider: KeyProvider, expected: Identity, encoded: []const u8) !SecretBytes {
     try expected.validate();
     const record = try decode(encoded);
     if (!expected.eql(record.identity)) return error.CorruptInput;
-    var key: DataKey = undefined;
-    defer std.crypto.secureZero(u8, &key);
-    try provider.unwrap(expected, record.key_id, record.wrapped_key, &key);
     var result = SecretBytes{ .bytes = try alloc.alloc(u8, record.ciphertext.len) };
     errdefer result.deinit(alloc);
-    switch (record.cipher) {
-        .xchacha20_poly1305 => Aead.decrypt(result.bytes, record.ciphertext, record.tag, record.associated_data, record.nonce, key) catch return error.CorruptInput,
-        .aes256_gcm => Aes.decrypt(result.bytes, record.ciphertext, record.tag, record.associated_data, record.nonce[0..Aes.nonce_length].*, key) catch return error.CorruptInput,
-    }
+    try authenticate(provider, expected, record, result.bytes);
     return result;
 }
 
@@ -354,4 +394,31 @@ test "secret record wire matches independent libsodium and AES-GCM vectors" {
     aes[4] = 1;
     aes[6] = 1;
     try std.testing.expectError(error.CorruptInput, open(std.testing.allocator, provider, test_identity, aes));
+}
+
+test "secret record storage key envelope rejects malformed payloads before provider access and clears outputs" {
+    const a = std.testing.allocator;
+    var backend: TestProvider = .{};
+    const envelope: KeyEnvelope(32, error.BadKeySize) = .{ .provider = backend.provider(), .identity = test_identity };
+    const payload: DataKey = @splat(12);
+    const encoded = try envelope.wrap(a, std.testing.io, &payload);
+    defer a.free(encoded);
+    var out: DataKey = undefined;
+    const dependency = try envelope.unlock(encoded, &out);
+    try std.testing.expectEqualSlices(u8, &payload, &out);
+    try std.testing.expect(dependency.identity.eql(test_identity));
+    try std.testing.expectEqualStrings("test-key-1", dependency.key_id);
+    try std.testing.expectEqual(.xchacha20_poly1305, dependency.cipher);
+    var mismatch = envelope;
+    mismatch.identity.revision += 1;
+    try std.testing.expectError(error.CorruptInput, mismatch.unlock(encoded, &out));
+    try std.testing.expect(std.mem.allEqual(u8, &out, 0));
+    const short = try seal(a, std.testing.io, backend.provider(), test_identity, "short");
+    defer a.free(short);
+    try std.testing.expectError(error.BadKeySize, envelope.unlock(short, &out));
+    try std.testing.expectEqual(1, backend.unwrap_calls);
+    encoded[encoded.len - 1] ^= 1;
+    try std.testing.expectError(error.CorruptInput, envelope.unlock(encoded, &out));
+    try std.testing.expect(std.mem.allEqual(u8, &out, 0));
+    try std.testing.expectEqual(2, backend.unwrap_calls);
 }

@@ -62,6 +62,12 @@ fn binding(config: Config, index: u64, term: u64) ![64]u8 {
     return std.fmt.bytesToHex(hash.finalResult(), .lower);
 }
 
+const Envelope = record.KeyEnvelope(48, error.InvalidSnapshotPayloadHeader);
+
+fn keyEnvelope(provider: record.KeyProvider, id: *const [64]u8) Envelope {
+    return .{ .provider = provider, .identity = .{ .scope = "antfly/raft/snapshot/file-key/v1", .key = id, .revision = 1 } };
+}
+
 pub fn wrap(a: std.mem.Allocator, io: std.Io, config: Config, index: u64, term: u64, cipher: *const Cipher) ![]u8 {
     const id = try binding(config, index, term);
     var ring: keyring.Keyring = .{ .alloc = a, .io = io, .path = config.keyring_path, .wrapping_key_id = config.wrapping_key_id };
@@ -69,16 +75,17 @@ pub fn wrap(a: std.mem.Allocator, io: std.Io, config: Config, index: u64, term: 
     defer std.crypto.secureZero(u8, &plain);
     plain[0..16].* = cipher.file_id;
     plain[16..48].* = cipher.key;
-    return record.seal(a, io, ring.provider(), .{ .scope = "antfly/raft/snapshot/file-key/v1", .key = &id, .revision = 1 }, &plain);
+    return keyEnvelope(ring.provider(), &id).wrap(a, io, &plain);
 }
 
 pub fn unlock(a: std.mem.Allocator, io: std.Io, config: Config, index: u64, term: u64, wrapped: []const u8) !Cipher {
-    if (wrapped.len > max_wrapped or (try record.decode(wrapped)).ciphertext.len != 48) return error.InvalidSnapshotPayloadHeader;
+    if (wrapped.len > max_wrapped) return error.InvalidSnapshotPayloadHeader;
     const id = try binding(config, index, term);
     var ring: keyring.Keyring = .{ .alloc = a, .io = io, .path = config.keyring_path };
-    var plain = try record.open(a, ring.provider(), .{ .scope = "antfly/raft/snapshot/file-key/v1", .key = &id, .revision = 1 }, wrapped);
-    defer plain.deinit(a);
-    return .{ .file_id = plain.bytes[0..16].*, .key = plain.bytes[16..48].* };
+    var plain: [48]u8 = undefined;
+    defer std.crypto.secureZero(u8, &plain);
+    _ = try keyEnvelope(ring.provider(), &id).unlock(wrapped, &plain);
+    return .{ .file_id = plain[0..16].*, .key = plain[16..48].* };
 }
 
 /// A source may flush between arbitrary writes. Only finish emits a short
@@ -92,12 +99,12 @@ pub const BlockWriter = struct {
     interface: std.Io.Writer,
     buffer: [block_bytes + Cipher.overhead]u8 = undefined,
     failure: ?anyerror = null,
+    closed: bool = false,
+    const Frames = @import("authenticated_stream.zig").FrameWriter(BlockWriter, .fixed_blocks, emit);
 
     pub fn init(self: *BlockWriter, io: std.Io, cipher: *const Cipher, output: *std.Io.Writer, limit: u64) void {
-        self.* = .{ .io = io, .cipher = cipher, .output = output, .limit = limit, .interface = .{ .vtable = &.{ .drain = drain, .flush = hold }, .buffer = self.buffer[0..block_bytes] } };
+        self.* = .{ .io = io, .cipher = cipher, .output = output, .limit = limit, .interface = .{ .vtable = &Frames.vtable, .buffer = self.buffer[0..block_bytes] } };
     }
-
-    fn hold(_: *std.Io.Writer) std.Io.Writer.Error!void {}
 
     fn emit(self: *BlockWriter) !void {
         const n = self.interface.end;
@@ -107,29 +114,10 @@ pub const BlockWriter = struct {
         try self.cipher.sealAt(self.io, body_domain, self.written, &[0]u8{}, self.buffer[0..n], sealed);
         try self.output.writeAll(sealed);
         self.written += n;
-        self.interface.end = 0;
-    }
-
-    fn drain(w: *std.Io.Writer, data: []const []const u8, splat: usize) std.Io.Writer.Error!usize {
-        const self: *BlockWriter = @fieldParentPtr("interface", w);
-        if (self.failure != null) return error.WriteFailed;
-        if (w.end == w.buffer.len) self.emit() catch |err| {
-            self.failure = err;
-            return error.WriteFailed;
-        };
-        for (data, 0..) |part, i| {
-            if (part.len == 0 or (i + 1 == data.len and splat == 0)) continue;
-            const n = @min(w.buffer.len - w.end, part.len);
-            @memcpy(w.buffer[w.end..][0..n], part[0..n]);
-            w.end += n;
-            return n;
-        }
-        return 0;
     }
 
     pub fn finish(self: *BlockWriter) !void {
-        if (self.failure) |err| return err;
-        try self.emit();
+        try Frames.finish(self);
         if (self.written != self.limit) return error.SnapshotArtifactSizeMismatch;
     }
 

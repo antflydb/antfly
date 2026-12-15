@@ -68,6 +68,7 @@ test "Lite file write cipher policy selects the enrolled suite and rejects incom
 }
 
 pub const FileCipher = struct {
+    const Envelope = record.KeyEnvelope(@sizeOf(record.DataKey), error.InvalidLiteFileKey);
     file_id: [16]u8,
     key: record.DataKey,
     suite: Suite = .xchacha20_poly1305,
@@ -97,7 +98,7 @@ pub const FileCipher = struct {
 
     pub fn wrap(self: *const FileCipher, allocator: std.mem.Allocator, io: std.Io, provider: record.KeyProvider) ![]u8 {
         const id = std.fmt.bytesToHex(self.file_id, .lower);
-        return record.seal(allocator, io, provider, identity(self.suite, &id), &self.key);
+        return (Envelope{ .provider = provider, .identity = identity(self.suite, &id) }).wrap(allocator, io, &self.key);
     }
 
     pub fn envelopeSuite(file_id: [16]u8, envelope: []const u8) !Suite {
@@ -110,12 +111,12 @@ pub const FileCipher = struct {
         return error.CorruptInput;
     }
 
-    pub fn unlock(allocator: std.mem.Allocator, provider: record.KeyProvider, file_id: [16]u8, envelope: []const u8) !FileCipher {
+    pub fn unlock(_: std.mem.Allocator, provider: record.KeyProvider, file_id: [16]u8, envelope: []const u8) !FileCipher {
         const suite = try envelopeSuite(file_id, envelope);
         const id = std.fmt.bytesToHex(file_id, .lower);
-        var plain = try record.open(allocator, provider, identity(suite, &id), envelope);
-        defer plain.deinit(allocator);
-        return .{ .file_id = file_id, .key = plain.bytes[0..XChaCha.key_length].*, .suite = suite };
+        var file: FileCipher = .{ .file_id = file_id, .key = undefined, .suite = suite };
+        _ = try (Envelope{ .provider = provider, .identity = identity(suite, &id) }).unlock(envelope, &file.key);
+        return file;
     }
 
     fn associated(self: *const FileCipher, comptime domain: []const u8, offset: u64, binding: anytype) [domain.len + 16 + 8 + binding.len]u8 {

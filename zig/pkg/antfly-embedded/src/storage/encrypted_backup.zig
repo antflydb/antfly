@@ -170,6 +170,8 @@ fn writeKeyEnvelope(out: *std.Io.Writer, envelope: []const u8) !void {
     try out.writeAll(envelope);
 }
 
+const KeyEnvelope = record.KeyEnvelope(@sizeOf(record.DataKey), error.InvalidEncryptedBackup);
+
 const Header = struct {
     prefix: Prefix,
     cipher: Cipher,
@@ -189,10 +191,11 @@ const Header = struct {
         defer alloc.free(envelope);
         try input.readSliceAll(envelope);
         const id = std.fmt.bytesToHex(prefix[magic.len + 2 ..].*, .lower);
-        var key = try record.open(alloc, provider, expected orelse keyIdentity(&id), envelope);
+        const owner: KeyEnvelope = .{ .provider = provider, .identity = expected orelse keyIdentity(&id) };
+        var key: record.SecretBytes = .{ .bytes = try alloc.alloc(u8, @sizeOf(record.DataKey)) };
         errdefer key.deinit(alloc);
-        if (key.bytes.len != @sizeOf(record.DataKey)) return error.InvalidEncryptedBackup;
-        if (wrapping_key_id) |id_out| id_out.* = try alloc.dupe(u8, (try record.decode(envelope)).key_id);
+        const dependency = try owner.unlock(envelope, key.bytes[0..@sizeOf(record.DataKey)]);
+        if (wrapping_key_id) |id_out| id_out.* = try alloc.dupe(u8, dependency.key_id);
         return .{ .prefix = prefix, .cipher = cipher, .key = key };
     }
 };
@@ -211,6 +214,8 @@ pub const Sealer = struct {
     next_frame: u64 = 1,
     framed_bytes: u64 = 0,
     closed: bool = false,
+    failure: ?anyerror = null,
+    const Frames = @import("authenticated_stream.zig").FrameWriter(Sealer, .terminated, writeFrame);
 
     pub fn init(alloc: Allocator, io: std.Io, provider: record.KeyProvider, manifest: []const u8, out: *std.Io.Writer) !Sealer {
         return initScoped(alloc, io, provider, null, manifest, out);
@@ -237,7 +242,7 @@ pub const Sealer = struct {
         defer std.crypto.secureZero(u8, &key);
         try io.randomSecure(&key);
         const id = std.fmt.bytesToHex(prefix[magic.len + 2 ..].*, .lower);
-        const wrapped = try record.seal(alloc, io, provider, expected orelse keyIdentity(&id), &key);
+        const wrapped = try (KeyEnvelope{ .provider = provider, .identity = expected orelse keyIdentity(&id) }).wrap(alloc, io, &key);
         defer alloc.free(wrapped);
         const buffer = try alloc.alloc(u8, chunk_bytes);
         errdefer alloc.free(buffer);
@@ -254,7 +259,7 @@ pub const Sealer = struct {
         encryptFrame(cipher, &manifest_epoch, encrypted_manifest, first[4..], manifest, &prefix, 0, key);
         try out.writeAll(&first);
         try out.writeAll(encrypted_manifest);
-        return .{ .interface = .{ .buffer = buffer, .vtable = &.{ .drain = drain } }, .output = out, .prefix = prefix, .cipher = cipher, .key = key };
+        return .{ .interface = .{ .buffer = buffer, .vtable = &Frames.vtable }, .output = out, .prefix = prefix, .cipher = cipher, .key = key };
     }
 
     pub fn deinit(self: *Sealer, alloc: Allocator) void {
@@ -266,8 +271,6 @@ pub const Sealer = struct {
     }
 
     fn writeFrame(self: *Sealer) std.Io.Writer.Error!void {
-        if (self.closed) return error.WriteFailed;
-        errdefer self.closed = true;
         const bytes = self.interface.buffer[0..self.interface.end];
         self.framed_bytes = std.math.add(u64, self.framed_bytes, bytes.len) catch return error.WriteFailed;
         var frame: [4 + tag_length]u8 = undefined;
@@ -277,27 +280,10 @@ pub const Sealer = struct {
         encryptFrame(self.cipher, &self.epoch, bytes, frame[4..], bytes, &self.prefix, index, self.key);
         try self.output.writeAll(&frame);
         try self.output.writeAll(bytes);
-        self.interface.end = 0;
-    }
-
-    fn drain(w: *std.Io.Writer, data: []const []const u8, splat: usize) std.Io.Writer.Error!usize {
-        const self: *Sealer = @fieldParentPtr("interface", w);
-        if (self.closed) return error.WriteFailed;
-        if (w.end != 0) try self.writeFrame();
-        for (data, 0..) |part, i| {
-            if (part.len == 0 or (i == data.len - 1 and splat == 0)) continue;
-            const n = @min(part.len, w.buffer.len);
-            @memcpy(w.buffer[0..n], part[0..n]);
-            w.end = n;
-            return n;
-        }
-        return 0;
     }
 
     pub fn finish(self: *Sealer) !void {
-        try self.interface.flush();
-        try self.writeFrame();
-        self.closed = true;
+        try Frames.finish(self);
     }
 
     pub fn plaintextSize(self: *const Sealer) u64 {
@@ -332,7 +318,7 @@ pub fn rewrap(alloc: Allocator, io: std.Io, old: record.KeyProvider, new: record
     defer header.key.deinit(alloc);
     _ = try writeCipher(header.cipher);
     const id = std.fmt.bytesToHex(header.prefix[magic.len + 2 ..].*, .lower);
-    const wrapped = try record.seal(alloc, io, new, keyIdentity(&id), header.key.bytes);
+    const wrapped = try (KeyEnvelope{ .provider = new, .identity = keyIdentity(&id) }).wrap(alloc, io, header.key.bytes[0..@sizeOf(record.DataKey)]);
     defer alloc.free(wrapped);
     try staged.writeAll(&header.prefix);
     try writeKeyEnvelope(staged, wrapped);
@@ -1045,7 +1031,7 @@ test "encrypted backup stream reads AES frames across epochs in either direction
     for (1..frames_per_gcm_key + 2) |index| {
         std.mem.writeInt(u64, payload[0..8], index, .little);
         try sealer.interface.writeAll(&payload);
-        try sealer.writeFrame();
+        try sealer.interface.flush();
     }
     try sealer.finish();
     try writer.end();
