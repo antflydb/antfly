@@ -21,6 +21,7 @@ import secrets
 import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
+from datetime import datetime, timedelta, timezone
 
 import pytest
 import requests
@@ -591,6 +592,86 @@ def _schema(parent=None):
             }
         ]
     return result
+
+
+@backups._replication_backends(auth_enabled=True)
+def test_coordinated_ttl_cascades_after_cold_quorum(three_by_three_backup_cluster):
+    cluster = three_by_three_backup_cluster
+    if cluster.backend == "quepaxa":
+        cluster._enroll_store_roots()
+    parent, child = "ttl_parent", "ttl_child"
+    parent_schema = _schema()
+    parent_schema["ttl"] = {"field": "expires", "duration": "30s"}
+    parent_schema["document_schemas"]["row"]["schema"]["properties"]["expires"] = {
+        "type": "datetime"
+    }
+    child_schema = _schema(parent)
+    child_schema["foreign_keys"][0]["not_valid"] = True
+
+    with requests.Session() as session:
+        session.auth = ("admin", backups.AUTH_BOOTSTRAP_PASSWORD)
+        groups = {}
+        for table, schema in ((parent, parent_schema), (child, child_schema)):
+            backups._create_cluster_table_when_admitted(
+                cluster, session, table, {"num_shards": 1, "schema": schema}
+            )
+            topology = wait_until(
+                lambda: cluster.fully_replicated_topology(table, shard_count=1),
+                timeout_s=90,
+            )
+            assert topology, cluster.debug_logs()
+            groups[table] = next(iter(topology[1]))
+        assert groups[parent] != groups[child]
+
+        start = time.monotonic()
+        now = datetime.now(timezone.utc)
+        later = now + timedelta(days=1)
+        backups._seed_cluster_docs_when_writable(
+            cluster,
+            session,
+            parent,
+            {
+                "due-parent": {"id": 17, "expires": now.isoformat()},
+                "live-parent": {"id": 18, "expires": later.isoformat()},
+            },
+        )
+        backups._seed_cluster_docs_when_writable(
+            cluster, session, child, {"due-child": {"id": 17}, "live-child": {"id": 18}}
+        )
+
+        def status(voter, table, key):
+            try:
+                response = session.get(
+                    f"{cluster.data_api_urls[voter]}/tables/{table}/documents/{key}",
+                    timeout=5,
+                )
+                return response.status_code
+            except requests.RequestException:
+                return None
+
+        # The child has no TTL. Its disappearance requires an applied cascade.
+        assert status(0, child, "due-child") == 200, cluster.debug_logs()
+        offline = cluster.data_node_ids[0]
+        if cluster.backend == "raft":
+            leader = cluster.wait_for_group_leader(groups[parent])
+            offline = int(leader["leader_store_id"])
+            assert offline in cluster.data_node_ids
+        voters = tuple(
+            index
+            for index, node_id in enumerate(cluster.data_node_ids)
+            if node_id != offline
+        )
+        assert time.monotonic() - start < 30, "parent TTL elapsed before the crash"
+        cluster.restart_cold_majority(metadata=False, voters=voters)
+        assert wait_until(
+            lambda: all(
+                status(voter, child, "due-child") == 404
+                and status(voter, child, "live-child") == 200
+                and status(voter, parent, "live-parent") == 200
+                for voter in voters
+            ),
+            timeout_s=100,
+        ), cluster.debug_logs()
 
 
 @backups._replication_backends(auth_enabled=True)
