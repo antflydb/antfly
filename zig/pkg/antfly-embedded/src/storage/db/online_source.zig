@@ -55,6 +55,18 @@ pub const Progress = struct {
     local_seal_digest: [32]u8 = @splat(0),
     local_cleanup_complete: bool = false,
     artifact_catalog: ?@import("artifact_inventory.zig").Binding = null,
+    dag_enrollment: ?contract.DagEnrollment = null,
+
+    pub fn jsonStringify(self: Progress, stream: anytype) @TypeOf(stream.*).Error!void {
+        try stream.beginObject();
+        inline for (@typeInfo(Progress).@"struct".field_names) |name| {
+            if ((comptime !std.mem.eql(u8, name, "dag_enrollment")) or self.dag_enrollment != null) {
+                try stream.objectField(name);
+                try stream.write(@field(self, name));
+            }
+        }
+        try stream.endObject();
+    }
 };
 
 fn key(slot: usize) [prefix.len + 1]u8 {
@@ -84,7 +96,7 @@ fn encode(value: Progress) [encoded_size]u8 {
     @memcpy(bytes[141..173], &value.snapshot_certificate);
     bytes[173] = @backingInt(value.snapshot_phase);
     @memcpy(bytes[174..206], &value.local_seal_digest);
-    bytes[206] = @intFromBool(value.local_cleanup_complete);
+    bytes[206] = @as(u8, @intFromBool(value.local_cleanup_complete)) | (@as(u8, @intFromBool(value.dag_enrollment != null)) << 1);
     @memset(bytes[certificate_offset..checksum_offset], 0);
     if (value.published_certificate) |certificate| {
         const encoded = certificate.encode() catch unreachable; // Validated before atomic publication.
@@ -110,7 +122,7 @@ fn decode(bytes: []const u8) !Progress {
         @memcpy(upgraded[checksum_offset..], &digest(upgraded[0..checksum_offset]));
         return decode(&upgraded);
     }
-    if (bytes.len != encoded_size or !std.mem.eql(u8, bytes[0..4], "AOS6") or bytes[206] > 1 or
+    if (bytes.len != encoded_size or !std.mem.eql(u8, bytes[0..4], "AOS6") or bytes[206] > 3 or
         !std.mem.eql(u8, bytes[checksum_offset..encoded_size], &digest(bytes[0..checksum_offset]))) return error.OnlineSourceCorrupt;
     const result: Progress = .{
         .namespace = bytes[4..28].*,
@@ -128,7 +140,7 @@ fn decode(bytes: []const u8) !Progress {
         .artifact_catalog = if (std.mem.allEqual(u8, bytes[artifact_offset..checksum_offset], 0)) null else .{ .epoch = std.mem.readInt(u64, bytes[artifact_offset..][0..8], .little), .digest = bytes[artifact_offset + 8 .. artifact_offset + 40].*, .semantic_digest = bytes[artifact_offset + 40 .. artifact_offset + 72].*, .effect_protocol = std.mem.readInt(u16, bytes[artifact_offset + 72 .. checksum_offset], .little) },
         .snapshot_phase = std.enums.fromInt(SnapshotPhase, bytes[173]) orelse return error.OnlineSourceCorrupt,
         .local_seal_digest = bytes[174..206].*,
-        .local_cleanup_complete = bytes[206] == 1,
+        .local_cleanup_complete = (bytes[206] & 1) != 0,
     };
     if (result.artifact_catalog) |binding| if (!binding.valid()) return error.OnlineSourceCorrupt;
     if (result.consumer_epoch == 0 or result.admitted_applied_index == 0 or result.start > result.acknowledged or (result.local_cleanup_complete and result.phase != .released) or
@@ -143,12 +155,66 @@ fn decode(bytes: []const u8) !Progress {
     }
     return result;
 }
+const dag_prefix = prefix ++ "dag:";
+const dag_record_size = 32 + 24 + 1 + 32 + 32;
+
+fn dagKey(slot: usize) [dag_prefix.len + 1]u8 {
+    var result: [dag_prefix.len + 1]u8 = undefined;
+    @memcpy(result[0..dag_prefix.len], dag_prefix);
+    result[dag_prefix.len] = @intCast(slot);
+    return result;
+}
+
+fn encodeDagEnrollment(pin: [32]u8, enrollment: contract.DagEnrollment) [dag_record_size]u8 {
+    var bytes: [dag_record_size]u8 = undefined;
+    bytes[0..32].* = pin;
+    bytes[32..56].* = enrollment.authority_namespace;
+    bytes[56] = enrollment.domain_count;
+    bytes[57..89].* = enrollment.digest;
+    bytes[89..].* = digest(bytes[0..89]);
+    return bytes;
+}
+
+fn decodeDagEnrollment(raw: []const u8, pin: [32]u8) !contract.DagEnrollment {
+    if (raw.len != dag_record_size or !std.mem.eql(u8, raw[0..32], &pin) or
+        !std.mem.eql(u8, raw[89..], &digest(raw[0..89]))) return error.OnlineSourceCorrupt;
+    const value: contract.DagEnrollment = .{ .authority_namespace = raw[32..56].*, .domain_count = raw[56], .digest = raw[57..89].* };
+    if (!value.valid()) return error.OnlineSourceCorrupt;
+    return value;
+}
+
 fn load(txn: anytype, slot: usize) !?Progress {
     const bytes = txn.get(&key(slot)) catch |err| switch (err) {
         error.NotFound => return null,
         else => return err,
     };
-    return try decode(bytes);
+    var progress = try decode(bytes);
+    if (bytes.len != encoded_size or (bytes[206] & 2) == 0) return progress;
+    const enrollment = txn.get(&dagKey(slot)) catch |err| switch (err) {
+        error.NotFound => return error.OnlineSourceCorrupt,
+        else => return err,
+    };
+    progress.dag_enrollment = try decodeDagEnrollment(enrollment, progress.pin);
+    if (progress.artifact_catalog == null or !progress.artifact_catalog.?.supportsProducerWitnesses())
+        return error.OnlineSourceCorrupt;
+    return progress;
+}
+
+/// Recheck the donor's ordered enrollment at the transaction's own cut.
+/// Shape/ownership drift is a definite command rejection, while local
+/// allocation or storage errors are propagated for retry.
+pub fn requireDagEnrollment(alloc: std.mem.Allocator, txn: anytype, scope: Scope, expected: contract.DagEnrollment) !void {
+    const actual = @import("artifact_inventory.zig").dagMergeEnrollment(alloc, txn, scope.namespace(), scope) catch |err| switch (err) {
+        error.GraphConstraintBusy,
+        error.GraphConstraintNotReady,
+        error.GraphConstraintOwnerChanged,
+        error.GraphConstraintRevisionChanged,
+        error.InvalidArtifactCatalogCommand,
+        error.ArtifactCatalogDrift,
+        => return error.OnlineSourceScopeChanged,
+        else => return err,
+    };
+    if (!std.meta.eql(actual, @as(?contract.DagEnrollment, expected))) return error.OnlineSourceScopeChanged;
 }
 
 test "relational index system source publication retains full certificate and rejects inconsistent authority" {
@@ -392,9 +458,12 @@ pub fn stage(txn: anytype, command: Command, applied_index: u64) !void {
     const scope = command.scope();
     const existing = try find(txn, scope);
     if (command == .admit) {
+        if (command.admit.dag_enrollment) |enrollment|
+            try requireDagEnrollment(std.heap.page_allocator, txn, scope, enrollment);
         if (existing) |found| {
             if (found.progress.phase == .released) return error.OnlineSourceScopeChanged;
             if (!std.meta.eql(found.progress.artifact_catalog, command.admit.artifact_catalog)) return error.ArtifactCatalogDrift;
+            if (!std.meta.eql(found.progress.dag_enrollment, command.admit.dag_enrollment)) return error.OnlineSourceScopeChanged;
             _ = try admitRetention(txn, scope, command.admit.limit, command.admit.artifact_catalog, command.admit.ttl_sources);
             return;
         }
@@ -407,12 +476,27 @@ pub fn stage(txn: anytype, command: Command, applied_index: u64) !void {
         if (!std.mem.eql(u8, &catalog_digest, &scope.fence.catalog_digest)) return error.IntegrityCatalogChanged;
         var cleanup_pending = false;
         for (0..retained.max_consumers) |slot| {
-            if (try load(txn, slot)) |old| if (!old.local_cleanup_complete) {
+            const prior = try load(txn, slot);
+            if (prior) |old| if (!old.local_cleanup_complete) {
                 cleanup_pending = cleanup_pending or old.phase == .released;
                 continue;
             };
             const start = try admitRetention(txn, scope, command.admit.limit, command.admit.artifact_catalog, command.admit.ttl_sources);
-            try txn.put(&key(slot), &encode(.{ .namespace = scope.namespace(), .consumer_epoch = scope.consumer_epoch, .pin = scope.pin(), .start = start, .acknowledged = start, .admitted_applied_index = applied_index, .artifact_catalog = command.admit.artifact_catalog }));
+            if (command.admit.dag_enrollment) |enrollment| {
+                try txn.put(&dagKey(slot), &encodeDagEnrollment(scope.pin(), enrollment));
+            } else if (prior) |old| {
+                if (old.dag_enrollment != null) try txn.delete(&dagKey(slot));
+            }
+            try txn.put(&key(slot), &encode(.{
+                .namespace = scope.namespace(),
+                .consumer_epoch = scope.consumer_epoch,
+                .pin = scope.pin(),
+                .start = start,
+                .acknowledged = start,
+                .admitted_applied_index = applied_index,
+                .artifact_catalog = command.admit.artifact_catalog,
+                .dag_enrollment = command.admit.dag_enrollment,
+            }));
             try txn.put(@import("../source_pin_state.zig").key, &(@import("../source_pin_state.zig").Prepared{ .namespace = scope.namespace(), .pin = scope.pin(), .applied_index = applied_index, .retained_start = start, .scope_bytes = try scope.encode() }).encode());
             return;
         }
@@ -437,6 +521,11 @@ pub fn stage(txn: anytype, command: Command, applied_index: u64) !void {
             if (try @import("../source_pin_state.zig").load(txn)) |pending| if (std.mem.eql(u8, &pending.namespace, &progress.namespace) and std.mem.eql(u8, &pending.pin, &progress.pin)) try txn.delete(@import("../source_pin_state.zig").key);
         },
         .final_fence => |value| {
+            if (progress.dag_enrollment) |enrollment| {
+                try requireDagEnrollment(std.heap.page_allocator, txn, scope, enrollment);
+                if (try @import("../transactions.zig").TxnManager.hasRelationLifetimeDebtInView(std.heap.page_allocator, txn))
+                    return error.TransactionTopologyBusy;
+            }
             // Publication can race the snapshot even after its certificate
             // was accepted. The final source cut is the last replicated point
             // at which that race can be fenced before a receiver finishes.

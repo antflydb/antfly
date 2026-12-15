@@ -803,8 +803,11 @@ using the adopted proof. The shared Raft and QuePaxa merge test moves an
 active graph index and verifies a graph write made while snapshot transfer
 is paused, then checks another write after cutover. For an enabled DAG, each owner can derive an enrollment digest from its
 ordered catalog, the active domain generations, and the receiver's authority
-namespace. Admission compares those digests for the same transition. Active
-DAG cohorts still require the ordered handoff for cycle and visibility state.
+namespace. Admission compares those digests for the same transition. The donor
+can persist that proof with its exact source pin and recheck it at snapshot
+export and the final source fence. Enabling active DAG merges in the runtime
+still requires ordered receiver acceptance and cutover of cycle and visibility
+state.
 [Active graph merge test](../../e2e/antfly/test_online_merge_recovery.py)
 
 The release gates include broader shard merge and relocation coverage, production

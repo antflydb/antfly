@@ -103,7 +103,7 @@ pub const row_protocol = protocol.batch_row_producer_protocol_version;
 pub const transaction_protocol = protocol.batch_nonhistory_producer_protocol_version;
 pub const retirement_protocol = protocol.batch_sql_drop_control_protocol_version;
 pub const five_voter_successor_decoder_version: u16 = 84;
-pub const decoder_version = protocol.batch_active_graph_merge_protocol_version;
+pub const decoder_version = protocol.batch_protocol_version;
 // The first hosted release includes schema controls, SQL DROP fencing,
 // distributed transactions, and SQL locks. A decoding quorum can activate them.
 const baseline_decoder_version = protocol.batch_sql_lock_protocol_version;

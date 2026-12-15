@@ -128,8 +128,22 @@ pub fn namespaceBytes(value: identity.Namespace) [24]u8 {
     return result;
 }
 
+pub const DagEnrollment = @import("artifact_inventory.zig").DagMergeEnrollment;
+
+pub const Admit = struct {
+    scope: Scope,
+    limit: u64 = 256 * 1024 * 1024,
+    artifact_catalog: ?@import("artifact_inventory.zig").Binding = null,
+    ttl_sources: bool = false,
+    dag_enrollment: ?DagEnrollment = null,
+
+    pub fn nativeJsonSkipField(self: Admit, comptime name: []const u8) bool {
+        return std.mem.eql(u8, name, "dag_enrollment") and self.dag_enrollment == null;
+    }
+};
+
 pub const Command = union(enum) {
-    admit: struct { scope: Scope, limit: u64 = 256 * 1024 * 1024, artifact_catalog: ?@import("artifact_inventory.zig").Binding = null, ttl_sources: bool = false },
+    admit: Admit,
     acknowledge: struct { scope: Scope, previous: u64, next: u64 },
     release: Scope,
     final_fence: struct { scope: Scope, expected_sequence: u64 },
@@ -149,6 +163,12 @@ pub const Command = union(enum) {
             .admit => |value| {
                 if (value.limit < 16 * 1024 * 1024) return error.InvalidOnlineSourceCommand;
                 if (value.artifact_catalog) |binding| if (!binding.valid()) return error.InvalidOnlineSourceCommand;
+                if (value.dag_enrollment) |enrollment| {
+                    if (!enrollment.valid() or value.scope.authority != .raft or value.scope.fence.role != .merge_source or
+                        !std.mem.eql(u8, &enrollment.authority_namespace, &namespaceBytes(value.scope.receiver_namespace)) or
+                        value.artifact_catalog == null or !value.artifact_catalog.?.supportsProducerWitnesses())
+                        return error.InvalidOnlineSourceCommand;
+                }
             },
             .acknowledge => |value| if (value.next < value.previous) return error.InvalidOnlineSourceCommand,
             .reclaim => |value| if (value.frame_limit == 0 or value.frame_limit > 128 or value.byte_limit == 0 or value.byte_limit > 16 * 1024 * 1024) return error.InvalidOnlineSourceCommand,

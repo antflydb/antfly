@@ -92,7 +92,8 @@ pub const batch_merge_proof_completion_protocol_version: u16 = 84;
 pub const batch_merge_graph_proof_protocol_version: u16 = 85;
 /// Version 86 admits active ordinary graph catalogs and retains their afterimages.
 pub const batch_active_graph_merge_protocol_version: u16 = 86;
-pub const batch_protocol_version: u16 = batch_active_graph_merge_protocol_version;
+pub const batch_dag_merge_enrollment_protocol_version: u16 = 87;
+pub const batch_protocol_version: u16 = batch_dag_merge_enrollment_protocol_version;
 pub const maximum_decodable_batch_protocol_version: u16 = batch_protocol_version;
 pub const batch_split_origin_enrollment_protocol_version: u16 = 54;
 pub const batch_split_history_seed_protocol_version: u16 = 53;

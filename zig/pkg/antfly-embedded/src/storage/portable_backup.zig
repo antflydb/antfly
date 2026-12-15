@@ -873,10 +873,22 @@ fn prepareSourceGraphTransfer(alloc: Allocator, scan: *DocStore.Txn, proof: Sour
 }
 
 fn exportPortableSnapshot(alloc: Allocator, scan: *DocStore.Txn, out: *PortableOutput, cohort: ?CohortProof, source_copy: ?SourceCopyProof) !void {
-    // The relational cohort and source-copy proofs enroll different state.
-    // No portable format carries the table-wide DAG ledger or pending votes.
-    if (try @import("db/artifact_inventory.zig").requiresDagCohort(alloc, scan))
+    // A merge source may export graph rows without the cycle ledger only
+    // when its ordered admission proves that ledger stays on the receiver.
+    const inventory = @import("db/artifact_inventory.zig");
+    const online_source = @import("db/online_source.zig");
+    const dag_enrollment = if (source_copy) |proof| dag: {
+        const progress = online_source.status(scan, proof.scope) catch |err| switch (err) {
+            error.OnlineSourceScopeChanged => break :dag null,
+            else => return err,
+        };
+        break :dag progress.dag_enrollment;
+    } else null;
+    if (dag_enrollment) |enrollment| {
+        try online_source.requireDagEnrollment(alloc, scan, source_copy.?.scope, enrollment);
+    } else if (try inventory.requiresDagCohort(alloc, scan)) {
         return error.CoordinatedConstraintPortableBackupUnsupported;
+    }
     // Pending jobs are local control state, not portable primary records.
     // Refuse the immutable cut rather than silently omitting their authority.
     {
@@ -4609,11 +4621,11 @@ test "online merge graph export requires the exact pinned catalog and tail capab
     };
     const invalid = try std.mem.concat(alloc, u8, &.{ key, "malformed" });
     defer alloc.free(invalid);
-    const cases = [_]struct { protocol: u16, key: []const u8, value: []const u8, outcome: ?anyerror }{
-        .{ .protocol = 14, .key = key, .value = current, .outcome = error.OnlineMergeArtifactTailsUnsupported },
-        .{ .protocol = 16, .key = key, .value = stale, .outcome = error.GraphGenerationMismatch },
-        .{ .protocol = 16, .key = key, .value = current, .outcome = null },
-        .{ .protocol = 16, .key = invalid, .value = current, .outcome = error.InvalidGraphTransfer },
+    const cases = [_]struct { bind_artifacts: bool = true, key: []const u8, value: []const u8, outcome: ?anyerror }{
+        .{ .bind_artifacts = false, .key = key, .value = current, .outcome = error.OnlineMergeArtifactTailsUnsupported },
+        .{ .key = key, .value = stale, .outcome = error.GraphGenerationMismatch },
+        .{ .key = key, .value = current, .outcome = null },
+        .{ .key = invalid, .value = current, .outcome = error.InvalidGraphTransfer },
     };
     for (cases) |case| {
         var directory = std.testing.tmpDir(.{});
@@ -4629,9 +4641,9 @@ test "online merge graph export requires the exact pinned catalog and tail capab
             try txn.put(case.key, case.value);
             try doc_identity.writeNamespaceTxn(&txn, namespace);
             const catalog = try inventory.catalogs(&txn);
-            const desired = try inventory.desiredCommand(alloc, &txn, scope.namespace(), catalog, try inventory.status(alloc, &txn, scope.namespace()), case.protocol);
+            const desired = try inventory.desiredCommand(alloc, &txn, scope.namespace(), catalog, try inventory.status(alloc, &txn, scope.namespace()), 16);
             try inventory.stageOrdered(alloc, &txn, desired, 10);
-            try source.stage(&txn, .{ .admit = .{ .scope = scope, .limit = @import("retained_effects.zig").default_limit, .artifact_catalog = desired.binding } }, 11);
+            try source.stage(&txn, .{ .admit = .{ .scope = scope, .limit = @import("retained_effects.zig").default_limit, .artifact_catalog = if (case.bind_artifacts) desired.binding else null } }, 11);
             try txn.commit();
         }
         var sink = std.Io.Writer.Discarding.init(&.{});

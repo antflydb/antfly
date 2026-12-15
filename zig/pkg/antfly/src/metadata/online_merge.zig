@@ -29,12 +29,24 @@ pub const State = struct {
     scope: source.Scope,
     artifact_catalog: ?@import("antfly_local_sources").storage_db_artifact_inventory.Binding = null,
     receiver_artifact_catalog: ?@import("antfly_local_sources").storage_db_artifact_inventory.Binding = null,
+    dag_enrollment: ?source.DagEnrollment = null,
     phase: Phase = .admit,
     certificate: ?snapshot.Certificate = null,
     acknowledged: u64 = 0,
     final_sequence: u64 = 0,
     final_applied_index: u64 = 0,
     final_cut_digest: [32]u8 = @splat(0),
+
+    pub fn jsonStringify(self: State, stream: anytype) @TypeOf(stream.*).Error!void {
+        try stream.beginObject();
+        inline for (@typeInfo(State).@"struct".field_names) |name| {
+            if ((comptime !std.mem.eql(u8, name, "dag_enrollment")) or self.dag_enrollment != null) {
+                try stream.objectField(name);
+                try stream.write(@field(self, name));
+            }
+        }
+        try stream.endObject();
+    }
 
     pub fn terminal(self: State) bool {
         return self.phase == .complete or self.phase == .cancelled;
@@ -50,6 +62,12 @@ pub const State = struct {
         if (self.version != 1 or self.revision == 0) return error.InvalidOnlineMergeState;
         if (self.artifact_catalog) |binding| if (!binding.valid()) return error.InvalidOnlineMergeState;
         if (self.receiver_artifact_catalog) |binding| if (binding.epoch == 0 or self.artifact_catalog == null or !binding.compatible(self.artifact_catalog.?)) return error.InvalidOnlineMergeState;
+        if (self.dag_enrollment) |enrollment| {
+            if (!enrollment.valid() or self.scope.authority != .raft or self.scope.fence.role != .merge_source or
+                self.artifact_catalog == null or !self.artifact_catalog.?.supportsProducerWitnesses() or self.receiver_artifact_catalog == null or
+                !std.mem.eql(u8, &enrollment.authority_namespace, &source.namespaceBytes(self.scope.receiver_namespace)))
+                return error.InvalidOnlineMergeState;
+        }
         if (self.certificate) |certificate| {
             _ = try certificate.encode();
             if (!certificate.cut.namespace.eql(self.scope.fence.namespace) or self.acknowledged < certificate.cut.retained_start)
@@ -106,7 +124,7 @@ pub fn updateAllowed(previous: State, next: State) bool {
     previous.validate() catch return false;
     next.validate() catch return false;
     if (previous.eql(next)) return true;
-    if (!std.meta.eql(previous.scope, next.scope) or !std.meta.eql(previous.artifact_catalog, next.artifact_catalog) or !std.meta.eql(previous.receiver_artifact_catalog, next.receiver_artifact_catalog) or previous.terminal() or
+    if (!std.meta.eql(previous.scope, next.scope) or !std.meta.eql(previous.artifact_catalog, next.artifact_catalog) or !std.meta.eql(previous.receiver_artifact_catalog, next.receiver_artifact_catalog) or !std.meta.eql(previous.dag_enrollment, next.dag_enrollment) or previous.terminal() or
         previous.revision == std.math.maxInt(u64) or next.revision != previous.revision + 1 or next.acknowledged < previous.acknowledged) return false;
     if (previous.certificate) |certificate| if (next.certificate == null or !certificate.eql(next.certificate.?)) return false;
     if (previous.certificate == null and next.certificate != null and !(previous.phase == .publish and next.phase == .snapshot)) return false;
@@ -218,7 +236,7 @@ fn verify(current: State, observation: Observation) !void {
     if (!std.meta.eql(current.scope, observation.scope)) return error.OnlineMergeReceiptMismatch;
     if (observation.retained_reclaimable > observation.retained_head or observation.retained_reclaimed > observation.retained_reclaimable) return error.OnlineMergeReceiptMismatch;
     if (observation.source_progress) |progress| {
-        if (!std.meta.eql(current.artifact_catalog, progress.artifact_catalog)) return error.OnlineMergeReceiptMismatch;
+        if (!std.meta.eql(current.artifact_catalog, progress.artifact_catalog) or !std.meta.eql(current.dag_enrollment, progress.dag_enrollment)) return error.OnlineMergeReceiptMismatch;
         if (!std.mem.eql(u8, &progress.namespace, &current.scope.namespace()) or progress.consumer_epoch != current.scope.consumer_epoch or
             !std.mem.eql(u8, &progress.pin, &current.scope.pin())) return error.OnlineMergeReceiptMismatch;
         if (current.certificate) |certificate| if (progress.admitted_applied_index != certificate.cut.applied_index or progress.start != certificate.cut.retained_start or
@@ -250,7 +268,7 @@ pub fn decide(current: State, observation: Observation, cancel: bool) !Decision 
                 if (value.phase != .retaining) return error.OnlineMergeReceiptMismatch;
                 if (value.snapshot_phase != .prepared) return advance(current, .publish);
             }
-            return .{ .execute = .{ .source_command = .{ .admit = .{ .scope = current.scope, .artifact_catalog = current.artifact_catalog, .ttl_sources = if (progress) |value| value.ttl_sources else true } } } };
+            return .{ .execute = .{ .source_command = .{ .admit = .{ .scope = current.scope, .artifact_catalog = current.artifact_catalog, .dag_enrollment = current.dag_enrollment, .ttl_sources = if (progress) |value| value.ttl_sources else true } } } };
         },
         .publish => {
             const value = progress orelse return error.OnlineMergeReceiptMismatch;
