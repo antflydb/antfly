@@ -37,6 +37,8 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
     return struct {
         const Self = @This();
         const hash_stride = 256;
+        const decision_page_slots = 256;
+        const DecisionPage = [decision_page_slots]u256;
         pub const Config = struct {
             node: u64,
             group: u64,
@@ -200,7 +202,10 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
         local: u8,
         store: Store,
         payloads: std.AutoHashMapUnmanaged(u256, Payload) = .{},
-        decisions: std.AutoHashMapUnmanaged(u64, u256) = .{},
+        // Hosted voters append a gap-free history. The slot is implicit in
+        // the page offset, so each retained decision occupies one digest.
+        decision_pages: std.ArrayList(*DecisionPage) = .empty,
+        sparse_decisions: std.AutoHashMapUnmanaged(u64, u256) = .{},
         first_requests: std.AutoHashMapUnmanaged(u128, u64) = .{},
         committed: u64 = 0,
         // An ordered voter cannot record the next unresolved slot before
@@ -358,13 +363,13 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
                     // Native projections may still refer to the exact command
                     // at this checkpoint. An imported snapshot can already
                     // lack that payload and instead certify its image by hash.
-                    const boundary = self.decisions.get(index).?;
+                    const boundary = self.decisionValue(index).?;
                     if (self.payloads.get(boundary).?.lsn != 0)
                         try suffix.put(a, boundary, {});
                 }
                 while (index < archive.cut.index) {
                     index += 1;
-                    try suffix.put(a, self.decisions.get(index).?, {});
+                    try suffix.put(a, self.decisionValue(index).?, {});
                 }
             }
 
@@ -373,7 +378,7 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
             var compacted: CompactedWrites = .{ .log = target };
             while (target.committed < archive.cut.index) {
                 const index = target.committed + 1;
-                const value = self.decisions.get(index).?;
+                const value = self.decisionValue(index).?;
                 const payload = self.payloads.get(value).?;
                 const epoch = self.originalEpoch(index);
                 if (key != null and payload.successor_epoch == 0 and !suffix.contains(value) and
@@ -800,7 +805,7 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
                 if (slot_bound and (request >> 64 != entry.index or fingerprint != null)) return error.WrongSlot;
                 if (self.activated) {
                     queued.decision = decisionFrame(entry.index, entry.value);
-                    try self.reserveDecision(request);
+                    try self.reserveDecision(payload);
                 } else {
                     queued.inherited = entry.encode();
                     try self.reserveInheritedDecision(entry, payload);
@@ -1006,7 +1011,9 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
             self.prefix_anchors.deinit(a);
             self.inherited_cuts.deinit(a);
             self.first_requests.deinit(a);
-            self.decisions.deinit(a);
+            for (self.decision_pages.items) |page| a.destroy(page);
+            self.decision_pages.deinit(a);
+            self.sparse_decisions.deinit(a);
             self.payloads.deinit(a);
             self.compacted_fingerprints.deinit(a);
             self.store.deinit();
@@ -1282,7 +1289,7 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
             var count: usize = 0;
             var prior: [44]u8 = undefined;
             if (pending_decision) |entry| {
-                try self.reserveDecision(entry.request);
+                try self.reserveDecision(self.payloads.get(entry.value).?);
                 prior = decisionFrame(entry.index, entry.value);
                 frames[0] = &prior;
                 count += 1;
@@ -1329,12 +1336,12 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
             try self.checkVoting();
             try self.checkSlot(id);
             try self.checkFrontier(id.index);
-            if (self.decisions.get(id.index)) |prior| {
+            if (self.decisionValue(id.index)) |prior| {
                 if (prior != value) return error.ConflictingDecision;
                 return;
             }
             const payload = try self.nativePayload(value, id.index);
-            try self.reserveDecision(payload.request);
+            try self.reserveDecision(payload);
             const lsn = try self.store.appendFrame(&decisionFrame(id.index, value));
             self.installNativeDecision(id.index, value, payload.request, lsn);
         }
@@ -1347,12 +1354,33 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
             return frame;
         }
 
-        fn reserveDecision(self: *Self, request: u128) !void {
-            // Filling a hole may make every buffered decision contiguous.
-            const next_count = try std.math.add(usize, self.decisions.count(), 1);
-            try self.prefix_anchors.ensureTotalCapacity(self.store.a, next_count / hash_stride);
-            try self.decisions.ensureUnusedCapacity(self.store.a, 1);
-            if (!self.first_requests.contains(request)) try self.first_requests.ensureUnusedCapacity(self.store.a, 1);
+        fn decisionValue(self: *const Self, index: u64) ?u256 {
+            if (!self.config.ordered_membership) return self.sparse_decisions.get(index);
+            const base = self.baseIndex();
+            if (index <= base or index > self.committed) return null;
+            const offset: usize = @intCast(index - base - 1);
+            return self.decision_pages.items[offset / decision_page_slots][offset % decision_page_slots];
+        }
+
+        fn reserveDecision(self: *Self, payload: Payload) !void {
+            const a = self.store.a;
+            if (self.config.ordered_membership) {
+                const offset = std.math.cast(usize, self.committed - self.baseIndex()) orelse return error.Overflow;
+                const next_count = try std.math.add(usize, offset, 1);
+                try self.prefix_anchors.ensureTotalCapacity(a, next_count / hash_stride);
+                const page_index = offset / decision_page_slots;
+                if (page_index == self.decision_pages.items.len) {
+                    try self.decision_pages.ensureUnusedCapacity(a, 1);
+                    self.decision_pages.appendAssumeCapacity(try a.create(DecisionPage));
+                }
+            } else {
+                // Filling a hole may make every buffered decision contiguous.
+                const next_count = try std.math.add(usize, self.sparse_decisions.count(), 1);
+                try self.prefix_anchors.ensureTotalCapacity(a, next_count / hash_stride);
+                try self.sparse_decisions.ensureUnusedCapacity(a, 1);
+            }
+            if (payload.successor_epoch == 0 and !payload.slot_bound and !self.first_requests.contains(payload.request))
+                try self.first_requests.ensureUnusedCapacity(a, 1);
         }
 
         fn installNativeDecision(self: *Self, index: u64, value: u256, request: u128, lsn: u64) void {
@@ -1361,26 +1389,32 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
         }
 
         fn installDecision(self: *Self, index: u64, value: u256, request: u128, epoch: u64) void {
-            if (self.config.ordered_membership) {
-                std.debug.assert(index == self.committed + 1);
-                if (self.payloads.get(value).?.successor_epoch != 0 and self.activated) self.sealed = index;
-            }
-            self.decisions.putAssumeCapacity(index, value);
             self.highest_observed = @max(self.highest_observed, index);
             const payload = self.payloads.get(value).?;
             if (payload.successor_epoch == 0 and !payload.slot_bound) {
                 const first = self.first_requests.get(request) orelse index;
                 self.first_requests.putAssumeCapacity(request, @min(first, index));
             }
-            while (self.committed != std.math.maxInt(u64)) {
-                const next_value = self.decisions.get(self.committed + 1) orelse break;
-                self.committed += 1;
-                // Ordered epochs install one slot at a time. Only a fixed
-                // epoch can expose buffered decisions beyond this index.
-                const original_epoch = if (self.committed == index) epoch else self.config.epoch;
-                self.prefix_hash = qp.membership.extend(self.prefix_hash, original_epoch, next_value);
-                if ((self.committed - self.baseIndex()) % hash_stride == 0) self.prefix_anchors.appendAssumeCapacity(self.prefix_hash);
+            if (self.config.ordered_membership) {
+                std.debug.assert(index == self.committed + 1);
+                if (payload.successor_epoch != 0 and self.activated) self.sealed = index;
+                const offset: usize = @intCast(index - self.baseIndex() - 1);
+                self.decision_pages.items[offset / decision_page_slots][offset % decision_page_slots] = value;
+                self.advanceCommitted(epoch, value);
+            } else {
+                self.sparse_decisions.putAssumeCapacity(index, value);
+                while (self.committed != std.math.maxInt(u64)) {
+                    const next_index = self.committed + 1;
+                    const next_value = self.sparse_decisions.get(next_index) orelse break;
+                    self.advanceCommitted(if (next_index == index) epoch else self.config.epoch, next_value);
+                }
             }
+        }
+
+        fn advanceCommitted(self: *Self, epoch: u64, value: u256) void {
+            self.committed += 1;
+            self.prefix_hash = qp.membership.extend(self.prefix_hash, epoch, value);
+            if ((self.committed - self.baseIndex()) % hash_stride == 0) self.prefix_anchors.appendAssumeCapacity(self.prefix_hash);
         }
 
         /// Upper bound on the index of every local durable vote or learned
@@ -1404,7 +1438,7 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
             try self.checkSlot(id);
             if (id.index <= self.baseIndex()) return error.HistoricalSlot;
             if (self.config.parent) |p| if (id.index <= p.index) return error.HistoricalSlot;
-            return self.decisions.get(id.index);
+            return self.decisionValue(id.index);
         }
 
         pub const RequestReceipt = struct { index: u64, value: u256 };
@@ -1415,7 +1449,7 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
             try self.checkReady();
             const first = self.first_requests.get(request) orelse return null;
             if (first > self.committed) return null;
-            return .{ .index = first, .value = self.decisions.get(first).? };
+            return .{ .index = first, .value = self.decisionValue(first).? };
         }
 
         /// Resolve an application's logical retry identity from authenticated
@@ -1455,7 +1489,7 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
             if (after > self.committed) return error.AppliedIndexAheadOfLog;
             if (after == self.committed) return null;
             const index = after + 1;
-            const value = self.decisions.get(index).?;
+            const value = self.decisionValue(index).?;
             const content = try self.fetch(a, value);
             const payload = self.payloads.get(value).?;
             const control = payload.successor_epoch != 0;
@@ -1466,7 +1500,7 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
                 .slot = original,
                 .value = value,
                 .first_index = first,
-                .disposition = if (control) .reconfigure else if (index == first) .execute else if (self.decisions.get(first).? == value) .duplicate else .request_conflict,
+                .disposition = if (control) .reconfigure else if (index == first) .execute else if (self.decisionValue(first).? == value) .duplicate else .request_conflict,
                 .content = content,
             };
         }
@@ -1478,7 +1512,7 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
             if (std.mem.indexOfScalar(u64, &self.config.members, from) == null) return error.UnknownVoter;
             try self.checkSlot(id);
             try self.checkFrontier(id.index);
-            if (self.decisions.get(id.index)) |known| {
+            if (self.decisionValue(id.index)) |known| {
                 if (known != value) return error.ConflictingDecision;
                 _ = try isControl(known, request, data);
                 return;
@@ -1487,7 +1521,7 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
                 return self.learn(id, value);
             defer self.store.a.free(prepared.frame);
             try self.checkPayloadSlot(prepared.payload, id.index);
-            try self.reserveDecision(request);
+            try self.reserveDecision(prepared.payload);
             try self.appendPayloadAndDecision(value, prepared, &decisionFrame(id.index, value));
             self.installNativeDecision(id.index, value, request, self.store.last_lsn);
         }
@@ -1526,7 +1560,7 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
             var i = index - distance % hash_stride;
             while (i < index) {
                 i += 1;
-                hash = qp.membership.extend(hash, self.originalEpoch(i), self.decisions.get(i).?);
+                hash = qp.membership.extend(hash, self.originalEpoch(i), self.decisionValue(i).?);
             }
             return hash;
         }
@@ -1539,7 +1573,7 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
             try self.checkReady();
             if (index <= self.baseIndex()) return error.SnapshotRequired;
             if (index > self.committed) return error.AppliedIndexAheadOfLog;
-            return .{ .epoch = self.originalEpoch(index), .value = self.decisions.get(index).? };
+            return .{ .epoch = self.originalEpoch(index), .value = self.decisionValue(index).? };
         }
 
         /// Verify exact command bytes supplied by a projection against the
@@ -1622,7 +1656,7 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
 
         pub fn authorizeHandoff(self: *Self, a: std.mem.Allocator, receiver: u64) !void {
             const cut = self.sealed orelse return error.ParentNotSealed;
-            const c = try self.fetch(a, self.decisions.get(cut).?);
+            const c = try self.fetch(a, self.decisionValue(cut).?);
             defer c.deinit(a);
             if (!qp.membership.contains(c.bytes(), receiver)) return error.UnknownVoter;
         }
@@ -1630,7 +1664,7 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
         /// A Raft return seals the WAL one entry beyond the application image.
         pub fn raftReturnCut(self: *const Self) ?u64 {
             const cut = self.sealed orelse return null;
-            return self.payloads.get(self.decisions.get(cut).?).?.raft_cut;
+            return self.payloads.get(self.decisionValue(cut).?).?.raft_cut;
         }
 
         /// Return the plan chosen by this sealed history. This evidence is
@@ -1638,7 +1672,7 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
         pub fn raftReturn(self: *Self, a: std.mem.Allocator) !RaftReturn {
             try self.checkReady();
             const cut = self.sealed orelse return error.ParentNotSealed;
-            const value = self.decisions.get(cut).?;
+            const value = self.decisionValue(cut).?;
             const payload = try self.nativePayload(value, cut);
             if (payload.raft_cut == null) return error.WrongSuccessor;
             const content = try self.fetch(a, value);
@@ -1650,7 +1684,7 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
         pub fn successorPlanDigest(self: *Self, a: std.mem.Allocator) !?[32]u8 {
             try self.checkReady();
             const cut = self.sealed orelse return error.ParentNotSealed;
-            const value = self.decisions.get(cut).?;
+            const value = self.decisionValue(cut).?;
             const payload = try self.nativePayload(value, cut);
             if (payload.raft_cut != null) return error.WrongSuccessor;
             const content = try self.fetch(a, value);
@@ -1689,7 +1723,7 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
             const parent = self.config.parent orelse return error.ParentHistoryRequired;
             if (!self.activated) return error.IncompleteHandoff;
             if (parent.index <= self.baseIndex()) return error.SnapshotRequired;
-            const value = self.decisions.get(parent.index) orelse return error.IncompleteHandoff;
+            const value = self.decisionValue(parent.index) orelse return error.IncompleteHandoff;
             const terminal = try self.fetch(a, value);
             defer terminal.deinit(a);
             const plan = try qp.membership.planDigest(terminal.bytes(), self.config.epoch);
@@ -1935,7 +1969,7 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
             if (self.archive_cut == null and self.voter_compaction_cut == null) {
                 if (self.compacted_snapshot) |snapshot| try self.verifyArchiveSnapshot(snapshot, anchor);
             }
-            const final = try self.fetch(self.store.a, self.decisions.get(anchor.index).?);
+            const final = try self.fetch(self.store.a, self.decisionValue(anchor.index).?);
             defer final.deinit(self.store.a);
             if (!qp.membership.matchesVoters(final.bytes(), self.config.epoch, &self.config.members)) return error.WrongSuccessor;
         }
@@ -2026,7 +2060,7 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
                 if (payload.raft_cut != null or payload.successor_epoch != entry.epoch + 1) return error.InvalidConsensusRecord;
                 try self.inherited_cuts.ensureUnusedCapacity(self.store.a, 1);
             }
-            try self.reserveDecision(payload.request);
+            try self.reserveDecision(payload);
         }
 
         fn installInheritedDecision(self: *Self, entry: InheritedDecision, payload: Payload) void {
@@ -2147,7 +2181,7 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
                 if (frame.len != 44) return error.InvalidConsensusRecord;
                 const index = std.mem.readInt(u64, frame[4..12], .little);
                 const value = std.mem.readInt(u256, frame[12..44], .big);
-                if (index == 0 or self.decisions.contains(index)) return error.InvalidConsensusRecord;
+                if (index == 0 or self.decisionValue(index) != null) return error.InvalidConsensusRecord;
                 try self.checkFrontier(index);
                 const payload = if (self.voter_compaction_cut != null and !self.voter_compaction_complete) blk: {
                     const retained = self.payloads.get(value) orelse return error.MissingPayload;
@@ -2155,7 +2189,7 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
                     break :blk retained;
                 } else try self.nativePayload(value, index);
                 try self.checkCompactedDecision(index, payload);
-                try self.reserveDecision(payload.request);
+                try self.reserveDecision(payload);
                 self.installNativeDecision(index, value, payload.request, lsn);
             } else {
                 if (self.archive_cut != null) return error.InvalidConsensusRecord;

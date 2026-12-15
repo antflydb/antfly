@@ -940,11 +940,22 @@ test "historical result lookup crosses a sealed epoch within a hash anchor inter
     const cfg: Log.Config = .{ .node = 1, .group = 12, .epoch = 1, .members = .{1}, .ordered_membership = true };
     var old_wal = TestWal{ .allocator = a };
     defer old_wal.deinit();
-    var old = try Log.create(a, &old_wal, cfg);
+    var fault = std.testing.FailingAllocator.init(a, .{});
+    var old = try Log.create(fault.allocator(), &old_wal, cfg);
     defer old.deinit();
     const value = Log.digest(1, "command");
     try old.retain(value, 1, "command");
-    for (1..260) |i| try old.learnFrom(1, try old.slot(i), value);
+    const boundary = Log.digest(2, "boundary");
+    try old.retain(boundary, 2, "boundary");
+    for (1..257) |i| try old.learnFrom(1, try old.slot(i), value);
+    const last_lsn = old_wal.lastLsn();
+    fault.fail_index = fault.alloc_index;
+    try std.testing.expectError(error.OutOfMemory, old.learnFrom(1, try old.slot(257), boundary));
+    try std.testing.expectEqual(last_lsn, old_wal.lastLsn());
+    try std.testing.expectEqual(@as(?u64, null), try old.receipt(2, boundary));
+    fault.fail_index = std.math.maxInt(usize);
+    try old.learnFrom(1, try old.slot(257), boundary);
+    for (258..260) |i| try old.learnFrom(1, try old.slot(i), value);
     const bytes = try qp.membership.encode(a, 2, &.{2});
     defer a.free(bytes);
     const seal = Log.sealDigest(bytes);
@@ -955,12 +966,24 @@ test "historical result lookup crosses a sealed epoch within a hash anchor inter
     defer successor_wal.deinit();
     var installed = try Log.installSuccessor(a, &successor_wal, &old, 2, .{2});
     defer installed.deinit();
-    for (261..517) |i| try installed.learnFrom(2, try installed.slot(i), value);
+    for (261..517) |i| try installed.learnFrom(2, try installed.slot(i), if (i == 513) boundary else value);
     var reopened = try Log.recover(a, &successor_wal, installed.config);
     defer reopened.deinit();
+    try std.testing.expectEqual(@as(?u64, 257), try reopened.receipt(2, boundary));
+    try std.testing.expectError(error.RequestConflict, reopened.receipt(2, value));
+    const duplicate = (try reopened.next(a, 512)).?;
+    defer duplicate.content.deinit(a);
+    try std.testing.expectEqual(.duplicate, duplicate.disposition);
+    try std.testing.expectEqual(@as(u64, 257), duplicate.first_index);
+
     var hash: [32]u8 = @splat(0);
     for (1..517) |i| {
-        hash = qp.membership.extend(hash, if (i <= 260) 1 else 2, if (i == 260) seal else value);
+        const expected = switch (i) {
+            257, 513 => boundary,
+            260 => seal,
+            else => value,
+        };
+        hash = qp.membership.extend(hash, if (i <= 260) 1 else 2, expected);
         try std.testing.expectEqual(hash, try reopened.prefixHash(i));
     }
 }
