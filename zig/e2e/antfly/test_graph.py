@@ -20,6 +20,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import signal
 import time
 from concurrent.futures import ThreadPoolExecutor
 from threading import Barrier
@@ -1723,9 +1724,7 @@ def test_identified_dag_reservation_rejects_after_index_removal(
 
 
 def _assign_dag_work_owners(cluster, session, table, snapshot, shards):
-    # Commit distinct work owners while the table has no graph jobs.
-    for voter, shard in enumerate(shards):
-        group = int(shard["group_id"])
+    def acquire(group, voter):
         node = cluster.data_node_ids[voter]
         placement = next(
             intent["record"]
@@ -1733,7 +1732,7 @@ def _assign_dag_work_owners(cluster, session, table, snapshot, shards):
             if int(intent["record"]["group_id"]) == group
             and int(intent["record"]["local_node_id"]) == node
         )
-        assignment = session.post(
+        reply = session.post(
             f"{cluster.data_urls[voter]}/internal/v1/groups/{group}/quepaxa/work-owner",
             headers=internal_service_headers(),
             json={
@@ -1745,9 +1744,41 @@ def _assign_dag_work_owners(cluster, session, table, snapshot, shards):
             },
             timeout=10,
         )
-        assert assignment.status_code == 200, (
-            f"{assignment.text}\n{cluster.debug_logs()}"
+        if reply.status_code == 503 and reply.text == "shard work owner unavailable":
+            return False
+        assert reply.status_code == 200, (reply.text, cluster.debug_logs())
+        return True
+
+    for preferred, shard in enumerate(shards):
+        group = int(shard["group_id"])
+        voters = (preferred,) + tuple(
+            voter for voter in range(len(cluster.data_procs)) if voter != preferred
         )
+
+        def find_owner():
+            return next((voter for voter in voters if acquire(group, voter)), None)
+
+        owner = wait_until(
+            find_owner, timeout_s=20, ready_when=lambda voter: voter is not None
+        )
+        assert owner is not None, cluster.debug_logs()
+        if owner == preferred:
+            continue
+
+        # An already assigned voter can be healthy before the graph exists.
+        # Preserve a quorum while moving its work to the intended test voter.
+        former = cluster.data_procs[owner]
+        former.send_signal(signal.SIGSTOP)
+        try:
+            assert wait_until(lambda: acquire(group, preferred), timeout_s=20), (
+                cluster.debug_logs()
+            )
+        finally:
+            former.send_signal(signal.SIGCONT)
+
+    # The workload depends on the two shards starting on different voters.
+    for voter, shard in enumerate(shards):
+        assert acquire(int(shard["group_id"]), voter), cluster.debug_logs()
 
 
 @both_replication_backends
