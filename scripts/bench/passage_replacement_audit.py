@@ -33,6 +33,10 @@ def _verify(text, mode, *, late_control):
         if not ok:
             raise ValueError(message)
 
+    require(
+        "passage_replay_inventory " not in text, "journal inventory changes timed I/O"
+    )
+
     def record(tag):
         lines = re.findall("^" + re.escape(tag) + r" (.*)$", text, re.M)
         require(len(lines) == 1, "missing or repeated " + tag)

@@ -122745,6 +122745,81 @@ fn runScopedSplitQuality(path: []const u8) !void {
     }
 }
 
+const PassageReplayInventory = struct {
+    foreground: usize,
+    missing: usize,
+    other: usize,
+    dense: usize,
+    documents: usize,
+    artifacts: usize,
+    // Diagnostic only. Inspect one primary snapshot while replay is
+    // pinned behind the first batch. Never print keys or payloads.
+    fn inspect(db: *DB, start: u64, end: u64, committed: []const u64) !@This() {
+        if (end <= start or end - start > committed.len + 1024) return error.InvalidReplayInventoryWindow;
+        var txn = try db.core.store.beginProbeTxn();
+        defer txn.abort();
+        var foreground: usize = 0;
+        var missing: usize = 0;
+        var other: usize = 0;
+        var dense: usize = 0;
+        var documents: usize = 0;
+        var artifacts: usize = 0;
+        var sequence = start;
+        while (sequence < end) {
+            sequence += 1;
+            const known = foreground < committed.len and committed[foreground] == sequence;
+            const key = internal_keys.replayEntryKey(internal_keys.replay_all_kind, sequence);
+            const raw = txn.get(&key) catch |err| switch (err) {
+                error.NotFound => {
+                    if (known) return error.MissingForegroundReplay;
+                    missing += 1;
+                    continue;
+                },
+                else => return err,
+            };
+            const mask = try change_journal_mod.encodedRecordHintMask(raw);
+            const affects_dense = mask & change_journal_mod.singleHintMask(.dense_vector) != 0;
+            if (known) {
+                if (!affects_dense) return error.MissingDenseReplayHint;
+                foreground += 1;
+                continue;
+            }
+            var entry = try change_journal_mod.decodeRecord(std.testing.allocator, raw);
+            defer entry.deinit();
+            const r = entry.record;
+            other += 1;
+            dense += @intFromBool(affects_dense);
+            documents += r.changed_doc_keys.len + r.deleted_doc_keys.len + r.overwritten_doc_keys.len;
+            artifacts += r.changed_artifact_keys.len;
+        }
+        if (foreground != committed.len) return error.IncompleteForegroundReplay;
+        return .{ .foreground = foreground, .missing = missing, .other = other, .dense = dense, .documents = documents, .artifacts = artifacts };
+    }
+};
+
+test "passage replay inventory distinguishes absent reservations from unrelated commits" {
+    const a = std.testing.allocator;
+    var directory = try TestDirectory.init("passage-journal-inventory");
+    defer directory.cleanup();
+    var db = try DB.open(a, directory.path(), .{ .start_index_workers = false, .start_optional_runtime_workers = false });
+    defer db.close();
+    const start = db.core.nextDerivedSequence();
+    const gap = db.core.reserveDerivedAppendSequence();
+    const unrelated = db.core.reserveDerivedAppendSequence();
+    const text = try change_journal_mod.encodeRecord(a, .{ .sequence = unrelated, .target_hints = &.{.full_text}, .changed_doc_keys = &.{"text"} });
+    defer a.free(text);
+    try db.core.store.appendReplayOpaque(a, unrelated, text);
+    const last = db.core.reserveDerivedAppendSequence();
+    const vector = try change_journal_mod.encodeRecord(a, .{ .sequence = last, .target_hints = &.{.dense_vector}, .changed_doc_keys = &.{"vector"} });
+    defer a.free(vector);
+    try db.core.store.appendReplayOpaque(a, last, vector);
+    try std.testing.expectEqualDeep(PassageReplayInventory{ .foreground = 1, .missing = 1, .other = 1, .dense = 0, .documents = 1, .artifacts = 0 }, try PassageReplayInventory.inspect(&db, start, last, &.{last}));
+    try std.testing.expectEqualDeep(PassageReplayInventory{ .foreground = 0, .missing = 1, .other = 2, .dense = 1, .documents = 2, .artifacts = 0 }, try PassageReplayInventory.inspect(&db, start, last, &.{}));
+    try std.testing.expectError(error.MissingForegroundReplay, PassageReplayInventory.inspect(&db, start, last, &.{gap}));
+    try std.testing.expectError(error.MissingDenseReplayHint, PassageReplayInventory.inspect(&db, start, last, &.{unrelated}));
+    try std.testing.expectError(error.IncompleteForegroundReplay, PassageReplayInventory.inspect(&db, start, last, &.{ last, last }));
+}
+
 test "passage replacement times final acknowledgement through autonomous dense catch-up" {
     if (platform.env.getenv("ANTFLY_BENCH_SPLIT_QUALITY")) |path| return runScopedSplitQuality(path);
     const previous_level = std.testing.log_level;
@@ -123356,6 +123431,8 @@ test "passage replacement times final acknowledgement through autonomous dense c
         // Capture only successful foreground commits. A global watermark
         // can also include unrelated work or skip abandoned reservations.
         const source_sequences = if (benchMetricsEnabled()) try allocator.alloc(u64, batch_count) else null;
+        const inventory = platform.env.getenvBool("ANTFLY_BENCH_REPLAY_INVENTORY");
+        if (inventory and (!paused or source_sequences == null)) return error.InventoryRequiresPausedProfile;
         // The applied cut can lag the primary before dispatch. Record
         // both edges of the write window independently of worker resume.
         const pre_dispatch = replacement.core.nextDerivedSequence();
@@ -123382,6 +123459,12 @@ test "passage replacement times final acknowledgement through autonomous dense c
         }
         const ack_cut = replacement.core.nextDerivedSequence();
         const applied_at_ack = replacement.executor.appliedSequence("vec") orelse 0;
+        // Diagnostic probes read journal pages. Their timings must never
+        // qualify a performance comparison, even on an otherwise clean run.
+        if (inventory) {
+            const report = try PassageReplayInventory.inspect(&replacement, pre_dispatch, ack_cut, source_sequences.?);
+            std.debug.print("passage_replay_inventory foreground={} missing={} other={} other_dense={} document_keys={} artifact_keys={}\n", .{ report.foreground, report.missing, report.other, report.dense, report.documents, report.artifacts });
+        }
         // With the worker paused, this snapshot separates dispatch I/O from
         // replay and the three concurrent probes, without moving the ack clock.
         const replay_device_before = if (paused and device_before != null) try bench_io.Device.baseline() else null;

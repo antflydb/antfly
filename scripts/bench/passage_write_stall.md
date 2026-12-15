@@ -6891,3 +6891,14 @@ sequences 10 through 137 and reopened at 137 with the same ordered
 populated shard. Older receipts without a batch profile array
 report no foreground breakdown. A paired comparison cannot mix
 instrumented and uninstrumented receipts.
+
+For a separate diagnosis, set `ANTFLY_BENCH_REPLAY_INVENTORY=1` with
+metrics and backlog enabled. Before the worker resumes, the fixture
+checks every acknowledged batch against one primary journal snapshot.
+It counts absent positions, other committed records, their dense hints
+and document and artifact key counts. An absent position alone cannot
+distinguish a skipped reservation from a record removed before inspection.
+This diagnostic reads journal pages and the performance audit rejects
+its receipts. Use `--suite-filter 'passage replay inventory'` on the
+standalone binary to test skipped reservations, unrelated commits,
+missing acknowledgements and incorrect lane attribution.
