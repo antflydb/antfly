@@ -137186,6 +137186,9 @@ test "passage replacement times final acknowledgement through autonomous dense c
         const device_before = try bench_io.Device.baseline();
         if (min_replay_reads != 0 and device_before == null) return error.MissingBenchmarkDevice;
         const batch_ack_ns = try allocator.alloc(u64, batch_count);
+        // Capture only successful foreground commits. A global watermark
+        // can also include unrelated work or skip abandoned reservations.
+        const source_sequences = if (benchMetricsEnabled()) try allocator.alloc(u64, batch_count) else null;
         // The applied cut can lag the primary before dispatch. Record
         // both edges of the write window independently of worker resume.
         const pre_dispatch = replacement.core.nextDerivedSequence();
@@ -137197,7 +137200,15 @@ test "passage replacement times final acknowledgement through autonomous dense c
         var ack = started;
         for (batch_ack_ns, 0..) |*duration, batch| {
             const dispatched = monotonicTimeNs();
-            try replacement.batch(.{ .writes = writes[batch * batch_size ..][0..batch_size], .sync_level = .write });
+            const req: types.BatchRequest = .{ .writes = writes[batch * batch_size ..][0..batch_size], .sync_level = .write };
+            if (source_sequences) |sequences| {
+                // Match DB.batch's metrics path, retaining the sequence from
+                // the successful call instead of rereading shared state.
+                var profile = BatchProfile{};
+                try replacement.batchProfiled(req, &profile);
+                logBatchProfile(req, profile);
+                sequences[batch] = profile.source_sequence;
+            } else try replacement.batch(req);
             if (batch + 1 == batch_ack_ns.len) overlapping = reader.dispatch_completions.load(.acquire);
             ack = monotonicTimeNs();
             duration.* = ack - dispatched;
@@ -137216,6 +137227,14 @@ test "passage replacement times final acknowledgement through autonomous dense c
         const target = replacement.core.nextDerivedSequence();
         if (timing) std.debug.print("passage_replay_cuts pre_dispatch={} ack={} after_resume={}\n", .{ pre_dispatch, ack_cut, target });
         try std.testing.expect(pre_dispatch < ack_cut and ack_cut <= target);
+        if (source_sequences) |sequences| {
+            var prior = pre_dispatch;
+            for (sequences) |sequence| {
+                if (sequence <= prior or sequence > ack_cut) return error.InvalidAcknowledgedReplaySequence;
+                prior = sequence;
+            }
+            std.debug.print("passage_write_sequences committed={f}\n", .{std.json.fmt(sequences, .{})});
+        }
         try std.testing.expect(target > before);
         if (accumulate) try std.testing.expect(applied_at_ack < target);
         // A read dispatched before the deadline can finish after it.

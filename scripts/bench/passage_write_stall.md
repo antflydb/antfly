@@ -6821,3 +6821,32 @@ alone cannot tell when the difference arose. New receipts record
 `passage_replay_cuts` immediately before dispatch, after the last
 acknowledgement and after resuming. Do not mix those receipts with
 older ones for a paired pass. The production default remains unchanged.
+
+### Separating acknowledged batches from primary progress
+
+With `ANTFLY_BENCH_METRICS=1`, the fixture records
+`passage_write_sequences` from each successful batch profile. This
+uses the same DB commit path and write acknowledgement level as the
+timed fixture. Sequence output occurs after the timed write loop.
+A sequence must advance strictly and stay within the primary cuts
+recorded at dispatch and acknowledgement. The replacement must still
+cover the target observed after worker resume, including any intervening
+work. The audit reports positions before the first foreground commit,
+between commits, after the last commit and after acknowledgement.
+A gap alone does not identify a particular writer. The primary store
+can reserve a position without committing it.
+
+For a synthetic cross-check, run the standalone replacement test with
+metrics, `ANTFLY_BENCH_REPLACEMENT_LARGE=1`,
+`ANTFLY_BENCH_REPLACEMENT_SEED_ROWS=1024`,
+`ANTFLY_BENCH_REPLACEMENT_PROCESS_RESTART=1` and
+`ANTFLY_BENCH_REPLACEMENT_BACKLOG=1`. Independently toggle
+`ANTFLY_BENCH_REPLACEMENT_MAINTENANCE` and
+`ANTFLY_BENCH_READ_REPLACEMENT_SEED` between 0 and 1.
+
+All four local release-branch Debug runs started at 9, committed
+sequences 10 through 137 and reopened at 137 with the same ordered
+100 hits. They did not reproduce the extra positions seen on the
+populated shard. Older receipts without a batch profile array
+report no foreground breakdown. A paired comparison cannot mix
+instrumented and uninstrumented receipts.

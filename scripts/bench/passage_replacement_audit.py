@@ -102,6 +102,29 @@ def _verify(text, mode, *, late_control):
             == run["target"],
             "inconsistent write and resume boundaries",
         )
+    foreground = None
+    if "passage_write_sequences" in text:
+        require(cuts is not None, "missing replay cuts for foreground sequence proof")
+        committed = json.loads(record("passage_write_sequences")["committed"])
+        require(
+            type(committed) is list
+            and len(committed) == run["batches"]
+            and all(type(v) is int for v in committed)
+            and cuts["pre_dispatch"] < committed[0]
+            and all(a < b for a, b in zip(committed, committed[1:]))
+            and committed[-1] <= cuts["ack"],
+            "inconsistent foreground sequences",
+        )
+        # Report only aggregate counts. Unassigned positions may be
+        # unrelated commits or abandoned reservations.
+        foreground = dict(
+            first=committed[0],
+            last=committed[-1],
+            before_first=committed[0] - cuts["pre_dispatch"] - 1,
+            between=committed[-1] - committed[0] + 1 - len(committed),
+            after_last=cuts["ack"] - committed[-1],
+            after_ack=cuts["after_resume"] - cuts["ack"],
+        )
     acks = record("passage_write_acks")
     samples = sorted(json.loads(acks["batch_ns"]))
     require(
@@ -190,6 +213,7 @@ def _verify(text, mode, *, late_control):
         applied_at_ack=run["applied_at_ack"],
         target=run["target"],
         primary_cuts=cuts,
+        foreground=foreground,
         route=mode,
         splits=count,
         budget=budget,
@@ -216,6 +240,8 @@ def compare_matching(controls, candidates):
     new = [audit(log, "matching_rows") for log in candidates]
     if any(r["primary_cuts"] != old[0]["primary_cuts"] for r in old + new):
         raise ValueError("primary replay boundaries differ")
+    if any(r["foreground"] != old[0]["foreground"] for r in old + new):
+        raise ValueError("foreground sequence observations differ")
     for key in ("applied_at_ack", "target", "splits"):
         if len({r[key] for r in old + new}) != 1:
             raise ValueError(f"replacement observations differ at {key}")
