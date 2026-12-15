@@ -1179,6 +1179,24 @@ def match_local_inventory(raw, report, directory_paths=None, *, inventory_dir=No
         if destroyed:
             continue
         match_local_artifact(item, row)
+        if "quepaxa_history" in item:
+            # All voters sealed one ready cut for this catalog group and
+            # epoch. Each manifest fixes the node and snapshot presence,
+            # while envelope rewraps may change the digest and key ID.
+            history = item["quepaxa_history"]
+            _, catalog, application, group, epoch, _ = item["owner"].split("/")
+            bindings.append(
+                (
+                    ("quepaxa_predecessor", catalog, group, epoch),
+                    (application, history["voters"], history["ready"]),
+                )
+            )
+            bindings.append(
+                (
+                    ("quepaxa_manifest", history["manifest_sha256"]),
+                    (item["owner"], history),
+                )
+            )
         if item["format"] in (
             "aflite",
             "afe",

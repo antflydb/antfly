@@ -183,11 +183,22 @@ def require_history_pin(copy):
             or not any(digest)
         ):
             raise ValueError("invalid QuePaxa history digest")
-    if copy["owner"].split("/")[-3:] != [
-        str(ready["group"]),
-        str(ready["predecessor_epoch"]),
-        str(pin["node"]),
-    ]:
+    # Match replica_wal.directoryOwner exactly. Fleet reconciliation uses
+    # the catalog incarnation and application even for separately rewrapped WALs.
+    owner = copy["owner"].split("/")
+    if (
+        len(owner) != 6
+        or owner[0] != "quepaxa-history-archive"
+        or not re.fullmatch("[0-9a-f]{64}", owner[1])
+        or not re.fullmatch("[1-9][0-9]{0,19}", owner[2])
+        or int(owner[2]) >= 2**64
+        or owner[3:]
+        != [
+            str(ready["group"]),
+            str(ready["predecessor_epoch"]),
+            str(pin["node"]),
+        ]
+    ):
         raise ValueError("QuePaxa history pin differs from directory owner")
 
 

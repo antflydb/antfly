@@ -2936,6 +2936,9 @@ def sealed_history(tmp_path):
         "hash",
         "path",
         "owner",
+        "incarnation",
+        "application",
+        "application_overflow",
         "extra",
         "epoch",
         "voters",
@@ -2953,6 +2956,11 @@ def test_invalid_history_pin_rejected(sealed_history, fault):
         pin["ready"]["predecessor_epoch"] = 8
     elif fault == "owner":
         copy["owner"] = "ordinary"
+    elif fault == "incarnation":
+        copy["owner"] = copy["owner"].replace("ce" * 32, "ce" * 31)
+    elif fault in ("application", "application_overflow"):
+        application = "02" if fault == "application" else str(2**64)
+        copy["owner"] = copy["owner"].replace("/2/", f"/{application}/")
     elif fault == "path":
         copy["path"] = "directory.key"
     else:

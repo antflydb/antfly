@@ -2906,6 +2906,102 @@ def test_retained_history_needs_exact_replay_and_cannot_stand_for_voter(
     assert result["status"] == ("unverified" if fault else "verified_clear")
 
 
+@pytest.mark.parametrize(
+    "change",
+    ["plan", "index", "hash", "voters", "application", "node", "compaction", "catalog"],
+)
+def test_quepaxa_archives_reconcile_predecessor_across_scopes(
+    inventories, tmp_path, change
+):
+    plan, reports, write, now = inventories
+    local = next(s for s in plan["scopes"] if s["id"] == "local")
+    remote = deepcopy(local)
+    remote.update(id="remote", inventory="remote.inventory", report="remote.json")
+    remote["scope"]["directory_envelope_roots"] = [str(tmp_path / "remote")]
+    plan["scopes"].append(remote)
+    reports["remote"] = deepcopy(reports["local"])
+    ready = dict(
+        group=42,
+        predecessor_epoch=7,
+        plan_digest=[17] * 32,
+        cut=dict(index=33, hash=[37] * 32),
+    )
+    first = dict(
+        manifest_sha256="da" * 32,
+        node=4,
+        voters=5,
+        compacted=False,
+        ready=ready,
+    )
+
+    def pin(scope, history, application=2, catalog="ce" * 32):
+        name = scope["id"]
+        report = reports[name]
+        row = report["copies"][0]
+        row["quepaxa_history"] = history
+        report["directory_envelope_coverage"][0].update(
+            path=str(tmp_path / name), envelope_count=1
+        )
+        scope["scope"]["directory_envelope_roots"] = [str(tmp_path / name)]
+        item = dict(
+            ref=row["ref"],
+            format="directory_key",
+            path=f"{name}/wal/directory.key",
+            sha256=row["expected_sha256"],
+            quepaxa_history=history,
+            owner=f"quepaxa-history-archive/{catalog}/{application}/42/7/{history['node']}",
+        )
+        raw = json.dumps(dict(version=1, copies=[item])).encode()
+        (tmp_path / scope["inventory"]).write_bytes(raw)
+        scope["inventory_sha256"] = report["inventory_sha256"] = hashlib.sha256(
+            raw
+        ).hexdigest()
+
+    pin(local, first)
+    second = deepcopy(first)
+    copy = reports["remote"]["copies"][0]
+    copy.update(expected_sha256="de" * 32, wrapping_key_id="replacement")
+    pin(remote, second)
+    # The same immutable archive can be rewrapped without changing its manifest.
+    assert evidence.reconcile(write(), lambda: now)["status"] == evidence.CLEAR
+    if change in ("plan", "index", "hash", "voters", "application"):
+        # A different voter's manifest and compaction state are independent.
+        second.update(node=5, compacted=True, manifest_sha256="db" * 32)
+        copy["object_id"] = "ed" * 16
+        pin(remote, second)
+        assert evidence.reconcile(write(), lambda: now)["status"] == evidence.CLEAR
+    if change == "plan":
+        second["ready"]["plan_digest"][0] += 1
+    elif change == "index":
+        second["ready"]["cut"]["index"] += 1
+    elif change == "hash":
+        second["ready"]["cut"]["hash"][0] += 1
+    elif change == "voters":
+        second["voters"] = 3
+    elif change == "node":
+        second["node"] += 1
+    elif change == "compaction":
+        second["compacted"] = True
+    pin(
+        remote,
+        second,
+        application=3 if change == "application" else 2,
+        catalog="ca" * 32 if change == "catalog" else "ce" * 32,
+    )
+    assert evidence.reconcile(write(), lambda: now)["status"] == evidence.UNVERIFIED
+    copy["wrapping_key_id"] = "previous"
+    result = evidence.reconcile(write(), lambda: now)
+    assert set(result["fleet"]["unverified_scopes"]) == {"local", "remote"}
+    previous = next(k for k in result["fleet"]["keys"] if k["key"] == "previous")
+    assert previous["dependencies"] == [
+        dict(scope_id="remote", ref=copy["ref"], format="directory_key")
+    ]
+    # A different catalog can independently reuse a group and epoch.
+    second["manifest_sha256"] = "dc" * 32
+    pin(remote, second, catalog="ca" * 32)
+    assert evidence.reconcile(write(), lambda: now)["status"] == evidence.DEPENDENCY
+
+
 @pytest.fixture
 def snapshot_plan(backup_plan, tmp_path):
     plan, reports, _, _, _, publish, now = backup_plan

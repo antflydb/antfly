@@ -308,6 +308,16 @@ appropriate recovery environment for each. The fleet verifier compares
 the replay evidence to the pinned inventory. A successful envelope check
 alone cannot clear an archived voter.
 
+For fleet plans with independent inventories (version 3 or later), use
+the exact directory owner recorded by the voter. For a given catalog
+incarnation, group and predecessor epoch, all archived voters must agree
+on the application ID, voter count, successor plan digest, cut index and
+cut hash. Voters can have different manifests and compaction states.
+Copies of one manifest must agree on the owner, including the node ID,
+and on compaction. Conflicting scopes remain unverified and known key
+dependencies stay visible. These checks compare the supplied archives
+and cannot detect a voter omitted from every inventory.
+
 For an AFE export of managed native primaries, use `native_primary_afe`.
 Pin the exact ciphertext digest in `sha256` and supply
 `native_primary_owners` as an array of `{"group_id":9,"owner":"recorded-owner"}`
