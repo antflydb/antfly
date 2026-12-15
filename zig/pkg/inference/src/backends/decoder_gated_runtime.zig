@@ -7189,6 +7189,41 @@ pub fn metalSharedKvLastRowEligible(
     return enabled and metalSharedKvTextRowsEligible(cb, config, input_ids, seq_len, context);
 }
 
+/// Media prompts arrive as prepared embeddings. E2B and E4B attend causally
+/// over media rows, so the shared-KV suffix needs only the last row, as for
+/// text.
+pub fn metalSharedKvEmbeddingLastRowEligible(
+    cb: *const ops.ComputeBackend,
+    config: gpt_mod.Config,
+    seq_len: usize,
+    context: *const gpt_arch.DecodeContext,
+) bool {
+    const enabled = if (config.isGemma4E2bDenseLayout())
+        platform.env.getenvBoolDefault("ANTFLY_INFERENCE_METAL_E2B_SHARED_KV_LAST_ROW", true)
+    else
+        platform.env.getenvBoolDefault("ANTFLY_INFERENCE_METAL_E4B_SHARED_KV_LAST_ROW", true);
+    return enabled and metalSharedKvRowsEligible(cb, config, context.query_sequence_len, seq_len, context);
+}
+
+fn metalSharedKvRowsEligible(
+    cb: *const ops.ComputeBackend,
+    config: gpt_mod.Config,
+    query_len: usize,
+    seq_len: usize,
+    context: *const gpt_arch.DecodeContext,
+) bool {
+    if (cb.kind() != .metal or !platform.env.getenvBoolDefault("ANTFLY_INFERENCE_METAL_SHARED_KV_PREFILL", true) or
+        !gpt_arch.metalSharedKvTextPrefillContextEligible(context.*)) return false;
+    if (config.metalE2bSharedKvPrefillDonorLayers() == null and config.sharedKvPrefillDonorLayers() == null) return false;
+    if (context.query_sequence_len != query_len or context.total_sequence_len != seq_len or
+        gatedFamilyCompareRequested() or gatedFamilyDumpLayer() != null)
+        return false;
+    const storage = context.kv_storage orelse return false;
+    const view = context.kv_cache orelse return false;
+    const pool = storage.getPool(view.pool_id) orelse return false;
+    return pool.config.dtype == .f16;
+}
+
 fn metalSharedKvTextRowsEligible(
     cb: *const ops.ComputeBackend,
     config: gpt_mod.Config,
@@ -7196,16 +7231,7 @@ fn metalSharedKvTextRowsEligible(
     seq_len: usize,
     context: *const gpt_arch.DecodeContext,
 ) bool {
-    if (cb.kind() != .metal or !platform.env.getenvBoolDefault("ANTFLY_INFERENCE_METAL_SHARED_KV_PREFILL", true) or
-        !gpt_arch.metalSharedKvTextPrefillContextEligible(context.*)) return false;
-    if (config.metalE2bSharedKvPrefillDonorLayers() == null and config.sharedKvPrefillDonorLayers() == null) return false;
-    if (context.query_sequence_len != input_ids.len or context.total_sequence_len != seq_len or
-        gatedFamilyCompareRequested() or gatedFamilyDumpLayer() != null)
-        return false;
-    const storage = context.kv_storage orelse return false;
-    const view = context.kv_cache orelse return false;
-    const pool = storage.getPool(view.pool_id) orelse return false;
-    if (pool.config.dtype != .f16) return false;
+    if (!metalSharedKvRowsEligible(cb, config, input_ids.len, seq_len, context)) return false;
     for (input_ids) |id| {
         if (id == config.image_token_index or id == config.video_token_index or id == config.boi_token_index or id == config.eoi_token_index)
             return false;

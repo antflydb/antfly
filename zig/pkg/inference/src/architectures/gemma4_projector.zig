@@ -4867,6 +4867,13 @@ fn encodePositionedBatchResidentInto(cb: *const ComputeBackend, allocator: std.m
         cache_scope = try stage.visionCache(cb, .{ .batch = batch, .grid_x = geometry.grid_x, .grid_y = geometry.grid_y, .source_sequence = source_sequence, .allow_yield = output == null }, &.{&hidden});
     };
     defer cache_scope.close();
+    // Gemma 4 generation towers reduce wide norm rows across a SIMD group;
+    // EmbeddingGemma 2 keeps its qualified scalar row order.
+    const Metal = @import("../ops/metal_compute.zig").MetalCompute;
+    const vision_row_norm = store.gguf != null and Metal.setVisionRowNorm(cb, true);
+    defer if (vision_row_norm) {
+        _ = Metal.setVisionRowNorm(cb, false);
+    };
     if (cfg.embedding_gemma2_f32_attention) if (cb.vtable.embeddingRotaryPrepare) |prepare| try prepare(cb.ptr, .{ .vision = true, .dim = @intCast(cfg.vision_hidden / cfg.head_count), .x = @intCast(geometry.grid_x), .y = @intCast(geometry.grid_y), .theta = cfg.rope_theta });
     const previous = cb.requireVisionWorkspace(cfg.require_prepared_vision);
     defer _ = cb.requireVisionWorkspace(previous);

@@ -1423,8 +1423,15 @@ fn printRuntimeFinite(comptime label: []const u8, layer_index: usize, data: []co
     );
 }
 
+var reference_quantized_runtime_linear_cache = std.atomic.Value(u8).init(0);
+
+/// Read once per process: every quantized linear dispatch asks.
 pub fn referenceQuantizedRuntimeLinearDebug() bool {
-    return getenvBool("ANTFLY_METAL_REFERENCE_RUNTIME_QUANT_LINEAR");
+    const cached = reference_quantized_runtime_linear_cache.load(.monotonic);
+    if (cached != 0) return cached == 2;
+    const enabled = getenvBool("ANTFLY_METAL_REFERENCE_RUNTIME_QUANT_LINEAR");
+    reference_quantized_runtime_linear_cache.store(if (enabled) 2 else 1, .monotonic);
+    return enabled;
 }
 
 fn traceQuantizedGatedFfnPathRequested() bool {
@@ -20154,6 +20161,7 @@ pub extern fn antfly_metal_decode_runtime_set_concurrent_planned_dispatch(runtim
 pub extern fn antfly_metal_configure_grouped_flash_prefill(runtime: ?*RawMetalDecodeRuntime, enable: c_int) c_int;
 pub extern fn antfly_metal_configure_prefill_sg(runtime: ?*RawMetalDecodeRuntime, enable: c_int) c_int;
 pub extern fn antfly_metal_configure_high_row_mm(runtime: ?*RawMetalDecodeRuntime, enable: c_int) c_int;
+pub extern fn antfly_metal_configure_vision_row_norm(runtime: ?*RawMetalDecodeRuntime, enable: c_int) c_int;
 pub extern fn antfly_metal_decode_runtime_configure_a4b_dag_scheduler(runtime: ?*RawMetalDecodeRuntime, qualified_a4b_model: c_int) c_int;
 pub extern fn antfly_metal_decode_runtime_begin_a4b_concurrent_ffn_scope(runtime: ?*RawMetalDecodeRuntime) c_int;
 pub extern fn antfly_metal_decode_runtime_end_a4b_concurrent_ffn_scope(runtime: ?*RawMetalDecodeRuntime) c_int;

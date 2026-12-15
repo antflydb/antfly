@@ -3614,6 +3614,14 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         return metal_runtime_mod.antfly_metal_configure_high_row_mm(self.provider_impl.raw_decode_runtime, @intFromBool(enabled)) == 0;
     }
 
+    /// Wide RMS norm rows reduced across a SIMD group for this model's
+    /// vision tower (scoped to the model's runtime).
+    pub fn setVisionRowNorm(cb: *const ops.ComputeBackend, enabled: bool) bool {
+        if (!owns(cb)) return false;
+        const self: *MetalCompute = @ptrCast(@alignCast(cb.ptr));
+        return metal_runtime_mod.antfly_metal_configure_vision_row_norm(self.provider_impl.raw_decode_runtime, @intFromBool(enabled)) == 0;
+    }
+
     pub fn setGroupedFlashPrefill(cb: *const ops.ComputeBackend, enabled: bool) bool {
         if (!acceptsEmbeddingStage(cb)) return false;
         const self: *MetalCompute = @ptrCast(@alignCast(cb.ptr));

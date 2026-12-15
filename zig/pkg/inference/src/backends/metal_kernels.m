@@ -2193,6 +2193,9 @@ typedef struct antfly_metal_decode_runtime {
     /// Q6_K matrix kernels (`antfly_metal_configure_high_row_mm`) takes them
     /// for any shape.
     BOOL high_row_mm_model_enabled;
+    /// Gemma 4 vision rows (`antfly_metal_configure_vision_row_norm`) reduce
+    /// each wide RMS norm row across a SIMD group instead of on one lane.
+    BOOL vision_row_norm_model_enabled;
     BOOL paired_q4_prefill_schedule;
     BOOL separate_prefill_encoders;
     BOOL a4b_concurrent_hazard_requested;
@@ -3235,10 +3238,10 @@ static bool antfly_metal_frame_env_enabled(
     return antfly_metal_frame_env_resolve(key);
 }
 
+// Every frame reads its environment switches once at begin: per-dispatch
+// getenv calls cost the planned decode step about 0.3 ms of host time.
 static void antfly_metal_snapshot_lighton_frame_policy(antfly_metal_decode_runtime *runtime) {
-    runtime->lighton_frame_policy_valid = runtime->lightonocr3_projections_enabled &&
-        antfly_metal_lightonocr3_profile_feature_enabled("ANTFLY_METAL_ENABLE_LIGHTONOCR3_FRAME_POLICY");
-    if (!runtime->lighton_frame_policy_valid) return;
+    runtime->lighton_frame_policy_valid = true;
     uint64_t bits = 0;
     for (unsigned key = 0; key < ANTFLY_METAL_FRAME_ENV_COUNT; ++key)
         if (antfly_metal_frame_env_resolve(key))
@@ -8676,8 +8679,10 @@ static NSString *antfly_metal_tensor_program_source(void) {
 #define ANTFLY_MSL_DENSE_Q16_STAGE(Width,Sample) \
     "for (uint i = uint(tid); i < 32u * hd; i += " Width ") { uint kk = i / hd; uint d = i - kk * hd; uint ki = kc + kk; skv[i] = ki < p.kv_len ? " Sample " : half(0.0f); }"
 
+// Four consecutive head elements per load; each element converts exactly as
+// a scalar load would.
 #define ANTFLY_MSL_VISION64_STAGE(Tile,Sample) \
-    "for (uint i = uint(tid); i < 2048u; i += 256u) { const uint kr = i >> 6u; const uint d = i & 63u; const uint ki = key_start + kr; skv[i] = ki < p.seq_len ? " Tile "(" Sample ") : " Tile "(0.0f); }"
+    "for (uint i = uint(tid) * 4u; i < 2048u; i += 1024u) { const uint kr = i >> 6u; const uint d = i & 63u; const uint ki = key_start + kr; *(threadgroup vec<" Tile ", 4> *)(skv + i) = ki < p.seq_len ? vec<" Tile ", 4>(float4(*(device const packed_float4 *)&(" Sample "))) : vec<" Tile ", 4>(0.0f); }"
 
 #define ANTFLY_MSL_VISION64_QK(Matrix) \
     "simdgroup_float8x8 ms = make_filled_simdgroup_matrix<float, 8>(0.0f); for (uint d = 0u; d < 64u; d += 8u) { " Matrix " mq; " Matrix " mk; simdgroup_load(mq, sq + qgroup * 512u + d, 64u); simdgroup_load(mk, skv + subgroup * 512u + d, 64u, 0, true); simdgroup_multiply_accumulate(ms, mq, mk, ms); } simdgroup_store(ms, ss + qgroup * 256u + subgroup * 8u, 32u);"
@@ -26636,6 +26641,12 @@ int antfly_metal_configure_high_row_mm(antfly_metal_decode_runtime *runtime, int
     return 0;
 }
 
+int antfly_metal_configure_vision_row_norm(antfly_metal_decode_runtime *runtime, int enable) {
+    if (runtime == NULL) return -1;
+    runtime->vision_row_norm_model_enabled = enable != 0;
+    return 0;
+}
+
 int antfly_metal_configure_prefill_sg(antfly_metal_decode_runtime *runtime, int enable) {
     if (runtime == NULL) return -1;
     if (enable && runtime->attention_paged_prefill_sg_pipeline == nil) {
@@ -39402,6 +39413,9 @@ uint32_t antfly_metal_decode_runtime_embeddinggemma2_rms_norm_threads(
     size_t rows,
     size_t hidden_size
 ) {
+    if (runtime != NULL && runtime->vision_row_norm_model_enabled && rows >= 256u && rows <= 32768u &&
+        hidden_size >= 128u && (hidden_size % 4u) == 0u && runtime->rms_norm_rows_simd4_reduce_pipeline != nil &&
+        runtime->rms_norm_rows_simd4_reduce_pipeline.threadExecutionWidth == 32u) return 32u;
     if (runtime == NULL || !runtime->embeddinggemma2_rms_norm_enabled ||
         runtime->rms_norm_rows_simd4_reduce_pipeline == nil ||
         runtime->rms_norm_rows_simd4_reduce_pipeline.threadExecutionWidth != 32u ||
@@ -50923,7 +50937,10 @@ static bool antfly_metal_bf16_qualified_default(
             (in_dim == 4096u && (out_dim == 1024u || out_dim == 2560u || out_dim == 4096u)) ||
             (in_dim == 9216u && out_dim == 2560u);
     }
-    if (runtime == NULL || !runtime->apple_simdgroup_device || rows < 32u || rows > 2551u) return false;
+    if (runtime == NULL || !runtime->apple_simdgroup_device || rows < 32u) return false;
+    // Gemma 4 and EmbeddingGemma 2 vision projections, up to 1120-token images.
+    if (rows <= 10080u && ((in_dim == 768u && (out_dim == 768u || out_dim == 3072u)) || (in_dim == 3072u && out_dim == 768u))) return true;
+    if (rows > 2551u) return false;
     return (in_dim == 1024u && (out_dim == 1024u || out_dim == 2048u || out_dim == 3072u)) ||
         ((in_dim == 2048u || in_dim == 3072u) && out_dim == 1024u);
 }
