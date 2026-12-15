@@ -21,7 +21,7 @@ fn eq(a: S, b: S) bool {
 }
 pub const usage =
     \\antfly generators|deciders list
-    \\antfly generators|deciders create NAME --provider PROVIDER --model MODEL [--api-key-ref KEY]
+    \\antfly generators|deciders create|set NAME --provider PROVIDER --model MODEL [--api-key-ref KEY]
     \\antfly generators|deciders delete NAME
     \\antfly sources configure [--decider NAME] [--generator NAME] [--threshold N] [--allow-live-inference true|false]
     \\antfly sources settings

@@ -132,6 +132,11 @@ func TestInferenceRegistry(t *testing.T) {
 		raw, err := cmd.CombinedOutput()
 		require.NoError(t, err, "%s", raw)
 		require.Contains(t, string(raw), "second")
+		duplicate := exec.CommandContext(ctx, bin, "deciders", "create", "second", "--provider", "antfly", "--model", "replacement", "--profile", "demo")
+		duplicate.Env = cmd.Env
+		msg, err := duplicate.CombinedOutput()
+		require.Error(t, err)
+		require.Contains(t, string(msg), "409")
 		settings, err = client.ManageInference(ctx, nil)
 		require.NoError(t, err)
 		require.Equal(t, "second", settings.Decider)

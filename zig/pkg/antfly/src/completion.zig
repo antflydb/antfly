@@ -96,7 +96,7 @@ pub const commands = [_]Command{
     .{ .name = "restore", .description = "Restore tables", .route = .cli },
     .{ .name = "sync", .description = "Stage a complete one-way Lite replacement", .route = .cli },
     .{ .name = "storage", .description = "Manage table storage", .route = .storage, .subcommands = &.{ "migrate", "provision-pgwire-spool" } },
-    .{ .name = "sources", .description = "Manage source sources", .route = .cli, .subcommands = &.{ "configure", "settings" } },
+    .{ .name = "sources", .description = "Configure source inference", .route = .cli, .subcommands = &.{ "configure", "settings" } },
     .{ .name = "secrets", .description = "Manage source secrets", .route = .cli, .subcommands = &.{"set"} },
     .{ .name = "generators", .description = "Manage source generators", .route = .cli, .subcommands = &.{ "list", "create", "set", "delete" } },
     .{ .name = "deciders", .description = "Manage source deciders", .route = .cli, .subcommands = &.{ "list", "create", "set", "delete" } },
