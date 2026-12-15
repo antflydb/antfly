@@ -26,6 +26,8 @@ pub const Family = enum {
     index_target_claim,
     index_source_closure,
     index_source_consumption,
+    index_source_batch,
+    index_physical_audit,
 
     fn context(comptime self: Family) []const u8 {
         return switch (self) {
@@ -33,6 +35,8 @@ pub const Family = enum {
             .index_target_claim => "antfly/index-claim-delivery/mldsa87/v1",
             .index_source_closure => "antfly/index-source-closure/mldsa87/v1",
             .index_source_consumption => "antfly/index-source-consumption/mldsa87/v1",
+            .index_source_batch => "antfly/index-source-batch/mldsa87/v1",
+            .index_physical_audit => "antfly/index-physical-audit/mldsa87/v1",
         };
     }
 
@@ -42,6 +46,8 @@ pub const Family = enum {
             .index_target_claim => "claim_mldsa87",
             .index_source_closure => "closure_mldsa87",
             .index_source_consumption => "consumption_mldsa87",
+            .index_source_batch => "source_mldsa87",
+            .index_physical_audit => "audit_mldsa87",
         };
     }
 
@@ -56,7 +62,7 @@ pub const Family = enum {
 
     pub fn version(comptime self: Family) u16 {
         return switch (self) {
-            .index_owner_ack, .index_target_claim, .index_source_closure, .index_source_consumption => @import("topology_protocol.zig").index_ack_pq_version,
+            .index_owner_ack, .index_target_claim, .index_source_closure, .index_source_consumption, .index_source_batch, .index_physical_audit => @import("topology_protocol.zig").index_ack_pq_version,
         };
     }
 
@@ -132,7 +138,9 @@ pub fn deliveryCommitment(comptime family: Family, legacy: Digest, encoded: ?[]c
     state.update(switch (family) {
         .index_target_claim => "antfly/index-claim-delivery/accepted/v1",
         .index_source_closure => "antfly/index-source-closure/accepted/v1",
-        .index_source_consumption, .index_owner_ack => @compileError("only delivery receipts form parent commitments"),
+        .index_source_batch => "antfly/index-source-batch/accepted/v1",
+        .index_physical_audit => "antfly/index-physical-audit/accepted/v1",
+        .index_source_consumption, .index_owner_ack => @compileError("this family does not form a detached commitment"),
     });
     state.update(&legacy);
     state.update(bytes);
@@ -204,6 +212,8 @@ test "relational index publication hybrid proof policy covers every family on th
             .index_target_claim => publication.SignedClaimDelivery,
             .index_source_closure => delivery.Signed,
             .index_source_consumption => @import("relational_index/delivery_journal.zig").Consumed,
+            .index_source_batch => publication.SignedSourceBatch,
+            .index_physical_audit => publication.SignedAudit,
         };
         const property = comptime family.property();
         try std.testing.expect(@FieldType(Record, property) == ?[]const u8);
@@ -224,7 +234,7 @@ test "relational index publication adapters delegate cryptography to the shared 
     };
     for (adapters) |adapter| {
         try std.testing.expect(std.mem.indexOf(u8, adapter, "@import(\"../hybrid_proof.zig\")") != null);
-        for ([_][]const u8{ ".signWithContext(", ".verifyPq(", ".verifyWithContext(", "antfly/index-claim-delivery/mldsa87/", "antfly/index-build-owner-ack/mldsa87/", "antfly/index-source-closure/mldsa87/", "antfly/index-source-consumption/mldsa87/" }) |primitive| {
+        for ([_][]const u8{ ".signWithContext(", ".verifyPq(", ".verifyWithContext(", "antfly/index-claim-delivery/mldsa87/", "antfly/index-build-owner-ack/mldsa87/", "antfly/index-source-closure/mldsa87/", "antfly/index-source-consumption/mldsa87/", "antfly/index-physical-audit/mldsa87/", "antfly/index-source-batch/mldsa87/" }) |primitive| {
             try std.testing.expect(std.mem.indexOf(u8, adapter, primitive) == null);
         }
     }

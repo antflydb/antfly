@@ -238,7 +238,7 @@ pub const MetadataServer = struct {
             .auth_enabled = cfg.api_server_cfg.auth_enabled,
         };
         var http_config = cfg.http;
-        http_config.http.executor.max_response_bytes = @max(http_config.http.executor.max_response_bytes, @import("antfly_local_sources").storage_db_relational_index_owner_control.SourceWire.max_wire_bytes + 4096);
+        http_config.http.executor.max_response_bytes = @max(http_config.http.executor.max_response_bytes, @import("../api/relational_index/owner_execution.zig").SourceResponse.max_wire_bytes);
         if (online_capabilities != null) {
             http_config.http.executor.max_response_bytes = @max(http_config.http.executor.max_response_bytes, @import("antfly_local_sources").storage_db_online_merge_io_contract.max_response_bytes);
         }

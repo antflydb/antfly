@@ -9903,8 +9903,18 @@ historical policy.
 The [hybrid proof module](pkg/antfly/src/metadata/hybrid_proof.zig)
 also handles target claims, source delivery closures and [source consumption
 receipts](pkg/antfly/src/metadata/relational_index/delivery_journal.zig).
-The four families have distinct signature domains. Fresh claims, closures
-and consumption receipts each require the active enrollment policy.
+The same module covers standalone physical audits and source batches.
+Each of the six proof families has a distinct signing domain. Metadata
+checks fresh proofs against the active enrollment in the transaction
+that reads the owner and placement. A standalone audit carries its own
+countersignature. An audit embedded in a validation or installation
+acknowledgment is covered by the acknowledgment and must omit the
+standalone countersignature.
+
+Native and Raft source responses bind the batch header, which commits
+to the canonical body. A receiver verifies that body when decoding the
+batch. This transient response cannot authorize publication or consumption.
+The durable steps use separate proofs.
 A source owner signs the consumed prefix from its committed journal.
 Metadata checks the signature and current owner before accepting the
 next batch or completing the source. If enrollment activates after a
@@ -9915,8 +9925,8 @@ against the enrolled key and preserves historical classical receipts.
 
 The stripped Debug publication suite covers native and Raft receipts,
 activation between delivery and completion, tampering, cross-domain
-substitution, standby replay and recovery. Standalone physical witnesses
-and deployed peer transport still need separate qualification.
+substitution, standby replay and recovery. Live multi-node qualification
+of the standalone proof paths and deployed peer transport remains open.
 
 Native SQL relation initialization, empty replacement and adoption use
 [version 2 bindings](pkg/antfly/src/metadata/sql/relation_lifecycle/attestation.zig)

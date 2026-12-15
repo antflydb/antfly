@@ -539,7 +539,8 @@ pub const initial_fk_retirement_pq_version: u16 = 339;
 /// SQL relation boot requests can carry an ML-DSA-87 binding countersignature.
 pub const sql_binding_pq_version: u16 = 340;
 /// Enrolled native and Raft index owners countersign fresh publication ACKs,
-/// target claims, source closures and consumption receipts.
+/// standalone physical audits, source batches, target claims, source closures
+/// and consumption receipts.
 pub const index_ack_pq_version: u16 = 341;
 pub const current_version: u16 = index_ack_pq_version;
 

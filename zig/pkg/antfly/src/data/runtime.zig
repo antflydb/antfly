@@ -22082,13 +22082,14 @@ pub const DataServer = struct {
             _ = try permission.value.raftBuild(lookup, wire.value.binding, .{});
             var result: execution.RaftSourceResult = .{ .root_generation = rooted.root_generation, .wire = wire };
             if (wire.value.header) |header| if (header.bytes[184] != @backingInt(@import("antfly_local_sources").storage_db_relational_index_owner_job.private_claims.SourceStream.State.failed)) {
-                result.signed_source = self.signRaftIndexSource(alloc, group_id, &permission.value, lookup, wire.value, rooted, context) catch |err| failure: {
+                self.signRaftIndexSource(alloc, group_id, &permission.value, lookup, &result, rooted, context) catch |err| {
+                    result.signed_source = null;
+                    result.source_mldsa87 = null;
                     result.signing_failure = switch (err) {
                         error.IndexOwnerReceiptChanged => .authority_changed,
                         error.FileNotFound, error.BackendRuntimeUnavailable => .identity_unavailable,
                         else => .signing_failed,
                     };
-                    break :failure null;
                 };
             };
             try result.response().validateRaft(request);
@@ -22526,12 +22527,18 @@ pub const DataServer = struct {
         return ack;
     }
 
-    fn signRaftIndexSource(self: *DataServer, alloc: std.mem.Allocator, group_id: u64, decision: *const @import("../metadata/relational_index/publication.zig").OwnerDecision, request: @import("../metadata/relational_index/publication.zig").OwnerRequest, wire: @import("antfly_local_sources").storage_db_relational_index_owner_control.SourceWire, rooted: antfly.public_api.ProvisionedKernelOwnerSource.RootedRaftIndexOwnerObservation, context: antfly.public_api.operation.RequestContext) !@import("../metadata/relational_index/publication.zig").RootProof {
+    fn signRaftIndexSource(self: *DataServer, alloc: std.mem.Allocator, group_id: u64, decision: *const @import("../metadata/relational_index/publication.zig").OwnerDecision, request: @import("../metadata/relational_index/publication.zig").OwnerRequest, result: *antfly.public_api.relational_index_owner_execution.RaftSourceResult, rooted: antfly.public_api.ProvisionedKernelOwnerSource.RootedRaftIndexOwnerObservation, context: antfly.public_api.operation.RequestContext) !void {
         const runtime = try self.ensureBackendRuntime();
         const io = runtime.apiIo() orelse return error.BackendRuntimeUnavailable;
         const root = try @import("antfly_local_sources").storage_db_root_signing_identity.load(alloc, io, self.write_source.replica_root_dir);
         const scope = try self.raftIndexLocalScope(group_id, rooted, context);
-        return decision.signRaftSource(request, wire, scope, root);
+        result.signed_source = try decision.signRaftSource(request, result.wire.value, scope, root);
+        const view = try decision.raftSigningView(request);
+        if (view.ack_pq_key_id) |expected| {
+            var pq = try self.loadIndexPqSigner(alloc, io, view.identity.root_incarnation, expected);
+            defer std.crypto.secureZero(u8, &pq.seed);
+            result.source_mldsa87 = try result.response().countersign(result.wire.arena.allocator(), &pq);
+        }
     }
 
     /// Bind a leased owner observation to actual local Raft leadership and the

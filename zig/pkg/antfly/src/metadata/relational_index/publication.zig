@@ -212,17 +212,36 @@ test "relational index publication decision requires an exact nonzero job and us
 pub const SignedAudit = struct {
     outcome_digest: Digest,
     proof: RootProof,
+    audit_mldsa87: ?[]const u8 = null,
+
+    pub fn nativeJsonSkipField(self: @This(), comptime field: []const u8) bool {
+        return hybrid_proof.Family.index_physical_audit.skipAbsent(self, field);
+    }
+    pub fn jsonStringify(self: @This(), writer: anytype) @TypeOf(writer.*).Error!void {
+        try @import("../store_root_enrollment.zig").writeFields(self, writer);
+    }
+    pub fn requireVerifier(self: @This(), public: ?*const signing_keys.PqPublicKey) !void {
+        hybrid_proof.requireVerifier(self.audit_mldsa87, public) catch return error.InvalidIndexOwnerReceipt;
+    }
+    pub fn boundCommitment(self: @This(), logical: Digest) !Digest {
+        return hybrid_proof.deliveryCommitment(.index_physical_audit, try self.proof.commitment(logical), self.audit_mldsa87) catch return error.InvalidIndexOwnerReceipt;
+    }
+
+    pub fn countersign(self: *@This(), a: Allocator, pq: *const signing_keys.PqIdentity) !void {
+        if (self.audit_mldsa87 != null) return error.InvalidIndexOwnerReceipt;
+        self.audit_mldsa87 = try hybrid_proof.signAlloc(.index_physical_audit, a, pq, self.proof, self.outcome_digest, self.outcome_digest);
+    }
     pub fn verifiedDigest(self: @This(), outcome: native_control.AuditOutcome) !Digest {
         const actual = try outcome.readyDigest();
         if ((self.proof.authority == .native) != (outcome.binding.authority == .native) or !std.mem.eql(u8, &actual, &self.outcome_digest) or
             self.proof.identity.root_incarnation != outcome.audit.root_incarnation or
             !std.mem.eql(u8, &self.proof.identity.metadata_incarnation, &outcome.expected.metadata_incarnation)) return error.InvalidIndexOwnerReceipt;
         if (self.proof.authority == .native) try (NativeSigningView{ .identity = self.proof.identity, .reporter_incarnation = self.proof.reporter_incarnation, .binding_digest = self.proof.authority.native, .native_pin = self.proof.native_pin }).validate(outcome.expected.metadata_incarnation);
-        self.proof.verify(actual) catch return error.InvalidIndexOwnerReceipt;
+        hybrid_proof.verifyDelivery(.index_physical_audit, self.proof, actual, self.audit_mldsa87) catch return error.InvalidIndexOwnerReceipt;
         return actual;
     }
     pub fn commitment(self: @This(), outcome: native_control.AuditOutcome) !Digest {
-        return self.proof.commitment(try self.verifiedDigest(outcome));
+        return self.boundCommitment(try self.verifiedDigest(outcome));
     }
 };
 
@@ -237,6 +256,20 @@ pub const SignedSourceBatch = struct {
     binding: local.storage_db_relational_index_owner_job.Binding,
     header: local.storage_db_relational_index_owner_job.private_claims.SourceStream.Header,
     proof: RootProof,
+    source_mldsa87: ?[]const u8 = null,
+
+    pub fn nativeJsonSkipField(self: @This(), comptime field: []const u8) bool {
+        return hybrid_proof.Family.index_source_batch.skipAbsent(self, field);
+    }
+    pub fn jsonStringify(self: @This(), writer: anytype) @TypeOf(writer.*).Error!void {
+        try @import("../store_root_enrollment.zig").writeFields(self, writer);
+    }
+    pub fn requireVerifier(self: @This(), public: ?*const signing_keys.PqPublicKey) !void {
+        hybrid_proof.requireVerifier(self.source_mldsa87, public) catch return error.InvalidPrivateIndexClaimReceipt;
+    }
+    pub fn boundCommitment(self: @This(), logical: Digest) !Digest {
+        return hybrid_proof.deliveryCommitment(.index_source_batch, try self.proof.commitment(logical), self.source_mldsa87) catch return error.InvalidPrivateIndexClaimReceipt;
+    }
 
     pub fn verifyFor(self: SignedSourceBatch, read: *const native_control.SourceRead) !void {
         _ = try self.verifiedDigest(read);
@@ -250,12 +283,12 @@ pub const SignedSourceBatch = struct {
             !std.mem.eql(u8, &self.header.bytes, &batch.header.bytes)) return error.InvalidPrivateIndexClaimReceipt;
         if (self.proof.authority == .native) (NativeSigningView{ .identity = self.proof.identity, .reporter_incarnation = self.proof.reporter_incarnation, .binding_digest = self.proof.authority.native, .native_pin = self.proof.native_pin }).validate(self.proof.identity.metadata_incarnation) catch return error.InvalidPrivateIndexClaimReceipt;
         const logical_digest = try read.digest();
-        self.proof.verify(logical_digest) catch return error.InvalidPrivateIndexClaimReceipt;
+        hybrid_proof.verifyDelivery(.index_source_batch, self.proof, logical_digest, self.source_mldsa87) catch return error.InvalidPrivateIndexClaimReceipt;
         return logical_digest;
     }
 
     pub fn commitment(self: SignedSourceBatch, read: *const native_control.SourceRead) !Digest {
-        return self.proof.commitment(try self.verifiedDigest(read));
+        return self.boundCommitment(try self.verifiedDigest(read));
     }
 };
 
@@ -546,6 +579,9 @@ pub const AuditEvidence = struct {
     signed: SignedAudit,
 
     fn verifyScope(self: @This(), receipt: SignedReceipt) !void {
+        // Nested physical evidence is covered by the owner's canonical ACK.
+        // Never persist a second detached, independently mutable proof here.
+        if (self.signed.audit_mldsa87 != null) return error.InvalidIndexOwnerReceipt;
         _ = try self.signed.verifiedDigest(self.outcome);
         if (!std.meta.eql(self.signed.proof.identity, receipt.proof.identity) or
             !std.meta.eql(self.signed.proof.authority, receipt.proof.authority) or
@@ -3832,6 +3868,14 @@ test "relational index publication Raft decisions bind immutable admission and e
         const seed_pq: [32]u8 = @splat(19);
         const public = (try signing_keys.MLDSA87.KeyPair.generateDeterministic(seed_pq)).public_key.toBytes();
         const pq: signing_keys.PqIdentity = .{ .seed = seed_pq, .root_incarnation = root.root_incarnation, .key_id = signing_keys.pqKeyId(&public) };
+        var signed_response = source_response;
+        signed_response.raft_source.source_mldsa87 = try signed_response.raft_source.countersign(a, &pq);
+        defer a.free(signed_response.raft_source.source_mldsa87.?);
+        try signed_response.validate(source_request);
+        const batch: SignedSourceBatch = .{ .binding = reserved, .header = wire.header.?, .proof = source_proof, .source_mldsa87 = signed_response.raft_source.source_mldsa87 };
+        try batch.verifyFor(&source_body);
+        try batch.requireVerifier(&public);
+        try std.testing.expectError(error.InvalidPrivateIndexClaimReceipt, batch.requireVerifier(null));
         var target = try claim_response.requireSignedDelivery(claim_request);
         const classical = try target.commitment();
         try target.countersign(a, &pq);

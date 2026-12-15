@@ -35,6 +35,8 @@ pub const Transport = struct {
             try self.value.validate(request);
             if (self.owned != .source or self.value != .source) return error.InvalidPrivateIndexClaimReceipt;
             const proof = self.owned.source.signed_source orelse return error.InvalidPrivateIndexClaimReceipt;
+            if ((self.value.source.source_mldsa87 == null) != (self.owned.source.source_mldsa87 == null) or
+                !std.mem.eql(u8, self.value.source.source_mldsa87 orelse "", self.owned.source.source_mldsa87 orelse "")) return error.InvalidPrivateIndexClaimReceipt;
             if (!std.meta.eql(self.value.source.signed_source, self.owned.source.signed_source) or self.value.source.root_generation != self.owned.source.root_generation) return error.InvalidPrivateIndexClaimReceipt;
             const digest = try self.owned.source.outcome.digest();
             if (!std.mem.eql(u8, &digest, &try self.value.source.observation.headerCommitment())) return error.InvalidPrivateIndexClaimReceipt;

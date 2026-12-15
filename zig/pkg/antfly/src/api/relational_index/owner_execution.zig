@@ -206,7 +206,8 @@ pub const Result = union(enum) {
     pub fn nativeAckView(self: *Result) ?publication.NativeSigningView {
         return switch (self.*) {
             inline .controlled, .recovered => |value| if (value.signing.context) |context| context.view else null,
-            .building => |value| if (value.outcome.value == .validated) value.audit_signing else null,
+            .building => |value| value.audit_signing,
+            .source => |value| if (value.signing) |signing| signing.view else null,
             inline .installing, .releasing => |value| value.signing,
             .canceling => |value| switch (value.result) {
                 inline .completed, .released => |item| item.signing,
@@ -229,7 +230,18 @@ pub const Result = union(enum) {
                 const ack = if (value.signing.ack) |*ack| ack else return error.NativeIndexSigningUnavailable;
                 try ack.countersign(value.outcome.arena.allocator(), pq);
             },
-            .building => |*value| try countersignReceipt(value, try (try next.response()).validationAck(request), pq),
+            .source => |*value| {
+                try value.response().validate(request);
+                value.source_mldsa87 = try value.response().countersign(value.wire.arena.allocator(), pq);
+            },
+            .building => |*value| {
+                if (value.outcome.value == .validated) {
+                    try countersignReceipt(value, try (try next.response()).validationAck(request), pq);
+                } else {
+                    try (try next.response()).validate(request);
+                    try value.signed_audit.?.countersign(value.outcome.arena.allocator(), pq);
+                }
+            },
             inline .installing, .releasing => |*value| try countersignReceipt(value, try value.response().ack(request), pq),
             .canceling => |*value| switch (value.result) {
                 inline .completed, .released => |*item| try countersignReceipt(item, try item.ack(), pq),
@@ -262,7 +274,7 @@ pub const Result = union(enum) {
         };
         if (self.* == .installing) return self.installing.signNative(root, node_id, store_id, reporter_incarnation);
         if (self.* == .releasing) return self.releasing.signNative(root, node_id, store_id, reporter_incarnation);
-        if (self.* == .source) return self.source.signNative(root, node_id, store_id, reporter_incarnation);
+        if (self.* == .source) return self.source.signClassical(root, node_id, store_id, reporter_incarnation);
         if (self.* == .building) {
             const value = &self.building;
             const view = value.audit_signing orelse return error.NativeIndexSigningUnavailable;
@@ -337,6 +349,7 @@ pub const Result = union(enum) {
         }
         if (self.* == .source) {
             self.source.signed_source = null;
+            self.source.source_mldsa87 = null;
             self.source.signing_failure = failure;
             return;
         }
@@ -854,9 +867,10 @@ pub const ControlResponse = union(enum) {
                 try value.outcome.validateFor(build);
                 if ((value.signed_audit != null or value.signed_receipt != null or value.signing_failure != null) and value.outcome.physicalAudit() == null) return error.InvalidPrivateIndexNativeReceipt;
                 if (value.signed_audit) |signed| {
-                    if (value.signing_failure != null or signed.proof.root_generation != value.root_generation) return error.InvalidPrivateIndexNativeReceipt;
+                    if (value.signing_failure != null or signed.proof.root_generation != value.root_generation or (value.outcome != .audit and signed.audit_mldsa87 != null)) return error.InvalidPrivateIndexNativeReceipt;
                     _ = try signed.verifiedDigest(value.outcome.physicalAudit().?);
                 }
+                if (value.owner_mldsa87 != null and value.signed_receipt == null) return error.InvalidPrivateIndexNativeReceipt;
                 if (value.outcome == .validated and (value.signed_audit != null) != (value.signed_receipt != null)) return error.InvalidPrivateIndexNativeReceipt;
                 if (value.signed_receipt) |signed| {
                     if (value.expected_revision == 0 or value.expected_revision == std.math.maxInt(u64)) return error.InvalidPrivateIndexNativeReceipt;
@@ -911,7 +925,26 @@ pub const SourceResponse = struct {
     root_generation: u64,
     observation: native.SourceWire,
     signed_source: ?publication.RootProof = null,
+    source_mldsa87: ?[]const u8 = null,
     signing_failure: ?SigningFailure = null,
+
+    const hybrid = @import("../../metadata/hybrid_proof.zig");
+    pub const max_wire_bytes = native.SourceWire.max_wire_bytes + 4096 + hybrid.Family.index_source_batch.jsonBytes();
+
+    pub fn nativeJsonSkipField(self: @This(), comptime field: []const u8) bool {
+        return hybrid.Family.index_source_batch.skipAbsent(self, field);
+    }
+
+    pub fn jsonStringify(self: @This(), writer: anytype) @TypeOf(writer.*).Error!void {
+        try @import("../../metadata/store_root_enrollment.zig").writeFields(self, writer);
+    }
+
+    pub fn countersign(self: SourceResponse, a: std.mem.Allocator, pq: *const local.storage_db_root_signing_identity.PqIdentity) ![]const u8 {
+        const proof = self.signed_source orelse return error.InvalidPrivateIndexClaimReceipt;
+        if (self.source_mldsa87 != null or self.signing_failure != null) return error.InvalidPrivateIndexClaimReceipt;
+        const logical = try self.observation.headerCommitment();
+        return hybrid.signAlloc(.index_source_batch, a, pq, proof, logical, logical);
+    }
 
     fn identity(self: SourceResponse, request: Request) native.Identity {
         const b = self.observation.binding;
@@ -933,8 +966,8 @@ pub const SourceResponse = struct {
         if (self.signed_source) |proof| {
             if (self.signing_failure != null or proof.root_generation != self.root_generation or (proof.authority == .native) != (authority == .native)) return error.InvalidPrivateIndexClaimReceipt;
             if (authority == .native) (publication.NativeSigningView{ .identity = proof.identity, .reporter_incarnation = proof.reporter_incarnation, .binding_digest = proof.authority.native, .native_pin = proof.native_pin }).validate(proof.identity.metadata_incarnation) catch return error.InvalidPrivateIndexClaimReceipt;
-            proof.verify(try self.observation.headerCommitment()) catch return error.InvalidPrivateIndexClaimReceipt;
-        }
+            hybrid.verifyDelivery(.index_source_batch, proof, try self.observation.headerCommitment(), self.source_mldsa87) catch return error.InvalidPrivateIndexClaimReceipt;
+        } else if (self.source_mldsa87 != null) return error.InvalidPrivateIndexClaimReceipt;
     }
 
     pub fn decodeSigned(self: SourceResponse, alloc: std.mem.Allocator, request: Request) !native.SourceRead {
@@ -957,10 +990,11 @@ pub const RaftSourceResult = struct {
     root_generation: u64,
     wire: std.json.Parsed(native.SourceWire),
     signed_source: ?publication.RootProof = null,
+    source_mldsa87: ?[]const u8 = null,
     signing_failure: ?SigningFailure = null,
 
     pub fn response(self: *const @This()) SourceResponse {
-        return .{ .root_generation = self.root_generation, .observation = self.wire.value, .signed_source = self.signed_source, .signing_failure = self.signing_failure };
+        return .{ .root_generation = self.root_generation, .observation = self.wire.value, .signed_source = self.signed_source, .source_mldsa87 = self.source_mldsa87, .signing_failure = self.signing_failure };
     }
 };
 
@@ -970,6 +1004,7 @@ pub const SourceResult = struct {
     wire: std.json.Parsed(native.SourceWire),
     signing: ?struct { view: publication.NativeSigningView, digest: ?[32]u8, root_generation: u64 } = null,
     signed_source: ?publication.RootProof = null,
+    source_mldsa87: ?[]const u8 = null,
     signing_failure: ?SigningFailure = null,
 
     pub fn deinit(self: *SourceResult) void {
@@ -982,7 +1017,7 @@ pub const SourceResult = struct {
         return self.signing != null and self.signing.?.digest != null and self.signed_source == null;
     }
 
-    pub fn signNative(self: *SourceResult, root: local.storage_db_root_signing_identity.State, node_id: u64, store_id: u64, reporter_incarnation: u64) !void {
+    fn signClassical(self: *SourceResult, root: local.storage_db_root_signing_identity.State, node_id: u64, store_id: u64, reporter_incarnation: u64) !void {
         if (self.outcome.binding.authority != .native or self.wire.value.binding.authority != .native) return error.InvalidPrivateIndexClaimReceipt;
         const pinned = self.signing orelse return error.NativeIndexSigningUnavailable;
         const digest = try self.outcome.digest();
@@ -994,7 +1029,7 @@ pub const SourceResult = struct {
     }
 
     pub fn response(self: *const SourceResult) SourceResponse {
-        return .{ .root_generation = self.root_generation, .observation = self.wire.value, .signed_source = self.signed_source, .signing_failure = self.signing_failure };
+        return .{ .root_generation = self.root_generation, .observation = self.wire.value, .signed_source = self.signed_source, .source_mldsa87 = self.source_mldsa87, .signing_failure = self.signing_failure };
     }
 };
 
@@ -2620,7 +2655,12 @@ const TestDeliveryTransport = struct {
             result.building.signing_failure = null;
         }
         if (result == .building and result.building.outcome.value == .validated and result.needsSigning()) try testHybridResponse(result, request, self.root);
-        if (result.needsSigning()) try result.signNative(self.root, 2, 3, 4);
+        if (result.needsSigning()) {
+            if (result.nativeAckView() != null and result.nativeAckView().?.ack_pq_key_id != null) {
+                const pq = try testSigner(self.root);
+                try result.signNativeHybrid(request, self.root, 2, 3, 4, &pq);
+            } else try result.signNative(self.root, 2, 3, 4);
+        }
         if (result == .building and result.building.signed_audit != null) {
             self.signed_audits += 1;
             _ = try result.building.signed_audit.?.verifiedDigest(result.building.outcome.value.physicalAudit().?);
@@ -3350,6 +3390,7 @@ test "relational index publication claim receiver binds fresh build permission w
         source_result.source.root_generation += 1;
         try std.testing.expectError(error.IndexOwnerReceiptChanged, source_result.signNative(root, 2, 3, 4));
         source_result.source.root_generation -= 1;
+        try testHybridResponse(source_result, source_request, root);
         try source_result.signNative(root, 2, 3, 4);
         const response = (try source_result.response()).source;
         const encoded_response = try std.json.Stringify.valueAlloc(alloc, try source_result.response(), .{});
@@ -3725,6 +3766,7 @@ fn testHybridResponse(result: Result, request: Request, root: local.storage_db_r
     var enrolled = result;
     switch (enrolled) {
         inline .controlled, .recovered => |*value| value.signing.context.?.view.ack_pq_key_id = pq.key_id,
+        .source => |*value| value.signing.?.view.ack_pq_key_id = pq.key_id,
         .building => |*value| value.audit_signing.?.ack_pq_key_id = pq.key_id,
         inline .installing, .releasing => |*value| value.signing.ack_pq_key_id = pq.key_id,
         else => return error.UnexpectedResult,
@@ -3741,6 +3783,33 @@ fn testHybridResponse(result: Result, request: Request, root: local.storage_db_r
     var wire = try std.json.parseFromSlice(ControlResponse, a, bytes, .{});
     defer wire.deinit();
     try wire.value.validate(request);
+    if (wire.value == .source) {
+        try std.testing.expect(bytes.len <= SourceResponse.max_wire_bytes);
+        var decoded = try wire.value.source.decodeSigned(a, request);
+        defer decoded.deinit();
+        var orphan = wire.value;
+        orphan.source.signed_source = null;
+        try std.testing.expectError(error.InvalidPrivateIndexClaimReceipt, orphan.validate(request));
+        @constCast(wire.value.source.source_mldsa87.?)[3000] ^= 1;
+        try std.testing.expectError(error.InvalidPrivateIndexClaimReceipt, wire.value.validate(request));
+        return;
+    }
+    if (result == .building and result.building.outcome.value == .validated) {
+        var standalone = result;
+        standalone.building.outcome.value = .{ .audit = result.building.outcome.value.validated.physical };
+        standalone.building.audit_signing.?.ack_pq_key_id = pq.key_id;
+        try standalone.signNativeHybrid(request, root, 2, 3, 4, &pq);
+        var response = try standalone.response();
+        try response.validate(request);
+        const witness = response.building.signed_audit.?;
+        try witness.requireVerifier(&public);
+        try std.testing.expect(response.building.signed_receipt == null);
+        response.building.owner_mldsa87 = wire.value.building.owner_mldsa87;
+        try std.testing.expectError(error.InvalidPrivateIndexNativeReceipt, response.validate(request));
+        var nested = wire.value;
+        nested.building.signed_audit = witness;
+        try std.testing.expectError(error.InvalidPrivateIndexNativeReceipt, nested.validate(request));
+    }
     const ack = switch (wire.value) {
         inline .controlled, .recovered => |value| value.signed_ack,
         .building => try wire.value.validationAck(request),

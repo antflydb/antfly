@@ -7150,7 +7150,7 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
         var closed = try complete.prepare(store.alloc, &source_read, &subset, .{ .ordinal = 1, .batch_digest = source_read.batch.?.header.digest(), .targets = .{ .items = &.{.{ .index = 0, .signed = signed }} } }, .{});
         defer closed.deinit();
         const closed_signed: complete.Signed = .{ .data = closed.data, .proof = try proof.sign(root, try closed.data.digest()) };
-        try testIndexClaimActivation(store, group, reserved.head, reserved.owner, current, root, closed_signed);
+        try testIndexClaimActivation(store, group, reserved.head, reserved.owner, current, root, closed_signed, signed_source, &source_read);
         const Fault = enum { none, signature, claims, binding, candidate, canceled, active_job, lifecycle, range, reporter, root_identity, root_generation, reader_role, reader_unknown, source_mode, source_namespace, source_cut, source_unknown, native_binding };
         inline for (std.meta.tags(Fault)) |fault| {
             var txn = try store.store.beginWriteTxn();
@@ -7249,7 +7249,7 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
         }
     }
 
-    fn testIndexClaimActivation(store: *ApplyStore, group: u64, head: index_progress.Head, owner: index_progress.OwnerState, current: metadata.StoreRecord, root: StoreRootSigning.State, classical: @import("../relational_index/source_delivery.zig").Signed) !void {
+    fn testIndexClaimActivation(store: *ApplyStore, group: u64, head: index_progress.Head, owner: index_progress.OwnerState, current: metadata.StoreRecord, root: StoreRootSigning.State, classical: @import("../relational_index/source_delivery.zig").Signed, signed_source: index_publication.SignedSourceBatch, source_read: *const @import("antfly_local_sources").storage_db_relational_index_owner_control.SourceRead) !void {
         var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
         defer arena.deinit();
         const a = arena.allocator();
@@ -7265,6 +7265,9 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
         hybrid.proof = try hybrid.proof.sign(root, try hybrid.data.digest());
         const target_only = hybrid;
         const hybrid_proof = @import("../hybrid_proof.zig");
+        var batch = signed_source;
+        const source_digest = try source_read.digest();
+        batch.source_mldsa87 = try hybrid_proof.signAlloc(.index_source_batch, a, &pq, batch.proof, source_digest, source_digest);
         const complete_digest = try hybrid.data.digest();
         hybrid.closure_mldsa87 = try hybrid_proof.signAlloc(.index_source_closure, a, &pq, hybrid.proof, complete_digest, complete_digest);
         var source_only = classical;
@@ -7284,11 +7287,14 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
             try txn.put(key, try std.json.Stringify.valueAlloc(a, activation, .{}));
             try store.applyStoreRootEnrollmentTxn(&txn, group, try std.json.Stringify.valueAlloc(a, try upgrade.toDomain(), .{}));
             try std.testing.expectError(error.IndexOwnerReceiptChanged, store.verifyRelationalIndexSourceDeliveryTxn(&txn, group, hybrid));
+            try std.testing.expectError(error.IndexOwnerReceiptChanged, store.verifyRelationalIndexSourceBatchTxn(&txn, group, batch, source_read));
             var legacy = try store.prepareRelationalIndexSourceAcceptanceTxn(&txn, group, .{ .signed = classical });
             defer legacy.deinit();
             if (historical) try legacy.stage(&txn, group);
             activation.version = topology_protocol.index_ack_pq_version;
             try txn.put(key, try std.json.Stringify.valueAlloc(a, activation, .{}));
+            try std.testing.expectError(error.IndexOwnerReceiptChanged, store.verifyRelationalIndexSourceBatchTxn(&txn, group, signed_source, source_read));
+            try std.testing.expectEqual(try batch.commitment(source_read), try store.verifyRelationalIndexSourceBatchTxn(&txn, group, batch, source_read));
             const source_key = try index_delivery.sourceKey(&buf, group, head.table_id, owner.owner.ordinal);
             if (historical) {
                 try store.verifyStandbyIndexDeliveryTxn(&txn, group, source_key, legacy.source_bytes.?);
@@ -7458,11 +7464,11 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
             const final_owner = try index_progress.OwnerState.decode(try txn.get(try index_publication.ownerKey(&buf, group, head.table_id, owner.owner.ordinal)));
             _ = try index_delivery.verifyOwner(a, &txn, group, final_head, final_owner, proof.identity.metadata_incarnation);
             _ = try index_delivery.frozenTarget(a, &txn, group, final_head, final_owner, proof.identity.metadata_incarnation);
-            return;
+        } else {
+            var completed = try index_delivery.prepareCompletion(store.alloc, &txn, group, .{ .query = query, .consumed = consumed }, ApplyStore.SourceDeliveryAuthority{ .store = store });
+            defer completed.deinit();
+            try completed.stage(&txn, group);
         }
-        var completed = try index_delivery.prepareCompletion(store.alloc, &txn, group, .{ .query = query, .consumed = consumed }, ApplyStore.SourceDeliveryAuthority{ .store = store });
-        defer completed.deinit();
-        try completed.stage(&txn, group);
         const finished = try index_progress.Head.decode(try txn.get(try index_publication.headKey(&buf, group, head.table_id)));
         try std.testing.expectEqual(@as(u16, 1), finished.completed_sources);
         try std.testing.expect(finished.completion_revision != 0);
@@ -7483,6 +7489,18 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
         const lookup: index_publication.OwnerRequest = .{ .table_id = head.table_id, .group_id = owner.owner.group_id, .id = head.plan_id, .operation = .validate, .raft_reporter = reporter };
         var scope: index_publication.RaftLocalScope = .{ .group_id = owner.owner.group_id, .namespace = owner.owner.namespace, .reporter = reporter, .reporter_incarnation = proof.reporter_incarnation, .replica_id = proof.authority.raft, .replica_catalog_revision = 1, .root_generation = proof.root_generation, .leader_term = 2, .completed_index = 10 };
         const signed_audit = try permission.signRaftAudit(lookup, audit, 9, scope, root);
+        if (activate_pq) {
+            const public = (try StoreRootSigning.MLDSA87.KeyPair.generateDeterministic(@splat(14))).public_key.toBytes();
+            const pq: StoreRootSigning.PqIdentity = .{ .seed = @splat(14), .root_incarnation = root.root_incarnation, .key_id = StoreRootSigning.pqKeyId(&public) };
+            try std.testing.expectError(error.IndexOwnerReceiptChanged, store.verifyRelationalIndexAuditTxn(&txn, group, signed_audit, audit));
+            var decorated = signed_audit;
+            try decorated.countersign(store.alloc, &pq);
+            defer store.alloc.free(decorated.audit_mldsa87.?);
+            try std.testing.expectEqual(try decorated.commitment(audit), try store.verifyRelationalIndexAuditTxn(&txn, group, decorated, audit));
+            @constCast(decorated.audit_mldsa87.?)[3000] ^= 1;
+            try std.testing.expectError(error.InvalidIndexOwnerReceipt, store.verifyRelationalIndexAuditTxn(&txn, group, decorated, audit));
+            return;
+        }
         try std.testing.expectEqual(try signed_audit.commitment(audit), try store.verifyRelationalIndexAuditTxn(&txn, group, signed_audit, audit));
         try std.testing.expectError(error.IndexOwnerReceiptChanged, permission.signRaftAudit(lookup, audit, 8, scope, root));
         scope.completed_index = 9;
@@ -9468,10 +9486,10 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
         }
     }
 
-    /// Own a snapshot at the exact original native-claim cut. Deep fixture
+    /// Own a snapshot at each original owner claim cut. Deep fixture
     /// scenarios execute after their setup/assertion frame has returned; their
     /// JSON/snapshot ownership never borrows stack-local reports or plans.
-    const NativeClaimScenario = struct {
+    const ClaimScenario = struct {
         group: u64,
         snapshot: []u8,
         current_json: []u8,
@@ -9494,11 +9512,15 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
         fn run(self: *const @This(), a: std.mem.Allocator) !void {
             var tmp = std.testing.tmpDir(.{});
             defer tmp.cleanup();
-            const path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/native-owner-claims", .{tmp.sub_path});
+            const path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/owner-claims", .{tmp.sub_path});
             defer a.free(path);
             var store = try ApplyStore.init(a, .{ .root_dir = path });
             defer store.deinit();
             try std.testing.expect(try store.snapshotBuilder().installSnapshot(a, self.group, 100, self.snapshot));
+            if (self.proof.authority == .raft) {
+                for ([_]bool{ false, true }) |activate_pq| try testRaftSourceAcceptance(&store, self.group, self.head, self.owner, self.root, self.proof, activate_pq);
+                return;
+            }
             var current = try std.json.parseFromSlice(metadata.StoreRecord, a, self.current_json, .{ .allocate = .alloc_always });
             defer current.deinit();
             try testNativeClaimDelivery(&store, self.group, self.head, self.owner, current.value, self.root, self.proof);
@@ -9507,14 +9529,18 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
 
     pub fn run(comptime Driver: type) !void {
         const a = std.testing.allocator;
-        var native_claims: ?NativeClaimScenario = null;
-        defer if (native_claims) |*scenario| scenario.deinit(a);
-        try runOwnerAcks(Driver, &native_claims);
-        try std.testing.expect(native_claims != null);
-        if (native_claims) |*scenario| try scenario.run(a);
+        var claims = [_]?ClaimScenario{ null, null };
+        defer for (&claims) |*slot| {
+            if (slot.*) |*scenario| scenario.deinit(a);
+        };
+        try runOwnerAcks(Driver, &claims);
+        for (&claims) |*slot| {
+            try std.testing.expect(slot.* != null);
+            try slot.*.?.run(a);
+        }
     }
 
-    fn runOwnerAcks(comptime Driver: type, native_claims: *?NativeClaimScenario) !void {
+    fn runOwnerAcks(comptime Driver: type, claims: *[2]?ClaimScenario) !void {
         const a = std.testing.allocator;
         const group = group_ids.main_metadata_group_id;
         const incarnation = "11111111111111111111111111111111".*;
@@ -9526,7 +9552,7 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
         // Both modes exercise the same fixture. Inline duplication retains
         // both large Debug frames across nested native lifecycle checks and
         // can exhaust the runner stack; runtime iteration preserves coverage.
-        for ([_]index_progress.Authority{ .raft, .native }) |authority| {
+        for ([_]index_progress.Authority{ .raft, .native }, claims) |authority, *scenario| {
             var tmp = std.testing.tmpDir(.{});
             defer tmp.cleanup();
             const path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/index-ack", .{tmp.sub_path});
@@ -9653,14 +9679,8 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
                 try std.testing.expectEqual(before_enrollment.projection_revision, after_enrollment.projection_revision);
                 try store.validateRelationalIndexOwnerAck(group, bytes);
                 try testSchemaValidationProof(&store, group, prepared.owners[0].owner, current, root, ack.signed.proof);
-                if (authority == .native) {
-                    try std.testing.expect(native_claims.* == null);
-                    native_claims.* = try NativeClaimScenario.capture(a, &store, group, prepared.head, prepared.owners[0], current, root, ack.signed.proof);
-                }
+                scenario.* = try ClaimScenario.capture(a, &store, group, prepared.head, prepared.owners[0], current, root, ack.signed.proof);
                 try testIndexAckActivation(&store, group, root, &ack, bytes);
-                if (authority == .raft) {
-                    for ([_]bool{ false, true }) |activate_pq| try testRaftSourceAcceptance(&store, group, prepared.head, prepared.owners[0], root, ack.signed.proof, activate_pq);
-                }
                 {
                     const reply = try store.relationalIndexOwnerDecisionJson(a, group, owner_request);
                     defer a.free(reply);
@@ -33424,7 +33444,7 @@ pub const ApplyStore = struct {
         if (ack.validation) |witness| {
             if (logical_present and (try previous_owner.latestReceiptAction()) == .validated) {
                 _ = try self.verifyRelationalIndexAuditModeTxn(txn, group_id, witness.signed, witness.outcome, .validation_recovery);
-            } else _ = try self.verifyRelationalIndexAuditTxn(txn, group_id, witness.signed, witness.outcome);
+            } else _ = try self.verifyRelationalIndexAuditModeTxn(txn, group_id, witness.signed, witness.outcome, .validation);
         }
         if (ack.installation) |witness| try self.verifyRelationalIndexInstallationTxn(txn, group_id, witness);
         if (ack.cancellation) |witness| try self.verifyRelationalIndexCancellationTxn(txn, group_id, head, previous_owner, witness, ack.signed);
@@ -33635,7 +33655,9 @@ pub const ApplyStore = struct {
     /// and current root authority in one read set. This stages no writes; any
     /// accepting publication transaction must repeat this exact verification.
     pub fn verifyRelationalIndexAuditTxn(self: *ApplyStore, txn: *docstore.DocStore.Txn, group_id: u64, signed: index_publication.SignedAudit, outcome: @import("antfly_local_sources").storage_db_relational_index_owner_control.AuditOutcome) ![32]u8 {
-        return self.verifyRelationalIndexAuditModeTxn(txn, group_id, signed, outcome, .validation);
+        const commitment = try self.verifyRelationalIndexAuditModeTxn(txn, group_id, signed, outcome, .validation);
+        try self.requireIndexDeliveryVerifierTxn(txn, group_id, signed);
+        return commitment;
     }
 
     /// The binding must come from the retained metadata plan, not the ACK.
@@ -33751,7 +33773,7 @@ pub const ApplyStore = struct {
             outcome.audit.source_members.? != frozen.source_members or
             !outcome.audit.canonical_position.?.strictlyAfter(frozen.source_position)) return error.IndexOwnerReceiptChanged;
         try self.requireIndexOwnerRootProofTxn(txn, group_id, current.owner, outcome.audit.canonical_position.?, signed.proof, current.head.reader_requirements, false);
-        return signed.proof.commitment(audit_digest);
+        return signed.boundCommitment(audit_digest);
     }
 
     /// Verify one exact target partition against a single current metadata
@@ -33772,7 +33794,8 @@ pub const ApplyStore = struct {
         const source_digest = try signed.verifiedDigest(read);
         const cut = try self.currentIndexBuildOwnerTxn(txn, group_id, read.binding, read.batch.?.scope.table_name);
         try self.requireIndexOwnerRootProofTxn(txn, group_id, cut.owner, try signed.header.orderedPosition(), signed.proof, cut.head.reader_requirements, false);
-        return signed.proof.commitment(source_digest);
+        try self.requireIndexDeliveryVerifierTxn(txn, group_id, signed);
+        return signed.boundCommitment(source_digest);
     }
 
     const CurrentIndexBuildOwner = struct { head: index_progress.Head, owner: index_progress.Owner };
