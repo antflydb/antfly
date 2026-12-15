@@ -2323,6 +2323,75 @@ fn exerciseTypedOutcome(compact: bool) !void {
     try std.testing.expectError(error.InvalidApplicationResultsLength, Cursor.openWithResults(io, dir, p.log, dst, .recover, observer));
 }
 
+test "QuePaxa HTTP retries receipt and checkpoint disk exhaustion without reapplying a command" {
+    const Cursor = antfly.quepaxa.CheckpointedApply;
+    const raft = @import("raft_engine");
+    const Watch = struct {
+        applied: usize = 0,
+
+        fn apply(ptr: *anyopaque, _: raft.runtime.storage_iface.StateMachine, _: u64, entry: raft.core.Entry) !Cursor.Observation {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.applied += 1;
+            return if (std.mem.eql(u8, entry.data, "rejected"))
+                .{ .rejection = "conflict", .primary_effect_absent = true }
+            else
+                .{};
+        }
+
+        fn rejection(tag: []const u8) anyerror {
+            return if (std.mem.eql(u8, tag, "conflict")) error.IntentConflict else error.UnsupportedApplicationResult;
+        }
+    };
+    for ([_]bool{ false, true }) |compact| {
+        var cluster: Cluster = undefined;
+        try cluster.initWithApplication(group_id, 47);
+        defer cluster.deinit();
+        const peer = &cluster.peers[0];
+        var rng = std.Random.DefaultPrng.init(47);
+        var machine = sm.DataStateMachine{ .alloc = a, .applied_sink = sm.noopAppliedIndexSink() };
+        const dir = cluster.dir.dir;
+        var watch: Watch = .{};
+        const observer: Cursor.Observer = .{
+            .ptr = &watch,
+            .apply = Watch.apply,
+            .rejection = Watch.rejection,
+            .compact_tags = if (compact) Cursor.TagCodec.fromEnum(enum { conflict }) else null,
+        };
+        {
+            var sink = try Cursor.openWithResults(std.testing.io, dir, peer.log, machine.stateMachine(), .create, observer);
+            defer sink.deinit();
+            sink.completion_fault = .partial_receipt;
+            try std.testing.expectError(error.NoSpaceLeft, peer.submitResult(1, "rejected", rng.random(), 32, &sink, 2));
+            try std.testing.expectEqual(1, watch.applied);
+            try std.testing.expectError(error.NoSpaceLeft, peer.captureFrozenPrefix(&sink));
+            try std.testing.expectError(error.NoSpaceLeft, peer.readBarrier(&sink, rng.random(), 2, 32));
+            try std.testing.expectEqual(.unavailable, try peer.followOnce(peer.log.local, &sink, 1));
+            try std.testing.expectEqual(1, watch.applied);
+
+            // The second fault occurs after replacing the checkpoint file.
+            // Retrying it must preserve the same receipt and application.
+            sink.completion_fault = .checkpoint_directory_sync;
+            try std.testing.expectError(error.NoSpaceLeft, peer.applyOne(&sink));
+            try std.testing.expectError(error.NoSpaceLeft, sink.appliedIndex(group_id));
+            try std.testing.expectEqual(1, watch.applied);
+            sink.completion_fault = null;
+            const cut = try peer.readBarrier(&sink, rng.random(), 1, 32);
+            try std.testing.expectEqual(1, cut);
+            const result = try sink.commandResult(group_id, cut, Log.digest(1, "rejected"), try peer.log.prefixHash(cut));
+            try std.testing.expectError(error.IntentConflict, result.requireSuccess());
+            try std.testing.expect(result.primary_effect_absent);
+            try std.testing.expectEqual(1, watch.applied);
+        }
+        {
+            var sink = try Cursor.openWithResults(std.testing.io, dir, peer.log, machine.stateMachine(), .recover, observer);
+            defer sink.deinit();
+            try std.testing.expectError(error.IntentConflict, peer.submitResult(1, "rejected", rng.random(), 32, &sink, 1));
+            try std.testing.expectEqual(2, try peer.submitResult(2, "fresh", rng.random(), 32, &sink, 1));
+            try std.testing.expectEqual(2, watch.applied);
+        }
+    }
+}
+
 test "QuePaxa HTTP table snapshot restores one authenticated cut and original command outcomes" {
     try exerciseTableSnapshot(null);
 }

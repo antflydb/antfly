@@ -1713,7 +1713,10 @@ pub fn Peer(comptime Log: type) type {
             const committed = self.log.committed;
             if (self.log.sealed != null) return error.ConfigurationSealed;
             if (committed == 0 or upper != committed) return null;
-            const applied = try sink.appliedIndex(self.log.config.group);
+            const applied = sink.appliedIndex(self.log.config.group) catch |err| switch (@as(anyerror, err)) {
+                error.NoSpaceLeft => return null,
+                else => return err,
+            };
             if (applied > committed) return error.AppliedIndexAheadOfLog;
             return if (applied == committed) committed else null;
         }
@@ -1780,6 +1783,10 @@ pub fn Peer(comptime Log: type) type {
 
         fn advanceApplicationLocked(self: *Self, sink: anytype, target: u64, remaining: *usize) !ApplyProgress {
             _ = try self.log.readUpperBound();
+            if (remaining.* != 0 and try self.resumeApplicationCompletion(sink)) {
+                remaining.* -= 1;
+                return .advanced;
+            }
             const group = self.log.config.group;
             const cursor = try sink.appliedIndex(group);
             if (cursor > self.log.committed) return error.AppliedIndexAheadOfLog;
@@ -1797,9 +1804,16 @@ pub fn Peer(comptime Log: type) type {
             return .advanced;
         }
 
+        fn resumeApplicationCompletion(self: *Self, sink: anytype) !bool {
+            const Sink = @typeInfo(@TypeOf(sink)).pointer.child;
+            if (!@hasDecl(Sink, "resumeCompletion")) return false;
+            return sink.resumeCompletion(self.log);
+        }
+
         pub fn applyOne(self: *Self, sink: anytype) !bool {
             const protection = try self.lockForMutation();
             defer self.unlockAfterMutation(protection);
+            if (try self.resumeApplicationCompletion(sink)) return true;
             return self.log.applyOne(self.alloc, sink);
         }
     };

@@ -735,7 +735,7 @@ other healthy voter, retries the same identified mutation, and checks the
 payload and single increment on the healthy pair. It checks that the full
 voter makes no WAL reopen attempt under the same pressure, then stops
 the writer and frees space. The formerly full voter must
-to form a majority with the other survivor and commit a new identified
+form a majority with the other survivor and commit a new identified
 update in the same process. It then cold-restarts that majority, verifies
 that both identified writes replay exactly once, and checks a fresh update
 through point reads, scans, and queries.
@@ -749,6 +749,12 @@ identified write and that both requests replay after a cold restart
 without applying either increment twice. Before apply treated
 `NoSpaceLeft` as retryable, the voter could not complete a strong read
 after the test restored capacity.
+
+The shard HTTP tests separately inject `NoSpaceLeft` after a partial
+receipt write and after checkpoint replacement before directory sync.
+For both receipt encodings, the voter fences reads and retries publication
+at the same committed prefix. The tests verify the original rejection
+and its absence-of-effect evidence before and after a cold reopen.
 
 On macOS 27.0.1, the three-layout run with stripped binaries measured
 265 ms from freeing space to a new acknowledged write for the table store,

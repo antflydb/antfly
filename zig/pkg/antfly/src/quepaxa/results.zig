@@ -1001,19 +1001,33 @@ pub const Results = struct {
         );
     }
 
-    pub fn append(self: Results, index: u64, value: u256, hash: [32]u8, result: Observation) !void {
-        const position = try self.offset(index);
-        switch (self.format) {
-            .legacy => {
-                const frame = try encodeFrame(self.group, self.application, index, value, hash, result);
-                try self.file.writePositionalAll(self.io, &frame, position);
-            },
-            .compact => {
-                const frame = try encodeCompactOutcome(self.group, self.application, index, value, hash, result, self.observer.compact_tags);
-                try self.file.writePositionalAll(self.io, &frame, position);
-            },
+    pub const PendingFrame = union(JournalFormat) {
+        legacy: Frame,
+        compact: CompactFrame,
+
+        pub fn bytes(self: *const PendingFrame) []const u8 {
+            return switch (self.*) {
+                inline else => |*frame| frame,
+            };
         }
+    };
+
+    pub fn encodeAppend(self: Results, index: u64, value: u256, hash: [32]u8, result: Observation) !PendingFrame {
+        return switch (self.format) {
+            .legacy => .{ .legacy = try encodeFrame(self.group, self.application, index, value, hash, result) },
+            .compact => .{ .compact = try encodeCompactOutcome(self.group, self.application, index, value, hash, result, self.observer.compact_tags) },
+        };
+    }
+
+    pub fn writeAppend(self: Results, index: u64, frame: *const PendingFrame) !void {
+        std.debug.assert(std.meta.activeTag(frame.*) == self.format);
+        try self.file.writePositionalAll(self.io, frame.bytes(), try self.offset(index));
         try self.file.sync(self.io);
+    }
+
+    pub fn append(self: Results, index: u64, value: u256, hash: [32]u8, result: Observation) !void {
+        const frame = try self.encodeAppend(index, value, hash, result);
+        try self.writeAppend(index, &frame);
     }
 };
 
