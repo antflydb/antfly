@@ -18,15 +18,13 @@
 import argparse
 import json
 import re
+from bisect import bisect_left, bisect_right
 from pathlib import Path
 
 
-def reconcile(log, receipt):
+def cold_clock(log):
     # A single process can run both a warm and a cold wave. Only the latter
     # belongs here. Never combine two different layers into one I/O total.
-    [counters] = re.findall(
-        r"^passage_page_io reads=(\d+) bytes=(\d+) warm=false$", log, re.M
-    )
     [clock] = re.findall(
         r"^passage_io_interval counter_start_ns=(\d+) release_ns=(\d+) "
         r"last_response_ns=(\d+) counter_end_ns=(\d+) warm=false$",
@@ -36,6 +34,66 @@ def reconcile(log, receipt):
     before, release, response, after = map(int, clock)
     if not 0 < before <= release < response <= after:
         raise ValueError("invalid wave clock")
+    return before, release, response, after
+
+
+def device_windows(log, samples):
+    """Bracket cold dispatch with guest CLOCK_MONOTONIC + sysfs disk stats."""
+    _, release, response, _ = cold_clock(log)
+    rows = [tuple(map(int, line.split())) for line in samples.splitlines()]
+    # Linux exports eleven original counters plus optional discard and flush
+    # counters. Field 9 (in-flight requests) is a gauge, not a counter.
+    if not rows or len(rows[0]) not in (12, 16, 18):
+        raise ValueError("missing disk statistics")
+    if any(len(row) != len(rows[0]) or min(row) < 0 for row in rows):
+        raise ValueError("malformed disk statistics")
+    times = [row[0] for row in rows]
+    if any(b <= a for a, b in zip(times, times[1:])):
+        raise ValueError("nonmonotonic sample clock")
+    if times[0] > release or times[-1] < response:
+        raise ValueError("samples do not bracket cold dispatch")
+    start = bisect_right(times, release) - 1
+    end = bisect_left(times, response)
+    for i in range(start, end):
+        if times[i + 1] - times[i] > 150_000_000:
+            raise ValueError("disk sampling gap")
+        if any(rows[i + 1][j] < rows[i][j] for j in (1, 3, 4, 5, 7, 8, 10, 11)):
+            raise ValueError("device counter reset")
+
+    def window(a, b):
+        d = [y - x for x, y in zip(rows[a], rows[b])]
+        return dict(
+            elapsed_ns=d[0],
+            reads=d[1],
+            read_bytes=d[3] * 512,
+            read_ms=d[4],
+            writes=d[5],
+            write_bytes=d[7] * 512,
+            write_ms=d[8],
+            busy_ms=d[10],
+            weighted_ms=d[11],
+        )
+
+    # Use disjoint bins. Expose actual durations including boundary slack.
+    edges = [start]
+    for t in range(release + 1_000_000_000, response, 1_000_000_000):
+        i = bisect_left(times, t)
+        if i < end:
+            edges.append(i)
+    edges.append(end)
+    return dict(
+        lead_ns=release - times[start],
+        lag_ns=times[end] - response,
+        whole_device=window(start, end),
+        bins=[window(a, b) for a, b in zip(edges, edges[1:])],
+    )
+
+
+def reconcile(log, receipt):
+    before, _, _, after = cold_clock(log)
+    [counters] = re.findall(
+        r"^passage_page_io reads=(\d+) bytes=(\d+) warm=false$", log, re.M
+    )
     reads, size = map(int, counters)
     if min(reads, size) <= 0 or (reads, size, before, after) != tuple(
         receipt[key] for key in ("serving_reads", "serving_bytes", "begin_ns", "end_ns")
@@ -88,7 +146,19 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("log", type=Path)
     parser.add_argument("counter", type=Path)
+    parser.add_argument(
+        "--disk-stats",
+        action="store_true",
+        help="summarize whole-device samples instead of extent receipts",
+    )
     args = parser.parse_args()
+    if args.disk_stats:
+        print(
+            json.dumps(
+                device_windows(args.log.read_text(), args.counter.read_text()), indent=2
+            )
+        )
+        raise SystemExit(0)
     report = reconcile(args.log.read_text(), json.loads(args.counter.read_text()))
     print(json.dumps(report, indent=2))
     if not report["reconciled"]:
