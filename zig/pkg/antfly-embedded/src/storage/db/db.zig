@@ -56991,7 +56991,7 @@ pub const DB = struct {
         };
         var control: Control = .{ .lease = &lease, .request = scoped };
         try Control.check(&control);
-        const corpus_stats = try db_query_search.collectSearchRequestTextStats(alloc, scoped, .{ .ctx = self, .text_index_entry = textIndexEntryCallback, .checkpoint = .{ .ptr = &control, .call = Control.check } });
+        const corpus_stats = try db_query_search.collectSearchRequestTextStats(alloc, scoped, .{ .owned_range = self.core.byteRange(), .is_member_index = textIndexIsChunkBackedCallback, .ctx = self, .text_index_entry = textIndexEntryCallback, .checkpoint = .{ .ptr = &control, .call = Control.check } });
         defer @import("../../search/distributed_stats.zig").deinitTextFieldStats(alloc, corpus_stats);
         scoped.distributed_text_stats = corpus_stats;
         try Control.check(&control);
@@ -60400,6 +60400,8 @@ pub const DB = struct {
         defer self.core.unlockApplyShared();
         _ = try @import("privacy_read.zig").requirePublished(self, alloc, req);
         return try db_query_search.collectSearchRequestTextStats(alloc, try self.searchRequestAtCurrentIdentityGeneration(req), .{
+            .owned_range = self.core.byteRange(),
+            .is_member_index = textIndexIsChunkBackedCallback,
             .ctx = self,
             .text_index_entry = textIndexEntryCallback,
         });
@@ -60507,6 +60509,8 @@ pub const DB = struct {
         }
         _ = try @import("privacy_read.zig").requireConsumersPublishedWithBudget(self, alloc, .{ .privacy_policy_version = privacy_policy_version }, consumers.items, null);
         return try db_query_search.collectExplicitTextStats(alloc, requests, .{
+            .owned_range = self.core.byteRange(),
+            .is_member_index = textIndexIsChunkBackedCallback,
             .ctx = self,
             .text_index_entry = textIndexEntryCallback,
             .load_many_stored = loadStoredSearchDocumentManyCallback,
@@ -60540,6 +60544,8 @@ pub const DB = struct {
         }
         _ = try @import("privacy_read.zig").requireConsumersPublishedWithBudget(self, alloc, .{ .privacy_policy_version = privacy_policy_version }, consumers.items, null);
         return try db_query_search.collectExplicitBackgroundTextStats(alloc, requests, .{
+            .owned_range = self.core.byteRange(),
+            .is_member_index = textIndexIsChunkBackedCallback,
             .ctx = self,
             .text_index_entry = textIndexEntryCallback,
         });

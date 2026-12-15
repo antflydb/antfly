@@ -22,6 +22,7 @@ const index_manager_mod = @import("../catalog/index_manager.zig");
 const artifact_ids = @import("../artifact_ids.zig");
 const runtime_schema_mod = @import("../../schema.zig");
 const docstore_mod = @import("../../docstore.zig");
+const ownership = @import("../../text_ownership.zig");
 const internal_keys = @import("../../internal_keys.zig");
 const doc_set = @import("../doc_set.zig");
 const doc_identity = @import("../doc_identity.zig");
@@ -347,6 +348,9 @@ pub const SearchTextQueryExecutor = struct {
 };
 
 pub const SearchTextStatsExecutor = struct {
+    owned_range: types.ByteRange = .{ .start = "", .end = "" },
+    is_member_index: ?@FieldType(SearchTextQueryExecutor, "text_index_is_chunk_backed") = null,
+
     checkpoint: ?struct { ptr: *anyopaque, call: *const fn (*anyopaque) anyerror!void } = null,
     ctx: ?*anyopaque,
     text_index_entry: *const fn (
@@ -358,6 +362,11 @@ pub const SearchTextStatsExecutor = struct {
         alloc: Allocator,
         keys: []const []const u8,
     ) anyerror![]?[]u8 = null,
+    fn scope(self: @This(), alloc: Allocator, name: ?[]const u8) !?ownership.Scope {
+        if (self.owned_range.start.len == 0 and self.owned_range.end.len == 0) return null;
+        return .{ .range = self.owned_range, .members = if (self.is_member_index) |check_member| try check_member(self.ctx, alloc, name) else false };
+    }
+
     fn check(self: @This()) !void {
         if (self.checkpoint) |control| try control.call(control.ptr);
     }
@@ -17724,11 +17733,8 @@ pub fn searchTextQuery(
                 else => return err,
             }) orelse return false;
             if (self.range.start.len != 0 or self.range.end.len != 0) {
-                const owner = if (self.members and (internal_keys.isChunkArtifactRecordKey(key) or internal_keys.isDocumentUnitArtifactRecordKey(key) or internal_keys.isAssetArtifactKey(key)))
-                    (try internal_keys.decodeDocumentComponentAlloc(fallback.allocator(), key)) orelse return error.InvalidSegment
-                else
-                    key;
-                if (!self.range.contains(owner)) return false;
+                const scope: ownership.Scope = .{ .range = self.range, .members = self.members };
+                if (!try scope.contains(fallback.allocator(), key)) return false;
             }
             if (self.predicate) |policy| return policy.allows(policy.ptr, key);
             return true;
@@ -18669,8 +18675,8 @@ pub fn collectExplicitTextStats(
         const text_entry = (try executor.text_index_entry(executor.ctx, request.index_name)) orelse return error.IndexNotFound;
         const snapshot = text_entry.persistent.acquireSnapshot();
         defer snapshot.release();
-        if (request.resolved_doc_filter) |filter| {
-            out[i] = try collectFilteredExplicitTextStats(alloc, snapshot, request, filter, executor);
+        if (request.resolved_doc_filter != null or executor.owned_range.start.len != 0 or executor.owned_range.end.len != 0) {
+            out[i] = try collectFilteredExplicitTextStats(alloc, snapshot, request, request.resolved_doc_filter, executor);
             initialized += 1;
             continue;
         }
@@ -18695,11 +18701,45 @@ pub fn collectExplicitTextStats(
     return out;
 }
 
+fn segmentOwnership(seg: *const index_mod.SegmentEntry, scope: ownership.Scope, scratch: *segment_mod.SegmentReadScratch, executor: SearchTextStatsExecutor) !*ownership.Projection {
+    const cell = seg.physicalShared();
+    if (cell.text_ownership.get(scope)) |p| return p;
+    const p = try ownership.Projection.create(cell.allocator, scope);
+    errdefer p.release();
+    const count = seg.reader.doc_count;
+    if (!scope.members) {
+        if (try seg.reader.encoded().docKeyRange()) |bounds| {
+            const range = scope.range;
+            const outside = std.mem.lessThan(u8, bounds.max_key, range.start) or
+                (range.end.len != 0 and !std.mem.lessThan(u8, bounds.min_key, range.end));
+            if (outside or (range.contains(bounds.min_key) and range.contains(bounds.max_key))) {
+                p.count = if (outside) 0 else count;
+                cell.text_ownership.publish(p);
+                return p;
+            }
+        }
+    }
+    var mask = try std.DynamicBitSetUnmanaged.initEmpty(cell.allocator, count);
+    errdefer mask.deinit(cell.allocator);
+    for (0..count) |i| {
+        if (i % 256 == 0) try executor.check();
+        scratch.reset();
+        const key = (try seg.reader.storedIdScoped(scratch.allocator(), @intCast(i))) orelse return error.InvalidSegment;
+        if (try scope.contains(scratch.allocator(), key)) {
+            mask.set(i);
+            p.count += 1;
+        }
+    }
+    if (p.count != 0 and p.count != count) p.mixed = mask else mask.deinit(cell.allocator);
+    cell.text_ownership.publish(p);
+    return p;
+}
+
 fn collectFilteredExplicitTextStats(
     alloc: Allocator,
     snapshot: *const index_mod.IndexSnapshot,
     request: ExplicitTextStatRequest,
-    filter: *const doc_set.ResolvedDocFilter,
+    filter: ?*const doc_set.ResolvedDocFilter,
     executor: SearchTextStatsExecutor,
 ) !distributed_stats_mod.TextFieldStats {
     var identity_scratch = segment_mod.SegmentReadScratch.init(alloc, 64 * 1024);
@@ -18723,37 +18763,38 @@ fn collectFilteredExplicitTextStats(
     var selected_doc_keys = std.ArrayListUnmanaged([]const u8).empty;
     defer freeDocIdArrayList(alloc, &selected_doc_keys);
     var doc_offset: u32 = 0;
-    for (snapshot.segments, 0..) |_, segment_index| {
-        var segment_lease = try snapshot.leaseSegment(segment_index);
-        defer segment_lease.deinit();
-        const seg = segment_lease.entry;
-        try executor.check();
-        {
-            seg.shared.lockDeletionShared();
-            defer seg.shared.unlockDeletionShared();
-            for (0..seg.reader.doc_count) |local_doc_usize| {
-                if (local_doc_usize % 256 == 0) try executor.check();
-                const local_doc: u32 = @intCast(local_doc_usize);
-                if (seg.shared.deleted) |deleted| {
-                    if (deleted.contains(local_doc)) continue;
-                }
-                const doc_id = doc_offset + local_doc;
-                identity_scratch.reset();
-                if (!(try docAllowedByResolvedFilter(identity_scratch.allocator(), snapshot, doc_id, filter))) continue;
-                global_doc_count += 1;
-                identity_scratch.reset();
-                const stored = .{ .id = (try snapshot.storedIdScoped(identity_scratch.allocator(), doc_id)) orelse continue };
-                try appendOwnedDocIdUnchecked(alloc, &selected_doc_keys, stored.id);
-            }
-        }
-        doc_offset += seg.reader.doc_count;
-    }
+    const scope = try executor.scope(alloc, request.index_name);
+    try snapshot.checkScoringReadContext();
+    if (filter != null and executor.load_many_stored != null) {
+        const load_many = executor.load_many_stored.?;
+        for (snapshot.segments, 0..) |_, segment_index| {
+            var segment_lease = try snapshot.leaseSegment(segment_index);
+            defer segment_lease.deinit();
+            const seg = segment_lease.entry;
+            try executor.check();
+            {
+                seg.shared.lockDeletionShared();
+                defer seg.shared.unlockDeletionShared();
+                for (0..seg.reader.doc_count) |local_doc_usize| {
+                    if (local_doc_usize % 256 == 0) try executor.check();
+                    const local_doc: u32 = @intCast(local_doc_usize);
+                    if (seg.shared.deleted) |deleted| {
+                        if (deleted.contains(local_doc)) continue;
+                    }
+                    const doc_id = doc_offset + local_doc;
+                    identity_scratch.reset();
+                    if (!(try docAllowedByResolvedFilter(identity_scratch.allocator(), snapshot, doc_id, filter.?))) continue;
 
-    // Product text segments retain document IDs but intentionally omit the
-    // duplicated source JSON. Hydrate only the filtered documents from the
-    // primary store, preserving exact projection without a full-index postings
-    // scan or restoring the duplicate text-segment copy.
-    if (executor.load_many_stored) |load_many| {
+                    identity_scratch.reset();
+                    const stored = .{ .id = (try snapshot.storedIdScoped(identity_scratch.allocator(), doc_id)) orelse continue };
+                    if (scope) |bound| if (!try bound.contains(identity_scratch.allocator(), stored.id)) continue;
+                    global_doc_count += 1;
+                    try appendOwnedDocIdUnchecked(alloc, &selected_doc_keys, stored.id);
+                }
+            }
+            doc_offset += seg.reader.doc_count;
+        }
+
         const loaded = try load_many(executor.ctx, alloc, selected_doc_keys.items);
         defer freeOptionalOwnedBytes(alloc, loaded);
         if (loaded.len != selected_doc_keys.items.len) return error.InvalidData;
@@ -18776,38 +18817,61 @@ fn collectFilteredExplicitTextStats(
             }
         }
     } else {
-        // Index-only adapters have no primary document store. Retain an exact
-        // fallback by summing native term frequencies for allowed documents.
-        doc_offset = 0;
+        // Native scoring counts physical postings, including tombstones
+        // until compaction. Only an explicit live filter masks deletions.
         for (snapshot.segments, 0..) |_, segment_index| {
+            try executor.check();
             var segment_lease = try snapshot.leaseSegment(segment_index);
             defer segment_lease.deinit();
             const seg = segment_lease.entry;
+            const offset = doc_offset;
+            doc_offset += seg.reader.doc_count;
+            const owned = if (scope) |bound| try segmentOwnership(seg, bound, &identity_scratch, executor) else null;
+            defer if (owned) |projection| projection.release();
+            if (owned) |projection| if (projection.count == 0) continue;
             var allowed_local_docs = roaring.RoaringBitmap.init(alloc);
             defer allowed_local_docs.deinit();
-            {
+            if (filter) |resolved| {
                 seg.shared.lockDeletionShared();
                 defer seg.shared.unlockDeletionShared();
                 for (0..seg.reader.doc_count) |local_doc_usize| {
                     if (local_doc_usize % 256 == 0) try executor.check();
                     const local_doc: u32 = @intCast(local_doc_usize);
-                    if (seg.shared.deleted) |deleted| {
-                        if (deleted.contains(local_doc)) continue;
-                    }
+                    if (owned) |projection| if (!projection.contains(local_doc)) continue;
+                    if (seg.shared.deleted) |deleted| if (deleted.contains(local_doc)) continue;
                     identity_scratch.reset();
-                    if (try docAllowedByResolvedFilter(identity_scratch.allocator(), snapshot, doc_offset + local_doc, filter)) {
+                    if (try docAllowedByResolvedFilter(identity_scratch.allocator(), snapshot, offset + local_doc, resolved)) {
                         try allowed_local_docs.add(local_doc);
+                        global_doc_count += 1;
                     }
                 }
+            } else {
+                global_doc_count += owned.?.count;
             }
             if (try seg.reader.invertedIndexScoped(alloc, request.field)) |opened| {
                 var inv_reader = opened;
                 defer inv_reader.deinit();
-                for (0..seg.reader.doc_count) |local_doc_usize| {
-                    if (local_doc_usize % 256 == 0) try executor.check();
-                    const local_doc: u32 = @intCast(local_doc_usize);
-                    if (allowed_local_docs.contains(local_doc)) global_total_field_len +|= try inv_reader.docLength(local_doc);
+                if (filter == null and owned.?.mixed == null) {
+                    const stats = (try seg.reader.invertedFieldStats(request.field)) orelse return error.InvalidSegment;
+                    global_total_field_len +|= stats.total_field_len;
+                    for (term_doc_freqs) |*item| {
+                        try executor.check();
+                        item.doc_freq +|= (try inv_reader.docFrequency(item.term)) orelse 0;
+                    }
+                    continue;
                 }
+                const cached = if (filter == null) owned.?.length(request.field) else null;
+                var field_len: u64 = cached orelse 0;
+                if (cached == null) {
+                    for (0..seg.reader.doc_count) |local_doc_usize| {
+                        if (local_doc_usize % 256 == 0) try executor.check();
+                        const local_doc: u32 = @intCast(local_doc_usize);
+                        if (if (filter != null) allowed_local_docs.contains(local_doc) else owned.?.contains(local_doc))
+                            field_len +|= try inv_reader.docLength(local_doc);
+                    }
+                    if (filter == null) try owned.?.rememberLength(request.field, field_len);
+                }
+                global_total_field_len +|= field_len;
                 for (term_doc_freqs) |*item| {
                     try executor.check();
                     const found = (try inv_reader.lookup(item.term)) orelse continue;
@@ -18818,11 +18882,10 @@ fn collectFilteredExplicitTextStats(
                     while (try postings.next()) |hit| {
                         visited += 1;
                         if (visited % 256 == 0) try executor.check();
-                        if (allowed_local_docs.contains(hit.doc_id)) item.doc_freq +|= 1;
+                        if (if (filter != null) allowed_local_docs.contains(hit.doc_id) else owned.?.contains(hit.doc_id)) item.doc_freq +|= 1;
                     }
                 }
             }
-            doc_offset += seg.reader.doc_count;
         }
     }
 
@@ -18921,7 +18984,13 @@ pub fn collectExplicitBackgroundTextStats(
         }
 
         var background_doc_count: u32 = 0;
+        const scope = try executor.scope(alloc, request.index_name);
         for (background_result.hits) |hit| {
+            if (scope) |bound| {
+                identity_scratch.reset();
+                const key = (try snapshot.storedIdScoped(identity_scratch.allocator(), hit.doc_id)) orelse return error.InvalidSegment;
+                if (!try bound.contains(identity_scratch.allocator(), key)) continue;
+            }
             if (request.resolved_doc_filter) |filter| {
                 identity_scratch.reset();
                 if (!(try docAllowedByResolvedFilter(identity_scratch.allocator(), snapshot, hit.doc_id, filter))) continue;
@@ -18936,7 +19005,7 @@ pub fn collectExplicitBackgroundTextStats(
         out[i] = .{
             .aggregation_name = labels.aggregation_name,
             .field = labels.field,
-            .background_doc_count = if (request.resolved_doc_filter != null) background_doc_count else background_result.total_hits,
+            .background_doc_count = if (scope != null or request.resolved_doc_filter != null) background_doc_count else background_result.total_hits,
             .term_doc_freqs = term_doc_freqs,
         };
         initialized += 1;
@@ -19027,6 +19096,41 @@ test "text stats use postings when segment source is omitted" {
         }
     };
     var harness = Harness{ .entry = &text_entry };
+    // Reuse the same immutable segment across both sides of the split,
+    // a warm lookup, a wholly excluded range and a later merge.
+    for ([_]struct { start: []const u8, end: []const u8, docs: u32, length: u64, beta: u32 }{
+        .{ .start = "", .end = "doc:b", .docs = 1, .length = 1, .beta = 0 },
+        .{ .start = "", .end = "doc:b", .docs = 1, .length = 1, .beta = 0 },
+        .{ .start = "doc:b", .end = "", .docs = 1, .length = 2, .beta = 1 },
+        .{ .start = "doc:c", .end = "", .docs = 0, .length = 0, .beta = 0 },
+        .{ .start = "doc:a", .end = "doc:c", .docs = 2, .length = 3, .beta = 1 },
+    }) |case| {
+        const bound: SearchTextStatsExecutor = .{
+            .ctx = &harness,
+            .text_index_entry = Harness.textIndexEntry,
+            .owned_range = .{ .start = case.start, .end = case.end },
+        };
+        const scoped = try collectExplicitTextStats(alloc, &.{.{
+            .index_name = "ft",
+            .field = "body",
+            .terms = &.{ "alpha", "beta" },
+        }}, bound);
+        defer distributed_stats_mod.deinitTextFieldStats(alloc, scoped);
+        try std.testing.expectEqual(case.docs, scoped[0].global_doc_count);
+        try std.testing.expectEqual(case.length, scoped[0].global_total_field_len);
+        try std.testing.expectEqual(case.docs, scoped[0].term_doc_freqs[0].doc_freq);
+        try std.testing.expectEqual(case.beta, scoped[0].term_doc_freqs[1].doc_freq);
+        const background = try collectExplicitBackgroundTextStats(alloc, &.{.{
+            .aggregation_name = "sig",
+            .index_name = "ft",
+            .field = "body",
+            .terms = &.{"beta"},
+            .background_query = .{ .match_all = {} },
+        }}, bound);
+        defer aggregations_mod.deinitDistributedBackgroundTextStats(alloc, background);
+        try std.testing.expectEqual(case.docs, background[0].background_doc_count);
+        try std.testing.expectEqual(case.beta, background[0].term_doc_freqs[0].doc_freq);
+    }
     const stats = try collectExplicitBackgroundTextStats(alloc, &.{.{
         .aggregation_name = "sig",
         .index_name = "ft",
@@ -41157,6 +41261,18 @@ test "native text stats fallback supports range-backed segments and filters" {
             return null;
         }
     };
+    const left: SearchTextStatsExecutor = .{ .ctx = null, .text_index_entry = Harness.entry, .owned_range = .{ .start = "", .end = "doc:b" } };
+    const request: ExplicitTextStatRequest = .{ .index_name = "ft", .field = "body", .terms = &.{ "alpha", "beta" } };
+    var scoped = try collectFilteredExplicitTextStats(a, writer.snapshot(), request, null, left);
+    defer scoped.deinit(a);
+    try std.testing.expectEqual(@as(u32, 1), scoped.global_doc_count);
+    try std.testing.expectEqual(@as(u64, 1), scoped.global_total_field_len);
+    try std.testing.expectEqual(@as(u32, 0), scoped.term_doc_freqs[1].doc_freq);
+    var excluded = try collectFilteredExplicitTextStats(a, writer.snapshot(), request, &filter, left);
+    defer excluded.deinit(a);
+    try std.testing.expectEqual(@as(u32, 0), excluded.global_doc_count);
+    try std.testing.expectEqual(@as(u64, 0), excluded.global_total_field_len);
+    try std.testing.expectEqual(@as(u32, 0), excluded.term_doc_freqs[0].doc_freq);
     var stats = try collectFilteredExplicitTextStats(a, writer.snapshot(), .{ .index_name = "ft", .field = "body", .terms = &.{ "alpha", "beta", "missing" } }, &filter, .{ .ctx = null, .text_index_entry = Harness.entry });
     defer stats.deinit(a);
     try std.testing.expectEqual(@as(u32, 1), stats.global_doc_count);

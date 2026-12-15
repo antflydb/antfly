@@ -252,6 +252,7 @@ pub const SegmentShared = struct {
     /// Visibility cells and physical readers may have independent owners.
     allocator: Allocator,
     residency_mutex: std.atomic.Mutex = .unlocked,
+    text_ownership: @import("storage/text_ownership.zig").Cache = .{},
     stored_key_directory_lock: std.atomic.Mutex = .unlocked,
     stored_key_directories: [2]?*StoredKeyDirectory = @splat(null),
     stored_key_directory_flights: [2]?*StoredKeyDirectoryFlight = @splat(null),
@@ -700,6 +701,7 @@ pub const SegmentEntry = struct {
     }
 
     fn destroyShared(alloc: Allocator, shared: *SegmentShared) void {
+        shared.text_ownership.deinit();
         if (shared.stored_key_directory_manager) |manager| manager.unregisterReclaimer(shared.stored_key_directory_reclaimer);
         for (shared.stored_key_directories) |slot| {
             if (slot) |directory| directory.release();

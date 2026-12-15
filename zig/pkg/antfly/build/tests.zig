@@ -8757,6 +8757,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "composed",
             "query reader reuse",
             "native text stats fallback",
+            "text stats use postings",
             "native text doc values",
             "native sort",
             "native numeric sort",

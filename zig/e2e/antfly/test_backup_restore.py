@@ -20,6 +20,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import math
 import os
 import secrets
 import shutil
@@ -3664,19 +3665,22 @@ def _document_term_matches(session, api_url, table, term, expected, observations
         ids = [hit["_id"] for hit in replies[0]["hits"]["hits"]]
         total = replies[0]["hits"]["total"]["value"]
         if ids == expected and total == len(expected):
-            return True
+            return replies[0]["hits"]
         status = f"expected {expected}, got {ids} with total {total}"
     observations[status] = observations.get(status, 0) + 1
     return False
 
 
-def _assert_document_terms(cluster, session, table, voters, terms, documents):
+def _assert_document_terms(
+    cluster, session, table, voters, terms, documents, *, equal_scores=False
+):
+    scores = []
     for index in voters:
         api_url = cluster.data_api_urls[index]
         for term in terms:
             expected = [key for key, row in documents.items() if row["title"] == term]
             observations = {}
-            assert wait_until(
+            result = wait_until(
                 partial(
                     _document_term_matches,
                     session,
@@ -3687,9 +3691,17 @@ def _assert_document_terms(cluster, session, table, voters, terms, documents):
                     observations,
                 ),
                 timeout_s=30,
-            ), (
+            )
+            assert result, (
                 f"voter {index}, expected {len(expected)} hits, {observations}\n{cluster.debug_logs()}"
             )
+            if equal_scores and expected:
+                scores.append(result["hits"][0]["_score"])
+    if equal_scores:
+        # Each title is a single unique term in one equal-length field.
+        # A retained posting counted in both ranges changes its global IDF.
+        expected_idf = math.log((len(documents) + 1) / 1.5)
+        assert scores and scores == pytest.approx([expected_idf] * len(scores))
 
 
 def _exercise_encrypted_document_merge(cluster):
@@ -4025,7 +4037,13 @@ def _exercise_cold_split_writes(
                 row["title"] = secrets.token_hex(24)
             terms.extend(row["title"] for row in changes.values())
             _assert_document_terms(
-                cluster, session, table, range(data_count), terms, rows
+                cluster,
+                session,
+                table,
+                range(data_count),
+                terms,
+                rows,
+                equal_scores=True,
             )
         if cold_catalog:
             cluster.restart_cold_majority(metadata=True)

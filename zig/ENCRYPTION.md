@@ -179,9 +179,20 @@ searches on a second cold majority. They authenticate the directory
 keys and check protected segment footers while the voters are stopped.
 The same build passed both five-voter document merge drills and the
 Raft indexed relational split and merge drills with protected transfer.
-Corpus statistics used for distributed relevance scoring can still
-include retained postings. The drills do not establish score parity
-with a freshly rebuilt index.
+Stripped Debug CLI `75c9944c34b5` passed both split and both merge
+drills with range-scoped distributed scoring. The split tests checked
+the exact BM25 score of unique terms on either side of the boundary
+on all five voters. The earlier Raft build scored these terms 4.57
+and 4.06 because retained postings counted twice. With 96 equal-length
+titles, both ranges now score each unique term at `ln(97 / 1.5)`.
+
+The storage owner caches one range per immutable text segment.
+A mixed segment retains a membership bit per document and caches
+field lengths on demand. A range change replaces the cache entry
+while active readers retain their original view. An explicit document
+filter still restricts the owned set. Ordinary tombstones follow the
+existing scoring convention until compaction. The regression covers
+the split corpus before subsequent edits.
 
 On encrypted APFS, stripped Debug CLI `c50c411ebe38` passed the
 three- and five-voter relational split and merge drills. In both
