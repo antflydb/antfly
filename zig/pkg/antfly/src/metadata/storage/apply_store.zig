@@ -25682,8 +25682,13 @@ pub const ApplyStore = struct {
         return std.json.Stringify.valueAlloc(alloc, decision, .{});
     }
 
-    fn requireNativeInitialFkChildTxn(self: *ApplyStore, a: std.mem.Allocator, txn: *docstore.DocStore.Txn, group: u64, publication: fk_generation_publication.InitialPublication, proof: @import("../sql/relation_lifecycle/attestation.zig").SignedBinding) !void {
-        const version = if (proof.kind == .adopted) topology_protocol.native_initial_fk_adoption_version else topology_protocol.native_initial_fk_receipt_version;
+    fn requireNativeInitialFkChildTxn(self: *ApplyStore, a: std.mem.Allocator, txn: *docstore.DocStore.Txn, group: u64, publication: fk_generation_publication.InitialPublication, proof: @import("../sql/relation_lifecycle/attestation.zig").SignedBinding, resume_unclean: bool) !void {
+        const version = if (resume_unclean)
+            topology_protocol.native_initial_fk_forward_recovery_version
+        else if (proof.kind == .adopted)
+            topology_protocol.native_initial_fk_adoption_version
+        else
+            topology_protocol.native_initial_fk_receipt_version;
         _ = try self.requireTopologyActivationTxn(txn, group, version);
         try proof.verify();
         try requireSqlRelationInitializedTarget(proof, publication.plan.child, publication.plan.child_ranges);
@@ -25703,7 +25708,7 @@ pub const ApplyStore = struct {
             => return error.InitialChildRootReceiptChanged,
             else => return err,
         };
-        if ((proof.kind == .adopted and boot.unclean_restart) or boot.generation != proof.boot_generation or boot.reporter_incarnation != proof.reporter_incarnation or
+        if ((proof.kind == .adopted and boot.unclean_restart != resume_unclean) or boot.generation != proof.boot_generation or boot.reporter_incarnation != proof.reporter_incarnation or
             !std.mem.eql(u8, &boot.instance, &proof.binding.native_instance) or
             !std.meta.eql(boot.identity, proof.identity)) return error.InitialChildRootReceiptChanged;
     }
@@ -25966,8 +25971,10 @@ pub const ApplyStore = struct {
             if (command.native_child_adoption) |proof| {
                 if (command.action == .recover_native_child) {
                     _ = try self.requireTopologyActivationTxn(txn, group_id, topology_protocol.native_initial_fk_provision_recovery_version);
+                } else if (command.action == .resume_native_child) {
+                    if (!previous.canResumeNativeChild()) return error.InitialChildRootReceiptChanged;
                 } else if (!previous.canAdoptNativeChild()) return error.InitialChildRootReceiptChanged;
-                try self.requireNativeInitialFkChildTxn(a, txn, group_id, previous, proof);
+                try self.requireNativeInitialFkChildTxn(a, txn, group_id, previous, proof, command.action == .resume_native_child);
             }
             if (command.action != .recover_native_child) if (command.child_receipt) |receipt| {
                 if (receipt.native_attestation) |native| {
@@ -25980,13 +25987,13 @@ pub const ApplyStore = struct {
                     // Verify the exact phase and signed binding before joining
                     // it to the current enrolled owner and hidden reservation.
                     try previous.plan.verifyChildReceipt(previous.candidate, previous.plan_digest, receipt);
-                    try self.requireNativeInitialFkChildTxn(a, txn, group_id, previous, native.binding);
+                    try self.requireNativeInitialFkChildTxn(a, txn, group_id, previous, native.binding, previous.native_child_resumed);
                 } else if (previous.plan.retirement_scope == .hosted_store and receipt.action != .cancel) {
                     try self.requireInitialChildRootReceiptTxn(txn, group_id, receipt);
                 }
             };
             if (command.action == .publish_child) if (previous.effectiveNativeChildBinding()) |binding| {
-                try self.requireNativeInitialFkChildTxn(a, txn, group_id, previous, binding);
+                try self.requireNativeInitialFkChildTxn(a, txn, group_id, previous, binding, previous.native_child_resumed);
             };
             if (command.parent_receipt) |receipt| try self.requireNativeFkPlanReceiptTxn(txn, group_id, previous.plan, receipt);
             publication = if (command.action == .partition_reconcile) reconcile: {
@@ -65556,6 +65563,8 @@ fn validateSchemaReaderSnapshotCut(alloc: std.mem.Allocator, group_id: u64, rows
                     required_version = @max(required_version, topology_protocol.native_initial_fk_receipt_version);
                 if (@import("../schema_reader_wire.zig").hasNativeInitialFkAdoption(row.value))
                     required_version = @max(required_version, topology_protocol.native_initial_fk_adoption_version);
+                if (@import("../schema_reader_wire.zig").hasNativeInitialFkResumed(row.value))
+                    required_version = @max(required_version, topology_protocol.native_initial_fk_forward_recovery_version);
                 if (@import("../schema_reader_wire.zig").hasNativeInitialFkCancellation(row.value))
                     required_version = @max(required_version, topology_protocol.native_initial_fk_cancel_version);
             }

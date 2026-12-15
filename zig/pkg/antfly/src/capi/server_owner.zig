@@ -5239,6 +5239,8 @@ pub fn storageOwnerOpen(
         lifetime_context = std.json.parseFromSlice(persistence.Context, alloc, request.sql_persistence_context_json.slice(), .{}) catch |err| return storageOwnerStatusFromError(err);
         lifetime_boot = std.json.parseFromSlice(persistence.Boot, alloc, request.persistence_boot_json.slice(), .{}) catch |err| return storageOwnerStatusFromError(err);
         if (lifetime_recovery != (lifetime_boot.?.value.adoption != null)) return .invalid_argument;
+        if (lifetime_boot.?.value.adoption) |adoption|
+            if (adoption.hidden_fk != null and initial_child_bootstrap == null) return .invalid_argument;
         if (initial_child_bootstrap != null and lifetime_boot.?.value.initializing and lifetime_boot.?.value.uninitialized == null)
             return storageOwnerStatusFromError(error.SqlRelationRecoveryIncomplete);
         const native = owner_context orelse return storageOwnerStatusFromError(error.SqlRelationOwnerChanged);

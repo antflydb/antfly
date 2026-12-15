@@ -2324,7 +2324,7 @@ pub const ProvisionedKernelOwnerSource = struct {
     /// Reopen the exact durably initialized image through a binding-only
     /// control capability. Failed flush/close remains counted in this registry;
     /// no publication can mistake a missing initialized root for an empty one.
-    pub fn adoptedRelationBindingForDescriptorAtRoot(self: *ProvisionedKernelOwnerSource, alloc: std.mem.Allocator, metadata_group: u64, group: u64, table_name: []const u8, path: []const u8, descriptor: descriptor_contract.Descriptor, before: @import("../metadata/sql/relation_lifecycle/attestation.zig").SignedBinding, boot: @import("../metadata/sql/relation_lifecycle/boots.zig").Record, root: @import("antfly_local_sources").storage_db_root_signing_identity.State, origin: enum { catalog, local_provision }, context: request_operation.RequestContext) !@import("../metadata/sql/relation_lifecycle/attestation.zig").SignedBinding {
+    pub fn adoptedRelationBindingForDescriptorAtRoot(self: *ProvisionedKernelOwnerSource, alloc: std.mem.Allocator, metadata_group: u64, group: u64, table_name: []const u8, path: []const u8, descriptor: descriptor_contract.Descriptor, before: @import("../metadata/sql/relation_lifecycle/attestation.zig").SignedBinding, boot: @import("../metadata/sql/relation_lifecycle/boots.zig").Record, root: @import("antfly_local_sources").storage_db_root_signing_identity.State, origin: enum { catalog, local_provision, unclean_hidden_fk }, context: request_operation.RequestContext) !@import("../metadata/sql/relation_lifecycle/attestation.zig").SignedBinding {
         const P = @import("antfly_local_sources").common_topology_records.RelationPersistence;
         try context.ensureActive();
         try self.beginNativeInitialization(group, table_name);
@@ -2335,13 +2335,15 @@ pub const ProvisionedKernelOwnerSource = struct {
         const actual = try self.nativeExecutionInstance();
         const lifetime = descriptor.sql_persistence orelse return error.InvalidSqlRelationPersistence;
         const hidden_fk = descriptor.initial_child_bootstrap_json.len != 0;
-        if ((if (hidden_fk) boot.phase != .ready else boot.phase != .recovering) or boot.unclean_restart or lifetime.kind != .unlogged or
+        if ((if (hidden_fk) boot.phase != .ready else boot.phase != .recovering) or
+            boot.unclean_restart != (origin == .unclean_hidden_fk) or lifetime.kind != .unlogged or
             metadata_group != before.metadata_group_id or !before.binding.descriptor.eql(lifetime) or
             !std.mem.eql(u8, &actual, &boot.instance) or !std.mem.eql(u8, &try before.identity.digest(), &try boot.identity.digest()) or
             boot.generation <= before.boot_generation or before.binding.table_id != descriptor.identity.table_id or
             before.binding.shard_id != descriptor.identity.shard_id or before.binding.range_id != descriptor.identity.range_id)
             return error.SqlRelationOwnerChanged;
-        if (origin == .local_provision and !hidden_fk) return error.InvalidInitialChildPublication;
+        if (origin != .catalog and !hidden_fk) return error.InvalidInitialChildPublication;
+        var guard: P.CleanAdoption = .{ .before = lifetime, .metadata_group_id = metadata_group, .boot_generation = boot.generation, .table_id = before.binding.table_id, .shard_id = before.binding.shard_id, .range_id = before.binding.range_id, .physical_root_incarnation = before.binding.physical_root_incarnation };
         if (hidden_fk) {
             const attestation = @import("../metadata/sql/relation_lifecycle/attestation.zig");
             const bootstrap = try std.json.parseFromSlice(@import("antfly_local_sources").storage_db_relational_initial_child_publication.Bootstrap, alloc, descriptor.initial_child_bootstrap_json, .{});
@@ -2353,7 +2355,7 @@ pub const ProvisionedKernelOwnerSource = struct {
             const current_boot = try observed.requireReady();
             if (!std.meta.eql(boot, current_boot)) return error.SqlRelationOwnerChanged;
             switch (origin) {
-                .catalog => {
+                .catalog, .unclean_hidden_fk => {
                     const current_binding = observed.initialized orelse return error.SqlRelationRecoveryIncomplete;
                     if (!std.mem.eql(u8, &try before.digest(), &try current_binding.digest()))
                         return error.SqlRelationOwnerChanged;
@@ -2361,10 +2363,10 @@ pub const ProvisionedKernelOwnerSource = struct {
                 .local_provision => if (observed.initialized != null or observed.uninitialized != null or before.kind != .initialized)
                     return error.SqlRelationOwnerChanged,
             }
+            if (origin == .unclean_hidden_fk) guard.hidden_fk = scope.plan_digest;
         }
-        const guard: P.CleanAdoption = .{ .before = lifetime, .metadata_group_id = metadata_group, .boot_generation = boot.generation, .table_id = before.binding.table_id, .shard_id = before.binding.shard_id, .range_id = before.binding.range_id, .physical_root_incarnation = before.binding.physical_root_incarnation };
         var lease = try self.acquireDescriptorWithMode(group, table_name, path, descriptor, true, .transient, .{
-            .native_adoption = .{ .host = .{ .node_id = lifetime.owner_node_id, .store_id = lifetime.owner_store_id, .execution_instance = actual, .generation_instance = lifetime.generation_instance, .data_generation = lifetime.data_generation }, .boot = .{ .instance = actual, .unclean_restart = false, .adoption = guard } },
+            .native_adoption = .{ .host = .{ .node_id = lifetime.owner_node_id, .store_id = lifetime.owner_store_id, .execution_instance = actual, .generation_instance = lifetime.generation_instance, .data_generation = lifetime.data_generation }, .boot = .{ .instance = actual, .unclean_restart = boot.unclean_restart, .adoption = guard } },
             // Binding-only recovery deliberately omits mutable resolver/index
             // reconciliation. Its CAPI capability permits only the signed
             // native binding observation, never deferred-catalog row reads.

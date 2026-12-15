@@ -4591,12 +4591,19 @@ pub const DB = struct {
             // permanent/Raft path. Recovery must publish its successor stamp
             // through the separately admitted generation transition.
             const physical_catalog = try table_catalog_mod.load(alloc, &opened_primary.store);
-            if (opts.persistence_boot) |boot| if (boot.initializing) {
+            if (opts.persistence_boot) |boot| if (boot.initializing or (boot.adoption != null and boot.adoption.?.hidden_fk != null)) {
                 if ((physical_catalog != null and physical_catalog.?.row_count != 0) or try storeHasUserDataBounded(&opened_primary.store))
                     return error.SqlRelationRecoveryIncomplete;
                 var initial_read = try opened_primary.store.beginReadTxn();
                 defer initial_read.abort();
                 if (try transactions_mod.hasAnyTransactionStateInView(&initial_read)) return error.SqlRelationRecoveryIncomplete;
+                if (boot.adoption) |adoption| if (adoption.hidden_fk) |plan_digest| {
+                    const record = (try @import("relational/integrity/initial_child_publication.zig").load(&initial_read)) orelse
+                        return error.InitialChildPublicationChanged;
+                    if (!record.namespace.eql(opts.identity_namespace.?) or !std.mem.eql(u8, &record.plan_digest, &plan_digest) or
+                        record.phase == .canceled)
+                        return error.InitialChildPublicationChanged;
+                };
             };
             if (physical_catalog) |catalog| {
                 // Clean adoption changes the process receipt, never the
@@ -9560,12 +9567,17 @@ pub const DB = struct {
         var authority = try self.core.store.beginReadTxn();
         defer authority.abort();
         _ = try @import("../source_authority.zig").require(&authority, .native, @import("online_source_contract.zig").namespaceBytes(self.core.identity_namespace));
-        return self.batchInternal(req, null, .{
+        try self.batchInternal(req, null, .{
             .validate_range_ownership = false,
             .wait_for_sync_level = false,
             .bypass_replication_write_gate = true,
             .native_initial_child_entry = receipt,
         });
+        // An UNLOGGED primary has no WAL to carry the private phase
+        // record. Even a replay must cross this barrier before metadata
+        // can record the owner's receipt.
+        try self.core.store.flushBufferedWritesWithOptions(.{ .compact = false });
+        try self.syncPrimaryStore();
     }
 
     /// A native owner has no Raft log. Metadata still authorizes the exact

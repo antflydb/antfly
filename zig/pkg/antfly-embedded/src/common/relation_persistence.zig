@@ -328,7 +328,7 @@ test "SQL relation lifetime immutable participant pins survive full width binary
     try std.testing.expectError(error.InvalidSqlRelationPersistence, changed.validate());
 }
 
-/// Private control-only reopening of a previously clean UNLOGGED image.
+/// Private control-only reopening of an attested UNLOGGED image.
 /// The metadata receiver independently authenticates the recovering Boot and
 /// old record before accepting its signed native postimage. It never grants
 /// ordinary reads/writes while recovery is incomplete.
@@ -340,11 +340,12 @@ pub const CleanAdoption = struct {
     shard_id: u64,
     range_id: u64,
     physical_root_incarnation: u128,
+    hidden_fk: ?[32]u8 = null,
 
     pub fn validateFor(self: CleanAdoption, next: Descriptor, boot: Boot) !void {
         try self.before.validate();
         try next.validate();
-        if (boot.unclean_restart or self.before.kind != .unlogged or next.kind != .unlogged or
+        if (boot.unclean_restart != (self.hidden_fk != null) or self.before.kind != .unlogged or next.kind != .unlogged or
             self.metadata_group_id == 0 or self.boot_generation == 0 or self.table_id == 0 or self.shard_id == 0 or self.range_id == 0 or self.physical_root_incarnation == 0 or
             self.before.owner_node_id != next.owner_node_id or self.before.owner_store_id != next.owner_store_id or
             self.before.data_generation != next.data_generation or
@@ -392,7 +393,7 @@ pub const Boot = struct {
     initializing: bool = false,
     uninitialized: ?UninitializedAdmission = null,
     pub fn validate(self: Boot) !void {
-        if (std.mem.allEqual(u8, &self.instance, 0) or (self.adoption != null and (self.unclean_restart or self.initialized != null or self.initializing)) or
+        if (std.mem.allEqual(u8, &self.instance, 0) or (self.adoption != null and (self.unclean_restart != (self.adoption.?.hidden_fk != null) or self.initialized != null or self.initializing)) or
             (self.initializing and self.initialized != null)) return error.InvalidSqlRelationPersistence;
         if (self.uninitialized != null and (!self.initializing or self.adoption != null or self.initialized != null)) return error.InvalidSqlRelationPersistence;
         if (self.initialized) |binding| {
@@ -512,6 +513,13 @@ test "SQL relation lifetime clean process adoption preserves immutable generatio
     var crash = boot;
     crash.unclean_restart = true;
     try std.testing.expectError(error.InvalidSqlRelationPersistence, guard.validateFor(before, crash));
+    try std.testing.expectError(error.InvalidSqlRelationPersistence, crash.validate());
+    crash.adoption.?.hidden_fk = @splat(10);
+    try crash.validate();
+    try crash.adoption.?.validateFor(before, crash);
+    var clean = crash;
+    clean.unclean_restart = false;
+    try std.testing.expectError(error.InvalidSqlRelationPersistence, clean.validate());
     var temporary = before;
     temporary.kind = .temporary;
     temporary.owner = .{ .connection_id = @splat(1), .wire_epoch = @splat(2), .execution_instance = @splat(3), .connection_generation = 1, .principal_digest = @splat(4) };

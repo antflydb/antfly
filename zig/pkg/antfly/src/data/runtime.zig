@@ -8085,12 +8085,12 @@ pub const DataServer = struct {
                 try self.liveRuntimeWriteSource().retireMarkedNativeFkReplica(a, marker.group_id, state.value.plan.child.name, .{ .ptr = &authorization, .run = Authorization.verify });
             },
             else => {
-                if (boot.phase == .ready and !boot.unclean_restart) {
-                    if (state.value.canAdoptNativeChild()) {
+                if (boot.phase == .ready) {
+                    if (if (boot.unclean_restart) state.value.canResumeNativeChild() else state.value.canAdoptNativeChild()) {
                         const before = state.value.effectiveNativeChildBinding().?;
                         if (before.boot_generation < boot.generation)
                             try self.adoptHiddenNativeFkImage(a, marker, state.value, before, boot, root, false, authority);
-                    } else if (state.value.phase == .provisioning_child and state.value.child_provisioned.len == 0) {
+                    } else if (!boot.unclean_restart and state.value.phase == .provisioning_child and state.value.child_provisioned.len == 0) {
                         if (try self.native_initial_fk_cleanup.loadProvision(a, io, marker)) |before| {
                             if (before.boot_generation < boot.generation)
                                 try self.adoptHiddenNativeFkImage(a, marker, state.value, before, boot, root, true, authority);
@@ -8134,13 +8134,18 @@ pub const DataServer = struct {
         const path = try std.fmt.allocPrint(a, "{s}/group-{d}/table-db", .{ self.write_source.replica_root_dir, range.group_id });
         defer a.free(path);
         const owner = try self.ensureKernelOwnerSource();
-        const adopted = try owner.adoptedRelationBindingForDescriptorAtRoot(a, before.metadata_group_id, range.group_id, plan.child.name, path, descriptor, before, boot, root, if (recover_provision) .local_provision else .catalog, context);
+        const adopted = try owner.adoptedRelationBindingForDescriptorAtRoot(a, before.metadata_group_id, range.group_id, plan.child.name, path, descriptor, before, boot, root, if (boot.unclean_restart)
+            .unclean_hidden_fk
+        else if (recover_provision)
+            .local_provision
+        else
+            .catalog, context);
         const response = try self.status_source.systemCatalog(a, context, .{ .fk_initial_create_mutate = .{
             .catalog_coverage = plan.catalog_coverage,
             .plan_id = marker.plan_id,
             .child_table_id = marker.namespace.table_id,
             .expected_revision = state.revision,
-            .action = if (recover_provision) .recover_native_child else .adopt_native_child,
+            .action = if (boot.unclean_restart) .resume_native_child else if (recover_provision) .recover_native_child else .adopt_native_child,
             .child_receipt = if (recover_provision)
                 try antfly.public_api.relational_fk_generation_publication.InitialChildReceipt.fromNativeBootstrap(range.group_id, .provision, bootstrap, before, root)
             else
