@@ -827,8 +827,7 @@ pub fn stageRemoteDagCatalog(scratch: std.mem.Allocator, txn: anytype, namespace
 
 const DagHandoff = @import("../../graph/dag_authority.zig").AuthorityHandoff;
 
-fn requireDagHandoffCatalog(scratch: std.mem.Allocator, txn: anytype, catalog: Command, namespace: [24]u8, publication: DagHandoff.Publication) !void {
-    const cut = publication.manifests[0].cut;
+fn requireDagHandoffCatalog(scratch: std.mem.Allocator, txn: anytype, catalog: Command, namespace: [24]u8, publication: DagHandoff.Publication, expected_authority: [24]u8) !void {
     if (!std.meta.eql(catalog.namespace, namespace) or
         !std.meta.eql(catalog.binding.semantic_digest, publication.catalog_semantics))
         return error.GraphConstraintRevisionChanged;
@@ -837,12 +836,43 @@ fn requireDagHandoffCatalog(scratch: std.mem.Allocator, txn: anytype, catalog: C
     const domains = try boundDagDomains(scratch, txn, namespace);
     var next: usize = 0;
     for (domains) |domain| {
-        if (!std.meta.eql(domain.authority_namespace, cut.donor)) continue;
+        if (!std.meta.eql(domain.authority_namespace, expected_authority)) continue;
         if (next == publication.manifests.len or !std.meta.eql(domain.id, publication.manifests[next].cut.domain))
             return error.GraphConstraintOwnerChanged;
         next += 1;
     }
     if (next != publication.manifests.len) return error.GraphConstraintOwnerChanged;
+}
+
+/// A surviving producer must fence the exact published cohort before its
+/// field writers can switch authorities.
+pub fn requireDagHandoffProducer(alloc: std.mem.Allocator, txn: anytype, command: @import("../../graph/dag_authority.zig").SourceFenceCommand) !void {
+    const publication = command.authority_handoff orelse return error.InvalidDagAuthority;
+    const ordered = (try load(alloc, txn)) orelse return error.GraphConstraintNotReady;
+    defer ordered.deinit();
+    try requireDagHandoffCatalog(alloc, txn, ordered.value.command, command.namespace, publication, publication.manifests[0].cut.donor);
+}
+
+pub fn readDagHandoffPublication(alloc: std.mem.Allocator, txn: anytype, namespace: [24]u8, publication: DagHandoff.Publication) !?DagHandoff.PublicationReceipt {
+    const dag = @import("../../graph/dag_authority.zig");
+    const fence = try publication.fence();
+    try publication.validateSource(namespace, fence);
+    const command: dag.SourceFenceCommand = .{ .namespace = namespace, .fence = fence, .action = .release };
+    if (!try command.alreadyReleased(txn)) return null;
+    const receiver = publication.manifests[0].cut.receiver;
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    const ordered = (try load(scratch, txn)) orelse return error.GraphConstraintNotReady;
+    defer ordered.deinit();
+    try requireDagHandoffCatalog(scratch, txn, ordered.value.command, namespace, publication, receiver);
+    if (std.meta.eql(namespace, receiver)) {
+        for (publication.manifests) |manifest| {
+            const installation = try DagHandoff.Receiver.status(txn, manifest);
+            if (!installation.activated or !std.meta.eql(installation.progress, manifest.final)) return error.GraphConstraintNotReady;
+        }
+    }
+    return .{ .namespace = namespace, .fence = fence };
 }
 
 /// Publish new authority bindings and the field-write projection in the
@@ -862,7 +892,7 @@ pub fn stageDagAuthorityPublication(alloc: std.mem.Allocator, txn: anytype, comm
     const ordered = (try load(scratch, txn)) orelse return error.GraphConstraintNotReady;
     defer ordered.deinit();
     const catalog = ordered.value.command;
-    try requireDagHandoffCatalog(scratch, txn, catalog, command.namespace, publication);
+    try requireDagHandoffCatalog(scratch, txn, catalog, command.namespace, publication, cut.donor);
 
     if (std.meta.eql(command.namespace, cut.receiver)) {
         for (publication.manifests) |manifest| try dag.AuthorityHandoff.Receiver.activate(scratch, txn, manifest);
@@ -891,7 +921,7 @@ pub fn stageDagHandoffImport(alloc: std.mem.Allocator, txn: anytype, command: @i
     try requireDagHandoffReceiverCut(scratch, txn, import);
     const ordered = (try load(scratch, txn)) orelse return error.GraphConstraintNotReady;
     defer ordered.deinit();
-    try requireDagHandoffCatalog(scratch, txn, ordered.value.command, command.namespace, import.publication);
+    try requireDagHandoffCatalog(scratch, txn, ordered.value.command, command.namespace, import.publication, import.publication.manifests[0].cut.donor);
     switch (import.step) {
         .begin => {
             try @import("../transactions.zig").TxnManager.stageDagSourceFence(txn, command.fence);

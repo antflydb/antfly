@@ -13753,6 +13753,16 @@ pub const BackupCohortWrite = struct { job_id: u64, expected_revision: u64, valu
 pub const OnlineMergeCutoverBounds = struct {
     receiver_base_digest: [32]u8,
     merged_digest: [32]u8,
+    dag_proof: ?@import("../online_merge.zig").DagCutoverProof = null,
+
+    pub fn nativeJsonSkipField(self: @This(), comptime field: []const u8) bool {
+        return std.mem.eql(u8, field, "dag_proof") and self.dag_proof == null;
+    }
+
+    pub fn jsonStringify(self: @This(), stream: anytype) !void {
+        try @import("antfly_local_sources").storage_db_relational_integrity_json.write(self, stream);
+    }
+
     pub fn fromRanges(receiver_base: @import("antfly_local_sources").storage_byte_range.ByteRange, merged: @import("antfly_local_sources").storage_byte_range.ByteRange) @This() {
         return .{ .receiver_base_digest = hashRange(0, receiver_base), .merged_digest = hashRange(1, merged) };
     }
@@ -54753,7 +54763,9 @@ pub const ApplyStore = struct {
             if (std.mem.order(u8, donor.start_key, receiver.start_key) == .lt) merged.start_key = donor.start_key else merged.end_key = donor.end_key;
             const bounds = update.cutover_bounds.?;
             const actual = OnlineMergeCutoverBounds.fromRanges(.{ .start = receiver.start_key, .end = receiver.end_key orelse "" }, .{ .start = merged.start_key, .end = merged.end_key orelse "" });
-            if (!std.meta.eql(bounds, actual)) return;
+            if (!std.meta.eql(bounds.receiver_base_digest, actual.receiver_base_digest) or
+                !std.meta.eql(bounds.merged_digest, actual.merged_digest)) return;
+            if (!try self.dagCutoverProofMatchesTxn(txn, group_id, online, bounds.dag_proof)) return;
             // The donor route disappears below. Require each checkpoint
             // actor's closed donor bytes before making either range change.
             if (!try @import("../source_legacy_intake.zig").checkpointsReadyForMerge(
@@ -55130,6 +55142,38 @@ pub const ApplyStore = struct {
         return true;
     }
 
+    fn dagCutoverProofMatchesTxn(self: *ApplyStore, txn: *docstore.DocStore.Txn, group_id: u64, online: @import("../online_merge.zig").State, candidate: ?@import("../online_merge.zig").DagCutoverProof) !bool {
+        if (!online.movesDagAuthority()) return candidate == null;
+        const proof = candidate orelse return false;
+        proof.validate(online) catch return false;
+        if (!try metadataIncarnationMatchesTxn(txn, group_id, proof.publication.manifests[0].cut.catalog_incarnation)) return false;
+        const table_id = online.scope.fence.namespace.table_id;
+        const ids = self.indexedTableRangeIdsBoundedTxn(self.alloc, txn, group_id, table_id, proof.producers.len +| 2) catch |err|
+            if (err == error.GenerationPublicationChanged) return false else return err;
+        defer self.alloc.free(ids);
+        if (ids.len == 0 or ids.len - 1 != proof.producers.len) return false;
+        for (ids) |id| {
+            if (id == online.scope.fence.owner_group_id) continue;
+            const position = std.sort.binarySearch(@TypeOf(proof.producers[0]), proof.producers, id, struct {
+                fn order(expected: u64, producer: @TypeOf(proof.producers[0])) std.math.Order {
+                    return std.math.order(expected, producer.group_id);
+                }
+            }.order) orelse return false;
+            const producer = proof.producers[position];
+            var key: [160]u8 = undefined;
+            const raw = (try stagingGet(txn, try rangeKeyForGroup(&key, group_id, id))) orelse return false;
+            const range = try decodeRangeRecord(self.alloc, raw);
+            defer metadata_table_manager.freeRange(self.alloc, range);
+            const actual = @import("antfly_local_sources").storage_db_online_source_contract.namespaceBytes(.{
+                .table_id = range.table_id,
+                .shard_id = metadata_table_manager.rangeDocIdentityShardId(range),
+                .range_id = metadata_table_manager.rangeDocIdentityRangeId(range),
+            });
+            if (range.group_id != id or range.table_id != table_id or !std.meta.eql(actual, producer.receipt.namespace)) return false;
+        }
+        return true;
+    }
+
     fn dagMergeAuthorityMatchesTxn(self: *ApplyStore, txn: *docstore.DocStore.Txn, group_id: u64, state: @import("../online_merge.zig").State) !bool {
         const enrollment = state.dag_enrollment orelse return true;
         const authority = enrollment.authority();
@@ -55150,7 +55194,7 @@ pub const ApplyStore = struct {
     ) !bool {
         if (record.online) |online| {
             online.validateRecord(record) catch return false;
-            if (online.phase != .admit or online.revision != 1 or online.certificate != null) return false;
+            if (online.phase != .admit or online.revision != 1 or online.certificate != null or online.movesDagAuthority()) return false;
             if (!try self.dagMergeAuthorityMatchesTxn(txn, group_id, online)) return false;
         }
         if (record.phase != .prepare or
@@ -67701,6 +67745,124 @@ test "metadata raft apply store online admission rejects ordinary progress cance
         defer metadata_table_manager.freeMergeTransitionRecord(alloc, actual);
         try std.testing.expect(actual.online == null);
     }
+}
+
+test "metadata raft apply store online merge DAG cutover requires every live producer receipt" {
+    const alloc = std.testing.allocator;
+    const online = @import("../online_merge.zig");
+    const namespaceBytes = @import("antfly_local_sources").storage_db_online_source_contract.namespaceBytes;
+    const handoff = @import("antfly_local_sources").storage_db_dag_activation_contract.authority.AuthorityHandoff;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/online-dag-cutover", .{tmp.sub_path});
+    defer alloc.free(root);
+    var store = try ApplyStore.init(alloc, .{ .root_dir = root });
+    defer store.deinit();
+    const metadata_group: u64 = 21;
+    var contract = test_merge_transition_table_contract;
+    contract.source_identity.shard_id = 31;
+    contract.target_identity.shard_id = 30;
+    const donor_record = testTransitionRangeRecord(31, contract.source_identity, "doc:m", "doc:z");
+    const receiver_record = testTransitionRangeRecord(30, contract.target_identity, "doc:a", "doc:m");
+    const third_record = testTransitionRangeRecord(32, .{ .shard_id = 32, .range_id = 702 }, "doc:z", "doc:zz");
+    try store.applyStandaloneCommand(metadata_group, .{ .upsert_table = testTransitionTableRecord() });
+    for ([_]metadata.RangeRecord{ donor_record, receiver_record, third_record }) |range|
+        try store.applyStandaloneCommand(metadata_group, .{ .upsert_range = range });
+    const lease: metadata.ReconcileLeaseRecord = .{ .owner_node_id = 1, .expires_at_ms = 5000 };
+    try store.applyStandaloneCommand(metadata_group, .{ .upsert_reconcile_lease = lease });
+    const binding: @import("antfly_local_sources").storage_db_artifact_inventory.Binding = .{
+        .epoch = 1,
+        .digest = @splat(9),
+        .semantic_digest = @splat(10),
+        .effect_protocol = 16,
+    };
+    var state: online.State = .{
+        .phase = .cutover,
+        .revision = 7,
+        .scope = .{
+            .fence = .{ .transition_id = 620, .attempt = 1, .peer_group_id = 30, .owner_group_id = 31, .role = .merge_source, .namespace = .{ .table_id = 7, .shard_id = 31, .range_id = 700 }, .catalog_digest = @splat(1) },
+            .receiver_namespace = .{ .table_id = 7, .shard_id = 30, .range_id = 701 },
+            .consumer_epoch = 4,
+            .copy_attempt = .{ .donor_term = 5, .sequence = 6 },
+        },
+        .artifact_catalog = binding,
+        .receiver_artifact_catalog = binding,
+        .acknowledged = 4,
+        .final_sequence = 4,
+        .final_applied_index = 20,
+        .final_cut_digest = @splat(4),
+    };
+    state.certificate = .{ .cut = .{ .namespace = state.scope.fence.namespace, .applied_index = 10, .retained_start = 4 }, .objects = 3, .content_bytes = 100, .schema_manifest_digest = @splat(1), .ordered_content_digest = @splat(2) };
+    const cut: handoff.Cut = .{
+        .domain = @splat(6),
+        .transition = state.scope.fence.transition_id,
+        .donor = state.scope.namespace(),
+        .receiver = namespaceBytes(state.scope.receiver_namespace),
+        .catalog_incarnation = @splat('1'),
+        .owner_epoch = 2,
+        .revision = 4,
+    };
+    state.dag_enrollment = .{ .authority_namespace = cut.donor, .domain_count = 1, .digest = @splat(8) };
+    const publication: handoff.Publication = .{
+        .catalog_semantics = binding.semantic_digest,
+        .manifests = &.{.{ .cut = cut, .activation_certificate = @splat(0), .final = try handoff.Progress.start(cut, @splat(0)) }},
+    };
+    const fence = try publication.fence();
+    state.dag_publication = fence;
+    const record: metadata.MergeTransitionRecord = .{
+        .transition_id = cut.transition,
+        .donor_group_id = 31,
+        .receiver_group_id = 30,
+        .table_contract = contract,
+        .online = state,
+    };
+    {
+        var txn = try store.store.beginWriteTxn();
+        errdefer txn.abort();
+        try writeMetadataIncarnationRecordTxn(&txn, metadata_group, .{ .incarnation = cut.catalog_incarnation });
+        var key: [160]u8 = undefined;
+        const encoded = try encodeMergeTransitionRecord(alloc, record);
+        defer alloc.free(encoded);
+        try txn.put(try mergeTransitionKeyForGroup(&key, metadata_group, record.transition_id), encoded);
+        try txn.commit();
+    }
+    const producers = [_]online.DagCutoverProof.Producer{
+        .{ .group_id = 30, .receipt = .{ .namespace = cut.receiver, .fence = fence } },
+        .{ .group_id = 32, .receipt = .{ .namespace = namespaceBytes(.{ .table_id = 7, .shard_id = 32, .range_id = 702 }), .fence = fence } },
+    };
+    var next = state;
+    next.phase = .release;
+    next.revision += 1;
+    var update: OnlineMergeUpdate = .{
+        .expected = state,
+        .next = next,
+        .expected_cancel = false,
+        .lease = lease,
+        .publish_cutover = true,
+        .cutover_bounds = OnlineMergeCutoverBounds.fromRanges(.{ .start = "doc:a", .end = "doc:m" }, .{ .start = "doc:a", .end = "doc:z" }),
+    };
+    try store.applyStandaloneCommand(metadata_group, .{ .compare_and_set_online_merge = update });
+    const without_proof = (try store.getMergeTransition(alloc, metadata_group, record.transition_id)).?;
+    defer metadata_table_manager.freeMergeTransitionRecord(alloc, without_proof);
+    try std.testing.expect(without_proof.online.?.eql(state));
+    update.cutover_bounds.?.dag_proof = .{ .publication = publication, .producers = producers[0..1] };
+    try store.applyStandaloneCommand(metadata_group, .{ .compare_and_set_online_merge = update });
+    const incomplete = (try store.getMergeTransition(alloc, metadata_group, record.transition_id)).?;
+    defer metadata_table_manager.freeMergeTransitionRecord(alloc, incomplete);
+    try std.testing.expect(incomplete.online.?.eql(state));
+
+    var stale = producers;
+    stale[1].receipt.namespace[23] ^= 1;
+    update.cutover_bounds.?.dag_proof.?.producers = &stale;
+    try store.applyStandaloneCommand(metadata_group, .{ .compare_and_set_online_merge = update });
+    const unchanged = (try store.getRange(alloc, metadata_group, donor_record.group_id)).?;
+    defer metadata_table_manager.freeRange(alloc, unchanged);
+    update.cutover_bounds.?.dag_proof.?.producers = &producers;
+    try store.applyStandaloneCommand(metadata_group, .{ .compare_and_set_online_merge = update });
+    try std.testing.expect((try store.getRange(alloc, metadata_group, donor_record.group_id)) == null);
+    const published = (try store.getMergeTransition(alloc, metadata_group, record.transition_id)).?;
+    defer metadata_table_manager.freeMergeTransitionRecord(alloc, published);
+    try std.testing.expect(published.online.?.eql(next));
 }
 
 test "metadata raft apply store online merge phases persist exact attempt and reject stale CAS after reopen" {

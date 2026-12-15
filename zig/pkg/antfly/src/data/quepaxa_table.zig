@@ -3119,7 +3119,14 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             const state = merge.state;
             if (assigned.retained_merge != null or assigned.table_id != fence.table_id or
                 assigned.node != self.peer.log.config.node) return error.TopologyChanged;
-            const record = try merge_write.catalogRecord(&snapshot, assigned, group, state.scope.fence.transition_id);
+            const producer = if (req.dag_source_fence) |command|
+                if (command.authority_handoff != null) command else null
+            else
+                null;
+            const record = if (producer) |command|
+                try merge_write.catalogProducerRecord(&snapshot, assigned, group, state.scope.fence.transition_id, command.namespace)
+            else
+                try merge_write.catalogRecord(&snapshot, assigned, group, state.scope.fence.transition_id);
             const actual = record.online orelse return error.OnlineMergeRevisionChanged;
             if (!state.eql(actual) or (record.rollback_reason != null) != merge.cancel)
                 return error.OnlineMergeRevisionChanged;
@@ -3127,6 +3134,17 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             if (merge.cancel and @backingInt(state.phase) < @backingInt(@TypeOf(state.phase).cutover))
                 return error.OnlineMergeRevisionChanged;
             try record.table_contract.validateForMerge(record.allow_doc_identity_reassignment);
+            if (producer) |command| {
+                const publication = command.authority_handoff.?;
+                if (merge.cancel or !std.mem.eql(u8, record.table_contract.table_name, self.binding.table) or
+                    !std.meta.eql(publication.manifests[0].cut.catalog_incarnation, assigned.metadata_incarnation) or
+                    !std.meta.eql(command.namespace, local.storage_db_online_source_contract.namespaceBytes(.{
+                        .table_id = fence.table_id,
+                        .shard_id = fence.route.identity_namespace.shard_id,
+                        .range_id = fence.route.identity_namespace.range_id,
+                    }))) return error.TopologyChanged;
+                return merge_write.validateProducerHandoff(actual, group, command.namespace, publication);
+            }
             const expected = if (group == record.donor_group_id) state.scope.fence.namespace else state.scope.receiver_namespace;
             if (!std.mem.eql(u8, record.table_contract.table_name, self.binding.table) or expected.table_id != fence.table_id or
                 expected.shard_id != fence.route.identity_namespace.shard_id or expected.range_id != fence.route.range_id)

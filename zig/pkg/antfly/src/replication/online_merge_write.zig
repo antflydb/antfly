@@ -127,7 +127,11 @@ pub const Port = struct {
     apply: *const fn (*anyopaque, std.mem.Allocator, u64, []const u8, Request, local.api_operation.RequestContext) anyerror!void,
 };
 
-pub fn catalogRecord(snapshot: *const @import("../metadata/api.zig").AdminSnapshot, assigned: routing.Request, group: u64, transition: u64) !@import("../metadata/transition_state.zig").MergeTransitionRecord {
+const AdminSnapshot = @import("../metadata/api.zig").AdminSnapshot;
+const MergeTransition = @import("../metadata/transition_state.zig").MergeTransitionRecord;
+const DagHandoff = local.storage_db_dag_activation_contract.authority.AuthorityHandoff;
+
+fn requireCatalogPlacement(snapshot: *const AdminSnapshot, assigned: routing.Request, group: u64) !void {
     if (snapshot.peer_view or snapshot.planning_view or snapshot.status.metadata_group_id != assigned.metadata_group or
         !std.meta.eql(snapshot.status.metadata_incarnation, @as(?[32]u8, assigned.metadata_incarnation))) return error.TopologyChanged;
     for (snapshot.placement_intents) |intent| {
@@ -136,6 +140,10 @@ pub fn catalogRecord(snapshot: *const @import("../metadata/api.zig").AdminSnapsh
             intent.record.metadata_version != assigned.placement_version) return error.TopologyChanged;
         break;
     } else return error.TopologyChanged;
+}
+
+pub fn catalogRecord(snapshot: *const AdminSnapshot, assigned: routing.Request, group: u64, transition: u64) !MergeTransition {
+    try requireCatalogPlacement(snapshot, assigned, group);
     for (snapshot.merge_transitions) |record| {
         if (record.transition_id == transition and record.table_contract.table_id == assigned.table_id and
             (record.donor_group_id == group or record.receiver_group_id == group)) return record;
@@ -143,10 +151,50 @@ pub fn catalogRecord(snapshot: *const @import("../metadata/api.zig").AdminSnapsh
     return error.OnlineMergeRevisionChanged;
 }
 
+pub fn catalogProducerRecord(snapshot: *const AdminSnapshot, assigned: routing.Request, group: u64, transition: u64, namespace: [24]u8) !MergeTransition {
+    try requireCatalogPlacement(snapshot, assigned, group);
+    const manager = @import("../metadata/table_manager.zig");
+    for (snapshot.ranges) |range| {
+        if (range.group_id != group or range.table_id != assigned.table_id) continue;
+        const current = local.storage_db_online_source_contract.namespaceBytes(.{
+            .table_id = range.table_id,
+            .shard_id = manager.rangeDocIdentityShardId(range),
+            .range_id = manager.rangeDocIdentityRangeId(range),
+        });
+        if (!std.meta.eql(namespace, current)) return error.TopologyChanged;
+        break;
+    } else return error.TopologyChanged;
+    for (snapshot.merge_transitions) |record| {
+        if (record.transition_id == transition and record.table_contract.table_id == assigned.table_id and
+            record.donor_group_id != group and record.rollback_reason == null) return record;
+    }
+    return error.OnlineMergeRevisionChanged;
+}
+
+pub fn validateProducerHandoff(state: online.State, group: u64, namespace: [24]u8, publication: DagHandoff.Publication) !void {
+    const scope = state.scope;
+    const enrollment = state.dag_enrollment orelse return error.InvalidOnlineMergeCommand;
+    const catalog = state.artifact_catalog orelse return error.InvalidOnlineMergeCommand;
+    const fence = try publication.fence();
+    try publication.validateSource(namespace, fence);
+    const cut = publication.manifests[0].cut;
+    if (!state.movesDagAuthority() or state.phase != .cutover or !std.meta.eql(state.dag_publication, @as(?@TypeOf(fence), fence)) or
+        group == scope.fence.owner_group_id or cut.transition != scope.fence.transition_id or
+        !std.meta.eql(cut.donor, scope.namespace()) or !std.meta.eql(cut.receiver, local.storage_db_online_source_contract.namespaceBytes(scope.receiver_namespace)) or
+        (group == scope.fence.peer_group_id) != std.meta.eql(namespace, cut.receiver) or
+        !std.meta.eql(publication.catalog_semantics, catalog.semantic_digest) or
+        publication.manifests.len != enrollment.domain_count) return error.InvalidOnlineMergeCommand;
+}
+
 pub fn validate(req: types.BatchRequest, state: online.State, group: u64) !void {
     try state.validate();
     const scope = state.scope;
     if (req.sync_level != .write or state.terminal()) return error.InvalidOnlineMergeCommand;
+    if (req.dag_source_fence) |command| if (command.authority_handoff) |publication| {
+        try @TypeOf(command).validateRequest(req);
+        try validateProducerHandoff(state, group, command.namespace, publication);
+        return;
+    };
     if (group == scope.fence.owner_group_id) {
         if (req.online_source) |command| {
             try local.storage_db_online_source_contract.validateRequest(req);

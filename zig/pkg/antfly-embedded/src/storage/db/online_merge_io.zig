@@ -51,6 +51,7 @@ pub const Cache = struct {
 };
 
 fn expectedNamespace(request: wire.Request) @import("doc_identity_namespace.zig").Namespace {
+    if (request.operation == .dag_handoff_publication_status) return request.operation.dag_handoff_publication_status.namespace;
     return if (request.ownerGroup() == request.scope.fence.owner_group_id) request.scope.fence.namespace else request.scope.receiver_namespace;
 }
 
@@ -91,6 +92,13 @@ pub fn executeJson(db: *DB, alloc: Allocator, request: wire.Request, cancellatio
             }
             try cancellation.check();
             break :blk try std.json.Stringify.valueAlloc(alloc, receipts, .{ .emit_strings_as_arrays = true });
+        },
+        .dag_handoff_publication_status => |query| blk: {
+            var read = try db.core.store.beginReadTxn();
+            defer read.abort();
+            const receipt = try @import("artifact_inventory.zig").readDagHandoffPublication(alloc, &read, @import("online_source_contract.zig").namespaceBytes(query.namespace), query.publication);
+            try cancellation.check();
+            break :blk std.json.Stringify.valueAlloc(alloc, receipt, .{ .emit_strings_as_arrays = true });
         },
         .source_catalog => blk: {
             const progress = try db.onlineSourceStatus(request.scope);
@@ -1692,13 +1700,41 @@ test "relational index system DAG authority handoff resumes on reopened LSM root
         var write = try other.core.store.beginWriteTxn();
         errdefer write.abort();
         try std.testing.expectEqual(publication.catalog_semantics, try Enroll.seed(&write, source_ns, cut.donor));
-        try @import("../transactions.zig").TxnManager.stageDagSourceFence(&write, try publication.fence());
         try write.commit();
     }
     var source_release = receiver_release;
     source_release.dag_source_fence.?.namespace = namespaceBytes(source_ns);
-    try apply(&other, source_release, .{ .term = 1, .index = 1 });
+    const query: wire.Request = .{ .scope = donor_scope, .operation = .{ .dag_handoff_publication_status = .{
+        .group_id = source_ns.shard_id,
+        .namespace = source_ns,
+        .publication = publication,
+        .final_cut_digest = final_cut_digest,
+    } } };
+    const before = try executeJson(&other, a, query, .none);
+    defer a.free(before);
+    try std.testing.expectEqualStrings("null", before);
+    try std.testing.expectError(error.GraphConstraintNotReady, apply(&other, source_release, .{ .term = 1, .index = 1 }));
+    var acquire = source_release;
+    acquire.dag_source_fence.?.action = .acquire;
+    try apply(&other, acquire, .{ .term = 1, .index = 1 });
     try apply(&other, source_release, .{ .term = 1, .index = 2 });
+    try apply(&other, acquire, .{ .term = 1, .index = 3 });
+    const raw = try executeJson(&other, a, query, .none);
+    defer a.free(raw);
+    const parsed = try std.json.parseFromSlice(?handoff.PublicationReceipt, a, raw, .{});
+    defer parsed.deinit();
+    try std.testing.expectEqualDeep(handoff.PublicationReceipt{ .namespace = namespaceBytes(source_ns), .fence = try publication.fence() }, parsed.value.?);
+    var wrong = query;
+    wrong.operation.dag_handoff_publication_status.publication.catalog_semantics[0] ^= 1;
+    try std.testing.expectError(error.GraphConstraintAttemptConflict, executeJson(&other, a, wrong, .none));
+    var receiver_query = query;
+    receiver_query.operation.dag_handoff_publication_status.group_id = receiver_ns.shard_id;
+    receiver_query.operation.dag_handoff_publication_status.namespace = receiver_ns;
+    const receiver_raw = try executeJson(&receiver, a, receiver_query, .none);
+    defer a.free(receiver_raw);
+    const receiver_proof = try std.json.parseFromSlice(?handoff.PublicationReceipt, a, receiver_raw, .{});
+    defer receiver_proof.deinit();
+    try std.testing.expectEqual(namespaceBytes(receiver_ns), receiver_proof.value.?.namespace);
     var other_read = try other.core.store.beginReadTxn();
     defer other_read.abort();
     try Enroll.check(&other_read, source_ns, id, cut.receiver);

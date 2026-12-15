@@ -464,7 +464,8 @@ pub const store_root_replacement_version: u16 = 304;
 /// Online merge state carries a durable active DAG authority enrollment.
 pub const dag_merge_enrollment_version: u16 = 305;
 pub const dag_merge_external_authority_version: u16 = 306;
-pub const current_version: u16 = dag_merge_external_authority_version;
+pub const dag_merge_handoff_cutover_version: u16 = 307;
+pub const current_version: u16 = dag_merge_handoff_cutover_version;
 pub const pg_publication_version: u16 = @import("pg_publication.zig").protocol_version;
 pub const changefeed_control_version: u16 = @import("changefeed_control.zig").protocol_version;
 pub const source_control_version: u16 = @import("source_control.zig").protocol_version;

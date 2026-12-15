@@ -855,8 +855,11 @@ receipts. Ordered data publication activates
 the receiver ledger, redirects each fenced producer to the new authority,
 and rebuilds its field-write plan before releasing the fence. Its receipt
 binds the catalog incarnation, transition, domain manifests, and producer
-catalog. Donor-owned merges still need the catalog cutover to drive and
-confirm publication on every surviving producer shard.
+catalog. Surviving producers fence that publication before rebinding.
+The catalog range update requires matching publication receipts from the
+receiver and every other surviving range at its current incarnation.
+Donor-owned merges still need the driver to collect those receipts and
+submit the verified cutover.
 
 The release gates include broader shard merge and relocation coverage, production
 worker fencing across every publishing path, larger membership and

@@ -488,8 +488,11 @@ pub const SourceFenceCommand = struct {
                 return error.InvalidBatchRequest;
         }
         if (command.authority_handoff) |publication| {
-            if (command.action != .release or command.bindings != null) return error.InvalidBatchRequest;
+            if ((command.action != .acquire and command.action != .release) or command.bindings != null)
+                return error.InvalidBatchRequest;
             try publication.validateSource(command.namespace, command.fence);
+            if (command.action == .acquire and std.meta.eql(command.namespace, publication.manifests[0].cut.receiver))
+                return error.InvalidBatchRequest;
         }
         if (command.scan) |scan| {
             if (scan.owner_epoch == 0) return error.InvalidBatchRequest;
@@ -1466,6 +1469,11 @@ pub const AuthorityHandoff = struct {
                 (std.mem.eql(u8, namespace[8..16], cut.receiver[8..16]) and !std.meta.eql(namespace, cut.receiver)))
                 return error.GraphConstraintOwnerChanged;
         }
+    };
+
+    pub const PublicationReceipt = struct {
+        namespace: [24]u8,
+        fence: SourceFence,
     };
 
     pub const Import = struct {

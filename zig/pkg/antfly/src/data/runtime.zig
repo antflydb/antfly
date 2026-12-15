@@ -15732,6 +15732,20 @@ pub const DataServer = struct {
         const mounted = host.workRoutingMount(group, assignment.placement, token) orelse return error.ShardWorkChanged;
         const source = self.kernel_owner_source orelse return error.StorageKernelOwnerUnavailable;
         const contract = @import("../api/online_merge_io.zig").contract;
+        if (request.operation == .dag_handoff_publication_status) {
+            const query = request.operation.dag_handoff_publication_status;
+            const merge_write = @import("../replication/online_merge_write.zig");
+            var snapshot = (try self.status_source.linearizableSnapshot(context)) orelse return error.ReadUnavailable;
+            defer self.status_source.freeAdminSnapshot(&snapshot);
+            const namespace = @import("antfly_local_sources").storage_db_online_source_contract.namespaceBytes(query.namespace);
+            const record = try merge_write.catalogProducerRecord(&snapshot, assignment.placement, group, request.scope.fence.transition_id, namespace);
+            const state = record.online orelse return error.OnlineSourceScopeChanged;
+            try state.validateRecord(record);
+            if (!std.meta.eql(state.scope, request.scope) or !std.meta.eql(state.final_cut_digest, query.final_cut_digest) or
+                !std.meta.eql(assignment.placement.metadata_incarnation, query.publication.manifests[0].cut.catalog_incarnation) or
+                !std.mem.eql(u8, record.table_contract.table_name, table)) return error.OnlineSourceScopeChanged;
+            try merge_write.validateProducerHandoff(state, group, namespace, query.publication);
+        }
         if (request.operation == .dag_handoff_export or request.operation == .dag_handoff_import_status) {
             const HandoffRoute = struct { cut: DagAuthority.AuthorityHandoff.Cut, count: usize, final_cut_digest: [32]u8 };
             const authority: HandoffRoute = if (request.operation == .dag_handoff_export) scope: {
@@ -15781,7 +15795,9 @@ pub const DataServer = struct {
             budget.cancellation = context.cancellation;
             var routing = (try catalog.captureTableRouting(alloc, metadata_source, table, budget, true)) orelse return error.OnlineSourceScopeChanged;
             defer routing.deinit(alloc);
-            const identity = if (group == request.scope.fence.owner_group_id)
+            const identity = if (request.operation == .dag_handoff_publication_status)
+                request.operation.dag_handoff_publication_status.namespace
+            else if (group == request.scope.fence.owner_group_id)
                 request.scope.fence.namespace
             else
                 request.scope.receiver_namespace;
@@ -21245,7 +21261,10 @@ pub const DataServer = struct {
         if (batchRequiresDagConstraintProtocol(req)) required = @max(required, @import("../common/data_raft_protocol.zig").batch_dag_constraint_protocol_version);
         if (req.dag_source_fence) |command| {
             if (command.authority_handoff != null)
-                required = @max(required, @import("../common/data_raft_protocol.zig").batch_dag_authority_publication_protocol_version);
+                required = @max(required, if (command.action == .acquire)
+                    @import("../common/data_raft_protocol.zig").batch_dag_producer_fence_protocol_version
+                else
+                    @import("../common/data_raft_protocol.zig").batch_dag_authority_publication_protocol_version);
             if (command.handoff_import != null)
                 required = @max(required, @import("../common/data_raft_protocol.zig").batch_dag_authority_import_protocol_version);
         }
@@ -23107,7 +23126,7 @@ pub const DataServer = struct {
         // cutover admission. The generic batch route carries no such proof.
         if (req.online_source) |command| if (command == .seal_dag_handoff)
             return error.InvalidOnlineMergeCommand;
-        if (req.dag_source_fence) |command| if (command.handoff_import != null)
+        if (req.dag_source_fence) |command| if (command.handoff_import != null or command.authority_handoff != null)
             return error.InvalidOnlineMergeCommand;
         // Do not allow a private/direct batch route to bypass the metadata
         // admission policy. This happens before a protocol barrier or a data

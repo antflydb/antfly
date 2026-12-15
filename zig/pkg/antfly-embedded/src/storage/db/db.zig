@@ -38358,7 +38358,8 @@ pub const DB = struct {
         var txn = try self.core.store.beginWriteTxn();
         errdefer txn.abort();
         switch (command.action) {
-            .acquire => {
+            .acquire => acquire: {
+                if (command.authority_handoff != null and try command.alreadyReleased(&txn)) break :acquire;
                 if (try doc_identity.loadNamespaceTxn(&txn)) |stored| {
                     if (!stored.eql(self.core.identity_namespace)) return error.GraphConstraintOwnerChanged;
                 } else if (try doc_identity.initializePristineVisibilitySummaryTxn(&txn, self.core.identity_namespace) == null)
@@ -38379,9 +38380,11 @@ pub const DB = struct {
                     if (state.phase != .none and state.phase != .finalized and state.phase != .rolled_back)
                         return error.GraphConstraintBusy;
                 }
-                try transactions_mod.TxnManager.stageDagSourceFence(&txn, command.fence);
                 var scratch = std.heap.ArenaAllocator.init(self.alloc);
                 defer scratch.deinit();
+                if (command.authority_handoff != null)
+                    try @import("artifact_inventory.zig").requireDagHandoffProducer(scratch.allocator(), &txn, command);
+                try transactions_mod.TxnManager.stageDagSourceFence(&txn, command.fence);
                 try @import("artifact_inventory.zig").stageDagReaderFloor(scratch.allocator(), &txn);
             },
             .release => {

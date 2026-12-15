@@ -702,7 +702,7 @@ const Adapter = struct {
             },
         }
     }
-    fn cas(ptr: *anyopaque, previous: online.State, next: online.State, cancel: bool) !bool {
+    fn cas(ptr: *anyopaque, previous: online.State, next: online.State, cancel: bool, proof: ?online.DagCutoverProof) !bool {
         const self: *Self = @ptrCast(@alignCast(ptr));
         if (previous.phase == .cutover and next.phase == .release) {
             const owned = try self.begin(previous, false);
@@ -716,7 +716,13 @@ const Adapter = struct {
             if (!std.meta.eql(receiver.scope, previous.scope) or finished.phase != .finalized or !finished.bootstrap_complete or
                 finished.bootstrap_applied_index != previous.final_applied_index or receipt.phase != .complete or receipt.final_applied_index != previous.final_applied_index or
                 !receipt.source.eql(try previous.sourceIdentity()) or !std.mem.eql(u8, &receipt.final_cut_digest, &previous.final_cut_digest)) return error.OnlineMergeReceiptMismatch;
-            return self.catalog.vtable.compare_and_set(self.catalog.ptr, previous, next, cancel, @import("storage/apply_store.zig").OnlineMergeCutoverBounds.fromRanges(finished.receiver_base_range, finished.merged_range orelse return error.OnlineMergeReceiptMismatch));
+            var bounds = @import("storage/apply_store.zig").OnlineMergeCutoverBounds.fromRanges(finished.receiver_base_range, finished.merged_range orelse return error.OnlineMergeReceiptMismatch);
+            if (previous.movesDagAuthority()) {
+                const publication = proof orelse return error.OnlineMergeReceiptMismatch;
+                try publication.validate(previous);
+                bounds.dag_proof = publication;
+            }
+            return self.catalog.vtable.compare_and_set(self.catalog.ptr, previous, next, cancel, bounds);
         }
         if (self.catalog.require_receiver_cutover_receipt and previous.phase == .release and next.phase == .complete) {
             const owned = try self.begin(previous, true);

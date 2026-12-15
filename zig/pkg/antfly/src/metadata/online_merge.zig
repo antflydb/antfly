@@ -23,6 +23,42 @@ const snapshot = @import("antfly_local_sources").storage_source_snapshot;
 const page = @import("antfly_local_sources").storage_db_merge_page_contract;
 
 pub const Phase = enum { admit, publish, snapshot, tail, freeze, final_tail, cutover, release, complete, cancel_receiver, cancel_release, cancelled };
+const DagAuthority = @import("antfly_local_sources").storage_db_dag_activation_contract.authority;
+const Handoff = DagAuthority.AuthorityHandoff;
+
+pub const DagCutoverProof = struct {
+    publication: Handoff.Publication,
+    producers: []const Producer,
+
+    pub const Producer = struct { group_id: u64, receipt: Handoff.PublicationReceipt };
+
+    pub fn validate(self: DagCutoverProof, state: State) !void {
+        const enrollment = state.dag_enrollment orelse return error.OnlineMergeReceiptMismatch;
+        const catalog = state.artifact_catalog orelse return error.OnlineMergeReceiptMismatch;
+        const fence = try self.publication.fence();
+        const first = self.publication.manifests[0].cut;
+        if (!state.movesDagAuthority() or !std.meta.eql(state.dag_publication, @as(?DagAuthority.SourceFence, fence)) or self.publication.manifests.len != enrollment.domain_count or
+            !std.meta.eql(self.publication.catalog_semantics, catalog.semantic_digest) or
+            !std.meta.eql(first.donor, state.scope.namespace()) or
+            !std.meta.eql(first.receiver, source.namespaceBytes(state.scope.receiver_namespace)) or
+            first.transition != state.scope.fence.transition_id) return error.OnlineMergeReceiptMismatch;
+        var last: u64 = 0;
+        var receiver_seen = false;
+        for (self.producers) |producer| {
+            const group = producer.group_id;
+            if (group <= last or group == state.scope.fence.owner_group_id or
+                !std.meta.eql(producer.receipt.fence, fence)) return error.OnlineMergeReceiptMismatch;
+            try self.publication.validateSource(producer.receipt.namespace, producer.receipt.fence);
+            if (group == state.scope.fence.peer_group_id) {
+                if (!std.meta.eql(producer.receipt.namespace, first.receiver)) return error.OnlineMergeReceiptMismatch;
+                receiver_seen = true;
+            }
+            last = group;
+        }
+        if (!receiver_seen) return error.OnlineMergeReceiptMismatch;
+    }
+};
+
 pub const State = struct {
     version: u8 = 1,
     revision: u64 = 1,
@@ -30,6 +66,7 @@ pub const State = struct {
     artifact_catalog: ?@import("antfly_local_sources").storage_db_artifact_inventory.Binding = null,
     receiver_artifact_catalog: ?@import("antfly_local_sources").storage_db_artifact_inventory.Binding = null,
     dag_enrollment: ?source.DagEnrollment = null,
+    dag_publication: ?DagAuthority.SourceFence = null,
     phase: Phase = .admit,
     certificate: ?snapshot.Certificate = null,
     acknowledged: u64 = 0,
@@ -40,7 +77,8 @@ pub const State = struct {
     pub fn jsonStringify(self: State, stream: anytype) @TypeOf(stream.*).Error!void {
         try stream.beginObject();
         inline for (@typeInfo(State).@"struct".field_names) |name| {
-            if ((comptime !std.mem.eql(u8, name, "dag_enrollment")) or self.dag_enrollment != null) {
+            const proof = comptime std.mem.eql(u8, name, "dag_enrollment") or std.mem.eql(u8, name, "dag_publication");
+            if (!proof or @field(self, name) != null) {
                 try stream.objectField(name);
                 try stream.write(@field(self, name));
             }
@@ -48,9 +86,15 @@ pub const State = struct {
         try stream.endObject();
     }
 
+    pub fn movesDagAuthority(self: State) bool {
+        const enrollment = self.dag_enrollment orelse return false;
+        return enrollment.authority().eql(self.scope.fence.namespace);
+    }
+
     pub fn dagDecoderVersion(self: State) ?u16 {
         const enrollment = self.dag_enrollment orelse return null;
         const protocol = @import("topology_protocol.zig");
+        if (self.movesDagAuthority()) return protocol.dag_merge_handoff_cutover_version;
         return if (enrollment.authority().eql(self.scope.receiver_namespace))
             protocol.dag_merge_enrollment_version
         else
@@ -72,11 +116,17 @@ pub const State = struct {
         if (self.artifact_catalog) |binding| if (!binding.valid()) return error.InvalidOnlineMergeState;
         if (self.receiver_artifact_catalog) |binding| if (binding.epoch == 0 or self.artifact_catalog == null or !binding.compatible(self.artifact_catalog.?)) return error.InvalidOnlineMergeState;
         if (self.dag_enrollment) |enrollment| {
-            if (!enrollment.survives(self.scope.fence.namespace, self.scope.receiver_namespace) or
+            if (!enrollment.valid() or (!enrollment.survives(self.scope.fence.namespace, self.scope.receiver_namespace) and !self.movesDagAuthority()) or
                 self.scope.authority != .raft or self.scope.fence.role != .merge_source or
                 self.artifact_catalog == null or !self.artifact_catalog.?.supportsProducerWitnesses() or self.receiver_artifact_catalog == null)
                 return error.InvalidOnlineMergeState;
         }
+        if (self.dag_publication) |proof| {
+            if (!self.movesDagAuthority() or (self.phase != .cutover and self.phase != .release and self.phase != .complete) or
+                std.mem.allEqual(u8, &proof.activation, 0) or std.mem.allEqual(u8, &proof.snapshot, 0))
+                return error.InvalidOnlineMergeState;
+        } else if (self.movesDagAuthority() and (self.phase == .release or self.phase == .complete))
+            return error.InvalidOnlineMergeState;
         if (self.certificate) |certificate| {
             _ = try certificate.encode();
             if (!certificate.cut.namespace.eql(self.scope.fence.namespace) or self.acknowledged < certificate.cut.retained_start)
@@ -140,6 +190,13 @@ pub fn updateAllowed(previous: State, next: State) bool {
     if (previous.final_applied_index == 0 and next.final_applied_index != 0 and !(previous.phase == .freeze and next.phase == .final_tail)) return false;
     if (previous.final_applied_index != 0 and (next.final_applied_index != previous.final_applied_index or next.final_sequence != previous.final_sequence or
         !std.mem.eql(u8, &next.final_cut_digest, &previous.final_cut_digest))) return false;
+    if (!std.meta.eql(previous.dag_publication, next.dag_publication)) {
+        if (previous.dag_publication != null or next.dag_publication == null or previous.phase != .cutover) return false;
+        var bound = previous;
+        bound.dag_publication = next.dag_publication;
+        bound.revision = next.revision;
+        return bound.eql(next);
+    }
     if (next.phase == previous.phase) return (previous.phase == .tail or previous.phase == .final_tail) and next.acknowledged > previous.acknowledged;
     if (next.phase == .cancel_receiver) return @backingInt(previous.phase) < @backingInt(Phase.cutover);
     const successor: Phase = switch (previous.phase) {
@@ -211,6 +268,7 @@ pub const Observation = struct {
     /// Native receiver finalization is proven, but ranges are still private.
     /// Advancing cutover->release must publish both ranges atomically in CAS.
     cutover_prepared: bool = false,
+    dag_cutover: ?DagCutoverProof = null,
     /// Durable receiver rollback receipt for this exact attempt.
     receiver_cancelled: bool = false,
     /// Source authority permanently revokes this admission epoch. Absence of
@@ -342,7 +400,14 @@ pub fn decide(current: State, observation: Observation, cancel: bool) !Decision 
             try next.validate();
             return .{ .advance = next };
         },
-        .cutover => return if (observation.cutover_committed or observation.cutover_prepared) advance(current, .release) else .{ .execute = .cutover },
+        .cutover => {
+            if (!observation.cutover_committed and !observation.cutover_prepared) return .{ .execute = .cutover };
+            if (current.movesDagAuthority()) {
+                const proof = observation.dag_cutover orelse return .{ .execute = .cutover };
+                try proof.validate(current);
+            }
+            return advance(current, .release);
+        },
         .cancel_receiver => return if (observation.receiver_cancelled) advance(current, .cancel_release) else .{ .execute = .cancel_receiver },
         .release, .cancel_release => {
             // Rollback must both unfreeze the donor and permanently fence a
@@ -373,7 +438,7 @@ pub const Driver = struct {
     execute: *const fn (*anyopaque, State, Action, *const Observation) anyerror!void,
     /// Also compare durable rollback-intent presence with expected_cancel;
     /// cancellation and a pending cutover must not race through a state-only CAS.
-    compare_and_set: *const fn (*anyopaque, State, State, expected_cancel: bool) anyerror!bool,
+    compare_and_set: *const fn (*anyopaque, State, State, expected_cancel: bool, ?DagCutoverProof) anyerror!bool,
     release_observation: ?*const fn (*anyopaque, *Observation) void = null,
     current_state: ?*const fn (*anyopaque, State) anyerror!Current = null,
     /// Null means proven ineligible and permits the existing ordinary path.
@@ -404,7 +469,7 @@ pub const Driver = struct {
                     // of retrying the same forbidden action forever. Existing
                     // checkpointed pages can still drain forward.
                     const next = (try advance(current, .cancel_receiver)).advance;
-                    if (!try self.compare_and_set(self.ptr, current, next, canceled))
+                    if (!try self.compare_and_set(self.ptr, current, next, canceled, null))
                         return error.OnlineMergeRevisionChanged;
                     return next;
                 };
@@ -412,7 +477,7 @@ pub const Driver = struct {
             },
             .advance => |next| {
                 if (!updateAllowed(current, next)) return error.InvalidOnlineMergeState;
-                if (!try self.compare_and_set(self.ptr, current, next, canceled)) return error.OnlineMergeRevisionChanged;
+                if (!try self.compare_and_set(self.ptr, current, next, canceled, observation.dag_cutover)) return error.OnlineMergeRevisionChanged;
                 return next;
             },
         }
@@ -430,6 +495,54 @@ fn testState() State {
 
 fn testCertificate(state: State) snapshot.Certificate {
     return .{ .cut = .{ .namespace = state.scope.fence.namespace, .applied_index = 19, .retained_start = 11 }, .objects = 1, .content_bytes = 100, .schema_manifest_digest = @splat(2), .ordered_content_digest = @splat(3) };
+}
+
+test "metadata transition driver DAG cutover requires exact producer receipts" {
+    const testing = std.testing;
+    var state = testState();
+    state.phase = .cutover;
+    state.certificate = testCertificate(state);
+    state.acknowledged = state.certificate.?.cut.retained_start;
+    state.final_sequence = state.acknowledged;
+    state.final_applied_index = 20;
+    state.final_cut_digest = @splat(7);
+    state.artifact_catalog = .{ .epoch = 1, .digest = @splat(8), .semantic_digest = @splat(9), .effect_protocol = 16 };
+    state.receiver_artifact_catalog = state.artifact_catalog;
+    const donor = state.scope.namespace();
+    const receiver = source.namespaceBytes(state.scope.receiver_namespace);
+    const producer = source.namespaceBytes(.{ .table_id = 1, .shard_id = 7, .range_id = 8 });
+    state.dag_enrollment = .{ .authority_namespace = donor, .domain_count = 1, .digest = @splat(10) };
+    const cut: Handoff.Cut = .{ .domain = @splat(1), .transition = state.scope.fence.transition_id, .donor = donor, .receiver = receiver, .catalog_incarnation = @splat('1'), .owner_epoch = 2, .revision = 0 };
+    const publication: Handoff.Publication = .{
+        .catalog_semantics = state.artifact_catalog.?.semantic_digest,
+        .manifests = &.{.{ .cut = cut, .activation_certificate = @splat(0), .final = try Handoff.Progress.start(cut, @splat(0)) }},
+    };
+    const fence = try publication.fence();
+    var bound = state;
+    bound.revision += 1;
+    bound.dag_publication = fence;
+    try testing.expect(updateAllowed(state, bound));
+    var changed = bound;
+    changed.revision += 1;
+    changed.dag_publication.?.snapshot[0] ^= 1;
+    try testing.expect(!updateAllowed(bound, changed));
+
+    const receipts = [_]DagCutoverProof.Producer{
+        .{ .group_id = state.scope.fence.peer_group_id, .receipt = .{ .namespace = receiver, .fence = fence } },
+        .{ .group_id = 7, .receipt = .{ .namespace = producer, .fence = fence } },
+    };
+    var observed: Observation = .{ .scope = state.scope, .cutover_prepared = true };
+    try testing.expectEqual(.cutover, (try decide(bound, observed, false)).execute);
+    const proof: DagCutoverProof = .{ .publication = publication, .producers = &receipts };
+    observed.dag_cutover = proof;
+    try testing.expectEqual(.release, (try decide(bound, observed, false)).advance.phase);
+
+    var wrong = receipts;
+    wrong[1].receipt.fence.snapshot[0] ^= 1;
+    observed.dag_cutover.?.producers = &wrong;
+    try testing.expectError(error.OnlineMergeReceiptMismatch, decide(bound, observed, false));
+    observed.dag_cutover.?.producers = receipts[1..];
+    try testing.expectError(error.OnlineMergeReceiptMismatch, decide(bound, observed, false));
 }
 
 fn testObservation(state: State) !Observation {
@@ -609,7 +722,7 @@ test "metadata transition driver online observation lives through ambiguous effe
             observation.execution_context = null;
             self.releases += 1;
         }
-        fn cas(_: *anyopaque, _: State, _: State, _: bool) !bool {
+        fn cas(_: *anyopaque, _: State, _: State, _: bool, _: ?DagCutoverProof) !bool {
             return error.UnexpectedMetadataWrite;
         }
     };
@@ -637,7 +750,7 @@ test "distributed online admission barrier durably cancels a pre-gate attempt" {
             self.effects += 1;
             return error.OnlineMergeArtifactCatalogUncoordinated;
         }
-        fn cas(ptr: *anyopaque, previous: State, next: State, _: bool) !bool {
+        fn cas(ptr: *anyopaque, previous: State, next: State, _: bool, _: ?DagCutoverProof) !bool {
             const self: *@This() = @ptrCast(@alignCast(ptr));
             if (!self.durable.eql(previous)) return false;
             self.durable = next;
@@ -671,7 +784,7 @@ test "metadata ordered artifact inventory drift durably cancels before effects a
             self.effects += 1;
             return error.OnlineMergeArtifactCatalogChanged;
         }
-        fn cas(ptr: *anyopaque, previous: State, next: State, _: bool) !bool {
+        fn cas(ptr: *anyopaque, previous: State, next: State, _: bool, _: ?DagCutoverProof) !bool {
             const self: *@This() = @ptrCast(@alignCast(ptr));
             if (!self.durable.eql(previous)) return false;
             self.durable = next;
@@ -712,7 +825,7 @@ test "metadata transition driver online bounded effect retries survive lost meta
             self.effects += 1;
             self.observation = try testObservation(self.durable);
         }
-        fn cas(ptr: *anyopaque, previous: State, next: State, _: bool) !bool {
+        fn cas(ptr: *anyopaque, previous: State, next: State, _: bool, _: ?DagCutoverProof) !bool {
             const self: *@This() = @ptrCast(@alignCast(ptr));
             if (!self.durable.eql(previous)) return self.durable.eql(next);
             self.durable = next;
@@ -884,7 +997,7 @@ test "metadata transition driver online reconstructs every forward phase after e
             }
             return error.TestLostEffectReply;
         }
-        fn cas(ptr: *anyopaque, previous: State, next: State, cancel: bool) !bool {
+        fn cas(ptr: *anyopaque, previous: State, next: State, cancel: bool, _: ?DagCutoverProof) !bool {
             const self: *@This() = @ptrCast(@alignCast(ptr));
             try std.testing.expect(!cancel);
             try std.testing.expect(previous.eql(self.durable));
@@ -998,7 +1111,7 @@ test "metadata transition driver online cancellation racing metadata CAS refresh
         fn execute(_: *anyopaque, _: State, _: Action, _: *const Observation) !void {
             return error.UnexpectedEffect;
         }
-        fn cas(ptr: *anyopaque, previous: State, next: State, expected_cancel: bool) !bool {
+        fn cas(ptr: *anyopaque, previous: State, next: State, expected_cancel: bool, _: ?DagCutoverProof) !bool {
             const self: *@This() = @ptrCast(@alignCast(ptr));
             self.attempts += 1;
             if (self.cancel != expected_cancel or !self.durable.eql(previous)) return false;
