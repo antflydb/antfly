@@ -3187,6 +3187,22 @@ source files, local database directories, downloads, disposable read
 caches, path names, upload inventories and file sizes need separate
 protection. Continue to encrypt the underlying volumes.
 
+Raft and QuePaxa use the same catalog handlers for source ownership,
+reader leases and retained generation cleanup. Lifecycle writes require
+the internal administrative grant and an exact revision. QuePaxa retries
+a proposal only when the catalog confirms it was never applied.
+
+The [lake recovery test](e2e/antfly/test_lake_sql.py) passed on macOS
+arm64 with stripped Debug CLI `419977bf2cbb` for both Raft and QuePaxa.
+Each cluster used three metadata and three data processes sharing a local
+filesystem. The test killed all six processes before each of three
+restarts and queried through a different data node each time. Rewrapping
+preserved object bytes and the published revision. Switching to a
+rekeyed copy published a newer revision with the same five ranked IDs.
+The last restart recovered that revision with the predecessor directory
+and keyring offline. The external Parquet source stayed online. Multi-host
+filesystem durability and locking still require separate qualification.
+
 To rotate the wrapping key, quiesce owners, retain the old keyring for
 recovery, and run the following command once.
 

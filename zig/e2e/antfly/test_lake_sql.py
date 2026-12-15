@@ -6953,10 +6953,64 @@ def test_prefix_compressed_repeated_predicates_without_statistics_survive_restar
         server.stop(test_failed=failed)
 
 
+def _protected_lake_cluster(binary, backend, config):
+    from test_backup_restore import ThreeByThreeBackupCluster, wait_until
+
+    class LakeCluster(ThreeByThreeBackupCluster):
+        reader = 0
+
+        @property
+        def api_url(self):
+            return self.data_api_urls[self.reader]
+
+        def _write_config(self):
+            super()._write_config()
+            settings = json.loads(self.config_path.read_text())
+            policy = json.loads(config.read_text())
+            settings["connections"].update(policy.pop("connections"))
+            settings.update(policy)
+            self.config_path.write_text(json.dumps(settings))
+
+        def pause(self, *, crash):
+            assert crash
+            self.assert_processes_alive()
+            processes = self.data_procs + self.metadata_procs
+            for process in processes:
+                process.kill()
+            for process in processes:
+                process.wait(timeout=10)
+
+        def resume(self):
+            self._write_config()
+            for metadata in (True, False):
+                self.restart_crashed_nodes(metadata=metadata, indices=range(3))
+            assert wait_until(
+                self.all_data_nodes_registered, timeout_s=60, interval_s=0.5
+            ), self.debug_logs()
+            self.reader = (self.reader + 1) % len(self.data_procs)
+
+    return LakeCluster(
+        binary,
+        backend=backend,
+        protect_primary=True,
+        protect_raft_transfer=backend == "raft",
+        protect_raft_wal=backend == "raft",
+        protect_quepaxa_replica=backend == "quepaxa",
+    )
+
+
 @pytest.mark.parametrize(
     "mode",
     [
         "protected",
+        "raft",
+        pytest.param(
+            "quepaxa",
+            marks=pytest.mark.skipif(
+                os.environ.get("ANTFLY_E2E_QUEPAXA") != "1",
+                reason="set ANTFLY_E2E_QUEPAXA=1 to run QuePaxa qualification",
+            ),
+        ),
         "plaintext-upgrade",
         pytest.param(
             "released-upgrade",
@@ -6970,7 +7024,7 @@ def test_prefix_compressed_repeated_predicates_without_statistics_survive_restar
 def test_protected_lake_index_survives_rewrap_and_cold_restart(tmp_path, mode):
     from retained_root import check_retained_root
 
-    plaintext_upgrade = mode != "protected"
+    plaintext_upgrade = mode in ("released-upgrade", "plaintext-upgrade")
 
     binary = resolve_binary_path(os.environ.get("ANTFLY_BIN", str(DEFAULT_ANTFLY_BIN)))
     fixture = (
@@ -7046,7 +7100,11 @@ def test_protected_lake_index_survives_rewrap_and_cold_restart(tmp_path, mode):
     if mode == "released-upgrade":
         writer = resolve_binary_path(os.environ["ANTFLY_RELEASED_LAKE_BIN"])
         assert not os.path.samefile(writer, binary)
-    server = StandaloneAntflyServer(writer, "127.0.0.1", 0, config_path=config)
+    server = (
+        _protected_lake_cluster(binary, mode, config)
+        if mode in ("raft", "quepaxa")
+        else StandaloneAntflyServer(writer, "127.0.0.1", 0, config_path=config)
+    )
     failed = True
     try:
 

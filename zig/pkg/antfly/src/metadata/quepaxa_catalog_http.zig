@@ -895,6 +895,8 @@ fn AdapterFor(comptime Group: type) type {
             var session = CatalogMutation.init(self, request);
             switch (input) {
                 .snapshot => return operations.snapshotJson(&session, a, request),
+                .lake_source_owner_read, .lake_index_lifecycle_read, .lake_index_lifecycle_work => return operations.callLakeIndex(&session, a, request, input),
+                .lake_index_lifecycle_mutate => return retryUnapplied(&session, request, operations.callLakeIndex, .{ a, request, input }),
                 .restore_worker_apply => |command| return retryUnapplied(&session, request, submitRestoreWorker, .{ a, request, command }),
                 .sql_lock_read, .sql_lock_mutate => return retryUnapplied(&session, request, callSqlLockAuthority, .{ a, request, input }),
                 .sql_lock_outcome => return operations.callSqlLockAuthority(&session, a, request, input),

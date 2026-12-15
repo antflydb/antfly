@@ -3049,6 +3049,20 @@ fn readSqlSequenceOutcome(svc: anytype, alloc: std.mem.Allocator, context: opera
     return std.json.Stringify.valueAlloc(alloc, outcome, .{});
 }
 
+pub fn callLakeIndex(svc: anytype, alloc: std.mem.Allocator, context: operation.RequestContext, input: @import("server_call.zig").Call) ![]u8 {
+    return switch (input) {
+        .lake_source_owner_read => |table_id| @import("../metadata/lake_source_owner_view.zig").readOnService(svc, alloc, table_id, context),
+        .lake_index_lifecycle_read => |table_id| @import("../metadata/lake_index_lifecycle.zig").readOnService(svc, alloc, table_id, context),
+        .lake_index_lifecycle_work => |after| @import("../metadata/lake_index_lifecycle.zig").workOnService(svc, alloc, after, context),
+        .lake_index_lifecycle_mutate => |write| blk: {
+            if (!context.setting_admin) return error.Forbidden;
+            try @import("../metadata/lake_index_lifecycle.zig").mutateOnService(svc, alloc, write, context);
+            break :blk alloc.dupe(u8, "{}");
+        },
+        else => unreachable,
+    };
+}
+
 pub fn callBackupRestore(svc: anytype, alloc: std.mem.Allocator, context: operation.RequestContext, input: @import("server_call.zig").Call) ![]u8 {
     if (!context.setting_admin) return error.Forbidden;
     return switch (input) {
@@ -3259,14 +3273,7 @@ pub fn call(svc: anytype, alloc: std.mem.Allocator, context: operation.RequestCo
             try context.ensureActive();
             break :blk bytes;
         },
-        .lake_source_owner_read => |table_id| @import("../metadata/lake_source_owner_view.zig").readOnService(svc, alloc, table_id, context),
-        .lake_index_lifecycle_read => |table_id| @import("../metadata/lake_index_lifecycle.zig").readOnService(svc, alloc, table_id, context),
-        .lake_index_lifecycle_work => |after| @import("../metadata/lake_index_lifecycle.zig").workOnService(svc, alloc, after, context),
-        .lake_index_lifecycle_mutate => |write| blk: {
-            if (!context.setting_admin) return error.Forbidden;
-            try @import("../metadata/lake_index_lifecycle.zig").mutateOnService(svc, alloc, write, context);
-            break :blk alloc.dupe(u8, "{}");
-        },
+        .lake_source_owner_read, .lake_index_lifecycle_read, .lake_index_lifecycle_work, .lake_index_lifecycle_mutate => callLakeIndex(svc, alloc, context, input),
         .setting_snapshot => |scope| settingSnapshotJson(svc, alloc, context, scope),
         .policy_definition_read => |request| policyDefinitionReadJson(svc, alloc, context, request),
         .policy_snapshot => |request| policySnapshotJson(svc, alloc, context, request),

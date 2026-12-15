@@ -107,6 +107,23 @@ test "QuePaxa HTTP metadata recovers the table and range lifecycle on a survivin
         try std.testing.expectEqualDeep(incarnation, (try store.getMetadataIncarnation(group)).?);
         const created = (try store.getTable(tmp, group, table.table_id)) orelse return error.MissingTable;
         try std.testing.expectEqualStrings(table.name, created.name);
+
+        // The surviving quorum serves lake ownership and cleanup reads. A
+        // denied or stale write must leave the cut usable for the DROP below.
+        const source = antfly.metadata.quepaxa_catalog_http.adminSource(&mounted);
+        const call = source.vtable.system_catalog.?;
+        try std.testing.expectEqualStrings(try store.getLakeSourceOwner(tmp, group, table.table_id), try call(source.ptr, tmp, .{}, .{ .lake_source_owner_read = table.table_id }));
+        try std.testing.expectEqualStrings(try store.getLakeIndexLifecycle(tmp, group, table.table_id), try call(source.ptr, tmp, .{}, .{ .lake_index_lifecycle_read = table.table_id }));
+        try std.testing.expectEqualStrings(try store.lakeIndexLifecycleWork(tmp, group, null), try call(source.ptr, tmp, .{}, .{ .lake_index_lifecycle_work = null }));
+        const CatalogCall = @typeInfo(@TypeOf(antfly.metadata.http_client.MetadataHttpClient.readSystemCatalog)).@"fn".param_types[2].?;
+        const stale: CatalogCall = .{ .lake_index_lifecycle_mutate = .{
+            .table_id = table.table_id,
+            .expected_revision = std.math.maxInt(u64),
+            .mutation = .{ .release = @splat(9) },
+        } };
+        try std.testing.expectError(error.Forbidden, call(source.ptr, tmp, .{}, stale));
+        try std.testing.expectError(error.CatalogGenerationChanged, call(source.ptr, tmp, .{ .setting_admin = true }, stale));
+
         const range = (try store.getRange(tmp, group, range_id)) orelse return error.MissingRange;
         try std.testing.expectEqual(table.table_id, range.table_id);
         const fence = try store.getTableTransitionFence(group, table.table_id);
