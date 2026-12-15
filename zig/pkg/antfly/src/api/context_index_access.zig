@@ -228,7 +228,6 @@ pub fn selectAlloc(a: Allocator, indexes_json: []const u8, request: db.SearchReq
     if (indexes_json.len == 0) return .{ .roots = roots.keys(), .all_artifacts = all_artifacts };
     const catalog = try std.json.parseFromSliceLeaky(std.json.Value, a, indexes_json, .{});
     if (catalog != .object) return error.InvalidTableIndexMetadata;
-    var fences: std.ArrayListUnmanaged(db.IndexAliasFence) = .empty;
     var membership: FilterIndexes = .empty;
     try collectMembershipIndexes(a, &membership, request.filter_query_json);
     try collectMembershipIndexes(a, &membership, request.exclusion_query_json);
@@ -238,12 +237,6 @@ pub fn selectAlloc(a: Allocator, indexes_json: []const u8, request: db.SearchReq
         const declarations = try indexes.collectArtifactEnrichmentsFromTableIndexesJson(a, indexes_json);
         for (declarations) |config| try roots.put(a, config.name, {});
     }
-    // A traversal rechecks one audience on every edge read and ranked
-    // list. Collect their generations before deciding whether a producer
-    // is involved. A ranked list can be the only producer and can appear
-    // after the manual graph in catalog order. Retrievers are expanded
-    // into named traversals after admission.
-    const traversal = request.graph_queries.len != 0 or request.graph_retrievers.len != 0 or request.query == .graph;
     var configs = catalog.object.iterator();
     while (configs.next()) |entry| {
         const name = entry.key_ptr.*;
@@ -253,24 +246,28 @@ pub fn selectAlloc(a: Allocator, indexes_json: []const u8, request: db.SearchReq
         var names: [64][]const u8 = undefined;
         const sources = indexes.configuredArtifactSourceNames(name, config, kind, &names);
         for (sources) |artifact| try roots.put(a, artifact, {});
-        if (sources.len == 0 and !traversal) continue;
-        const incarnation = local.api_coverage_policy.incarnation(config) orelse continue;
-        try fences.append(a, .{ .name = name, .incarnation = incarnation });
     }
     if (!all_artifacts and roots.count() == 0) return .{};
-    var kept: usize = 0;
-    for (fences.items) |candidate| {
+
+    // An ordinary index can be replaced by a generated one after admission.
+    // Pin every input to this audience, including membership predicates and
+    // ranked lists that precede the first producer in catalog order. Collect
+    // fences only once we know this request needs an audience.
+    var fences: std.ArrayListUnmanaged(db.IndexAliasFence) = .empty;
+    configs = catalog.object.iterator();
+    while (configs.next()) |entry| {
+        const name = entry.key_ptr.*;
+        const config = entry.value_ptr.*;
+        if (!membership.contains(name) and !usesIndex(request, name, config)) continue;
+        const incarnation = local.api_coverage_policy.incarnation(config) orelse continue;
         for (request.index_alias_fences) |existing| {
-            if (!same(existing.name, candidate.name)) continue;
-            if (existing.incarnation != candidate.incarnation) return error.CatalogGenerationChanged;
+            if (!same(existing.name, name)) continue;
+            if (existing.incarnation != incarnation) return error.CatalogGenerationChanged;
             break;
-        } else {
-            fences.items[kept] = candidate;
-            kept += 1;
-        }
+        } else try fences.append(a, .{ .name = name, .incarnation = incarnation });
     }
 
-    return .{ .roots = roots.keys(), .index_fences = fences.items[0..kept], .all_artifacts = all_artifacts };
+    return .{ .roots = roots.keys(), .index_fences = fences.items, .all_artifacts = all_artifacts };
 }
 
 const Visit = struct { table: u64, name: []const u8 };
@@ -656,4 +653,44 @@ test "auth row filter search scopes pin ranked lists and manual graph generation
         \\{"links":{"type":"graph","_index_incarnation":41}}
     , .{ .graph_queries = &.{graph} });
     try std.testing.expectEqual(0, public.index_fences.len);
+}
+
+test "auth row filter search scopes pin mixed retrieval and membership without traversal" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const catalog =
+        \\{"links":{"type":"graph","_index_incarnation":41},"text":{"type":"full_text","_index_incarnation":42},"vectors":{"type":"embeddings","_index_incarnation":43,"sources":[{"artifact":"dense"}]},"unused":{"type":"embeddings","_index_incarnation":44}}
+    ;
+    var request: db.SearchRequest = .{
+        .full_text_queries = &.{.{ .name = "base", .index_name = "text", .query = .{ .match_all = {} } }},
+        .dense_queries = &.{.{ .name = "rerank", .index_name = "vectors", .query = .{ .vector = &.{ 1, 0 } } }},
+        .filter_query_json =
+        \\{"reachable":{"index":"links","start":{"keys":["origin"]}}}
+        ,
+    };
+    const selected = try selectAlloc(a, catalog, request);
+    try std.testing.expectEqualDeep(@as([]const []const u8, &.{"dense"}), selected.roots);
+    try std.testing.expectEqualDeep(@as([]const db.IndexAliasFence, &.{
+        .{ .name = "links", .incarnation = 41 },
+        .{ .name = "text", .incarnation = 42 },
+        .{ .name = "vectors", .incarnation = 43 },
+    }), selected.index_fences);
+
+    // A conflicting alias binding must abort before any shard is queried.
+    for ([_][]const u8{ "links", "text" }) |name| {
+        request.index_alias_fences = &.{.{ .name = name, .incarnation = 40 }};
+        try std.testing.expectError(error.CatalogGenerationChanged, selectAlloc(a, catalog, request));
+    }
+    request.index_alias_fences = selected.index_fences;
+    try std.testing.expectEqual(0, (try selectAlloc(a, catalog, request)).index_fences.len);
+    request.index_alias_fences = &.{};
+    request.dense_queries = &.{};
+    try std.testing.expectEqual(0, (try selectAlloc(a, catalog, request)).index_fences.len);
+
+    // A snippet alone also brings a producer into a public ranked query.
+    request.highlight = .{ .fields = &.{"_artifacts.brief.statement"} };
+    const snippet = try selectAlloc(a, catalog, request);
+    try std.testing.expectEqualDeep(@as([]const []const u8, &.{"brief"}), snippet.roots);
+    try std.testing.expectEqualDeep(selected.index_fences[0..2], snippet.index_fences);
 }

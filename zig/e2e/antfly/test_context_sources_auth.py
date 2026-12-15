@@ -1494,6 +1494,14 @@ def test_artifact_vector_search_requires_source_access(
         "limit": 5,
     }
     count = {**search, "count": True}
+    # Public text matches must not expose a restricted dense candidate
+    # through the combined ranking, counts or highlighted snippets.
+    hybrid = {
+        **search,
+        "full_text_search": {"field": "body", "match": "public"},
+        "highlight": {"fields": ["body"]},
+    }
+    hybrid_count = {**hybrid, "count": True}
 
     def ranked(hierarchy):
         return {
@@ -1586,7 +1594,7 @@ def test_artifact_vector_search_requires_source_access(
             "limit": 10,
         }
         assert vector_ready(ordinary), api.post(query_path, ordinary)
-        for query in (search, semantic, count, similar, *nested):
+        for query in (search, semantic, count, hybrid, hybrid_count, similar, *nested):
             response = api.request_raw("POST", query_path, json=query)
             assert response.status_code == 403, (query, response.text)
             assert '"generated"' not in response.text
@@ -1605,6 +1613,24 @@ def test_artifact_vector_search_requires_source_access(
         )
         assert_projections(allowed=True)
         assert vector_ready(semantic), api.post(query_path, semantic)
+        hybrid_hits = vector_ready(hybrid)
+        assert hybrid_hits, api.post(query_path, hybrid)
+        combined_count = api.post(query_path, hybrid_count)["responses"][0]["hits"]
+        assert any(
+            "public" in fragment["text"]
+            for hit in hybrid_hits["hits"]
+            for fragment in hit.get("_highlights", {}).get("body", [])
+        ), hybrid_hits
+        assert any("semantic" in hit["_index_scores"] for hit in hybrid_hits["hits"]), (
+            hybrid_hits
+        )
+        # Counts can return a lower bound for a union of ranked lists.
+        total = combined_count["total"]
+        if total["relation"] == "gte":
+            assert 0 < total["value"] <= hybrid_hits["total"]["value"]
+        else:
+            assert total == hybrid_hits["total"]
+        assert combined_count["hits"] == []
         for query in (ordinary, *nested):
             assert vector_ready(query), (query, api.post(query_path, query))
         counted = api.post(query_path, count)
