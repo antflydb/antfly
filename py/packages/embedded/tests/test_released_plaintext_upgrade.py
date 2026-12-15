@@ -50,10 +50,10 @@ def assert_rows(db):
     ]
 
 
-def assert_released_index(db):
+def assert_code_hit(db, code="legacycodevermilion", expected="first"):
     with db.open_table("entries") as table:
-        result = table.search({"full_text_search": {"match": "legacycodevermilion", "field": "code"}, "limit": 4})
-        assert [hit["_id"] for hit in result["responses"][0]["hits"]["hits"]] == ["first"]
+        result = table.search({"full_text_search": {"match": code, "field": "code"}, "limit": 4})
+        assert [hit["_id"] for hit in result["responses"][0]["hits"]["hits"]] == [expected]
 
 
 def assert_protected(path):
@@ -62,6 +62,112 @@ def assert_protected(path):
     for file in files:
         data = file.read_bytes()
         assert not any(marker in data for marker in MARKERS + POST_CUTOVER_MARKERS), file
+
+
+@pytest.fixture
+def upgrade_cli(monkeypatch):
+    binary = os.environ.get("ANTFLY_BIN")
+    if not binary:
+        pytest.skip("set ANTFLY_BIN to the packaged CLI")
+    monkeypatch.setenv("ANTFLY_BACKUP_WRITE_CIPHER", "aes256-gcm")
+
+    def cli(*args, reject=False, failure=None):
+        result = subprocess.run([binary, *args], capture_output=True, timeout=60)
+        if reject or failure is not None:
+            assert result.returncode > 0, result.stderr
+            if failure is not None:
+                assert failure in result.stderr, result.stderr
+        else:
+            assert result.returncode == 0, result.stderr
+        return result.stdout
+
+    return cli
+
+
+def seal_released(cli, original, sealed, transfer):
+    if original.is_dir():
+        cli("storage", "export-encrypted-directory", original, sealed, transfer)
+    else:
+        cli("backup", "encrypt", "--input", original, "--out", sealed, "--keyring", transfer)
+    assert_protected(sealed)
+
+
+@pytest.mark.parametrize("source", ["directory", "source.afb"], ids=["directory", "lite-v7-export"])
+@pytest.mark.parametrize("operation", ["rewrap", "rekey"])
+def test_released_lite_physical_rotation(require_native, tmp_path, monkeypatch, upgrade_cli, source, operation):
+    """Rotate the first encrypted Lite generation after an offline plaintext upgrade."""
+    monkeypatch.setenv("ANTFLY_LITE_WRITE_CIPHER", "aes256-gcm")
+    cli = upgrade_cli
+
+    def identity(path, ring):
+        evidence = json.loads(cli("--no-agent", "backup", "inspect", "--input", path, "--file-keyring", ring))
+        assert evidence["completeness"]["scan_complete"]
+        assert evidence["source"]["sha256"] == hashlib.sha256(path.read_bytes()).hexdigest()
+        protection = evidence["source"]["file_protection"]
+        assert protection["cipher"] == "aes256-gcm"
+        assert protection["wrapping_key_id"] == json.loads(ring.read_text())["active"]
+        assert len(bytes.fromhex(protection["file_id"])) == 16
+        return protection["file_id"]
+
+    assert hashlib.sha256(FIXTURE.read_bytes()).hexdigest() == FIXTURE_SHA256
+    legacy = tmp_path / "legacy"
+    with zipfile.ZipFile(FIXTURE) as fixture:
+        fixture.extractall(legacy)
+    sealed = tmp_path / "transfer.afe"
+    transfer = write_ring(tmp_path / "transfer.json")
+    seal_released(cli, legacy / source, sealed, transfer)
+    shutil.rmtree(legacy)
+    live = tmp_path / "live.aflite"
+    initial = write_ring(tmp_path / "initial.json")
+    with af.create(live, file_keyring=initial) as db:
+        db.import_encrypted_file(sealed, keyring=transfer)
+    sealed.unlink()
+    transfer.unlink()
+    assert_protected(live)
+    before = identity(live, initial)
+    digest = hashlib.sha256(live.read_bytes()).digest()
+
+    rotated = tmp_path / "rotated.aflite"
+    replacement = tmp_path / "replacement.json"
+    rotate = ["lite", "--file-keyring", initial, operation, live, "--out", rotated, "--new-keyring", replacement]
+    cli(*rotate, reject=True)
+    assert not rotated.exists()
+    assert hashlib.sha256(live.read_bytes()).digest() == digest
+    config = json.loads(write_ring(replacement).read_text())
+    config["active"] = config["keys"][0]["id"] = "replacement"
+    replacement.write_text(json.dumps(config))
+    cli(*rotate)
+    assert hashlib.sha256(live.read_bytes()).digest() == digest
+    assert (identity(rotated, replacement) == before) == (operation == "rewrap")
+    cli("lite", "--file-keyring", initial, "status", rotated, reject=True)
+    live.unlink()
+    initial.unlink()
+    with af.open_readonly(rotated, file_keyring=replacement) as reader:
+        assert_rows(reader)
+        assert_code_hit(reader)
+        assert reader.check()["valid"]
+
+    # Exercise the unique constraint before accepting new writes under the
+    # replacement key. Cold recovery must retain both generations of rows.
+    with af.open(rotated, file_keyring=replacement) as writer:
+        with pytest.raises(SQLStateError) as duplicate:
+            writer.sql("INSERT INTO entries (_id,id,code,summary) VALUES ('second',2,'legacycodevermilion','other')")
+        assert duplicate.value.sqlstate == "23505"
+        writer.sql(
+            "INSERT INTO entries (_id,id,code,summary) VALUES ('second',2,'currentcodeochre','currentsummaryjade')"
+        )
+        # Finish asynchronous indexing before the read-only verifier opens.
+        with writer.open_table("entries") as entries:
+            entries.run_until_idle()
+    with af.open_readonly(rotated, file_keyring=replacement) as reader:
+        assert_rows(reader)
+        assert_code_hit(reader)
+        assert_code_hit(reader, "currentcodeochre", "second")
+        assert reader.sql("SELECT summary FROM entries WHERE code='currentcodeochre'")["rows"] == [
+            ["currentsummaryjade"]
+        ]
+        assert reader.check()["valid"]
+    assert_protected(rotated)
 
 
 @pytest.mark.parametrize("source", ["directory", "source.afb"], ids=["directory", "lite-v7-export"])
@@ -107,7 +213,7 @@ def test_released_plaintext_upgrade(require_native, tmp_path, source, target):
         af.open(path, storage=target, mode=af.OpenMode.READONLY)
     with af.open(path, storage=target, mode=af.OpenMode.READONLY, **credentials) as reader:
         assert_rows(reader)
-        assert_released_index(reader)
+        assert_code_hit(reader)
         if target == af.Storage.LITE:
             assert reader.check()["valid"]
     with af.open(path, storage=target, **credentials) as writer:
@@ -258,11 +364,8 @@ def test_released_revisions_survive_current_backup_roundtrip(require_native, tmp
 
 
 @pytest.mark.parametrize("source", ["directory", "source.afb"], ids=["directory", "lite-v7-export"])
-def test_released_cli_cutover_and_interrupted_rewrap(require_native, tmp_path, monkeypatch, source):
-    binary = os.environ.get("ANTFLY_BIN")
-    if not binary:
-        pytest.skip("set ANTFLY_BIN to the packaged CLI")
-    monkeypatch.setenv("ANTFLY_BACKUP_WRITE_CIPHER", "aes256-gcm")
+def test_released_cli_cutover_and_interrupted_rewrap(require_native, tmp_path, upgrade_cli, source):
+    cli = upgrade_cli
     assert hashlib.sha256(FIXTURE.read_bytes()).hexdigest() == FIXTURE_SHA256
     legacy = tmp_path / "legacy"
     with zipfile.ZipFile(FIXTURE) as fixture:
@@ -280,14 +383,6 @@ def test_released_cli_cutover_and_interrupted_rewrap(require_native, tmp_path, m
     config["keys"].extend(json.loads(initial.read_text())["keys"])
     both.write_text(json.dumps(config))
 
-    def cli(*args, reject=False):
-        result = subprocess.run([binary, *args], capture_output=True, timeout=60)
-        if reject:
-            assert result.returncode > 0, result.stderr
-        else:
-            assert result.returncode == 0, result.stderr
-        return result.stdout
-
     def snapshot(root):
         return {
             p.relative_to(root): hashlib.sha256(p.read_bytes()).digest()
@@ -296,11 +391,7 @@ def test_released_cli_cutover_and_interrupted_rewrap(require_native, tmp_path, m
         }
 
     rollback = snapshot(legacy)
-    if source == "directory":
-        cli("storage", "export-encrypted-directory", original, sealed, transfer)
-    else:
-        cli("backup", "encrypt", "--input", original, "--out", sealed, "--keyring", transfer)
-    assert_protected(sealed)
+    seal_released(cli, original, sealed, transfer)
     destination = tmp_path / "migrated"
     owner = "cutover"
     restore = ["storage", "restore-encrypted-directory", sealed, destination, transfer, owner, initial]
@@ -403,10 +494,8 @@ def test_released_cli_cutover_and_interrupted_rewrap(require_native, tmp_path, m
             ["currentsummaryjade"]
         ]
 
-        with db.open_table("entries") as entries:
-            for code, expected_id in (("currentcodeochre", "first"), ("legacycodevermilion", "second")):
-                result = entries.search({"full_text_search": {"match": code, "field": "code"}, "limit": 4})
-                assert [hit["_id"] for hit in result["responses"][0]["hits"]["hits"]] == [expected_id]
+        assert_code_hit(db, "currentcodeochre", "first")
+        assert_code_hit(db, "legacycodevermilion", "second")
 
     # Verify the first post-cutover backup without access to any original
     # store or wrapping key. Use a new recovery key for the Lite destination.
@@ -507,20 +596,9 @@ def test_released_directory_restart_during_staging(require_native, tmp_path, mon
 
 @pytest.mark.parametrize("source", ["directory", "source.afb"], ids=["directory", "lite-v7-export"])
 @pytest.mark.parametrize("retention", ["original", "rewrap", "rekey"])
-def test_released_cli_backup_during_partial_rotation(tmp_path, monkeypatch, source, retention):
+def test_released_cli_backup_during_partial_rotation(tmp_path, upgrade_cli, source, retention):
     """Recover a released store from the first backup made between table rewraps."""
-    binary = os.environ.get("ANTFLY_BIN")
-    if not binary:
-        pytest.skip("set ANTFLY_BIN to the packaged CLI")
-    monkeypatch.setenv("ANTFLY_BACKUP_WRITE_CIPHER", "aes256-gcm")
-
-    def cli(*args, failure=None):
-        result = subprocess.run([binary, *args], capture_output=True, timeout=60)
-        if failure is not None:
-            assert result.returncode > 0 and failure in result.stderr, result.stderr
-        else:
-            assert result.returncode == 0, result.stderr
-        return result.stdout
+    cli = upgrade_cli
 
     def primaries(root, owner, root_ring, relational_ring):
         identities = set()
@@ -540,11 +618,7 @@ def test_released_cli_backup_during_partial_rotation(tmp_path, monkeypatch, sour
         fixture.extractall(legacy)
     transfer = write_ring(tmp_path / "transfer.json")
     migration = tmp_path / "migration.afe"
-    if source == "directory":
-        cli("storage", "export-encrypted-directory", legacy / source, migration, transfer)
-    else:
-        cli("backup", "encrypt", "--input", legacy / source, "--out", migration, "--keyring", transfer)
-    assert_protected(migration)
+    seal_released(cli, legacy / source, migration, transfer)
     old = write_ring(tmp_path / "old.json")
     new = write_ring(tmp_path / "new.json")
     config = json.loads(new.read_text())
@@ -655,4 +729,4 @@ def test_released_cli_backup_during_partial_rotation(tmp_path, monkeypatch, sour
         directory_keyring=recovery,
     ) as reader:
         assert_rows(reader)
-        assert_released_index(reader)
+        assert_code_hit(reader)
