@@ -185,6 +185,7 @@ pub fn Server(comptime voters: usize) type {
             try self.admin.registerTableRetirement(&self.http_server);
             try self.admin.registerScopeRetirement(&self.http_server);
             try self.admin.registerCatalogPublicationChecks(&self.http_server);
+            self.admin.pg_publications = catalog_http.pgPublications(&host.voter.catalog);
             self.admin.changefeed_scan = catalog_http.changefeedScan(&host.voter.catalog);
             try self.admin.registerChangefeedState(&self.http_server);
             try self.admin.registerCatalogHeads(&self.http_server);

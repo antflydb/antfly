@@ -155,9 +155,14 @@ pub fn mutateOnService(svc: anytype, a: A, write: Write, request: Context) !void
     if (encoded.len > max_wire_bytes) return error.InvalidChangefeed;
     _ = try svc.ensureTableTopologyProtocolReadyWithContext(request, protocol_version);
     try request.ensureActive();
-    var submitted = false;
-    const receipt = svc.proposeTransitionCommandWithReceiptObserved(.{ .apply_pg_publication = encoded }, &submitted) catch |err|
-        return if (submitted) error.MetadataMutationOutcomeUnknown else err;
+    const receipt = if (comptime @hasDecl(@TypeOf(svc.*), "proposeTransitionCommandWithReceiptObserved")) blk: {
+        var submitted = false;
+        break :blk svc.proposeTransitionCommandWithReceiptObserved(.{ .apply_pg_publication = encoded }, &submitted) catch |err|
+            return if (submitted) error.MetadataMutationOutcomeUnknown else err;
+    } else
+        // QuePaxa classifies ambiguous submissions at the proposal boundary.
+        // Only a rejected prefix may retry with a fresh read and revision check.
+        try svc.proposeTransitionCommandWithReceipt(.{ .apply_pg_publication = encoded });
     svc.waitForTransitionAppliedWithContext(receipt, request) catch return error.MetadataMutationOutcomeUnknown;
     var after = readOnService(svc, a, write.next.database, write.next.name, request) catch return error.MetadataMutationOutcomeUnknown;
     defer if (after) |*record| record.deinit();

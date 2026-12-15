@@ -38,6 +38,7 @@ const runtime_status_protocol = @import("runtime_status_protocol.zig");
 const transition_commit = @import("transition_commit.zig");
 const changefeed_metadata = @import("../api/changefeed_metadata.zig");
 const changefeed_control = @import("changefeed_control.zig");
+const pg_publication = @import("pg_publication.zig");
 const changefeed_pressure = @import("../api/changefeed_pressure.zig");
 const AppliedCommand = @import("../common/replicated_write.zig").AppliedCommand;
 
@@ -323,6 +324,13 @@ fn AdapterFor(comptime Group: type) type {
                 // Neither a restore nor a lower intermediate floor enables it.
                 const proof = ready == topology_protocol.pq_store_root_version or ready == topology_protocol.sql_binding_pq_version or
                     (self.restore_control and ready == topology_protocol.native_restore_mldsa87_version);
+                if (ready == topology_protocol.sql_external_completion_version) {
+                    // The graph registry decoder includes SQL history plans.
+                    // Require its membership-bound activation for this floor.
+                    const active = (try self.group.store.topologyActivation(self.metadata_group_id)) orelse return error.TableTopologyProtocolUpgradeRequired;
+                    if (!active.satisfies(self.group.topologyActivation(Catalog.graph_topology_version))) return error.TableTopologyProtocolUpgradeRequired;
+                    return;
+                }
                 if (!proof and Catalog.restoreTopologyDecoderVersion(ready) == null) return error.TableTopologyProtocolUpgradeRequired;
                 if (!proof and self.restore_control and ready != Catalog.graph_topology_version) return;
                 // Some ordinary operations inherit the stored decoder floor.
@@ -365,7 +373,7 @@ fn AdapterFor(comptime Group: type) type {
 
             pub fn ensureCatalogDecoderActivation(self: *@This(), request: operation.RequestContext, required: u16) !void {
                 try self.ensureTableDefinitionReadWithContext(request);
-                _ = try self.ensureDecoderActivation(required);
+                _ = try self.ensureDecoderActivation(if (required == topology_protocol.sql_external_completion_version) Catalog.graph_topology_version else required);
             }
 
             fn ensureSubmissionDecoder(self: *@This(), request: operation.RequestContext, required: u16) !void {
@@ -473,7 +481,19 @@ fn AdapterFor(comptime Group: type) type {
                 else
                     try service.transitionRequiredCoordinatedDecoderVersion(self.group.peer.alloc, command);
                 const activation = try self.group.store.topologyActivation(cut.group);
-                const supported = if (command == .apply_sql_relation_boot and required == topology_protocol.sql_binding_pq_version)
+                const publication = command == .apply_sql_prepared_transaction and switch (required) {
+                    topology_protocol.sql_publication_capture_version,
+                    topology_protocol.sql_publication_terminal_version,
+                    topology_protocol.sql_publication_slot_version,
+                    topology_protocol.sql_publication_abort_fence_version,
+                    => true,
+                    else => false,
+                };
+                const supported = if (publication)
+                    // Capture, voting and terminal delivery share the publisher
+                    // floor. Check the current membership again at submission.
+                    activation != null and activation.?.satisfies(self.group.topologyActivation(topology_protocol.sql_publication_slot_version))
+                else if (command == .apply_sql_relation_boot and required == topology_protocol.sql_binding_pq_version)
                     activation != null and activation.?.satisfies(self.group.topologyActivation(required))
                 else if (self.restore_control and command == .apply_restore_staging and required == topology_protocol.native_restore_mldsa87_version)
                     // A hybrid receipt may use the enrolled SQL proof decoder.
@@ -720,6 +740,12 @@ fn AdapterFor(comptime Group: type) type {
             return @import("../system_catalog/operations.zig").callSqlLockAuthority(session, a, request, input);
         }
 
+        fn mutateSqlCompletion(session: *CatalogMutation, a: std.mem.Allocator, request: operation.RequestContext, input: @import("../system_catalog/server_call.zig").Call) ![]u8 {
+            if (!request.fk_generation_publication_authority) return error.Forbidden;
+            try session.ensureSubmissionDecoder(request, topology_protocol.sql_completion_admission_version);
+            return @import("../system_catalog/operations.zig").callSqlCompletion(session, a, request, input);
+        }
+
         fn mutateFkInitialCreate(session: *CatalogMutation, a: std.mem.Allocator, request: operation.RequestContext, command: @import("fk_generation_publication.zig").InitialCommand) ![]u8 {
             if (!request.fk_generation_publication_authority) return error.Forbidden;
             try command.validateShape();
@@ -768,6 +794,16 @@ fn AdapterFor(comptime Group: type) type {
             session.restore_worker = input.owner;
             try session.ensureTableDefinitionReadWithContext(request);
             return @import("restore_coordinator_control.zig").apply(session, a, input.command_json, request, input.progress_only);
+        }
+
+        fn readPublication(raw: *anyopaque, a: std.mem.Allocator, database: changefeed_control.Digest, name: []const u8, request: operation.RequestContext) !?std.json.Parsed(pg_publication.Record) {
+            var session = CatalogMutation.init(@ptrCast(@alignCast(raw)), request);
+            return pg_publication.readOnService(&session, a, database, name, request);
+        }
+
+        fn mutatePublication(raw: *anyopaque, a: std.mem.Allocator, write: pg_publication.Write, request: operation.RequestContext) !void {
+            var session = CatalogMutation.init(@ptrCast(@alignCast(raw)), request);
+            return retryUnapplied(&session, request, pg_publication.mutateOnService, .{ a, write, request });
         }
 
         fn readChangefeed(raw: *anyopaque, a: std.mem.Allocator, id: changefeed_control.Id, request: operation.RequestContext) ![]u8 {
@@ -900,7 +936,19 @@ fn AdapterFor(comptime Group: type) type {
                 .restore_worker_apply => |command| return retryUnapplied(&session, request, submitRestoreWorker, .{ a, request, command }),
                 .sql_lock_read, .sql_lock_mutate => return retryUnapplied(&session, request, callSqlLockAuthority, .{ a, request, input }),
                 .sql_lock_outcome => return operations.callSqlLockAuthority(&session, a, request, input),
-                .sql_prepared_mutate => return retryUnapplied(&session, request, operations.callSqlPrepared, .{ a, request, input }),
+                .sql_completion_ready, .sql_completion_reference => return operations.callSqlCompletion(&session, a, request, input),
+                .sql_completion_reference_mutate => return retryUnapplied(&session, request, mutateSqlCompletion, .{ a, request, input }),
+                .fk_publication_completion => |query| return operations.fkPublicationCompletionJson(&session, a, request, query),
+                .sql_prepared_mutate => return retryUnapplied(&session, request, operations.callSqlPrepared, .{ a, request, input }) catch |err| {
+                    if (comptime @import("builtin").mode == .debug) {
+                        const Diagnostics = struct {
+                            var reported: std.atomic.Value(bool) = .init(false);
+                        };
+                        if (!Diagnostics.reported.swap(true, .monotonic))
+                            std.debug.print("QuePaxa SQL prepared mutation failed operation={s} err={s}\n", .{ @tagName(input.sql_prepared_mutate.operation), @errorName(err) });
+                    }
+                    return err;
+                },
                 .sql_prepared_read, .sql_prepared_outcome => return operations.callSqlPrepared(&session, a, request, input),
                 .sql_snapshot_cohort => |scope| return operations.sqlSnapshotCohort(&session, a, request, scope),
                 .sql_publication_capture_work => |work| return operations.sqlPublicationCaptureWork(&session, a, request, work),
@@ -1674,6 +1722,11 @@ pub fn probeChangefeedPressure(
 pub fn syncExtensionPackageStore(group: anytype, io: std.Io, root_path: []const u8) !usize {
     const Publisher = AdapterFor(@TypeOf(group.*)).ExtensionPublisher;
     return service.syncExtensionPackageStoreWith(Publisher{ .group = group }, group.peer.alloc, io, root_path);
+}
+
+pub fn pgPublications(group: anytype) pg_publication.Port {
+    const Adapter = AdapterFor(@TypeOf(group.*));
+    return .{ .ptr = group, .read = Adapter.readPublication, .mutate = Adapter.mutatePublication };
 }
 
 pub fn changefeedScan(group: anytype) changefeed_metadata.ScanPort {

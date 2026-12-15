@@ -1841,7 +1841,9 @@ pub const ApiHttpServerConfig = struct {
     native_history_resolution: ?@import("history_resolution_operations.zig").Port = null,
     native_history_decision: ?@import("history_decision_operations.zig").Port = null,
     native_history_owner: ?@import("history_owner_operations.zig").Port = null,
-    routed_history_owner: ?@import("history_owner_operations.zig").Port = null,
+    /// Admission, participant delivery and recovery must route through the
+    /// same replication backend, including groups without a Raft leader.
+    routed_history: ?@import("completion_admission.zig").Coordinator = null,
     native_split_cut: ?@import("topology_history_operations.zig").Split.Port = null,
     native_merge_cut: ?@import("topology_history_operations.zig").Merge.Port = null,
     native_artifact_history: ?@import("artifact_history_operations.zig").Port = null,

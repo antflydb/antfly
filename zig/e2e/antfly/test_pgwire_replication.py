@@ -30,7 +30,12 @@ import pytest
 import requests
 from helpers import wait_until
 from port_reservations import find_free_port
-from test_backup_restore import PgwireBackupCluster
+from test_backup_restore import (
+    PgwireBackupCluster,
+    _assert_markers_absent,
+    _retained_row_markers,
+    _wait_for_constraints_enforced,
+)
 from test_standalone_trusted_principal import _token
 
 
@@ -366,6 +371,7 @@ def test_quepaxa_protected_spool_cold_mount(tmp_path, rekey):
         (False, False, False, False, "rekey"),
         (False, False, True, False, True),
         (False, False, True, True, True),
+        (False, False, True, False, "quepaxa"),
     ],
     ids=[
         "stream-only",
@@ -379,6 +385,7 @@ def test_quepaxa_protected_spool_cold_mount(tmp_path, rekey):
         "rekey-spool",
         "protected-cross-node",
         "protected-split-merge",
+        "protected-quepaxa-cross-node",
     ],
 )
 def test_pg_recvlogical_resume_after_restart(
@@ -407,6 +414,7 @@ def test_pg_recvlogical_resume_after_restart(
 
     spool = tmp_path / "spool"
     provision = [binary, "storage", "provision-pgwire-spool", str(spool)]
+    quepaxa = protected_spool == "quepaxa"
     migrating = protected_spool in ("encrypt", "rekey")
     starts_encrypted = protected_spool and protected_spool != "encrypt"
     if starts_encrypted:
@@ -458,6 +466,22 @@ def test_pg_recvlogical_resume_after_restart(
                 timeout=40,
             )
             if result.returncode == 0:
+                return
+            if (
+                quepaxa
+                and len(statements) == 1
+                and statements[0].startswith("CREATE TABLE ")
+                and "ERROR:  55000: DDL operation was durably admitted" in result.stderr
+                and "Table creation committed; constraint activation is not yet confirmed"
+                in result.stderr
+            ):
+                # Observe the committed table without replaying CREATE.
+                table = statements[0].split()[2]
+                with requests.Session() as session:
+                    session.auth = ("admin", harness.AUTH_BOOTSTRAP_PASSWORD)
+                    assert _wait_for_constraints_enforced(
+                        session, server.data_api_urls[0], table
+                    ), result.stderr
                 return
             if (
                 wait_for_catalog
@@ -593,6 +617,8 @@ def test_pg_recvlogical_resume_after_restart(
         server = PgwireBackupCluster(
             binary,
             {"replication_publication": "changes", "replication_spool": spool_config},
+            backend="quepaxa" if quepaxa else "raft",
+            protect_quepaxa_replica=quepaxa,
         )
         connection[3] = str(server.pgwire_ports[0])
         connection[5] = "__antfly_trusted_principal__"
@@ -988,11 +1014,12 @@ def test_pg_recvlogical_resume_after_restart(
                 assert catalog_slot() == [created]
         first = tmp_path / "first.bin"
         with stream(first, expect_disconnect=cross_node and not topology) as reader:
-            insert = (
-                "INSERT INTO smoke (id, content) VALUES (7, 'retained-stream-smoke')"
-            )
+            content = "retained-stream-smoke"
+            if quepaxa:
+                content += "-protected-quepaxa-publication"
+            insert = f"INSERT INTO smoke (id, content) VALUES (7, '{content}')"
             # pgoutput text tuple field for the stored generated value of id 7.
-            markers = [b"retained-stream-smoke", b"t\x00\x00\x00\x09314159272"]
+            markers = [content.encode(), b"t\x00\x00\x00\x09314159272"]
             mixed_ingress = not (
                 export_snapshot or multi_table or cross_node or topology
             )
@@ -1069,6 +1096,13 @@ def test_pg_recvlogical_resume_after_restart(
                     failed.kill()
                     failed.wait(timeout=25)
                     reader.wait(timeout=10)
+                    if quepaxa:
+                        # Inspect a stopped voter so compaction cannot race the scan.
+                        replica = server.data_volumes[0] / "data-4-replicas"
+                        assert (replica / "root_identity.checkpoint").is_file()
+                        _assert_markers_absent(
+                            replica, _retained_row_markers({"content": content})
+                        )
 
         if cross_node:
             connection[3] = str(server.pgwire_ports[1])
@@ -1200,9 +1234,7 @@ def test_pg_recvlogical_resume_after_restart(
                 raise AssertionError(result.stderr)
 
             assert wait_until(
-                lambda: row_matches(
-                    "SELECT content FROM smoke", "retained-stream-smoke"
-                ),
+                lambda: row_matches("SELECT content FROM smoke", content),
                 timeout_s=30,
                 interval_s=0.5,
             )

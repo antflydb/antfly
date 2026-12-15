@@ -72,24 +72,13 @@ pub const Registry = struct {
         try cohort.bindPublication(a, transaction, bindings);
     }
 
-    fn historyTransport(self: *@This(), fallback: *@import("../../table_router.zig").CatalogBackedGroupRouter) !@import("../../hosted_completion.zig").Hosted {
-        const server = self.server;
-        fallback.* = @import("../../table_router.zig").CatalogBackedGroupRouter.init(server.catalogSource(), server.localSessionNodeId());
-        return .{
-            .catalog = server.catalogSource(),
-            .router = server.cfg.session_router orelse fallback.router(),
-            .executor = server.cfg.session_executor orelse return error.ChangefeedCapabilityUnsupported,
-            .secret = server.cfg.internal_service_secret,
-            .issuer = server.cfg.internal_service_issuer,
-        };
+    fn historyCoordinator(self: *@This()) !@import("../../completion_admission.zig").Coordinator {
+        return self.server.cfg.routed_history orelse error.ChangefeedCapabilityUnsupported;
     }
 
     fn bindHistory(self: *@This(), a: A, cut: registry.Snapshot, transaction_id: [16]u8, begin_timestamp: u64, cohort: *distributed.ExternalPreparation) !void {
         if (cut.standalone or self.server.cfg.native_history_owner == null or cohort.manifest.len == 0) return;
-        var fallback: @import("../../table_router.zig").CatalogBackedGroupRouter = undefined;
-        var transport = try self.historyTransport(&fallback);
-        var coordinator = transport.coordinator();
-        if (self.server.cfg.routed_history_owner) |owner| coordinator.owners = owner;
+        const coordinator = try self.historyCoordinator();
         try cohort.bindHistory(a, coordinator, transaction_id, begin_timestamp, self.publicationContext());
     }
 
@@ -97,9 +86,7 @@ pub const Registry = struct {
         const self: *@This() = @ptrCast(@alignCast(raw));
         var context = try self.publicationContext().platformDeadline();
         if (deadline) |limit| context.deadline_ns = @min(context.deadline_ns orelse limit, limit);
-        var fallback: @import("../../table_router.zig").CatalogBackedGroupRouter = undefined;
-        var transport = try self.historyTransport(&fallback);
-        const recovery = transport.coordinator().recovery;
+        const recovery = (try self.historyCoordinator()).recovery;
         const fence = if (request.transaction.? == .publish_completion) blk: {
             const owner = member.routed_owner orelse return error.InvalidParticipant;
             var budget = recovery.catalog.budget(null);
@@ -118,9 +105,7 @@ pub const Registry = struct {
         const decision = record.decision orelse return error.InvalidPreparedTransactionPhase;
         if (record.phase != .resolved or decision.status != .committed or record.resolutions != record.mask())
             return error.InvalidPreparedTransactionPhase;
-        var fallback: @import("../../table_router.zig").CatalogBackedGroupRouter = undefined;
-        var transport = try self.historyTransport(&fallback);
-        return transport.coordinator().recovery.publishExternal(a, admission, decision.version, self.publicationContext());
+        return (try self.historyCoordinator()).recovery.publishExternal(a, admission, decision.version, self.publicationContext());
     }
 
     fn reserveCapture(raw: *anyopaque, a: A, part: registry.Participant, request: Publication.Capacity.Request) anyerror!Publication.Proofs.CapacityReceipt {

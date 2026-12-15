@@ -199,6 +199,15 @@ password. The issuer, subject, tenant, and signing authority bind publication
 and slot ownership. Rotating the signing authority changes that ownership
 binding. Local credentials bind ownership to the authenticated user instance.
 
+For SQL transactions with retained history, the data server routes owner
+discovery, participant writes and recovery through the same coordinator.
+A QuePaxa group can use a mounted voter without a Raft leader. The catalog
+checks decoder activation against the current membership before admitting
+a history plan. During failover, wait for the old slot lease to expire and
+check the confirmed LSN on the new node before resuming. See the
+[cross-node drill](e2e/antfly/test_pgwire_replication.py) for the owner
+and delivery checks on Raft and QuePaxa.
+
 ## Public HTTP changefeeds
 
 Create an authorized feed with `POST /db/v1/changefeeds` and an

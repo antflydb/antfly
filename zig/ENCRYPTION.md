@@ -3533,9 +3533,17 @@ clients resumed after a crash and rewrap, and across Raft node changes and
 a range split and merge. A protected QuePaxa cluster rejected both a
 stale keyring after rewrap and a stale mount pin after rekey. All three
 data nodes reopened with the correct configuration in each case.
-QuePaxa cross-node logical streaming remains unverified. Separate attempts
-stopped during DDL readiness or trusted-principal session admission before
-streaming began.
+The [cross-node replication test](e2e/antfly/test_pgwire_replication.py)
+also passed with PostgreSQL 18.7 and stripped Debug CLI `9755852193b5`
+on a local QuePaxa cluster with three metadata voters, three data voters
+and a shared encrypted spool. After the first data process was killed,
+the second rejected an invalid credential and a different slot owner.
+The original owner recovered the same confirmed LSN, read the first row
+and received the next transaction once without replay of the first.
+A scan of the stopped voter's replica directory found no raw or
+base64-encoded copy of the first row's content. This drill retained the
+original membership and filesystem. QuePaxa split and merge during
+streaming, voter replacement and loss of the shared mount remain unverified.
 
 ## Proposed native protection
 
