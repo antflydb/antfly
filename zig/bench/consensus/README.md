@@ -1466,6 +1466,16 @@ that was offline through sealing then installs the checkpoint from the only
 online successor. The new quorum recovers the original receipt and a
 post-cutover write after both voters restart.
 
+Use `--learner-precopy-voter-replacement` to move an identified write into
+the compacted prefix of a pre-copied learner. The fixture checks the learner's
+snapshot, its archived fingerprint, and the write made after the copy. It
+then stops the original donor and reopens a retained voter whose verified
+local checkpoint is newer than the learner's snapshot. After the learner
+and retained voter form a quorum, a second cold restart verifies the original
+receipt through both voters and checks the post-cutover write.
+Use `--late-learner-precopy-voter-replacement` to keep the learner offline
+through successor activation and verify recovery when it returns.
+
 Use `--bootstrap-from-compacted-voter` to start a fresh voter with only a
 compacted successor online. The fresh voter must recover the original
 identified write, apply later decisions, and form a cold quorum with that

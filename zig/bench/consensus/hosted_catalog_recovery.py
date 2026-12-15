@@ -6708,6 +6708,18 @@ def assert_initial_placement(
         if not automatic_replacement:
             control(donor, {"seal": {}}, grant=False, expected_status=403)
         if manual_learner:
+            # Move the identified write below the snapshot cut. Its retry
+            # fingerprint must survive in the compacted prefix, even if the
+            # donor still retains the command at the cut itself.
+            status, body = json_request(
+                stores[donor]["api_url"] + batch_path,
+                "POST",
+                {
+                    "sync_level": "write",
+                    "inserts": {"before-learner-copy": {"count": 16}},
+                },
+            )
+            assert status == 201 and json.loads(body)["inserted"] == 1, (status, body)
             prepared = control(donor, {"prepare_learner": {}})
             learner_index = prepared["index"]
             assert learner_index > 0
@@ -6955,6 +6967,18 @@ def assert_initial_placement(
             if not cold_retained_join and not late_learner:
                 processes[witness].kill()
                 processes[witness].wait(timeout=15)
+                if manual_learner:
+                    (old_root,) = (
+                        path
+                        for path in (cluster.root / f"data-{witness}").rglob(
+                            f"node-{witness}"
+                        )
+                        if f"group-{group}" in path.parts and path.is_dir()
+                    )
+                    old_cursor = (
+                        selected_checkpoint_dir(old_root) / "quepaxa-applied.v1"
+                    )
+                    assert quepaxa_applied_index(old_cursor) > learner_index, old_cursor
             if bootstrap_compacted or disjoint:
                 unstaged = next(voter for voter in successor if voter not in quorum)
                 processes[unstaged].kill()
@@ -7182,6 +7206,9 @@ def assert_initial_placement(
             ), learner_cuts
             if manual_learner:
                 assert learner_cuts == [learner_index], learner_cuts
+                assert_mixed_document(
+                    fresh, "before-learner-copy", 16, indexed=False, cold=True
+                )
                 assert_mixed_document(
                     fresh, "after-learner-copy", 17, indexed=False, cold=True
                 )
@@ -7795,7 +7822,7 @@ def assert_initial_placement(
             "The unstaged voter caught up and formed a quorum after the original donor stopped",
             flush=True,
         )
-        if cold_retained_join:
+        if cold_retained_join or manual_learner:
             current_stores = cold_open_data_majority(
                 current_stores, (replacement, witness), read_path
             )

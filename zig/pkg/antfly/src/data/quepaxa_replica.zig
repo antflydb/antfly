@@ -1073,44 +1073,15 @@ pub fn Replica(comptime voters: usize) type {
                 .snapshot_builder = options.projection.snapshotBuilderWithHistory(.retain),
                 .delegate = options.apply.stateMachine(),
             };
-            // A cold retained voter may have stopped before the donor's
-            // checkpoint. Use the authenticated image when the inherited
-            // log is compacted, so replay never needs pruned commands.
-            if (generation == null and compacted == null) if (successor) |input| if (input.retained_root) |path| {
-                if (!admitted and !try Checkpoint.exists(io, self.genesis.dir)) {
-                    if (input.retained != null or std.mem.eql(u8, path, options.root) or
-                        !std.mem.eql(u8, std.fs.path.dirname(path) orelse ".", std.fs.path.dirname(options.root) orelse "."))
-                        return error.WrongReplicaPlacement;
-                    for (input.plan.predecessor) |member| {
-                        if (std.meta.eql(member, authority.local_root)) break;
-                    } else return error.WrongReplicaRoot;
-                    const old = std.Io.Dir.cwd().openDir(io, path, .{ .follow_symlinks = false }) catch |err| switch (err) {
-                        error.FileNotFound => return error.ApplicationSnapshotRecoveryRequired,
-                        else => return err,
-                    };
-                    defer old.close(io);
-                    const root_lock = try @import("../replication/replica_root.zig").lockReplica(io, old);
-                    defer root_lock.close(io);
-                    const old_generation = try voter_wal.Generation.read(io, old);
-                    const old_checkpoint = if (old_generation != null and old_generation.?.checkpoint != .root)
-                        try old_generation.?.openDir(io, old)
-                    else
-                        null;
-                    defer if (old_checkpoint) |dir| dir.close(io);
-                    var cursor = Checkpoint.openWithResults(io, old_checkpoint orelse old, &self.log, self.machine.stateMachine(), .recover, self.results.observer()) catch |err| switch (err) {
-                        error.FileNotFound => return error.ApplicationSnapshotRecoveryRequired,
-                        else => return err,
-                    };
-                    defer cursor.deinit();
-                    try cursor.seedSuccessorPrefix(self.genesis.dir, &self.log, input.context);
-                }
+            if (generation == null and !admitted) if (successor) |input| {
+                try self.seedColdRetainedApplication(input, options.root, authority.local_root, compacted);
             };
             if (compacted != null and self.genesis.pending and !try Checkpoint.exists(io, self.genesis.dir)) {
                 if (!try self.hasStagedSnapshot()) return error.ApplicationSnapshotRecoveryRequired;
                 var empty = try self.genesis.openApplication(&self.log, self.machine.stateMachine(), self.results.observer());
                 empty.deinit();
             }
-            const downloaded_snapshot = if (generation == null and successor != null) try self.restoreSuccessorApplication(successor.?, peer_config, compacted != null) else false;
+            const downloaded_snapshot = if (generation == null and successor != null) try self.restoreSuccessorApplication(successor.?, peer_config, compacted) else false;
             self.checkpoint = if (generation != null and generation.?.checkpoint != .root) checkpoint: {
                 const dir = generation_dir.?;
                 const machine = self.machine.stateMachine();
@@ -1148,7 +1119,7 @@ pub fn Replica(comptime voters: usize) type {
                 try self.validateProjection(options.projection);
             }
             if (compacted != null or generation != null) try self.checkpoint.confirmCompactedVoting(&self.log);
-            if (compacted != null and successor != null and successor.?.retained != null and try self.hasStagedSnapshot()) {
+            if (compacted != null and !downloaded_snapshot and try self.hasStagedSnapshot()) {
                 // The retained projection already has its own verified cursor.
                 // Keep the package so this voter can donate its compacted history.
                 const dir = self.genesis.dir;
@@ -1368,9 +1339,53 @@ pub fn Replica(comptime voters: usize) type {
             return true;
         }
 
-        fn restoreSuccessorApplication(self: *Self, input: Successor, peer: Peer.Config, compacted: bool) !bool {
+        fn seedColdRetainedApplication(
+            self: *Self,
+            input: Successor,
+            root: []const u8,
+            local_root: placement.Genesis.Member,
+            compacted: ?Log.Compaction,
+        ) !void {
+            const path = input.retained_root orelse return;
+            const io = self.genesis.io;
+            if (try Checkpoint.exists(io, self.genesis.dir)) return;
+            if (input.retained != null or std.mem.eql(u8, path, root) or
+                !std.mem.eql(u8, std.fs.path.dirname(path) orelse ".", std.fs.path.dirname(root) orelse "."))
+                return error.WrongReplicaPlacement;
+            for (input.plan.predecessor) |member| {
+                if (std.meta.eql(member, local_root)) break;
+            } else return error.WrongReplicaRoot;
+            const old = std.Io.Dir.cwd().openDir(io, path, .{ .follow_symlinks = false }) catch |err| switch (err) {
+                error.FileNotFound => if (compacted != null) return else return error.ApplicationSnapshotRecoveryRequired,
+                else => return err,
+            };
+            defer old.close(io);
+            const root_lock = try @import("../replication/replica_root.zig").lockReplica(io, old);
+            defer root_lock.close(io);
+            const old_generation = try voter_wal.Generation.read(io, old);
+            const old_checkpoint = if (old_generation != null and old_generation.?.checkpoint != .root)
+                try old_generation.?.openDir(io, old)
+            else
+                null;
+            defer if (old_checkpoint) |dir| dir.close(io);
+            var cursor = Checkpoint.openWithResults(io, old_checkpoint orelse old, &self.log, self.machine.stateMachine(), .recover, self.results.observer()) catch |err| switch (err) {
+                error.FileNotFound, error.ApplicationSnapshotRecoveryRequired => {
+                    if (compacted != null) return;
+                    return error.ApplicationSnapshotRecoveryRequired;
+                },
+                else => return err,
+            };
+            defer cursor.deinit();
+            // The snapshot supplies the pruned entries. A verified local
+            // cursor beyond that cut already covers them and can replay the
+            // remaining suffix directly against the retained projection.
+            if (compacted) |base| if (try cursor.appliedIndex(self.log.config.group) <= base.snapshot.index) return;
+            try cursor.seedSuccessorPrefix(self.genesis.dir, &self.log, input.context);
+        }
+
+        fn restoreSuccessorApplication(self: *Self, input: Successor, peer: Peer.Config, compacted: ?Log.Compaction) !bool {
             if (comptime !linked_storage) return false;
-            if (input.retained != null or (input.retained_root != null and !compacted)) return false;
+            if (input.retained != null or (input.retained_root != null and compacted == null)) return false;
 
             const a = self.alloc;
             const io = self.genesis.io;
@@ -1378,6 +1393,19 @@ pub fn Replica(comptime voters: usize) type {
             const machine = self.machine.stateMachine();
             const observer = self.results.observer();
             const fs = @import("antfly_runtime_fs").fs_paths;
+            if (compacted) |base| if (input.retained_root != null and try Checkpoint.exists(io, dir)) {
+                // A previous attempt may have seeded the local cursor before
+                // installing or publishing the donor's recovery package.
+                const usable = blk: {
+                    var cursor = Checkpoint.openWithResults(io, dir, &self.log, machine, .recover, observer) catch |err| switch (err) {
+                        error.ApplicationSnapshotRecoveryRequired => break :blk false,
+                        else => return err,
+                    };
+                    defer cursor.deinit();
+                    break :blk try cursor.appliedIndex(self.log.config.group) > base.snapshot.index;
+                };
+                if (usable) return false;
+            };
             if (try self.hasStagedSnapshot()) {
                 const file = try dir.openFile(io, staged_snapshot_name, .{ .follow_symlinks = false });
                 defer file.close(io);
