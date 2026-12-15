@@ -122384,6 +122384,16 @@ test "db removing one repair pin preserves pressure gate for another index" {
 }
 
 test "passage replacement distinguishes a prior primary acknowledgement from a searchable seed" {
+    try checkScopedReplacementLag("vec", "text");
+}
+
+test "passage replacement distinguishes dense convergence from tenant filter readiness" {
+    // A full text work file can be blocked by disk admission even after
+    // every supplied vector has applied. Hold only that worker here.
+    try checkScopedReplacementLag("text", "vec");
+}
+
+fn checkScopedReplacementLag(lagging: []const u8, advancing: []const u8) !void {
     const a = std.testing.allocator;
     var tmp = try TestDirectory.init("passage-prior-row");
     defer tmp.cleanup();
@@ -122472,12 +122482,12 @@ test "passage replacement distinguishes a prior primary acknowledgement from a s
         defer thread.join();
         defer reader.release.set(std.testing.io);
         try reader.captured.waitTimeout(std.testing.io, .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } });
-        var paused = try db.executor.pauseWorker("vec");
-        defer if (paused) db.executor.resumeWorker("vec");
+        var paused = try db.executor.pauseWorker(lagging);
+        defer if (paused) db.executor.resumeWorker(lagging);
         try std.testing.expect(paused);
         try db.batch(.{ .writes = &.{.{ .key = "first", .value = "{\"page\":\"first\",\"tenant\":\"archive\",\"_embeddings\":{\"vec\":[1,1]}}" }}, .sync_level = .write });
         const earlier = db.core.nextDerivedSequence();
-        try db.executor.waitForIndexes(earlier, &.{"text"});
+        try db.executor.waitForIndexes(earlier, &.{advancing});
         try scoped.expectHit(&db, "first", false);
         try scoped.broad(&db, "ready", false);
         try db.batch(.{ .writes = &.{.{ .key = "pending", .value = "{\"page\":\"pending\",\"tenant\":\"archive\",\"_embeddings\":{\"vec\":[0,1]}}" }}, .sync_level = .write });
@@ -122485,20 +122495,22 @@ test "passage replacement distinguishes a prior primary acknowledgement from a s
         try std.testing.expect(target > earlier);
         const primary = try db.get(a, "pending") orelse return error.MissingAcknowledgedWrite;
         defer a.free(primary);
-        try db.executor.waitForIndexes(db.core.nextDerivedSequence(), &.{"text"});
-        try std.testing.expect((db.executor.appliedSequence("vec") orelse 0) < db.core.nextDerivedSequence());
+        try db.executor.waitForIndexes(target, &.{advancing});
+        try std.testing.expect((db.executor.appliedSequence(advancing) orelse 0) >= target);
+        try std.testing.expect((db.executor.appliedSequence(lagging) orelse 0) < target);
         try scoped.expectHit(&db, "pending", false);
         try std.testing.expectError(error.WrongReplacementWinner, scoped.broad(&db, "pending", false));
         try scoped.broad(&db, "ready", false);
         try scoped.expectHit(&db, "ready", true);
         try scoped.expectHit(&db, "foreign", false);
-        db.executor.resumeWorker("vec");
+        db.executor.resumeWorker(lagging);
         paused = false;
         try waitForDerivedReplayTarget(&db);
         try scoped.expectHit(&db, "first", true);
         try scoped.expectHit(&db, "pending", true);
         try scoped.expectHit(&db, "foreign", false);
         try std.testing.expect((db.executor.appliedSequence("vec") orelse 0) >= target);
+        try std.testing.expect((db.executor.appliedSequence("text") orelse 0) >= target);
         try scoped.broad(&db, "pending", true);
         try std.testing.expectError(error.WrongReplacementWinner, scoped.broad(&db, "ready", false));
     }
