@@ -4645,6 +4645,20 @@ fn experimentalPostingValueKeyId(key: u128) u64 {
     return @intCast(key >> 8);
 }
 
+// Only sort the keys. Values remain borrowed from the pinned generation.
+// The upper bits encode posting ID and the low byte encodes logical kind.
+fn orderedPostingKeys(comptime Key: type, alloc: Allocator, map: anytype, scan: *PostingCheckpointScan) ![]Key {
+    const keys = try alloc.alloc(Key, map.count());
+    errdefer alloc.free(keys);
+    var it = map.keyIterator();
+    for (keys) |*key| {
+        try scan.visit();
+        key.* = it.next().?.*;
+    }
+    std.mem.sortUnstable(Key, keys, {}, std.sort.asc(Key));
+    return keys;
+}
+
 const ExperimentalPostingLatestValues = std.AutoHashMapUnmanaged(u128, ?[]const u8);
 const ExperimentalPostingDeferredPatches = std.AutoHashMapUnmanaged(u128, void);
 const ExperimentalPostingCapturedValues = std.AutoHashMapUnmanaged(u128, ?*ExperimentalPostingValueBlob);
@@ -4757,6 +4771,27 @@ fn collectExperimentalPostingCompactionValues(
     }
 }
 
+// Select winners in logical order before touching payloads. Older delta
+// writers laid records out in hash order. Verify the winning slices in file
+// order, keeping at most 8 MiB of references per compaction worker.
+const PendingPostingRead = struct {
+    key: u128,
+    index: usize,
+    offset: usize,
+
+    fn less(_: void, a: @This(), b: @This()) bool {
+        return a.offset < b.offset;
+    }
+
+    fn resolve(batch: []@This(), reader: *vectorindex_posting_segment.VerifiedReader, latest: *ExperimentalPostingLatestValues, scan: *PostingCheckpointScan) !void {
+        if (!std.sort.isSorted(@This(), batch, {}, less)) std.mem.sortUnstable(@This(), batch, {}, less);
+        for (batch) |item| {
+            try scan.visit();
+            latest.getPtr(item.key).?.* = try reader.valueAt(item.index);
+        }
+    }
+};
+
 /// Streaming full publication records replacement patches as lightweight
 /// keys. Each patched value is reconstructed immediately before its one use
 /// and released immediately after it has been copied to the staged file. This
@@ -4774,7 +4809,11 @@ fn collectExperimentalPostingStreamingCompactionValues(
     var segment_index = root.segments.len;
     while (segment_index > 1) {
         segment_index -= 1;
-        var entries = root.segments[segment_index].latestKeys();
+        const reader = &root.segments[segment_index];
+        const pending = try alloc.alloc(PendingPostingRead, @min(reader.reader.entry_count, (8 * 1024 * 1024) / @sizeOf(PendingPostingRead)));
+        defer alloc.free(pending);
+        var used: usize = 0;
+        var entries = reader.latestKeys();
         while (try entries.next()) |entry| {
             try scan.visit();
             const decoded = experimentalPostingWalKindFromSegment(entry.kind) orelse continue;
@@ -4788,10 +4827,20 @@ fn collectExperimentalPostingStreamingCompactionValues(
                 result.value_ptr.* = null;
                 try deferred_patches.putNoClobber(alloc, key, {});
             } else {
-                const bytes = try root.segments[segment_index].valueAt(entry.index);
-                result.value_ptr.* = if (decoded.tombstone) null else bytes;
+                result.value_ptr.* = null;
+                if (decoded.tombstone) {
+                    _ = try reader.valueAt(entry.index);
+                    continue;
+                }
+                pending[used] = .{ .key = key, .index = entry.index, .offset = entry.payload_offset };
+                used += 1;
+                if (used == pending.len) {
+                    try PendingPostingRead.resolve(pending, reader, latest, scan);
+                    used = 0;
+                }
             }
         }
+        try PendingPostingRead.resolve(pending[0..used], reader, latest, scan);
     }
 }
 
@@ -12610,8 +12659,9 @@ pub const HBCIndex = struct {
         var payload = std.ArrayListUnmanaged(u8).empty;
         defer payload.deinit(alloc);
         const rebuild_start = nowNs();
-        var ids = changed.keyIterator();
-        while (ids.next()) |id| {
+        const ids = try orderedPostingKeys(u64, alloc, &changed, &scan);
+        defer alloc.free(ids);
+        for (ids) |*id| {
             try yieldExperimentalCheckpointForForeground(manager, pacing);
             if (try generation.rowView(id.*)) |_| continue;
             // A folded suffix retires its old files. Copy only a still-current
@@ -12828,23 +12878,24 @@ pub const HBCIndex = struct {
             @backingInt(vec.DistanceMetric.cosine) => .cosine,
             else => return error.DistanceMetricMismatch,
         } else null;
-        var it = latest.iterator();
+        const keys = try orderedPostingKeys(u128, alloc, &latest, &scan);
+        defer alloc.free(keys);
         var visited: usize = 0;
-        while (it.next()) |entry| {
+        for (keys) |key| {
             visited += 1;
             if (visited % 256 == 0) {
                 try yieldExperimentalCheckpointForForeground(foreground_manager, pacing);
             }
-            const id = experimentalPostingValueKeyId(entry.key_ptr.*);
-            const record_kind = try experimentalPostingValueKeyKind(entry.key_ptr.*);
+            const id = experimentalPostingValueKeyId(key);
+            const record_kind = try experimentalPostingValueKeyKind(key);
             if ((record_kind == .row_chunk and redirected_chunks.contains(id)) or
                 (record_kind == .quantized_checkpoint and repacked.contains(id))) continue;
-            var resolved = if (deferred_patches.contains(entry.key_ptr.*))
+            var resolved = if (deferred_patches.contains(key))
                 (try root.resolveSegmentValueAlloc(alloc, root.segments.len, id, record_kind)) orelse return error.PostingPatchBaseMismatch
             else
                 null;
             defer if (resolved) |*value| value.deinit(alloc);
-            const current_value = if (resolved) |value| value.bytes else entry.value_ptr.*;
+            const current_value = if (resolved) |value| value.bytes else latest.get(key).?;
             if (current_value) |value_bytes| {
                 if (record_kind == .base) if (centroid_directory) |*directory| {
                     const node = try vectorindex_hbc.decodePackedNodeValue(value_bytes);
@@ -27946,6 +27997,88 @@ test "immutable posting replacement patches reject wrong bases and targets" {
         alloc.destroy(target_state);
     }
     try std.testing.expectError(error.InvalidPostingPatchTarget, target_state.value(id, .base));
+}
+
+test "posting locality verifies legacy winners in offset order and rejects corruption" {
+    const alloc = std.testing.allocator;
+    const segment = vectorindex_posting_segment;
+    var writer = segment.Writer.init(alloc);
+    defer writer.deinit();
+    try writer.appendBase(1, "first");
+    try writer.appendBase(2, "second");
+    const bytes = try writer.build();
+    defer alloc.free(bytes);
+    var latest: ExperimentalPostingLatestValues = .empty;
+    defer latest.deinit(alloc);
+    try latest.put(alloc, 1, null);
+    try latest.put(alloc, 2, null);
+    var scan: PostingCheckpointScan = .{};
+    var batch = [_]PendingPostingRead{
+        .{ .key = 2, .index = 1, .offset = 5 },
+        .{ .key = 1, .index = 0, .offset = 0 },
+    };
+    {
+        var reader = try segment.VerifiedReader.init(alloc, bytes);
+        defer reader.deinit();
+        try PendingPostingRead.resolve(&batch, &reader, &latest, &scan);
+        try std.testing.expectEqual(@as(u128, 1), batch[0].key);
+        try std.testing.expectEqualStrings("first", latest.get(1).?.?);
+        try std.testing.expectEqualStrings("second", latest.get(2).?.?);
+    }
+    bytes[5] ^= 1;
+    var corrupt = try segment.VerifiedReader.init(alloc, bytes);
+    defer corrupt.deinit();
+    try std.testing.expectError(error.PostingSegmentChecksumMismatch, PendingPostingRead.resolve(&batch, &corrupt, &latest, &scan));
+}
+
+test "posting locality streams sorted logical keys and folds legacy scattered values" {
+    const alloc = std.testing.allocator;
+    const segment = vectorindex_posting_segment;
+    const Sink = struct {
+        bytes: std.ArrayListUnmanaged(u8) = .empty,
+        pub fn len(self: *const @This()) usize {
+            return self.bytes.items.len;
+        }
+        pub fn appendSlice(self: *@This(), value: []const u8) !void {
+            try self.bytes.appendSlice(std.testing.allocator, value);
+        }
+    };
+    var sink: Sink = .{};
+    defer sink.bytes.deinit(alloc);
+    var legacy = segment.StreamingWriter.init(alloc);
+    defer legacy.deinit();
+    for (0..128) |i| {
+        const id: u64 = 1 + (i * 71) % 128;
+        try legacy.appendValueAt(&sink, id, .vector_metadata, 2, &.{@intCast(id)});
+        try legacy.appendValueAt(&sink, id, .vector_leaf, 2, "member");
+    }
+    _ = try legacy.finish(&sink);
+    const base = try buildTestExperimentalPostingSegment(alloc, 1, .vector_leaf, 1, "old");
+    defer alloc.free(base);
+    const removed = try buildTestExperimentalPostingSegment(alloc, 17, .vector_leaf_tombstone, 3, "");
+    defer alloc.free(removed);
+    const state = try createTestExperimentalPostingReadState(alloc, &.{ base, sink.bytes.items, removed });
+    const root = try ExperimentalPostingReadGeneration.createRoot(alloc, state);
+    defer root.release();
+    const overlay = try ExperimentalPostingReadGeneration.createOverlay(alloc, root, 4, 0, 0);
+    defer overlay.release();
+    try overlay.set(23, .vector_metadata, "new");
+    var writer = segment.Writer.init(alloc);
+    defer writer.deinit();
+    _ = try HBCIndex.appendExperimentalPostingDeltaFromGenerationMode(alloc, overlay, null, 4, null, null, null, &writer, true, null);
+    // Check append order before Writer.build can sort the directory.
+    try std.testing.expectEqual(@as(usize, 256), writer.entries.items.len);
+    for (writer.entries.items, 0..) |entry, i| {
+        const id = 1 + i / 2;
+        try std.testing.expectEqual(id, entry.posting_id);
+        try std.testing.expectEqual(@as(u64, 4), entry.sequence);
+        if (i % 2 == 0) {
+            try std.testing.expectEqual(if (id == 17) segment.EntryKind.vector_leaf_tombstone else segment.EntryKind.vector_leaf, entry.kind);
+        } else {
+            try std.testing.expectEqual(segment.EntryKind.vector_metadata, entry.kind);
+            if (id == 23) try std.testing.expectEqualStrings("new", entry.value) else try std.testing.expectEqualSlices(u8, &.{@intCast(id)}, entry.value);
+        }
+    }
 }
 
 test "immutable posting delta embeds exact centroid replacements" {
