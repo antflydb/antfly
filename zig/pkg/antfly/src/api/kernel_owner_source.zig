@@ -4407,13 +4407,23 @@ pub const ProvisionedKernelOwnerSource = struct {
         try context.ensureActive();
         try request.validate();
         if (request.ownerGroup() != group_id) return error.OnlineSourceScopeChanged;
-        if (request.operation == .admission and request.scope.fence.role == .merge_source and request.scope.authority == .raft) {
-            // A published FK child can still have its private bootstrap
-            // owner open. Establish the serving catalog before advertising
-            // the inventory that every replica will have to apply.
+        const require_positive_admission = if (request.operation == .admission and
+            request.scope.fence.role == .merge_source and request.scope.authority == .raft)
+        blk: {
+            // Establish the serving catalog before advertising the inventory.
+            // Background repair debt can remain after the desired indexes are
+            // installed. In that case only an exact native eligibility proof
+            // can authorize the merge, and a negative answer remains retryable.
             const reconciled = try self.reconcileServingCatalogAtRoot(group_id, table_name, context);
-            if (reconciled.state != .complete) return error.StorageReadTemporarilyUnavailable;
-        }
+            break :blk switch (reconciled.state) {
+                .complete => false,
+                .repair_pending => if (reconciled.indexes_pending == 0 and reconciled.restore_repair_pending == 0)
+                    true
+                else
+                    return error.StorageReadTemporarilyUnavailable,
+                else => return error.StorageReadTemporarilyUnavailable,
+            };
+        } else false;
         const json = try std.json.Stringify.valueAlloc(alloc, request, .{});
         defer alloc.free(json);
         if (json.len > @import("online_merge_io.zig").contract.max_request_bytes) return error.InvalidMergePage;
@@ -4432,6 +4442,11 @@ pub const ProvisionedKernelOwnerSource = struct {
         try context.ensureActive();
         var response = try lease.owner().onlineMergeIoJson(.{ .table_name = .fromSlice(table_name), .request_json = .fromSlice(json), .execution_deadline_ns = native_context.deadline_ns orelse 0, .has_execution_deadline = @intFromBool(native_context.deadline_ns != null), .cancellation_ctx = &cancellation, .cancellation_fn = cancellationTokenRequested });
         defer response.deinit();
+        if (require_positive_admission) {
+            const facts = try std.json.parseFromSlice(@import("online_merge_io.zig").contract.AdmissionFacts, alloc, response.bytes(), .{});
+            defer facts.deinit();
+            if (!facts.value.eligible) return error.StorageReadTemporarilyUnavailable;
+        }
         try context.ensureActive();
         return alloc.dupe(u8, response.bytes());
     }
