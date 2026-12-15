@@ -66,6 +66,7 @@ from verify_retained_backup_keys import (
     RAFT_ARTIFACT_FIELDS,
     RAFT_COHORT_ROLES,
     RAFT_DIRECTORY_FORMATS,
+    RAFT_SNAPSHOT_OWNER,
     RAFT_TRANSFER_FIELDS,
     RETIREMENT_CIPHERS,
     RUN_CIPHERS,
@@ -636,6 +637,16 @@ def retained_bindings(entry, report, scan):
             # An offline voter can retain a different cut. A fleet cannot
             # clear a transfer key if any such inventory checked only WALs.
             yield ("raft_snapshot_transfer_coverage",), "transfer_scope" in copy
+            transfer = tuple(copy.get(field) for field in RAFT_TRANSFER_FIELDS)
+            if "transfer_scope" in copy:
+                # The logical digest covers the cut, witness and transfer
+                # bytes before voter-specific WAL encryption. The transfer
+                # authenticates its group and scope, independent of the node.
+                group = RAFT_SNAPSHOT_OWNER.fullmatch(copy["owner"])[2]
+                yield (
+                    ("raft_snapshot_transfer", copy["digest"]),
+                    (group, copy["index"], copy["term"], transfer),
+                )
             identity = (
                 fmt,
                 copy["owner"],
@@ -643,7 +654,7 @@ def retained_bindings(entry, report, scan):
                 copy["term"],
                 copy["digest"],
                 copy["cipher"],
-                *(copy.get(field) for field in RAFT_TRANSFER_FIELDS),
+                *transfer,
             )
             yield (
                 copy["expected_sha256"],

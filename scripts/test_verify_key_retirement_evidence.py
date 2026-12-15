@@ -3527,6 +3527,88 @@ def test_raft_snapshot_evidence_cross_checks_retained_voter_copies(
         ]
 
 
+@pytest.mark.parametrize(
+    "change,expected",
+    [
+        ({}, evidence.CLEAR),
+        ({"payload_key_id": "previous"}, evidence.UNVERIFIED),
+        ({"witness_key_id": None}, evidence.UNVERIFIED),
+        ({"primary_key_id": "base", "frozen_key_id": "live"}, evidence.UNVERIFIED),
+        ({"transfer_scope": "fe" * 16}, evidence.UNVERIFIED),
+        ({"group": 18}, evidence.UNVERIFIED),
+        ({"index": 28}, evidence.UNVERIFIED),
+        ({"term": 3}, evidence.UNVERIFIED),
+        ({"digest": "cd" * 32, "payload_key_id": "previous"}, evidence.DEPENDENCY),
+    ],
+)
+def test_raft_transfer_keys_across_independent_wal_encryption(
+    inventories, tmp_path, change, expected
+):
+    plan, reports, write, now = inventories
+    template = next(scope for scope in plan["scopes"] if scope["id"] == "local")
+    for node, name in enumerate(("sender", "receiver"), 1):
+        # Transferring an identical payload to another voter changes both
+        # the WAL owner and outer ciphertext, even at the same Raft cut.
+        fields = dict(change) if name == "receiver" else {}
+        group = fields.pop("group", 17)
+        row = {
+            "ref": "snapshot",
+            "format": "raft_snapshot",
+            "owner": f"antfly/data-raft/wal/v1/{'ef' * 16}/{group}/{node}",
+            "index": 27,
+            "term": 2,
+            "expected_sha256": f"{node:02x}" * 32,
+            "status": "verified_other_key",
+            "wrapping_key_id": f"wal-{node}",
+            "digest": "ab" * 32,
+            "ciphertext_digest": f"{node + 2:02x}" * 32,
+            "cipher": "aes256-gcm",
+            "size_bytes": 777,
+            "transfer_scope": "ba" * 16,
+            "payload_key_id": "current",
+            "witness_key_id": "witness",
+            "primary_key_id": "live",
+            "frozen_key_id": "base",
+        }
+        row.update(fields)
+        item = {
+            k: row[k]
+            for k in ("ref", "format", "owner", "index", "term", "transfer_scope")
+        }
+        item.update(path=name + ".snap", sha256=row["expected_sha256"])
+        raw = json.dumps({"version": 1, "copies": [item]}).encode()
+        pin = hashlib.sha256(raw).hexdigest()
+        scope = deepcopy(template)
+        scope.update(
+            id=name,
+            report=name + ".json",
+            inventory=name + ".inventory",
+            inventory_sha256=pin,
+        )
+        scope["scope"]["directory_envelope_roots"] = []
+        (tmp_path / scope["inventory"]).write_bytes(raw)
+        plan["scopes"].append(scope)
+        reports[name] = dict(
+            reports["local"],
+            inventory_sha256=pin,
+            directory_envelope_coverage=[],
+            copies=[row],
+        )
+
+    result = evidence.reconcile(write(), lambda: now)
+    assert result["status"] == expected
+    fleet = result["fleet"]
+    assert fleet["unverified_scopes"] == (
+        ["sender", "receiver"] if expected == evidence.UNVERIFIED else []
+    )
+    if change.get("payload_key_id") == "previous":
+        key = next(row for row in fleet["keys"] if row["key"] == "previous")
+        assert key["status"] == expected
+        assert key["dependencies"] == [
+            {"scope_id": "receiver", "ref": "snapshot", "format": "raft_snapshot"}
+        ]
+
+
 def test_fleet_rejects_outer_only_offline_voter_even_at_a_different_cut():
     targets = {"old-transfer"}
     reports = {}
