@@ -2626,6 +2626,8 @@ test "QuePaxa HTTP catalog runtime serves signed requests with an exclusive engi
         try std.testing.expectEqualStrings("InitialFkRetirementPublicationChanged", rejected.body);
         try std.testing.expectEqualDeep(before_ack, try catalog.readCut());
     }
+    const report_receipt_count = catalog.peer.log.first_requests.count();
+    const before_reports = try catalog.readCut();
     var group_facts = [_]antfly.metadata.table_manager.GroupStatusReport{.{ .group_id = 700, .raft_term = 1 }};
     var report: antfly.metadata.table_manager.StoreStatusReport = .{
         .store_id = registration.store_id,
@@ -2702,9 +2704,15 @@ test "QuePaxa HTTP catalog runtime serves signed requests with an exclusive engi
     try std.testing.expectEqual(1, progress.next_chunk);
     baseline.action = "activate";
     baseline.report.group_statuses = &.{};
-    progress = try client.reportNodeBaseline(leader_uri, registration.store_id, try std.json.Stringify.valueAlloc(tmp, baseline, .{}));
+    const activate = try std.json.Stringify.valueAlloc(tmp, baseline, .{});
+    progress = try client.reportNodeBaseline(leader_uri, registration.store_id, activate);
     try std.testing.expect(progress.activated);
     try std.testing.expectEqualDeep(replacement, progress.cursor);
+    const baseline_cut = try catalog.readCut();
+    try std.testing.expectEqual(before_reports.index + 5, baseline_cut.index);
+    try std.testing.expectEqual(report_receipt_count, catalog.peer.log.first_requests.count());
+    try std.testing.expectEqualDeep(progress, try client.reportNodeBaseline(follower_uri, registration.store_id, activate));
+    try std.testing.expectEqualDeep(baseline_cut, try catalog.readCut());
     // Closing the serving process must free a retained transfer even if its
     // client disappeared before releasing the token.
     var retained = try antfly.public_api.internal_service_auth.executeRequest(a, transport.executor(), .{

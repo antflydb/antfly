@@ -156,7 +156,8 @@ def post_snapshot_admitted(url, body):
 
 
 def read_pages(cluster, index, *, control, number_lexemes=False, retry_admission=False):
-    url = cluster.metadata_urls[index] + "/internal/v1/snapshots/read"
+    urls = getattr(cluster, "metadata_urls", None) or cluster.metadata_admin_urls
+    url = urls[index] + "/internal/v1/snapshots/read"
     body = {"control": control}
     chunks = []
     sizes = []
@@ -447,13 +448,16 @@ def test_telemetry_batches_do_not_issue_raft_read_barriers(catalog_cluster):
     assert after - before < 10
 
 
-def test_report_baseline_resumes_after_leader_failure_and_keeps_partial_inventory_invisible(
-    catalog_cluster,
+@backups.both_replication_backends
+def test_report_baseline_resumes_on_a_cold_quorum_and_keeps_partial_inventory_invisible(
+    three_by_three_backup_cluster,
 ):
-    c = catalog_cluster
-    report, original_cursor, leader = register_reporter(c, 130)
+    c = three_by_three_backup_cluster
+    report, original_cursor, voter = register_reporter(
+        c, 130, snapshot=lambda: c.metadata_snapshot(0, request_timeout_s=10)
+    )
     snapshot, _ = read_pages(
-        c, leader, retry_admission=True, control=False, number_lexemes=True
+        c, voter, retry_admission=True, control=False, number_lexemes=True
     )
     stored = next(item for item in snapshot["stores"] if item["store_id"] == 1000)
     # Replace the inventory and change a durable fact; do not simply replay
@@ -462,28 +466,25 @@ def test_report_baseline_resumes_after_leader_failure_and_keeps_partial_inventor
     stored["runtime_statuses"] = stored["runtime_statuses"][:-2]
     stored["group_statuses"][0]["raft_term"] = 99
     manifest, chunks = plan_baseline(report, stored, 2)
-    leader, progress, _ = post_baseline(c, manifest)
+    voter, progress, _ = post_baseline(c, manifest)
     assert progress["next_chunk"] == 0
     first = {**manifest, "action": "chunk", "report": chunks[0]}
     _, progress, _ = post_baseline(c, first)
     assert progress["next_chunk"] == 1
     _, repeated, _ = post_baseline(c, first)
     assert repeated == progress
-    before, _ = read_pages(c, leader, retry_admission=True, control=False)
+    before, _ = read_pages(c, voter, retry_admission=True, control=False)
     visible = next(item for item in before["stores"] if item["store_id"] == 1000)
     assert len(visible["group_statuses"]) == 130
     assert visible["group_statuses"][0]["raft_term"] == 1
-    c.metadata_procs[leader].terminate()
-    c.metadata_procs[leader].wait(timeout=10)
-    deadline = time.monotonic() + 20
-    while not any(
-        item.get("status", {}).get("metadata_raft_role") == "leader"
-        for item in c.metadata_statuses()
-    ):
-        assert time.monotonic() < deadline
-        time.sleep(0.1)
-    leader, progress, _ = post_baseline(c, manifest)
+    survivors = tuple(i for i in range(len(c.metadata_procs)) if i != voter)
+    c.restart_cold_majority(metadata=True, voters=survivors)
+    if c.backend == "raft":
+        assert c.metadata_leader_id(timeout_s=20) is not None, c.debug_logs()
+    _, progress, _ = post_baseline(c, manifest)
     assert progress["next_chunk"] == 1
+    _, repeated, _ = post_baseline(c, first)
+    assert repeated == progress
     for index in range(progress["next_chunk"], len(chunks)):
         _, progress, _ = post_baseline(
             c,
@@ -495,10 +496,10 @@ def test_report_baseline_resumes_after_leader_failure_and_keeps_partial_inventor
             },
         )
         assert progress["next_chunk"] == index + 1
-    leader, progress, _ = post_baseline(c, {**manifest, "action": "activate"})
+    voter, progress, _ = post_baseline(c, {**manifest, "action": "activate"})
     assert progress["activated"]
     assert progress["cursor"] == manifest["cursor"]
-    after, _ = read_pages(c, leader, retry_admission=True, control=False)
+    after, _ = read_pages(c, voter, retry_admission=True, control=False)
     visible = next(item for item in after["stores"] if item["store_id"] == 1000)
     assert len(visible["group_statuses"]) == 128
     assert visible["group_statuses"][0]["raft_term"] == 99
@@ -517,11 +518,16 @@ def test_report_baseline_resumes_after_leader_failure_and_keeps_partial_inventor
     assert all(proc.poll() is None for proc in c.data_procs)
 
 
-def test_report_baseline_fragments_large_group_and_batches_neighbors(catalog_cluster):
-    c = catalog_cluster
-    report, _, leader = register_reporter(c, 260)
+@backups.both_replication_backends
+def test_report_baseline_fragments_large_group_and_batches_neighbors(
+    three_by_three_backup_cluster,
+):
+    c = three_by_three_backup_cluster
+    report, _, voter = register_reporter(
+        c, 260, snapshot=lambda: c.metadata_snapshot(0, request_timeout_s=10)
+    )
     snapshot, _ = read_pages(
-        c, leader, retry_admission=True, control=False, number_lexemes=True
+        c, voter, retry_admission=True, control=False, number_lexemes=True
     )
     stored = next(item for item in snapshot["stores"] if item["store_id"] == 1000)
     template = stored["runtime_statuses"][0]["indexes"][0]
@@ -535,20 +541,20 @@ def test_report_baseline_fragments_large_group_and_batches_neighbors(catalog_clu
     while not progress["activated"]:
         request = next_baseline_request(manifest, chunks, progress["next_chunk"])
         actions.append(request["action"])
-        leader, progress, size = post_baseline(c, request)
+        voter, progress, size = post_baseline(c, request)
         assert size <= 2 * 1024 * 1024
         _, repeated, _ = post_baseline(c, request)
         assert repeated == progress
         if len(actions) == 1:
             # A persisted partial group must neither replace nor append to the
             # active report, even when queried through the diagnostic reader.
-            before, _ = read_pages(c, leader, retry_admission=True, control=False)
+            before, _ = read_pages(c, voter, retry_admission=True, control=False)
             visible = next(
                 item for item in before["stores"] if item["store_id"] == 1000
             )
             assert len(visible["runtime_statuses"][0]["indexes"]) == 1
     assert "fragment" in actions and "batch" in actions
-    after, _ = read_pages(c, leader, retry_admission=True, control=False)
+    after, _ = read_pages(c, voter, retry_admission=True, control=False)
     visible = next(item for item in after["stores"] if item["store_id"] == 1000)
     assert len(visible["group_statuses"]) == 260
     assert len(visible["runtime_statuses"][0]["indexes"]) == 1200

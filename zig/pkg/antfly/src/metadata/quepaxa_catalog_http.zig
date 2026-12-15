@@ -526,7 +526,7 @@ fn AdapterFor(comptime Group: type) type {
                 return activated.version;
             }
 
-            pub fn proposeTransitionCommandWithReceipt(self: *@This(), command: storage.TransitionCommand) !Catalog.CommittedReceipt {
+            fn admittedCut(self: *@This(), command: storage.TransitionCommand) !Catalog.ReadCut {
                 try self.request.ensureActive();
                 const cut = self.cut orelse return error.MetadataSnapshotUnavailable;
                 try storage.raft_apply_store.validateTransitionCommandSchemaReaderRequirements(command);
@@ -557,18 +557,27 @@ fn AdapterFor(comptime Group: type) type {
                 const root_replacement = command == .apply_store_root_enrollment and required == topology_protocol.store_root_replacement_version;
                 if ((required > limit and !graph_receipt_admission and !graph_definition and !prepared_catalog and !partition_membership and !schema_prefix and !index_delivery and !index_receipt and !fenced_fk_publication and !root_replacement) or
                     (activation != null and Catalog.topologyActivationDecoder(activation.?.version) == null)) return error.TableTopologyProtocolUpgradeRequired;
+                return cut;
+            }
+
+            pub fn proposeTransitionCommandWithReceipt(self: *@This(), command: storage.TransitionCommand) !Catalog.CommittedReceipt {
+                const cut = try self.admittedCut(command);
                 const entropy: std.Random.IoSource = .{ .io = self.group.peer.io };
                 const id = entropy.interface().int(u128) | 1;
                 const proposed = if (self.catalog_worker) |owner|
                     runRequest(Catalog.CommittedReceipt, self.group, self.request, Group.publishWorkAfter, .{ self.group, owner, cut, id, command })
                 else
                     runRequest(Catalog.CommittedReceipt, self.group, self.request, Group.proposeAfter, .{ self.group, cut, id, command });
-                return proposed catch |err| switch (err) {
-                    error.NotLeader => return error.NotLeader,
-                    error.PrefixChanged => return error.MetadataMutationNotApplied,
-                    error.ApplicationDecoderUnavailable => return error.TableTopologyProtocolUpgradeRequired,
-                    error.FrameTooLarge, error.MetadataTopologyCommandTooLarge => return error.MetadataTopologyCommandTooLarge,
-                    else => return error.MetadataMutationOutcomeUnknown,
+                return proposed catch |err| return proposalError(err);
+            }
+
+            fn proposalError(err: anyerror) anyerror {
+                return switch (err) {
+                    error.NotLeader => error.NotLeader,
+                    error.PrefixChanged => error.MetadataMutationNotApplied,
+                    error.ApplicationDecoderUnavailable => error.TableTopologyProtocolUpgradeRequired,
+                    error.FrameTooLarge, error.MetadataTopologyCommandTooLarge => error.MetadataTopologyCommandTooLarge,
+                    else => error.MetadataMutationOutcomeUnknown,
                 };
             }
 
@@ -756,12 +765,18 @@ fn AdapterFor(comptime Group: type) type {
                 return runtime_status_protocol.isSupported(version);
             }
 
-            pub fn proposeTransitionCommandWithReceipt(self: *@This(), command: storage.TransitionCommand) !Catalog.CommittedReceipt {
-                return self.mutation.proposeTransitionCommandWithReceipt(command);
+            pub fn proposeTransitionCommandWithReceipt(self: *@This(), command: storage.TransitionCommand) !Catalog.ReadCut {
+                const cut = try self.mutation.admittedCut(command);
+                const group = self.mutation.group;
+                return runRequest(Catalog.ReadCut, group, self.mutation.request, Group.commitStoreReportAfter, .{
+                    group, cut, command,
+                }) catch |err| return CatalogMutation.proposalError(err);
             }
 
-            pub fn waitForTransitionAppliedWithContext(self: *@This(), receipt: Catalog.CommittedReceipt, request: operation.RequestContext) !void {
-                try self.mutation.waitForTransitionAppliedWithContext(receipt, request);
+            pub fn waitForTransitionAppliedWithContext(self: *@This(), cut: Catalog.ReadCut, request: operation.RequestContext) !void {
+                const group = self.mutation.group;
+                try runRequest(void, group, request, Group.applyStoreReportThrough, .{ group, cut });
+                self.mutation.cut = cut;
             }
 
             pub fn proposeTransitionCommand(self: *@This(), command: storage.TransitionCommand) !void {

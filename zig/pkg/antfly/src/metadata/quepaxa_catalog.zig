@@ -1041,6 +1041,21 @@ pub fn Group(comptime Peer: type) type {
             return encoded;
         }
 
+        /// Report retries recover their cursor or baseline progress from
+        /// the projection. Use the committed cut only to wait for local apply.
+        pub fn commitStoreReportAfter(self: *Self, cut: ReadCut, command: storage.TransitionCommand) !ReadCut {
+            switch (command) {
+                .apply_store_report_baseline, .apply_store_report_update, .upsert_store, .upsert_store_heartbeat => {},
+                else => return error.InvalidStoreReportCommand,
+            }
+            return self.cutAt(try self.commitObservedAfter(cut, command));
+        }
+
+        pub fn applyStoreReportThrough(self: *Self, cut: ReadCut) !void {
+            try self.requireReadCut(cut);
+            try self.applyCommitted(cut.index);
+        }
+
         fn applyObservedAfter(self: *Self, cut: ReadCut, command: storage.TransitionCommand) !void {
             try self.applyCommitted(try self.commitObservedAfter(cut, command));
         }

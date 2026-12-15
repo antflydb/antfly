@@ -173,7 +173,8 @@ def post_baseline(cluster, request, attempts=None):
     body = encode(request).encode()
     assert len(body) <= 2 * 1024 * 1024
     failures = []
-    for index, url in enumerate(cluster.metadata_urls):
+    urls = getattr(cluster, "metadata_urls", None) or cluster.metadata_admin_urls
+    for index, url in enumerate(urls):
         if cluster.metadata_procs[index].poll() is not None:
             continue
         started = time.perf_counter_ns()
