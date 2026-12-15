@@ -154,7 +154,16 @@ pub fn Server(comptime voters: usize) type {
                     .setting_authority_issuer = credentials.setting_authority_issuer,
                 }, catalog_http.adminSource(&host.voter.catalog)),
                 .registration = catalog_http.nodeRegistrationBackend(&host.voter.catalog),
-                .http_server = httpx.Server.initWithConfig(a, io, .{ .host = admin.host, .port = admin.port }),
+                .http_server = httpx.Server.initWithConfig(a, io, .{
+                    .host = admin.host,
+                    .port = admin.port,
+                    // Linux Debug registration can nest a retained catalog
+                    // apply inside an HTTP/1 request on a partitioned build.
+                    .handler_thread_stack_size = if (@import("builtin").os.tag == .linux and @import("builtin").mode == .debug)
+                        32 * 1024 * 1024
+                    else
+                        std.Thread.SpawnConfig.default_stack_size,
+                }),
                 .admin_listener = undefined,
                 .peer_listener = undefined,
                 .service_auth = credentials,

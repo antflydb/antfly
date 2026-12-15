@@ -14,10 +14,11 @@
 # limitations under the License.
 
 import json
+import subprocess
 
 import pytest
 
-from recovery.kind import rotation_evidence
+from recovery.kind import rotation_evidence, rotation_script
 
 
 def report(gen):
@@ -85,3 +86,40 @@ def test_reject_unbound_replacement():
         check(report(1), new)
     with pytest.raises(ValueError):
         check(report(2))
+
+
+@pytest.mark.parametrize(
+    "code,message,accepted",
+    [
+        (1, "(error.Unavailable)", True),
+        (1, "(error.FileNotFound)", False),
+        (1, "", False),
+        (0, "(error.Unavailable)", False),
+        (137, "(error.Unavailable)", False),
+    ],
+)
+def test_rotation_requires_expected_rejection(tmp_path, code, message, accepted):
+    key = tmp_path / "old"
+    key.write_text("fixture")
+    cli = tmp_path / "cli"
+    cli.write_text(
+        """#!/bin/sh
+if test "$2" = rewrap-directory-primary; then
+    touch rotated
+elif test -f rotated && test "$5" = "$OLD"; then
+    echo "$MESSAGE" >&2
+    exit "$CODE"
+fi
+"""
+    )
+    cli.chmod(0o700)
+    script = rotation_script(
+        str(cli), [("wal", "directory", "journal")], require_marker=False
+    ).replace("/old/wal", str(key))
+    result = subprocess.run(
+        ["sh", "-c", script],
+        cwd=tmp_path,
+        env={"CODE": str(code), "MESSAGE": message, "OLD": str(key)},
+        check=False,
+    )
+    assert (result.returncode == 0) == accepted

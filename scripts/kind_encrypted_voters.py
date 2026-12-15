@@ -62,6 +62,8 @@ def keyring(key_id):
 
 
 class Drill:
+    diagnostic_nodes = NODES
+
     def __init__(self, kubeconfig, cluster, image):
         self.base = [
             "kubectl",
@@ -391,7 +393,7 @@ class Drill:
             subprocess.run(
                 self.kube + ["get", "pods", "-o", "wide"], check=False, timeout=10
             )
-            for node in NODES:
+            for node in self.diagnostic_nodes:
                 subprocess.run(
                     self.kube
                     + ["logs", f"voter-{node}", "--all-containers", "--tail=10"],

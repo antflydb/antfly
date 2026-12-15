@@ -171,6 +171,74 @@ def record_operations(source):
             aliases.add(values[i - 2])
 
 
+def fresh_search_requests(source):
+    """Detect explicit and inferred SearchRequest constructors outside Zig tests."""
+    if "SearchRequest" not in source:
+        return
+    ts = tokens(source)
+    pairs = delimiter_pairs(ts)
+    values = [t.value for t in ts]
+    skip = -1
+    for i, value in enumerate(values):
+        if i <= skip:
+            continue
+        if value == "test":
+            body = i + (2 if ts[i + 1].kind == "string" else 1)
+            if values[body] == "{":
+                skip = pairs[body]
+        if value != "fn" or ts[i + 1].kind != "identifier":
+            continue
+        name = values[i + 1]
+        start = pairs[i + 2] + 1
+        body = start
+        while body < len(ts) and values[body] not in ("{", ";"):
+            body += 1
+        if body == len(ts) or values[body] != "{":
+            continue
+        skip = pairs[body]
+        if name.startswith("test") and name[4:5].isupper():
+            continue
+        for j in range(body + 1, skip):
+            if values[j] == "SearchRequest" and (
+                values[j + 1] == "{" or values[j + 1 : j + 4] == ["=", ".", "{"]
+            ):
+                yield name
+            if values[body - 1] == "SearchRequest" and values[j : j + 3] == [
+                "return",
+                ".",
+                "{",
+            ]:
+                yield name
+
+
+class QueryAuthorizationPolicy(unittest.TestCase):
+    def test_new_distributed_requests_require_authorization_review(self):
+        api = ROOT / "antfly/src/api"
+        actual = [
+            (p.name, name)
+            for p in api.rglob("distributed*.zig")
+            for name in fresh_search_requests(p.read_text())
+        ]
+        self.assertCountEqual(
+            actual,
+            [
+                # Resolver candidates go through queryRequest for their own table.
+                ("distributed_candidate_source.zig", "nearestFn"),
+                # MATCH reconstructs the already admitted node context.
+                ("distributed_graph.zig", "contextFor"),
+            ],
+        )
+
+    def test_new_request_guard_detects_literal_and_inferred_construction(self):
+        source = """
+            test "fixture" { _ = SearchRequest{}; }
+            fn ok() SearchRequest { return auth.derive(req, .retrieval, .{}); }
+            fn lost() SearchRequest { return .{}; }
+            fn more() void { const r: types.SearchRequest = .{}; _ = types.SearchRequest{}; }
+        """
+        self.assertEqual(list(fresh_search_requests(source)), ["lost", "more", "more"])
+
+
 class StorageKeyPolicy(unittest.TestCase):
     def test_binding_guard_distinguishes_fixtures_and_production(self):
         source = """

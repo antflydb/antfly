@@ -29,6 +29,9 @@ pub const HttpRuntime = struct {
         /// The reservation is virtual on supported hosts; embedders may set an
         /// explicit smaller value only after validating every deployment target.
         observer_thread_stack_size: ?usize = null,
+        /// Virtual stack reservation for owned connection and handler
+        /// threads. HTTP/1 can run handlers on the connection itself.
+        handler_thread_stack_size: usize = std.Thread.SpawnConfig.default_stack_size,
         /// Reserved native observer scheduling capacity, borrowed until deinit.
         observer_io: ?std.Io = null,
         /// Caller-owned backend-neutral lanes. When present, HttpRuntime owns
@@ -157,9 +160,11 @@ pub const HttpRuntime = struct {
                 .concurrent_limit = .limited(listener_capacity),
             }),
             .connection_io_impl = std.Io.Threaded.init(alloc, .{
+                .stack_size = config.handler_thread_stack_size,
                 .concurrent_limit = .limited(connection_capacity),
             }),
             .request_io_impl = std.Io.Threaded.init(alloc, .{
+                .stack_size = config.handler_thread_stack_size,
                 .concurrent_limit = .limited(request_capacity),
             }),
             .observer = blk: {

@@ -856,9 +856,35 @@ source budget. Leave it unset for the default.
 
 The shared host showed substantial timing variability. Each sweep point
 is a single observation. The high-water marks include Python and native
-memory. Restore memory and file growth need profiling within import before
-setting deployment limits. Streaming archive input alone does not bound
-the cost of rebuilding the database.
+memory. Streaming archive input alone does not bound the cost of rebuilding
+the database.
+
+For an internal breakdown, add `--profile` to the restore command. It runs
+one fresh process with `ANTFLY_LITE_RESTORE_PROFILE=1`. Each event reports
+a fixed phase name, elapsed nanoseconds and process memory counters. File
+sizes are sampled from the staged descriptor after writing the primary
+and before publishing the generation. The generation population time
+includes activation and index work. Peak RSS is cumulative. Adding those
+measurements together would double count work.
+
+With stripped ReleaseFast library `045b30f7667a` on a shared macOS arm64
+host, three fresh processes per fixture restored the same AES-256-GCM
+archive to independently encrypted files. Each run checked the restored
+documents, index counts and unchanged archive digest. The table gives
+medians. The indexed runs with 2 KiB values checked 128 and 512 distinct
+searches respectively, twice after reopening.
+
+| Rows × value size | Text index | Restore s | Archive MiB/s | Staged primary MiB | Before publication MiB | Peak RSS MiB |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| 1,024 × 32 KiB | No | 0.813 | 79.1 | 80.4 | 80.4 | 234 |
+| 1,024 × 32 KiB | Yes | 2.357 | 27.3 | 80.3 | 346.7 | 989 |
+| 4,096 × 2 KiB | Yes | 0.979 | 12.4 | 25.9 | 64.7 | 471 |
+| 32,768 × 2 KiB | Yes | 16.732 | 5.8 | 295.9 | 734.1 | 1,592 |
+
+The large searchable fixture reached 252 MiB peak RSS at primary staging,
+969 MiB after activation and 1,592 MiB after the index workers drained.
+These are local measurements. Establish deployment limits with the target
+filesystem, workload mix and memory budget.
 
 To reproduce, set `PYTHONPATH=py/packages/embedded/src` and point
 `ANTFLY_LIBRARY` to the library built with
@@ -2973,7 +2999,13 @@ A portable `.afb` export contains plaintext. For encrypted portable archives, se
 ## Shared storage protection
 
 At database open, the [mounted primary](pkg/antfly-embedded/src/storage/db/core.zig)
-supplies the [index protection context](pkg/antfly-embedded/src/storage/db/config.zig).
+supplies the [storage mount](pkg/antfly-embedded/src/storage/db/protection.zig).
+It selects journal and checkpoint credentials and opens index managers
+for initial mounts, split children and shadow rebuilds. A split binds to
+the destination primary. The typed `openIndex` switch requires an
+explicit binding for every `IndexKind`, including primary-only storage.
+The [options resolver](pkg/antfly-embedded/src/storage/db/config.zig)
+includes every native catalog sink when selecting scratch protection.
 The database discards any directory key pointer copied from another
 table's index options. Text, sparse, LEANN, vector WAL, posting segments
 and source vector stores check the authenticated enrollment of this mount.
@@ -4136,7 +4168,17 @@ involving the qualified target must follow a single outward hop from
 the source. The target cannot start another expansion. The target's
 table, row and producer grants still govern the returned document.
 Protected MATCH admits document IDs and predicates on ordinary stored
-fields. Anchor reads retain the authorized producer audience. A qualified
+fields. Before reading edges, graph traversal, shortest paths and fused
+retrieval reject generated and reserved predicate paths. MATCH loads
+predicate fields with the source row policy, snapshot and index incarnation
+of the authorized read. The [same-table authorization helper](pkg/antfly/src/api/query_authorization.zig)
+carries the row predicate, policy revision, audience, field authorization
+callback and index fences into graph expansion, fused retrieval, hydration
+and relation aggregation. Identity scans use the authorized row set.
+Candidate retrieval retains the composite query predicate. A foreign
+table still requires separate admission.
+
+Anchor reads retain the authorized producer audience. A qualified
 terminal evaluates the predicate on its own authorized row. Generated
 and reserved paths remain unsupported as node predicates, including
 inside Boolean expressions. Unbounded projections and generated
@@ -9830,7 +9872,7 @@ Antfly owns the remaining Ed25519 proof migrations and must verify that
 retained archives still recover under their enrolled historical verification
 policy.
 
-At topology version 341, an enrolled Raft physical root must countersign
+At topology version 341, an enrolled Raft or native physical root must countersign
 new [relational index publication acknowledgments](pkg/antfly/src/metadata/relational_index/publication.zig)
 with ML-DSA-87. The signature binds the Ed25519 receipt commitment, the
 enrolled key fingerprint and the digest of the canonical receipt and
@@ -9838,9 +9880,17 @@ witnesses. Keep the full proof with the metadata. Recovery grants carry
 only the fingerprint and evidence digest and check the resulting commitment
 against the accepted owner state. A missing or mismatched signing key
 blocks the acknowledgment. Earlier receipts remain readable under the
-historical policy. This change covers Raft publication acknowledgments only.
-Native publication, separate physical witnesses and peer transport have
-independent verification requirements.
+historical policy.
+
+The [hybrid proof module](pkg/antfly/src/metadata/hybrid_proof.zig)
+also handles target claim receipts and signed source delivery closures.
+It separates the three domains and shares the encoding, enrollment and
+verification rules. Fresh closures and their target receipts must each
+satisfy the active policy. Retained receipts use their historical policy.
+The stripped Debug selection passed 90 tests including independent
+downgrade rejection, cross-domain verification and retained replay.
+Source consumption, standalone physical witnesses and peer transport
+still need separate qualification.
 
 Native SQL relation initialization, empty replacement and adoption use
 [version 2 bindings](pkg/antfly/src/metadata/sql/relation_lifecycle/attestation.zig)
@@ -9964,6 +10014,71 @@ protocol 119 enables protected native snapshots. A mandatory snapshot
 still requires an available protected image. This drill keeps metadata
 membership and software versions fixed.
 
+### Local Kubernetes recovery drills
+
+Use a disposable kind cluster with two workers and a control plane, such
+as Colony's `kind-config.yaml`. Use synthetic data and the default local
+`standard` StorageClass. Each drill obtains an isolated kubeconfig from
+kind, creates its own namespace and deletes it on exit. These drills use
+no provider credentials. Run from the repository root with a local
+image built for the nodes. For Linux arm64 workers on Docker Desktop use
+
+```sh
+(cd zig && zig build antfly --cache-dir ../.zig-cache --prefix-exe-dir bin/linux-arm64 \
+  -Dtarget=aarch64-linux-gnu -Doptimize=Debug -Dstrip=true -Dcpu=baseline \
+  -Dmetal=false -Dcuda=false)
+image=antfly-recovery:local
+docker build --network=none -t "$image" -f - zig/zig-out/bin/linux-arm64 <<'DOCKER'
+FROM debian:bookworm-slim
+COPY antfly /usr/local/bin/antfly
+DOCKER
+kind load docker-image "$image" --name "$CLUSTER"
+python3 scripts/kind_encrypted_recovery.py --cluster "$CLUSTER" --image "$image"
+python3 scripts/kind_encrypted_voters.py --cluster "$CLUSTER" --image "$image"
+python3 scripts/kind_encrypted_data.py --cluster "$CLUSTER" --image "$image"
+```
+
+The [Lite drill](../scripts/kind_encrypted_recovery.py) writes an encrypted
+archive, removes the writer pod and key, and rotates the archive data key
+in a second pod. A third pod restores the rekeyed archive from a read-only
+mount onto a fresh PVC. The final pod mounts only the destination PVC and
+file key. It verifies a known document and checks the entire closed file.
+
+The [QuePaxa catalog drill](../scripts/kind_encrypted_voters.py) uses three
+voters on distinct nodes and rewraps the journal and metadata projection
+on each PVC. It checks catalog writes during each outage and compares
+table identities after rejoin. Stripped Linux arm64 Debug package
+`32720b3e51d5` passed both drills on three kind nodes. All six catalog
+stores retained their IDs and rejected their former keys. Seven writes
+succeeded, including one during each voter outage. The Lite drill also
+rejected an archive requiring the old key and a truncated archive before
+publication. The follow-up package `66803e7d29d0` passed both drills
+with strict version 1 descriptors. The [shared verifier](../scripts/recovery/kind.py)
+matches each key and store owner and checks that rewrapping preserves
+the store ID, index enrollment and required WAL cipher.
+
+The [data drill](../scripts/kind_encrypted_data.py) places one shard on
+three QuePaxa data voters alongside three catalog voters. Each data voter
+stops in turn while the surviving pair accepts a write. An init container
+rewraps the WAL, root and group apply stores, table primary and change
+journal on the original PVC. The replacement starts with the new keys.
+After each rejoin, the drill checks document reads through each online
+endpoint and verifies the final placement. These API reads can route to
+another replica and do not certify independent offline reads of each PVC.
+
+Stripped Linux arm64 Debug package `615c5863fcb1` passed the Lite drill
+and both rolling drills. The six catalog and fifteen data stores retained their identities.
+The verifier required the old key to report `error.Unavailable` followed
+by a successful open with the replacement. Each drill completed seven
+writes, including three during outages. This build increases the private
+catalog HTTP handler stack reservation to 32 MiB on Linux Debug after a
+registration stack overflow on the six-pod fixture. Release settings
+retain their previous defaults.
+
+Keep these local results separate from operator reconciliation, fleet
+retirement, cloud volume encryption, IAM and retained provider backup
+evidence.
+
 ### Operator and hosted acceptance
 
 Colony's operator already resolves backup and restore storage through
@@ -10049,10 +10164,31 @@ CRD remains an entry point for operator-managed clusters. Use one scheduler
 per installation. The hosted path retains native objects and a downloadable
 ZIP, and GCS soft deletion can retain them beyond application expiration.
 Record both copies, including retained object generations, in the recovery
-inventory. The ZIP packages native objects. If the deployment promises
+inventory. Run the [native copy and ZIP check](../docs/reference/backup-preflight.md#verify-a-colony-native-backup-and-its-downloadable-zip)
+against the retained inventory before an isolated native restore.
+If the deployment promises
 confidentiality after download, require Antfly archive encryption for the
 downloadable payload and demonstrate a restore independently of the bucket.
 [Colony managed backup lifecycle](https://github.com/antflydb/colony/blob/336e380b2/docs/cloud/managed-backup-gcs.md)
+
+Include [Compute Engine disk and snapshot evidence](../docs/reference/backup-preflight.md#check-compute-engine-disks-and-snapshots-before-cloud-kms-retirement)
+for projects that store replicas or retained disks. Pin the independent
+resource inventory and the full list of snapshot regions. Report recovery
+of the snapshots separately from their key dependencies.
+
+For single-envelope inventories, use the version 1 `key_dependency`
+[descriptor](pkg/antfly-embedded/src/common/secret_record.zig). It records
+the role, scope, member, revision, key reference, provider version when
+known, wrapping cipher and recovery requirement. A null provider version
+means that the authenticated key ID is opaque. The artifact revision does
+not identify a provider key version. Retain the separate payload cipher
+because a rewrap preserves the payload.
+
+For rolling rotation, include `voter_recovery.rolling` in the
+[fleet plan](../docs/reference/s3-storage.md) starting at version 4.
+Pin membership, quorum per consensus group and restart order. Require
+operator evidence of replacement-only recovery on every voter and a
+second round of direct reads after the final restart.
 
 For fleet retirement use a version 3 through 7 plan with independent inventory files
 for local, EBS, AWS Backup, S3 and GCS scopes. The verifier hashes each

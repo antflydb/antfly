@@ -58,10 +58,12 @@ def rotation_script(cli, targets, *, require_marker):
                     ]
                 )
                 + " >/dev/null",
-                shlex.join([*verify, after]),
-                "if "
+                shlex.join(["test", "-s", before]),
+                "if rejection=$("
                 + shlex.join([*verify, before])
-                + ' >/dev/null 2>&1; then exit 42; else test "$?" -lt 126; fi',
+                + ' 2>&1); then exit 42; else test "$?" -eq 1; fi',
+                """case "$rejection" in *'(error.Unavailable)'*) ;; *) exit 43 ;; esac""",
+                shlex.join([*verify, after]),
             ]
         )
     return "\n".join(commands)

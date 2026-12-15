@@ -1,0 +1,336 @@
+#!/usr/bin/env python3
+# Copyright 2026 Antfly, Inc.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Exercise encrypted data recovery and rolling rewrap on a local kind cluster."""
+
+import base64
+import hashlib
+import json
+import secrets
+import sys
+import time
+
+from kind_encrypted_voters import CLI, NODES, Drill, keyring, request, run
+from recovery.kind import main, rotation_evidence, rotation_script
+
+DATA = (4, 5, 6)
+ROLES = ("wal", "primary", "data")
+
+
+class DataDrill(Drill):
+    diagnostic_nodes = (*NODES, *DATA)
+
+    def create(self, kind, name, **fields):
+        # Use the same PVC, init container and port forwarding as catalog voters.
+        if kind == "Secret" and "profile" in fields["stringData"]:
+            keys = fields["stringData"]
+            profile = json.loads(keys["profile"])
+            profile.update(initial_placement=True, initial_placement_backend="quepaxa")
+            keys["profile"] = json.dumps(profile)
+        if kind == "Pod" and name in self.endpoints:
+            fields["metadata"]["labels"]["app"] = "data"
+            spec = fields["spec"]
+            rule = spec["affinity"]["podAntiAffinity"][
+                "requiredDuringSchedulingIgnoredDuringExecution"
+            ][0]
+            rule["labelSelector"]["matchLabels"]["app"] = "data"
+            container = spec["containers"][0]
+            node = name.split("-")[1]
+            host = self.endpoints[name]
+            command = [
+                CLI,
+                "data",
+                "--node-id",
+                node,
+                "--store-id",
+                node,
+                "--store-role",
+                "data",
+                "--config",
+                "/current/config",
+                "--auth",
+                "true",
+                "--health",
+                "false",
+                "--api-host",
+                "0.0.0.0",
+                "--api-port",
+                "9011",
+                "--api-advertise-url",
+                f"http://{host}:9011",
+                "--raft-host",
+                "0.0.0.0",
+                "--raft-port",
+                "9010",
+                "--raft-advertise-url",
+                f"http://{host}:9010",
+                "--data-dir",
+                "/disk/data",
+                "--replica-root-dir",
+                "/disk/replicas",
+                "--replica-catalog-path",
+                "/disk/catalog.txt",
+                "--snapshot-root-dir",
+                "/disk/snapshots",
+                "--quepaxa-data",
+            ]
+            for peer in self.peers.values():
+                command.extend(["--metadata-api", peer["orchestration_url"]])
+            container["command"] = command
+            container["env"] = [
+                {
+                    "name": f"ANTFLY_QUEPAXA_{role.upper()}_KEYRING",
+                    "value": f"/current/{role}",
+                }
+                for role in (*ROLES, "data_snapshot")
+            ]
+            container["env"].append(
+                {"name": "ANTFLY_QUEPAXA_DATA_SNAPSHOT_SCOPE", "value": self.scope}
+            )
+        super().create(kind, name, **fields)
+
+    def start(self):
+        self.endpoints = {}
+        self.provision()
+        for node in NODES:
+            self.connect(node)
+        self.check()
+        self.scope = secrets.token_hex(16)
+        transfer = keyring("transfer")
+        config = json.dumps(
+            {
+                "metadata": {
+                    "orchestration_urls": {
+                        n: p["orchestration_url"] for n, p in self.peers.items()
+                    },
+                    "raft_urls": {n: p["raft_url"] for n, p in self.peers.items()},
+                },
+                "replication_factor": 3,
+                "default_shards_per_table": 1,
+            }
+        )
+        for node in DATA:
+            name = f"voter-{node}"
+            self.create(
+                "Service",
+                name,
+                spec={
+                    "selector": {"voter": name},
+                    "publishNotReadyAddresses": True,
+                    "ports": [
+                        {"name": "peer", "port": 9010},
+                        {"name": "admin", "port": 9011},
+                    ],
+                },
+            )
+            self.endpoints[name] = run(
+                self.kube + ["get", "service", name, "-o", "jsonpath={.spec.clusterIP}"]
+            )
+            self.create(
+                "PersistentVolumeClaim",
+                name,
+                spec={
+                    "storageClassName": "standard",
+                    "accessModes": ["ReadWriteOnce"],
+                    "resources": {"requests": {"storage": "2Gi"}},
+                },
+            )
+            for generation in (1, 2):
+                keys = {role: keyring(f"{node}-{role}-{generation}") for role in ROLES}
+                keys.update(config=config, data_snapshot=transfer)
+                self.create("Secret", f"{name}-{generation}", stringData=keys)
+            self.launch(node, 1)
+        for node in DATA:
+            self.connect(node)
+
+    def call(self, node, suffix, body=None):
+        password = self.api.credentials["ANTFLY_BOOTSTRAP_ADMIN_PASSWORD"]
+        auth = base64.b64encode(f"admin:{password}".encode()).decode()
+        return request(
+            self.api,
+            node,
+            "GET" if body is None else "POST",
+            "/db/v1/tables/" + self.table + suffix,
+            body,
+            signed=False,
+            headers={"Authorization": "Basic " + auth},
+        )
+
+    def placement(self):
+        status, body = request(
+            self.api, 1, "POST", "/internal/v1/catalog/linearizable-snapshot", {}
+        )
+        if status != 200:
+            return None
+        snap = json.loads(body)
+        groups = [
+            int(r["group_id"])
+            for r in snap["ranges"]
+            if int(r["table_id"]) == self.table_id
+        ]
+        if len(groups) != 1:
+            return None
+        group = groups[0]
+        voters = {
+            int(p["record"]["local_node_id"])
+            for p in snap.get("placement_intents", [])
+            if int(p["record"]["group_id"]) == group
+        }
+        return group if voters == set(DATA) else None
+
+    def check_rows(self, node):
+        for key, expected in self.docs.items():
+            deadline = time.monotonic() + 45
+            while True:
+                status, raw = self.call(node, "/documents/" + key)
+                if status == 200 and json.loads(raw).get("body") == expected:
+                    break
+                if status not in (404, 409, 503) or time.monotonic() > deadline:
+                    raise RuntimeError(
+                        (node, key, status, "document verification failed")
+                    )
+                time.sleep(0.35)
+
+    def write(self, node):
+        key = "row" + str(len(self.docs))
+        marker = "private" + secrets.token_hex(18)
+        deadline = time.monotonic() + 45
+        while True:
+            status, raw = self.call(
+                node,
+                "/batch",
+                {"inserts": {key: {"body": marker}}, "sync_level": "write"},
+            )
+            if status in (200, 201):
+                break
+            if time.monotonic() > deadline or (status, raw.strip()) not in [
+                (503, b"write unavailable"),
+                (409, b"batch transaction conflicted"),
+            ]:
+                raise RuntimeError((node, status, "write failed"))
+            time.sleep(0.4)
+        self.docs[key] = marker
+        for current in DATA:
+            if current in self.forwards:
+                self.check_rows(current)
+
+    def stores(self, node):
+        root = "/disk/replicas"
+
+        def read(path):
+            out = run(
+                self.kube + ["exec", f"voter-{node}", "--", "base64", root + "/" + path]
+            )
+            return base64.b64decode(out)
+
+        identity = read("root_identity.checkpoint")
+        group = self.group
+        wal = f"group-{group}/node-{node}"
+        cursor = read(wal + "/quepaxa-applied.v1")
+        if (
+            len(identity) != 32
+            or identity[:8] != b"AFROOTI1"
+            or len(cursor) != 92
+            or cursor[:4] != b"QPC2"
+            or int.from_bytes(cursor[4:12], "little") != group
+        ):
+            raise RuntimeError("invalid voter identity or group")
+        app = int.from_bytes(cursor[12:20], "little")
+        if not app or app != getattr(self, "application", app):
+            raise RuntimeError("inconsistent WAL application")
+        self.application = app
+        local = identity[12:28].hex()
+        primary = hashlib.sha256(
+            b"antfly/embedded/directory-table-owner/v1\0"
+            + f"antfly/quepaxa/table-root/v1/{local}".encode()
+            + group.to_bytes(8, "little")
+        ).hexdigest()
+        journal = hashlib.sha256(
+            b"antfly/quepaxa/change-journal/v1\0" + primary.encode()
+        ).hexdigest()
+        owner = f"antfly/data-raft/apply/v1/{local}"
+        table = f"group-{group}/table-db"
+        return [
+            (
+                "wal",
+                wal + "/wal",
+                f"quepaxa-wal/{self.incarnation.encode().hex()}/{app}/{group}/1/{node}",
+            ),
+            ("data", "data-apply-store", owner + "/root"),
+            ("data", f"data-apply-groups/group-{group}", owner + f"/group-{group}"),
+            ("primary", table, primary),
+            ("primary", table + "/change_journal", journal),
+        ]
+
+    def rotation(self, node):
+        return rotation_script(CLI, self.targets, require_marker=False)
+
+    def rotate(self, node):
+        print(f"Rotating data voter {node}", file=sys.stderr, flush=True)
+        name = f"voter-{node}"
+        self.targets = self.stores(node)
+        self.disconnect(node)
+        run(self.kube + ["delete", "pod", name, "--wait=true"])
+        self.write(next(n for n in DATA if n != node))
+        self.launch(node, 2)
+        self.connect(node)
+        log = run(self.kube + ["logs", name, "-c", "rotate"])
+        self.evidence.extend(rotation_evidence(log, node, self.targets))
+        self.check_rows(node)
+        self.write(node)
+
+    def exercise(self):
+        self.start()
+        self.docs = {}
+        self.table = "recovery_" + secrets.token_hex(5)
+        status, body = self.call(4, "", {"num_shards": 1})
+        if status not in (200, 201):
+            raise RuntimeError((status, body[:300]))
+        self.table_id = int(json.loads(body)["table_id"])
+        deadline = time.monotonic() + 90
+        while True:
+            self.group = self.placement()
+            if self.group:
+                break
+            if time.monotonic() > deadline:
+                raise TimeoutError("data voter placement")
+            time.sleep(0.5)
+        self.write(4)
+        for node in DATA:
+            self.rotate(node)
+        if (
+            len({e["store_id"] for e in self.evidence}) != len(DATA) * 5
+            or self.placement() != self.group
+        ):
+            raise RuntimeError("inconsistent placement or reused store")
+        return {
+            "audit": "kind-data-rotation",
+            "status": "verified",
+            "binary_sha256": self.binary,
+            "group": self.group,
+            "writes": len(self.docs),
+            "offline_writes": len(DATA),
+            "rotations": self.evidence,
+        }
+
+
+def drill(kubeconfig, cluster, image):
+    """Rotate an encrypted QuePaxa shard on three Kubernetes nodes."""
+    return DataDrill(kubeconfig, cluster, image).execute()
+
+
+if __name__ == "__main__":
+    main(drill)

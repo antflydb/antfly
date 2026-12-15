@@ -457,6 +457,20 @@ other copies before retiring a key.
 
 ### Reconciling retirement evidence across storage scopes
 
+For upgraded single-envelope readers, pass `--require-key-descriptors`
+to `scripts/verify_retained_backup_keys.py`. Pin `"key_dependency_version": 1`
+on each applicable local, S3 or GCS archive scope in a version 3 or later
+plan. The pin makes a missing descriptor fail reconciliation. The verifier
+also checks any descriptor present without a pin. It compares the wrapping
+key and cipher against the flat report, verifies the role and scope, and
+checks the member against the independently expected directory owner
+or archive stream ID. Keep the payload cipher checks independent.
+
+The descriptor covers the authenticated envelope. A provider key version
+can remain unknown for opaque IDs, and protected tables can have additional
+field and file keys. Always reconcile the complete inventory, including
+provider resources and any multi-key receipts, before retirement.
+
 For fleet key retirement, prepare a trusted JSON plan with `version: 3`, a UTC `not_before` and
 `valid_until`, and an explicit `scopes` array. Include every relevant EC2
 account and Region, owned backup vault inventory, Compute Engine project,
