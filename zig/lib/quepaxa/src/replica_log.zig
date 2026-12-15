@@ -1157,6 +1157,11 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
 
         fn preparePayload(self: *Self, expected: u256, request: u128, data: []const u8) !?PreparedPayload {
             const kind = try payloadKind(expected, request, data);
+            if (kind == .slot_bound) {
+                if (self.voter_compaction_cut) |cut| {
+                    if (self.lostSlotBoundProposal(cut.index, request, expected)) return error.HistoricalSlot;
+                }
+            }
             const terminal = try self.terminalPayload(kind == .control, data);
             if (self.payloads.get(expected)) |existing| {
                 if (existing.lsn != 0) return null;
@@ -1338,18 +1343,27 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
         /// decision before exposing it. If the chosen content needs fetching,
         /// retain it and retry this call on the same proposer.
         pub fn receive(self: *Self, proposer: *Proposal, from: u64, reply: Reply) !Action {
-            try self.checkVoting();
-            try self.checkSlot(proposer.slot);
-            try self.checkProposalSlot(proposer.slot.index);
-            try self.checkFrontier(proposer.slot.index);
             if (!std.meta.eql(proposer.slot, reply.slot)) return error.WrongSlot;
             const peer = std.mem.indexOfScalar(u64, &self.config.members, from) orelse return error.UnknownVoter;
+            if (try self.completeKnownProposal(proposer)) |completed| return completed;
+            try self.checkProposalSlot(proposer.slot.index);
+            try self.checkFrontier(proposer.slot.index);
             const action = try proposer.receive(peer, reply);
             if (proposer.decided) |value| {
                 try self.learn(proposer.slot, value);
                 return .{ .decide = value };
             }
             return action;
+        }
+
+        /// A learned decision can finish a proposer after catch-up or a WAL
+        /// exchange. The established choice needs no more votes or payload.
+        pub fn completeKnownProposal(self: *const Self, proposer: *Proposal) !?Action {
+            try self.checkVoting();
+            const value = (try self.decision(proposer.slot)) orelse return null;
+            if (proposer.decided) |previous| if (previous != value) return error.ConflictingDecision;
+            proposer.decided = value;
+            return .{ .decide = value };
         }
 
         /// The host obtains sender from its authenticated transport. Under

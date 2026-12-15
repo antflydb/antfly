@@ -808,7 +808,13 @@ pub fn Peer(comptime Log: type) type {
 
         fn initialContent(self: *Self, step: u64, value: u256) !?Log.Content {
             if (step != 4) return null;
-            return self.localContent(value) catch |err| switch (err) {
+            try self.mutex.lock(self.io);
+            defer self.mutex.unlock(self.io);
+            return self.loadInitialPayload(value);
+        }
+
+        fn loadInitialPayload(self: *Self, value: u256) !?Log.Content {
+            return self.log.fetch(self.alloc, value) catch |err| switch (err) {
                 error.MissingPayload => null,
                 else => return err,
             };
@@ -876,8 +882,6 @@ pub fn Peer(comptime Log: type) type {
 
         fn predecessorDecision(self: *Self, slot: Log.SlotId) !?u256 {
             if (!self.log.config.ordered_membership or slot.index <= 1 or self.config.max_prefix_entries_per_vote == 0) return null;
-            try self.mutex.lock(self.io);
-            defer self.mutex.unlock(self.io);
             if (slot.index - 1 > self.log.committed) return null;
             var predecessor = slot;
             predecessor.index -= 1;
@@ -895,9 +899,14 @@ pub fn Peer(comptime Log: type) type {
             // All first-step requests carry the same value, including when
             // their recorder priorities differ. Join every RPC before freeing
             // the shared, verified WAL frame.
-            const content = try self.initialContent(p.step, p.proposal.value);
+            const predecessor, const content = prepare: {
+                try self.mutex.lock(self.io);
+                defer self.mutex.unlock(self.io);
+                if (try self.log.completeKnownProposal(p)) |completed| return completed;
+                const predecessor = try self.predecessorDecision(p.slot);
+                break :prepare .{ predecessor, if (p.step == 4) try self.loadInitialPayload(p.proposal.value) else null };
+            };
             defer if (content) |c| c.deinit(self.alloc);
-            const predecessor = try self.predecessorDecision(p.slot);
             var buffer: [n]Event = undefined;
             var sel = std.Io.Select(Event).init(self.io, &buffer);
             defer sel.cancelDiscard();
@@ -908,7 +917,17 @@ pub fn Peer(comptime Log: type) type {
             }
             const local = self.log.local;
             // The local recorder already has custody of the verified frame.
-            const local_reply = try self.voteWithContent(local, try p.request(local, random), null, null);
+            const local_reply = self.voteWithContent(local, try p.request(local, random), null, null) catch |err| switch (err) {
+                error.HistoricalSlot => {
+                    // The local WAL can be replaced between preparing the
+                    // round and voting. Its verified choice still settles it.
+                    try self.mutex.lock(self.io);
+                    defer self.mutex.unlock(self.io);
+                    if (try self.log.completeKnownProposal(p)) |completed| return completed;
+                    return err;
+                },
+                else => return err,
+            };
             const action = try self.accept(p, local, local_reply);
             if (action != .wait) return action;
             for (1..n) |_| {
@@ -1623,6 +1642,7 @@ pub fn Peer(comptime Log: type) type {
             var proposal = blk: {
                 const protection = try self.lockForMutation();
                 defer self.unlockAfterMutation(protection);
+                if (self.log.committed >= slot.index) return;
                 const c = got.message.content;
                 try self.log.retain(c.value, c.request, c.bytes);
                 break :blk try self.log.propose(slot.index, c.value);

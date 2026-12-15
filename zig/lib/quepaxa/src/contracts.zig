@@ -1378,6 +1378,12 @@ test "slot-bound invocations preserve positions without retaining reusable reque
     const independent = Log.slotBoundDigest(Log.slotBoundRequest(1, 72), command);
     try std.testing.expect(value != independent);
     try source.retain(independent, Log.slotBoundRequest(1, 72), command);
+    var losing_proposal = try source.propose(1, independent);
+    const delayed_reply = try source.record(.{
+        .slot = losing_proposal.slot,
+        .step = 4,
+        .proposal = .{ .value = independent, .priority = 1, .author = source.local },
+    });
     const wrong = Log.slotBoundRequest(2, 71);
     try std.testing.expectError(error.WrongSlot, source.catchUp(2, try source.slot(1), Log.slotBoundDigest(wrong, command), wrong, command));
     try source.catchUp(2, try source.slot(1), value, first, command);
@@ -1406,7 +1412,15 @@ test "slot-bound invocations preserve positions without retaining reusable reque
     packed_slot[4] ^= 1;
     var donor = try Log.recoverCompactedVoter(a, &donor_wal, config, cut, options);
     defer donor.deinit();
+    try std.testing.expectError(error.SnapshotRequired, donor.completeKnownProposal(&losing_proposal));
     try donor.confirmCompactedApplication(options.snapshot);
+    const compacted_lsn = donor_wal.lastLsn();
+    try std.testing.expectError(error.HistoricalSlot, donor.retain(independent, Log.slotBoundRequest(1, 72), command));
+    try std.testing.expectEqual(compacted_lsn, donor_wal.lastLsn());
+    var in_flight = losing_proposal;
+    try std.testing.expectEqualDeep(Log.Action{ .decide = value }, try donor.receive(&in_flight, config.node, delayed_reply));
+    try std.testing.expectEqualDeep(Log.Action{ .decide = value }, (try donor.completeKnownProposal(&losing_proposal)).?);
+    try std.testing.expectEqual(@as(?u256, value), losing_proposal.decided);
     try std.testing.expectError(error.MissingPayload, donor.fetch(a, independent));
     const transferred = try donor.compactedVoterHistoryEntry(a, 1);
     defer transferred.deinit(a);

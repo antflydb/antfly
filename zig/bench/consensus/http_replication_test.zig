@@ -414,6 +414,8 @@ test "QuePaxa HTTP slot-bound retries recover by position and distinguish identi
     var rng = std.Random.DefaultPrng.init(27);
     const random = rng.random();
     const command = "identical update";
+    const losing_request = Log.slotBoundRequest(1, 12);
+    var stale = try second.log.proposeWithPayload(1, Log.slotBoundDigest(losing_request, command), losing_request, command);
     cluster.stop(1);
     try std.testing.expectEqual(1, try first.submitSlotBoundAfter(0, 11, command, random, 32));
     try cluster.recover(1);
@@ -424,6 +426,11 @@ test "QuePaxa HTTP slot-bound retries recover by position and distinguish identi
     try std.testing.expectEqual(2, try second.submitSlotBoundAfter(1, 12, command, random, 32));
     try std.testing.expectEqual(0, second.log.first_requests.count());
     try std.testing.expectEqual(Log.slotBoundDigest(Log.slotBoundRequest(2, 12), command), (try second.log.committedPosition(2)).value);
+    cluster.stop(2);
+    const stable = second.log.store.last_lsn;
+    const first_choice = Log.slotBoundDigest(Log.slotBoundRequest(1, 11), command);
+    try std.testing.expectEqualDeep(Log.Action{ .decide = first_choice }, try second.round(&stale, random));
+    try std.testing.expectEqual(stable, second.log.store.last_lsn);
 }
 
 test "QuePaxa HTTP sends a predecessor hint with the next vote and retries without it on frame limits" {
