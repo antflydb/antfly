@@ -136555,10 +136555,16 @@ fn runScopedSplitQuality(path: []const u8) !void {
             });
             defer result.deinit();
             if (result.hits.len != 100) return error.IncompleteScopedResult;
+            // Include the physical identity even when mutations remap an
+            // oracle row. Never emit the ordered IDs in a receipt.
+            var ordered = std.crypto.hash.sha2.Sha256.init(.{});
             for (result.hits, 0..) |hit, rank| {
                 if (!std.mem.startsWith(u8, hit.id, "q-")) return error.ForeignOracleKey;
                 const physical = try std.fmt.parseInt(usize, hit.id[2..], 10);
                 if (physical >= keys.len or !std.mem.eql(u8, keys[physical], hit.id)) return error.ForeignOracleKey;
+                var encoded: [8]u8 = undefined;
+                std.mem.writeInt(u64, &encoded, @intCast(physical), .little);
+                ordered.update(&encoded);
                 const i = logical[physical];
                 if (i >= plan.rows.len or plan.rows[i].tenant != probe.tenant or plan.rows[i].scopes & mask == 0) return error.ForeignOracleKey;
                 if (std.mem.indexOfScalar(usize, ranking[0..rank], i) != null) return error.DuplicateOracleHit;
@@ -136571,6 +136577,9 @@ fn runScopedSplitQuality(path: []const u8) !void {
                 const owner = doc.value.object.get("tenant") orelse return error.MissingPageProjection;
                 if (page != .string or owner != .string or !std.mem.eql(u8, page.string, keys[i]) or !std.mem.eql(u8, owner.string, tenant)) return error.PrimaryProjectionMismatch;
             }
+            var ranked_digest: [32]u8 = undefined;
+            ordered.final(&ranked_digest);
+            std.debug.print("split_rank order={} pass={} ordinal={} sha256={s}\n", .{ seed, pass, ordinal, std.fmt.bytesToHex(ranked_digest, .lower) });
             const hits10 = try probe.recall(ranking[0..10], probe.ties10);
             const hits100 = try probe.recall(ranking, probe.ties100);
             std.debug.print("split_quality order={} pass={} ordinal={} scope={} tenant={} held_out={} hits10={} hits100={}\n", .{ seed, pass, ordinal, probe.scope, probe.tenant, probe.held_out, hits10, hits100 });

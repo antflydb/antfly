@@ -20,6 +20,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import subprocess
 import tempfile
 from pathlib import Path
@@ -28,6 +29,7 @@ from passage_split_quality import (
     fixture_digest,
     guarded_routing,
     matching_budget,
+    ordered_digests,
     receipts,
     synthetic,
 )
@@ -40,6 +42,7 @@ def verify(logs, seed, mutations, probes, digest):
     """Keep lost hits visible even when increases elsewhere offset them."""
     results = {}
     counts = {}
+    rankings = {}
     for arm in ARMS:
         if fixture_digest(logs[arm]) != digest:
             raise ValueError("wrong split sample")
@@ -51,13 +54,28 @@ def verify(logs, seed, mutations, probes, digest):
             probes=probes,
             diagnostic=arm if arm == "matching_rows" else None,
         )
+        rankings[arm] = ordered_digests(logs[arm], seed, len(rows))
         results[arm] = rows
         counts[arm] = [sum(row[k] for row in rows) for k in (3, 4)]
     old = guarded_routing(logs["default"])
     new = matching_budget(logs["matching_rows"])
     if not old["guarded"] or not new["activated"]:
         raise ValueError("repetitive split guard was never exercised")
+    # A complete oracle must have inspected every guarded matrix.
+    candidate = logs["matching_rows"]
+    guarded = re.findall(r"split_matching members=(\d+) guarded=true ", candidate)
+    checked = re.findall(
+        r"^split_routing_check members=(\d+) mismatches=0$", candidate, re.M
+    )
+    if (
+        checked != guarded
+        or len(checked) != new["activated"]
+        or sum(log.count("split_routing_check ") for log in logs.values())
+        != len(checked)
+    ):
+        raise ValueError("missing or changed exact routing matrix")
     return dict(
+        verified_routing_rows=sum(map(int, checked)),
         seed=seed,
         mutations=mutations,
         hits10_and_100=counts,
@@ -65,9 +83,23 @@ def verify(logs, seed, mutations, probes, digest):
             x != y
             for x, y in zip(results["default"], results["matching_rows"], strict=True)
         ),
+        ordered_changes_from_default={
+            arm: sum(
+                x != y for x, y in zip(rankings["default"], rankings[arm], strict=True)
+            )
+            for arm in ("exact", "matching_rows")
+        },
         default_budget=old,
         matching_budget=new,
     )
+
+
+def require_matching(report):
+    if (
+        report["changed_from_default"]
+        or report["ordered_changes_from_default"]["matching_rows"]
+    ):
+        raise ValueError("matching rows changed scoped search results")
 
 
 def run(binary, path, seed, mutations, arm):
@@ -79,6 +111,7 @@ def run(binary, path, seed, mutations, arm):
         env["ANTFLY_HBC_SPLIT_REUSE"] = "0"
     elif arm == "matching_rows":
         env["ANTFLY_BENCH_SPLIT_DIAGNOSTIC"] = arm
+        env["ANTFLY_BENCH_VERIFY_SPLIT_ROUTING"] = "1"
     result = subprocess.run(
         [
             binary,
@@ -125,3 +158,4 @@ if __name__ == "__main__":
                     ),
                     flush=True,
                 )
+                require_matching(report)
