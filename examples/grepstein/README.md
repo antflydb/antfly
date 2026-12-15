@@ -298,7 +298,8 @@ A successful check alone does not qualify a backfill.
 Screen saved image responses from older standalone or composed readers with
 `python3 check_ocr_pilot.py --audit responses/*.json`. It prints one JSON line
 per suspect page with the filename, zero-based position in the response array
-and reason. Exit code 1 means review is needed. Match positions to the original
+and reason. Unreadable JSON or an invalid batch is flagged at file level.
+Exit code 1 means review is needed. Match positions to the original
 request before planning any repair. Complex tables, merged cells, omitted HTML
 end tags and genuinely blank pages also require review. Consistently missing
 columns can escape detection without known dimensions. The audit neither
@@ -319,7 +320,9 @@ python3 check_ocr_pilot.py --compare accurate.json verifier.json
 
 The counts distinguish exact text after trimming, identical words with matching
 or different cell layouts, changed words and cases needing manual review.
-The comparison is diagnostic. Inspect originals and record the model revisions
+Incomplete pages, malformed tables and mismatched source hashes when both
+are present count as needing review, even for identical text. The comparison
+is diagnostic. Inspect originals and record the model revisions
 and source hashes separately. Equal words can still hide shifted values. The
 runtime still requires exact text and the existing source and structure checks.
 

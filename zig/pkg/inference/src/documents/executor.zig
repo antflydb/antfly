@@ -76,13 +76,13 @@ fn verify(driver: Driver, a: A, page: c.Page, region: ?c.Region, candidate: Cand
     return .{ .outcome = if (driver.validate_fn) |call| try call(driver.ptr, page, region, candidate, run) else .unsupported };
 }
 
+fn invalidTable(a: A, candidate: Candidate) !bool {
+    for (candidate.findings) |code| if (std.mem.eql(u8, code, "unresolved_table_markup")) return true;
+    return tabular.hasInvalidTable(a, candidate.text);
+}
+
 fn meaningful(text: []const u8) bool {
-    if (!std.unicode.utf8ValidateSlice(text)) return false;
-    var count: usize = 0;
-    for (text) |b| if (b > ' ' and b != 0x7f) {
-        count += 1;
-    };
-    return count > 0;
+    return !tabular.emptyTranscript(text);
 }
 
 fn selectedBinding(def: c.Definition, action: Action) !?c.Binding {
@@ -142,9 +142,12 @@ pub fn readPageReported(a: A, def: c.Definition, driver: Driver, page_index: usi
     // Initial model output is a candidate too. A non-empty string does not
     // demonstrate coverage of source text that the adapter already observed.
     const missing_native = !support.coversNative(page.native_text, candidate.text);
+    const truncated = candidate.truncated or candidate.status == .truncated;
+    const empty_image = page.kind != .audio and !meaningful(candidate.text);
+    const invalid_table = page.kind != .audio and !truncated and try invalidTable(a, candidate);
     var verified_repair: ValidationReceipt = .{ .outcome = .unsupported };
     var verification_interruption: ?anyerror = null;
-    if (missing_native and ir.hasFinding(page, "native_font_fallback")) {
+    if (missing_native and !truncated and candidate.status != .unresolved and !empty_image and !invalid_table and ir.hasFinding(page, "native_font_fallback")) {
         verified_repair = verify(driver, a, page, null, candidate, run) catch |err| switch (err) {
             error.DocumentBudgetExhausted, error.DocumentRendererUnavailable => blk: {
                 verification_interruption = err;
@@ -159,15 +162,13 @@ pub fn readPageReported(a: A, def: c.Definition, driver: Driver, page_index: usi
     const supported_repair = verified_repair.outcome == .source_supported;
     try ir.finding(a, &page, "native_text_superseded_by_verification", supported_repair);
     try ir.finding(a, &page, "native_text_coverage_incomplete", missing_native and !supported_repair);
-    if (missing_native and !supported_repair) page.status = .unresolved;
+    if (!truncated and missing_native and !supported_repair) page.status = .unresolved;
     // A missing cell can shift every value under the wrong header. Retain
     // the source text and retry the whole page, even with confident regions.
-    const invalid_table = page.kind != .audio and page.status != .truncated and try tabular.hasInvalidTable(a, page.text);
     if (invalid_table) {
         page.status = .unresolved;
         try ir.finding(a, &page, "unresolved_table_markup", true);
     }
-    const empty_image = page.kind != .audio and !meaningful(page.text);
     if (empty_image and page.status == .complete) page.status = .unresolved;
     var refined_whole = false;
     if (empty_image or invalid_table or (missing_native and !supported_repair) or page.status == .truncated) {
@@ -210,7 +211,7 @@ pub fn readPageReported(a: A, def: c.Definition, driver: Driver, page_index: usi
             page.base_reader_attribution = page.reader_attribution orelse page.base_reader_attribution;
             page.reader_attribution = null;
             page.blocks = &.{};
-            try ir.finding(a, &page, "unresolved_table_markup", false);
+            if (page.status == .complete) try ir.finding(a, &page, "unresolved_table_markup", false);
             try ir.finding(a, &page, "table_reference_unresolved", false);
         }
         const projection = try ir.projectRevisedTables(a, page.tables, page.regions, revisions, run.limits.max_regions);
@@ -495,7 +496,7 @@ fn refineInto(a: A, def: c.Definition, driver: Driver, page_index: usize, page: 
         // no validator can establish support for the replacement. Incomplete
         // candidates cannot replace it, so skip expensive corroboration.
         const complete = meaningful(candidate.text) and !candidate.truncated and (candidate.status == null or candidate.status.? == .complete) and
-            (page.kind == .audio or !try tabular.hasInvalidTable(scratch.allocator(), candidate.text));
+            (page.kind == .audio or !try invalidTable(scratch.allocator(), candidate));
         const receipt: ValidationReceipt = if (complete and (driver.validate_fn != null or driver.verify_fn != null)) verified: {
             try run.emit(.{ .phase = .verification, .source_id = page.source_id, .page_number = page.number, .model = binding.model, .region_id = if (current.*) |v| v.id else null });
             break :verified try verify(driver, scratch.allocator(), page.*, current.*, candidate, run);
@@ -1328,7 +1329,7 @@ test "composed OCR retries shifted table cells and never accepts a ragged replac
         }
     };
     const def: c.Definition = .{ .models = &.{ .{ .name = "fast", .model = "fast", .operation = .read }, .{ .name = "accurate", .model = "accurate", .operation = .read } }, .read = .{ .reader = "fast", .accurate_reader = "accurate" } };
-    for ([_][]const u8{ Fake.bad, "A|B\n---|---\nMonday", "", " \t" }) |initial| for ([_]bool{ true, false }) |fixed| {
+    for ([_][]const u8{ Fake.bad, "A|B\n---|---\nMonday", "", " \t", "\u{a0}\u{3000}" }) |initial| for ([_]bool{ true, false }) |fixed| {
         var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
         defer arena.deinit();
         var run = c.Run{ .limits = def.budget };

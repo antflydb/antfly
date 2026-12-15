@@ -164,7 +164,10 @@ fn span(tag: xml.Tag, name: []const u8) !usize {
         if (i == start) return error.InvalidDocumentTable;
         const key = tag.raw[start..i];
         while (i < tag.raw.len and std.ascii.isWhitespace(tag.raw[i])) i += 1;
-        if (i >= tag.raw.len or tag.raw[i] != '=') continue;
+        if (i >= tag.raw.len or tag.raw[i] != '=') {
+            if (std.ascii.eqlIgnoreCase(key, name)) return error.InvalidDocumentTable;
+            continue;
+        }
         i += 1;
         while (i < tag.raw.len and std.ascii.isWhitespace(tag.raw[i])) i += 1;
         if (i == tag.raw.len) return error.InvalidDocumentTable;
@@ -174,6 +177,7 @@ fn span(tag: xml.Tag, name: []const u8) !usize {
         const begin = i;
         while (i < tag.raw.len and (if (quoted) tag.raw[i] != quote else !std.ascii.isWhitespace(tag.raw[i]))) i += 1;
         if (std.ascii.eqlIgnoreCase(key, name)) {
+            for (tag.raw[begin..i]) |digit| if (!std.ascii.isDigit(digit)) return error.InvalidDocumentTable;
             const n = std.fmt.parseInt(usize, tag.raw[begin..i], 10) catch return error.InvalidDocumentTable;
             if (value != null or n == 0 or n > 65536) return error.InvalidDocumentTable;
             value = n;
@@ -233,11 +237,13 @@ fn appendHtmlText(a: A, out: *std.ArrayList(u8), raw: []const u8) !void {
     try out.appendSlice(a, raw[pos..]);
 }
 
-fn htmlTable(a: A, raw: []const u8, id: usize, origin: types.Origin) !Table {
+fn htmlTable(a: A, raw: []const u8, id: usize, origin: types.Origin, comptime validate_only: bool) !Table {
     var parser: xml.Xml = .{ .bytes = raw, .html = true };
     var cells: std.ArrayList(Cell) = .empty;
     // Each entry is the first free row for that column, including merged headers.
     var occupied: std.ArrayList(usize) = .empty;
+    defer occupied.deinit(a);
+    var area: u64 = 0;
     var rows: usize = 0;
     var col: usize = 0;
     var in_row = false;
@@ -245,7 +251,9 @@ fn htmlTable(a: A, raw: []const u8, id: usize, origin: types.Origin) !Table {
     var content: std.ArrayList(u8) = .empty;
     while (try parser.next()) |tok| switch (tok) {
         .text => |s| if (active != null) {
-            try appendHtmlText(a, &content, s);
+            if (validate_only) {
+                if (!std.unicode.utf8ValidateSlice(s)) return error.InvalidDocumentTable;
+            } else try appendHtmlText(a, &content, s);
         },
         .tag => |tag| {
             const name = tag.local();
@@ -259,12 +267,15 @@ fn htmlTable(a: A, raw: []const u8, id: usize, origin: types.Origin) !Table {
             } else if (std.ascii.eqlIgnoreCase(name, "th") or std.ascii.eqlIgnoreCase(name, "td")) {
                 if (!in_row) return error.InvalidDocumentTable;
                 if (!tag.closing) {
-                    if (active != null or cells.items.len >= max_cells) return error.InvalidDocumentTable;
+                    if (active != null) return error.InvalidDocumentTable;
                     while (col < occupied.items.len and occupied.items[col] >= rows) col += 1;
                     const width = try span(tag, "colspan");
                     if (col + width > 65536) return error.InvalidDocumentTable;
                     if (occupied.items.len < col + width) try occupied.appendNTimes(a, 0, col + width - occupied.items.len);
                     const height = try span(tag, "rowspan");
+                    // Bound cumulative span expansion as well as explicit cells.
+                    area += @as(u64, height) * width;
+                    if (area > max_cells) return error.InvalidDocumentTable;
                     for (occupied.items[col..][0..width]) |*until| {
                         if (until.* >= rows) return error.InvalidDocumentTable;
                         until.* = rows + height - 1;
@@ -275,21 +286,17 @@ fn htmlTable(a: A, raw: []const u8, id: usize, origin: types.Origin) !Table {
                 if (tag.closing or tag.empty) {
                     var cell = active orelse return error.InvalidDocumentTable;
                     cell.text = content.items;
-                    try cells.append(a, cell);
+                    if (!validate_only) try cells.append(a, cell);
                     active = null;
                     content = .empty;
                 }
-            } else if (std.ascii.eqlIgnoreCase(name, "br") and active != null and !tag.closing) try content.append(a, '\n');
+            } else if (!validate_only and std.ascii.eqlIgnoreCase(name, "br") and active != null and !tag.closing) try content.append(a, '\n');
         },
     };
     const table: Table = .{ .id = id, .rows = rows, .columns = occupied.items.len, .cells = cells.items, .origin = origin };
-    try table.validate();
-    // The placement pass already rejects overlaps. A smaller covered area
-    // means that at least one row lost cells. Never guess where to insert
-    // blanks, especially when redacted columns precede visible content.
-    var area: u64 = 0;
-    for (table.cells) |cell| area += @as(u64, cell.row_span) * cell.column_span;
-    if (area != @as(u64, table.rows) * table.columns) return error.InvalidDocumentTable;
+    for (occupied.items) |until| if (until > rows) return error.InvalidDocumentTable;
+    if (area == 0 or area != @as(u64, rows) * occupied.items.len) return error.InvalidDocumentTable;
+    if (!validate_only) try table.validate();
     return table;
 }
 
@@ -345,7 +352,7 @@ fn tableOpening(bytes: []const u8) ?usize {
     var pos: usize = 0;
     while (std.ascii.findIgnoreCase(bytes[pos..], "<table")) |offset| {
         pos += offset + "<table".len;
-        if (pos < bytes.len and (bytes[pos] == '>' or std.ascii.isWhitespace(bytes[pos]))) return pos - "<table".len;
+        if (pos == bytes.len or bytes[pos] == '>' or bytes[pos] == '/' or std.ascii.isWhitespace(bytes[pos])) return pos - "<table".len;
     }
     return null;
 }
@@ -354,9 +361,7 @@ fn tableOpening(bytes: []const u8) ?usize {
 /// materializing blocks on the common path without table markup.
 pub fn hasInvalidTable(a: A, bytes: []const u8) !bool {
     if (tableOpening(bytes) == null and std.mem.indexOfScalar(u8, bytes, '|') == null) return false;
-    var scratch = std.heap.ArenaAllocator.init(a);
-    defer scratch.deinit();
-    const parsed = try TextFormat.ocr_markup.structure(scratch.allocator(), bytes);
+    const parsed = try scanMarkup(a, bytes, max_cells, true, true);
     return parsed.findings.len != 0;
 }
 
@@ -365,6 +370,10 @@ pub fn transcription(a: A, bytes: []const u8) !Structure {
 }
 
 fn transcriptionWithCellLimit(a: A, bytes: []const u8, markdown_cell_limit: usize, strict: bool) !Structure {
+    return scanMarkup(a, bytes, markdown_cell_limit, strict, false);
+}
+
+fn scanMarkup(a: A, bytes: []const u8, markdown_cell_limit: usize, strict: bool, comptime validate_only: bool) !Structure {
     var tables: std.ArrayList(Table) = .empty;
     var blocks: std.ArrayList(Block) = .empty;
     var pos: usize = 0;
@@ -397,14 +406,14 @@ fn transcriptionWithCellLimit(a: A, bytes: []const u8, markdown_cell_limit: usiz
             block.kind = .code;
         } else if (tableOpening(bytes[start..pos])) |offset| {
             const open = start + offset;
-            if (trim(u8, bytes[start..open], ws).len != 0) try blocks.append(a, .{ .kind = .paragraph, .start = start, .end = open });
+            if (!validate_only and trim(u8, bytes[start..open], ws).len != 0) try blocks.append(a, .{ .kind = .paragraph, .start = start, .end = open });
             block.start = open;
             if (std.ascii.findIgnoreCase(bytes[open..], "</table>")) |close| {
                 pos = open + close + "</table>".len;
-                if (htmlTable(a, bytes[open..pos], tables.items.len, origin)) |table| {
+                if (htmlTable(a, bytes[open..pos], tables.items.len, origin, validate_only)) |table| {
                     block.kind = .table;
                     block.table_id = table.id;
-                    try tables.append(a, table);
+                    if (!validate_only) try tables.append(a, table);
                 } else |err| switch (err) {
                     error.OutOfMemory => return err,
                     else => malformed = true,
@@ -429,6 +438,7 @@ fn transcriptionWithCellLimit(a: A, bytes: []const u8, markdown_cell_limit: usiz
                 }
             }
             if (rectangular and divider == width and width <= markdown_cell_limit / rows) {
+                if (validate_only) continue;
                 const header = try markdownRow(a, line);
                 var cells = try std.ArrayList(Cell).initCapacity(a, rows * header.len);
                 try appendRow(a, &cells, header, header.len, 0);
@@ -445,6 +455,10 @@ fn transcriptionWithCellLimit(a: A, bytes: []const u8, markdown_cell_limit: usiz
         } else if (line[0] == '#' or std.mem.eql(u8, label, "title")) {
             block.kind = .heading;
         } else if (std.mem.eql(u8, label, "list") or std.mem.startsWith(u8, line, "- ") or std.mem.startsWith(u8, line, "* ") or std.mem.startsWith(u8, line, "+ ") or (std.ascii.isDigit(line[0]) and std.mem.indexOf(u8, line, ". ") != null)) block.kind = .list;
+        if (validate_only) {
+            if (malformed) break;
+            continue;
+        }
         block.end = pos;
         if (grounding == null and blocks.items.len > 0 and (block.kind == .paragraph or block.kind == .list)) {
             const last = &blocks.items[blocks.items.len - 1];
@@ -570,11 +584,38 @@ test "OCR rejects missing cells without shifting data across redacted columns" {
 
 /// A model stop token alone cannot establish that a page was read.
 pub fn emptyTranscript(bytes: []const u8) bool {
-    return std.mem.trim(u8, bytes, &std.ascii.whitespace).len == 0;
+    // Include Unicode White_Space, control bytes and standalone BOM/zero-width spaces.
+    const view = std.unicode.Utf8View.init(bytes) catch return true;
+    var it = view.iterator();
+    while (it.nextCodepoint()) |cp| switch (cp) {
+        0...0x20, 0x7f...0xa0, 0x1680, 0x2000...0x200b, 0x2028, 0x2029, 0x202f, 0x205f, 0x3000, 0xfeff => {},
+        else => return false,
+    };
+    return true;
 }
 
 pub fn unresolvedOcr(a: A, bytes: []const u8) !bool {
     return emptyTranscript(bytes) or try hasInvalidTable(a, bytes);
+}
+
+/// Recheck retained OCR before consuming its text. Native pages and silent
+/// audio can legitimately have no transcript. Legacy plain segments have no kind.
+pub fn validateReadPage(a: A, page: std.json.Value, text: []const u8) !void {
+    if (page != .object) return error.InvalidDocumentArtifact;
+    if (page.object.get("status")) |status| {
+        if (status != .null and (status != .string or !std.mem.eql(u8, status.string, "complete"))) return error.DocumentUnresolved;
+    }
+    if (page.object.get("findings")) |findings| if (findings == .array) {
+        for (findings.array.items) |code| {
+            if (code == .string and std.mem.eql(u8, code.string, "unresolved_table_markup")) return error.DocumentUnresolved;
+        }
+    };
+    const kind = page.object.get("kind") orelse .null;
+    const origin = page.object.get("origin") orelse .null;
+    if (kind == .string and std.mem.eql(u8, kind.string, "audio")) return;
+    const image = kind == .string and std.mem.eql(u8, kind.string, "image");
+    const transcribed = origin == .string and std.mem.eql(u8, origin.string, "transcription");
+    if ((image or transcribed) and try unresolvedOcr(a, text)) return error.DocumentUnresolved;
 }
 
 test "OCR Markdown requires explicit cells and preserves escaped pipes and code" {
@@ -600,4 +641,14 @@ test "OCR Markdown retains malformed source without emitting a padded grid" {
     try std.testing.expectEqualStrings("A|B\n---|---\nMonday\n", source[result.blocks[0].start..result.blocks[0].end]);
     try std.testing.expectEqual(1, result.tables.len);
     try std.testing.expectEqualStrings("C", result.tables[0].cells[0].text);
+}
+
+test "OCR validation bounds span work and does not materialize Markdown cells" {
+    const a = std.testing.allocator;
+    try std.testing.expect(try hasInvalidTable(a, "<table><tr><td colspan>A</td></tr></table>"));
+    try std.testing.expect(try hasInvalidTable(a, "<table><tr><td colspan=65536 rowspan=16>A</td></tr>" ++ "<tr></tr><tr></tr><tr></tr><tr></tr><tr></tr><tr></tr><tr></tr><tr></tr><tr></tr><tr></tr><tr></tr><tr></tr><tr></tr><tr></tr><tr></tr>" ++ "</table>"));
+    try std.testing.expect(try hasInvalidTable(a, "Caption <table"));
+    try std.testing.expect(!try hasInvalidTable(std.testing.failing_allocator, "x|y\n---|---\n" ++ "1|2\n3|4\n"));
+    try std.testing.expect(try unresolvedOcr(a, "\u{feff}\u{00a0}\u{3000}\u{200b}"));
+    try std.testing.expect(!try unresolvedOcr(a, "\u{3000}文"));
 }

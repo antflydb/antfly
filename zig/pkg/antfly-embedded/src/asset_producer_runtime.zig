@@ -4149,7 +4149,10 @@ pub const Runtime = struct {
         defer a.free(body);
         const result = try self.documentCall(a, cfg.model orelse return error.InvalidReaderConfig, cfg.resolvedUrl(), cfg.api_key, body, false, if (scoped) |*remote| remote else null);
         defer a.free(result);
-        const items = try readers.documentResults(a, result);
+        const items = if (input.images)
+            try readers.documentResults(a, result)
+        else
+            try readers.checkedDocumentResults(a, result, @import("antfly_documents").tabular.validateReadPage);
         defer {
             for (items) |*item| readers.deinitResult(a, item);
             a.free(items);
@@ -11157,6 +11160,13 @@ test "index document checkpoint producer uses duplex remote execution with table
         };
         fn run(self: *@This(), ctx: *httpx.Context) !httpx.Response {
             _ = self.calls.fetchAdd(1, .monotonic);
+            // Consume the opening frame before simulating an HTTP rejection.
+            // Closing with unread bytes can reset the connection during upload
+            // and mask the status and Retry-After this test needs to observe.
+            var reader = ctx.requestBodyReader();
+            const opening = try protocol.readFrame(ctx.allocator, &reader);
+            defer opening.deinit(ctx.allocator);
+            try std.testing.expectEqual(.start, opening.header.kind);
             const rejection = self.reject_status.load(.acquire);
             if (rejection == 503) {
                 try ctx.setHeader("Retry-After", "17");
@@ -11167,10 +11177,6 @@ test "index document checkpoint producer uses duplex remote execution with table
             try std.testing.expectEqualStrings("source_table", ctx.header("X-Antfly-Source-Table").?);
             try std.testing.expectEqualStrings("agent", ctx.header("X-Antfly-Document-Model").?);
             try std.testing.expectEqualStrings("1000000", ctx.header("X-Antfly-Document-Token-Budget").?);
-            var reader = ctx.requestBodyReader();
-            const opening = try protocol.readFrame(ctx.allocator, &reader);
-            defer opening.deinit(ctx.allocator);
-            try std.testing.expectEqual(.start, opening.header.kind);
             var writer = try ctx.streamResponseWithContentType(200, protocol.content_type);
             if (self.refuse_after_start.load(.acquire)) {
                 const body =
@@ -11260,6 +11266,20 @@ test "index document checkpoint producer uses duplex remote execution with table
     defer a.free(replay);
     try std.testing.expectEqualStrings("remote page", replay);
     try std.testing.expectEqual(@as(usize, 7), peer.calls.load(.acquire));
+}
+
+test "index document checkpoint producer checks OCR inside mixed documents" {
+    const a = std.testing.allocator;
+    const check = @import("antfly_documents").tabular.validateReadPage;
+    const valid =
+        \\{"data":[{"kind":"audio","origin":"transcription","text":""},{"kind":"page","origin":"native","text":""}]}
+    ;
+    const results = try readers.checkedDocumentResults(a, valid, check);
+    defer a.free(results);
+    for (results) |*item| readers.deinitResult(a, item);
+    try std.testing.expectError(error.DocumentUnresolved, readers.checkedDocumentResults(a,
+        \\{"data":[{"kind":"page","text":"ok"},{"kind":"image","status":"complete","text":"A|B\n---|---\nMonday"}]}
+    , check));
 }
 
 test "index document checkpoint producer preserves source part prompt and locator precedence" {

@@ -44,6 +44,7 @@ class PilotEvidence(unittest.TestCase):
             "events": [
                 {"phase": "reading", "model": ALIAS + "fast"},
                 {"phase": "decision", "action": "accept"},
+                {"phase": "accepted"},
             ],
             "data": [
                 {
@@ -94,6 +95,7 @@ class PilotEvidence(unittest.TestCase):
 
     def test_replacement(self):
         self.result["data"][0]["model"] = ALIAS + "accurate"
+        self.result["events"].pop()
         self.result["events"][1]["action"] = "accurate"
         with self.assertRaisesRegex(ValueError, "replacement"):
             self.verify()
@@ -101,6 +103,9 @@ class PilotEvidence(unittest.TestCase):
             {"phase": "verification", "model": ALIAS + "accurate"}
         )
         self.result["usage"]["physical_model_calls"] = 3
+        with self.assertRaisesRegex(ValueError, "replacement"):
+            self.verify()
+        self.result["events"].append({"phase": "accepted"})
         self.assertEqual(self.verify()["producer"], ALIAS + "accurate")
 
     def test_audit_old_batch(self):
@@ -157,5 +162,38 @@ class PilotEvidence(unittest.TestCase):
         self.assertEqual(
             compare(reply(md), reply(md + "\n\nTotal 41")), "different_text"
         )
+        self.assertEqual(compare(source, reply("")), "needs_review")
+        self.assertEqual(compare(reply("<REDACTED> 42"), reply("42")), "different_text")
+
+    def test_incomplete_evidence(self):
+        item = self.result["data"][0]
+        item["text"] = "<table><tr><td>1<td>2</tr><tr><td>3</tr></table> footer"
         with self.assertRaises(ValueError):
-            compare(source, reply(""))
+            check(b"image", self.result, ["footer"])
+        self.assertEqual(compare(self.result, self.result), "needs_review")
+        rows = [
+            None,
+            {},
+            dict(item, text=None),
+            dict(item, text="\ufeff\u200b"),
+            dict(item, text="valid"),
+        ]
+        self.assertEqual([f["position"] for f in audit({"data": rows})], [0, 1, 2, 3])
+
+    def test_different_sources(self):
+        other = dict(
+            self.result,
+            document=dict(self.result["document"], sources=[{"sha256": "f" * 64}]),
+        )
+        self.assertEqual(compare(self.result, other), "needs_review")
+
+    def test_rejected_attempt(self):
+        self.result["data"][0]["model"] = ALIAS + "accurate"
+        self.result["usage"]["physical_model_calls"] = 3
+        self.result["events"][1:2] = [
+            {"phase": "decision", "action": "accurate"},
+            {"phase": "verification", "model": ALIAS + "accurate"},
+            {"phase": "unresolved", "model": ALIAS + "accurate"},
+        ]
+        with self.assertRaisesRegex(ValueError, "replacement"):
+            self.verify()
