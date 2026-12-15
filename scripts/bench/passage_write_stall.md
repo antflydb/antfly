@@ -7023,3 +7023,42 @@ The measurements above predate this change. Sharing remains opt-in.
 Run `zig build antfly-cold-storage-test` locally or build the standalone
 Linux suite with `zig build install-cold-storage-tests -Dtarget=aarch64-linux-musl`
 and run `cold-storage-tests --require-no-skips` on the matched VM.
+
+### Streaming checkpoint verification with writer CRC reuse
+
+At v0.3.x `f1a7eab844`, the Linux arm64 ReleaseFast
+`source-vector-checkpoint-bench` had SHA-256
+`ba4aceff88715ef266443e8e3849e852fc0e2b37f726499ebd344974f9e523b3`.
+Use `zig build install-source-vector-checkpoint-bench --release=fast -Dstrip=true -Dtarget=aarch64-linux-musl`.
+On the 4-vCPU, 8 GiB VM the container used 1,536 MiB, no swap and
+a fresh ext4 workspace on the device capped at 300 reads/s.
+Set `ANTFLY_TEST_WORKSPACE` to that writable directory and
+`ANTFLY_BENCH_DENSE_IO_DEVICE` to the underlying device's major:minor.
+
+```sh
+ANTFLY_BENCH_INCREMENTAL_SHARING=1 ./source-vector-checkpoint-bench \
+  --suite-filter 'source checkpoint foreground write latency benchmark incremental payload sharing' \
+  --require-no-skips
+```
+
+Each distribution ran control, shared, shared, control. Both arms
+created compact metadata. Each cold probe resolved 1,334 logical
+references, checked the returned versions and compared the original
+payload bytes. The probe excludes HBC traversal, concurrent ingestion,
+projection and HTTP. Times below are seconds for the complete probe or
+checkpoint. The two observations per treatment appear in execution order.
+
+| Input | Control reads | Shared reads | Control cold | Shared cold | Control checkpoint | Shared checkpoint |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 8,192 unique | 2,448 | 2,448 | 8.120 / 8.110 | 8.116 / 8.107 | 1.572 / 1.497 | 1.533 / 2.359 |
+| 8,192 rows, 64 values | 2,443 | 474 | 8.117 / 8.114 | 1.526 / 1.522 | 1.426 / 1.171 | 1.454 / 1.450 |
+| 65,536 mixed | 4,129 | 3,652 | 13.710 / 13.724 | 12.122 / 12.108 | 2.534 / 2.061 | 2.234 / 1.955 |
+
+All 24 warm repeats issued zero device reads. Every reopened store
+preserved the live redirect count and original artifacts. Enabled runs
+retained 0, 8,128 and 16,320 redirects respectively, with peak charged
+scratch of 821,888, 528,832 and 27,584,320 bytes. Unique inputs emitted
+no redirect table. The isolated cold gains on repeated and mixed inputs
+do not establish the concurrent ingestion, p95 or restart gates. The
+comparison varies sharing itself and cannot isolate the cost of CRC
+reuse from the earlier collector.
