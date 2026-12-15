@@ -30,7 +30,10 @@ fn span(tag: xml.Tag, name: []const u8) !usize {
         if (i == start) return error.InvalidDocumentTable;
         const key = tag.raw[start..i];
         while (i < tag.raw.len and std.ascii.isWhitespace(tag.raw[i])) i += 1;
-        if (i >= tag.raw.len or tag.raw[i] != '=') continue;
+        if (i >= tag.raw.len or tag.raw[i] != '=') {
+            if (std.ascii.eqlIgnoreCase(key, name)) return error.InvalidDocumentTable;
+            continue;
+        }
         i += 1;
         while (i < tag.raw.len and std.ascii.isWhitespace(tag.raw[i])) i += 1;
         if (i == tag.raw.len) return error.InvalidDocumentTable;
@@ -40,6 +43,7 @@ fn span(tag: xml.Tag, name: []const u8) !usize {
         const begin = i;
         while (i < tag.raw.len and (if (quoted) tag.raw[i] != quote else !std.ascii.isWhitespace(tag.raw[i]))) i += 1;
         if (std.ascii.eqlIgnoreCase(key, name)) {
+            for (tag.raw[begin..i]) |digit| if (!std.ascii.isDigit(digit)) return error.InvalidDocumentTable;
             const n = std.fmt.parseInt(usize, tag.raw[begin..i], 10) catch return error.InvalidDocumentTable;
             if (value != null or n == 0 or n > 65536) return error.InvalidDocumentTable;
             value = n;
@@ -53,7 +57,7 @@ fn tableOpening(bytes: []const u8) ?usize {
     var pos: usize = 0;
     while (std.ascii.findIgnoreCase(bytes[pos..], "<table")) |offset| {
         pos += offset + "<table".len;
-        if (pos < bytes.len and (bytes[pos] == '>' or std.ascii.isWhitespace(bytes[pos]))) return pos - "<table".len;
+        if (pos == bytes.len or bytes[pos] == '>' or bytes[pos] == '/' or std.ascii.isWhitespace(bytes[pos])) return pos - "<table".len;
     }
     return null;
 }
@@ -116,7 +120,6 @@ fn validate(a: A, raw: []const u8) !void {
     var col: usize = 0;
     var in_row = false;
     var active = false;
-    var cells: usize = 0;
     while (try parser.next()) |tok| switch (tok) {
         .text => {},
         .tag => |tag| {
@@ -131,18 +134,19 @@ fn validate(a: A, raw: []const u8) !void {
             } else if (std.ascii.eqlIgnoreCase(name, "th") or std.ascii.eqlIgnoreCase(name, "td")) {
                 if (!in_row) return error.InvalidDocumentTable;
                 if (!tag.closing) {
-                    if (active or cells >= 1_000_000) return error.InvalidDocumentTable;
+                    if (active) return error.InvalidDocumentTable;
                     while (col < occupied.items.len and occupied.items[col] >= rows) col += 1;
                     const width = try span(tag, "colspan");
                     if (col + width > 65536) return error.InvalidDocumentTable;
                     if (occupied.items.len < col + width) try occupied.appendNTimes(a, 0, col + width - occupied.items.len);
                     const height = try span(tag, "rowspan");
+                    // Bound cumulative span expansion as well as explicit cells.
+                    area += @as(u64, height) * width;
+                    if (area > 1_000_000) return error.InvalidDocumentTable;
                     for (occupied.items[col..][0..width]) |*until| {
                         if (until.* >= rows) return error.InvalidDocumentTable;
                         until.* = rows + height - 1;
                     }
-                    cells += 1;
-                    area += @as(u64, height) * width;
                     col += width;
                 }
                 active = !tag.closing and !tag.empty;
@@ -166,11 +170,38 @@ test "OCR grid requires explicit gaps and respects merged cells" {
 
 /// A model stop token alone cannot establish that a page was read.
 pub fn emptyTranscript(bytes: []const u8) bool {
-    return std.mem.trim(u8, bytes, &std.ascii.whitespace).len == 0;
+    // Include Unicode White_Space, control bytes and standalone BOM/zero-width spaces.
+    const view = std.unicode.Utf8View.init(bytes) catch return true;
+    var it = view.iterator();
+    while (it.nextCodepoint()) |cp| switch (cp) {
+        0...0x20, 0x7f...0xa0, 0x1680, 0x2000...0x200b, 0x2028, 0x2029, 0x202f, 0x205f, 0x3000, 0xfeff => {},
+        else => return false,
+    };
+    return true;
 }
 
 pub fn unresolvedOcr(a: A, bytes: []const u8) !bool {
     return emptyTranscript(bytes) or try hasInvalidTable(a, bytes);
+}
+
+/// Recheck retained OCR before consuming its text. Native pages and silent
+/// audio can legitimately have no transcript. Legacy plain segments have no kind.
+pub fn validateReadPage(a: A, page: std.json.Value, text: []const u8) !void {
+    if (page != .object) return error.InvalidDocumentArtifact;
+    if (page.object.get("status")) |status| {
+        if (status != .null and (status != .string or !std.mem.eql(u8, status.string, "complete"))) return error.DocumentUnresolved;
+    }
+    if (page.object.get("findings")) |findings| if (findings == .array) {
+        for (findings.array.items) |code| {
+            if (code == .string and std.mem.eql(u8, code.string, "unresolved_table_markup")) return error.DocumentUnresolved;
+        }
+    };
+    const kind = page.object.get("kind") orelse .null;
+    const origin = page.object.get("origin") orelse .null;
+    if (kind == .string and std.mem.eql(u8, kind.string, "audio")) return;
+    const image = kind == .string and std.mem.eql(u8, kind.string, "image");
+    const transcribed = origin == .string and std.mem.eql(u8, origin.string, "transcription");
+    if ((image or transcribed) and try unresolvedOcr(a, text)) return error.DocumentUnresolved;
 }
 
 test "OCR Markdown requires explicit cells and preserves escaped pipes and code" {
@@ -185,4 +216,14 @@ test "OCR Markdown requires explicit cells and preserves escaped pipes and code"
     try std.testing.expect(!try hasInvalidTable(a, header ++ "||Monday|\n|A\\|B|Tuesday|\n# Footer"));
     try std.testing.expect(!try hasInvalidTable(a, "~~~\n" ++ header ++ "|Monday|\n~~~"));
     try std.testing.expect(!try hasInvalidTable(a, "A|B\n---|---\nA|B\\\\|"));
+}
+
+test "OCR validation bounds span work and does not materialize Markdown cells" {
+    const a = std.testing.allocator;
+    try std.testing.expect(try hasInvalidTable(a, "<table><tr><td colspan>A</td></tr></table>"));
+    try std.testing.expect(try hasInvalidTable(a, "<table><tr><td colspan=65536 rowspan=16>A</td></tr>" ++ "<tr></tr><tr></tr><tr></tr><tr></tr><tr></tr><tr></tr><tr></tr><tr></tr><tr></tr><tr></tr><tr></tr><tr></tr><tr></tr><tr></tr><tr></tr>" ++ "</table>"));
+    try std.testing.expect(try hasInvalidTable(a, "Caption <table"));
+    try std.testing.expect(!try hasInvalidTable(std.testing.failing_allocator, "x|y\n---|---\n" ++ "1|2\n3|4\n"));
+    try std.testing.expect(try unresolvedOcr(a, "\u{feff}\u{00a0}\u{3000}\u{200b}"));
+    try std.testing.expect(!try unresolvedOcr(a, "\u{3000}文"));
 }

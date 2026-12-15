@@ -27,22 +27,33 @@ ALIAS = "readers/document/ocr-"
 ROLES = ("fast", "accurate", "fallback", "verifier")
 
 
+class InvalidEvidence(ValueError):
+    """A diagnostic that contains no response content."""
+
+
 def require(ok, reason):
     if not ok:
-        raise ValueError(reason)
+        raise InvalidEvidence(reason)
 
 
 def page(response):
     require(
-        not response.get("error") and len(response["data"]) == 1, "expected one result"
+        isinstance(response, dict)
+        and not response.get("error")
+        and isinstance(response.get("data"), list)
+        and len(response["data"]) == 1,
+        "expected one result",
     )
     item = response["data"][0]
     require(
-        item.get("status") == "complete"
+        isinstance(item, dict)
+        and item.get("status") == "complete"
         and not item.get("error")
         and not item.get("truncated")
+        and isinstance(item.get("findings") or [], list)
         and "unresolved_table_markup" not in (item.get("findings") or [])
-        and item["text"].strip(),
+        and isinstance(item.get("text"), str)
+        and item["text"].replace("\ufeff", "").replace("\u200b", "").strip(),
         "incomplete page",
     )
     return item
@@ -79,13 +90,15 @@ class FlatTable(HTMLParser):
             )
             self.cells += 1
         else:
+            require(tag == "br", "unsupported HTML markup")
             return
         self.stack.append(tag)
         self.layout.append(tag)
 
     def handle_data(self, data):
         words = data.split()
-        if words and any(tag in ("td", "th") for tag in self.stack):
+        if words and self.stack:
+            require(self.stack[-1] in ("td", "th"), "text outside table cell")
             self.layout.append(tuple(words))
         self.words.extend(words)
 
@@ -120,10 +133,11 @@ def markdown_fields(line):
     return fields
 
 
-def markdown_tables(text):
+def markdown_tables(text, words=None):
     """Check widths and preserve cell boundaries for comparisons."""
     tables = []
     lines = text.splitlines()
+    last = 0
     i = 0
     while i + 1 < len(lines):
         header = lines[i].strip()
@@ -136,15 +150,16 @@ def markdown_tables(text):
             continue
         if "|" not in header:
             continue
+        if not lines[i].strip():
+            continue
         divider = markdown_fields(lines[i])
         if not all(re.fullmatch(r":?-+:?", cell) for cell in divider):
             continue
+        start = i - 1
         width = len(divider)
         table = [markdown_fields(header)]
         tables.append(table)
-        require(
-            len(markdown_fields(header)) == width, "unexpected Markdown header width"
-        )
+        require(len(table[0]) == width, "unexpected Markdown header width")
         i += 1
         while i < len(lines):
             row = lines[i].strip()
@@ -158,41 +173,79 @@ def markdown_tables(text):
             require(len(fields) == width, "unexpected Markdown row width")
             table.append(fields)
             i += 1
+        if words is not None:
+            for line in lines[last:start]:
+                words.extend(line.split())
+            words.extend(
+                word for fields in table for field in fields for word in field.split()
+            )
+            last = i
+    if words is not None:
+        for line in lines[last:]:
+            words.extend(line.split())
     return tables
 
 
+def flat_grid(text, columns=None):
+    grid = FlatTable(columns)
+    if re.search(r"<table(?=[\s>/]|$)", text, re.I):
+        try:
+            grid.feed(text)
+            grid.close()
+        except InvalidEvidence:
+            raise
+        except (AssertionError, ValueError, OverflowError):
+            raise InvalidEvidence("invalid HTML table") from None
+        require(not grid.stack and grid.rows, "unexpected table structure")
+    return grid
+
+
 def comparison_view(text):
-    # Diagnostics only. Keep case, punctuation, numeric literals, order and
-    # cell boundaries. A matching word sequence cannot authorize a repair.
-    tables = markdown_tables(text)
-    if tables:
-        require(not re.search(r"<table\b", text, re.I), "mixed table markup")
-        # Preserve each row and field separately when dropping delimiters.
-        words = []
-        for line in text.splitlines():
-            fields = markdown_fields(line)
-            if all(re.fullmatch(r":?-+:?", cell) for cell in fields):
-                continue
-            words.extend(word for field in fields for word in field.split())
-        return words, tables
-    grid = FlatTable(None)
-    grid.feed(re.sub(r"^#{1,6}[ \t]+", "", text, flags=re.M))
-    grid.close()
+    # Keep plain text (including literal redaction markers) out of HTMLParser.
+    text = re.sub(r"^#{1,6}[ \t]+", "", text, flags=re.M)
+    words = []
+    tables = markdown_tables(text, words)
+    grid = flat_grid(text)
+    require(not (tables and grid.tables), "mixed table markup")
+    if grid.tables:
+        return grid.words, grid.layout
+    return words, tables
+
+
+def source_hash(response):
+    doc = response.get("document")
+    if not doc:
+        return None
     require(
-        not grid.stack and (not grid.tables or grid.rows), "unexpected table structure"
+        isinstance(doc, dict) and doc.get("status") == "complete", "incomplete document"
     )
-    return grid.words, grid.layout
+    sources = doc.get("sources")
+    require(
+        isinstance(sources, list)
+        and len(sources) == 1
+        and isinstance(sources[0], dict),
+        "invalid sources",
+    )
+    digest = sources[0].get("sha256")
+    require(
+        isinstance(digest, str) and re.fullmatch("[0-9a-f]{64}", digest),
+        "invalid source hash",
+    )
+    return digest
 
 
 def compare(candidate, verifier):
-    left, right = (page(response)["text"] for response in (candidate, verifier))
-    if left.strip(" \t\r\n") == right.strip(" \t\r\n"):
-        return "exact_text"
     try:
+        left, right = (page(response)["text"] for response in (candidate, verifier))
+        a, b = source_hash(candidate), source_hash(verifier)
+        if a and b and a != b:
+            return "needs_review"
         left_words, left_layout = comparison_view(left)
         right_words, right_layout = comparison_view(right)
     except ValueError:
         return "needs_review"
+    if left.strip(" \t\r\n") == right.strip(" \t\r\n"):
+        return "exact_text"
     if not left_words or left_words != right_words:
         return "different_text"
     if left_layout != right_layout:
@@ -202,7 +255,7 @@ def compare(candidate, verifier):
 
 def audit(response):
     """Return positions to inspect in a saved /read image batch."""
-    items = response.get("data")
+    items = response.get("data") if isinstance(response, dict) else None
     require(
         isinstance(items, list) and items and not response.get("error"), "invalid batch"
     )
@@ -210,11 +263,7 @@ def audit(response):
         try:
             text = page({"data": [item]})["text"]
             markdown_tables(text)
-            if re.search(r"<table(?=[\s>])", text, re.I):
-                grid = FlatTable(None)
-                grid.feed(text)
-                grid.close()
-                require(not grid.stack and grid.rows, "unexpected table structure")
+            flat_grid(text)
         except ValueError as exc:
             yield {"position": position, "reason": str(exc)}
 
@@ -228,7 +277,7 @@ def check(image, response, required, rows=0, columns=0):
         "wrong or incomplete coordinator",
     )
     require(
-        len(doc["sources"]) == 1 and doc["sources"][0]["sha256"] == digest,
+        source_hash(response) == digest,
         "source does not match the submitted image",
     )
     identities = {m["model"]: m["identity"] for m in doc["models"]}
@@ -247,14 +296,15 @@ def check(image, response, required, rows=0, columns=0):
     )
     text = item["text"]
     markdown_tables(text)
-    require(all(value in text for value in required), "missing expected page content")
+    require(
+        required and all(value.strip() and value in text for value in required),
+        "missing expected page content",
+    )
+    grid = flat_grid(text, columns or None)
     if rows or columns:
         require(rows > 0 and columns > 0, "expected positive table dimensions")
-        grid = FlatTable(columns)
-        grid.feed(text)
-        grid.close()
         require(not grid.stack and grid.rows == rows, "unexpected table structure")
-    events = response["events"]
+    events = [e for e in response["events"] if e.get("region_id") is None]
     require(
         any(e["phase"] == "reading" and e["model"] == ALIAS + "fast" for e in events),
         "missing fast pass",
@@ -262,13 +312,49 @@ def check(image, response, required, rows=0, columns=0):
     model = item["model"]
     require(model in {ALIAS + r for r in ROLES[:3]}, "unexpected producer")
     actions = [e["action"] for e in events if e["phase"] == "decision"]
-    if model != ALIAS + "fast":
+    require(
+        all(
+            action in ("accept", "accurate", "fallback", "table", "unresolved")
+            for action in actions
+        ),
+        "unexpected decision",
+    )
+    require(
+        re.fullmatch("[0-9a-f]{64}", doc["definition_sha256"])
+        and re.fullmatch(r"[A-Za-z0-9.+_-]{1,128}", doc["runtime_version"]),
+        "invalid coordinator version",
+    )
+    if model == ALIAS + "fast":
         require(
-            model.removeprefix(ALIAS) in actions
-            and usage["physical_model_calls"] >= 3
-            and any(
-                e["phase"] == "verification" and e["model"] == model for e in events
-            ),
+            "accept" in actions and any(e["phase"] == "accepted" for e in events),
+            "missing fast acceptance",
+        )
+    if model != ALIAS + "fast":
+        # A verification event is emitted before the verifier runs. A later
+        # rejection must invalidate that attempt, even when another model succeeds.
+        state = None
+        for event in events:
+            phase = event["phase"]
+            if phase == "reading" and event.get("model") == ALIAS + "fast":
+                state = "read"
+            elif phase == "decision" and state is not None:
+                state = (
+                    "selected"
+                    if event.get("action") == model.removeprefix(ALIAS)
+                    else "read"
+                )
+            elif (
+                phase == "verification"
+                and state == "selected"
+                and event.get("model") == model
+            ):
+                state = "verified"
+            elif phase == "unresolved" and event.get("model") in (None, model):
+                state = "read" if state else None
+            elif phase == "accepted" and state == "verified":
+                state = "accepted"
+        require(
+            usage["physical_model_calls"] >= 3 and state == "accepted",
             "missing replacement evidence",
         )
     return dict(
@@ -282,7 +368,14 @@ def check(image, response, required, rows=0, columns=0):
     )
 
 
-if __name__ == "__main__":
+def load_response(path):
+    try:
+        return json.loads(path.read_bytes())
+    except (ValueError, RecursionError):
+        return None
+
+
+def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--audit",
@@ -293,8 +386,8 @@ if __name__ == "__main__":
     parser.add_argument("image", type=Path, nargs="?")
     parser.add_argument("response", type=Path, nargs="?")
     parser.add_argument("--require", action="append")
-    parser.add_argument("--rows", type=int, default=0)
-    parser.add_argument("--columns", type=int, default=0)
+    parser.add_argument("--rows", type=int)
+    parser.add_argument("--columns", type=int)
     parser.add_argument(
         "--compare",
         nargs=2,
@@ -304,6 +397,10 @@ if __name__ == "__main__":
         help="Compare paired single-image responses for the same input",
     )
     args = parser.parse_args()
+    if (args.rows is not None or args.columns is not None) and min(
+        args.rows or 0, args.columns or 0
+    ) <= 0:
+        parser.error("supply both positive dimensions or neither")
     if args.compare:
         if (
             args.audit
@@ -316,7 +413,7 @@ if __name__ == "__main__":
             parser.error("--compare takes only paired response paths")
         counts = {}
         for pair in args.compare:
-            result = compare(*(json.loads(path.read_text()) for path in pair))
+            result = compare(*(load_response(path) for path in pair))
             counts[result] = counts.get(result, 0) + 1
         print(json.dumps({"pairs": len(args.compare), "counts": counts}))
         raise SystemExit(0)
@@ -325,8 +422,12 @@ if __name__ == "__main__":
             parser.error("--audit takes only saved response paths")
         flagged = False
         for path in args.audit:
-            for finding in audit(json.loads(path.read_text())):
-                print(json.dumps({"file": str(path), **finding}))
+            try:
+                for finding in audit(load_response(path)):
+                    print(json.dumps({"file": str(path), **finding}))
+                    flagged = True
+            except InvalidEvidence as exc:
+                print(json.dumps({"file": str(path), "reason": str(exc)}))
                 flagged = True
         raise SystemExit(int(flagged))
     if not args.image or not args.response or not args.require:
@@ -335,10 +436,19 @@ if __name__ == "__main__":
         json.dumps(
             check(
                 args.image.read_bytes(),
-                json.loads(args.response.read_text()),
+                load_response(args.response),
                 args.require,
                 args.rows,
                 args.columns,
             )
         )
     )
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except InvalidEvidence as exc:
+        raise SystemExit(str(exc)) from None
+    except (KeyError, AttributeError, TypeError, ValueError, OSError):
+        raise SystemExit("Invalid pilot input or response") from None
