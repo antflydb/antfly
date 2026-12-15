@@ -23,6 +23,7 @@ pub const Token = struct { owner: usize, nonce: u64, epoch: u64 };
 pub fn Registry(comptime Content: type) type {
     return struct {
         const Self = @This();
+        const Slots = [16384]u64;
         pub const Facts = struct { content: Content, timestamp: u64 };
         pub const capacity = 4096;
         const Entry = struct { facts: Facts, slot: usize, referenced: bool = true };
@@ -30,10 +31,37 @@ pub fn Registry(comptime Content: type) type {
         nonce: u64 = 0,
         epoch: u64 = 0,
         writers: usize = 0,
+        // Opt-in document fences for immutable projection rows. Two keys
+        // sharing a slot can only force a conservative fallback.
+        changes: ?*Slots = null,
+        replacement: u64 = 0,
+
         disabled: bool = false,
         entries: std.AutoHashMapUnmanaged([32]u8, Entry) = .empty,
         slots: std.ArrayList(?[32]u8) = .empty,
         hand: usize = 0,
+        pub fn trackDocuments(self: *Self, a: std.mem.Allocator) !void {
+            self.lock();
+            defer self.unlock();
+            if (self.changes != null) return;
+            const slots = try a.create(Slots);
+            @memset(slots, self.epoch);
+            self.changes = slots;
+        }
+        fn changeSlot(key: [32]u8) usize {
+            return std.mem.readInt(u16, key[0..2], .little) % @typeInfo(Slots).array.len;
+        }
+        pub fn invalidateChanged(self: *Self, token: ?Token, hashes: []const [32]u8, epochs: []const u64, rows: [][]const u8) bool {
+            self.lock();
+            defer self.unlock();
+            const slots = self.changes orelse return false;
+            if (!self.valid(token) or hashes.len != epochs.len or rows.len != epochs.len) return false;
+            for (hashes, epochs, rows) |hash, epoch, *row| {
+                if (epoch > token.?.epoch or epoch < self.replacement or epoch < slots[changeSlot(hash)]) row.* = "";
+            }
+            return true;
+        }
+
         fn clear(self: *Self) void {
             self.entries.clearRetainingCapacity();
             self.slots.clearRetainingCapacity();
@@ -148,6 +176,14 @@ pub fn Registry(comptime Content: type) type {
             defer self.unlock();
             self.advance();
             self.writers += 1;
+            if (self.changes) |slots| {
+                if (changed.count() >= slots.len) {
+                    self.replacement = self.epoch;
+                } else {
+                    var keys = changed.keyIterator();
+                    while (keys.next()) |key| slots[changeSlot(key.*[key.len - 32 ..].*)] = self.epoch;
+                }
+            }
             if (changed.count() > capacity) {
                 self.clear();
                 return;
@@ -162,6 +198,7 @@ pub fn Registry(comptime Content: type) type {
             defer self.unlock();
             self.advance();
             self.writers += 1;
+            self.replacement = self.epoch;
             self.clear();
         }
         pub fn end(self: *Self) void {
@@ -172,6 +209,7 @@ pub fn Registry(comptime Content: type) type {
             self.advance();
         }
         pub fn deinit(self: *Self, a: std.mem.Allocator) void {
+            if (self.changes) |slots| a.destroy(slots);
             self.entries.deinit(a);
             self.slots.deinit(a);
             self.* = .{};

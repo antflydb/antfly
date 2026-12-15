@@ -60620,12 +60620,35 @@ pub const DB = struct {
                 defer reservation.release();
                 var arena = std.heap.ArenaAllocator.init(@import("antfly_platform").allocator.reclaimingScratch(alloc));
                 defer arena.deinit();
-                var primary = (try self.snapshot.documentReadTxn()).forkRead() catch |err| switch (err) {
-                    error.ReadSnapshotForkUnsupported => break :covered,
-                    else => return err,
+                var fallback: ?docstore_mod.DocStore.Txn = null;
+                defer if (fallback) |*txn| txn.abort();
+                const entry = self.snapshot.entry;
+                const covered_rows = get: {
+                    const scratch = arena.allocator();
+                    const partial = if (entry.projections) |directory| try directory.lookup(scratch, self.db.core.store, self.snapshot.projection_cut, entry.config, req.fields, keys) else null;
+                    var missing: std.ArrayListUnmanaged([]const u8) = .empty;
+                    if (partial) |rows| {
+                        for (keys, rows) |id, row| if (row.len == 0) {
+                            try missing.append(scratch, id);
+                        };
+                        if (missing.items.len == 0) break :get @as(?[]const []const u8, rows);
+                    }
+                    fallback = (try self.snapshot.documentReadTxn()).forkRead() catch |err| switch (err) {
+                        error.ReadSnapshotForkUnsupported => break :covered,
+                        else => return err,
+                    };
+                    const verified = (try cover.load(scratch, &fallback.?, entry.config, req.fields, if (partial != null) missing.items else keys)) orelse break :covered;
+                    if (partial) |rows| {
+                        var next: usize = 0;
+                        for (rows) |*row| if (row.len == 0) {
+                            row.* = verified[next];
+                            next += 1;
+                        };
+                        break :get @as(?[]const []const u8, rows);
+                    }
+                    break :get @as(?[]const []const u8, verified);
                 };
-                defer primary.abort();
-                if (try cover.load(arena.allocator(), &primary, self.snapshot.entry.config, req.fields, keys)) |rows| {
+                if (covered_rows) |rows| {
                     const values = try alloc.alloc(?[]u8, rows.len);
                     @memset(values, null);
                     errdefer freeOptionalOwnedBytes(alloc, values);
@@ -163996,7 +164019,7 @@ test "filtered passage page projects top 100 with bounded source reads" {
             const started = platform_time.monotonicNs();
             r.queued_ns = started - waiting;
             const stored = @import("dense_stored.zig");
-            const covered_before = stored.test_hits;
+            const covered_before = stored.test_served;
             var result: SearchWithDenseProfileResult = call: {
                 defer if (r.wave.admission) |*gate| gate.post(std.testing.io);
                 const request: types.SearchRequest = .{
@@ -164015,7 +164038,7 @@ test "filtered passage page projects top 100 with bounded source reads" {
             r.elapsed = r.finished_ns - started;
             defer result.result.deinit();
             if (r.frozen_query == null and platform.env.getenvBool("ANTFLY_BENCH_PASSAGE_STORED_FIELDS")) {
-                try std.testing.expectEqual(@as(usize, 100), stored.test_hits - covered_before);
+                try std.testing.expectEqual(@as(usize, 100), stored.test_served - covered_before);
             }
             if (result.dense_profile) |profile| {
                 try std.testing.expect(profile.db_request_ns >= profile.total_ns);
@@ -184738,6 +184761,8 @@ test "filtered passage page projects top 100 stored fields preserve pinned versi
         other.coverage_generation += 1;
         try std.testing.expect(try cover.load(scratch, &before, other, fields, ids) == null);
         cover.test_hits = 0;
+        cover.test_keyed = 0;
+        cover.test_served = 0;
         var result = try db.searchDenseProfiledWithCapturedRequest(a, .{ .index_name = "vec", .include_stored = true, .include_all_fields = false, .fields = fields, .limit = 1, .filter_doc_ids = &.{"a"}, .filter_doc_ids_positive = true }, .{ .vector = &.{ 0, 1 }, .k = 1 });
         defer result.profiled.result.deinit();
         try std.testing.expectEqualStrings("a", result.profiled.result.hits[0].id);
@@ -184748,6 +184773,8 @@ test "filtered passage page projects top 100 stored fields preserve pinned versi
         try std.testing.expectEqualStrings("b", deferred.profiled.result.hits[0].id);
         try std.testing.expectEqualStrings("{\"page\":2}", deferred.profiled.result.hits[0].stored_data.?);
         try std.testing.expectEqual(@as(usize, 2), cover.test_hits);
+        try std.testing.expectEqual(@as(usize, 2), cover.test_served);
+        try std.testing.expectEqual(@as(usize, 0), cover.test_keyed);
         var fallback = try db.searchDenseProfiledWithCapturedRequest(a, .{ .index_name = "vec", .include_stored = true, .include_all_fields = false, .fields = &.{"body"}, .limit = 1, .filter_doc_ids = &.{"a"}, .filter_doc_ids_positive = true }, .{ .vector = &.{ 0, 1 }, .k = 1 });
         defer fallback.profiled.result.deinit();
         try std.testing.expectEqualStrings("{\"body\":\"omit\"}", fallback.profiled.result.hits[0].stored_data.?);
@@ -184756,6 +184783,11 @@ test "filtered passage page projects top 100 stored fields preserve pinned versi
             \\{"tenant":"alpha","page":3,"_embeddings":{"vec":[1,0]}}
         }}, .deletes = &.{"b"}, .sync_level = .write });
         try db.runUntilIdle();
+        const directory = installed.projections orelse return error.MissingStoredGeneration;
+        const cut = db.core.store.source_certificates.capture();
+        const updated = (try directory.read(scratch, db.core.store, cut, cfg, fields, &.{"a"})) orelse return error.MissingStoredOverride;
+        try std.testing.expect(std.mem.indexOf(u8, updated[0], "\"page\":3") != null);
+        try std.testing.expect(try directory.read(scratch, db.core.store, cut, cfg, fields, &.{"b"}) == null);
         const old = (try cover.load(scratch, &before, cfg, fields, ids)).?;
         try std.testing.expectEqualStrings(rows[1], old[1]);
     }
@@ -184769,8 +184801,25 @@ test "filtered passage page projects top 100 stored fields preserve pinned versi
     try std.testing.expect(std.mem.indexOf(u8, latest[0], "\"page\":3") != null);
     // Simulate a writer that advances document authority without updating
     // the covering index. The new snapshot must decline the stale row.
+    const directory = reopened.core.denseIndex("vec").?.projections orelse return error.MissingReopenedGeneration;
+    const prior_cut = reopened.core.store.source_certificates.capture();
+    try std.testing.expect(try directory.read(scratch, reopened.core.store, prior_cut, cfg, fields, &.{"a"}) != null);
+    const mixed = (try directory.lookup(scratch, reopened.core.store, prior_cut, cfg, fields, ids)).?;
+    try std.testing.expect(mixed[0].len == 0 and mixed[1].len != 0);
+    var different = cfg;
+    different.coverage_generation += 1;
+    try std.testing.expect(try directory.read(scratch, reopened.core.store, prior_cut, different, fields, &.{"a"}) == null);
+    reopened.core.store.source_certificates.beginReplacement();
+    reopened.core.store.source_certificates.end();
+    const reset_cut = reopened.core.store.source_certificates.capture();
+    try std.testing.expect(try directory.read(scratch, reopened.core.store, reset_cut, cfg, fields, &.{"a"}) == null);
+    directory.update(reopened.core.index_manager, reopened.core.store, cfg, &.{"a"});
+    try std.testing.expect(try directory.read(scratch, reopened.core.store, reset_cut, cfg, fields, &.{"a"}) != null);
     const physical = try internal_keys.documentKeyAlloc(scratch, "a");
     try reopened.core.store.put(physical, "{\"page\":4}");
+    const current_cut = reopened.core.store.source_certificates.capture();
+    try std.testing.expect(try directory.read(scratch, reopened.core.store, current_cut, cfg, fields, &.{"a"}) == null);
+    try std.testing.expect(try directory.read(scratch, reopened.core.store, prior_cut, cfg, fields, &.{"a"}) == null);
     var changed = try reopened.core.store.beginReadTxn();
     defer changed.abort();
     try std.testing.expect(try cover.load(scratch, &changed, cfg, fields, &.{"a"}) == null);
