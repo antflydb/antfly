@@ -1503,6 +1503,7 @@ pub const Store = struct {
             try result.configureDirectory();
             return result;
         }
+        var restart_trace = @import("benchmark_device_io.zig").RestartTrace.begin();
         const profile_open = @import("dense_perf_experiments.zig").enabled("ANTFLY_DB_OPEN_PROFILE");
         const start = if (profile_open) time.monotonicNs() else 0;
         const opened = blk: {
@@ -1515,25 +1516,30 @@ pub const Store = struct {
         var result: Store = .{ .alloc = alloc, .opened = opened, .read_only = false, .segment_sizing = sizing, .snapshot_reads = snapshot_reads, .checkpoint_receipts = policy.checkpoint_receipts, .ann_owner = if (policy.directory_parent) |parent| if (parent.index_format.includes(.vector_wal)) parent.* else null else null };
         errdefer result.deinit();
         const blocks_end = if (profile_open) time.monotonicNs() else 0;
+        if (restart_trace) |*trace| trace.mark("source_blocks");
         const has_receipt = try result.loadCheckpointReceipt();
         if (!has_receipt and !experimentEnabled("ANTFLY_SOURCE_VECTOR_INCREMENTAL_INVENTORY")) try result.inventoryRetainedPayloads();
         result.background_checkpoint = @import("dense_perf_experiments.zig").enabledDefault("ANTFLY_SOURCE_VECTOR_BACKGROUND_CHECKPOINT", policy.managed_checkpoint);
         const inventory_end = if (profile_open) time.monotonicNs() else 0;
+        if (restart_trace) |*trace| trace.mark("source_inventory");
         // This is the table's writable startup owner, before any builder can
         // reserve a generation. A clean liveness receipt must not hide files
         // left by a crash during an unpublished incremental copy.
         _ = try result.opened.store.reclaimStartupFiles();
         const reclaim_end = if (profile_open) time.monotonicNs() else 0;
+        if (restart_trace) |*trace| trace.mark("source_reclaim");
         try result.configureLocationCache();
         try result.configureDirectory();
+        if (restart_trace) |*trace| trace.mark("source_directory");
         if (profile_open) {
             const directory_end = time.monotonicNs();
             var compact_blocks: usize = 0;
             var compact_bytes: u64 = 0;
             for (result.opened.readers) |reader| {
-                if (reader.compact.len == 0) continue;
+                const bytes = reader.compact.len + reader.residentDigestBytes();
+                if (bytes == 0) continue;
                 compact_blocks += 1;
-                compact_bytes += reader.compact.len;
+                compact_bytes += bytes;
             }
             std.log.info("source_vector_open_profile blocks={} receipt={} block_open_ns={} inventory_ns={} reclaim_ns={} directory_ns={} compact_blocks={} compact_bytes={}", .{
                 result.opened.readers.len, has_receipt, blocks_end -| start, inventory_end -| blocks_end, reclaim_end -| inventory_end, directory_end -| reclaim_end, compact_blocks, compact_bytes,

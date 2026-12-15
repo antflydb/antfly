@@ -81,6 +81,15 @@ pub const QuantizedSet = union(enum) {
                 out.centroid_distances = try selectRowPlane(f32, alloc, set.centroid_distances, 1, rows);
                 out.quantized_dot_products = try selectRowPlane(f32, alloc, set.quantized_dot_products, 1, rows);
                 if (set.centroid_dot_products.len != 0) out.centroid_dot_products = try selectRowPlane(f32, alloc, set.centroid_dot_products, 1, rows);
+                // Extended codes use the same origin and row order. Dropping
+                // them here silently switches the surviving rows to one bit.
+                if (set.ex_bits != 0) {
+                    if (set.ex_bits > 8 or !set.hasEx()) return error.InvalidPostingRows;
+                    const words = proto.RaBitQuantizedVectorSet.exWordsPerRow(set.centroid.len, set.ex_bits);
+                    out.ex_bits = set.ex_bits;
+                    out.ex_codes = try selectRowPlane(u64, alloc, set.ex_codes, words, rows);
+                    out.ex_factors = try selectRowPlane(f32, alloc, set.ex_factors, 2, rows);
+                }
             },
         }
         return result;
@@ -115,7 +124,13 @@ test "posting row selection preserves scoring origin and is allocation safe" {
                 .rabit => |set| {
                     try std.testing.expectEqualSlices(f32, set.centroid, selected.rabit.centroid);
                     try std.testing.expectEqual(set.centroid_norm, selected.rabit.centroid_norm);
+                    try std.testing.expectEqual(set.ex_bits, selected.rabit.ex_bits);
+                    try std.testing.expectEqual(set.hasEx(), selected.rabit.hasEx());
                     for ([_]usize{ 0, 2 }, 0..) |row, i| {
+                        if (set.hasEx()) {
+                            try std.testing.expectEqualSlices(u8, set.exCode(row), selected.rabit.exCode(i));
+                            try std.testing.expectEqualSlices(f32, set.ex_factors[row * 2 ..][0..2], selected.rabit.ex_factors[i * 2 ..][0..2]);
+                        }
                         try std.testing.expectEqualSlices(u64, set.codes.atConst(row), selected.rabit.codes.atConst(i));
                         try std.testing.expectEqual(set.code_counts[row], selected.rabit.code_counts[i]);
                         try std.testing.expectEqual(set.centroid_distances[row], selected.rabit.centroid_distances[i]);
@@ -128,8 +143,15 @@ test "posting row selection preserves scoring origin and is allocation safe" {
     for ([_]vec.DistanceMetric{ .l2_squared, .cosine, .inner_product }) |metric| {
         var q = try @import("antfly_vector").quantizer.RaBitQuantizer.init(alloc, 2, 42, metric);
         defer q.deinit();
+        q.ex_bits = 4;
         var source: QuantizedSet = .{ .rabit = try q.quantize(&.{ 0.5, 0.5 }, &.{ 1, 2, 3, 4, 5, 6 }, 3) };
         defer source.deinit(alloc);
+        try std.testing.expect(source.rabit.hasEx());
+        {
+            var malformed = source;
+            malformed.rabit.ex_factors = source.rabit.ex_factors[0..2];
+            try std.testing.expectError(error.InvalidPostingRows, malformed.selectRows(alloc, &.{0}));
+        }
         try std.testing.checkAllAllocationFailures(alloc, Attempt.run, .{&source});
         try std.testing.expectError(error.InvalidPostingRows, source.selectRows(alloc, &.{ 1, 1 }));
         try std.testing.expectError(error.InvalidPostingRows, source.selectRows(alloc, &.{ 2, 0 }));
@@ -137,6 +159,10 @@ test "posting row selection preserves scoring origin and is allocation safe" {
         var empty = try source.selectRows(alloc, &.{});
         defer empty.deinit(alloc);
         try std.testing.expectEqual(@as(usize, 0), empty.getCount());
+        q.ex_bits = 0;
+        var legacy: QuantizedSet = .{ .rabit = try q.quantize(&.{ 0.5, 0.5 }, &.{ 1, 2, 3, 4, 5, 6 }, 3) };
+        defer legacy.deinit(alloc);
+        try std.testing.checkAllAllocationFailures(alloc, Attempt.run, .{&legacy});
     }
     var source: QuantizedSet = .{ .nonquant = .{ .vectors = .{ .dims = 2, .count = 3, .data = try alloc.dupe(f32, &.{ 1, 2, 3, 4, 5, 6 }) } } };
     defer source.deinit(alloc);
@@ -312,6 +338,7 @@ pub const WriteProfile = struct {
     matrix_external_load_ns: u64 = 0,
     quantized_leaf_vector_load_ns: u64 = 0,
     quantized_internal_child_load_ns: u64 = 0,
+    quantized_append_load_ns: u64 = 0,
     quantized_compute_ns: u64 = 0,
     quantized_store_ns: u64 = 0,
     quantized_encode_ns: u64 = 0,
