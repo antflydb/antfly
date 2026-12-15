@@ -10394,8 +10394,8 @@ pub const DataServer = struct {
             .enqueue_fn = enqueueArtifactPublication,
             .enqueue_tracked_fn = enqueueTrackedArtifactPublication,
             .applied_fn = artifactPublicationApplied,
-            .acquire_work_fn = if (self.quepaxa_shards != null) acquireArtifactWork else null,
-            .enqueue_owned_fn = if (self.quepaxa_shards != null) enqueueOwnedArtifactPublication else null,
+            .acquire_work_fn = acquireArtifactWork,
+            .enqueue_owned_fn = enqueueOwnedArtifactPublication,
         };
     }
 
@@ -10411,13 +10411,42 @@ pub const DataServer = struct {
         const self: *DataServer = @ptrCast(@alignCast(ptr));
         if (self.background_jobs_shutdown.load(.acquire)) return error.Canceled;
         if (self.hotStandbyWriteGate()) |gate| try gate.check();
-        const host = self.quepaxa_shards orelse return null;
-        const mounted = switch (host.route(group_id)) {
-            .raft => return null,
+        if (self.quepaxa_shards) |host| switch (host.route(group_id)) {
+            .mounted => |mounted| return (try self.availableShardWork(mounted, group_id)).encode(),
             .unavailable => return error.NotLeader,
-            .mounted => |value| value,
+            .raft => {},
         };
-        return (try self.availableShardWork(mounted, group_id)).encode();
+        if (self.data_raft == null) return null;
+        return encodeArtifactRaftWork(group_id, try self.acquireArtifactRaftWork(group_id));
+    }
+
+    fn acquireArtifactRaftWork(self: *DataServer, group_id: u64) !RaftLocalWork {
+        // Storage can submit control work during owner reconciliation.
+        // Defer on contention instead of blocking the apply owner.
+        if (!self.data_raft_mutex.tryLock()) return error.NotLeader;
+        defer self.data_raft_mutex.unlock();
+        return self.localRaftWorkLocked(group_id) orelse error.NotLeader;
+    }
+
+    fn encodeArtifactRaftWork(group_id: u64, authority: RaftLocalWork) artifact_publication_dispatch.WorkToken {
+        // The kernel only borrows these bytes and returns them to this host.
+        // Leave the QuePaxa assignment encoding intact.
+        var token: artifact_publication_dispatch.WorkToken = @splat(0);
+        token[0..8].* = "RAFTWORK".*;
+        std.mem.writeInt(u64, token[8..16], group_id, .big);
+        std.mem.writeInt(u64, token[16..24], authority.term, .big);
+        std.mem.writeInt(u64, token[24..32], authority.replica_epoch, .big);
+        return token;
+    }
+
+    fn decodeArtifactRaftWork(group_id: u64, token: artifact_publication_dispatch.WorkToken) !RaftLocalWork {
+        const authority: RaftLocalWork = .{
+            .term = std.mem.readInt(u64, token[16..24], .big),
+            .replica_epoch = std.mem.readInt(u64, token[24..32], .big),
+        };
+        if (group_id == 0 or authority.term == 0 or authority.replica_epoch == 0 or
+            !std.mem.eql(u8, &encodeArtifactRaftWork(group_id, authority), &token)) return error.NotLeader;
+        return authority;
     }
 
     pub fn resolveQuePaxaShardWork(ptr: *anyopaque, group: u64, request: @import("../replication/shard_work_routing.zig").Request, context: antfly.public_api.operation.RequestContext) !@import("quepaxa_table.zig").WorkToken.Encoded {
@@ -10701,12 +10730,10 @@ pub const DataServer = struct {
     };
 
     fn enqueueOwnedArtifactPublication(ptr: *anyopaque, group_id: u64, namespace: [24]u8, command: []const u8, wire_token: artifact_publication_dispatch.WorkToken, receipt: *artifact_publication_dispatch.Receipt) !void {
-        const token = @import("quepaxa_table.zig").WorkToken.decode(wire_token);
-        if (token.group != group_id) return error.NotLeader;
-        try enqueueArtifactPublicationObserved(ptr, group_id, namespace, command, receipt, token);
+        try enqueueArtifactPublicationObserved(ptr, group_id, namespace, command, receipt, wire_token);
     }
 
-    fn enqueueArtifactPublicationObserved(ptr: *anyopaque, group_id: u64, namespace: [24]u8, command: []const u8, receipt: ?*artifact_publication_dispatch.Receipt, authored_work: ?@import("quepaxa_table.zig").WorkToken) !void {
+    fn enqueueArtifactPublicationObserved(ptr: *anyopaque, group_id: u64, namespace: [24]u8, command: []const u8, receipt: ?*artifact_publication_dispatch.Receipt, authored_work: ?artifact_publication_dispatch.WorkToken) !void {
         const self: *DataServer = @ptrCast(@alignCast(ptr));
         if (self.background_jobs_shutdown.load(.acquire)) return error.Canceled;
         try self.write_source.catalog.requireArtifactPublicationRouting();
@@ -10715,15 +10742,27 @@ pub const DataServer = struct {
         const io = runtime.io() orelse return error.ArtifactCatalogDrift;
         if (self.hotStandbyWriteGate()) |gate| try gate.check();
         const route = if (self.quepaxa_shards) |host| host.route(group_id) else .raft;
+        var raft_work: ?RaftLocalWork = null;
+        var quepaxa_work: ?@import("quepaxa_table.zig").WorkToken = null;
         switch (route) {
             .raft => {
-                if (authored_work != null) return error.NotLeader;
-                if (self.group_leadership_source) |leadership| {
-                    if (!leadership.isLocalLeader(group_id)) return error.NotLeader;
+                if (self.data_raft != null) {
+                    const current = try self.acquireArtifactRaftWork(group_id);
+                    raft_work = if (authored_work) |token| try decodeArtifactRaftWork(group_id, token) else current;
+                    raft_work.?.requireCurrent(current) catch return error.NotLeader;
+                } else {
+                    if (authored_work != null) return error.NotLeader;
+                    if (self.group_leadership_source) |leadership| {
+                        if (!leadership.isLocalLeader(group_id)) return error.NotLeader;
+                    }
                 }
             },
             .unavailable => return error.NotLeader,
-            .mounted => {},
+            .mounted => if (authored_work) |token| {
+                const work = @import("quepaxa_table.zig").WorkToken.decode(token);
+                if (work.group != group_id or work.generation == 0) return error.NotLeader;
+                quepaxa_work = work;
+            },
         }
         const local = @import("antfly_local_sources");
         const catalog_proposal = local.storage_db_artifact_catalog_proposal.isProposal(command);
@@ -10770,7 +10809,7 @@ pub const DataServer = struct {
         };
         const job = try self.alloc.create(ArtifactPublicationJob);
         errdefer self.alloc.destroy(job);
-        job.* = .{ .server = self, .proposal = proposal, .io = io, .work_token = authored_work, .acquire_work_token = acquire_work_token };
+        job.* = .{ .server = self, .proposal = proposal, .io = io, .raft_work = raft_work, .work_token = quepaxa_work, .acquire_work_token = acquire_work_token };
         try runtime.durable_jobs.submit(.{ .owner_id = try self.dataServerBackgroundOwnerId(runtime), .class = .maintenance, .ptr = job, .run = runArtifactPublicationJob, .deinit = deinitArtifactPublicationJob });
     }
 
@@ -10805,6 +10844,7 @@ pub const DataServer = struct {
         next_chunk: usize = 0,
         graph_publication: bool = false,
         table_name: ?[]u8 = null,
+        raft_work: ?RaftLocalWork = null,
         work_token: ?@import("quepaxa_table.zig").WorkToken = null,
         acquire_work_token: bool = false,
         work_fence: ?antfly.metadata_api.CatalogRouteFence = null,
@@ -10915,7 +10955,14 @@ pub const DataServer = struct {
         const self = job.server;
         const group = job.proposal.group_id;
         const table = job.table_name.?;
-        const token = job.work_token orelse return self.proposeRaftBatchGroup(self.alloc, group, table, request, route);
+        const token = job.work_token orelse {
+            var local = route;
+            local.required_local_work = job.raft_work orelse return error.NotLeader;
+            local.allow_remote_forward = false;
+            local.fail_on_remote_leader = true;
+            local.campaign_allowed = false;
+            return self.proposeRaftBatchGroup(self.alloc, group, table, request, local);
+        };
         const host = self.quepaxa_shards orelse return error.TopologyChanged;
         const mounted = switch (host.route(group)) {
             .mounted => |value| value,
@@ -10944,7 +10991,10 @@ pub const DataServer = struct {
             };
             job.work_token = try self.availableShardWork(mounted, job.proposal.group_id);
         }
-        if (job.work_token == null) {
+        if (job.raft_work) |expected| {
+            const current = try self.acquireArtifactRaftWork(job.proposal.group_id);
+            expected.requireCurrent(current) catch return error.NotLeader;
+        } else if (job.work_token == null) {
             if (self.group_leadership_source) |leadership|
                 if (!leadership.isLocalLeader(job.proposal.group_id)) return error.NotLeader;
         }
@@ -68285,6 +68335,63 @@ fn implementationTests() type {
             server.group_leadership_source = null;
             completed.deinit(completed.ptr);
             try std.testing.expect(receipt.abandoned());
+
+            {
+                var original_log = raft_engine.core.MemoryStorage.init(alloc);
+                defer original_log.deinit();
+                var replacement_log = raft_engine.core.MemoryStorage.init(alloc);
+                defer replacement_log.deinit();
+                const group = 17;
+                var host = antfly.raft.host.Host.init(alloc, .{ .local_node_id = 1 }, .{ .io = std.testing.io });
+                defer host.deinit();
+                const replica = struct {
+                    fn open(owner: *antfly.raft.host.Host, log: *raft_engine.core.MemoryStorage) !void {
+                        _ = try owner.runtime_host.ensureReplica(.{
+                            .group = .{ .group_id = group, .local_node_id = 1, .raft_config = .{ .id = 1, .group_id = group, .peers = &.{1}, .election_tick = 5, .heartbeat_tick = 1, .pre_vote = false }, .storage = log.storage() },
+                            .bootstrap = .empty,
+                        });
+                        try owner.campaignGroup(group);
+                        _ = try owner.runProgressRoundBounded(16, 16);
+                    }
+                };
+                try replica.open(&host, &original_log);
+                var http: antfly.raft.HttpHost = undefined;
+                http.host = &host;
+                var managed: antfly.raft.ManagedHttpHostService = undefined;
+                managed.host.http_host = &http;
+                server.data_raft = &managed;
+                defer server.data_raft = null;
+
+                var queued_receipt: artifact_publication_dispatch.Receipt = .{};
+                defer queued_receipt.release();
+                const port = server.artifactPublicationPort();
+                const before = (try port.acquire_work_fn.?(port.ptr, group)).?;
+                try std.testing.expectError(error.NotLeader, DataServer.decodeArtifactRaftWork(group + 1, before));
+                try port.enqueue_owned_fn.?(port.ptr, group, recovery.namespace, "authored output", before, &queued_receipt);
+                const queued_output = lane.pending.?;
+                lane.pending = null;
+                defer queued_output.deinit(queued_output.ptr);
+
+                try std.testing.expect(host.runtime_host.removeGroup(group));
+                try replica.open(&host, &replacement_log);
+                const after = (try port.acquire_work_fn.?(port.ptr, group)).?;
+                const prior = try DataServer.decodeArtifactRaftWork(group, before);
+                const current = try DataServer.decodeArtifactRaftWork(group, after);
+                try std.testing.expectEqual(prior.term, current.term);
+                try std.testing.expect(prior.replica_epoch != current.replica_epoch);
+
+                var fresh_receipt: artifact_publication_dispatch.Receipt = .{};
+                defer fresh_receipt.release();
+                try std.testing.expectError(error.NotLeader, port.enqueue_owned_fn.?(port.ptr, group, recovery.namespace, "stale producer", before, &fresh_receipt));
+                try std.testing.expect(lane.pending == null);
+                try std.testing.expectError(error.NotLeader, queued_output.run(queued_output.ptr));
+
+                try port.enqueue_owned_fn.?(port.ptr, group, recovery.namespace, "fresh producer", after, &fresh_receipt);
+                const admitted = lane.pending.?;
+                lane.pending = null;
+                admitted.deinit(admitted.ptr);
+            }
+
             var producers: [6]*artifact_publication_dispatch.Queue.Job = undefined;
             var producer_count: usize = 0;
             defer for (producers[0..producer_count]) |producer| server.artifact_publication_queue.release(std.testing.io, producer);

@@ -1187,8 +1187,8 @@ pub const ArtifactDispatchReceipt = extern struct {
     }
 };
 
-/// Opaque copy of the assignment observed by the server. An all-zero value
-/// signals a shard whose producer follows the existing Raft admission path.
+/// Opaque shard work authority captured by the host before production.
+/// An all-zero value signals that the host supplied no token.
 pub const ArtifactWorkToken = [104]u8;
 pub const ArtifactWorkHooks = extern struct {
     acquire: ?*const fn (?*anyopaque, u64, *ArtifactWorkToken) callconv(.c) Status = null,

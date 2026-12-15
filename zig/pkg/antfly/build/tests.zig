@@ -1387,11 +1387,14 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     native_return_live.setEnvironmentVariable("PYTHONDONTWRITEBYTECODE", "1");
     b.step("quepaxa-native-return-live-test", "Cut over production metadata and start staged Raft data processes").dependOn(&native_return_live.step);
 
-    const publication_dispatch_tests = b.step("antfly-publication-dispatch-test", "Run exact artifact publication queue and job lifecycle regressions");
-    for ([_]*std.Build.Module{ antfly_test_mod, data_implementation_module }, [_][]const u8{ "publication queue", "data runtime ordered artifact upload handoff" }) |module, filter| {
+    const publication_dispatch_tests = b.step("antfly-publication-dispatch-test", "Run artifact publication queue, resolver replay and job lifecycle regressions");
+    for ([_]*std.Build.Module{ antfly_test_mod, data_implementation_module }, [_][]const []const u8{
+        &.{ "publication queue", "resolver curation ordered publication wakes detached replay" },
+        &.{"data runtime ordered artifact upload handoff"},
+    }) |module, filters| {
         const tests = b.addTest(.{
             .root_module = module,
-            .filters = b.allocator.dupe([]const u8, &.{filter}) catch @panic("OOM"),
+            .filters = filters,
             .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
         });
         publication_dispatch_tests.dependOn(&addFilteredTestRunArtifact(b, tests).step);
