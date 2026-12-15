@@ -1557,9 +1557,9 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
 
         /// Walk a retained, committed prefix without reading the commands.
         /// The supplied hash must be the preceding prefix in this walk.
-        pub fn extendCommittedPrefix(self: *const Self, index: u64, prior: [32]u8) !struct { value: u256, hash: [32]u8 } {
+        pub fn extendCommittedPrefix(self: *const Self, index: u64, prior: [32]u8) !struct { value: u256, hash: [32]u8, epoch: u64 } {
             const position = try self.committedPosition(index);
-            return .{ .value = position.value, .hash = qp.membership.extend(prior, position.epoch, position.value) };
+            return .{ .value = position.value, .hash = qp.membership.extend(prior, position.epoch, position.value), .epoch = position.epoch };
         }
 
         /// Capture only the authenticated endpoints and epoch boundaries.

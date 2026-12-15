@@ -2772,7 +2772,7 @@ const QuePaxaWorkHandoff = struct {
         const Results = @import("quepaxa/results.zig").Results;
         const restored_results = lagging.replica.checkpoint.results.?;
         try std.testing.expectEqual(cut, restored_results.archive.?.index);
-        try std.testing.expectEqual(100 + cut * 52, try restored_results.archive.?.file.length(io));
+        try std.testing.expectEqual(100 + cut * 36 + ((cut + 15) / 16) * 74, try restored_results.archive.?.file.length(io));
         try std.testing.expectEqual(0, try restored_results.file.length(io));
         try lagging.table_host.batchIdentified(a, fence, binding.table, after, .none, 42);
         try std.testing.expectEqual(cut, try lagging.replica.appliedIndex());
@@ -2888,7 +2888,7 @@ const QuePaxaWorkHandoff = struct {
         try std.testing.expectEqual((recompaction_cut - image_cut) * 128, new_receipts.size);
         try std.testing.expect(new_receipts.size < old_receipts.size);
         const archive = try compacted_dir.statFile(io, Results.Archive.filename, .{});
-        try std.testing.expectEqual(100 + image_cut * 52, archive.size);
+        try std.testing.expectEqual(100 + image_cut * 36 + ((image_cut + 15) / 16) * 74, archive.size);
         {
             // Reopen must authenticate the full file even though local
             // compaction reuses the already installed application image.
