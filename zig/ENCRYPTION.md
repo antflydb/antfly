@@ -7050,6 +7050,16 @@ replacement and cold recovery also passed on the stripped macOS arm64
 CLI `3a8d76f1fbb7`.
 [QuePaxa rotation drill](e2e/antfly/test_backup_restore.py)
 
+Stripped Debug CLI `ae6c7afebada` passed six QuePaxa cold recovery,
+failover and rotation cases plus three-voter indexed splits and merges
+on both Raft and QuePaxa. The [recovery tests](e2e/antfly/test_backup_restore.py)
+scan stopped replica trees, retained native primary checkpoints and
+fresh recovery replicas for selected raw values and their base64 forms
+at all three alignments. A positive control checks matches that cross
+a read boundary. The document case also checks the encrypted segment
+footer after restore. These scans cover files present at inspection time.
+They cannot detect temporary files removed before shutdown.
+
 The retirement audit can require a complete `directory.key` inventory
 for each stopped replica tree or immutable copy. Supply the trusted
 owner and digest for each envelope, including the table primary and

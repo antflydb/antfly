@@ -3512,6 +3512,37 @@ def _assert_markers_absent(root, markers):
                 tail = window[-overlap:]
 
 
+def _retained_row_markers(row, *, prefix_length=None):
+    # A row can be embedded in a larger base64-encoded record. Match only
+    # complete 3-byte groups, for all possible offsets of the private value.
+    markers = []
+    for value in row.values():
+        raw = value[:prefix_length].encode()
+        assert len(raw) >= 32
+        markers.append(raw)
+        for offset in range(3):
+            complete = (len(raw) - offset) // 3 * 3
+            markers.append(base64.b64encode(raw[offset : offset + complete]))
+    return markers
+
+
+def test_retained_marker_scan_detects_embedded_rows(tmp_path):
+    value = "indexed_" + secrets.token_hex(24)
+    markers = _retained_row_markers({"body": value})
+    predecessor = tmp_path / "old-group"
+    predecessor.mkdir()
+    path = predecessor / "staged-index"
+    # Force the match across the scanner's block boundary.
+    padding = bytes(256 * 1024 - 9)
+    raw = value.encode()
+    for content in [raw] + [
+        base64.b64encode(bytes(offset) + raw + b"suffix") for offset in range(3)
+    ]:
+        path.write_bytes(padding + content)
+        with pytest.raises(AssertionError, match="staged-index"):
+            _assert_markers_absent(tmp_path, markers)
+
+
 def _assert_protected_text_segments(primary):
     index = primary / "indexes" / "full_text_index_v0"
     segments = list((index / "segments").glob("*.seg"))
@@ -4403,9 +4434,7 @@ def _verify_cold_index_transition(cluster, session, table, version, topology, ro
         successors,
     ):
         for row in sample.values():
-            for value in row.values():
-                prefix = value.encode()[:48]
-                markers.extend((prefix, base64.b64encode(prefix)))
+            markers.extend(_retained_row_markers(row, prefix_length=48))
 
     stores = None
 
@@ -5657,6 +5686,7 @@ def test_quepaxa_encrypted_replica_survives_cold_restart(
         row = {"body": marker}
         if storage_mode == "document":
             row["content"] = text_term
+        markers = _retained_row_markers(row)
         definition = {"num_shards": 1}
         if storage_mode == "relational":
             definition["schema"] = _indexed_body_schema()
@@ -5842,23 +5872,10 @@ def test_quepaxa_encrypted_replica_survives_cold_restart(
                     )
                     original_store_ids.add(receipt["store_id"])
                 if storage_mode == "document":
-                    index_root = primary / "indexes" / "full_text_index_v0"
-                    segments = set((index_root / "segments").glob("*.seg"))
-                    assert segments, f"missing text segment under {index_root}"
-                    for path in index_root.rglob("*"):
-                        if not path.is_file():
-                            continue
-                        contents = path.read_bytes()
-                        if path in segments:
-                            # AFSR v1 places its 84-byte footer after the pages.
-                            assert contents[-84:-79] == b"AFSR\x01", path
-                        assert text_term.encode() not in contents, path
+                    _assert_protected_text_segments(primary)
                 for store in (journal, projection, primary):
-                    segments = list((store / "wal").glob("*.log"))
-                    assert segments
-                    assert all(
-                        marker.encode() not in path.read_bytes() for path in segments
-                    )
+                    assert list((store / "wal").glob("*.log")), store
+                _assert_markers_absent(root, markers)
 
             data_command = debuggable_command(cluster._data_command(0))
             env = {**cluster.process_env, data_keyring: str(wrong_ring)}
@@ -5906,6 +5923,7 @@ def test_quepaxa_encrypted_replica_survives_cold_restart(
             (shard,) = manifest["shards"]
             archived = backup_root / shard["snapshot_path"] / "primary-lsm"
             archived_envelope = (archived / "directory.key").read_bytes()
+            _assert_markers_absent(archived, markers)
             (archive_owner,) = [
                 owner
                 for (primary, owner), _ in primary_stores
@@ -6285,6 +6303,11 @@ def test_quepaxa_encrypted_replica_survives_cold_restart(
                 root = cluster.root / f"data-{node}-replicas"
                 identity = (root / "root_identity.checkpoint").read_bytes()
                 stores = _table_directory_stores(root, restored_group, identity)
+                # Check the whole stopped replica, including any predecessor
+                # groups, restore staging and change journals still on disk.
+                _assert_markers_absent(root, markers)
+                if storage_mode == "document":
+                    _assert_protected_text_segments(stores[0][0])
                 retirement_roots.append(stores[0][0].resolve())
                 for path, directory_owner in stores:
                     receipt = verify_key(
@@ -6547,6 +6570,14 @@ def _recover_retained_native(
         _assert_group_local_rows(target, topology, {"retained": row})
 
         def remove_sources():
+            markers = _retained_row_markers(row)
+            (group,) = topology[1]
+            for node in target.data_node_ids:
+                root = target.root / f"data-{node}-replicas"
+                assert (
+                    root / f"group-{group}" / "table-db" / "directory.key"
+                ).is_file()
+                _assert_markers_absent(root, markers)
             archive.unlink()
             shutil.rmtree(repository)
             ring.write_text(json.dumps({"active": active["id"], "keys": [active]}))
