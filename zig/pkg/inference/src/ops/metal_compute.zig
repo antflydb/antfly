@@ -3606,6 +3606,14 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         return metal_runtime_mod.antfly_metal_configure_prefill_sg(self.provider_impl.raw_decode_runtime, @intFromBool(enabled)) == 0;
     }
 
+    /// The multi-row Q4_K and Q6_K matrix kernels for this model's prompts
+    /// whatever their shape (scoped to the model's runtime).
+    pub fn setHighRowQuantMatmul(cb: *const ops.ComputeBackend, enabled: bool) bool {
+        if (!owns(cb)) return false;
+        const self: *MetalCompute = @ptrCast(@alignCast(cb.ptr));
+        return metal_runtime_mod.antfly_metal_configure_high_row_mm(self.provider_impl.raw_decode_runtime, @intFromBool(enabled)) == 0;
+    }
+
     pub fn setGroupedFlashPrefill(cb: *const ops.ComputeBackend, enabled: bool) bool {
         if (!acceptsEmbeddingStage(cb)) return false;
         const self: *MetalCompute = @ptrCast(@alignCast(cb.ptr));

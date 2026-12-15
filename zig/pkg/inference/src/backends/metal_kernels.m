@@ -2189,6 +2189,10 @@ typedef struct antfly_metal_decode_runtime {
     /// prefill (`antfly_metal_configure_prefill_sg`) takes it without the
     /// process-wide opt-in.
     BOOL prefill_sg_model_enabled;
+    /// A loaded model whose release evidence covers the multi-row Q4_K and
+    /// Q6_K matrix kernels (`antfly_metal_configure_high_row_mm`) takes them
+    /// for any shape.
+    BOOL high_row_mm_model_enabled;
     BOOL paired_q4_prefill_schedule;
     BOOL separate_prefill_encoders;
     BOOL a4b_concurrent_hazard_requested;
@@ -23561,12 +23565,16 @@ static NSString *antfly_metal_shader_source(void) {
            "    simdgroup_float8x8 mo[8];\n"
            "    for (uint i = 0u; i < 8u; ++i) mo[i] = make_filled_simdgroup_matrix<float, 8>(0.0f);\n"
            "    const uint d_tiles = hd / 32u;\n"
-           "    for (uint kc = 0u; kc < p.kv_tokens; kc += 32u) {\n"
+           "    // Keys past the tile's last query are masked for every row: their\n"
+           "    // chunks add exact zeros, so the walk stops at the last visible key.\n"
+           "    const uint tile_last_pos = p.query_position_offset + min(q0 + 7u, p.q_len - 1u);\n"
+           "    const uint kv_visible = tile_last_pos >= p.kv_position_offset ? min(p.kv_tokens, tile_last_pos - p.kv_position_offset + 1u) : 0u;\n"
+           "    for (uint kc = 0u; kc < kv_visible; kc += 32u) {\n"
            "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
            "        if (tid < 32u) { uint ki = kc + uint(tid); sphys[tid] = ki < p.kv_tokens ? ANTFLY_COMPAT_PAGE_TOKEN(block_table, p, ki) : 0xffffffffu; }\n"
            "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
            "        const bool fast = (p.contiguous_blocks != 0u) && (kc + 32u <= p.kv_tokens);\n"
-           "        if (!fast) { for (uint i = uint(tid); i < 32u * hd; i += 128u) { uint kk = i / hd; uint d = i - kk * hd; uint phys = sphys[kk]; skv[i] = phys != 0xffffffffu ? k_half[phys * k_row_halfs + kv_head_base + d] : half(0.0f); } }\n"
+           "        if (!fast) { for (uint i = uint(tid) * 4u; i < 32u * hd; i += 512u) { uint kk = i / hd; uint d = i - kk * hd; uint phys = sphys[kk]; *(threadgroup half4 *)(skv + i) = phys != 0xffffffffu ? half4(*(device const packed_half4 *)(k_half + phys * k_row_halfs + kv_head_base + d)) : half4(0.0h); } }\n"
            "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
            "        simdgroup_float8x8 ms = make_filled_simdgroup_matrix<float, 8>(0.0f);\n"
            "        if (fast) { const device half *kbase = k_half + (p.contiguous_base_token + kc + uint(sgitg) * 8u) * k_row_halfs + kv_head_base; for (uint d = 0u; d < hd; d += 8u) { simdgroup_half8x8 mq; simdgroup_half8x8 mk; simdgroup_load(mq, sq + d, hd); simdgroup_load(mk, kbase + d, k_row_halfs, 0, true); simdgroup_multiply_accumulate(ms, mq, mk, ms); } }\n"
@@ -23586,7 +23594,7 @@ static NSString *antfly_metal_shader_source(void) {
            "        simdgroup_float8x8 mcorr; simdgroup_load(mcorr, sdiag, 8u);\n"
            "        for (uint i = 0u; i < d_tiles; ++i) { simdgroup_float8x8 scaled; simdgroup_multiply(scaled, mcorr, mo[i]); mo[i] = scaled; }\n"
            "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
-           "        if (!fast) { for (uint i = uint(tid); i < 32u * hd; i += 128u) { uint kk = i / hd; uint d = i - kk * hd; uint phys = sphys[kk]; skv[i] = phys != 0xffffffffu ? v_half[phys * p.v_row_stride + kv_head_base + d] : half(0.0f); } }\n"
+           "        if (!fast) { for (uint i = uint(tid) * 4u; i < 32u * hd; i += 512u) { uint kk = i / hd; uint d = i - kk * hd; uint phys = sphys[kk]; *(threadgroup half4 *)(skv + i) = phys != 0xffffffffu ? half4(*(device const packed_half4 *)(v_half + phys * p.v_row_stride + kv_head_base + d)) : half4(0.0h); } }\n"
            "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
            "        if (fast) { for (uint dt = 0u; dt < d_tiles; ++dt) { uint d8 = dslice + dt * 8u; simdgroup_float8x8 acc = mo[dt]; for (uint kk8 = 0u; kk8 < 4u; ++kk8) { simdgroup_half8x8 mp; simdgroup_half8x8 mv; simdgroup_load(mp, sp + kk8 * 8u, 32u); simdgroup_load(mv, v_half + (p.contiguous_base_token + kc + kk8 * 8u) * p.v_row_stride + kv_head_base + d8, p.v_row_stride); simdgroup_multiply_accumulate(acc, mp, mv, acc); } mo[dt] = acc; } }\n"
            "        else { for (uint dt = 0u; dt < d_tiles; ++dt) { uint d8 = dslice + dt * 8u; simdgroup_float8x8 acc = mo[dt]; for (uint kk8 = 0u; kk8 < 4u; ++kk8) { simdgroup_half8x8 mp; simdgroup_half8x8 mv; simdgroup_load(mp, sp + kk8 * 8u, 32u); simdgroup_load(mv, skv + kk8 * 8u * hd + d8, hd); simdgroup_multiply_accumulate(acc, mp, mv, acc); } mo[dt] = acc; } }\n"
@@ -26620,6 +26628,12 @@ static void antfly_metal_prepare_grouped_q4_projection(antfly_metal_decode_runti
                 runtime->device, runtime->library, @"q4_0_f32_grouped_projection_32x64");
         }
     }
+}
+
+int antfly_metal_configure_high_row_mm(antfly_metal_decode_runtime *runtime, int enable) {
+    if (runtime == NULL) return -1;
+    runtime->high_row_mm_model_enabled = enable != 0;
+    return 0;
 }
 
 int antfly_metal_configure_prefill_sg(antfly_metal_decode_runtime *runtime, int enable) {
@@ -30172,7 +30186,7 @@ static BOOL antfly_metal_q4_k_high_row_mm_enabled(
 ) {
     if (runtime == NULL || rows <= 64u || rows > 4096u) return NO;
     const BOOL generic_enabled =
-        antfly_metal_high_row_format_enabled("ANTFLY_METAL_ENABLE_Q4_K_HIGH_ROW_MM", in_dim, out_dim) &&
+        (antfly_metal_high_row_format_enabled("ANTFLY_METAL_ENABLE_Q4_K_HIGH_ROW_MM", in_dim, out_dim) || runtime->high_row_mm_model_enabled) &&
         !antfly_metal_env_flag_enabled(getenv("ANTFLY_METAL_DISABLE_Q4_K_HIGH_ROW_MM"));
     const BOOL florence_enabled =
         !antfly_metal_env_flag_enabled(getenv("ANTFLY_FLORENCE2_METAL_DISABLE_Q4_K_MM")) &&
@@ -30190,7 +30204,7 @@ static BOOL antfly_metal_q4_k_high_row_mm_matrix_enabled(
     if (!antfly_metal_q4_k_high_row_mm_enabled(runtime, rows, in_dim, out_dim) ||
         runtime->florence_q4_k_mm_matrix_pipeline == nil) return NO;
     const BOOL generic_matrix_enabled =
-        antfly_metal_high_row_format_enabled("ANTFLY_METAL_ENABLE_Q4_K_HIGH_ROW_MM", in_dim, out_dim) &&
+        (antfly_metal_high_row_format_enabled("ANTFLY_METAL_ENABLE_Q4_K_HIGH_ROW_MM", in_dim, out_dim) || runtime->high_row_mm_model_enabled) &&
         !antfly_metal_env_flag_enabled(getenv("ANTFLY_METAL_DISABLE_Q4_K_HIGH_ROW_MM")) &&
         !antfly_metal_env_flag_enabled(getenv("ANTFLY_METAL_DISABLE_Q4_K_HIGH_ROW_MM_MATRIX"));
     const BOOL florence_matrix_enabled =
@@ -30211,7 +30225,7 @@ static BOOL antfly_metal_q6_k_high_row_mm_matrix_enabled(
         rows > 64u &&
         rows <= 4096u &&
         runtime->q6_k_high_row_mm_matrix_pipeline != nil &&
-        antfly_metal_high_row_format_enabled("ANTFLY_METAL_ENABLE_Q6_K_HIGH_ROW_MM", in_dim, out_dim) &&
+        (antfly_metal_high_row_format_enabled("ANTFLY_METAL_ENABLE_Q6_K_HIGH_ROW_MM", in_dim, out_dim) || runtime->high_row_mm_model_enabled) &&
         !antfly_metal_env_flag_enabled(getenv("ANTFLY_METAL_DISABLE_Q6_K_HIGH_ROW_MM"));
 }
 

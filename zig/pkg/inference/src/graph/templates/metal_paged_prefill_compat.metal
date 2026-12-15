@@ -26,12 +26,16 @@ kernel void ANTFLY_COMPAT_PREFILL_KERNEL(device const float *q [[buffer(0)]], de
     const device half *v_half = reinterpret_cast<const device half *>(v_bytes);
     const device half *k_half = reinterpret_cast<const device half *>(encoded_key);
 // @attention-phase accumulators
-    for (uint kc = 0u; kc < p.kv_tokens; kc += 32u) {
+    // Keys past the tile's last query are masked for every row: their
+    // chunks add exact zeros, so the walk stops at the last visible key.
+    const uint tile_last_pos = p.query_position_offset + min(q0 + 7u, p.q_len - 1u);
+    const uint kv_visible = tile_last_pos >= p.kv_position_offset ? min(p.kv_tokens, tile_last_pos - p.kv_position_offset + 1u) : 0u;
+    for (uint kc = 0u; kc < kv_visible; kc += 32u) {
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (tid < 32u) { uint ki = kc + uint(tid); sphys[tid] = ki < p.kv_tokens ? ANTFLY_COMPAT_PAGE_TOKEN(block_table, p, ki) : 0xffffffffu; }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         const bool fast = (p.contiguous_blocks != 0u) && (kc + 32u <= p.kv_tokens);
-        if (!fast) { for (uint i = uint(tid); i < 32u * hd; i += 128u) { uint kk = i / hd; uint d = i - kk * hd; uint phys = sphys[kk]; skv[i] = phys != 0xffffffffu ? k_half[phys * k_row_halfs + kv_head_base + d] : half(0.0f); } }
+        if (!fast) { for (uint i = uint(tid) * 4u; i < 32u * hd; i += 512u) { uint kk = i / hd; uint d = i - kk * hd; uint phys = sphys[kk]; *(threadgroup half4 *)(skv + i) = phys != 0xffffffffu ? half4(*(device const packed_half4 *)(k_half + phys * k_row_halfs + kv_head_base + d)) : half4(0.0h); } }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         simdgroup_float8x8 ms = make_filled_simdgroup_matrix<float, 8>(0.0f);
         if (fast) { const device half *kbase = k_half + (p.contiguous_base_token + kc + uint(sgitg) * 8u) * k_row_halfs + kv_head_base; for (uint d = 0u; d < hd; d += 8u) { simdgroup_half8x8 mq; simdgroup_half8x8 mk; simdgroup_load(mq, sq + d, hd); simdgroup_load(mk, kbase + d, k_row_halfs, 0, true); simdgroup_multiply_accumulate(ms, mq, mk, ms); } }
@@ -39,7 +43,7 @@ kernel void ANTFLY_COMPAT_PREFILL_KERNEL(device const float *q [[buffer(0)]], de
 // @attention-phase score_rows
             bool allowed = ki < p.kv_tokens && qi < p.q_len && sphys[kk] != 0xffffffffu;
 // @attention-phase online_weights
-        if (!fast) { for (uint i = uint(tid); i < 32u * hd; i += 128u) { uint kk = i / hd; uint d = i - kk * hd; uint phys = sphys[kk]; skv[i] = phys != 0xffffffffu ? v_half[phys * p.v_row_stride + kv_head_base + d] : half(0.0f); } }
+        if (!fast) { for (uint i = uint(tid) * 4u; i < 32u * hd; i += 512u) { uint kk = i / hd; uint d = i - kk * hd; uint phys = sphys[kk]; *(threadgroup half4 *)(skv + i) = phys != 0xffffffffu ? half4(*(device const packed_half4 *)(v_half + phys * p.v_row_stride + kv_head_base + d)) : half4(0.0h); } }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (fast) { for (uint dt = 0u; dt < d_tiles; ++dt) { uint d8 = dslice + dt * 8u; simdgroup_float8x8 acc = mo[dt]; for (uint kk8 = 0u; kk8 < 4u; ++kk8) { simdgroup_half8x8 mp; simdgroup_half8x8 mv; simdgroup_load(mp, sp + kk8 * 8u, 32u); simdgroup_load(mv, v_half + (p.contiguous_base_token + kc + kk8 * 8u) * p.v_row_stride + kv_head_base + d8, p.v_row_stride); simdgroup_multiply_accumulate(acc, mp, mv, acc); } mo[dt] = acc; } }
         else { for (uint dt = 0u; dt < d_tiles; ++dt) { uint d8 = dslice + dt * 8u; simdgroup_float8x8 acc = mo[dt]; for (uint kk8 = 0u; kk8 < 4u; ++kk8) { simdgroup_half8x8 mp; simdgroup_half8x8 mv; simdgroup_load(mp, sp + kk8 * 8u, 32u); simdgroup_load(mv, skv + kk8 * 8u * hd + d8, hd); simdgroup_multiply_accumulate(acc, mp, mv, acc); } mo[dt] = acc; } }
