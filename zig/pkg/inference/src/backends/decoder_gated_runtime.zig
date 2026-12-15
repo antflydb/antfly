@@ -6532,9 +6532,11 @@ pub fn forwardPrefillLastPreparedTail(
     decode_context: *const gpt_arch.DecodeContext,
     options: PrefillTailOptions,
 ) !?PrefillPreparedTail {
-    if (options.prefer_shared_kv_last_row and options.execution == .compatible and options.input_embeddings == null and
-        metalSharedKvLastRowEligible(cb, gpt_config, input_ids, seq_len, decode_context))
-    {
+    const shared_last_eligible = if (options.input_embeddings == null)
+        metalSharedKvLastRowEligible(cb, gpt_config, input_ids, seq_len, decode_context)
+    else
+        decode_context.query_sequence_len == input_ids.len and metalSharedKvEmbeddingLastRowEligible(cb, gpt_config, seq_len, decode_context);
+    if (options.prefer_shared_kv_last_row and options.execution == .compatible and shared_last_eligible) {
         if (try forwardPrefillPreparedTail(cb, allocator, gpt_config, configured_layer_count, input_ids, seq_len, decode_context, options, .shared_last)) |tail| return tail;
     }
     const keep_final_tile = options.prefer_shared_kv_last_row and options.execution == .compatible and options.input_embeddings == null and
