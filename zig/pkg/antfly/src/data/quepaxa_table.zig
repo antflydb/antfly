@@ -993,8 +993,8 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                     };
                     const barrier = try @import("raft_batch.zig").encodeProtocolBarrier(a, table, schema_log.protocol_version);
                     defer a.free(barrier);
-                    _ = quorum.run(.admission, Peer.submitResultAfter, .{
-                        self.peer, prefix, random.int(u128) | 1, barrier, random, self.max_rounds, self.sink, self.max_entries,
+                    _ = quorum.run(.admission, Peer.submitSlotBoundResultAfter, .{
+                        self.peer, prefix, random.int(u64), barrier, random, self.max_rounds, self.sink, self.max_entries,
                     }) catch |err| switch (err) {
                         error.PrefixChanged => continue,
                         else => return err,
@@ -1003,7 +1003,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                 }
                 // Any intervening assignment or configuration change forces a
                 // new check of the committed owner before retrying the publish.
-                _ = quorum.run(.row, commitPreparedEntry, .{ self, prefix, random.int(u128) | 1, wire, random }) catch |err| switch (err) {
+                _ = quorum.run(.row, commitPreparedEntry, .{ self, prefix, random.int(u64), wire, random }) catch |err| switch (err) {
                     error.PrefixChanged => continue,
                     else => return err,
                 };
@@ -1286,8 +1286,8 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                 const encoded = try self.encodeRows(a, req, required, owner.view());
                 defer a.free(encoded);
                 try self.peer.validateProposalSize(encoded.len);
-                _ = quorum.run(.row, Peer.submitResultAfter, .{
-                    self.peer, prefix, random.int(u128) | 1, encoded, random, self.max_rounds, self.sink, self.max_entries,
+                _ = quorum.run(.row, Peer.submitSlotBoundResultAfter, .{
+                    self.peer, prefix, random.int(u64), encoded, random, self.max_rounds, self.sink, self.max_entries,
                 }) catch |err| switch (err) {
                     error.PrefixChanged => continue,
                     else => return err,
@@ -1554,7 +1554,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                     else => return err,
                 };
             }
-            return quorum.run(.row, Peer.submitResultAfter, .{ self.peer, predecessor, random.int(u128) | 1, encoded, random, self.max_rounds, self.sink, self.max_entries }) catch |err| switch (err) {
+            return quorum.run(.row, Peer.submitSlotBoundResultAfter, .{ self.peer, predecessor, random.int(u64), encoded, random, self.max_rounds, self.sink, self.max_entries }) catch |err| switch (err) {
                 error.PrefixChanged => error.GenerationAdmissionPending,
                 else => err,
             };
@@ -1627,14 +1627,14 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                 try quorum.run(.admission, Peer.requireDecoderVersion, .{ self.peer, destination_protocol });
                 const barrier = try @import("raft_batch.zig").encodeProtocolBarrier(a, binding.table, destination_protocol);
                 defer a.free(barrier);
-                prefix = try quorum.run(.admission, Peer.submitAfter, .{ self.peer, prefix, random.int(u128) | 1, barrier, random, self.max_rounds });
+                prefix = try quorum.run(.admission, Peer.submitSlotBoundAfter, .{ self.peer, prefix, random.int(u64), barrier, random, self.max_rounds });
             }
             if (self.publicServing()) return error.TopologyChanged;
-            return quorum.run(.row, commitPreparedEntry, .{ self, prefix, random.int(u128) | 1, encoded, random });
+            return quorum.run(.row, commitPreparedEntry, .{ self, prefix, random.int(u64), encoded, random });
         }
 
-        fn commitPreparedEntry(self: *Self, prefix: u64, request_id: u128, encoded: []const u8, random: std.Random) !u64 {
-            const index = try self.peer.submitAfter(prefix, request_id, encoded, random, self.max_rounds);
+        fn commitPreparedEntry(self: *Self, prefix: u64, nonce: u64, encoded: []const u8, random: std.Random) !u64 {
+            const index = try self.peer.submitSlotBoundAfter(prefix, nonce, encoded, random, self.max_rounds);
             while (true) {
                 self.peer.applyThrough(index, self.sink, self.max_entries) catch |err| switch (err) {
                     error.RaftApplyWriterUnavailable, error.StorageOwnerAdmissionPending => {
@@ -1645,7 +1645,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                 };
                 break;
             }
-            return (try self.peer.commandResult(index, request_id, encoded, self.sink)).requireSuccess();
+            return (try self.peer.slotBoundCommandResult(index, nonce, encoded, self.sink)).requireSuccess();
         }
 
         fn validateSplitImport(batch: types.BatchRequest, replication: types.SplitReplicationContext, phase: transition_state.TransitionPhase, range: types.ByteRange) !void {
@@ -1727,7 +1727,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             }
             // A competing worker can move the cursor between preparation
             // and submission. Re-prepare from the current owner on retry.
-            return quorum.run(.row, Peer.submitResultAfter, .{ self.peer, predecessor, random.int(u128) | 1, encoded, random, self.max_rounds, self.sink, self.max_entries }) catch |err| switch (err) {
+            return quorum.run(.row, Peer.submitSlotBoundResultAfter, .{ self.peer, predecessor, random.int(u64), encoded, random, self.max_rounds, self.sink, self.max_entries }) catch |err| switch (err) {
                 error.PrefixChanged => error.RestoreStagingProgressChanged,
                 else => err,
             };
@@ -1831,9 +1831,9 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             if (expected_generation != previous) return error.ShardWorkChanged;
             const claim = shard_work.Claim{ .previous = previous, .node = config.node };
             const command = claim.encode();
-            const request_id = random.int(u128) | 1;
-            const index = quorum.run(.admission, Peer.submitResultAfter, .{
-                self.peer, prefix, request_id, &command, random, self.max_rounds, self.sink, self.max_entries,
+            const nonce = random.int(u64);
+            const index = quorum.run(.admission, Peer.submitSlotBoundResultAfter, .{
+                self.peer, prefix, nonce, &command, random, self.max_rounds, self.sink, self.max_entries,
             }) catch |err| switch (err) {
                 error.PrefixChanged => return error.ShardWorkChanged,
                 else => return err,
@@ -2313,10 +2313,17 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                 while (random_id == 0) try self.peer.io.randomSecure(std.mem.asBytes(&random_id));
                 break :blk random_id;
             };
-            const slot_bound = work.identity == null and work.work_token == null and work.control == null and
-                work.history_control == null and work.proposal_receipt == null and (if (merge_write.validateFields(work.req, &.{
-                "writes", "deletes", "transforms", "sync_level", "timestamp_ns", "source_producer", "document_version_scheme",
-            })) |_| true else |_| false);
+            const slot_bound = scoped: {
+                if (work.identity != null) break :scoped false;
+                // History controls recover their typed result by the
+                // executing position. The generated ID is not a retry key.
+                if (work.history_control != null) break :scoped true;
+                if (work.work_token != null or work.control != null or work.proposal_receipt != null) break :scoped false;
+                merge_write.validateFields(work.req, &.{
+                    "writes", "deletes", "transforms", "sync_level", "timestamp_ns", "source_producer", "document_version_scheme",
+                }) catch break :scoped false;
+                break :scoped true;
+            };
             const barrier = try self.binding.activation(a);
             defer a.free(barrier);
             // An identified retry may have committed on another voter. Repair
@@ -2580,7 +2587,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                         };
                         const activation = try @import("raft_batch.zig").encodeProtocolBarrier(a, table, required);
                         defer a.free(activation);
-                        _ = quorum.run(.admission, Peer.submitAfter, .{ self.peer, prefix, random.int(u128) | 1, activation, random, self.max_rounds }) catch |err| switch (err) {
+                        _ = quorum.run(.admission, Peer.submitSlotBoundAfter, .{ self.peer, prefix, random.int(u64), activation, random, self.max_rounds }) catch |err| switch (err) {
                             error.PrefixChanged => continue,
                             error.QuorumUnavailable, error.ProposalBudgetExhausted => return error.PreDispatchDecisionAdmissionUnavailable,
                             else => return err,

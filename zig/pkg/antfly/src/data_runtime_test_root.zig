@@ -1481,6 +1481,7 @@ test "QuePaxa routed rows survive a linked owner restart" {
             try std.testing.expectError(error.ShardWorkChanged, second_replica.mount.acquireWork(.none));
             const token = try second_replica.mount.claimWork(0, .none);
             try std.testing.expectEqual(@as(u64, 3), token.generation);
+            try std.testing.expect(try second_replica.log.matchesCommittedSlotBound(token.generation, token.decision));
             try std.testing.expectEqualDeep(token, try second_replica.mount.claimWork(0, .none));
             // Stop between the raw projection and native application. The
             // cold host must accept the one exact pending projection and
@@ -1529,6 +1530,7 @@ test "QuePaxa routed rows survive a linked owner restart" {
             try second_replica.startFollowing();
             const suspended = try second_replica.mount.acquireWork(.none);
             try std.testing.expectEqual(@as(u64, 3), suspended.generation);
+            try std.testing.expect(try second_replica.log.matchesCommittedSlotBound(suspended.generation, suspended.decision));
             const replacement = try second_replica.mount.claimWork(suspended.generation, .none);
             try std.testing.expect(replacement.generation > suspended.generation);
             const publish: app.db.types.BatchRequest = .{

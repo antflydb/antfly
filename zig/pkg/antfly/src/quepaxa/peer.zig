@@ -1225,14 +1225,21 @@ pub fn Peer(comptime Log: type) type {
         /// Return that original result on every retry, including after reopen.
         pub fn submitResult(self: *Self, request_id: u128, bytes: []const u8, random: std.Random, max_rounds: usize, sink: anytype, max_entries: usize) !u64 {
             const index = try self.submit(request_id, bytes, random, max_rounds);
-            return self.applicationResult(index, request_id, bytes, sink, max_entries);
+            return self.applicationResult(index, Log.digest(request_id, bytes), sink, max_entries);
         }
 
         /// Bind a local effect to the prefix that authorized it and wait for
         /// its durable semantic outcome before returning to the recovery worker.
         pub fn submitResultAfter(self: *Self, prefix: u64, request_id: u128, bytes: []const u8, random: std.Random, max_rounds: usize, sink: anytype, max_entries: usize) !u64 {
             const index = try self.submitAfter(prefix, request_id, bytes, random, max_rounds);
-            return self.applicationResult(index, request_id, bytes, sink, max_entries);
+            return self.applicationResult(index, Log.digest(request_id, bytes), sink, max_entries);
+        }
+
+        /// Wait for the durable result of an invocation bound to its executing
+        /// slot. Recovery uses the operation's state-machine record.
+        pub fn submitSlotBoundResultAfter(self: *Self, prefix: u64, nonce: u64, bytes: []const u8, random: std.Random, max_rounds: usize, sink: anytype, max_entries: usize) !u64 {
+            const index = try self.submitSlotBoundAfter(prefix, nonce, bytes, random, max_rounds);
+            return self.applicationResult(index, Log.slotBoundDigest(Log.slotBoundRequest(index, nonce), bytes), sink, max_entries);
         }
 
         /// Read the journal for an exact, locally completed command under the
@@ -1252,11 +1259,11 @@ pub fn Peer(comptime Log: type) type {
             return sink.commandResult(self.log.config.group, index, value, try self.log.prefixHash(index));
         }
 
-        fn applicationResult(self: *Self, index: u64, request_id: u128, bytes: []const u8, sink: anytype, max_entries: usize) !u64 {
+        fn applicationResult(self: *Self, index: u64, value: u256, sink: anytype, max_entries: usize) !u64 {
             try self.applyThrough(index, sink, max_entries);
             try self.mutex.lock(self.io);
             defer self.mutex.unlock(self.io);
-            try sink.checkResult(self.log.config.group, index, Log.digest(request_id, bytes), try self.log.prefixHash(index));
+            try sink.checkResult(self.log.config.group, index, value, try self.log.prefixHash(index));
             return index;
         }
 

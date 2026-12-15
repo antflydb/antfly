@@ -155,6 +155,13 @@ scoped command in another slot and compaction preserves its original position
 and outcome without adding a reusable request key to the lookup index.
 Identified API requests continue to use their durable logical keys.
 
+Hosted data workers also bind private split imports, restore staging, hidden
+foreign-key child mutations, schema publication, and retired merge source
+release to their executing slots. Their callers recover from the durable
+progress or ownership state. Changefeed controls look up their typed result
+at the original ordered position. Shard work claims still recover the exact
+assignment from the projection and verify its decision after compaction.
+
 The hosted metadata catalog also uses slot-bound proposals for journaled
 SQL catalog mutations, native index changes, extension lifecycle, authorization,
 sequence DDL and counters, named types, casts, and routines. Their catalog
