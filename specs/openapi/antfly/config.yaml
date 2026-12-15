@@ -1813,6 +1813,14 @@ components:
               type: string
               pattern: '^[0-9a-fA-F]{64}$'
               description: Identity returned by storage provision-artifacts, encrypt-artifacts or rekey-artifacts.
+            collect_plaintext_root:
+              type: string
+              maxLength: 4096
+              description: >-
+                Absolute path of the original local artifacts directory for
+                catalog-directed cleanup after migration. Only the existing
+                standalone or embedded artifacts root is eligible. This grants
+                no query serving or publication authority.
             retained:
               type: array
               maxItems: 256

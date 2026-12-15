@@ -151,6 +151,7 @@ pub const OpenedObjectStore = struct {
 
     pub const OpenOptions = struct {
         ensure_bucket: bool = true,
+        collect_plaintext: bool = false,
         /// Borrowed runtime; it must outlive the opened provider client.
         io: ?std.Io = null,
         requests: ?*@import("httpx").RequestLimit = null,
@@ -236,7 +237,10 @@ pub const OpenedObjectStore = struct {
     pub fn initFileRoot(alloc: Allocator, root: []const u8, bucket: []const u8, prefix: []const u8, options: OpenOptions, key: ?*const [32]u8) !OpenedObjectStore {
         const fs = try alloc.create(object_storage.FilesystemObjectStorage);
         errdefer alloc.destroy(fs);
-        fs.* = if (key) |mounted| try object_storage.FilesystemObjectStorage.initProtected(alloc, root, @import("../common/authenticated_pages.zig"), mounted) else try object_storage.FilesystemObjectStorage.init(alloc, root);
+        fs.* = if (options.collect_plaintext) collect: {
+            if (key != null or options.ensure_bucket or prefix.len != 0) return error.InvalidArtifactStoreOptions;
+            break :collect try object_storage.FilesystemObjectStorage.initForCollection(alloc, root, bucket);
+        } else if (key) |mounted| try object_storage.FilesystemObjectStorage.initProtected(alloc, root, @import("../common/authenticated_pages.zig"), mounted) else try object_storage.FilesystemObjectStorage.init(alloc, root);
 
         var owned_client = fs.client();
         errdefer owned_client.deinit();

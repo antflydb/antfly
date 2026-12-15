@@ -25,12 +25,21 @@ pub const Store = struct {
     const Reopen = struct { config: ?*const local.common_config.Config, secrets: ?*local.common_secrets.FileStore, deployment: local.common_config.DeploymentMode, local_base_dir: ?[]const u8, transport: ?local.serverless_object_store_support.Transport = null };
     opened: local.serverless_object_store_support.OpenedObjectStore,
     implementation: artifacts.ObjectStore,
+    // Legacy collection reads and deletes from the original root. Durable
+    // sweep continuations belong to the active authenticated provider.
+    collection_checkpoints: ?local.serverless_object_store_support.OpenedObjectStore = null,
+
     identity: local.metadata_lake_index_catalog.Digest,
     cache_identity: local.metadata_lake_index_catalog.Digest,
     locator: local.metadata_lake_index_catalog.StoreLocator,
     cloud_binding: ?@import("lake_cloud_publication.zig").Binding = null,
     reopen_options: ?Reopen = null,
     binding_mutex: std.atomic.Mutex = .unlocked,
+
+    pub fn checkpointStore(self: *Store) *local.serverless_object_store_support.OpenedObjectStore {
+        if (self.collection_checkpoints) |*target| return target;
+        return &self.opened;
+    }
 
     pub fn open(a: A, config: *const local.common_config.Config, secrets: ?*local.common_secrets.FileStore, read_only: bool) !Store {
         return openNative(a, config, secrets, read_only, config.deployment_mode, null);
@@ -39,6 +48,10 @@ pub const Store = struct {
         return openNativeWithTransport(a, config, secrets, read_only, deployment, local_base_dir, null);
     }
     pub fn openNativeWithTransport(a: A, config: ?*const local.common_config.Config, secrets: ?*local.common_secrets.FileStore, read_only: bool, deployment: local.common_config.DeploymentMode, local_base_dir: ?[]const u8, transport: ?local.serverless_object_store_support.Transport) !Store {
+        return openProvider(a, config, secrets, read_only, deployment, local_base_dir, transport, null);
+    }
+
+    fn openProvider(a: A, config: ?*const local.common_config.Config, secrets: ?*local.common_secrets.FileStore, read_only: bool, deployment: local.common_config.DeploymentMode, local_base_dir: ?[]const u8, transport: ?local.serverless_object_store_support.Transport, collection_root: ?[]const u8) !Store {
         const storage = if (config) |value| value.storage else local.common_config.Config.StorageConfig{};
         if (storage.artifact_protection != null and storage.artifacts.connection == null) return error.NativeArtifactStorageRequired;
         var opened = if (storage.artifacts.connection != null)
@@ -49,6 +62,10 @@ pub const Store = struct {
                 (if (storage.lite_path) |path| std.fs.path.dirname(path) orelse "." else return error.NativeArtifactStorageRequired);
             const root = try std.fs.path.join(a, &.{ base, "artifacts" });
             defer a.free(root);
+            if (collection_root) |expected| {
+                if (!std.mem.eql(u8, expected, root)) return error.NativeArtifactStoreLocationChanged;
+                break :fallback try local.serverless_object_store_support.OpenedObjectStore.initFileRoot(a, root, "native-lake-indexes", "", .{ .ensure_bucket = false, .collect_plaintext = true }, null);
+            }
             const uri = try std.fmt.allocPrint(a, "file://{s}", .{root});
             defer a.free(uri);
             break :fallback try local.serverless_object_store_support.OpenedObjectStore.initFileUriWithOptions(a, uri, "native-lake-indexes", .{ .ensure_bucket = !read_only });
@@ -134,7 +151,16 @@ pub const Store = struct {
     fn openPinned(a: A, config: *const local.common_config.Config, secrets: ?*local.common_secrets.FileStore, locator: local.metadata_lake_index_catalog.StoreLocator, access: Access, deployment: local.common_config.DeploymentMode, local_base_dir: ?[]const u8, transport: ?local.serverless_object_store_support.Transport) !Store {
         try locator.validate();
         var retained = config.*;
-        if (config.storage.artifact_protection) |active| {
+        var collection_root: ?[]const u8 = null;
+        if (config.storage.artifact_protection != null and locator.version == 1) {
+            const prior = config.storage.artifact_protection.?.collect_plaintext_root orelse return error.NativeArtifactStoreLocationChanged;
+            if (access != .collect or locator.protocol != .filesystem or locator.prefix.len != 0 or
+                !std.mem.eql(u8, locator.bucket, "native-lake-indexes") or !std.mem.eql(u8, locator.root, prior))
+                return error.NativeArtifactStoreLocationChanged;
+            collection_root = prior;
+            retained.storage.artifacts = .{};
+            retained.storage.artifact_protection = null;
+        } else if (config.storage.artifact_protection) |active| {
             const namespace = locator.filesystem_namespace orelse return error.NativeArtifactStoreLocationChanged;
             if (!std.meta.eql(namespace, try active.identity())) {
                 if (access == .build) return error.NativeArtifactStoreLocationChanged;
@@ -155,8 +181,8 @@ pub const Store = struct {
         }
         // Collection cannot provision a missing protected bucket. Open it
         // without write authority until both location and identity match.
-        const existing = access == .collect and locator.filesystem_namespace != null;
-        var opened = try openNativeWithTransport(a, &retained, secrets, access == .read or existing, deployment, local_base_dir, transport);
+        const existing = access == .collect and config.storage.artifact_protection != null;
+        var opened = try openProvider(a, &retained, secrets, access == .read or existing, deployment, local_base_dir, transport, collection_root);
         errdefer opened.deinit();
         // The temporary configuration override must not escape.
         opened.reopen_options = .{ .config = config, .secrets = secrets, .deployment = deployment, .local_base_dir = local_base_dir, .transport = transport };
@@ -165,6 +191,15 @@ pub const Store = struct {
             if (!std.meta.eql(opened.identity, access.collect)) return error.LakeIndexCollectionStoreMismatch;
             if (existing) {
                 if (!try opened.opened.client.bucketExists(opened.opened.bucket)) return error.ArtifactBucketNotFound;
+                if (collection_root != null) {
+                    opened.collection_checkpoints = try configured.openNativeArtifactObjectStoreWithTransportAlloc(a, config, secrets, true, transport);
+                    const checkpoints = &opened.collection_checkpoints.?;
+                    if (checkpoints.fs_client == null or !checkpoints.fs_client.?.requiresAuthenticatedPages() or
+                        !try checkpoints.client.bucketExists(checkpoints.bucket)) return error.ArtifactBucketNotFound;
+                    const prefix = try std.fmt.allocPrint(a, "retired-plaintext/{s}", .{std.fmt.bytesToHex(opened.identity, .lower)});
+                    a.free(checkpoints.prefix);
+                    checkpoints.prefix = prefix;
+                }
                 opened.implementation.read_only = false;
             }
         }
@@ -243,6 +278,7 @@ pub const Store = struct {
     }
     pub fn deinit(self: *Store) void {
         if (self.cloud_binding) |*binding| binding.deinit();
+        if (self.collection_checkpoints) |*checkpoints| checkpoints.deinit();
         self.implementation.deinit();
         self.opened.deinit();
         self.* = undefined;
@@ -539,4 +575,81 @@ test "external lake native released filesystem objects migrate and replace data 
         defer empty.deinit(a);
         try std.testing.expectEqual(@as(usize, 0), empty.body.len);
     }
+}
+
+test "external lake native local plaintext cutover confines collection and protects progress across reopen" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    const Fs = @import("../serverless/artifacts/fs_store.zig").FsStore;
+    const gc = @import("lake_query_gc.zig");
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const paths = arena.allocator();
+    const base = try tmp.dir.realPathFileAlloc(io, ".", paths);
+    const old_root = try std.fs.path.join(paths, &.{ base, "artifacts" });
+    const target = try std.fs.path.join(paths, &.{ base, "private" });
+    const ring = try std.fs.path.join(paths, &.{ base, "ring" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "ring", .data =
+        \\{"active":"key","keys":[{"id":"key","key":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]}
+    });
+    var original = try Store.openNative(a, null, null, false, .standalone, base);
+    defer original.deinit();
+    var prior = original.artifactStore();
+    var stale = try prior.put("unreferenced artifact");
+    defer stale.deinit(a);
+    var expired = try original.opened.client.putObject(original.opened.bucket, "recent-search/7/old", "{\"expires_ms\":1}", .{});
+    expired.deinit(a);
+    const ns = try Fs.provisionArtifacts(a, target, ring);
+    const hex = std.fmt.bytesToHex(ns, .lower);
+    const settings = try std.json.Stringify.valueAlloc(paths, .{
+        .storage = .{ .engine = "local", .local = .{ .base_dir = base }, .artifacts = .{ .connection = "objects", .bucket = "indexes", .prefix = "private" }, .artifact_protection = .{ .namespace = @as([]const u8, &hex), .keyring_path = ring, .collect_plaintext_root = old_root } },
+        .connections = .{ .objects = .{ .kind = "external_io", .capabilities = .{"storage.primary"}, .external_io = .{ .protocol = "filesystem", .root = base } } },
+    }, .{});
+    var config = try local.common_config.Config.parseFromSlice(a, settings);
+    defer config.deinit();
+    var active = try Store.openNative(a, &config, null, false, .standalone, base);
+    defer active.deinit();
+    const locator = original.locator;
+    for ([_]bool{ true, false }) |read_only| try std.testing.expectError(error.NativeArtifactStoreLocationChanged, Store.openRetainedNative(a, &config, null, locator, read_only, .standalone, base));
+    try std.testing.expectError(error.LakeIndexCollectionStoreMismatch, Store.openForCollection(a, &config, null, locator, active.identity, .standalone, base));
+    try std.testing.expectError(error.NativeArtifactStorageRequired, Store.openForCollection(a, &config, null, locator, original.identity, .distributed, base));
+    try std.testing.expectError(error.NativeArtifactStoreLocationChanged, Store.openForCollection(a, &config, null, locator, original.identity, .standalone, target));
+    var unapproved = config;
+    unapproved.storage.artifact_protection.?.collect_plaintext_root = null;
+    try std.testing.expectError(error.NativeArtifactStoreLocationChanged, Store.openForCollection(a, &unapproved, null, locator, original.identity, .standalone, base));
+    const checkpoint = try std.fmt.allocPrint(paths, "retired-plaintext/{s}/expiring-gc/7/recent-search.json", .{std.fmt.bytesToHex(original.identity, .lower)});
+    {
+        var old = try Store.openForCollection(a, &config, null, locator, original.identity, .standalone, base);
+        defer old.deinit();
+        var artifacts_ = old.artifactStore();
+        try std.testing.expectError(error.ArtifactStoreReadOnly, artifacts_.put("new plaintext"));
+        try std.testing.expectError(error.ArtifactStoreReadOnly, old.opened.client.putObject(old.opened.bucket, "rogue", "bytes", .{}));
+        try std.testing.expectError(error.ArtifactStoreReadOnly, old.opened.client.makeBucket("other"));
+        try std.testing.expectError(error.ArtifactStoreReadOnly, old.opened.client.deleteObject("other", "rogue", .{}));
+        try artifacts_.delete(stale.artifact_id);
+        try std.testing.expectError(error.FileNotFound, prior.getAlloc(stale.artifact_id));
+        var budget: gc.Budget = .{ .deletes = 32, .work = 100, .reads = 1024 * 1024, .deadline_ns = std.math.maxInt(u64) };
+        const sweep = gc.collect(a, &old, 7, 0, 100_000, &budget);
+        try std.testing.expect(!sweep.failed and sweep.progressed);
+        try std.testing.expectError(error.FileNotFound, old.opened.client.getObject(old.opened.bucket, "recent-search/7/old", .{}));
+        try std.testing.expectError(error.FileNotFound, old.opened.client.getObject(old.opened.bucket, "expiring-gc/7/recent-search.json", .{}));
+    }
+    const physical = try tmp.dir.readFileAlloc(io, try std.fmt.allocPrint(paths, "private/buckets/indexes/objects/{s}", .{checkpoint}), paths, .limited(64000));
+    try std.testing.expect(std.mem.indexOf(u8, physical, "sweep_started_ms") == null);
+    var reopened = try Store.openForCollection(a, &config, null, locator, original.identity, .standalone, base);
+    defer reopened.deinit();
+    var proof = try reopened.checkpointStore().client.getObject("indexes", checkpoint, .{});
+    defer proof.deinit(a);
+    try std.testing.expect(std.mem.indexOf(u8, proof.body, "sweep_started_ms") != null);
+    var proofs = gc.CompletionProofs.init(a);
+    defer proofs.deinit();
+    var budget: gc.Budget = .{ .deletes = 32, .work = 100, .reads = 1024 * 1024, .deadline_ns = std.math.maxInt(u64), .proofs = &proofs, .retire_after_ms = 500 };
+    const final = gc.collect(a, &reopened, 7, 0, 101_000, &budget);
+    try std.testing.expect(!final.failed and !final.retained);
+    var progressed = false;
+    try std.testing.expect(try gc.retireCompleted(a, &reopened, 7, &proofs, &progressed, &budget));
+    try std.testing.expect(progressed);
+    try std.testing.expectError(error.FileNotFound, active.opened.client.getObject("indexes", checkpoint, .{}));
 }

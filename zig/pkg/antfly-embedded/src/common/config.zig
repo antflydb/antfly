@@ -276,6 +276,7 @@ pub const Config = struct {
         namespace: []u8,
 
         retained: []const Retained = &.{},
+        collect_plaintext_root: ?[]u8 = null,
 
         pub const Retained = struct {
             connection: []u8,
@@ -310,6 +311,7 @@ pub const Config = struct {
         fn deinit(self: ArtifactProtection, a: std.mem.Allocator) void {
             a.free(self.keyring_path);
             a.free(self.namespace);
+            if (self.collect_plaintext_root) |root| a.free(root);
             for (self.retained) |entry| entry.deinit(a);
             a.free(self.retained);
         }
@@ -330,13 +332,20 @@ pub const Config = struct {
         }
 
         fn parse(a: std.mem.Allocator, raw: std.json.Value) !ArtifactProtection {
-            if (raw != .object or !objectContainsOnly(raw.object, &.{ "keyring_path", "namespace", "retained" })) return error.InvalidConfig;
+            if (raw != .object or !objectContainsOnly(raw.object, &.{ "keyring_path", "namespace", "retained", "collect_plaintext_root" })) return error.InvalidConfig;
             const path = try parsePath(a, raw.object);
             errdefer a.free(path);
             const namespace = try requiredStringFieldDup(a, raw.object, "namespace");
             errdefer a.free(namespace);
             var result = ArtifactProtection{ .keyring_path = path, .namespace = namespace };
             const active = try result.identity();
+            result.collect_plaintext_root = try optionalStringFieldDup(a, raw.object, "collect_plaintext_root");
+            errdefer if (result.collect_plaintext_root) |root| a.free(root);
+            if (result.collect_plaintext_root) |root| {
+                if (!std.fs.path.isAbsolute(root) or root.len > 4096 or std.mem.indexOfScalar(u8, root, 0) != null or !std.mem.eql(u8, std.fs.path.basename(root), "artifacts")) return error.InvalidConfig;
+                var parts = std.mem.splitScalar(u8, root[1..], '/');
+                while (parts.next()) |part| if (part.len == 0 or std.mem.eql(u8, part, ".") or std.mem.eql(u8, part, "..")) return error.InvalidConfig;
+            }
             if (raw.object.get("retained")) |list| {
                 if (list != .array or list.array.items.len > 256) return error.InvalidConfig;
                 const entries = try a.alloc(Retained, list.array.items.len);
@@ -1897,6 +1906,8 @@ test "common config protected artifacts require scoped filesystem placement and 
     try std.testing.expectEqual(@as([32]u8, @splat(0x42)), try config.storage.artifact_protection.?.identity());
     for ([_][2][]const u8{
         .{ "/keys/artifacts", "keys/relative" },
+        .{ "\"keyring_path\":", "\"collect_plaintext_root\":\"relative/artifacts\",\"keyring_path\":" },
+        .{ "\"keyring_path\":", "\"collect_plaintext_root\":\"/tmp/../artifacts\",\"keyring_path\":" },
         .{ "tenant/indexes", "tenant/../other" },
         .{ "owned", "bad/bucket" },
         .{ "storage.primary", "backup.write" },

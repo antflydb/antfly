@@ -111,6 +111,7 @@ class ScratchPolicy(unittest.TestCase):
             "initProtected",
             "authenticatedRange",
             "requiresAuthenticatedPages",
+            "collect_plaintext",
         }
         actual = Counter(
             (path.relative_to(source).as_posix(), function, operation)
@@ -122,6 +123,12 @@ class ScratchPolicy(unittest.TestCase):
         adapter = "serverless/artifacts/object_store.zig"
         expected = Counter(
             [
+                ("api/lake_index_store.zig", "openProvider", "collect_plaintext"),
+                (
+                    "api/lake_index_store.zig",
+                    "openPinned",
+                    "requiresAuthenticatedPages",
+                ),
                 (repository, "linkableFilesystem", "linkableMount"),
                 (repository, "linkedNamespace", "artifactDirectoriesAlloc"),
                 (repository, "linkGenerationAs", "hardLink"),

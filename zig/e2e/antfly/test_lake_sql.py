@@ -6953,7 +6953,12 @@ def test_prefix_compressed_repeated_predicates_without_statistics_survive_restar
         server.stop(test_failed=failed)
 
 
-def test_protected_lake_index_survives_rewrap_and_cold_restart(tmp_path):
+@pytest.mark.parametrize(
+    "plaintext_upgrade", [False, True], ids=["protected", "plaintext-upgrade"]
+)
+def test_protected_lake_index_survives_rewrap_and_cold_restart(
+    tmp_path, plaintext_upgrade
+):
     from retained_root import check_retained_root
 
     binary = resolve_binary_path(os.environ.get("ANTFLY_BIN", str(DEFAULT_ANTFLY_BIN)))
@@ -6988,8 +6993,11 @@ def test_protected_lake_index_survives_rewrap_and_cold_restart(tmp_path):
             [binary, "storage", action, directory, *args], text=True, timeout=20
         ).strip()
 
-    namespace = storage("provision-artifacts", "--keyring", current)
-    assert len(bytes.fromhex(namespace)) == 32
+    namespace = (
+        None
+        if plaintext_upgrade
+        else storage("provision-artifacts", "--keyring", current)
+    )
     config = tmp_path / "config.json"
     config.write_text(
         json.dumps(
@@ -7020,6 +7028,9 @@ def test_protected_lake_index_survives_rewrap_and_cold_restart(tmp_path):
             }
         )
     )
+    protected_settings = json.loads(config.read_text())
+    if plaintext_upgrade:
+        config.write_text(json.dumps({"storage": {"engine": "local", "local": {}}}))
     server = StandaloneAntflyServer(binary, "127.0.0.1", 0, config_path=config)
     failed = True
     try:
@@ -7083,6 +7094,54 @@ def test_protected_lake_index_survives_rewrap_and_cold_restart(tmp_path):
 
         before = search()
         server.pause(crash=True)
+        if plaintext_upgrade:
+            original = server.root / "artifacts"
+            bucket = "native-lake-indexes"
+            old_objects = original / "buckets" / bucket / "objects"
+            assert any(
+                p.read_bytes().startswith(b"AFOBJ001")
+                for p in (old_objects / "graph").rglob("*")
+                if p.is_file()
+            )
+            report = json.loads(
+                subprocess.check_output(
+                    [
+                        binary,
+                        "storage",
+                        "encrypt-artifacts",
+                        original,
+                        directory,
+                        current,
+                    ],
+                    timeout=30,
+                )
+            )
+            protected_settings["storage"]["artifacts"]["bucket"] = bucket
+            protected_settings["storage"]["artifact_protection"].update(
+                namespace=report["namespace"],
+                collect_plaintext_root=str(original.resolve(strict=True)),
+            )
+            protected_settings["lake_indexes"] = {"artifact_gc": {"interval_ms": 1000}}
+            config.write_text(json.dumps(protected_settings))
+            server.resume()
+            upgraded = search(after=before[0])
+            assert upgraded[1] == before[1]
+            journals = directory / "buckets" / bucket / "objects" / "retired-plaintext"
+            deadline = time.monotonic() + 30
+            while not any(journals.rglob("*.json")):
+                assert time.monotonic() < deadline, server.debug_logs()
+                time.sleep(0.1)
+            server.pause(crash=True)
+            assert all(
+                p.read_bytes()[-84:-80] == b"AFSR" for p in journals.rglob("*.json")
+            )
+            assert not (old_objects / "retired-plaintext").exists()
+            original.rename(server.root / "retired-offline")
+            server.resume()
+            assert search() == upgraded
+            assert not original.exists()
+            failed = False
+            return
         object_dir = directory / "buckets" / "indexes" / "objects"
         sealed = {
             path: path.read_bytes() for path in object_dir.rglob("*") if path.is_file()

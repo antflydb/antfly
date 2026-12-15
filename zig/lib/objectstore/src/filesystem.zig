@@ -30,6 +30,7 @@ const ObjectRange = struct { start: usize, end: usize };
 const sealed = @import("protected_objects.zig");
 pub const FilesystemClient = struct {
     codec: ?*sealed.Codec = null,
+    collection_bucket: ?[]u8 = null,
     alloc: Allocator,
     root_dir: []u8,
     io: std.Io,
@@ -47,15 +48,26 @@ pub const FilesystemClient = struct {
     }
 
     pub fn init(alloc: Allocator, root_dir: []const u8) !FilesystemClient {
+        return initPlain(alloc, root_dir, null);
+    }
+
+    /// A released plaintext root can be drained without restoring publication
+    /// authority or creating a missing directory during a recovery attempt.
+    pub fn initForCollection(alloc: Allocator, root_dir: []const u8, bucket: []const u8) !FilesystemClient {
+        try validateBucket(bucket);
+        return initPlain(alloc, root_dir, bucket);
+    }
+
+    fn initPlain(alloc: Allocator, root_dir: []const u8, collection_bucket: ?[]const u8) !FilesystemClient {
         const io_impl = try alloc.create(std.Io.Threaded);
         errdefer alloc.destroy(io_impl);
         io_impl.* = std.Io.Threaded.init(alloc, .{});
         errdefer io_impl.deinit();
-        return try initWithIoOwned(alloc, root_dir, io_impl.io(), io_impl, null);
+        return try initWithIoOwned(alloc, root_dir, io_impl.io(), io_impl, null, collection_bucket);
     }
 
     pub fn initWithIo(alloc: Allocator, root_dir: []const u8, io: std.Io) !FilesystemClient {
-        return try initWithIoOwned(alloc, root_dir, io, null, null);
+        return try initWithIoOwned(alloc, root_dir, io, null, null, null);
     }
 
     /// Offline inspection must not create buckets or clean staging files.
@@ -143,10 +155,10 @@ pub const FilesystemClient = struct {
         errdefer impl.deinit();
         const codec = try sealed.Codec.create(alloc, pages, object_header_len, encodeObjectHeader, key);
         errdefer codec.destroy(alloc);
-        return initWithIoOwned(alloc, root_dir, impl.io(), impl, codec);
+        return initWithIoOwned(alloc, root_dir, impl.io(), impl, codec, null);
     }
 
-    fn initWithIoOwned(alloc: Allocator, root_dir: []const u8, io: std.Io, io_impl: ?*std.Io.Threaded, codec: ?*sealed.Codec) !FilesystemClient {
+    fn initWithIoOwned(alloc: Allocator, root_dir: []const u8, io: std.Io, io_impl: ?*std.Io.Threaded, codec: ?*sealed.Codec, collection_bucket: ?[]const u8) !FilesystemClient {
         for ([_][]const u8{ "artifact.key", "artifact.key.lock" }) |name| {
             const path = try std.fs.path.join(alloc, &.{ root_dir, name });
             defer alloc.free(path);
@@ -156,11 +168,25 @@ pub const FilesystemClient = struct {
         }
         var durable_dirs: durable_directory.Cache = .{};
         errdefer durable_dirs.deinit(alloc);
-        try durable_dirs.ensure(alloc, io, root_dir);
-        try cleanupStaleStagingFiles(alloc, io, root_dir, stale_staging_age_ns, null);
+        if (collection_bucket) |bucket| {
+            const root = try std.Io.Dir.cwd().openDir(io, root_dir, .{ .follow_symlinks = false });
+            defer root.close(io);
+            const buckets = try root.openDir(io, "buckets", .{ .follow_symlinks = false });
+            defer buckets.close(io);
+            const previous = try buckets.openDir(io, bucket, .{ .follow_symlinks = false });
+            defer previous.close(io);
+            const objects = try previous.openDir(io, "objects", .{ .follow_symlinks = false });
+            objects.close(io);
+        } else {
+            try durable_dirs.ensure(alloc, io, root_dir);
+            try cleanupStaleStagingFiles(alloc, io, root_dir, stale_staging_age_ns, null);
+        }
+        const owned = try alloc.dupe(u8, root_dir);
+        errdefer alloc.free(owned);
         return .{
             .alloc = alloc,
-            .root_dir = try alloc.dupe(u8, root_dir),
+            .root_dir = owned,
+            .collection_bucket = if (collection_bucket) |bucket| try alloc.dupe(u8, bucket) else null,
             .io = io,
             .io_impl = io_impl,
             .codec = codec,
@@ -171,6 +197,7 @@ pub const FilesystemClient = struct {
 
     pub fn deinit(self: *FilesystemClient) void {
         if (self.codec) |codec| codec.destroy(self.alloc);
+        if (self.collection_bucket) |bucket| self.alloc.free(bucket);
         self.durable_dirs.deinit(self.alloc);
         self.alloc.free(self.root_dir);
         if (self.io_impl) |io_impl| {
@@ -194,7 +221,7 @@ pub const FilesystemClient = struct {
     /// Hard links preserve source bytes and cannot apply a destination codec.
     pub fn linkableMount(mounted: ?*FilesystemClient) ?*FilesystemClient {
         const fs = mounted orelse return null;
-        return if (fs.requiresAuthenticatedPages()) null else fs;
+        return if (fs.requiresAuthenticatedPages() or fs.collection_bucket != null) null else fs;
     }
 
     pub fn client(self: *FilesystemClient) client_mod.Client {
@@ -212,6 +239,7 @@ pub const FilesystemClient = struct {
     }
 
     fn makeBucket(self: *FilesystemClient, bucket: []const u8) !void {
+        if (self.collection_bucket != null) return error.ArtifactStoreReadOnly;
         const objects_root = try objectRootAlloc(self.alloc, self.root_dir, bucket);
         defer self.alloc.free(objects_root);
         const locks_root = try lockRootAlloc(self.alloc, self.root_dir, bucket);
@@ -225,6 +253,7 @@ pub const FilesystemClient = struct {
 
     fn putObject(self: *FilesystemClient, alloc: Allocator, bucket: []const u8, key: []const u8, body: []const u8, opts: types.PutOptions) !types.PutResult {
         if (opts.cancellation) |token| try token.check();
+        if (self.collection_bucket != null) return error.ArtifactStoreReadOnly;
         _ = self.cleanupStagingIfDue(std.Io.Timestamp.now(self.io, .awake).toSeconds(), stale_staging_age_ns, opts.cancellation) catch false;
         try self.makeBucket(bucket);
 
@@ -265,6 +294,7 @@ pub const FilesystemClient = struct {
 
     fn putSource(self: *FilesystemClient, alloc: Allocator, bucket: []const u8, key: []const u8, source: types.UploadSource, opts: types.PutOptions) !types.PutResult {
         if (opts.cancellation) |token| try token.check();
+        if (self.collection_bucket != null) return error.ArtifactStoreReadOnly;
         _ = self.cleanupStagingIfDue(std.Io.Timestamp.now(self.io, .awake).toSeconds(), stale_staging_age_ns, opts.cancellation) catch false;
         try self.makeBucket(bucket);
         const object_path = try objectPathAlloc(alloc, self.root_dir, bucket, key);
@@ -498,6 +528,7 @@ pub const FilesystemClient = struct {
     }
 
     fn deleteObject(self: *FilesystemClient, bucket: []const u8, key: []const u8, opts: types.DeleteOptions) !void {
+        if (self.collection_bucket) |expected| if (!std.mem.eql(u8, bucket, expected)) return error.ArtifactStoreReadOnly;
         if (opts.cancellation) |token| try token.check();
         if (opts.version_id != null) return error.VersioningUnsupported;
         const object_path = try objectPathAlloc(self.alloc, self.root_dir, bucket, key);

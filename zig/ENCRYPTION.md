@@ -3242,6 +3242,57 @@ the new location. Verify recovery and account for both copies before
 retiring keys. Replication spools use a separate identity and are outside
 these commands.
 
+#### Migrating the local plaintext lake catalog
+
+For standalone and embedded databases that used the default local lake
+store, stop the database, drain linked queries and take a consistent
+snapshot. Run `encrypt-artifacts` on the original `artifacts` directory
+or its snapshot. Keep the original at its cataloged path on an encrypted
+volume. Configure the new filesystem connection as above. Use the same
+bucket name as the released store. For example, after copying
+`/srv/antfly/artifacts` to `/srv/objects/private`, set these fields in
+`storage` and supply the namespace from the verification report.
+
+```json
+{
+  "artifacts": {
+    "connection": "private",
+    "bucket": "native-lake-indexes",
+    "prefix": "private"
+  },
+  "artifact_protection": {
+    "namespace": "<namespace returned by encrypt-artifacts>",
+    "keyring_path": "/keys/first.json",
+    "collect_plaintext_root": "/srv/antfly/artifacts"
+  }
+}
+```
+
+The optional `collect_plaintext_root` authorizes cleanup only. Use the
+canonical absolute path after resolving directory aliases. The path must match both the original version 1 catalog locator and the local
+data directory's `artifacts` child. The collector requires the original
+bucket and store identity. It cannot provision a missing predecessor, link
+new generations there or upload object payloads. New query cleanup
+checkpoints use authenticated pages in the active bucket under
+`retired-plaintext/<old-store-identity>/`. Locks and operational upload
+inventory can still change on the old volume. A missing root or keyring
+defers cleanup.
+
+Restart and wait for a new ready index revision. Keep the external source
+available during the rebuild. After the old catalog references and
+retention windows drain, remove the cleanup setting. Independently
+account for residual plaintext files, snapshots and backups before
+decommissioning their volumes. The collector does not erase the original
+directory. This option never enables plaintext query serving, publication
+or distributed mounts.
+
+The stripped Debug standalone test builds a plaintext `AFOBJ001` fixture
+with the current executable, migrates it and verifies that a newer full-text
+revision returns the same five IDs in rank order. It checks for encrypted
+cleanup checkpoints and repeats the query after a cold restart with the
+original directory offline. Testing with a historical release binary
+remains outstanding.
+
 #### Switching protected lake publication roots
 
 After verifying the rekeyed copy, keep writers stopped while installing

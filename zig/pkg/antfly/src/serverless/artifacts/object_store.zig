@@ -290,6 +290,13 @@ pub const ObjectStore = struct {
         };
     }
 
+    fn requirePublication(self: *const ObjectStore) !void {
+        if (self.read_only) return error.ArtifactStoreReadOnly;
+        if (comptime @import("builtin").os.tag != .freestanding) if (self.fs_client) |fs| {
+            if (fs.collection_bucket != null) return error.ArtifactStoreReadOnly;
+        };
+    }
+
     pub fn put(self: *ObjectStore, alloc: std.mem.Allocator, contents: []const u8) !artifact_store.ArtifactMetadata {
         return try self.putWithCancellation(alloc, contents, .none);
     }
@@ -309,7 +316,7 @@ pub const ObjectStore = struct {
     fn putInScopeImpl(self: *ObjectStore, alloc: std.mem.Allocator, scope: ?artifact_store.UploadScope, contents: []const u8, cancellation: CancellationToken) !artifact_store.ArtifactMetadata {
         if (comptime @import("builtin").os.tag == .freestanding) return self.putHosted(alloc, scope, contents, cancellation);
         try cancellation.check();
-        if (self.read_only) return error.ArtifactStoreReadOnly;
+        try self.requirePublication();
         const checksum = try sha256StringWithCancellationAlloc(alloc, contents, cancellation);
         errdefer alloc.free(checksum);
         const artifact_id = if (scope) |value| scoped: {
@@ -373,7 +380,7 @@ pub const ObjectStore = struct {
 
     fn putHosted(self: *ObjectStore, alloc: std.mem.Allocator, scope: ?artifact_store.UploadScope, contents: []const u8, cancellation: CancellationToken) !artifact_store.ArtifactMetadata {
         try cancellation.check();
-        if (self.read_only) return error.ArtifactStoreReadOnly;
+        try self.requirePublication();
         const checksum = try sha256StringWithCancellationAlloc(alloc, contents, cancellation);
         errdefer alloc.free(checksum);
         const id = if (scope) |value| try alloc.dupe(u8, &try value.artifactId(checksum)) else try makeArtifactIdAlloc(alloc, checksum);
@@ -1012,7 +1019,7 @@ pub const ObjectStore = struct {
 
     fn erasedPutScopedMany(raw: *anyopaque, alloc: std.mem.Allocator, scope: artifact_store.UploadScope, contents: []const []const u8, cancellation: CancellationToken) ![]artifact_store.ArtifactMetadata {
         const self: *ObjectStore = @ptrCast(@alignCast(raw));
-        if (self.read_only) return error.ArtifactStoreReadOnly;
+        try self.requirePublication();
         try cancellation.check();
         var arena = std.heap.ArenaAllocator.init(alloc);
         defer arena.deinit();
