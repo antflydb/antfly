@@ -959,9 +959,7 @@ pub const Host = struct {
             else => return err,
         };
         defer dir.close(self.io);
-        const fs = @import("antfly_runtime_fs").fs_paths;
-        // Settle a published directory whose creator lost the rename response.
-        try fs.syncDirectoryHandlePortable(self.io, dir);
+        try history.settlePublications(self.alloc, self.io, dir);
         var entries = dir.iterate();
         while (try entries.next(self.io)) |entry| {
             if (entry.kind != .directory or std.mem.startsWith(u8, entry.name, ".")) continue;

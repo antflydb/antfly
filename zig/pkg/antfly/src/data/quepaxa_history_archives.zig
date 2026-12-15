@@ -29,6 +29,7 @@ const CatalogIdentity = @import("../metadata/api.zig").CatalogIdentity;
 
 const directory = "quepaxa-history-archives";
 const manifest_name = "archive.v1.json";
+const staging_prefix = ".pending-";
 const wal_name = voter_wal.wal_name;
 
 pub const SnapshotSource = union(enum) {
@@ -81,6 +82,43 @@ pub fn catalogPath(a: std.mem.Allocator, root: []const u8, catalog: CatalogIdent
 
 fn nameFor(buf: []u8, group: u64, epoch: u64) ![]const u8 {
     return std.fmt.bufPrint(buf, "{d}-{d}", .{ group, epoch });
+}
+
+fn isStagingName(name: []const u8) bool {
+    if (!std.mem.startsWith(u8, name, staging_prefix)) return false;
+    const suffix = name[staging_prefix.len..];
+    const separator = std.mem.indexOfScalar(u8, suffix, '-') orelse return false;
+    const group = std.fmt.parseInt(u64, suffix[0..separator], 10) catch return false;
+    const epoch = std.fmt.parseInt(u64, suffix[separator + 1 ..], 10) catch return false;
+    var canonical: [48]u8 = undefined;
+    return std.mem.eql(u8, suffix, nameFor(&canonical, group, epoch) catch unreachable);
+}
+
+/// Settle published renames and reclaim interrupted publications. The archive
+/// publisher keeps the source WAL until a published archive mounts, so staging
+/// directories never own the only recoverable copy.
+pub fn settlePublications(a: std.mem.Allocator, io: std.Io, dir: std.Io.Dir) !void {
+    const lock = try replica_root.lockReplica(io, dir);
+    defer lock.close(io);
+    try fs.syncDirectoryHandlePortable(io, dir);
+
+    var pending: std.ArrayList([]u8) = .empty;
+    defer {
+        for (pending.items) |name| a.free(name);
+        pending.deinit(a);
+    }
+    var entries = dir.iterate();
+    while (try entries.next(io)) |entry| {
+        if (entry.kind != .directory or !isStagingName(entry.name)) continue;
+        try pending.ensureUnusedCapacity(a, 1);
+        pending.appendAssumeCapacity(try a.dupe(u8, entry.name));
+    }
+    for (pending.items) |name| {
+        dir.deleteTree(io, name) catch |err| {
+            std.log.warn("QuePaxa abandoned history archive reclamation failed name={s} err={s}", .{ name, @errorName(err) });
+        };
+    }
+    if (pending.items.len != 0) try fs.syncDirectoryHandlePortable(io, dir);
 }
 
 /// The archive manifest retains the original roster as an ordered JSON array.
@@ -315,7 +353,7 @@ pub fn Archive(comptime Replica: type) type {
                 return name;
             } else |err| if (err != error.FileNotFound) return err;
 
-            const staging = try std.fmt.allocPrint(a, ".pending-{s}", .{name});
+            const staging = try std.fmt.allocPrint(a, staging_prefix ++ "{s}", .{name});
             defer a.free(staging);
             // This name is reserved for this publisher while it holds the lock.
             // A crash can leave an unpublished archive under it.

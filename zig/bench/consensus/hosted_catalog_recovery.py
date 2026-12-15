@@ -8317,6 +8317,15 @@ def assert_initial_placement(
                 )
                 processes[retiring].kill()
                 processes[retiring].wait(timeout=15)
+                archive_root = package.parent.parent
+                staging = archive_root / f".pending-{group}-2"
+                staging.mkdir()
+                os.link(package, staging / package.name)
+                (staging / f"{package.name}.partial").write_bytes(b"unfinished")
+                unrelated = archive_root / f".pending-{group}-02"
+                unrelated.mkdir()
+                symlink = archive_root / f".pending-{group}-3"
+                symlink.symlink_to(package.parent.name, target_is_directory=True)
                 offset = logs[retiring].stat().st_size
                 with package.open("r+b", buffering=0) as image:
                     midpoint = package.stat().st_size // 2
@@ -8337,6 +8346,10 @@ def assert_initial_placement(
                                 log.seek(offset)
                                 output = log.read()
                             if rejected in output:
+                                assert not staging.exists(), staging
+                                assert unrelated.is_dir(), unrelated
+                                assert symlink.is_symlink(), symlink
+                                assert package.is_file(), package
                                 break
                             assert processes[retiring].poll() is None, output
                             assert time.monotonic() < deadline, output
@@ -8348,7 +8361,7 @@ def assert_initial_placement(
                         image.write(original)
                         os.fsync(image.fileno())
                 print(
-                    "Cold archive recovery rejected a corrupted snapshot",
+                    "Cold archive recovery reclaimed abandoned staging and rejected a corrupted snapshot",
                     flush=True,
                 )
 
