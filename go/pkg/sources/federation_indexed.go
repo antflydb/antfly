@@ -86,6 +86,18 @@ func (b localManagement) rankedTargets(ctx context.Context) ([]SearchTarget, err
 		if err == nil && identity != "" && rec.Source.ID == v.ID && rec.Source.Table == v.Table && rec.Provider == conn.Provider &&
 			loadJSON(filepath.Join(s.runnerPath(), v.ID+".publication.json"), &receipt, 1<<20) == nil && receipt.Endpoint == p.Endpoint && receipt.SourceID == v.ID && receipt.Table == v.Table && receipt.Identity == identity && receipt.Revision == rec.PublishedRevision {
 			t = IndexedTarget(rec, publisher, t.Fence+":"+identity)
+			if s.hybridView != nil {
+				live, key, e := s.hybridView(ctx, t.Source)
+				if e != nil {
+					return nil, e
+				}
+				if key != nil {
+					t, e = HybridTarget(t, live, key)
+					if e != nil {
+						return nil, e
+					}
+				}
+			}
 		}
 		targets = append(targets, t)
 	}

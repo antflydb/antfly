@@ -85,6 +85,9 @@ sending it. Consent applies to that invocation. An empty ranked window exits 1
 and does not prove absence. Partial results exit 2. JSON reports per-source
 status, consistency and truncation. A stale listing requires a new search.
 
+Hybrid sources use both views during ranked search and require `--allow-live`.
+Exact search of a hybrid source covers only its indexed view.
+
 Exact patterns, regular expressions and file listing continue to use the
 database. An explicit live target fails. Exact `--source all` reports live
 exclusions on stderr and covers only indexed sources. Existing connections

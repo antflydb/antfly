@@ -94,7 +94,7 @@ func (f Federation) resolve(ctx context.Context) ([]SearchTarget, string, error)
 	_ = enc.Encode(f.Scope)
 	for i, t := range targets {
 		s := t.Source
-		if len(s.Methods) > 16 || len(s.Filters) > 32 || len(s.Status) > 64 || s.Id == "" || len(s.Id) > 128 || s.Name == "" || len(s.Name) > 512 || len(s.Provider) > 128 || t.Fence == "" || (s.Mode != "indexed" && s.Mode != "live") || (i > 0 && s.Id == targets[i-1].Source.Id) {
+		if len(s.Methods) > 16 || len(s.Filters) > 32 || len(s.Status) > 64 || s.Id == "" || len(s.Id) > 128 || s.Name == "" || len(s.Name) > 512 || len(s.Provider) > 128 || t.Fence == "" || (s.Mode != "indexed" && s.Mode != "live" && s.Mode != "hybrid") || (i > 0 && s.Id == targets[i-1].Source.Id) {
 			return nil, "", management.Failure(503, "invalid_catalog")
 		}
 		for _, keys := range [][]string{s.Methods, s.Filters} {
@@ -171,7 +171,7 @@ func (f Federation) RankedSearch(ctx context.Context, r management.RankedRequest
 		}
 		seen[id] = true
 		t := targets[i]
-		if t.Source.Mode == "live" && (!r.AllowLive || r.RequireSnapshot) {
+		if t.Source.Mode != "indexed" && (!r.AllowLive || r.RequireSnapshot) {
 			if r.RequireSnapshot {
 				return out, management.Failure(400, "snapshot_unsupported")
 			}
@@ -252,7 +252,7 @@ func compareID(t SearchTarget, id string) int { return strings.Compare(t.Source.
 
 func runRanked(ctx context.Context, t SearchTarget, q RankedQuery) (RankedPage, management.RankedOutcome) {
 	o := management.RankedOutcome{SourceId: t.Source.Id, Status: "unavailable", ObservedAt: int(time.Now().Unix())}
-	if t.Provider == nil || ctx.Err() != nil || !(t.Source.Mode == "live" && t.Source.Status == "connected" || t.Source.Mode == "indexed" && t.Source.Status == "searchable") {
+	if t.Provider == nil || ctx.Err() != nil || !(t.Source.Mode == "live" && t.Source.Status == "connected" || (t.Source.Mode == "indexed" || t.Source.Mode == "hybrid") && t.Source.Status == "searchable") {
 		return RankedPage{}, o
 	}
 	p, err := t.Provider.Search(ctx, q)
@@ -273,6 +273,7 @@ func runRanked(ctx context.Context, t SearchTarget, q RankedQuery) (RankedPage, 
 	if len(p.Hits) > q.Limit || len(p.Method) > 64 || len(p.Consistency) > 64 || q.RequireSnapshot && p.Consistency != "retained_snapshot" {
 		return RankedPage{}, o
 	}
+	p.Hits = slices.Clone(p.Hits)
 	for i := range p.Hits {
 		h := &p.Hits[i]
 		if h.ItemId == "" || len(h.ItemId) > 1024 || len(h.Uri) > 2048 || len(h.Title) > 512 || len(h.Snippet) > 2048 || !utf8.ValidString(h.Snippet) {
@@ -319,4 +320,60 @@ func mergeRanks(pages []RankedPage) []management.RankedHit {
 		return a.ItemId < b.ItemId
 	})
 	return hits
+}
+
+// HybridTarget joins two authorized views of one logical source. key must
+// identify the same object across views, including its tenant and namespace.
+// No result from either view is returned if the other fails.
+func HybridTarget(indexed, live SearchTarget, key func(mode string, hit management.RankedHit) string) (SearchTarget, error) {
+	a, b := indexed.Source, live.Source
+	if a.Mode != "indexed" || b.Mode != "live" || a.Id != b.Id || a.Id == "" || a.Provider != b.Provider || key == nil || indexed.Fence == "" || live.Fence == "" {
+		return SearchTarget{}, errors.New("incompatible hybrid views")
+	}
+	src := a
+	src.Mode = "hybrid"
+	src.Methods = nil
+	src.Filters = nil
+	if len(a.Methods) > 0 && len(b.Methods) > 0 {
+		src.Methods = []string{"auto"}
+	}
+	if a.Status != "searchable" || b.Status != "connected" || indexed.Provider == nil || live.Provider == nil {
+		src.Status = "unavailable"
+	}
+	fence, _ := json.Marshal([]string{indexed.Fence, live.Fence})
+	return SearchTarget{Source: src, Fence: string(fence), Provider: hybridProvider{indexed, live, key}}, nil
+}
+
+type hybridProvider struct {
+	indexed, live SearchTarget
+	key           func(string, management.RankedHit) string
+}
+
+func (h hybridProvider) Search(ctx context.Context, q RankedQuery) (RankedPage, error) {
+	if q.RequireSnapshot || len(q.Filters) > 0 || q.Method != "" && q.Method != "auto" || len(h.indexed.Source.Methods) == 0 || len(h.live.Source.Methods) == 0 {
+		return RankedPage{}, &SearchFailure{Code: "unsupported"}
+	}
+	q.Method = ""
+	out := RankedPage{Method: "auto", Consistency: "mixed"}
+	var pages []RankedPage
+	// Run sequentially inside one worker to preserve the federation's fanout cap.
+	for _, t := range []SearchTarget{h.indexed, h.live} {
+		p, o := runRanked(ctx, t, q)
+		if o.Status != "ok" {
+			return RankedPage{}, &SearchFailure{Code: o.Status, RetryAfter: o.RetryAfter}
+		}
+		for i, hit := range p.Hits {
+			id := h.key(t.Source.Mode, hit)
+			if id == "" || len(id) > 1024 || !utf8.ValidString(id) {
+				return RankedPage{}, errors.New("invalid hybrid item identity")
+			}
+			p.Hits[i].ItemId = id
+		}
+		pages = append(pages, p)
+		out.Truncated = out.Truncated || p.Truncated
+	}
+	hits := mergeRanks(pages)
+	out.Truncated = out.Truncated || len(hits) > q.Limit
+	out.Hits = hits[:min(len(hits), q.Limit)]
+	return out, nil
 }

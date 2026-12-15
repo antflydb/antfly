@@ -246,3 +246,36 @@ func TestFederationMixedNativeAndLive(t *testing.T) {
 	require.Equal(t, "live_read", out.Outcomes[0].Consistency)
 	require.Equal(t, "full_text", out.Outcomes[0].Method)
 }
+
+func TestHybridSearch(t *testing.T) {
+	var calls atomic.Int32
+	view := func(id string) SearchTarget {
+		return fixtureTarget("repo", liveFixture(func(context.Context, RankedQuery) (RankedPage, error) {
+			calls.Add(1)
+			return RankedPage{Hits: []management.RankedHit{{ItemId: id}, {ItemId: "both"}}}, nil
+		}))
+	}
+	a, b := view("indexed"), view("live")
+	a.Source.Mode = "indexed"
+	a.Source.Status = "searchable"
+	target, err := HybridTarget(a, b, func(_ string, h management.RankedHit) string { return h.ItemId })
+	require.NoError(t, err)
+	f := Federation{Scope: "u", Resolve: func(context.Context) ([]SearchTarget, error) { return []SearchTarget{target}, nil }}
+	c, err := f.RankedCatalog(t.Context(), 10, "")
+	require.NoError(t, err)
+	q := management.RankedRequest{Text: "find", Sources: []string{"repo"}, Revision: c.Revision, Limit: 2}
+	_, err = f.RankedSearch(t.Context(), q)
+	require.Error(t, err)
+	q.AllowLive = true
+	q.RequireSnapshot = true
+	_, err = f.RankedSearch(t.Context(), q)
+	require.Error(t, err)
+	require.Zero(t, calls.Load())
+	q.RequireSnapshot = false
+	r, err := f.RankedSearch(t.Context(), q)
+	require.NoError(t, err)
+	require.Len(t, r.Hits, 2)
+	require.True(t, r.Truncated)
+	require.Equal(t, "both", r.Hits[0].ItemId)
+	require.Equal(t, int32(2), calls.Load())
+}

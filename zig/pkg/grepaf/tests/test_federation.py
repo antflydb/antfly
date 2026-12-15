@@ -36,6 +36,7 @@ class FederationTests(unittest.TestCase):
         self.changed = False
         self.partial = False
         self.live_only = False
+        self.mode = "live"
         owner = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -56,7 +57,7 @@ class FederationTests(unittest.TestCase):
                 row = dict(
                     id="b",
                     name="chat",
-                    mode="live",
+                    mode=owner.mode,
                     provider="example",
                     status="connected",
                 )
@@ -158,6 +159,14 @@ class FederationTests(unittest.TestCase):
         self.assertTrue(
             all(isinstance(x, str) and "private" not in x for x in self.requests)
         )
+
+    def test_hybrid_requires_consent(self):
+        self.mode = "hybrid"
+        result = self.cli("--source", "all", "--search", "private")
+        self.assertIn("LiveSearchRequiresAllowLive", result.stderr)
+        self.assertTrue(all(isinstance(x, str) for x in self.requests))
+        result = self.cli("--source", "all", "--search", "why?", "--allow-live")
+        self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_exact_all_live(self):
         self.live_only = True

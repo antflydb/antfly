@@ -278,6 +278,21 @@ work. Provider reads still verify pinned content on each publication. Calendar s
 refreshes previously imported Drive attachments, whose files can change without a
 Calendar event update.
 
+## Hybrid views
+
+A host can supply `ServiceOptions.HybridView` to attach a live provider to a
+published indexed stream, or construct `HybridTarget` in its own resolver.
+The two views need the same logical ID and provider. Supply a stable item key
+that identifies the same authorized object across both views, including its
+namespace. Never infer identity from matching titles. Both views must be
+eligible for retrieval and for processing together under the provider policy.
+
+Ranked queries require live consent. Each worker searches both views in sequence
+and fuses ranks by key. A duplicate keeps the indexed citation. Failure of
+either view withholds that source. Replacing either binding invalidates the
+catalog revision. Hybrid reads cannot promise a single retained snapshot.
+Exact grep covers the indexed view only.
+
 ## Federated ranked retrieval
 
 The [management API](../../../specs/openapi/sources/management.yaml) advertises

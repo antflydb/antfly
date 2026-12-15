@@ -102,7 +102,7 @@ pub fn run(a: A, io: std.Io, env: *const std.process.Environ.Map, profile: conne
         rev = page.revision;
         if (page.data.len > 100 or sources.items.len + page.data.len > 1000) return error.InvalidSourceResponse;
         for (page.data) |s| {
-            if ((!eq(s.mode, "indexed") and !eq(s.mode, "live")) or s.id.len == 0) return error.InvalidSourceResponse;
+            if ((!eq(s.mode, "indexed") and !eq(s.mode, "live") and !eq(s.mode, "hybrid")) or s.id.len == 0) return error.InvalidSourceResponse;
             if (sources.items.len > 0 and std.mem.order(u8, sources.items[sources.items.len - 1].id, s.id) != .lt) return error.InvalidSourceResponse;
             try sources.append(a, s);
         }
@@ -114,7 +114,7 @@ pub fn run(a: A, io: std.Io, env: *const std.process.Environ.Map, profile: conne
     const rows = sources.items;
     if (o.doctor) {
         std.debug.print("Connected to the source service. {d} authorized sources.\n", .{rows.len});
-        for (rows) |s| if (eq(s.mode, "indexed")) {
+        for (rows) |s| if (!eq(s.mode, "live")) {
             var db = try connection.Session.init(a, io, profile, o.table_token);
             defer db.deinit();
             _ = try @import("catalog.zig").discoverOutput(a, io, profile.url, o.source_table, o.table_token, o.source_principals.items, o.timeout_ms, &db, @import("catalog.zig").Output.fromOptions(o));
@@ -145,7 +145,7 @@ pub fn run(a: A, io: std.Io, env: *const std.process.Environ.Map, profile: conne
         for (rows) |s| {
             if (!all and !eq(selector, s.id) and !eq(selector, s.name)) continue;
             matches += 1;
-            if (eq(s.mode, "live")) {
+            if (eq(s.mode, "live") or (eq(s.mode, "hybrid") and o.search != null)) {
                 live = true;
                 if (o.search == null) {
                     if (!all) return error.LiveSourceRequiresRankedSearch;
