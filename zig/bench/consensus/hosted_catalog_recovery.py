@@ -6508,9 +6508,18 @@ def assert_initial_placement(
                 sorted(str(path.relative_to(wal_root)) for path in wal_root.rglob("*")),
             )
             content_tags = (
-                (b"QPC2", b"QPJ3")
+                (b"QPC2", b"QPJ3", b"QPK2")
                 if require_fingerprint
-                else (b"QPC2", b"QPC3", b"QPC4", b"QPJ1", b"QPJ2", b"QPJ3")
+                else (
+                    b"QPC2",
+                    b"QPC3",
+                    b"QPC4",
+                    b"QPJ1",
+                    b"QPJ2",
+                    b"QPJ3",
+                    b"QPK1",
+                    b"QPK2",
+                )
             )
             assert any(
                 tag in segment for _, segment in frames for tag in content_tags

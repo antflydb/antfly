@@ -1304,6 +1304,20 @@ test "snapshot-compacted history authenticates receipts and retains replay after
     config3.epoch = 3;
     config3.parent = sealed;
     try std.testing.expectError(error.Disconnected, Log.installCompactedSuccessor(a, &successor_wal, &link, config3, plan, richer));
+    const packed_fingerprint = successor_wal.rows.items[1];
+    const packed_absence = successor_wal.rows.items[2];
+    try std.testing.expectEqualStrings("QPK2", packed_fingerprint[0..4]);
+    try std.testing.expectEqualStrings("QPK1", packed_absence[0..4]);
+    try std.testing.expectEqual(116, packed_fingerprint.len);
+    try std.testing.expectEqual(84, packed_absence.len);
+    for ([_]usize{ 36, 52 }) |offset| {
+        packed_fingerprint[offset] ^= 1;
+        try std.testing.expectError(error.InvalidConsensusRecord, Log.recoverCompactedSuccessor(a, &successor_wal, config3, plan, richer));
+        packed_fingerprint[offset] ^= 1;
+    }
+    std.mem.swap([]u8, &successor_wal.rows.items[1], &successor_wal.rows.items[2]);
+    try std.testing.expectError(error.InvalidConsensusRecord, Log.recoverCompactedSuccessor(a, &successor_wal, config3, plan, richer));
+    std.mem.swap([]u8, &successor_wal.rows.items[1], &successor_wal.rows.items[2]);
     try std.testing.expectError(error.IncompleteHandoff, Log.recoverCompactedSuccessor(a, &successor_wal, config3, plan, richer));
     try std.testing.expectEqual(1, link.pages);
     try std.testing.expectEqual(1, link.singles);
@@ -1337,6 +1351,7 @@ test "snapshot-compacted history authenticates receipts and retains replay after
     try recovered_successor.confirmCompactedApplication(sealed);
     try std.testing.expectEqual(sealed.index + 1, try recovered_successor.readUpperBound());
     try std.testing.expectEqual(@as(?u64, 1), try recovered_successor.receipt(9, pruned));
+    try std.testing.expectEqual(try Fingerprint.extract(command), try recovered_successor.requestFingerprint(a, pruned, Fingerprint.fail));
     try std.testing.expectEqual(null, try recovered_successor.requestFingerprint(a, conflict, Fingerprint.fail));
     const duplicate = (try reopened.next(a, compaction.snapshot.index)).?;
     defer duplicate.content.deinit(a);

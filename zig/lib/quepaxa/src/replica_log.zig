@@ -256,9 +256,11 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
         const Mac = std.crypto.auth.hmac.sha2.HmacSha256;
 
         const HistoryFormat = struct {
+            const Kind = enum { archive, successor, voter };
+
             cut: qp.membership.Anchor,
             compaction: ?Compaction = null,
-            kind: enum { archive, successor, voter } = .archive,
+            kind: Kind = .archive,
 
             fn manifest(self: HistoryFormat, config: Config, out: *ArchiveManifest) []const u8 {
                 out[0..4].* = switch (self.kind) {
@@ -375,7 +377,7 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
 
             try target.writeHistoryManifest(archive);
             const key = archive.recordKey(self.config);
-            var compacted: CompactedWrites = .{ .log = target, .writing_voter = archive.kind == .voter };
+            var compacted: CompactedWrites = .{ .log = target, .kind = archive.kind };
             while (target.committed < archive.cut.index) {
                 const index = target.committed + 1;
                 const value = self.decisionValue(index).?;
@@ -722,7 +724,7 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
             defer target.deinit();
             try target.writeHistoryManifest(format);
             const key = format.recordKey(self.config).?;
-            var compacted: CompactedWrites = .{ .log = &target, .writing_voter = true };
+            var compacted: CompactedWrites = .{ .log = &target, .kind = .voter };
             while (target.committed < cut.index) {
                 const index = target.committed + 1;
                 const next_entry = try donor.compactedVoterHistoryEntry(a, index);
@@ -837,13 +839,12 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
             const Record = struct {
                 content: [compact_frame_len]u8 = undefined,
                 content_len: usize = 0,
-                decision: [packed_request_frame_max]u8 = undefined,
+                decision: [packed_request_frame_max + Mac.mac_length]u8 = undefined,
                 decision_len: usize = 44,
-                inherited: [InheritedDecision.frame_len]u8 = undefined,
             };
 
             log: *Self,
-            writing_voter: bool = false,
+            kind: HistoryFormat.Kind,
             records: [max_decisions]Record = undefined,
             count: usize = 0,
 
@@ -856,7 +857,7 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
                         frames[n] = queued.content[0..queued.content_len];
                         n += 1;
                     }
-                    frames[n] = if (batch.log.activated) queued.decision[0..queued.decision_len] else &queued.inherited;
+                    frames[n] = queued.decision[0..queued.decision_len];
                     n += 1;
                 }
                 try batch.log.store.appendHistoryFrames(frames[0..n]);
@@ -874,25 +875,35 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
                 const payload: Payload = .{ .lsn = 0, .request = request, .successor_epoch = 0, .slot_bound = slot_bound };
                 if (slot_bound and (request >> 64 != entry.index or fingerprint != null)) return error.WrongSlot;
                 const new_payload = !self.payloads.contains(entry.value);
-                const pack_decision = batch.writing_voter and self.activated and new_payload;
+                const pack_native = batch.kind == .voter and self.activated and new_payload;
+                const pack_inherited = batch.kind != .archive and !self.activated and new_payload and !slot_bound;
                 if (self.activated) {
                     queued.decision_len = 44;
-                    if (!pack_decision) {
+                    if (!pack_native) {
                         queued.decision[0..44].* = decisionFrame(entry.index, entry.value);
                     } else if (slot_bound) {
                         queued.decision[0..44].* = packedSlotDecision(entry.value, @truncate(request));
                     } else {
-                        queued.decision_len = writePackedRequestDecision(&queued.decision, entry.value, request, fingerprint);
+                        const marker = if (fingerprint == null) "QPJ2".* else "QPJ3".*;
+                        queued.decision_len = writePackedRequestDecision(queued.decision[0..packed_request_frame_max], marker, entry.value, request, fingerprint);
                     }
                     try self.reserveDecision(payload);
                 } else {
-                    queued.inherited = entry.encode();
+                    if (pack_inherited) {
+                        const marker = if (fingerprint == null) "QPK1".* else "QPK2".*;
+                        const len = writePackedRequestDecision(queued.decision[0..packed_request_frame_max], marker, entry.value, request, fingerprint);
+                        queued.decision[len..][0..Mac.mac_length].* = inheritedReceiptMac(key, entry.index, entry.epoch, queued.decision[0..len]);
+                        queued.decision_len = len + Mac.mac_length;
+                    } else {
+                        queued.decision[0..InheritedDecision.frame_len].* = entry.encode();
+                        queued.decision_len = InheritedDecision.frame_len;
+                    }
                     try self.reserveInheritedDecision(entry, payload);
                 }
                 if (new_payload) {
                     try self.payloads.ensureUnusedCapacity(self.store.a, 1);
                     if (fingerprint != null) try self.compacted_fingerprints.ensureUnusedCapacity(self.store.a, 1);
-                    if (!pack_decision) {
+                    if (!pack_native and !pack_inherited) {
                         const frame = &queued.content;
                         frame[0..4].* = if (slot_bound)
                             "QPC4".*
@@ -1463,8 +1474,8 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
         /// An identified decision keeps the original request and optional
         /// fingerprint together with the digest. The authenticated voter cut
         /// covers the frame and binds its implicit position.
-        fn writePackedRequestDecision(frame: *[packed_request_frame_max]u8, value: u256, request: u128, fingerprint: ?RequestFingerprint) usize {
-            frame[0..4].* = if (fingerprint != null) "QPJ3".* else "QPJ2".*;
+        fn writePackedRequestDecision(frame: *[packed_request_frame_max]u8, marker: [4]u8, value: u256, request: u128, fingerprint: ?RequestFingerprint) usize {
+            frame[0..4].* = marker;
             std.mem.writeInt(u256, frame[4..36], value, .big);
             std.mem.writeInt(u128, frame[36..content_header], request, .little);
             if (fingerprint) |known| {
@@ -1472,6 +1483,19 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
                 return frame.len;
             }
             return content_header;
+        }
+
+        /// Inherited staging can resume without a voter cut completion
+        /// record. Authenticate each receipt at its implicit slot and epoch.
+        fn inheritedReceiptMac(key: *const [Mac.mac_length]u8, index: u64, epoch: u64, frame: []const u8) [Mac.mac_length]u8 {
+            var position: [16]u8 = undefined;
+            std.mem.writeInt(u64, position[0..8], index, .little);
+            std.mem.writeInt(u64, position[8..16], epoch, .little);
+            var mac = Mac.init(key);
+            mac.update("QuePaxa inherited receipt v1");
+            mac.update(&position);
+            mac.update(frame);
+            return mac.finalResult();
         }
 
         fn decisionValue(self: *const Self, index: u64) ?u256 {
@@ -1998,7 +2022,7 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
                 try self.writeHistoryManifest(format);
             }
             const key = format.recordKey(cfg).?;
-            var compacted: CompactedWrites = .{ .log = &self };
+            var compacted: CompactedWrites = .{ .log = &self, .kind = .successor };
             const Donor = switch (@typeInfo(@TypeOf(donor))) {
                 .pointer => |pointer| pointer.child,
                 else => @TypeOf(donor),
@@ -2330,6 +2354,31 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
                 if (has_fingerprint) try self.compacted_fingerprints.put(self.store.a, value, frame[content_header..][0..@sizeOf(RequestFingerprint)].*);
                 self.payloads.putAssumeCapacity(value, payload);
                 self.installNativeDecision(index, value, payload.request, lsn);
+            } else if (std.mem.startsWith(u8, frame, "QPK1") or std.mem.startsWith(u8, frame, "QPK2")) {
+                const record_key = key orelse return error.InvalidConsensusRecord;
+                const has_fingerprint = frame[3] == '2';
+                const end: usize = if (has_fingerprint) packed_request_frame_max else content_header;
+                if (frame.len != end + Mac.mac_length or (has_fingerprint and !self.archive_records_fingerprints))
+                    return error.InvalidConsensusRecord;
+                const index = try std.math.add(u64, self.committed, 1);
+                const epoch = self.inherited_cuts.items.len + 1;
+                const tag = inheritedReceiptMac(&record_key, index, epoch, frame[0..end]);
+                if (!std.crypto.timing_safe.eql([Mac.mac_length]u8, tag, frame[end..][0..Mac.mac_length].*))
+                    return error.InvalidConsensusRecord;
+                const value = std.mem.readInt(u256, frame[4..36], .big);
+                if (self.payloads.contains(value)) return error.InvalidConsensusRecord;
+                const entry: InheritedDecision = .{ .index = index, .epoch = epoch, .value = value };
+                const payload: Payload = .{
+                    .lsn = 0,
+                    .request = std.mem.readInt(u128, frame[36..content_header], .little),
+                    .successor_epoch = 0,
+                };
+                try self.checkCompactedDecision(index, payload);
+                try self.payloads.ensureUnusedCapacity(self.store.a, 1);
+                try self.reserveInheritedDecision(entry, payload);
+                if (has_fingerprint) try self.compacted_fingerprints.put(self.store.a, value, frame[content_header..][0..@sizeOf(RequestFingerprint)].*);
+                self.payloads.putAssumeCapacity(value, payload);
+                self.installInheritedDecision(entry, payload);
             } else if (std.mem.startsWith(u8, frame, "QPH1")) {
                 const entry = try InheritedDecision.decode(frame);
                 const payload = self.payloads.get(entry.value) orelse return error.MissingPayload;

@@ -183,6 +183,12 @@ representation used 128 and 161 bytes across the identity and decision frames.
 Compacted voter recovery authenticates the whole prefix before exposing
 the receipt. Transfer between voters carries the same receipt fields.
 
+Compacted successors store each inherited request ID and decision digest in
+one record. The record carries a MAC bound to its slot, epoch, and handoff
+manifest so a voter can safely resume importing an interrupted prefix.
+The inherited record uses 84 bytes, or 116 with a logical fingerprint.
+The previous identity and decision frames used 136 and 169 bytes together.
+
 The data host can stage and verify a WAL and native snapshot for an offline
 single voter under its replica-root lock. It syncs both before replacing the
 generation pointer. Restart verifies the selected generation and its application
