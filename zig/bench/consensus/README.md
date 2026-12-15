@@ -751,8 +751,9 @@ fresh update succeeded with the formerly full voter in the majority.
 #### A full disk on a QuePaxa metadata voter
 
 On macOS, use the production metadata binary built with `-Dstrip=true`. The
-fixture mounts the same isolated APFS image for metadata voter 2 and keeps
-its logs outside the image.
+fixture runs once against an original catalog WAL and once against a
+compacted catalog WAL. Each case mounts an isolated APFS image for
+metadata voter 2 and keeps its logs outside the image.
 
 ```sh
 python3 -u bench/consensus/hosted_catalog_recovery.py zig-out/bin/antfly-metadata \
@@ -768,12 +769,17 @@ report the outcome as unknown. After the failed append fences voter 2,
 both voters reject linearizable snapshots, and the fenced voter reports
 that its own later submission was rejected before proposal.
 
-After recovering the healthy pair, the fixture observes and retries the
-exact prepared command. It frees disk space and cold-restarts a majority
-that includes the formerly full voter. Both voters return the original
-receipt and exact catalog table contents. That majority then commits a
-fresh table creation. Both runs on macOS 27.0.1 completed this sequence
-with the same stripped metadata binary.
+The healthy pair commits the exact prepared command. The fixture then
+stops the writer and frees disk space. The formerly full voter must
+resume strong reads and commit a new table creation in the same process,
+with the other survivor as its only available peer. After cold-restarting
+that majority, the fixture checks three original receipts and the exact
+catalog contents. It retries the two identified commands from during and
+after the fault and verifies that a fresh table creation still succeeds.
+
+Two runs per WAL type on macOS 27.0.1 measured 871–929 ms from freeing
+space to the first acknowledged write with the original WAL and
+782–822 ms with the compacted WAL.
 
 #### Earlier indexed and unindexed trials
 

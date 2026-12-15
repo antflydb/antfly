@@ -37,9 +37,13 @@ pub fn Host(comptime voters: usize, comptime Application: type) type {
         const Self = @This();
         pub const activate = Application.activate;
         a: std.mem.Allocator,
+        root_path: []const u8,
         profile: Profile,
         genesis: Genesis,
         journal: wal.WAL,
+        // The catalog and router keep their original addresses while the
+        // poisoned WAL is closed and replayed into a private replacement.
+        journal_open: bool,
         log: Log,
         store: storage.ApplyStore,
         http: transport.StdHttpExecutor,
@@ -68,6 +72,8 @@ pub fn Host(comptime voters: usize, comptime Application: type) type {
             const self = try a.create(Self);
             errdefer a.destroy(self);
             self.a = a;
+            self.root_path = try a.dupe(u8, root);
+            errdefer a.free(self.root_path);
             self.profile = profile;
             self.resolver = .init(a);
             errdefer self.resolver.deinit();
@@ -88,6 +94,7 @@ pub fn Host(comptime voters: usize, comptime Application: type) type {
             const catalog_checkpoints = comptime @hasField(Profile, "compact_after_entries");
             var generation: ?voter_wal.Generation = if (catalog_checkpoints) try voter_wal.Generation.read(io, self.genesis.dir) else null;
             if (self.genesis.pending and generation != null) return error.InvalidReplicaEnrollment;
+            self.journal_open = false;
             try self.openWal(root, generation, key);
             var wal_open = true;
             errdefer if (wal_open) self.closeWal();
@@ -153,27 +160,122 @@ pub fn Host(comptime voters: usize, comptime Application: type) type {
             self.closeWal();
             self.genesis.deinit();
             self.resolver.deinit();
+            self.a.free(self.root_path);
             self.a.destroy(self);
         }
 
+        fn walPath(self: *Self, root: []const u8, generation: ?voter_wal.Generation) ![:0]u8 {
+            return if (generation) |selected|
+                selected.walPath(self.a, root)
+            else
+                std.fmt.allocPrintSentinel(self.a, "{s}/" ++ voter_wal.wal_name, .{root}, 0);
+        }
+
         fn openWal(self: *Self, root: []const u8, generation: ?voter_wal.Generation, key: [32]u8) !void {
-            const path = if (generation) |selected| try selected.walPath(self.a, root) else try std.fmt.allocPrintSentinel(self.a, "{s}/wal", .{root}, 0);
+            const path = try self.walPath(root, generation);
             defer self.a.free(path);
-            self.journal = try wal.WAL.open(path.ptr, wal.WalOptions{ .backend = .lsm });
-            errdefer self.journal.close();
+            self.log = try self.replayWal(&self.journal, path, generation, key);
+            self.log.store.capacity_observer = .{ .ptr = self, .freeBytes = walFreeBytes };
+            self.journal_open = true;
+        }
+
+        fn walFreeBytes(ptr: *anyopaque) ?u64 {
+            const self: *Self = @ptrCast(@alignCast(ptr));
+            const fs_capacity = @import("antfly_platform").filesystem;
+            const capacity = fs_capacity.capacity(self.root_path) catch return null;
+            return capacity.available_bytes;
+        }
+
+        fn replayWal(self: *Self, journal: *wal.WAL, path: [:0]const u8, generation: ?voter_wal.Generation, key: [32]u8) !Log {
+            journal.* = try wal.WAL.open(path.ptr, wal.WalOptions{ .backend = .lsm });
+            errdefer journal.abandonAfterCrash();
             const cfg = self.genesis.config;
-            self.log = if (generation) |selected|
-                try Log.recoverCompactedVoter(self.a, &self.journal, cfg, selected.cut, .{
+            return if (generation) |selected|
+                Log.recoverCompactedVoter(self.a, journal, cfg, selected.cut, .{
                     .snapshot = selected.snapshot,
                     .key = cfg.peerKey(key),
                 })
             else
-                try self.genesis.openLog(self.a, &self.journal);
+                self.genesis.openLog(self.a, journal);
         }
 
         fn closeWal(self: *Self) void {
+            const poisoned = self.log.store.poisoned;
             self.log.deinit();
-            self.journal.close();
+            if (self.journal_open) {
+                if (poisoned) self.journal.abandonAfterCrash() else self.journal.close();
+                self.journal_open = false;
+            }
+        }
+
+        pub const WalRecovery = enum { healthy, waiting, reopened };
+
+        /// Only the catalog maintenance worker can replace the journal.
+        /// Keep the old log fenced throughout replay, including failures.
+        pub fn recoverDiskFullCatalog(self: *Self, root: []const u8, key: [32]u8) !WalRecovery {
+            const peer = &self.voter.peer;
+            const io = self.genesis.io;
+            const failed_bytes, const free_at_failure = bytes: {
+                try peer.mutex.lock(io);
+                defer peer.mutex.unlock(io);
+                break :bytes .{
+                    self.log.store.disk_full_bytes orelse return .healthy,
+                    self.log.store.disk_full_free_bytes orelse 0,
+                };
+            };
+            const fs_capacity = @import("antfly_platform").filesystem;
+            if (!fs_capacity.capacity_supported) return .waiting;
+            const generation = try voter_wal.Generation.read(io, self.genesis.dir);
+            const path = try self.walPath(root, generation);
+            defer self.a.free(path);
+            // Free blocks at a failed append can already exceed the
+            // logical frame size. Wait for additional room before reopening.
+            if ((try fs_capacity.capacity(path)).available_bytes -| free_at_failure < failed_bytes)
+                return .waiting;
+
+            const prior = position: {
+                try peer.mutex.lock(io);
+                defer peer.mutex.unlock(io);
+                std.debug.assert(self.log.store.poisoned);
+                if (self.journal_open) {
+                    self.journal.abandonAfterCrash();
+                    self.journal_open = false;
+                }
+                break :position .{
+                    self.log.store.last_lsn,
+                    self.log.committed,
+                    self.log.prefix_hash,
+                };
+            };
+            var journal: wal.WAL = undefined;
+            var replayed = try self.replayWal(&journal, path, generation, key);
+            errdefer journal.abandonAfterCrash();
+            defer replayed.deinit();
+            const prior_lsn, const prior_commit, const prior_prefix = prior;
+            if (replayed.store.last_lsn < prior_lsn or
+                !std.mem.eql(u8, &prior_prefix, &try replayed.prefixHash(prior_commit)))
+                return error.WrongApplicationHistory;
+            if (generation) |selected| {
+                const dir = try selected.openDir(io, self.genesis.dir);
+                defer dir.close(io);
+                var image = try self.loadCatalogCheckpoint(dir, selected, key);
+                defer image.deinit();
+            }
+
+            try peer.mutex.lock(io);
+            defer peer.mutex.unlock(io);
+            const cfg = replayed.config;
+            const applied = try @import("quepaxa_catalog.zig").verifiedAppliedIndex(&replayed, &self.store, cfg.group);
+            try self.store.requireMetadataIncarnation(cfg.group, cfg.incarnation);
+            if (generation != null)
+                try replayed.confirmCompactedApplication(.{ .index = applied, .hash = try replayed.prefixHash(applied) });
+
+            self.journal = journal;
+            self.journal_open = true;
+            self.log.exchangeVoterHistory(&replayed);
+            self.log.store.wal = &self.journal;
+            self.log.store.capacity_observer = .{ .ptr = self, .freeBytes = walFreeBytes };
+            return .reopened;
         }
 
         fn loadCatalogCheckpoint(self: *Self, dir: std.Io.Dir, generation: voter_wal.Generation, key: [32]u8) !metadata_snapshot.Snapshot.FileImage {
@@ -302,6 +404,7 @@ pub fn Host(comptime voters: usize, comptime Application: type) type {
             self.log.exchangeVoterHistory(replacement);
             self.log.store.wal = &self.journal;
             replacement.store.wal = candidate;
+            self.log.store.capacity_observer = .{ .ptr = self, .freeBytes = walFreeBytes };
             if (self.snapshot_dir) |old| old.close(io);
             self.snapshot_dir = dir;
             self.voter.peer.voter_snapshot_dir = dir;

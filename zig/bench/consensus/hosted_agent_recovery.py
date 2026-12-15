@@ -65,6 +65,7 @@ class MetadataCluster:
         incarnation="2" * 32,
         binary=None,
         catalog=False,
+        catalog_compact_after_entries=None,
         initial_placement=False,
         placement_backend="raft",
         five_voter_shards=False,
@@ -118,6 +119,9 @@ class MetadataCluster:
         if mode is not None:
             group = (1 << 63) | 1 if catalog else 901
             profile = {"group": group, "incarnation": incarnation, "mode": mode}
+            if catalog_compact_after_entries is not None:
+                assert catalog
+                profile["compact_after_entries"] = catalog_compact_after_entries
             if initial_placement:
                 profile["initial_placement"] = True
                 profile["initial_placement_backend"] = placement_backend

@@ -794,8 +794,13 @@ without flushing its in-memory state. It replays the selected generation
 before registering a fresh mount. The [production data-voter test](../../bench/consensus/README.md#a-full-disk-on-a-quepaxa-data-voter)
 exercises real disk exhaustion on an isolated macOS filesystem and checks
 writes through the recovered voter before and after a cold restart. The [production metadata-voter test](../../bench/consensus/README.md#a-full-disk-on-a-quepaxa-metadata-voter)
-checks real WAL exhaustion, mutation outcome headers, and exact receipt
-and catalog recovery through the cold majority.
+checks real WAL exhaustion and mutation outcome headers. After space
+returns, the catalog replays the selected WAL generation in the same
+process. It checks the previous durable log position, committed prefix,
+and active application checkpoint and incarnation before resuming votes.
+For a compacted generation it also verifies the authenticated snapshot.
+The test verifies strong reads and new writes through the live voter,
+then checks exact receipt and catalog recovery after a cold restart.
 
 The bounded [split placement model](../../specs/tla/QuePaxaSplitPlacement.tla)
 checks the race between split admission and replacement reservation. It also

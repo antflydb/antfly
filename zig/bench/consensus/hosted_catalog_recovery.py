@@ -8798,7 +8798,8 @@ def exercise(
         assert status == 503, (status, body)
 
 
-def exercise_catalog_disk_full(binary, root):
+def exercise_catalog_disk_full(binary, root, *, compacted):
+    root.mkdir()
     full, writer, stopped = (2, 1, 3)
     home = root / str(full)
     snapshot_path = "/internal/v1/catalog/linearizable-snapshot"
@@ -8816,7 +8817,16 @@ def exercise_catalog_disk_full(binary, root):
 
         def start(voters, mode):
             for voter in voters:
-                cluster.start(voter, mode, catalog=True)
+                cluster.start(
+                    voter,
+                    mode,
+                    catalog=True,
+                    catalog_compact_after_entries=(
+                        1
+                        if compacted and voter == full and mode == "provision"
+                        else None
+                    ),
+                )
 
         def prepare(voter, name, description):
             return read_sql_catalog(
@@ -8919,6 +8929,13 @@ def exercise_catalog_disk_full(binary, root):
         assert status == 200, (status, body)
         seed_receipt = json.loads(body)
         assert seed_receipt is not None
+        if compacted:
+            for voter in (full, writer, stopped):
+                assert observe(voter, seed) == seed_receipt
+            deadline = time.monotonic() + 30
+            while not any(home.rglob("quepaxa-voter-wal.v1")):
+                assert time.monotonic() < deadline, cluster.logs[full].read_text()
+                time.sleep(0.1)
         description = base64.b64encode(os.urandom(704 * 1024)).decode()
         pending = prepare(writer, "during_pressure", description)
         assert observe(writer, pending) is None
@@ -8928,10 +8945,10 @@ def exercise_catalog_disk_full(binary, root):
             check_table(voter, seed, "acknowledged before disk pressure")
         # Leave room for small background writes while forcing the large
         # catalog command to fail when the voter appends it.
+        offset = cluster.logs[full].stat().st_size
         filler = exhaust_scratch_volume(home, reserve=6 * 1024 * 1024)
         assert cluster.processes[full].poll() is None, cluster.logs[full].read_text()
 
-        offset = cluster.logs[full].stat().st_size
         status, body, headers = submit(writer, pending)
         outcome = headers.get(outcome_header)
         assert (status, outcome) == (503, "unknown-v1"), (
@@ -8971,17 +8988,58 @@ def exercise_catalog_disk_full(binary, root):
         for voter in (writer, stopped):
             check_table(voter, pending, description)
 
-        for voter in (full, writer, stopped):
-            cluster.stop(voter)
+        cluster.stop(writer)
+        full_process = cluster.processes[full]
+        space_restored_at = time.monotonic()
         filler.unlink()
+
+        # The restored majority must include the same voter process. The
+        # other healthy voter is offline throughout live recovery.
+        deadline = time.monotonic() + 60
+        for voter in (full, stopped):
+            while True:
+                assert (
+                    cluster.processes[full] is full_process
+                    and full_process.poll() is None
+                )
+                status, body = request(cluster, voter, "POST", snapshot_path, {})
+                if status == 200:
+                    break
+                assert status == 503 and time.monotonic() < deadline, (
+                    voter,
+                    status,
+                    body[:300],
+                )
+                time.sleep(0.1)
+            assert observe(voter, pending) == receipt
+            check_table(voter, pending, description)
+        assert (
+            "QuePaxa disk-full catalog WAL reopened" in cluster.logs[full].read_text()
+        )
+        live = prepare(full, "after_live_recovery", "committed by the live majority")
+        status, body, _ = submit(full, live)
+        assert status == 200, (status, body)
+        live_receipt = json.loads(body)
+        assert live_receipt is not None and full_process.poll() is None
+        live_recovery_ms = round((time.monotonic() - space_restored_at) * 1000, 3)
+        check_table(stopped, live, "committed by the live majority")
+
+        for voter in (full, stopped):
+            cluster.stop(voter)
         start((full, stopped), "recover")
         await_ready(cluster, (full, stopped))
         for voter in (full, stopped):
             assert observe(voter, seed) == seed_receipt
-            assert observe(voter, pending) == receipt
-            status, body, _ = submit(voter, pending)
-            assert status == 200 and json.loads(body) == receipt, (voter, status, body)
+            for command, original in ((pending, receipt), (live, live_receipt)):
+                assert observe(voter, command) == original
+                status, body, _ = submit(voter, command)
+                assert status == 200 and json.loads(body) == original, (
+                    voter,
+                    status,
+                    body,
+                )
             check_table(voter, pending, description)
+            check_table(voter, live, "committed by the live majority")
         fresh = prepare(full, "after_pressure", "committed by the restored majority")
         status, body, _ = submit(full, fresh)
         assert status == 200 and json.loads(body) is not None, (status, body)
@@ -8990,10 +9048,13 @@ def exercise_catalog_disk_full(binary, root):
             json.dumps(
                 {
                     "phase": "quepaxa_catalog_disk_full_recovery",
+                    "compacted_catalog": compacted,
                     "attempted_mutation": outcome,
                     "fenced_voter_retry": rejected,
+                    "live_recovered_voters": [full, stopped],
+                    "space_restored_to_write_ms": live_recovery_ms,
                     "cold_voters": [full, stopped],
-                    "acknowledged_receipts_recovered": 2,
+                    "acknowledged_receipts_recovered": 3,
                     "fresh_mutation_status": status,
                 }
             ),
@@ -10408,7 +10469,10 @@ if __name__ == "__main__":
         else tempfile.TemporaryDirectory(prefix="quepaxa-catalog-")
     ) as root:
         if args.quepaxa_catalog_disk_full:
-            exercise_catalog_disk_full(args.binary.resolve(), Path(root))
+            for compacted, name in ((False, "original-wal"), (True, "compacted-wal")):
+                exercise_catalog_disk_full(
+                    args.binary.resolve(), Path(root) / name, compacted=compacted
+                )
             raise SystemExit(0)
         if args.five_voter_data:
             exercise_placed(

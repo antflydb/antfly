@@ -218,6 +218,14 @@ pub fn Server(comptime voters: usize) type {
 
         fn maintainCatalogCheckpoint(self: *Self, root: []const u8, key: [32]u8) !void {
             self.host.voter.peer.pruneVoterSnapshotTransfers();
+            switch (try self.host.recoverDiskFullCatalog(root, key)) {
+                .healthy => {},
+                .waiting => return,
+                .reopened => {
+                    std.log.info("QuePaxa disk-full catalog WAL reopened", .{});
+                    return;
+                },
+            }
             if (try self.host.recoverLiveCatalog(root, key)) return;
             if (self.host.profile.compact_after_entries) |threshold|
                 _ = try self.host.compactLiveCatalog(root, key, threshold);

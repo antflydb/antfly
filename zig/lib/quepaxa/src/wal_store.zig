@@ -42,6 +42,11 @@ pub fn WalStore(comptime Value: type, comptime voters: usize, comptime Wal: type
         // Only a failed write for lack of space can trigger automatic
         // reopening. Read corruption and other I/O faults require diagnosis.
         disk_full_bytes: ?usize = null,
+        disk_full_free_bytes: ?u64 = null,
+        capacity_observer: ?struct {
+            ptr: *anyopaque,
+            freeBytes: *const fn (*anyopaque) ?u64,
+        } = null,
         batch_unsupported: bool = false,
 
         pub fn open(a: std.mem.Allocator, wal: *Wal, node: u64) !Self {
@@ -230,6 +235,7 @@ pub fn WalStore(comptime Value: type, comptime voters: usize, comptime Wal: type
             var bytes_needed: usize = 0;
             for (frames) |frame| bytes_needed +|= frame.len;
             self.disk_full_bytes = bytes_needed;
+            if (self.capacity_observer) |observer| self.disk_full_free_bytes = observer.freeBytes(observer.ptr);
         }
 
         pub fn replay(self: *Self, data: []const u8) !struct { slot: SlotId, value: Value } {
