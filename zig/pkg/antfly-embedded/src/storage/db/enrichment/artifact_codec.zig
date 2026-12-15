@@ -133,19 +133,26 @@ pub fn encodeAuthoredDenseEmbeddingAlloc(alloc: Allocator, vector: []const f32) 
     return encodeDenseEmbeddingWithOriginAlloc(alloc, null, true, false, vector);
 }
 
+pub fn denseHeaderBytes(source_hash: ?u64, authored: bool, text_input: bool, payload_len: u32) [header_len]u8 {
+    var bytes: [header_len]u8 = undefined;
+    writeHeader(&bytes, .{
+        .version = codec_version,
+        .kind = .dense_embedding,
+        .flags = .{ .has_source_hash = source_hash != null, .authored = authored, .text_input = text_input },
+        .source_hash = source_hash orelse 0,
+        .payload_len = payload_len,
+    });
+
+    return bytes;
+}
+
 fn encodeDenseEmbeddingWithOriginAlloc(alloc: Allocator, source_hash: ?u64, authored: bool, text_input: bool, vector: []const f32) ![]u8 {
     const payload_len = @sizeOf(u32) + vector.len * @sizeOf(u32);
     const total_len = header_len + payload_len;
     const out = try alloc.alloc(u8, total_len);
     errdefer alloc.free(out);
 
-    writeHeader(out[0..header_len], .{
-        .version = codec_version,
-        .kind = .dense_embedding,
-        .flags = .{ .has_source_hash = source_hash != null, .authored = authored, .text_input = text_input },
-        .source_hash = source_hash orelse 0,
-        .payload_len = @intCast(payload_len),
-    });
+    out[0..header_len].* = denseHeaderBytes(source_hash, authored, text_input, @intCast(payload_len));
 
     var pos: usize = header_len;
     std.mem.writeInt(u32, out[pos..][0..4], @intCast(vector.len), .little);

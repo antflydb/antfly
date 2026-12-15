@@ -3623,7 +3623,7 @@ pub const Opened = struct {
     /// The returned location is valid only while this Opened generation is
     /// retained; read methods reject accidental use with a different reader.
     pub fn locateHashed(self: *const Opened, key: []const u8, hash: u64, max_source_sequence: u64, expected_revision: ?u64) !LocatedLookup {
-        return self.locatePayload(key, hash, max_source_sequence, expected_revision, true, null);
+        return self.locatePayload(key, hash, max_source_sequence, expected_revision, true, null, null);
     }
 
     /// For a lagging posting reader, return only a current vector proven
@@ -3643,10 +3643,15 @@ pub const Opened = struct {
     }
 
     pub fn locateMatrixPayload(self: *const Opened, key: []const u8, hash: u64, redirects: ?*usize) !LocatedLookup {
-        return self.locatePayload(key, hash, self.store.covered_source_sequence, null, true, redirects);
+        return self.locatePayload(key, hash, self.store.covered_source_sequence, null, true, redirects, null);
     }
 
-    fn locatePayload(self: *const Opened, key: []const u8, hash: u64, max_source_sequence: u64, expected_revision: ?u64, comptime redirect: bool, redirects: ?*usize) !LocatedLookup {
+    pub fn locateMatrixWithDigest(self: *const Opened, key: []const u8, hash: u64, redirects: ?*usize, digest: *?[32]u8) !LocatedLookup {
+        return self.locatePayload(key, hash, self.store.covered_source_sequence, null, true, redirects, digest);
+    }
+
+    fn locatePayload(self: *const Opened, key: []const u8, hash: u64, max_source_sequence: u64, expected_revision: ?u64, comptime redirect: bool, redirects: ?*usize, digest: ?*?[32]u8) !LocatedLookup {
+        if (digest) |out| out.* = null;
         const found = try self.locateRawHashed(key, hash, max_source_sequence, expected_revision);
         if (found != .vector or self.external_payloads == null) return found;
         const encoding = switch (found.vector) {
@@ -3687,6 +3692,15 @@ pub const Opened = struct {
         if (builtin.is_test) if (frozen_payload_aliases) |aliases| {
             target.vector = try aliases.bind(source, target.vector);
         };
+        // Only a resolved immutable float32 payload can lend bytes for
+        // the lifetime of this generation. Never lend WAL or decoder scratch.
+        if (digest) |out| {
+            if (target.vector == .block) {
+                const loc = target.vector.block.location;
+                if (loc.encoding == .float32 and loc.scale == 1 and loc.dims == ref.dims)
+                    out.* = ref.bytes[0..32].*;
+            }
+        }
         return target;
     }
 
@@ -6176,11 +6190,12 @@ pub const CheckpointSharing = struct {
     const sample_limit = 96 * 1024 * 1024;
     var sample_bytes = std.atomic.Value(usize).init(0);
     const Row = struct { shard: u32, row: u32 };
-    const Sample = struct { from: Row, repeated: bool = false };
+    const hit_limit = 131072;
+    const Sample = struct { from: Row, bytes: []const u8, repeated: bool = false };
     const Hit = struct { at: Row, from: Row };
     alloc: Allocator,
     budget: *std.atomic.Value(usize) = &sample_bytes,
-    samples: std.StringHashMapUnmanaged(Sample) = .empty,
+    samples: std.AutoHashMapUnmanaged(u32, Sample) = .empty,
     repeated_samples: usize = 0,
     hits: std.ArrayList(Hit) = .empty,
     copied: usize = 0,
@@ -6231,8 +6246,8 @@ pub const CheckpointSharing = struct {
     }
 
     pub fn releaseSamples(self: *@This()) void {
-        var iter = self.samples.keyIterator();
-        while (iter.next()) |key| self.scratch().free(key.*);
+        var iter = self.samples.valueIterator();
+        while (iter.next()) |sample| self.scratch().free(sample.bytes);
         self.samples.deinit(self.scratch());
         self.samples = .empty;
         self.copied = 0;
@@ -6250,29 +6265,38 @@ pub const CheckpointSharing = struct {
         const n = @as(usize, dims) * 4;
         const index = writer.count + writer.page.count - 1;
         if (index >= std.math.maxInt(u32) or n == 0 or n > bytes.len) return;
-        self.record(.{ .shard = writer.page.shard_id, .row = @intCast(index) }, bytes[bytes.len - n ..]) catch {
+        self.recordChecksum(.{ .shard = writer.page.shard_id, .row = @intCast(index) }, writer.page.lastVectorChecksum(), bytes[bytes.len - n ..]) catch {
             self.disabled = true;
+            self.releaseSamples();
         };
     }
 
     fn record(self: *@This(), at: Row, bytes: []const u8) !void {
+        return self.recordChecksum(at, @import("antfly_hash").Crc32.hash(bytes), bytes);
+    }
+
+    fn recordChecksum(self: *@This(), at: Row, checksum: u32, bytes: []const u8) !void {
         self.live += 1;
-        if (self.stopped) return;
+        if (self.stopped or self.hits.items.len == hit_limit) return;
         // Give late repeats a chance, then stop hashing a unique stream.
         if (self.live == 2049 and self.hits.items.len < 32) {
             self.stopped = true;
             self.releaseSamples();
             return;
         }
-        if (self.samples.getPtr(bytes)) |sample| {
+        // Use the writer's CRC only to select a candidate. A collision
+        // keeps the original row independent and earns no sampling credit.
+        if (self.samples.getPtr(checksum)) |sample| {
+            if (!std.mem.eql(u8, sample.bytes, bytes)) return;
             if (!sample.repeated) {
                 sample.repeated = true;
                 self.repeated_samples += 1;
             }
-            if (self.hits.items.len < 131072) {
-                try self.hits.append(self.scratch(), .{ .at = at, .from = sample.from });
-                self.matched_bytes +|= bytes.len;
-            }
+            try self.hits.append(self.scratch(), .{ .at = at, .from = sample.from });
+            self.matched_bytes +|= bytes.len;
+            // The retained hit list is sufficient for publication. Later
+            // rows still count toward the minimum useful match fraction.
+            if (self.hits.items.len == hit_limit) self.releaseSamples();
             return;
         }
         // A hot value justifies one expansion, regardless of its frequency.
@@ -6289,7 +6313,7 @@ pub const CheckpointSharing = struct {
         }
         const owned = try self.scratch().dupe(u8, bytes);
         errdefer self.scratch().free(owned);
-        try self.samples.putNoClobber(self.scratch(), owned, .{ .from = at });
+        try self.samples.putNoClobber(self.scratch(), checksum, .{ .from = at, .bytes = owned });
         self.copied += bytes.len;
     }
 
@@ -9470,7 +9494,7 @@ pub fn buildSplitBenchmarkImages(original: *const Opened, destination: *Store, w
                     const loc = found.vector;
                     const bytes = block_reader.data[loc.vector_offset..][0..loc.vector_len];
                     _ = try loc.projectionValueFromPayload(bytes);
-                    try capture.record(.{ .shard = block_reader.shard_id, .row = @intCast(row) }, bytes);
+                    try capture.recordChecksum(.{ .shard = block_reader.shard_id, .row = @intCast(row) }, loc.vector_checksum, bytes);
                 }
             }
             peak = @max(peak, capture.peak);
@@ -9664,7 +9688,7 @@ test "retained split matrix native lookup benchmark" {
     if (locations) |values| {
         var wal_rows: usize = 0;
         for (rows, values) |row, *location| {
-            const found = try refs.locatePayload(row.key, vector_block.keyHash(row.key), refs.store.covered_source_sequence, null, false, null);
+            const found = try refs.locatePayload(row.key, vector_block.keyHash(row.key), refs.store.covered_source_sequence, null, false, null, null);
             if (found != .vector) return error.MissingOracleMember;
             if (found.vector == .wal) {
                 if (row.load == 0) return error.ExpectedMappedFixture;
@@ -9785,7 +9809,7 @@ test "retained split matrix native lookup benchmark" {
                     else if (checkpoint)
                         try refs.locateMatrixPayload(rows[w.slot].key, w.hash, &redirected)
                     else
-                        try refs.locatePayload(rows[w.slot].key, w.hash, refs.store.covered_source_sequence, null, false, null);
+                        try refs.locatePayload(rows[w.slot].key, w.hash, refs.store.covered_source_sequence, null, false, null, null);
                     if (found != .vector) return error.MissingOracleMember;
                     r.* = .{ .located = found.vector, .slot = w.slot };
                 }
@@ -10017,6 +10041,30 @@ test "retained split matrix native lookup benchmark compact source reopen" {
             if (!warm and after.reads == initial.reads) return error.ExpectedColdRead;
         }
     }
+}
+
+test "cold mapped vector blocks validate every shard checksum collision and saturated sharing" {
+    const a = std.testing.allocator;
+    var budget = std.atomic.Value(usize).init(0);
+    var c: CheckpointSharing = .{ .alloc = a, .budget = &budget };
+    defer c.deinit();
+    const checksum = 123;
+    try c.recordChecksum(.{ .shard = 1, .row = 0 }, checksum, &.{ 0, 0, 0, 0 });
+    try c.recordChecksum(.{ .shard = 1, .row = 1 }, checksum, &.{ 0, 0, 0, 128 });
+    try c.recordChecksum(.{ .shard = 1, .row = 2 }, checksum, &.{ 0, 0, 0, 0, 0, 0, 0, 0 });
+    try std.testing.expectEqual(0, c.hits.items.len);
+    try std.testing.expectEqual(0, c.repeated_samples);
+    for (0..CheckpointSharing.hit_limit) |row| {
+        try c.recordChecksum(.{ .shard = 2, .row = @intCast(row) }, checksum, &.{ 0, 0, 0, 0 });
+    }
+    try std.testing.expect(c.useful());
+    try std.testing.expectEqual(CheckpointSharing.hit_limit, c.hits.items.len);
+    try std.testing.expectEqual(1, c.hits.items[0].from.shard);
+    try std.testing.expectEqual(0, c.samples.count());
+    try std.testing.expectEqual(0, c.copied);
+    try c.recordChecksum(.{ .shard = 3, .row = 0 }, 456, "free");
+    try std.testing.expectEqual(0, c.samples.count());
+    try std.testing.expectEqual(CheckpointSharing.hit_limit + 4, c.live);
 }
 
 test "cold mapped vector blocks validate every shard under an aggregate metadata cap" {

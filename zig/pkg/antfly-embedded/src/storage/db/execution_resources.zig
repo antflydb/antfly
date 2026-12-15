@@ -767,6 +767,9 @@ pub const ManagedIndexCandidate = struct {
 };
 
 pub const BatchProfile = struct {
+    // Positions reserved by earlier attempts that yielded to source WAL
+    // admission before their primary transaction could commit.
+    deferred_source_reservations: u64 = 0,
     source_sequence: u64 = 0,
     total_ns: u64 = 0,
     apply_lock_wait_ns: u64 = 0,
