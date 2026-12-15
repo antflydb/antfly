@@ -14,9 +14,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Prepare a reproducible two-table AFE, or time one verified cold SDK restore."""
+"""Prepare a reproducible AFE, or time one verified cold SDK restore."""
 
 import argparse
+import base64
 import json
 import multiprocessing
 import random
@@ -25,10 +26,12 @@ import sys
 import tempfile
 import time
 from concurrent.futures import ProcessPoolExecutor
+from itertools import islice
 from pathlib import Path
 
 import antfly_embedded as af
 from directory_primary_encryption import write_keyring
+from lite_backup_encryption import DEFAULT_TEXT_INDEX, index_term, measure_index_reads
 
 
 def document(index, size):
@@ -53,9 +56,26 @@ def measure_export(source, source_key, archive, archive_key):
     }
 
 
-def prepare(root, rows, size, *, encrypted_source=False, without_text=False):
+def indexed_rows(rows, size):
+    # Match the one-table, searchable workload in lite_backup_encryption.
+    rng = random.Random(1977)
+    for i in range(rows):
+        yield (
+            str(i),
+            {
+                "payload": base64.b64encode(rng.randbytes(size)).decode(),
+                "term": index_term(i),
+            },
+        )
+
+
+def prepare(
+    root, rows, size, *, encrypted_source=False, without_text=False, index_searches=0
+):
     root.mkdir(mode=0o700, parents=True)
     info = {"rows": rows, "value_bytes": size, "without_text": without_text}
+    if index_searches:
+        info["index_searches"] = index_searches
     archive_key = write_keyring(root / "archive-key.json", "archive")
     write_keyring(root / "restore-key.json", "destination")
     with tempfile.TemporaryDirectory(dir=root) as tmp:
@@ -66,22 +86,29 @@ def prepare(root, rows, size, *, encrypted_source=False, without_text=False):
             else None
         )
         with af.create(source, file_keyring=source_key) as db:
-            db.create_table("named", {})
-            with db.open_table("named") as named:
-                for parity, table in enumerate((db, named)):
-                    if without_text and not table.delete_index("full_text_index_v0"):
-                        raise ValueError(
-                            "expected the default text index on both tables"
-                        )
-                    for start in range(parity, rows, 64):
-                        table.batch_json(
-                            {
-                                "inserts": {
-                                    str(i): document(i, size)
-                                    for i in range(start, min(rows, start + 64), 2)
+            if index_searches:
+                entries = indexed_rows(rows, size)
+                for start in range(0, rows, 64):
+                    db.batch_json({"inserts": dict(islice(entries, 64))})
+            else:
+                db.create_table("named", {})
+                with db.open_table("named") as named:
+                    for parity, table in enumerate((db, named)):
+                        if without_text and not table.delete_index(
+                            "full_text_index_v0"
+                        ):
+                            raise ValueError(
+                                "expected the default text index on both tables"
+                            )
+                        for start in range(parity, rows, 64):
+                            table.batch_json(
+                                {
+                                    "inserts": {
+                                        str(i): document(i, size)
+                                        for i in range(start, min(rows, start + 64), 2)
+                                    }
                                 }
-                            }
-                        )
+                            )
             if not encrypted_source:
                 db.backup_to_file(root / "backup.afe", keyring=archive_key)
         if encrypted_source:
@@ -95,6 +122,25 @@ def prepare(root, rows, size, *, encrypted_source=False, without_text=False):
                 ).result()
             print(json.dumps({**info, **cost}))
     (root / "fixture.json").write_text(json.dumps(info))
+
+
+def verify_index(table, expected):
+    text = [
+        index
+        for index in table.status()["stats"]["indexes"]
+        if index["name"] == DEFAULT_TEXT_INDEX
+    ]
+    if expected is None and not text:
+        return 0
+    if (
+        len(text) != 1
+        or text[0]["doc_count"] != expected
+        or text[0]["repair_degraded"]
+        or text[0].get("load_error")
+        or text[0].get("index_repair_id")
+    ):
+        raise ValueError(f"unexpected restored text index: {text}")
+    return text[0]["text_active_segments"]
 
 
 def restore(root):
@@ -113,33 +159,38 @@ def restore(root):
             import_peak = peak_rss_bytes()
         closed = time.monotonic()
         peak = peak_rss_bytes()
-        with (
-            af.open_readonly(path, file_keyring=recovery) as db,
-            db.open_table("named") as named,
-        ):
-            if "without_text" in info:
-                for parity, table in enumerate((db, named)):
-                    indexes = table.status()["stats"]["indexes"]
-                    text = [
-                        index
-                        for index in indexes
-                        if index["name"] == "full_text_index_v0"
-                    ]
-                    expected = (
-                        []
-                        if info["without_text"]
-                        else [(info["rows"] + 1 - parity) // 2]
-                    )
-                    if [index["doc_count"] for index in text] != expected:
-                        raise ValueError(f"unexpected restored text index: {text}")
-            for i in range(info["rows"]):
-                table = named if i % 2 else db
-                if table.lookup(str(i)) != document(i, info["value_bytes"]):
-                    raise ValueError(f"restore mismatch at row {i}")
+        verification = {}
+        if searches := info.get("index_searches"):
+            verification["search"] = measure_index_reads(
+                path, info["rows"], searches, recovery
+            )
+        with af.open_readonly(path, file_keyring=recovery) as db:
+            if searches:
+                verification["segments"] = [verify_index(db, info["rows"])]
+                for key, value in indexed_rows(info["rows"], info["value_bytes"]):
+                    if db.lookup(key) != value:
+                        raise ValueError(f"restore mismatch at row {key}")
+            else:
+                with db.open_table("named") as named:
+                    if "without_text" in info:
+                        verification["segments"] = [
+                            verify_index(
+                                table,
+                                None
+                                if info["without_text"]
+                                else (info["rows"] + 1 - parity) // 2,
+                            )
+                            for parity, table in enumerate((db, named))
+                        ]
+                    for i in range(info["rows"]):
+                        table = named if i % 2 else db
+                        if table.lookup(str(i)) != document(i, info["value_bytes"]):
+                            raise ValueError(f"restore mismatch at row {i}")
         print(
             json.dumps(
                 {
                     **info,
+                    **verification,
                     "archive_bytes": archive.stat().st_size,
                     "restore_seconds": closed - start,
                     "create_seconds": ready - start,
@@ -168,6 +219,12 @@ def main():
         action="store_true",
         help="drop both default text indexes before seeding to isolate primary restore cost",
     )
+    create.add_argument(
+        "--index-searches",
+        type=int,
+        default=0,
+        help="use the single-table base64 workload and verify this many named searches twice",
+    )
     create.add_argument("--rows", type=int, default=512)
     create.add_argument("--value-bytes", type=int, default=32768)
     commands.add_parser("restore", help="measure one restore").add_argument(
@@ -177,12 +234,19 @@ def main():
     if args.command == "prepare":
         if args.rows < 2 or args.value_bytes < 1:
             parser.error("prepare requires at least two rows and one byte per value")
+        if not 0 <= args.index_searches <= args.rows or (
+            args.index_searches and args.without_text
+        ):
+            parser.error(
+                "index searches require text indexing and a count between zero and rows"
+            )
         prepare(
             args.directory,
             args.rows,
             args.value_bytes,
             encrypted_source=args.encrypted_source,
             without_text=args.without_text,
+            index_searches=args.index_searches,
         )
     else:
         restore(args.directory)

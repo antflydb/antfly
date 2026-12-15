@@ -433,10 +433,11 @@ Restoring it with an independent destination key verified all 32,768
 payloads and search terms and left the reserved scratch path untouched.
 The restore reported success after the full-text loader reported
 `CapacityUnavailable`. The first named query returned no hit for a
-verified source row. The native catalog backfill now uses the cooperative
-repair page targets of 256 documents and 256 KiB of retained source data,
-with a single larger document allowed to make progress. The merge
-scheduler handles compaction. Lite restore rejects a failed index load
+verified source row. Native catalog backfill now caps each page at 256
+documents. Cooperative repairs target 256 KiB of retained source data.
+Serial restore activation targets 1 MiB to reduce segment writes. Both
+allow one larger document to make progress. The merge scheduler handles
+compaction. See the [restore measurements](ENCRYPTION.md#encrypted-lite-export-and-restore-measurements). Lite restore rejects a failed index load
 before replay and checks for unresolved index repairs before publication.
 A stripped Debug regression injected a full-text failure after the first
 batch, verified that the encrypted destination remained empty, and

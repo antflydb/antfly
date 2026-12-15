@@ -773,6 +773,37 @@ APFS. Each run verified both index counts and all documents.
 Both C runs used less peak memory than either A run. File size remained
 418–431 MiB across builds. These runs establish no throughput improvement.
 
+A later comparison used stripped ReleaseFast SDK `1aafa257edba` on
+encrypted APFS with AES-256-GCM for both the archive and destination.
+Serial native index restore now targets 1 MiB of source data per page
+and keeps the 256-document limit. Cooperative repair still targets
+256 KiB. Each series restored one archive per workload with a fresh
+process per run. The table reports medians and the observed time range.
+Active segments are summed across tables after reopen.
+
+| Workload | Source target | Runs | Restore seconds (range) | Peak RSS MiB | Lite file MiB | Active segments |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Two tables, 1,024 wide rows | 256 KiB | 4 | 21.66 (15.62–26.47) | 1,285 | 431 | 13 |
+| Two tables, 1,024 wide rows | 512 KiB | 2 | 20.90 (15.19–26.62) | 1,169 | 423 | 8 |
+| Two tables, 1,024 wide rows | 1 MiB | 4 | 19.57 (10.99–29.00) | 958 | 349 | 8 |
+| One table, 32,768 searchable rows | 256 KiB | 2 | 63.35 (52.02–74.69) | 2,080 | 810 | 29 |
+| One table, 32,768 searchable rows | 512 KiB | 1 | 60.99 | 1,358 | 940 | 10 |
+| One table, 32,768 searchable rows | 1 MiB | 2 | 50.70 (40.89–60.52) | 1,738 | 735 | 17 |
+
+All runs verified every document and index count after close. Each
+searchable run also checked 512 named searches twice outside the restore
+timer. Two wide-row runs at the lower targets logged a transient worker
+retry. Median memory and file size declined at 1 MiB versus 256 KiB for
+both workloads. The timing ranges overlap.
+
+To repeat the searchable workload, use `--rows 32768 --value-bytes 2048
+--index-searches 512` with `prepare` below. It uses deterministic base64
+payloads and a unique term per row. Set `ANTFLY_BACKUP_WRITE_CIPHER` and
+`ANTFLY_LITE_WRITE_CIPHER` to `aes256-gcm`. For the smaller targets set
+`ANTFLY_TEXT_PROJECTION_SOURCE_BUILD_TARGET_BYTES` to `262144` or `524288`
+only in the restore process. This also lowers the projection builder's
+source budget. Leave it unset for the default.
+
 The shared host showed substantial timing variability. Each sweep point
 is a single observation. The high-water marks include Python and native
 memory. Restore memory and file growth need profiling within import before

@@ -1676,6 +1676,7 @@ pub const IndexManager = struct {
     write_plan_cache: ?*WritePlanSnapshotEpoch = null,
     next_dense_capture_incarnation: @import("antfly_platform").atomic.Value(u64) = .init(1),
     load_parallelism: ?usize = null,
+    restoring_catalog: bool = false,
     // Set only during the synchronous writer open. No other catalog mutations
     // run while the detached authoritative posting generation is recovered.
     dense_open_window: ?DenseOpenWindow = null,
@@ -13045,6 +13046,9 @@ pub const IndexManager = struct {
         const previous_parallelism = self.load_parallelism;
         defer self.load_parallelism = previous_parallelism;
         self.load_parallelism = 1;
+        const previous_restoring = self.restoring_catalog;
+        defer self.restoring_catalog = previous_restoring;
+        self.restoring_catalog = true;
         try self.loadWithBackfill(store, true, false);
         try self.dropLeannKeysOutOfRange();
     }
@@ -23890,12 +23894,18 @@ pub const IndexManager = struct {
         return previous;
     }
 
-    fn textBackfillLimits(bounded: bool) struct { docs: usize, bytes: usize } {
+    const TextBackfillMode = enum { ordinary, bounded, restore };
+
+    fn textBackfillLimits(mode: TextBackfillMode) struct { docs: usize, bytes: usize } {
         const docs = if (builtin.is_test) test_text_backfill_batch_size orelse text_backfill_batch_size else text_backfill_batch_size;
         const bytes = textProjectionSourceBuildTargetBytes();
         return .{
-            .docs = if (bounded) @min(docs, 256) else docs,
-            .bytes = if (bounded) @min(bytes, 256 * 1024) else bytes,
+            .docs = if (mode == .ordinary) docs else @min(docs, 256),
+            .bytes = switch (mode) {
+                .ordinary => bytes,
+                .bounded => @min(bytes, 256 * 1024),
+                .restore => @min(bytes, 1024 * 1024),
+            },
         };
     }
 
@@ -23972,11 +23982,11 @@ pub const IndexManager = struct {
 
         var scan_lower_buf: ?[]u8 = if (resume_from) |buf| try self.alloc.dupe(u8, buf) else null;
         defer if (scan_lower_buf) |buf| self.alloc.free(buf);
-        // A Lite restore writes segments through the same native catalog sink
-        // as cooperative repair. Keep each page within its working budget and
-        // leave merges to the scheduler after the index has been installed.
+        // Private restore builds one index at a time. Amortize its durable
+        // segment and progress writes over more source bytes while keeping
+        // the document cap and the shorter cooperative repair budget.
         const native = self.text_main_backend == .native_catalog;
-        const limits = textBackfillLimits(native);
+        const limits = textBackfillLimits(if (!native) .ordinary else if (self.restoring_catalog) .restore else .bounded);
         const backfill_doc_limit = limits.docs;
         const backfill_source_target_bytes = limits.bytes;
         const scan_budget_per_page = @max(backfill_doc_limit * 2, 256);
@@ -24222,7 +24232,7 @@ pub const IndexManager = struct {
             resume_from;
         var scan_lower_buf: ?[]u8 = if (effective_resume) |buf| try self.alloc.dupe(u8, buf) else null;
         defer if (scan_lower_buf) |buf| self.alloc.free(buf);
-        const limits = textBackfillLimits(yield_check != null);
+        const limits = textBackfillLimits(if (yield_check != null) .bounded else .ordinary);
         const backfill_doc_limit = limits.docs;
         const backfill_source_target_bytes = limits.bytes;
         const scan_budget_per_page = @max(backfill_doc_limit * 2, 256);

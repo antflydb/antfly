@@ -2110,7 +2110,18 @@ test "lite encrypted portable restore protects unpublished and adopted database 
     {
         var source = try LiteDb.create(a, source_path, true);
         defer source.close();
-        try source.db.batch(.{ .writes = &.{.{ .key = "document", .value = "{\"title\":\"" ++ marker ++ "\"}" }} });
+        // Two values together cross the cooperative repair byte target.
+        // The unpublished restore should publish them in one bounded page.
+        const padding = try a.alloc(u8, 160 * 1024);
+        defer a.free(padding);
+        @memset(padding, ' ');
+        const wide = try std.fmt.allocPrint(a, "{{\"padding\":\"{s}\"}}", .{padding});
+        defer a.free(wide);
+        try source.db.batch(.{ .writes = &.{
+            .{ .key = "document", .value = "{\"title\":\"" ++ marker ++ "\"}" },
+            .{ .key = "wide-a", .value = wide },
+            .{ .key = "wide-b", .value = wide },
+        } });
         try portable_backup.exportPortable(a, source.db.core.store, &portable);
     }
     const credentials = "{\"active\":\"target\",\"keys\":[{\"id\":\"target\",\"key\":\"abababababababababababababababababababababababababababababababab\"}]}";
@@ -2130,13 +2141,14 @@ test "lite encrypted portable restore protects unpublished and adopted database 
         var target = try LiteDb.openOrCreateWithOptions(a, target_path, .{ .file_key_provider = ring.provider() });
         defer target.close();
         try tmp.dir.deleteFile(io, "keyring");
+        const Manager = @TypeOf(target.db.core.index_manager.*);
+        const previous = Manager.setTextBackfillAbortForTest(1);
+        defer _ = Manager.setTextBackfillAbortForTest(previous);
         {
-            const Manager = @TypeOf(target.db.core.index_manager.*);
-            const previous = Manager.setTextBackfillAbortForTest(1);
-            defer _ = Manager.setTextBackfillAbortForTest(previous);
             try std.testing.expectError(error.RestoreIndexLoadIncomplete, importPortableIntoLiteDb(a, &target.db, &target.backend, portable.items));
             try std.testing.expect(try isImportTargetEmpty(a, &target.db));
         }
+        _ = Manager.setTextBackfillAbortForTest(2);
         try @import("portable_restore.zig").importPreparedIntoLiteDb(a, &target.db, &target.backend, connection.embeddedRootIdentity(), portable.items, Populate.run);
         var doc = (try target.db.lookup(a, "document", .{})) orelse return error.NotFound;
         defer doc.deinit(a);
@@ -2147,6 +2159,11 @@ test "lite encrypted portable restore protects unpublished and adopted database 
     try tmp.dir.writeFile(io, .{ .sub_path = "keyring", .data = credentials });
     var recovered = try LiteDb.openWithOptions(a, target_path, .query_readonly, .{ .file_key_provider = ring.provider() });
     defer recovered.close();
+    for ([_][]const u8{ "wide-a", "wide-b" }) |key| {
+        var wide = (try recovered.db.lookup(a, key, .{})) orelse return error.NotFound;
+        defer wide.deinit(a);
+        try std.testing.expect(wide.json.len > 160 * 1024);
+    }
     var doc = (try recovered.db.lookup(a, "document", .{})) orelse return error.NotFound;
     defer doc.deinit(a);
     try std.testing.expect(std.mem.indexOf(u8, doc.json, marker) != null);
