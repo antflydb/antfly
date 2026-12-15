@@ -15,7 +15,10 @@
 
 const std = @import("std");
 const A = std.mem.Allocator;
-const Profile = struct {
+pub const Profile = struct {
+    sources_url: ?[]const u8 = null,
+    sources_credential_command: []const []const u8 = &.{},
+
     require_publication_proofs: bool = false,
     url: []const u8,
     credential_command: []const []const u8 = &.{},
@@ -75,7 +78,7 @@ pub fn resolve(a: A, options_allocator: A, io: std.Io, env: *const std.process.E
     if (options.source_endpoint == null or (env.get("ANTFLY_URL") != null and std.mem.eql(u8, url, try apiUrl(a, env.get("ANTFLY_URL").?)))) {
         if (env.get("ANTFLY_TOKEN")) |token| options.table_token = token;
     }
-    return .{ .url = url };
+    return .{ .url = url, .sources_url = if (options.source_endpoint == null) env.get("ANTFLY_SOURCES_URL") else null };
 }
 
 const Context = struct { url: []const u8, token: []const u8 };
@@ -83,13 +86,20 @@ pub const Session = struct {
     arena: std.heap.ArenaAllocator,
     io: std.Io,
     profile: Profile,
+    service: bool = false,
     context: Context,
     subject: ?[]const u8 = null,
     source_proofs: std.StringHashMapUnmanaged([]const u8) = .empty,
     source_publications: std.StringHashMapUnmanaged([]const u8) = .empty,
     mutex: std.Io.Mutex = .init,
     pub fn init(a: A, io: std.Io, profile: Profile, token_value: ?[]const u8) !Session {
-        var self: Session = .{ .arena = .init(a), .io = io, .profile = profile, .context = undefined };
+        return initFor(a, io, profile, token_value, false);
+    }
+    pub fn initService(a: A, io: std.Io, url: []const u8, command: []const []const u8, token_value: ?[]const u8) !Session {
+        return initFor(a, io, .{ .url = url, .credential_command = command }, token_value, true);
+    }
+    fn initFor(a: A, io: std.Io, profile: Profile, token_value: ?[]const u8, service: bool) !Session {
+        var self: Session = .{ .arena = .init(a), .io = io, .profile = profile, .context = undefined, .service = service };
         errdefer self.arena.deinit();
         self.context = if (profile.credential_command.len > 0) try self.loadContext() else .{ .url = profile.url, .token = token_value orelse "" };
         return self;
@@ -114,7 +124,7 @@ pub const Session = struct {
         });
         if (!result.term.success()) return error.AuthenticationRequired;
         const result_context = try std.json.parseFromSliceLeaky(struct { url: ?[]const u8 = null, token: []const u8 }, a, result.stdout, .{ .ignore_unknown_fields = true, .allocate = .alloc_always });
-        if (result_context.url) |url| if (!std.mem.eql(u8, try apiUrl(a, url), self.profile.url)) return error.CredentialEndpointChanged;
+        if (result_context.url) |url| if (!std.mem.eql(u8, if (self.service) std.mem.trimEnd(u8, url, "/") else try apiUrl(a, url), self.profile.url)) return error.CredentialEndpointChanged;
         if (result_context.token.len == 0 or std.mem.indexOfAny(u8, result_context.token, "\r\n") != null) return error.InvalidCredential;
         return .{ .url = self.profile.url, .token = try self.arena.allocator().dupe(u8, result_context.token) };
     }

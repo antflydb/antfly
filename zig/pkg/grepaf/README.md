@@ -52,6 +52,44 @@ Profiles can require these with `"require_publication_proofs":true`.
 Local reader lists supplement server permissions. Search verifies the
 selected publication before returning content.
 
+## Ranked source search
+
+To search live providers and indexed streams together, configure the source
+service separately from the database. A profile can supply both helpers.
+
+```json
+{
+  "url": "https://demo.example/db/v1",
+  "credential_command": ["my-helper", "database", "--json"],
+  "sources_url": "https://demo.example/sources/v1",
+  "sources_credential_command": ["my-helper", "sources", "--json"]
+}
+```
+
+The second helper returns a token for the source service. Its optional URL must
+match that service. For environment-based connections set `ANTFLY_SOURCES_URL`
+and `ANTFLY_SOURCES_TOKEN`. Database tokens never serve as the fallback.
+With a service configured, `sources` lists indexed and live entries. Use
+`sources --json` for IDs, supported methods and filters. Doctor also checks
+the database when the listing contains indexed sources.
+
+```sh
+grepaf --profile demo sources
+grepaf --profile demo --source engineering --search 'replication'
+grepaf --profile demo --source all --allow-live --search 'Why did the protocol change?'
+```
+
+Ranked search returns up to ten hits across at most sixteen sources. Run without
+`--allow-live` to see which live providers would receive the query before
+sending it. Consent applies to that invocation. An empty ranked window exits 1
+and does not prove absence. Partial results exit 2. JSON reports per-source
+status, consistency and truncation. A stale listing requires a new search.
+
+Exact patterns, regular expressions and file listing continue to use the
+database. An explicit live target fails. Exact `--source all` reports live
+exclusions on stderr and covers only indexed sources. Existing connections
+without a source service keep their original behavior.
+
 ## Optional Codex hooks for search
 
 On macOS or Linux, install `grepaf` on PATH. Copy

@@ -182,6 +182,11 @@ func BuildSearchQuery(binding Binding, request SearchRequest) ([]byte, error) {
 // convergence immediately before querying; clients still inspect the returned
 // native consistency/policy context and must not treat this as a snapshot lease.
 func (p *Publisher) Search(ctx context.Context, binding Binding, request SearchRequest) ([]byte, error) {
+	return SearchIndexed(ctx, p, binding, request)
+}
+
+// SearchIndexed shares the native generation and publication checks with hosted clients.
+func SearchIndexed(ctx context.Context, p IndexedSearchClient, binding Binding, request SearchRequest) ([]byte, error) {
 	ctx = scopedSearchContext(ctx, binding)
 	if binding.Status != "searchable" || binding.ValidUntil == nil || time.Now().Unix() >= *binding.ValidUntil {
 		return nil, fmt.Errorf("source acquisition/access is not searchable")
@@ -295,6 +300,7 @@ func SearchConsistency(raw []byte) (string, error) {
 			RemoteSnapshot string          `json:"remote_snapshot"`
 			LiveRead       bool            `json:"live_read"`
 		} `json:"responses"`
+		Status         int             `json:"status"`
 		RemoteSnapshot string          `json:"remote_snapshot"`
 		LiveRead       bool            `json:"live_read"`
 		Error          json.RawMessage `json:"error"`
@@ -302,7 +308,7 @@ func SearchConsistency(raw []byte) (string, error) {
 	if err := json.Unmarshal(raw, &response); err != nil {
 		return "unknown", err
 	}
-	if len(response.Error) > 0 && string(response.Error) != "null" {
+	if response.Status >= 400 || len(response.Error) > 0 && string(response.Error) != "null" {
 		return "unknown", fmt.Errorf("native query failed")
 	}
 	if len(response.Responses) > 0 {

@@ -119,6 +119,15 @@ func (c *Client) Capabilities(ctx context.Context) (out Capabilities, err error)
 	err = c.call(ctx, "GET", "/capabilities", "", nil, &out)
 	return
 }
+func (c *Client) RankedCatalog(ctx context.Context, limit int, cursor string) (out RankedCatalog, err error) {
+	q := url.Values{"limit": {fmt.Sprint(limit)}, "cursor": {cursor}}
+	err = c.call(ctx, "GET", "/search/catalog?"+q.Encode(), "", nil, &out)
+	return
+}
+func (c *Client) RankedSearch(ctx context.Context, input RankedRequest) (out RankedResponse, err error) {
+	err = c.call(ctx, "POST", "/search", "", input, &out)
+	return
+}
 func (c *Client) ListSources(ctx context.Context, limit int, cursor string) (out SourcePage, err error) {
 	q := url.Values{"limit": {fmt.Sprint(limit)}, "cursor": {cursor}}
 	err = c.call(ctx, "GET", "/sources?"+q.Encode(), "", nil, &out)

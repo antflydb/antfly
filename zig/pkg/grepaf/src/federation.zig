@@ -1,0 +1,197 @@
+// Copyright 2026 Antfly, Inc.
+// SPDX-License-Identifier: Apache-2.0
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Optional ranked source service. Never derive a credential destination from a catalog.
+const std = @import("std");
+const httpx = @import("httpx");
+const connection = @import("connection.zig");
+const Options = @import("options.zig").Options;
+const A = std.mem.Allocator;
+const Str = []const u8;
+fn eq(a: Str, b: Str) bool {
+    return std.mem.eql(u8, a, b);
+}
+
+const Source = struct {
+    id: Str,
+    name: Str,
+    provider: Str,
+    mode: Str,
+    status: Str,
+    methods: []const Str = &.{},
+    filters: []const Str = &.{},
+    last_sync: i64 = 0,
+};
+const Page = struct { revision: Str, data: []const Source, next_cursor: Str = "" };
+const Response = struct {
+    hits: []const struct { source_id: Str, item_id: Str, title: Str, uri: Str = "", snippet: Str = "" },
+    outcomes: []const struct { source_id: Str, status: Str, truncated: bool = false, retry_after: u32 = 0, method: Str = "" },
+    partial: bool,
+    truncated: bool,
+};
+
+fn request(a: A, http: *httpx.Client, session: *connection.Session, url: Str, timeout: u64, body: ?Str) !Str {
+    for (0..2) |attempt| {
+        const token = session.token();
+        if (token.len == 0 or std.mem.indexOfAny(u8, token, "\r\n") != null) return error.MissingSourceServiceCredential;
+        const headers = [_][2]Str{ .{ "Authorization", try std.fmt.allocPrint(a, "Bearer {s}", .{token}) }, .{ "Content-Type", "application/json" } };
+        var result = if (body) |payload| try http.post(url, .{ .borrowed_body = payload, .headers = &headers, .timeout_ms = timeout, .max_response_size = 1024 * 1024, .max_retries = 0, .follow_redirects = false, .cookies_enabled = false }) else try http.get(url, .{ .headers = &headers, .timeout_ms = timeout, .max_response_size = 1024 * 1024, .max_retries = 0, .follow_redirects = false, .cookies_enabled = false });
+        defer result.deinit();
+        if (result.status.code == 401 and attempt == 0 and body == null) {
+            try session.refresh(token);
+            continue;
+        }
+        if (result.status.code == 409) return error.DiscoveryChanged;
+        if (result.status.code == 429) return error.SourceRateLimited;
+        if (result.status.code == 422) return error.RankedStreamUnavailable;
+        if (!result.ok()) {
+            std.debug.print("source service returned HTTP {d}\n", .{result.status.code});
+            return error.SourceServiceUnavailable;
+        }
+        return a.dupe(u8, result.body orelse return error.InvalidSourceResponse);
+    }
+    return error.AuthenticationRequired;
+}
+
+fn clean(a: A, value: Str) !Str {
+    const s = try a.dupe(u8, value);
+    for (s) |*c| {
+        if (c.* < 32 or c.* == 127) c.* = ' ';
+    }
+    return s;
+}
+fn label(rows: []const Source, id: Str) !Str {
+    for (rows) |s| if (eq(s.id, id)) return s.name;
+    return error.InvalidSourceResponse;
+}
+
+// Return null to keep exact retrieval on its established indexed path.
+pub fn run(a: A, io: std.Io, env: *const std.process.Environ.Map, profile: connection.Profile, o: *const Options) !?u8 {
+    const raw = profile.sources_url orelse {
+        if (o.search != null) return error.SourceServiceRequired;
+        return null;
+    };
+    const base = std.mem.trimEnd(u8, raw, "/");
+    try @import("providers.zig").validateCustom(base);
+    if (profile.sources_credential_command.len > 64) return error.InvalidCredentialCommand;
+    const token = if (env.get("ANTFLY_SOURCES_URL")) |u| if (eq(raw, u)) env.get("ANTFLY_SOURCES_TOKEN") else null else null;
+    var session = try connection.Session.initService(a, io, base, profile.sources_credential_command, token);
+    defer session.deinit();
+    var http = httpx.Client.init(session.arena.child_allocator, io);
+    defer http.deinit();
+    var sources: std.ArrayList(Source) = .empty;
+    var rev: Str = "";
+    var cursor: Str = "";
+    for (0..32) |_| {
+        const url = try std.fmt.allocPrint(a, "{s}/search/catalog?limit=100&cursor={s}", .{ base, cursor });
+        const payload = try request(a, &http, &session, url, o.timeout_ms, null);
+        const page = try std.json.parseFromSliceLeaky(Page, a, payload, .{ .ignore_unknown_fields = true });
+        if (page.revision.len == 0 or (rev.len != 0 and !eq(rev, page.revision))) return error.DiscoveryChanged;
+        rev = page.revision;
+        if (page.data.len > 100 or sources.items.len + page.data.len > 1000) return error.InvalidSourceResponse;
+        for (page.data) |s| {
+            if ((!eq(s.mode, "indexed") and !eq(s.mode, "live")) or s.id.len == 0) return error.InvalidSourceResponse;
+            if (sources.items.len > 0 and std.mem.order(u8, sources.items[sources.items.len - 1].id, s.id) != .lt) return error.InvalidSourceResponse;
+            try sources.append(a, s);
+        }
+        cursor = page.next_cursor;
+        if (cursor.len == 0) break;
+        if (cursor.len > 512) return error.InvalidSourceResponse;
+        for (cursor) |c| if (!std.ascii.isAlphanumeric(c) and c != '.' and c != '_' and c != '-') return error.InvalidSourceResponse;
+    } else return error.InvalidSourceResponse;
+    const rows = sources.items;
+    if (o.doctor) {
+        std.debug.print("Connected to the source service. {d} authorized sources.\n", .{rows.len});
+        for (rows) |s| if (eq(s.mode, "indexed")) {
+            var db = try connection.Session.init(a, io, profile, o.table_token);
+            defer db.deinit();
+            _ = try @import("catalog.zig").discoverOutput(a, io, profile.url, o.source_table, o.table_token, o.source_principals.items, o.timeout_ms, &db, @import("catalog.zig").Output.fromOptions(o));
+            break;
+        };
+    }
+    const stdout = std.Io.File.stdout();
+    var output: std.Io.Writer.Allocating = .init(a);
+    const writer = &output.writer;
+    if (o.source_list) {
+        if (o.json) try writer.print("{s}\n", .{try std.json.Stringify.valueAlloc(a, rows, .{})}) else {
+            try writer.writeAll("SOURCE\tPROVIDER\tMODE\tSTATUS\n");
+            for (rows) |s| try writer.print("{s}\t{s}\t{s}\t{s}\n", .{ try clean(a, s.name), try clean(a, s.provider), s.mode, try clean(a, s.status) });
+        }
+        if (output.written().len > o.max_output_bytes) return error.OutputLimitExceeded;
+        try stdout.writeStreamingAll(io, output.written());
+        if (o.doctor) {
+            for (rows) |s| if (!eq(s.status, "connected") and !eq(s.status, "searchable")) return 2;
+        }
+        return 0;
+    }
+    var ids: std.ArrayList(Str) = .empty;
+    var live = false;
+    for (o.sources.items) |selector| {
+        const all = eq(selector, "all");
+        if (all and o.sources.items.len != 1) return error.ConflictingSourceOptions;
+        var matches: usize = 0;
+        for (rows) |s| {
+            if (!all and !eq(selector, s.id) and !eq(selector, s.name)) continue;
+            matches += 1;
+            if (eq(s.mode, "live")) {
+                live = true;
+                if (o.search == null) {
+                    if (!all) return error.LiveSourceRequiresRankedSearch;
+                    std.debug.print("exact search excludes live source {s}\n", .{try clean(a, s.name)});
+                    continue;
+                }
+                if (!o.allow_live) std.debug.print("ranked search would send your query to {s} ({s})\n", .{ try clean(a, s.name), try clean(a, s.provider) });
+            }
+            if (o.search != null) for (ids.items) |prior| {
+                if (eq(prior, s.id)) return error.DuplicateSource;
+            };
+            try ids.append(a, s.id);
+        }
+        if (!all and matches > 1) return error.AmbiguousSource;
+        if (matches == 0) return error.UnknownSource;
+    }
+    if (ids.items.len == 0) return error.NoEligibleSources;
+    const query = o.search orelse return null;
+    if (live and !o.allow_live) return error.LiveSearchRequiresAllowLive;
+    if (ids.items.len > 16) return error.TooManyRankedSources;
+    const body = try std.json.Stringify.valueAlloc(a, .{ .sources = ids.items, .revision = rev, .text = query, .allow_live = o.allow_live }, .{});
+    const url = try std.mem.concat(a, u8, &.{ base, "/search" });
+    const raw_response = try request(a, &http, &session, url, o.timeout_ms, body);
+    const response = try std.json.parseFromSliceLeaky(Response, a, raw_response, .{ .ignore_unknown_fields = true });
+    if (response.outcomes.len != ids.items.len or response.hits.len > 20) return error.InvalidSourceResponse;
+    var partial = false;
+    for (response.outcomes, ids.items) |item, id| {
+        if (!eq(item.source_id, id)) return error.InvalidSourceResponse;
+        if (!eq(item.status, "ok")) partial = true;
+    }
+    if (response.partial != partial) return error.InvalidSourceResponse;
+    for (response.hits) |hit| {
+        for (response.outcomes) |item| {
+            if (eq(item.source_id, hit.source_id) and eq(item.status, "ok")) break;
+        } else return error.InvalidSourceResponse;
+    }
+    if (o.json) try writer.print("{s}\n", .{raw_response}) else {
+        for (response.hits, 1..) |h, i| {
+            try writer.print("{d}. {s} [{s}] {s}\n", .{ i, try clean(a, h.title), try clean(a, try label(rows, h.source_id)), try clean(a, h.uri) });
+            if (h.snippet.len != 0) try writer.print("   {s}\n", .{try clean(a, h.snippet)});
+        }
+        for (response.outcomes) |s| {
+            if (s.retry_after > 0) std.debug.print("Retry {s} in {d}s\n", .{ try clean(a, try label(rows, s.source_id)), s.retry_after });
+            if (!eq(s.status, "ok") or s.truncated or eq(s.method, "keyword")) std.debug.print("{s}: {s} {s}{s}\n", .{ try clean(a, try label(rows, s.source_id)), try clean(a, s.status), try clean(a, s.method), if (s.truncated) " (truncated)" else "" });
+        }
+    }
+    try stdout.writeStreamingAll(io, output.written());
+    return if (response.partial) 2 else if (response.hits.len == 0) 1 else 0;
+}

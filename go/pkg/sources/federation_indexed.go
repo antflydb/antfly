@@ -1,0 +1,200 @@
+// Copyright 2026 Antfly, Inc.
+// SPDX-License-Identifier: Apache-2.0
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package sources
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+
+	"github.com/antflydb/antfly/go/pkg/sources/management"
+	"time"
+	"unicode/utf8"
+)
+
+func (b localManagement) Federation() management.RankedService {
+	return Federation{Scope: "standalone-admin", Resolve: b.rankedTargets}
+}
+
+func (b localManagement) rankedTargets(ctx context.Context) ([]SearchTarget, error) {
+	s := b.s
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return nil, management.Failure(503, "source_service_closed")
+	}
+	p := cloneProfile(s.profile)
+	s.mu.Unlock()
+	var targets []SearchTarget
+	if s.liveTargets != nil {
+		live, err := s.liveTargets(ctx)
+		if err != nil {
+			return nil, err
+		}
+		for _, t := range live {
+			if t.Source.Mode != "live" {
+				return nil, fmt.Errorf("expected live provider")
+			}
+		}
+		targets = append(targets, live...)
+	}
+	if len(p.Sources) == 0 {
+		return targets, nil
+	}
+	publisher := &Publisher{Endpoint: p.Endpoint}
+	if p.DataPlaneTokenEnv != "" {
+		publisher.Token = os.Getenv(p.DataPlaneTokenEnv)
+		if publisher.Token == "" {
+			return nil, fmt.Errorf("missing data credential")
+		}
+	}
+	ids := make([]string, len(p.Sources))
+	for i, v := range p.Sources {
+		ids[i] = v.ID
+	}
+	records, err := (CatalogStore{Client: publisher, Table: p.CatalogTable}).Read(ctx, ids)
+	if err != nil {
+		return nil, err
+	}
+	for _, v := range p.Sources {
+		conn := p.Connections[v.Connection]
+		rec := records[v.ID]
+		identity, err := sourceAcquisitionIdentity(v, conn)
+		var receipt completedPublication
+		t := SearchTarget{Source: management.RankedSource{Id: v.ID, Name: v.Alias, Mode: "indexed", Provider: conn.Provider, Status: "unavailable"}, Fence: sourceRevision(v)}
+		if t.Source.Name == "" {
+			t.Source.Name = v.ID
+		}
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		if err == nil && identity != "" && rec.Source.ID == v.ID && rec.Source.Table == v.Table && rec.Provider == conn.Provider &&
+			loadJSON(filepath.Join(s.runnerPath(), v.ID+".publication.json"), &receipt, 1<<20) == nil && receipt.Endpoint == p.Endpoint && receipt.SourceID == v.ID && receipt.Table == v.Table && receipt.Identity == identity && receipt.Revision == rec.PublishedRevision {
+			t = IndexedTarget(rec, publisher, t.Fence+":"+identity)
+		}
+		targets = append(targets, t)
+	}
+	return targets, nil
+}
+
+type indexedProvider struct {
+	client  IndexedSearchClient
+	binding Binding
+}
+
+// IndexedTarget uses the host's authorized binding, including any per-reader
+// filter. Caller-supplied tables and predicates are never accepted over the wire.
+func IndexedTarget(rec CatalogRecord, client IndexedSearchClient, fence string) SearchTarget {
+	b := rec.Source
+	s := management.RankedSource{Id: b.ID, Name: b.Alias, Mode: "indexed", Provider: rec.Provider, Status: b.Status, LastSync: int(b.LastSync)}
+	if s.Name == "" {
+		s.Name = b.ID
+	}
+	if b.ValidUntil == nil || *b.ValidUntil <= time.Now().Unix() || rec.PublishedRevision == "" {
+		s.Status = "stale"
+	}
+	if b.SearchVersion == 2 {
+		for _, method := range []string{"full_text", "semantic"} {
+			if _, err := BuildSearchQuery(b, SearchRequest{Mode: method, Text: "query"}); err == nil {
+				s.Methods = append(s.Methods, method)
+			}
+		}
+	}
+	return SearchTarget{Source: s, Fence: fence + ":" + rec.PublishedRevision, Provider: indexedProvider{client, b}}
+}
+
+func (p indexedProvider) Search(ctx context.Context, q RankedQuery) (RankedPage, error) {
+	r := SearchRequest{Mode: q.Method, Text: q.Text, Limit: q.Limit, Matches: 1, RequireSnapshot: q.RequireSnapshot}
+	if r.Mode == "" {
+		r.Mode = "full_text"
+		if _, err := BuildSearchQuery(p.binding, r); err != nil {
+			r.Mode = "semantic"
+		}
+	}
+	if _, err := BuildSearchQuery(p.binding, r); err != nil {
+		return RankedPage{}, &SearchFailure{Code: "unsupported"}
+	}
+	raw, err := SearchIndexed(ctx, p.client, p.binding, r)
+	if err != nil {
+		return RankedPage{}, err
+	}
+	return indexedPage(raw, r)
+}
+func indexedPage(raw []byte, r SearchRequest) (RankedPage, error) {
+	type hit struct {
+		Hierarchy struct {
+			Matches []struct {
+				Source struct {
+					Scalar string `json:"$"`
+					Text   string `json:"text"`
+				} `json:"_source"`
+			} `json:"matches"`
+		} `json:"hierarchy"`
+		ID     string                                      `json:"_id"`
+		Source struct{ Source struct{ Path, URI string } } `json:"_source"`
+	}
+	type response struct {
+		Hits struct {
+			Hits  []hit
+			Total struct {
+				Value    uint64
+				Relation string
+			}
+		}
+	}
+	var env struct {
+		response
+		Responses []response
+		Info      struct{ Consistency string } `json:"source_search"`
+	}
+	if len(raw) > 8<<20 || json.Unmarshal(raw, &env) != nil || len(env.Responses) > 1 {
+		return RankedPage{}, fmt.Errorf("invalid ranked response")
+	}
+	if len(env.Responses) == 1 {
+		env.response = env.Responses[0]
+	}
+	if env.Hits.Hits == nil || len(env.Hits.Hits) > r.Limit {
+		return RankedPage{}, fmt.Errorf("invalid ranked hits")
+	}
+	page := RankedPage{Method: r.Mode, Consistency: env.Info.Consistency, Truncated: env.Hits.Total.Value > uint64(len(env.Hits.Hits)) || env.Hits.Total.Relation == "gte"}
+	for _, h := range env.Hits.Hits {
+		title := h.Source.Source.Path
+		if title == "" {
+			title = h.ID
+		}
+		var snippet string
+		if matches := h.Hierarchy.Matches; len(matches) > 0 {
+			snippet = matches[0].Source.Text
+			if snippet == "" {
+				snippet = matches[0].Source.Scalar
+			}
+		}
+		page.Hits = append(page.Hits, management.RankedHit{ItemId: h.ID, Title: shorten(title, 512), Uri: h.Source.Source.URI, Snippet: shorten(snippet, 2048)})
+	}
+	return page, nil
+}
+func shorten(s string, limit int) string {
+	if len(s) <= limit {
+		return s
+	}
+	i := limit
+	for i > 0 && !utf8.RuneStart(s[i]) {
+		i--
+	}
+	return s[:i]
+}

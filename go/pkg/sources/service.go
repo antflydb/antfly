@@ -40,6 +40,7 @@ import (
 // Service is a single-operator source companion. Deploy one per credential trust
 // boundary. It reuses Runner and exposes scoped media capabilities to Antfly.
 type Service struct {
+	liveTargets               func(context.Context) ([]SearchTarget, error)
 	knowledgeAudience         string
 	ctx                       context.Context
 	stop                      context.CancelFunc
@@ -61,6 +62,8 @@ type Service struct {
 }
 
 type ServiceOptions struct {
+	// LiveTargets supplies authorized request-bound providers for this single-admin runtime.
+	LiveTargets func(context.Context) ([]SearchTarget, error)
 	// KnowledgeAudience enables only deployments isolated to one audience across all native data and APIs.
 	KnowledgeAudience string
 	Profile           Profile
@@ -97,7 +100,7 @@ func NewService(o ServiceOptions) (*Service, error) {
 	if err := ValidateEndpoint(o.PublicURL); err != nil {
 		return nil, err
 	}
-	s := &Service{knowledgeAudience: o.KnowledgeAudience, profile: cloneProfile(o.Profile), directory: o.StateDir, baseURL: strings.TrimRight(o.PublicURL, "/"), token: o.AdminToken, mediaKey: bytes.Clone(o.MediaKey), factory: o.Factory, fetchSlots: make(chan struct{}, 4)}
+	s := &Service{liveTargets: o.LiveTargets, knowledgeAudience: o.KnowledgeAudience, profile: cloneProfile(o.Profile), directory: o.StateDir, baseURL: strings.TrimRight(o.PublicURL, "/"), token: o.AdminToken, mediaKey: bytes.Clone(o.MediaKey), factory: o.Factory, fetchSlots: make(chan struct{}, 4)}
 	s.ctx, s.stop = context.WithCancel(context.Background())
 	if s.factory == nil {
 		s.factory = CredentialFactory(s.resolveSecret)

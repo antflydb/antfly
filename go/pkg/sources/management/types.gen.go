@@ -518,6 +518,7 @@ type Capabilities struct {
 	CancelRuns        bool   `json:"cancel_runs"`
 	ConfigurationUrl  string `json:"configuration_url,omitempty,omitzero"`
 	ConfigureSources  bool   `json:"configure_sources,omitempty,omitzero"`
+	FederatedSearch   bool   `json:"federated_search,omitempty,omitzero"`
 
 	// KnowledgeAudience Runtime deployment boundary, absent when knowledge is disabled.
 	KnowledgeAudience string `json:"knowledge_audience,omitempty,omitzero"`
@@ -704,6 +705,65 @@ type ProcessingPreview struct {
 	Processing ProcessingDeclaration `json:"processing"`
 	SchemaPlan *SubstringSchemaPlan  `json:"schema_plan,omitempty"`
 	Stream     SearchStream          `json:"stream"`
+}
+
+// RankedCatalog defines model for RankedCatalog.
+type RankedCatalog struct {
+	Data       []RankedSource `json:"data"`
+	NextCursor string         `json:"next_cursor,omitempty,omitzero"`
+	Revision   string         `json:"revision"`
+}
+
+// RankedHit defines model for RankedHit.
+type RankedHit struct {
+	ItemId   string `json:"item_id"`
+	Snippet  string `json:"snippet,omitempty,omitzero"`
+	SourceId string `json:"source_id"`
+	Title    string `json:"title"`
+	Uri      string `json:"uri,omitempty,omitzero"`
+}
+
+// RankedOutcome defines model for RankedOutcome.
+type RankedOutcome struct {
+	Consistency string `json:"consistency,omitempty,omitzero"`
+	Method      string `json:"method,omitempty,omitzero"`
+	ObservedAt  int    `json:"observed_at"`
+	RetryAfter  int    `json:"retry_after,omitempty,omitzero"`
+	SourceId    string `json:"source_id"`
+	Status      string `json:"status"`
+	Truncated   bool   `json:"truncated,omitempty,omitzero"`
+}
+
+// RankedRequest defines model for RankedRequest.
+type RankedRequest struct {
+	AllowLive       bool              `json:"allow_live,omitempty,omitzero"`
+	Filters         map[string]string `json:"filters,omitempty,omitzero"`
+	Limit           int               `json:"limit,omitempty,omitzero"`
+	Method          string            `json:"method,omitempty,omitzero"`
+	RequireSnapshot bool              `json:"require_snapshot,omitempty,omitzero"`
+	Revision        string            `json:"revision"`
+	Sources         []string          `json:"sources"`
+	Text            string            `json:"text"`
+}
+
+// RankedResponse defines model for RankedResponse.
+type RankedResponse struct {
+	Hits      []RankedHit     `json:"hits"`
+	Outcomes  []RankedOutcome `json:"outcomes"`
+	Partial   bool            `json:"partial"`
+	Truncated bool            `json:"truncated"`
+}
+
+// RankedSource defines model for RankedSource.
+type RankedSource struct {
+	Filters  []string `json:"filters,omitempty,omitzero"`
+	Id       string   `json:"id"`
+	LastSync int      `json:"last_sync,omitempty,omitzero"`
+	Methods  []string `json:"methods,omitempty,omitzero"`
+	Mode     string   `json:"mode"`
+	Name     string   `json:"name"`
+	Provider string   `json:"provider"`
+	Status   string   `json:"status"`
 }
 
 // ReconciliationStatus defines model for ReconciliationStatus.
@@ -902,6 +962,12 @@ type VectorSpaceMetric string
 // VectorSpaceQueryModality defines model for VectorSpace.QueryModality.
 type VectorSpaceQueryModality string
 
+// RankedCatalogParams defines parameters for RankedCatalog.
+type RankedCatalogParams struct {
+	Limit  int    `form:"limit,omitempty" json:"limit,omitempty,omitzero"`
+	Cursor string `form:"cursor,omitempty" json:"cursor,omitempty,omitzero"`
+}
+
 // ListSourcesParams defines parameters for ListSources.
 type ListSourcesParams struct {
 	Limit  int    `form:"limit,omitempty" json:"limit,omitempty,omitzero"`
@@ -944,6 +1010,9 @@ type ListSourceRunsParams struct {
 type StartSourceRunParams struct {
 	IdempotencyKey string `json:"Idempotency-Key"`
 }
+
+// RankedSearchJSONRequestBody defines body for RankedSearch for application/json ContentType.
+type RankedSearchJSONRequestBody = RankedRequest
 
 // PutSourceJSONRequestBody defines body for PutSource for application/json ContentType.
 type PutSourceJSONRequestBody = Source

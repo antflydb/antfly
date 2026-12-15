@@ -278,6 +278,44 @@ work. Provider reads still verify pinned content on each publication. Calendar s
 refreshes previously imported Drive attachments, whose files can change without a
 Calendar event update.
 
+## Federated ranked retrieval
+
+The [management API](../../../specs/openapi/sources/management.yaml) advertises
+`federated_search`. On the authenticated source service mount, page through
+`GET /search/catalog?limit=100` using `next_cursor`. Pass selected IDs and the
+same `revision` to `POST /search`. A change of caller, binding or publication
+requires fresh discovery. The generated models and Go client expose
+`RankedCatalog` and `RankedSearch`.
+
+```json
+{
+  "revision": "revision-from-discovery",
+  "sources": ["id-from-discovery"],
+  "text": "Why did the protocol change?",
+  "allow_live": true,
+  "limit": 10
+}
+```
+
+Each runtime constructs a request-scoped `Federation`. Its resolver supplies
+the authorized catalog and a provider bound to each source. Use
+`ServiceOptions.LiveTargets` to inject live providers into the single-admin
+standalone service. A multi-user host must resolve the current principal and
+policy on both passes. Change a target's fence on account, access, selection
+or publication changes. Scope must identify the authenticated tenant and user.
+A provider must respect the context, cap its response bytes, implement advertised
+filters and return safe citations. It never receives the other targets' results.
+Use `SearchFailure` for safe retry or consent diagnostics.
+
+The default indexed route selects a version 2 full-text stream, then a
+text-queryable semantic stream if no full-text default is available. An
+exact-only source needs a ranked stream before it can serve a ranked query.
+Snapshot-required queries exclude live execution. The coordinator limits
+fan-out to 16 targets and four concurrent calls, verifies access again,
+and merges at most 20 hits per target by reciprocal rank. A capped provider
+window is reported separately from a failed source. No provider cursor or
+hit survives in the catalog. See [grepaf usage](../../../zig/pkg/grepaf/README.md#ranked-source-search).
+
 ## Durable Antfly catalog
 
 The runner publishes one versioned `source_catalog` record per source in the

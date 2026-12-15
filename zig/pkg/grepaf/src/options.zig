@@ -31,6 +31,8 @@ pub const Options = struct {
     table_config_json: ?[]const u8 = null,
     use_profile: bool = false,
     source_list: bool = false,
+    search: ?[]const u8 = null,
+    allow_live: bool = false,
     doctor: bool = false,
     source_catalog: ?[]const u8 = null,
     source_endpoint: ?[]const u8 = null,
@@ -347,6 +349,11 @@ pub const Options = struct {
                     self.all_artifacts = true;
                     continue;
                 }
+                if (std.mem.eql(u8, name, "--allow-live")) {
+                    if (inline_value != null) return error.UnexpectedFlagValue;
+                    self.allow_live = true;
+                    continue;
+                }
                 if (std.mem.eql(u8, name, "--sort-files")) {
                     self.sort = "path";
                     continue;
@@ -598,7 +605,10 @@ pub const Options = struct {
                 }
                 if (negative_handled) continue;
                 const value = inline_value orelse try next(args, &i);
-                if (std.mem.eql(u8, name, "--dictionary")) {
+                if (std.mem.eql(u8, name, "--search")) {
+                    if (self.search != null or value.len == 0 or value.len > 4096) return error.InvalidRankedQuery;
+                    self.search = value;
+                } else if (std.mem.eql(u8, name, "--dictionary")) {
                     self.dictionary_path = value;
                 } else if (std.mem.eql(u8, name, "--dictionary-format")) {
                     self.dictionary_format = std.meta.stringToEnum(@import("antfly_compress").brotli.DictionaryFormat, value) orelse return error.InvalidDictionaryFormat;
@@ -859,6 +869,17 @@ pub const Options = struct {
                 }
             }
         }
+        if (self.allow_live and self.search == null) return error.ConflictingFlags;
+        if (self.search != null) {
+            if (self.sources.items.len == 0) return error.SourceSelectionRequired;
+            var j: usize = 0;
+            while (j < args.len) : (j += 1) {
+                const flag = std.mem.sliceTo(args[j], '=');
+                if (std.mem.eql(u8, flag, "--allow-live") or std.mem.eql(u8, flag, "--json") or std.mem.eql(u8, flag, "--no-config")) continue;
+                if (!std.mem.eql(u8, flag, "--search") and !std.mem.eql(u8, flag, "--source") and !std.mem.eql(u8, flag, "--profile") and !std.mem.eql(u8, flag, "--timeout-ms")) return error.ConflictingFlags;
+                if (flag.len == args[j].len) j += 1;
+            }
+        }
         if (flags and positional.items.len == 1 and self.sources.items.len == 0 and self.patterns.items.len == 0 and self.pattern_files.items.len == 0 and !self.jev_mode and self.ask == null) {
             const command = positional.items[0];
             if (std.mem.eql(u8, command, "sources") or std.mem.eql(u8, command, "doctor")) {
@@ -871,7 +892,7 @@ pub const Options = struct {
             if (positional.items.len == 0 and !self.help and !self.version and self.generate == null and !self.pcre2_version) return error.InvalidQuestion;
             if (positional.items.len > 0) self.ask = positional.orderedRemove(0);
         }
-        if (self.patterns.items.len == 0 and self.pattern_files.items.len == 0 and self.ask == null and !self.files and !self.type_list and !self.source_list and !self.help and !self.version and self.generate == null and !self.pcre2_version) {
+        if (self.patterns.items.len == 0 and self.pattern_files.items.len == 0 and self.ask == null and self.search == null and !self.files and !self.type_list and !self.source_list and !self.help and !self.version and self.generate == null and !self.pcre2_version) {
             if (positional.items.len == 0) return error.MissingPattern;
             try self.patterns.append(a, positional.orderedRemove(0));
         }
