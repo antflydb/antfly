@@ -9508,13 +9508,6 @@ components:
           items:
             $ref: "#/components/schemas/QueryRequest"
           description: |
-            For generation from authorized external evidence, send an empty array
-            in pipeline mode with steps.generation and 1–20 tool messages named
-            source_search. Use consecutive decimal tool_call_id values starting
-            at 1 and text content up to 4096 bytes per message. These are caller
-            supplied documents, never database authority or executable tools.
-            Omit tools, context_management and document_renderer.
-
             Queries to execute. Each query carries its own table via the
             QueryRequest table field.
 

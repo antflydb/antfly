@@ -318,6 +318,27 @@ whether each claim follows logically from its citation.
 on an `ask` request return an error. Changed grants or publications can
 invalidate the whole response. Callers should allow up to 48 seconds.
 
+### Supplying completed evidence to the retrieval agent
+
+The source service calls `POST /db/v1/agents/retrieval` in pipeline mode
+with an empty query list and 1–20 completed tool messages. Use consecutive
+decimal IDs starting at 1 and at most 4096 bytes of text per message. Omit
+tools, context management and document templates. The agent treats these as
+caller-supplied documents. It never derives table access from them.
+
+```json
+{
+  "query": "Why was the retry budget introduced?",
+  "stream": false,
+  "queries": [],
+  "messages": [
+    {"role":"tool","name":"source_search","tool_call_id":"1","content":"The design limits repeated work during outages."}
+  ],
+  "generator": {"provider":"antfly","model":"your-generator"},
+  "steps": {"generation":{"system_prompt":"Use only supplied documents. Cite document IDs as [1]."}}
+}
+```
+
 ## Hybrid views
 
 A host can supply `ServiceOptions.HybridView` to attach a live provider to a
