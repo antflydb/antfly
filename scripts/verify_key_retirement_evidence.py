@@ -29,8 +29,10 @@ directory_key under voter_recovery.retained_directories by scope ID.
 Version 5 further requires
 restore, cold reopen and read evidence for retained local backup payloads
 and every audited S3 object version. Use stable, unique key identifiers
-across the fleet for versions 2 through 6. Version 6 adds EBS snapshot and
+across the fleet for versions 2 through 7. Version 6 adds EBS snapshot and
 AWS Backup recovery point drills with independent restored directory audits.
+Version 7 requires artifact_recovery for every retained filesystem artifact
+and replication spool root. Versions 3 through 6 can opt into this check.
 """
 
 import argparse
@@ -89,6 +91,7 @@ from verify_retained_backup_keys import (
     recovery_generation,
     s3_dependencies,
     unique_fields,
+    validate_root_evidence,
     valid_lite_recovery,
     valid_transfer_scope,
 )
@@ -133,8 +136,12 @@ def string_set(values):
 def read_plan(raw, base):
     plan = json.loads(raw, object_pairs_hook=unique_fields)
     fields = {"version", "not_before", "valid_until", "scopes"}
-    if isinstance(plan, dict) and plan.get("version") in (2, 3, 4, 5, 6):
+    if isinstance(plan, dict) and plan.get("version") in (2, 3, 4, 5, 6, 7):
         fields.add("fleet_retiring_keys")
+        if plan["version"] == 7 or (
+            plan["version"] >= 3 and "artifact_recovery" in plan
+        ):
+            fields.add("artifact_recovery")
         if plan["version"] >= 4:
             fields.add("voter_recovery")
         if plan["version"] >= 6:
@@ -145,12 +152,12 @@ def read_plan(raw, base):
         not isinstance(plan, dict)
         or plan.keys() != fields
         or type(plan["version"]) is not int
-        or plan["version"] not in (1, 2, 3, 4, 5, 6)
+        or plan["version"] not in (1, 2, 3, 4, 5, 6, 7)
         or not isinstance(plan["scopes"], list)
         or not plan["scopes"]
     ):
         raise ValueError(
-            "expected a version 1, 2, 3, 4, 5 or 6 retirement plan with required scopes"
+            "expected a version 1, 2, 3, 4, 5, 6 or 7 retirement plan with required scopes"
         )
     start, end = timestamp(plan["not_before"]), timestamp(plan["valid_until"])
     if start >= end:
@@ -305,7 +312,7 @@ def read_plan(raw, base):
         scopes.add(unique_scope)
         entry["report"] = path
     fleet = set()
-    if plan["version"] in (2, 3, 4, 5, 6):
+    if plan["version"] in (2, 3, 4, 5, 6, 7):
         fleet = string_set(plan["fleet_retiring_keys"])
         selected = {
             key
@@ -322,6 +329,7 @@ def read_plan(raw, base):
         ("voter_recovery", "roster"),
         ("backup_recovery", "recovery_identity"),
         ("snapshot_recovery", "recovery_identity"),
+        ("artifact_recovery", "recovery_identity"),
     ):
         if name not in plan:
             continue
@@ -1771,6 +1779,50 @@ def match_snapshot_recovery(recovery, raw, reports, retained, now):
     }
 
 
+def match_artifact_recovery(recovery, raw, reports, now):
+    """Bind each cold-open verification to its own audited copy, even for mirrors."""
+    rows = recovery_rows(recovery, raw)
+    required = {}
+    for scope_id, (entry, report, _) in reports.items():
+        if entry["audit"] != LOCAL:
+            continue
+        for copy in report["copies"]:
+            if (
+                copy["status"] == "destruction_confirmed"
+                or copy["format"] not in ARTIFACT_ROOTS
+            ):
+                continue
+            required[scope_id, copy["ref"]] = (
+                entry["inventory_sha256"],
+                timestamp(report["completed_at"]),
+                {
+                    "format": copy["format"],
+                    "sha256": copy["expected_sha256"],
+                    **{field: copy[field] for field in ROOT_EVIDENCE},
+                },
+            )
+    if not required or len(rows) != len(required):
+        raise ValueError("artifact recovery coverage differs from audited inventory")
+    fields = {"scope_id", "ref", "inventory_sha256", "recovered_at", "verification"}
+    for row in rows:
+        if row.keys() != fields or not isinstance(row["verification"], dict):
+            raise ValueError("invalid artifact recovery observation")
+        expected = required.pop((row["scope_id"], row["ref"]), None)
+        if expected is None:
+            raise ValueError("unexpected or duplicate recovered artifact root")
+        digest, completed, proof = expected
+        verification = row["verification"]
+        # Validate independently before comparison: JSON true equals 1 in Python.
+        validate_root_evidence(verification)
+        if (
+            row["inventory_sha256"] != digest
+            or not completed <= timestamp(row["recovered_at"]) <= now
+            or verification != proof
+        ):
+            raise ValueError("stale or mismatched artifact recovery")
+    return {"status": "verified", "copy_count": len(rows)}
+
+
 def match_backup_recovery(recovery, raw, reports, now, *, allow_empty=False):
     """Require a restore for every audited backup, even byte-identical copies."""
     copies = recovery_rows(recovery, raw)
@@ -1925,18 +1977,23 @@ def reconcile(plan_path, clock):
             source = recovery_generation(recovery["path"])
             recovery_sources.append(source)
             evidence = source[0].read_bytes()
-            if name == "voter_recovery":
+            if name in ("voter_recovery", "artifact_recovery"):
                 if any(
                     entry["audit"] == LOCAL
                     and results[entry["id"]]["status"] == UNVERIFIED
                     for entry in entries
                 ):
                     raise ValueError(
-                        "missing or inconsistent local audit for voter recovery"
+                        f"missing or inconsistent local audit for {name.replace('_', ' ')}"
                     )
-                outcome = match_voter_recovery(
-                    recovery, evidence, reports, targets, clock()
-                )
+                if name == "artifact_recovery":
+                    outcome = match_artifact_recovery(
+                        recovery, evidence, reports, clock()
+                    )
+                else:
+                    outcome = match_voter_recovery(
+                        recovery, evidence, reports, targets, clock()
+                    )
             elif name == "snapshot_recovery":
                 if any(
                     entry["audit"] in (LOCAL, EBS, VAULTS)

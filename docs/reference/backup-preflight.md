@@ -277,6 +277,10 @@ The tree digest is SHA-256 over `antfly/artifact-inventory/v1`, a zero byte
 and the sorted binary leaf hashes. No keys or decrypted payloads are
 included in the report. Empty directories do not affect this digest.
 
+For fleet retirement, [pin a recovery report](s3-storage.md#recovering-filesystem-artifacts-and-replication-spools)
+from an independent restore of every retained root, including older
+generations that still use the previous wrapping key.
+
 The default input bound is 64 GiB of files per root. Use
 `--max-input-bytes` for larger snapshots. The scan supports up to 2,097,152
 files per root. It rejects symlinks, unknown payload paths and unfinished
@@ -572,7 +576,7 @@ primary. Account for WAL, independently stored indexes and other
 artifacts separately.
 
 The retention auditor also records the SHA-256 digest of the primary
-checkpoint's embedded `directory.key`. Refresh older version 3 through 6
+checkpoint's embedded `directory.key`. Refresh older version 3 through 7
 reports that include primary checkpoints before evaluating retirement.
 The fleet verifier compares matching envelopes across live stores,
 checkpoints and retained archives. Conflicting owners, store IDs or
@@ -954,7 +958,7 @@ provider restore and a new pinned generation. [Cloud Storage object reads](https
 
 ### Reconcile GCS archive recoveries with fleet keys
 
-For a dedicated prefix of portable AFE backups, version 3 through 6
+For a dedicated prefix of portable AFE backups, version 3 through 7
 retirement plans can check the Antfly archive wrapping keys alongside
 the Cloud KMS keys. Run the generation audit first, then the restore
 drill above for each live and noncurrent generation. Keep the prefix

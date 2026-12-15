@@ -526,13 +526,13 @@ ID, wrapping key and reported cipher. For managed archives this includes
 each table's reported file cipher. The verifier compares the cipher for
 each role in a standalone Raft artifact as well.
 
-Version 3 through 6 plans require local and S3 archive reports to include
+Version 3 through 7 plans require local and S3 archive reports to include
 the authenticated stream ID in `object_id` as 32 lowercase hexadecimal
 digits. Rerun audits that predate this field and use the updated reports.
 Rewrapping can preserve the stream ID while changing the ciphertext.
 Keep both generations in the inventory as long as both are retained.
 
-For a version 3 through 6 local scope with destroyed copies, include
+For a version 3 through 7 local scope with destroyed copies, include
 `destruction_records` relative to the plan and pin the registry digest
 independently in `destruction_records_sha256`. The fleet verifier matches
 each destroyed copy and its confirmation time against the registry, then
@@ -570,7 +570,7 @@ The keys in `stores` are local inventory references. Each must identify
 a live `directory_key` under a verified `directory_envelope_roots` path.
 The values are expected replacement wrapping key IDs.
 
-For versions 4 through 6, account for every surviving `directory_key` in
+For versions 4 through 7, account for every surviving `directory_key` in
 every local inventory exactly once. Include live stores in the roster.
 Classify every other envelope in the trusted plan's `retained_directories`
 map, keyed by local scope ID. Each value is a nonempty list of inventory
@@ -734,12 +734,12 @@ provider key dependency inventory.
 
 Audit each restored directory before rewrapping keys. When the same
 snapshot appears in multiple inventories, including both EBS and AWS
-Backup, version 6 compares the SHA-256 digests of all restored envelopes.
+Backup, versions 6 and 7 compare the SHA-256 digests of all restored envelopes.
 Each digest must appear the same number of times. Mount paths and local
 reference names can differ. A mismatch blocks fleet clearance and
 preserves any known key dependencies.
 
-Version 6 requires at least one snapshot or recovery point. If there are
+Versions 6 and 7 require at least one snapshot or recovery point. If there are
 no local backup payloads or S3 versions, pin an empty `copies` array in
 the separate backup report. In that case `fleet.backup_recovery.status`
 is `not_applicable`. Check `fleet.snapshot_recovery` for the verified
@@ -749,6 +749,54 @@ and database keys found inside the restored copies. The operator is
 responsible for the actual cloud restore, the provenance of each mounted
 copy, and the read result. The verifier checks the supplied evidence
 offline and never disables keys.
+
+#### Recovering filesystem artifacts and replication spools
+
+Use **version 7** when the fleet also retains encrypted filesystem
+artifact roots or logical replication spools. Keep the version 6 fields
+and add the following pin. Plans using versions 3 through 6 can add the
+same pin independently, including deployments without AWS snapshots.
+
+```json
+{
+  "artifact_recovery": {
+    "path": "artifact-recovery.json",
+    "sha256": "<SHA-256 of the exact recovery report bytes>",
+    "recovery_identity": "tenant-a-recovery"
+  }
+}
+```
+
+After the local inventory audit, restore each surviving `artifact_root`
+and `pgwire_spool` copy into an isolated directory. Under the named
+recovery identity, run the corresponding [root verification command](backup-preflight.md#filesystem-artifact-and-logical-replication-roots)
+on the restored directory before starting writers. Use the trusted
+namespace and the keyring for that generation. Capture the entire CLI
+JSON object as `verification`. For a single copy, build the report with
+the command below after saving the CLI output as `verified.json`.
+
+```sh
+jq -n --arg scope "$SCOPE_ID" --arg ref "$COPY_REF" \\
+  --arg digest "$INVENTORY_SHA256" --arg time "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \\
+  --slurpfile verified verified.json \\
+  '{version:1,recovery_identity:"tenant-a-recovery",copies:[
+    {scope_id:$scope,ref:$ref,inventory_sha256:$digest,
+     recovered_at:$time,verification:$verified[0]}]}' > artifact-recovery.json
+```
+
+Include one row per scope and copy reference, even for identical mirrors.
+Pin the completed report relative to the plan. The verifier checks its
+identity and digest, audit times, inventory pins, tree and envelope hashes,
+namespace, wrapping key, cipher counts and sizes. Empty, missing, stale or
+inconsistent evidence marks all fleet keys unverified. A successful drill
+keeps dependencies on older keys visible in `fleet.keys`. Check
+`fleet.artifact_recovery.copy_count` against the expected copy count.
+
+The operator establishes the identity and provenance of each restored
+mount. The offline verifier relies on those attestations. A successful
+file scan alone cannot establish query results or replication progress.
+
+#### Earlier plan versions
 
 Version 2 plans omit the `inventory` path. They retain the fleet key check
 and trust the auditor’s assertion of inventory coverage. Version 1 plans

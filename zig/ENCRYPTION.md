@@ -3410,8 +3410,19 @@ for both filesystem artifact stores and replication spools. The read-only
 commands authenticate the configured namespace and report the concrete
 wrapping key, envelope cipher and observed page ciphers. The local and
 fleet retirement tools reconcile those dependencies against independently
-pinned inventories. The operator still needs to account for every live
-owner, retained copy and cloud snapshot.
+pinned inventories. Use the [artifact recovery check](../docs/reference/s3-storage.md#recovering-filesystem-artifacts-and-replication-spools)
+to require a fresh authenticated scan of every restored root. Version 7
+fleet plans require this report alongside the earlier recovery checks.
+Versions 3 through 6 accept it independently. The operator still needs
+to account for every live owner, retained copy and cloud snapshot.
+
+The [packaged recovery cases](e2e/antfly/retained_root.py) used stripped
+Debug CLI `5f4f0273e7d9` to reopen separate historical and current
+copies of lake roots and a PostgreSQL 18.7 logical replication spool.
+The version 3 fleet check verified both copies and still blocked the
+old key on the historical copy alone. These local drills used separate
+keyring files under the same OS identity. Production recovery permissions
+and remote restore provenance require independent verification.
 
 #### Replication spools
 

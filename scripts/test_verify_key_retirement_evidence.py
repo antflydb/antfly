@@ -3703,3 +3703,167 @@ def test_retained_artifact_mirrors_agree(inventories, tmp_path, fmt, change):
     result = evidence.reconcile(write(), lambda: now)
     assert result["status"] == evidence.UNVERIFIED
     assert result["fleet"]["unverified_scopes"] == ["local"]
+
+
+@pytest.fixture
+def artifact_plan(snapshot_plan, tmp_path):
+    plan, reports, _, publish, now = snapshot_plan
+    entry = deepcopy(next(s for s in plan["scopes"] if s["id"] == "local"))
+    entry.update(id="roots", report="roots.json", inventory="roots.inventory.json")
+    entry["scope"] = dict(directory_envelope_roots=[], repository_roots=[])
+    audit = deepcopy(reports["local"])
+    audit.update(directory_envelope_coverage=[], copies=[])
+    items, rows = [], []
+    for ref, fmt, tag in [
+        ("lake", "artifact_root", "ab"),
+        ("mirror", "artifact_root", "ab"),
+        ("cdc", "pgwire_spool", "bd"),
+    ]:
+        item = dict(
+            ref=ref, format=fmt, namespace=tag * 32, envelope_sha256="12" + tag * 31
+        )
+        digest = "34" + tag * 31
+        items.append(dict(**item, path=ref, sha256=digest))
+        proof = dict(
+            wrapping_key_id="previous",
+            envelope_cipher="aes256-gcm",
+            object_cipher_counts={"aes256-gcm": 1, "chacha20-poly1305": 0},
+            verified_object_count=1,
+            file_count=4,
+            logical_bytes=123,
+            physical_bytes=900,
+        )
+        audit["copies"].append(
+            dict(**item, **proof, expected_sha256=digest, status="verified_other_key")
+        )
+        rows.append(
+            dict(
+                scope_id="roots",
+                ref=ref,
+                recovered_at=audit["completed_at"],
+                verification=dict(
+                    **proof,
+                    format=fmt,
+                    namespace=item["namespace"],
+                    envelope_sha256=item["envelope_sha256"],
+                    sha256=digest,
+                ),
+            )
+        )
+    inventory = tmp_path / entry["inventory"]
+    inventory.write_text(json.dumps(dict(version=1, copies=items)))
+    digest = hashlib.sha256(inventory.read_bytes()).hexdigest()
+    audit["inventory_sha256"] = entry["inventory_sha256"] = digest
+    for row in rows:
+        row["inventory_sha256"] = digest
+    reports["roots"] = audit
+    plan["scopes"].append(entry)
+    path = tmp_path / "roots.drill.json"
+    report = dict(version=1, recovery_identity="drill", copies=rows)
+    plan.update(
+        version=7, artifact_recovery=dict(path=path.name, recovery_identity="drill")
+    )
+
+    def write():
+        path.write_text(json.dumps(report))
+        plan["artifact_recovery"]["sha256"] = hashlib.sha256(
+            path.read_bytes()
+        ).hexdigest()
+        return publish()
+
+    return plan, report, write, now
+
+
+def test_artifact_recovery_preserves_every_dependency(artifact_plan):
+    plan, report, write, now = artifact_plan
+    report["copies"].reverse()
+    for version in (7, 6):
+        plan["version"] = version
+        result = evidence.reconcile(write(), lambda: now)
+        assert result["status"] == evidence.DEPENDENCY, result
+        fleet = result["fleet"]
+        assert fleet["artifact_recovery"]["copy_count"] == 3
+        previous = next(k for k in fleet["keys"] if k["key"] == "previous")
+        assert {
+            row["ref"] for row in previous["dependencies"] if row["scope_id"] == "roots"
+        } == {"lake", "mirror", "cdc"}
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        lambda r: r.update(recovery_identity="writer"),
+        lambda r: r["copies"].pop(),
+        lambda r: r["copies"][1].update(ref="lake"),
+        lambda r: r["copies"][0].update(scope_id="local"),
+        lambda r: r["copies"][0].update(inventory_sha256="ee" * 32),
+        lambda r: r["copies"][0].update(recovered_at="2001-01-01T00:00:00Z"),
+        lambda r: r["copies"][0].update(recovered_at="2099-01-01T00:00:00Z"),
+        lambda r: r["copies"][0]["verification"].update(verified_object_count=True),
+        lambda r: r["copies"][0]["verification"].update(wrapping_key_id="new"),
+        lambda r: r["copies"][0]["verification"].update(sha256="ef" * 32),
+        lambda r: r["copies"][0]["verification"].update(namespace="fa" * 32),
+        lambda r: r["copies"][0]["verification"].update(envelope_sha256="fb" * 32),
+        lambda r: r["copies"][0]["verification"].update(
+            envelope_cipher="xchacha20-poly1305"
+        ),
+        lambda r: r["copies"][0]["verification"].update(format="pgwire_spool"),
+        lambda r: r["copies"][0]["verification"].update(
+            object_cipher_counts={"aes256-gcm": 0, "chacha20-poly1305": 1}
+        ),
+    ],
+)
+def test_artifact_recovery_gaps_block_all_keys(artifact_plan, change):
+    _, report, write, now = artifact_plan
+    change(report)
+    result = evidence.reconcile(write(), lambda: now)
+    assert result["status"] == evidence.UNVERIFIED
+    fleet = result["fleet"]
+    assert fleet["artifact_recovery"]["status"] == evidence.UNVERIFIED
+    assert all(row["status"] == evidence.UNVERIFIED for row in fleet["keys"])
+    previous = next(k for k in fleet["keys"] if k["key"] == "previous")
+    assert any(row["scope_id"] == "roots" for row in previous["dependencies"])
+
+
+def test_artifact_recovery_pin_required(artifact_plan):
+    plan, _, write, now = artifact_plan
+    path = write()
+    (path.parent / plan["artifact_recovery"]["path"]).write_text("{}")
+    result = evidence.reconcile(path, lambda: now)
+    assert result["fleet"]["artifact_recovery"]["status"] == evidence.UNVERIFIED
+    document = json.loads(path.read_bytes())
+    del document["artifact_recovery"]
+    path.write_text(json.dumps(document))
+    with pytest.raises(ValueError):
+        evidence.reconcile(path, lambda: now)
+
+
+def test_artifact_recovery_can_clear_unrelated_keys(artifact_plan):
+    _, report, write, now = artifact_plan
+    for row in report["copies"]:
+        row["verification"]["wrapping_key_id"] = "current"
+    path = write()
+    audit = path.parent / "roots.json"
+    evidence_rows = json.loads(audit.read_bytes())
+    for copy in evidence_rows["copies"]:
+        copy["wrapping_key_id"] = "current"
+    audit.write_text(json.dumps(evidence_rows))
+    result = evidence.reconcile(path, lambda: now)
+    assert result["status"] == evidence.CLEAR
+    assert result["fleet"]["artifact_recovery"]["status"] == "verified"
+
+
+def test_artifact_recovery_requires_an_actual_root(snapshot_plan, tmp_path):
+    plan, _, _, write, now = snapshot_plan
+    path = tmp_path / "empty-drill.json"
+    path.write_text(json.dumps(dict(version=1, recovery_identity="drill", copies=[])))
+    plan.update(
+        version=7,
+        artifact_recovery=dict(
+            path=path.name,
+            recovery_identity="drill",
+            sha256=hashlib.sha256(path.read_bytes()).hexdigest(),
+        ),
+    )
+    result = evidence.reconcile(write(), lambda: now)
+    assert result["fleet"]["artifact_recovery"]["status"] == evidence.UNVERIFIED

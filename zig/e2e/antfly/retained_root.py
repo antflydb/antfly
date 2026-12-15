@@ -20,7 +20,77 @@ import json
 import shutil
 import subprocess
 import sys
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
+
+
+def _verify_fleet_recovery(binary, command, inventory, audit, keyring):
+    """Reopen independent restored copies with the correct generation's keyring."""
+    base = inventory.parent
+    report = base / "roots.audit.json"
+    report.write_text(json.dumps(audit))
+    digest = hashlib.sha256(inventory.read_bytes()).hexdigest()
+    rows = []
+    for copy in json.loads(inventory.read_bytes())["copies"]:
+        ref = copy["ref"]
+        restored = shutil.copytree(base / copy["path"], base / f"restored-{ref}")
+        ring = base / "historical.keys" if ref == "historical" else keyring
+        proof = subprocess.check_output(
+            [binary, "storage", command, restored, copy["namespace"], ring], timeout=30
+        )
+        rows.append(
+            dict(
+                scope_id="roots",
+                ref=ref,
+                inventory_sha256=digest,
+                recovered_at=datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                verification=json.loads(proof),
+            )
+        )
+    drill = base / "roots.recovery.json"
+    drill.write_text(json.dumps(dict(version=1, recovery_identity="test", copies=rows)))
+    plan = base / "retirement.json"
+    plan.write_text(
+        json.dumps(
+            dict(
+                version=3,
+                not_before=audit["started_at"],
+                valid_until=(
+                    datetime.now(timezone.utc) + timedelta(minutes=5)
+                ).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                fleet_retiring_keys=["first"],
+                artifact_recovery=dict(
+                    path=drill.name,
+                    recovery_identity="test",
+                    sha256=hashlib.sha256(drill.read_bytes()).hexdigest(),
+                ),
+                scopes=[
+                    dict(
+                        id="roots",
+                        audit="retained-backup-keys",
+                        scope=dict(repository_roots=[], directory_envelope_roots=[]),
+                        inventory=inventory.name,
+                        inventory_sha256=digest,
+                        report=report.name,
+                        retiring_keys=["first"],
+                        retiring_archive_ciphers=[],
+                    )
+                ],
+            )
+        )
+    )
+    script = (
+        Path(__file__).resolve().parents[3]
+        / "scripts/verify_key_retirement_evidence.py"
+    )
+    result = subprocess.run(
+        [sys.executable, script, plan], capture_output=True, timeout=30
+    )
+    assert result.returncode == 1, (result.stdout, result.stderr)
+    fleet = json.loads(result.stdout)["fleet"]
+    assert fleet["artifact_recovery"]["status"] == "verified"
+    assert fleet["artifact_recovery"]["copy_count"] == 2
+    assert [row["ref"] for row in fleet["keys"][0]["dependencies"]] == ["historical"]
 
 
 def check_retained_root(binary, root, namespace, keyring, active_key, *, spool=False):
@@ -101,7 +171,7 @@ def check_retained_root(binary, root, namespace, keyring, active_key, *, spool=F
         assert result.returncode == code, (result.stdout, result.stderr)
         evidence = json.loads(result.stdout)
         assert evidence["status"] == status, result.stdout
-        return evidence["copies"]
+        return evidence
 
     check(
         "first",
@@ -150,7 +220,8 @@ def check_retained_root(binary, root, namespace, keyring, active_key, *, spool=F
         evidence = check(
             "first", 1, "retirement_dependency", "--keyring-profiles", profiles
         )
-        assert {item["ref"]: item["status"] for item in evidence} == {
+        _verify_fleet_recovery(binary, command, inventory, evidence, keyring)
+        assert {item["ref"]: item["status"] for item in evidence["copies"]} == {
             "historical": "requires_key",
             "current": "verified_other_key",
         }
