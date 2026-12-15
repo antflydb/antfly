@@ -6341,10 +6341,12 @@ def assert_initial_placement(
             assert status == 200, (status, body)
             return json.loads(body)
 
-        def assert_compacted_checkpoint(voter, *, require_fingerprint=True):
+        def compacted_image(voter, *, epoch=2):
             (replica,) = (
                 path
-                for path in (cluster.root / f"data-{voter}").rglob("*-quepaxa-epoch-2")
+                for path in (cluster.root / f"data-{voter}").rglob(
+                    f"*-quepaxa-epoch-{epoch}"
+                )
                 if f"group-{group}" in path.parts and path.is_dir()
             )
             checkpoint = selected_checkpoint_dir(replica) / "quepaxa-applied.v1"
@@ -6353,6 +6355,11 @@ def assert_initial_placement(
             )
             resident = checkpoint.parent / "quepaxa-compaction-snapshot.v1"
             assert resident.is_file(), resident
+            return resident
+
+        def assert_compacted_checkpoint(voter, *, require_fingerprint=True):
+            resident = compacted_image(voter)
+            checkpoint = resident.parent / "quepaxa-applied.v1"
             wal_root = checkpoint.parent / "wal"
             frames = [
                 (segment.relative_to(wal_root), segment.read_bytes())
@@ -8162,6 +8169,120 @@ def assert_initial_placement(
                 "A second replacement survived cold recovery and a stale activation retry",
                 flush=True,
             )
+            if compacted:
+                stores = latest
+                roster = second_successor
+                donor_voter, leaving = second_replacement, witness
+                activations = [ready, second_ready]
+                acknowledged = {}
+                for epoch, incoming in ((3, 106), (4, 107)):
+                    stores = register_data_root(incoming)
+                    next_roster = [
+                        incoming if voter == leaving else voter for voter in roster
+                    ]
+                    candidate = plan | {
+                        "predecessor_epoch": epoch,
+                        "predecessor": [physical_root(voter) for voter in roster],
+                        "successor": [physical_root(voter) for voter in next_roster],
+                    }
+
+                    def replace_voter():
+                        approval = catalog_call(
+                            cluster, node, {"reserve_quepaxa_successor": candidate}
+                        )
+                        cut = control(
+                            donor_voter, {"seal": {}}, epoch=epoch, approval=approval
+                        )
+                        assert cut["cut"]["index"] > activations[-1]["cut"]["index"], (
+                            cut
+                        )
+                        stage = {"donor_node": donor_voter, "cut": cut["cut"]}
+                        receipts = [
+                            control(
+                                donor_voter,
+                                {"stage": stage},
+                                epoch=epoch,
+                                approval=approval,
+                            ),
+                            control(
+                                incoming,
+                                {"stage": {**stage, "compacted_history": True}},
+                                epoch=epoch,
+                                approval=approval,
+                            ),
+                        ]
+                        activate_replacement(cut, receipts)
+                        return cut
+
+                    cut, counts = exercise_public_cutover_traffic(
+                        group,
+                        stores[donor_voter]["api_url"],
+                        stores[leaving]["api_url"],
+                        replace_voter,
+                        operation=f"placement-churn-{epoch}",
+                    )
+                    activations.append(cut)
+                    acknowledged.update(counts)
+                    cold_open_catalog()
+                    for cut in activations:
+                        assert (
+                            catalog_call(
+                                cluster, node, {"activate_quepaxa_successor": cut}
+                            )
+                            == cut
+                        )
+                    assert_roster(next_roster)
+                    quorum = (donor_voter, incoming)
+                    stores = cold_open_data_majority(stores, quorum, read_path)
+                    checkpoint_dir = compacted_image(incoming, epoch=epoch + 1).parent
+                    cursor = (checkpoint_dir / "quepaxa-applied.v1").read_bytes()
+                    assert cursor[:4] == b"QPC7", checkpoint_dir
+                    archived = int.from_bytes(cursor[60:68], "big")
+                    compact_receipt_archive_bytes(
+                        checkpoint_dir / "quepaxa-results-prefix.v1", archived
+                    )
+                    for voter in quorum:
+                        api = stores[voter]["api_url"]
+                        assert_original_receipt(api)
+                        status, body = json_request(
+                            api + batch_path, "POST", retry_batch, headers=retry_headers
+                        )
+                        assert (
+                            status == 201 and json.loads(body) == replayed_receipts[0]
+                        ), (
+                            status,
+                            body,
+                        )
+                        assert_mixed_document(
+                            api, retry_key, 1, indexed=False, cold=True
+                        )
+                        for key, count in acknowledged.items():
+                            assert_mixed_document(
+                                api, key, count, indexed=False, cold=True
+                            )
+                            increment = increment_cutover_counter(key)
+                            for sequence in range(1, count + 1):
+                                status, body = json_request(
+                                    api + batch_path,
+                                    "POST",
+                                    increment,
+                                    headers={
+                                        "Idempotency-Key": f"{group}:{key}-{sequence}"
+                                    },
+                                )
+                                assert (
+                                    status == 201
+                                    and json.loads(body)["transformed"] == 1
+                                ), (key, sequence, status, body)
+                            assert_mixed_document(
+                                api, key, count, indexed=False, cold=True
+                            )
+                    roster = next_roster
+                    donor_voter, leaving = incoming, donor_voter
+                print(
+                    "Four replacements preserved exact receipts and every acknowledged increment on cold majorities",
+                    flush=True,
+                )
             return
 
         # A newly admitted voter may have voted. Moving its data directory
