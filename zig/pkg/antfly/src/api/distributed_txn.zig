@@ -7420,8 +7420,8 @@ fn consumerTests() type {
                 fn source() table_writes.TableWriteSource {
                     return .{ .ptr = undefined, .vtable = &.{
                         .batch = batch,
-                        .txn_begin_group_local = begin,
-                        .txn_prepare_group_local = prepare,
+                        .txn_begin_group_local_with_pre_decision_context = begin,
+                        .txn_prepare_group_local_with_pre_decision_context = prepare,
                     } };
                 }
 
@@ -7429,11 +7429,13 @@ fn consumerTests() type {
                     return null;
                 }
 
-                fn begin(_: *anyopaque, _: std.mem.Allocator, _: u64, _: []const u8, _: db_mod.types.TxnId, _: u64, _: u64, _: bool, _: []const []const u8) anyerror!?void {
+                fn begin(_: *anyopaque, _: std.mem.Allocator, _: u64, _: []const u8, _: db_mod.types.TxnId, _: u64, _: u64, _: bool, _: []const []const u8, context: PreDecisionContext) anyerror!?void {
+                    try std.testing.expect(context.deadline_ns != null);
                     return null;
                 }
 
-                fn prepare(_: *anyopaque, _: std.mem.Allocator, _: u64, _: []const u8, _: db_mod.types.TxnId, _: u64, _: db_mod.types.TransactionIntentRequest) anyerror!?void {
+                fn prepare(_: *anyopaque, _: std.mem.Allocator, _: u64, _: []const u8, _: db_mod.types.TxnId, _: u64, _: db_mod.types.TransactionIntentRequest, context: PreDecisionContext) anyerror!?void {
+                    try std.testing.expect(context.deadline_ns != null);
                     return null;
                 }
             };
@@ -7496,7 +7498,7 @@ fn consumerTests() type {
                 }
             };
 
-            const LegacyDeadlineWrites = struct {
+            const LegacyWrites = struct {
                 fn source() table_writes.TableWriteSource {
                     return .{ .ptr = undefined, .vtable = &.{
                         .batch = batch,
@@ -7510,11 +7512,11 @@ fn consumerTests() type {
                 }
 
                 fn begin(_: *anyopaque, _: std.mem.Allocator, _: u64, _: []const u8, _: db_mod.types.TxnId, _: u64, _: u64, _: bool, _: []const []const u8) anyerror!?void {
-                    return error.DeadlineExceeded;
+                    return error.TestUnexpectedLegacyDispatch;
                 }
 
                 fn prepare(_: *anyopaque, _: std.mem.Allocator, _: u64, _: []const u8, _: db_mod.types.TxnId, _: u64, _: db_mod.types.TransactionIntentRequest) anyerror!?void {
-                    return error.DeadlineExceeded;
+                    return error.TestUnexpectedLegacyDispatch;
                 }
             };
 
@@ -7571,22 +7573,22 @@ fn consumerTests() type {
             }));
             try std.testing.expectEqual(@as(usize, 0), ambiguous_context_prepare_executor.calls);
 
-            var legacy_deadline_begin_executor = FakeExecutor{ .first_outcome = null, .first_expected_node_id = 2 };
-            var legacy_deadline_begin_worker = HostedParticipantWorker.init(unsupportedTestCatalog(), LocalMissRouter.iface(), LegacyDeadlineWrites.source(), legacy_deadline_begin_executor.iface());
-            try std.testing.expectError(error.DeadlineExceeded, legacy_deadline_begin_worker.worker().beginGroup(std.testing.allocator, 7, "docs", .{
+            var legacy_begin_executor = FakeExecutor{ .first_outcome = null, .first_expected_node_id = 2 };
+            var legacy_begin_worker = HostedParticipantWorker.init(unsupportedTestCatalog(), LocalMissRouter.iface(), LegacyWrites.source(), legacy_begin_executor.iface());
+            try std.testing.expectError(error.UnsupportedOperation, legacy_begin_worker.worker().beginGroup(std.testing.allocator, 7, "docs", .{
                 .txn_id = txn_id,
                 .begin_timestamp = 42,
                 .participants = &.{"table2:docs:group:7"},
             }));
-            try std.testing.expectEqual(@as(usize, 0), legacy_deadline_begin_executor.calls);
+            try std.testing.expectEqual(@as(usize, 0), legacy_begin_executor.calls);
 
-            var legacy_deadline_prepare_executor = FakeExecutor{ .first_outcome = null, .first_expected_node_id = 2 };
-            var legacy_deadline_prepare_worker = HostedParticipantWorker.init(unsupportedTestCatalog(), LocalMissRouter.iface(), LegacyDeadlineWrites.source(), legacy_deadline_prepare_executor.iface());
-            try std.testing.expectError(error.DeadlineExceeded, legacy_deadline_prepare_worker.worker().prepareGroup(std.testing.allocator, 7, "docs", .{
+            var legacy_prepare_executor = FakeExecutor{ .first_outcome = null, .first_expected_node_id = 2 };
+            var legacy_prepare_worker = HostedParticipantWorker.init(unsupportedTestCatalog(), LocalMissRouter.iface(), LegacyWrites.source(), legacy_prepare_executor.iface());
+            try std.testing.expectError(error.UnsupportedOperation, legacy_prepare_worker.worker().prepareGroup(std.testing.allocator, 7, "docs", .{
                 .txn_id = txn_id,
                 .req = .{ .writes = &.{.{ .key = "doc:1", .value = "{}" }} },
             }));
-            try std.testing.expectEqual(@as(usize, 0), legacy_deadline_prepare_executor.calls);
+            try std.testing.expectEqual(@as(usize, 0), legacy_prepare_executor.calls);
 
             var expired_executor = FakeExecutor{};
             var expired_worker = HostedParticipantWorker.init(unsupportedTestCatalog(), FakeRouter.iface(), undefined, expired_executor.iface());
