@@ -503,6 +503,38 @@ def test_raft_primary_cipher_claims_are_recomputed(retirement, field):
     assert evidence.reconcile(write(), lambda: now)["status"] == evidence.DEPENDENCY
 
 
+@pytest.mark.parametrize("fmt", ["raft_cohort_snapshot", "raft_rotation_capture"])
+def test_raft_stream_envelopes_are_recomputed(retirement, fmt):
+    plan, reports, write, now = retirement
+    local = reports["local"]
+    target = "aes256-gcm"
+    local["retiring_archive_ciphers"] = plan["scopes"][0][
+        "retiring_archive_ciphers"
+    ] = [target]
+    wrappers = [
+        dict(role=role, wrapping_key_id="current", cipher="xchacha20-poly1305")
+        for role in evidence.RAFT_WRAPPER_ROLES[fmt]
+    ]
+    copy = dict(
+        ref="retained",
+        format=fmt,
+        status="verified_other_key",
+        matched_archive_ciphers=[],
+        wrappers=wrappers,
+    )
+    local["copies"] = [copy]
+    assert evidence.reconcile(write(), lambda: now)["status"] == evidence.UNVERIFIED
+    for wrapper in wrappers:
+        if wrapper["role"] != "manifest":
+            wrapper["envelope_cipher"] = "xchacha20-poly1305"
+    assert evidence.reconcile(write(), lambda: now)["status"] == evidence.CLEAR
+    next(w for w in wrappers if w["role"] == "projection")["envelope_cipher"] = target
+    assert evidence.reconcile(write(), lambda: now)["status"] == evidence.UNVERIFIED
+    copy.update(status="uses_retiring_archive_cipher", matched_archive_ciphers=[target])
+    local["status"] = evidence.DEPENDENCY
+    assert evidence.reconcile(write(), lambda: now)["status"] == evidence.DEPENDENCY
+
+
 def test_local_retired_run_cipher_is_recomputed(retirement):
     plan, reports, write, now = retirement
     cipher = "chacha20-poly1305"
@@ -1242,7 +1274,9 @@ def test_local_inventory_binds_components_and_destruction(
         evidence.match_local_inventory(raw, {"copies": [row]})
 
 
-@pytest.mark.parametrize("changed", ["object_id", "wrapping_key_id", "owner"])
+@pytest.mark.parametrize(
+    "changed", ["object_id", "wrapping_key_id", "owner", "envelope_cipher"]
+)
 def test_same_envelope_requires_one_fleet_binding(inventories, tmp_path, changed):
     from copy import deepcopy
 
@@ -1253,13 +1287,16 @@ def test_same_envelope_requires_one_fleet_binding(inventories, tmp_path, changed
     scope.update(id="second", inventory="second.inventory.json", report="second.json")
     scope["scope"]["directory_envelope_roots"] = [root]
     plan["scopes"].append(scope)
+    reports["local"]["copies"][0]["envelope_cipher"] = "aes256-gcm"
     report = reports["second"] = deepcopy(reports["local"])
     report["directory_envelope_coverage"][0]["path"] = root
     raw = (tmp_path / original["inventory"]).read_bytes()
     path = tmp_path / scope["inventory"]
     path.write_bytes(raw)
     assert evidence.reconcile(write(), lambda: now)["status"] == evidence.CLEAR
-    if changed == "owner":
+    if changed == "envelope_cipher":
+        report["copies"][0][changed] = "xchacha20-poly1305"
+    elif changed == "owner":
         inventory = json.loads(raw)
         inventory["copies"][0]["owner"] = "another voter"
         raw = json.dumps(inventory).encode()
@@ -2203,6 +2240,10 @@ def test_same_lite_file_requires_one_key_and_identity(inventories, tmp_path, fie
     [
         ("raft_cohort_snapshot", "role"),
         ("raft_cohort_snapshot", "cipher"),
+        ("raft_cohort_snapshot", "stream_envelope"),
+        ("raft_rotation_capture", "stream_envelope"),
+        ("raft_physical_generation", "stream_envelope"),
+        ("raft_ordinary_state", "stream_envelope"),
         ("raft_cohort_selection", "phase"),
         ("raft_rotation_capture", "sequence"),
         ("raft_managed_primary", "role"),
@@ -2276,6 +2317,10 @@ def test_raft_mirrors_bind_the_same_wrappers(inventories, tmp_path, fmt, change)
             dict(role=role, wrapping_key_id=role, cipher="aes256-gcm")
             for role in sorted(evidence.RAFT_WRAPPER_ROLES[fmt])
         ]
+    if change == "stream_envelope":
+        for wrapper in wrappers:
+            if wrapper["role"] in ("snapshot", "projection", "primary"):
+                wrapper["envelope_cipher"] = "aes256-gcm"
     if fmt in ("raft_managed_primary", "raft_physical_generation"):
         by_role = {w["role"]: w for w in wrappers}
         by_role["primary_file"].update(
@@ -2338,7 +2383,13 @@ def test_raft_mirrors_bind_the_same_wrappers(inventories, tmp_path, fmt, change)
         item["descriptor"]["snapshots"].reverse()
     pin()
     assert evidence.reconcile(write(), lambda: now)["status"] == evidence.CLEAR
-    if change == "cipher":
+    if change == "stream_envelope":
+        wrapper = next(w for w in row["wrappers"] if w["role"] == "projection")
+        wrapper["envelope_cipher"] = "xchacha20-poly1305"
+        if fmt not in evidence.RAFT_DIRECTORY_FORMATS:
+            # Standalone roles have no path qualifier, even on another host.
+            wrapper["path"] = "mirror"
+    elif change == "cipher":
         row["wrappers"][0]["cipher"] = "xchacha20-poly1305"
     elif change in ("envelope_cipher", "scope_cipher", "value_cipher"):
         wrapper = next(w for w in row["wrappers"] if change in w)
@@ -3813,6 +3864,81 @@ def test_raft_transfer_keys_across_independent_wal_encryption(
         assert key["dependencies"] == [
             {"scope_id": "receiver", "ref": "snapshot", "format": "raft_snapshot"}
         ]
+
+
+@pytest.mark.parametrize("rewrap", [True, False])
+@pytest.mark.parametrize("conflict", [None, "swap", "count", "witness", "envelope"])
+def test_fleet_reconciles_transfer_ciphers_across_retained_snapshots(rewrap, conflict):
+    targets = {"previous"}
+    reports = {}
+    results = {}
+    for node, name in enumerate(("source", "copy"), 1):
+        file_id = 1 if conflict == "envelope" else node
+        voter = 1 if rewrap else file_id
+        checkpoint = dict(
+            envelope_cipher="aes256-gcm",
+            manifest_cipher="xchacha20-poly1305",
+            runs=1,
+            aes256_gcm_runs=1,
+            chacha20_poly1305_runs=0,
+        )
+        transfer = dict(
+            payload=dict(cipher="aes256-gcm", envelope_cipher="xchacha20-poly1305"),
+            primary=checkpoint,
+            frozen=dict(checkpoint, aes256_gcm_runs=0, chacha20_poly1305_runs=1),
+            witness="aes256-gcm",
+        )
+        if node == 2:
+            if conflict == "swap":
+                transfer["primary"], transfer["frozen"] = (
+                    transfer["frozen"],
+                    transfer["primary"],
+                )
+            elif conflict == "count":
+                checkpoint.update(runs=2, aes256_gcm_runs=2)
+            elif conflict == "witness":
+                transfer["witness"] = "xchacha20-poly1305"
+        row = dict(
+            ref="snapshot",
+            format="raft_snapshot",
+            status="verified_other_key",
+            owner=f"antfly/data-raft/wal/v1/{'ab' * 16}/17/{voter}",
+            index=27,
+            term=2,
+            expected_sha256=f"{file_id:02x}" * 32,
+            digest="ff" * 32,
+            ciphertext_digest=f"{voter + 4:02x}" * 32,
+            cipher="aes256-gcm",
+            envelope_cipher="aes256-gcm" if node == 1 else "xchacha20-poly1305",
+            wrapping_key_id=f"wal-{file_id}",
+            size_bytes=800 + file_id,
+            transfer_scope="bc" * 16,
+            payload_key_id="current",
+            witness_key_id="current",
+            primary_key_id="current",
+            frozen_key_id="current",
+            transfer_ciphers=transfer,
+            cipher_scope_complete=True,
+        )
+        _, suites, complete = evidence.local_dependencies(row, True)
+        assert complete and suites == {
+            "aes256-gcm",
+            "chacha20-poly1305",
+            "xchacha20-poly1305",
+        }
+        reports[name] = (
+            {"audit": evidence.LOCAL, "inventory": name},
+            {"copies": [row]},
+            evidence.FleetEvidence(targets),
+        )
+        results[name] = {"status": evidence.CLEAR}
+    fleet = evidence.fleet_status(targets, reports, results)
+    assert fleet["keys"][0]["status"] == (
+        evidence.UNVERIFIED if conflict else evidence.CLEAR
+    )
+    assert set(fleet["unverified_scopes"]) == (
+        {"source", "copy"} if conflict else set()
+    )
 
 
 def test_fleet_rejects_outer_only_offline_voter_even_at_a_different_cut():

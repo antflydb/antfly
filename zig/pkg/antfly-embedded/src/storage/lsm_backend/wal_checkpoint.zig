@@ -129,14 +129,21 @@ pub fn open(allocator: std.mem.Allocator, protection: ?*const Protection, bytes:
 /// Authenticate a transported pair before admitting its immutable run frames.
 /// The trusted owner and provider come from the recipient's policy.
 pub fn verifyManagedControls(alloc: std.mem.Allocator, managed: directory_key.Managed, envelope: []const u8, manifest: []const u8) !void {
+    var scope = try openManagedControls(alloc, managed, envelope, manifest);
+    scope.deinit();
+}
+
+/// Keep the authenticated run keys for the duration of a streaming audit.
+pub fn openManagedControls(alloc: std.mem.Allocator, managed: directory_key.Managed, envelope: []const u8, manifest: []const u8) !Protection {
     if (!isManagedVersion(version(manifest)) or manifest.len > max_manifest_bytes) return error.InvalidManifest;
     var material = try directory_key.open(alloc, managed, envelope);
     defer material.deinit();
     var scope = Protection.initForManaged(managed.io, &material);
-    defer scope.deinit();
+    errdefer scope.deinit();
     const plain = try open(alloc, &scope, manifest);
     defer alloc.free(plain);
     std.crypto.secureZero(u8, plain);
+    return scope;
 }
 
 fn decrypt(scope: *const Protection, bytes: []const u8, plain: []u8) !void {

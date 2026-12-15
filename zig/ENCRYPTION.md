@@ -7457,6 +7457,34 @@ ID. The recovery ring must contain every required key. A logical
 snapshot has only a payload key inside its WAL envelope. When several
 roles share a key ID, the audit counts one dependency per copy.
 
+Cipher retirement uses the same pass. The receipt separates the WAL
+key envelope from its frame cipher. With a transfer scope, the verifier
+also reports the payload envelope, payload frames, witness and each
+native store in `transfer_ciphers`. It authenticates the full transfer,
+keeps each sorted run's fixed-size footer while hashing its bytes, and
+uses the store key and run ID to verify the footer and its declared
+physical size. This identifies the inner suite without spooling or
+rereading a run. A cold restore must still test the contents of its pages.
+Fleet reconciliation compares transfer roles and counts across rewraps.
+Only identical outer files must agree on their WAL envelope cipher.
+
+[Transported primary inspection](pkg/antfly/src/raft/storage/native_snapshot_receiver.zig)
+uses an in-memory change journal for the initial read-only validation.
+The recipient creates its own protected journal during repair and
+reopens that journal before publishing. A transported frozen image
+stays read-only and has no local journal. Local historical imports
+retain their existing open policy.
+
+On macOS, stripped Debug CLI `f3f8742f9c50` passed the three- and
+five-data-voter [encrypted APFS checkpoint drills](e2e/antfly/test_backup_restore.py).
+Both exercised offline catch-up, retained hard links, independent
+transfer-key rotation, and an AES-256-GCM WAL envelope rewrap preserving
+the original snapshot frames. Six native snapshot tests checked the
+managed, portable and plaintext enrollment paths, including frozen
+history. The same package passed the six-process managed rotation
+drill with 257 additional protected rows and separate checks for frame
+and envelope ciphers in retained Raft generations.
+
 Set `transfer_scope` on every live `raft_snapshot` in the inventory,
 including retained links. Pass `--snapshot-transfer-keyring` to
 `scripts/verify_retained_backup_keys.py` or set a separate

@@ -4322,6 +4322,14 @@ test "data raft apply store managed snapshot seals spool and logical export for 
     try std.testing.expectEqualStrings("k", keys.witness_key_id.?);
     try std.testing.expectEqualStrings("primary", keys.primary_key_id.?);
     try std.testing.expectEqualStrings("frozen", keys.frozen_key_id.?);
+    try std.testing.expectEqualStrings(keys.ciphers.payload.envelope_cipher, keys.ciphers.witness.?);
+    {
+        const suites = keys.ciphers;
+        for ([_]@TypeOf(suites.primary.?){ suites.primary.?, suites.frozen.? }) |snapshot| {
+            try std.testing.expect(snapshot.runs > 0);
+            try std.testing.expectEqual(snapshot.runs, snapshot.aes256_gcm_runs + snapshot.chacha20_poly1305_runs);
+        }
+    }
     reader = .fixed(portable.written());
     try std.testing.expectError(error.CorruptInput, authority.verifyTransferKeys(a, io, 31, cut, 2, &reader, native_file.application_manifest, portable.written().len));
     for ([_][]const u8{ active ++ primary_entry ++ "]}", active ++ frozen_entry ++ "]}" }) |incomplete| {

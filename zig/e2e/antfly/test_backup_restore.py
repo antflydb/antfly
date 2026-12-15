@@ -4906,6 +4906,17 @@ def _raft_snapshot_command(
         assert report["witness_key_id"] == (key_id if manifest_len else None)
         assert report["primary_key_id"] == key_id
         assert report["frozen_key_id"] is None
+        suites = report["transfer_ciphers"]
+        assert suites["frozen"] is None
+        assert (suites["witness"] is not None) == bool(manifest_len)
+        assert suites["payload"]["cipher"] == "xchacha20-poly1305"
+        assert suites["payload"]["envelope_cipher"] == "xchacha20-poly1305"
+        primary = suites["primary"]
+        assert primary["runs"] == (
+            primary["aes256_gcm_runs"] + primary["chacha20_poly1305_runs"]
+        )
+    else:
+        assert "transfer_ciphers" not in report
     return report
 
 
@@ -4961,7 +4972,7 @@ def _audit_snapshot_keys(
         json.dumps({"old": {"keyring": str(old)}, "new": {"keyring": str(new)}})
     )
 
-    def audit(selected, expected, retiring="test"):
+    def audit(selected, expected, retiring="test", *, ciphers=()):
         inventory.write_text(json.dumps({"version": 1, "copies": selected}))
         result = subprocess.run(
             [
@@ -4977,8 +4988,12 @@ def _audit_snapshot_keys(
                 root,
                 "--snapshot-transfer-keyring",
                 transfer,
-                "--retiring-key",
-                retiring,
+                *(["--retiring-key", retiring] if retiring else []),
+                *(
+                    arg
+                    for suite in ciphers
+                    for arg in ("--retiring-archive-cipher", suite)
+                ),
             ],
             check=False,
             capture_output=True,
@@ -4997,6 +5012,37 @@ def _audit_snapshot_keys(
     assert required == {str(path.relative_to(root)) for path in old_paths}
 
     _check_snapshot_fleet(inventory, root, report, scope, "test", expected)
+
+    # Rewrapping the WAL can change its envelope suite independently of
+    # the snapshot frames. The WAL key alone cannot clear the directory.
+    algorithms = ("aes256-gcm", "xchacha20-poly1305", "chacha20-poly1305")
+    cipher_report = audit(copies, 1, None, ciphers=algorithms)
+    for row in cipher_report["copies"]:
+        assert row["status"] == "uses_retiring_archive_cipher", row
+        expected_envelope = (
+            "xchacha20-poly1305" if row["recovery_profile"] == "old" else "aes256-gcm"
+        )
+        assert row["envelope_cipher"] == expected_envelope
+        required_suites = {expected_envelope}
+        if row["format"] == "directory_key":
+            assert row["cipher_scope_complete"] is False
+        else:
+            assert row["cipher_scope_complete"] is True
+            suites = row["transfer_ciphers"]
+            required_suites.update((row["cipher"], *suites["payload"].values()))
+            if suites["witness"]:
+                required_suites.add(suites["witness"])
+            for role in ("primary", "frozen"):
+                store = suites[role]
+                if store:
+                    required_suites.update(
+                        (store["envelope_cipher"], store["manifest_cipher"])
+                    )
+                    if store["aes256_gcm_runs"]:
+                        required_suites.add("aes256-gcm")
+                    if store["chacha20_poly1305_runs"]:
+                        required_suites.add("chacha20-poly1305")
+        assert row["matched_archive_ciphers"] == sorted(required_suites)
 
     # After rollover only the retained cut should depend on the old
     # transfer key. Both cuts now use the replacement WAL key.
@@ -5253,7 +5299,13 @@ def test_raft_encrypted_checkpoint_catches_up_offline_voter(monkeypatch, data_vo
                 json.dumps(
                     {
                         "active": next_id,
-                        "keys": [{"id": next_id, "key": secrets.token_hex(32)}],
+                        "keys": [
+                            {
+                                "id": next_id,
+                                "key": secrets.token_hex(32),
+                                "cipher": "aes256-gcm",
+                            }
+                        ],
                     }
                 )
             )

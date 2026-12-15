@@ -83,10 +83,10 @@ pub fn verify(a: A, io: std.Io, input: Input) ![]u8 {
         .donor = input.cut.donor,
         .cohort = std.fmt.bytesToHex(input.cut.cohort, .lower),
         .scope = std.fmt.bytesToHex(input.scope, .lower),
-        .snapshot = .{ .wrapping_key_id = audit.keyId(), .cipher = opened.cipher.suite.name() },
+        .snapshot = .{ .wrapping_key_id = audit.keyId(), .cipher = opened.cipher.suite.name(), .envelope_cipher = audit.envelope_cipher },
         .manifest = .{ .wrapping_key_id = manifest_record.key_id, .cipher = cipherName(manifest_record.cipher) },
-        .projection = .{ .wrapping_key_id = projection.wrapping_key_id, .cipher = cipherName(projection.cipher) },
-        .primary = .{ .wrapping_key_id = primary.wrapping_key_id, .cipher = cipherName(primary.cipher) },
+        .projection = .{ .wrapping_key_id = projection.wrapping_key_id, .cipher = cipherName(projection.cipher), .envelope_cipher = cipherName(projection.envelope_cipher) },
+        .primary = .{ .wrapping_key_id = primary.wrapping_key_id, .cipher = cipherName(primary.cipher), .envelope_cipher = cipherName(primary.envelope_cipher) },
     }, .{});
 }
 
@@ -195,8 +195,8 @@ pub fn verifyCapture(a: A, io: std.Io, input: CaptureInput) ![]u8 {
         .scope = std.fmt.bytesToHex(input.scope, .lower),
         .sequence = input.sequence,
         .manifest = .{ .wrapping_key_id = manifest_record.key_id, .cipher = cipherName(manifest_record.cipher) },
-        .projection = .{ .wrapping_key_id = projection.wrapping_key_id, .cipher = cipherName(projection.cipher) },
-        .primary = .{ .wrapping_key_id = primary.wrapping_key_id, .cipher = cipherName(primary.cipher) },
+        .projection = .{ .wrapping_key_id = projection.wrapping_key_id, .cipher = cipherName(projection.cipher), .envelope_cipher = cipherName(projection.envelope_cipher) },
+        .primary = .{ .wrapping_key_id = primary.wrapping_key_id, .cipher = cipherName(primary.cipher), .envelope_cipher = cipherName(primary.envelope_cipher) },
     }, .{});
 }
 

@@ -793,6 +793,18 @@ pub const PrimaryOpenObserver = struct {
 };
 
 pub const OpenOptions = struct {
+    /// A transported primary contains no local journal. The first inspection
+    /// and an installed frozen primary must never enroll or replay one.
+    pub fn inspectTransportedPrimary() OpenOptions {
+        return .{
+            .open_mode = .query_readonly,
+            .primary_only_readonly = true,
+            .start_index_workers = false,
+            .start_optional_runtimes = false,
+            .change_journal_backend = .lsm_memory,
+        };
+    }
+
     pub const PhysicalRootMode = enum {
         /// The DB path names a directory-backed physical root. DB owns its
         /// publication lease and persists the projection incarnation there.
@@ -28505,7 +28517,7 @@ pub const DB = struct {
         const io = self.backend_runtime.filesystemIo() orelse return error.BackendRuntimeIoUnavailable;
         const installed = try contract.installedPathAlloc(self.alloc, self.core.path, binding.scope);
         defer self.alloc.free(installed);
-        if (try snapshotPathExists(io, installed)) return self.openFrozenImport(installed, binding, cancellation);
+        if (try snapshotPathExists(io, installed)) return self.openFrozenImport(installed, binding, .transported, cancellation);
         const historical = try contract.importPathAlloc(self.alloc, self.core.path, binding.scope);
         defer self.alloc.free(historical);
         const path = try image.pathAlloc(self.alloc, historical, binding);
@@ -28517,16 +28529,18 @@ pub const DB = struct {
         // have been captured on this replica. Verify its persisted seal
         // before serving; never make a new capture from the current store.
         if (!try snapshotPathExists(io, historical)) return error.RelationPopulationChanged;
-        return self.openFrozenImport(historical, binding, cancellation);
+        return self.openFrozenImport(historical, binding, .local, cancellation);
     }
 
-    fn openFrozenImport(self: *DB, path: []const u8, binding: @import("relational/rows/frozen_contract.zig").Binding, cancellation: types.CancellationToken) !DB {
+    const FrozenSource = enum { transported, local };
+
+    fn openFrozenImport(self: *DB, path: []const u8, binding: @import("relational/rows/frozen_contract.zig").Binding, source: FrozenSource, cancellation: types.CancellationToken) !DB {
         const io = self.backend_runtime.filesystemIo() orelse return error.BackendRuntimeIoUnavailable;
         const lease_path = try std.fmt.allocPrint(self.alloc, "{s}.lease", .{path});
         defer self.alloc.free(lease_path);
         var reader = try @import("native_query_cut.zig").readLeaseAtPathOwned(self.alloc, io, lease_path, cancellation);
         errdefer reader.deinit() catch unreachable;
-        return self.openFrozenDatabase(path, binding, reader, cancellation);
+        return self.openFrozenDatabase(path, binding, reader, source, cancellation);
     }
 
     fn openFrozenImageAt(self: *DB, path: []const u8, binding: @import("relational/rows/frozen_image.zig").Binding, physical: ?[32]u8, cancellation: types.CancellationToken) !DB {
@@ -28541,11 +28555,17 @@ pub const DB = struct {
         } else {
             _ = try image.readHandle(self.alloc, io, path, binding, cancellation);
         }
-        return self.openFrozenDatabase(path, binding, reader, cancellation);
+        return self.openFrozenDatabase(path, binding, reader, .local, cancellation);
     }
 
-    fn openFrozenDatabase(self: *DB, path: []const u8, binding: @import("relational/rows/frozen_image.zig").Binding, reader: @import("native_query_cut_contract.zig").ReadLease, cancellation: types.CancellationToken) !DB {
-        var opts: OpenOptions = .{ .open_mode = .query_readonly, .backend_runtime = self.backend_runtime, .identity_namespace = binding.namespace, .prefer_existing_identity_namespace = true };
+    fn openFrozenDatabase(self: *DB, path: []const u8, binding: @import("relational/rows/frozen_image.zig").Binding, reader: @import("native_query_cut_contract.zig").ReadLease, source: FrozenSource, cancellation: types.CancellationToken) !DB {
+        var opts: OpenOptions = switch (source) {
+            .transported => .inspectTransportedPrimary(),
+            .local => .{ .open_mode = .query_readonly },
+        };
+        opts.backend_runtime = self.backend_runtime;
+        opts.identity_namespace = binding.namespace;
+        opts.prefer_existing_identity_namespace = true;
         if (self.primary_backend == .lsm and self.primary_backend.lsm.directory_key != null) {
             opts.primary_backend.lsm.directory_key = self.frozen_directory_key orelse return error.LsmDirectoryKeyRequired;
         }

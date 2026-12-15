@@ -145,6 +145,12 @@ ROOT_EVIDENCE = (
     "physical_bytes",
 )
 NATIVE_PRIMARY_AFE_FORMAT = "native_primary_afe"
+PARTIAL_CIPHER_FORMATS = (
+    NATIVE_PRIMARY_AFE_FORMAT,
+    *RAFT_DIRECTORY_FORMATS,
+    "raft_snapshot",
+    "directory_key",
+)
 PLAIN_AFE_PAYLOADS = frozenset({"embedded", "other"})
 
 
@@ -846,6 +852,30 @@ def managed_suites(row, role, check_ciphers, *, flat=False):
     return suites
 
 
+def raft_wrapper_cipher_fields(role):
+    if role in PRIMARY_CIPHERS:
+        return tuple(PRIMARY_CIPHERS[role])
+    # Each of these streams has a separately wrapped data key. Manifest
+    # and selection records carry a single authenticated cipher.
+    if role in ("snapshot", "projection", "primary"):
+        return ("cipher", "envelope_cipher")
+    return ("cipher",)
+
+
+def raft_wrapper_suites(row, check_ciphers):
+    role = row["role"]
+    if role in PRIMARY_CIPHERS:
+        return managed_suites(row, role, check_ciphers)
+    suites = set()
+    for field in raft_wrapper_cipher_fields(role):
+        if not check_ciphers and field not in row:
+            continue
+        if row.get(field) not in ARCHIVE_CIPHERS:
+            raise ValueError("invalid Raft wrapper cipher")
+        suites.add(row[field])
+    return suites
+
+
 def raft_directory_ciphers(copy):
     """Check all three owner scans before clearing a retained generation."""
     suites = set()
@@ -967,11 +997,6 @@ def retained_dependencies(copy, check_ciphers):
         or ("native_primaries" in copy) != (fmt == NATIVE_PRIMARY_AFE_FORMAT)
     ):
         raise ValueError("local wrapper evidence differs from declared format")
-    if check_ciphers and fmt in (
-        "directory_key",
-        "raft_snapshot",
-    ):
-        raise ValueError("local artifact cannot establish cipher coverage")
     if wrapped:
         wrappers = evidence_rows(copy["wrappers"])
         if not wrappers:
@@ -986,13 +1011,12 @@ def retained_dependencies(copy, check_ciphers):
             if check_ciphers:
                 directory_ciphers, complete = raft_directory_ciphers(copy)
             for row in wrappers:
-                role = row["role"]
-                suites = (
-                    managed_suites(row, role, check_ciphers)
-                    if role in PRIMARY_CIPHERS
-                    else suite(row.get("cipher"))
+                add(
+                    row["role"],
+                    row["wrapping_key_id"],
+                    row["path"],
+                    raft_wrapper_suites(row, check_ciphers),
                 )
-                add(role, row["wrapping_key_id"], row["path"], suites)
         elif fmt == "native_repository":
             if type(copy["verified_object_count"]) is not int or copy[
                 "verified_object_count"
@@ -1015,12 +1039,11 @@ def retained_dependencies(copy, check_ciphers):
             if len(roles) != len(wrappers) or roles != set(RAFT_WRAPPER_ROLES[fmt]):
                 raise ValueError("incomplete Raft wrapper evidence")
             for row in wrappers:
-                suites = (
-                    managed_suites(row, row["role"], check_ciphers)
-                    if fmt == MANAGED_PRIMARY_FORMAT
-                    else suite(row.get("cipher"))
+                add(
+                    row["role"],
+                    row["wrapping_key_id"],
+                    suites=raft_wrapper_suites(row, check_ciphers),
                 )
-                add(row["role"], row["wrapping_key_id"], suites=suites)
     elif fmt in BACKUP_FORMATS:
         suites = backup_suites(copy)
         add(
@@ -1078,9 +1101,18 @@ def retained_dependencies(copy, check_ciphers):
             counts("object_cipher_counts", RUN_CIPHERS),
         )
     elif fmt == "raft_snapshot":
-        add("wal", copy["wrapping_key_id"], suites=suite(copy.get("cipher")))
-        for role, reference in raft_transfer_roles(copy):
-            add(role, reference, copy["transfer_scope"])
+        outer = archive_ciphers(copy, require_envelope=check_ciphers)
+        if outer is None:
+            raise ValueError("Raft WAL cannot establish cipher coverage")
+        add("wal", copy["wrapping_key_id"], suites=outer.values())
+        roles = raft_transfer_roles(copy)
+        transfer = raft_transfer_ciphers(copy, roles, check_ciphers)
+        if check_ciphers:
+            # The outer WAL can prove a dependency on its own but cannot
+            # clear a cipher without authenticating the nested transfer.
+            complete = bool(roles)
+        for role, reference in roles:
+            add(role, reference, copy["transfer_scope"], transfer.get(role, ()))
     else:
         if fmt in ("directory_primary_checkpoint", "directory_index_checkpoint"):
             suites = suite(copy.get("manifest_cipher")) | counts(
@@ -1095,7 +1127,11 @@ def retained_dependencies(copy, check_ciphers):
         elif fmt == "directory_index_artifact":
             suites = suite(copy.get("index_cipher"), RUN_CIPHERS.values())
         elif fmt == "directory_key":
-            suites = ()
+            # A positive envelope match blocks retirement. The writer policy
+            # cannot establish historical WAL, run or index cipher coverage.
+            suites = suite(copy.get("envelope_cipher"))
+            if check_ciphers:
+                complete = False
         else:
             raise ValueError("unknown local artifact format")
         role = "directory"
@@ -1109,8 +1145,8 @@ def local_dependencies(copy, check_ciphers):
     dependencies = retained_dependencies(copy, check_ciphers)
     if (
         check_ciphers
-        and copy["format"] in (NATIVE_PRIMARY_AFE_FORMAT, *RAFT_DIRECTORY_FORMATS)
-        and copy["cipher_scope_complete"] is not dependencies.cipher_scope_complete
+        and copy["format"] in PARTIAL_CIPHER_FORMATS
+        and copy.get("cipher_scope_complete") is not dependencies.cipher_scope_complete
     ):
         raise ValueError("inconsistent native cipher coverage")
     return (
@@ -1168,7 +1204,7 @@ def retirement_result(args, copy, evidence):
     result = {**evidence, "status": status}
     if retiring_ciphers:
         result["matched_archive_ciphers"] = matches
-        if copy["format"] in (NATIVE_PRIMARY_AFE_FORMAT, *RAFT_DIRECTORY_FORMATS):
+        if copy["format"] in PARTIAL_CIPHER_FORMATS:
             result["cipher_scope_complete"] = dependencies.cipher_scope_complete
     if status == "unverified":
         result["reason"] = "archive_cipher_unverified"
@@ -2074,22 +2110,16 @@ def verify_raft_retention_artifact(
             key, cipher = report[role]["wrapping_key_id"], report[role]["cipher"]
             if not isinstance(key, str) or not key or cipher not in ARCHIVE_CIPHERS:
                 return {"status": "unverified", "reason": "incomplete_scan"}
-            wrapper = {"role": role, "wrapping_key_id": key, "cipher": cipher}
-            if fmt == MANAGED_PRIMARY_FORMAT:
-                for field in PRIMARY_CIPHERS[role]:
-                    if field in report[role]:
-                        wrapper[field] = report[role][field]
-                try:
-                    managed_suites(
-                        wrapper,
-                        role,
-                        bool(getattr(args, "retiring_archive_ciphers", ())),
-                    )
-                except ValueError:
-                    return {
-                        "status": "unverified",
-                        "reason": "archive_cipher_unverified",
-                    }
+            wrapper = {"role": role, "wrapping_key_id": key}
+            for field in raft_wrapper_cipher_fields(role):
+                if field in report[role]:
+                    wrapper[field] = report[role][field]
+            try:
+                raft_wrapper_suites(
+                    wrapper, bool(getattr(args, "retiring_archive_ciphers", ()))
+                )
+            except ValueError:
+                return {"status": "unverified", "reason": "archive_cipher_unverified"}
             wrappers.append(wrapper)
     except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
         return {"status": "unverified", "reason": "verification_failed"}
@@ -2500,6 +2530,59 @@ def raft_transfer_roles(receipt):
     return roles
 
 
+def raft_transfer_ciphers(receipt, roles, required):
+    """Bind each authenticated inner suite to its transfer key role."""
+    if "transfer_ciphers" not in receipt:
+        if required and roles:
+            raise ValueError("Raft transfer cannot establish cipher coverage")
+        return {}
+    evidence = receipt["transfer_ciphers"]
+    expected = {"payload", "witness", "primary", "frozen"}
+    if (
+        not isinstance(evidence, dict)
+        or set(evidence) != expected
+        or {name for name in evidence if evidence[name] is not None}
+        != {name for name, _ in roles}
+        or not roles
+    ):
+        raise ValueError("inconsistent Raft transfer cipher roles")
+
+    def suite(name):
+        if name not in ARCHIVE_CIPHERS:
+            raise ValueError("invalid Raft transfer cipher")
+        return name
+
+    payload = evidence["payload"]
+    if not isinstance(payload, dict) or set(payload) != {"envelope_cipher", "cipher"}:
+        raise ValueError("invalid Raft transfer payload ciphers")
+    result = {"payload": {suite(value) for value in payload.values()}}
+    if evidence["witness"] is not None:
+        result["witness"] = {suite(evidence["witness"])}
+    for role in ("primary", "frozen"):
+        checkpoint = evidence[role]
+        if checkpoint is None:
+            continue
+        if (
+            not isinstance(checkpoint, dict)
+            or set(checkpoint)
+            != {"envelope_cipher", "manifest_cipher", "runs", *RUN_CIPHERS}
+            or any(
+                type(checkpoint[field]) is not int or checkpoint[field] < 0
+                for field in ("runs", *RUN_CIPHERS)
+            )
+            # native_snapshot.max_files includes the manifest and envelope.
+            or checkpoint["runs"] > 1_000_000 - 2
+            or sum(checkpoint[field] for field in RUN_CIPHERS) != checkpoint["runs"]
+        ):
+            raise ValueError("invalid Raft transfer checkpoint cipher counts")
+        result[role] = {
+            suite(checkpoint["envelope_cipher"]),
+            suite(checkpoint["manifest_cipher"]),
+            *(name for field, name in RUN_CIPHERS.items() if checkpoint[field]),
+        }
+    return result
+
+
 def raft_transfer_keys(receipt):
     return tuple(dict.fromkeys(key for _, key in raft_transfer_roles(receipt)))
 
@@ -2638,8 +2721,6 @@ def verify(copy, args, verified_sources, blob_reports=None):
         )
     managed = fmt == "managed_afe"
     wants_cipher = bool(getattr(args, "retiring_archive_ciphers", ()))
-    if wants_cipher and fmt == "directory_key":
-        return {"status": "unverified", "reason": "archive_cipher_unverified"}
     profile_name = copy.get("recovery_profile")
     profile_generation = None
     if managed:
@@ -2844,9 +2925,6 @@ def verify(copy, args, verified_sources, blob_reports=None):
             ):
                 return {"status": "unverified", "reason": "invalid_snapshot_receipt"}
             transfer_keys = match_raft_snapshot(copy, report)
-            # The local frame suite cannot establish the nested cipher suite.
-            if wants_cipher:
-                return {"status": "unverified", "reason": "archive_cipher_unverified"}
             verified_sources[copy["ref"]] = observed
             return retirement_result(
                 args,
@@ -2863,6 +2941,7 @@ def verify(copy, args, verified_sources, blob_reports=None):
                         "wrapping_key_id",
                         "cipher",
                         *(RAFT_TRANSFER_FIELDS if transfer_keys else ()),
+                        *(report.keys() & {"envelope_cipher", "transfer_ciphers"}),
                     )
                 },
             )
@@ -2905,7 +2984,16 @@ def verify(copy, args, verified_sources, blob_reports=None):
             return {"status": "unverified", "reason": "invalid_identity"}
     except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
         return {"status": "unverified", "reason": "verification_failed"}
-    suites = local_archive_ciphers(protection, wants_cipher)
+    if fmt == "directory_key":
+        suites = archive_ciphers(
+            {"envelope_cipher": source["envelope_cipher"]}
+            if "envelope_cipher" in source
+            else {},
+            require_envelope=wants_cipher,
+            require_payload=False,
+        )
+    else:
+        suites = local_archive_ciphers(protection, wants_cipher)
     if suites is None:
         return {"status": "unverified", "reason": "archive_cipher_unverified"}
     managed_report = {"quepaxa_history": history} if history is not None else {}

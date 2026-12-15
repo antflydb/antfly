@@ -584,9 +584,11 @@ A missing suite leaves a cipher audit unverified. This option can run on its own
 `--retiring-key`. When selected, exit 1 also covers a verified copy that
 uses a listed cipher. The report includes the matching ciphers even when
 a wrapping key also matches. Older Lite inspectors and managed SDKs that
-omit the cipher return exit 2 in a cipher audit. Directory key envelopes
-also return exit 2. The envelope verifier reports `required_wal_cipher`
-when the directory enrolled an exact writer suite. A directory can contain
+omit the cipher return exit 2 in a cipher audit. A `directory_key` entry
+blocks retirement when its authenticated `envelope_cipher` matches.
+Otherwise the envelope alone leaves coverage incomplete and returns
+exit 2. The envelope verifier reports `required_wal_cipher` when the
+directory enrolled an exact writer suite. A directory can contain
 WAL records written under different suites after a restart. Establish the
 historical contents of a retained directory from its files.
 
@@ -725,6 +727,18 @@ In all four inventory formats, set both `lsm_scope` and `index_name` to
 wraps its journal independently, verify its WAL and manifests using the
 journal's own envelope and owner and omit both selectors.
 
+For an ordinary `raft_snapshot`, supply the trusted `transfer_scope`
+and `--snapshot-transfer-keyring` in addition to the WAL recovery key.
+The local receipt separates the WAL's `envelope_cipher` from its frame
+`cipher`. Without the transfer scope, those two suites can block retirement
+but the scan cannot establish clearance. With a scope, `transfer_ciphers`
+also records the payload envelope and frame ciphers, the witness cipher,
+and the primary and frozen store envelope, manifest and run suites. A
+missing store or witness has a null entry. The audit authenticates the
+transfer and each run footer in one pass. It does not replay the inner
+tables or independently decrypt every sorted-run page. Regenerate old
+receipts before running a cipher audit.
+
 For a retained managed Raft snapshot file, run
 `antfly storage verify-raft-cohort-snapshot SNAPSHOT OWNER WAL_KEYRING TRANSFER_KEYRING GROUP TERM INDEX DONOR COHORT SCOPE`.
 Take the storage owner, committed group, term and index, donor node ID,
@@ -744,7 +758,11 @@ snapshot and `--snapshot-transfer-keyring` for the nested components.
 For independently keyed copies, use `recovery_profile` and
 `transfer_recovery_profile` to select the two keyrings from the trusted
 `--keyring-profiles` file. The audit checks every reported wrapper
-against the retirement list and records the per-component cipher.
+against the retirement list. For snapshot, projection and primary
+streams it checks both `envelope_cipher` and `cipher`. These suites can
+differ after rewrapping. The same rule applies to the projection and
+primary in a rotation capture and to snapshots inside retained generations.
+
 For each retained `cohort-selection.afse`, run
 `antfly storage verify-raft-cohort-selection RECORD KEYRING GROUP ENROLLMENT COHORT FILE_ID`.
 Take the group, enrolled store-root identity digest, cohort digest and

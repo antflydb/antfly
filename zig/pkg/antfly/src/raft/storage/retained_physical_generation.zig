@@ -731,7 +731,7 @@ const Scan = struct {
             .max_bytes = size,
         });
         defer self.scratch.free(report);
-        const Dependency = struct { wrapping_key_id: []const u8, cipher: []const u8 };
+        const Dependency = struct { wrapping_key_id: []const u8, cipher: []const u8, envelope_cipher: ?[]const u8 = null };
         const Evidence = struct {
             sha256: []const u8,
             snapshot: Dependency,
@@ -747,6 +747,7 @@ const Scan = struct {
                 .role = role,
                 .wrapping_key_id = try self.a.dupe(u8, @field(verified, role).wrapping_key_id),
                 .cipher = try self.a.dupe(u8, @field(verified, role).cipher),
+                .envelope_cipher = if (@field(verified, role).envelope_cipher) |suite| try self.a.dupe(u8, suite) else null,
                 .path = path,
             });
         }
@@ -1012,6 +1013,15 @@ test "retained ordinary Raft state audits all three owners and rejects unlisted 
         try output.finish();
         const wire = try storage.readFileAlloc(a, staged, 16 * 1024);
         defer a.free(wire);
+        // Forward-only snapshot audits authenticate this retained tail
+        // after the complete run has passed through the transfer hash.
+        const Reader = run_cipher.Reader;
+        var footer: Reader.Footer = wire[wire.len - @sizeOf(Reader.Footer) ..][0..@sizeOf(Reader.Footer)].*;
+        try std.testing.expectEqual(suite, try Reader.verifyFooter(&footer, wire.len, &run_key, id));
+        try std.testing.expectError(error.InvalidTableFile, Reader.verifyFooter(&footer, wire.len - 1, &run_key, id));
+        try std.testing.expectError(error.AuthenticationFailed, Reader.verifyFooter(&footer, wire.len, &run_key, id + 1));
+        footer[footer.len - 1] ^= 1;
+        try std.testing.expectError(error.AuthenticationFailed, Reader.verifyFooter(&footer, wire.len, &run_key, id));
         const path = try std.fs.path.join(a, &.{ run_dir, name });
         defer a.free(path);
         try tmp.dir.writeFile(io, .{ .sub_path = path, .data = wire });

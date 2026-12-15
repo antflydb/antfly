@@ -106,7 +106,7 @@ pub fn prepare(alloc: std.mem.Allocator, io: std.Io, native: []const u8, receipt
     try stage.validatePath(stage.path());
     if (!preparation.active or stage.sealed or stage.published or stage.manager != preparation.manager or
         stage.transition_id != preparation.id or !std.mem.eql(u8, stage.livePath(), preparation.path)) return error.InvalidGenerationTransition;
-    var opts: db.OpenOptions = .{ .open_mode = .query_readonly, .primary_only_readonly = true, .start_index_workers = false, .start_optional_runtimes = false };
+    var opts = db.OpenOptions.inspectTransportedPrimary();
     if (managed) |keys| {
         try materialize(alloc, io, native, expected, preparation, stage, keys, cancellation);
         opts.primary_backend.lsm.directory_key = keys.destination.primary;
@@ -122,6 +122,7 @@ pub fn prepare(alloc: std.mem.Allocator, io: std.Io, native: []const u8, receipt
     try db.DB.repairVerifiedPrimarySnapshotWithKeys(alloc, stage, expected.namespace, applied, receipt.root_generation, if (managed) |keys| keys.destination else null);
     // The first read only verifies the primary. Repair creates the new
     // journal, so the second open can require its authenticated envelope.
+    opts.change_journal_backend = null;
     if (managed) |keys| opts.change_journal_directory_key = keys.destination.change_journal;
     try cancellation.check();
     var candidate = try db.DB.open(alloc, stage.path(), opts);

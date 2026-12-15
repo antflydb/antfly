@@ -974,6 +974,15 @@ fn exerciseFrozenTransfer(mode: enum { plaintext, managed, enroll, portable }) !
         try std.testing.expectError(error.InvalidSnapshot, adapter.verifySnapshot(&restored, unpaired));
         var retained = try restored.openPublishedFrozenImage(binding, .none);
         defer retained.close();
+        // The transported frozen cut has no writable history. Only the
+        // repaired recipient primary owns a durable change journal.
+        const installed = try frozen.installedPathAlloc(scratch, target_path, binding.scope);
+        const absent = try std.fs.path.join(scratch, &.{ installed, "change_journal" });
+        try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, absent, .{}));
+        if (mode != .plaintext) {
+            const marker = try std.fs.path.join(scratch, &.{ target_path, "change_journal", "wal.protection" });
+            try std.Io.Dir.cwd().access(io, marker, .{});
+        }
         const current = try restored.core.store.get(a, "snapshot-transfer-fixture");
         defer a.free(current);
         try std.testing.expectEqualStrings("current", current);

@@ -232,15 +232,35 @@ pub fn ReaderFor(comptime Source: type, comptime ReadStats: type, comptime mappe
         fn openWithFooter(source: Source, protection: *const Protection, id: u64, footer: *[footer_len]u8) !Reader {
             if (source.len() < footer_len) return error.InvalidTableFile;
             try source.readInto(source.len() - footer_len, footer);
+            var self: Reader = .{ .source = source, .suite = undefined, .key = undefined, .length = undefined, .prefix = undefined };
+            errdefer self.deinit();
+            self.suite = try authenticateFooter(footer, source.len(), protection, id, &self.key, &self.prefix, &self.length);
+            return self;
+        }
+
+        pub const Footer = [footer_len]u8;
+
+        /// For forward-only, independently authenticated streams. This proves
+        /// the suite, file identity and size, without claiming to check page tags.
+        pub fn verifyFooter(footer: *const Footer, size: u64, protection: *const Protection, id: u64) !Suite {
+            var key: Key = undefined;
+            defer std.crypto.secureZero(u8, &key);
+            var prefix: [prefix_len]u8 = undefined;
+            defer std.crypto.secureZero(u8, &prefix);
+            var length: u64 = undefined;
+            return authenticateFooter(footer, size, protection, id, &key, &prefix, &length);
+        }
+
+        fn authenticateFooter(footer: *const Footer, size: u64, protection: *const Protection, id: u64, key: *Key, prefix: *[prefix_len]u8, length: *u64) !Suite {
             if (!std.mem.eql(u8, footer[0..4], magic)) return error.InvalidTableFile;
             if (footer[4] != 1 or
                 std.mem.readInt(u16, footer[6..8], .little) != block_len) return error.UnsupportedVersion;
             const suite = std.enums.fromInt(Suite, footer[5]) orelse return error.UnsupportedVersion;
-            var self: Reader = .{ .source = source, .suite = suite, .key = protection.fileKey(id, footer[8..40], suite), .length = std.mem.readInt(u64, footer[40..48], .little), .prefix = undefined };
-            errdefer self.deinit();
-            try self.suite.decrypt(&self.prefix, footer[48..][0..prefix_len], footer[48 + prefix_len ..].*, footer[0..48], nonce(footer_slot), self.key);
-            if (try physicalSize(self.length) != source.len()) return error.InvalidTableFile;
-            return self;
+            key.* = protection.fileKey(id, footer[8..40], suite);
+            length.* = std.mem.readInt(u64, footer[40..48], .little);
+            try suite.decrypt(prefix, footer[48..][0..prefix_len], footer[48 + prefix_len ..].*, footer[0..48], nonce(footer_slot), key.*);
+            if (try physicalSize(length.*) != size) return error.InvalidTableFile;
+            return suite;
         }
 
         const Crc32 = @import("antfly_hash").Crc32;

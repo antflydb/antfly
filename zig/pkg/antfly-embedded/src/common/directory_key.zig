@@ -149,6 +149,7 @@ pub fn verifyRetainedEnvelopeJson(alloc: std.mem.Allocator, managed: Managed, en
         .sha256 = std.fmt.bytesToHex(digest, .lower)[0..],
         .store_id = std.fmt.bytesToHex(material.store_id, .lower)[0..],
         .wrapping_key_id = view.key_id,
+        .envelope_cipher = view.cipher.name(),
         .index_format = @tagName(material.index_format),
         .required_wal_cipher = if (material.required_wal_cipher) |suite| suite.name() else null,
     }, .{});

@@ -110,6 +110,7 @@ pub const CiphertextAudit = struct {
 
     key_id: [local.common_secret_contract.max_identity_bytes]u8 = undefined,
     key_id_len: usize = 0,
+    envelope_cipher: []const u8 = "",
 
     fn frame(self: *CiphertextAudit, io: std.Io, sealed: []const u8) !void {
         self.hasher.update(sealed);
@@ -154,8 +155,9 @@ pub const Open = struct {
         h.receipt.digest = digests[0..32].*;
         h.receipt.manifest_digest = digests[32..64].*;
         if (audit) |state| {
-            const key_id = (try local.common_secret_record.decode(wrapped)).key_id;
-            state.* = .{};
+            const envelope = try local.common_secret_record.decode(wrapped);
+            const key_id = envelope.key_id;
+            state.* = .{ .envelope_cipher = envelope.cipher.name() };
             state.hasher.update(&h.encode());
             state.hasher.update(wrapped);
             @memcpy(state.key_id[0..key_id.len], key_id);
@@ -372,6 +374,7 @@ pub const Verification = struct {
     sha256: [32]u8,
     ciphertext_digest: [32]u8,
     cipher: []const u8,
+    envelope_cipher: []const u8,
     changed: bool = false,
     key_id: [local.common_secret_contract.max_identity_bytes]u8,
     key_id_len: usize,
@@ -403,6 +406,7 @@ pub fn finishAudit(opened: *const Open) !Verification {
         .receipt = opened.h.receipt,
         .sha256 = audit.hasher.finalResult(),
         .cipher = opened.cipher.suite.name(),
+        .envelope_cipher = audit.envelope_cipher,
         .ciphertext_digest = opened.h.ciphertext_digest,
         .key_id = audit.key_id,
         .key_id_len = audit.key_id_len,
@@ -472,7 +476,7 @@ test "raft snapshot rewrap authenticates source and retry without rewriting fram
         \\{"active":"a","keys":[{"id":"a","key":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]}
     });
     try tmp.dir.writeFile(io, .{ .sub_path = "new", .data =
-        \\{"active":"replacement","keys":[{"id":"replacement","key":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}]}
+        \\{"active":"replacement","keys":[{"id":"replacement","cipher":"aes256-gcm","key":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}]}
     });
     const old_path = try tmp.dir.realPathFileAlloc(io, "old", a);
     defer a.free(old_path);
@@ -499,6 +503,9 @@ test "raft snapshot rewrap authenticates source and retry without rewriting fram
     const before = try verify(a, io, source, 72, 4, old);
     const after = try rewrap(a, io, source, staged, 72, 4, old, next);
     try std.testing.expect(after.changed);
+    try std.testing.expectEqualStrings("xchacha20-poly1305", before.envelope_cipher);
+    try std.testing.expectEqualStrings("aes256-gcm", after.envelope_cipher);
+    try std.testing.expectEqualStrings(before.cipher, after.cipher);
     try std.testing.expectEqualDeep(receipt, after.receipt);
     try std.testing.expectEqualStrings("replacement", after.keyId());
     try std.testing.expect(!std.mem.eql(u8, &before.sha256, &after.sha256));

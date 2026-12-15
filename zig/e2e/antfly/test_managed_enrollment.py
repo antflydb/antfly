@@ -3857,6 +3857,8 @@ def _assert_raft_cipher_retirement(observed, audit_retirement):
         suites.add("chacha20-poly1305")
     for wrapper in observed["wrappers"]:
         suites.add(wrapper["cipher"])
+        if wrapper["role"] in ("snapshot", "projection", "primary"):
+            suites.add(wrapper["envelope_cipher"])
         if wrapper["role"] == "primary_file":
             suites.update((wrapper["envelope_cipher"], wrapper["scope_cipher"]))
         elif wrapper["role"] == "primary_field":

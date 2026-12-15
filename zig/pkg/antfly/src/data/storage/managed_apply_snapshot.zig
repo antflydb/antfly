@@ -302,7 +302,23 @@ pub const RetainedEvidence = struct {
     }
 };
 
+const CheckpointCiphers = struct {
+    envelope_cipher: []const u8,
+    manifest_cipher: []const u8,
+    runs: u64,
+    aes256_gcm_runs: u64 = 0,
+    chacha20_poly1305_runs: u64 = 0,
+};
+
+pub const TransferCiphers = struct {
+    payload: struct { envelope_cipher: []const u8, cipher: []const u8 },
+    witness: ?[]const u8 = null,
+    primary: ?CheckpointCiphers = null,
+    frozen: ?CheckpointCiphers = null,
+};
+
 pub const TransferKeys = struct {
+    ciphers: TransferCiphers,
     payload_key_id: []u8,
     witness_key_id: ?[]u8 = null,
     primary_key_id: ?[]u8 = null,
@@ -499,10 +515,11 @@ pub const Authority = struct {
         if (index == 0 or term == 0 or witness.len > witness_limit) return error.InvalidSnapshot;
         var name_buf: [96]u8 = undefined;
         const expected = payloadIdentity(try self.name(&name_buf, group, index));
-        var keys: TransferKeys = .{ .payload_key_id = undefined };
+        var keys: TransferKeys = .{ .payload_key_id = undefined, .ciphers = .{ .payload = undefined } };
         var frames = try codec.Opener.initScopedWithKeyId(a, self.provider, reader, expected, @min(max_bytes, payload_limit), &keys.payload_key_id);
         defer frames.deinit(a);
         errdefer keys.deinit(a);
+        keys.ciphers.payload = .{ .envelope_cipher = frames.header.envelope_cipher.name(), .cipher = frames.header.cipher.name() };
         if (frames.manifest.bytes.len != 16) return error.InvalidGroupStateSnapshot;
         var input = FrameInput{ .frames = &frames };
         const format = @import("../../replication/native_snapshot_delegate.zig");
@@ -535,12 +552,12 @@ pub const Authority = struct {
             hash.update(prefix[0..n]);
             var scope: PortableNativeScope = undefined;
             const native = try self.transferNativeKeys(io, group, index, identity.frozen_base != null, &scope, true);
-            keys.primary_key_id = try input.checkpointKeyId(a, &hash, std.mem.readInt(u64, header[64..72], .little), native.primary);
+            keys.primary_key_id = try input.checkpointKeyId(a, &hash, std.mem.readInt(u64, header[64..72], .little), native.primary, &keys.ciphers.primary);
             if (native.frozen) |frozen| {
                 var count: [8]u8 = undefined;
                 try input.read(&count);
                 hash.update(&count);
-                keys.frozen_key_id = try input.checkpointKeyId(a, &hash, std.mem.readInt(u64, &count, .little), frozen);
+                keys.frozen_key_id = try input.checkpointKeyId(a, &hash, std.mem.readInt(u64, &count, .little), frozen, &keys.ciphers.frozen);
             }
             const digest = hash.finalResult();
             if (!try input.matches(digest.len, &digest) or input.position != total) return error.InvalidSnapshot;
@@ -554,7 +571,9 @@ pub const Authority = struct {
                 try parsed.value.requireFor(group, index, term, total);
                 if (parsed.value.native_size != size or !std.meta.eql(parsed.value.stream.identity, identity) or
                     !std.mem.eql(u8, &parsed.value.stream.footer_digest, &digest)) return error.InvalidSnapshot;
-                keys.witness_key_id = try a.dupe(u8, (try record.decode(witness)).key_id);
+                const view = try record.decode(witness);
+                keys.witness_key_id = try a.dupe(u8, view.key_id);
+                keys.ciphers.witness = view.cipher.name();
             }
         }
         try input.finish();
@@ -674,7 +693,11 @@ const FrameInput = struct {
 
     /// Validate the NRSP4 controls and file digests without staging any runs.
     /// Each envelope can predate the payload and have a distinct wrapping key.
-    fn checkpointKeyId(self: *FrameInput, a: Allocator, overall: *std.crypto.hash.sha2.Sha256, count: u64, owner: local.storage_lsm_backend.DirectoryKey) ![]u8 {
+    fn checkpointKeyId(self: *FrameInput, a: Allocator, overall: *std.crypto.hash.sha2.Sha256, count: u64, owner: local.storage_lsm_backend.DirectoryKey, evidence: *?CheckpointCiphers) ![]u8 {
+        const Run = local.storage_lsm_backend_run_cipher.Reader;
+        var scope: ?local.storage_lsm_backend_wal.Protection = null;
+        defer if (scope) |*key| key.deinit();
+        var counts: CheckpointCiphers = undefined;
         var key_id: ?[]u8 = null;
         errdefer if (key_id) |id| a.free(id);
         const format = local.storage_lsm_backend.checkpoint_format;
@@ -692,13 +715,23 @@ const FrameInput = struct {
             previous = id;
             if ((i == 0 and size > format.max_manifest_bytes) or (i == 1 and size > format.max_managed_key_bytes)) return error.InvalidSnapshot;
             const control = if (i < 2) try a.alloc(u8, @intCast(size)) else null;
+            // The authenticated transfer covers the entire file. Retain only
+            // its footer to establish the inner suite, even across frames.
+            var footer: Run.Footer = undefined;
+            if (i >= 2 and size < footer.len) return error.InvalidSnapshot;
             if (i == 0) manifest = control.?;
             defer if (i == 1) a.free(control.?);
             var hash = std.crypto.hash.sha2.Sha256.init(.{});
             var pos: usize = 0;
             while (pos < size) {
                 const part = try self.take(@intCast(size - pos));
-                if (control) |bytes| @memcpy(bytes[pos..][0..part.len], part);
+                if (control) |bytes| {
+                    @memcpy(bytes[pos..][0..part.len], part);
+                } else {
+                    const start: usize = @intCast(size - footer.len);
+                    const skip = start -| pos;
+                    if (skip < part.len) @memcpy(footer[pos + skip - start ..][0 .. part.len - skip], part[skip..]);
+                }
                 overall.update(part);
                 hash.update(part);
                 pos += part.len;
@@ -707,12 +740,25 @@ const FrameInput = struct {
             if (!try self.matches(digest.len, &digest)) return error.InvalidSnapshot;
             overall.update(&digest);
             if (i == 1) {
-                try format.verifyManagedControls(a, owner, control.?, manifest);
-                key_id = try a.dupe(u8, (try record.decode(control.?)).key_id);
+                scope = try format.openManagedControls(a, owner, control.?, manifest);
+                const view = try record.decode(control.?);
+                key_id = try a.dupe(u8, view.key_id);
+                counts = .{
+                    .envelope_cipher = view.cipher.name(),
+                    .manifest_cipher = if (format.isAesVersion(format.version(manifest))) "aes256-gcm" else "xchacha20-poly1305",
+                    .runs = count - 2,
+                };
                 a.free(manifest);
                 manifest = &.{};
+            } else if (i >= 2) {
+                const protection = if (scope.?.runs) |*key| key else return error.InvalidSnapshot;
+                switch (try Run.verifyFooter(&footer, size, protection, id)) {
+                    .aes_256_gcm => counts.aes256_gcm_runs += 1,
+                    .chacha20_poly1305 => counts.chacha20_poly1305_runs += 1,
+                }
             }
         }
+        evidence.* = counts;
         return key_id orelse error.InvalidSnapshot;
     }
 
@@ -882,6 +928,8 @@ test "data raft apply store verifies transfer keys only after the complete scope
     const keys = try authority.verifyTransferKeys(a, io, 17, 29, 3, &reader, "", encoded.len);
     defer keys.deinit(a);
     try std.testing.expectEqualStrings("transfer", keys.payload_key_id);
+    try std.testing.expectEqualStrings("xchacha20-poly1305", keys.ciphers.payload.cipher);
+    try std.testing.expect(keys.ciphers.primary == null and keys.ciphers.frozen == null and keys.ciphers.witness == null);
     try std.testing.expect(keys.witness_key_id == null);
     try std.testing.expect(keys.primary_key_id == null and keys.frozen_key_id == null);
     reader = .fixed(encoded);

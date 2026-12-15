@@ -60,8 +60,6 @@ from verify_gcs_retirement import (
 )
 from verify_retained_backup_keys import (
     MANAGED_CIPHERS,
-    MANAGED_PRIMARY_FORMAT,
-    PRIMARY_CIPHERS,
     ARCHIVE_CIPHERS,
     ARTIFACT_ROOTS,
     ROOT_EVIDENCE,
@@ -91,6 +89,7 @@ from verify_retained_backup_keys import (
     native_primary_owner_groups,
     physical_wrapper_locations as physical_wrapper_locations,
     raft_snapshot_members,
+    raft_wrapper_cipher_fields,
     reconcile_index_control_members,
     recovery_generation,
     s3_dependencies,
@@ -410,9 +409,7 @@ def raft_binding(copy):
         identity = {field: copy[field] for field in RAFT_ARTIFACT_FIELDS[fmt]}
         if fmt == "raft_cohort_selection":
             identity["phase"] = copy["phase"]
-        wrappers = {
-            w["role"]: (w["wrapping_key_id"], w["cipher"]) for w in copy["wrappers"]
-        }
+        wrappers = {w["role"]: w["wrapping_key_id"] for w in copy["wrappers"]}
     return fmt, identity, wrappers
 
 
@@ -543,6 +540,13 @@ def retained_bindings(entry, report, scan):
             )
             yield copy["expected_sha256"], (fmt, {k: copy[k] for k in ROOT_EVIDENCE})
             continue
+        if local and fmt == "directory_key":
+            if "envelope_cipher" in copy:
+                yield (
+                    ("envelope_cipher", copy["expected_sha256"]),
+                    copy["envelope_cipher"],
+                )
+            continue
         if local and fmt == "raft_snapshot":
             # An offline voter can retain a different cut. A fleet cannot
             # clear a transfer key if any such inventory checked only WALs.
@@ -557,6 +561,14 @@ def retained_bindings(entry, report, scan):
                     ("raft_snapshot_transfer", copy["digest"]),
                     (group, copy["index"], copy["term"], transfer),
                 )
+                # WAL rewraps and independent voter encryption preserve the
+                # authenticated transfer bytes. Compare exact roles and counts,
+                # even if the same suites are present under different keys.
+                if "transfer_ciphers" in copy:
+                    yield (
+                        ("raft_transfer_ciphers", copy["digest"]),
+                        copy["transfer_ciphers"],
+                    )
             identity = (
                 fmt,
                 copy["owner"],
@@ -575,7 +587,12 @@ def retained_bindings(entry, report, scan):
                     copy["size_bytes"],
                 ),
             )
-            # A header-only rewrap may change the wrapping key and total
+            if "envelope_cipher" in copy:
+                yield (
+                    ("envelope_cipher", copy["expected_sha256"]),
+                    copy["envelope_cipher"],
+                )
+            # A header-only rewrap may change the wrapper suite, key and total
             # length but it preserves the encrypted frames and logical cut.
             if copy["ciphertext_digest"] != EMPTY_SHA256:
                 yield ("raft_snapshot_payload", copy["ciphertext_digest"]), identity
@@ -639,15 +656,12 @@ def retained_bindings(entry, report, scan):
                 for name in (*RAFT_DIRECTORY_SCANS, "files"):
                     if name in copy:
                         yield (name, digest), copy[name]
-            if fmt == MANAGED_PRIMARY_FORMAT or fmt in RAFT_DIRECTORY_FORMATS:
-                for wrapper in copy["wrappers"]:
-                    role = wrapper["role"]
-                    for field in PRIMARY_CIPHERS.get(role, ("cipher",)):
-                        if field in wrapper:
-                            yield (
-                                (field, digest, role, wrapper.get("path")),
-                                wrapper[field],
-                            )
+            for wrapper in copy["wrappers"]:
+                role = wrapper["role"]
+                member = wrapper["path"] if fmt in RAFT_DIRECTORY_FORMATS else None
+                for field in raft_wrapper_cipher_fields(role):
+                    if field in wrapper:
+                        yield (field, digest, role, member), wrapper[field]
             continue
         if fmt not in ("afe", "aflite", "managed_afe", NATIVE_PRIMARY_AFE_FORMAT):
             continue
