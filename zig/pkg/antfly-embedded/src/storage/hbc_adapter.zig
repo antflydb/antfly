@@ -5571,7 +5571,11 @@ pub const HBCIndex = struct {
         split_audit = .empty;
     }
 
-    pub fn splitDiagnosticMode(_: *HBCIndex) !enum { normal, exact_route, fresh_children, uniform_route, batch_route, guard_route, representative_route, all_groups, unguarded_route } {
+    pub fn verifySplitRoutingMatrix(_: *HBCIndex) bool {
+        return builtin.is_test and platform.env.getenvBool("ANTFLY_BENCH_VERIFY_SPLIT_ROUTING");
+    }
+
+    pub fn splitDiagnosticMode(_: *HBCIndex) !enum { normal, exact_route, fresh_children, uniform_route, batch_route, guard_route, representative_route, all_groups, matching_rows, unguarded_route } {
         if (!builtin.is_test) return .normal;
         const mode = platform.env.getenv("ANTFLY_BENCH_SPLIT_DIAGNOSTIC") orelse return .normal;
         if (std.mem.eql(u8, mode, "exact_route")) return .exact_route;
@@ -5581,6 +5585,7 @@ pub const HBCIndex = struct {
         if (std.mem.eql(u8, mode, "guard_route")) return .guard_route;
         if (std.mem.eql(u8, mode, "representative_route")) return .representative_route;
         if (std.mem.eql(u8, mode, "all_groups")) return .all_groups;
+        if (std.mem.eql(u8, mode, "matching_rows")) return .matching_rows;
         if (std.mem.eql(u8, mode, "unguarded_route")) return .unguarded_route;
         return error.InvalidSplitDiagnostic;
     }
@@ -18514,6 +18519,10 @@ pub const HBCIndex = struct {
         if (builtin.is_test) if (test_rerank_capture_ordinal) |ordinal| {
             if (@import("antfly_vectorindex").hbc_index.refinement_trace_ordinal != null) {
                 const set = &view.quantized.rabit;
+                const extent = directory.entryLocation(node_id) orelse return error.Corrupted;
+                std.debug.print("passage_extent ordinal={d} posting={d} slot={d} offset={d} bytes={d}\n", .{
+                    ordinal, node_id, handle.entry_index, extent.offset, extent.len,
+                });
                 std.debug.print("passage_plane ordinal={d} posting={d} rows={d} bits={d} code_bytes={d} factor_bytes={d}\n", .{
                     ordinal, node_id, set.getCount(), set.ex_bits, std.mem.sliceAsBytes(set.ex_codes).len, std.mem.sliceAsBytes(set.ex_factors).len,
                 });
@@ -19915,7 +19924,7 @@ pub const HBCIndex = struct {
                 try s.artifact.readAllAt(out, s.start + offset);
             }
         };
-        const span: usize = if (builtin.is_test and @import("antfly_platform").env.getenvBool("ANTFLY_BENCH_WIDE_POSTINGS")) 1024 * 1024 else @TypeOf(dir.*).ordered_limit;
+        const span = @import("dense_perf_experiments.zig").orderedPostingSpan();
         const ordered = try dir.readOrderedBounded(self.alloc, self.runtimeIo(), &selected.?, Source{ .artifact = mapping, .start = base - origin, .request = &req }, span);
         if (builtin.is_test) std.debug.print("passage_ordered_reads calls={d} bytes={d} span={d}\n", .{ ordered.calls, ordered.bytes, span });
     }

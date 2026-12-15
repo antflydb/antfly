@@ -98,7 +98,7 @@ def prepare(plan, payload, *, duplicate_sample=False):
     return label_sample(rows, questions, tenants, held, duplicate_sample)
 
 
-def synthetic(copies):
+def synthetic(copies, *, mirrored=False):
     """Deterministic duplicate stress fixture independent of private source files."""
     if not 1 <= copies <= 512:
         raise ValueError("copies must be in [1, 512]")
@@ -116,6 +116,13 @@ def synthetic(copies):
             if i % copies == 0:
                 vector = unit()
             rows.append(dict(tenant=scope % 2, scopes=1 << scope, vector=vector))
+    if mirrored:
+        # Give each tenant the same vector distribution and query, but
+        # separate document keys. A foreign hit can have the perfect score.
+        for scope in range(1, 8, 2):
+            questions[scope]["vector"] = questions[scope - 1]["vector"]
+            for i in range(scope * 512, (scope + 1) * 512):
+                rows[i]["vector"] = rows[i - 512]["vector"]
     rng.shuffle(rows)
     return label_sample(rows, questions, [0, 1], [[] for _ in questions], True)
 
@@ -244,15 +251,17 @@ ROUTE_MODES = ("batch_route", "guard_route", "representative_route", "all_groups
 def route_budget(text, diagnostic):
     """Count requested prefix vectors. Device reads may be shared or cached."""
     records = re.findall(
-        r"split_route_budget members=(\d+) groups=(\d+) prefix=(\d+) requested=(\d+)",
+        r"split_route_budget members=(\d+) groups=(\d+) prefix=(\d+) requested=(\d+)(?=\n|$)",
         text,
     )
     activations = re.findall(
-        r"split_reuse members=(\d+) decoded=(\d+) exact_suffix=(\d+)", text
+        r"split_reuse members=(\d+) decoded=(\d+) exact_suffix=(\d+)(?=\n|$)", text
     )
     if (
         diagnostic not in ROUTE_MODES
         or not activations
+        or len(activations) != text.count("split_reuse ")
+        or len(records) != text.count("split_route_budget ")
         or len(records) != len(activations)
     ):
         raise ValueError("missing routing budget")
@@ -277,6 +286,43 @@ def route_budget(text, diagnostic):
                 max(0, groups - suffix) <= reads <= min(prefix, groups - 1)
             ):
                 raise ValueError("invalid representative count")
+        total += prefix
+        requested += reads
+    return dict(activated=triggered, prefix=total, requested=requested)
+
+
+def matching_budget(text):
+    """Check complete-row representatives separately from extended-code groups."""
+    reused = re.findall(
+        r"split_reuse members=(\d+) decoded=(\d+) exact_suffix=(\d+)(?=\n|$)", text
+    )
+    matching = re.findall(
+        r"split_matching members=(\d+) guarded=(true|false) groups=(\d+) prefix=(\d+) requested=(\d+)(?=\n|$)",
+        text,
+    )
+    if (
+        not reused
+        or len(reused) != text.count("split_reuse ")
+        or len(reused) != len(matching)
+        or text.count("split_matching ") != len(matching)
+    ):
+        raise ValueError("incomplete matching receipts")
+    triggered = total = requested = 0
+    for activation, record in zip(reused, matching, strict=True):
+        count, decoded, suffix = map(int, activation)
+        members, guarded, groups, prefix, reads = record
+        members, groups, prefix, reads = map(int, (members, groups, prefix, reads))
+        if not (
+            0 < groups <= members == count == decoded + suffix
+            and 0 < prefix == decoded < count
+        ):
+            raise ValueError("invalid matching population")
+        if guarded == "true":
+            triggered += 1
+            if not max(0, groups - suffix) <= reads <= min(prefix, groups - 1):
+                raise ValueError("impossible matching count")
+        elif reads or members != groups:
+            raise ValueError("inactive guard requested vectors")
         total += prefix
         requested += reads
     return dict(activated=triggered, prefix=total, requested=requested)
@@ -308,10 +354,15 @@ def receipts(
             "fresh_children",
             "uniform_route",
             "unguarded_route",
+            "matching_rows",
             *ROUTE_MODES,
         )
     ):
         raise ValueError("invalid split diagnostic")
+    if diagnostic == "matching_rows":
+        matching_budget(text)
+    elif "split_matching " in text:
+        raise ValueError("unexpected matching diagnostic")
     if diagnostic in ROUTE_MODES:
         route_budget(text, diagnostic)
     elif "split_route_budget " in text:
@@ -358,6 +409,25 @@ def receipts(
     ):
         raise ValueError("incomplete or changed reopen")
     return activations, rows[:count]
+
+
+def ordered_digests(text, seed, count):
+    """Require one physical-ID digest per checked probe before and after reopen."""
+    found = re.findall(
+        r"^split_rank order=(\d+) pass=([01]) ordinal=(\d+) sha256=([a-f0-9]{64})$",
+        text,
+        re.M,
+    )
+    if count < 1 or len(found) != 2 * count or text.count("split_rank ") != len(found):
+        raise ValueError("incomplete ordered ranking proof")
+    result = []
+    for index, (order, phase, ordinal, digest) in enumerate(found):
+        if int(order) != seed or (int(phase), int(ordinal)) != divmod(index, count):
+            raise ValueError("misordered ranking proof")
+        result.append(digest)
+    if result[:count] != result[count:]:
+        raise ValueError("changed ordered ranking on reopen")
+    return result[:count]
 
 
 def guarded_routing(text, *, diagnostic=None):
@@ -526,13 +596,20 @@ if __name__ == "__main__":
         action="store_true",
         help="sample 16,384 members without deduplicating vectors",
     )
+    parser.add_argument(
+        "--mirror-tenants",
+        action="store_true",
+        help="pair equal synthetic payloads and queries across distinct tenants",
+    )
     args = parser.parse_args()
+    if args.mirror_tenants and args.synthetic_copies is None:
+        parser.error("--mirror-tenants requires --synthetic-copies")
     if args.duplicate_sample and not args.questions:
         parser.error("--duplicate-sample requires --questions")
     if args.synthetic_copies is not None:
         if args.scoped or args.payload or args.questions:
             parser.error("synthetic mode accepts only the output path")
-        fixture = synthetic(args.synthetic_copies)
+        fixture = synthetic(args.synthetic_copies, mirrored=args.mirror_tenants)
     else:
         if not args.scoped or not args.payload:
             parser.error("supply scoped and payload files or --synthetic-copies")

@@ -552,6 +552,38 @@ class ProbeTest(unittest.TestCase):
                 self.assertIsNotNone(result["first_broad_rank_one_s"])
                 self.assertEqual(result["freshness_passed"], not any(errors))
 
+    def test_sequence_regression_invalidates_eventual_catch_up(self):
+        for initial, stale in ((1, (3, 3)), (1, (1, 4)), (1, (2, 4)), (3, (3, 4))):
+            with self.subTest(stale=stale), TemporaryDirectory() as td:
+                samples = iter([(initial, initial), (2, 4), stale])
+
+                def status():
+                    applied, target = next(samples, (4, 4))
+                    return {
+                        "dense_replay_applied_sequence": applied,
+                        "dense_replay_target_sequence": target,
+                    }
+
+                result = qualify(
+                    LifecycleProbes(
+                        Path(td) / "events", interval=0.001, scheduled=True
+                    ),
+                    active_query=lambda: response(row),
+                    active_row=row,
+                    replacement_row=row,
+                    replacement_targeted=Mock(side_effect=[response(), response(row)]),
+                    replacement_broad=lambda: response(row),
+                    index_status=status,
+                    write=lambda: None,
+                    timeout=1,
+                )
+                self.assertEqual(result["initial_target"], initial)
+                self.assertEqual(result["highest_target"], 4)
+                self.assertEqual(result["last_applied"], 4)
+                self.assertIsNotNone(result["first_caught_up_s"])
+                self.assertEqual(result["sequence_regressions"], int(stale != (2, 4)))
+                self.assertEqual(result["freshness_passed"], stale == (2, 4))
+
     def test_status_retry_closes_the_http_error_response(self):
         from io import BytesIO
         from urllib.error import HTTPError

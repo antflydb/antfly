@@ -78,6 +78,7 @@ PASSAGE_PAGE callers=1 hits=100 wave_ns=102 warm=false
                 {"physical_reads": True, "wave_s": False, "slowest_s": False},
             )
             for bad, message in (
+                ("passage_route control=hbc selected=hbc\n" + wide, "treatment"),
                 (wide.replace("c" * 64, "d" * 64), "oracle"),
                 (wide.replace("overlap=97", "overlap=96"), "workload"),
                 (wide.replace("bytes=512000", "bytes=511999"), "byte count"),
@@ -107,6 +108,46 @@ PASSAGE_PAGE callers=1 hits=100 wave_ns=102 warm=false
                 path.write_text(bad)
                 with self.assertRaises(ValueError):
                     ordered_posting_trial(path, plan, 1, 262144, recovery_metered=False)
+
+            marker = "passage_sparse_config mid_cap=96 span=262144"
+            sparse = log.replace(
+                "passage_ordered_reads calls=2 bytes=512000 span=262144", marker
+            )
+            for phase in ("false", "true"):
+                sparse = sparse.replace(
+                    f"PASSAGE_PAGE callers=1 hits=100 wave_ns=102 warm={phase}",
+                    f'passage_frozen_phases ordinal=0 warm={phase} profile={{"hbc_leaves_explored":96}}\n'
+                    f"PASSAGE_PAGE callers=1 hits=100 wave_ns=102 warm={phase}",
+                )
+            for receipt, span in zip(paths, (262144, 1048576, 1048576, 262144)):
+                receipt.write_text(sparse.replace("span=262144", f"span={span}"))
+
+            def sparse_trials():
+                return compare_posting_trials(
+                    paths,
+                    plan,
+                    1,
+                    {"0": "c" * 64},
+                    recovery_metered=False,
+                    sparse_cap=96,
+                )
+
+            self.assertEqual(sparse_trials()["trials"][0]["posting"]["calls"], 0)
+            with self.assertRaisesRegex(ValueError, "sparse"):
+                compare_spans()
+            for bad in (
+                sparse.replace(marker, ""),
+                sparse.replace("mid_cap=96", "mid_cap=95"),
+                sparse.replace("span=262144", "span=1048576"),
+                sparse.replace('explored":96', 'explored":97', 1),
+                sparse.replace('explored":96', 'explored":0'),
+                sparse.replace("hbc_leaves_explored", "unknown"),
+                sparse + marker + "\n",
+                log + marker + "\n",
+            ):
+                paths[0].write_text(bad)
+                with self.assertRaisesRegex(ValueError, "sparse"):
+                    sparse_trials()
 
     def test_posting_span_must_activate_before_the_cold_boundary(self):
         record = "passage_ordered_reads calls=2 bytes=512000 span=262144\n"

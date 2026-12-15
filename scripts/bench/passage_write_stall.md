@@ -2874,9 +2874,9 @@ defaults unchanged.
 
 #### Wider ordered posting reads and memory during dispatch
 
-On Linux with ordered posting reads enabled, set
-`ANTFLY_BENCH_WIDE_POSTINGS=1` in the test binary to raise the per-read
-limit from 256 KiB to 1 MiB. The four-worker directory and eight-buffer
+On Linux with ordered posting reads enabled, the default maximum is
+1 MiB. Set `ANTFLY_BENCH_WIDE_POSTINGS=0` in the test binary to
+reproduce the previous 256 KiB control. The four-worker directory and eight-buffer
 process limits still apply. At most 8 MiB of temporary read buffers
 can be active in the wide arm. The planner still stops at an unselected
 slot and authenticates each selected entry. Run the standalone check
@@ -6558,8 +6558,8 @@ wave and physical read ranges overlap the control. No arm reached
 ### Comparing contiguous posting reads
 
 Run the standalone four-bit fixture at widths one and eight in
-control, candidate, candidate, control order. Use 256 KiB as the
-control and set `ANTFLY_BENCH_WIDE_POSTINGS=1` for 1 MiB. Keep
+control, candidate, candidate, control order. Use `ANTFLY_BENCH_WIDE_POSTINGS=0` for the 256 KiB
+control and `ANTFLY_BENCH_WIDE_POSTINGS=1` for 1 MiB. Keep
 the frozen schedule and the same generation inputs. Collect ten
 sustained warm rounds after each cold and warm wave.
 
@@ -6607,3 +6607,645 @@ Ordered bytes were identical at each width (108,039,424 for one,
 GiB. Both wider runs beat both controls on device reads and slowest
 caller at each width. Eight-caller wave ranges overlap. Keep the wider
 span experimental until the scheduled wave and sparse controls pass.
+
+### Checking sparse posting bypass
+
+Repeat both widths and the same span order with
+`ANTFLY_SEARCH_WIDTH_MID_CAP=96` and
+`ANTFLY_BENCH_PASSAGE_WARM_ROUNDS=10`. Profile every query. Freeze
+the independent four-bit scoped oracle at this search width before
+comparing spans. A narrower search can change the shortlist.
+
+Pass `sparse_cap=96` to `compare_posting_trials` with those digests.
+The standalone benchmark records the configured cap and span once
+per process. Both cold and warm phases must show 1–96 explored leaves
+per caller and no ordered read records. Missing profiles, missing or
+duplicate configuration, changed candidate counts and unrelated
+projection or sharing treatments invalidate the comparison. Zero
+ordered calls means the planner was bypassed. Compare whole-device
+reads and bytes, wave and slowest-caller time, warm p95 and peak RSS
+to check for regressions. No speedup is expected on this path.
+
+### Check replacement sequence continuity
+
+A scheduled lifecycle trial tracks one replacement in one process. Its
+summary returns `initial_target`, `highest_target`, `last_applied` and
+`sequence_regressions`. Inspect the sequence events alongside the
+targeted and broad probes. After the final row is visible, catch-up
+requires the applied sequence to equal the highest target observed
+and that target to exceed the pre-write value.
+
+A decrease in either counter invalidates freshness even if the
+replacement later recovers. A flat backlog may still pass. The
+negative controls inject 2/4 followed by 3/3 or 1/4 and then 4/4.
+The first two transitions respectively lower the target and the
+applied sequence. Another control starts at 3/3 before dispatch,
+drops to 2/4 on the first post-write sample and recovers to 4/4.
+The positive control repeats 2/4 before 4/4.
+These checks can detect a discontinuity in sampled progress. Also
+verify the server process identity across the trial because a restart
+can restore monotonic counters.
+
+### Linux ordered posting span decision
+
+On the matched four-vCPU, 8 GiB VM at 300 read IOPS, the standalone
+DB fixture rebuilt 290,936 rows with four-bit HBC for each invocation.
+The binary came from `7385046dfd`, before changing the default. Both
+spans ran in the same binary. Rebuilds took 170.40–184.38 s outside
+the query window. Primary pages were evicted. Recovery ran separately
+and had no independent I/O meter here. Each row below is a separate
+process. The order within each width is control, candidate, candidate,
+control. Device MB uses decimal units.
+
+| Callers | KiB | Ordered calls | Device reads | Device MB | Slowest s | Wave s | Warm p95 ms |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 256 | 636 | 1,140 | 141.75 | 3.799 | 3.799 | 29.32 |
+| 1 | 1,024 | 176 | 636 | 140.41 | 2.102 | 2.102 | 31.82 |
+| 1 | 1,024 | 176 | 660 | 140.41 | 2.203 | 2.203 | 31.86 |
+| 1 | 256 | 636 | 1,162 | 141.75 | 3.808 | 3.808 | 31.35 |
+| 8 | 256 | 734 | 3,220 | 168.92 | 10.322 | 10.699 | 37.35 |
+| 8 | 1,024 | 220 | 2,644 | 168.53 | 7.907 | 8.818 | 33.94 |
+| 8 | 1,024 | 224 | 2,685 | 169.99 | 8.397 | 8.916 | 33.90 |
+| 8 | 256 | 729 | 3,203 | 169.22 | 10.603 | 10.712 | 37.92 |
+
+Ordered bytes stayed at 108,039,424 for one caller and 112,586,176
+for eight. Peak RSS including rebuild ranged from 2.76 to 3.14 GiB.
+Both wide runs beat both controls on device reads, slowest caller and
+wave time at both widths. Single-caller warm p95 increased. The ten
+samples per single-caller run give a noisy upper percentile. Keep that
+metric visible in release qualification.
+
+The sparse control capped selection at 96 leaves. No caller entered
+ordered reads. One caller issued 516–531 reads and took 1.703–1.712 s.
+Eight callers issued 2,450–2,522 reads for 64.91–65.24 MB and finished
+in 8.214–9.363 s. Warm p95 stayed below 29 ms. These differences
+measure variability on the bypass path. Across both workloads the
+72 cold and 72 warm results matched their respective scoped oracles.
+
+Use the 1 MiB maximum on Linux for adjacent selected cold ranges.
+The buffer starts at 256 KiB for short ranges and is released before
+growth. Eight simultaneous buffers bound process scratch to 8 MiB.
+Sparse and already verified slots retain their existing paths.
+`ANTFLY_EXPERIMENT_ORDERED_POSTING_READS=0` disables ordered reads.
+The DB comparison establishes neither concurrent recovery latency nor
+HTTP availability. Keep those as separate gates.
+
+### Isolating the repetitive-leaf guard on a populated replacement
+
+Use the frozen 128 × 128 standalone trial with scheduled maintenance,
+late observation, 32 recall probes and evicted process restart. Check
+persisted four-bit precision on both indexes. Keep the retained source
+read-only and restore each trial into an empty writable directory on
+the capped device. The first three arms used the same v0.3.x binary at
+`32c42928dd` (SHA-256
+`3d3b3c3d653b76bbf3e2a736cc7dba1d6b0e4ce90f23ee2cd1402b31ebcc8521`).
+
+| Split routing | Prefix loads / 14,385 | Replay reads | Write p95 ms | Targeted s | Caught up s | Broad rank one s | Reader successes | Child DB open s |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Default | 14,247 | 28,763 | 326 | 100.52 | 100.86 | 102.09 | 9,372 | 48.18 |
+| `unguarded_route` | 0 | 11,836 | 237 | 33.19 | 34.15 | 43.63 | 4,022 | 54.99 |
+| `all_groups` | 5,553 | 19,617 | 257 | 68.43 | 69.15 | 71.11 | 6,603 | 55.28 |
+
+Set `ANTFLY_BENCH_SPLIT_DIAGNOSTIC` only for the named controls.
+The default paid for exact routing on 90 of 91 eligible splits.
+All arms acknowledged 16,384 writes, continued serving the known
+positive, verified scope and projections, reached the target sequence
+in the original process and preserved 100 ordered HBC hits after
+restart. Only the default exceeded the 90-second deadline in this
+comparison. The independent child opens measure an embedded DB with
+evicted pages. They cannot establish public document readiness.
+Reader counts cover different durations. Device totals include
+competing work in the cgroup. Prefix loads are logical requests.
+
+Run `python3 scripts/bench/passage_replacement_audit.py LOG` with
+`--mode` matching the diagnostic, if any. It checks both process
+summaries, applied coverage, three observation times, the reader,
+write percentiles, restart and routing counters. A diagnostic receipt
+cannot serve as a default pass. Leave `ANTFLY_BENCH_DISABLE_SPLIT_PROOF`
+unset for timed comparisons. Its presence disables document-bound
+digest reuse even when the value is zero. The audit rejects this control
+and logs with per-member capture enabled. This check covers the bounded DB trial.
+Public HTTP qualification and separately paired recall remain required.
+
+### Complete encoded-row representatives
+
+The test-only `matching_rows` treatment keeps the existing one-sixth
+repeat threshold. Only guarded splits group by all encoded scoring data
+under the same origin. The hash selects possible matches. The comparison
+checks the extended bytes, sign words, code count, centroid distance,
+both dot products and both refinement factors bit for bit. Equal encodings
+still permit different float32 payloads. A representative affects only
+the clustering input. Each document keeps its identity, stored vector,
+scoring data, and independent placement.
+
+Prefer exact coordinates from the batch suffix. Fetch one existing
+vector for each remaining group into compact slots at the start of the
+split matrix. Expand in reverse order so no destination overwrites an
+unconsumed source. Unique rows in a guarded leaf retain their own exact
+coordinates. No second full matrix is required.
+
+Repeat the public seven-copy procedure above with
+`ANTFLY_BENCH_SPLIT_DIAGNOSTIC=matching_rows` on the candidate. Pair
+with `ANTFLY_HBC_SPLIT_REUSE=0` controls, then repeat both sides with
+`ANTFLY_BENCH_SPLIT_MUTATIONS=1`. Supply the matching `mutations`
+argument and `diagnostic="matching_rows"` to `paired_observations`.
+Use `matching_budget` for the prefix counts.
+
+Across orders 17, 31 and 83, the local main Debug trial loaded 4,586
+of 16,049 prefix vectors for the 100 guarded splits. For all 24
+query/order pairs it matched exact split hit counts at both cutoffs.
+The aggregate hits at 10 and 100 were 164 and 1,483. Repeating with
+128 tenant changes, 64 deletes and 64 inserts per build gave 181 and
+1,691 hits for each method. Each arm checked its own ordering on reopen.
+These are paired recall checks, not a guarantee of identical ANN rankings
+across routing algorithms.
+
+### Bounded matching-row experiment
+
+In a single matched four-bit run with 128 batches of 128 rows, complete
+encoded-row matching requested 5,445 of 14,385 old coordinates across
+90 guarded splits. The cgroup issued 20,435 reads (271,032,320 bytes).
+Write p95 was 235 ms. Targeted visibility took 70.48 seconds, applied
+sequence reached 8845 of 8845 in 70.90 seconds and broad rank one took
+72.58 seconds from the last acknowledgement. The active reader completed
+6,663 checks without an error. The evicted child took 55.49 seconds to
+open and reproduced the 100 ordered hits.
+
+The repeated shipping control issued 28,392 reads and reached the target
+in 100.20 seconds, again missing the 90-second gate. The diagnostic
+passed once. Treat its result as provisional pending replication and
+paired recall. Neither an embedded open nor a diagnostic run qualifies
+the public service.
+
+### Cross-tenant split control
+
+Use Python 3.11 or later from `zig/` with the local DB test binary.
+
+```sh
+zig build install-passage-replacement-bench
+python3.13 ../scripts/bench/passage_split_mirror.py zig-out/bin/passage-replacement-bench
+```
+
+This generates a public synthetic fixture without a corpus or server.
+It pairs eight scopes across two tenants. Each pair shares a query and
+identical seven-copy vector groups with distinct document identities.
+The filter ID list includes foreign keys, so an incorrect result can
+have a perfect score. Exhaustive scoped cosine labels include boundary
+ties. Each run checks tenant, page, uniqueness and ordered hits after
+reopening its own DB. The current comparison checks both recall and ordered
+identity. For each probe, the fixture hashes the 100 physical row numbers
+in rank order as little-endian 64-bit integers. This catches substitutions
+even among tied results. The checker rejects incomplete or changed reopen
+digests and fails if matching rows change any ranking or recall count
+relative to the default. It reports the separate exact-split comparison
+because changing the partitioning algorithm can change ANN results.
+
+The mirrored driver also sets `ANTFLY_BENCH_VERIFY_SPLIT_ROUTING=1` on
+the matching arm. Each guarded split loads the original vectors through
+the same read view and compares the complete transformed float32 matrix
+byte for byte. The extra loads affect cache residency. The replacement
+performance audit rejects any receipt with these checks enabled.
+
+For each of three insertion orders, build with exact splits, current
+defaults and the matching-row diagnostic. Repeat after moving 128
+documents between tenants, deleting 64 and inserting 64. The receipt
+requires the observed diagnostic markers, the fixture digest, both
+search passes and the targeted mutation checks. Compare requested
+prefix rows separately from physical reads. A matching-row plan
+declined for size or allocation pressure falls back to exact routing
+and emits a distinct diagnostic so neither arm can count it as a pass.
+A real vector load failure still propagates to the caller.
+
+On both local Debug builds the three insertion orders agreed across
+all three treatments on each of 24 query/order hit counts at both
+cutoffs, separately before and after mutations. They scored 208 of
+240 hits at 10 and 1,756 of 2,400 at 100 before mutation. The mutated
+builds scored 220 and 1,800. The 96 guarded splits requested 2,128
+old vectors with matching rows versus 15,246 with the default in
+each comparison. The broad search checks reject foreign IDs even
+when an identical vector belongs to the other tenant.
+
+The ordered comparison on main `e6554c8b10` and v0.3.x `8f4705bc1b`
+verified 33,718 routing rows across 192 guarded splits per branch. All
+48 scoped probe/order/mutation combinations returned the same ordered
+100 hits on all three arms and on reopen. Running without the additional
+coordinate reads produced the same comparison results. These checks
+establish equality on this synthetic workload. Equal encoded rows in
+general do not prove equality of the underlying float32 inputs.
+
+### Matching-row recall on the frozen sample
+
+The v0.3.x Linux diagnostic used 16,384 sampled members with natural
+duplicates, 408 scoped variants of 90 questions, orders 17, 31 and 83
+and balanced effort. Each fresh process checked the ordering again on
+reopen. The 1,224 query/order pairs matched the corresponding earlier
+shipping guard's hit counts at both cutoffs on the same fixture digest.
+The 12 guarded events out of 427 eligible splits requested 424 old
+vectors versus 1,997 for the guard. Across all eligible splits there
+were 70,563 old rows. The sample has much less repetition than the
+populated replacement shard.
+
+| Cutoff | Exact splits | Matching rows | Difference in percentage points | Paired 95% interval |
+| --- | ---: | ---: | ---: | ---: |
+| 10 | 98.791% | 98.325% | −0.466 | [−0.703, −0.235] |
+| 100 | 95.063% | 94.573% | −0.490 | [−0.685, −0.302] |
+
+The bootstrap resamples whole questions with their variants and
+insertion orders. Both intervals include losses beyond 0.5 points
+relative to exact splits. Matching an earlier approximate control
+does not establish that budget or generalize to other corpora.
+The Linux trial preceded the collision and allocation hardening.
+
+### Comparing the repeated replay
+
+Use `passage_replacement_audit.py --compare-matching LATE_A LATE_B MATCH_A MATCH_B`
+on the private host. Only the two historical controls may have a
+deadline failure. Both must otherwise pass the reader, sequencing,
+maintenance, restart, write and scope checks. Each diagnostic must pass
+individually and beat both controls on reads, old vectors requested and
+all three milestones. The comparison also checks sequence observations,
+split counts, guard activations and prefix population. Keep the binary,
+input snapshot and device settings fixed within each arm independently
+of this receipt check.
+
+| Treatment | Applied at ack | Target | Physical reads | Write p95 ms | Targeted s | Caught up s | Rank one s | Active checks |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Default A | 8715 | 8845 | 28,763 | 326 | 100.52 | 100.86 | 102.09 | 9,372 |
+| Default B | 8715 | 8845 | 28,392 | 262 | 99.89 | 100.20 | 101.20 | 9,299 |
+| Matching A | 8715 | 8845 | 20,435 | 235 | 70.48 | 70.90 | 72.58 | 6,663 |
+| Matching B | 8715 | 8844 | 19,856 | 269 | 69.07 | 69.51 | 71.27 | 6,460 |
+
+Each diagnostic independently covered its target and reproduced 100
+ordered HBC hits on reopen. Both requested 5,445 prefix vectors versus
+14,247 for each default. The strict comparison **fails** because the
+second diagnostic observed a different target. All four acknowledged
+128 batches of 128 writes. The target comes from the primary store's
+last replay sequence sampled after resuming the worker. That number
+alone cannot tell when the difference arose. New receipts record
+`passage_replay_cuts` immediately before dispatch, after the last
+acknowledgement and after resuming. Do not mix those receipts with
+older ones for a paired pass. The production default remains unchanged.
+
+### Separating acknowledged batches from primary progress
+
+With `ANTFLY_BENCH_METRICS=1`, the fixture records
+`passage_write_sequences` from each successful batch profile. This
+uses the same DB commit path and write acknowledgement level as the
+timed fixture. Sequence output occurs after the timed write loop.
+A sequence must advance strictly and stay within the primary cuts
+recorded at dispatch and acknowledgement. The replacement must still
+cover the target observed after worker resume, including any intervening
+work. The audit reports positions before the first foreground commit,
+between commits, after the last commit and after acknowledgement.
+A gap alone does not identify a particular writer. The primary store
+can reserve a position without committing it.
+
+For a synthetic cross-check, run the standalone replacement test with
+metrics, `ANTFLY_BENCH_REPLACEMENT_LARGE=1`,
+`ANTFLY_BENCH_REPLACEMENT_SEED_ROWS=1024`,
+`ANTFLY_BENCH_REPLACEMENT_PROCESS_RESTART=1` and
+`ANTFLY_BENCH_REPLACEMENT_BACKLOG=1`. Independently toggle
+`ANTFLY_BENCH_REPLACEMENT_MAINTENANCE` and
+`ANTFLY_BENCH_READ_REPLACEMENT_SEED` between 0 and 1.
+
+All four local release-branch Debug runs started at 9, committed
+sequences 10 through 137 and reopened at 137 with the same ordered
+100 hits. They did not reproduce the extra positions seen on the
+populated shard. Older receipts without a batch profile array
+report no foreground breakdown. A paired comparison cannot mix
+instrumented and uninstrumented receipts.
+
+For a separate diagnosis, set `ANTFLY_BENCH_REPLAY_INVENTORY=1` with
+metrics and backlog enabled. Before the worker resumes, the fixture
+checks every acknowledged batch against one primary journal snapshot.
+It counts absent positions, other committed records, their dense hints
+and document and artifact key counts. An absent position alone cannot
+distinguish a skipped reservation from a record removed before inspection.
+This diagnostic reads journal pages and the performance audit rejects
+its receipts. Use `--suite-filter 'passage replay inventory'` on the
+standalone binary to test skipped reservations, unrelated commits,
+missing acknowledgements and incorrect lane attribution.
+
+### Repeat with three primary sequence observations
+
+The four-bit standalone fixture at `7d5f865eed` ran on the matched
+4-vCPU, 8 GiB Linux VM at 300 read IOPS. Each fresh copy began at
+8715 and acknowledged 128 batches of 128 rows while replay was paused.
+The primary sequence after worker resume always equaled the sequence at
+acknowledgement. All four reopened with 100 ordered HBC matches.
+
+| Run order | Ack sequence | Physical reads | Write p95 ms | Targeted s | Caught up s | Rank one s | Active checks |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Default A | 8845 | 30,968 | 284 | 108.35 | 108.90 | 111.34 | 10,444 |
+| Matching A | 8843 | 19,725 | 267 | 68.90 | 69.57 | 70.79 | 6,472 |
+| Matching B | 8843 | 20,183 | 290 | 70.52 | 71.86 | 72.93 | 6,579 |
+| Default B | 8843 | 29,083 | 279 | 100.30 | 100.77 | 103.08 | 9,419 |
+
+Both controls exceeded the 90-second deadline. All runs split 91 leaves
+with 90 guarded and 14,385 prefix rows. Matching requested 5,445 old
+vectors versus 14,247. The strict paired comparison still fails.
+Default A had already advanced two additional positions before worker
+resume. The binary predates per-batch sequence and journal diagnostics.
+An individual run cannot attribute those two positions retrospectively.
+
+Run the standalone binary with
+`--suite-filter 'document write progresses while vector writer'` for
+a deterministic example. The vector writer reserves a position, defers
+payload preparation under WAL pressure and releases admission. Another
+document commits before the vector retries. The snapshot then contains
+two committed records and one absent position. After reopen both
+documents are visible and the vector ranks first.
+
+A separate populated diagnostic at `ffee23ab61` enabled both inventory
+and `ANTFLY_BENCH_WRITE_STALL_TRACE=1`. It advanced from 8715 to 8844
+with 128 foreground records, one absent position and zero additional
+records. Restrict phase counts to the final 128 completed submissions
+before inventory, excluding setup writes. The batch after 108 commits
+crossed the gap. It entered primary submission twice, deferred and
+completed source preparation once and committed once. Every other batch
+submitted once and committed once. This identifies the cause in this
+diagnostic. The default again exceeded the deadline. Inventory timing
+is excluded from performance comparisons.
+
+### Populated four-bit routing oracle
+
+At `8f4705bc1b`, the matched VM ran the bounded replacement with
+`ANTFLY_BENCH_SPLIT_DIAGNOSTIC=matching_rows` and
+`ANTFLY_BENCH_VERIFY_SPLIT_ROUTING=1`. All 90 guarded splits had
+identical transformed coordinates across all 16,140 rows. The planner
+requested 5,445 of 14,247 old rows before the oracle loaded the originals.
+
+The run failed its 90-second deadline with the additional reads enabled.
+The same process subsequently reached 8843 of 8843 from 8715, returned
+the last vector at rank one and verified 100 projections and tenant
+scopes. The active reader completed 9,602 checks without error. The
+reopened process reproduced 100 ordered HBC hits. This diagnostic
+supports routing equivalence for the observed splits only. Exclude
+its timings from performance comparisons.
+
+### Isolating exact payload redirection with a populated reader
+
+Use the writer-image comparison above, with the scoped reader on the
+replacement seed and the default repetitive split guard. Compare the
+receipts privately with
+`python3 scripts/bench/passage_replacement_audit.py --compare-images CONTROL_A SHARED_A`.
+For two repeats supply `CONTROL_A CONTROL_B SHARED_A SHARED_B`. Keep the
+binary, original snapshot, inputs and VM settings fixed. The checker
+requires matching ordered result and page digests for each route, full
+image coverage, matching split work and verified redirect activity. It
+returns only aggregate observations. Run the ordinary release audit
+without writer images. It rejects both image treatments.
+
+The matched 4-bit Linux run at `8f4705bc1b` reconstructed 146,275,056
+bytes in 2,688 compact blocks per trial. Each run processed 14,539
+native matrix vectors. Both returned the same ordered results on each
+route, verified tenant scope and projections, and reopened at 8844 with
+100 ordered HBC hits. Preparation is outside the replay interval.
+
+| Run order | Preparation s | Redirects | Replay reads | Payload s | Write p95 ms | Catch-up s | Rank one s | DB open s |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Shared | 80.43 | 8,161 | 15,124 | 34.63 | 207 | 56.16 | 57.25 | 37.43 |
+| Control | 56.12 | 0 | 23,806 | 65.96 | 280 | 87.27 | 88.26 | 30.52 |
+
+Both runs acknowledged all 128 batches and started at 8715. Each had
+one unassigned journal position, after batch 111 with sharing and 115
+in the control. The checker reports different replay windows. These
+single observations cannot establish a repeated improvement.
+
+New receipts include `passage_source_deferrals`. Each counter records
+a reservation deferred before primary publication during source WAL
+admission. Counters cannot exceed the observed gaps before their
+respective commits. The checker reports any remaining positions as
+unassigned and compares the complete commit and deferral schedules.
+This collection adds no journal reads.
+
+The subsequent streaming collector reuses the open writer page's CRC
+to find one candidate per checksum. It requires identical length and
+bytes before recording a redirect. A collision loses a sharing
+opportunity. The collector releases its sample dictionary once the
+131,072-entry hit list fills and continues counting rows for admission.
+The measurements above predate this change. Sharing remains opt-in.
+Run `zig build antfly-cold-storage-test` locally or build the standalone
+Linux suite with `zig build install-cold-storage-tests -Dtarget=aarch64-linux-musl`
+and run `cold-storage-tests --require-no-skips` on the matched VM.
+
+### Streaming checkpoint verification with writer CRC reuse
+
+At v0.3.x `f1a7eab844`, the Linux arm64 ReleaseFast
+`source-vector-checkpoint-bench` had SHA-256
+`ba4aceff88715ef266443e8e3849e852fc0e2b37f726499ebd344974f9e523b3`.
+Use `zig build install-source-vector-checkpoint-bench --release=fast -Dstrip=true -Dtarget=aarch64-linux-musl`.
+On the 4-vCPU, 8 GiB VM the container used 1,536 MiB, no swap and
+a fresh ext4 workspace on the device capped at 300 reads/s.
+Set `ANTFLY_TEST_WORKSPACE` to that writable directory and
+`ANTFLY_BENCH_DENSE_IO_DEVICE` to the underlying device's major:minor.
+
+```sh
+ANTFLY_BENCH_INCREMENTAL_SHARING=1 ./source-vector-checkpoint-bench \
+  --suite-filter 'source checkpoint foreground write latency benchmark incremental payload sharing' \
+  --require-no-skips
+```
+
+Each distribution ran control, shared, shared, control. Both arms
+created compact metadata. Each cold probe resolved 1,334 logical
+references, checked the returned versions and compared the original
+payload bytes. The probe excludes HBC traversal, concurrent ingestion,
+projection and HTTP. Times below are seconds for the complete probe or
+checkpoint. The two observations per treatment appear in execution order.
+
+| Input | Control reads | Shared reads | Control cold | Shared cold | Control checkpoint | Shared checkpoint |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 8,192 unique | 2,448 | 2,448 | 8.120 / 8.110 | 8.116 / 8.107 | 1.572 / 1.497 | 1.533 / 2.359 |
+| 8,192 rows, 64 values | 2,443 | 474 | 8.117 / 8.114 | 1.526 / 1.522 | 1.426 / 1.171 | 1.454 / 1.450 |
+| 65,536 mixed | 4,129 | 3,652 | 13.710 / 13.724 | 12.122 / 12.108 | 2.534 / 2.061 | 2.234 / 1.955 |
+
+All 24 warm repeats issued zero device reads. Every reopened store
+preserved the live redirect count and original artifacts. Enabled runs
+retained 0, 8,128 and 16,320 redirects respectively, with peak charged
+scratch of 821,888, 528,832 and 27,584,320 bytes. Unique inputs emitted
+no redirect table. The isolated cold gains on repeated and mixed inputs
+do not establish the concurrent ingestion, p95 or restart gates. The
+comparison varies sharing itself and cannot isolate the cost of CRC
+reuse from the earlier collector.
+
+### Exact payload reuse during guarded four-bit splits
+
+ReleaseFast v0.3.x `a2498a2be2` ran on the matched 4-vCPU, 8 GiB
+Linux VM at 300 read IOPS. The standalone arm64 binary had SHA-256
+`c731b94e3a7e018bd97109ed5e108194819ddf9b439b8523ef2f3e5858ffd1fe`.
+Use the populated 128-batch replacement workload with the retained
+four-bit shard and default split routing. Set the test-only variable
+`ANTFLY_BENCH_DISABLE_SPLIT_PROOF=1` for the control. No offline
+sharing image or approximate routing override was used.
+
+The loader borrows raw float32 bytes within one pinned matrix load.
+A checksum nominates a candidate. Reuse requires a SHA-256 match
+against the resolved artifact reference using the requesting key,
+a supported unsourced header, dimensions and exact component bits.
+A failed proof takes the ordinary read path. Run the standalone tests
+with `--suite-filter 'split matrix payload proof' --require-no-skips`
+both ways, then `--suite-filter 'replay matrix reads exact native base' --require-no-skips`.
+To reproduce the mixed-origin fixture, set `ANTFLY_BENCH_SPLIT_COSINE=1`,
+`ANTFLY_BENCH_SPLIT_SOURCE_DELTAS=3` and `ANTFLY_BENCH_METRICS=1`.
+With proof enabled, the fixture reused 526 of 789 candidates and
+checked all 834 transformed rows.
+
+The table follows execution order. Times to applied sequence and
+broad rank one start at final write acknowledgement, before the worker
+resumes. Device reads and bytes use a separate baseline sampled just
+before resume. Open measures the cold standalone DB reopen.
+
+| Arm | Target | Reads | Bytes | Applied s | Rank one s | Write p95 ms | Concurrent reads | Open s |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Enabled A | 8845 | 22,098 | 271,237,120 | 78.21 | 79.64 | 335.4 | 7,277 | 48.65 |
+| Control A | 8844 | 29,325 | 337,563,648 | 102.10 | 104.04 | 291.3 | 9,615 | 56.99 |
+| Control B | 8845 | 30,170 | 332,689,408 | 105.26 | 107.07 | 333.0 | 9,739 | 55.07 |
+| Enabled B | 8844 | 23,021 | 276,836,352 | 79.91 | 81.48 | 281.5 | 7,412 | 55.18 |
+
+Both controls failed the 90-second deadline and later converged.
+All arms began at 8715 and requested 14,247 old vectors across
+90 guarded splits. Each enabled arm verified 7,862 candidates.
+Control A and Enabled B had identical committed sequences. The
+other pair each deferred two reservations at different positions.
+Every gap was accounted for. All active readers reported zero errors,
+100 projected hits passed scope checks and each child verified 100
+ordered HBC hits against its own pre-close result. These runs did
+not record cross-arm ranking digests. Cold DB open and public
+document readiness are separate measurements. This bounded trial
+does not qualify full-corpus serving latency.
+
+### Comparing ranked results during split payload reuse
+
+The earlier receipts preserve order across each restart. To compare
+across runs, use the same populated four-bit fixture and set
+`ANTFLY_BENCH_SPLIT_RECALL=32`. Enable
+`ANTFLY_BENCH_DISABLE_SPLIT_PROOF=1` only in the control. Keep the
+receipts on the private host and run the following for each pair.
+
+```sh
+python3 passage_replacement_audit.py --compare-proof control.log enabled.log
+```
+
+The check requires the same automatically chosen route, the same ordered
+IDs and projected pages for both the first successful broad probe and
+a forced HBC probe, and the same ordered IDs on 32 additional scoped
+queries. Each additional query checks page, tenant and uniqueness and
+measures recall against exhaustive cosine over the eligible new rows.
+Those queries exercise the 16,384 synthetic writes within a populated
+shard. They do not measure OfficeQA retrieval accuracy. The control may
+miss the observation deadline only if it subsequently passes the
+same-process convergence, rank, scope and restart checks.
+
+In 12 local four-query smoke runs across both branches, the adaptive
+planner sometimes chose exact scoring and sometimes HBC. Within each
+route the broad result order was stable. The two routes produced
+different orders. The auditor rejects a change of route.
+
+On Wolfspider the v0.3.x ReleaseFast binary at `72c5c1a9ef` had SHA-256
+`00b74d21f8f23a0b667c14350743c2298fe083b492dbb363f454790e20135acc`.
+The 4-vCPU, 8 GiB VM used the same 300-read-IOPS cap. Times are seconds
+from final acknowledgement. Rows follow execution order.
+
+| Arm | Deferred reservations | Reads | Applied s | Rank one s | Write p95 ms | Active reads |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Control A | 1 | 27,876 | 95.79 | 97.84 | 266.0 | 8,868 |
+| Enabled A | 0 | 22,173 | 78.20 | 78.47 | 243.9 | 7,117 |
+| Enabled B | 1 | 23,403 | 80.25 | 81.93 | 206.9 | 7,642 |
+| Control B | 2 | 28,552 | 99.19 | 100.48 | 264.4 | 9,332 |
+
+All four runs selected HBC. Each enabled run verified 7,862 payloads.
+All four pairings matched on ordered results and recall counts
+(123/320 at ten and 1,153/3,200 at 100). There were zero errors in
+32,959 active-reader checks. Each restarted process reproduced its
+100 ordered HBC hits. Both controls missed the 90-second deadline.
+No pair had identical commit and source-deferral positions, including
+the two runs with one deferral. Treat these as observed ranges.
+The strict timing comparison remains unqualified.
+
+### Reproducing a successful point read followed by four HTTP 503s
+
+Run the linked HTTP handler tests from `zig/`. The narrow filter runs
+the positive and negative cases against the same two-tenant fixture.
+
+```sh
+ANTFLY_BENCH_WRITE_STALL_TRACE=1 zig build antfly-storage-owner-source-test \
+  '-Dstorage-owner-source-test-filter=query joins cold owner recovery during the first successful transient inspection'
+zig build antfly-storage-owner-source-test \
+  '-Dstorage-owner-source-test-filter=restored primary fences old tenant'
+```
+
+Both cases pause the first transient inspection after its primary opens.
+The handler verifies both tenants' acknowledged documents, foreign-key
+denial and missing-key 404s through default and stale reads. The control
+then clears only the recorded foreground demand under the registry lock.
+The real idle inspection releases the last lease and enters physical
+close. Hold it there. Each present and absent request in both modes must
+wait at least five seconds and return the temporary storage error with
+HTTP 503 and Retry-After 1. Default requests acquired a consistency proof
+before the storage wait. Stale requests made no barrier calls. All four
+wait records had positive closing counts, zero saturated attempts and zero
+transient reads on both branches. Both modes worked again after close.
+
+The unmodified handoff kept the owner resident. Both tenants continued
+reading through the next six seconds with no additional owner open.
+The separate borrower saturation control had positive saturated attempts
+and zero closing observations. These are distinct reproducible paths to
+the same response. The historical logs lack the counters needed to
+identify a particular failed request. This test excludes network startup,
+and the separate numeric filter contention test exercises dense queries.
+
+### Retained four-bit snapshot preflight
+
+Before making the timed copy, run
+`python3 passage_snapshot.py /path/to/stopped/snapshot` inside the
+private VM against a read-only source. Reset the cache after verification.
+The check follows the two posting checkpoints' CURRENT pointers, ignores
+retired segments, validates the referenced AFPS directories and checks
+the AFQD member postings in every referenced base and delta. Streaming
+writers can omit the whole-directory CRC. Entry checksums cover the
+candidate data and exclude the separately verified projection plane.
+
+The retained four-bit source returned four segments covering sequence
+2274 and three covering sequence 8111. Physical memberships were
+301,933 and 2,073,375 respectively. These counts include old versions.
+The sequence describes checkpoint coverage before WAL replay. Neither
+value is a live row count or a freshness target. Check persisted
+precision and applied and target sequences again in the running engine.
+The earlier cold benchmark's original snapshot has one-bit postings and
+requires a separate four-bit rebuild.
+
+### Retained HTTP schedule adapter
+
+Use `passage_frozen.py` inside the private VM. This module supplies the
+schedule and checks. The operator's launcher still owns the disposable
+volume, server process, auth, frozen inputs, cache reset and restart.
+Keep private inputs and event streams on that VM. Export only aggregates.
+
+Bind each of the 408 entries to a no-argument callable returning the
+outer HTTP status and inner Antfly query response, the authorized tenant,
+and an independent ordered list of (ID, page) pairs for this four-bit
+configuration. Bind the write callback to the disposable replacement
+batch endpoint. It takes encoded bytes and returns the HTTP status and
+decoded batch response. Construct both adapters before timing.
+
+```python
+reads = FrozenReads(entries)
+writes = FrozenWrites(post_batch, batches, plan["replacement_row"])
+serving = reads.serving_only(serving_events_path)
+replacement = run_http(
+    url, plan, replacement_events_path, scheduled=True, frozen=reads,
+    write_schedule=writes, expected_initial_target=initial_target,
+    active_auth=active_auth, replacement_auth=replacement_auth,
+    writer_auth=writer_auth, timeout=deadline_s,
+)
+ingestion = writes.report
+```
+
+Serving starts cold with no warm-up. Replacement retains the existing
+known-positive preflight and cycles through the frozen list from slot
+zero until observation ends. Each skipped arrival consumes its slot.
+Report successful arrival latency alongside failed and skipped counts.
+After a write exception, keep the partial acknowledgement totals and
+discard the disposable trial. Restart checks run separately after
+same-process convergence. These helpers do not establish that the
+retained qualification ran.
