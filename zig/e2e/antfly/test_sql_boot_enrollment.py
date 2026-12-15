@@ -15,12 +15,14 @@
 
 """Exercise SQL boot controls across a real ML-DSA enrollment."""
 
+import base64
 import json
 import os
 import re
 import signal
 import subprocess
 import time
+from pathlib import Path
 
 import pytest
 import requests
@@ -588,3 +590,290 @@ def test_sql_boot_pin_survives_metadata_failover_and_owner_restart(
         assert _sql(cluster, f"SELECT id FROM {name}", api_url=writer)["rows"] == [
             [value]
         ]
+
+
+def _rewrap_replacement_primaries(cluster, node, groups):
+    from test_backup_restore import _table_directory_stores, _verify_directory_key
+
+    replica = cluster.root / f"data-{node}-replicas"
+    identity = (replica / "root_identity.checkpoint").read_bytes()
+    setting = f"ANTFLY_{cluster.backend.upper()}_PRIMARY_KEYRING"
+    old = cluster.process_env[setting]
+    old_id = json.loads(Path(old).read_text())["active"]
+    new = cluster.root / f"replacement-{node}.json"
+    new.touch(mode=0o600)
+    new.write_text(
+        json.dumps(
+            {"active": "next", "keys": [{"id": "next", "key": os.urandom(32).hex()}]}
+        )
+    )
+    stores = set()
+    for group in groups:
+        for directory, owner in _table_directory_stores(
+            replica, group, identity, cluster.backend
+        ):
+            previous = _verify_directory_key(
+                cluster.cli_binary, directory, owner, old, old_id
+            )
+            command = [
+                cluster.cli_binary,
+                "storage",
+                "rewrap-directory-primary",
+                directory,
+                owner,
+                old,
+                new,
+            ]
+            subprocess.run(command, capture_output=True, check=True, timeout=15)
+            current = _verify_directory_key(
+                cluster.cli_binary, directory, owner, new, "next"
+            )
+            assert current["store_id"] == previous["store_id"]
+            assert current["sha256"] != previous["sha256"]
+            _verify_directory_key(cluster.cli_binary, directory, owner, old, None)
+            stores.add(current["store_id"])
+    assert len(stores) == 4
+    if cluster.backend == "raft":
+        group = groups[0]
+        directory = (
+            replica / f"group-{group}" / f"node-{node}" / "raft-log" / "state-wal"
+        )
+        owner = f"antfly/data-raft/wal/v1/{identity[12:28].hex()}/{group}/{node}"
+        ring = Path(cluster.process_env["ANTFLY_RAFT_WAL_KEYRING"])
+        _verify_directory_key(
+            cluster.cli_binary,
+            directory,
+            owner,
+            ring,
+            json.loads(ring.read_text())["active"],
+        )
+        _verify_directory_key(cluster.cli_binary, directory, owner, new, None)
+        _verify_directory_key(cluster.cli_binary, directory, owner + "0", ring, None)
+    return setting, str(new)
+
+
+@pytest.mark.parametrize(
+    "three_by_three_backup_cluster",
+    [
+        pytest.param(
+            {
+                "backend": "raft",
+                "auth_enabled": True,
+                "data_voters": 4,
+                "protect_raft_wal": True,
+                "protect_primary": True,
+                "protect_raft_transfer": True,
+            },
+            id="raft",
+        ),
+        _quepaxa_backend(
+            auth_enabled=True,
+            data_voters=4,
+            protect_quepaxa_replica=True,
+            repair_placements=True,
+        ),
+    ],
+    indirect=True,
+)
+def test_enrolled_owner_becomes_encrypted_replacement_voter(
+    three_by_three_backup_cluster,
+):
+    from test_backup_restore import (
+        _assert_local_rows_at,
+        _assert_markers_absent,
+        _batch_cluster_docs_when_writable,
+        _create_cluster_table_when_admitted,
+    )
+
+    cluster = three_by_three_backup_cluster
+    if cluster.backend == "quepaxa":
+        cluster._enroll_store_roots()
+    table = "replicated_docs"
+    with requests.Session() as session:
+        session.auth = ("admin", AUTH_BOOTSTRAP_PASSWORD)
+        _create_cluster_table_when_admitted(cluster, session, table, {"num_shards": 1})
+        topology = wait_until(
+            lambda: cluster.fully_replicated_topology(
+                table, shard_count=1, replica_count=3
+            ),
+            timeout_s=90,
+        )
+        assert topology, cluster.debug_logs()
+        (group,) = topology[1]
+
+        def roster(snapshot):
+            return {
+                int(intent["record"]["local_node_id"])
+                for intent in snapshot["placement_intents"]
+                if int(intent["record"]["group_id"]) == group
+            }
+
+        original = roster(cluster.last_metadata_snapshots[0])
+        (incoming,) = set(cluster.data_node_ids) - original
+        outgoing = max(original)
+        index = cluster.data_node_ids.index(incoming)
+        writer = cluster.data_api_urls[index]
+        docs = {"before": {"body": os.urandom(32).hex()}}
+        _batch_cluster_docs_when_writable(cluster, session, table, inserts=docs)
+        cluster._enroll_store_roots(prepare_pq=True)
+
+        def close_owner(slot=index):
+            owner = cluster.data_procs[slot]
+            owner.send_signal(signal.SIGTERM)
+            assert owner.wait(timeout=30) == 0, cluster.debug_logs()
+
+        def observe(table_id=None, phase="ready"):
+            def current():
+                value = _boot_observation(
+                    cluster.metadata_admin_urls[leader - 1], table_id, node=incoming
+                )
+                if (
+                    not value
+                    or not value["registration_current"]
+                    or not value.get("record")
+                ):
+                    return None
+                return value if value["record"]["phase"] == phase else None
+
+            value = wait_until(current, timeout_s=30, interval_s=0.25)
+            assert value, cluster.debug_logs()
+            return value
+
+        leader = (
+            1
+            if cluster.backend == "quepaxa"
+            else cluster.metadata_stable_leader_id(timeout_s=30)
+        )
+        assert leader
+        close_owner()
+        observe(phase="clean")
+        cluster.restart_crashed_node(metadata=False, index=index)
+        observe()
+        # UNLOGGED creation selects the lowest ready boot. Drain lower
+        # numbers before DDL, then rejoin every original replica before
+        # requesting a change to the data voter roster.
+        for lower in range(index):
+            close_owner(lower)
+        result = _sql(
+            cluster,
+            "CREATE UNLOGGED TABLE local_cache (id BIGINT PRIMARY KEY)",
+            api_url=writer,
+        )
+        cache_id = int(result["ddl_receipt"]["table_id"])
+        _sql(cluster, "INSERT INTO local_cache VALUES (27)", api_url=writer)
+        pin = bytes(observe()["sql_binding_pq_key_id"])
+        assert len(pin) == 32 and any(pin)
+        receipt = observe(cache_id)["initialized"]
+        assert receipt["kind"] == "initialized" and receipt["version"] == 2
+
+        assert receipt["binding"]["descriptor"]["owner_node_id"] == incoming
+        if index:
+            cluster.restart_crashed_nodes(metadata=False, indices=range(index))
+            assert wait_until(
+                lambda: (
+                    cluster.fully_replicated_topology(
+                        table, shard_count=1, replica_count=3
+                    )
+                    == topology
+                ),
+                timeout_s=60,
+            ), cluster.debug_logs()
+
+        response = requests.put(
+            f"{cluster.metadata_admin_urls[leader - 1]}/internal/v1/nodes/{outgoing}/shutdown",
+            headers=internal_service_headers(),
+            json={"type": "remove", "reason": "e2e"},
+            timeout=10,
+        )
+        assert response.status_code == 202, response.text
+        successors = original - {outgoing} | {incoming}
+
+        def replaced():
+            cluster.assert_processes_alive()
+            snapshots = cluster.metadata_snapshots()
+            if not all(s and roster(s) == successors for s in snapshots):
+                return False
+            if cluster.backend == "quepaxa":
+                # The incoming replica has no epoch-one admission file.
+                if not all(
+                    (
+                        cluster.root
+                        / f"data-{n}-replicas"
+                        / f"quepaxa-data-admitted-{group}-epoch-2"
+                    ).is_file()
+                    for n in successors
+                ):
+                    return False
+            elif not all(
+                intent["serving_state"] == "serving"
+                for snapshot in snapshots
+                for intent in snapshot["placement_intents"]
+                if int(intent["record"]["group_id"]) == group
+            ):
+                return False
+            status = requests.get(
+                f"{cluster.metadata_admin_urls[leader - 1]}/internal/v1/nodes/{outgoing}/shutdown",
+                headers=internal_service_headers(),
+                timeout=5,
+            )
+            if status.status_code == 503:
+                return False
+            status.raise_for_status()
+            return status.json()["safe_to_terminate"]
+
+        assert wait_until(replaced, timeout_s=90), cluster.debug_logs()
+        snapshot = cluster.last_metadata_snapshots[0]
+        _assert_local_rows_at(
+            cluster, snapshot, [cluster.data_urls[index]], topology, docs
+        )
+        assert observe(cache_id)["initialized"] == receipt
+        close_owner()
+        observe(phase="clean")
+        survivor = min(original)
+        for i, proc in enumerate(cluster.data_procs):
+            if i != index:
+                proc.kill()
+                proc.wait(timeout=10)
+        # Rotate only the incoming replica. Neither primary nor change
+        # journal can fall back to the original key during quorum recovery.
+        setting, new = _rewrap_replacement_primaries(
+            cluster, incoming, (group, receipt["binding"]["shard_id"])
+        )
+        live = (index, cluster.data_node_ids.index(survivor))
+        cluster.restart_crashed_node(metadata=False, index=live[1])
+        with pytest.MonkeyPatch.context() as keys:
+            keys.setitem(cluster.process_env, setting, new)
+            cluster.restart_crashed_node(metadata=False, index=index)
+        boot = observe()
+        assert bytes(boot["sql_binding_pq_key_id"]) == pin
+        assert not boot["record"]["unclean_restart"]
+        adopted = observe(cache_id)["initialized"]
+        assert adopted["kind"] == "adopted" and adopted["version"] == 2
+        assert (
+            adopted["binding"]["physical_root_incarnation"]
+            == receipt["binding"]["physical_root_incarnation"]
+        )
+        assert _sql(cluster, "SELECT id FROM local_cache", api_url=writer)["rows"] == [
+            ["27"]
+        ]
+        fresh = {"after": {"body": os.urandom(32).hex()}}
+        _batch_cluster_docs_when_writable(
+            cluster,
+            session,
+            table,
+            inserts=fresh,
+            api_url=writer,
+            offline_data=tuple(i for i in range(4) if i not in live),
+        )
+        _assert_local_rows_at(
+            cluster,
+            snapshot,
+            [cluster.data_urls[i] for i in live],
+            topology,
+            docs | fresh,
+        )
+        close_owner()
+        markers = [item["body"].encode() for item in (docs | fresh).values()]
+        markers += [base64.b64encode(item) for item in markers]
+        for suffix in ("", "-replicas", "-snapshots"):
+            _assert_markers_absent(cluster.root / f"data-{incoming}{suffix}", markers)

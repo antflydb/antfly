@@ -4335,10 +4335,12 @@ grant stopped capture before the first shard read.
 The local executor compares plaintext within the statement memory
 budget. It disables distributed joins, prevents dynamic probe
 filters from passing keys to native scans, and clears allocations on
-release. Qualify protected filter inputs by relation in joins. Protected joins
-exclude held cursors and arbitrary expressions.
+release. A bare column name in a join requires grants for every matching
+protected input before SQL resolves ambiguity. Qualify the column to
+select a specific input. Protected joins exclude held cursors and
+arbitrary expressions.
 Direct reads and joins support ordering by output position, output alias
-or a direct column. Qualify input columns in joins. Sorting on a protected
+or a direct column. Sorting on a protected
 column requires its decrypt grant even if the result omits it. An output
 alias takes precedence over a same-named input column. An encrypted
 column’s ciphertext is never an equality key.
@@ -6177,7 +6179,9 @@ failure remains unexplained.
 
 For text transport, `armor(bytea)` emits PostgreSQL-compatible OpenPGP
 ASCII armor. The three-argument `armor(bytea, text[], text[])` overload
-accepts paired one-dimensional ASCII header arrays. `dearmor(text)`
+accepts paired one-dimensional ASCII header arrays. A colon followed by
+a space separates the key from its value. That sequence is valid in a
+value and raises SQLSTATE `22023` in a key. `dearmor(text)`
 validates the CRC-24 checksum and returns the original `bytea`.
 Use `pgp_sym_decrypt(dearmor(value), password)` to authenticate and
 decrypt an armored encrypted message. The ASCII armor checksum detects
@@ -6416,10 +6420,19 @@ require an offline migration or replacement from a verified backup.
 |---|---|
 | `ANTFLY_RAFT_PRIMARY_KEYRING` | Wrap local table, frozen history and change-journal keys. Owners bind the replica root incarnation, group and store purpose. |
 | `ANTFLY_RAFT_DATA_KEYRING` | Protect the data apply projection, including the root and per-group stores. |
+| `ANTFLY_RAFT_WAL_KEYRING` | Protect ordinary data-voter consensus logs and their local snapshot payloads. Requires primary, apply and transfer settings. |
 | `ANTFLY_RAFT_DATA_SNAPSHOT_KEYRING` | Wrap native checkpoints during transfer between voters. |
 | `ANTFLY_RAFT_DATA_SNAPSHOT_SCOPE` | Identify the transfer cohort with a shared nonzero 128-bit value in 32 hexadecimal characters. |
 
-Use all four settings for checkpoint transfer. Local wrapping keys may
+For ordinary data voters, configure the WAL keyring before creating
+replicas. Its owner includes the physical root incarnation, group ID and
+local node ID. Without this setting, ordinary consensus logs rely on
+encrypted volumes even with apply and transfer protection. Existing
+plaintext logs require offline migration or replacement. The setting
+does not cover metadata logs or support Raft return bindings.
+
+Use the primary, data, snapshot keyring and snapshot scope settings for
+checkpoint transfer. Local wrapping keys may
 differ between voters. All voters must share the transfer scope and have
 access to the corresponding transfer keys. Protocol 120 requires all
 applying peers to advertise support before activation. Retain historical
@@ -8671,6 +8684,29 @@ Validation reads pin the hidden target through its restore plan and scope.
 The native owner checks the physical pin against the current initialized
 image. Resolution and acknowledgments use the same scoped descriptor as
 transaction preparation.
+
+**Replacement data voter.** Stripped Debug CLI `af254d246378` passed
+`test_enrolled_owner_becomes_encrypted_replacement_voter` on encrypted
+APFS with Raft and QuePaxa. Each cluster used three metadata voters and
+four data nodes. The incoming data voter already owned an ML-DSA-87
+enrolled UNLOGGED table. A live drain replaced one voter in the replicated
+document group. With the incoming node stopped, the test rewrapped four
+primary and change-journal envelopes, rejected the previous key and
+restarted only two data nodes. That quorum recovered the existing
+document and committed another. The SQL row, pin and root survived.
+The test scanned the stopped incoming node's data, replica and snapshot
+directories for both document markers in raw and base64 form.
+
+Raft required the separate WAL keyring for that scan. With only primary,
+apply and transfer protection, a marker appeared in a consensus WAL run.
+The drill checks rejection of the wrong WAL key and owner at envelope
+verification. It does not rotate the WAL key. Signed SQL group reports
+and ordinary Raft inventory updates share one publication cursor. A
+directly consecutive signed update for a separate group can preserve the
+previous inventory base. QuePaxa can use complete WAL history before
+protocol 119 enables protected native snapshots. A mandatory snapshot
+still requires an available protected image. This drill keeps metadata
+membership and software versions fixed.
 
 ### Operator and hosted acceptance
 

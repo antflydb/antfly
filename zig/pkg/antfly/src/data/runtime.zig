@@ -34379,13 +34379,59 @@ pub const DataServer = struct {
         const runtime = try self.ensureBackendRuntime();
         const io = runtime.apiIo() orelse return error.BackendRuntimeUnavailable;
         const root = try local.storage_db_root_signing_identity.load(a, io, self.write_source.replica_root_dir);
-        _ = try self.submitNativeRelationBoot(a, source, .{
+        const signed = try self.attestNativeBinding(a, source, .{
             .metadata_group_id = proof.metadata_group_id,
             .identity = proof.boot.identity,
             .reporter_incarnation = proof.boot.reporter_incarnation,
             .native_instance = proof.boot.instance,
             .command = .{ .group_report = .{ .boot_generation = proof.boot.generation, .instance = proof.boot.instance, .report = report } },
         }, root, context);
+        // Native group updates and ordinary Raft inventory share one durable
+        // cursor. Serialize their writes so a busy boot sweep cannot continually
+        // overtake the inventory worker's rebase during its retry backoff.
+        const remote = self.remote_metadata;
+        if (remote) |client| self.store_report_publish_mutex.lockUncancelable(client.io);
+        defer if (remote) |client| self.store_report_publish_mutex.unlock(client.io);
+        _ = try self.sendNativeRelationBoot(a, signed, context);
+        if (remote != null) {
+            const basis = (try self.readStoreReportBasisWithContext(report.store_id, .{
+                .setting_admin = true,
+                .deadline_ns = context.deadline_ns,
+                .deadline_io = context.deadline_io,
+                .cancellation = context.cancellation,
+            })) orelse return error.UnknownStore;
+            try self.observeNativeStoreReport(group, signed.reporter_incarnation, try signed.digest(), basis);
+        }
+    }
+
+    fn observeNativeStoreReport(self: *DataServer, group: u64, incarnation: u64, digest: [32]u8, basis: @import("../metadata/sql/relation_lifecycle/boots.zig").ReportBasis) !void {
+        if (basis.reporter_incarnation != incarnation) return error.InvalidStoreReporterFence;
+        const publisher = &self.store_report_publisher;
+        const previous = publisher.cursor;
+        if (basis.cursor) |cursor| publisher.sequence = @max(publisher.sequence, cursor.sequence);
+        _ = self.store_status_generation.fetchMax(try std.math.add(u64, basis.status_generation, 1), .monotonic);
+        if (previous != null and std.meta.eql(previous, basis.cursor)) return;
+
+        // A signed, single-group write preserves all of the publisher's
+        // acknowledged Raft rows only when it directly follows that base
+        // and the modified group is outside the captured inventory.
+        const consecutive = if (previous) |base| if (basis.cursor) |cursor|
+            base.reporter_incarnation == incarnation and cursor.sequence > base.sequence and
+                cursor.sequence - base.sequence == 1 and std.mem.eql(u8, &cursor.digest, &digest) and
+                !publisher.groups.contains(group) and basis.pending_baseline == null
+        else
+            false else false;
+        publisher.cursor = if (consecutive) basis.cursor else null;
+        lockAtomic(&self.store_status_cache_mutex);
+        defer self.store_status_cache_mutex.unlock();
+        const cache = &self.store_status_heartbeat_cache;
+        if (consecutive and cache.valid and cache.reporter_incarnation == incarnation and
+            cache.status_generation < basis.status_generation and basis.status_generation - cache.status_generation == 1)
+        {
+            cache.status_generation = basis.status_generation;
+        } else {
+            cache.clear(self.alloc);
+        }
     }
 
     fn publishNativeOwnerGroupAlloc(self: *DataServer, a: std.mem.Allocator, sink: NativeOwnerReportPort, group: u64, table: []const u8, context: antfly.public_api.operation.RequestContext) !void {
@@ -35479,7 +35525,11 @@ pub const DataServer = struct {
             .io = remote_metadata.io,
         };
         if (!try self.publishStoreReportUpdateWithBudget(report, false, budget)) try remote_metadata.reportNodeStatusWithBudget(report, budget);
-        try self.storeStatusHeartbeatCacheReplaceAtGeneration(report, report_generation);
+        {
+            self.store_report_publish_mutex.lockUncancelable(remote_metadata.io);
+            defer self.store_report_publish_mutex.unlock(remote_metadata.io);
+            try self.storeStatusHeartbeatCacheReplaceAtGeneration(report, report_generation);
+        }
         self.last_store_status_report_at_ms.store(self.backgroundMonotonicMs(), .release);
         if (claimed_activity) self.last_embedding_activity_report_at_ms.store(self.last_store_status_report_at_ms.load(.acquire), .release);
         self.clearMetadataBootstrapRetry();
@@ -37720,13 +37770,17 @@ pub const DataServer = struct {
     }
 
     fn readCanonicalStoreReportBasis(self: *DataServer, store_id: u64, budget: ?antfly.metadata_http_client.RequestBudget) !?@import("../metadata/sql/relation_lifecycle/boots.zig").ReportBasis {
-        if (store_id == 0) return error.InvalidStoreStatusRequest;
-        const bytes = try self.status_source.systemCatalog(self.alloc, .{
+        return self.readStoreReportBasisWithContext(store_id, .{
             .setting_admin = true,
             .deadline_ns = if (budget) |value| value.deadline_ns else null,
             .deadline_io = if (budget) |value| if (value.io) |*clock| runtime_io_abi.Borrow.init(clock) else null else null,
             .cancellation = if (budget) |value| if (value.cancellation) |signal| signal.token() else .none else .none,
-        }, .{ .store_report_basis = store_id });
+        });
+    }
+
+    fn readStoreReportBasisWithContext(self: *DataServer, store_id: u64, context: antfly.public_api.operation.RequestContext) !?@import("../metadata/sql/relation_lifecycle/boots.zig").ReportBasis {
+        if (store_id == 0) return error.InvalidStoreStatusRequest;
+        const bytes = try self.status_source.systemCatalog(self.alloc, context, .{ .store_report_basis = store_id });
         defer self.alloc.free(bytes);
         const parsed = try std.json.parseFromSlice(?@import("../metadata/sql/relation_lifecycle/boots.zig").ReportBasis, self.alloc, bytes, .{});
         defer parsed.deinit();
@@ -41952,13 +42006,20 @@ pub const DataServer = struct {
             const keyring = try keys.keyringPath(if (raft) "ANTFLY_RAFT_DATA_KEYRING" else "ANTFLY_QUEPAXA_DATA_KEYRING");
             const transfer_keyring = try keys.keyringPath(if (raft) "ANTFLY_RAFT_DATA_SNAPSHOT_KEYRING" else "ANTFLY_QUEPAXA_DATA_SNAPSHOT_KEYRING");
             const transfer_scope = try keys.keyringPath(if (raft) "ANTFLY_RAFT_DATA_SNAPSHOT_SCOPE" else "ANTFLY_QUEPAXA_DATA_SNAPSHOT_SCOPE");
-            if (keyring == null and transfer_keyring == null and transfer_scope == null) break :blk null;
+            const wal = try keys.keyringPath("ANTFLY_RAFT_WAL_KEYRING");
+            if (wal != null and !raft) return error.InvalidConfiguration;
+            if (keyring == null and transfer_keyring == null and transfer_scope == null and wal == null) break :blk null;
             if (raft and (raft_keyring == null or keyring == null)) return error.InvalidConfiguration;
             var scope: [16]u8 = undefined;
             const encoded = transfer_scope orelse return error.InvalidConfiguration;
             if (encoded.len != scope.len * 2) return error.InvalidConfiguration;
             _ = std.fmt.hexToBytes(&scope, encoded) catch return error.InvalidConfiguration;
             break :blk .{
+                .node_wal = if (wal) |path| blk_wal: {
+                    const io = backend_runtime.?.apiIo() orelse return error.BackendRuntimeUnavailable;
+                    const root = try @import("antfly_local_sources").storage_db_root_identity.loadOrCreate(alloc, io, cfg.replica_root_dir);
+                    break :blk_wal .{ .root_incarnation = root.incarnation, .keyring_path = path };
+                } else null,
                 .keyring_path = keyring,
                 .transfer = .{ .scope = scope, .keyring_path = transfer_keyring orelse return error.InvalidConfiguration },
             };
@@ -56933,6 +56994,51 @@ fn consumerTests() type {
                 StoreStatusReportKind.heartbeat,
                 chooseStoreStatusReportKind(store_status_report_interval_ticks, false, 42, false, false, true),
             );
+        }
+
+        test "data runtime store report joins only confirmed consecutive native updates" {
+            const a = std.testing.allocator;
+            var server: DataServer = undefined;
+            server.alloc = a;
+            server.store_status_cache_mutex = .unlocked;
+            server.store_status_heartbeat_cache = .{};
+            server.store_status_generation = .init(1);
+            server.store_report_publisher = .{};
+            defer server.store_report_publisher.deinit(a);
+            var basis: @import("../metadata/sql/relation_lifecycle/boots.zig").ReportBasis = .{
+                .reporter_incarnation = 77,
+                .status_generation = 12,
+                .cursor = .{ .reporter_incarnation = 77, .sequence = 20, .digest = @splat(1) },
+                .header_digest = @splat(2),
+            };
+            // A native report can arrive before the first inventory capture.
+            try server.observeNativeStoreReport(4, 77, @splat(1), basis);
+            try std.testing.expect(server.store_report_publisher.cursor == null);
+            var report: antfly.metadata.table_manager.StoreStatusReport = .{ .store_id = 7, .reporter_incarnation = 77 };
+            report.status_generation = server.durableGenerationForStoreStatus(report);
+            try std.testing.expectEqual(@as(u64, 13), report.status_generation);
+            var prepared = try server.store_report_publisher.prepare(a, report, false, false);
+            defer prepared.deinit(a);
+            try std.testing.expect(prepared.full);
+            try std.testing.expectEqual(@as(u64, 21), prepared.update.sequence);
+            server.store_report_publisher.commit(a, &prepared, .{ .reporter_incarnation = 77, .sequence = 21, .digest = @splat(3) });
+            server.store_status_heartbeat_cache = .{ .valid = true, .reporter_incarnation = 77, .status_generation = 13 };
+            basis.cursor = .{ .reporter_incarnation = 77, .sequence = 22, .digest = @splat(4) };
+            basis.status_generation = 14;
+            try server.observeNativeStoreReport(4, 77, @splat(4), basis);
+            try std.testing.expectEqualDeep(basis.cursor, server.store_report_publisher.cursor);
+            try std.testing.expectEqual(@as(u64, 14), server.store_status_heartbeat_cache.status_generation);
+            try std.testing.expectEqual(@as(u64, 15), server.store_status_generation.load(.monotonic));
+
+            // A foreign publication with the right sequence cannot inherit
+            // the previous snapshot. Recover through a new full inventory.
+            basis.cursor = .{ .reporter_incarnation = 77, .sequence = 23, .digest = @splat(5) };
+            basis.status_generation = 15;
+            try server.observeNativeStoreReport(4, 77, @splat(6), basis);
+            try std.testing.expect(server.store_report_publisher.cursor == null);
+            try std.testing.expect(!server.store_status_heartbeat_cache.valid);
+            try std.testing.expectEqual(@as(u64, 16), server.durableGenerationForStoreStatus(report));
+            try std.testing.expectError(error.InvalidStoreReporterFence, server.observeNativeStoreReport(4, 78, @splat(5), basis));
         }
 
         test "data runtime store report rebase discards stale native inventory and advances both watermarks" {

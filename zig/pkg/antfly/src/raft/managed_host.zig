@@ -84,6 +84,7 @@ pub const ManagedHttpHostDeps = struct {
 };
 
 pub const DataApplyProtection = struct {
+    node_wal: ?storage.wal_provider.NodeWalProtection = null,
     keyring_path: ?[]const u8,
     transfer: @import("antfly_local_sources").common_config.primary_key_policy.SnapshotKeyring,
 };
@@ -1273,6 +1274,7 @@ fn prepareHostDeps(
                         .validator_context = replica,
                         .validate_recovered_entry = @import("../data/managed_replica.zig").Replica.validateRecoveredEntry,
                     } else null,
+                    .node_wal = if (data_apply_protection) |keys| keys.node_wal else null,
                     .state = wal_replica_state_cfg,
                     .flush_on_deinit = wal_flush_on_deinit,
                     .raft_returns = raft_returns,

@@ -5139,6 +5139,21 @@ pub fn dataApplyStorePinSnapshot(
     return dataApplyStorePrepareSnapshotImpl(store_ptr, request, out_prepared, true);
 }
 
+fn awaitingQuePaxaSnapshotBarrier(backend: ?TableDirectoryKeys.Backend, portable: bool, native: bool, version: u16) bool {
+    return backend == .quepaxa and portable and native and
+        version < @import("../common/data_raft_protocol.zig").quepaxa_portable_native_snapshot_protocol_version;
+}
+
+test "only protected QuePaxa native handoff waits for the portable snapshot barrier" {
+    const required = @import("../common/data_raft_protocol.zig").quepaxa_portable_native_snapshot_protocol_version;
+    try std.testing.expect(awaitingQuePaxaSnapshotBarrier(.quepaxa, true, true, required - 1));
+    try std.testing.expect(!awaitingQuePaxaSnapshotBarrier(.quepaxa, true, true, required));
+    try std.testing.expect(!awaitingQuePaxaSnapshotBarrier(.raft, true, true, required - 1));
+    try std.testing.expect(!awaitingQuePaxaSnapshotBarrier(null, true, true, required - 1));
+    try std.testing.expect(!awaitingQuePaxaSnapshotBarrier(.quepaxa, false, true, required - 1));
+    try std.testing.expect(!awaitingQuePaxaSnapshotBarrier(.quepaxa, true, false, required - 1));
+}
+
 fn dataApplyStorePrepareSnapshotImpl(
     store_ptr: ?*anyopaque,
     request: *const kernel_owner_abi.DataApplyPrepareSnapshotRequest,
@@ -5155,12 +5170,19 @@ fn dataApplyStorePrepareSnapshotImpl(
     const prepared = handle.store.prepareSnapshotHandleWithHistory(request.group_id, request.applied_index, if (preserve_identities or request.flags & retain != 0) .retain else .prune) catch |err|
         return storageOwnerStatusFromError(err);
     const value = prepared orelse return .ok;
+    const backend: ?TableDirectoryKeys.Backend = if (handle.context) |context| if (context.table_directory_keys) |keys| keys.backend else null else null;
+    // Use the pinned projection's protocol. Before activation, a sealed peer
+    // can offer its complete WAL, but cannot export the protected primary.
+    // Returning no pin also leaves mandatory snapshot requests unavailable.
+    if (awaitingQuePaxaSnapshotBarrier(backend, request.flags & portable != 0, value.requires_native, value.group_protocol_version)) {
+        value.destroy();
+        return .ok;
+    }
     const owned = handle.alloc.create(DataApplyPreparedSnapshotHandle) catch {
         value.destroy();
         return .out_of_memory;
     };
-    const raft_keys = if (handle.context) |context| if (context.table_directory_keys) |keys| keys.backend == .raft else false else false;
-    owned.* = .{ .prepared = value, .portable_backend = if (raft_keys) .raft else if (request.flags & portable != 0) .quepaxa else null };
+    owned.* = .{ .prepared = value, .portable_backend = if (backend == .raft) .raft else if (request.flags & portable != 0) .quepaxa else null };
     out_prepared.* = owned;
     return .ok;
 }

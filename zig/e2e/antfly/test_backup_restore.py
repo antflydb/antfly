@@ -1338,6 +1338,8 @@ class ThreeByThreeBackupCluster:
         protect_quepaxa_replica: bool = False,
         auth_enabled: bool | None = None,
         data_voters: int = 3,
+        repair_placements: bool = False,
+        protect_raft_wal: bool = False,
     ):
         self.binary = binary
         self.metadata_command_prefix = (
@@ -1348,6 +1350,7 @@ class ThreeByThreeBackupCluster:
         self.backend = backend
         self.data_backend = backend if data_backend is None else data_backend
         self.data_node_ids = range(4, 4 + data_voters)
+        self.repair_placements = repair_placements
         if auth_enabled is not None:
             self.auth_enabled = auth_enabled
         self.process_env = dict(os.environ)
@@ -1378,6 +1381,9 @@ class ThreeByThreeBackupCluster:
                     self.process_env["ANTFLY_RAFT_DATA_SNAPSHOT_SCOPE"] = (
                         secrets.token_hex(16)
                     )
+                if protect_raft_wal:
+                    assert protect_raft_transfer
+                    roles.append("WAL")
                 if protect_quepaxa_replica:
                     roles.extend(("WAL", "METADATA", "DATA", "DATA_SNAPSHOT"))
                     self.process_env.setdefault(
@@ -1553,6 +1559,11 @@ class ThreeByThreeBackupCluster:
                         "mode": "recover" if recover else "provision",
                         "initial_placement": True,
                         "initial_placement_backend": self.data_backend,
+                        **(
+                            {"repair_placements": True}
+                            if self.repair_placements
+                            else {}
+                        ),
                         **(
                             {"five_voter_shards": True}
                             if len(self.data_node_ids) == 5

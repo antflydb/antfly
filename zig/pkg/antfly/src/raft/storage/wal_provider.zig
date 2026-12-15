@@ -40,7 +40,13 @@ pub const ControlledWal = struct {
     }
 };
 
+pub const NodeWalProtection = struct {
+    root_incarnation: u128,
+    keyring_path: []const u8,
+};
+
 pub const WalReplicaProviderConfig = struct {
+    node_wal: ?NodeWalProtection = null,
     controlled: ?ControlledWal = null,
     root_dir: []const u8,
     state: wal_replica_state.WalReplicaStateConfig = .{},
@@ -79,6 +85,8 @@ pub const WalReplicaProvider = struct {
         cfg: WalReplicaProviderConfig,
         base_factory: host.ReplicaDescriptorFactory,
     ) !WalReplicaProvider {
+        if (cfg.node_wal != null and (cfg.controlled != null or cfg.state.wal.directory_keyring != null or
+            cfg.native_raft_returns.len != 0 or cfg.raft_returns.len != 0)) return error.InvalidConfiguration;
         var effective = cfg;
         var owned: ?std.heap.ArenaAllocator = null;
         errdefer if (owned) |*arena| arena.deinit();
@@ -420,7 +428,22 @@ pub const WalReplicaProvider = struct {
                 if (peer.isArtifactId(pin.snapshot_id)) .{ .group = record.group_id, .generation = try peer.artifactGeneration(pin.snapshot_id), .from = pin.from_node_id, .term = pin.term } else null
             else
                 null;
-            break :blk try wal_replica_state.WalReplicaState.initWithBootstrap(self.alloc, layout, self.cfg.state, bootstrap);
+            var config = self.cfg.state;
+            var owner: [128]u8 = undefined;
+            if (self.cfg.node_wal) |keys| {
+                // Bind the local log and external snapshot payloads to the
+                // physical root and group. Membership changes retain this ID.
+                var root: [16]u8 = undefined;
+                std.mem.writeInt(u128, &root, keys.root_incarnation, .little);
+                config.wal.directory_keyring = .{
+                    .owner = try std.fmt.bufPrint(&owner, "antfly/data-raft/wal/v1/{s}/{d}/{d}", .{
+                        &std.fmt.bytesToHex(root, .lower), record.group_id, record.local_node_id,
+                    }),
+                    .keyring_path = keys.keyring_path,
+                    .create_if_missing = true,
+                };
+            }
+            break :blk try wal_replica_state.WalReplicaState.initWithBootstrap(self.alloc, layout, config, bootstrap);
         };
         errdefer state.deinit();
 
