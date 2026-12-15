@@ -38891,6 +38891,7 @@ pub const ApplyStore = struct {
                 .ptr = self,
                 .vtable = &.{
                     .materialize = materialize,
+                    .write_to = writeTo,
                     .cancel = cancel,
                     .deinit = PreparedSnapshot.deinit,
                 },
@@ -38901,6 +38902,16 @@ pub const ApplyStore = struct {
             const self: *@This() = @ptrCast(@alignCast(ptr));
             if (self.cancelled.load(.acquire)) return error.SnapshotBuildCancelled;
             return .{ .bytes = try self.owner.buildMetadataSnapshotTxn(alloc, &self.txn, self.group_id, &self.cancelled) };
+        }
+
+        fn writeTo(ptr: *anyopaque, alloc: std.mem.Allocator, writer: *std.Io.Writer, limit: u64) !u64 {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            const rows = try self.owner.collectValidatedMetadataSnapshotRowsTxn(alloc, &self.txn, self.group_id, &self.cancelled);
+            defer freeMetadataSnapshotRows(alloc, rows);
+            const layout = try MetadataSnapshotEncoding.init(rows, &self.cancelled);
+            if (layout.len > limit) return error.SnapshotTooLarge;
+            try layout.writeTo(writer, rows, &self.cancelled);
+            return layout.len;
         }
 
         fn cancel(ptr: *anyopaque) void {
@@ -39130,11 +39141,22 @@ pub const ApplyStore = struct {
         group_id: u64,
         cancelled: ?*const std.atomic.Value(bool),
     ) ![]u8 {
-        const rows = try self.collectMetadataSnapshotRowsTxn(alloc, txn, group_id, cancelled, true);
+        const rows = try self.collectValidatedMetadataSnapshotRowsTxn(alloc, txn, group_id, cancelled);
         defer freeMetadataSnapshotRows(alloc, rows);
+        return try encodeMetadataSnapshotCancelable(alloc, rows, cancelled);
+    }
+
+    fn collectValidatedMetadataSnapshotRowsTxn(
+        self: *ApplyStore,
+        alloc: std.mem.Allocator,
+        txn: *docstore.DocStore.Txn,
+        group_id: u64,
+        cancelled: ?*const std.atomic.Value(bool),
+    ) ![]docstore.OwnedKVPair {
+        const rows = try self.collectMetadataSnapshotRowsTxn(alloc, txn, group_id, cancelled, true);
+        errdefer freeMetadataSnapshotRows(alloc, rows);
         try validateMetadataSnapshotRowsCancelable(alloc, group_id, rows, cancelled);
-        if (cancelled) |flag| if (flag.load(.acquire)) return error.SnapshotBuildCancelled;
-        return try encodeMetadataSnapshot(alloc, rows);
+        return rows;
     }
 
     fn collectMetadataSnapshotRowsTxn(
@@ -63898,20 +63920,60 @@ fn isAgentPlacementSnapshotKey(key: []const u8) bool {
     return std.mem.startsWith(u8, key, "\x00\x00__metadata__:job_state:") and std.mem.endsWith(u8, key, ":" ++ AgentPlacement.key);
 }
 
-fn encodeMetadataSnapshot(alloc: std.mem.Allocator, rows: []const docstore.OwnedKVPair) ![]u8 {
-    var out = std.ArrayListUnmanaged(u8).empty;
-    errdefer out.deinit(alloc);
-    try out.appendSlice(alloc, ApplyStore.metadata_snapshot_magic);
-    try out.append(alloc, ApplyStore.metadata_snapshot_version);
-    try appendInt(alloc, &out, u32, std.math.cast(u32, rows.len) orelse return error.MetadataSnapshotTooLarge);
-    for (rows) |row| {
-        if (isAgentPlacementSnapshotKey(row.key)) out.items[ApplyStore.metadata_snapshot_magic.len] = ApplyStore.agent_placement_snapshot_version;
-        try appendInt(alloc, &out, u32, std.math.cast(u32, row.key.len) orelse return error.MetadataSnapshotTooLarge);
-        try out.appendSlice(alloc, row.key);
-        try appendInt(alloc, &out, u32, std.math.cast(u32, row.value.len) orelse return error.MetadataSnapshotTooLarge);
-        try out.appendSlice(alloc, row.value);
+const MetadataSnapshotEncoding = struct {
+    len: usize,
+    count: u32,
+    version: u8,
+
+    fn init(rows: []const docstore.OwnedKVPair, cancelled: ?*const std.atomic.Value(bool)) !MetadataSnapshotEncoding {
+        var layout: MetadataSnapshotEncoding = .{
+            .len = ApplyStore.metadata_snapshot_magic.len + 1 + @sizeOf(u32),
+            .count = std.math.cast(u32, rows.len) orelse return error.MetadataSnapshotTooLarge,
+            .version = ApplyStore.metadata_snapshot_version,
+        };
+        for (rows) |row| {
+            if (cancelled) |flag| if (flag.load(.acquire)) return error.SnapshotBuildCancelled;
+            if (row.key.len > std.math.maxInt(u32) or row.value.len > std.math.maxInt(u32))
+                return error.MetadataSnapshotTooLarge;
+            layout.len = std.math.add(usize, layout.len, 2 * @sizeOf(u32)) catch return error.MetadataSnapshotTooLarge;
+            layout.len = std.math.add(usize, layout.len, row.key.len) catch return error.MetadataSnapshotTooLarge;
+            layout.len = std.math.add(usize, layout.len, row.value.len) catch return error.MetadataSnapshotTooLarge;
+            if (isAgentPlacementSnapshotKey(row.key)) layout.version = ApplyStore.agent_placement_snapshot_version;
+        }
+        return layout;
     }
-    return try out.toOwnedSlice(alloc);
+
+    fn writeTo(self: MetadataSnapshotEncoding, writer: *std.Io.Writer, rows: []const docstore.OwnedKVPair, cancelled: ?*const std.atomic.Value(bool)) !void {
+        if (cancelled) |flag| if (flag.load(.acquire)) return error.SnapshotBuildCancelled;
+        try writer.writeAll(ApplyStore.metadata_snapshot_magic);
+        try writer.writeByte(self.version);
+        try writeLength(writer, self.count);
+        for (rows) |row| {
+            if (cancelled) |flag| if (flag.load(.acquire)) return error.SnapshotBuildCancelled;
+            try writeLength(writer, @intCast(row.key.len));
+            try writer.writeAll(row.key);
+            try writeLength(writer, @intCast(row.value.len));
+            try writer.writeAll(row.value);
+        }
+    }
+    fn writeLength(writer: *std.Io.Writer, len: u32) !void {
+        var encoded: [@sizeOf(u32)]u8 = undefined;
+        std.mem.writeInt(u32, &encoded, len, .little);
+        try writer.writeAll(&encoded);
+    }
+};
+
+fn encodeMetadataSnapshot(alloc: std.mem.Allocator, rows: []const docstore.OwnedKVPair) ![]u8 {
+    return encodeMetadataSnapshotCancelable(alloc, rows, null);
+}
+
+fn encodeMetadataSnapshotCancelable(alloc: std.mem.Allocator, rows: []const docstore.OwnedKVPair, cancelled: ?*const std.atomic.Value(bool)) ![]u8 {
+    const layout = try MetadataSnapshotEncoding.init(rows, cancelled);
+    const encoded = try alloc.alloc(u8, layout.len);
+    errdefer alloc.free(encoded);
+    var writer = std.Io.Writer.fixed(encoded);
+    try layout.writeTo(&writer, rows, cancelled);
+    return encoded;
 }
 
 fn decodeMetadataSnapshotAlloc(alloc: std.mem.Allocator, encoded: []const u8) ![]docstore.OwnedKVPair {
@@ -75862,9 +75924,24 @@ test "metadata raft apply store checkpoints validate format and import legacy wa
     const key = try ApplyStore.keyForGroup(&key_buf, 21);
     try store.store.put(key, &legacy);
     try std.testing.expectEqualDeep(expected, (try store.latestCheckpoint(21)).?);
+    try store.applyStandaloneCommand(21, .{ .upsert_table = .{ .table_id = 5, .name = "at-cut", .schema_json = "{}" } });
+    // Retain the historical checkpoint used by this compatibility fixture.
+    try store.store.put(key, &legacy);
+    const snapshot = try store.snapshotBuilder().buildSnapshot(alloc, 21);
+    defer alloc.free(snapshot);
     try std.testing.expect((try store.snapshotBuilder().prepareSnapshot(99, 0)) == null);
     const pinned = (try store.snapshotBuilder().prepareSnapshot(21, 13)).?;
     defer pinned.deinit();
+    try store.applyStandaloneCommand(21, .{ .upsert_table = .{ .table_id = 5, .name = "after-cut", .schema_json = "{}" } });
+    var streamed = try std.Io.Writer.Allocating.initCapacity(alloc, snapshot.len);
+    defer streamed.deinit();
+    try std.testing.expectError(error.SnapshotTooLarge, pinned.writeTo(alloc, &streamed.writer, snapshot.len - 1));
+    try std.testing.expectEqual(@as(usize, 0), streamed.written().len);
+    try std.testing.expectEqual(@as(u64, snapshot.len), try pinned.writeTo(alloc, &streamed.writer, snapshot.len));
+    try std.testing.expectEqualSlices(u8, snapshot, streamed.written());
+    pinned.cancel();
+    try std.testing.expectError(error.SnapshotBuildCancelled, pinned.writeTo(alloc, &streamed.writer, snapshot.len));
+    try std.testing.expectEqualSlices(u8, snapshot, streamed.written());
     try store.snapshotBuilder().applyBatch(.{ .group_id = 21, .commit_index = 14, .entries_bytes = "next-batch" });
     const saved = try store.store.get(alloc, key);
     defer alloc.free(saved);

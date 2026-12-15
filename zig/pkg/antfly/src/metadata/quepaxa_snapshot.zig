@@ -119,20 +119,17 @@ pub const Pinned = struct {
     /// The caller owns a fresh generation file and syncs it before selecting
     /// the generation. Authenticate bytes as they are written to disk.
     pub fn writeFile(self: Pinned, a: A, io: std.Io, file: std.Io.File, key: [32]u8, limit: u64) !void {
-        var payload = try self.source.materialize(a);
-        defer payload.deinit(a);
-        const len = try std.math.add(u64, payload.len(), Snapshot.footer_size);
-        if (len > limit) return error.SnapshotTooLarge;
-        if (len == Snapshot.footer_size) return error.InvalidMetadataSnapshot;
+        if (limit <= Snapshot.footer_size) return error.SnapshotTooLarge;
         var footer: [Snapshot.footer_size]u8 = undefined;
         Snapshot.footerHeader(&footer, self.group, self.index, self.prefix);
         var file_writer = file.writerStreaming(io, &.{});
         var buffer: [64 * 1024]u8 = undefined;
         var out = std.Io.Writer.Hashed(Snapshot.Hmac).initHasher(&file_writer.interface, Snapshot.startTag(key, footer[0..56]), &buffer);
-        (switch (payload) {
-            .bytes => |bytes| out.writer.writeAll(bytes),
-            .artifact => |artifact| artifact.writeTo(&out.writer),
-        }) catch |err| return file_writer.err orelse err;
+        const payload_len = self.source.writeTo(a, &out.writer, limit - Snapshot.footer_size) catch |err|
+            return file_writer.err orelse err;
+        if (payload_len == 0) return error.InvalidMetadataSnapshot;
+        const len = try std.math.add(u64, payload_len, Snapshot.footer_size);
+        if (len > limit) return error.SnapshotTooLarge;
         out.writer.flush() catch |err| return file_writer.err orelse err;
         footer[56..88].* = out.hasher.finalResult();
         file_writer.interface.writeAll(&footer) catch |err| return file_writer.err orelse err;
@@ -196,9 +193,15 @@ test "file checkpoint preserves metadata snapshot encoding and authenticates the
     const Payload = struct {
         bytes: []const u8,
 
-        fn materialize(ptr: *anyopaque, alloc: A) anyerror!checkpoint.Materialization {
+        fn materialize(_: *anyopaque, _: A) anyerror!checkpoint.Materialization {
+            return error.UnexpectedMaterialize;
+        }
+
+        fn writeTo(ptr: *anyopaque, _: A, writer: *std.Io.Writer, limit: u64) anyerror!u64 {
             const self: *@This() = @ptrCast(@alignCast(ptr));
-            return .{ .bytes = try alloc.dupe(u8, self.bytes) };
+            if (self.bytes.len > limit) return error.SnapshotTooLarge;
+            try writer.writeAll(self.bytes);
+            return self.bytes.len;
         }
 
         fn deinit(_: *anyopaque) void {}
@@ -210,7 +213,7 @@ test "file checkpoint preserves metadata snapshot encoding and authenticates the
         .group = 5,
         .index = 42,
         .prefix = @splat(17),
-        .source = .{ .ptr = &payload, .vtable = &.{ .materialize = Payload.materialize, .deinit = Payload.deinit } },
+        .source = .{ .ptr = &payload, .vtable = &.{ .materialize = Payload.materialize, .write_to = Payload.writeTo, .deinit = Payload.deinit } },
     };
     defer pin.deinit();
     const key: [32]u8 = @splat(91);
