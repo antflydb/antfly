@@ -25,6 +25,36 @@ and test the bytes on disk, including abandoned staging files. For durable
 formats, reopen after restart, reject a wrong key and a modified file, and
 verify recovery from a retained copy after rotation.
 
+### Inheritance checks before merge
+
+- **Storage.** New LSM adapters default to no host scratch directory.
+  A provider can nominate a path or explicitly decline staging. Text
+  posting builds and merges share the authenticated scratch selection
+  on [PersistentIndex](pkg/antfly-embedded/src/storage/persistent.zig).
+  Test encrypted staging and retained generations for each new backend.
+- **Dependencies.** Use [KeyDependency](pkg/antfly-embedded/src/common/secret_record.zig)
+  for both standalone and nested inspection reports. Register the format
+  in the [recovery reader](../scripts/recovery/key_dependency.py). Test
+  missing, conflicting and substituted descriptors with the packaged CLI.
+- **Authorization.** Derive distributed reads through
+  [query authorization](pkg/antfly/src/api/query_authorization.zig).
+  MATCH predicates borrow the admitted source and keep their own decision
+  caches. Resolver candidates bind the target table grant before point,
+  bulk and ranked reads. Check revocation and source changes before
+  returning derived data.
+- **Proofs.** The [shared policy](pkg/antfly/src/metadata/hybrid_proof.zig)
+  negotiates managed file, initial foreign key retirement, SQL binding and
+  relational index proof versions. A durable hybrid requirement blocks
+  rollback to an older reporter or protocol. Historical verification must
+  use the accepted record's policy. Test each new family before and after
+  activation and after a cold reopen.
+
+The [architecture checks](../scripts/ci/test_zig_scratch_policy.py) cover
+these storage and query adapters and direct index signature operations.
+The [candidate CLI checks](../scripts/test_key_dependency.py) exercise
+the reporting contract. These checks cover specific integrations.
+Broader backend and operator coverage remains open.
+
 ## Consensus backend coverage
 
 The upstream QuePaxa backend is opt-in. Raft remains the production
@@ -38,6 +68,15 @@ protect consensus records, metadata and data apply projections, and enrolled
 group table primaries and change journals. Separate artifact stores, transfer
 staging, peer transport, and cross-backend recovery require their own
 encryption qualification.
+
+The stripped Debug CLI with SHA-256 prefix `d81cc023004d` passed all
+six local QuePaxa encrypted replica cold restarts covering document
+and relational storage, restore failover and data key rotation. It also
+passed graph cold restarts on QuePaxa and on Raft with a disposable
+encrypted APFS volume. Transported primary decoders use a read-only
+primary and an in-memory journal during initial staging and resume.
+Live replicas still require their configured durable journal. These
+checks cover local recovery only.
 
 The macOS arm64 CLI at SHA-256 prefix `4b5700345e95` was built with
 `-Dstrip=true` after merging `c9583c4bbe`. It passed the encrypted
@@ -10305,6 +10344,21 @@ cohort and file ID. Use `--require-key-descriptors` and the fleet
 `key_dependency_version` pin after updating readers. Legacy reports
 without descriptors require an unpinned policy. A partially described
 cohort always fails.
+
+For Lite files, `backup inspect` reports the authenticated file ID as
+the descriptor member. The page suite selects the scope. Both scopes use
+revision 1. Rewrapping can change the envelope cipher independently.
+The [shared inventory reader](../scripts/recovery/key_dependency.py)
+checks both identifiers and ciphers and rejects unregistered formats.
+For native primary archives, require one backup stream descriptor and
+one directory descriptor per encrypted shard. Reconcile each group with
+the owner in `native_primary_owners`. Partial descriptor sets fail even
+without a version pin.
+
+The shared GCS and S3 drill records the restored Lite descriptor after
+a full scan. A pinned GCS recovery requires both the retained stream
+and restored file descriptors. The temporary destination is deleted
+after verification. Its key does not become a retained backup dependency.
 
 Physical generation and ordinary-state reports identify wrappers by both
 role and path. Match the WAL owner and both apply-directory owners to

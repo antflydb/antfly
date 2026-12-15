@@ -407,6 +407,21 @@ jobs:
             ts/package.json ts/pnpm-lock.yaml ts/pnpm-workspace.yaml \
             scripts/ci/test-embedded-sdk-native.sh \
             scripts/ci/test_embedded_sdk_native.py \
+            ':(glob)scripts/recovery/**' \
+            scripts/backup_recovery_drill.py \
+            scripts/test_key_dependency.py \
+            scripts/verify_retained_backup_keys.py \
+            scripts/test_verify_retained_backup_keys.py \
+            scripts/verify_key_retirement_evidence.py \
+            scripts/test_verify_key_retirement_evidence.py \
+            scripts/verify_gcs_retirement.py \
+            scripts/test_verify_gcs_retirement.py \
+            scripts/verify_gcs_backup_recovery.py \
+            scripts/test_verify_gcs_backup_recovery.py \
+            scripts/verify_aws_storage_encryption.py \
+            scripts/test_verify_aws_storage_encryption.py \
+            scripts/verify_gcp_disk_retirement.py \
+            scripts/test_verify_gcp_disk_retirement.py \
             scripts/test_pgwire_drivers.py \
             ':(glob)scripts/pgwire_drivers/**' \
             ':(glob)go/pkg/sdk/admin/**' \
@@ -777,7 +792,7 @@ jobs:
         with:
           node-version-file: ts/package.json
 
-      - name: Check SQL and lake scratch storage boundaries
+      - name: Check storage, authorization and hybrid proof boundaries
         run: python3 -m unittest discover -s scripts/ci -p test_zig_scratch_policy.py
 
       - name: Verify Zig source cache round trip
@@ -2262,6 +2277,19 @@ jobs:
           python-version: ${{ steps.toolchain.outputs.python_build }}
       - name: Set up uv
         uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      - name: Verify encryption dependency reports and recovery with the candidate CLI
+        env:
+          ANTFLY_BIN: zig/zig-out/bin/antfly
+          ANTFLY_REQUIRE_KEY_DESCRIPTORS: '1'
+        run: >-
+          uv run --no-project --with pytest python -m pytest -q
+          scripts/test_key_dependency.py
+          scripts/test_verify_retained_backup_keys.py
+          scripts/test_verify_key_retirement_evidence.py
+          scripts/test_verify_gcs_retirement.py
+          scripts/test_verify_gcs_backup_recovery.py
+          scripts/test_verify_aws_storage_encryption.py
+          scripts/test_verify_gcp_disk_retirement.py
       - name: Set up pnpm for Kysely conformance
         uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
         with:

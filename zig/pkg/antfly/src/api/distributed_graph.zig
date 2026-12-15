@@ -2770,16 +2770,7 @@ const GraphNodeAdmissionContext = struct {
     worker: Worker,
     source_table: []const u8,
     graph_index_name: []const u8,
-    source_topology_epoch: u64,
-    deferred_match_fields: ?[]const []const u8 = null,
-    source_index_alias_fences: []const db_mod.types.IndexAliasFence = &.{},
-    source_identity_read_generation: ?u64,
-    source_identity_read_generations: []const db_mod.types.ShardIdentityReadGeneration,
-    source_filter_query_json: []const u8,
-    source_exclusion_query_json: []const u8,
-    source_resolved_doc_filter: ?*const anyopaque,
-    source_resolved_doc_filter_wire_context: ?db_mod.types.ResolvedDocFilterWireContext,
-    table_authorizer: ?db_mod.types.GraphTableReadAuthorizer,
+    source: query_authorization.GraphSource,
     node_filter: graph_pattern_mod.NodeFilter,
     consistency: raft_mod.ReadConsistency,
     incoming_probe_options: IncomingProbeOptions = .{},
@@ -2844,18 +2835,24 @@ const GraphNodeAdmissionContext = struct {
             .worker = worker,
             .source_table = source_table,
             .graph_index_name = graph_index_name,
-            .source_topology_epoch = source_topology_epoch,
-            .source_index_alias_fences = req.index_alias_fences,
-            .source_identity_read_generation = req.identity_read_generation orelse source_result_identity_read_generation,
-            .source_identity_read_generations = source_identity_read_generations,
-            .source_filter_query_json = req.filter_query_json,
-            .source_exclusion_query_json = req.exclusion_query_json,
-            .source_resolved_doc_filter = req.resolved_doc_filter,
-            .source_resolved_doc_filter_wire_context = req.resolved_doc_filter_wire_context,
-            .table_authorizer = req.graph_table_read_authorizer,
+            .source = query_authorization.GraphSource.admitted(req, source_topology_epoch, source_result_identity_read_generation, source_identity_read_generations),
             .node_filter = node_filter,
             .consistency = consistency,
             .incoming_probe_options = .{ .ttl_now_ns = req.graph_ttl_now_ns },
+        };
+    }
+
+    fn forPredicate(self: *const GraphNodeAdmissionContext, filter: graph_pattern_mod.NodeFilter) GraphNodeAdmissionContext {
+        return .{
+            .alloc = self.alloc,
+            .catalog = self.catalog,
+            .worker = self.worker,
+            .source_table = self.source_table,
+            .graph_index_name = self.graph_index_name,
+            .source = self.source,
+            .node_filter = filter,
+            .consistency = self.consistency,
+            .incoming_probe_options = self.incoming_probe_options,
         };
     }
 
@@ -2908,21 +2905,21 @@ const GraphNodeAdmissionContext = struct {
         var requires_hydration = false;
 
         if (std.mem.eql(u8, table_name, self.source_table)) {
-            topology_epoch = self.source_topology_epoch;
-            identity_read_generation = self.source_identity_read_generation;
-            identity_read_generations = self.source_identity_read_generations;
-            resolved_doc_filter = self.source_resolved_doc_filter;
-            resolved_doc_filter_wire_context = self.source_resolved_doc_filter_wire_context;
+            topology_epoch = self.source.topology_epoch;
+            identity_read_generation = self.source.identity_read_generation;
+            identity_read_generations = self.source.identity_read_generations;
+            resolved_doc_filter = self.source.resolved_doc_filter;
+            resolved_doc_filter_wire_context = self.source.resolved_doc_filter_wire_context;
             allowed = true;
-            requires_hydration = self.source_filter_query_json.len > 0 or
-                self.source_exclusion_query_json.len > 0 or
-                self.source_resolved_doc_filter != null;
-            if (self.source_filter_query_json.len > 0) {
-                filter_query_json = try self.alloc.dupe(u8, self.source_filter_query_json);
+            requires_hydration = self.source.filter_query_json.len > 0 or
+                self.source.exclusion_query_json.len > 0 or
+                self.source.resolved_doc_filter != null;
+            if (self.source.filter_query_json.len > 0) {
+                filter_query_json = try self.alloc.dupe(u8, self.source.filter_query_json);
                 filter_query_json_live = true;
             }
-            if (self.source_exclusion_query_json.len > 0) {
-                exclusion_query_json = try self.alloc.dupe(u8, self.source_exclusion_query_json);
+            if (self.source.exclusion_query_json.len > 0) {
+                exclusion_query_json = try self.alloc.dupe(u8, self.source.exclusion_query_json);
                 exclusion_query_json_live = true;
             }
         } else {
@@ -2930,7 +2927,7 @@ const GraphNodeAdmissionContext = struct {
                 .phase = .target_authorization_started,
                 .table_name = table_name,
             });
-            var authorization = if (self.table_authorizer) |authorizer|
+            var authorization = if (self.source.table_authorizer) |authorizer|
                 try authorizer.authorize(self.alloc, table_name)
             else
                 db_mod.types.GraphTableReadAuthorization{ .allowed = true };
@@ -2947,7 +2944,7 @@ const GraphNodeAdmissionContext = struct {
             else
                 0;
             allowed = exists;
-            requires_hydration = self.table_authorizer != null and (authorization.requires_document_admission or authorization.filter_query_json != null);
+            requires_hydration = self.source.table_authorizer != null and (authorization.requires_document_admission or authorization.filter_query_json != null);
             if (authorization.filter_query_json) |filter| {
                 filter_query_json = filter;
                 filter_query_json_live = true;
@@ -2981,7 +2978,7 @@ const GraphNodeAdmissionContext = struct {
         // binding. Preserve the producer cut before handing this identity to
         // shard expansion and hydration, which enforce it on every read.
         if (allowed and std.mem.eql(u8, owned_name, self.source_table)) {
-            for (self.source_index_alias_fences) |fence| {
+            for (self.source.index_alias_fences) |fence| {
                 if (std.mem.eql(u8, fence.name, self.graph_index_name) and
                     fence.incarnation != graph_index_identity.incarnation)
                     return error.CatalogGenerationChanged;
@@ -3418,7 +3415,7 @@ fn executeSingleCrossRange(
     var evaluation = std.heap.ArenaAllocator.init(alloc);
     defer evaluation.deinit();
     if (worker.artifact_source != null and graph_query.query.defer_document_projection)
-        admission.deferred_match_fields = try @import("context_index_access.zig").deferredMatchFields(evaluation.allocator(), req, graph_query);
+        admission.source.deferred_match_fields = try @import("context_index_access.zig").deferredMatchFields(evaluation.allocator(), req, graph_query);
     admission.incoming_probe_options.work_budget = request_work_budget;
     return switch (graph_query.query.query_type) {
         .neighbors, .traverse => try executeDistributedTraverse(
@@ -6262,31 +6259,7 @@ const DistributedPatternFilterEvaluator = struct {
     fn contextFor(self: *@This(), filter: graph_pattern_mod.NodeFilter) !*GraphNodeAdmissionContext {
         const encoded = filter.filter_query_json orelse return error.InvalidArgument;
         if (self.contexts.getPtr(encoded)) |context| return context;
-        // MATCH already narrowed the parent to its authorization predicate.
-        // Apply it again during predicate hydration under the same index fence.
-        const request = db_mod.types.SearchRequest{
-            .index_alias_fences = self.admission.source_index_alias_fences,
-            .filter_query_json = self.admission.source_filter_query_json,
-            .exclusion_query_json = self.admission.source_exclusion_query_json,
-            .resolved_doc_filter = self.admission.source_resolved_doc_filter,
-            .resolved_doc_filter_wire_context = self.admission.source_resolved_doc_filter_wire_context,
-            .graph_table_read_authorizer = self.admission.table_authorizer,
-        };
-        var scoped = GraphNodeAdmissionContext.init(
-            self.admission.alloc,
-            self.admission.catalog,
-            self.admission.worker,
-            self.admission.source_table,
-            self.admission.graph_index_name,
-            self.admission.source_topology_epoch,
-            request,
-            self.admission.source_identity_read_generation,
-            self.admission.source_identity_read_generations,
-            filter,
-            self.admission.consistency,
-        );
-        errdefer scoped.deinit();
-        scoped.incoming_probe_options = self.admission.incoming_probe_options;
+        const scoped = self.admission.forPredicate(filter);
         try self.contexts.put(self.admission.alloc, encoded, scoped);
         return self.contexts.getPtr(encoded).?;
     }
@@ -9799,8 +9772,8 @@ fn hydrateHitsForResultNodes(
     query: graph_query_mod.GraphQuery,
 ) ![]db_mod.types.SearchHit {
     const retrieval = query.documentRetrievalQuery();
-    const include_all_fields = admission.deferred_match_fields == null and retrieval.include_all_fields;
-    const fields = admission.deferred_match_fields orelse retrieval.fields;
+    const include_all_fields = admission.source.deferred_match_fields == null and retrieval.include_all_fields;
+    const fields = admission.source.deferred_match_fields orelse retrieval.fields;
     // Most nodes are hydrated from the query table. Mention/DocRef edges carry a
     // cross-table endpoint (`node.table`, e.g. the canonical "entities" table)
     // that must be routed and hydrated against *that* table's shard topology,
@@ -9842,7 +9815,7 @@ fn hydrateHitsForResultNodes(
     }
 
     const generated = @import("context_index_access.zig").projectsGenerated(fields) or @import("context_index_access.zig").projectsGenerated(query.fields);
-    if (generated and ((query.defer_document_projection and admission.deferred_match_fields == null) or admission.worker.artifact_source == null))
+    if (generated and ((query.defer_document_projection and admission.source.deferred_match_fields == null) or admission.worker.artifact_source == null))
         return error.UnsupportedQueryRequest;
 
     // Bucket node keys by their effective hydration table.
@@ -9864,7 +9837,7 @@ fn hydrateHitsForResultNodes(
     var audiences = std.StringHashMapUnmanaged(db_mod.types.RecordedContextAudience).empty;
     defer audiences.deinit(alloc);
     if (generated) {
-        const authorizer = admission.table_authorizer orelse return error.UnsupportedQueryRequest;
+        const authorizer = admission.source.table_authorizer orelse return error.UnsupportedQueryRequest;
         for (tables.keys()) |name| {
             if (std.mem.eql(u8, name, admission.source_table)) continue;
             const state = try admission.ensureTable(name);
@@ -14528,7 +14501,7 @@ fn testCrossTableHydration(alloc: std.mem.Allocator, comptime bind_catalog: bool
     } };
     // An older authorizer can bind a table and a row filter only.
     try std.testing.expectError(error.UnsupportedQueryRequest, hydrateHitsForResultNodes(alloc, &admission, &nodes, query));
-    admission.table_authorizer.?.authorize_projection = Authorizer.authorizeProjection;
+    admission.source.table_authorizer.?.authorize_projection = Authorizer.authorizeProjection;
     query.fields = &.{"_embeddings.dense"};
     try std.testing.expectError(error.Forbidden, hydrateHitsForResultNodes(alloc, &admission, &nodes, query));
     query.fields = &.{"_artifacts.summary"};
@@ -15165,21 +15138,28 @@ test "artifact graph expansion scopes every named traversal before fanout" {
 
     {
         var authorized = request;
-        authorized.filter_query_json =
+        authorized.authorization_filter_query_json =
             \\{"doc_id":["a"]}
         ;
         var parent = GraphNodeAdmissionContext.init(alloc, H.FakeCatalog.iface(), worker, "docs", "canonical", 1, authorized, null, &.{}, .{}, .read_index);
         defer parent.deinit();
+        parent.source.deferred_match_fields = &.{"_artifacts.facts"};
+        const root = try parent.ensureTable("docs");
+        try std.testing.expect(root.requires_hydration);
+        try std.testing.expectEqualStrings(authorized.authorization_filter_query_json, root.filter_query_json);
+        try parent.cacheDecision(root, "a", true);
         var evaluator = DistributedPatternFilterEvaluator{ .admission = &parent };
         defer evaluator.deinit();
         const child = try evaluator.contextFor(.{ .filter_query_json = stored_filter });
+        try std.testing.expectEqualDeep(parent.source, child.source);
         const state = try child.ensureTable("docs");
+        try std.testing.expect(!state.decisions.contains("a"));
         try std.testing.expectEqualStrings(
             \\{"conjuncts":[{"doc_id":["a"]},{"term":{"path":"/status","term":"open"}}]}
         , state.filter_query_json);
         try std.testing.expectEqual(@as(?u64, 9), state.identity_read_generation);
-        parent.source_index_alias_fences = &.{.{ .name = "canonical", .incarnation = 48 }};
-        const stale = try evaluator.contextFor(.{ .filter_query_json = authorized.filter_query_json });
+        parent.source.index_alias_fences = &.{.{ .name = "canonical", .incarnation = 48 }};
+        const stale = try evaluator.contextFor(.{ .filter_query_json = authorized.authorization_filter_query_json });
         try std.testing.expectError(error.CatalogGenerationChanged, stale.ensureTable("docs"));
     }
 

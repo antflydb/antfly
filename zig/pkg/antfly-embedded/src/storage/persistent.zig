@@ -1297,18 +1297,22 @@ pub const PersistentIndex = struct {
     pub fn privateScratchDirectory(self: *const PersistentIndex, fallback: []const u8) ?[]const u8 {
         if (self.scratch_requires_encryption) return null;
         if (self.segment_files) |store| return store.storage.privateScratchDirectory(fallback);
+        if (self.main_backend == .native_catalog) return self.scratch_dir;
         return self.scratch_dir orelse fallback;
+    }
+
+    /// Postings and merge runs share the authenticated spool. Only this
+    /// path may use a protected mount's nominated directory. An inline
+    /// catalog has no host path of its own to fall back to.
+    pub fn authenticatedScratchDirectory(self: *const PersistentIndex, fallback: []const u8) ?[]const u8 {
+        if (self.scratch_requires_encryption) return self.scratch_dir;
+        return self.privateScratchDirectory(fallback);
     }
 
     pub fn mergeScratch(self: *const PersistentIndex) ?segment_mod.MergeScratchOptions {
         const runtime = self.io orelse return null;
         const store = self.segment_files orelse return null;
-        // Encrypted owners must explicitly nominate a host directory. Keep
-        // privateScratchDirectory closed to consumers of ordinary scratch.
-        const directory = if (self.scratch_requires_encryption)
-            self.scratch_dir orelse return null
-        else
-            self.privateScratchDirectory(store.root_dir) orelse return null;
+        const directory = self.authenticatedScratchDirectory(store.root_dir) orelse return null;
         return .{
             .io = runtime,
             .directory = directory,
@@ -11645,6 +11649,7 @@ test "protected directory text compaction retains its read source after the buil
         var index = try PersistentIndex.open(a, opts);
         defer index.close();
         try std.testing.expect(index.privateScratchDirectory("untrusted") == null);
+        try std.testing.expectEqualStrings(index.segment_files.?.root_dir, index.authenticatedScratchDirectory("untrusted").?);
         const scratch = index.mergeScratch().?;
         try std.testing.expectEqualStrings(index.segment_files.?.root_dir, scratch.directory);
         const Builder = struct {

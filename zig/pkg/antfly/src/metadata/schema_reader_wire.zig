@@ -78,17 +78,17 @@ pub fn requiresRestoreSingleAudienceBinding(bytes: []const u8) bool {
 
 pub fn sqlRelationBootDecoderVersion(bytes: []const u8) u16 {
     const protocol = @import("topology_protocol.zig");
-    return if (requiresMarker(bytes, "sql_binding_mldsa87") or requiresMarker(bytes, "boot_mldsa87")) protocol.sql_binding_pq_version else protocol.sql_relation_persistence_version;
+    return if (requiresMarker(bytes, "sql_binding_mldsa87") or requiresMarker(bytes, "boot_mldsa87")) @import("hybrid_proof.zig").Policy.sql_binding.version() else protocol.sql_relation_persistence_version;
 }
 
 pub fn indexDeliveryDecoderVersion(bytes: []const u8) u16 {
     const protocol = @import("topology_protocol.zig");
-    return if (requiresMarker(bytes, "@index-delivery")) @import("hybrid_proof.zig").Family.index_source_closure.version() else protocol.index_delivery_version;
+    return if (requiresMarker(bytes, "@index-delivery")) @import("hybrid_proof.zig").Policy.index_publication.version() else protocol.index_delivery_version;
 }
 
 pub fn indexOwnerAckDecoderVersion(bytes: []const u8) u16 {
     const protocol = @import("topology_protocol.zig");
-    return if (requiresMarker(bytes, "@index-owner-ack")) protocol.index_ack_pq_version else protocol.index_publication_head_version;
+    return if (requiresMarker(bytes, "@index-owner-ack")) @import("hybrid_proof.zig").Policy.index_publication.version() else protocol.index_publication_head_version;
 }
 
 pub fn requiresNativeRestoreMldsa87(bytes: []const u8) bool {

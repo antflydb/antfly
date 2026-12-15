@@ -21,6 +21,64 @@ const keys = @import("antfly_local_sources").storage_db_root_signing_identity;
 const enrollment = @import("store_root_enrollment.zig");
 const Digest = [32]u8;
 pub const Binding = struct { key_id: Digest, evidence: Digest };
+/// A policy groups proofs that share a signing grant and therefore must
+/// activate together. Enrollment comes from the catalog, never the wire.
+pub const Policy = enum {
+    managed_file,
+    initial_fk_retirement,
+    sql_binding,
+    index_publication,
+
+    pub fn version(comptime self: Policy) u16 {
+        const protocol = @import("topology_protocol.zig");
+        return switch (self) {
+            .managed_file => protocol.managed_file_installation_pq_version,
+            .initial_fk_retirement => protocol.initial_fk_retirement_pq_version,
+            .sql_binding => protocol.sql_binding_pq_version,
+            .index_publication => protocol.index_ack_pq_version,
+        };
+    }
+
+    pub fn active(comptime self: Policy, activated: u16) bool {
+        return activated >= self.version();
+    }
+
+    /// Once a durable floor is present, a protocol rollback, incompatible
+    /// replacement reporter or missing enrollment must stop the operation.
+    pub fn negotiate(comptime self: Policy, activated: u16, reporter_ready: bool, floor: Floor) !Decision {
+        if (!self.active(activated) or !reporter_ready) {
+            if (floor == .hybrid) return error.TableTopologyProtocolUpgradeRequired;
+            return .classical;
+        }
+        return if (floor == .hybrid) .required else .enrolled;
+    }
+
+    pub const Floor = enum { classical, hybrid };
+    pub const Decision = enum {
+        classical,
+        enrolled,
+        required,
+
+        pub fn verifier(self: Decision, public: ?*const keys.PqPublicKey) !?*const keys.PqPublicKey {
+            return switch (self) {
+                .classical => null,
+                .enrolled => public,
+                .required => public orelse error.StoreRootEnrollmentChanged,
+            };
+        }
+    };
+};
+
+/// Check the complete immutable key before exposing borrowed catalog bytes.
+/// All callers must consume or copy the result before the next reader access.
+pub fn enrolledKey(id: Digest, raw: ?[]const u8) !*const keys.PqPublicKey {
+    const bytes = raw orelse return error.StoreRootEnrollmentChanged;
+    if (bytes.len != @sizeOf(keys.PqPublicKey)) return error.StoreRootEnrollmentChanged;
+    const public = bytes[0..@sizeOf(keys.PqPublicKey)];
+    if (!std.crypto.timing_safe.eql(Digest, id, keys.pqKeyId(public))) return error.StoreRootEnrollmentChanged;
+    return public;
+}
+
 pub const Family = enum {
     index_owner_ack,
     index_target_claim,
@@ -62,7 +120,7 @@ pub const Family = enum {
 
     pub fn version(comptime self: Family) u16 {
         return switch (self) {
-            .index_owner_ack, .index_target_claim, .index_source_closure, .index_source_consumption, .index_source_batch, .index_physical_audit => @import("topology_protocol.zig").index_ack_pq_version,
+            .index_owner_ack, .index_target_claim, .index_source_closure, .index_source_consumption, .index_source_batch, .index_physical_audit => Policy.index_publication.version(),
         };
     }
 
@@ -174,10 +232,33 @@ pub fn retainedVerifier(reader: anytype, group: u64, identity: enrollment.Identi
         error.NotFound => return error.InvalidCatalogRecord,
         else => return err,
     };
-    if (raw.len != @sizeOf(keys.PqPublicKey)) return error.InvalidCatalogRecord;
-    const public = raw[0..@sizeOf(keys.PqPublicKey)];
-    if (!std.mem.eql(u8, &id, &keys.pqKeyId(public))) return error.InvalidCatalogRecord;
-    return public;
+    return enrolledKey(id, raw) catch return error.InvalidCatalogRecord;
+}
+
+test "relational index publication and other enrolled proof policies preserve durable floors across upgrades" {
+    const public: keys.PqPublicKey = @splat(42);
+    const id = keys.pqKeyId(&public);
+    const key = try enrolledKey(id, &public);
+    try std.testing.expectError(error.StoreRootEnrollmentChanged, enrolledKey(id, null));
+    try std.testing.expectError(error.StoreRootEnrollmentChanged, enrolledKey(id, public[1..]));
+    try std.testing.expectError(error.StoreRootEnrollmentChanged, enrolledKey(@splat(0), &public));
+    inline for (comptime std.meta.tags(Policy).*) |policy| {
+        const activated = policy.version();
+        try std.testing.expect(activated >= @import("topology_protocol.zig").pq_store_root_version);
+        try std.testing.expect(activated <= @import("topology_protocol.zig").current_version);
+        const before = try policy.negotiate(activated - 1, true, .classical);
+        try std.testing.expect(try before.verifier(key) == null);
+        const old_reporter = try policy.negotiate(activated, false, .classical);
+        try std.testing.expect(try old_reporter.verifier(key) == null);
+        const negotiated = try policy.negotiate(activated, true, .classical);
+        try std.testing.expect(try negotiated.verifier(null) == null);
+        try std.testing.expect(try negotiated.verifier(key) == key);
+        try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, policy.negotiate(activated - 1, true, .hybrid));
+        try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, policy.negotiate(activated, false, .hybrid));
+        const pinned = try policy.negotiate(activated, true, .hybrid);
+        try std.testing.expectError(error.StoreRootEnrollmentChanged, pinned.verifier(null));
+        try std.testing.expect(try pinned.verifier(key) == key);
+    }
 }
 
 test "relational index publication hybrid proof families share framing and reject cross-domain signatures" {
@@ -217,6 +298,7 @@ test "relational index publication hybrid proof policy covers every family on th
         };
         const property = comptime family.property();
         try std.testing.expect(@FieldType(Record, property) == ?[]const u8);
+        try std.testing.expectEqual(Policy.index_publication.version(), family.version());
         try std.testing.expect(!family.active(family.version() - 1));
         try std.testing.expect(family.active(family.version()));
         const marked = comptime "{\"" ++ property ++ "\":null}";
@@ -234,7 +316,7 @@ test "relational index publication adapters delegate cryptography to the shared 
     };
     for (adapters) |adapter| {
         try std.testing.expect(std.mem.indexOf(u8, adapter, "@import(\"../hybrid_proof.zig\")") != null);
-        for ([_][]const u8{ ".signWithContext(", ".verifyPq(", ".verifyWithContext(", "antfly/index-claim-delivery/mldsa87/", "antfly/index-build-owner-ack/mldsa87/", "antfly/index-source-closure/mldsa87/", "antfly/index-source-consumption/mldsa87/", "antfly/index-physical-audit/mldsa87/", "antfly/index-source-batch/mldsa87/" }) |primitive| {
+        for ([_][]const u8{ ".signWithContext(", ".verifyPq(", ".verifyWithContext(", "/mldsa87/" }) |primitive| {
             try std.testing.expect(std.mem.indexOf(u8, adapter, primitive) == null);
         }
     }

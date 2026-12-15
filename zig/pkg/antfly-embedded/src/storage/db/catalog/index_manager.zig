@@ -22169,8 +22169,7 @@ pub const IndexManager = struct {
 
     fn textBuildSpoolDirectory(entry: *const TextIndex) ?[]const u8 {
         if (comptime builtin.os.tag == .freestanding) return null;
-        if (entry.persistent.scratch_requires_encryption) return entry.persistent.scratch_dir;
-        return entry.persistent.privateScratchDirectory(std.fs.path.dirname(entry.rebuild_root_path) orelse ".");
+        return entry.persistent.authenticatedScratchDirectory(std.fs.path.dirname(entry.rebuild_root_path) orelse ".");
     }
 
     /// Publish already-projected documents directly into the production text

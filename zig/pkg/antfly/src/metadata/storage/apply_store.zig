@@ -85,6 +85,7 @@ const metadata_incarnation = @import("antfly_local_sources").metadata_incarnatio
 const standalone_native_owner = @import("../standalone_native_owner.zig");
 const runtime_status_protocol = @import("../runtime_status_protocol.zig");
 const topology_protocol = @import("../topology_protocol.zig");
+const ProofPolicy = @import("../hybrid_proof.zig").Policy;
 const transition_state = @import("../transition_state.zig");
 const extension_domain = @import("../../extensions/mod.zig");
 const metadata_table_manager = @import("../table_manager.zig");
@@ -7329,6 +7330,19 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
         const activation_key = try ApplyStore.topologyActivationKeyForGroup(&key_buf, group);
         try txn.put(activation_key, try std.json.Stringify.valueAlloc(a, activation, .{}));
         try store.applyStoreRootEnrollmentTxn(&txn, group, try std.json.Stringify.valueAlloc(a, try upgrade.toDomain(), .{}));
+        // This one enrollment negotiates three independent protocol cuts.
+        // A newer decoder on the caller cannot advance a durable grant.
+        for ([_]u16{ ProofPolicy.managed_file.version() - 1, ProofPolicy.managed_file.version(), ProofPolicy.initial_fk_retirement.version(), activation.version }) |version| {
+            activation.version = version;
+            try txn.put(activation_key, try std.json.Stringify.valueAlloc(a, activation, .{}));
+            const managed = try store.managedReadVerifierTxn(&txn, group, identity, activation);
+            try std.testing.expectEqual(version >= topology_protocol.managed_file_installation_pq_version, managed != null);
+            if (managed) |key| try std.testing.expectEqualSlices(u8, &public, key);
+            const retirement = try store.initialFkRetirementAckVerifierTxn(&txn, group, identity);
+            try std.testing.expectEqual(version >= topology_protocol.initial_fk_retirement_pq_version, retirement != null);
+            if (retirement) |key| try std.testing.expectEqualSlices(u8, &public, key);
+            try std.testing.expect(try store.indexProofVerifierTxn(&txn, group, identity) == null);
+        }
         const reporter: index_publication.RaftReporter = .{ .node_id = identity.node_id, .store_id = identity.store_id };
         const owner = ack.signed.receipt.owner;
         const legacy = if (owner.authority == .raft)
@@ -7365,6 +7379,15 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
         const retained = try index_publication.StoredProof.decode(a, try txn.get(key));
         try retained.signed.requireVerifier(&public);
         try std.testing.expectEqualDeep(try hybrid.signed.commitment(), try retained.signed.commitment());
+        // A missing verifier row must not turn an enrolled root into a
+        // classical signer, even if a particular grant is not active yet.
+        var key_row: [256]u8 = undefined;
+        try txn.delete(try store_root_enrollment.pqKey(&key_row, group, identity.store_id, identity.root_incarnation));
+        activation.version = ProofPolicy.index_publication.version() - 1;
+        try txn.put(activation_key, try std.json.Stringify.valueAlloc(a, activation, .{}));
+        try std.testing.expectError(error.StoreRootEnrollmentChanged, store.indexProofVerifierTxn(&txn, group, identity));
+        try std.testing.expectError(error.StoreRootEnrollmentChanged, store.initialFkRetirementAckVerifierTxn(&txn, group, identity));
+        try std.testing.expectError(error.StoreRootEnrollmentChanged, store.managedReadVerifierTxn(&txn, group, identity, activation));
     }
 
     fn testRaftSourceAcceptance(store: *ApplyStore, group: u64, head: index_progress.Head, owner: index_progress.OwnerState, root: @import("antfly_local_sources").storage_db_root_signing_identity.State, proof: index_publication.RootProof, activate_pq: bool) !void {
@@ -25456,22 +25479,29 @@ pub const ApplyStore = struct {
     }
 
     fn storeRootPqKeyTxn(self: *ApplyStore, txn: *docstore.DocStore.Txn, group: u64, enrolled: store_root_enrollment.Identity) !?*const StoreRootSigning.PqPublicKey {
+        if (enrolled.pq_key_id != null) _ = try self.requireTopologyActivationTxn(txn, group, topology_protocol.pq_store_root_version);
+        return enrolledKeyRowTxn(txn, group, enrolled);
+    }
+
+    /// Fetch the key last. The result borrows the transaction's read buffer.
+    fn enrolledKeyRowTxn(txn: *docstore.DocStore.Txn, group: u64, enrolled: store_root_enrollment.Identity) !?*const StoreRootSigning.PqPublicKey {
         var buf: [256]u8 = undefined;
         const raw = try stagingGet(txn, try store_root_enrollment.pqKey(&buf, group, enrolled.store_id, enrolled.root_incarnation));
         const id = enrolled.pq_key_id orelse {
             if (raw != null) return error.StoreRootEnrollmentChanged;
             return null;
         };
-        _ = try self.requireTopologyActivationTxn(txn, group, topology_protocol.pq_store_root_version);
-        return try storeRootPqVerifier(id, raw);
+        return try @import("../hybrid_proof.zig").enrolledKey(id, raw);
     }
 
-    fn storeRootPqVerifier(id: [32]u8, raw: ?[]const u8) !*const StoreRootSigning.PqPublicKey {
-        const key_bytes = raw orelse return error.StoreRootEnrollmentChanged;
-        const key_len = @sizeOf(StoreRootSigning.PqPublicKey);
-        if (key_bytes.len != key_len or !std.crypto.timing_safe.eql([32]u8, id, StoreRootSigning.pqKeyId(key_bytes[0..key_len])))
-            return error.StoreRootEnrollmentChanged;
-        return key_bytes[0..key_len];
+    /// Signing hints, admission and standby replay share one activation cut.
+    /// Even before activation an enrolled verifier must be intact.
+    fn negotiatedRootVerifierTxn(self: *ApplyStore, txn: *docstore.DocStore.Txn, group: u64, identity: store_root_enrollment.Identity, comptime policy: ProofPolicy) !?*const StoreRootSigning.PqPublicKey {
+        const enrolled = (try self.storeRootEnrollmentTxn(txn, group, identity)) orelse return error.StoreRootEnrollmentChanged;
+        if (enrolled.pq_key_id == null) return enrolledKeyRowTxn(txn, group, enrolled);
+        const activation = try self.requireTopologyActivationTxn(txn, group, topology_protocol.pq_store_root_version);
+        const decision = try policy.negotiate(activation.version, true, .classical);
+        return decision.verifier(try enrolledKeyRowTxn(txn, group, enrolled));
     }
 
     /// Resolve both live physical roots from one local metadata cut. The
@@ -25608,20 +25638,15 @@ pub const ApplyStore = struct {
         const required = marker != null;
         if (marker) |raw| if (!std.mem.eql(u8, raw, &.{2})) return error.InvalidSqlRelationPersistence;
         const activation = try self.requireTopologyActivationTxn(txn, group, topology_protocol.sql_relation_persistence_version);
-        if (activation.version < topology_protocol.sql_binding_pq_version) {
-            if (required) return error.TableTopologyProtocolUpgradeRequired;
-            return null;
-        }
-        const current = (try self.loadStoreHeaderTxn(txn, group, claim.store_id)) orelse return error.StoreRootEnrollmentChanged;
-        defer metadata_table_manager.freeStore(self.alloc, current);
-        if (current.native_generation_restore_version < metadata_table_manager.native_sql_binding_pq_version) {
-            if (required) return error.TableTopologyProtocolUpgradeRequired;
-            return null;
-        }
+        const ready = if (ProofPolicy.sql_binding.active(activation.version)) ready: {
+            const current = (try self.loadStoreHeaderTxn(txn, group, claim.store_id)) orelse return error.StoreRootEnrollmentChanged;
+            defer metadata_table_manager.freeStore(self.alloc, current);
+            break :ready current.native_generation_restore_version >= metadata_table_manager.native_sql_binding_pq_version;
+        } else false;
+        const decision = try ProofPolicy.sql_binding.negotiate(activation.version, ready, if (required) .hybrid else .classical);
+        if (decision == .classical) return null;
         const enrolled = (try self.storeRootEnrollmentTxn(txn, group, claim)) orelse return error.StoreRootEnrollmentChanged;
-        const public = try self.storeRootPqKeyTxn(txn, group, enrolled);
-        if (required and public == null) return error.StoreRootEnrollmentChanged;
-        return public;
+        return decision.verifier(try self.storeRootPqKeyTxn(txn, group, enrolled));
     }
 
     fn stageSqlBindingProofTxn(txn: *docstore.DocStore.Txn, request: *const sql_relation_boot_wire.Request, verifier: ?*const StoreRootSigning.PqPublicKey) !void {
@@ -27464,7 +27489,7 @@ pub const ApplyStore = struct {
                 .identity = identity,
                 .reporter = store.reporter_incarnation,
                 .api_url = try a.dupe(u8, store.api_url),
-                .verifier = if (activation.version >= topology_protocol.managed_file_installation_pq_version and verifier != null) verifier.?.* else null,
+                .verifier = if (ProofPolicy.managed_file.active(activation.version) and verifier != null) verifier.?.* else null,
             };
             count += 1;
         }
@@ -27552,7 +27577,7 @@ pub const ApplyStore = struct {
             defer parsed.deinit();
             const id = parsed.value.pq_key_id orelse return error.InvalidCatalogRecord;
             const raw = try relationOptional(reader, try store_root_enrollment.pqKey(&key, group, authority.store_id, authority.root_incarnation));
-            try replica.verifyPq(plan.scope, try storeRootPqVerifier(id, raw));
+            try replica.verifyPq(plan.scope, try @import("../hybrid_proof.zig").enrolledKey(id, raw));
         }
     }
 
@@ -29927,7 +29952,7 @@ pub const ApplyStore = struct {
             const activated = try requireTopologyActivationWithAllocatorTxn(a, txn, group_id, topology_protocol.managed_cohort_file_version);
             const authority = (try self.managedRangeAuthorityTxn(a, txn, group_id, range_group)) orelse return error.StoreRootEnrollmentChanged;
             const cohort_bytes = try self.requireCohortManagedFilePlacementTxn(a, txn, group_id, authority, plan, store, activated.version >= topology_protocol.managed_file_provision_ticket_version);
-            if (command == .reserve_offer or (command == .reserve and !observe and activated.version >= topology_protocol.managed_file_installation_pq_version)) {
+            if (command == .reserve_offer or (command == .reserve and !observe and ProofPolicy.managed_file.active(activated.version))) {
                 // Re-read the registration in the committing transaction. An
                 // offer collected before enrollment cannot reserve a new slot
                 // after the store's verifier has been pinned.
@@ -29961,7 +29986,7 @@ pub const ApplyStore = struct {
             const runtime = try managedFileReportTxn(a, txn, plan, store);
             current.root_generation = @import("antfly_local_sources").storage_db_root_signing_identity.attestedRootGeneration(runtime.lsm_root_generation) catch return error.StoreRootEnrollmentChanged;
         }
-        if (command == .acknowledge and activation.version >= topology_protocol.managed_file_installation_pq_version) {
+        if (command == .acknowledge and ProofPolicy.managed_file.active(activation.version)) {
             const enrolled = (try self.storeRootEnrollmentTxn(txn, group_id, plan.identity)) orelse return error.StoreRootEnrollmentChanged;
             const verifier = try self.storeRootPqKeyTxn(txn, group_id, enrolled);
             // Observation below also requires exact equality with durable evidence.
@@ -30038,8 +30063,8 @@ pub const ApplyStore = struct {
 
     fn managedReadVerifierTxn(self: *ApplyStore, txn: *docstore.DocStore.Txn, group: u64, identity: store_root_enrollment.Identity, activation: topology_protocol.Activation) !?*const StoreRootSigning.PqPublicKey {
         const enrolled = (try self.storeRootEnrollmentTxn(txn, group, identity)) orelse return error.StoreRootEnrollmentChanged;
-        const verifier = try self.storeRootPqKeyTxn(txn, group, enrolled);
-        return if (activation.version >= topology_protocol.managed_file_installation_pq_version) verifier else null;
+        const decision = try ProofPolicy.managed_file.negotiate(activation.version, true, .classical);
+        return decision.verifier(try self.storeRootPqKeyTxn(txn, group, enrolled));
     }
 
     pub fn managedFileWorkPageJson(self: *ApplyStore, alloc: std.mem.Allocator, group: u64, request: managed_file.WorkRequest) ![]u8 {
@@ -30090,6 +30115,7 @@ pub const ApplyStore = struct {
         const activation = try requireTopologyActivationWithAllocatorTxn(a, &txn, group, topology_protocol.managed_file_work_page_version);
         const verifier = try self.managedReadVerifierTxn(&txn, group, input.identity, activation);
         try input.verifyPq(.offer_file, verifier);
+        const key_id = if (verifier) |public| StoreRootSigning.pqKeyId(public) else null;
         const authority = (try self.managedRangeAuthorityTxn(a, &txn, group, input.range_group)) orelse return error.StoreRootEnrollmentChanged;
         try self.requireManagedCohortCandidateTxn(&txn, group, authority.pending.placement.?.role, input.identity, input.reporter);
         var key: [128]u8 = undefined;
@@ -30102,7 +30128,7 @@ pub const ApplyStore = struct {
                 .scope = parsed.value.scope,
                 .cohort_digest = managed_cohort.durableDigest(raw),
                 .slot = .{ .identity = input.identity, .replica_id = slot },
-                .pq_key_id = if (verifier) |key_bytes| StoreRootSigning.pqKeyId(key_bytes) else null,
+                .pq_key_id = key_id,
             };
         }
         return error.StoreRootEnrollmentChanged;
@@ -30137,7 +30163,7 @@ pub const ApplyStore = struct {
                 continue;
             }
             const url = try self.managedDataUrlTxn(a, &txn, group, replica.identity);
-            const pin = if (url != null and activation.version >= topology_protocol.managed_file_installation_pq_version)
+            const pin = if (url != null and ProofPolicy.managed_file.active(activation.version))
                 try self.resolveStoreRootPqPinTxn(&txn, group, activation.incarnation, replica.identity)
             else
                 null;
@@ -30184,9 +30210,12 @@ pub const ApplyStore = struct {
         defer metadata_table_manager.freeStore(self.alloc, store);
         if (store.reporter_incarnation != request.reporter) return error.StoreRootEnrollmentChanged;
         const enrolled = (try self.storeRootEnrollmentTxn(txn, group, request.identity)) orelse return error.StoreRootEnrollmentChanged;
-        const verifier = try self.storeRootPqKeyTxn(txn, group, enrolled);
-        const active = activation.version >= topology_protocol.managed_file_installation_pq_version;
-        try request.verifyPq(purpose, if (active) verifier else null);
+        // Rotation and installation checks below outlive later catalog reads.
+        const pinned = if (try self.storeRootPqKeyTxn(txn, group, enrolled)) |public| public.* else null;
+        const verifier = if (pinned) |*public| public else null;
+        const installation_policy = try ProofPolicy.managed_file.negotiate(activation.version, true, .classical);
+        const active = installation_policy != .classical;
+        try request.verifyPq(purpose, try installation_policy.verifier(verifier));
         const authority = (try self.managedRangeAuthorityTxn(a, txn, group, request.range_group)) orelse return error.StoreRootEnrollmentChanged;
         var key: [256]u8 = undefined;
         const address = try managed_file.keyFor(&key, group, authority.range.table_id, request.range_group, request.identity.store_id);
@@ -30493,7 +30522,7 @@ pub const ApplyStore = struct {
             defer enrolled.deinit();
             const id = enrolled.value.pq_key_id orelse return error.InvalidCatalogRecord;
             const raw = try relationOptional(reader, try store_root_enrollment.pqKey(&key, group, identity.store_id, identity.root_incarnation));
-            const verifier = try storeRootPqVerifier(id, raw);
+            const verifier = try @import("../hybrid_proof.zig").enrolledKey(id, raw);
             if (entry.hasHybridInstallation()) try entry.installed.?.verifyEnrollment(verifier, .retained);
             try entry.verifyHybridRotationProofs(a, verifier);
         }
@@ -30612,10 +30641,7 @@ pub const ApplyStore = struct {
     /// Page negotiation and final apply use the same enrollment and durable
     /// decoder floor. A stale page can never relax the decision at commit.
     fn initialFkRetirementAckVerifierTxn(self: *ApplyStore, txn: *docstore.DocStore.Txn, group: u64, identity: store_root_enrollment.Identity) !?*const StoreRootSigning.PqPublicKey {
-        const enrolled = (try self.storeRootEnrollmentTxn(txn, group, identity)) orelse return error.StoreRootEnrollmentChanged;
-        const public = (try self.storeRootPqKeyTxn(txn, group, enrolled)) orelse return null;
-        const activation = try self.requireTopologyActivationTxn(txn, group, topology_protocol.pq_store_root_version);
-        return if (activation.version >= topology_protocol.initial_fk_retirement_pq_version) public else null;
+        return self.negotiatedRootVerifierTxn(txn, group, identity, .initial_fk_retirement);
     }
 
     fn applyInitialFkRetirementAckTxn(self: *ApplyStore, txn: *docstore.DocStore.Txn, group_id: u64, bytes: []const u8) !void {
@@ -33350,7 +33376,7 @@ pub const ApplyStore = struct {
     fn verifyStandbyIndexProofTxn(self: *ApplyStore, txn: *docstore.DocStore.Txn, group: u64, key: []const u8, raw: []const u8) !void {
         const hybrid = std.mem.startsWith(u8, raw, index_publication.StoredProof.hybrid_magic);
         const activation = try self.requireTopologyActivationTxn(txn, group, topology_protocol.index_publication_head_version);
-        if (activation.version < topology_protocol.index_ack_pq_version) {
+        if (!ProofPolicy.index_publication.active(activation.version)) {
             if (hybrid) return error.InvalidMetadataHAEffect;
             return;
         }
@@ -33369,13 +33395,7 @@ pub const ApplyStore = struct {
     /// Resolve the signer hint and admission policy from the same enrollment.
     /// Fetch the borrowed verifier last. Further txn reads can invalidate it.
     fn indexProofVerifierTxn(self: *ApplyStore, txn: *docstore.DocStore.Txn, group: u64, identity: store_root_enrollment.Identity) !?*const StoreRootSigning.PqPublicKey {
-        const enrolled = (try self.storeRootEnrollmentTxn(txn, group, identity)) orelse return error.StoreRootEnrollmentChanged;
-        const id = enrolled.pq_key_id orelse return self.storeRootPqKeyTxn(txn, group, enrolled);
-        const activation = try self.requireTopologyActivationTxn(txn, group, topology_protocol.pq_store_root_version);
-        var buf: [256]u8 = undefined;
-        const raw = try stagingGet(txn, try store_root_enrollment.pqKey(&buf, group, enrolled.store_id, enrolled.root_incarnation));
-        const public = try storeRootPqVerifier(id, raw);
-        return if (@import("../hybrid_proof.zig").Family.index_owner_ack.active(activation.version)) public else null;
+        return self.negotiatedRootVerifierTxn(txn, group, identity, .index_publication);
     }
 
     fn prepareRelationalIndexOwnerAckTxn(self: *ApplyStore, txn: *docstore.DocStore.Txn, group_id: u64, bytes: []const u8) !IndexOwnerAck {
@@ -69748,7 +69768,7 @@ fn validateSnapshotRootEnrollment(alloc: std.mem.Allocator, group: u64, row: any
         if (raw != null or pinned != null) return error.InvalidMetadataSnapshot;
         return;
     };
-    _ = try ApplyStore.storeRootPqVerifier(pq_id, raw);
+    _ = try @import("../hybrid_proof.zig").enrolledKey(pq_id, raw);
     const cluster_raw = try ApplyStore.relationOptional(values, try metadataIncarnationKeyForGroup(&buf, group)) orelse return error.InvalidMetadataSnapshot;
     if (!std.meta.eql((try decodeMetadataIncarnationRecord(cluster_raw)).incarnation, id.metadata_incarnation)) return error.InvalidMetadataSnapshot;
     const floor = try ApplyStore.relationOptional(values, try ApplyStore.topologyActivationKeyForGroup(&buf, group)) orelse return error.InvalidMetadataSnapshot;
@@ -71914,11 +71934,15 @@ fn validateSchemaReaderSnapshotCut(alloc: std.mem.Allocator, group_id: u64, rows
             required_version = @max(required_version, topology_protocol.native_owner_binding_version);
         } else if (std.mem.startsWith(u8, row.key, index_sources)) {
             const retained = try index_delivery.SourceRecord.peek(alloc, row.value);
-            if ((retained.completion != null and retained.completion.?.consumption_mldsa87 != null) or @import("../schema_reader_wire.zig").indexDeliveryDecoderVersion(retained.signed_bytes) == topology_protocol.index_ack_pq_version)
-                required_version = @max(required_version, topology_protocol.index_ack_pq_version);
+            // Legacy retained sources predate the delivery command decoder.
+            // Only a hybrid extension raises their historical proof floor.
+            const delivery_version = @import("../schema_reader_wire.zig").indexDeliveryDecoderVersion(retained.signed_bytes);
+            if (ProofPolicy.index_publication.active(delivery_version) or
+                (retained.completion != null and retained.completion.?.consumption_mldsa87 != null))
+                required_version = @max(required_version, ProofPolicy.index_publication.version());
         } else if (std.mem.startsWith(u8, row.key, proof_prefix)) {
             if (std.mem.startsWith(u8, row.value, index_publication.StoredProof.hybrid_magic))
-                required_version = @max(required_version, topology_protocol.index_ack_pq_version);
+                required_version = @max(required_version, ProofPolicy.index_publication.version());
         } else if (std.mem.startsWith(u8, row.key, heads_prefix)) {
             const head = try index_progress.Head.decode(row.value);
             const decided = head.phase == .installing or head.phase == .releasing or head.phase == .published;

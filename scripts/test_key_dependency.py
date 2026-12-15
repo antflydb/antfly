@@ -222,6 +222,19 @@ def test_zig_inventory_writers_and_python_directory_formats_stay_in_sync():
         formats.update(re.findall(r'"(directory_[a-z_]+)"', text))
         assert ".reportJson(" in text
         assert ".wrapping_key_id =" not in text
+    preflight = (embedded / "storage/lite/backup_preflight.zig").read_text()
+    projections = re.findall(
+        r"pub const (\w+Protection) = struct \{(.*?)\n\};", preflight, re.S
+    )
+    roles = {
+        "FileProtection": "file",
+        "ArchiveProtection": "backup_stream",
+        "NativePrimaryProtection": "directory",
+    }
+    assert {name for name, _ in projections} == roles.keys()
+    for name, body in projections:
+        assert f".writeReport(writer, .{roles[name]}," in body
+        assert "wrapping_key_id:" not in body
     assert formats == DIRECTORY_REPORTS
     assert "result.reportJson(" in (root / "antfly/src/cmd/cli/backup.zig").read_text()
     assert (
@@ -254,6 +267,48 @@ def test_packaged_archive_descriptor_or_legacy_projection(tmp_path):
             check=True,
             capture_output=True,
         )
+    for path, credentials, kind in (
+        (db, "--file-keyring", "file"),
+        (output, "--keyring", "archive"),
+    ):
+        report = local.native_report(
+            [
+                cli,
+                "--no-agent",
+                "backup",
+                "inspect",
+                "--input",
+                path,
+                credentials,
+                ring,
+                "--staging-dir",
+                tmp_path,
+            ],
+            30,
+        )
+        assert report["completeness"]["scan_complete"], report
+        projection = report["source"][kind + "_protection"]
+        if kind == "archive" and projection is None:
+            # Earlier CLIs collected this only for native primary inspections.
+            assert os.environ.get("ANTFLY_REQUIRE_KEY_DESCRIPTORS") != "1"
+            continue
+        if kind == "archive":
+            assert (
+                projection["ciphertext_sha256"]
+                == hashlib.sha256(path.read_bytes()).hexdigest()
+            )
+            assert projection["ciphertext_size_bytes"] == path.stat().st_size
+        dependency = EnvelopeDependency.read(
+            projection,
+            "aflite" if kind == "file" else "afe",
+            required=os.environ.get("ANTFLY_REQUIRE_KEY_DESCRIPTORS") == "1",
+        )
+        if dependency:
+            assert dependency.key_reference == "test"
+            assert (
+                dependency.member
+                == projection["file_id" if kind == "file" else "stream_id"]
+            )
     row = local.native_report(
         [cli, "backup", "verify", "--input", output, "--keyring", ring], 30
     )
@@ -580,3 +635,49 @@ def test_generation_descriptor_rejects_misbound_inventory(change):
         ]
     with pytest.raises(ValueError):
         require_descriptors(copy)
+
+
+@pytest.mark.parametrize(
+    "suite,scope",
+    [
+        ("aes256-gcm", "antfly/lite-file-key/aes256-gcm/v1"),
+        ("xchacha20-poly1305", "antfly/lite-file-key/v1"),
+    ],
+)
+def test_lite_descriptor_binds_identity_and_separates_page_and_wrapper(suite, scope):
+    row = {
+        "format": "aflite",
+        "object_id": STREAM,
+        "wrapping_key_id": "historical-9",
+        "archive_cipher": suite,
+        "envelope_cipher": "xchacha20-poly1305",
+    }
+    with pytest.raises(ValueError):
+        require_descriptors(row)
+    row["key_dependency"] = envelope(
+        role="file",
+        scope=scope,
+        recovery="cold_reopen_and_read",
+    )
+    require_descriptors(row)
+    dependencies = local.retained_dependencies(row, True)
+    assert dependencies.keys == {"historical-9"}
+    assert dependencies.ciphers == {suite, "xchacha20-poly1305"}
+    assert dependencies.components[0].envelope.member == STREAM
+    for change in (
+        {"member": "ac" * 16},
+        {"role": "backup_stream"},
+        {"scope": "antfly/lite-file-key/v2"},
+        {"revision": 2},
+        {"key_reference": "current"},
+        {"cipher": "aes256-gcm"},
+    ):
+        with pytest.raises(ValueError):
+            local.retained_dependencies(
+                dict(row, key_dependency={**row["key_dependency"], **change}), False
+            )
+
+
+def test_strict_descriptor_policy_rejects_unregistered_formats():
+    with pytest.raises(ValueError, match="unregistered"):
+        require_descriptors({"format": "future_index"})

@@ -212,9 +212,8 @@ pub const SignedBinding = struct {
         if (!enrolled.matchesClaim(identity)) return error.StoreRootEnrollmentChanged;
         const id = enrolled.pq_key_id orelse return error.StoreRootEnrollmentChanged;
         const bytes = try requiredBytes(reader, try enrollment.pqKey(&buf, group, identity.store_id, identity.root_incarnation));
-        if (bytes.len != @sizeOf(signing.PqPublicKey)) return error.StoreRootEnrollmentChanged;
-        const public = bytes[0..@sizeOf(signing.PqPublicKey)].*;
-        if (!std.mem.eql(u8, &id, &signing.pqKeyId(&public))) return error.StoreRootEnrollmentChanged;
+        // The next reader access can invalidate the borrowed key row.
+        const public = (try @import("../../hybrid_proof.zig").enrolledKey(id, bytes)).*;
         const sig = try requiredBytes(reader, try self.proofKey(&buf));
         if (sig.len != @sizeOf(signing.PqSignature)) return error.InvalidSqlRelationPersistence;
         try self.verifyPq(&public, sig[0..@sizeOf(signing.PqSignature)]);

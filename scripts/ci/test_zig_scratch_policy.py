@@ -211,6 +211,26 @@ def fresh_search_requests(source):
                 yield name
 
 
+class HybridProofPolicy(unittest.TestCase):
+    def test_index_adapters_use_the_shared_signature_and_activation_policy(self):
+        # Discover new adapters too. Family-specific payloads belong here,
+        # direct ML-DSA operations and activation thresholds belong in metadata.
+        forbidden = {
+            "signWithContext",
+            "verifyWithContext",
+            "verifyPq",
+            "index_ack_pq_version",
+        }
+        for layer in ("api", "metadata"):
+            root = ROOT / "antfly/src" / layer / "relational_index"
+            adapters = list(root.rglob("*.zig"))
+            self.assertTrue(adapters)
+            for path in adapters:
+                self.assertEqual(
+                    list(operations(path.read_text(), forbidden)), [], path
+                )
+
+
 class QueryAuthorizationPolicy(unittest.TestCase):
     def test_graph_attempt_rechecks_foreign_grants_before_returning_results(self):
         source = (ROOT / "antfly/src/api/distributed_graph.zig").read_text()
@@ -241,13 +261,18 @@ class QueryAuthorizationPolicy(unittest.TestCase):
             for p in api.rglob("distributed*.zig")
             for name in fresh_search_requests(p.read_text())
         ]
+        self.assertEqual(actual, [])
+
+    def test_candidate_queries_cannot_skip_physical_table_admission(self):
+        source = (ROOT / "antfly/src/api/distributed_candidate_source.zig").read_text()
+        # Background resolution can use one direct point lookup. Interactive
+        # reads enter queryCandidates before that fallback.
+        self.assertEqual(len(list(operations(source, {"lookup"}, receiver="reads"))), 1)
         self.assertCountEqual(
-            actual,
+            list(operations(source, {"query", "scan"}, receiver="reads")),
             [
-                # Resolver candidates go through queryRequest for their own table.
-                ("distributed_candidate_source.zig", "nearestFn"),
-                # MATCH reconstructs the already admitted node context.
-                ("distributed_graph.zig", "contextFor"),
+                ("queryCandidates", "query"),
+                ("scanPrefixFn", "scan"),
             ],
         )
 
@@ -262,6 +287,30 @@ class QueryAuthorizationPolicy(unittest.TestCase):
 
 
 class StorageKeyPolicy(unittest.TestCase):
+    def test_transported_primaries_share_read_only_journal_policy(self):
+        # These sources have no live journal. Raft can select the new journal
+        # only after repair has materialized the destination generation.
+        server = ROOT / "antfly/src"
+        methods = {"inspectTransportedPrimary", "change_journal_backend"}
+        restore = (server / "storage/restore_owner.zig").read_text()
+        receiver = (server / "raft/storage/native_snapshot_receiver.zig").read_text()
+        self.assertEqual(
+            list(operations(restore, methods)),
+            [("openSourceDecoder", "inspectTransportedPrimary")],
+        )
+        self.assertEqual(
+            list(
+                operations(
+                    receiver, methods | {"repairVerifiedPrimarySnapshotWithKeys"}
+                )
+            ),
+            [
+                ("prepare", "inspectTransportedPrimary"),
+                ("prepare", "repairVerifiedPrimarySnapshotWithKeys"),
+                ("prepare", "change_journal_backend"),
+            ],
+        )
+
     def test_binding_guard_distinguishes_fixtures_and_production(self):
         source = """
             test "fixture" { _ = try IndexManager.init(a, dir); }
@@ -323,7 +372,6 @@ class StorageKeyPolicy(unittest.TestCase):
             ("openDetachedKind", "directory_index"),  # sparse and LEANN
             ("resetSparseIndexForArtifactRebuild", "directory_index"),
             ("reopenDenseIndexStorage", "posting_scope"),
-            ("textBuildSpoolDirectory", "scratch_requires_encryption"),
         ]
         self.assertCountEqual(
             actual, [("index_manager.zig", f, m) for f, m in expected]
@@ -378,6 +426,52 @@ class StorageKeyPolicy(unittest.TestCase):
 
 
 class ScratchPolicy(unittest.TestCase):
+    def test_only_reviewed_adapters_may_grant_host_scratch(self):
+        # Every provider defaults to no filesystem staging. Keep overrides
+        # confined to reviewed adapters, even if a future backend lives outside
+        # the storage package. Check both table literals and later assignments.
+        methods = {"allow_scratch_fallback", "private_scratch_directory"}
+        actual = Counter()
+        for module in ("antfly", "antfly-embedded"):
+            for path in (ROOT / module / "src").rglob("*.zig"):
+                source = path.read_text()
+                if not any(name in source for name in methods):
+                    continue
+                for _, method in operations(source, methods):
+                    actual[path.relative_to(ROOT).as_posix(), method] += 1
+        storage = "antfly-embedded/src/storage/"
+        adapter = storage + "lsm_backend/storage_io.zig"
+        hook = "private_scratch_directory"
+        self.assertEqual(
+            actual,
+            Counter(
+                {
+                    # One policy read and the IoStorage, evented and threaded grants.
+                    (adapter, "allow_scratch_fallback"): 4,
+                    (adapter, hook): 1,
+                    (storage + "lite/index_storage.zig", hook): 1,
+                    (storage + "native_bundle_storage.zig", hook): 1,
+                    (storage + "host_file_storage.zig", hook): 1,
+                    (storage + "lsm_backend/scratch_storage.zig", hook): 1,
+                    ("antfly/src/api/lake_index_native_files.zig", hook): 1,
+                }
+            ),
+        )
+
+    def test_text_spools_share_index_scratch_policy(self):
+        storage = ROOT / "antfly-embedded/src/storage"
+        index = storage / "db/catalog/index_manager.zig"
+        methods = {"privateScratchDirectory", "authenticatedScratchDirectory"}
+        self.assertEqual(
+            list(operations(index.read_text(), methods)),
+            [("textBuildSpoolDirectory", "authenticatedScratchDirectory")],
+        )
+        persistent = (storage / "persistent.zig").read_text()
+        self.assertEqual(
+            list(operations(persistent, {"authenticatedScratchDirectory"})),
+            [("mergeScratch", "authenticatedScratchDirectory")],
+        )
+
     def test_portable_schema_history_uses_authenticated_records(self):
         source = (ROOT / "antfly-embedded/src/storage/schema_spool.zig").read_text()
         methods = OPERATOR_IO | {

@@ -172,10 +172,9 @@ fn inspectInput(allocator: Allocator, input_path: []const u8, options: preflight
     if (n == magic.len and std.mem.eql(u8, &magic, encryption.magic)) {
         const path = options.archive_keyring orelse return error.BackupKeyRequired;
         var keys: @import("../../common/secret_keyring.zig").Keyring = .{ .alloc = allocator, .io = io, .path = path };
-        var opened = (if (options.native_primary_keys != null)
-            encryption.IndexedFile.initForKeyInspection(allocator, io, source, keys.provider(), options.max_input_bytes, options.max_expanded_bytes, options.cancellation)
-        else
-            encryption.IndexedFile.initWithCachePolicy(allocator, io, source, keys.provider(), options.max_input_bytes, options.max_expanded_bytes, options.cancellation, .retain_small_body)) catch |err| {
+        // Bind every inspected stream to the exact retained ciphertext in
+        // the frame scan, including archives without native primary keys.
+        var opened = encryption.IndexedFile.initForKeyInspection(allocator, io, source, keys.provider(), options.max_input_bytes, options.max_expanded_bytes, options.cancellation) catch |err| {
             report.failure_code = switch (err) {
                 error.Unavailable => "backup_key_unavailable",
                 error.CorruptInput, error.EndOfStream => "encrypted_input_invalid",
@@ -190,13 +189,16 @@ fn inspectInput(allocator: Allocator, input_path: []const u8, options: preflight
         stores.options.staging_dir = options.staging_dir orelse ".";
         try inspectAfb(allocator, io, input_path, backup_codec.FileReader.initEncrypted(&opened), digest, stores.options, &stores, report);
         try opened.checkUnchanged();
-        if (opened.key_evidence) |evidence| report.archive_protection = .{
+        const evidence = opened.key_evidence orelse return error.InvalidEncryptedBackup;
+        report.archive_protection = .{
             .ciphertext_sha256 = std.fmt.bytesToHex(evidence.ciphertext.sha256, .lower),
             .ciphertext_size_bytes = evidence.ciphertext.size_bytes,
-            .stream_id = evidence.stream_id,
-            .wrapping_key_id = try allocator.dupe(u8, evidence.wrapping_key_id),
+            .dependency = try (@import("../../common/secret_record.zig").KeyDependency{
+                .identity = encryption.keyIdentity(&evidence.stream_id),
+                .key_id = evidence.wrapping_key_id,
+                .cipher = evidence.envelope_cipher,
+            }).dupe(allocator),
             .cipher = evidence.cipher.name(),
-            .envelope_cipher = evidence.envelope_cipher.name(),
         };
         try finishInspection(io, input_path, initial, digest, report);
         return;
@@ -232,9 +234,7 @@ fn inspectInput(allocator: Allocator, input_path: []const u8, options: preflight
             var dependency: lite_backend.native.FileKeyDependency = undefined;
             mounted = try lite_backend.native.authenticateInspectionHeader(allocator, &raw_header, keyring.provider(), &dependency);
             protection = .{
-                .file_id = std.fmt.bytesToHex(mounted.?.file_id, .lower),
-                .wrapping_key_id = dependency.key_id,
-                .envelope_cipher = dependency.cipher.name(),
+                .dependency = dependency,
                 .cipher = mounted.?.suite.name(),
             };
         }
@@ -257,10 +257,8 @@ fn inspectInput(allocator: Allocator, input_path: []const u8, options: preflight
     if (!std.mem.eql(u8, &digest, &final_digest)) return error.SourceFileChanged;
     try finishInspection(io, input_path, initial, digest, report);
     if (protection) |p| report.file_protection = .{
-        .file_id = p.file_id,
-        .wrapping_key_id = try allocator.dupe(u8, p.wrapping_key_id),
+        .dependency = try p.dependency.dupe(allocator),
         .cipher = p.cipher,
-        .envelope_cipher = p.envelope_cipher,
     };
 }
 
@@ -672,13 +670,16 @@ pub const StoreInspection = struct {
                     3 + @as(u64, @intFromBool(export_receipt_verified));
                 remaining.* = std.math.sub(u64, remaining.*, classified) catch return error.InvalidNativeBackupManifest;
             }
-            const key_id = try a.dupe(u8, view.key_id);
-            errdefer a.free(key_id);
+            const dependency = try (@import("../../common/secret_record.zig").KeyDependency{
+                .identity = view.identity,
+                .key_id = view.key_id,
+                .cipher = view.cipher,
+            }).dupe(a);
+            errdefer dependency.free(a);
             try self.report.native_primary_protection.append(a, .{
                 .group_id = group_id,
-                .wrapping_key_id = key_id,
+                .dependency = dependency,
                 .envelope_sha256 = preflight.hash(envelope),
-                .envelope_cipher = view.cipher.name(),
                 .checkpoint_ciphers = ciphers,
                 .projection_ciphers = projection_ciphers,
                 .export_receipt_verified = export_receipt_verified,
@@ -2701,8 +2702,16 @@ test "backup preflight requires the trusted owner and key for a managed native p
     try std.testing.expectEqual(@as(usize, 1), report.native_primary_protection.items.len);
     const receipt = report.native_primary_protection.items[0];
     try std.testing.expectEqual(@as(u64, 9), receipt.group_id);
-    try std.testing.expectEqualStrings("primary", receipt.wrapping_key_id);
-    try std.testing.expectEqualStrings("xchacha20-poly1305", receipt.envelope_cipher);
+    try std.testing.expectEqualStrings("primary", receipt.dependency.key_id);
+    try std.testing.expectEqualStrings("xchacha20-poly1305", receipt.dependency.cipher.name());
+    const encoded = try std.json.Stringify.valueAlloc(a, receipt, .{});
+    defer a.free(encoded);
+    var decoded = try std.json.parseFromSlice(std.json.Value, a, encoded, .{});
+    defer decoded.deinit();
+    const descriptor = decoded.value.object.get("key_dependency").?.object;
+    try std.testing.expectEqualStrings("directory", descriptor.get("role").?.string);
+    try std.testing.expectEqualStrings(expected, descriptor.get("member").?.string);
+    try std.testing.expectEqualStrings("primary", descriptor.get("key_reference").?.string);
     try std.testing.expectEqualStrings("aes256-gcm", receipt.checkpoint_ciphers.manifest_cipher);
     try std.testing.expect(receipt.checkpoint_ciphers.aes256_gcm_runs > 0);
     try std.testing.expectEqual(@as(usize, 0), receipt.checkpoint_ciphers.chacha20_poly1305_runs);
@@ -3940,6 +3949,13 @@ test "backup preflight Lite reports the authenticated envelope independently of 
     try std.testing.expectEqualStrings("current", evidence.get("wrapping_key_id").?.string);
     try std.testing.expectEqualStrings("aes256-gcm", evidence.get("envelope_cipher").?.string);
     try std.testing.expectEqualStrings("xchacha20-poly1305", evidence.get("cipher").?.string);
+    const descriptor = evidence.get("key_dependency").?.object;
+    try std.testing.expectEqualStrings("file", descriptor.get("role").?.string);
+    try std.testing.expectEqualStrings("antfly/lite-file-key/v1", descriptor.get("scope").?.string);
+    try std.testing.expectEqualStrings(evidence.get("file_id").?.string, descriptor.get("member").?.string);
+    try std.testing.expectEqualStrings("current", descriptor.get("key_reference").?.string);
+    try std.testing.expectEqualStrings("aes256-gcm", descriptor.get("cipher").?.string);
+    try std.testing.expect(descriptor.get("key_version").? == .null);
 }
 
 test "backup preflight Lite and portable inspect all records without changing source" {
@@ -4067,6 +4083,27 @@ fn encryptPreflightFixture(a: Allocator, io: std.Io, root: []const u8, input: []
     return .{ .key = key, .archive = archive };
 }
 
+/// Wrapping an archive changes only its transport evidence. A failed
+/// inspection must expose no evidence, even for a well-formed envelope.
+fn expectSamePreflightInventory(a: Allocator, plain: []const u8, encrypted: []const u8) !void {
+    var parsed = try std.json.parseFromSlice(std.json.Value, a, encrypted, .{});
+    defer parsed.deinit();
+    const protection = parsed.value.object.getPtr("source").?.object.getPtr("archive_protection").?;
+    if (parsed.value.object.get("completeness").?.object.get("scan_complete").?.bool) {
+        const archive = protection.object;
+        const descriptor = archive.get("key_dependency").?.object;
+        try std.testing.expectEqualStrings("backup_stream", descriptor.get("role").?.string);
+        try std.testing.expectEqualStrings("antfly/backup-stream-key/v1", descriptor.get("scope").?.string);
+        try std.testing.expectEqualStrings("a", descriptor.get("key_reference").?.string);
+        try std.testing.expectEqualStrings(archive.get("stream_id").?.string, descriptor.get("member").?.string);
+        try std.testing.expectEqualStrings(archive.get("envelope_cipher").?.string, descriptor.get("cipher").?.string);
+        protection.* = .null;
+    } else try std.testing.expect(protection.* == .null);
+    const normalized = try std.json.Stringify.valueAlloc(a, parsed.value, .{});
+    defer a.free(normalized);
+    try std.testing.expectEqualStrings(plain, normalized);
+}
+
 test "backup preflight encrypted positional inventory uses the embedded companion and no archive scratch" {
     const a = std.testing.allocator;
     const io = std.testing.io;
@@ -4106,7 +4143,7 @@ test "backup preflight encrypted positional inventory uses the embedded companio
     const opts: preflight.Options = .{ .archive_keyring = files.key, .staging_dir = files.key };
     const encrypted = try inspectInputJsonAlloc(a, files.archive, null, opts);
     defer a.free(encrypted);
-    try std.testing.expectEqualStrings(baseline, encrypted);
+    try expectSamePreflightInventory(a, baseline, encrypted);
     const file = try tmp.dir.openFile(io, "inventory.afe", .{ .mode = .read_write });
     defer file.close(io);
     const stat = try file.stat(io);
@@ -4163,7 +4200,7 @@ test "backup preflight plain and encrypted portable shards validate and publish 
         defer a.free(clear);
         const observed = try inspectInputJsonAlloc(a, encrypted.archive, null, .{ .archive_keyring = encrypted.key, .staging_dir = encrypted.key });
         defer a.free(observed);
-        try std.testing.expectEqualStrings(clear, observed);
+        try expectSamePreflightInventory(a, clear, observed);
         const opts: PreparationOptions = .{ .archive_keyring = encrypted.key, .staging_dir = encrypted.key };
         if (damaged_later_shard) {
             try std.testing.expect(std.mem.indexOf(u8, observed, "\"scan_complete\":false") != null);
@@ -4342,7 +4379,7 @@ test "backup preflight native multishard scans later shards and table producers"
     defer a.free(encrypted.key);
     const encrypted_json = try inspectInputJsonAlloc(a, encrypted.archive, null, .{ .archive_keyring = encrypted.key, .staging_dir = bundle_path });
     defer a.free(encrypted_json);
-    try std.testing.expectEqualStrings(json, encrypted_json);
+    try expectSamePreflightInventory(a, json, encrypted_json);
     var parsed = try std.json.parseFromSlice(std.json.Value, a, json, .{});
     defer parsed.deinit();
     try std.testing.expect(parsed.value.object.get("completeness").?.object.get("scan_complete").?.bool);

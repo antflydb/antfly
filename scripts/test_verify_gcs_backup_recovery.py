@@ -464,6 +464,11 @@ def test_recover_pinned_generation_with_packaged_antfly(
                 "fleet_retiring_keys": [retiring, "archive"],
                 "scopes": [
                     {
+                        **(
+                            {"key_dependency_version": 1}
+                            if os.getenv("ANTFLY_REQUIRE_KEY_DESCRIPTORS") == "1"
+                            else {}
+                        ),
                         "id": "gcs",
                         "audit": generations.AUDIT,
                         "scope": scope,

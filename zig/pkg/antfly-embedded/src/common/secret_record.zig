@@ -305,6 +305,22 @@ pub const KeyDependency = struct {
     /// All single-envelope inventory reports share a wire contract. Preserve
     /// flat CLI fields by projecting the same descriptor in one serialization.
     pub fn reportJson(self: KeyDependency, a: std.mem.Allocator, comptime role: Role, fields: anytype, comptime options: std.json.Stringify.Options) ![]u8 {
+        const Report = struct {
+            dependency: KeyDependency,
+            details: @TypeOf(fields),
+            pub fn jsonStringify(report: @This(), stream: anytype) @TypeOf(stream.*).Error!void {
+                try report.dependency.writeReport(stream, role, report.details, options);
+            }
+        };
+        return std.json.Stringify.valueAlloc(a, Report{ .dependency = self, .details = fields }, .{});
+    }
+
+    /// Inline the same projection in compound inspection reports without
+    /// allocating or reparsing a separate JSON document for each member.
+    pub fn writeReport(self: KeyDependency, stream: anytype, comptime role: Role, fields: anytype, comptime options: std.json.Stringify.Options) @TypeOf(stream.*).Error!void {
+        const saved = stream.options;
+        defer stream.options = saved;
+        const descriptor = self.describe(role);
         const Fields = @TypeOf(fields);
         const legacy_cipher = if (role == .cache_envelope) "cipher" else "envelope_cipher";
         comptime {
@@ -312,34 +328,27 @@ pub const KeyDependency = struct {
                 if (@hasField(Fields, reserved)) @compileError("duplicate key dependency field: " ++ reserved);
             }
         }
-        const Report = struct {
-            dependency: Descriptor,
-            details: Fields,
-            pub fn jsonStringify(report: @This(), stream: anytype) @TypeOf(stream.*).Error!void {
-                try stream.beginObject();
-                stream.options = options;
-                inline for (@typeInfo(Fields).@"struct".field_names) |name| {
-                    const value = @field(report.details, name);
-                    if (options.emit_null_optional_fields or @typeInfo(@TypeOf(value)) != .optional or value != null) {
-                        try stream.objectField(name);
-                        try stream.write(value);
-                    }
-                }
-                stream.options = .{};
-                try stream.objectField("key_dependency");
-                try stream.write(report.dependency);
-                try stream.objectField("wrapping_key_id");
-                try stream.write(report.dependency.key_reference);
-                try stream.objectField(legacy_cipher);
-                try stream.write(report.dependency.cipher);
-                if (role == .cache_envelope) {
-                    try stream.objectField("recovery");
-                    try stream.write(report.dependency.recovery);
-                }
-                try stream.endObject();
+        try stream.beginObject();
+        stream.options = options;
+        inline for (@typeInfo(Fields).@"struct".field_names) |name| {
+            const value = @field(fields, name);
+            if (options.emit_null_optional_fields or @typeInfo(@TypeOf(value)) != .optional or value != null) {
+                try stream.objectField(name);
+                try stream.write(value);
             }
-        };
-        return std.json.Stringify.valueAlloc(a, Report{ .dependency = self.describe(role), .details = fields }, .{});
+        }
+        stream.options = .{};
+        try stream.objectField("key_dependency");
+        try stream.write(descriptor);
+        try stream.objectField("wrapping_key_id");
+        try stream.write(descriptor.key_reference);
+        try stream.objectField(legacy_cipher);
+        try stream.write(descriptor.cipher);
+        if (role == .cache_envelope) {
+            try stream.objectField("recovery");
+            try stream.write(descriptor.recovery);
+        }
+        try stream.endObject();
     }
 };
 

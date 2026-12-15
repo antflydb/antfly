@@ -59,6 +59,8 @@ from recovery.key_dependency import (
     KeyDependency,
     descriptor_fields,
     require_descriptors,
+    RETAINED_FORMATS,
+    native_archive_descriptors,
 )
 
 
@@ -168,6 +170,11 @@ PLAIN_AFE_PAYLOADS = frozenset({"embedded", "other"})
 
 def valid_lite_recovery(proof):
     """The closed recovery destination was authenticated and fully scanned."""
+    if isinstance(proof, dict):
+        try:
+            EnvelopeDependency.read(proof, "aflite")
+        except (KeyError, ValueError, TypeError):
+            return False
     return (
         isinstance(proof, dict)
         and type(proof.get("documents")) is int
@@ -344,28 +351,9 @@ def inventory(raw):
         ):
             raise ValueError(f"invalid copy at index {i}")
         fmt = copy["format"]
-        if fmt not in (
-            "aflite",
-            "afe",
-            LAKE_CACHE_FORMAT,
-            *ARTIFACT_ROOTS,
-            "directory_key",
-            "raft_snapshot",
-            "directory_primary_checkpoint",
-            "directory_index_checkpoint",
-            "directory_wal_segment",
-            "directory_index_wal",
-            "directory_index_control",
-            "directory_source_control",
-            "directory_manifest_artifact",
-            "directory_index_artifact",
-            *RAFT_RETENTION_ARTIFACTS,
-            *RAFT_DIRECTORY_FORMATS,
-            MANAGED_PRIMARY_FORMAT,
-            "managed_afe",
-            NATIVE_PRIMARY_AFE_FORMAT,
-            "native_repository",
-        ) or not re.fullmatch("[0-9a-f]{64}", copy["sha256"]):
+        if fmt not in RETAINED_FORMATS or not re.fullmatch(
+            "[0-9a-f]{64}", copy["sha256"]
+        ):
             raise ValueError(f"invalid format or SHA-256 at index {i}")
         if "quepaxa_history" in copy and (
             fmt != "directory_key" or "disposition" in copy
@@ -934,7 +922,10 @@ def retained_dependencies(copy, check_ciphers, *, owner=None):
     directory_ciphers = frozenset()
     complete = True if check_ciphers else None
 
-    envelope = EnvelopeDependency.read(copy, fmt, owner=owner)
+    if fmt == NATIVE_PRIMARY_AFE_FORMAT:
+        envelope, primary_descriptors = native_archive_descriptors(copy)
+    else:
+        envelope = EnvelopeDependency.read(copy, fmt, owner=owner)
 
     def add(role, key, member=None, suites=(), *, descriptor=None):
         components.append(
@@ -1061,17 +1052,15 @@ def retained_dependencies(copy, check_ciphers, *, owner=None):
                     managed_suites(table, "primary_field", check_ciphers, flat=True),
                 )
         elif fmt == NATIVE_PRIMARY_AFE_FORMAT:
-            primaries = evidence_rows(copy["native_primaries"])
-            groups = [row["group_id"] for row in primaries]
-            if (
-                not groups
-                or any(type(group) is not int or group <= 0 for group in groups)
-                or len(set(groups)) != len(groups)
-            ):
-                raise ValueError("invalid retained primary groups")
-            for row in primaries:
+            for row in copy["native_primaries"]:
                 inner, classified = native_primary_ciphers(row)
-                add("primary", row["wrapping_key_id"], row["group_id"], inner)
+                add(
+                    "primary",
+                    row["wrapping_key_id"],
+                    row["group_id"],
+                    inner,
+                    descriptor=primary_descriptors[row["group_id"]],
+                )
                 if check_ciphers:
                     complete = complete and classified
             if check_ciphers:
@@ -2479,6 +2468,13 @@ def verify_native_primary_archive(copy, args, source, verified_sources):
             ):
                 raise ValueError("invalid authenticated primary identity")
             seen.add(group)
+        if seen == expected_groups:
+            native_archive_descriptors(
+                {**archive, "native_primaries": primaries},
+                owners={
+                    r["group_id"]: r["owner"] for r in copy["native_primary_owners"]
+                },
+            )
         if seen != expected_groups:
             return {
                 "status": "unverified",
@@ -3441,7 +3437,7 @@ def main(argv=None):
     parser.add_argument(
         "--require-key-descriptors",
         action="store_true",
-        help="require native v1 descriptors for verified archive, directory, artifact root, lake cache, Raft snapshot, cohort, managed primary and physical generation envelopes",
+        help="require native v1 descriptors for verified Lite file, archive, native primary, directory, artifact root, lake cache, Raft snapshot, cohort, managed primary and physical generation envelopes",
     )
     parser.add_argument("--archive-keyring", help="authorized AFE recovery keyring")
     parser.add_argument(

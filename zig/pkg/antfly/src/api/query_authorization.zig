@@ -111,6 +111,36 @@ test "artifact graph expansion never borrows stale parsed membership for row pol
     try std.testing.expect(derive(parent, .retrieval, .{}).parsed_filter == stale);
 }
 
+/// Borrow the admitted graph source for the lifetime of one attempt. Nested
+/// MATCH predicates reuse its grants and cuts while maintaining independent
+/// decision caches. Foreign nodes still obtain their own per-table grant.
+pub const GraphSource = struct {
+    topology_epoch: u64,
+    index_alias_fences: []const types.IndexAliasFence,
+    identity_read_generation: ?u64,
+    identity_read_generations: []const types.ShardIdentityReadGeneration,
+    filter_query_json: []const u8,
+    exclusion_query_json: []const u8,
+    resolved_doc_filter: ?*const anyopaque,
+    resolved_doc_filter_wire_context: ?types.ResolvedDocFilterWireContext,
+    table_authorizer: ?types.GraphTableReadAuthorizer,
+    deferred_match_fields: ?[]const []const u8 = null,
+
+    pub fn admitted(req: Request, epoch: u64, generation: ?u64, generations: []const types.ShardIdentityReadGeneration) GraphSource {
+        return .{
+            .topology_epoch = epoch,
+            .index_alias_fences = req.index_alias_fences,
+            .identity_read_generation = req.identity_read_generation orelse generation,
+            .identity_read_generations = generations,
+            .filter_query_json = if (req.filter_query_json.len > 0) req.filter_query_json else req.authorization_filter_query_json,
+            .exclusion_query_json = req.exclusion_query_json,
+            .resolved_doc_filter = req.resolved_doc_filter,
+            .resolved_doc_filter_wire_context = req.resolved_doc_filter_wire_context,
+            .table_authorizer = req.graph_table_read_authorizer,
+        };
+    }
+};
+
 /// Synchronous coordinator adapter. The original callback may run in a
 /// different compilation unit, so always invoke it via its own dispatcher.
 /// Keep only successful grants. Denied nodes never supply result data.

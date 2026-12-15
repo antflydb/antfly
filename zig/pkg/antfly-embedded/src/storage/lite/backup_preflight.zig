@@ -97,29 +97,50 @@ pub const Requirement = struct {
     }
 };
 pub const Evaluation = struct { requirement_sha256: []const u8, verdict: Verdict, reason_code: []const u8, remediation: []const u8 };
+const KeyDependency = @import("../../common/secret_record.zig").KeyDependency;
+
 pub const FileProtection = struct {
-    envelope_cipher: []const u8,
-    file_id: [32]u8,
-    wrapping_key_id: []const u8,
+    dependency: KeyDependency,
     cipher: []const u8,
+
+    pub fn jsonStringify(self: @This(), writer: anytype) @TypeOf(writer.*).Error!void {
+        try self.dependency.writeReport(writer, .file, .{ .file_id = self.dependency.identity.key, .cipher = self.cipher }, .{});
+    }
 };
+
 pub const NativePrimaryProtection = struct {
     group_id: u64,
-    wrapping_key_id: []const u8,
+    dependency: KeyDependency,
     envelope_sha256: Digest,
-    envelope_cipher: []const u8,
     checkpoint_ciphers: @import("../db/managed_primary_transfer.zig").CipherInventory,
     projection_ciphers: @import("../db/native_backup.zig").ProjectionCiphers,
     export_receipt_verified: bool = false,
+
+    pub fn jsonStringify(self: @This(), writer: anytype) @TypeOf(writer.*).Error!void {
+        try self.dependency.writeReport(writer, .directory, .{
+            .group_id = self.group_id,
+            .envelope_sha256 = self.envelope_sha256[0..],
+            .checkpoint_ciphers = self.checkpoint_ciphers,
+            .projection_ciphers = self.projection_ciphers,
+            .export_receipt_verified = self.export_receipt_verified,
+        }, .{});
+    }
 };
 
 pub const ArchiveProtection = struct {
-    envelope_cipher: []const u8,
+    dependency: KeyDependency,
     ciphertext_sha256: Digest,
     ciphertext_size_bytes: u64,
-    stream_id: [32]u8,
-    wrapping_key_id: []const u8,
     cipher: []const u8,
+
+    pub fn jsonStringify(self: @This(), writer: anytype) @TypeOf(writer.*).Error!void {
+        try self.dependency.writeReport(writer, .backup_stream, .{
+            .ciphertext_sha256 = self.ciphertext_sha256[0..],
+            .ciphertext_size_bytes = self.ciphertext_size_bytes,
+            .stream_id = self.dependency.identity.key,
+            .cipher = self.cipher,
+        }, .{});
+    }
 };
 
 pub const Report = struct {
@@ -156,9 +177,9 @@ pub const Report = struct {
             r.examples.deinit(self.allocator);
         }
         self.requirements.deinit(self.allocator);
-        if (self.file_protection) |p| self.allocator.free(p.wrapping_key_id);
-        if (self.archive_protection) |p| self.allocator.free(p.wrapping_key_id);
-        for (self.native_primary_protection.items) |p| self.allocator.free(p.wrapping_key_id);
+        if (self.file_protection) |p| p.dependency.free(self.allocator);
+        if (self.archive_protection) |p| p.dependency.free(self.allocator);
+        for (self.native_primary_protection.items) |p| p.dependency.free(self.allocator);
         self.native_primary_protection.deinit(self.allocator);
         self.* = undefined;
     }
@@ -215,12 +236,7 @@ pub const Report = struct {
             .report_version = report_version,
             .inspector_version = inspector_version,
             .source = .{
-                .file_protection = if (self.file_protection) |*p| .{
-                    .file_id = p.file_id[0..],
-                    .envelope_cipher = p.envelope_cipher,
-                    .wrapping_key_id = p.wrapping_key_id,
-                    .cipher = p.cipher,
-                } else null,
+                .file_protection = if (self.scan_complete) self.file_protection else null,
                 .archive_protection = if (self.scan_complete) self.archive_protection else null,
                 .native_primary_protection = if (self.scan_complete and self.native_primary_protection.items.len != 0)
                     self.native_primary_protection.items

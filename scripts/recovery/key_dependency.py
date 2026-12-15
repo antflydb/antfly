@@ -287,7 +287,24 @@ class EnvelopeDependency:
             # The owner comes from the separate inventory at collection
             # and again at v3+ fleet reconciliation.
             member = owner if owner is not None else value.member
-        elif fmt in ("afe", "managed_afe"):
+        elif fmt == "aflite":
+            role = "file"
+            member = row.get("file_id", row.get("object_id"))
+            suite = row.get("archive_cipher", row.get("cipher"))
+            if (
+                not isinstance(member, str)
+                or not re.fullmatch("[0-9a-f]{32}", member)
+                or row.get("object_id", member) != member
+                or row.get("cipher", suite) != suite
+                or suite not in ARCHIVE_CIPHERS
+            ):
+                raise ValueError("invalid Lite file identity or page cipher")
+            scope = (
+                "antfly/lite-file-key/v1"
+                if suite == "xchacha20-poly1305"
+                else "antfly/lite-file-key/aes256-gcm/v1"
+            )
+        elif fmt in ("afe", "managed_afe", NATIVE_PRIMARY_AFE_FORMAT):
             scope, role = "antfly/backup-stream-key/v1", "backup_stream"
             recovery = "restore_and_read"
             member = row.get("stream_id", row.get("object_id"))
@@ -616,6 +633,53 @@ def transfer_descriptors(copy, *, required=False):
     return descriptors
 
 
+# Local inventory admission and strict reconciliation share this registry.
+# Each format must select one authenticated envelope layout.
+SINGLE_ENVELOPES = frozenset(
+    {
+        *DIRECTORY_REPORTS,
+        *ROOT_MEMBERS,
+        "afe",
+        "aflite",
+        "managed_afe",
+        "lake_cache_key",
+        "raft_snapshot",
+    }
+)
+RETAINED_FORMATS = SINGLE_ENVELOPES.union(
+    RAFT_COHORT_COMPONENTS,
+    RAFT_DIRECTORY_FORMATS,
+    {MANAGED_PRIMARY_FORMAT, NATIVE_PRIMARY_AFE_FORMAT, "native_repository"},
+)
+
+
+def native_archive_descriptors(copy, *, owners=None, required=False):
+    """A native stream and every mounted primary form one evidence set."""
+    rows = evidence_rows(copy["native_primaries"])
+    if not rows:
+        raise ValueError("empty native primary inventory")
+    required = (
+        required
+        or "key_dependency" in copy
+        or any("key_dependency" in row for row in rows)
+    )
+    outer = EnvelopeDependency.read(copy, NATIVE_PRIMARY_AFE_FORMAT, required=required)
+    members = {}
+    for row in rows:
+        group = row["group_id"]
+        if type(group) is not int or not 0 < group < 2**64 or group in members:
+            raise ValueError("invalid retained primary groups")
+        members[group] = EnvelopeDependency.read(
+            row,
+            "directory_key",
+            required=required,
+            owner=owners[group] if owners is not None else None,
+        )
+    if owners is not None and members.keys() != owners.keys():
+        raise ValueError("incomplete native primary descriptor coverage")
+    return outer, members
+
+
 def require_descriptors(copy):
     """Require v1 on each supported authenticated envelope."""
     fmt = copy.get("format", "afe")
@@ -626,11 +690,11 @@ def require_descriptors(copy):
     elif fmt == "native_repository":
         for row in copy["wrappers"]:
             EnvelopeDependency.read(row, "afe", required=True)
-    elif (
-        fmt in DIRECTORY_REPORTS
-        or fmt in ROOT_MEMBERS
-        or fmt in ("afe", "managed_afe", "lake_cache_key", "raft_snapshot")
-    ):
+    elif fmt == NATIVE_PRIMARY_AFE_FORMAT:
+        native_archive_descriptors(copy, required=True)
+    elif fmt in SINGLE_ENVELOPES:
         EnvelopeDependency.read(copy, fmt, required=True)
         if fmt == "raft_snapshot":
             transfer_descriptors(copy, required=True)
+    else:
+        raise ValueError("unregistered key dependency format")

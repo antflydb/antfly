@@ -111,16 +111,13 @@ fn openSourceDecoder(alloc: std.mem.Allocator, env: Environment, target: *db.DB,
         alloc.free(owner);
         directory_owner.* = null;
     };
-    var opts: db.OpenOptions = .{
-        .backend_runtime = env.runtime,
-        .resource_manager = target.core.index_manager.resource_manager,
-        .identity_namespace = input.scope.source_namespace,
-        .prefer_existing_identity_namespace = false,
-        .open_mode = .query_readonly,
-        .primary_only_readonly = true,
-        .start_index_workers = false,
-        .start_optional_runtimes = false,
-    };
+    // A retained decoder reads the verified primary cut. It never owns a
+    // live change journal, including when the primary is directory-encrypted.
+    var opts = db.OpenOptions.inspectTransportedPrimary();
+    opts.backend_runtime = env.runtime;
+    opts.resource_manager = target.core.index_manager.resource_manager;
+    opts.identity_namespace = input.scope.source_namespace;
+    opts.prefer_existing_identity_namespace = false;
     const archived_primary = directory_owner.* != null;
     const logical_key = artifact.format == .native and !archived_primary and
         try restoreFilePresent(alloc, env.io, path, @import("antfly_local_sources").common_directory_key.basename);
@@ -2189,6 +2186,7 @@ fn testVerifiedDecoderOrigin(comptime portable: bool, comptime repository: bool,
         _ = try native_backup.writeFileDurable(env.io, path, bytes);
     }
     if (encrypted and !portable and !single_pass) {
+        try std.testing.expect(!try restoreFilePresent(alloc, env.io, cache_path, "change_journal"));
         const resume_request: Request = .{ .scope = scope, .action = .import_page, .source = unavailable, .max_rows = 1 };
         for ([_][]const u8{ "restore-source.native-manifest", @import("antfly_local_sources").common_directory_key.basename }) |name| {
             const path = try std.fs.path.join(alloc, &.{ cache_path, name });

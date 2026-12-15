@@ -71,20 +71,17 @@ pub const DistributedCandidateSource = struct {
         get: *const fn (*anyopaque, std.mem.Allocator, []const u8) anyerror![]const u8,
     } = null,
 
-    fn queryRequest(self: *@This(), a: std.mem.Allocator, physical: []const u8, input: db_mod.types.SearchRequest) !db_mod.types.SearchRequest {
-        var req = input;
-        req.execution_deadline_ns = self.readDeadline();
-        if (self.read_filter) |policy| {
-            const filter = try policy.get(policy.ptr, a, physical);
-            if (filter.len > 0) {
-                req.filter_query_json = filter;
-                req.authorization_filter_query_json = filter;
-            }
-        }
-        if (self.request_context) |context| {
-            req.cancellation = context.cancellation;
-        }
-        return req;
+    /// Point, bulk and ranked reads all bind the physical table's own grant.
+    /// Derive after binding so candidate selectors survive but cached predicate
+    /// results or authorization from a previous operation cannot carry over.
+    fn queryCandidates(self: *@This(), a: std.mem.Allocator, physical: []const u8, input: db_mod.types.SearchRequest) !?@import("antfly_local_sources").api_query.QueryResponse {
+        const filter = if (self.read_filter) |policy| try policy.get(policy.ptr, a, physical) else "";
+        const req = @import("query_authorization.zig").derive(.{
+            .authorization_filter_query_json = filter,
+            .execution_deadline_ns = self.readDeadline(),
+            .cancellation = if (self.request_context) |context| context.cancellation else null,
+        }, .authorized_rows, input);
+        return self.reads.query(a, physical, req, self.consistency);
     }
 
     fn lookupDocument(self: *@This(), a: std.mem.Allocator, physical: []const u8, key: []const u8, options: db_mod.types.LookupOptions) !?[]u8 {
@@ -92,15 +89,14 @@ pub const DistributedCandidateSource = struct {
             // Filter before projection in one query snapshot. A projected
             // description lookup must not evaluate policy on missing fields
             // or admit an asset using a separate, racy primary-document read.
-            const req = try self.queryRequest(a, physical, .{
+            var response = (try self.queryCandidates(a, physical, .{
                 .filter_doc_ids = &.{key},
                 .filter_doc_ids_positive = true,
                 .limit = 1,
                 .include_stored = true,
                 .fields = options.fields,
                 .include_all_fields = options.include_all_fields,
-            });
-            var response = (try self.reads.query(a, physical, req, self.consistency)) orelse return null;
+            })) orelse return null;
             defer response.deinit(a);
             const One = struct {
                 a: std.mem.Allocator,
@@ -328,13 +324,13 @@ pub const DistributedCandidateSource = struct {
         var start: usize = 0;
         while (start < keys.len) {
             const end = @min(start + max_keys, keys.len);
-            var response = (try self.reads.query(alloc, physical, try self.queryRequest(alloc, physical, .{
+            var response = (try self.queryCandidates(alloc, physical, .{
                 .filter_doc_ids = keys[start..end],
                 .filter_doc_ids_positive = true,
                 .limit = @intCast(end - start),
                 .include_stored = true,
                 .include_all_fields = true,
-            }), self.consistency)) orelse return error.TableNotFound;
+            })) orelse return error.TableNotFound;
             defer response.deinit(alloc);
             try consumeQueryHits(alloc, response.json, ctx, consume);
             start = end;
@@ -454,8 +450,7 @@ pub const DistributedCandidateSource = struct {
             .index_name = query.index_name,
             .query = dense_query,
         }};
-        const req = db_mod.types.SearchRequest{
-            .execution_deadline_ns = self.readDeadline(),
+        var resp = (try self.queryCandidates(allocator, physical, .{
             .query = if (query.lexical) |l| .{ .match = .{ .field = l.field, .text = l.text } } else .{ .match_all = {} },
             .index_name = if (query.lexical != null) query.index_name else null,
             .dense = if (query.lexical == null and query.index_name.len == 0) dense_query else null,
@@ -465,8 +460,7 @@ pub const DistributedCandidateSource = struct {
             .fields = query.fields,
             .include_all_fields = query.fields.len == 0,
             .filter_prefix = query.key_prefix,
-        };
-        var resp = (try self.reads.query(allocator, physical, try self.queryRequest(allocator, physical, req), self.consistency)) orelse return error.TableNotFound;
+        })) orelse return error.TableNotFound;
         defer resp.deinit(allocator);
         try consumeQueryHits(allocator, resp.json, ctx, consume);
     }
@@ -596,7 +590,10 @@ const FakeTableReadSource = struct {
         _ = consistency;
         try testing.expect(req.execution_deadline_ns != null);
         const self: *FakeTableReadSource = @ptrCast(@alignCast(ptr));
-        if (self.expected_filter) |filter| try testing.expectEqualStrings(filter, req.filter_query_json);
+        if (self.expected_filter) |filter| {
+            try testing.expectEqualStrings(filter, req.filter_query_json);
+            try testing.expectEqualStrings(filter, req.authorization_filter_query_json);
+        }
         if (!std.mem.eql(u8, table_name, self.table)) return null;
         if (req.filter_doc_ids_positive) {
             try testing.expect(req.filter_doc_ids.len <= 256);
@@ -902,6 +899,10 @@ test "DistributedCandidateSource serving policy survives binding and protects ev
     try batch.source.nearest(a, "entities", .{ .embedding = &.{ 1, 0 }, .k = 10, .index_name = "names" }, &rows, CollectCtx.consume);
     try testing.expectEqual(@as(usize, 3), rows.keys.items.len);
     policy.denied = true;
+    try testing.expectError(error.Forbidden, batch.source.getMany(a, "entities", &.{"concept/a"}, &rows, CollectCtx.consume));
+    try testing.expectError(error.Forbidden, batch.source.scanPrefix(a, "entities", "concept/", .{ .limit = 10 }, &rows, CollectCtx.consume));
+    try testing.expectError(error.Forbidden, batch.source.nearest(a, "entities", .{ .embedding = &.{ 1, 0 }, .k = 10, .index_name = "names" }, &rows, CollectCtx.consume));
+    try testing.expectEqual(@as(usize, 3), rows.keys.items.len);
     try testing.expectError(error.Forbidden, batch.source.get(a, "entities", "concept/a"));
     try testing.expectError(error.Forbidden, batch.source.getDescription(a, "entities", "concept/a", "summary"));
 }

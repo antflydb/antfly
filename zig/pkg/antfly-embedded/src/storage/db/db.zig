@@ -796,13 +796,22 @@ pub const OpenOptions = struct {
     /// A transported primary contains no local journal. The first inspection
     /// and an installed frozen primary must never enroll or replay one.
     pub fn inspectTransportedPrimary() OpenOptions {
-        return .{
-            .open_mode = .query_readonly,
-            .primary_only_readonly = true,
-            .start_index_workers = false,
-            .start_optional_runtimes = false,
-            .change_journal_backend = .lsm_memory,
-        };
+        return (OpenOptions{}).asTransportedPrimary();
+    }
+
+    /// Keep the caller's primary key, source identity, vector lease and
+    /// staging capability. A source decoder cannot borrow the recipient's
+    /// durable journal provider or create a new journal on the source cut.
+    fn asTransportedPrimary(self: OpenOptions) OpenOptions {
+        var opts = self;
+        opts.open_mode = .query_readonly;
+        opts.primary_only_readonly = true;
+        opts.start_index_workers = false;
+        opts.start_optional_runtimes = false;
+        opts.change_journal_backend = .lsm_memory;
+        opts.change_journal_storage = null;
+        opts.change_journal_directory_key = null;
+        return opts;
     }
 
     pub const PhysicalRootMode = enum {
@@ -30402,9 +30411,8 @@ pub const DB = struct {
                         const receipt = input.cohort_receipt orelse return error.FileNotFound;
                         _ = try @import("native_backup_seal.zig").exportedBytesFromReceipt(alloc, receipt, seal);
                     }
+                    decoder_opts = decoder_opts.asTransportedPrimary();
                     try restoreSnapshotStoreTo(alloc, "", path, decoder_opts, null, io, plan.cancellation, input.manifest, .{ .identity_preserving = plan.expected_namespace }, input);
-                    decoder_opts.open_mode = .query_readonly;
-                    decoder_opts.primary_only_readonly = true;
                     var decoder = try DB.open(alloc, path, decoder_opts);
                     defer decoder.close();
                     if (input.repository_schema_digest) |digest| try decoder.requireRestoreRepositorySchema(alloc, digest);
@@ -30447,12 +30455,10 @@ pub const DB = struct {
         try cancellation.check();
         try staged_generation.validatePath(path);
         if (expected_namespace.table_id == 0) return error.IdentityNamespaceMismatch;
-        var source_opts = opts;
+        var source_opts = opts.asTransportedPrimary();
         source_opts.identity_namespace = expected_namespace;
         source_opts.prefer_existing_identity_namespace = false;
         source_opts.staged_generation = staged_generation;
-        source_opts.start_index_workers = false;
-        source_opts.start_optional_runtimes = false;
         const io = if (opts.backend_runtime) |runtime| runtime.filesystemIo() orelse return error.BackendRuntimeIoUnavailable else return error.BackendRuntimeIoUnavailable;
         var native_generation = try native_backup.validateAndMaterializeWithCancellation(alloc, io, snapshot_root, path, cancellation);
         defer if (native_generation) |*manifest| manifest.deinit();
@@ -30467,8 +30473,6 @@ pub const DB = struct {
             }
         }
         try restoreSnapshotStoreTo(alloc, snapshot_root, path, source_opts, null, io, cancellation, if (native_generation) |*manifest| manifest.value() else null, .{ .identity_preserving = expected_namespace }, null);
-        source_opts.open_mode = .query_readonly;
-        source_opts.primary_only_readonly = true;
         return try DB.open(alloc, path, source_opts);
     }
 

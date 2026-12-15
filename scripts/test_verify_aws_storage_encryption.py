@@ -1551,6 +1551,11 @@ class AwsEncryptionTest(unittest.TestCase):
             )
             self.assertEqual(report["archive"].pop("size_bytes"), len(retained))
             proof = report["lite_restore"].pop("file_protection")
+            if os.getenv("ANTFLY_REQUIRE_KEY_DESCRIPTORS") == "1":
+                self.assertEqual(proof["key_dependency"]["member"], proof["file_id"])
+                self.assertEqual(
+                    proof["key_dependency"]["key_reference"], "destination"
+                )
             self.assertEqual(proof["documents"], 1)
             self.assertEqual(proof["wrapping_key_id"], "destination")
             self.assertRegex(proof["sha256"], "^[a-f0-9]{64}$")

@@ -6269,6 +6269,33 @@ def test_quepaxa_encrypted_replica_survives_cold_restart(
                     == hashlib.sha256(archived_envelope).hexdigest()
                 )
                 assert primary["envelope_cipher"] == "xchacha20-poly1305"
+                for evidence, role, scope, member, recovery in (
+                    (
+                        wrapping,
+                        "backup_stream",
+                        "antfly/backup-stream-key/v1",
+                        wrapping["stream_id"],
+                        "restore_and_read",
+                    ),
+                    (
+                        primary,
+                        "directory",
+                        "antfly/directory-primary-key/v1",
+                        archive_owner,
+                        "cold_reopen_and_read",
+                    ),
+                ):
+                    assert evidence["key_dependency"] == {
+                        "version": 1,
+                        "scope": scope,
+                        "role": role,
+                        "member": member,
+                        "revision": 1,
+                        "key_reference": evidence["wrapping_key_id"],
+                        "key_version": None,
+                        "cipher": evidence["envelope_cipher"],
+                        "recovery": recovery,
+                    }
                 ciphers = primary["checkpoint_ciphers"]
                 assert ciphers["manifest_cipher"] in {
                     "aes256-gcm",
@@ -6325,6 +6352,7 @@ def test_quepaxa_encrypted_replica_survives_cold_restart(
                     binary,
                     "--staging-dir",
                     cluster.root,
+                    "--require-key-descriptors",
                     "--archive-keyring",
                     transport_key,
                     "--directory-keyring",
@@ -6342,6 +6370,7 @@ def test_quepaxa_encrypted_replica_survives_cold_restart(
                         errors="replace"
                     )
                     (retained,) = json.loads(result.stdout)["copies"]
+                    assert retained["key_dependency"] == wrapping["key_dependency"]
                     assert retained["native_primaries"] == [primary], retained
                     return retained
 
@@ -6613,6 +6642,11 @@ def test_quepaxa_encrypted_replica_survives_cold_restart(
                 assert successor["source"]["native_primary_protection"] == [primary]
                 outer = successor["source"]["archive_protection"]
                 assert outer["wrapping_key_id"] == "inspection-next"
+                assert outer["key_dependency"] == {
+                    **wrapping["key_dependency"],
+                    "key_reference": "inspection-next",
+                    "cipher": outer["envelope_cipher"],
+                }
                 assert outer["stream_id"] == wrapping["stream_id"]
                 assert outer["ciphertext_sha256"] != ciphertext_sha256
                 candidate.replace(exported)
@@ -6654,6 +6688,7 @@ def test_quepaxa_encrypted_replica_survives_cold_restart(
                     "table-original",
                     "--retiring-key",
                     "inspection",
+                    "--require-key-descriptors",
                     "--keyring-profiles",
                     profiles,
                     "--staging-dir",
@@ -6886,6 +6921,7 @@ def _check_voter_retirement(
     recovery.write_text(json.dumps({"version": 1, "voters": recovered}))
     scope = {
         "id": "tables",
+        "key_dependency_version": 1,
         "audit": "retained-backup-keys",
         "scope": {
             "repository_roots": [],

@@ -621,8 +621,12 @@ pub const Storage = struct {
     pub const FreshMappingCachePolicy = enum { preserve_cached, evict_cached };
 
     pub const VTable = struct {
-        /// Physical directory for private build files; null disables filesystem staging.
+        /// The owner may supply a physical staging directory or decline staging.
+        /// An explicit decision always wins, including a denial.
         private_scratch_directory: ?*const fn (*anyopaque) ?[]const u8 = null,
+        /// Only adapters whose paths already address the staging I/O namespace
+        /// may use the caller's directory. Virtual paths are private by default.
+        allow_scratch_fallback: bool = false,
         /// Exact immutable native checkpoint, owned by the returned buffer.
         /// Providers pin the complete primary/projection generation and expose
         /// authenticated remote extents; mutable or partial views return null.
@@ -700,7 +704,7 @@ pub const Storage = struct {
 
     pub fn privateScratchDirectory(self: Storage, fallback: []const u8) ?[]const u8 {
         if (self.vtable.private_scratch_directory) |directory| return directory(self.ptr);
-        return fallback;
+        return if (self.vtable.allow_scratch_fallback) fallback else null;
     }
 
     pub fn nativeCheckpointReferenceAlloc(self: Storage, a: Allocator) !?[]u8 {
@@ -1189,6 +1193,7 @@ pub const IoStorage = struct {
     }
 
     const vtable: Storage.VTable = .{
+        .allow_scratch_fallback = true,
         .create_dir_path = createDirPath,
         .read_file_alloc = readFileAlloc,
         .read_file_range_alloc = readFileRangeAlloc,
@@ -2621,6 +2626,7 @@ const EventedNativeStorage = struct {
     state: *NativeStorageState,
 
     const native_vtable: Storage.VTable = .{
+        .allow_scratch_fallback = true,
         .create_dir_path = createDirPath,
         .read_file_alloc = readFileAlloc,
         .read_file_range_alloc = readFileRangeAlloc,
@@ -2928,6 +2934,7 @@ const ThreadedNativeStorage = struct {
     };
 
     const threaded_only_vtable: Storage.VTable = .{
+        .allow_scratch_fallback = true,
         .acquire_lease = acquireErasedLease,
         .map_immutable_artifact = if (supports_posix_fd_cache) NativeMappedArtifact.create else null,
         .direct_immutable_mapping = supports_posix_fd_cache,
@@ -4633,12 +4640,7 @@ fn lockAtomic(mutex: *std.atomic.Mutex) bool {
     return true;
 }
 
-fn memoryScratchDirectory(_: *anyopaque) ?[]const u8 {
-    return null;
-}
-
 const memory_vtable: Storage.VTable = .{
-    .private_scratch_directory = memoryScratchDirectory,
     .create_dir_path = memoryCreateDirPath,
     .read_file_alloc = memoryReadFileAlloc,
     .read_file_range_alloc = memoryReadFileRangeAlloc,
@@ -4656,6 +4658,38 @@ const memory_vtable: Storage.VTable = .{
     .now_ns = memoryNowNs,
     .rename_is_atomic = true,
 };
+
+test "private scratch requires a staging decision from the storage owner" {
+    var memory = MemoryStorage.init(std.testing.allocator);
+    defer memory.deinit();
+    var adapter = memory_vtable;
+    const storage: Storage = .{ .ptr = &memory, .vtable = &adapter };
+    adapter.supports_native_path_locks = true;
+    adapter.supports_host_path_generation_publication = true;
+    try std.testing.expect(storage.privateScratchDirectory("virtual") == null);
+
+    const Owner = struct {
+        fn sibling(_: *anyopaque) ?[]const u8 {
+            return "approved";
+        }
+        fn deny(_: *anyopaque) ?[]const u8 {
+            return null;
+        }
+    };
+    adapter.private_scratch_directory = Owner.sibling;
+    try std.testing.expectEqualStrings("approved", storage.privateScratchDirectory("virtual").?);
+    adapter.allow_scratch_fallback = true;
+    adapter.private_scratch_directory = Owner.deny;
+    try std.testing.expect(storage.privateScratchDirectory("virtual") == null);
+
+    var io = IoStorage.init(std.testing.io);
+    try std.testing.expectEqualStrings("host", io.storage().privateScratchDirectory("host").?);
+    if (comptime builtin.os.tag != .freestanding) {
+        var native = try NativeStorage.init(std.testing.allocator, .threaded);
+        defer native.deinit();
+        try std.testing.expectEqualStrings("host", native.storage().privateScratchDirectory("host").?);
+    }
+}
 
 test "native path locking does not imply host generation publication" {
     var lock_only_vtable = memory_vtable;

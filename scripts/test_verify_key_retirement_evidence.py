@@ -2714,7 +2714,16 @@ def test_native_repository_blobs_reconcile_with_independent_afe(
 
 
 @pytest.mark.parametrize(
-    "change", ["owner", "key", "digest", "missing", "independent", "envelope-cipher"]
+    "change",
+    [
+        "owner",
+        "key",
+        "digest",
+        "missing",
+        "independent",
+        "envelope-cipher",
+        "descriptors",
+    ],
 )
 def test_native_primary_binding_survives_archive_reencryption(
     inventories, tmp_path, change
@@ -2776,6 +2785,38 @@ def test_native_primary_binding_survives_archive_reencryption(
 
     assert reconcile()["status"] == evidence.CLEAR
     inner = report["copies"][1]["native_primaries"][0]
+    if change == "descriptors":
+        scope["key_dependency_version"] = 1
+        assert reconcile()["status"] == evidence.UNVERIFIED
+        for row in report["copies"]:
+            row["envelope_cipher"] = "aes256-gcm"
+            row["key_dependency"] = {
+                "version": 1,
+                "revision": 1,
+                "role": "backup_stream",
+                "member": row["object_id"],
+                "scope": "antfly/backup-stream-key/v1",
+                "recovery": "restore_and_read",
+                "key_reference": row["wrapping_key_id"],
+                "key_version": None,
+                "cipher": "aes256-gcm",
+            }
+            primary = row["native_primaries"][0]
+            primary["key_dependency"] = dict(
+                row["key_dependency"],
+                role="directory",
+                member="node",
+                scope="antfly/directory-primary-key/v1",
+                recovery="cold_reopen_and_read",
+                key_reference=primary["wrapping_key_id"],
+            )
+        assert reconcile()["status"] == evidence.CLEAR
+        inner["key_dependency"]["member"] = "other"
+        assert reconcile()["status"] == evidence.UNVERIFIED
+        del scope["key_dependency_version"]
+        del inner["key_dependency"]
+        assert reconcile()["status"] == evidence.UNVERIFIED
+        return
     if change == "owner":
         copies[1]["native_primary_owners"][0]["owner"] = "different"
     elif change == "key":
@@ -4806,6 +4847,21 @@ def test_gcs_only_rolling_rotation_requires_complete_generation_recovery(
         ).hexdigest()
         return reconcile()["status"]
 
+    assert repin() == evidence.UNVERIFIED
+    lite = restore["lite_restore"]["file_protection"]
+    lite["key_dependency"] = dict(
+        descriptor,
+        role="file",
+        scope="antfly/lite-file-key/aes256-gcm/v1",
+        member=lite["file_id"],
+        key_reference=lite["wrapping_key_id"],
+        cipher=lite["envelope_cipher"],
+        recovery="cold_reopen_and_read",
+    )
+    assert repin() == evidence.CLEAR
+    lite["key_dependency"]["member"] = archive["stream_id"]
+    assert repin() == evidence.UNVERIFIED
+    lite["key_dependency"]["member"] = lite["file_id"]
     assert repin() == evidence.CLEAR
     descriptor["key_reference"] = "substituted"
     assert repin() == evidence.UNVERIFIED

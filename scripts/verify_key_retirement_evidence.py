@@ -49,6 +49,7 @@ from recovery.key_dependency import (
     EnvelopeDependency,
     descriptor_fields,
     require_descriptors,
+    native_archive_descriptors,
 )
 from verify_aws_storage_encryption import (
     VerificationError,
@@ -1375,6 +1376,7 @@ def match_local_inventory(raw, report, directory_paths=None, *, inventory_dir=No
             if groups != native_primary_owner_groups(item["native_primary_owners"]):
                 raise ValueError("native primary coverage differs from inventory")
             owners = {p["group_id"]: p["owner"] for p in item["native_primary_owners"]}
+            native_archive_descriptors(row, owners=owners)
             for primary in row["native_primaries"]:
                 digest = primary["envelope_sha256"]
                 if not re.fullmatch("[0-9a-f]{64}", digest):
@@ -1910,9 +1912,9 @@ def match_gcs_archives(entry, audit, scan, sources, result, now):
             continue
         try:
             archive, lite = match_gcs_restore(pin, audit, copy, sources, now)
-            descriptor = EnvelopeDependency.read(
-                archive, "afe", required="key_dependency_version" in entry
-            )
+            pinned = "key_dependency_version" in entry
+            descriptor = EnvelopeDependency.read(archive, "afe", required=pinned)
+            EnvelopeDependency.read(lite, "aflite", required=pinned)
         except (OSError, ValueError, TypeError, KeyError) as error:
             errors.append(str(error))
             continue
