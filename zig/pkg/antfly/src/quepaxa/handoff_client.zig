@@ -18,6 +18,63 @@ const std = @import("std");
 const http = @import("antfly_local_sources").common_http_http_common;
 const operation = @import("antfly_local_sources").api_operation;
 
+/// A private spool belongs to one approved cut. The sidecar records only
+/// synced bytes. Package authentication still precedes installation.
+pub const SnapshotResume = struct {
+    dir: std.Io.Dir,
+    name: []const u8,
+    scope: [32]u8,
+
+    const interval = 64 * 1024 * 1024;
+    const State = struct { image_id: [32]u8, total: u64, offset: u64 };
+    const magic = "QPSPOOL1";
+    const encoded_size = 8 + 32 + 32 + 8 + 8 + 32;
+
+    pub fn clear(self: SnapshotResume, io: std.Io) !void {
+        self.dir.deleteFile(io, self.name) catch |err| switch (err) {
+            error.FileNotFound => {},
+            else => return err,
+        };
+    }
+
+    fn load(self: SnapshotResume, io: std.Io) !?State {
+        const file = self.dir.openFile(io, self.name, .{ .follow_symlinks = false }) catch |err| switch (err) {
+            error.FileNotFound => return null,
+            else => return err,
+        };
+        defer file.close(io);
+        var encoded: [encoded_size]u8 = undefined;
+        if (try file.length(io) != encoded.len or try file.readPositionalAll(io, &encoded, 0) != encoded.len or
+            !std.mem.eql(u8, encoded[0..8], magic) or !std.mem.eql(u8, encoded[8..40], &self.scope)) return null;
+        var digest: [32]u8 = undefined;
+        std.crypto.hash.Blake3.hash(encoded[0..88], &digest, .{});
+        if (!std.mem.eql(u8, &digest, encoded[88..])) return null;
+        return .{
+            .image_id = encoded[40..72].*,
+            .total = std.mem.readInt(u64, encoded[72..80], .little),
+            .offset = std.mem.readInt(u64, encoded[80..88], .little),
+        };
+    }
+
+    fn save(self: SnapshotResume, io: std.Io, spool: std.Io.File, state: State) !void {
+        // Publish progress only after its corresponding bytes are durable.
+        try spool.sync(io);
+        var encoded: [encoded_size]u8 = undefined;
+        encoded[0..8].* = magic.*;
+        encoded[8..40].* = self.scope;
+        encoded[40..72].* = state.image_id;
+        std.mem.writeInt(u64, encoded[72..80], state.total, .little);
+        std.mem.writeInt(u64, encoded[80..88], state.offset, .little);
+        std.crypto.hash.Blake3.hash(encoded[0..88], encoded[88..], .{});
+        var marker = try self.dir.createFileAtomic(io, self.name, .{ .replace = true });
+        defer marker.deinit(io);
+        try marker.file.writeStreamingAll(io, &encoded);
+        try marker.file.sync(io);
+        try marker.replace(io);
+        try @import("antfly_runtime_fs").fs_paths.syncDirectoryHandlePortable(io, self.dir);
+    }
+};
+
 pub fn Client(comptime Log: type) type {
     const Wire = Log.PeerProtocol;
     return struct {
@@ -131,12 +188,21 @@ pub fn Client(comptime Log: type) type {
         /// Assemble a package in a fresh spool. The caller validates the
         /// native package against its own WAL before publishing it.
         pub fn downloadApplicationSnapshot(self: *const Self, a: std.mem.Allocator, io: std.Io, file: std.Io.File, terminal: u64) !bool {
+            return self.downloadApplicationSnapshotWith(a, io, file, terminal, null);
+        }
+
+        pub fn resumeApplicationSnapshot(self: *const Self, a: std.mem.Allocator, io: std.Io, file: std.Io.File, terminal: u64, progress: SnapshotResume) !bool {
+            return self.downloadApplicationSnapshotWith(a, io, file, terminal, progress);
+        }
+
+        fn downloadApplicationSnapshotWith(self: *const Self, a: std.mem.Allocator, io: std.Io, file: std.Io.File, terminal: u64, progress: ?SnapshotResume) !bool {
             if (self.max_bytes >= Wire.handoff_chunk_request_max_size) {
-                if (self.downloadChunks(a, io, file, terminal, .handoff_snapshot_chunk)) |downloaded| return downloaded else |err| switch (err) {
+                if (self.downloadChunks(a, io, file, terminal, .handoff_snapshot_chunk, progress)) |downloaded| return downloaded else |err| switch (err) {
                     error.HandoffSnapshotUnsupported => {},
                     else => return err,
                 }
             }
+            if (progress != null and try file.length(io) != 0) return error.IncompleteApplicationSnapshot;
             var image = (try self.applicationSnapshot(a, terminal)) orelse return false;
             defer image.deinit(a);
             if (image.bytes.len > Wire.max_inline_handoff_snapshot_bytes) return false;
@@ -165,7 +231,7 @@ pub fn Client(comptime Log: type) type {
 
         pub fn downloadVoterSnapshot(self: *const Self, a: std.mem.Allocator, io: std.Io, file: std.Io.File, index: u64) !bool {
             if (self.max_bytes < Wire.handoff_chunk_request_max_size) return false;
-            return self.downloadChunks(a, io, file, index, .voter_snapshot_chunk) catch |err| switch (err) {
+            return self.downloadChunks(a, io, file, index, .voter_snapshot_chunk, null) catch |err| switch (err) {
                 error.HandoffSnapshotUnsupported => false,
                 else => return err,
             };
@@ -175,7 +241,7 @@ pub fn Client(comptime Log: type) type {
             if (self.max_bytes < Wire.handoff_chunk_request_max_size) return false;
             var learner = self.*;
             learner.key = Wire.learnerKey(self.key, plan);
-            return learner.downloadChunks(a, io, file, index, .learner_snapshot_chunk);
+            return learner.downloadChunks(a, io, file, index, .learner_snapshot_chunk, null);
         }
 
         pub fn confirmsSealedPrefix(self: *const Self, a: std.mem.Allocator, index: u64, application: u64, prefix: [32]u8) !bool {
@@ -185,44 +251,104 @@ pub fn Client(comptime Log: type) type {
             return bound.application == application and std.meta.eql(bound.incarnation, self.expected_incarnation) and std.meta.eql(bound.hash, prefix);
         }
 
-        fn downloadChunks(self: *const Self, a: std.mem.Allocator, io: std.Io, file: std.Io.File, terminal: u64, comptime kind: @typeInfo(Wire.Message).@"union".tag_type.?) !bool {
+        fn downloadChunks(self: *const Self, a: std.mem.Allocator, io: std.Io, file: std.Io.File, terminal: u64, comptime kind: @typeInfo(Wire.Message).@"union".tag_type.?, progress: ?SnapshotResume) !bool {
             var chunk: Wire.SnapshotChunk = .{
                 .offset = 0,
                 .max_total = Wire.max_handoff_snapshot_bytes,
                 .limit = @intCast(@min(self.max_bytes - Wire.handoff_piece_overhead, std.math.maxInt(u32))),
             };
             var total: u64 = 0;
-            while (true) {
-                var received = self.call(a, terminal, @unionInit(Wire.Message, @tagName(kind), chunk)) catch |err| {
+            if (progress) |spool_state| {
+                const length = try file.length(io);
+                if (try spool_state.load(io)) |state| {
+                    if (state.total <= Wire.max_handoff_snapshot_bytes and state.offset <= state.total and state.offset <= length and state.offset != 0) {
+                        total = state.total;
+                        chunk.offset = state.offset;
+                        chunk.max_total = state.total;
+                        chunk.image_id = state.image_id;
+                    }
+                }
+                // Bytes written after the last synced marker may be partial.
+                if (length != chunk.offset) try file.setLength(io, chunk.offset);
+                if (chunk.offset == 0) try spool_state.clear(io);
+            }
+            var durable = chunk.offset;
+            var resuming = durable != 0;
+            var probe_limit: ?u64 = null;
+            errdefer if (progress) |spool_state| {
+                if (chunk.offset > durable) spool_state.save(io, file, .{
+                    .image_id = chunk.image_id.?,
+                    .total = total,
+                    .offset = chunk.offset,
+                }) catch {};
+            };
+            while (total == 0 or chunk.offset < total) {
+                const requested: Wire.SnapshotChunk = if (probe_limit) |limit|
+                    .{ .offset = 0, .max_total = limit, .limit = chunk.limit }
+                else
+                    chunk;
+                var received = self.call(a, terminal, @unionInit(Wire.Message, @tagName(kind), requested)) catch |err| {
                     if (err != error.HandoffSnapshotUnsupported) return err;
-                    if (chunk.offset != 0) return error.IncompleteApplicationSnapshot;
+                    if (requested.offset != 0) return error.IncompleteApplicationSnapshot;
                     // Older peers reject the advertised size before sending
                     // bytes. Once the first piece pins a cut, keep that limit.
-                    chunk.max_total = switch (chunk.max_total) {
+                    const lower: u64 = switch (requested.max_total) {
                         Wire.max_handoff_snapshot_bytes => Wire.legacy_max_handoff_snapshot_bytes,
                         Wire.legacy_max_handoff_snapshot_bytes => Wire.max_inline_handoff_snapshot_bytes,
                         else => return err,
                     };
+                    if (probe_limit != null) probe_limit = lower else chunk.max_total = lower;
                     continue;
                 };
                 defer received.response.deinit(a);
                 if (received.message == .handoff_snapshot_unavailable) {
-                    if (chunk.offset != 0) return error.IncompleteApplicationSnapshot;
-                    return false;
+                    if (probe_limit != null) return false;
+                    if (!resuming) {
+                        if (chunk.offset != 0) return error.IncompleteApplicationSnapshot;
+                        return false;
+                    }
+                    // Probe for a replacement before dropping a usable spool.
+                    probe_limit = Wire.max_handoff_snapshot_bytes;
+                    resuming = false;
+                    continue;
                 }
+                resuming = false;
                 const piece = received.message.handoff_snapshot_piece;
+                if (probe_limit != null) {
+                    probe_limit = null;
+                    if (piece.total == total and std.meta.eql(piece.image_id, chunk.image_id.?))
+                        continue;
+                    // A different authenticated image starts at offset zero.
+                    try progress.?.clear(io);
+                    try file.setLength(io, 0);
+                    chunk = requested;
+                    durable = 0;
+                }
                 if (chunk.offset == 0) {
                     chunk.image_id = piece.image_id;
                     total = piece.total;
                 } else if (total != piece.total) return error.InvalidApplicationSnapshot;
                 try file.writePositionalAll(io, piece.bytes, chunk.offset);
                 chunk.offset += piece.bytes.len;
-                if (chunk.offset == total) break;
+                if (progress) |spool_state| {
+                    if (chunk.offset == total or chunk.offset - durable >= SnapshotResume.interval) {
+                        try spool_state.save(io, file, .{ .image_id = chunk.image_id.?, .total = total, .offset = chunk.offset });
+                        durable = chunk.offset;
+                    }
+                }
             }
             var tag: @TypeOf(chunk.image_id.?) = undefined;
             if (total < tag.len or try file.length(io) != total or
                 try file.readPositionalAll(io, &tag, total - tag.len) != tag.len or
-                !std.meta.eql(tag, chunk.image_id.?)) return error.InvalidApplicationSnapshot;
+                !std.meta.eql(tag, chunk.image_id.?))
+            {
+                if (progress) |spool_state| {
+                    chunk.offset = 0;
+                    try spool_state.clear(io);
+                    try file.setLength(io, 0);
+                }
+                return error.InvalidApplicationSnapshot;
+            }
             return true;
         }
 
@@ -400,13 +526,33 @@ test "QuePaxa streams and authenticates a native package above the legacy snapsh
         file: std.Io.File,
         image: Snapshot.NativeFile,
         transferred: u64 = 0,
+        interrupt: bool = true,
+        unavailable_probes: usize = 0,
 
         fn execute(ptr: *anyopaque, a: std.mem.Allocator, req: http.HttpRequest) !http.HttpResponse {
             const self: *@This() = @ptrCast(@alignCast(ptr));
             const frame = try Wire.decode(&transport_key, frame_limit, req.body);
             const chunk = frame.message.handoff_snapshot_chunk;
+            if (self.unavailable_probes != 0) {
+                try std.testing.expectEqual(if (self.unavailable_probes == 2) self.transferred else 0, chunk.offset);
+                self.unavailable_probes -= 1;
+                return .{ .status = 200, .body = try Wire.encode(a, &transport_key, frame_limit, .{
+                    .from = frame.to,
+                    .to = frame.from,
+                    .slot = frame.slot,
+                    .correlation = try Wire.tag(req.body),
+                    .message = .handoff_snapshot_unavailable,
+                }) };
+            }
             try std.testing.expectEqual(self.transferred, chunk.offset);
-            try std.testing.expectEqual(@as(u64, Wire.max_handoff_snapshot_bytes), chunk.max_total);
+            if (self.transferred != 0 and self.interrupt) {
+                self.interrupt = false;
+                return .{ .status = 503, .body = try a.dupe(u8, "") };
+            }
+            try std.testing.expectEqual(
+                @as(u64, if (self.interrupt) Wire.max_handoff_snapshot_bytes else self.image.length),
+                chunk.max_total,
+            );
             if (chunk.offset != 0) try std.testing.expectEqual(self.image.tag, chunk.image_id.?);
             const bytes = try a.alloc(u8, @min(chunk.limit, self.image.length - chunk.offset));
             defer a.free(bytes);
@@ -432,8 +578,6 @@ test "QuePaxa streams and authenticates a native package above the legacy snapsh
     defer tmp.cleanup();
     const archive = try tmp.dir.createFile(io, "archive", .{ .read = true });
     defer archive.close(io);
-    const spool = try tmp.dir.createFile(io, "spool", .{ .read = true });
-    defer spool.close(io);
     const results = try tmp.dir.createFile(io, "results", .{ .read = true });
     defer results.close(io);
     var native: u8 = 0;
@@ -497,7 +641,24 @@ test "QuePaxa streams and authenticates a native package above the legacy snapsh
         .max_bytes = Donor.frame_limit,
         .timeout_ms = 5000,
     };
-    try std.testing.expect(try client.downloadApplicationSnapshot(std.testing.allocator, io, spool, cut.index));
+    const progress: SnapshotResume = .{ .dir = tmp.dir, .name = "progress", .scope = @splat(0x61) };
+    {
+        const spool = try tmp.dir.createFile(io, "spool", .{ .read = true });
+        defer spool.close(io);
+        try std.testing.expectError(error.HandoffUnavailable, client.resumeApplicationSnapshot(std.testing.allocator, io, spool, cut.index, progress));
+        const saved = (try progress.load(io)).?;
+        try std.testing.expectEqual(donor.transferred, saved.offset);
+        try std.testing.expect(saved.offset > 0);
+        try spool.writePositionalAll(io, "unpublished tail", saved.offset);
+    }
+    const spool = try tmp.dir.openFile(io, "spool", .{ .mode = .read_write });
+    defer spool.close(io);
+    donor.unavailable_probes = 2;
+    try std.testing.expect(!try client.resumeApplicationSnapshot(std.testing.allocator, io, spool, cut.index, progress));
+    try std.testing.expectEqual(@as(usize, 0), donor.unavailable_probes);
+    try std.testing.expectEqual(donor.transferred, (try progress.load(io)).?.offset);
+    try std.testing.expectEqual(donor.transferred, try spool.length(io));
+    try std.testing.expect(try client.resumeApplicationSnapshot(std.testing.allocator, io, spool, cut.index, progress));
     try std.testing.expectEqualDeep(donor.image, try Snapshot.openNativeFile(io, spool, key, null, Wire.max_handoff_snapshot_bytes));
 }
 

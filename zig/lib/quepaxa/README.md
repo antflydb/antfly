@@ -118,6 +118,12 @@ admission marker so a later lost WAL cannot trigger another predecessor import.
 
 This protocol pauses new writes between the terminal decision and activation of a successor majority. A fresh data voter can install the full sealed history or use an authenticated native application snapshot. Snapshot-backed staging retains decision identities, request fingerprints, and the replay suffix. The voter stays fenced until the installed application checkpoint matches the snapshot's prefix. Peer transfer bounds each chunk by the frame budget and streams up to 16 GiB per handoff package. The receiver can retry with the earlier 1 GiB or 256 MiB limits before accepting the first chunk.
 
+A sealed successor can resume an interrupted transfer from its last synced
+offset. The private progress record binds the spool to the successor plan,
+sealed cut, and authenticated image. If a donor serves a different image,
+the receiver starts that image from byte zero. The complete package still
+passes authentication and cut verification before installation.
+
 When a compacted voter retires, the data host publishes a sealed read-only archive before reclaiming its replica WAL. A fresh voter can also recover inherited history from an active successor that retains the snapshot. Keep a donor for the sealed cut available until a successor majority has installed it durably. A surviving old majority can recover a chosen terminal entry whose proposer crashed before announcing it. [Hosted replacement trials](../../bench/consensus/README.md#quepaxa-voter-replacement) measure the public write interruption during automatic replacement and verify cold recovery after restoring an admitted voter's original WAL. A compacted predecessor advertises its checkpoint boundary, and successor staging requests bounded pages of authenticated history through the sealed cut. For a reserved placement change, the metadata worker can copy a checkpoint to a new voter root while the predecessor serves writes. The copy stays outside the voter WAL until the destination checks its prefix against the sealed history. If pre-copy is unavailable, staging can still use a sealed donor.
 
 `ReplicaLog.writeCompactedVoter` prepares a private WAL for the same ordered

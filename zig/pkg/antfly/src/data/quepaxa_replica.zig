@@ -79,6 +79,8 @@ pub fn Replica(comptime voters: usize) type {
         const Self = @This();
         const Follower = quepaxa.Follower(Peer, Checkpoint);
         const staged_snapshot_name = "quepaxa-snapshot-download.v1";
+        const staged_snapshot_partial = staged_snapshot_name ++ ".partial";
+        const staged_snapshot_progress = staged_snapshot_name ++ ".progress";
         const staged_snapshot_limit = Log.PeerProtocol.max_handoff_snapshot_bytes;
         pub const FollowerScheduler = Follower.Scheduler;
         pub const HandoffClient = Peer.HandoffClient;
@@ -1043,6 +1045,9 @@ pub fn Replica(comptime voters: usize) type {
                 }
                 try fs.syncDirectoryHandlePortable(io, dir);
             }
+            // A learner checkpoint or full WAL replay can finish the handoff
+            // even if a previous donor left an incomplete snapshot.
+            if (successor != null) self.discardSnapshotDownload();
             self.reclaimSuperseded(generation) catch |err| {
                 if (err == error.Canceled) return err;
                 std.log.warn("QuePaxa superseded WAL cleanup deferred group_id={d} err={s}", .{ config.group, @errorName(err) });
@@ -1090,6 +1095,23 @@ pub fn Replica(comptime voters: usize) type {
             return image;
         }
 
+        fn successorSnapshotProgress(self: *const Self, input: Successor) !@import("../quepaxa/handoff_client.zig").SnapshotResume {
+            var hash = std.crypto.hash.Blake3.init(.{});
+            hash.update(&try input.plan.digest());
+            var index: [8]u8 = undefined;
+            std.mem.writeInt(u64, &index, input.cut.index, .little);
+            hash.update(&index);
+            hash.update(&input.cut.hash);
+            var scope: [32]u8 = undefined;
+            hash.final(&scope);
+            return .{ .dir = self.genesis.dir, .name = staged_snapshot_progress, .scope = scope };
+        }
+
+        fn discardSnapshotDownload(self: *const Self) void {
+            self.genesis.dir.deleteFile(self.genesis.io, staged_snapshot_partial) catch {};
+            self.genesis.dir.deleteFile(self.genesis.io, staged_snapshot_progress) catch {};
+        }
+
         fn selectCompactedSuccessor(self: *Self, input: Successor, config: Log.Config, peer: Peer.Config, admitted: bool) !?Log.Compaction {
             if (try Log.compactedSuccessorSnapshot(self.alloc, &self.journal)) |anchor| {
                 return Peer.archiveCompaction(anchor, peer.key);
@@ -1134,24 +1156,31 @@ pub fn Replica(comptime voters: usize) type {
             }
             if (!required and (donor.history_epoch == null or input.retained != null or input.retained_root != null))
                 return null;
-            const partial = staged_snapshot_name ++ ".partial";
-            const file = try dir.createFile(io, partial, .{ .read = true });
+            const progress = try self.successorSnapshotProgress(input);
+            const file = try dir.createFile(io, staged_snapshot_partial, .{ .read = true, .truncate = input.application_snapshot != null });
             defer file.close(io);
-            defer dir.deleteFile(io, partial) catch {};
             if (input.application_snapshot) |provided| {
+                try progress.clear(io);
                 if (provided.bytes.len > provided.max_bytes or provided.bytes.len > staged_snapshot_limit)
                     return error.SnapshotTooLarge;
                 try file.writeStreamingAll(io, provided.bytes);
-            } else if (!try donor.downloadApplicationSnapshot(a, io, file, input.cut.index)) {
+            } else if (!try donor.resumeApplicationSnapshot(a, io, file, input.cut.index, progress)) {
                 if (required) return error.ApplicationSnapshotRecoveryRequired;
                 return null;
             }
-            const image = try Snapshot.openNativeFile(io, file, peer.key, config.incarnation, staged_snapshot_limit);
-            const anchor = try snapshotAnchor(image.cut, config, input.cut, history.compacted_through);
-            try input.context.ensureActive();
+            const image = Snapshot.openNativeFile(io, file, peer.key, config.incarnation, staged_snapshot_limit) catch |err| {
+                self.discardSnapshotDownload();
+                return err;
+            };
+            const anchor = snapshotAnchor(image.cut, config, input.cut, history.compacted_through) catch |err| {
+                self.discardSnapshotDownload();
+                return err;
+            };
             try file.sync(io);
-            try std.Io.Dir.rename(dir, partial, dir, staged_snapshot_name, io);
+            try std.Io.Dir.rename(dir, staged_snapshot_partial, dir, staged_snapshot_name, io);
+            try progress.clear(io);
             try fs.syncDirectoryHandlePortable(io, dir);
+            try input.context.ensureActive();
             return Peer.archiveCompaction(anchor, peer.key);
         }
 
@@ -1254,23 +1283,29 @@ pub fn Replica(comptime voters: usize) type {
                 defer checkpoint.deinit();
                 if (!try checkpoint.canRestoreSnapshot()) return false;
             }
-            const partial = staged_snapshot_name ++ ".partial";
-            const file = try dir.createFile(io, partial, .{ .read = true });
+            const progress = try self.successorSnapshotProgress(input);
+            const file = try dir.createFile(io, staged_snapshot_partial, .{ .read = true, .truncate = false });
             defer file.close(io);
-            defer dir.deleteFile(io, partial) catch {};
-            const downloaded = donor.downloadApplicationSnapshot(a, io, file, input.cut.index) catch |err| switch (err) {
+            const downloaded = donor.resumeApplicationSnapshot(a, io, file, input.cut.index, progress) catch |err| switch (err) {
                 error.HandoffUnavailable, error.UnknownPeer, error.ConnectionRefused, error.Timeout => return false,
                 else => return err,
             };
             if (!downloaded) return false;
-            const image = try Snapshot.openNativeFile(io, file, peer.key, self.log.config.incarnation, staged_snapshot_limit);
-            try Checkpoint.verifySnapshotCut(&self.log, image.cut, input.cut.index);
-            try input.context.ensureActive();
+            const image = Snapshot.openNativeFile(io, file, peer.key, self.log.config.incarnation, staged_snapshot_limit) catch |err| {
+                self.discardSnapshotDownload();
+                return err;
+            };
+            Checkpoint.verifySnapshotCut(&self.log, image.cut, input.cut.index) catch |err| {
+                self.discardSnapshotDownload();
+                return err;
+            };
             // Persist the verified package before storage installation. The
             // donor can disappear while the installer is recovering.
             try file.sync(io);
-            try std.Io.Dir.renamePreserve(dir, partial, dir, staged_snapshot_name, io);
+            try std.Io.Dir.renamePreserve(dir, staged_snapshot_partial, dir, staged_snapshot_name, io);
+            try progress.clear(io);
             try fs.syncDirectoryHandlePortable(io, dir);
+            try input.context.ensureActive();
             var checkpoint = try Checkpoint.openNativeSnapshotFile(io, dir, &self.log, machine, observer, file, image, peer.key, staged_snapshot_limit);
             checkpoint.deinit();
             return true;
