@@ -1328,7 +1328,7 @@ test "composed OCR retries shifted table cells and never accepts a ragged replac
         }
     };
     const def: c.Definition = .{ .models = &.{ .{ .name = "fast", .model = "fast", .operation = .read }, .{ .name = "accurate", .model = "accurate", .operation = .read } }, .read = .{ .reader = "fast", .accurate_reader = "accurate" } };
-    for ([_][]const u8{ Fake.bad, "", " \t" }) |initial| for ([_]bool{ true, false }) |fixed| {
+    for ([_][]const u8{ Fake.bad, "A|B\n---|---\nMonday", "", " \t" }) |initial| for ([_]bool{ true, false }) |fixed| {
         var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
         defer arena.deinit();
         var run = c.Run{ .limits = def.budget };
@@ -1337,7 +1337,7 @@ test "composed OCR retries shifted table cells and never accepts a ragged replac
         const result = try readPage(arena.allocator(), def, .{ .ptr = &fake, .read_fn = Fake.read, .validate_fn = Fake.validate }, 0, .{ .source_id = "redacted", .number = 1, .kind = .page }, &run);
         try std.testing.expectEqual(2, fake.calls);
         try std.testing.expectEqual(if (fixed) c.Status.complete else c.Status.unresolved, result.status);
-        try std.testing.expectEqual(!fixed and std.mem.eql(u8, initial, Fake.bad), ir.hasFinding(result, "unresolved_table_markup"));
+        try std.testing.expectEqual(!fixed and meaningful(initial), ir.hasFinding(result, "unresolved_table_markup"));
         try std.testing.expectEqualStrings(if (fixed) Fake.good else initial, result.text);
     };
 }

@@ -304,6 +304,25 @@ end tags and genuinely blank pages also require review. Consistently missing
 columns can escape detection without known dimensions. The audit neither
 contacts the server nor schedules repairs.
 
+OCR also requires Markdown rows to match the header width. Preserve blank
+cells explicitly and escape literal pipes. A short or surplus row is unresolved
+even if generation stopped normally. The offline audit checks flat Markdown
+tables as well as HTML.
+
+For verifier qualification, save the candidate and independent verifier
+responses for the **same image or crop**. Run the following offline, repeating
+`--compare` for each matched pair.
+
+```sh
+python3 check_ocr_pilot.py --compare accurate.json verifier.json
+```
+
+The counts distinguish exact text after trimming, identical words with matching
+or different cell layouts, changed words and cases needing manual review.
+The comparison is diagnostic. Inspect originals and record the model revisions
+and source hashes separately. Equal words can still hide shifted values. The
+runtime still requires exact text and the existing source and structure checks.
+
 Use `--reader-max-output-tokens 8192` with
 `zig/tools/qualify_reader_generator_pools.py` to exercise its exact rejection
 boundary. The synthetic probe does not establish corpus coverage.

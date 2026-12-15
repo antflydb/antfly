@@ -55,6 +55,8 @@ class FlatTable(HTMLParser):
         super().__init__()
         self.columns = columns
         self.stack = []
+        self.layout = []
+        self.words = []
         self.rows = self.cells = self.tables = 0
 
     def handle_starttag(self, tag, attrs):
@@ -79,11 +81,19 @@ class FlatTable(HTMLParser):
         else:
             return
         self.stack.append(tag)
+        self.layout.append(tag)
+
+    def handle_data(self, data):
+        words = data.split()
+        if words and any(tag in ("td", "th") for tag in self.stack):
+            self.layout.append(tuple(words))
+        self.words.extend(words)
 
     def handle_endtag(self, tag):
         if tag not in ("table", "thead", "tbody", "tfoot", "tr", "th", "td"):
             return
         require(self.stack and self.stack.pop() == tag, "unbalanced table")
+        self.layout.append("/" + tag)
         if tag == "tr":
             if self.columns is None:
                 self.columns = self.cells
@@ -91,6 +101,103 @@ class FlatTable(HTMLParser):
                 self.cells > 0 and self.cells == self.columns, "unexpected table width"
             )
             self.rows += 1
+
+
+def markdown_fields(line):
+    body = line.strip().removeprefix("|")
+    fields = []
+    start = i = 0
+    while i < len(body):
+        if body[i] == "\\":
+            i += 2
+            continue
+        if body[i] == "|":
+            fields.append(body[start:i].strip())
+            start = i + 1
+        i += 1
+    if start < len(body) or not fields:
+        fields.append(body[start:].strip())
+    return fields
+
+
+def markdown_tables(text):
+    """Check widths and preserve cell boundaries for comparisons."""
+    tables = []
+    lines = text.splitlines()
+    i = 0
+    while i + 1 < len(lines):
+        header = lines[i].strip()
+        i += 1
+        fence = re.match(r"^(\x60{3,}|~{3,})", header)
+        if fence:
+            while i < len(lines) and not lines[i].strip().startswith(fence[0]):
+                i += 1
+            i += 1
+            continue
+        if "|" not in header:
+            continue
+        divider = markdown_fields(lines[i])
+        if not all(re.fullmatch(r":?-+:?", cell) for cell in divider):
+            continue
+        width = len(divider)
+        table = [markdown_fields(header)]
+        tables.append(table)
+        require(
+            len(markdown_fields(header)) == width, "unexpected Markdown header width"
+        )
+        i += 1
+        while i < len(lines):
+            row = lines[i].strip()
+            if not row or re.match(
+                r"^(?:>|#{1,6}(?:\s|$)|[-+*]\s|\d{1,9}[.)]\s|!\[|\x60{3}|~~~|<table\b)",
+                row,
+                re.I,
+            ):
+                break
+            fields = markdown_fields(row)
+            require(len(fields) == width, "unexpected Markdown row width")
+            table.append(fields)
+            i += 1
+    return tables
+
+
+def comparison_view(text):
+    # Diagnostics only. Keep case, punctuation, numeric literals, order and
+    # cell boundaries. A matching word sequence cannot authorize a repair.
+    tables = markdown_tables(text)
+    if tables:
+        require(not re.search(r"<table\b", text, re.I), "mixed table markup")
+        # Preserve each row and field separately when dropping delimiters.
+        words = []
+        for line in text.splitlines():
+            fields = markdown_fields(line)
+            if all(re.fullmatch(r":?-+:?", cell) for cell in fields):
+                continue
+            words.extend(word for field in fields for word in field.split())
+        return words, tables
+    grid = FlatTable(None)
+    grid.feed(re.sub(r"^#{1,6}[ \t]+", "", text, flags=re.M))
+    grid.close()
+    require(
+        not grid.stack and (not grid.tables or grid.rows), "unexpected table structure"
+    )
+    return grid.words, grid.layout
+
+
+def compare(candidate, verifier):
+    left, right = (page(response)["text"] for response in (candidate, verifier))
+    if left.strip(" \t\r\n") == right.strip(" \t\r\n"):
+        return "exact_text"
+    try:
+        left_words, left_layout = comparison_view(left)
+        right_words, right_layout = comparison_view(right)
+    except ValueError:
+        return "needs_review"
+    if not left_words or left_words != right_words:
+        return "different_text"
+    if left_layout != right_layout:
+        return "same_words_different_cells"
+    return "same_words_and_cells"
 
 
 def audit(response):
@@ -102,6 +209,7 @@ def audit(response):
     for position, item in enumerate(items):
         try:
             text = page({"data": [item]})["text"]
+            markdown_tables(text)
             if re.search(r"<table(?=[\s>])", text, re.I):
                 grid = FlatTable(None)
                 grid.feed(text)
@@ -138,6 +246,7 @@ def check(image, response, required, rows=0, columns=0):
         "missing page accounting",
     )
     text = item["text"]
+    markdown_tables(text)
     require(all(value in text for value in required), "missing expected page content")
     if rows or columns:
         require(rows > 0 and columns > 0, "expected positive table dimensions")
@@ -186,7 +295,31 @@ if __name__ == "__main__":
     parser.add_argument("--require", action="append")
     parser.add_argument("--rows", type=int, default=0)
     parser.add_argument("--columns", type=int, default=0)
+    parser.add_argument(
+        "--compare",
+        nargs=2,
+        action="append",
+        type=Path,
+        metavar=("CANDIDATE", "VERIFIER"),
+        help="Compare paired single-image responses for the same input",
+    )
     args = parser.parse_args()
+    if args.compare:
+        if (
+            args.audit
+            or args.image
+            or args.response
+            or args.require
+            or args.rows
+            or args.columns
+        ):
+            parser.error("--compare takes only paired response paths")
+        counts = {}
+        for pair in args.compare:
+            result = compare(*(json.loads(path.read_text()) for path in pair))
+            counts[result] = counts.get(result, 0) + 1
+        print(json.dumps({"pairs": len(args.compare), "counts": counts}))
+        raise SystemExit(0)
     if args.audit:
         if args.image or args.response or args.require or args.rows or args.columns:
             parser.error("--audit takes only saved response paths")

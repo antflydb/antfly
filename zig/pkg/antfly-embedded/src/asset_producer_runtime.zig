@@ -9386,6 +9386,7 @@ fn testRemoteReaderIdentity(comptime framed: bool, comptime second: []const u8) 
 
 test "asset producer runtime preserves remote reader healthy pages beside malformed OCR" {
     try testRemoteReaderIdentity(false, "");
+    try testRemoteReaderIdentity(false, "A|B\n---|---\n1|2|3");
     try testRemoteReaderIdentity(true, "<table><tr><th>A<th>B<tr><td>B</table>");
 }
 
