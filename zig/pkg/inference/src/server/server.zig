@@ -9311,6 +9311,11 @@ pub const Node = struct {
         };
     }
 
+    fn imageCompletion(a: std.mem.Allocator, text: []const u8, completion: readers_api.Completion) !readers_api.Completion {
+        if (completion != .complete) return completion;
+        return if (try @import("antfly_documents").tabular.unresolvedOcr(a, text)) .unresolved else .complete;
+    }
+
     fn structuredGridRead(a: std.mem.Allocator, result: GenerativeImageReadResult, index: usize) !api.ReadObject {
         var item = try borrowApiReadObject(a, .{ .allocator = a, .text = result.text, .completion = if (result.truncated) .length else .complete }, index);
         if (result.truncated) return item;
@@ -9331,6 +9336,23 @@ pub const Node = struct {
         return std.json.Stringify.valueAlloc(a, try structuredGridRead(arena.allocator(), result, index), .{ .emit_null_optional_fields = false });
     }
 
+    // Derive the wire and in-process status from the same parse. Keep the
+    // caller's text ownership unchanged until serialization succeeds.
+    fn imageReport(a: std.mem.Allocator, result: GenerativeImageReadResult, index: usize, item: *readers_api.Result) !void {
+        if (result.truncated) {
+            item.completion = .length;
+            return;
+        }
+        if (result.grid != null) {
+            item.completion = try imageCompletion(a, result.text, .complete);
+            item.document_json = try gridDocument(a, result, index);
+        } else {
+            const report = try @import("antfly_documents").tabular.checkedReportAlloc(a, result.text, index);
+            item.document_json = report.json;
+            item.completion = if (report.complete) .complete else .unresolved;
+        }
+    }
+
     fn qwen3VlEncodedReadBatchResult(
         allocator: std.mem.Allocator,
         results: []GenerativeImageReadResult,
@@ -9349,7 +9371,7 @@ pub const Node = struct {
             item.item_id = if (image.item_id.len > 0) try allocator.dupe(u8, image.item_id) else "";
             item.source_fingerprint = if (image.source_fingerprint) |value| try allocator.dupe(u8, value) else null;
             item.page_number = image.page_number;
-            if (!result.truncated) item.document_json = if (result.grid != null) try gridDocument(allocator, result, i) else try @import("antfly_documents").tabular.reportAlloc(allocator, result.text, i);
+            try imageReport(allocator, result, i, item);
         }
         const usage = try readers_api.measuredUsage(out);
         const execution = try qwenReadExecution(allocator, results);
@@ -11816,8 +11838,8 @@ pub const Node = struct {
                 allocator.free(out);
             }
             for (qwen_results, 0..) |*result, i| {
-                out[i] = .{ .text = result.text, .completion = if (result.truncated) .length else .complete };
-                if (!result.truncated) out[i].document_json = if (result.grid != null) try gridDocument(allocator, result.*, i) else try @import("antfly_documents").tabular.reportAlloc(allocator, result.text, i);
+                out[i] = .{ .text = result.text };
+                try imageReport(allocator, result.*, i, &out[i]);
                 result.text = "";
                 initialized += 1;
             }
@@ -11857,6 +11879,7 @@ pub const Node = struct {
         for (results, 0..) |result, i| {
             var item: readers_api.Result = .{ .text = try allocator.dupe(u8, result.text) };
             errdefer readers_api.deinitResult(allocator, &item);
+            item.completion = try imageCompletion(allocator, result.text, result.completion);
             item.fields_json = try readerFieldsJsonAlloc(allocator, result.fields);
             item.regions_json = try readerRegionsJsonAlloc(allocator, result.regions);
             out[i] = item;
@@ -11949,6 +11972,7 @@ pub const Node = struct {
         defer result.deinit(work);
         if (cancellation.failure()) |failure| return failure;
         try control.check();
+        if (!request.allow_incomplete) try readers_api.requireComplete(result.items);
         return cloneReaderBatchResult(allocator, result);
     }
 
@@ -24721,6 +24745,10 @@ pub const Node = struct {
         var batch = supplied;
         errdefer batch.deinit(allocator);
         try control.check();
+        for (batch.items) |*item| {
+            // Generative readers already validated their structured reports.
+            if (item.document_json == null) item.completion = try imageCompletion(allocator, item.text, item.completion);
+        }
         if (selection.publication == null) return batch;
         for (batch.items) |item| {
             if (item.completion == .complete) break;
@@ -25723,7 +25751,13 @@ pub const Node = struct {
                 prompt_tokens = std.math.add(i64, prompt_tokens, usage.prompt_tokens) catch return ctx.status(502).json(.{ .@"error" = "INVALID_READER_USAGE" });
                 completion_tokens = std.math.add(i64, completion_tokens, usage.completion_tokens) catch return ctx.status(502).json(.{ .@"error" = "INVALID_READER_USAGE" });
             } else measured = false;
-            result.* = .{ .object = "read", .status = "complete", .index = @intCast(index), .text = reply.items[0].text };
+            const page = reply.items[0];
+            result.* = .{ .object = "read", .status = switch (page.completion) {
+                .complete => "complete",
+                .length => "truncated",
+                .unresolved => "unresolved",
+            }, .index = @intCast(index), .text = page.text };
+            if (page.completion != .complete) continue;
             addTranscriptionStructure(structure_arena.allocator(), wire_allocator, result) catch |err| {
                 if (err == error.OutOfMemory and wire_quota.exceeded)
                     return ctx.status(502).json(.{ .@"error" = "READER_WORKING_LIMIT_EXCEEDED" });
@@ -26222,7 +26256,7 @@ pub const Node = struct {
                 prompt_tokens = std.math.add(usize, prompt_tokens, result.prompt_tokens) catch std.math.maxInt(usize);
                 completion_tokens = std.math.add(usize, completion_tokens, result.completion_tokens) catch std.math.maxInt(usize);
                 results_out[i] = try structuredGridRead(alloc, result, i);
-                if (!result.truncated) results_out[i].reader_attribution = reader_attribution;
+                if (std.mem.eql(u8, results_out[i].status.?, "complete")) results_out[i].reader_attribution = reader_attribution;
                 filled = i + 1;
             }
             return ctx.json(api.ReadResponse{
@@ -26305,7 +26339,7 @@ pub const Node = struct {
         for (results, 0..) |result, i| {
             completion_tokens += estimateTextTokens(result.text);
             results_out[i] = try borrowApiReadObject(alloc, result, i);
-            if (result.completion == .complete) results_out[i].reader_attribution = reader_attribution;
+            if (std.mem.eql(u8, results_out[i].status.?, "complete")) results_out[i].reader_attribution = reader_attribution;
             filled = i + 1;
         }
 
@@ -26419,6 +26453,7 @@ pub const Node = struct {
         result.tables = tables;
         result.blocks = blocks;
         result.findings = findings;
+        result.status = structure.status(result.text);
     }
 
     // Both HTTP routes retain the reader results through synchronous JSON serialization.
@@ -52794,6 +52829,19 @@ test "hosted image reader response size respects finite work capacity" {
 }
 
 test "hosted image reader routes the inference API alias to chat completions" {
+    try checkHostedOcr(@import("antfly_documents").fixtures.get("inventory-ocr.md"), "complete");
+}
+
+test "standalone OCR rejects empty and shifted pages over HTTP" {
+    try checkHostedOcr("", "unresolved");
+    try checkHostedOcr("A|B\n---|---\nMonday", "unresolved");
+    try checkHostedOcr("A|B\n---|---\n||Monday|", "complete");
+    try checkHostedOcr("  \n\t", "unresolved");
+    try checkHostedOcr("<table><tr><th>A</th><th>B</th></tr><tr><td>B</td></tr></table>", "unresolved");
+    try checkHostedOcr("<table><tr><th>A</th><th>B</th></tr><tr><td></td><td>B</td></tr></table>", "complete");
+}
+
+fn checkHostedOcr(source: []const u8, expected_status: []const u8) !void {
     const a = std.testing.allocator;
     const io = std.testing.io;
     const Fixture = struct {
@@ -52813,7 +52861,7 @@ test "hosted image reader routes the inference API alias to chat completions" {
             for (0..2) |_| server.handleOne() catch return;
         }
     };
-    const source = @import("antfly_documents").fixtures.get("inventory-ocr.md");
+
     const body_json = try std.json.Stringify.valueAlloc(a, .{
         .choices = .{.{ .message = .{ .content = source }, .finish_reason = "stop" }},
         .usage = .{ .prompt_tokens = 5, .completion_tokens = 3, .total_tokens = 8 },
@@ -52901,6 +52949,7 @@ test "hosted image reader routes the inference API alias to chat completions" {
         try std.testing.expectEqualDeep(expected.value.blocks.?, page.blocks.?);
         try std.testing.expectEqualDeep(expected.value.findings.?, page.findings.?);
     }
+    for (reply.value.data) |page| try std.testing.expectEqualStrings(expected_status, page.status.?);
     try std.testing.expectEqual(@as(usize, 2), reply.value.data.len);
     try std.testing.expectEqual(@as(i64, 1), reply.value.data[1].index);
     try std.testing.expectEqual(@as(i64, 16), reply.value.usage.?.total_tokens);
@@ -63774,4 +63823,25 @@ test "diarization frame classifiers cannot enter text classification without a t
     model.manifest = .{ .allocator = std.testing.allocator, .model_type = .classifier, .native_arch_hint = .nemotron3_diarization };
     try std.testing.expect(!model.supportsClassification());
     try std.testing.expectError(error.UnsupportedClassificationExtraction, requireLegacyClassification(model.manifest));
+}
+
+test "standalone OCR preserves truncation and rejects empty or ragged generative responses" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_][]const u8{ "", " \t", "<table><tr><td>A<td>B<tr><td>B</table>", "ok" }) |text| {
+        for ([_]bool{ true, false }) |truncated| {
+            const item = try Node.structuredGridRead(a, .{ .text = text, .prompt_tokens = 1, .completion_tokens = 1, .truncated = truncated }, 0);
+            const expected: []const u8 = if (truncated) "truncated" else if (std.mem.eql(u8, text, "ok")) "complete" else "unresolved";
+            try std.testing.expectEqualStrings(expected, item.status.?);
+            try std.testing.expectEqualStrings(text, item.text);
+            var linked = readers_api.Result{ .text = text };
+            try Node.imageReport(a, .{ .text = text, .prompt_tokens = 1, .completion_tokens = 1, .truncated = truncated }, 0, &linked);
+            try std.testing.expectEqual(if (truncated) readers_api.Completion.length else if (std.mem.eql(u8, text, "ok")) readers_api.Completion.complete else readers_api.Completion.unresolved, linked.completion);
+            if (!truncated) {
+                const wire = try std.json.parseFromSliceLeaky(std.json.Value, a, linked.document_json.?, .{});
+                try std.testing.expectEqualStrings(expected, wire.object.get("status").?.string);
+            }
+        }
+    }
 }
