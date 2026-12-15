@@ -2335,48 +2335,60 @@ def validate_root_evidence(row):
         raise ValueError("incomplete authenticated root inventory")
 
 
+class RootVerificationError(ValueError):
+    pass
+
+
+def authenticate_artifact_root(copy, args, root, keyring, profile_generation=None):
+    """Return only authenticated fields and the inputs to recheck before publication."""
+    observed = [recovery_generation(Path(keyring).absolute())]
+    if profile_generation is not None:
+        observed.append(profile_generation)
+    limit = DEFAULT_ROOT_BYTES if args.max_input_bytes is None else args.max_input_bytes
+    generation = root_generation(root.absolute(), limit)
+    observed.append((root.absolute(), generation))
+    command = [
+        args.antfly,
+        "storage",
+        ARTIFACT_ROOTS[copy["format"]][0],
+        root,
+        copy["namespace"],
+        keyring,
+    ]
+    if args.max_input_bytes is not None:
+        command.extend(("--max-input-bytes", str(args.max_input_bytes)))
+    report = native_report(command, args.timeout)
+    if not current_generations(observed):
+        raise RootVerificationError("source_changed")
+    if (
+        any(
+            report[field] != copy[field]
+            for field in ("format", "sha256", "namespace", "envelope_sha256")
+        )
+        or report["file_count"] != generation.files
+        or report["physical_bytes"] != generation.size
+    ):
+        raise RootVerificationError("root_inventory_mismatch")
+    proof = {field: report[field] for field in ("format", "sha256", *ROOT_EVIDENCE)}
+    retained_dependencies(proof, False)
+    return proof, observed
+
+
 def verify_artifact_root(
     copy, args, root, keyring, profile_generation, verified_sources
 ):
-    # Pin membership as well as content. A changed directory invalidates
-    # earlier evidence even if the change happens during a later copy's scan.
     try:
-        observed = [recovery_generation(Path(keyring).absolute())]
-        if profile_generation is not None:
-            observed.append(profile_generation)
-        limit = (
-            DEFAULT_ROOT_BYTES if args.max_input_bytes is None else args.max_input_bytes
+        proof, observed = authenticate_artifact_root(
+            copy, args, root, keyring, profile_generation
         )
-        generation = root_generation(root.absolute(), limit)
-        observed.append((root.absolute(), generation))
-        command = [
-            args.antfly,
-            "storage",
-            ARTIFACT_ROOTS[copy["format"]][0],
-            root,
-            copy["namespace"],
-            keyring,
-        ]
-        if args.max_input_bytes is not None:
-            command.extend(("--max-input-bytes", str(args.max_input_bytes)))
-        report = native_report(command, args.timeout)
-        if not current_generations(observed):
-            return {"status": "unverified", "reason": "source_changed"}
-        if (
-            any(
-                report[field] != copy[field]
-                for field in ("format", "sha256", "namespace", "envelope_sha256")
-            )
-            or report["file_count"] != generation.files
-            or report["physical_bytes"] != generation.size
-        ):
-            return {"status": "unverified", "reason": "root_inventory_mismatch"}
-        evidence = {field: report[field] for field in ROOT_EVIDENCE}
-        validate_root_evidence({"format": copy["format"], **evidence})
+    except RootVerificationError as exc:
+        return {"status": "unverified", "reason": str(exc)}
     except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
         return {"status": "unverified", "reason": "verification_failed"}
     verified_sources[copy["ref"]] = observed
-    return retirement_result(args, copy, evidence)
+    return retirement_result(
+        args, copy, {field: proof[field] for field in ROOT_EVIDENCE}
+    )
 
 
 def verify(copy, args, verified_sources, blob_reports=None):

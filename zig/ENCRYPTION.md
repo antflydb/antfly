@@ -3411,7 +3411,11 @@ commands authenticate the configured namespace and report the concrete
 wrapping key, envelope cipher and observed page ciphers. The local and
 fleet retirement tools reconcile those dependencies against independently
 pinned inventories. Use the [artifact recovery check](../docs/reference/s3-storage.md#recovering-filesystem-artifacts-and-replication-spools)
-to require a fresh authenticated scan of every restored root. Version 7
+to require a fresh authenticated scan of every restored root. Run
+[`verify_artifact_recovery.py`](../scripts/verify_artifact_recovery.py)
+with an independent inventory digest, a separate restored directory per
+copy and its generation's keyring. The command checks the input files and
+mounts again before returning one report across all supplied scopes. Version 7
 fleet plans require this report alongside the earlier recovery checks.
 Versions 3 through 6 accept it independently. The operator still needs
 to account for every live owner, retained copy and cloud snapshot.

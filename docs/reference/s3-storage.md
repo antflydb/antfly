@@ -768,21 +768,55 @@ same pin independently, including deployments without AWS snapshots.
 ```
 
 After the local inventory audit, restore each surviving `artifact_root`
-and `pgwire_spool` copy into an isolated directory. Under the named
-recovery identity, run the corresponding [root verification command](backup-preflight.md#filesystem-artifact-and-logical-replication-roots)
-on the restored directory before starting writers. Use the trusted
-namespace and the keyring for that generation. Capture the entire CLI
-JSON object as `verification`. For a single copy, build the report with
-the command below after saving the CLI output as `verified.json`.
+and `pgwire_spool` copy into a separate, isolated directory. Leave writers
+stopped. Create a trusted mount file with one entry per local scope that
+contains these roots. Use the scope IDs and inventory digests from the
+retirement plan and the copy references from each inventory. Paths are
+absolute or relative to the mount file.
+
+```json
+{
+  "version": 1,
+  "scopes": {
+    "data-local": {
+      "inventory": "inventory.json",
+      "inventory_sha256": "<SHA-256 of the exact inventory bytes>",
+      "roots": {
+        "previous-index": {
+          "path": "/restored/index-old",
+          "keyring": "/run/keys/index-old.json"
+        },
+        "current-index": {
+          "path": "/restored/index-current",
+          "keyring": "/run/keys/index-current.json"
+        },
+        "cdc": {
+          "path": "/restored/spool",
+          "keyring": "/run/keys/spool.json"
+        }
+      }
+    }
+  }
+}
+```
+
+Under the recovery identity, run the following command. Write its output
+outside the restored directories. Only pin the output after a successful
+exit.
 
 ```sh
-jq -n --arg scope "$SCOPE_ID" --arg ref "$COPY_REF" \\
-  --arg digest "$INVENTORY_SHA256" --arg time "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \\
-  --slurpfile verified verified.json \\
-  '{version:1,recovery_identity:"tenant-a-recovery",copies:[
-    {scope_id:$scope,ref:$ref,inventory_sha256:$digest,
-     recovered_at:$time,verification:$verified[0]}]}' > artifact-recovery.json
+python3 scripts/verify_artifact_recovery.py mounts.json \
+  --antfly /usr/local/bin/antfly --recovery-identity tenant-a-recovery \
+  > artifact-recovery.json
 ```
+
+The command runs the appropriate [root verification command](backup-preflight.md#filesystem-artifact-and-logical-replication-roots)
+on every restored copy, with a default limit of 64 GiB and a 300-second
+CLI timeout per root. Use `--max-input-bytes` and `--timeout` to adjust
+these limits. It rejects reused directories and missing or extra root
+references. It rechecks the inputs before emitting the report. Exit 2
+means verification failed. Discard the output and correct the recovery
+inputs before retrying.
 
 Include one row per scope and copy reference, even for identical mirrors.
 Pin the completed report relative to the plan. The verifier checks its

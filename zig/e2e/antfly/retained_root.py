@@ -24,31 +24,49 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 
-def _verify_fleet_recovery(binary, command, inventory, audit, keyring):
+def _verify_fleet_recovery(binary, inventory, audit, keyring):
     """Reopen independent restored copies with the correct generation's keyring."""
     base = inventory.parent
     report = base / "roots.audit.json"
     report.write_text(json.dumps(audit))
     digest = hashlib.sha256(inventory.read_bytes()).hexdigest()
-    rows = []
+    roots = {}
     for copy in json.loads(inventory.read_bytes())["copies"]:
         ref = copy["ref"]
         restored = shutil.copytree(base / copy["path"], base / f"restored-{ref}")
         ring = base / "historical.keys" if ref == "historical" else keyring
-        proof = subprocess.check_output(
-            [binary, "storage", command, restored, copy["namespace"], ring], timeout=30
-        )
-        rows.append(
+        roots[ref] = dict(path=restored.name, keyring=str(ring))
+    inputs = base / "mounts.json"
+    inputs.write_text(
+        json.dumps(
             dict(
-                scope_id="roots",
-                ref=ref,
-                inventory_sha256=digest,
-                recovered_at=datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-                verification=json.loads(proof),
+                version=1,
+                scopes=dict(
+                    roots=dict(
+                        inventory=inventory.name, inventory_sha256=digest, roots=roots
+                    )
+                ),
             )
         )
+    )
     drill = base / "roots.recovery.json"
-    drill.write_text(json.dumps(dict(version=1, recovery_identity="test", copies=rows)))
+    verifier = (
+        Path(__file__).resolve().parents[3] / "scripts/verify_artifact_recovery.py"
+    )
+    drill.write_bytes(
+        subprocess.check_output(
+            [
+                sys.executable,
+                verifier,
+                inputs,
+                "--antfly",
+                binary,
+                "--recovery-identity",
+                "test",
+            ],
+            timeout=60,
+        )
+    )
     plan = base / "retirement.json"
     plan.write_text(
         json.dumps(
@@ -220,7 +238,7 @@ def check_retained_root(binary, root, namespace, keyring, active_key, *, spool=F
         evidence = check(
             "first", 1, "retirement_dependency", "--keyring-profiles", profiles
         )
-        _verify_fleet_recovery(binary, command, inventory, evidence, keyring)
+        _verify_fleet_recovery(binary, inventory, evidence, keyring)
         assert {item["ref"]: item["status"] for item in evidence["copies"]} == {
             "historical": "requires_key",
             "current": "verified_other_key",

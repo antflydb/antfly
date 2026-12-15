@@ -1,0 +1,203 @@
+# Copyright 2026 Antfly, Inc.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+import hashlib
+import json
+import shutil
+import subprocess
+
+import pytest
+
+import verify_artifact_recovery as recovery
+import verify_retained_backup_keys as retention
+
+
+@pytest.fixture
+def drill(tmp_path, monkeypatch):
+    scopes = {}
+    proofs = {}
+    for name, fmt in (("lake", "artifact_root"), ("cdc", "pgwire_spool")):
+        root = tmp_path / name
+        root.mkdir()
+        for file in ("artifact.key", "artifact.key.lock", "identity", "data"):
+            (root / file).write_bytes(b"1234")
+        ring = tmp_path / f"{name}.keys"
+        ring.write_text("private")
+        pin = dict(
+            format=fmt, namespace="cd" * 32, sha256="ab" * 32, envelope_sha256="ee" * 32
+        )
+        proofs[name] = dict(
+            **pin,
+            wrapping_key_id=name,
+            file_count=4,
+            logical_bytes=1,
+            physical_bytes=16,
+            verified_object_count=1,
+            envelope_cipher="aes256-gcm",
+            object_cipher_counts={"aes256-gcm": 1, "chacha20-poly1305": 0},
+        )
+        inventory = tmp_path / f"{name}.json"
+        inventory.write_text(
+            json.dumps(
+                dict(
+                    version=1,
+                    copies=[
+                        dict(**pin, ref="today", path="source-" + name),
+                        dict(
+                            **pin,
+                            ref="expired",
+                            path="removed",
+                            disposition="destroyed",
+                        ),
+                    ],
+                )
+            )
+        )
+        scopes[name] = dict(
+            inventory=inventory.name,
+            inventory_sha256=hashlib.sha256(inventory.read_bytes()).hexdigest(),
+            roots=dict(today=dict(path=name, keyring=ring.name)),
+        )
+    plan = tmp_path / "mounts.json"
+
+    def run():
+        plan.write_text(json.dumps(dict(version=1, scopes=scopes)))
+        return recovery.main(
+            [str(plan), "--recovery-identity", "reader", "--max-input-bytes", "16"]
+        )
+
+    calls = []
+
+    def native(command, timeout):
+        calls.append(command)
+        return {**proofs[command[3].name], "untrusted_extra": "private"}
+
+    monkeypatch.setattr(retention, "native_report", native)
+    return scopes, proofs, calls, run
+
+
+def test_reopen_every_scope_with_its_own_ring(drill, capsys, tmp_path):
+    scopes, proofs, calls, run = drill
+    assert run() == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["recovery_identity"] == "reader"
+    assert len(calls) == len(report["copies"]) == 2
+    for row, command in zip(report["copies"], calls, strict=True):
+        name = row["scope_id"]
+        assert row["verification"] == proofs[name]
+        assert row["inventory_sha256"] == scopes[name]["inventory_sha256"]
+        assert row["ref"] == "today"
+        assert command == [
+            "antfly",
+            "storage",
+            retention.ARTIFACT_ROOTS[proofs[name]["format"]][0],
+            tmp_path / name,
+            "cd" * 32,
+            tmp_path / f"{name}.keys",
+            "--max-input-bytes",
+            "16",
+        ]
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        lambda s: s.clear(),
+        lambda s: s["cdc"].update(inventory_sha256="ef" * 32),
+        lambda s: s["cdc"]["roots"].clear(),
+        lambda s: s["cdc"]["roots"].update(other=dict(path="a", keyring="b")),
+        lambda s: s["cdc"]["roots"]["today"].update(path="lake"),
+        lambda s: s["cdc"]["roots"]["today"].update(path="source-cdc"),
+        lambda s: s["cdc"]["roots"]["today"].update(keyring=" "),
+    ],
+)
+def test_invalid_mount_plan_never_starts_a_scan(drill, change, capsys):
+    scopes, _, calls, run = drill
+    change(scopes)
+    assert run() == 2
+    assert calls == []
+    assert "copies" not in json.loads(capsys.readouterr().out)
+
+
+@pytest.mark.parametrize("path", ["mounts.json", "lake/data", "lake.json", "lake.keys"])
+def test_earlier_input_changes_invalidate_entire_drill(
+    drill, tmp_path, monkeypatch, path, capsys
+):
+    _, _, calls, run = drill
+    original = retention.native_report
+
+    def changed(command, timeout):
+        if command[3].name == "cdc":
+            (tmp_path / path).write_text("changed")
+        return original(command, timeout)
+
+    monkeypatch.setattr(retention, "native_report", changed)
+    assert run() == 2
+    assert len(calls) == 2
+    assert "copies" not in json.loads(capsys.readouterr().out)
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        dict(verified_object_count=True),
+        dict(sha256="aa" * 32),
+        dict(namespace="cc" * 32),
+        dict(envelope_sha256="dd" * 32),
+        dict(physical_bytes=14),
+        dict(wrapping_key_id=""),
+        dict(format="artifact_root"),
+    ],
+)
+def test_mismatched_native_proof_prevents_partial_report(drill, change, capsys):
+    _, proofs, _, run = drill
+    proofs["cdc"].update(change)
+    assert run() == 2
+    assert "copies" not in json.loads(capsys.readouterr().out)
+
+
+def test_cli_failure_omits_private_paths(drill, monkeypatch, capsys):
+    _, _, _, run = drill
+
+    def timeout(command, seconds):
+        raise subprocess.TimeoutExpired(command, seconds)
+
+    monkeypatch.setattr(retention, "native_report", timeout)
+    assert run() == 2
+    out = capsys.readouterr().out
+    assert ".keys" not in out
+    assert json.loads(out)["status"] == "unverified"
+
+
+@pytest.mark.parametrize("later", ["cdc", "cdc.keys"])
+def test_replaced_pending_mount_or_ring_rejects_report(
+    drill, tmp_path, monkeypatch, later, capsys
+):
+    _, _, _, run = drill
+    original = retention.native_report
+
+    def replaced(command, timeout):
+        if command[3].name == "lake":
+            path = tmp_path / later
+            old = path.rename(tmp_path / "previous")
+            if old.is_dir():
+                shutil.copytree(old, path)
+            else:
+                shutil.copyfile(old, path)
+        return original(command, timeout)
+
+    monkeypatch.setattr(retention, "native_report", replaced)
+    assert run() == 2
+    assert "copies" not in json.loads(capsys.readouterr().out)
