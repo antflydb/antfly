@@ -3360,3 +3360,115 @@ def test_raft_snapshot_transfer_inventory_requires_complete_scopes():
     link = {**copy, "ref": "link", "path": "retained.snap", "transfer_scope": "ef" * 16}
     with pytest.raises(ValueError, match="transfer coverage"):
         retention.inventory(json.dumps({"version": 1, "copies": [copy, link]}))
+
+
+def test_managed_keys_keep_role_and_cipher_across_local_and_s3_reports():
+    tables = [
+        dict(
+            table="invoices",
+            file_wrapping_key_id="shared",
+            field_wrapping_key_id="shared",
+            file_cipher="xchacha20-poly1305",
+        )
+    ]
+    local = dict(
+        format="managed_afe",
+        wrapping_key_id="archive-v12",
+        archive_cipher="aes256-gcm",
+        tables=tables,
+    )
+    cloud = dict(
+        format="managed_afe",
+        wrapping_key_id="archive-v12",
+        cipher="aes256-gcm",
+        tables=["invoices"],
+        managed_tables=tables,
+        kms_key_arn="provider",
+        version_id="object-version",
+    )
+    dependencies = retention.retained_dependencies(local, True)
+    uploaded = retention.s3_dependencies(cloud, True)
+    assert uploaded.components[:-1] == dependencies.components
+    assert uploaded.keys == {"provider", "shared", "archive-v12"}
+    archive, file, field, provider = uploaded.components
+    assert provider.member == "object-version"
+    assert all(item.key_version is None for item in uploaded.components)
+    assert all(item.scope == "managed_afe" for item in uploaded.components)
+    assert all(
+        item.recovery_checks == {"restored", "cold_reopen", "data_verified"}
+        for item in uploaded.components
+    )
+    assert archive.ciphers == {"aes256-gcm"}
+    assert file.member == field.member == "invoices"
+    assert (file.role, field.role, provider.role) == ("file", "field", "s3_kms")
+    assert file.ciphers == {"xchacha20-poly1305"}
+    assert not field.ciphers and not provider.ciphers
+    # The object version and the suffix of the opaque archive ID are
+    # independent of the wrapping key version.
+    assert archive.key_reference == "archive-v12"
+    args = SimpleNamespace(
+        retiring_keys={"shared"}, retiring_archive_ciphers=["xchacha20-poly1305"]
+    )
+    report = retention.retirement_result(args, local, local)
+    assert report["status"] == "requires_key"
+    assert report["matched_archive_ciphers"] == ["xchacha20-poly1305"]
+    assert fleet.local_dependencies(report, True) == (
+        dependencies.keys,
+        dependencies.ciphers,
+        True,
+    )
+
+
+def test_snapshot_role_bindings_survive_key_deduplication():
+    receipt = dict(
+        format="raft_snapshot",
+        wrapping_key_id="wal",
+        cipher="aes256-gcm",
+        transfer_scope="ab" * 16,
+        payload_key_id="shared",
+        witness_key_id="shared",
+        frozen_key_id=None,
+        primary_key_id="shared",
+    )
+    deps = retention.retained_dependencies(receipt, False)
+    assert deps.keys == {"wal", "shared"}
+    assert deps.cipher_scope_complete is None
+    wal, *inner = deps.components
+    assert wal.ciphers == {"aes256-gcm"}
+    assert {item.role for item in inner} == {"payload", "witness", "primary"}
+    assert all(item.member == receipt["transfer_scope"] for item in inner)
+    assert all(not item.ciphers and not item.recovery_checks for item in inner)
+    with pytest.raises(ValueError, match="cannot establish cipher coverage"):
+        retention.retained_dependencies(receipt, True)
+
+
+def test_partial_cipher_evidence_stays_with_the_correct_native_primary():
+    evidence = dict(
+        format="native_primary_afe",
+        wrapping_key_id="archive",
+        archive_cipher="aes256-gcm",
+        native_unclassified_artifacts=1,
+        native_primaries=[
+            dict(
+                group_id=3,
+                wrapping_key_id="key-a",
+                envelope_cipher="xchacha20-poly1305",
+            ),
+            dict(group_id=5, wrapping_key_id="key-b"),
+        ],
+    )
+    deps = retention.retained_dependencies(evidence, True)
+    _, first, second = deps.components
+    assert first.member == 3 and first.ciphers == {"xchacha20-poly1305"}
+    assert second.member == 5 and not second.ciphers
+    assert deps.cipher_scope_complete is False
+    args = SimpleNamespace(
+        retiring_keys=set(), retiring_archive_ciphers=["chacha20-poly1305"]
+    )
+    report = retention.retirement_result(args, evidence, evidence)
+    assert report["status"] == "unverified"
+    assert report["cipher_scope_complete"] is False
+    assert fleet.local_dependencies(report, True)[2] is False
+    report["cipher_scope_complete"] = True
+    with pytest.raises(ValueError, match="inconsistent native cipher coverage"):
+        fleet.local_dependencies(report, True)

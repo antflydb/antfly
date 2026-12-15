@@ -16,6 +16,8 @@
 
 """Check whether a retiring wrapping key is still required by any copy in a retention inventory."""
 
+from __future__ import annotations
+
 import argparse
 import hashlib
 import json
@@ -26,6 +28,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -587,19 +590,282 @@ def current_generations(sources):
     )
 
 
-def retirement_result(args, keys, ciphers):
+RAFT_WRAPPER_ROLES = {
+    MANAGED_PRIMARY_FORMAT: ("primary_file", "primary_field"),
+    "raft_cohort_snapshot": RAFT_COHORT_ROLES,
+    "raft_cohort_selection": ("selection",),
+    "raft_rotation_capture": ("manifest", "projection", "primary"),
+}
+BACKUP_FORMATS = frozenset(
+    {"afe", "aflite", "managed_afe", NATIVE_PRIMARY_AFE_FORMAT, "native_repository"}
+)
+BACKUP_RECOVERY_CHECKS = frozenset({"restored", "cold_reopen", "data_verified"})
+
+
+@dataclass(frozen=True)
+class KeyDependency:
+    """One evidence-backed key use. Keep roles separate until matching targets.
+
+    A provider key version is independent of a storage generation, stream ID,
+    policy revision or S3 object version. Local wrapping IDs are opaque.
+    Only record cipher suites actually observed for this component.
+    """
+
+    scope: str
+    role: str | None
+    key_reference: str
+    member: str | int | None = None
+    key_version: str | None = None
+    ciphers: frozenset[str] = frozenset()
+
+    def __post_init__(self):
+        if self.role is not None and (
+            not isinstance(self.role, str) or not self.role.strip()
+        ):
+            raise ValueError("invalid key role")
+        if not isinstance(self.key_reference, str) or not self.key_reference.strip():
+            raise ValueError("invalid wrapping key evidence")
+
+    @property
+    def recovery_checks(self):
+        """Per-copy checks required for backup recovery in fleet plans v5+."""
+        return BACKUP_RECOVERY_CHECKS if self.scope in BACKUP_FORMATS else frozenset()
+
+
+@dataclass(frozen=True)
+class RetainedDependencies:
+    components: tuple[KeyDependency, ...]
+    # None means the audit selected keys only. Partial evidence can establish
+    # presence of a retiring cipher but cannot clear an unobserved one.
+    cipher_scope_complete: bool | None
+
+    @property
+    def keys(self):
+        return {component.key_reference for component in self.components}
+
+    @property
+    def ciphers(self):
+        return {cipher for component in self.components for cipher in component.ciphers}
+
+
+def evidence_rows(rows):
+    if not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows):
+        raise ValueError("expected an evidence array")
+    return rows
+
+
+def retained_dependencies(copy, check_ciphers):
+    """Decode the authenticated components, never a reported retirement verdict."""
+    fmt = copy["format"]
+    components = []
+    complete = True if check_ciphers else None
+
+    def add(role, key, member=None, suites=()):
+        components.append(
+            KeyDependency(fmt, role, key, member, ciphers=frozenset(suites))
+        )
+
+    def suite(value, allowed=ARCHIVE_CIPHERS):
+        if value in allowed:
+            return {value}
+        if check_ciphers:
+            raise ValueError("invalid local cipher evidence")
+        return set()
+
+    def counts(field, names):
+        if not check_ciphers and field not in copy:
+            return set()
+        values = copy[field]
+        if not isinstance(values, dict) or set(values) != set(names.values()):
+            raise ValueError("incomplete local cipher counts")
+        if any(type(n) is not int or n < 0 for n in values.values()):
+            raise ValueError("invalid local cipher count")
+        return {name for name, count in values.items() if count}
+
+    wrapped = (
+        fmt in RAFT_DIRECTORY_FORMATS
+        or fmt in RAFT_WRAPPER_ROLES
+        or fmt == "native_repository"
+    )
+    if (
+        ("wrappers" in copy) != wrapped
+        or ("wrapping_key_id" in copy) == wrapped
+        or ("tables" in copy) != (fmt == "managed_afe")
+        or ("native_primaries" in copy) != (fmt == NATIVE_PRIMARY_AFE_FORMAT)
+    ):
+        raise ValueError("local wrapper evidence differs from declared format")
+    if check_ciphers and fmt in (
+        "directory_key",
+        "raft_snapshot",
+        MANAGED_PRIMARY_FORMAT,
+        *RAFT_DIRECTORY_FORMATS,
+    ):
+        raise ValueError("local artifact cannot establish cipher coverage")
+    if wrapped:
+        wrappers = evidence_rows(copy["wrappers"])
+        if not wrappers:
+            raise ValueError("missing retained wrappers")
+        if fmt in RAFT_DIRECTORY_FORMATS:
+            expected = physical_wrapper_locations(
+                copy["descriptor"], ordinary=fmt == ORDINARY_STATE_FORMAT
+            )
+            actual = {(row["role"], row["path"]) for row in wrappers}
+            if actual != expected or len(actual) != len(wrappers):
+                raise ValueError("incomplete Raft generation evidence")
+            for row in wrappers:
+                add(row["role"], row["wrapping_key_id"], row["path"])
+        elif fmt == "native_repository":
+            if type(copy["verified_object_count"]) is not int or copy[
+                "verified_object_count"
+            ] != len(wrappers):
+                raise ValueError("incomplete native repository evidence")
+            paths = [row["path"] for row in wrappers]
+            if any(
+                not isinstance(path, str) or not path.strip() for path in paths
+            ) or len(set(paths)) != len(paths):
+                raise ValueError("invalid repository paths")
+            for row in wrappers:
+                add(
+                    row.get("role"),
+                    row["wrapping_key_id"],
+                    row["path"],
+                    suite(row.get("archive_cipher")),
+                )
+        else:
+            roles = {row["role"] for row in wrappers}
+            if len(roles) != len(wrappers) or roles != set(RAFT_WRAPPER_ROLES[fmt]):
+                raise ValueError("incomplete Raft wrapper evidence")
+            for row in wrappers:
+                add(
+                    row["role"], row["wrapping_key_id"], suites=suite(row.get("cipher"))
+                )
+    elif fmt in BACKUP_FORMATS:
+        add(
+            "file" if fmt == "aflite" else "archive",
+            copy["wrapping_key_id"],
+            suites=suite(copy.get("archive_cipher")),
+        )
+        if fmt == "managed_afe":
+            tables = evidence_rows(copy["tables"])
+            managed_table_inventory(
+                {**copy, "tables": [row["table"] for row in tables]}
+            )
+            for table in tables:
+                add(
+                    "file",
+                    table["file_wrapping_key_id"],
+                    table["table"],
+                    suite(table.get("file_cipher")),
+                )
+                add("field", table["field_wrapping_key_id"], table["table"])
+        elif fmt == NATIVE_PRIMARY_AFE_FORMAT:
+            primaries = evidence_rows(copy["native_primaries"])
+            groups = [row["group_id"] for row in primaries]
+            if (
+                not groups
+                or any(type(group) is not int or group <= 0 for group in groups)
+                or len(set(groups)) != len(groups)
+            ):
+                raise ValueError("invalid retained primary groups")
+            for row in primaries:
+                inner, classified = native_primary_ciphers(row)
+                add("primary", row["wrapping_key_id"], row["group_id"], inner)
+                if check_ciphers:
+                    complete = complete and classified
+            if check_ciphers:
+                unknown = copy["native_unclassified_artifacts"]
+                complete = complete and type(unknown) is int and unknown == 0
+    elif fmt == "raft_snapshot":
+        add("wal", copy["wrapping_key_id"], suites=suite(copy.get("cipher")))
+        for role, reference in raft_transfer_roles(copy):
+            add(role, reference, copy["transfer_scope"])
+    else:
+        if fmt in ("directory_primary_checkpoint", "directory_index_checkpoint"):
+            suites = suite(copy.get("manifest_cipher")) | counts(
+                "run_cipher_counts", RUN_CIPHERS
+            )
+        elif fmt in ("directory_wal_segment", "directory_index_wal"):
+            suites = counts("wal_cipher_counts", WAL_CIPHERS)
+        elif fmt == "directory_manifest_artifact":
+            suites = counts("manifest_cipher_counts", MANIFEST_CIPHERS)
+        elif fmt in ("directory_index_control", "directory_source_control"):
+            suites = suite(copy.get("control_cipher"), WAL_CIPHERS.values())
+        elif fmt == "directory_index_artifact":
+            suites = suite(copy.get("index_cipher"), RUN_CIPHERS.values())
+        elif fmt == "directory_key":
+            suites = ()
+        else:
+            raise ValueError("unknown local artifact format")
+        add("directory", copy["wrapping_key_id"], copy.get("index_name"), suites)
+    return RetainedDependencies(tuple(components), complete)
+
+
+def local_dependencies(copy, check_ciphers):
+    dependencies = retained_dependencies(copy, check_ciphers)
+    if (
+        check_ciphers
+        and copy["format"] == NATIVE_PRIMARY_AFE_FORMAT
+        and copy["cipher_scope_complete"] is not dependencies.cipher_scope_complete
+    ):
+        raise ValueError("inconsistent native cipher coverage")
+    return (
+        dependencies.keys,
+        dependencies.ciphers if check_ciphers else set(),
+        dependencies.cipher_scope_complete is not False,
+    )
+
+
+def s3_dependencies(copy, check_ciphers):
+    """S3 reports name the archive suite and managed table list differently."""
+    fmt = copy.get("format", "afe")
+    archive = {
+        "format": fmt,
+        "wrapping_key_id": copy["wrapping_key_id"],
+        "archive_cipher": copy["cipher"],
+    }
+    if fmt == "managed_afe":
+        tables, _ = managed_table_inventory(copy)
+        archive["tables"] = evidence_rows(copy["managed_tables"])
+        if sorted(row["table"] for row in archive["tables"]) != tables:
+            raise ValueError("S3 managed table evidence differs from inventory")
+    elif fmt != "afe" or copy.keys() & {
+        "tables",
+        "ordinary_tables",
+        "managed_tables",
+        "recovery_profile",
+    }:
+        raise ValueError("invalid S3 archive format evidence")
+    dependencies = retained_dependencies(archive, check_ciphers)
+    provider = KeyDependency(fmt, "s3_kms", copy["kms_key_arn"], copy["version_id"])
+    return RetainedDependencies(
+        (*dependencies.components, provider), dependencies.cipher_scope_complete
+    )
+
+
+def retirement_result(args, copy, evidence):
     retiring_ciphers = getattr(args, "retiring_archive_ciphers", ())
-    if any(key in args.retiring_keys for key in keys):
+    try:
+        dependencies = retained_dependencies(
+            {"format": copy["format"], **evidence}, bool(retiring_ciphers)
+        )
+    except (ValueError, TypeError, KeyError):
+        return {"status": "unverified", "reason": "verification_failed"}
+    matches = sorted(dependencies.ciphers.intersection(retiring_ciphers))
+    if dependencies.keys.intersection(args.retiring_keys):
         status = "requires_key"
-    elif any(cipher in retiring_ciphers for cipher in ciphers):
+    elif matches:
         status = "uses_retiring_archive_cipher"
+    elif dependencies.cipher_scope_complete is False:
+        status = "unverified"
     else:
         status = "verified_other_key" if args.retiring_keys else "verified"
-    result = {"status": status}
+    result = {**evidence, "status": status}
     if retiring_ciphers:
-        result["matched_archive_ciphers"] = sorted(
-            set(ciphers).intersection(retiring_ciphers)
-        )
+        result["matched_archive_ciphers"] = matches
+        if copy["format"] == NATIVE_PRIMARY_AFE_FORMAT:
+            result["cipher_scope_complete"] = dependencies.cipher_scope_complete
+    if status == "unverified":
+        result["reason"] = "archive_cipher_unverified"
     return result
 
 
@@ -783,18 +1049,17 @@ def verify_native_repository(copy, args, root, verified_sources, blob_reports):
         return {"status": "unverified", "reason": "verification_failed"}
     verified_sources[copy["ref"]] = sources
     blob_reports.update(new_reports)
-    return {
-        **retirement_result(
-            args,
-            [item["wrapping_key_id"] for item in wrappers],
-            [item.get("archive_cipher") for item in wrappers],
-        ),
-        "scope": "archive_wrapping_keys",
-        "manifest_sha256": expected,
-        "manifest_policy_generation": policy_generation,
-        "verified_object_count": len(wrappers),
-        "wrappers": wrappers,
-    }
+    return retirement_result(
+        args,
+        copy,
+        {
+            "scope": "archive_wrapping_keys",
+            "manifest_sha256": expected,
+            "manifest_policy_generation": policy_generation,
+            "verified_object_count": len(wrappers),
+            "wrappers": wrappers,
+        },
+    )
 
 
 def recovery_json_sha256(value):
@@ -1137,25 +1402,24 @@ def verify_directory_checkpoint(
     except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
         return {"status": "unverified", "reason": "verification_failed"}
     verified_sources[copy["ref"]] = observed
-    return {
-        **retirement_result(
-            args,
-            [key],
-            [manifest_cipher, *(suite for suite, count in counts.items() if count)],
-        ),
-        "wrapping_key_id": key,
-        "object_id": object_id,
-        "manifest_cipher": manifest_cipher,
-        "run_cipher_counts": counts,
-        **(
-            {
-                field: report[field]
-                for field in ("envelope_sha256", "lsm_scope", "index_name")
-            }
-            if is_index
-            else {"envelope_sha256": envelope_digest}
-        ),
-    }
+    return retirement_result(
+        args,
+        copy,
+        {
+            "wrapping_key_id": key,
+            "object_id": object_id,
+            "manifest_cipher": manifest_cipher,
+            "run_cipher_counts": counts,
+            **(
+                {
+                    field: report[field]
+                    for field in ("envelope_sha256", "lsm_scope", "index_name")
+                }
+                if is_index
+                else {"envelope_sha256": envelope_digest}
+            ),
+        },
+    )
 
 
 def valid_wal_extent(extent, minimum_bytes):
@@ -1400,16 +1664,17 @@ def verify_directory_artifact(
     except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
         return {"status": "unverified", "reason": "verification_failed"}
     verified_sources[copy["ref"]] = observed
-    return {
-        **retirement_result(
-            args, [key], [suite for suite, count in counts.items() if count]
-        ),
-        "wrapping_key_id": key,
-        "object_id": object_id,
-        **{field: report[field] for field in identity_fields},
-        "envelope_sha256": report["envelope_sha256"],
-        **details,
-    }
+    return retirement_result(
+        args,
+        copy,
+        {
+            "wrapping_key_id": key,
+            "object_id": object_id,
+            **{field: report[field] for field in identity_fields},
+            "envelope_sha256": report["envelope_sha256"],
+            **details,
+        },
+    )
 
 
 RAFT_ARTIFACT_FIELDS = {
@@ -1440,7 +1705,6 @@ def verify_raft_retention_artifact(
         field = managed_field_keyring(copy, args)
         if field is None:
             return {"status": "unverified", "reason": "missing_recovery_configuration"}
-        roles = ("primary_file", "primary_field")
         command.extend((keyring, field, *(copy[field_name] for field_name in fields)))
         recovery_paths.append(Path(field))
     elif fmt == "raft_cohort_snapshot":
@@ -1456,12 +1720,7 @@ def verify_raft_retention_artifact(
             )
         )
         recovery_paths.append(Path(transfer_keyring))
-        roles = RAFT_COHORT_ROLES
     else:
-        if is_capture:
-            roles = ("manifest", "projection", "primary")
-        else:
-            roles = ("selection",)
         command.extend((keyring, *(str(copy[field]) for field in fields)))
     identity = {field: copy[field] for field in fields}
     if args.max_input_bytes is not None:
@@ -1505,7 +1764,7 @@ def verify_raft_retention_artifact(
                 return {"status": "unverified", "reason": "invalid_identity"}
             detail["phase"] = report["phase"]
         wrappers = []
-        for role in roles:
+        for role in RAFT_WRAPPER_ROLES[fmt]:
             key, cipher = report[role]["wrapping_key_id"], report[role]["cipher"]
             if not isinstance(key, str) or not key or cipher not in ARCHIVE_CIPHERS:
                 return {"status": "unverified", "reason": "incomplete_scan"}
@@ -1513,16 +1772,15 @@ def verify_raft_retention_artifact(
     except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
         return {"status": "unverified", "reason": "verification_failed"}
     verified_sources[copy["ref"]] = observed
-    return {
-        **retirement_result(
-            args,
-            [item["wrapping_key_id"] for item in wrappers],
-            [item["cipher"] for item in wrappers],
-        ),
-        **identity,
-        **detail,
-        "wrappers": wrappers,
-    }
+    return retirement_result(
+        args,
+        copy,
+        {
+            **identity,
+            **detail,
+            "wrappers": wrappers,
+        },
+    )
 
 
 def physical_wrapper_locations(descriptor, *, ordinary=False):
@@ -1661,18 +1919,21 @@ def verify_physical_generation(
     except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
         return {"status": "unverified", "reason": "verification_failed"}
     verified_sources[copy["ref"]] = observed
-    return {
-        **retirement_result(args, [item["wrapping_key_id"] for item in wrappers], ()),
-        "descriptor": descriptor,
-        "files": report["files"],
-        "wrappers": wrappers,
-    }
+    return retirement_result(
+        args,
+        copy,
+        {
+            "descriptor": descriptor,
+            "files": report["files"],
+            "wrappers": wrappers,
+        },
+    )
 
 
-def native_primary_ciphers(primaries, unclassified):
+def native_primary_ciphers(primary):
     """Require every inspector counter for clearance, even when it is zero."""
     ciphers = set()
-    complete = type(unclassified) is int and unclassified == 0
+    complete = True
 
     def component(primary, name, fields):
         nonlocal complete
@@ -1693,42 +1954,41 @@ def native_primary_ciphers(primaries, unclassified):
             return 0
         return value
 
-    for primary in primaries:
-        envelope = primary.get("envelope_cipher")
-        if envelope in ARCHIVE_CIPHERS:
-            ciphers.add(envelope)
-        else:
-            complete = False
-        checkpoint = component(
-            primary, "checkpoint_ciphers", RUN_CIPHERS.keys() | {"manifest_cipher"}
-        )
-        manifest = checkpoint.get("manifest_cipher")
-        if manifest in ARCHIVE_CIPHERS:
-            ciphers.add(manifest)
-        else:
-            complete = False
-        for field, suite in RUN_CIPHERS.items():
-            if count(checkpoint, field):
-                ciphers.add(suite)
-        projection = component(
-            primary,
-            "projection_ciphers",
-            PROJECTION_CIPHERS.keys()
-            | {"wal_extents", "wal_ciphers", "cipher_free_controls"},
-        )
-        for field, suite in PROJECTION_CIPHERS.items():
-            if count(projection, field):
-                ciphers.add(suite)
-        count(projection, "cipher_free_controls")
-        extents = count(projection, "wal_extents")
-        records = component(projection, "wal_ciphers", WAL_CIPHERS.keys())
-        for field, suite in WAL_CIPHERS.items():
-            if count(records, field):
-                # Missing or inconsistent extents cannot clear other suites.
-                # Preserve the positive WAL dependency independently.
-                ciphers.add(suite)
-                if not extents:
-                    complete = False
+    envelope = primary.get("envelope_cipher")
+    if envelope in ARCHIVE_CIPHERS:
+        ciphers.add(envelope)
+    else:
+        complete = False
+    checkpoint = component(
+        primary, "checkpoint_ciphers", RUN_CIPHERS.keys() | {"manifest_cipher"}
+    )
+    manifest = checkpoint.get("manifest_cipher")
+    if manifest in ARCHIVE_CIPHERS:
+        ciphers.add(manifest)
+    else:
+        complete = False
+    for field, suite in RUN_CIPHERS.items():
+        if count(checkpoint, field):
+            ciphers.add(suite)
+    projection = component(
+        primary,
+        "projection_ciphers",
+        PROJECTION_CIPHERS.keys()
+        | {"wal_extents", "wal_ciphers", "cipher_free_controls"},
+    )
+    for field, suite in PROJECTION_CIPHERS.items():
+        if count(projection, field):
+            ciphers.add(suite)
+    count(projection, "cipher_free_controls")
+    extents = count(projection, "wal_extents")
+    records = component(projection, "wal_ciphers", WAL_CIPHERS.keys())
+    for field, suite in WAL_CIPHERS.items():
+        if count(records, field):
+            # Missing or inconsistent extents cannot clear other suites.
+            # Preserve the positive WAL dependency independently.
+            ciphers.add(suite)
+            if not extents:
+                complete = False
     return ciphers, complete
 
 
@@ -1825,44 +2085,30 @@ def verify_native_primary_archive(copy, args, source, verified_sources):
             }
     except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
         return {"status": "unverified", "reason": "verification_failed"}
-    ciphers = {cipher}
     cipher_coverage = {}
     if wants_cipher:
         unclassified = inspected.get("native_cipher_unclassified_artifacts")
-        suites, complete = native_primary_ciphers(primaries, unclassified)
-        ciphers.update(suites)
         cipher_coverage = {
-            "cipher_scope_complete": complete,
             "native_unclassified_artifacts": unclassified,
         }
 
-    result = retirement_result(
-        args, [key, *(p["wrapping_key_id"] for p in primaries)], ciphers
-    )
-    if (
-        wants_cipher
-        and not complete
-        and result["status"]
-        not in (
-            "requires_key",
-            "uses_retiring_archive_cipher",
-        )
-    ):
-        result.update(status="unverified", reason="archive_cipher_unverified")
     verified_sources[copy["ref"]] = observed
-    return {
-        **result,
-        **cipher_coverage,
-        "scope": (
-            "archive_and_native_wrapping_keys_and_classified_ciphers"
-            if wants_cipher
-            else "archive_and_native_primary_wrapping_keys"
-        ),
-        "wrapping_key_id": key,
-        "object_id": stream,
-        "archive_cipher": cipher,
-        "native_primaries": primaries,
-    }
+    return retirement_result(
+        args,
+        copy,
+        {
+            **cipher_coverage,
+            "scope": (
+                "archive_and_native_wrapping_keys_and_classified_ciphers"
+                if wants_cipher
+                else "archive_and_native_primary_wrapping_keys"
+            ),
+            "wrapping_key_id": key,
+            "object_id": stream,
+            "archive_cipher": cipher,
+            "native_primaries": primaries,
+        },
+    )
 
 
 RAFT_TRANSFER_FIELDS = (
@@ -1874,7 +2120,7 @@ RAFT_TRANSFER_FIELDS = (
 )
 
 
-def raft_transfer_keys(receipt):
+def raft_transfer_roles(receipt):
     """Check the role of every transfer key before deduplicating dependencies."""
     if not any(field in receipt for field in RAFT_TRANSFER_FIELDS):
         return ()
@@ -1886,11 +2132,23 @@ def raft_transfer_keys(receipt):
     witness = receipt["witness_key_id"]
     if primary is None and (frozen is not None or witness is not None):
         raise ValueError("Raft snapshot native evidence lacks a primary")
-    keys = [receipt["payload_key_id"]]
-    keys.extend(key for key in (primary, frozen, witness) if key is not None)
-    if any(not isinstance(key, str) or not key.strip() for key in keys):
+    roles = [("payload", receipt["payload_key_id"])]
+    roles.extend(
+        (name, key)
+        for name, key in (
+            ("primary", primary),
+            ("frozen", frozen),
+            ("witness", witness),
+        )
+        if key is not None
+    )
+    if any(not isinstance(key, str) or not key.strip() for _, key in roles):
         raise ValueError("invalid Raft snapshot transfer key evidence")
-    return tuple(dict.fromkeys(keys))
+    return roles
+
+
+def raft_transfer_keys(receipt):
+    return tuple(dict.fromkeys(key for _, key in raft_transfer_roles(receipt)))
 
 
 def match_raft_snapshot(item, receipt):
@@ -2136,14 +2394,14 @@ def verify(copy, args, verified_sources, blob_reports=None):
             ):
                 return {"status": "unverified", "reason": "invalid_snapshot_receipt"}
             transfer_keys = match_raft_snapshot(copy, report)
-            key = report["wrapping_key_id"]
             # The local frame suite cannot establish the nested cipher suite.
             if wants_cipher:
                 return {"status": "unverified", "reason": "archive_cipher_unverified"}
             verified_sources[copy["ref"]] = observed
-            return {
-                **retirement_result(args, [key, *transfer_keys], []),
-                **{
+            return retirement_result(
+                args,
+                copy,
+                {
                     field: report[field]
                     for field in (
                         "owner",
@@ -2157,7 +2415,7 @@ def verify(copy, args, verified_sources, blob_reports=None):
                         *(RAFT_TRANSFER_FIELDS if transfer_keys else ()),
                     )
                 },
-            }
+            )
         if fmt == "directory_key":
             if report["format"] != fmt:
                 return {"status": "unverified", "reason": "unexpected_format"}
@@ -2200,8 +2458,6 @@ def verify(copy, args, verified_sources, blob_reports=None):
         return {"status": "unverified", "reason": "verification_failed"}
     if wants_cipher and cipher not in ARCHIVE_CIPHERS:
         return {"status": "unverified", "reason": "archive_cipher_unverified"}
-    keys = [key]
-    ciphers = [cipher]
     managed_report = {"quepaxa_history": history} if history is not None else {}
     if managed:
         try:
@@ -2213,15 +2469,7 @@ def verify(copy, args, verified_sources, blob_reports=None):
                 return {"status": "unverified", "reason": "source_changed"}
         except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
             return {"status": "unverified", "reason": "managed_recovery_failed"}
-        for dependency in dependencies:
-            keys.extend(
-                (
-                    dependency["file_wrapping_key_id"],
-                    dependency["field_wrapping_key_id"],
-                )
-            )
-            ciphers.append(dependency.get("file_cipher"))
-        if wants_cipher and any(cipher is None for cipher in ciphers):
+        if wants_cipher and any(t.get("file_cipher") is None for t in dependencies):
             return {"status": "unverified", "reason": "archive_cipher_unverified"}
         managed_report = {
             "scope": "archive_and_managed_table_wrapping_keys",
@@ -2231,14 +2479,13 @@ def verify(copy, args, verified_sources, blob_reports=None):
             managed_report["ordinary_tables"] = sorted(copy["ordinary_tables"])
     verified_sources[copy["ref"]] = observed
     result = {
-        **retirement_result(args, keys, ciphers),
         **managed_report,
         "wrapping_key_id": key,
         "object_id": object_id,
     }
     if cipher in ARCHIVE_CIPHERS:
         result["archive_cipher"] = cipher
-    return result
+    return retirement_result(args, copy, result)
 
 
 def mark_unverified(result, reason):

@@ -584,3 +584,15 @@ def test_invalid_archive_plan_fails_before_clearance(archive_plan, change):
     path.write_text(json.dumps(plan))
     with pytest.raises(ValueError):
         evidence.reconcile(path, lambda: now)
+
+
+def test_cloud_kms_versions_are_explicit_in_dependency_evidence():
+    version = gcs.kms_dependency(VERSION)
+    family = gcs.kms_dependency(OLD)
+    assert version.key_reference == family.key_reference == OLD
+    assert version.key_version == "4"
+    assert family.key_version is None
+    assert not family.ciphers and not version.ciphers
+    assert gcs.key_dependencies(OLD, {VERSION}) == ([], [VERSION])
+    assert gcs.key_dependencies(VERSION, {VERSION, OLD}) == (sorted([OLD, VERSION]), [])
+    assert gcs.kms_dependency(OLD, bucket_default=True).role == "bucket_default"

@@ -27,6 +27,7 @@ from pathlib import Path
 from urllib.parse import quote, urlencode
 
 from verify_retained_backup_keys import (
+    KeyDependency,
     audit_timestamp,
     current_generations,
     recovery_generation,
@@ -43,12 +44,23 @@ NUMBER = re.compile(r"[1-9][0-9]*")
 COPY_FIELDS = "items(bucket,name,generation,metageneration,size,timeDeleted,softDeleteTime,restoreToken,kmsKeyName),nextPageToken"
 
 
-def key_dependencies(key, retiring, *, bucket_default=False):
-    if key is None:
-        return [], []
+def kms_dependency(key, *, bucket_default=False):
     if not isinstance(key, str) or not KMS_KEY.fullmatch(key):
         raise ValueError("invalid Cloud KMS resource name")
     family, _, version = key.partition("/cryptoKeyVersions/")
+    return KeyDependency(
+        "gcs",
+        "bucket_default" if bucket_default else "object",
+        family,
+        key_version=version or None,
+    )
+
+
+def key_dependencies(key, retiring, *, bucket_default=False):
+    if key is None:
+        return [], []
+    dependency = kms_dependency(key, bucket_default=bucket_default)
+    family, version = dependency.key_reference, dependency.key_version
     _, project, key_path = family.split("/", 2)
     matched = retiring.intersection((key, family))
     unresolved = []

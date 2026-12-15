@@ -43,6 +43,7 @@ from verify_retained_backup_keys import (
     managed_dependencies,
     managed_table_inventory,
     recovery_generation,
+    s3_dependencies,
     unique_fields,
 )
 
@@ -1332,8 +1333,6 @@ def verify_s3_retirement(audit, recover, args):
                 or cipher not in ARCHIVE_CIPHERS
             ):
                 raise VerificationError("unrecognized authenticated archive protection")
-            keys = {wrapping_key, copy["kms_key_arn"]}
-            ciphers = {cipher}
             managed_evidence = {}
             if managed:
                 try:
@@ -1351,23 +1350,28 @@ def verify_s3_retirement(audit, recover, args):
                         "could not recover managed S3 archive"
                     ) from None
                 observed.extend(recovery_sources)
-                for table in dependencies:
-                    keys.update(
-                        (table["file_wrapping_key_id"], table["field_wrapping_key_id"])
-                    )
-                    ciphers.add(table.get("file_cipher"))
-                if args.retiring_archive_cipher and None in ciphers:
-                    raise VerificationError(
-                        "managed S3 table cipher could not be verified"
-                    )
                 managed_evidence["managed_tables"] = dependencies
+            try:
+                retained = s3_dependencies(
+                    {
+                        **copy,
+                        **managed_evidence,
+                        "wrapping_key_id": wrapping_key,
+                        "cipher": cipher,
+                    },
+                    bool(args.retiring_archive_cipher),
+                )
+            except (ValueError, KeyError, TypeError) as exc:
+                raise VerificationError(
+                    "invalid S3 archive key or cipher evidence"
+                ) from exc
             if not current_generations([archive_generation]):
                 raise VerificationError(
                     "downloaded S3 archive changed during verification"
                 )
             archive.unlink()
-            required_keys = sorted(retiring_keys & keys)
-            uses_cipher = bool(set(args.retiring_archive_cipher) & ciphers)
+            required_keys = sorted(retiring_keys & retained.keys)
+            uses_cipher = bool(set(args.retiring_archive_cipher) & retained.ciphers)
             in_use |= bool(required_keys) or uses_cipher
             results.append(
                 {
