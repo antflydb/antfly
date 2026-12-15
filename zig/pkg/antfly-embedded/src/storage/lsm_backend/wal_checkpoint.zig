@@ -68,11 +68,12 @@ fn accepts(scope: *const Protection, prefix: []const u8) bool {
 pub const max_manifest_bytes = 128 * 1024 * 1024;
 const nonce_end = magic.len + Aead.nonce_length;
 const header_len = nonce_end + 32;
-const overhead = header_len + Aead.tag_length;
+pub const overhead = header_len + Aead.tag_length;
 const header_domain = "antfly/directory-wal/standalone-checkpoint-header/v1";
 const aes_nonce: [Aes.nonce_length]u8 = @splat(0);
 
 fn checkpointKey(scope: *const Protection) [32]u8 {
+    if (scope.index_format == .graph) return scope.controlTag("antfly/directory/standalone-checkpoint-key/through-graph/v1", &scope.runs.?.key);
     if (scope.index_format == .paged_vector_metadata) return scope.controlTag("antfly/directory/standalone-checkpoint-key/through-paged-vector-metadata/v1", &scope.runs.?.key);
     if (scope.index_format == .paged_postings) return scope.controlTag("antfly/directory/standalone-checkpoint-key/through-paged-postings/v1", &scope.runs.?.key);
     if (scope.index_format == .source_vectors) return scope.controlTag("antfly/directory/standalone-checkpoint-key/through-source-vectors/v1", &scope.runs.?.key);

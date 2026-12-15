@@ -464,7 +464,7 @@ def test_released_cli_cutover_and_interrupted_rewrap(require_native, tmp_path, u
         for root, args in primaries.items():
             report = json.loads(cli("storage", "verify-directory-key", root / "directory.key", owner, ring, *args))
             assert report["wrapping_key_id"] == ("replacement" if root in rotated else "key")
-            assert report["index_format"] == "paged_vector_metadata"
+            assert report["index_format"] == "graph"
             result[root] = report["store_id"]
         assert len(set(result.values())) == len(primaries)
         return result

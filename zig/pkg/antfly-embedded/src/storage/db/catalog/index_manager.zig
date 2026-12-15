@@ -13439,7 +13439,7 @@ pub const IndexManager = struct {
             root_path,
             storage,
             coverageGenerationForConfig(cfg),
-        );
+        ).withProtection(self.protection.owner(.graph), cfg.name, @tagName(kind));
     }
 
     const GeneratedArtifactCleanupPlan = struct {
@@ -26406,6 +26406,7 @@ pub const IndexManager = struct {
                     .no_sync = self.relaxed_split_durability,
                     .no_meta_sync = self.relaxed_split_durability,
                     .reverse_backend = self.graph_reverse_backend,
+                    .directory_parent = self.protection.owner(.graph),
                     .native_catalog_sink = self.graph_native_catalog_sink,
                     .reverse_lsm_storage = self.effectiveGraphStorage(),
                     .reverse_lsm_cache = self.lsm_cache,

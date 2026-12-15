@@ -34,6 +34,8 @@ pub const IndexLsmScope = enum {
     text_wal,
     sparse,
     hbc_compatibility,
+    graph_forward,
+    graph_reverse,
     change_journal,
 
     pub const journal_name = "change_journal";
@@ -44,6 +46,7 @@ pub const IndexLsmScope = enum {
             .text_catalog, .text_wal => .text,
             .sparse => .sparse,
             .hbc_compatibility => .dense_lsm,
+            .graph_forward, .graph_reverse => .graph,
         };
     }
 
@@ -53,6 +56,8 @@ pub const IndexLsmScope = enum {
             .text_catalog => parent.deriveIndex(index_name, "antfly/directory/text-main/v1"),
             .text_wal => parent.deriveIndex(index_name, "antfly/directory/text-wal/v1"),
             .sparse => parent.deriveIndex(index_name, "antfly/directory/sparse-index/v1"),
+            .graph_forward => parent.deriveIndex(index_name, "antfly/directory/graph-forward/v1"),
+            .graph_reverse => parent.deriveIndex(index_name, "antfly/directory/graph-reverse/v1"),
             .hbc_compatibility => block: {
                 var name_hash: [32]u8 = undefined;
                 std.crypto.hash.sha2.Sha256.hash(index_name, &name_hash, .{});
@@ -145,6 +150,7 @@ pub const Protection = struct {
     }
 
     pub fn runMarker(self: *const Protection) [64]u8 {
+        if (self.index_format == .graph) return self.directoryMarker("antfly/directory/required-mode/v15", "managed-directory-through-graph");
         if (self.index_format == .paged_vector_metadata) return self.directoryMarker("antfly/directory/required-mode/v14", "managed-directory-through-paged-vector-metadata");
         if (self.index_format == .paged_postings) return self.directoryMarker("antfly/directory/required-mode/v13", "managed-directory-through-paged-postings");
         if (self.index_format == .source_vectors) return self.directoryMarker("antfly/directory/required-mode/v12", "managed-directory-through-source-vectors");

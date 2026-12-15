@@ -71,7 +71,7 @@ pub const Keys = struct {
             .io = io,
             .provider = provider,
             .owner = &self.primary_owner,
-            .index_format = .paged_vector_metadata,
+            .index_format = local.common_directory_key.IndexFormat.current,
         };
         opts.change_journal_directory_key = .{
             .io = io,

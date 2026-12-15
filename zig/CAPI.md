@@ -91,7 +91,9 @@ and the root owner. Coverage includes document and relational primary records,
 the primary WAL, runs and manifests. Fresh keyring directories also derive
 independent keys for each full-text index's catalog, WAL and immutable
 segments, each sparse index's WAL, manifests and sorted runs, and every
-LEANN index's graph file. Fresh directory owners also protect the shared
+LEANN index's graph file. The `graph` enrollment also derives separate keys
+for forward and reverse adjacency stores and protects index rebuild cursors.
+Fresh directory owners also protect the shared
 exact-vector WAL, generation manifest, immutable blocks and build spills.
 Fresh HBC indexes encrypt their immutable posting segments, with a 64 MiB
 aggregate limit for one published base and its deltas. HBC compatibility LSMs,

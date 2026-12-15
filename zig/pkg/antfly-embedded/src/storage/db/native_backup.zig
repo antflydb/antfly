@@ -1024,6 +1024,12 @@ pub fn parseManifestBytes(alloc: Allocator, raw: []const u8) !LoadedManifest {
     for (manifest.projections) |projection| {
         if (projection.artifact_state == .repair_required)
             try loaded.invalidateProjection(projection.name, .capture_repair_required);
+        // Installing half a graph would turn the missing side into an
+        // apparently empty store. Rebuild the pair from the primary instead.
+        if (wal_checkpoint.isManagedVersion(manifest.primary.artifact_version) and
+            projection.artifact_state == .complete and std.mem.eql(u8, projection.kind, "graph") and
+            !hasGraphCheckpoints(manifest, projection.name))
+            try loaded.invalidateProjection(projection.name, .missing_artifact);
         // Released v3 captures have neither current full-text provenance nor
         // native dense physical generations. Admit their authenticated primary
         // image and let the existing durable restore repair rebuild these
@@ -1409,6 +1415,23 @@ pub const ProjectionCiphers = struct {
     }
 };
 
+const IndexLsmScope = @import("../lsm_backend/wal_cipher.zig").IndexLsmScope;
+const graph_checkpoints = [_]struct { path: []const u8, scope: IndexLsmScope }{
+    .{ .path = "forward/manifest.bin", .scope = .graph_forward },
+    .{ .path = "reverse/manifest.bin", .scope = .graph_reverse },
+};
+
+fn hasGraphCheckpoints(snapshot: *const Manifest, name: []const u8) bool {
+    // The validated artifact inventory is sorted and names are at most 255 bytes.
+    var path: ["indexes/".len + 255 + "/forward/manifest.bin".len]u8 = undefined;
+    inline for (graph_checkpoints) |entry| {
+        const required = std.fmt.bufPrint(&path, "indexes/{s}/" ++ entry.path, .{name}) catch return false;
+        const artifact = findArtifact(snapshot, required) orelse return false;
+        if (artifact.role != .projection or !std.mem.eql(u8, artifact.projection_name, name)) return false;
+    }
+    return true;
+}
+
 const ProjectionArtifactPath = struct {
     rest: []const u8,
     projection: Projection,
@@ -1425,10 +1448,15 @@ const ProjectionArtifactPath = struct {
         return .{ .rest = suffix[projection.name.len + 1 ..], .projection = projection };
     }
 
-    fn checkpointScope(self: ProjectionArtifactPath) ?@import("../lsm_backend/wal_cipher.zig").IndexLsmScope {
+    fn checkpointScope(self: ProjectionArtifactPath) ?IndexLsmScope {
         if (std.mem.eql(u8, self.projection.kind, "full_text")) {
             if (std.mem.eql(u8, self.rest, "index/manifest.bin")) return .text_catalog;
             if (std.mem.eql(u8, self.rest, "wal/manifest.bin")) return .text_wal;
+        }
+        if (std.mem.eql(u8, self.projection.kind, "graph")) {
+            inline for (graph_checkpoints) |entry| {
+                if (std.mem.eql(u8, self.rest, entry.path)) return entry.scope;
+            }
         }
         if (!std.mem.eql(u8, self.rest, "manifest.bin")) return null;
         if (std.mem.eql(u8, self.projection.kind, "sparse_vector")) return .sparse;
@@ -1575,6 +1603,15 @@ pub fn inspectMountedProjectionCiphers(alloc: Allocator, io: Io, root: []const u
 pub fn inspectProjectionCiphers(tree: AuditTree, snapshot: *const Manifest, parent: *const DirectoryProtection, cancellation: CancellationToken) !ProjectionCiphers {
     const alloc = tree.allocator;
     const io = tree.io;
+    // Repair can recover from a missing direction. Retirement evidence
+    // must still establish the dependencies of the entire retained pair.
+    if (parent.index_format.includes(.graph)) {
+        for (snapshot.projections) |projection| {
+            try ensureActive(cancellation);
+            if (projection.artifact_state == .complete and std.mem.eql(u8, projection.kind, "graph") and
+                !hasGraphCheckpoints(snapshot, projection.name)) return error.InvalidNativeBackupManifest;
+        }
+    }
     var result: ProjectionCiphers = .{};
     const wal_audit: ArchivedWalAudit = .{
         .alloc = alloc,
@@ -2538,6 +2575,90 @@ test "native generated pin cleanup removes hardlinks despite pending cancellatio
     const original = try readFileAlloc(alloc, io, source, 64);
     defer alloc.free(original);
     try std.testing.expectEqualStrings("immutable", original);
+}
+
+test "backup preflight binds both graph checkpoints to their index and direction" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root);
+    const forward = "indexes/links/forward/manifest.bin";
+    const reverse = "indexes/links/reverse/manifest.bin";
+    try tmp.dir.createDirPath(io, "indexes/links/forward");
+    try tmp.dir.createDirPath(io, "indexes/links/reverse");
+    var parent = DirectoryProtection.initForDirectory(io, &@as([32]u8, @splat(8)), @splat(4));
+    defer parent.deinit();
+    parent.index_format = .graph;
+    const raw = try @import("../lsm/manifest.zig").encodeAlloc(a, .{ .next_run_id = 1, .runs = &.{} });
+    defer a.free(raw);
+    var outgoing = try IndexLsmScope.graph_forward.deriveEnrolled(&parent, "links");
+    defer outgoing.deinit();
+    outgoing.setWriteSuite(.aes256_gcm);
+    const first = try wal_checkpoint.seal(a, &outgoing, raw);
+    defer a.free(first);
+    var incoming = try IndexLsmScope.graph_reverse.deriveEnrolled(&parent, "links");
+    defer incoming.deinit();
+    incoming.setWriteSuite(.xchacha20_poly1305);
+    const second = try wal_checkpoint.seal(a, &incoming, raw);
+    defer a.free(second);
+    try tmp.dir.writeFile(io, .{ .sub_path = forward, .data = first });
+    try tmp.dir.writeFile(io, .{ .sub_path = reverse, .data = second });
+
+    const digest = &@as([64]u8, @splat('0'));
+    const artifacts = [_]Artifact{
+        .{ .path = forward, .install_path = forward, .role = .projection, .projection_name = "links", .size_bytes = first.len, .sha256 = digest },
+        .{ .path = reverse, .install_path = reverse, .role = .projection, .projection_name = "links", .size_bytes = second.len, .sha256 = digest },
+        .{ .path = "primary-lsm/directory.key", .install_path = "directory.key", .role = .primary, .projection_name = "", .size_bytes = 256, .sha256 = digest },
+        .{ .path = "primary-lsm/manifest.bin", .install_path = "manifest.bin", .role = .primary, .projection_name = "", .size_bytes = 128, .sha256 = digest },
+    };
+    var snapshot: Manifest = .{
+        .format_version = format_version,
+        .capture_target_sequence = 7,
+        .artifacts = &artifacts,
+        .primary = .{ .source_backend = "lsm", .artifact_format = "antfly-lsm-checkpoint", .artifact_version = wal_checkpoint.managed_directory_version },
+        .projections = &.{.{
+            .name = "links",
+            .kind = "graph",
+            .config_hash = 1,
+            .coverage_generation = 1,
+            .checkpoint_generation = 1,
+            .applied_sequence = 7,
+            .target_sequence = 7,
+            .artifact_format = "antfly-managed-index-tree",
+            .artifact_version = 1,
+            .backend_id = "lsm",
+            .codec_version = 1,
+            .artifact_state = .complete,
+            .repair_reason = "",
+        }},
+    };
+    const result = try inspectMountedProjectionCiphers(a, io, root, &snapshot, &parent, .none);
+    try std.testing.expectEqual(@as(u64, 1), result.aes256_gcm_artifacts);
+    try std.testing.expectEqual(@as(u64, 1), result.xchacha20_poly1305_artifacts);
+    // An intact checkpoint from the other direction or a sibling graph
+    // must fail even when its manifest is valid under the same parent.
+    try tmp.dir.writeFile(io, .{ .sub_path = reverse, .data = first });
+    try std.testing.expectError(error.AuthenticationFailed, inspectMountedProjectionCiphers(a, io, root, &snapshot, &parent, .none));
+    var sibling = try IndexLsmScope.graph_reverse.deriveEnrolled(&parent, "friends");
+    defer sibling.deinit();
+    const unrelated = try wal_checkpoint.seal(a, &sibling, raw);
+    defer a.free(unrelated);
+    try tmp.dir.writeFile(io, .{ .sub_path = reverse, .data = unrelated });
+    try std.testing.expectError(error.AuthenticationFailed, inspectMountedProjectionCiphers(a, io, root, &snapshot, &parent, .none));
+
+    snapshot.artifacts = artifacts[1..];
+    try std.testing.expectError(error.InvalidNativeBackupManifest, inspectMountedProjectionCiphers(a, io, root, &snapshot, &parent, .none));
+    const partial = try std.json.Stringify.valueAlloc(a, snapshot, .{});
+    defer a.free(partial);
+    var loaded = try parseManifestBytes(a, partial);
+    defer loaded.deinit();
+    try std.testing.expect(loaded.projectionInvalid("links"));
+    try std.testing.expectEqual(InvalidProjectionReason.missing_artifact, loaded.invalid_projections.items[0].reason);
+    parent.index_format = .paged_vector_metadata;
+    const older = try inspectMountedProjectionCiphers(a, io, root, &snapshot, &parent, .none);
+    try std.testing.expectEqual(@as(u64, 0), older.total());
 }
 
 test "backup preflight authenticates archived vector and posting WAL commit boundaries" {

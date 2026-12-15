@@ -82,6 +82,8 @@ INDEX_LSM_SCOPES = (
     "text_wal",
     "sparse",
     "hbc_compatibility",
+    "graph_forward",
+    "graph_reverse",
     "change_journal",
 )
 CONTROL_SEGMENT_KINDS = {
@@ -1139,8 +1141,14 @@ def retained_dependencies(copy, check_ciphers):
                 raise ValueError("invalid directory envelope cipher")
             suites.add(copy["envelope_cipher"])
         role = "directory"
-        if copy.get("lsm_scope") == "change_journal":
-            role = "change_journal"
+        # A graph's two adjacency stores share the index name and wrapping
+        # key. Keep their independently derived roles in the dependency set.
+        if copy.get("lsm_scope") in (
+            "graph_forward",
+            "graph_reverse",
+            "change_journal",
+        ):
+            role = copy["lsm_scope"]
         add(role, copy["wrapping_key_id"], copy.get("index_name"), suites)
     return RetainedDependencies(tuple(components), complete, directory_ciphers)
 

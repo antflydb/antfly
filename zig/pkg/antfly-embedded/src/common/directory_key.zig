@@ -44,6 +44,10 @@ pub const IndexFormat = enum(u8) {
     source_vectors = 9,
     paged_postings = 10,
     paged_vector_metadata = 11,
+    graph = 12,
+
+    /// Required for new policy-bound tables and selected by SDK mounts.
+    pub const current: IndexFormat = .graph;
 
     pub fn includes(self: IndexFormat, minimum: IndexFormat) bool {
         return @backingInt(self) >= @backingInt(minimum);

@@ -5364,8 +5364,8 @@ pub const DB = struct {
         const owner = try binding.owner(id);
         const managed = if (opts.primary_backend.lsm.directory_key) |*key| key else return error.ManagedPrimaryKeyPolicyUnavailable;
         if (!std.mem.eql(u8, &owner, managed.owner)) return error.InvalidPrimaryKeyPolicyBinding;
-        if (!managed.index_format.includes(.paged_vector_metadata)) return error.LsmDirectoryIndexProtectionRequired;
-        managed.minimum_index_format = .paged_vector_metadata;
+        if (!managed.index_format.includes(@import("../../common/directory_key.zig").IndexFormat.current)) return error.LsmDirectoryIndexProtectionRequired;
+        managed.minimum_index_format = @import("../../common/directory_key.zig").IndexFormat.current;
         return id;
     }
 
@@ -106212,7 +106212,7 @@ test "db directory encryption binds index protection to the mounted primary acro
     var ring = @import("../../common/secret_keyring.zig").Keyring{ .alloc = a, .io = io, .path = key_path };
     var foreign = lsm_backend_mod.WalProtection.initForDirectory(io, &@splat(4), @splat(1));
     defer foreign.deinit();
-    foreign.index_format = .paged_vector_metadata;
+    foreign.index_format = @import("../../common/directory_key.zig").IndexFormat.current;
     var opts = OpenOptions{ .start_optional_runtimes = false, .start_index_workers = false };
     opts.primary_backend = .{ .lsm = db_config.primary_lsm_options_default };
     opts.index_backends.protection = .{ .directory = &foreign };
@@ -106222,7 +106222,7 @@ test "db directory encryption binds index protection to the mounted primary acro
         for ([_]bool{ false, true }) |reopen| {
             // A new creation preference on a later open must never change
             // the enrollment authenticated by the original directory.
-            opts.primary_backend.lsm.directory_key = .{ .io = io, .provider = ring.provider(), .owner = @tagName(format), .index_format = if (reopen) .paged_vector_metadata else format };
+            opts.primary_backend.lsm.directory_key = .{ .io = io, .provider = ring.provider(), .owner = @tagName(format), .index_format = if (reopen) @import("../../common/directory_key.zig").IndexFormat.current else format };
             var db = try DB.open(a, dir.path(), opts);
             defer db.close();
             const mounted = db.core.primary_store_owner.lsmBackend().?.owned_directory_protection.?;
@@ -106341,7 +106341,7 @@ test "db managed primary key policy binds document and relational directory owne
         .io = io,
         .provider = ring.provider(),
         .owner = &owner,
-        .index_format = .paged_vector_metadata,
+        .index_format = @import("../../common/directory_key.zig").IndexFormat.current,
     };
     var opts: OpenOptions = .{
         .table_storage = .{ .primary_key_policy_id = policy_id },
@@ -147830,6 +147830,32 @@ test "db graph index reloads on reopen for neighbor queries with durable lsm pri
 }
 
 test "db graph reverse rebuild resumes after interrupted reopen" {
+    try verifyGraphRebuild(.{});
+}
+
+test "db managed graph reverse rebuild resumes with an encrypted cursor" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "ring", .data =
+        \\{"active":"a","keys":[{"id":"a","key":"abababababababababababababababababababababababababababababababab"}]}
+    });
+    const key_path = try tmp.dir.realPathFileAlloc(io, "ring", a);
+    defer a.free(key_path);
+    var ring = @import("../../common/secret_keyring.zig").Keyring{ .alloc = a, .io = io, .path = key_path };
+    var opts: OpenOptions = .{};
+    opts.primary_backend.lsm.directory_key = .{
+        .io = io,
+        .provider = ring.provider(),
+        .owner = "graph-rebuild",
+        .index_format = .graph,
+        .required_wal_cipher = .aes256_gcm,
+    };
+    try verifyGraphRebuild(opts);
+}
+
+fn verifyGraphRebuild(opts: OpenOptions) !void {
     var checked_allocator = try @import("antfly_platform").allocator.CheckedTestAllocator.init();
     defer checked_allocator.deinit();
     const alloc = checked_allocator.allocator();
@@ -147840,7 +147866,7 @@ test "db graph reverse rebuild resumes after interrupted reopen" {
     defer cleanupTempDir(path);
 
     {
-        var db = try DB.open(alloc, std.mem.span(path), .{});
+        var db = try DB.open(alloc, std.mem.span(path), opts);
         defer db.close();
 
         try db.addIndex(.{
@@ -147874,6 +147900,13 @@ test "db graph reverse rebuild resumes after interrupted reopen" {
         });
     }
 
+    if (opts.primary_backend.lsm.directory_key != null) {
+        for ([_][]const u8{ "forward", "reverse" }) |direction| {
+            const marker = try std.fs.path.join(alloc, &.{ std.mem.span(path), "indexes/gr_v1", direction, "wal.protection" });
+            defer alloc.free(marker);
+            try std.Io.Dir.cwd().access(std.testing.io, marker, .{});
+        }
+    }
     const reverse_path = try std.fmt.allocPrint(alloc, "{s}/indexes/gr_v1/reverse", .{std.mem.span(path)});
     defer alloc.free(reverse_path);
     var io_impl = threadedIo();
@@ -147898,7 +147931,7 @@ test "db graph reverse rebuild resumes after interrupted reopen" {
     {
         // A per-index load failure no longer fails the whole open; the index
         // is quarantined with its error recorded and retried on next open.
-        var interrupted = try DB.open(alloc, std.mem.span(path), .{});
+        var interrupted = try DB.open(alloc, std.mem.span(path), opts);
         defer interrupted.close();
         const recorded = interrupted.core.index_manager.loadFailure("gr_v1") orelse return error.TestUnexpectedResult;
         try std.testing.expectEqualStrings("TestInjectedBackfillFailure", recorded);
@@ -147908,15 +147941,23 @@ test "db graph reverse rebuild resumes after interrupted reopen" {
         defer alloc.free(rebuild_root);
         const rebuild_state = interrupted.core.index_manager.rebuildState(.graph, rebuild_root, cfg.*);
         state_path = try rebuild_state.pathAlloc(alloc);
+        const cursor = (try rebuild_state.checkWithIo(alloc, std.testing.io)) orelse return error.TestUnexpectedResult;
+        defer alloc.free(cursor);
+        try std.testing.expect(cursor.len > 0);
     }
 
     const interrupted_state = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, state_path.?, alloc, .limited(1024));
     defer alloc.free(interrupted_state);
     try std.testing.expect(interrupted_state.len > 0);
+    if (opts.primary_backend.lsm.directory_key != null) {
+        const checkpoint = @import("../lsm_backend/wal_checkpoint.zig");
+        try std.testing.expect(checkpoint.isAesVersion(checkpoint.version(interrupted_state)));
+        try std.testing.expect(std.mem.indexOf(u8, interrupted_state, "doc:") == null);
+    }
 
     graph_mod.test_abort_reverse_rebuild_after_batches = null;
 
-    var reopened = try DB.open(alloc, std.mem.span(path), .{});
+    var reopened = try DB.open(alloc, std.mem.span(path), opts);
     defer reopened.close();
 
     try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().readFileAlloc(std.testing.io, state_path.?, alloc, .limited(1024)));

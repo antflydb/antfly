@@ -1267,7 +1267,7 @@ fn configureTableDirectoryKeys(context: *StorageOwnerContext, root: []const u8, 
     const mount = try local.common_directory_key_mount.Mount.init(context.alloc, .{
         .owner = owner,
         .keyring_path = keyring,
-        .index_format = .paged_vector_metadata,
+        .index_format = local.common_directory_key.IndexFormat.current,
     });
     errdefer mount.deinit();
     try mount.keyring.validate();

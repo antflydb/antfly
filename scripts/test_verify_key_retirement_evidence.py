@@ -1369,6 +1369,35 @@ def test_same_envelope_requires_one_fleet_binding(inventories, tmp_path, changed
     [
         ("directory_wal_segment", dict(lane="main", segment=9), {}, dict(segment=8)),
         (
+            "directory_wal_segment",
+            dict(lane="main", segment=9, lsm_scope="graph_forward", index_name="links"),
+            {},
+            dict(lsm_scope="graph_reverse"),
+        ),
+        (
+            "directory_manifest_artifact",
+            dict(
+                kind="journal",
+                manifest_id=2,
+                sequence=3,
+                lsm_scope="graph_reverse",
+                index_name="links",
+            ),
+            {},
+            dict(lsm_scope="graph_forward"),
+        ),
+        (
+            "directory_index_artifact",
+            dict(
+                kind="lsm_run",
+                artifact_id=3,
+                lsm_scope="graph_forward",
+                index_name="links",
+            ),
+            dict(index_cipher="aes256-gcm"),
+            dict(lsm_scope="graph_reverse"),
+        ),
+        (
             "directory_index_wal",
             dict(
                 kind="hbc_posting", index_name="dense", generation=3, committed_bytes=64
@@ -2716,7 +2745,9 @@ def test_native_primary_binding_survives_archive_reencryption(
         "envelope-cipher",
     ],
 )
-@pytest.mark.parametrize("index", [False, True])
+@pytest.mark.parametrize(
+    "index", [None, "text_catalog", "graph_forward", "graph_reverse"]
+)
 def test_checkpoint_reconciles_directory_envelope(inventories, tmp_path, change, index):
     plan, reports, write, now = inventories
     scope = next(s for s in plan["scopes"] if s["id"] == "local")
@@ -2751,7 +2782,7 @@ def test_checkpoint_reconciles_directory_envelope(inventories, tmp_path, change,
         if index:
             item.update(
                 envelope="directory.key",
-                lsm_scope="text_catalog",
+                lsm_scope=index,
                 index_name="profiles",
                 envelope_sha256=row["envelope_sha256"],
             )
@@ -2766,6 +2797,14 @@ def test_checkpoint_reconciles_directory_envelope(inventories, tmp_path, change,
         return evidence.reconcile(write(), lambda: now)
 
     assert reconcile()["status"] == evidence.CLEAR
+    if index == "graph_forward" and change == "mirror":
+        # A mirrored checkpoint cannot change direction, even if both the
+        # inventory and the corresponding report claim the new scope.
+        row["lsm_scope"] = "graph_reverse"
+        assert reconcile()["status"] == evidence.UNVERIFIED
+        item["lsm_scope"] = "graph_reverse"
+        assert reconcile()["status"] == evidence.UNVERIFIED
+        item["lsm_scope"] = row["lsm_scope"] = index
     if change == "missing":
         del row["envelope_sha256"]
     elif change == "malformed":

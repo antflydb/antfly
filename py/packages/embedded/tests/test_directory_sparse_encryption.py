@@ -271,7 +271,7 @@ def test_cli_exports_directory_and_recovers_indexes(require_native, tmp_path, so
 
     assert text_segments(source) == source_text_segments
     receipt = cli("storage", "verify-directory-key", target / "directory.key", "recipient", destination_ring)
-    assert receipt["index_format"] == "paged_vector_metadata"
+    assert receipt["index_format"] == "graph"
     assert all(protected_segment(data) for data in text_segments(target).values())
     with (
         af.open(

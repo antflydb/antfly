@@ -3690,6 +3690,152 @@ def _assert_quepaxa_table_protection(cluster, groups, markers, *, full_text=Fals
     return stores
 
 
+@pytest.mark.parametrize(
+    "three_by_three_backup_cluster",
+    [_quepaxa_backend(protect_quepaxa_replica=True)],
+    indirect=True,
+)
+def test_encrypted_quepaxa_graph_cold_restart(three_by_three_backup_cluster):
+    _exercise_graph_cold_restart(three_by_three_backup_cluster)
+
+
+def test_encrypted_raft_graph_cold_restart(monkeypatch):
+    from encrypted_volumes import encrypted_image
+
+    binary = resolve_binary_path(os.environ.get("ANTFLY_BIN", str(DEFAULT_ANTFLY_BIN)))
+    with encrypted_image("raft-graph") as work:
+        monkeypatch.setenv("TMPDIR", str(work))
+        cluster = ThreeByThreeBackupCluster(
+            binary,
+            backend="raft",
+            root_parent=work,
+            protect_primary=True,
+            protect_raft_transfer=True,
+            protect_raft_wal=True,
+        )
+        try:
+            _exercise_graph_cold_restart(cluster)
+        finally:
+            cluster.stop()
+
+
+def _exercise_graph_cold_restart(cluster):
+    table = f"graph_store_{time.time_ns()}"
+    start, end = (secrets.token_hex(24) for _ in range(2))
+    markers = _retained_row_markers({"source": start, "target": end})
+    with requests.Session() as session:
+        _create_cluster_table_when_admitted(cluster, session, table, {"num_shards": 1})
+        topology = wait_until(
+            lambda: cluster.fully_replicated_topology(table, shard_count=1),
+            timeout_s=90,
+        )
+        assert topology is not None, cluster.debug_logs()
+        (group,) = topology[1]
+        index = {"type": "graph", "name": "links", "edge_types": [{"name": "cites"}]}
+        assert_created_index(
+            _check_response(
+                session.post(
+                    f"{cluster.data_api_urls[0]}/tables/{table}/indexes/links",
+                    json=index,
+                    timeout=30,
+                )
+            ),
+            "links",
+            "graph",
+        )
+        _batch_cluster_docs_when_writable(
+            cluster,
+            session,
+            table,
+            inserts={
+                start: {"_edges": {"links": {"cites": [{"target": end}]}}},
+                end: {"title": "destination"},
+            },
+            # Raft acknowledges the committed write. Require both graph
+            # projections to be queryable through every voter before shutdown.
+            sync_level="write" if cluster.backend == "raft" else "full_index",
+        )
+
+        def visible(api_url):
+            response = session.post(
+                f"{api_url}/tables/{table}/query",
+                json={
+                    "graph_queries": {
+                        direction: {
+                            "index": "links",
+                            "traverse": {
+                                "start": {"keys": [key]},
+                                "direction": direction,
+                                "edge_types": ["cites"],
+                                "max_depth": 1,
+                            },
+                        }
+                        for direction, key in (("out", start), ("in", end))
+                    },
+                    "limit": 10,
+                },
+                timeout=5,
+            )
+            if response.status_code in (404, 409, 503):
+                return False
+            result = _check_response(response)["responses"][0]["graph_results"]
+            return all(
+                [node["key"] for node in result[direction]["nodes"]] == [expected]
+                for direction, expected in (("out", end), ("in", start))
+            )
+
+        for api in cluster.data_api_urls:
+            assert wait_until(lambda: visible(api), timeout_s=45), cluster.debug_logs()
+        for process in cluster.data_procs:
+            process.kill()
+        for process in cluster.data_procs:
+            process.wait(timeout=10)
+        _assert_table_protection(cluster, [group], markers)
+        ring = cluster.process_env[f"ANTFLY_{cluster.backend.upper()}_PRIMARY_KEYRING"]
+        for node in cluster.data_node_ids:
+            root = cluster.root / f"data-{node}-replicas"
+            identity = (root / "root_identity.checkpoint").read_bytes()
+            primary, owner = _table_directory_stores(
+                root, group, identity, cluster.backend
+            )[0]
+            for direction in ("forward", "reverse"):
+                store = primary / "indexes" / "links" / direction
+                assert (store / "wal.protection").is_file(), store
+                segments = sorted((store / "wal").glob("*.log"))
+                assert segments, store
+                for path in segments:
+                    scope = f"graph_{direction}"
+                    report = json.loads(
+                        subprocess.check_output(
+                            [
+                                cluster.cli_binary,
+                                "storage",
+                                "verify-directory-wal-segment",
+                                path,
+                                primary / "directory.key",
+                                owner,
+                                ring,
+                                "main",
+                                str(int(path.stem)),
+                                "--lsm-scope",
+                                scope,
+                                "--index-name",
+                                "links",
+                            ],
+                            timeout=10,
+                        )
+                    )
+                    assert report["lsm_scope"] == scope
+                    assert report["index_name"] == "links"
+                    assert (
+                        report["sha256"]
+                        == hashlib.sha256(path.read_bytes()).hexdigest()
+                    )
+        cluster.restart_crashed_nodes(metadata=False, indices=range(3))
+        for api in cluster.data_api_urls:
+            assert wait_until(lambda: visible(api), timeout_s=45), cluster.debug_logs()
+
+
 @_replication_backends(protect_quepaxa_replica=True)
 def test_three_by_three_automatically_admits_online_document_merge(
     three_by_three_backup_cluster: ThreeByThreeBackupCluster,

@@ -12305,7 +12305,7 @@ fn implementationTests() type {
             const managed: keys.Managed = .{ .io = io, .provider = ring.provider(), .owner = "retained-index-lsm" };
             var material = try keys.Material.create(io);
             defer material.deinit();
-            material.index_format = .dense_lsm;
+            material.index_format = .graph;
             material.required_wal_cipher = .aes256_gcm;
             const wrapped = try material.wrap(a, io, managed);
             defer a.free(wrapped);

@@ -626,7 +626,7 @@ For a sealed index LSM checkpoint, run
 Use a `directory_index_checkpoint` inventory entry with `owner`,
 `envelope`, `envelope_sha256`, `lsm_scope`, `index_name` and the reported
 `sha256`. Supported scopes are `text_catalog`, `text_wal`, `sparse`,
-`hbc_compatibility` and `change_journal`. The keyring must open the retained parent envelope.
+`hbc_compatibility`, `graph_forward`, `graph_reverse` and `change_journal`. The keyring must open the retained parent envelope.
 The verifier binds the scope and name to the evidence and authenticates
 the manifest and every run. A historically mixed cut can report an
 XChaCha20-Poly1305 manifest alongside AES-256-GCM runs.
@@ -715,8 +715,13 @@ checksum. Historical segments outside the checkpoint
 remain separate inventory entries. Audit index catalogs and other artifact formats
 according to their own storage paths.
 
+For a retained graph, inventory both `forward` and `reverse` under the
+same logical index name. Select `graph_forward` for the outgoing
+checkpoint and `graph_reverse` for the incoming checkpoint. The two
+directions have independent keys even when their file names match.
+
 For WAL segments and live manifests belonging to an index LSM, add
-`--lsm-scope <text_catalog|text_wal|sparse|hbc_compatibility>` and
+`--lsm-scope <text_catalog|text_wal|sparse|hbc_compatibility|graph_forward|graph_reverse>` and
 `--index-name <logical-index-name>` to the relevant verifier command.
 Include `lsm_scope` and `index_name` in the retention entry. To audit a
 retained run from one of those stores, use `verify-directory-index-artifact`

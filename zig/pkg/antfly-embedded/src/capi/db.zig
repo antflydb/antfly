@@ -4105,7 +4105,7 @@ pub fn antfly_db_open_with_keyring(path: ?[*:0]const u8, owner: ?[*:0]const u8, 
     @import("../common/secret_contract.zig").validateName(owner_id) catch |err| return capi.mapError(err);
     var resolved = resolveOpenOptions(options) catch |err| return capi.mapError(err);
     if (resolved.storage_kind != .directory or resolved.no_sync or db_path.len == 0 or ring_path.len == 0) return capi.mapError(error.InvalidArgument);
-    resolved.directory_keys = .{ .keyring_path = ring_path, .owner = owner_id, .index_format = .paged_vector_metadata };
+    resolved.directory_keys = .{ .keyring_path = ring_path, .owner = owner_id, .index_format = @import("../common/directory_key.zig").IndexFormat.current };
     return openGenericHandle(db_path, resolved, false, out);
 }
 
@@ -5026,7 +5026,7 @@ pub fn restoreEncryptedDatabasePathToDirectory(
     const keys = try @import("directory_keys.zig").Mount.init(alloc, .{
         .owner = options.owner,
         .keyring_path = options.directory_keyring,
-        .index_format = .paged_vector_metadata,
+        .index_format = @import("../common/directory_key.zig").IndexFormat.current,
     });
     defer keys.deinit();
     try restoreDatabaseArchiveToDirectory(alloc, io, options.dest_path, &input.archive, .create, keys);

@@ -898,6 +898,9 @@ pub const GraphIndexOptions = struct {
     no_sync: bool = false,
     no_meta_sync: bool = false,
     reverse_backend: ReverseBackend = .lsm,
+    /// Borrowed through logical close for rebuild cursors. Retained reads
+    /// own independent adjacency keys and can outlive the parent.
+    directory_parent: ?*const lsm_backend.WalProtection = null,
     /// Required when `reverse_backend == .native_catalog` (Lite only). See
     /// `storage/native_catalog_backend.zig:Sink`.
     native_catalog_sink: ?NativeCatalogSink = null,
@@ -1227,6 +1230,8 @@ pub const GraphIndex = struct {
     /// Never copy a live GraphIndex: its mutexes and caches have identity.
     borrowed_owner: ?*GraphIndex = null,
     retained_stores: ?*RetainedStores = null,
+    directory_scopes: ?*DirectoryScopes = null,
+    directory_parent: ?*const lsm_backend.WalProtection = null,
     /// Explicit small-page injection for recovery fixtures; production uses
     /// byte/work-bounded checkpoints with 4096-unit scheduling ranges.
     test_partition_target_units: ?usize = null,
@@ -1270,6 +1275,31 @@ pub const GraphIndex = struct {
     algebraic_traversal_result_node_count: u64,
 
     pub const TreeTopologyViolation = error{TreeTopologyViolation};
+
+    // Backend options borrow these addresses across moves of the catalog
+    // entry. A retained read can keep both backends alive after logical drop.
+    const DirectoryScopes = struct {
+        forward: lsm_backend.WalProtection,
+        reverse: lsm_backend.WalProtection,
+
+        fn create(alloc: Allocator, name: []const u8, opts: GraphIndexOptions) !?*DirectoryScopes {
+            const parent = opts.directory_parent orelse return null;
+            if (opts.reverse_backend != .lsm or opts.reverse_lsm_options.wal_protection != null or
+                opts.reverse_lsm_options.directory_key != null) return error.InvalidArgument;
+            const scopes = try alloc.create(DirectoryScopes);
+            errdefer alloc.destroy(scopes);
+            scopes.forward = try lsm_backend.IndexLsmScope.graph_forward.deriveEnrolled(parent, name);
+            errdefer scopes.forward.deinit();
+            scopes.reverse = try lsm_backend.IndexLsmScope.graph_reverse.deriveEnrolled(parent, name);
+            return scopes;
+        }
+
+        fn destroy(self: *DirectoryScopes, alloc: Allocator) void {
+            self.forward.deinit();
+            self.reverse.deinit();
+            alloc.destroy(self);
+        }
+    };
 
     const ReverseStoreOwner = union(enum) {
         none,
@@ -1449,6 +1479,7 @@ pub const GraphIndex = struct {
             outgoing_owner: ReverseStoreOwner,
             reverse: backend_erased.Store,
             reverse_owner: ReverseStoreOwner,
+            directory_scopes: ?*DirectoryScopes,
             crash: bool,
         } = null,
 
@@ -1464,6 +1495,7 @@ pub const GraphIndex = struct {
                     stores.outgoing_owner.close(self.alloc);
                     stores.reverse_owner.close(self.alloc);
                 }
+                if (stores.directory_scopes) |scopes| scopes.destroy(self.alloc);
             }
             const alloc = self.alloc;
             alloc.destroy(self);
@@ -1651,7 +1683,7 @@ pub const GraphIndex = struct {
 
     fn retireBackingStores(self: *GraphIndex, crash: bool) void {
         if (self.retained_stores) |stores| {
-            stores.retired = .{ .outgoing = self.outgoing_store, .outgoing_owner = self.outgoing_owner, .reverse = self.reverse_store, .reverse_owner = self.reverse_owner, .crash = crash };
+            stores.retired = .{ .outgoing = self.outgoing_store, .outgoing_owner = self.outgoing_owner, .reverse = self.reverse_store, .reverse_owner = self.reverse_owner, .directory_scopes = self.directory_scopes, .crash = crash };
             stores.release();
         } else {
             self.outgoing_store.deinit();
@@ -1663,6 +1695,7 @@ pub const GraphIndex = struct {
                 self.outgoing_owner.close(self.alloc);
                 self.reverse_owner.close(self.alloc);
             }
+            if (self.directory_scopes) |scopes| scopes.destroy(self.alloc);
         }
     }
 
@@ -7092,7 +7125,7 @@ pub const GraphIndex = struct {
         return complete and phase == 1;
     }
 
-    fn openEdgeStore(alloc: Allocator, path: [*:0]const u8, opts: GraphIndexOptions) !OpenedReverseStore {
+    fn openEdgeStore(alloc: Allocator, path: [*:0]const u8, opts: GraphIndexOptions, scope: ?*const lsm_backend.WalProtection) !OpenedReverseStore {
         switch (opts.reverse_backend) {
             .mem => {
                 const backend = try alloc.create(mem_backend.Backend);
@@ -7121,7 +7154,9 @@ pub const GraphIndex = struct {
                 };
             },
             .lsm => {
-                var handle = try lsm_backend.BackendHandle.open(alloc, std.mem.span(path), resolvedReverseLsmOptions(opts, false));
+                var lsm_options = resolvedReverseLsmOptions(opts, false);
+                if (scope) |child| lsm_options.wal_protection = child;
+                var handle = try lsm_backend.BackendHandle.open(alloc, std.mem.span(path), lsm_options);
                 errdefer handle.close();
 
                 var runtime = try handle.backend.runtimeStore(alloc, .{});
@@ -7163,10 +7198,6 @@ pub const GraphIndex = struct {
         }
     }
 
-    fn openReverseStore(alloc: Allocator, reverse_path: [*:0]const u8, opts: GraphIndexOptions) !OpenedReverseStore {
-        return try openEdgeStore(alloc, reverse_path, opts);
-    }
-
     /// Test/backward-compatible opener. The supplied store is ignored: graph
     /// edges live in private forward/reverse stores rooted under reverse_path.
     pub fn open(alloc: Allocator, main_store: anytype, reverse_path: [*:0]const u8, index_name: []const u8, opts: GraphIndexOptions) !GraphIndex {
@@ -7195,12 +7226,14 @@ pub const GraphIndex = struct {
     pub fn openCatalogProjection(alloc: Allocator, outgoing_path: [*:0]const u8, reverse_path: [*:0]const u8, index_name: []const u8, opts: GraphIndexOptions) !GraphIndex {
         try validateGraphMetricEdgeFilters(opts.edge_type_configs, opts.metric_configs);
 
-        var outgoing_store = try openEdgeStore(alloc, outgoing_path, opts);
+        const scopes = try DirectoryScopes.create(alloc, index_name, opts);
+        errdefer if (scopes) |keys| keys.destroy(alloc);
+        var outgoing_store = try openEdgeStore(alloc, outgoing_path, opts, if (scopes) |keys| &keys.forward else null);
         errdefer {
             outgoing_store.store.deinit();
             outgoing_store.owner.close(alloc);
         }
-        var reverse_store = try openReverseStore(alloc, reverse_path, opts);
+        var reverse_store = try openEdgeStore(alloc, reverse_path, opts, if (scopes) |keys| &keys.reverse else null);
         errdefer {
             reverse_store.store.deinit();
             reverse_store.owner.close(alloc);
@@ -7216,6 +7249,8 @@ pub const GraphIndex = struct {
             .index_name = index_name,
             .outgoing_store = outgoing_store.store,
             .outgoing_owner = outgoing_store.owner,
+            .directory_scopes = scopes,
+            .directory_parent = opts.directory_parent,
             .reverse_store = reverse_store.store,
             .reverse_owner = reverse_store.owner,
             .edge_type_configs = opts.edge_type_configs,
@@ -11042,13 +11077,13 @@ pub const GraphIndex = struct {
         var txn = try self.beginWriteReverseTxn();
         var txn_active = true;
         errdefer if (txn_active) txn.abort();
-        const rebuild_state = if (self.rebuild_root_path) |path|
-            if (self.rebuild_owner_generation != 0)
+        const rebuild_state = if (self.rebuild_root_path) |path| blk: {
+            const state = if (self.rebuild_owner_generation != 0)
                 backfill_state_mod.RebuildState.initOwned(path, self.rebuild_storage, self.rebuild_owner_generation)
             else
-                backfill_state_mod.RebuildState.initWithStorage(path, self.rebuild_storage)
-        else
-            null;
+                backfill_state_mod.RebuildState.initWithStorage(path, self.rebuild_storage);
+            break :blk state.withProtection(self.directory_parent, self.index_name, "graph");
+        } else null;
 
         var entry = try cursor.seekAtOrAfter(range_lower);
         while (entry) |pair| : (entry = try cursor.next()) {
@@ -41401,6 +41436,57 @@ test "graph committed intents survive canceled durability fences" {
     test_intent_sync_hook = null;
     try g.batchApply(&.{}, &.{.{ .source = "source", .target = "target", .edge_type = "link", .clear_all_private_state = true }});
     try std.testing.expectEqual(@as(usize, 0), (try g.getEdges(a, "source", "link", .out)).len);
+}
+
+test "managed graph adjacency binds direction and name and outlives logical close" {
+    const a = std.testing.allocator;
+    const Directory = @import("../common/test_directory.zig").TestDirectory;
+    var forward = try Directory.init("forward");
+    defer forward.cleanup();
+    var reverse = try Directory.init("reverse");
+    defer reverse.cleanup();
+    var other = try Directory.init("other");
+    defer other.cleanup();
+    const out = forward.path().ptr;
+    const incoming = reverse.path().ptr;
+    var parent = lsm_backend.WalProtection.initForDirectory(std.testing.io, &@splat(0x35), @splat(0xc1));
+    defer parent.deinit();
+    const opts: GraphIndexOptions = .{ .directory_parent = &parent };
+    try std.testing.expectError(error.LsmDirectoryIndexProtectionRequired, GraphIndex.openWithPrivateStores(a, out, incoming, "links", opts));
+    parent.index_format = .graph;
+    var conflicting = opts;
+    conflicting.reverse_lsm_options.wal_protection = &parent;
+    try std.testing.expectError(error.InvalidArgument, GraphIndex.openWithPrivateStores(a, out, incoming, "links", conflicting));
+    conflicting = opts;
+    conflicting.reverse_backend = .mem;
+    try std.testing.expectError(error.InvalidArgument, GraphIndex.openWithPrivateStores(a, out, incoming, "links", conflicting));
+    {
+        var index = try GraphIndex.openWithPrivateStores(a, out, incoming, "links", opts);
+        var active = true;
+        defer if (active) index.close();
+        try index.addEdge("root", "target", "cites", 1, 0, 0, "{}");
+        try index.sync(true);
+        var pinned = try index.retainEdgeReadWithProof(.both);
+        defer pinned.deinit();
+        index.close();
+        active = false;
+        const limits: EdgePageLimits = .{ .max_edges = 8, .max_owned_bytes = 4096 };
+        var from = try pinned.getPageDirected(a, "root", &.{"cites"}, .out, null, limits, 0);
+        defer from.deinit(a);
+        try std.testing.expectEqual(@as(usize, 1), from.edges.len);
+        try std.testing.expectEqualStrings("target", from.edges[0].target);
+        var to = try pinned.getPageDirected(a, "target", &.{"cites"}, .in, null, limits, 0);
+        defer to.deinit(a);
+        try std.testing.expectEqual(@as(usize, 1), to.edges.len);
+        try std.testing.expectEqualStrings("root", to.edges[0].source);
+    }
+    try std.testing.expectError(error.AuthenticationFailed, GraphIndex.openWithPrivateStores(a, out, incoming, "other", opts));
+    // Fail after opening a fresh forward store. Both derived keys and the
+    // first writer lease must be released before retrying.
+    try std.testing.expectError(error.AuthenticationFailed, GraphIndex.openWithPrivateStores(a, other.path().ptr, out, "links", opts));
+    var reopened = try GraphIndex.openWithPrivateStores(a, out, incoming, "links", opts);
+    defer reopened.abandonAfterCrash();
+    try std.testing.expectEqual(@as(u64, 1), reopened.edge_count);
 }
 
 test "retained graph adjacency owns immutable stores across index close and mutation" {
