@@ -881,6 +881,8 @@ def test_disjoint_prefixes_reconcile_bucket_defaults(
         ("s3", {}, False),
         ("s3", {"sha256": "12" * 32}, True),
         ("s3", {"size_bytes": 65}, True),
+        ("s3", {"version_id": "other", "size_bytes": 65}, True),
+        ("s3", {"version_id": "other", "size_bytes": 65, "sha256": "12" * 32}, False),
         ("s3", {"kms_key_arn": "arn:aws:kms:us-west-2:111111111111:key/other"}, True),
         (
             "s3",

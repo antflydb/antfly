@@ -472,6 +472,42 @@ def test_gcs_copies_of_identical_ciphertext_must_agree(archive_plan):
     assert "conflicting fleet" in result["scopes"][0]["reason"]
 
 
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"file_id": "ff" * 16},
+        {"wrapping_key_id": "replacement"},
+        {"cipher": "xchacha20-poly1305"},
+        {"documents": 256},
+    ],
+)
+def test_gcs_identical_lite_destinations_must_agree(archive_plan, change):
+    _, _, reports, publish, now = archive_plan
+    reports[1]["lite_restore"]["file_protection"].update(change)
+    result = evidence.reconcile(publish(), lambda: now)
+    assert result["status"] == evidence.UNVERIFIED
+    assert result["fleet"]["unverified_scopes"] == ["gcs"]
+    assert all(k["status"] == evidence.UNVERIFIED for k in result["fleet"]["keys"])
+    assert any(k["dependencies"] for k in result["fleet"]["keys"])
+
+
+def test_gcs_identical_archives_restore_same_count_under_fresh_keys(archive_plan):
+    plan, audit, reports, publish, now = archive_plan
+    pins = plan["scopes"][0]["archive_recoveries"]
+    pins[1]["archive_sha256"] = pins[0]["archive_sha256"]
+    reports[1]["archive"] = deepcopy(reports[0]["archive"])
+    lite = reports[1]["lite_restore"]["file_protection"]
+    lite.update(sha256="de" * 32, file_id="ab" * 16, wrapping_key_id="other-scratch")
+    result = evidence.reconcile(publish(), lambda: now)
+    assert result["status"] == evidence.DEPENDENCY
+    lite["documents"] -= 1
+    assert evidence.reconcile(publish(), lambda: now)["status"] == evidence.UNVERIFIED
+    lite["documents"] += 1
+    audit["copies"][1]["size_bytes"] = pins[1]["archive_size"] = 1025
+    reports[1]["archive"]["size_bytes"] = 1025
+    assert evidence.reconcile(publish(), lambda: now)["status"] == evidence.UNVERIFIED
+
+
 def test_overlapping_gcs_restores_require_one_digest_per_generation(
     archive_plan, tmp_path
 ):

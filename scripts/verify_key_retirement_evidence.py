@@ -590,6 +590,7 @@ def retained_bindings(entry, report, scan):
     local = entry["audit"] == LOCAL
     for copy in report["copies"]:
         if not local:
+            yield ("archive_size", copy["sha256"]), copy["size_bytes"]
             version = (S3, report["bucket"], copy["object_key"], copy["version_id"])
             yield (
                 version,
@@ -1609,7 +1610,7 @@ def match_gcs_restore(pin, audit, copy, sources, now):
         or lite["document_sha256"] != pin["document_sha256"]
     ):
         raise ValueError("GCS recovery differs from inventory, audit or pinned data")
-    return archive
+    return archive, lite["file_protection"]
 
 
 def match_gcs_archives(entry, audit, scan, sources, result, now):
@@ -1633,7 +1634,7 @@ def match_gcs_archives(entry, audit, scan, sources, result, now):
             errors.append("unexpected or duplicate GCS restore")
             continue
         try:
-            archive = match_gcs_restore(pin, audit, copy, sources, now)
+            archive, lite = match_gcs_restore(pin, audit, copy, sources, now)
         except (OSError, ValueError, TypeError, KeyError) as error:
             errors.append(str(error))
             continue
@@ -1666,6 +1667,19 @@ def match_gcs_archives(entry, audit, scan, sources, result, now):
                 (("stream", digest), archive["stream_id"]),
                 (("cipher", digest), archive["cipher"]),
                 (("payload_format", digest), archive["payload_format"]),
+                (("archive_size", digest), archive["size_bytes"]),
+                # Repeated restores may use fresh destination keys and check
+                # different canaries. The full scan must count the same rows.
+                (("restored_documents", digest), lite["documents"]),
+                # Reconcile identical Lite bytes with other drills and local
+                # inventories. The drill deletes its temporary destination,
+                # so its wrapping key is not itself a retained dependency.
+                (
+                    lite["sha256"],
+                    ("aflite", lite["wrapping_key_id"], (lite["file_id"],)),
+                ),
+                (("cipher", lite["sha256"]), lite["cipher"]),
+                (("lite_documents", lite["sha256"]), lite["documents"]),
             )
         )
     if required:
