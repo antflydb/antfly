@@ -196,7 +196,9 @@ func (f Federation) infer(ctx context.Context, r management.RankedRequest, selec
 		return management.RankedResponse{}, management.Failure(409, "access_changed")
 	}
 	hits, ok := model.decide(ctx, r.Text, out.Hits, threshold)
-	if !checked() {
+	// No model call occurred when decisions are disabled. RankedSearch
+	// already rechecked access after retrieval in that case.
+	if model != nil && model.DecisionModel != "" && !checked() {
 		return denied()
 	}
 	if !ok {
@@ -215,7 +217,7 @@ func (f Federation) infer(ctx context.Context, r management.RankedRequest, selec
 		return out, nil
 	}
 	out.AnswerStatus = "generation_unavailable"
-	if out.Partial {
+	if out.Partial || len(model.Generator) == 0 || model.AgentURL == "" {
 		return out, nil
 	}
 	answer := model.generate(ctx, r.Text, hits)

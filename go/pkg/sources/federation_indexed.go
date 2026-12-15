@@ -123,14 +123,33 @@ func IndexedTarget(rec CatalogRecord, client IndexedSearchClient, fence string) 
 	if b.ValidUntil == nil || *b.ValidUntil <= time.Now().Unix() || rec.PublishedRevision == "" {
 		s.Status = "stale"
 	}
-	if b.SearchVersion == 2 {
-		for _, method := range []string{"full_text", "semantic"} {
-			if _, err := BuildSearchQuery(b, SearchRequest{Mode: method, Text: "query"}); err == nil {
-				s.Methods = append(s.Methods, method)
-			}
+	s.Methods = rankedTextMethods(b)
+	return SearchTarget{Source: s, Fence: fence + ":" + rec.PublishedRevision, Provider: indexedProvider{s.Methods, client, b}}
+}
+
+// Discovery and every policy recheck inspect the entire catalog. Validate
+// each binding once without building or encoding speculative native queries.
+func rankedTextMethods(b Binding) []string {
+	if b.SearchVersion != SearchVersion || ValidateSearchBindings(b.SearchVersion, b.Streams, b.Artifacts) != nil {
+		return nil
+	}
+	var methods []string
+	for _, method := range []string{"full_text", "semantic"} {
+		stream, err := selectRankedStream(b, SearchRequest{Mode: method})
+		if err != nil {
+			continue
+		}
+		if method == "semantic" && !slices.Contains(stream.Retrieval.Semantic.QueryInputs, "text") {
+			continue
+		}
+		methods = append(methods, method)
+	}
+	if len(methods) > 0 {
+		if _, err := canonicalSearchFilter(b.Filter); err != nil {
+			return nil
 		}
 	}
-	return SearchTarget{Source: s, Fence: fence + ":" + rec.PublishedRevision, Provider: indexedProvider{s.Methods, client, b}}
+	return methods
 }
 
 func (p indexedProvider) Search(ctx context.Context, q RankedQuery) (RankedPage, error) {

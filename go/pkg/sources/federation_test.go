@@ -324,3 +324,46 @@ func TestQueuedSearchTimeout(t *testing.T) {
 	})), RankedQuery{})
 	require.Equal(t, "timeout", o.Status)
 }
+
+func TestFederationAdvertisesExecutableMethods(t *testing.T) {
+	_, stream, _, err := BuildTextProcessing(TextProcessingPreset{Name: "content", Field: "content.text"})
+	require.NoError(t, err)
+	b := Binding{SearchVersion: SearchVersion, Streams: []SearchStream{stream}, Filter: SourceFilter(testSourceID)}
+	require.Equal(t, []string{"full_text"}, rankedTextMethods(b))
+	check := func() {
+		var want []string
+		for _, mode := range []string{"full_text", "semantic"} {
+			if _, err := BuildSearchQuery(b, SearchRequest{Mode: mode, Text: "question"}); err == nil {
+				want = append(want, mode)
+			}
+		}
+		require.Equal(t, want, rankedTextMethods(b))
+	}
+	check()
+	b.Filter = nil
+	check()
+	b.Filter = SourceFilter(testSourceID)
+	stream.Name = "duplicate-default"
+	b.Streams = append(b.Streams, stream)
+	check()
+}
+
+func TestFederationDisabledInferenceUsesRetrievalRecheck(t *testing.T) {
+	calls := 0
+	f := Federation{Scope: "user", Inference: &SourceInference{}, Resolve: func(context.Context) ([]SearchTarget, error) {
+		calls++
+		if calls > 3 {
+			return nil, errors.New("unexpected extra resolution")
+		}
+		return []SearchTarget{fixtureTarget("chat", liveFixture(func(context.Context, RankedQuery) (RankedPage, error) {
+			return RankedPage{Hits: []management.RankedHit{{ItemId: "1"}}}, nil
+		}))}, nil
+	}}
+	catalog, err := f.RankedCatalog(t.Context(), 10, "")
+	require.NoError(t, err)
+	out, err := f.RankedSearch(t.Context(), management.RankedRequest{Task: "answer", AllowLive: true, Text: "question", Sources: []string{"chat"}, Revision: catalog.Revision})
+	require.NoError(t, err)
+	require.Equal(t, 3, calls)
+	require.Equal(t, "decision_unavailable", out.AnswerStatus)
+	require.Len(t, out.Hits, 1)
+}
