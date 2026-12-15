@@ -123440,6 +123440,7 @@ test "passage replacement times final acknowledgement through autonomous dense c
         // Capture only successful foreground commits. A global watermark
         // can also include unrelated work or skip abandoned reservations.
         const source_sequences = if (benchMetricsEnabled()) try allocator.alloc(u64, batch_count) else null;
+        const deferred = if (source_sequences != null) try allocator.alloc(u64, batch_count) else null;
         const inventory = platform.env.getenvBool("ANTFLY_BENCH_REPLAY_INVENTORY");
         if (inventory and (!paused or source_sequences == null)) return error.InventoryRequiresPausedProfile;
         // The applied cut can lag the primary before dispatch. Record
@@ -123461,6 +123462,7 @@ test "passage replacement times final acknowledgement through autonomous dense c
                 try replacement.batchProfiled(req, &profile);
                 logBatchProfile(req, profile);
                 sequences[batch] = profile.source_sequence;
+                deferred.?[batch] = profile.deferred_source_reservations;
             } else try replacement.batch(req);
             if (batch + 1 == batch_ack_ns.len) overlapping = reader.dispatch_completions.load(.acquire);
             ack = monotonicTimeNs();
@@ -123493,6 +123495,7 @@ test "passage replacement times final acknowledgement through autonomous dense c
                 prior = sequence;
             }
             std.debug.print("passage_write_sequences committed={f}\n", .{std.json.fmt(sequences, .{})});
+            std.debug.print("passage_source_deferrals counts={f}\n", .{std.json.fmt(deferred.?, .{})});
         }
         try std.testing.expect(target > before);
         if (accumulate) try std.testing.expect(applied_at_ack < target);
@@ -149143,9 +149146,9 @@ test "document write progresses while vector writer waits for WAL capacity" {
                 failure.* = err;
             };
         }
-        fn batch(db: *DB, key: []const u8, value: []const u8, done: *std.atomic.Value(bool), failure: *?anyerror) void {
+        fn batch(db: *DB, profile: *BatchProfile, key: []const u8, value: []const u8, done: *std.atomic.Value(bool), failure: *?anyerror) void {
             defer done.store(true, .release);
-            db.batch(.{ .writes = &.{.{ .key = key, .value = value }}, .sync_level = .write }) catch |err| {
+            db.batchProfiled(.{ .writes = &.{.{ .key = key, .value = value }}, .sync_level = .write }, profile) catch |err| {
                 failure.* = err;
             };
         }
@@ -149176,6 +149179,8 @@ test "document write progresses while vector writer waits for WAL capacity" {
         defer source.checkpoint_test_hook = null;
         const before = db.core.nextDerivedSequence();
         var checkpoint_error: ?anyerror = null;
+        var vector_profile: BatchProfile = .{};
+        var document_profile: BatchProfile = .{};
         var vector_error: ?anyerror = null;
         var document_error: ?anyerror = null;
         var vector_done = std.atomic.Value(bool).init(false);
@@ -149191,9 +149196,9 @@ test "document write progresses while vector writer waits for WAL capacity" {
                 if (document) |thread| thread.join();
             }
             try Fixture.awaitChange(&Fixture.staged, false);
-            writer = try std.Thread.spawn(.{}, Fixture.batch, .{ &db, "vector", "{\"title\":\"passage\",\"_embeddings\":{\"vec\":[0,1]}}", &vector_done, &vector_error });
+            writer = try std.Thread.spawn(.{}, Fixture.batch, .{ &db, &vector_profile, "vector", "{\"title\":\"passage\",\"_embeddings\":{\"vec\":[0,1]}}", &vector_done, &vector_error });
             try Fixture.awaitChange(&source.checkpoint_write_waiters, 0);
-            document = try std.Thread.spawn(.{}, Fixture.batch, .{ &db, "plain", "{\"title\":\"ack\"}", &document_done, &document_error });
+            document = try std.Thread.spawn(.{}, Fixture.batch, .{ &db, &document_profile, "plain", "{\"title\":\"ack\"}", &document_done, &document_error });
             Fixture.awaitChange(&document_done, false) catch return error.DocumentWriteBlockedByVectorCapacity;
             try std.testing.expect(!vector_done.load(.acquire));
         }
@@ -149204,6 +149209,10 @@ test "document write progresses while vector writer waits for WAL capacity" {
         // payload admission. The plain writer committed while it waited.
         // Only the retry publishes the vector, with a fresh sequence.
         const after = db.core.nextDerivedSequence();
+        try std.testing.expectEqual(1, vector_profile.deferred_source_reservations);
+        try std.testing.expectEqual(0, document_profile.deferred_source_reservations);
+        try std.testing.expectEqual(after, vector_profile.source_sequence);
+        try std.testing.expectEqual(after - 1, document_profile.source_sequence);
         const report = try PassageReplayInventory.inspect(&db, before, after, &.{after});
         try std.testing.expectEqual(@as(usize, 1), report.missing);
         try std.testing.expectEqual(@as(usize, 1), report.other);

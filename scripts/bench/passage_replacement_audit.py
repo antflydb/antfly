@@ -28,11 +28,17 @@ def audit(text, mode):
     return _verify(text, mode, late_control=False)
 
 
-def _verify(text, mode, *, late_control):
+def _verify(text, mode, *, late_control, images=False):
     def require(ok, message):
         if not ok:
             raise ValueError(message)
 
+    for tag in (
+        "passage_image_admission ",
+        "passage_image_results ",
+        "passage_replacement_images ",
+    ):
+        require(text.count(tag) == int(images), "wrong storage treatment")
     require("split_routing_check " not in text, "routing oracle changes timed I/O")
     require(
         "passage_replay_inventory " not in text, "journal inventory changes timed I/O"
@@ -130,6 +136,34 @@ def _verify(text, mode, *, late_control):
             after_last=cuts["ack"] - committed[-1],
             after_ack=cuts["after_resume"] - cuts["ack"],
         )
+    reservation_summary = None
+    if "passage_source_deferrals" in text:
+        require(foreground is not None, "missing foreground commits for deferrals")
+        counts = json.loads(record("passage_source_deferrals")["counts"])
+        require(
+            type(counts) is list
+            and len(counts) == len(committed)
+            and all(type(c) is int and c >= 0 for c in counts),
+            "invalid source deferrals",
+        )
+        gaps = [
+            seq - prior - 1
+            for seq, prior in zip(
+                committed, [cuts["pre_dispatch"], *committed[:-1]], strict=True
+            )
+        ]
+        require(
+            all(n <= gap for n, gap in zip(counts, gaps, strict=True)),
+            "deferrals exceed gap",
+        )
+        reservation_summary = dict(
+            deferred=sum(counts),
+            deferred_batches=sum(n > 0 for n in counts),
+            unassigned=cuts["after_resume"]
+            - cuts["pre_dispatch"]
+            - len(committed)
+            - sum(counts),
+        )
     acks = record("passage_write_acks")
     samples = sorted(json.loads(acks["batch_ns"]))
     require(
@@ -219,6 +253,7 @@ def _verify(text, mode, *, late_control):
         target=run["target"],
         primary_cuts=cuts,
         foreground=foreground,
+        reservation_summary=reservation_summary,
         route=mode,
         splits=count,
         budget=budget,
@@ -230,6 +265,139 @@ def _verify(text, mode, *, late_control):
         targeted_ns=run["targeted_ns"],
         rank_one_ns=run["broad_rank_one_ns"],
         db_open_ns=child["open_ns"],
+    )
+
+
+def _same_commits(logs):
+    # Called after _verify has checked sequence integrity. Equal first and
+    # last positions and gap counts can hide different retry locations.
+    windows = set()
+    for log in logs:
+        rows = re.findall(r"^passage_write_sequences committed=(\[.*\])$", log, re.M)
+        if not rows and "passage_write_sequences" in log:
+            raise ValueError("malformed foreground receipt")
+        counts = re.findall(r"^passage_source_deferrals counts=(\[.*\])$", log, re.M)
+        if not counts and "passage_source_deferrals" in log:
+            raise ValueError("malformed deferrals receipt")
+        windows.add(
+            (
+                tuple(json.loads(rows[0])) if rows else None,
+                tuple(json.loads(counts[0])) if counts else None,
+            )
+        )
+    return len(windows) == 1
+
+
+def compare_images(controls, shared):
+    """Diagnose matching writer images. Never qualify an image retrofit as a release."""
+    if len(controls) != len(shared) or len(controls) not in (1, 2):
+        raise ValueError("need one or two matched runs per arm")
+    if len(set(controls + shared)) != len(controls + shared):
+        raise ValueError("repeated receipt")
+    reference = None
+    results = []
+    for control, logs in ((True, controls), (False, shared)):
+        for text in logs:
+            run = _verify(
+                text,
+                "default",
+                images=True,
+                late_control="FAIL (ReplacementObservationExceededDeadline)" in text,
+            )
+            if run["foreground"] is None:
+                raise ValueError("missing committed batch positions")
+
+            def single(pattern):
+                rows = re.findall("^" + pattern + "$", text, re.M)
+                if len(rows) != 1:
+                    raise ValueError("missing or malformed image observation")
+                return rows[0]
+
+            size, ns = map(
+                int, single(r"passage_replacement_images bytes=(\d+) ns=(\d+)")
+            )
+            blocks, compact, directories, ignored = single(
+                r"passage_image_admission blocks=(\d+) compact=(\d+) redirect_directories=(\d+) control=(true|false)"
+            )
+            if not (
+                size
+                and ns
+                and int(blocks) > 0
+                and compact == blocks
+                and (ignored == "true") == control
+                and 0 <= int(directories) <= int(blocks)
+                and (int(directories) == 0) == control
+            ):
+                raise ValueError("incorrect image admission")
+            digests = single(
+                r"passage_image_results ordered_hbc=([a-f0-9]{64}) timed=([a-f0-9]{64})"
+            )
+            loads = re.findall(
+                r"^antfly_bench_dense_matrix_load [^\n]*?generation_vectors=(\d+) [^\n]*?native_payload_ns=(\d+) [^\n]*?native_redirects=(\d+)$",
+                text,
+                re.M,
+            )
+            if not loads or len(loads) != text.count("antfly_bench_dense_matrix_load "):
+                raise ValueError("missing matrix loads")
+            vectors = payload_ns = redirects = 0
+            for total, elapsed, routed in loads:
+                if int(routed) > int(total):
+                    raise ValueError("excess redirects")
+                vectors += int(total)
+                payload_ns += int(elapsed)
+                redirects += int(routed)
+            if (
+                not run["budget"]["guarded"]
+                or not vectors
+                or not payload_ns
+                or (redirects == 0) != control
+            ):
+                raise ValueError("wrong redirect treatment")
+            signature = (
+                digests,
+                blocks,
+                size,
+                vectors,
+                run["budget"],
+                re.findall(
+                    r"split_(?:reuse members=|exact_routing members=)[^\n]+", text
+                ),
+                run["applied_at_ack"],
+                run["primary_cuts"]["pre_dispatch"],
+            )
+            if reference is None:
+                reference = signature
+            if signature != reference:
+                raise ValueError("unmatched images, results or split work")
+            results.append(
+                dict(
+                    run,
+                    control=control,
+                    image_bytes=size,
+                    image_ns=ns,
+                    vectors=vectors,
+                    payload_ns=payload_ns,
+                    redirects=redirects,
+                )
+            )
+    # Gaps in global sequences can reflect admission retries. Keep them
+    # visible and never award a paired pass to different replay windows.
+    aligned = _same_commits(controls + shared) and all(
+        r["primary_cuts"] == results[0]["primary_cuts"] for r in results
+    )
+    separated = len(shared) == 2 and all(
+        max(r[k] for r in results if not r["control"])
+        < min(r[k] for r in results if r["control"])
+        for k in ("reads", "catch_up_ns", "rank_one_ns", "targeted_ns")
+    )
+    return dict(
+        arms=results,
+        same_replay_window=aligned,
+        repeated_improvement=(
+            aligned
+            and separated
+            and all(r["deadline_passed"] for r in results if not r["control"])
+        ),
     )
 
 
@@ -245,7 +413,7 @@ def compare_matching(controls, candidates):
     new = [audit(log, "matching_rows") for log in candidates]
     if any(r["primary_cuts"] != old[0]["primary_cuts"] for r in old + new):
         raise ValueError("primary replay boundaries differ")
-    if any(r["foreground"] != old[0]["foreground"] for r in old + new):
+    if not _same_commits(controls + candidates):
         raise ValueError("foreground sequence observations differ")
     for key in ("applied_at_ack", "target", "splits"):
         if len({r[key] for r in old + new}) != 1:
@@ -277,8 +445,20 @@ if __name__ == "__main__":
         help="require two deadline-only negative controls and two faster diagnostics",
     )
     parser.add_argument("--mode", default="default")
+    parser.add_argument(
+        "--compare-images",
+        nargs="+",
+        type=Path,
+        help="one or two controls followed by the same number of shared runs",
+    )
     args = parser.parse_args()
-    if args.compare_matching:
+    if args.compare_images:
+        if args.receipt or args.mode != "default" or args.compare_matching:
+            parser.error("supply only image receipts")
+        logs = [path.read_text() for path in args.compare_images]
+        middle = len(logs) // 2
+        print(json.dumps(compare_images(logs[:middle], logs[middle:])))
+    elif args.compare_matching:
         if args.receipt or args.mode != "default":
             parser.error("comparison requires only the four ordered receipts")
         logs = [path.read_text() for path in args.compare_matching]
