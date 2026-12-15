@@ -564,6 +564,25 @@ above one second. Median data throughput was 468 ops/s before the
 change and 416 after it.
 [Per-trial results and executable digests](results/hosted-sequence-prepare-2026-12-15-macos-arm64.jsonl)
 
+At `1b156a8e66`, QuePaxa metadata ran up to eight consecutive completed
+relation-reconciliation rounds before yielding. Each round still reads a fresh
+cut and waits for durable application. Scans and retryable failures end the
+burst. Four alternating pairs of fresh three-voter catalogs measured the time
+from the first observation that all voters were ready to the first successful
+sequence snapshot. The median fell from 1,599 ms to 315 ms. Measured from the
+first process launch, the same snapshot took a median of 1,716 ms before and
+2,081 ms after. Every trial recovered the same sequence snapshot on a cold
+metadata quorum.
+
+Two alternating pairs repeated the indexed lifecycle workload with the same
+data executable. Median catalog throughput went from 22.96 to 46.42 creates/s
+and data throughput went from 471 to 468 ops/s. Per-trial catalog p99s went from
+78.5 and 1,077.6 ms to 60.9 and 57.6 ms. The slower baseline trial retried
+relation-publication admission twice. Neither candidate trial had that retry.
+All four trials recovered the indexed row state and exact catalog receipts on
+cold quorums. Both metadata builds used `-Dstrip=true`.
+[Per-trial results and executable digests](results/hosted-relation-rounds-2026-12-15-macos-arm64.jsonl)
+
 The same 64-client profile also exercised a temporary 25 ms wait for a
 buffered HTTP/1 request to obtain a handler permit. The experiment set
 `h1_request_admission_wait_ms` in the public data listener and kept its 32
