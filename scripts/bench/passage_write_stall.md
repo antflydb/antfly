@@ -6646,3 +6646,70 @@ Sparse and already verified slots retain their existing paths.
 `ANTFLY_EXPERIMENT_ORDERED_POSTING_READS=0` disables ordered reads.
 The DB comparison establishes neither concurrent recovery latency nor
 HTTP availability. Keep those as separate gates.
+
+### Isolating the repetitive-leaf guard on a populated replacement
+
+Use the frozen 128 × 128 standalone trial with scheduled maintenance,
+late observation, 32 recall probes and evicted process restart. Check
+persisted four-bit precision on both indexes. Keep the retained source
+read-only and restore each trial into an empty writable directory on
+the capped device. The first three arms used the same v0.3.x binary at
+`32c42928dd` (SHA-256
+`3d3b3c3d653b76bbf3e2a736cc7dba1d6b0e4ce90f23ee2cd1402b31ebcc8521`).
+
+| Split routing | Prefix loads / 14,385 | Replay reads | Write p95 ms | Targeted s | Caught up s | Broad rank one s | Reader successes | Child DB open s |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Default | 14,247 | 28,763 | 326 | 100.52 | 100.86 | 102.09 | 9,372 | 48.18 |
+| `unguarded_route` | 0 | 11,836 | 237 | 33.19 | 34.15 | 43.63 | 4,022 | 54.99 |
+| `all_groups` | 5,553 | 19,617 | 257 | 68.43 | 69.15 | 71.11 | 6,603 | 55.28 |
+
+Set `ANTFLY_BENCH_SPLIT_DIAGNOSTIC` only for the named controls.
+The default paid for exact routing on 90 of 91 eligible splits.
+All arms acknowledged 16,384 writes, continued serving the known
+positive, verified scope and projections, reached the target sequence
+in the original process and preserved 100 ordered HBC hits after
+restart. Only the default exceeded the 90-second deadline in this
+comparison. The independent child opens measure an embedded DB with
+evicted pages. They cannot establish public document readiness.
+Reader counts cover different durations. Device totals include
+competing work in the cgroup. Prefix loads are logical requests.
+
+Run `python3 scripts/bench/passage_replacement_audit.py LOG` with
+`--mode` matching the diagnostic, if any. It checks both process
+summaries, applied coverage, three observation times, the reader,
+write percentiles, restart and routing counters. A diagnostic receipt
+cannot serve as a default pass. This check covers the bounded DB trial.
+Public HTTP qualification and separately paired recall remain required.
+
+### Complete encoded-row representatives
+
+The test-only `matching_rows` treatment keeps the existing one-sixth
+repeat threshold. Only guarded splits group by all encoded scoring data
+under the same origin. The hash selects possible matches. The comparison
+checks the extended bytes, sign words, code count, centroid distance,
+both dot products and both refinement factors bit for bit. Equal encodings
+still permit different float32 payloads. A representative affects only
+the clustering input. Each document keeps its identity, stored vector,
+scoring data, and independent placement.
+
+Prefer exact coordinates from the batch suffix. Fetch one existing
+vector for each remaining group into compact slots at the start of the
+split matrix. Expand in reverse order so no destination overwrites an
+unconsumed source. Unique rows in a guarded leaf retain their own exact
+coordinates. No second full matrix is required.
+
+Repeat the public seven-copy procedure above with
+`ANTFLY_BENCH_SPLIT_DIAGNOSTIC=matching_rows` on the candidate. Pair
+with `ANTFLY_HBC_SPLIT_REUSE=0` controls, then repeat both sides with
+`ANTFLY_BENCH_SPLIT_MUTATIONS=1`. Supply the matching `mutations`
+argument and `diagnostic="matching_rows"` to `paired_observations`.
+Use `matching_budget` for the prefix counts.
+
+Across orders 17, 31 and 83, the local main Debug trial loaded 4,586
+of 16,049 prefix vectors for the 100 guarded splits. For all 24
+query/order pairs it matched exact split hit counts at both cutoffs.
+The aggregate hits at 10 and 100 were 164 and 1,483. Repeating with
+128 tenant changes, 64 deletes and 64 inserts per build gave 181 and
+1,691 hits for each method. Each arm checked its own ordering on reopen.
+These are paired recall checks, not a guarantee of identical ANN rankings
+across routing algorithms.
