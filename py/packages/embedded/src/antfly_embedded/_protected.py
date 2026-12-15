@@ -232,12 +232,24 @@ class ProtectedTable:
         )
         return decode_json_response(value, raw), private_bytes
 
-    def key_dependencies(self, *, operator_secret: bytes) -> dict:
-        """Report the authenticated file cipher and both wrapping keys for this generation."""
+    def key_dependencies(self, *, operator_secret: bytes, include_descriptors: bool = False) -> dict:
+        """Report the active generation's ciphers and wrapping keys.
+
+        Set include_descriptors to require both authenticated envelope identities.
+        """
         if not isinstance(operator_secret, bytes):
             raise TypeError("operator_secret must be bytes")
         (result,) = protected_call(self._root, "protected_key_dependencies", self._name, operator_secret, outputs=1)
-        return decode_json_response(result, False)
+        report = decode_json_response(result, False)
+        if include_descriptors:
+            descriptors = report.get("key_dependencies")
+            if not isinstance(descriptors, dict) or not all(
+                isinstance(descriptors.get(k), dict) for k in ("file", "field")
+            ):
+                raise RuntimeError("native library did not report managed key descriptors")
+        else:
+            report.pop("key_dependencies", None)
+        return report
 
     def file_inventory(self, *, operator_secret: bytes) -> dict:
         """Reconcile this table's catalog generations with local directory entries."""

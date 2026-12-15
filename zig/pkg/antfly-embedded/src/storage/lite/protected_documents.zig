@@ -2039,7 +2039,8 @@ pub const Table = opaque {
         const protection = try FileProtection.fromAuthenticated(generation.envelope);
         const file_record = protection.dependency.describe(.file);
         const field_record = verified.describe(.field);
-        // Existing SDKs expect a flat, exact set of fields.
+        // Keep the flat projection for SDKs and report both authenticated
+        // members against the same physical owner for recovery tooling.
         return std.json.Stringify.valueAlloc(a, .{
             .file_id = std.fmt.bytesToHex(generation.cipher.file_id, .lower)[0..],
             .policy_id = std.fmt.bytesToHex(s.config.policy.id, .lower)[0..],
@@ -2050,6 +2051,12 @@ pub const Table = opaque {
             .field_envelope_cipher = field_record.cipher,
             .file_wrapping_key_id = file_record.key_reference,
             .field_wrapping_key_id = field_record.key_reference,
+            .key_dependencies = .{
+                .kind = @as([]const u8, if (s.column_schema != null) "relational" else "document"),
+                .primary_binding = std.fmt.bytesToHex(s.file_keys.binding, .lower)[0..],
+                .file = file_record,
+                .field = field_record,
+            },
         }, .{});
     }
 
@@ -3803,7 +3810,12 @@ test "protected Lite documents encrypt the actual document field and enforce sco
         defer table.close();
         const evidence_bytes = try table.keyDependenciesJson(scratch, signing);
         const evidence = (try std.json.parseFromSliceLeaky(std.json.Value, scratch, evidence_bytes, .{})).object;
-        try std.testing.expectEqual(9, evidence.count());
+        try std.testing.expectEqual(10, evidence.count());
+        const dependencies = evidence.get("key_dependencies").?.object;
+        try std.testing.expectEqualStrings("document", dependencies.get("kind").?.string);
+        try std.testing.expectEqualStrings(&std.fmt.bytesToHex(table.state().file_keys.binding, .lower), dependencies.get("primary_binding").?.string);
+        try std.testing.expectEqualStrings(&table.state().field_id, dependencies.get("field").?.object.get("member").?.string);
+        try std.testing.expectEqualStrings("disk", dependencies.get("file").?.object.get("key_reference").?.string);
         try std.testing.expectEqualStrings("disk", evidence.get("file_wrapping_key_id").?.string);
         try std.testing.expectEqualStrings("field", evidence.get("field_wrapping_key_id").?.string);
         try std.testing.expect(table.state().connection.db.indexGeneration(@import("../../common/full_text_index_defaults.zig").default_full_text_index_name) == null);

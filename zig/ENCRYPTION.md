@@ -7088,6 +7088,17 @@ selected generation. Both documents and relational columns require
 XChaCha20-Poly1305 for the value format, including after rewrapping
 the field key with AES. This reports a format requirement without
 scanning rows. Audit retained predecessors separately.
+
+For local and S3 `managed_afe` inventories, a `key_dependency_version`
+pin requires the archive stream descriptor and both descriptors for
+every managed table. The verifier checks the file scope against the
+table kind, the file revision against the page suite, and the field
+member against the same owner binding and file ID. A partial set of
+table descriptors fails even without a pin. Fleet reconciliation also
+checks that reports for identical archive bytes agree on each described
+table generation. Run the recovery worker with the matching Python SDK
+and native library before enabling the pin.
+
 An earlier macOS drill used the SDK library with
 SHA-256 prefix `9b3b513b1db4`. After deleting the source, the audit
 reported XChaCha20-Poly1305 in one historical child of an AES-256-GCM

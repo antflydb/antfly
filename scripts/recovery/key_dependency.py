@@ -680,6 +680,54 @@ def native_archive_descriptors(copy, *, owners=None, required=False):
     return outer, members
 
 
+def managed_descriptors(tables, *, required=False):
+    """Bind each restored file and field record to the same physical generation."""
+    rows = evidence_rows(tables)
+    if not required and not any("key_dependencies" in row for row in rows):
+        return {}
+    if not rows:
+        raise ValueError("missing managed table evidence")
+    result = {}
+    members = set()
+    for table in rows:
+        details = table.get("key_dependencies")
+        if not isinstance(details, dict) or details.keys() != {
+            "kind",
+            "primary_binding",
+            "file",
+            "field",
+        }:
+            raise ValueError("incomplete managed key descriptors")
+        name = table["table"]
+        if not valid_name(name) or name in result:
+            raise ValueError("invalid managed table name")
+        primary = {
+            "kind": details["kind"],
+            "primary_binding": details["primary_binding"],
+            "file_id": table["file_id"],
+        }
+        pair = result[name] = {}
+        for role in ("file", "field"):
+            component = {
+                "role": "primary_" + role,
+                "wrapping_key_id": table[role + "_wrapping_key_id"],
+                "cipher": table[
+                    "file_cipher" if role == "file" else "field_envelope_cipher"
+                ],
+                "key_dependency": details[role],
+            }
+            if role == "file":
+                component["scope_cipher"] = table["file_scope_cipher"]
+            descriptor = EnvelopeDependency.read(
+                component, "managed_afe", primary=primary, required=True
+            )
+            if descriptor.member in members:
+                raise ValueError("duplicate managed key member")
+            members.add(descriptor.member)
+            pair[role] = descriptor
+    return result
+
+
 def require_descriptors(copy):
     """Require v1 on each supported authenticated envelope."""
     fmt = copy.get("format", "afe")
@@ -694,6 +742,14 @@ def require_descriptors(copy):
         native_archive_descriptors(copy, required=True)
     elif fmt in SINGLE_ENVELOPES:
         EnvelopeDependency.read(copy, fmt, required=True)
+        if fmt == "managed_afe":
+            tables = copy["tables"]
+            if "managed_tables" in copy:
+                rows = evidence_rows(copy["managed_tables"])
+                if sorted(row["table"] for row in rows) != sorted(tables):
+                    raise ValueError("managed table descriptors differ from inventory")
+                tables = rows
+            managed_descriptors(tables, required=True)
         if fmt == "raft_snapshot":
             transfer_descriptors(copy, required=True)
     else:

@@ -2130,6 +2130,33 @@ def test_voter_requires_complete_audited_root(voter_plan):
     assert evidence.reconcile(publish(), lambda: now)["status"] == evidence.UNVERIFIED
 
 
+def describe_managed_table(table, generation):
+    from recovery.key_dependency import primary_identity
+
+    table["file_id"] = f"{generation:032x}"
+    details = table["key_dependencies"] = {
+        "kind": "document" if table["table"] == "documents" else "relational",
+        "primary_binding": f"{generation:064x}",
+    }
+    for component in ("file", "field"):
+        domain, role, member = primary_identity(
+            {**details, "file_id": table["file_id"]}, "primary_" + component
+        )
+        details[component] = dict(
+            version=1,
+            revision=1,
+            role=role,
+            scope=domain,
+            member=member,
+            key_reference=table[component + "_wrapping_key_id"],
+            key_version=None,
+            cipher=table[
+                "file_scope_cipher" if component == "file" else "field_envelope_cipher"
+            ],
+            recovery="cold_reopen_and_read",
+        )
+
+
 @pytest.mark.parametrize(
     "change",
     [
@@ -2137,6 +2164,7 @@ def test_voter_requires_complete_audited_root(voter_plan):
         "file",
         "field",
         "missing-layer",
+        "managed-generation",
         "different-bytes",
         "stream",
         "cipher",
@@ -2180,9 +2208,15 @@ def test_local_and_s3_archive_bindings(inventories, tmp_path, change):
         )
         return evidence.reconcile(write(), lambda: now)
 
+    if change == "managed-generation":
+        for i, table in enumerate(remote["managed_tables"], 1):
+            describe_managed_table(table, i)
+            describe_managed_table(local["tables"][-i], i)
     # S3 storage encryption is independent of the archive's wrapping keys.
     assert reconcile()["status"] == evidence.CLEAR
-    if change == "stream":
+    if change == "managed-generation":
+        describe_managed_table(local["tables"][0], 3)
+    elif change == "stream":
         local["object_id"] = "ee" * 16
     elif change == "cipher":
         local["archive_cipher"] = "aes256-gcm"
@@ -5120,6 +5154,22 @@ def test_pinned_native_descriptors_replayed_against_each_fleet_inventory(
         cipher=row["envelope_cipher"],
         recovery="cold_reopen_and_read" if scope == "local" else "restore_and_read",
     )
+    if scope == "s3":
+        assert verdict() == evidence.UNVERIFIED
+        for i, table in enumerate(row["managed_tables"], 1):
+            describe_managed_table(table, i)
+        assert verdict() == evidence.CLEAR
+        first, second = (t["key_dependencies"] for t in row["managed_tables"])
+        original = first["field"]
+        first["field"] = second["field"]
+        assert verdict() == evidence.UNVERIFIED
+        first["field"] = original
+        removed = second.pop("field")
+        assert verdict() == evidence.UNVERIFIED
+        del entry["key_dependency_version"]
+        assert verdict() == evidence.UNVERIFIED
+        entry["key_dependency_version"] = 1
+        second["field"] = removed
     assert verdict() == evidence.CLEAR
     descriptor["member"] = "another-owner" if scope == "local" else "fe" * 16
     assert verdict() == evidence.UNVERIFIED

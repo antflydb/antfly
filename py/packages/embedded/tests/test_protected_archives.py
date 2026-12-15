@@ -320,7 +320,19 @@ def test_managed_named_archive_requires_all_credentials_before_publication(
                 restored_policy = policies[name].copy()
                 restored_policy.pop("retired_generations", None)
                 assert table.policy() == restored_policy
-                assert table.key_dependencies(operator_secret=secret)["file_cipher"] == file_ciphers[name]
+                flat = table.key_dependencies(operator_secret=secret)
+                assert "key_dependencies" not in flat
+                assert flat["file_cipher"] == file_ciphers[name]
+                full = table.key_dependencies(operator_secret=secret, include_descriptors=True)
+                pair = full.pop("key_dependencies")
+                assert full == flat
+                assert pair["kind"] == ("relational" if relational else "document")
+                assert pair["file"]["member"] == f"{pair['primary_binding']}/{flat['file_id']}"
+                for role in ("file", "field"):
+                    assert pair[role]["role"] == role
+                    assert pair[role]["key_reference"] == flat[f"{role}_wrapping_key_id"]
+                assert pair["file"]["cipher"] == flat["file_scope_cipher"]
+                assert pair["field"]["cipher"] == flat["field_envelope_cipher"]
                 policy = policies[name]["policy"]
                 read = _proof(secret, policy, grants[:1], "read", relational=relational)
                 decrypt = _proof(secret, policy, [grants[0], grants[2]], "read", relational=relational)
@@ -426,6 +438,11 @@ def _audit_pinned_managed_archive(monkeypatch, binary, archive, archive_key, opt
     assert verified["required_retiring_keys"] == ["retained-field"]
     tables = {table["table"]: table for table in verified["managed_tables"]}
     assert set(tables) == {"reports", "vitals"}
+    from recovery.key_dependency import require_descriptors
+
+    require_descriptors(verified)
+    assert tables["reports"]["key_dependencies"]["kind"] == "document"
+    assert tables["vitals"]["key_dependencies"]["kind"] == "relational"
     assert tables["reports"]["file_cipher"] == "aes256-gcm"
     assert verified["envelope_cipher"] == "xchacha20-poly1305"
     for table in tables.values():
@@ -742,6 +759,7 @@ def test_packaged_managed_directory_restore_requires_destination_authority(requi
             operator,
             "--staging-dir",
             scratch,
+            "--require-key-descriptors",
             "--retiring-key",
             "retained-field",
         ],

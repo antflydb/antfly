@@ -807,6 +807,14 @@ def retained_bindings(entry, report, scan):
                         yield (field, digest, primary["group_id"]), primary[field]
         if fmt == "managed_afe":
             for table in tables:
+                if "key_dependencies" in table:
+                    # Both members were validated against these values. The
+                    # same retained bytes must reopen the same generation.
+                    pair = table["key_dependencies"]
+                    yield (
+                        ("managed_generation", digest, table["table"]),
+                        (pair["kind"], pair["primary_binding"], table["file_id"]),
+                    )
                 for field in MANAGED_CIPHERS:
                     if field in table:
                         yield (field, digest, table["table"]), table[field]

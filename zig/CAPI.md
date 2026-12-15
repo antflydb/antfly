@@ -673,6 +673,15 @@ active file and field key envelopes with the mounted providers and returns
 `file_wrapping_key_id`, `field_wrapping_key_id`, `file_id`, `policy_id` and
 five cipher requirements for the authenticated generation. The page cipher
 is `file_cipher`.
+
+The native JSON response includes a `key_dependencies` object. In Python
+pass `include_descriptors=True` to require it. The default Python result
+keeps the original nine fields. The object identifies the table kind
+(`document` or `relational`) and `primary_binding`. Its `file` and `field`
+descriptors identify the scoped file key and field key for that file ID.
+They come from the two authenticated records in the same locked read.
+A native library without this information cannot satisfy the opt-in call.
+
 The Lite key envelope uses `file_envelope_cipher`. Its nested record
 binds the key to the managed table and uses `file_scope_cipher`.
 The field key record uses `field_envelope_cipher`. Rewrapping can

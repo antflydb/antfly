@@ -61,6 +61,7 @@ from recovery.key_dependency import (
     require_descriptors,
     RETAINED_FORMATS,
     native_archive_descriptors,
+    managed_descriptors,
 )
 
 
@@ -1038,18 +1039,22 @@ def retained_dependencies(copy, check_ciphers, *, owner=None):
             managed_table_inventory(
                 {**copy, "tables": [row["table"] for row in tables]}
             )
+            pairs = managed_descriptors(tables)
             for table in tables:
+                pair = pairs.get(table["table"], {})
                 add(
                     "file",
                     table["file_wrapping_key_id"],
                     table["table"],
                     managed_suites(table, "primary_file", check_ciphers, flat=True),
+                    descriptor=pair.get("file"),
                 )
                 add(
                     "field",
                     table["field_wrapping_key_id"],
                     table["table"],
                     managed_suites(table, "primary_field", check_ciphers, flat=True),
+                    descriptor=pair.get("field"),
                 )
         elif fmt == NATIVE_PRIMARY_AFE_FORMAT:
             for row in copy["native_primaries"]:
@@ -1495,7 +1500,9 @@ def managed_restore(archive, archive_keyring, scratch, operator_path):
             with db.open_table(name):
                 pass
         dependencies = [
-            db.protected_table(name).key_dependencies(operator_secret=operator)
+            db.protected_table(name).key_dependencies(
+                operator_secret=operator, include_descriptors=True
+            )
             for name in tables
         ]
         if checks:
@@ -1670,7 +1677,10 @@ def managed_dependencies(copy, staging_dir, source, deadline, profile, *, checks
         entry.update(
             {field: table[field] for field in MANAGED_CIPHERS if field in table}
         )
+        if "key_dependencies" in table:
+            entry["key_dependencies"] = table["key_dependencies"]
         results.append(entry)
+    managed_descriptors(results)
     return results, observed
 
 
