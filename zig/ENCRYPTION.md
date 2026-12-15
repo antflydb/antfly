@@ -6674,6 +6674,15 @@ WAL key alone and served local reads without installing a second checkpoint.
 These cases exercise retries and partial rotation across files. They do
 not simulate power loss during the atomic replacement.
 
+Both drills also passed a second checkpoint cycle with a new transfer
+key on the same binary. The donors kept the previous transfer key and
+activated the new one. After 40 additional writes and at least two
+compactions, each returning voter installed a checkpoint with only the
+replacement transfer and WAL keys. Each served all 84 rows after another
+unclean stop without a new installation. This verifies recovery from a
+fresh cut. Older retained cuts still need an independent dependency audit
+before retiring the previous transfer key.
+
 #### Replacing an encrypted QuePaxa data voter
 
 Provision the incoming voter with its local journal, data apply, and table
@@ -8713,7 +8722,10 @@ The signature covers the verifier fingerprint, versioned binding digest
 and Ed25519 signature. Keep these rows and the original root enrollment
 with the metadata. Snapshot replacement and standby replay preserve the
 pins. The [restore terminal](pkg/antfly/src/metadata/sql/relation_lifecycle/restore_terminal.zig)
-checks the historical evidence on cold reads. Detached signatures currently
+checks the historical evidence on cold reads. The focused restore test
+accepts a classical receipt after enrollment and rejects hybrid receipts
+when the original activation row is missing or points to the successor's
+fingerprint, even if the original public key is present. Detached signatures currently
 accumulate with binding history. Qualify reclamation and mixed-version
 cluster recovery before depending on bounded retention.
 

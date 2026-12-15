@@ -1214,7 +1214,25 @@ def test_ranked_snapshot_descendant_requires_unfiltered_source_access(
         result = response.json()
         return result if result["responses"][0]["hits"]["hits"] else None
 
+    def mixed_batch():
+        # Both lines use the same table. The public first line cannot
+        # authorize the generated index selected by the second line.
+        lines = [
+            {"table": "ranked_descendants", **search, "full_text_index": index}
+            for index in ("public_search", "live")
+        ]
+        return api.s.post(
+            api.url + "/query",
+            data="".join(json.dumps(line) + "\n" for line in lines),
+            headers={"Content-Type": "application/x-ndjson"},
+            timeout=30,
+        )
+
     def assert_ranked_denied():
+        batch = mixed_batch()
+        assert batch.status_code == 403, batch.text
+        assert "_highlights" not in batch.text
+        assert "public descendant" not in batch.text.lower()
         for selected in (search, alias_search):
             for query in (selected, {**selected, "count": True, "limit": 0}):
                 response = api.request_raw("POST", query_path, json=query)
@@ -1233,6 +1251,14 @@ def test_ranked_snapshot_descendant_requires_unfiltered_source_access(
                 api._server.debug_logs(),
             )
             _assert_artifact_highlight(ranked, "leaf", "digest", "public descendant")
+
+        batch = mixed_batch()
+        assert batch.status_code == 200, batch.text
+        public, generated = batch.json()["responses"]
+        assert public["hits"]["hits"][0]["_id"] == "leaf"
+        _assert_artifact_highlight(
+            {"responses": [generated]}, "leaf", "digest", "public descendant"
+        )
 
     swap(api.s, api.url, "ranked_descendants", "public_search", "public-alias")
     _as(api, reader, reader)

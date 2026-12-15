@@ -5063,7 +5063,14 @@ def test_raft_encrypted_checkpoint_catches_up_offline_voter(monkeypatch, data_vo
         monkeypatch.setenv("TMPDIR", str(work))
         monkeypatch.setenv("ANTFLY_RAFT_CHECKPOINT_ENTRIES", "12")
         setting = "ANTFLY_RAFT_WAL_KEYRING"
-        monkeypatch.delenv(setting, raising=False)
+        transfer_setting = "ANTFLY_RAFT_DATA_SNAPSHOT_KEYRING"
+        for role in (
+            setting,
+            transfer_setting,
+            "ANTFLY_RAFT_DATA_KEYRING",
+            "ANTFLY_RAFT_PRIMARY_KEYRING",
+        ):
+            monkeypatch.delenv(role, raising=False)
         cluster = ThreeByThreeBackupCluster(
             binary,
             backend="raft",
@@ -5107,38 +5114,49 @@ def test_raft_encrypted_checkpoint_catches_up_offline_voter(monkeypatch, data_vo
             laggards = tuple(i for i in range(1, data_voters) if i != leader)[
                 : data_voters // 2
             ]
-            for i in laggards:
-                proc = cluster.data_procs[i]
-                proc.kill()
-                proc.wait(timeout=10)
-            publications = "snapshot_compaction_completions"
-            before = counter(leader, publications)
-            for i in range(40):
-                batch = {f"doc{i}": {"body": secrets.token_hex(32)}}
-                _batch_cluster_docs_when_writable(
-                    cluster,
-                    session,
-                    table,
-                    inserts=batch,
-                    offline_data=laggards,
+
+            def force_checkpoint(prefix):
+                leader = (
+                    int(cluster.wait_for_group_leader(group)["leader_store_id"]) - 4
                 )
-                docs.update(batch)
-            assert wait_until(
-                lambda: counter(leader, publications) >= before + 2, timeout_s=45
-            ), cluster.debug_logs()
-            for i in laggards:
-                cluster.restart_crashed_node(metadata=False, index=i)
-            # Generate a new append after the disconnected peers return.
-            final = {"tail": {"body": secrets.token_hex(32)}}
-            _batch_cluster_docs_when_writable(cluster, session, table, inserts=final)
-            docs.update(final)
-            assert wait_until(
-                lambda: all(
-                    counter(i, "directory_checkpoint_installs") > 0 for i in laggards
-                ),
-                timeout_s=90,
-            ), cluster.debug_logs()
-            _assert_group_local_rows(cluster, topology, docs, voters=laggards)
+                assert leader not in laggards
+                for i in laggards:
+                    proc = cluster.data_procs[i]
+                    proc.kill()
+                    proc.wait(timeout=10)
+                publications = "snapshot_compaction_completions"
+                before = counter(leader, publications)
+                for i in range(40):
+                    batch = {f"{prefix}{i}": {"body": secrets.token_hex(32)}}
+                    _batch_cluster_docs_when_writable(
+                        cluster,
+                        session,
+                        table,
+                        inserts=batch,
+                        offline_data=laggards,
+                    )
+                    docs.update(batch)
+                assert wait_until(
+                    lambda: counter(leader, publications) >= before + 2, timeout_s=45
+                ), cluster.debug_logs()
+                for i in laggards:
+                    cluster.restart_crashed_node(metadata=False, index=i)
+                # Generate a new append after the disconnected peers return.
+                final = {f"{prefix}-tail": {"body": secrets.token_hex(32)}}
+                _batch_cluster_docs_when_writable(
+                    cluster, session, table, inserts=final
+                )
+                docs.update(final)
+                assert wait_until(
+                    lambda: all(
+                        counter(i, "directory_checkpoint_installs") > 0
+                        for i in laggards
+                    ),
+                    timeout_s=90,
+                ), cluster.debug_logs()
+                _assert_group_local_rows(cluster, topology, docs, voters=laggards)
+
+            force_checkpoint("doc")
             old = Path(cluster.process_env[setting])
             new = work / "next-wal.json"
             next_id = "replacement-checkpoint-key"
@@ -5220,6 +5238,39 @@ def test_raft_encrypted_checkpoint_catches_up_offline_voter(monkeypatch, data_vo
             assert all(
                 counter(i, "directory_checkpoint_installs") == 0 for i in laggards
             )
+
+            # Keep historical keys on donors for older cuts. Returning voters
+            # receive only the replacement, so an old transfer cannot pass.
+            transfer = Path(cluster.process_env[transfer_setting])
+            ring = json.loads(transfer.read_text())
+            replacement = {"id": "next-transfer", "key": secrets.token_hex(32)}
+            ring["keys"].append(replacement)
+            ring["active"] = replacement["id"]
+
+            def publish_ring(path, contents):
+                staged = path.with_suffix(".pending")
+                staged.touch(mode=0o600, exist_ok=False)
+                staged.write_text(json.dumps(contents))
+                staged.replace(path)
+
+            publish_ring(transfer, ring)
+            recipient = work / "recipient-transfer.json"
+            publish_ring(
+                recipient, {"active": replacement["id"], "keys": [replacement]}
+            )
+            with monkeypatch.context() as keys:
+                keys.setitem(cluster.process_env, setting, str(new))
+                keys.setitem(cluster.process_env, transfer_setting, str(recipient))
+                force_checkpoint("rotated")
+                for i in laggards:
+                    proc = cluster.data_procs[i]
+                    proc.kill()
+                    proc.wait(timeout=10)
+                cluster.restart_crashed_nodes(metadata=False, indices=laggards)
+                _assert_group_local_rows(cluster, topology, docs, voters=laggards)
+                assert all(
+                    counter(i, "directory_checkpoint_installs") == 0 for i in laggards
+                )
         finally:
             cluster.stop()
 

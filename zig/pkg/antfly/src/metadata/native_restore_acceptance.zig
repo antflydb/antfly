@@ -392,7 +392,16 @@ test "SQL relation lifetime native restore acceptance binds actual image positio
     try retained.verifyRetainedPq(a, rows, group);
     try std.testing.expectError(error.InvalidRestoreStaging, retained.verifyRetainedPq(a, rows, group + 1));
     try std.testing.expectError(error.NotFound, retained.verifyRetainedPq(a, Reader{ .rows = rows.rows[3..] }, group));
+    // Later enrollment must not retroactively require a countersignature.
+    try receipt.verifyRetainedPq(a, rows, group);
+    // Keep the original enrollment and public key intact. A hybrid receipt
+    // also needs its own activation record, even after root replacement.
     var replacement = rows.rows[0..3].*;
+    replacement[1].value = &successor.pq_key_id.?;
+    try std.testing.expectError(error.InvalidRestoreStaging, retained.verifyRetainedPq(a, Reader{ .rows = &replacement }, group));
+    const missing_activation: Reader = .{ .rows = &.{ rows.rows[0], rows.rows[2], rows.rows[3] } };
+    try std.testing.expectError(error.NotFound, retained.verifyRetainedPq(a, missing_activation, group));
+    replacement[1] = rows.rows[1];
     replacement[2].value = &successor_public;
     try std.testing.expectError(error.InvalidRestoreStaging, retained.verifyRetainedPq(a, Reader{ .rows = &replacement }, group));
     try receipt.verifyRetainedPq(a, Reader{ .rows = &.{} }, group);
