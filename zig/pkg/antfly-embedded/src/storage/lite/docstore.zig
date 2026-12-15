@@ -490,6 +490,9 @@ test "issue1362 background assessments preserve same-owner page reuse" {
                 var key: [40]u8 = undefined;
                 try self.store.file.putDocument(try std.fmt.bufPrint(&key, "during-assessment-{d}", .{i}), &value);
             }
+            // The redo overlay allocates append-only. Exercise physical page
+            // reuse while the assessment snapshot is still pinned.
+            try self.store.file.checkpointRedoLog();
             try std.testing.expect((try self.store.file.allocatorStats()).?.reused_pages > before);
         }
     };
@@ -510,11 +513,17 @@ test "issue1362 background assessments preserve same-owner page reuse" {
         var key: [32]u8 = undefined;
         try store.file.putDocument(try std.fmt.bufPrint(&key, "pool-{d}", .{i}), &value);
     }
+    // Give the deletes a physical tree to retire, even if every insert
+    // fits in the redo log on this platform.
+    try store.file.checkpointRedoLog();
     for (0..128) |i| {
         var key: [32]u8 = undefined;
         try store.file.deleteDocument(try std.fmt.bufPrint(&key, "pool-{d}", .{i}));
     }
-    _ = try store.file.reclaimPages(8192);
+    for (0..8) |_| {
+        _ = try store.file.reclaimPages(8192);
+        if ((try store.file.allocatorStats()).?.reusable_pages > 64) break;
+    }
     try std.testing.expect((try store.file.allocatorStats()).?.reusable_pages > 64);
     store.maintenance_policy = try reclamation.Policy.init(.{ .minimum_reclaim_bytes = 4096, .assessment_bytes = 4096, .amplification = 1024 });
     var hook: Hook = .{ .store = &store };
@@ -970,18 +979,19 @@ test "lite reclamation worker cancels cold debt replay after vacuum adoption" {
     try std.testing.expectEqualSlices(u8, value, try read.get("large"));
 }
 
-fn reclamationVacuumPreservesCollectorCapacityWithRetainedReadersImpl(a: Allocator, use_redo_log: bool) !void {
+fn reclamationVacuumPreservesCollectorCapacityWithRetainedReadersImpl(a: Allocator, use_redo_log: bool, protected: bool) !void {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const path = try testPath(a, tmp, "vacuum-collector-capacity.aflite");
     defer a.free(path);
-    // `size`/`compact`/`max_storage_bytes` below are all measured after
-    // the writes (self-referential), and the retirement-drain loop
-    // already waits out any redo-overlay debt before measuring, so no
-    // fixed-overhead adjustment is needed here (see
-    // CreateOptions.use_redo_log's doc comment for the fixed reservation
-    // that would otherwise matter).
-    var store = try Store.createWithOptions(a, path, .{ .io = std.testing.io, .no_sync = true, .use_redo_log = use_redo_log, .reclamation = .{ .enabled = false, .assessment_bytes = 4096, .minimum_reclaim_bytes = 4096 } });
+    const key_path = try testPath(a, tmp, "keyring");
+    defer a.free(key_path);
+    const credentials =
+        \\{"active":"owner","keys":[{"id":"owner","key":"abababababababababababababababababababababababababababababababab"}]}
+    ;
+    if (protected) try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "keyring", .data = credentials });
+    var ring = @import("../../common/secret_keyring.zig").Keyring{ .alloc = a, .io = std.testing.io, .path = key_path };
+    var store = try Store.createWithOptions(a, path, .{ .io = std.testing.io, .no_sync = !protected, .use_redo_log = use_redo_log, .file_key_provider = if (protected) ring.provider() else null, .reclamation = .{ .enabled = false, .assessment_bytes = 4096, .minimum_reclaim_bytes = 4096 } });
     defer store.close();
     store.maintenance_start_suppressed = true;
     const large = try a.alloc(u8, 400 * 1024);
@@ -989,6 +999,9 @@ fn reclamationVacuumPreservesCollectorCapacityWithRetainedReadersImpl(a: Allocat
     @memset(large, 'v');
     try store.putCatalogRecord("small", large);
     try store.putCatalogRecord("small", "kept");
+    // Encrypted redo uses two durable extents. Their reservation can only
+    // change on replacement, so retire the old chain before pinning.
+    if (protected) try store.checkpointRedoLog();
     for (0..100) |_| {
         if (!try store.file.retirementNeedsService()) break;
         try store.maintainOnce(false);
@@ -1002,83 +1015,31 @@ fn reclamationVacuumPreservesCollectorCapacityWithRetainedReadersImpl(a: Allocat
     const compact = (try store.file.liveStats(null)).compact_size;
     store.maintenance_policy.options.max_storage_bytes = size + compact * 4;
     const initial = try store.reclamationStatus();
-    // perf/lwa-orphan-pages: the orphaned-page-retention leak this
-    // comment originally described (the 400KiB "large" chain's pages
-    // retained forever instead of being retired once "kept" superseded
-    // them) is fixed -- see `redo_overlay.SharedRedoOverlay
-    // .snapshotSupersededChainsAlloc`, and "lite redo fold retires a
-    // superseded catalog value chain" for a deterministic, targeted
-    // regression test covering exactly this shape. This test's own exact
-    // byte-for-byte parity with the legacy path still does not hold under
-    // redo, though: investigation during the orphan-pages fix found
-    // `reusable_pages` lower under redo than legacy for this same
-    // scenario even after the leak fix (fewer of "large"'s own chain
-    // pages become reusable here, not zero) -- a separate, narrower
-    // discrepancy (possibly the same self-referential fixed redo-log
-    // reservation tension "lite reclamation stale quota estimates expire
-    // after roots shrink"'s own comment already documents for this
-    // family) that this investigation did not chase further. Still
-    // skipped under redo for that reason, not the orphaned-page leak.
+    // Redo defers chain retirement until a durable checkpoint.
     if (!use_redo_log) try std.testing.expect(compact * 2 + initial.reusable_pages * 4096 >= try store.file.retirementReserveBytes());
     try std.testing.expectError(error.LiteStorageBudgetExceeded, store.vacuum());
     try std.testing.expectEqualDeep(before, store.file.activeCheckpoint());
     try std.testing.expectEqual(before_handle, store.file.file.handle);
-    // perf/lwa-reclaim-reconcile / §9.7f (redo-log capacity resize):
-    // formerly a KNOWN REDO-MODE GAP here -- `size` above already
-    // included this file's own fixed, un-scaled
-    // `NativeFile.default_redo_log_capacity_bytes` reservation (512
-    // KiB), because `max_storage_bytes` was still 0 (unbounded) at
-    // creation time, so `createWithOptions`'s own §9.7a scaling (which
-    // only ever runs against the budget the caller passes in at
-    // creation) never saw the tight budget assigned here afterward.
-    // That left too little of the `compact * 4` headroom above for the
-    // diverting commit's own conservative admission check (Bug 2,
-    // perf/lwa-budget-tail), even though the vacuum-rejecting budget
-    // above correctly fails either way. `submitScopedMutation`'s own
-    // retry (§9.7f) catches exactly this -- an oversized, stale
-    // reservation is the reason this write was rejected -- folds
-    // (`checkpointRedoLog`'s own `maybeShrinkRedoLogCapacity`, which
-    // re-derives the reservation from whatever budget is current on
-    // *every* fold, not just at creation) and retries once.
-    //
-    // perf/lwa-recent-regress: landing that fix exposed two more things
-    // this test's own 99a522bb98 revert (success in both modes) did not
-    // account for, confirmed by instrumenting both call sites directly:
-    //
-    // 1. The retry's own fold only shrinks the reservation through
-    // `maybeShrinkRedoLogCapacity`'s `!pinned_below` branch
-    // (`checkpointRedoLog`'s own doc comment) -- the same
-    // no-cross-process-reader-pinned-below-the-checkpoint gate that
-    // already decides whether this fold can reset/empty the log at all.
-    // `pinned` (opened above) pins the checkpoint this fold is about to
-    // publish from "below" it for as long as it stays open, so the
-    // shrink -- and therefore the retry -- cannot succeed while it is.
-    // Released here instead of after the write: every assertion that
-    // actually needs it held (the vacuum rejection and the
-    // unchanged-checkpoint/handle checks above) already ran.
-    //
-    // 2. Releasing `pinned` alone was not enough: with the stale 512 KiB
-    // reservation shrunk to the current budget's own ~255 KiB target,
-    // `pageAllocatorForDivertingCommit`'s admission check (this same
-    // 177d142243 pass's own "credit already-free, reusable pages"
-    // addition, native.zig) still came up short by about ten pages --
-    // the fold's own bookkeeping commit (a fresh free-map root, plus
-    // whatever of "small"/"kept"'s own logical heads this was the first
-    // fold ever to materialize into real pages) grows `page_count` by a
-    // few pages too, and `compact * 2`'s margin was sized only for the
-    // simpler, pre-resize gap this comment used to describe. `compact * 4`
-    // leaves enough real headroom for both the fold's own growth and
-    // `allocator_v4.retirementReservePages`'s fixed reserve, confirmed
-    // directly (not inferred): `pageAllocatorForDivertingCommit`'s own
-    // available-pages tally went from 73 (just short of the ~83-page
-    // reserve) to 85 once the budget widened, with every other quantity
-    // in the computation unchanged. `store.vacuum()`'s own rejection
-    // above is unaffected by either change -- still gated on `compact`
-    // itself, not this margin -- so the small write below now succeeds
-    // in both modes without loosening what the vacuum rejection checks.
+    // Releasing the reader permits the retry to fold and shrink an
+    // oversized redo reservation. Keep the original storage limit.
     pinned.abort();
     pin_active = false;
+    if (protected) {
+        // Segmented redo cannot shrink in place. Drive the collector
+        // explicitly under the same quota after the reader releases.
+        try store.refreshAdmissionAssumeLocked();
+        for (0..128) |_| {
+            if (try store.file.hasRedoRetirementReserve(store.file.activeCheckpoint().page_count)) break;
+            _ = try store.file.reclaimPages(store.maintenance_policy.options.retirement_work_pages);
+        }
+        try std.testing.expect(try store.file.hasRedoRetirementReserve(store.file.activeCheckpoint().page_count));
+    }
     try store.putCatalogRecord("next", "value");
+    try std.testing.expect((try store.file.file.stat(std.testing.io)).size <= store.maintenance_policy.options.max_storage_bytes);
+    const kept = (try store.getCatalogRecordAlloc(a, "small")).?;
+    defer a.free(kept);
+    try std.testing.expectEqualStrings("kept", kept);
+    if (protected) try std.testing.expect((try store.checkWithCancel(null)).valid);
     if (!use_redo_log) {
         _ = try store.vacuum();
         try store.putCatalogRecord("after", "still writable");
@@ -1087,11 +1048,15 @@ fn reclamationVacuumPreservesCollectorCapacityWithRetainedReadersImpl(a: Allocat
 }
 
 test "lite reclamation vacuum preserves collector capacity with retained readers" {
-    try reclamationVacuumPreservesCollectorCapacityWithRetainedReadersImpl(std.testing.allocator, false);
+    try reclamationVacuumPreservesCollectorCapacityWithRetainedReadersImpl(std.testing.allocator, false, false);
 }
 
 test "lite reclamation vacuum preserves collector capacity with retained readers (redo)" {
-    try reclamationVacuumPreservesCollectorCapacityWithRetainedReadersImpl(std.testing.allocator, true);
+    try reclamationVacuumPreservesCollectorCapacityWithRetainedReadersImpl(std.testing.allocator, true, false);
+}
+
+test "lite reclamation vacuum preserves collector capacity with retained readers (encrypted redo)" {
+    try reclamationVacuumPreservesCollectorCapacityWithRetainedReadersImpl(std.testing.allocator, true, true);
 }
 
 test "lite reclamation vacuum rechecks disk headroom before adoption" {
@@ -6863,7 +6828,20 @@ pub const Store = struct {
         const owed = try self.file.redoReservationReleasePending();
         if (!oversized and !owed) return false;
         try self.file.checkpointRedoLog();
-        return self.file.header.redo_log_capacity < before or (owed and !try self.file.redoReservationReleasePending());
+        const shrank = self.file.header.redo_log_capacity < before or (owed and !try self.file.redoReservationReleasePending());
+        if (shrank) try self.collectForRedoReserve();
+        return shrank;
+    }
+
+    // A fold can enqueue superseded chains. One pass can advance the
+    // fallback checkpoint before the next can release those pages.
+    // Keep the original quota and stop as soon as the reserve fits.
+    fn collectForRedoReserve(self: *Store) !void {
+        for (0..2) |_| {
+            if (try self.file.hasRedoRetirementReserve(self.file.activeCheckpoint().page_count)) break;
+            if (!try self.file.retirementNeedsServiceLedgerOnlyWithCancel(null)) break;
+            _ = try self.file.reclaimPages(self.maintenance_policy.options.retirement_work_pages);
+        }
     }
 
     /// `checkpointRedoLog` for a caller already inside this store's writer

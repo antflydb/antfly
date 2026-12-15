@@ -14878,6 +14878,19 @@ pub const NativeFile = struct {
         }
     }
 
+    /// A diverted commit appends pages without updating the ledger.
+    /// Reserve room for the collector against the persisted ledger, counting
+    /// previously released pages only when the free map has been verified.
+    /// The same test bounds reclamation before retrying a rejected write.
+    pub fn hasRedoRetirementReserve(self: *NativeFile, page_count: u64) !bool {
+        const limit = self.max_file_bytes orelse return true;
+        if (!self.header.indexed_reclamation) return true;
+        const state = try self.loadLedgerWithCancel(self.activeCheckpoint(), self.allocator_cancel_token);
+        const reusable = if (self.free_pages_verified) state.free_pages else 0;
+        const available = (limit / self.header.page_size -| page_count) +| reusable;
+        return available >= allocator_v4.retirementReservePages(self.maxPagePayloadBytes(), state.counts.items.len, state.pending.count());
+    }
+
     pub fn retirementReserveBytes(self: *NativeFile) !u64 {
         return self.retirementReserveBytesWithCancel(self.allocator_cancel_token);
     }
@@ -23132,62 +23145,7 @@ pub const NativeFile = struct {
         if (!diverting) {
             try self.persistAllocator(&writes.pages, &next);
         } else if (self.reserve_retirement_capacity and !self.maintenance_publication) {
-            // §9 (redo + indexed reclamation, Bug 2's "too generous"
-            // direction): a diverting commit never reaches
-            // `persistAllocator`'s own ledger-backed reserve-capacity
-            // admission check (`persistAllocator`'s own comment) -- no
-            // ledger is attached to this commit's allocator
-            // (`pageAllocatorForDivertingCommit`'s own doc comment, "never
-            // ledger bookkeeping") -- so without this, a diverting commit
-            // never enforces the bound a legacy (non-diverting) commit
-            // always does: enough free page-id headroom left under
-            // `max_file_bytes` for retirement's own future bookkeeping
-            // (`allocator_v4.retirementReservePages`). That let an
-            // ordinary small write succeed when the identical write would
-            // correctly fail closed outside redo, silently admitting more
-            // than the budget actually allows room for. Mirror
-            // `persistAllocator`'s check here, reading the currently
-            // *persisted* ledger instead of one attached to this
-            // allocator -- a diverting commit never touches the real
-            // ledger at all, so nothing this commit did needs to be
-            // reflected in it first.
-            // §9.7f: also credit already-free, reusable pages toward
-            // `available_pages`, exactly like `persistAllocator`'s own
-            // check does (`available = (limit/page_size - next_page_id)
-            // +| (can_reuse ? free_pages : 0)`), rather than only
-            // `limit/page_size - next.page_count`. Without this, a
-            // diverting commit's own admission (this branch) was
-            // strictly more conservative than a real commit's, for no
-            // reason tied to the budget itself: `pageAllocatorForDivertingCommit`'s
-            // own allocator is deliberately `append_only`/never reuses
-            // anything (so *this* commit's own page-shaped exception, if
-            // any, never consumes a free page), but that is a reason
-            // this *specific* commit cannot reuse a page, not a reason
-            // the file overall has no usable headroom -- free pages
-            // already released by prior retirement (ordinary
-            // superseded-chain cleanup) or by `checkpointRedoLog`'s own
-            // `maybeShrinkRedoLogCapacity` are exactly the headroom this
-            // check exists to recognize. Gated on `free_pages_verified`
-            // the same way `PageAllocator.can_reuse` already requires a
-            // verified free map before any instance may credit it.
-            if (self.max_file_bytes) |limit| {
-                const page_size = self.header.page_size;
-                // `retirementReserveBytesWithCancel`'s own early return:
-                // this whole check (both the reserve cost and the
-                // free-pages credit) is meaningless without a real
-                // ledger -- a non-indexed (`page_reuse = false`) file has
-                // none at all, and `loadLedgerWithCancel` is not safe to
-                // call on one.
-                var reusable: u64 = 0;
-                var reserve_bytes: u64 = 0;
-                if (self.header.indexed_reclamation) {
-                    const state = try self.loadLedgerWithCancel(self.activeCheckpoint(), self.allocator_cancel_token);
-                    if (self.free_pages_verified) reusable = state.free_pages;
-                    reserve_bytes = allocator_v4.retirementReservePages(self.maxPagePayloadBytes(), state.counts.items.len, state.pending.count()) *| self.header.page_size;
-                }
-                const available_pages = (limit / page_size -| next.page_count) +| reusable;
-                if (available_pages *| page_size < reserve_bytes) return error.LiteStorageBudgetExceeded;
-            }
+            if (!try self.hasRedoRetirementReserve(next.page_count)) return error.LiteStorageBudgetExceeded;
         }
         if (self.manifest_commits_enabled) {
             // Guaranteed capacity even for a flush that wrote no fresh
