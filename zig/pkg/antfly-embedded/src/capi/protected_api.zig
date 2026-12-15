@@ -30,7 +30,12 @@ fn call(ptr: ?*anyopaque, comptime write: bool, args: anytype, comptime body: an
     defer guard.leave();
     if (guard.entry_error) |code| return code;
     catalog.requireDatabase(guard.handle) catch |err| return h.capi.mapError(err);
-    @call(.auto, body, .{guard.handle} ++ args) catch |err| return h.capi.mapError(err);
+    @call(.auto, body, .{guard.handle} ++ args) catch |err| return switch (@as(anyerror, err)) {
+        // Match archive key failures without disclosing the key ID, path,
+        // or which generation of a resumable operation needed the key.
+        error.Unavailable => h.capi.recordError(.invalid_argument, "protected table wrapping key unavailable"),
+        else => h.capi.mapError(err),
+    };
     return .ok;
 }
 

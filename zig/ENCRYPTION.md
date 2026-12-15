@@ -1798,6 +1798,14 @@ All six stores had distinct identities and used the intended wrapping
 key. Deployment qualification still includes every TLS termination hop.
 [Peer TLS drills](e2e/antfly/test_post_quantum_ingress.py)
 
+Stripped Debug CLI `d490dab58aff` passed cold and rolling QuePaxa
+trust changes with HAProxy 3.2.13 and OpenSSL 3.5.9. The cold test
+verified rejection of X25519MLKEM768 and, separately, an RSA-2048
+leaf signed by the trusted ML-DSA-87 issuer under SecP384r1MLKEM1024.
+The leaf passed standalone chain and hostname verification. The test
+exercised all three metadata and three data routes and checked the
+writes on every data voter after restart. This covers local proxies.
+
 For a private CA rollover, distribute trust in both issuers before moving
 the metadata, data and control listeners to new certificates. Confirm
 traffic on all three routes before removing the old issuer. A data process
@@ -5910,6 +5918,14 @@ and verified 256 private values of 32 KiB each in two 128-row calls. Copy
 time totaled 2.71 s for documents and 1.91 s for relational rows. These
 measurements exclude fixture creation and the subsequent read verification.
 [Managed table tests](../py/packages/embedded/tests/test_protected_tables.py)
+
+On encrypted APFS, stripped Debug library `df157cd7811b` rekeyed
+8,193 documents with 4 KiB private notes. After the first 128 rows,
+separate cold reopens withheld the successor and predecessor field
+keys in turn. Both retries failed with the same pending file inventory.
+Restoring both keys and copying one row advanced the cursor to 129.
+The drill also checked field grants, predecessor authentication before
+reclamation, successor-only reopen and recovery from both archives.
 
 A second macOS arm64 Debug trial rekeyed 1,024 documents with 32 KiB
 private values in eight 128-row calls. After a cold reopen, each run

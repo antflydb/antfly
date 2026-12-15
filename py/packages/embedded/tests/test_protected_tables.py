@@ -1797,6 +1797,38 @@ with af.open(path, storage=af.Storage.DIRECTORY) as db:
     assert first.returncode == 0, first.stderr
     progress = json.loads(first.stdout)
     assert progress["rows_copied"] == 128 and not progress["complete"]
+
+    # A new operator may have retired either field key too soon. Opening
+    # both file envelopes alone must not allow the frozen copy to advance.
+    pending = None
+    # A missing requested successor fails keyring validation. A missing
+    # predecessor fails when the engine unwraps the existing field key.
+    for field, expected_error in (
+        ("old", r": InvalidArgument$"),
+        ("new", "protected table wrapping key unavailable"),
+    ):
+        deploy(["new", "old"], [field])
+        with af.open(source, storage=af.Storage.DIRECTORY) as db:
+            db.configure_protected_tables(options, signing_secret=secret)
+            table = db.protected_table("reports")
+            inventory = table.file_inventory(operator_secret=secret)
+            if pending is None:
+                pending = inventory
+                assert [(f["role"], f["presence"]) for f in inventory["file_generations"]] == [
+                    ("active", "file"),
+                    ("pending", "file"),
+                ]
+            assert inventory == pending
+            with pytest.raises(af.errors.InvalidArgumentError, match=expected_error):
+                table.rekey_field(**request, operator_secret=secret)
+            assert table.file_inventory(operator_secret=secret) == pending
+            if field == "old":
+                check_grants(table, 0)
+            else:
+                with pytest.raises(af.errors.InvalidArgumentError, match="protected table wrapping key unavailable"):
+                    table.get(proof("reader", "notes"), "0", decrypt=True)
+
+    deploy(["new", "old"], ["new", "old", "final"])
     with af.open(source, storage=af.Storage.DIRECTORY) as db:
         db.configure_protected_tables(options, signing_secret=secret)
         table = db.protected_table("reports")
@@ -1804,6 +1836,9 @@ with af.open(path, storage=af.Storage.DIRECTORY) as db:
         check_grants(table, count - 1)
         with pytest.raises(af.errors.AntflyError):
             table.rewrap_key("field", "field-final", operator_secret=secret)
+        # Neither failed retry may reset the cursor or consume a row.
+        progress = table.rekey_field(**dict(request, max_rows=1), operator_secret=secret)
+        assert progress["rows_copied"] == 129
         while not progress["complete"]:
             copied = progress["rows_copied"]
             progress = table.rekey_field(**request, operator_secret=secret)
@@ -1819,6 +1854,39 @@ with af.open(path, storage=af.Storage.DIRECTORY) as db:
             "field_wrapping_key_id": "field-final",
         }
         db.backup_to_file(current, keyring=archive_key, tables=["reports"])
+        (retired,) = table.policy()["retired_generations"]["files"]
+        assert retired["version"] is None
+        assert retired["keys"]["field_wrapping_key_id"] == "field-old"
+        assert retired["keys"]["file_wrapping_key_id"] == "file-old"
+        digest = bytes(retired["keys"]["file_envelope_sha256"])
+
+    # The live table now needs only successor keys. Local reclamation must
+    # authenticate the predecessor separately, even with its exact digest.
+    deploy(["new", "old"], ["final"])
+    with af.open(source, storage=af.Storage.DIRECTORY) as db:
+        db.configure_protected_tables(options, signing_secret=secret)
+        table = db.protected_table("reports")
+        assert table.key_dependencies(operator_secret=secret) == after
+        check_grants(table, 128)
+        with pytest.raises(af.errors.InvalidArgumentError, match="protected table wrapping key unavailable"):
+            table.reclaim_retired_file(None, envelope_sha256=digest, operator_secret=secret)
+        assert table.file_inventory(operator_secret=secret)["file_generations"][1] == {
+            "version": None,
+            "role": "retired",
+            "presence": "file",
+        }
+        deploy(["new", "old"], ["final", "old"])
+        table.verify_retired_file(None, operator_secret=secret)
+        assert table.reclaim_retired_file(None, envelope_sha256=digest, operator_secret=secret)
+
+    deploy(["new"], ["final"])
+    with af.open(source, storage=af.Storage.DIRECTORY) as db:
+        db.configure_protected_tables(options, signing_secret=secret)
+        table = db.protected_table("reports")
+        assert not table.reclaim_retired_file(None, envelope_sha256=digest, operator_secret=secret)
+        assert table.file_inventory(operator_secret=secret)["file_generations"][1]["presence"] == "missing"
+        assert table.key_dependencies(operator_secret=secret) == after
+        check_grants(table, count - 1)
     shutil.rmtree(source)
 
     for archive, expected, file, field, wrong in (
