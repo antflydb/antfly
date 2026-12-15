@@ -15,6 +15,7 @@
 
 """Exercise coordinated SQL writes with stock PostgreSQL logical replication."""
 
+import hashlib
 import json
 import os
 import shutil
@@ -188,7 +189,76 @@ def test_protected_spool_provision_and_rewrap(tmp_path):
 
 
 @pytest.mark.e2e_resource("antfly_process")
-def test_quepaxa_protected_spool_cold_mount(tmp_path):
+def test_spool_offline_copy_and_rekey(tmp_path):
+    binary = harness.resolve_binary_path(
+        os.environ.get("ANTFLY_BIN", str(harness.DEFAULT_ANTFLY_BIN))
+    )
+
+    def storage(*args, reject=False):
+        result = subprocess.run(
+            [binary, "storage", *args], capture_output=True, text=True, timeout=30
+        )
+        assert (result.returncode != 0) == reject, (args, result.stderr)
+        return result.stdout.strip()
+
+    source, first, second = (tmp_path / name for name in ("plain", "first", "second"))
+    old, new = tmp_path / "one.json", tmp_path / "two.json"
+    _write_spool_keyring(old, "one")
+    _write_spool_keyring(new, "two")
+    source.mkdir()
+    logical = storage("provision-pgwire-spool", source)
+    payload = b"private-spool-content-" * 40000
+    digest = hashlib.sha256(payload).hexdigest()
+    relative = Path("sha256") / digest[:2] / digest[2:]
+    path = source / relative
+    path.parent.mkdir(parents=True)
+    path.write_bytes(payload)
+    encrypt = ("encrypt-pgwire-spool", source, logical, first, old)
+    storage("encrypt-pgwire-spool", source, "00" * 32, first, old, reject=True)
+    storage(*encrypt, "--max-input-bytes", str(len(payload) - 1), reject=True)
+    path.write_bytes(payload[:-1])
+    storage(*encrypt, reject=True)
+    assert not first.exists()
+    path.write_bytes(payload)
+    initial = json.loads(storage(*encrypt))
+    assert initial["logical_bytes"] == len(payload)
+    assert initial["verified_object_count"] == 1
+    assert initial["namespace"] != logical
+    assert path.read_bytes() == payload
+    ciphertext = (first / relative).read_bytes()
+    assert payload[:64] not in ciphertext
+    storage(*encrypt, reject=True)
+    rekey = ("rekey-pgwire-spool", first, initial["namespace"], old, second, new)
+    (first / relative).write_bytes(bytes([ciphertext[0] ^ 1]) + ciphertext[1:])
+    storage(*rekey, reject=True)
+    assert not second.exists()
+    (first / relative).write_bytes(ciphertext)
+    updated = json.loads(storage(*rekey))
+    assert updated["namespace"] not in (logical, initial["namespace"])
+    assert updated["data_key_id"] != initial["data_key_id"]
+    assert updated["logical_bytes"] == len(payload)
+    assert (second / relative).read_bytes() != ciphertext
+    identity = Path(".upload-inventory/.spool-identity-v1")
+    record = (second / identity).read_bytes()
+    assert record[:4] == b"ASI3" and record[4:36].hex() == logical
+    verify = ("verify-pgwire-spool", second, updated["namespace"], new)
+    storage("verify-pgwire-spool", second, initial["namespace"], new, reject=True)
+    for bad in ((first / identity).read_bytes(), record[:4] + bytes(32) + record[36:]):
+        (second / identity).write_bytes(bad)
+        storage(*verify, reject=True)
+    (second / identity).write_bytes(record)
+    assert json.loads(storage(*verify)) == updated
+    storage("rewrap-pgwire-spool", second, updated["namespace"], new, old)
+    final = json.loads(
+        storage("verify-pgwire-spool", second, updated["namespace"], old)
+    )
+    assert final["data_key_id"] == updated["data_key_id"]
+    assert final["wrapping_key_id"] == "one"
+
+
+@pytest.mark.e2e_resource("antfly_process")
+@pytest.mark.parametrize("rekey", [False, True], ids=["rewrap", "rekey"])
+def test_quepaxa_protected_spool_cold_mount(tmp_path, rekey):
     binary = harness.resolve_binary_path(
         os.environ.get("ANTFLY_BIN", str(harness.DEFAULT_ANTFLY_BIN))
     )
@@ -219,27 +289,59 @@ def test_quepaxa_protected_spool_cold_mount(tmp_path):
         for node in server.data_procs:
             node.kill()
             node.wait(timeout=15)
-        subprocess.run(
-            [
-                binary,
-                "storage",
-                "rewrap-pgwire-spool",
-                spool,
-                namespace,
-                current,
-                successor,
-            ],
-            check=True,
-            timeout=15,
-        )
-        # A stale keyring must prevent startup even if no slot is active.
+        if rekey:
+            replacement = tmp_path / "replacement"
+            report = json.loads(
+                subprocess.check_output(
+                    [
+                        binary,
+                        "storage",
+                        "rekey-pgwire-spool",
+                        spool,
+                        namespace,
+                        current,
+                        replacement,
+                        successor,
+                    ],
+                    timeout=15,
+                )
+            )
+            assert report["namespace"] != namespace
+            for path in server.data_configs:
+                config = json.loads(path.read_text())
+                config["pgwire"]["replication_spool"].update(
+                    directory=str(replacement), keyring_path=str(successor)
+                )
+                path.write_text(json.dumps(config))
+        else:
+            subprocess.run(
+                [
+                    binary,
+                    "storage",
+                    "rewrap-pgwire-spool",
+                    spool,
+                    namespace,
+                    current,
+                    successor,
+                ],
+                check=True,
+                timeout=15,
+            )
+        # Stale mount pins or keyrings must fail even with no active slot.
         offset = server.data_log_paths[0].stat().st_size
         with pytest.raises(AssertionError):
             server.restart_crashed_node(metadata=False, index=0, startup_timeout_s=8)
         assert server.data_procs[0].wait(timeout=5) != 0
         failure = server.data_log_paths[0].read_bytes()[offset:]
-        assert b"error.Unavailable" in failure, failure
-        successor.replace(current)
+        if rekey:
+            assert b"error.PgSpoolStorageUnsupported" in failure, failure
+            for path in server.data_configs:
+                config = json.loads(path.read_text())
+                config["pgwire"]["replication_spool"]["namespace"] = report["namespace"]
+                path.write_text(json.dumps(config))
+        else:
+            assert b"error.Unavailable" in failure, failure
+            successor.replace(current)
         server.restart_crashed_node(metadata=False, index=0)
         server.restart_crashed_nodes(
             metadata=False, indices=range(1, len(server.data_procs))
@@ -260,6 +362,8 @@ def test_quepaxa_protected_spool_cold_mount(tmp_path):
         (False, False, True, False, False),
         (False, False, True, True, False),
         (False, False, False, False, True),
+        (False, False, False, False, "encrypt"),
+        (False, False, False, False, "rekey"),
         (False, False, True, False, True),
         (False, False, True, True, True),
     ],
@@ -271,6 +375,8 @@ def test_quepaxa_protected_spool_cold_mount(tmp_path):
         "cross-node",
         "split-merge",
         "protected-spool",
+        "encrypt-spool",
+        "rekey-spool",
         "protected-cross-node",
         "protected-split-merge",
     ],
@@ -301,7 +407,9 @@ def test_pg_recvlogical_resume_after_restart(
 
     spool = tmp_path / "spool"
     provision = [binary, "storage", "provision-pgwire-spool", str(spool)]
-    if protected_spool:
+    migrating = protected_spool in ("encrypt", "rekey")
+    starts_encrypted = protected_spool and protected_spool != "encrypt"
+    if starts_encrypted:
         keyring = tmp_path / "current.json"
         _write_spool_keyring(keyring, "first")
         provision.extend(["--keyring", str(keyring)])
@@ -472,7 +580,7 @@ def test_pg_recvlogical_resume_after_restart(
                 assert reader.returncode == 0, output_log
 
     spool_config = {"directory": str(spool), "namespace": namespace}
-    if protected_spool:
+    if starts_encrypted:
         spool_config["keyring_path"] = str(keyring)
     if cross_node:
         secret = "pgwire-failover-principal-authority-secret-v1"
@@ -998,7 +1106,39 @@ def test_pg_recvlogical_resume_after_restart(
             )
             assert b"retained-prepared-after-crash" not in first.read_bytes()
             server.pause(crash=True)
-            if protected_spool:
+            if migrating:
+                new_root = tmp_path / "replacement"
+                new_ring = tmp_path / "replacement.json"
+                _write_spool_keyring(new_ring, "replacement")
+                migration = [
+                    binary,
+                    "storage",
+                    f"{protected_spool}-pgwire-spool",
+                    spool,
+                    namespace,
+                ]
+                if starts_encrypted:
+                    migration.append(keyring)
+                report = json.loads(
+                    subprocess.check_output(
+                        [*migration, new_root, new_ring], timeout=30
+                    )
+                )
+                assert report["namespace"] != namespace
+                assert report["wrapping_key_id"] == "replacement"
+                assert report["format"] == "pgwire_spool"
+                for path in (server.metadata_config_path, server.data_config_path):
+                    config = json.loads(path.read_text())
+                    config["pgwire"]["replication_spool"] = {
+                        "directory": str(new_root),
+                        "namespace": report["namespace"],
+                        "keyring_path": str(new_ring),
+                    }
+                    path.write_text(json.dumps(config))
+                spool.rename(tmp_path / "offline")
+                if starts_encrypted:
+                    keyring.unlink()
+            elif protected_spool:
                 from retained_root import check_retained_root
 
                 old = check_retained_root(

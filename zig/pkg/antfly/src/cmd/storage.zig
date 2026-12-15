@@ -440,18 +440,20 @@ pub fn runFromIterator(init: std.process.Init, iterator: *std.process.Args.Itera
         std.debug.print("Recovered {d} authenticated source vectors. Output: {s}\n", .{ repaired, output });
         return;
     }
-    if (std.mem.eql(u8, kind, "encrypt-artifacts") or std.mem.eql(u8, kind, "rekey-artifacts")) {
+    const spool_copy = std.mem.eql(u8, kind, "encrypt-pgwire-spool") or std.mem.eql(u8, kind, "rekey-pgwire-spool");
+    if (spool_copy or std.mem.eql(u8, kind, "encrypt-artifacts") or std.mem.eql(u8, kind, "rekey-artifacts")) {
         const copy = @import("../serverless/artifacts/root_copy.zig");
         const source = iterator.next() orelse return error.InvalidArguments;
-        const origin: copy.Source = if (std.mem.eql(u8, kind, "encrypt-artifacts")) .plaintext else protected: {
-            const namespace = try readHexIdentity(32, iterator);
+        const pin = if (spool_copy) try readHexIdentity(32, iterator) else null;
+        const origin: copy.Source = if (std.mem.startsWith(u8, kind, "encrypt-")) .plaintext else protected: {
+            const namespace = pin orelse try readHexIdentity(32, iterator);
             const current = iterator.next() orelse return error.InvalidArguments;
             if (!std.fs.path.isAbsolute(current)) return error.InvalidArguments;
             break :protected .{ .protected = .{ .namespace = namespace, .keyring = current } };
         };
         const output = iterator.next() orelse return error.InvalidArguments;
         const keyring = iterator.next() orelse return error.InvalidArguments;
-        const report = try copy.run(init.gpa, init.io, source, origin, output, keyring, try parseInputLimit(iterator));
+        const report = try copy.run(init.gpa, init.io, source, origin, pin, output, keyring, try parseInputLimit(iterator));
         defer init.gpa.free(report);
         return printVerification(init.io, report);
     }
@@ -785,6 +787,8 @@ fn printUsage() void {
     std.debug.print("Usage: antfly storage provision-artifacts <absolute-directory> --keyring <absolute-keyring>\n", .{});
     std.debug.print("Usage: antfly storage rewrap-artifacts <absolute-directory> <namespace> <absolute-current-keyring> <absolute-new-keyring>\n", .{});
     std.debug.print("Usage: antfly storage provision-pgwire-spool <absolute-directory> [--keyring <absolute-keyring>]\n", .{});
+    std.debug.print("Usage: antfly storage encrypt-pgwire-spool <plaintext-root> <namespace> <new-root> <new-keyring> [--max-input-bytes N]\n", .{});
+    std.debug.print("Usage: antfly storage rekey-pgwire-spool <protected-root> <namespace> <current-keyring> <new-root> <new-keyring> [--max-input-bytes N]\n", .{});
     std.debug.print("Usage: antfly storage rewrap-pgwire-spool <absolute-directory> <namespace> <absolute-current-keyring> <absolute-new-keyring>\n", .{});
     std.debug.print(
         \\usage: antfly storage migrate --table NAME --to vector-store --job ID [options]

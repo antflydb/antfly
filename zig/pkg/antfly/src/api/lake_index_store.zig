@@ -414,7 +414,7 @@ test "external lake native protected filesystem objects stream, rewrap and authe
         defer obsolete.deinit(a);
         const target = try std.fs.path.join(a, &.{ base, "replacement" });
         defer a.free(target);
-        const report = try @import("../serverless/artifacts/root_copy.zig").run(a, io, root, .{ .protected = .{ .namespace = namespace, .keyring = current } }, target, successor, 1 << 24);
+        const report = try @import("../serverless/artifacts/root_copy.zig").run(a, io, root, .{ .protected = .{ .namespace = namespace, .keyring = current } }, null, target, successor, 1 << 24);
         defer a.free(report);
         const copied = try std.json.parseFromSlice(struct { namespace: []const u8 }, a, report, .{ .ignore_unknown_fields = true });
         defer copied.deinit();
@@ -552,7 +552,7 @@ test "external lake native released filesystem objects migrate and replace data 
     }
     var previous: [32]u8 = @splat(0);
     for ([_][]const u8{ first, second }, 0..) |root, i| {
-        const report = try copy.run(a, io, if (i == 0) source else first, if (i == 0) .plaintext else .{ .protected = .{ .namespace = previous, .keyring = ring } }, root, ring, 1 << 24);
+        const report = try copy.run(a, io, if (i == 0) source else first, if (i == 0) .plaintext else .{ .protected = .{ .namespace = previous, .keyring = ring } }, null, root, ring, 1 << 24);
         defer a.free(report);
         const result = try std.json.parseFromSlice(struct { namespace: []const u8, verified_object_count: u64, logical_bytes: u64 }, a, report, .{ .ignore_unknown_fields = true });
         defer result.deinit();

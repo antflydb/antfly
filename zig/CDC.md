@@ -140,7 +140,7 @@ the same envelope on each node, including nodes with the listener disabled.
 }
 ```
 
-The protected namespace binds the inventory incarnation to the spool data
+The configured namespace binds the inventory incarnation to the spool data
 key. Back up the whole root including `artifact.key`, `artifact.key.lock`
 and the hidden upload inventory. Object names, sizes and fencing metadata
 remain visible. Keep volume encryption enabled.
@@ -161,12 +161,36 @@ that still reference them. Rewrap preserves the data key and payloads.
 Existing plaintext spools keep their original configuration without
 `keyring_path`. The command `antfly storage provision-pgwire-spool DIRECTORY`
 without a keyring uses an existing directory and creates a plaintext spool
-identity if absent. Adding a keyring cannot convert that directory in place.
+identity if absent. To encrypt existing payloads or change the data key,
+stop **all** data and metadata owners, including cleanup workers. Keep
+the source immutable and choose a new destination directory on an
+encrypted volume. Use absolute paths and the source's configured
+namespace. Choose one of these two commands.
 
-Keep the namespace and the fencing inventory with the spool volume. At startup,
-a missing or different spool incarnation prevents the node from serving that
-configuration. A replacement spool requires resynchronizing consumers that were
-bound to the original incarnation.
+```sh
+antfly storage encrypt-pgwire-spool /srv/antfly/plain "$NAMESPACE" \
+  /srv/antfly/protected /run/keys/replication.json
+
+antfly storage rekey-pgwire-spool /srv/antfly/protected "$NAMESPACE" \
+  /run/keys/replication.json /srv/antfly/rekeyed /run/keys/successor.json
+```
+
+Both commands stream the payloads into a private staging directory,
+copy the fencing inventory, reopen the destination and authenticate
+each object against its content ID before publishing the new directory.
+Use `--max-input-bytes N` to bound the total size of source files.
+Save the resulting JSON report. Set `directory`, `namespace` and
+`keyring_path` on every owner to the new directory, the report's
+**new namespace** and the destination keyring before restarting.
+
+The replacement inventory preserves the logical identity used by saved
+slots and seals. The new mount authenticates it with the new data key.
+A fresh empty spool has a different logical identity and requires
+consumer resynchronization. Keep both generations isolated. Never serve
+them concurrently or switch back to the stale copy after writes resume.
+Verify slot progress and consumer delivery before retiring the old root.
+The source remains intact, including any plaintext. Include retained
+encrypted copies in the [key retirement audit](../docs/reference/backup-preflight.md#filesystem-artifact-and-logical-replication-roots).
 
 For cross-node connections, configure the same trusted principal issuer and
 signing authority on each data node. Connect with username

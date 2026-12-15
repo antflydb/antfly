@@ -62,22 +62,31 @@ fn verifyFloor(io: std.Io, file: std.Io.File, name: []const u8) !void {
 
 const floor_prefix = ".upload-fences-v1/floors/";
 
-fn spoolPayload(fs: *const Fs, io: std.Io, file: std.Io.File, path: []const u8, counts: *Counts, scratch: []u8) !void {
-    if (std.mem.startsWith(u8, path, ".upload-inventory/")) return;
-    if (std.mem.startsWith(u8, path, ".upload-fences-v1/locks/") and try file.length(io) == 0) return;
-    if (std.mem.startsWith(u8, path, floor_prefix)) return verifyFloor(io, file, path[floor_prefix.len..]);
-    var encoded: [175]u8 = undefined;
+pub fn spoolBinding(io: std.Io, file: std.Io.File, path: []const u8, encoded: *[175]u8) !?[]const u8 {
+    if (std.mem.startsWith(u8, path, ".upload-inventory/")) return null;
+    if (std.mem.startsWith(u8, path, ".upload-fences-v1/locks/") and try file.length(io) == 0) return null;
+    if (std.mem.startsWith(u8, path, floor_prefix)) {
+        try verifyFloor(io, file, path[floor_prefix.len..]);
+        return null;
+    }
     var parts = std.mem.splitScalar(u8, path, '/');
     const family = parts.next().?;
     const first = parts.next() orelse return error.InvalidArtifactId;
     const second = parts.next() orelse return error.InvalidArtifactId;
     const id = if (std.mem.eql(u8, family, "sha256") and first.len == 2 and second.len == 62)
-        try std.fmt.bufPrint(&encoded, "sha256:{s}{s}", .{ first, second })
+        try std.fmt.bufPrint(encoded, "sha256:{s}{s}", .{ first, second })
     else if (std.mem.eql(u8, family, "graph") and first.len == 64 and second.len == 32)
-        try std.fmt.bufPrint(&encoded, "sha256:{s}:graph:{s}:{s}", .{ parts.next() orelse return error.InvalidArtifactId, first, second })
+        try std.fmt.bufPrint(encoded, "sha256:{s}:graph:{s}:{s}", .{ parts.next() orelse return error.InvalidArtifactId, first, second })
     else
         return error.InvalidArtifactId;
     if (parts.next() != null) return error.InvalidArtifactId;
+    _ = try store.sha256ChecksumFromArtifactId(id);
+    return id;
+}
+
+fn spoolPayload(fs: *const Fs, io: std.Io, file: std.Io.File, path: []const u8, counts: *Counts, scratch: []u8) !void {
+    var encoded: [175]u8 = undefined;
+    const id = try spoolBinding(io, file, path, &encoded) orelse return;
     const checksum = try store.sha256ChecksumFromArtifactId(id);
     var reader = try fs.mount.?.reader(file, io, id, .none);
     defer reader.deinit();
@@ -140,7 +149,7 @@ pub fn run(a: Allocator, io: std.Io, directory: []const u8, namespace: Digest, k
     if (marker.kind != .file or marker.size > limit) return error.InvalidArtifactKey;
     var fs = if (spool) try Fs.openReplicationSpool(a, directory, keyring) else try Fs.openArtifacts(a, directory, keyring, namespace);
     defer fs.deinit();
-    if (spool) try fs.verifySpoolIdentity(io, namespace);
+    if (spool) _ = try fs.verifySpoolIdentity(io, namespace);
     var verifier: ?Verifier = if (spool) null else try Verifier.init(a, pages, &fs.mount.?.key);
     defer if (verifier) |*v| v.deinit();
     const dependency = fs.keyDependency().?;

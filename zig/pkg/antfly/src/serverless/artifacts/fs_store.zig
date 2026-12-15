@@ -287,14 +287,16 @@ pub const FsStore = struct {
         return openProtected(a, directory, .{ .owner = spool_owner, .provider = ring.provider() });
     }
 
+    pub fn createProtectedSpool(a: Allocator, io: std.Io, directory: []const u8, path: []const u8) !FsStore {
+        var ring = LocalKeyring{ .alloc = a, .io = io, .path = path };
+        return createProtected(a, directory, .{ .owner = spool_owner, .provider = ring.provider() });
+    }
+
     pub fn provisionReplicationSpool(a: Allocator, directory: []const u8, keyring_path: ?[]const u8) ![32]u8 {
         var impl = threadedIo();
         defer impl.deinit();
         const io = impl.io();
-        var files = if (keyring_path) |path| protected_root: {
-            var ring = LocalKeyring{ .alloc = a, .io = io, .path = path };
-            break :protected_root try createProtected(a, directory, .{ .owner = spool_owner, .provider = ring.provider() });
-        } else plain: {
+        var files = if (keyring_path) |path| try createProtectedSpool(a, io, directory, path) else plain: {
             const volume = try std.Io.Dir.cwd().openDir(io, directory, .{ .follow_symlinks = false });
             volume.close(io);
             break :plain try initExisting(a, directory);
@@ -356,8 +358,23 @@ pub const FsStore = struct {
 
     /// Immutable recovery copies must not be repaired, fenced or created by
     /// an audit. A non-null expected incarnation disables provisioning.
-    pub fn verifySpoolIdentity(self: *const FsStore, io: std.Io, expected: [32]u8) !void {
-        _ = try self.spoolIdentity(io, expected, .none);
+    pub fn verifySpoolIdentity(self: *const FsStore, io: std.Io, expected: [32]u8) ![32]u8 {
+        return self.spoolIdentity(io, expected, .none);
+    }
+
+    /// Slot seals and upload scopes retain the logical identity across a
+    /// verified offline copy. Configuration pins the new physical mount.
+    pub fn successorIdentity(self: *const FsStore, logical: [32]u8) ![68]u8 {
+        const mount = self.mount orelse return error.ArtifactKeyRequired;
+        if (std.mem.allEqual(u8, &logical, 0)) return error.ArtifactUploadFenceCorrupt;
+        var encoded: [68]u8 = undefined;
+        encoded[0..4].* = "ASI3".*;
+        encoded[4..36].* = logical;
+        var mac = std.crypto.auth.hmac.sha2.HmacSha256.init(&mount.key);
+        mac.update("antfly/pgwire/spool-successor/v1\x00");
+        mac.update(encoded[0..36]);
+        mac.final(encoded[36..68]);
+        return encoded;
     }
 
     fn spoolIdentity(self: *const FsStore, io: std.Io, expected: ?[32]u8, cancellation: CancellationToken) ![32]u8 {
@@ -369,9 +386,15 @@ pub const FsStore = struct {
         if (dir.openFile(io, path, .{ .follow_symlinks = false })) |file| {
             defer file.close(io);
             var encoded: [68]u8 = undefined;
-            if (try file.length(io) != encoded.len or try file.readPositionalAll(io, &encoded, 0) != encoded.len or
-                !std.mem.eql(u8, encoded[0..4], magic)) return error.ArtifactUploadFenceCorrupt;
+            if (try file.length(io) != encoded.len or try file.readPositionalAll(io, &encoded, 0) != encoded.len) return error.ArtifactUploadFenceCorrupt;
             id = encoded[4..36].*;
+            if (self.mount != null and std.mem.eql(u8, encoded[0..4], "ASI3")) {
+                const authenticated = try self.successorIdentity(id);
+                if (!std.crypto.timing_safe.eql([32]u8, authenticated[36..68].*, encoded[36..68].*)) return error.ArtifactUploadFenceCorrupt;
+                if (expected) |pin| if (!std.meta.eql(pin, authenticated[36..68].*)) return error.PgSpoolStorageUnsupported;
+                return id;
+            }
+            if (!std.mem.eql(u8, encoded[0..4], magic)) return error.ArtifactUploadFenceCorrupt;
             var checksum: [32]u8 = undefined;
             std.crypto.hash.sha2.Sha256.hash(encoded[0..36], &checksum, .{});
             if (!std.meta.eql(checksum, encoded[36..68].*) or std.mem.allEqual(u8, &id, 0)) return error.ArtifactUploadFenceCorrupt;

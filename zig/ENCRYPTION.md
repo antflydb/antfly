@@ -3485,11 +3485,42 @@ Wrapping-key rotation preserves that namespace. The keyring is consulted
 during provisioning, mount and rotation. Individual reads and writes use
 the mounted key.
 
+For offline plaintext migration use `storage encrypt-pgwire-spool`. For
+data-key replacement use `storage rekey-pgwire-spool`. Both require the
+existing mount namespace, stopped owners and a new destination directory.
+The [copy implementation](pkg/antfly/src/serverless/artifacts/root_copy.zig)
+shares the lake staging, tree scan, input limits and publication checks.
+The spool adapter reads protected pages or plaintext in bounded chunks
+and seals the destination under the original content ID. The destination
+audit verifies each payload digest before publication. The source remains
+intact and must be tracked through cutover and disposal.
+
+The successor inventory stores `ASI3`, the 32-byte logical namespace of
+the source slot seals and a 32-byte HMAC-SHA-256 tag. The new root key
+authenticates the domain `antfly/pgwire/spool-successor/v1`, a zero byte,
+the magic and the logical namespace. Configure the returned tag as the
+new physical namespace on every owner. Mounting verifies both the tag
+and configured pin before exposing the logical namespace to replication.
+This preserves previously acknowledged progress and upload fencing
+across repeated copies. Never operate both generations concurrently.
+
+[Packaged replication tests](e2e/antfly/test_pgwire_replication.py)
+with stripped Debug CLI `6cd383649114` checked offline conversion of an
+880,000-byte plaintext object and subsequent data-key replacement.
+It rejected corrupt payloads, exceeded input limits and stale namespaces. PostgreSQL 18.7 resumed
+after a crash during which the stopped spool was encrypted or rekeyed.
+Both cases moved the original directory offline before restart and the
+rekey case also removed the original keyring. Committing a prepared
+transaction delivered its marker once without replaying acknowledged
+rows. The plaintext writer was the current build. The v0.3.10 release
+predates the spool provisioning command.
+
 Stripped Debug tests checked physical ciphertext, payload stability across
 rewrap, namespace substitution and stale writer rejection. PostgreSQL 18.7
 clients resumed after a crash and rewrap, and across Raft node changes and
-a range split and merge. A protected QuePaxa cluster rejected the stale
-keyring at startup and reopened all three data nodes with the successor.
+a range split and merge. A protected QuePaxa cluster rejected both a
+stale keyring after rewrap and a stale mount pin after rekey. All three
+data nodes reopened with the correct configuration in each case.
 QuePaxa cross-node logical streaming remains unverified. Separate attempts
 stopped during DDL readiness or trusted-principal session admission before
 streaming began.

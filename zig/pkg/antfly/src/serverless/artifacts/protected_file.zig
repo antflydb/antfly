@@ -81,6 +81,33 @@ pub const Mount = struct {
         try writer.finish();
     }
 
+    /// The destination audit verifies the plaintext digest against the ID
+    /// before publication. No plaintext staging file is needed.
+    pub fn copyFrom(self: *const Mount, a: Allocator, io: std.Io, id: []const u8, previous: ?*const Mount, file: std.Io.File, out: std.Io.File, scratch: []u8) !void {
+        var source = if (previous) |old| try old.reader(file, io, id, .none) else null;
+        defer if (source) |*input| input.deinit();
+        const length = if (source) |*input| input.length else try file.length(io);
+        var protection = self.scope(io, id);
+        defer protection.deinit();
+        var buffer: [4096]u8 = undefined;
+        var output = out.writer(io, &buffer);
+        const writer = try a.create(pages.WriterFor(Destination));
+        defer a.destroy(writer);
+        try writer.init(.{ .out = &output.interface }, &protection, 0);
+        defer writer.deinit();
+        var offset: u64 = 0;
+        while (offset < length) {
+            const bytes = scratch[0..@min(scratch.len, length - offset)];
+            if (source) |*input| {
+                try input.readInto(offset, bytes);
+            } else if (try file.readPositionalAll(io, bytes, offset) != bytes.len) return error.SourceFileChanged;
+            try writer.append(bytes);
+            offset += bytes.len;
+        }
+        try writer.finish();
+        try output.end();
+    }
+
     pub fn reader(self: *const Mount, file: std.Io.File, io: std.Io, id: []const u8, token: Token) !Reader {
         var protection = self.scope(io, id);
         defer protection.deinit();

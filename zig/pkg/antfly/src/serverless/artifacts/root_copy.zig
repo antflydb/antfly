@@ -50,13 +50,19 @@ fn generation(path: []const u8, info: Io.File.Stat) Digest {
 
 const Copy = struct {
     root: []const u8,
-    origin: Objects.Origin,
-    destination: *const Objects,
+    transfer: union(enum) {
+        objects: struct { origin: Objects.Origin, destination: *const Objects },
+        spool: struct { source: *const Fs, destination: *const Fs, identity: [68]u8 },
+    },
     scratch: []u8,
 
     fn member(self: Copy, a: A, io: Io, dir: Io.Dir, path: []const u8, info: Io.File.Stat) !void {
         if (std.mem.eql(u8, path, "artifact.key") or std.mem.eql(u8, path, "artifact.key.lock")) {
-            if (self.origin == .plaintext or info.kind != .file) return error.ArtifactKeyRequired;
+            const plaintext = switch (self.transfer) {
+                .objects => |objects| objects.origin == .plaintext,
+                .spool => |spool| spool.source.mount == null,
+            };
+            if (plaintext or info.kind != .file) return error.ArtifactKeyRequired;
             if (std.mem.eql(u8, path, "artifact.key.lock") and info.size != 0) return error.InvalidArtifactKey;
             return;
         }
@@ -67,12 +73,26 @@ const Copy = struct {
         } else {
             const file = try dir.openFile(io, path, .{ .follow_symlinks = false });
             defer file.close(io);
-            const binding = try audit.objectBinding(io, file, path);
             const out = try cwd().createFile(io, target, .{ .exclusive = true, .permissions = .fromMode(0o600) });
             defer out.close(io);
-            if (binding) |object| {
-                try self.destination.copy(io, self.origin, file, out, object.bucket, object.key);
-            } else {
+            const copied = switch (self.transfer) {
+                .objects => |objects| blk: {
+                    const object = try audit.objectBinding(io, file, path) orelse break :blk false;
+                    try objects.destination.copy(io, objects.origin, file, out, object.bucket, object.key);
+                    break :blk true;
+                },
+                .spool => |spool| blk: {
+                    if (std.mem.eql(u8, path, ".upload-inventory/.spool-identity-v1")) {
+                        try out.writePositionalAll(io, &spool.identity, 0);
+                        break :blk true;
+                    }
+                    var encoded: [175]u8 = undefined;
+                    const id = try audit.spoolBinding(io, file, path, &encoded) orelse break :blk false;
+                    try spool.destination.mount.?.copyFrom(a, io, id, spool.source.mount, file, out, self.scratch);
+                    break :blk true;
+                },
+            };
+            if (!copied) {
                 // Upload inventory and verified fence records stay in their
                 // operational format. They contain no object payloads.
                 var offset: u64 = 0;
@@ -120,7 +140,7 @@ fn scan(a: A, io: Io, root: []const u8, limit: u64, copy: ?Copy) !Digest {
     return digest;
 }
 
-pub fn run(a: A, io: Io, source: []const u8, origin: Source, output: []const u8, keyring: []const u8, limit: u64) ![]u8 {
+pub fn run(a: A, io: Io, source: []const u8, origin: Source, spool_pin: ?Digest, output: []const u8, keyring: []const u8, limit: u64) ![]u8 {
     for ([_][]const u8{ source, output, keyring }) |path| if (!std.fs.path.isAbsolute(path)) return error.InvalidArguments;
     const parent = std.fs.path.dirname(output) orelse return error.InvalidArguments;
     const base = std.fs.path.basename(output);
@@ -139,11 +159,10 @@ pub fn run(a: A, io: Io, source: []const u8, origin: Source, output: []const u8,
     defer if (lock) |file| file.unlock(io);
     var old = switch (origin) {
         .plaintext => try Fs.initExisting(a, source),
-        .protected => |prior| try Fs.openArtifacts(a, source, prior.keyring, prior.namespace),
+        .protected => |prior| if (spool_pin != null) try Fs.openReplicationSpool(a, source, prior.keyring) else try Fs.openArtifacts(a, source, prior.keyring, prior.namespace),
     };
     defer old.deinit();
-    var reader: ?Objects = if (old.mount) |m| try Objects.init(a, pages, &m.key) else null;
-    defer if (reader) |*r| r.deinit();
+    const logical = if (spool_pin) |pin| try old.verifySpoolIdentity(io, pin) else null;
 
     var nonce: [16]u8 = undefined;
     try io.randomSecure(&nonce);
@@ -153,28 +172,44 @@ pub fn run(a: A, io: Io, source: []const u8, origin: Source, output: []const u8,
     defer cwd().deleteTree(io, staging) catch {};
     const root = try std.fs.path.join(a, &.{ staging, "root" });
     defer a.free(root);
-    const namespace = try Fs.provisionArtifacts(a, root, keyring);
+    var namespace: Digest = undefined;
     const before = blk: {
-        var fresh = try Fs.openArtifacts(a, root, keyring, namespace);
-        defer fresh.deinit();
-        var writer = try Objects.init(a, pages, &fresh.mount.?.key);
-        defer writer.deinit();
         const scratch = try a.alloc(u8, 256 * 1024);
         defer {
             std.crypto.secureZero(u8, scratch);
             a.free(scratch);
         }
+        if (logical) |id| {
+            var fresh = try Fs.createProtectedSpool(a, io, root, keyring);
+            defer fresh.deinit();
+            const identity = try fresh.successorIdentity(id);
+            namespace = identity[36..68].*;
+            break :blk try scan(a, io, source, limit, .{
+                .root = root,
+                .transfer = .{ .spool = .{ .source = &old, .destination = &fresh, .identity = identity } },
+                .scratch = scratch,
+            });
+        }
+        namespace = try Fs.provisionArtifacts(a, root, keyring);
+        var fresh = try Fs.openArtifacts(a, root, keyring, namespace);
+        defer fresh.deinit();
+        var reader: ?Objects = if (old.mount) |m| try Objects.init(a, pages, &m.key) else null;
+        defer if (reader) |*r| r.deinit();
+        var writer = try Objects.init(a, pages, &fresh.mount.?.key);
+        defer writer.deinit();
         break :blk try scan(a, io, source, limit, .{
             .root = root,
-            .origin = if (reader) |*r| .{ .protected = r } else .plaintext,
-            .destination = &writer,
+            .transfer = .{ .objects = .{ .origin = if (reader) |*r| .{ .protected = r } else .plaintext, .destination = &writer } },
             .scratch = scratch,
         });
     };
     // Output includes authentication tags and a new envelope. Only source
     // bytes count against the operator's input limit.
-    const report = try audit.run(a, io, root, namespace, keyring, false, std.math.maxInt(u64));
+    const report = try audit.run(a, io, root, namespace, keyring, spool_pin != null, std.math.maxInt(u64));
     errdefer a.free(report);
+    if (spool_pin) |pin| {
+        if (!std.meta.eql(logical.?, try old.verifySpoolIdentity(io, pin))) return error.SourceFileChanged;
+    }
     if (!std.meta.eql(before, try scan(a, io, source, limit, null))) return error.SourceFileChanged;
     try Io.Dir.renamePreserve(.cwd(), root, .cwd(), output, io);
     try sync(io, parent);
