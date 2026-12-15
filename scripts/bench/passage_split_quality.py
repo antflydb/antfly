@@ -408,6 +408,25 @@ def receipts(
     return activations, rows[:count]
 
 
+def ordered_digests(text, seed, count):
+    """Require one physical-ID digest per checked probe before and after reopen."""
+    found = re.findall(
+        r"^split_rank order=(\d+) pass=([01]) ordinal=(\d+) sha256=([a-f0-9]{64})$",
+        text,
+        re.M,
+    )
+    if count < 1 or len(found) != 2 * count or text.count("split_rank ") != len(found):
+        raise ValueError("incomplete ordered ranking proof")
+    result = []
+    for index, (order, phase, ordinal, digest) in enumerate(found):
+        if int(order) != seed or (int(phase), int(ordinal)) != divmod(index, count):
+            raise ValueError("misordered ranking proof")
+        result.append(digest)
+    if result[:count] != result[count:]:
+        raise ValueError("changed ordered ranking on reopen")
+    return result[:count]
+
+
 def guarded_routing(text, *, diagnostic=None):
     """Count logical prefix requests for guarded splits, excluding fresh rows."""
     events = re.findall(r"(?:split_reuse members=|split_exact_routing)[^\n]*", text)

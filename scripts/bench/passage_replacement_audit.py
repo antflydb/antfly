@@ -33,6 +33,7 @@ def _verify(text, mode, *, late_control):
         if not ok:
             raise ValueError(message)
 
+    require("split_routing_check " not in text, "routing oracle changes timed I/O")
     require(
         "passage_replay_inventory " not in text, "journal inventory changes timed I/O"
     )

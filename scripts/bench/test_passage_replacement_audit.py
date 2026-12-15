@@ -44,6 +44,13 @@ passage_process_reopen open_ns=15 document_ns=10 applied=22 ordered_hbc_hits=100
 
 
 class AuditTest(unittest.TestCase):
+    def test_routing_oracle_cannot_qualify(self):
+        with self.assertRaisesRegex(ValueError, "routing oracle"):
+            audit(
+                trial() + "split_routing_check members=10 mismatches=0\n",
+                "matching_rows",
+            )
+
     def test_inventory_probe_cannot_qualify(self):
         with self.assertRaisesRegex(ValueError, "journal inventory"):
             audit(trial() + "passage_replay_inventory foreground=2\n", "matching_rows")

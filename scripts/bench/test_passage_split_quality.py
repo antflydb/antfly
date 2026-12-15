@@ -14,7 +14,7 @@
 # limitations under the License.
 
 import unittest
-from passage_split_mirror import verify as verify_mirrors
+from passage_split_mirror import require_matching, verify as verify_mirrors
 from passage_split_quality import (
     boundary_ties,
     clustered_recall,
@@ -33,6 +33,10 @@ def make_log(seed, reuse):
     for phase in range(2):
         for index in range(72):
             scope = index // 9
+            lines.append(
+                f"split_rank order={seed} pass={phase} ordinal={index} sha256="
+                + "b" * 64
+            )
             lines.append(
                 f"split_quality order={seed} pass={phase} ordinal={index} scope={scope} "
                 f"tenant={scope % 2} held_out={str(index % 9 != 0).lower()} hits10=7 hits100={84 + reuse}"
@@ -109,18 +113,38 @@ class SplitQuality(unittest.TestCase):
             "exact": make_log(17, False),
             "default": log + "split_exact_routing members=10\n",
             "matching_rows": log
+            + "split_routing_check members=10 mismatches=0\n"
             + "split_matching members=10 guarded=true groups=4 prefix=8 requested=2\nsplit_diagnostic matching_rows\n",
         }
 
         def check():
             return verify_mirrors(logs, 17, False, None, "a" * 64)
 
+        require_matching(check())
+        self.assertEqual(check()["verified_routing_rows"], 10)
         self.assertEqual(check()["changed_from_default"], 0)
+        self.assertEqual(check()["ordered_changes_from_default"]["matching_rows"], 0)
         original = logs["matching_rows"]
+        tag = "ordinal=0 sha256=" + "b" * 64
+        changed = "ordinal=0 sha256=" + "c" * 64
+        logs["matching_rows"] = original.replace(tag, changed)
+        self.assertEqual(check()["changed_from_default"], 0)
+        self.assertEqual(check()["ordered_changes_from_default"]["matching_rows"], 1)
+        with self.assertRaisesRegex(ValueError, "changed scoped"):
+            require_matching(check())
         logs["matching_rows"] = original.replace("hits10=7", "hits10=6")
         self.assertEqual(check()["changed_from_default"], 72)
         for bad in (
             logs["default"],
+            original.replace("mismatches=0", "mismatches=1"),
+            original.replace(
+                "split_routing_check members=10", "split_routing_check members=9"
+            ),
+            original.replace("split_routing_check", "unchecked"),
+            original.replace(tag, changed, 1),
+            original.replace(tag, "ordinal=1 sha256=" + "b" * 64),
+            original.replace(tag, ""),
+            original + "split_rank truncated\n",
             original.replace("a" * 64, "f" * 64),
             original.replace(
                 "guarded=true groups=4", "guarded=false groups=10"

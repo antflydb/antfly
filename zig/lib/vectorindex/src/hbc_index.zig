@@ -9721,6 +9721,22 @@ fn matchingRowsExperiment(self: anytype, txn: anytype, options: hbc_runtime.Batc
         reads = plan.reads;
         if (reads > 0) try loadTransformedVectorIdsIntoMatrix(self, txn, plan.selected[0..reads], matrix[0 .. reads * self.config.dims], options);
         scatterMatchingRows(matrix, self.config.dims, plan.slots);
+        // Diagnostic only. Equal quantized rows can still have different
+        // original coordinates. Load all originals through the same pinned
+        // read view, independently of the representative plan.
+        if (self.verifySplitRoutingMatrix()) {
+            const exact = try self.alloc.alloc(f32, matrix.len);
+            defer self.alloc.free(exact);
+            try loadTransformedVectorIdsIntoMatrix(self, txn, ids, exact, options);
+            const dims = self.config.dims;
+            var mismatches: usize = 0;
+            for (0..ids.len) |row| {
+                const start = row * dims;
+                if (!std.mem.eql(u8, std.mem.sliceAsBytes(matrix[start..][0..dims]), std.mem.sliceAsBytes(exact[start..][0..dims]))) mismatches += 1;
+            }
+            std.debug.print("split_routing_check members={} mismatches={}\n", .{ ids.len, mismatches });
+            if (mismatches != 0) return error.ChangedExactSplitRouting;
+        }
     }
     std.debug.print("split_matching members={} guarded={} groups={} prefix={} requested={}\nsplit_diagnostic matching_rows\n", .{ ids.len, guarded, groups, prefix, reads });
 }
