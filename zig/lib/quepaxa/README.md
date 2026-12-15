@@ -810,8 +810,11 @@ pin and rechecks it at snapshot export and the final source fence. The receiver
 rechecks the enrollment before accepting the copy, adopting graph producer
 proofs, or recording cutover. During snapshot and tail transfer, graph
 transactions can pin the existing routes until native handoff completes.
-The test verifies retention of a graph write during the paused snapshot,
-traversal of the replayed edge after cutover, and rejection of a new cycle.
+The test verifies retention of a graph write during the paused snapshot and
+traversal of the replayed edge after cutover. The DAG case stops all data voters
+and reopens a quorum on its original disks, leaving the last reported Raft
+leader offline in the Raft case. The recovered quorum serves the replayed edge
+and rejects a new cycle.
 [Active graph merge test](../../e2e/antfly/test_online_merge_recovery.py)
 
 The release gates include broader shard merge and relocation coverage, production

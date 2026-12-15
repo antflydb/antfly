@@ -2516,8 +2516,11 @@ def test_online_merge_moves_active_graph_index(
         "limit": 10,
     }
 
-    def has_edge(cluster, session, table, expected):
-        for base in cluster.data_api_urls:
+    def has_edge(cluster, session, table, expected, *, voters=None):
+        if voters is None:
+            voters = range(len(cluster.data_api_urls))
+        for voter in voters:
+            base = cluster.data_api_urls[voter]
             response = session.post(
                 f"{base}/tables/{table}/query", json=query, timeout=10
             )
@@ -2555,7 +2558,11 @@ def test_online_merge_moves_active_graph_index(
             lambda: has_edge(cluster, session, table, target), timeout_s=90
         ), cluster.debug_logs()
 
+    surviving_group = None
+
     def write_after_snapshot(cluster, _table_id, donor, receiver, table, seeded):
+        nonlocal surviving_group
+        surviving_group = receiver
         assert wait_until(owner_link_fault.observed, timeout_s=90), cluster.debug_logs()
 
         def donor_retained_head():
@@ -2636,14 +2643,34 @@ def test_online_merge_moves_active_graph_index(
         ), cluster.debug_logs()
 
         if dag:
+            # Reopen two of the three original disks. Exclude the last
+            # reported Raft leader so its local projection cannot serve reads.
+            assert surviving_group is not None
+            excluded = cluster.data_node_ids[0]
+            if cluster.backend == "raft":
+                leader = cluster.wait_for_group_leader(surviving_group)
+                excluded = int(leader["leader_store_id"])
+                assert excluded in cluster.data_node_ids, leader
+            voters = tuple(
+                index
+                for index, node_id in enumerate(cluster.data_node_ids)
+                if node_id != excluded
+            )
+            cluster.restart_cold_majority(metadata=False, voters=voters)
+            assert wait_until(
+                lambda: has_edge(cluster, session, table, target, voters=voters),
+                timeout_s=60,
+            ), cluster.debug_logs()
             response = session.post(
-                f"{cluster.data_api_urls[0]}/tables/{table}/batch",
+                f"{cluster.data_api_urls[voters[0]]}/tables/{table}/batch",
                 json={"inserts": {target: {"neighbors": [source]}}},
                 timeout=30,
             )
             assert response.status_code == 409, (response.text, cluster.debug_logs())
             assert response.json()["code"] == "graph_cycle", response.text
-            assert has_edge(cluster, session, table, target), cluster.debug_logs()
+            assert has_edge(cluster, session, table, target, voters=voters), (
+                cluster.debug_logs()
+            )
 
 
 @backups.both_replication_backends
