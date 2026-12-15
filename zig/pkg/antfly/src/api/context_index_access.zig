@@ -643,7 +643,7 @@ test "auth row filter search scopes pin ranked lists and manual graph generation
         try std.testing.expectEqual(2, selected.index_fences.len);
         request.index_alias_fences = selected.index_fences;
         request.recorded_context_audience = .{ .artifacts = selected.roots, .allowed_source_ids = &.{"srv:20"} };
-        try @import("distributed_graph.zig").requireArtifactTraversal(request);
+        try @import("distributed_graph.zig").requireArtifactTraversal(a, request);
         request.graph_queries = &.{};
         request.graph_retrievers = &.{.{ .name = "walk", .start_set = "base", .query = graph.query }};
         request.index_alias_fences = &.{.{ .name = "text", .incarnation = 42 }};

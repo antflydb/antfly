@@ -2020,6 +2020,37 @@ def _manual_match(*, mode, target_table):
 
 
 def _check_manual_match(api, path, *, allowed, marker, target_table=None):
+    # Both predicates must survive coordination. For a qualified endpoint the
+    # target's own row, not a same-key document on the source, decides admission.
+    query = _manual_match(mode="return", target_table=target_table)
+    nodes = query["graph_queries"]["matches"]["match"]["nodes"]
+    nodes["a"]["filter"] = {"ids": ["origin"]}
+    target = "public destination" if target_table else "public target"
+    nodes["b"]["filter"] = {"term": target, "path": "/body"}
+    filtered = api.request_raw("POST", path, json=query)
+    if allowed:
+        assert filtered.status_code == 200, filtered.text
+        (row,) = filtered.json()["responses"][0]["graph_results"]["matches"]["rows"]
+        assert row["a"]["key"] == "origin"
+        assert row["b"]["document"]["body"] == target
+        assert marker in str(row["b"]["document"]["_artifacts"]["brief"])
+        nodes["b"]["filter"]["term"] = "wrong table"
+        excluded = api.request_raw("POST", path, json=query)
+        assert excluded.status_code == 200, excluded.text
+        assert not excluded.json()["responses"][0]["graph_results"]["matches"].get(
+            "rows"
+        )
+        assert "_artifacts" not in excluded.text
+        # Reading a projection does not authorize testing arbitrary producer
+        # values through the existence of a match.
+        nodes["b"]["filter"] = {"term": "private", "path": "/_artifacts/brief/value"}
+        rejected = api.request_raw("POST", path, json=query)
+        assert rejected.status_code == 422, rejected.text
+        assert "rows" not in rejected.json()
+    else:
+        assert filtered.status_code == 403, filtered.text
+        assert marker not in filtered.text
+
     for mode in ("return", "compute", "where"):
         response = api.request_raw(
             "POST",

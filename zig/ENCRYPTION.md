@@ -3267,9 +3267,19 @@ with `not_equal` and test for an absent edge with `not_exists`. A probe
 involving the qualified target must follow a single outward hop from
 the source. The target cannot start another expansion. The target's
 table, row and producer grants still govern the returned document.
-Document predicates, unbounded projections, and generated evaluation with whole bindings,
-wildcards or exclusions remain unsupported. Legacy patterns exclude
-document predicates. Stripped Debug CLI `4ac15fb3913c`
+Protected MATCH admits document IDs and predicates on ordinary stored
+fields. Anchor reads retain the authorized producer audience. A qualified
+terminal evaluates the predicate on its own authorized row. Generated
+and reserved paths remain unsupported as node predicates, including
+inside Boolean expressions. Unbounded projections and generated
+evaluation with whole bindings, wildcards or exclusions remain
+unsupported. Legacy patterns exclude document predicates.
+
+Stripped Debug CLI `75c9944c34b5` passed eight same-table and
+cross-table cases on one and three shards, in ordinary directories
+and on encrypted APFS. The tests cover matching and nonmatching
+stored fields, generated-path rejection, revocation, restart and
+regrant. Stripped Debug CLI `4ac15fb3913c`
 verified incoming and outgoing MATCH bindings on one and three shards in
 directories and on encrypted APFS. Revoking source access denied both
 directions through restart. Regrant restored the bindings, and a source

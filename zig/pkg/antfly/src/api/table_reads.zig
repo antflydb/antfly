@@ -5652,7 +5652,7 @@ pub const ProvisionedTableReadSource = struct {
         }
 
         if (requiresDistributedGraphCoordinator(group_ids.len, req)) {
-            try distributed_graph.requireArtifactTraversal(req);
+            try distributed_graph.requireArtifactTraversal(alloc, req);
             const base_req = graphCoordinatorBaseRequest(req);
             // Several ranked lists fuse once, globally, before graph operations
             // read the result.
@@ -8477,7 +8477,7 @@ pub const HostedProvisionedTableReadSource = struct {
         }
 
         if (requiresDistributedGraphCoordinator(group_ids.len, req)) {
-            try distributed_graph.requireArtifactTraversal(req);
+            try distributed_graph.requireArtifactTraversal(alloc, req);
             const base_req = graphCoordinatorBaseRequest(req);
             // Several ranked lists fuse once, globally, before graph operations
             // read the result.
@@ -9962,6 +9962,7 @@ fn completeGraphMatchAnchorRequest(
         .order_by = &complete_match_anchor_order,
         .search_after = search_after,
         .limit = distributed_graph.complete_match_anchor_page_size,
+        .recorded_context_audience = req.recorded_context_audience,
         .graph_table_read_authorizer = req.graph_table_read_authorizer,
         .execution_deadline_ns = req.execution_deadline_ns,
         .cancellation = req.cancellation,
@@ -21720,6 +21721,7 @@ fn consumerTests() type {
                 .filter_doc_ids_positive = true,
                 .exclude_doc_ids = &excluded_doc_ids,
                 .execution_deadline_ns = 1234,
+                .recorded_context_audience = .{ .artifacts = &.{"brief"}, .allowed_source_ids = &.{"t:1"} },
                 .require_algebraic_filter_resolution = true,
             }, &.{});
 
@@ -21750,6 +21752,8 @@ fn consumerTests() type {
             try std.testing.expect(anchors.resolved_doc_filter == null);
             try std.testing.expect(anchors.resolved_text_doc_filter == null);
             try std.testing.expectEqual(@as(?u64, 1234), anchors.execution_deadline_ns);
+            try std.testing.expectEqualStrings("brief", anchors.recorded_context_audience.?.artifacts[0]);
+            try std.testing.expectEqualStrings("t:1", anchors.recorded_context_audience.?.allowed_source_ids[0]);
             try std.testing.expect(!anchors.require_algebraic_filter_resolution);
 
             var filtered_anchors = anchors;
@@ -29599,7 +29603,7 @@ fn consumerTests() type {
             var req = public.req;
             req.recorded_context_audience = .{ .artifacts = &.{ "brief", "edges" }, .allowed_source_ids = &.{ "t:1", "t:2" } };
             req.index_alias_fences = &.{ .{ .name = "graph_v1", .incarnation = 47 }, .{ .name = "brief_search", .incarnation = 91 } };
-            try distributed_graph.requireArtifactTraversal(req);
+            try distributed_graph.requireArtifactTraversal(alloc, req);
             const encoded = try encodeQueryRequest(alloc, graphCoordinatorBaseRequest(req));
             defer alloc.free(encoded);
             var round_trip = try query_contract.parseQueryRequest(alloc, null, "docs", encoded);
@@ -29609,11 +29613,11 @@ fn consumerTests() type {
             try std.testing.expectEqualStrings("brief_search", round_trip.req.full_text_queries[0].index_name);
             try std.testing.expectEqual(0, round_trip.req.graph_queries.len);
             req.dense_queries = &.{.{ .name = "dense", .index_name = "vectors", .query = .{ .vector = &.{1} } }};
-            try std.testing.expectError(error.UnsupportedQueryRequest, distributed_graph.requireArtifactTraversal(req));
+            try std.testing.expectError(error.UnsupportedQueryRequest, distributed_graph.requireArtifactTraversal(alloc, req));
             req.index_alias_fences = &.{ .{ .name = "graph_v1", .incarnation = 47 }, .{ .name = "brief_search", .incarnation = 91 }, .{ .name = "vectors", .incarnation = 92 } };
-            try distributed_graph.requireArtifactTraversal(req);
+            try distributed_graph.requireArtifactTraversal(alloc, req);
             req.sparse_queries = &.{.{ .name = "sparse", .index_name = "other", .query = .{ .indices = &.{1}, .values = &.{1} } }};
-            try std.testing.expectError(error.UnsupportedQueryRequest, distributed_graph.requireArtifactTraversal(req));
+            try std.testing.expectError(error.UnsupportedQueryRequest, distributed_graph.requireArtifactTraversal(alloc, req));
         }
 
         test "unsupported graph query modes fail closed" {

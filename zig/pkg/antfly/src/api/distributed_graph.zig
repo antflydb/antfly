@@ -2008,7 +2008,7 @@ pub fn executeCrossRangeWithMatchAnchors(
 
 /// Protected traversals must use scoped edge RPCs for every adjacency read.
 /// Noncanonical expansion and metric hydration have separate contracts.
-pub fn requireArtifactTraversal(req: db_mod.types.SearchRequest) !void {
+pub fn requireArtifactTraversal(alloc: std.mem.Allocator, req: db_mod.types.SearchRequest) !void {
     const audience = req.recorded_context_audience orelse return;
     try audience.validate();
     if (req.graph_queries.len == 0 or req.graph_metric_queries.len != 0 or req.graph_metric_rerank != null)
@@ -2055,13 +2055,13 @@ pub fn requireArtifactTraversal(req: db_mod.types.SearchRequest) !void {
                     if (query.include_documents and (query.include_all_fields or query.fields.len == 0 or
                         (query.defer_document_projection and (!req.evaluation_graph or req.evaluation_json.len == 0))))
                         return error.UnsupportedQueryRequest;
-                    try requireArtifactPatternNodes(pattern.anchor_alias, .{
+                    try requireArtifactPatternNodes(alloc, pattern.anchor_alias, .{
                         .nodes = pattern.nodes,
                         .edges = pattern.edges,
                         .predicates = pattern.predicates,
                     }, pattern.optional);
                     for (pattern.optional, 0..) |branch, i| {
-                        try requireArtifactPatternNodes(pattern.anchor_alias, branch, pattern.optional[i + 1 ..]);
+                        try requireArtifactPatternNodes(alloc, pattern.anchor_alias, branch, pattern.optional[i + 1 ..]);
                     }
                 } else {
                     for (query.pattern) |step| if (step.node_filter.filter_query_json != null)
@@ -2073,15 +2073,49 @@ pub fn requireArtifactTraversal(req: db_mod.types.SearchRequest) !void {
     }
 }
 
+// Use the storage compiler's decoded paths, including JSON pointer escapes.
+// A source grant on an edge cannot authorize a different generated field
+// queried through the membership of the result set.
+fn requireStoredMatchPredicate(filter: graph_exec.CompiledPatternFilter) error{UnsupportedQueryRequest}!void {
+    switch (filter) {
+        .match_all, .match_none, .doc_id => {},
+        .logical_value => return error.UnsupportedQueryRequest,
+        .conjuncts, .disjuncts => |children| for (children) |child| try requireStoredMatchPredicate(child),
+        .bool_query => |query| {
+            for (query.must) |child| try requireStoredMatchPredicate(child);
+            for (query.should) |child| try requireStoredMatchPredicate(child);
+            for (query.must_not) |child| try requireStoredMatchPredicate(child);
+        },
+        .field_matcher => |matcher| {
+            const root = switch (matcher.path) {
+                .single => |name| name,
+                .dotted, .json_pointer => |parts| if (parts.len == 0) return error.UnsupportedQueryRequest else parts[0],
+            };
+            if (root.len == 0 or root[0] == '_') return error.UnsupportedQueryRequest;
+        },
+    }
+}
+
 // A terminal target can use independent table, row and producer admission.
 // It cannot introduce another graph index or authorize further expansion.
 fn requireArtifactPatternNodes(
+    alloc: std.mem.Allocator,
     anchor_alias: ?[]const u8,
     group: graph_pattern_mod.OptionalPattern,
     later: []const graph_pattern_mod.OptionalPattern,
 ) !void {
     for (group.nodes) |node| {
-        if (node.filter.filter_query_json != null) return error.UnsupportedQueryRequest;
+        if (node.filter.filter_query_json) |json| {
+            // MATCH enumerates the authorized source snapshot and hydrates
+            // candidates through the target table's own admission context.
+            // Only stored document predicates have that authorization path.
+            var filter = graph_exec.PreparedPatternFilter.init(alloc, json) catch |err| switch (err) {
+                error.OutOfMemory => return err,
+                else => return error.UnsupportedQueryRequest,
+            };
+            defer filter.deinit();
+            try requireStoredMatchPredicate(filter.compiled);
+        }
         if (node.table == null) continue;
         const anchor = anchor_alias orelse return error.UnsupportedQueryRequest;
         if (std.mem.eql(u8, node.alias, anchor)) return error.UnsupportedQueryRequest;
@@ -2192,7 +2226,7 @@ fn executeCrossRangeWithMatchAnchorsLifecycle(
     };
 
     var request_worker = worker;
-    try requireArtifactTraversal(req);
+    try requireArtifactTraversal(alloc, req);
     request_worker.execution_deadline_ns = worker.budget().deadlineFrom(.{ .deadline_ns = req.execution_deadline_ns });
     request_worker.cancellation = req.cancellation;
     try request_worker.ensureActive();
@@ -11674,9 +11708,9 @@ test "artifact graph expansion and distributed graph result selectors retain roo
         },
         .index_alias_fences = &.{.{ .name = "manual", .incarnation = 47 }},
     };
-    try std.testing.expectError(error.UnsupportedQueryRequest, requireArtifactTraversal(scoped));
+    try std.testing.expectError(error.UnsupportedQueryRequest, requireArtifactTraversal(alloc, scoped));
     scoped.index_alias_fences = &.{ .{ .name = "manual", .incarnation = 47 }, .{ .name = "relations", .incarnation = 91 } };
-    try requireArtifactTraversal(scoped);
+    try requireArtifactTraversal(alloc, scoped);
     const ref = scoped.graph_queries[0].query.start_nodes.result_ref;
     try std.testing.expectError(error.UnsupportedQueryRequest, resolveResultRefNodes(alloc, "docs", scoped, base_result, &prior_results, ref));
     scoped.identity_read_generation = 7;
@@ -15150,27 +15184,27 @@ test "artifact graph expansion scopes every named traversal before fanout" {
     var primary = ranked;
     primary.full_text_queries = &.{};
     primary.full_text = .{ .match = .{ .field = "body", .text = "example" } };
-    try std.testing.expectError(error.UnsupportedQueryRequest, requireArtifactTraversal(primary));
+    try std.testing.expectError(error.UnsupportedQueryRequest, requireArtifactTraversal(alloc, primary));
     primary.primary_text_index_name = "unfenced";
-    try std.testing.expectError(error.UnsupportedQueryRequest, requireArtifactTraversal(primary));
+    try std.testing.expectError(error.UnsupportedQueryRequest, requireArtifactTraversal(alloc, primary));
     primary.primary_text_index_name = "brief_search";
     primary.index_name = "canonical";
-    try std.testing.expectError(error.UnsupportedQueryRequest, requireArtifactTraversal(primary));
+    try std.testing.expectError(error.UnsupportedQueryRequest, requireArtifactTraversal(alloc, primary));
     primary.index_name = "brief_search";
-    try requireArtifactTraversal(primary);
+    try requireArtifactTraversal(alloc, primary);
     inline for (.{ "filter_text", "exclusion_text" }) |field| {
         var predicate = ranked;
         @field(predicate, field) = primary.full_text;
         predicate.primary_text_index_name = "unfenced";
-        try std.testing.expectError(error.UnsupportedQueryRequest, requireArtifactTraversal(predicate));
+        try std.testing.expectError(error.UnsupportedQueryRequest, requireArtifactTraversal(alloc, predicate));
         predicate.primary_text_index_name = "brief_search";
-        try requireArtifactTraversal(predicate);
+        try requireArtifactTraversal(alloc, predicate);
         // A predicate alone cannot supply ranked result identities.
         predicate.full_text_queries = &.{};
-        try std.testing.expectError(error.UnsupportedQueryRequest, requireArtifactTraversal(predicate));
+        try std.testing.expectError(error.UnsupportedQueryRequest, requireArtifactTraversal(alloc, predicate));
     }
     queries[0].query.start_nodes = .{ .result_ref = .{ .ref = "$graph_results.other" } };
-    try std.testing.expectError(error.UnsupportedQueryRequest, requireArtifactTraversal(ranked));
+    try std.testing.expectError(error.UnsupportedQueryRequest, requireArtifactTraversal(alloc, ranked));
     queries[0].query.start_nodes = .{ .keys = &.{"a"} };
 
     // Even when route hints are available the reader must query all
@@ -15221,20 +15255,20 @@ test "artifact graph expansion scopes every named traversal before fanout" {
         .edges = &.{.{ .from = "origin", .to = "foreign" }},
     };
     pattern.optional = &.{remote};
-    try requireArtifactTraversal(request);
+    try requireArtifactTraversal(alloc, request);
     // An optional binding grants no permission to use the remote graph,
     // even in a negative predicate on a later group.
     const remote_probe = graph_pattern_mod.MatchEdge{ .from = "foreign", .to = "origin" };
     var invalid_remote = remote;
     invalid_remote.predicates = &.{.{ .not_exists = &.{remote_probe} }};
     pattern.optional = &.{invalid_remote};
-    try std.testing.expectError(error.UnsupportedQueryRequest, requireArtifactTraversal(request));
+    try std.testing.expectError(error.UnsupportedQueryRequest, requireArtifactTraversal(alloc, request));
     pattern.optional = &.{ remote, .{
         .nodes = &.{.{ .alias = "next" }},
         .edges = &.{.{ .from = "origin", .to = "next" }},
         .predicates = invalid_remote.predicates,
     } };
-    try std.testing.expectError(error.UnsupportedQueryRequest, requireArtifactTraversal(request));
+    try std.testing.expectError(error.UnsupportedQueryRequest, requireArtifactTraversal(alloc, request));
     pattern.optional = &.{ remote, .{
         .nodes = &.{.{ .alias = "next" }},
         .edges = &.{.{ .from = "foreign", .to = "next" }},
@@ -15244,23 +15278,36 @@ test "artifact graph expansion scopes every named traversal before fanout" {
     pattern.optional = &.{};
     const nodes = pattern.nodes;
     pattern.nodes = &.{ .{ .alias = "origin" }, .{ .alias = "target", .filter = .{ .filter_query_json = "{}" } } };
-    try std.testing.expectError(error.UnsupportedQueryRequest, requireArtifactTraversal(request));
+    try std.testing.expectError(error.UnsupportedQueryRequest, requireArtifactTraversal(alloc, request));
+    pattern.nodes = &.{ .{ .alias = "origin", .filter = .{ .filter_query_json = "{\"doc_id\":[\"a\"]}" } }, .{ .alias = "target", .filter = .{ .filter_query_json = "{\"term\":{\"path\":\"/status\",\"term\":\"open\"}}" } } };
+    try requireArtifactTraversal(alloc, request);
+    for ([_][]const u8{
+        \\{"bool":{"must_not":[{"term":{"path":"/_artifacts/brief/value","term":"x"}}]}}
+        ,
+        \\{"conjuncts":[{"term":{"path":"/\u005fembeddings/dense","term":"x"}}]}
+        ,
+        \\{"disjuncts":[{"term":{"path":"/_chunks/body","term":"x"}}]}
+        ,
+    }) |protected| {
+        pattern.nodes = &.{ .{ .alias = "origin" }, .{ .alias = "target", .filter = .{ .filter_query_json = protected } } };
+        try std.testing.expectError(error.UnsupportedQueryRequest, requireArtifactTraversal(alloc, request));
+    }
     pattern.nodes = &.{ .{ .alias = "origin" }, .{ .alias = "target", .table = "entities" } };
     const edges = pattern.edges;
     // The incoming edge would require a foreign graph owner.
-    try std.testing.expectError(error.UnsupportedQueryRequest, requireArtifactTraversal(request));
+    try std.testing.expectError(error.UnsupportedQueryRequest, requireArtifactTraversal(alloc, request));
     pattern.edges = &.{.{ .from = "origin", .to = "target" }};
-    try requireArtifactTraversal(request);
+    try requireArtifactTraversal(alloc, request);
     const distinct = graph_pattern_mod.MatchPredicate{ .not_equal = .{ .left = "origin", .right = "target" } };
     pattern.predicates = &.{ distinct, .{ .not_exists = pattern.edges } };
-    try requireArtifactTraversal(request);
+    try requireArtifactTraversal(alloc, request);
     const source_branch = graph_pattern_mod.OptionalPattern{
         .nodes = &.{.{ .alias = "peer" }},
         .edges = &.{.{ .from = "origin", .to = "peer" }},
         .predicates = pattern.predicates,
     };
     pattern.optional = &.{source_branch};
-    try requireArtifactTraversal(request);
+    try requireArtifactTraversal(alloc, request);
     for ([_]graph_pattern_mod.MatchEdge{
         .{ .from = "target", .to = "later" },
         .{ .from = "later", .to = "target" },
@@ -15294,23 +15341,23 @@ test "artifact graph expansion scopes every named traversal before fanout" {
     }
     pattern.predicates = &.{};
     pattern.edges = &.{.{ .from = "origin", .to = "target", .step = .{ .max_hops = 2 } }};
-    try std.testing.expectError(error.UnsupportedQueryRequest, requireArtifactTraversal(request));
+    try std.testing.expectError(error.UnsupportedQueryRequest, requireArtifactTraversal(alloc, request));
     pattern.edges = edges;
     pattern.nodes = nodes;
     queries[1].query.start_nodes = .{ .result_ref = .{ .ref = "$graph_results.first" } };
-    try std.testing.expectError(error.UnsupportedQueryRequest, requireArtifactTraversal(request));
+    try std.testing.expectError(error.UnsupportedQueryRequest, requireArtifactTraversal(alloc, request));
     queries[1].query.start_nodes = .{ .result_ref = .{ .ref = "$query_results" } };
     queries[1].query.include_documents = true;
-    try std.testing.expectError(error.UnsupportedQueryRequest, requireArtifactTraversal(request));
+    try std.testing.expectError(error.UnsupportedQueryRequest, requireArtifactTraversal(alloc, request));
     queries[1].query.include_all_fields = false;
     queries[1].query.fields = &.{"body"};
-    try requireArtifactTraversal(request);
+    try requireArtifactTraversal(alloc, request);
     queries[1].query.defer_document_projection = true;
-    try std.testing.expectError(error.UnsupportedQueryRequest, requireArtifactTraversal(request));
+    try std.testing.expectError(error.UnsupportedQueryRequest, requireArtifactTraversal(alloc, request));
     queries[1].query.defer_document_projection = false;
     for ([_][]const u8{ "_artifacts.summary", "_embeddings.dense", "_chunks" }) |field| {
         queries[1].query.fields = &.{ "body", field };
-        try requireArtifactTraversal(request);
+        try requireArtifactTraversal(alloc, request);
     }
     queries[1].query.fields = &.{"body"};
     const matches = try executeCrossRange(alloc, H.FakeCatalog.iface(), paged_worker, "docs", request, anchors, .read_index);
@@ -15332,19 +15379,19 @@ test "artifact graph expansion binds audience and incarnation through the worker
         .allowed_source_ids = &.{ "t:1", "t:2" },
     };
     var source = db_mod.types.SearchRequest{ .graph_queries = &.{named}, .recorded_context_audience = audience };
-    try std.testing.expectError(error.UnsupportedQueryRequest, requireArtifactTraversal(source));
+    try std.testing.expectError(error.UnsupportedQueryRequest, requireArtifactTraversal(alloc, source));
     source.index_alias_fences = &.{.{ .name = "other", .incarnation = 47 }};
-    try std.testing.expectError(error.UnsupportedQueryRequest, requireArtifactTraversal(source));
+    try std.testing.expectError(error.UnsupportedQueryRequest, requireArtifactTraversal(alloc, source));
     source.index_alias_fences = &.{.{ .name = "relations", .incarnation = 47 }};
-    try requireArtifactTraversal(source);
+    try requireArtifactTraversal(alloc, source);
 
     var second = named;
     second.name = "another";
     second.query.index_name = "other";
     source.graph_queries = &.{ named, second };
-    try std.testing.expectError(error.UnsupportedQueryRequest, requireArtifactTraversal(source));
+    try std.testing.expectError(error.UnsupportedQueryRequest, requireArtifactTraversal(alloc, source));
     source.index_alias_fences = &.{ .{ .name = "relations", .incarnation = 47 }, .{ .name = "other", .incarnation = 91 } };
-    try requireArtifactTraversal(source);
+    try requireArtifactTraversal(alloc, source);
     const first_scope = try artifactSourceForQuery(source, "docs", named.query.index_name);
     const second_scope = try artifactSourceForQuery(source, "docs", second.query.index_name);
     try std.testing.expectEqual(47, first_scope.scope.incarnation);
@@ -15354,16 +15401,16 @@ test "artifact graph expansion binds audience and incarnation through the worker
         second.query.query_type = kind;
         second.query.target_nodes = null;
         source.graph_queries = &.{ named, second };
-        try std.testing.expectError(error.UnsupportedQueryRequest, requireArtifactTraversal(source));
+        try std.testing.expectError(error.UnsupportedQueryRequest, requireArtifactTraversal(alloc, source));
         second.query.target_nodes = .{ .identities = &.{.{ .key = "target", .table = "outside" }} };
         source.graph_queries = &.{ named, second };
-        try std.testing.expectError(error.UnsupportedQueryRequest, requireArtifactTraversal(source));
+        try std.testing.expectError(error.UnsupportedQueryRequest, requireArtifactTraversal(alloc, source));
         second.query.target_nodes = .{ .result_ref = .{ .ref = "$query_results" } };
         source.graph_queries = &.{ named, second };
-        try std.testing.expectError(error.UnsupportedQueryRequest, requireArtifactTraversal(source));
+        try std.testing.expectError(error.UnsupportedQueryRequest, requireArtifactTraversal(alloc, source));
         second.query.target_nodes = .{ .keys = &.{"target"} };
         source.graph_queries = &.{ named, second };
-        try requireArtifactTraversal(source);
+        try requireArtifactTraversal(alloc, source);
     }
 
     var req = GraphEdgesRequest{
