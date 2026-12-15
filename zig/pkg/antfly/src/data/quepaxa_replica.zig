@@ -1476,6 +1476,7 @@ pub fn Replica(comptime voters: usize) type {
         pub fn deinit(self: *Self) void {
             std.debug.assert(!self.compaction_active.load(.acquire));
             self.drainRoutes();
+            self.peer.closeVoterSnapshotTransfers();
             self.checkpoint.deinit();
             if (self.peer.voter_snapshot_dir) |dir| dir.close(self.peer.io);
             self.results.deinit();

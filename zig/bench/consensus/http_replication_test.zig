@@ -80,6 +80,110 @@ test "QuePaxa HTTP excludes voters preparing to drain from overlapping maintenan
     try std.testing.expectError(error.ApplicationDecoderUnavailable, cluster.peers[2].beginMaintenanceDrain());
 }
 
+test "QuePaxa HTTP finishes a voter snapshot after the donor replaces its generation" {
+    const io = std.testing.io;
+    const http = transport.http_common;
+    var cluster: Cluster = undefined;
+    try cluster.initGroups(group_id, 31, true, members, null);
+    defer cluster.deinit();
+    const donor = &cluster.peers[0];
+    const receiver = &cluster.peers[1];
+    const full = donor.log;
+    try full.catchUp(members[2], try full.slot(1), Log.digest(1, "first"), 1, "first");
+    try full.catchUp(members[2], try full.slot(2), Log.digest(2, "second"), 2, "second");
+
+    var old = std.testing.tmpDir(.{});
+    defer old.cleanup();
+    var newer = std.testing.tmpDir(.{});
+    defer newer.cleanup();
+    const Snapshot = struct {
+        const image_name = Group.compaction_snapshot_name;
+        fn stage(dir: std.Io.Dir, sub_path: []const u8, original: *Log, index: u64, image: []const u8, key: [32]u8, journal: *antfly.wal.WAL) !Log {
+            try dir.writeFile(std.testing.io, .{ .sub_path = image_name, .data = image });
+            const path = try std.fmt.allocPrintSentinel(a, ".zig-cache/tmp/{s}/wal", .{sub_path}, 0);
+            defer a.free(path);
+            journal.* = try antfly.wal.WAL.open(path, .{ .backend = .lsm });
+            errdefer journal.close();
+            const anchor: @FieldType(Log.Compaction, "snapshot") = .{ .index = index, .hash = try original.prefixHash(index) };
+            const compaction: Log.Compaction = .{ .snapshot = anchor, .key = key };
+            const cut = try original.writeCompactedVoter(a, journal, compaction);
+            var log = try Log.recoverCompactedVoter(a, journal, original.config, cut, compaction);
+            errdefer log.deinit();
+            try log.confirmCompactedApplication(anchor);
+            return log;
+        }
+    };
+    const bytes: [512]u8 = @splat(91);
+    const replacement: [512]u8 = @splat(73);
+    const key = full.config.peerKey(donor.config.key);
+    var old_wal: antfly.wal.WAL = undefined;
+    var old_log = try Snapshot.stage(old.dir, &old.sub_path, full, 1, &bytes, key, &old_wal);
+    defer old_wal.close();
+    defer old_log.deinit();
+    var newer_wal: antfly.wal.WAL = undefined;
+    var newer_log = try Snapshot.stage(newer.dir, &newer.sub_path, full, 2, &replacement, key, &newer_wal);
+    defer newer_wal.close();
+    defer newer_log.deinit();
+
+    donor.mutex.lockUncancelable(io);
+    donor.log = &old_log;
+    donor.voter_snapshot_dir = old.dir;
+    donor.mutex.unlock(io);
+    defer {
+        donor.closeVoterSnapshotTransfers();
+        donor.mutex.lockUncancelable(io);
+        donor.log = full;
+        donor.voter_snapshot_dir = null;
+        donor.mutex.unlock(io);
+    }
+
+    const Rotate = struct {
+        transport: http.RequestExecutor,
+        donor: *Group,
+        old: std.Io.Dir,
+        replacement_dir: std.Io.Dir,
+        replacement_log: *Log,
+        rotated: bool = false,
+
+        fn request(ptr: *anyopaque, alloc: std.mem.Allocator, req: http.HttpRequest) !http.HttpResponse {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            var reply = try self.transport.execute(alloc, req);
+            errdefer reply.deinit(alloc);
+            if (!self.rotated and reply.status == 200) {
+                self.donor.mutex.lockUncancelable(std.testing.io);
+                self.donor.log = self.replacement_log;
+                self.donor.voter_snapshot_dir = self.replacement_dir;
+                self.donor.mutex.unlock(std.testing.io);
+                try self.old.deleteFile(std.testing.io, Snapshot.image_name);
+                self.rotated = true;
+            }
+            return reply;
+        }
+    };
+    var offer = (try receiver.voterSnapshotDonor(a, members[0], .{})) orelse return error.MissingApplicationSnapshot;
+    try std.testing.expectEqual(1, offer.snapshot.index);
+    var rotate: Rotate = .{
+        .transport = offer.history.transfer.transport,
+        .donor = donor,
+        .old = old.dir,
+        .replacement_dir = newer.dir,
+        .replacement_log = &newer_log,
+    };
+    offer.history.transfer.transport = .{ .ptr = &rotate, .vtable = &.{ .execute = Rotate.request } };
+    offer.history.transfer.max_bytes = Log.PeerProtocol.handoff_piece_overhead + 64;
+    const file = try old.dir.createFile(io, "received", .{ .read = true });
+    defer file.close(io);
+    try std.testing.expect(try offer.history.downloadSnapshot(a, io, file));
+    try std.testing.expect(rotate.rotated);
+    var received: [bytes.len]u8 = undefined;
+    try std.testing.expectEqual(bytes.len, try file.readPositionalAll(io, &received, 0));
+    try std.testing.expectEqualSlices(u8, &bytes, &received);
+    const other = try cluster.peers[2].voterHistoryClient(members[0], offer.snapshot.index, .{});
+    try std.testing.expect(!try other.downloadSnapshot(a, io, file));
+    const selected = (try receiver.voterSnapshotDonor(a, members[0], .{})) orelse return error.MissingApplicationSnapshot;
+    try std.testing.expectEqual(2, selected.snapshot.index);
+}
+
 test "QuePaxa HTTP streams compacted history to a voter in the same epoch" {
     var phase: []const u8 = "fixture setup";
     errdefer std.debug.print("voter history page test failed during {s}\n", .{phase});
@@ -2478,6 +2582,7 @@ test "QuePaxa HTTP native snapshots resume installation against independently re
         donor.voter_snapshot_dir = image_dir.dir;
         donor.mutex.unlock(io);
         defer {
+            donor.closeVoterSnapshotTransfers();
             donor.mutex.lockUncancelable(io);
             donor.log = full_log;
             donor.voter_snapshot_dir = null;

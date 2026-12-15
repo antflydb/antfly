@@ -144,6 +144,7 @@ pub fn Host(comptime voters: usize, comptime Application: type) type {
 
         pub fn deinit(self: *Self) void {
             self.registration.unmount() catch unreachable;
+            self.voter.peer.closeVoterSnapshotTransfers();
             self.deinitOwnedRouter();
             if (@hasDecl(Voter, "deinit")) self.voter.deinit();
             self.http.deinit();

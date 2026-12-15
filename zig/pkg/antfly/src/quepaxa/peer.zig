@@ -52,6 +52,16 @@ pub fn Peer(comptime Log: type) type {
             expires_ns: i96,
         };
 
+        const VoterSnapshotTransfer = struct {
+            mutex: std.Io.Mutex = .init,
+            image: ?struct { file: std.Io.File, index: u64, expires_ns: i96 } = null,
+
+            fn close(self: *VoterSnapshotTransfer, io: std.Io) void {
+                if (self.image) |image| image.file.close(io);
+                self.image = null;
+            }
+        };
+
         pub const VoterHistoryClient = struct {
             config: Log.Config,
             upper: u64,
@@ -183,6 +193,7 @@ pub fn Peer(comptime Log: type) type {
         learner_snapshot: ?LearnerSnapshot = null,
         /// Borrowed from the mounted replica for the life of the peer route.
         voter_snapshot_dir: ?std.Io.Dir = null,
+        voter_snapshot_transfers: [n]VoterSnapshotTransfer = @splat(.{}),
         mutex: std.Io.Mutex = .init,
         maintenance_draining: bool = false,
         transport_mutex: std.Io.Mutex = .init,
@@ -235,11 +246,7 @@ pub fn Peer(comptime Log: type) type {
                     else
                         self.handleHandoffChunk(a, req, &key, try Wire.tag(bytes), inherited);
                 },
-                .voter_snapshot_chunk => {
-                    const correlation = try Wire.tag(bytes);
-                    const file = try self.openVoterSnapshot(req.slot.index);
-                    return self.encodeSnapshotChunk(a, req, &key, correlation, req.message.voter_snapshot_chunk, file);
-                },
+                .voter_snapshot_chunk => return self.handleVoterSnapshotChunk(a, req, &key, try Wire.tag(bytes)),
                 else => {},
             }
             var owned: ?Log.Content = null;
@@ -413,6 +420,7 @@ pub fn Peer(comptime Log: type) type {
                     .file = try image.dir.openFile(self.io, learner_snapshot_name, .{ .follow_symlinks = false }),
                 };
             };
+            defer transfer.file.close(self.io);
             return self.encodeSnapshotChunk(a, transfer.request, &transfer.key, try Wire.tag(bytes), transfer.request.message.learner_snapshot_chunk, transfer.file);
         }
 
@@ -529,7 +537,9 @@ pub fn Peer(comptime Log: type) type {
         }
 
         fn handleHandoffChunk(self: *Self, a: std.mem.Allocator, req: Wire.Frame, key: *const [32]u8, correlation: @TypeOf(@as(Wire.Frame, undefined).correlation), inherited: bool) ![]u8 {
-            return self.encodeSnapshotChunk(a, req, key, correlation, req.message.handoff_snapshot_chunk, try self.handoffArchive(a, req, inherited));
+            const file = try self.handoffArchive(a, req, inherited);
+            defer if (file) |archive| archive.close(self.io);
+            return self.encodeSnapshotChunk(a, req, key, correlation, req.message.handoff_snapshot_chunk, file);
         }
 
         fn voterSnapshotAnchor(self: *Self) !?@FieldType(Log.Compaction, "snapshot") {
@@ -544,15 +554,48 @@ pub fn Peer(comptime Log: type) type {
             return .{ .voter_snapshot_required = snapshot.index };
         }
 
-        fn openVoterSnapshot(self: *Self, index: u64) !?std.Io.File {
+        fn handleVoterSnapshotChunk(self: *Self, a: std.mem.Allocator, req: Wire.Frame, key: *const [32]u8, correlation: @TypeOf(@as(Wire.Frame, undefined).correlation)) ![]u8 {
+            const voter = std.mem.indexOfScalar(u64, &self.log.config.members, req.from) orelse return error.UnknownVoter;
+            const transfer = &self.voter_snapshot_transfers[voter];
+            try transfer.mutex.lock(self.io);
+            defer transfer.mutex.unlock(self.io);
+            const now = std.Io.Clock.now(.awake, self.io).nanoseconds;
+            if (transfer.image) |image| if (image.expires_ns <= now) transfer.close(self.io);
+            const file = try self.openVoterSnapshot(transfer, req.slot.index, now);
+            return self.encodeSnapshotChunk(a, req, key, correlation, req.message.voter_snapshot_chunk, file);
+        }
+
+        /// Pin one immutable image per requesting voter. The open file
+        /// survives unlink after a newer catalog checkpoint is published.
+        /// Lock order is the requesting voter's transfer, then the peer.
+        fn openVoterSnapshot(self: *Self, transfer: *VoterSnapshotTransfer, index: u64, now: i96) !?std.Io.File {
             try self.mutex.lock(self.io);
             defer self.mutex.unlock(self.io);
             const snapshot = (try self.voterSnapshotAnchor()) orelse return null;
+            if (transfer.image) |image| if (image.index == index) return image.file;
             if (snapshot.index != index) return null;
-            return self.voter_snapshot_dir.?.openFile(self.io, compaction_snapshot_name, .{ .follow_symlinks = false }) catch |err| switch (err) {
-                error.FileNotFound => null,
+            const file = self.voter_snapshot_dir.?.openFile(self.io, compaction_snapshot_name, .{ .follow_symlinks = false }) catch |err| switch (err) {
+                error.FileNotFound => return null,
                 else => return err,
             };
+            transfer.close(self.io);
+            transfer.image = .{ .file = file, .index = index, .expires_ns = now + std.time.ns_per_min };
+            return file;
+        }
+
+        /// Called by background maintenance outside the peer mutex.
+        pub fn pruneVoterSnapshotTransfers(self: *Self) void {
+            const now = std.Io.Clock.now(.awake, self.io).nanoseconds;
+            for (&self.voter_snapshot_transfers) |*transfer| {
+                if (!transfer.mutex.tryLock()) continue;
+                defer transfer.mutex.unlock(self.io);
+                if (transfer.image) |image| if (image.expires_ns <= now) transfer.close(self.io);
+            }
+        }
+
+        /// The host has drained the peer route before destroying the mount.
+        pub fn closeVoterSnapshotTransfers(self: *Self) void {
+            for (&self.voter_snapshot_transfers) |*transfer| transfer.close(self.io);
         }
 
         fn encodeSnapshotChunk(self: *Self, a: std.mem.Allocator, req: Wire.Frame, key: *const [32]u8, correlation: @TypeOf(@as(Wire.Frame, undefined).correlation), chunk: Wire.SnapshotChunk, archive: ?std.Io.File) ![]u8 {
@@ -560,7 +603,6 @@ pub fn Peer(comptime Log: type) type {
             defer if (owned) |bytes| a.free(bytes);
             const message: Wire.Message = piece: {
                 const file = archive orelse break :piece .handoff_snapshot_unavailable;
-                defer file.close(self.io);
                 const total = try file.length(self.io);
                 const len = @min(chunk.limit, self.config.max_frame_bytes -| Wire.handoff_piece_overhead, total -| chunk.offset);
                 if (total > chunk.max_total or len == 0) break :piece .handoff_snapshot_unavailable;
