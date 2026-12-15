@@ -8167,18 +8167,30 @@ pub const DataServer = struct {
         const path = try std.fmt.allocPrint(a, "{s}/group-{d}/table-db", .{ self.write_source.replica_root_dir, range.group_id });
         defer a.free(path);
         const owner = try self.ensureKernelOwnerSource();
-        const adopted = try owner.adoptedRelationBindingForDescriptorAtRoot(a, before.metadata_group_id, range.group_id, plan.child.name, path, descriptor, before, boot, root, if (boot.unclean_restart)
-            .unclean_hidden_fk
-        else if (recover_provision)
-            .local_provision
+        const replacement = if (boot.unclean_restart) try @import("native_initial_fk_retirement.zig").reserveReplacement(
+            a,
+            (try self.ensureBackendRuntime()).apiIo() orelse return error.BackendRuntimeUnavailable,
+            self.write_source.replica_root_dir,
+            marker,
+            before.binding.physical_root_incarnation,
+            try before.digest(),
+            try owner.inspectUnpublishedNativeImage(a, range.group_id, before.binding.descriptor),
+        ) else false;
+        const adopted = if (replacement)
+            try owner.provisionNativeInitialChildAtRoot(a, before.metadata_group_id, range.group_id, plan.child.name, descriptor, plan.child.schema_json, boot, root, null, before, context)
         else
-            .catalog, context);
+            try owner.adoptedRelationBindingForDescriptorAtRoot(a, before.metadata_group_id, range.group_id, plan.child.name, path, descriptor, before, boot, root, if (boot.unclean_restart)
+                .unclean_hidden_fk
+            else if (recover_provision)
+                .local_provision
+            else
+                .catalog, context);
         const response = try self.status_source.systemCatalog(a, context, .{ .fk_initial_create_mutate = .{
             .catalog_coverage = plan.catalog_coverage,
             .plan_id = marker.plan_id,
             .child_table_id = marker.namespace.table_id,
             .expected_revision = state.revision,
-            .action = if (boot.unclean_restart) .resume_native_child else if (recover_provision) .recover_native_child else .adopt_native_child,
+            .action = if (replacement) .replace_native_child else if (boot.unclean_restart) .resume_native_child else if (recover_provision) .recover_native_child else .adopt_native_child,
             .child_receipt = if (recover_provision)
                 try antfly.public_api.relational_fk_generation_publication.InitialChildReceipt.fromNativeBootstrap(range.group_id, .provision, bootstrap, before, root)
             else
@@ -16670,7 +16682,7 @@ pub const DataServer = struct {
                     }
                 };
                 var provision_journal: Provision = .{ .alloc = scratch, .io = io, .path = self.write_source.replica_root_dir, .marker = marker };
-                break :provision try source.provisionNativeInitialChildAtRoot(scratch, decision.metadata_group_id, group_id, table_name, descriptor, decision.child.schema_json, boot, root, .{ .ptr = &provision_journal, .persist = Provision.persist }, context);
+                break :provision try source.provisionNativeInitialChildAtRoot(scratch, decision.metadata_group_id, group_id, table_name, descriptor, decision.child.schema_json, boot, root, .{ .ptr = &provision_journal, .persist = Provision.persist }, null, context);
             },
             .release => try source.releaseNativeInitialChildAtRoot(scratch, group_id, decision.child, descriptor, bootstrap, decision.metadata_group_id, decision.metadata_incarnation, context),
             .cancel => unreachable,

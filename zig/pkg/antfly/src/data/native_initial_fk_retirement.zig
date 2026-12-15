@@ -94,6 +94,46 @@ pub fn persistProvision(a: std.mem.Allocator, io: std.Io, root: []const u8, mark
     try writeImmutable(a, io, root, try provisionName(&name, marker.group_id), proof);
 }
 
+fn replacementName(buffer: []u8, group: u64) ![]const u8 {
+    return std.fmt.bufPrint(buffer, "{x:0>16}.replacement", .{group});
+}
+
+/// Reserve the absent physical path before the first replacement open. A
+/// restart may reopen a partial replacement only with the exact reservation.
+pub fn reserveReplacement(a: std.mem.Allocator, io: std.Io, root: []const u8, marker: Marker, old_root: u128, previous: [32]u8, image: local.common_topology_records.RelationPersistence.UnpublishedImageInspection) !bool {
+    if (image.physical_root_incarnation == old_root) return false;
+    const path = try std.fs.path.join(a, &.{ root, directory });
+    defer a.free(path);
+    var dir = try std.Io.Dir.cwd().openDir(io, path, .{ .follow_symlinks = false });
+    defer dir.close(io);
+    var buffer: [32]u8 = undefined;
+    const name = try replacementName(&buffer, marker.group_id);
+    const current = dir.readFileAlloc(io, name, a, .limited(previous.len + 1)) catch |err| switch (err) {
+        error.FileNotFound => null,
+        else => return err,
+    };
+    defer if (current) |bytes| a.free(bytes);
+    if (current) |bytes| {
+        if (bytes.len != previous.len) return error.InitialChildPublicationChanged;
+        if (std.mem.eql(u8, bytes, &previous)) {
+            if (image.primary_present and !image.catalog_present) {
+                if (image.has_user_data != false or image.has_transaction_state != false or image.initial_child != null or
+                    (image.namespace != null and !std.meta.eql(image.namespace.?, .{ .table_id = marker.namespace.table_id, .shard_id = marker.namespace.shard_id, .range_id = marker.namespace.range_id })))
+                    return error.InitialChildPublicationChanged;
+            } else try marker.requireColdImage(image, null);
+            return true;
+        }
+    }
+    if (image.root_present or image.primary_present) return error.InitialChildPublicationChanged;
+    var file = try dir.createFileAtomic(io, name, .{ .replace = true });
+    defer file.deinit(io);
+    try file.file.writeStreamingAll(io, &previous);
+    try file.file.sync(io);
+    try file.link(io);
+    try fs.syncDirectoryHandlePortable(io, dir);
+    return true;
+}
+
 fn requireProvision(marker: Marker, proof: SignedBinding) !void {
     try proof.verify();
     const scope = proof.creation_scope orelse return error.InitialChildPublicationChanged;
@@ -198,9 +238,47 @@ pub const Cursor = struct {
         const dir = self.recovery.dir orelse return error.InvalidInitialChildPublication;
         var provision: [24]u8 = undefined;
         dir.deleteFile(io, try provisionName(&provision, marker.group_id)) catch |err| if (err != error.FileNotFound) return err;
+        var replacement: [32]u8 = undefined;
+        dir.deleteFile(io, try replacementName(&replacement, marker.group_id)) catch |err| if (err != error.FileNotFound) return err;
         var name_buf: [21]u8 = undefined;
         const name = try fileName(&name_buf, marker.group_id);
         dir.deleteFile(io, name) catch |err| if (err != error.FileNotFound) return err;
         try fs.syncDirectoryHandlePortable(io, dir);
     }
 };
+
+test "native FK replacement reserves only a missing path and retries the same empty attempt" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    defer a.free(root);
+    const marker: Marker = .{
+        .group_id = 17,
+        .metadata_incarnation = @splat('1'),
+        .namespace = .{ .table_id = 2, .shard_id = 3, .range_id = 4 },
+        .plan_id = @splat(5),
+        .plan_digest = @splat(6),
+        .descriptor_fingerprint = @splat(7),
+    };
+    try persist(a, io, root, marker);
+    const before: [32]u8 = @splat(8);
+    const Image = local.common_topology_records.RelationPersistence.UnpublishedImageInspection;
+    const absent: Image = .{ .root_present = false, .primary_present = false };
+    const original: Image = .{ .root_present = true, .primary_present = true, .physical_root_incarnation = 9 };
+    var partial: Image = .{
+        .root_present = true,
+        .primary_present = true,
+        .physical_root_incarnation = 10,
+        .has_user_data = false,
+        .has_transaction_state = false,
+    };
+    try std.testing.expect(!try reserveReplacement(a, io, root, marker, 9, before, original));
+    try std.testing.expectError(error.InitialChildPublicationChanged, reserveReplacement(a, io, root, marker, 9, before, partial));
+    try std.testing.expect(try reserveReplacement(a, io, root, marker, 9, before, absent));
+    try std.testing.expect(try reserveReplacement(a, io, root, marker, 9, before, partial));
+    try std.testing.expectError(error.InitialChildPublicationChanged, reserveReplacement(a, io, root, marker, 9, @splat(11), partial));
+    partial.has_user_data = true;
+    try std.testing.expectError(error.InitialChildPublicationChanged, reserveReplacement(a, io, root, marker, 9, before, partial));
+}

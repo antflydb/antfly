@@ -24751,7 +24751,7 @@ pub const ApplyStore = struct {
         var report_arena = std.heap.ArenaAllocator.init(alloc);
         defer report_arena.deinit();
         const report_digest = try self.sqlRelationGroupReportDigestTxn(report_arena.allocator(), &txn, group, query);
-        const uninitialized = if (initialized == null and current and value != null) try self.sqlRelationUninitializedAdmissionTxn(report_arena.allocator(), &txn, group, query, value.?) else null;
+        const uninitialized = if ((initialized == null or query.initial_fk_replacement != null) and current and value != null) try self.sqlRelationUninitializedAdmissionTxn(report_arena.allocator(), &txn, group, query, value.?) else null;
         const empty_target = if (current and value != null) try self.sqlRelationEmptyTargetTxn(report_arena.allocator(), &txn, group, query, value.?) else null;
         const effective_attempt = if (query.creation_scope != null and query.binding_table != null) try @import("../sql/relation_lifecycle/target_images.zig").effectiveAttempt(report_arena.allocator(), &txn, group, query.creation_scope.?, query.binding_table.?) else null;
         const image_attempt = if (query.creation_scope != null and query.binding_table != null) try @import("../sql/relation_lifecycle/target_images.zig").currentAttempt(&txn, group, query.creation_scope.?, query.binding_table.?) else null;
@@ -24766,7 +24766,7 @@ pub const ApplyStore = struct {
         var key: [320]u8 = undefined;
         const source: struct { table: metadata.TableRecord, range: metadata.RangeRecord } = source: {
             if (try sql_relation_lifetimes.read(a, txn, group, table_id)) |entry| {
-                if (entry.initialized != null or entry.descriptor.kind != .unlogged) return null;
+                if (query.initial_fk_replacement != null or entry.initialized != null or entry.descriptor.kind != .unlogged) return null;
                 const raw = (try stagingGet(txn, try tableKeyForGroup(&key, group, table_id))) orelse return error.InvalidSqlRelationPersistence;
                 const table = try decodeTableRecord(a, raw);
                 if (table.sql_persistence == null or !table.sql_persistence.?.eql(entry.descriptor)) return error.InvalidSqlRelationPersistence;
@@ -24785,19 +24785,30 @@ pub const ApplyStore = struct {
                     if (native.kind != .unlogged) return null;
                     if (native.data_generation != 1 or initial.plan.child_ranges.len != 1)
                         return error.InvalidSqlRelationPersistence;
-                    // Starting a first image cannot substitute for recovery
-                    // of a child that already issued a provision receipt.
-                    if (initial.phase != .provisioning_child or initial.child_provisioned.len != 0 or boot.phase != .ready)
-                        return null;
+                    if (boot.phase != .ready) return null;
                     if (native.owner_node_id != boot.node_id or native.owner_store_id != boot.identity.store_id)
                         return error.SqlRelationOwnerChanged;
-                    if (!std.mem.eql(u8, &native.generation_instance, &boot.instance)) return null;
+                    if (query.initial_fk_replacement) |expected| {
+                        // Creating a hidden image is local. The subsequent
+                        // binding mutation activates and checks its decoder.
+                        if (!boot.unclean_restart or !initial.canResumeNativeChild()) return null;
+                        const previous = initial.effectiveNativeChildBinding().?;
+                        if (!std.meta.eql(previous.identity, boot.identity) or previous.boot_generation >= boot.generation or
+                            !std.mem.eql(u8, &expected, &try previous.digest())) return error.InitialChildRootReceiptChanged;
+                        try initial.validateState(a);
+                    } else {
+                        // First provisioning cannot substitute for a child that
+                        // already issued a durable receipt.
+                        if (initial.phase != .provisioning_child or initial.child_provisioned.len != 0 or
+                            !std.mem.eql(u8, &native.generation_instance, &boot.instance)) return null;
+                    }
                     _ = try self.requireReadySqlRelationTxn(txn, group, native);
                     const range = initial.plan.child_ranges[0];
                     try requireHiddenInitialChildReservationTxn(txn, group, initial, range);
                     break :source .{ .table = initial.plan.child, .range = range };
                 }
             }
+            if (query.initial_fk_replacement != null) return null;
             if (try stagingGet(txn, try restore_staging.nativeBindingKey(&key, group, scope.plan_id, table_id)) != null) return null;
             const raw = (try stagingGet(txn, try restore_staging.jobKey(&key, group, scope.plan_id))) orelse return null;
             const job = try std.json.parseFromSliceLeaky(restore_staging.Job, a, raw, .{ .allocate = .alloc_always });
@@ -26009,10 +26020,12 @@ pub const ApplyStore = struct {
             if (command.native_child_adoption) |proof| {
                 if (command.action == .recover_native_child) {
                     _ = try self.requireTopologyActivationTxn(txn, group_id, topology_protocol.native_initial_fk_provision_recovery_version);
-                } else if (command.action == .resume_native_child) {
+                } else if (command.action == .resume_native_child or command.action == .replace_native_child) {
+                    if (command.action == .replace_native_child)
+                        _ = try self.requireTopologyActivationTxn(txn, group_id, topology_protocol.native_initial_fk_image_replacement_version);
                     if (!previous.canResumeNativeChild()) return error.InitialChildRootReceiptChanged;
                 } else if (!previous.canAdoptNativeChild()) return error.InitialChildRootReceiptChanged;
-                try self.requireNativeInitialFkChildTxn(a, txn, group_id, previous, proof, command.action == .resume_native_child);
+                try self.requireNativeInitialFkChildTxn(a, txn, group_id, previous, proof, command.action == .resume_native_child or command.action == .replace_native_child);
             }
             if (command.action != .recover_native_child) if (command.child_receipt) |receipt| {
                 if (receipt.native_attestation) |native| {
@@ -65594,6 +65607,8 @@ fn validateSchemaReaderSnapshotCut(alloc: std.mem.Allocator, group_id: u64, rows
                     required_version = @max(required_version, topology_protocol.native_initial_fk_adoption_version);
                 if (@import("../schema_reader_wire.zig").hasNativeInitialFkResumed(row.value))
                     required_version = @max(required_version, topology_protocol.native_initial_fk_forward_recovery_version);
+                if (@import("../schema_reader_wire.zig").hasNativeInitialFkReplacement(row.value))
+                    required_version = @max(required_version, topology_protocol.native_initial_fk_image_replacement_version);
                 if (@import("../schema_reader_wire.zig").hasNativeInitialFkCancellation(row.value))
                     required_version = @max(required_version, topology_protocol.native_initial_fk_cancel_version);
             }

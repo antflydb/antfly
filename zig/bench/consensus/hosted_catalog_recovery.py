@@ -1622,9 +1622,13 @@ def assert_public_sql_sequence_recovery(cluster, apis):
 
 
 class NativeFkRecoveryFaults:
-    def __init__(self):
+    def __init__(self, *, lose_image=False):
+        self.lose_image = lose_image
         self.pause_provision = Event()
         self.pause_publish = Event()
+        self.pause_replacement = Event()
+        self.replacement_observed = Event()
+        self.interrupted_image = None
         self.proxies = {}
 
     def proxy(self, endpoint):
@@ -1648,11 +1652,23 @@ class NativeFkRecoveryFaults:
                         self.send_error(503)
                         return
                 if (
-                    faults.pause_publish.is_set()
-                    and b'"fk_initial_create_mutate"' in body
-                ):
+                    faults.pause_publish.is_set() or faults.pause_replacement.is_set()
+                ) and b'"fk_initial_create_mutate"' in body:
                     command = json.loads(body).get("fk_initial_create_mutate", {})
-                    if command.get("action") == "publish_child":
+                    if (
+                        command.get("action") == "publish_child"
+                        and faults.pause_publish.is_set()
+                    ):
+                        self.send_error(503)
+                        return
+                    if (
+                        command.get("action") == "replace_native_child"
+                        and faults.pause_replacement.is_set()
+                    ):
+                        faults.interrupted_image = command["native_child_adoption"][
+                            "binding"
+                        ]["physical_root_incarnation"]
+                        faults.replacement_observed.set()
                         self.send_error(503)
                         return
                 headers = {
@@ -1697,6 +1713,7 @@ class NativeFkRecoveryFaults:
     def close(self):
         self.pause_provision.clear()
         self.pause_publish.clear()
+        self.pause_replacement.clear()
         for _, server, thread in self.proxies.values():
             server.shutdown()
             server.server_close()
@@ -2240,8 +2257,24 @@ def assert_native_owner_recovery(
         assert marker.is_file(), marker
         marker.unlink()
         (journal / f"{child_group:016x}.binding").unlink()
-        assert (owner_root / f"group-{child_group}" / "table-db").is_dir()
+        child_image = owner_root / f"group-{child_group}" / "table-db"
+        assert child_image.is_dir(), child_image
+        if fk_faults.lose_image:
+            child_image.rename(child_image.with_name("table-db.lost"))
+            fk_faults.pause_replacement.set()
         start_data(owner)
+        if fk_faults.lose_image:
+            assert fk_faults.replacement_observed.wait(timeout=75), (
+                "owner never attempted to publish a replacement image"
+            )
+            status, reply = native_sql(
+                current_sql_endpoint(owner), "SELECT id FROM forward_fk_child"
+            )
+            assert status != 200 and reply["code"] == "42P01", (status, reply)
+            processes[owner].kill()
+            assert processes[owner].wait(timeout=15) == -signal.SIGKILL
+            fk_faults.pause_replacement.clear()
+            start_data(owner)
 
         # Keep visibility paused until the replacement boot has submitted its
         # binding. The catalog could still publish from the old boot before
@@ -2264,6 +2297,7 @@ def assert_native_owner_recovery(
         recovered = catalog_call(cluster, catalog_voter(), query, retryable=True)
         if recovered is not None and recovered["phase"] == "published":
             assert recovered["native_child_resumed"], recovered
+            assert recovered["parent_staged"] == previous["parent_staged"], recovered
             assert recovered["parent_activated"] == previous["parent_activated"], (
                 recovered
             )
@@ -2275,9 +2309,17 @@ def assert_native_owner_recovery(
             original = previous["native_child_binding"]
             resumed = recovered["native_child_adoption"]
             assert resumed["boot_generation"] > original["boot_generation"], recovered
-            assert (
+            same_image = (
                 resumed["binding"]["physical_root_incarnation"]
                 == original["binding"]["physical_root_incarnation"]
+            )
+            assert same_image != fk_faults.lose_image, recovered
+            if fk_faults.lose_image:
+                assert resumed["binding"]["physical_root_incarnation"] == (
+                    fk_faults.interrupted_image
+                ), recovered
+            assert (
+                recovered.get("native_child_replaced", False) == fk_faults.lose_image
             ), recovered
             break
         assert time.monotonic() < deadline, recovered
@@ -2285,6 +2327,24 @@ def assert_native_owner_recovery(
     if metadata_backend == "quepaxa":
         start_catalog_voter(cluster, 1, metadata_backend, "recover", placement_backend)
         await_ready(cluster, (1, 2, 3))
+    if fk_faults.lose_image:
+        status, body = read_catalog(
+            catalog_voter(),
+            {
+                "sql_relation_boot_read": {
+                    "node": owner,
+                    "binding_table": query["fk_initial_create_status"],
+                    "creation_scope": recovered["native_child_adoption"][
+                        "creation_scope"
+                    ],
+                    "initial_fk_replacement": [1] * 32,
+                }
+            },
+        )
+        assert status == 200 and json.loads(body).get("uninitialized") is None, (
+            status,
+            body,
+        )
     endpoint = current_sql_endpoint(owner)
     deadline = time.monotonic() + 20
     while True:
@@ -4065,6 +4125,7 @@ def assert_initial_placement(
     sql_sequence=False,
     sql_session=False,
     sql_temp_cli=None,
+    native_fk_image_loss=False,
     sql_validation_cli=None,
     sql_unique_index_cli=None,
     mixed_rows=None,
@@ -4086,7 +4147,11 @@ def assert_initial_placement(
     previous_replacement_data_binary=None,
 ):
     processes = {}
-    native_fk_recovery_faults = NativeFkRecoveryFaults() if sql_temp_cli else None
+    native_fk_recovery_faults = (
+        NativeFkRecoveryFaults(lose_image=native_fk_image_loss)
+        if sql_temp_cli
+        else None
+    )
     logs = {}
     ids = tuple(range(100, 100 + data_voters))
     # The retiring voter runs the new binary. The retained voters 102 and
@@ -9693,6 +9758,11 @@ if __name__ == "__main__":
         metavar="ANTFLY_CLI",
         help="Enroll data roots and verify temporary retirement and unlogged recovery after owner restart",
     )
+    parser.add_argument(
+        "--native-fk-image-loss",
+        action="store_true",
+        help="Remove the hidden child image before the --sql-temp owner restart",
+    )
     qualification.add_argument(
         "--grouped-source",
         action="store_true",
@@ -9811,6 +9881,8 @@ if __name__ == "__main__":
         help="Kill the assigned QuePaxa partition parent voter after its ready receipt",
     )
     args = parser.parse_args()
+    if args.native_fk_image_loss and not args.sql_temp:
+        parser.error("--native-fk-image-loss requires --sql-temp")
     if args.sql_temp:
         args.sql_session = True
     previous_replacement = (
@@ -10093,6 +10165,7 @@ if __name__ == "__main__":
                 ),
                 sql_session=args.sql_session,
                 sql_temp_cli=args.sql_temp.resolve() if args.sql_temp else None,
+                native_fk_image_loss=args.native_fk_image_loss,
                 sql_unique_index_cli=args.sql_unique_index.resolve()
                 if args.sql_unique_index
                 else None,

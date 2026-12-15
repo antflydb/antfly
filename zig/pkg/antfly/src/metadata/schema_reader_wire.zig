@@ -298,6 +298,10 @@ pub fn hasNativeInitialFkAdoption(bytes: []const u8) bool {
     return requiresMarker(bytes, "native_child_adoption");
 }
 
+pub fn hasNativeInitialFkReplacement(bytes: []const u8) bool {
+    return requiresMarker(bytes, "native_child_replaced");
+}
+
 pub fn hasNativeInitialFkResumed(bytes: []const u8) bool {
     return requiresMarker(bytes, "native_child_resumed");
 }

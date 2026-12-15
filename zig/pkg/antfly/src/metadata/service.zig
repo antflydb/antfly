@@ -3911,6 +3911,8 @@ pub fn transitionRequiredCoordinatedDecoderVersion(a: std.mem.Allocator, encoded
                 required = @max(required, metadata_topology_protocol.native_initial_fk_adoption_version);
             if (std.mem.eql(u8, parsed.value.action, "resume_native_child"))
                 required = @max(required, metadata_topology_protocol.native_initial_fk_forward_recovery_version);
+            if (std.mem.eql(u8, parsed.value.action, "replace_native_child"))
+                required = @max(required, metadata_topology_protocol.native_initial_fk_image_replacement_version);
             if (parsed.value.child_receipt) |receipt| if (receipt.native_attestation) |native| {
                 const adopted = if (native.binding) |binding| std.mem.eql(u8, binding.kind, "adopted") else false;
                 required = @max(required, if (adopted) metadata_topology_protocol.native_initial_fk_adoption_version else metadata_topology_protocol.native_initial_fk_receipt_version);
@@ -3920,7 +3922,7 @@ pub fn transitionRequiredCoordinatedDecoderVersion(a: std.mem.Allocator, encoded
                     required = @max(required, if (plan.parents.len == 0)
                         metadata_topology_protocol.native_initial_fk_cancel_version
                     else
-                        metadata_topology_protocol.native_initial_fk_forward_recovery_version);
+                        metadata_topology_protocol.native_initial_fk_image_replacement_version);
                 if (plan.expected_incarnation != null) required = @max(required, metadata_topology_protocol.guarded_generation_admission_version);
                 if (plan.command_fence != null) required = @max(required, metadata_topology_protocol.fenced_initial_create_version);
                 if (plan.support_schema_format != null or fk_generation_publication.hasStampedSupport(plan.parents))

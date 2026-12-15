@@ -1224,7 +1224,7 @@ pub const InitialCommand = struct {
     plan_id: Id,
     child_table_id: u64,
     expected_revision: u64,
-    action: enum { begin, seal_support, child_provisioned, adopt_native_child, recover_native_child, resume_native_child, parent_staged, parent_activated, parent_acknowledged, child_released, publish_child, partition_reconcile, cancel, cancel_unpublished, cancel_native_unpublished, cancel_native_lost, child_canceled, parent_canceled },
+    action: enum { begin, seal_support, child_provisioned, adopt_native_child, recover_native_child, resume_native_child, replace_native_child, parent_staged, parent_activated, parent_acknowledged, child_released, publish_child, partition_reconcile, cancel, cancel_unpublished, cancel_native_unpublished, cancel_native_lost, child_canceled, parent_canceled },
     plan: ?InitialCreatePlan = null,
     child_receipt: ?@import("../api/relational_fk_generation_publication.zig").InitialChildReceipt = null,
     parent_receipt: ?@import("../api/relational_fk_generation_publication.zig").Receipt = null,
@@ -1237,13 +1237,13 @@ pub const InitialCommand = struct {
     pub fn validateShape(self: InitialCommand) !void {
         if (std.mem.allEqual(u8, &self.plan_id, 0) or self.child_table_id == 0) return error.InvalidGenerationPublication;
         if (self.plan) |plan| if (plan.catalog_coverage != self.catalog_coverage) return error.InvalidGenerationPublication;
-        if ((self.native_child_adoption != null) != (self.action == .adopt_native_child or self.action == .recover_native_child or self.action == .resume_native_child)) return error.InvalidGenerationPublication;
+        if ((self.native_child_adoption != null) != (self.action == .adopt_native_child or self.action == .recover_native_child or self.action == .resume_native_child or self.action == .replace_native_child)) return error.InvalidGenerationPublication;
         switch (self.action) {
             .recover_native_child => if (self.expected_revision == 0 or self.native_child_adoption.?.kind != .adopted or
                 self.plan != null or self.parent_receipt != null or self.child_receipt == null or
                 self.child_receipt.?.action != .provision or self.child_receipt.?.native_attestation == null)
                 return error.InvalidGenerationPublication,
-            .adopt_native_child, .resume_native_child => if (self.expected_revision == 0 or self.native_child_adoption.?.kind != .adopted or
+            .adopt_native_child, .resume_native_child, .replace_native_child => if (self.expected_revision == 0 or self.native_child_adoption.?.kind != .adopted or
                 self.plan != null or self.child_receipt != null or self.parent_receipt != null) return error.InvalidGenerationPublication,
             .begin => if (self.expected_revision != 0 or self.plan == null or self.child_receipt != null or self.parent_receipt != null or
                 !std.mem.eql(u8, &self.plan_id, &self.plan.?.id) or self.child_table_id != self.plan.?.child.table_id) return error.InvalidGenerationPublication,
@@ -1273,6 +1273,7 @@ pub const InitialPublication = struct {
     native_child_binding: ?@import("sql/relation_lifecycle/attestation.zig").SignedBinding = null,
     native_child_adoption: ?@import("sql/relation_lifecycle/attestation.zig").SignedBinding = null,
     native_child_resumed: bool = false,
+    native_child_replaced: bool = false,
     partition_journal: ?@import("schema_validation/read.zig").Lookup = null,
     partition_ready: bool = false,
     unpublished_cancellation: bool = false,
@@ -1281,7 +1282,7 @@ pub const InitialPublication = struct {
     pub fn jsonStringify(self: InitialPublication, writer: anytype) !void {
         try writer.beginObject();
         inline for (@typeInfo(InitialPublication).@"struct".field_names) |field| {
-            const include = if (comptime std.mem.eql(u8, field, "native_child_binding")) self.native_child_binding != null else if (comptime std.mem.eql(u8, field, "native_child_adoption")) self.native_child_adoption != null else if (comptime std.mem.eql(u8, field, "native_child_resumed")) self.native_child_resumed else if (comptime std.mem.eql(u8, field, "partition_journal")) self.partition_journal != null else if (comptime std.mem.eql(u8, field, "partition_ready")) self.partition_ready else if (comptime std.mem.eql(u8, field, "unpublished_cancellation")) self.unpublished_cancellation else if (comptime std.mem.eql(u8, field, "native_unpublished_cancellation")) self.native_unpublished_cancellation else true;
+            const include = if (comptime std.mem.eql(u8, field, "native_child_binding")) self.native_child_binding != null else if (comptime std.mem.eql(u8, field, "native_child_adoption")) self.native_child_adoption != null else if (comptime std.mem.eql(u8, field, "native_child_resumed")) self.native_child_resumed else if (comptime std.mem.eql(u8, field, "native_child_replaced")) self.native_child_replaced else if (comptime std.mem.eql(u8, field, "partition_journal")) self.partition_journal != null else if (comptime std.mem.eql(u8, field, "partition_ready")) self.partition_ready else if (comptime std.mem.eql(u8, field, "unpublished_cancellation")) self.unpublished_cancellation else if (comptime std.mem.eql(u8, field, "native_unpublished_cancellation")) self.native_unpublished_cancellation else true;
             if (include) {
                 try writer.objectField(field);
                 try writer.write(@field(self, field));
@@ -1358,7 +1359,7 @@ pub const InitialPublication = struct {
     }
 
     /// Once parent work can have reached another shard, keep driving the
-    /// existing plan forward. Only the original unused child can resume.
+    /// existing plan forward. An unused child may resume on the original image or a verified successor.
     pub fn canResumeNativeChild(self: InitialPublication) bool {
         return self.canAdoptNativeChild() and self.plan.parents.len != 0 and switch (self.phase) {
             .staging_parents, .activating_parents, .acknowledging_parents, .published_hidden, .publishing_child => true,
@@ -1370,15 +1371,15 @@ pub const InitialPublication = struct {
         self: InitialPublication,
         before: @import("sql/relation_lifecycle/attestation.zig").SignedBinding,
         after: @import("sql/relation_lifecycle/attestation.zig").SignedBinding,
+        replacement: bool,
     ) !void {
-        const pins = @import("antfly_local_sources").common_topology_records.RelationPersistence.PhysicalPin;
         try self.plan.requireNativeChildBinding(self.candidate, self.plan_digest, after);
         if (after.kind != .adopted or after.boot_generation <= before.boot_generation or
             after.metadata_group_id != before.metadata_group_id or !std.meta.eql(before.identity, after.identity) or
             !std.mem.eql(u8, &before.binding.schema_digest, &after.binding.schema_digest) or
             before.binding.catalog_generation != after.binding.catalog_generation or
             !std.mem.eql(u8, &before.binding.catalog_fingerprint, &after.binding.catalog_fingerprint) or
-            !(try pins.fromBinding(before.binding)).eql(try pins.fromBinding(after.binding)))
+            (before.binding.physical_root_incarnation != after.binding.physical_root_incarnation) != replacement)
             return error.InitialChildRootReceiptChanged;
     }
 
@@ -1471,8 +1472,10 @@ pub const InitialPublication = struct {
                 next.plan_digest = try sealed.digest(alloc);
                 next.phase = .provisioning_child;
             },
-            .adopt_native_child, .recover_native_child, .resume_native_child => {
-                if (command.action == .resume_native_child and !self.canResumeNativeChild()) return error.InitialChildRootReceiptChanged;
+            .adopt_native_child, .recover_native_child, .resume_native_child, .replace_native_child => {
+                const replacement = command.action == .replace_native_child;
+                const forward = command.action == .resume_native_child or replacement;
+                if (forward and !self.canResumeNativeChild()) return error.InitialChildRootReceiptChanged;
                 const adopted = command.native_child_adoption.?;
                 const before = if (command.action == .recover_native_child) origin: {
                     if (self.phase != .provisioning_child or self.native_child_binding != null or
@@ -1489,10 +1492,16 @@ pub const InitialPublication = struct {
                     if (!self.canAdoptNativeChild()) return error.InitialChildRootReceiptChanged;
                     break :current self.effectiveNativeChildBinding().?;
                 };
-                try self.requireSameNativeChildImage(before, adopted);
-                @import("sql/relation_lifecycle/lifetimes.zig").requireAdoption(before, adopted) catch return error.InitialChildRootReceiptChanged;
+                try self.requireSameNativeChildImage(before, adopted, replacement);
+                if (replacement) {
+                    if (std.mem.eql(u8, &before.binding.native_instance, &adopted.binding.native_instance) or
+                        !std.mem.eql(u8, &adopted.previous_binding_digest.?, &try before.digest()) or
+                        !std.mem.eql(u8, &adopted.previous_descriptor_fingerprint.?, &try before.binding.descriptor.fingerprint()))
+                        return error.InitialChildRootReceiptChanged;
+                } else @import("sql/relation_lifecycle/lifetimes.zig").requireAdoption(before, adopted) catch return error.InitialChildRootReceiptChanged;
                 next.native_child_adoption = adopted;
-                next.native_child_resumed = command.action == .resume_native_child;
+                next.native_child_resumed = forward;
+                next.native_child_replaced = self.native_child_replaced or replacement;
                 if (next.native_child_resumed and self.phase == .publishing_child) {
                     // A release from the lost boot must be replayed by the
                     // current owner. Parent receipts remain authoritative.
@@ -1615,8 +1624,9 @@ pub const InitialPublication = struct {
         }
         if (self.native_child_adoption) |proof| {
             const before = self.native_child_binding orelse return error.InvalidGenerationPublication;
-            try self.requireSameNativeChildImage(before, proof);
+            try self.requireSameNativeChildImage(before, proof, self.native_child_replaced);
         }
+        if (self.native_child_replaced and self.native_child_adoption == null) return error.InvalidGenerationPublication;
         if (self.native_child_resumed and (self.native_child_adoption == null or self.plan.parents.len == 0 or
             (self.phase != .published and !self.canResumeNativeChild()))) return error.InvalidGenerationPublication;
         if (self.partition_journal) |lookup| {
