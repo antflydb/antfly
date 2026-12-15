@@ -527,14 +527,58 @@ def exercise_public_cutover_traffic(
     return active, counts
 
 
-def exercise_cross_shard_relocation(writer, reader, tables, relocate):
+def submit_relocation_transaction(writer, tables, read_set, key, document):
+    payload = {
+        "sync_level": "write",
+        "read_set": read_set,
+        "tables": {
+            table: {"inserts": {key: document}, "sync_level": "write"}
+            for table in tables
+        },
+    }
+    try:
+        status, body = json_request(
+            writer + "/db/v1/transactions/commit", "POST", payload, timeout=15
+        )
+    except (urllib.error.URLError, TimeoutError, ConnectionError):
+        return "unknown"
+    if status in (200, 202):
+        result = json.loads(body)
+        assert result["status"] in (
+            "committed",
+            "committed_visibility_pending",
+            "committed_recovery_pending",
+            "committed_repair_required",
+        ), result
+        assert all(result["tables"][table]["inserted"] == 1 for table in tables), result
+        return "committed"
+    if status == 409:
+        assert json.loads(body)["status"] == "aborted", (status, body)
+        return "aborted"
+    if status == 503:
+        failure = json.loads(body) if body.startswith(b"{") else {}
+        return "aborted" if failure.get("status") == "aborted" else "unknown"
+    assert status == 500 and body.startswith(b"transaction outcome is unknown;"), (
+        status,
+        body,
+    )
+    return "unknown"
+
+
+def exercise_cross_shard_relocation(
+    writer, reader, tables, relocate, *, round_number=1, first_counts=(1, 1)
+):
     read_set = []
-    for table in tables:
+    for table, count in zip(tables, first_counts, strict=True):
         status, body, headers = json_response(
             reader + f"/db/v1/tables/{table}/documents/first?consistency=read_index",
             "GET",
         )
-        assert status == 200 and json.loads(body) == {"count": 1}, (table, status, body)
+        assert status == 200 and json.loads(body) == {"count": count}, (
+            table,
+            status,
+            body,
+        )
         version = headers.get("X-Antfly-Version")
         assert version, (table, headers)
         read_set.append({"table": table, "key": "first", "version": version})
@@ -550,49 +594,12 @@ def exercise_cross_shard_relocation(writer, reader, tables, relocate):
         while not stop.is_set():
             assert time.monotonic() < deadline, attempts[-5:]
             after_activation = moved.is_set()
-            key = f"relocation-txn-{len(attempts):06d}"
+            key = f"relocation-{round_number}-txn-{len(attempts):06d}"
             document = {"count": len(attempts) + 2}
-            payload = {
-                "sync_level": "write",
-                "read_set": read_set,
-                "tables": {
-                    table: {"inserts": {key: document}, "sync_level": "write"}
-                    for table in tables
-                },
-            }
             sent = time.monotonic_ns()
-            try:
-                status, body = json_request(
-                    writer + "/db/v1/transactions/commit", "POST", payload, timeout=15
-                )
-            except (urllib.error.URLError, TimeoutError, ConnectionError):
-                outcome = "unknown"
-            else:
-                if status in (200, 202):
-                    result = json.loads(body)
-                    assert result["status"] in (
-                        "committed",
-                        "committed_visibility_pending",
-                        "committed_recovery_pending",
-                        "committed_repair_required",
-                    ), result
-                    assert all(
-                        result["tables"][table]["inserted"] == 1 for table in tables
-                    ), result
-                    outcome = "committed"
-                elif status == 409:
-                    assert json.loads(body)["status"] == "aborted", (status, body)
-                    outcome = "aborted"
-                elif status == 503:
-                    failure = json.loads(body) if body.startswith(b"{") else {}
-                    outcome = (
-                        "aborted" if failure.get("status") == "aborted" else "unknown"
-                    )
-                else:
-                    assert status == 500 and body.startswith(
-                        b"transaction outcome is unknown;"
-                    ), (status, body)
-                    outcome = "unknown"
+            outcome = submit_relocation_transaction(
+                writer, tables, read_set, key, document
+            )
             # Each stateless request owns a different key pair. Resolve its
             # outcome by checking both shards after recovery, without replay.
             attempts.append((key, document, outcome, sent))
@@ -622,6 +629,7 @@ def exercise_cross_shard_relocation(writer, reader, tables, relocate):
         json.dumps(
             {
                 "phase": "cross_shard_relocation",
+                "round": round_number,
                 "cutover_observed_ms": round((activated - start) / 1e6, 3),
                 "outcomes": dict(outcomes),
                 "outcomes_of_requests_started_during_drain": dict(during_drain),
@@ -6337,9 +6345,16 @@ def assert_initial_placement(
         streamed_receipts = []
 
         def catalog_snapshot():
-            status, body = request(cluster, node, "POST", admin_route, {})
-            assert status == 200, (status, body)
-            return json.loads(body)
+            deadline = time.monotonic() + 15
+            while True:
+                status, body = request(cluster, node, "POST", admin_route, {})
+                if status == 200:
+                    return json.loads(body)
+                assert status in (503, 504) and time.monotonic() < deadline, (
+                    status,
+                    body,
+                )
+                time.sleep(0.1)
 
         def compacted_image(voter, *, epoch=2):
             (replica,) = (
@@ -6696,11 +6711,11 @@ def assert_initial_placement(
                     intent["record"]["metadata_version"] > 1 for intent in placements
                 )
 
-        def await_activation(metadata_voter, shard=group):
+        def await_activation(metadata_voter, shard=group, *, epoch=1):
             query = {
                 "quepaxa_successor_ready_cut": {
                     "group": shard,
-                    "predecessor_epoch": 1,
+                    "predecessor_epoch": epoch,
                     "active": True,
                 }
             }
@@ -6767,26 +6782,56 @@ def assert_initial_placement(
                 flush=True,
             )
         retired_node = f"/internal/v1/nodes/{retired}"
-        shutdown = retired_node + "/shutdown"
         relocation_counts = {}
         relocation_transactions = []
         relocation_read_set = []
+
+        def request_live_drain(voter=retired, *, epoch=1):
+            path = f"/internal/v1/nodes/{voter}/shutdown"
+            status, body = request(cluster, node, "PUT", path, {"type": "remove"})
+            assert status == 202, (status, body)
+            first = await_activation(node, epoch=epoch)
+            if cross_shard:
+                await_activation(node, companion_group, epoch=epoch)
+            return first
+
+        def await_drain_completion(voter):
+            path = f"/internal/v1/nodes/{voter}/shutdown"
+            deadline = time.monotonic() + 60
+            progress = None
+            while time.monotonic() < deadline:
+                assert processes[voter].poll() is None
+                status, body = request(cluster, node, "GET", path)
+                assert status == 200, (status, body)
+                progress = json.loads(body)
+                if progress["safe_to_terminate"]:
+                    assert progress["phase"] == "complete", progress
+                    assert not progress["pending_groups"], progress
+                    return
+                time.sleep(0.2)
+            raise AssertionError(
+                f"Drained node never became safe to terminate: {progress}"
+            )
+
+        def finalize_drain(voter):
+            path = f"/internal/v1/nodes/{voter}"
+            processes[voter].terminate()
+            processes[voter].wait(timeout=15)
+            status, body = request(cluster, node, "DELETE", path)
+            assert status == 202, (status, body)
+            status, body = request(cluster, node, "GET", path + "/shutdown")
+            assert status == 200, (status, body)
+            progress = json.loads(body)
+            assert progress["phase"] == "not_found" and progress["safe_to_terminate"], (
+                progress
+            )
+
         if live_drain:
             status, body = request(cluster, node, "DELETE", retired_node)
             assert status == 409 and body == b"node is not ready to finalize", (
                 status,
                 body,
             )
-
-            def request_live_drain():
-                status, body = request(
-                    cluster, node, "PUT", shutdown, {"type": "remove"}
-                )
-                assert status == 202, (status, body)
-                first = await_activation(node)
-                if cross_shard:
-                    await_activation(node, companion_group)
-                return first
 
             if compacted_drain:
                 ready = request_live_drain()
@@ -7021,22 +7066,7 @@ def assert_initial_placement(
             )
         assert_roster(successor)
         if live_drain:
-            deadline = time.monotonic() + 60
-            progress = None
-            while time.monotonic() < deadline:
-                assert processes[retired].poll() is None
-                status, body = request(cluster, node, "GET", shutdown)
-                assert status == 200, (status, body)
-                progress = json.loads(body)
-                if progress["safe_to_terminate"]:
-                    assert progress["phase"] == "complete", progress
-                    assert not progress["pending_groups"], progress
-                    break
-                time.sleep(0.2)
-            else:
-                raise AssertionError(
-                    f"Drained node never became safe to terminate: {progress}"
-                )
+            await_drain_completion(retired)
             previous_placement = next(
                 intent["record"]
                 for intent in placed
@@ -7096,16 +7126,7 @@ def assert_initial_placement(
                     "The retiring listener forwarded public writes to the successor",
                     flush=True,
                 )
-            processes[retired].terminate()
-            processes[retired].wait(timeout=15)
-            status, body = request(cluster, node, "DELETE", retired_node)
-            assert status == 202, (status, body)
-            status, body = request(cluster, node, "GET", shutdown)
-            assert status == 200, (status, body)
-            progress = json.loads(body)
-            assert progress["phase"] == "not_found" and progress["safe_to_terminate"], (
-                progress
-            )
+            finalize_drain(retired)
             print(
                 "Drained the live voter, refused its old work request, and finalized removal",
                 flush=True,
@@ -7125,7 +7146,7 @@ def assert_initial_placement(
             else (node, next(voter for voter in (1, 2, 3) if voter != node))
         )
 
-        def cold_open_catalog(*, enable_splits=False):
+        def cold_open_catalog(*, enable_splits=False, repair_placements=False):
             for voter in tuple(cluster.processes):
                 cluster.stop(voter)
             for voter in metadata_quorum:
@@ -7136,6 +7157,7 @@ def assert_initial_placement(
                     "recover",
                     "quepaxa",
                     automatic_split_bytes=32 * 1024 if enable_splits else None,
+                    repair_placements=repair_placements,
                 )
             await_ready(cluster, metadata_quorum)
 
@@ -7773,6 +7795,82 @@ def assert_initial_placement(
                 flush=True,
             )
             return
+
+        if cross_shard:
+            # Restart the repair loop on the recovered catalog before
+            # draining the next voter from both shards.
+            cold_open_catalog(repair_placements=True)
+            previous_companion = await_activation(node, companion_group)
+            stores = register_data_root(fresh_joiner)
+            second, attempts, second_read_set = exercise_cross_shard_relocation(
+                stores[donor]["api_url"],
+                stores[replacement]["api_url"],
+                tables,
+                lambda: request_live_drain(replacement, epoch=2),
+                round_number=2,
+                first_counts=(1, 2),
+            )
+            second_companion = await_activation(node, companion_group, epoch=2)
+            assert second["cut"]["index"] > ready["cut"]["index"], second
+            assert (
+                second_companion["cut"]["index"] > previous_companion["cut"]["index"]
+            ), second_companion
+            next_roster = [
+                fresh_joiner if voter == replacement else voter for voter in successor
+            ]
+            companion_successor = [
+                fresh_joiner if voter == replacement else voter
+                for voter in companion_successor
+            ]
+            assert_roster(next_roster)
+            await_drain_completion(replacement)
+            finalize_drain(replacement)
+            cold_open_catalog()
+            for cut in (ready, previous_companion, second, second_companion):
+                assert (
+                    catalog_call(cluster, node, {"activate_quepaxa_successor": cut})
+                    == cut
+                )
+            assert_roster(next_roster)
+            quorum = (donor, fresh_joiner)
+            stores = cold_open_data_majority(stores, quorum, read_path)
+            # Route recovery can briefly reject preparation after the catalog
+            # and data listeners reopen. Give each attempt a fresh key and
+            # reconcile every ambiguous response on both cold voters.
+            final_attempts = []
+            final_document = {"count": 3}
+            deadline = time.monotonic() + 35
+            while True:
+                assert time.monotonic() < deadline, final_attempts
+                final_key = f"after-second-cold-cutover-{len(final_attempts)}"
+                outcome = submit_relocation_transaction(
+                    stores[fresh_joiner]["api_url"],
+                    tables,
+                    second_read_set,
+                    final_key,
+                    final_document,
+                )
+                final_attempts.append((final_key, final_document, outcome, None))
+                if outcome == "committed":
+                    break
+                time.sleep(0.1)
+
+            recovered = []
+            for voter in quorum:
+                api = stores[voter]["api_url"]
+                assert_original_receipt(api)
+                previous = verify_relocated_transactions(
+                    api, tables, relocation_transactions
+                )
+                current = verify_relocated_transactions(api, tables, attempts)
+                final = verify_relocated_transactions(api, tables, final_attempts)
+                recovered.append((previous, current, final))
+            assert recovered[0] == recovered[1], recovered
+            assert visible[0] <= recovered[0][0], (visible, recovered)
+            print(
+                "Both shards survived two drains and cold recovery with atomic transaction outcomes",
+                flush=True,
+            )
 
         if voter_replacement == "coordinator" or automatic_replacement:
             return
