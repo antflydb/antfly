@@ -553,8 +553,9 @@ pub fn resolveA4bGptInferenceConfig(
         if (request != null) return error.A4bUnsupportedArtifact;
         return null;
     }
+    const system_memory = std.process.totalSystemMemory() catch 0;
     return try backend_contracts.buildA4bInferenceConfig(
-        request orelse .{},
+        backend_contracts.effectiveMetalA4bRequest(request, system_memory) orelse .{},
         backend_contracts.qualified_a4b_geometries[0],
     );
 }
@@ -1238,6 +1239,10 @@ pub fn prepare(
                 model_path,
             },
         );
+        if (config.residency_mode == .resident) {
+            @import("../util/a4b_feature_flags.zig").resident_runtime.store(true, .release);
+            metal_runtime.antfly_metal_set_a4b_resident_runtime(true);
+        }
     }
 
     var lazy_weights = std.StringHashMapUnmanaged(gpu_hosted_store_mod.LazyWeightEntry){};

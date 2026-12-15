@@ -4615,8 +4615,17 @@ static bool antfly_metal_a4b_expert_run_matmul_enabled(void) {
     return override != NULL ? antfly_metal_env_flag_enabled(override) : antfly_metal_resident_decode_request;
 }
 
+// A resident A4B runtime takes the high-memory bundle by default: every
+// expert is mapped, so the bundle's preconditions hold. Its outputs match
+// llama.cpp's; ANTFLY_METAL_DISABLE_A4B_HIGH_MEMORY_FAST_PATH rolls it back.
+static bool antfly_metal_a4b_resident_runtime;
+
+void antfly_metal_set_a4b_resident_runtime(bool enabled) {
+    antfly_metal_a4b_resident_runtime = enabled;
+}
+
 static bool antfly_metal_a4b_high_memory_fast_path_enabled(void) {
-    return (antfly_metal_resident_decode_request || antfly_metal_env_flag_truthy(
+    return (antfly_metal_resident_decode_request || antfly_metal_a4b_resident_runtime || antfly_metal_env_flag_truthy(
                getenv("ANTFLY_METAL_ENABLE_A4B_HIGH_MEMORY_FAST_PATH"))) &&
         !antfly_metal_env_flag_truthy(
                getenv("ANTFLY_METAL_DISABLE_A4B_HIGH_MEMORY_FAST_PATH"));

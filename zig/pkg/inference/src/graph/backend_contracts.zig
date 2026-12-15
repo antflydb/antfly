@@ -122,6 +122,32 @@ pub fn effectiveCudaA4bRequest(request: ?A4bInferenceRequest) A4bInferenceReques
     return effective;
 }
 
+/// The Metal envelope a request without a budget gets on a machine with room
+/// for every expert: the qualified resident lane, which decodes about ten
+/// times faster than the 2 GiB streamed floor.
+pub const metal_resident_a4b_memory_budget_mb: u32 = 16 * 1024;
+pub const metal_resident_a4b_min_system_bytes: u64 = 32 * 1024 * 1024 * 1024;
+
+pub fn effectiveMetalA4bRequest(request: ?A4bInferenceRequest, system_memory_bytes: u64) ?A4bInferenceRequest {
+    var effective = request orelse A4bInferenceRequest{};
+    if (effective.memory_budget_mb != 0 or effective.residency_mode == .streamed) return request;
+    if (system_memory_bytes < metal_resident_a4b_min_system_bytes) return request;
+    effective.memory_budget_mb = metal_resident_a4b_memory_budget_mb;
+    return effective;
+}
+
+test "Metal A4B requests without a budget get the resident envelope on large machines" {
+    const large: u64 = 36 * 1024 * 1024 * 1024;
+    const small: u64 = 24 * 1024 * 1024 * 1024;
+    try std.testing.expectEqual(metal_resident_a4b_memory_budget_mb, effectiveMetalA4bRequest(null, large).?.memory_budget_mb);
+    try std.testing.expect(effectiveMetalA4bRequest(null, small) == null);
+    try std.testing.expectEqual(@as(u32, 4096), effectiveMetalA4bRequest(.{ .memory_budget_mb = 4096 }, large).?.memory_budget_mb);
+    try std.testing.expectEqual(@as(u32, 0), effectiveMetalA4bRequest(.{ .residency_mode = .streamed }, large).?.memory_budget_mb);
+    try std.testing.expectEqual(metal_resident_a4b_memory_budget_mb, effectiveMetalA4bRequest(.{ .residency_mode = .resident }, large).?.memory_budget_mb);
+    const config = try buildA4bInferenceConfig(effectiveMetalA4bRequest(null, large).?, qualified_a4b_geometries[0]);
+    try std.testing.expectEqual(A4bResidencyMode.resident, config.residency_mode);
+}
+
 pub const A4bExpertGeometry = struct {
     moe_layer_count: u16,
     expert_count: u16,

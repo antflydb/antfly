@@ -460,6 +460,10 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
     defer if (resolved_artifact_dir) |path| allocator.free(path);
 
     var session_manager = backends.SessionManager.initWithIo(allocator, io);
+    // A command-line run owns its process: uninterruptible native calls (the
+    // Gemma 4 A4B runtime) run in it, as `read`, `embed` and `transcribe` do.
+    session_manager.native_call_policy = .in_process;
+    session_manager.process_termination_available = false;
     configureBackendPreference(&session_manager, opts.backend);
     session_manager.a4b_inference_request = a4bInferenceRequest(opts);
     session_manager.kernel_jit = jit_config;
@@ -478,6 +482,8 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
     try load_budget.configure(&model_manager);
 
     var draft_session_manager = backends.SessionManager.initWithIo(allocator, io);
+    draft_session_manager.native_call_policy = .in_process;
+    draft_session_manager.process_termination_available = false;
     configureBackendPreference(&draft_session_manager, opts.backend);
     const draft_jit_config = try draftKernelJitConfig(
         jit_config,

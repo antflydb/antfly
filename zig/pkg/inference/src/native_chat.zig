@@ -875,6 +875,9 @@ fn runLocalChat(allocator: std.mem.Allocator, io: std.Io, opts: Options) !void {
     defer allocator.free(model_dir);
 
     var session_manager = backends.SessionManager.initWithIo(allocator, io);
+    // The chat process owns its native calls (the Gemma 4 A4B runtime).
+    session_manager.native_call_policy = .in_process;
+    session_manager.process_termination_available = false;
     native_backend_choice.configureSessionPreference(&session_manager, opts.backend);
     var model_manager = model_manager_mod.ModelManager.init(allocator, session_manager);
     defer model_manager.deinit();

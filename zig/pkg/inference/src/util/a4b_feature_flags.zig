@@ -45,9 +45,18 @@ pub fn highMemoryFeatureEnabledForValues(
 // The standalone Metal CLI scopes this to one admitted synchronous request.
 pub threadlocal var resident_decode_request: bool = false;
 
+/// A Metal A4B runtime loaded with every expert resident. Its high-memory
+/// bundle and prepared decoder run by default (outputs match llama.cpp);
+/// the per-feature DISABLE switches still roll them back.
+pub var resident_runtime = std.atomic.Value(bool).init(false);
+
+pub fn residentRuntime() bool {
+    return resident_runtime.load(.acquire);
+}
+
 pub fn highMemoryFastPathEnabled() bool {
     return highMemoryFastPathEnabledForValues(
-        resident_decode_request or cachedEnvBool("ANTFLY_METAL_ENABLE_A4B_HIGH_MEMORY_FAST_PATH"),
+        resident_decode_request or residentRuntime() or cachedEnvBool("ANTFLY_METAL_ENABLE_A4B_HIGH_MEMORY_FAST_PATH"),
         cachedEnvBool("ANTFLY_METAL_DISABLE_A4B_HIGH_MEMORY_FAST_PATH"),
     );
 }
