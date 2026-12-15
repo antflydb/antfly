@@ -392,6 +392,8 @@ class LifecycleProbes:
         visible = threading.Event()
 
         def sample_catch_up():
+            highest_target = before_write_target
+            highest_applied = 0
             # On this single-writer replacement, observing the unique final row
             # proves the sequence sample that follows is from after its replay.
             while time.monotonic() < deadline:
@@ -408,8 +410,14 @@ class LifecycleProbes:
                     self.record("replacement_sequence", error_type=type(exc).__name__)
                 else:
                     end = time.monotonic()
+                    # This probe follows one replacement in one process.
+                    # A reset or stale status must never shrink the proof.
+                    regression = target < highest_target or applied < highest_applied
+                    highest_target = max(highest_target, target)
+                    highest_applied = max(highest_applied, applied)
                     self.record(
                         "replacement_sequence",
+                        sequence_regression=regression,
                         applied=applied,
                         target=target,
                         final_row_witnessed=witnessed,
@@ -417,7 +425,8 @@ class LifecycleProbes:
                     )
                     if (
                         witnessed
-                        and applied == target
+                        and not regression
+                        and applied == target == highest_target
                         and target > before_write_target
                         and end <= deadline
                     ):
@@ -552,12 +561,19 @@ def qualify(
     skipped = overlapping = completed_during_write = sequence_samples = 0
     replacement_errors = {"targeted": 0, "broad": 0, "status": 0}
     scheduled_events = []
+    highest_target = before_write_target
+    last_applied = None
+    sequence_regressions = 0
     ack_s = ack - probes.start
     with probes.path.open() as events:
         for event in map(json.loads, events):
             kind = event["probe"]
             if kind == "replacement_sequence" and "applied" in event:
                 sequence_samples += 1
+                highest_target = max(highest_target, event["target"])
+                last_applied = event["applied"]
+                if event["sequence_regression"]:
+                    sequence_regressions += 1
             if kind in ("replacement_broad", "replacement_targeted"):
                 # A missing marker is expected until replay catches up. Once
                 # returned, it must be unique and have the acknowledged contents.
@@ -614,7 +630,12 @@ def qualify(
                 [e for e in scheduled_events if e["scheduled_s"] > ack_s]
             ),
             scheduled_replacement_window=serving_window(scheduled_events),
+            initial_target=before_write_target,
+            highest_target=highest_target,
+            last_applied=last_applied,
+            sequence_regressions=sequence_regressions,
             freshness_passed=freshness["scope_violations"] == 0
+            and sequence_regressions == 0
             and not any(replacement_errors.values())
             and all(t is not None and t <= limit for t, limit in milestones),
             first_caught_up_s=freshness["first_caught_up_s"],
