@@ -132,20 +132,19 @@ pub const Source = struct {
         }
     }
 
-    pub fn requireDagReceiver(self: Source, alloc: std.mem.Allocator, txn: anytype, transition_id: u64, receiver: Namespace) !void {
+    pub fn requireDagReceiver(self: Source, alloc: std.mem.Allocator, txn: anytype, transition_id: u64, receiver: Namespace, check: @import("artifact_inventory.zig").DagMergeCatalogCheck) !void {
         const expected = self.dag_enrollment orelse return;
         const inventory = @import("artifact_inventory.zig");
         const namespaces = @import("online_source_contract.zig");
         const target = namespaces.namespaceBytes(receiver);
         if (transition_id == 0 or self.namespace.eql(receiver) or !std.mem.eql(u8, &target, &expected.authority_namespace))
             return error.OnlineSourceScopeChanged;
-        const observed = inventory.dagMergeEnrollmentForTransition(alloc, txn, target, transition_id, namespaces.namespaceBytes(self.namespace), target) catch |err| switch (err) {
+        const observed = inventory.dagMergeEnrollmentForTransition(alloc, txn, target, transition_id, namespaces.namespaceBytes(self.namespace), target, check) catch |err| switch (err) {
             error.GraphConstraintBusy,
             error.GraphConstraintNotReady,
             error.GraphConstraintOwnerChanged,
             error.GraphConstraintRevisionChanged,
             error.InvalidArtifactCatalogCommand,
-            error.ArtifactCatalogDrift,
             => return error.OnlineSourceScopeChanged,
             else => return err,
         };
@@ -726,9 +725,9 @@ pub fn checkpointPlan(prior: anytype, next: anytype, checkpoint: anytype, progre
 
 /// Recheck the live receiver catalog under ordered apply on admission and
 /// before publishing any exact-attempt cutover receipt.
-pub fn requireDagCheckpoint(alloc: std.mem.Allocator, txn: anytype, checkpoint: anytype, progress: ?Progress, receiver: Namespace) !void {
+pub fn requireDagCheckpoint(alloc: std.mem.Allocator, txn: anytype, checkpoint: anytype, progress: ?Progress, receiver: Namespace, check: @import("artifact_inventory.zig").DagMergeCatalogCheck) !void {
     if (checkpoint.page_source) |source| {
-        try source.requireDagReceiver(alloc, txn, checkpoint.transition_id, receiver);
+        try source.requireDagReceiver(alloc, txn, checkpoint.transition_id, receiver, check);
     }
     if (checkpoint.kind != .bootstrap_complete and checkpoint.kind != .finalize and checkpoint.kind != .qualify_cutover) return;
     const current = progress orelse return;
@@ -739,7 +738,7 @@ pub fn requireDagCheckpoint(alloc: std.mem.Allocator, txn: anytype, checkpoint: 
         .identity_namespace = receiver,
         .copy_attempt = checkpoint.copy_attempt,
     })) return;
-    try current.source.requireDagReceiver(alloc, txn, current.transition_id, receiver);
+    try current.source.requireDagReceiver(alloc, txn, current.transition_id, receiver, check);
 }
 
 pub fn validateRange(alloc: std.mem.Allocator, state: anytype, request: anytype) !void {

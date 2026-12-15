@@ -203,14 +203,13 @@ fn load(txn: anytype, slot: usize) !?Progress {
 /// Recheck the donor's ordered enrollment at the transaction's own cut.
 /// Shape/ownership drift is a definite command rejection, while local
 /// allocation or storage errors are propagated for retry.
-pub fn requireDagEnrollment(alloc: std.mem.Allocator, txn: anytype, scope: Scope, expected: contract.DagEnrollment) !void {
-    const actual = @import("artifact_inventory.zig").dagMergeEnrollment(alloc, txn, scope.namespace(), scope) catch |err| switch (err) {
+pub fn requireDagEnrollment(alloc: std.mem.Allocator, txn: anytype, scope: Scope, expected: contract.DagEnrollment, check: @import("artifact_inventory.zig").DagMergeCatalogCheck) !void {
+    const actual = @import("artifact_inventory.zig").dagMergeEnrollment(alloc, txn, scope.namespace(), scope, check) catch |err| switch (err) {
         error.GraphConstraintBusy,
         error.GraphConstraintNotReady,
         error.GraphConstraintOwnerChanged,
         error.GraphConstraintRevisionChanged,
         error.InvalidArtifactCatalogCommand,
-        error.ArtifactCatalogDrift,
         => return error.OnlineSourceScopeChanged,
         else => return err,
     };
@@ -451,6 +450,10 @@ fn directVectorMode(txn: anytype, binding: ?@import("artifact_inventory.zig").Bi
 }
 
 pub fn stage(txn: anytype, command: Command, applied_index: u64) !void {
+    return stageWithCatalogCheck(txn, command, applied_index, .materialized);
+}
+
+pub fn stageWithCatalogCheck(txn: anytype, command: Command, applied_index: u64, check: @import("artifact_inventory.zig").DagMergeCatalogCheck) !void {
     try command.validate();
     // Snapshot certificates bind the source's explicit authority clock: Raft
     // index or atomically allocated native sequence, never a caller's guess.
@@ -459,7 +462,7 @@ pub fn stage(txn: anytype, command: Command, applied_index: u64) !void {
     const existing = try find(txn, scope);
     if (command == .admit) {
         if (command.admit.dag_enrollment) |enrollment|
-            try requireDagEnrollment(std.heap.page_allocator, txn, scope, enrollment);
+            try requireDagEnrollment(std.heap.page_allocator, txn, scope, enrollment, check);
         if (existing) |found| {
             if (found.progress.phase == .released) return error.OnlineSourceScopeChanged;
             if (!std.meta.eql(found.progress.artifact_catalog, command.admit.artifact_catalog)) return error.ArtifactCatalogDrift;
@@ -522,7 +525,7 @@ pub fn stage(txn: anytype, command: Command, applied_index: u64) !void {
         },
         .final_fence => |value| {
             if (progress.dag_enrollment) |enrollment| {
-                try requireDagEnrollment(std.heap.page_allocator, txn, scope, enrollment);
+                try requireDagEnrollment(std.heap.page_allocator, txn, scope, enrollment, .materialized);
                 if (try @import("../transactions.zig").TxnManager.hasRelationLifetimeDebtInView(std.heap.page_allocator, txn))
                     return error.TransactionTopologyBusy;
             }

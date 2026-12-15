@@ -36907,7 +36907,7 @@ pub const DB = struct {
             if (existing) |state| if (state.phase != .none and state.phase != .finalized and state.phase != .rolled_back) return error.IntegrityTopologyBusy;
             const authority = @import("../source_authority.zig");
             if (try authority.load(&txn) != null) _ = try authority.require(&txn, .raft, source.scope().namespace());
-            try @import("online_source.zig").stage(&txn, source, entry.index);
+            try @import("online_source.zig").stageWithCatalogCheck(&txn, source, entry.index, .ordered);
         } else if (req.merge_checkpoint) |checkpoint| {
             if (try @import("relational/integrity/topology.zig").current(&txn) != null) return error.IntegrityTopologyBusy;
             if (checkpoint.page_source) |source| {
@@ -36936,7 +36936,7 @@ pub const DB = struct {
             var progress = if (page_raw) |bytes| try pages.decode(self.alloc, bytes) else null;
             defer if (progress) |*value| value.deinit();
             _ = try pages.checkpointPlan(existing, plan.state, checkpoint, if (progress) |value| value.value else null);
-            try pages.requireDagCheckpoint(self.alloc, &txn, checkpoint, if (progress) |value| value.value else null, self.core.identity_namespace);
+            try pages.requireDagCheckpoint(self.alloc, &txn, checkpoint, if (progress) |value| value.value else null, self.core.identity_namespace, .ordered);
             if (checkpoint.page_receiver_namespace) |namespace| if (!namespace.eql(self.core.identity_namespace)) return error.DocIdentityNamespaceMismatch;
         }
         // Discard the speculative admission writes, then reserve its exact

@@ -3642,7 +3642,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                     // The apply lock keeps this read at the checkpoint cut.
                     var dag_read = try S.ownerField(self, "core").*.store.beginReadTxn();
                     defer dag_read.abort();
-                    try pages.requireDagCheckpoint(S.ownerField(self, "alloc").*, &dag_read, checkpoint, if (page_progress) |value| value.value else null, S.ownerField(self, "core").*.identity_namespace);
+                    try pages.requireDagCheckpoint(S.ownerField(self, "alloc").*, &dag_read, checkpoint, if (page_progress) |value| value.value else null, S.ownerField(self, "core").*.identity_namespace, .materialized);
                 }
                 switch (page_plan) {
                     .unchanged => {},

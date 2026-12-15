@@ -352,7 +352,7 @@ pub fn prepare(alloc: std.mem.Allocator, txn: anytype, current: *const Fence, co
 pub fn graphEnrollmentCurrent(alloc: std.mem.Allocator, txn: anytype, progress: pages.Progress) !bool {
     if (progress.source.dag_enrollment == null)
         return !try @import("artifact_inventory.zig").requiresDagCohort(alloc, txn);
-    progress.source.requireDagReceiver(alloc, txn, progress.transition_id, progress.receiver_namespace) catch |err| switch (err) {
+    progress.source.requireDagReceiver(alloc, txn, progress.transition_id, progress.receiver_namespace, .materialized) catch |err| switch (err) {
         error.OnlineSourceScopeChanged => return false,
         else => return err,
     };

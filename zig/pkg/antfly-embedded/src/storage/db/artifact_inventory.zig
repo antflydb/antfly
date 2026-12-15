@@ -887,24 +887,28 @@ pub const DagMergeEnrollment = struct {
     }
 };
 
+/// Speculative reconciliation checks the ordered authority. Discovery and
+/// apply also require the follower-local materialization to have caught up.
+pub const DagMergeCatalogCheck = enum { materialized, ordered };
+
 /// Read one immutable owner transaction. Missing, partially activated or
 /// pending source bindings cannot certify a survivor. In particular, a donor
 /// cannot claim that its own authority follows the rows into a new namespace.
-pub fn dagMergeEnrollment(alloc: std.mem.Allocator, txn: anytype, namespace: [24]u8, scope: @import("online_source_contract.zig").Scope) !?DagMergeEnrollment {
+pub fn dagMergeEnrollment(alloc: std.mem.Allocator, txn: anytype, namespace: [24]u8, scope: @import("online_source_contract.zig").Scope, check: DagMergeCatalogCheck) !?DagMergeEnrollment {
     const contract = @import("online_source_contract.zig");
     const donor = scope.namespace();
     const receiver = contract.namespaceBytes(scope.receiver_namespace);
     if (scope.authority != .raft or scope.fence.role != .merge_source or scope.fence.transition_id == 0 or
         std.mem.eql(u8, &donor, &receiver) or
         (!std.mem.eql(u8, &namespace, &donor) and !std.mem.eql(u8, &namespace, &receiver))) return error.InvalidOnlineSourceCommand;
-    return dagMergeEnrollmentForTransition(alloc, txn, namespace, scope.fence.transition_id, donor, receiver);
+    return dagMergeEnrollmentForTransition(alloc, txn, namespace, scope.fence.transition_id, donor, receiver, check);
 }
 
-pub fn dagMergeEnrollmentForTransition(alloc: std.mem.Allocator, txn: anytype, namespace: [24]u8, transition_id: u64, donor: [24]u8, receiver: [24]u8) !?DagMergeEnrollment {
+pub fn dagMergeEnrollmentForTransition(alloc: std.mem.Allocator, txn: anytype, namespace: [24]u8, transition_id: u64, donor: [24]u8, receiver: [24]u8, check: DagMergeCatalogCheck) !?DagMergeEnrollment {
     if (!try @import("artifact_publication.zig").LocalDagBinding.hasBindings(txn)) return null;
     const dag = @import("../../graph/dag_authority.zig");
-    if (try dag.SourceFence.read(txn) != null or try dag.ActivationJobUpdate.hasPending(txn) or try awaitingDagProjection(txn))
-        return error.GraphConstraintBusy;
+    if (try dag.SourceFence.read(txn) != null or try dag.ActivationJobUpdate.hasPending(txn)) return error.GraphConstraintBusy;
+    if (check == .materialized and try awaitingDagProjection(txn)) return error.ArtifactCatalogDrift;
     const ordered = (try load(alloc, txn)) orelse return error.GraphConstraintNotReady;
     defer ordered.deinit();
     const command = ordered.value.command;
@@ -917,7 +921,7 @@ pub fn dagMergeEnrollmentForTransition(alloc: std.mem.Allocator, txn: anytype, n
     const domains = try boundDagDomains(alloc, txn, namespace);
     defer if (domains.len != 0) alloc.free(domains);
     if (domains.len == 0) return null;
-    try requireReady(alloc, txn, namespace, command.binding);
+    if (check == .materialized) try requireReady(alloc, txn, namespace, command.binding);
     if (!command.binding.supportsProducerWitnesses()) return error.GraphConstraintNotReady;
 
     var hash = std.crypto.hash.sha2.Sha256.init(.{});

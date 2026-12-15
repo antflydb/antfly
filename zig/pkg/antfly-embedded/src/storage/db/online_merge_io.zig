@@ -801,7 +801,7 @@ fn sourceStatusJson(db: *DB, alloc: Allocator, scope: source.Scope, cancellation
     const preserve_dag = if (progress) |current| dag: {
         const enrollment = current.dag_enrollment orelse break :dag false;
         if (current.phase == .released) break :dag false;
-        try source.requireDagEnrollment(alloc, &txn, scope, enrollment);
+        try source.requireDagEnrollment(alloc, &txn, scope, enrollment, .materialized);
         break :dag true;
     } else false;
     const transferable_graph = graph: {
@@ -882,7 +882,7 @@ const GraphFootprintProof = struct {
 };
 
 fn discoverDagEnrollment(alloc: Allocator, txn: anytype, namespace: @import("doc_identity_namespace.zig").Namespace, scope: source.Scope) !?@import("artifact_inventory.zig").DagMergeEnrollment {
-    return @import("artifact_inventory.zig").dagMergeEnrollment(alloc, txn, @import("online_source_contract.zig").namespaceBytes(namespace), scope) catch |err| switch (err) {
+    return @import("artifact_inventory.zig").dagMergeEnrollment(alloc, txn, @import("online_source_contract.zig").namespaceBytes(namespace), scope, .materialized) catch |err| switch (err) {
         error.GraphConstraintBusy,
         error.GraphConstraintNotReady,
         error.GraphConstraintOwnerChanged,
@@ -1042,7 +1042,7 @@ test "relational index system online merge verifies a DAG enrollment on both roo
         fn evidence(db: *DB, namespace: Namespace, attempt: contract.Scope) !?inventory.DagMergeEnrollment {
             var txn = try db.core.store.beginReadTxn();
             defer txn.abort();
-            return inventory.dagMergeEnrollment(a, &txn, contract.namespaceBytes(namespace), attempt);
+            return inventory.dagMergeEnrollment(a, &txn, contract.namespaceBytes(namespace), attempt, .materialized);
         }
     };
     var tmp = std.testing.tmpDir(.{});
@@ -1160,10 +1160,19 @@ test "relational index system online merge verifies a DAG enrollment on both roo
     {
         var txn = try survivor.core.store.beginReadTxn();
         defer txn.abort();
-        try pages.requireDagCheckpoint(a, &txn, finalize, decoded.value, receiver_ns);
+        try pages.requireDagCheckpoint(a, &txn, finalize, decoded.value, receiver_ns, .materialized);
         var forged_source = page_source;
         forged_source.dag_enrollment.?.digest[0] ^= 1;
-        try std.testing.expectError(error.OnlineSourceScopeChanged, forged_source.requireDagReceiver(a, &txn, receiving.transition_id, receiver_ns));
+        try std.testing.expectError(error.OnlineSourceScopeChanged, forged_source.requireDagReceiver(a, &txn, receiving.transition_id, receiver_ns, .materialized));
+    }
+    {
+        var txn = try survivor.core.store.beginWriteTxn();
+        defer txn.abort();
+        // A follower can have the ordered DAG bindings before its local
+        // resolver catalog has been aligned with the committed inventory.
+        try txn.put(inventory.resolver_key, "[ ]");
+        try pages.requireDagCheckpoint(a, &txn, finalize, decoded.value, receiver_ns, .ordered);
+        try std.testing.expectError(error.ArtifactCatalogDrift, pages.requireDagCheckpoint(a, &txn, finalize, decoded.value, receiver_ns, .materialized));
     }
 
     const held: authority.SourceFence = .{ .activation = @splat(12), .snapshot = @splat(13) };
@@ -1176,9 +1185,9 @@ test "relational index system online merge verifies a DAG enrollment on both roo
     try std.testing.expectError(error.GraphConstraintBusy, Enroll.evidence(&survivor, receiver_ns, scope));
     var txn = try survivor.core.store.beginReadTxn();
     defer txn.abort();
-    try std.testing.expectError(error.OnlineSourceScopeChanged, pages.requireDagCheckpoint(a, &txn, finalize, decoded.value, receiver_ns));
+    try std.testing.expectError(error.OnlineSourceScopeChanged, pages.requireDagCheckpoint(a, &txn, finalize, decoded.value, receiver_ns, .materialized));
     finalize.copy_attempt.sequence -= 1;
-    try pages.requireDagCheckpoint(a, &txn, finalize, decoded.value, receiver_ns);
+    try pages.requireDagCheckpoint(a, &txn, finalize, decoded.value, receiver_ns, .materialized);
 }
 
 fn graphCatalogTransferable(alloc: Allocator, catalogs: @import("artifact_inventory.zig").Catalogs, preserve_dag: bool) !bool {
@@ -1318,7 +1327,7 @@ pub fn requireSnapshotIndexes(db: *DB, alloc: Allocator, scope: source.Scope, id
     if (!identity.namespace.eql(scope.fence.namespace) or !std.meta.eql(identity.artifact_catalog, progress.artifact_catalog) or !std.meta.eql(identity.dag_enrollment, progress.dag_enrollment) or
         progress.published_certificate == null or !progress.published_certificate.?.eql(certificate)) return error.SourceSnapshotCutMismatch;
     const preserve_dag = if (progress.dag_enrollment) |enrollment| dag: {
-        try source.requireDagEnrollment(alloc, &read, scope, enrollment);
+        try source.requireDagEnrollment(alloc, &read, scope, enrollment, .materialized);
         break :dag true;
     } else false;
     const transferable_graph = graph: {

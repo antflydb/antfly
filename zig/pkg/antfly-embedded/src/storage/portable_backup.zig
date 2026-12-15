@@ -885,7 +885,7 @@ fn exportPortableSnapshot(alloc: Allocator, scan: *DocStore.Txn, out: *PortableO
         break :dag progress.dag_enrollment;
     } else null;
     if (dag_enrollment) |enrollment| {
-        try online_source.requireDagEnrollment(alloc, scan, source_copy.?.scope, enrollment);
+        try online_source.requireDagEnrollment(alloc, scan, source_copy.?.scope, enrollment, .materialized);
     } else if (try inventory.requiresDagCohort(alloc, scan)) {
         return error.CoordinatedConstraintPortableBackupUnsupported;
     }
