@@ -573,6 +573,26 @@ def _create_cluster_table_when_admitted(
         cluster.assert_processes_alive()
         return last_observation
 
+    def await_observed_create(*, verify_definition):
+        while True:
+            try:
+                observed = observe_table()
+            except (requests.Timeout, requests.ConnectionError):
+                observed = None
+            if observed is not None:
+                if observed.status_code == 200:
+                    table = _check_response(observed)
+                    if verify_definition:
+                        verify_observed_definition(table)
+                    assert table.get("name") == table_name, (
+                        "observed table name mismatch"
+                    )
+                    return remember_table(table)
+                if observed.status_code not in (404, 503):
+                    _check_response(observed)
+                    raise AssertionError("unexpected table create observation")
+            time.sleep(min(0.1, max(0.0, deadline - time.monotonic())))
+
     try:
         # Test-owned names must be absent before this mutation. An existing
         # matching table is not evidence that our uncertain create succeeded.
@@ -608,20 +628,15 @@ def _create_cluster_table_when_admitted(
             ):
                 # A durable proposal may have committed. Never send another
                 # POST, even when visibility is delayed or reads are shed.
-                while True:
-                    try:
-                        observed = observe_table()
-                    except (requests.Timeout, requests.ConnectionError):
-                        observed = None
-                    if observed is not None:
-                        if observed.status_code == 200:
-                            table = _check_response(observed)
-                            verify_observed_definition(table)
-                            return remember_table(table)
-                        if observed.status_code not in (404, 503):
-                            _check_response(observed)
-                            raise AssertionError("unexpected table create observation")
-                    time.sleep(min(0.1, max(0.0, deadline - time.monotonic())))
+                return await_observed_create(verify_definition=True)
+            if last_response.status_code == 202:
+                result = _check_response(last_response)
+                if result.get("status") in (
+                    "committed_visibility_pending",
+                    "committed_repair_required",
+                ):
+                    return await_observed_create(verify_definition=False)
+                raise AssertionError(f"unexpected table create outcome: {result}")
             retryable = False
             if (
                 last_response.status_code == 503
