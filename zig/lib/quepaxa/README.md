@@ -845,10 +845,13 @@ against the same sealed donor after restart, even when cleanup removed an
 unrelated vote at the cursor position. The donor can reopen its published
 graph projection under the merge fence while the sealed ledger denies new
 cycle reservations. Private export reads verify the exact ordered seal
-receipt. They page the ledger and return oversized row values in bounded
-chunks. The receiver verifies its completed row-copy cut before accepting
-ordered ledger pages. It can resume an unfinished row at its durable byte
-offset after restart. It commits each completed row with its manifest
+receipt. The donor records a cut-bound manifest scan cursor and rolling
+digest after each bounded step. After restart, the coordinator recovers
+the exact seal and completed domain manifests before binding the
+publication to the catalog transition. The receiver verifies its completed
+row-copy cut before accepting ordered ledger pages. It records scan
+progress across unrelated archive rows and resumes oversized rows at the
+durable byte offset. It commits each completed row with its manifest
 progress and activates at the next owner epoch only after matching the
 authenticated manifest. The old epoch still serves historical
 receipts. Ordered data publication activates
@@ -858,8 +861,10 @@ binds the catalog incarnation, transition, domain manifests, and producer
 catalog. Surviving producers fence that publication before rebinding.
 The catalog range update requires matching publication receipts from the
 receiver and every other surviving range at its current incarnation.
-Donor-owned merges still need the driver to collect those receipts and
-submit the verified cutover.
+The coordinator drives the donor seal and manifest scan through receiver
+activation. Public admission of donor-owned merges still requires
+coordinating the surviving producers and collecting their receipts before
+submitting the verified cutover.
 
 The release gates include broader shard merge and relocation coverage, production
 worker fencing across every publishing path, larger membership and

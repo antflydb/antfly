@@ -956,7 +956,7 @@ test "metadata transition driver online reconstructs every forward phase after e
                         self.endpoint.source_progress.?.local_cleanup_complete = self.releases == 2;
                     },
                     .reclaim => return error.UnexpectedReclaim,
-                    .seal_dag_handoff => return error.TestUnexpectedResult,
+                    .seal_dag_handoff, .scan_dag_handoff_manifest => return error.TestUnexpectedResult,
                 },
                 .prepare_certificate => self.endpoint.certificate = testCertificate(state),
                 .snapshot_page => {

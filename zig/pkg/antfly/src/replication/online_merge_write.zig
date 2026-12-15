@@ -75,7 +75,7 @@ pub const Rewrite = struct {
                 .acknowledge => .acknowledge,
                 .reclaim => .reclaim,
                 .final_fence => .final_fence,
-                .seal_dag_handoff => return error.InvalidOnlineMergeCommand,
+                .seal_dag_handoff, .scan_dag_handoff_manifest => return error.InvalidOnlineMergeCommand,
                 .release => .release,
             };
         } else if (req.relational_topology) |command| {
@@ -209,6 +209,12 @@ pub fn validate(req: types.BatchRequest, state: online.State, group: u64) !void 
                         seal.cuts.len != enrollment.domain_count or !std.meta.eql(seal.final_cut_digest, state.final_cut_digest))
                         return error.InvalidOnlineMergeCommand;
                 },
+                .scan_dag_handoff_manifest => |scan| {
+                    const enrollment = state.dag_enrollment orelse return error.InvalidOnlineMergeCommand;
+                    if (state.phase != .cutover or !state.movesDagAuthority() or
+                        scan.domain_index >= enrollment.domain_count or state.dag_publication != null)
+                        return error.InvalidOnlineMergeCommand;
+                },
                 .acknowledge => if (state.phase != .tail and state.phase != .final_tail) return error.InvalidOnlineMergeCommand,
                 .reclaim => if (state.phase != .tail and state.phase != .final_tail and state.phase != .release and state.phase != .cancel_release) return error.InvalidOnlineMergeCommand,
                 .release => if (state.phase != .release and state.phase != .cancel_release) return error.InvalidOnlineMergeCommand,
@@ -243,7 +249,9 @@ pub fn validate(req: types.BatchRequest, state: online.State, group: u64) !void 
         const enrollment = state.dag_enrollment orelse return error.InvalidOnlineMergeCommand;
         const namespaces = local.storage_db_online_source_contract;
         const cut = import.publication.manifests[0].cut;
-        if (state.phase != .cutover or !enrollment.authority().eql(scope.fence.namespace) or
+        const publication_fence = try import.publication.fence();
+        if (!std.meta.eql(state.dag_publication, @as(?@TypeOf(publication_fence), publication_fence)) or
+            state.phase != .cutover or !enrollment.authority().eql(scope.fence.namespace) or
             cut.transition != scope.fence.transition_id or !std.meta.eql(cut.donor, scope.namespace()) or
             !std.meta.eql(cut.receiver, namespaces.namespaceBytes(scope.receiver_namespace)) or
             import.publication.manifests.len != enrollment.domain_count or

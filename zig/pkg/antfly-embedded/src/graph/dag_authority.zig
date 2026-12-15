@@ -1191,6 +1191,12 @@ pub const AuthorityHandoff = struct {
         return Receiver.isInstalling(txn, domain_id);
     }
 
+    pub fn sealedCut(txn: anytype, domain_id: Digest) !Cut {
+        const cut = (try Cut.read(txn, domain_id)) orelse return error.GraphConstraintNotReady;
+        _ = try requireSealedState(txn, cut);
+        return cut;
+    }
+
     /// A published graph projection can reopen on a frozen donor while
     /// its ledger is being copied. A retiring domain without an exact
     /// handoff seal, or an incoming receiver, confers no such authority.
@@ -1200,6 +1206,10 @@ pub const AuthorityHandoff = struct {
             std.mem.readInt(u64, cut.receiver[8..16], .big) != receiver_group)
             return error.GraphConstraintOwnerChanged;
         _ = try requireSealedState(txn, cut);
+    }
+
+    pub fn sealedCertificate(txn: anytype, cut: Cut) ![33]u8 {
+        return requireSealed(txn, cut);
     }
 
     fn requireSealed(txn: anytype, cut: Cut) ![33]u8 {
@@ -1219,6 +1229,12 @@ pub const AuthorityHandoff = struct {
     pub const Cursor = struct {
         digest: Digest,
         after: []const u8,
+
+        pub fn validate(self: Cursor, cut: Cut) !void {
+            if (self.after.len == 0 or self.after.len > TransactionParticipant.max_accepted_bytes or
+                !std.meta.eql(self.digest, checksum(try cut.digest(), self.after)))
+                return error.GraphConstraintAttemptConflict;
+        }
 
         fn checksum(cut_digest: Digest, after: []const u8) Digest {
             var hash = Hash.init(.{});
@@ -1376,6 +1392,18 @@ pub const AuthorityHandoff = struct {
         return .{ .arena = arena, .activation_certificate = certificate, .rows = rows.items, .next = next };
     }
 
+    /// Hash a large value in its sealed read view without sending the value
+    /// over the metadata control channel.
+    pub fn advanceOversized(txn: anytype, cut: Cut, progress: Progress, row: OversizedRow) !Progress {
+        _ = try requireSealed(txn, cut);
+        try row.cursor.validate(cut);
+        if (!try Receiver.ownsLedgerKey(cut.domain, row.cursor.after)) return error.InvalidDagAuthority;
+        const value = try txn.get(row.cursor.after);
+        if (value.len != row.value_bytes or value.len +| row.cursor.after.len > TransactionParticipant.max_accepted_bytes + 1024 * 1024)
+            return error.InvalidDagAuthority;
+        return progress.advance(&.{.{ .key = row.cursor.after, .value = value }});
+    }
+
     pub const Progress = struct {
         rows: u64 = 0,
         digest: Digest,
@@ -1484,6 +1512,7 @@ pub const AuthorityHandoff = struct {
         step: union(enum) {
             begin: void,
             page: struct { domain_index: u8, expected: Progress, rows: []const Page.Row },
+            skip: struct { domain_index: u8, expected: Progress, cursor: Cursor },
             fragment: struct { domain_index: u8, expected: Progress, chunk: Receiver.Chunk },
         },
 
@@ -1500,6 +1529,11 @@ pub const AuthorityHandoff = struct {
                     for (page.rows) |row| bytes +|= row.key.len +| row.value.len;
                     if (bytes > max_page_bytes) return error.GraphConstraintCapacity;
                 },
+                .skip => |skip| {
+                    if (skip.domain_index >= self.publication.manifests.len or skip.cursor.after.len > max_page_bytes)
+                        return error.GraphConstraintCapacity;
+                    try skip.cursor.validate(self.publication.manifests[skip.domain_index].cut);
+                },
                 .fragment => |fragment| {
                     if (fragment.domain_index >= self.publication.manifests.len) return error.InvalidDagAuthority;
                     try fragment.chunk.validate();
@@ -1511,6 +1545,15 @@ pub const AuthorityHandoff = struct {
     pub const Receiver = struct {
         const progress_prefix = "\x00\x00__metadata__:dag-handoff-receive:";
         const header_size = 77;
+        const skipped_prefix = "\x00\x00__metadata__:dag-handoff-skip:";
+
+        fn skippedKey(manifest: Manifest) [skipped_prefix.len + @sizeOf(Digest)]u8 {
+            return skipped_prefix.* ++ manifest.cut.domain;
+        }
+
+        fn skippedAfter(txn: anytype, manifest: Manifest) !?[]const u8 {
+            return txn.get(&skippedKey(manifest)) catch |err| if (err == error.NotFound) null else return err;
+        }
 
         const Record = struct {
             progress: Progress,
@@ -1614,6 +1657,10 @@ pub const AuthorityHandoff = struct {
                 (next.rows == manifest.final.rows and !std.meta.eql(next, manifest.final)))
                 return error.GraphConstraintRevisionChanged;
             _ = try installedState(txn, manifest);
+            if (try skippedAfter(txn, manifest)) |after| {
+                if (std.mem.order(u8, after, rows[0].key) != .lt) return error.GraphConstraintRevisionChanged;
+                try txn.delete(&skippedKey(manifest));
+            }
             for (rows) |row| {
                 if (txn.get(row.key)) |_| return error.GraphConstraintAlreadyExists else |err| if (err != error.NotFound) return err;
                 try txn.put(row.key, row.value);
@@ -1677,7 +1724,36 @@ pub const AuthorityHandoff = struct {
             progress: Progress,
             activated: bool,
             partial: ?Partial,
+            next_export: ?Cursor = null,
         };
+
+        pub fn exportCursor(alloc: A, txn: anytype, manifest: Manifest) !?Cursor {
+            const after = (try skippedAfter(txn, manifest)) orelse blk: {
+                const tag = try manifest.tag();
+                const record = try decode(try txn.get(&key(manifest)), tag);
+                if (record.after.len == 0) return null;
+                break :blk record.after;
+            };
+            return .{ .digest = Cursor.checksum(try manifest.cut.digest(), after), .after = try alloc.dupe(u8, after) };
+        }
+
+        /// A transaction-first scan can consume a whole page of unrelated
+        /// archives. Keep that cursor durable across retries without
+        /// advancing the manifest's ordered ledger row count.
+        pub fn skipExportRows(txn: anytype, manifest: Manifest, expected: Progress, after: Cursor) !void {
+            try after.validate(manifest.cut);
+            if (!std.mem.startsWith(u8, after.after, TransactionParticipant.accepted_prefix) or
+                std.meta.eql(try archivedDomain(after.after), manifest.cut.domain)) return error.InvalidDagAuthority;
+            const tag = try manifest.tag();
+            const record = try decode(try txn.get(&key(manifest)), tag);
+            if (record.activated or !std.meta.eql(record.progress, expected)) return error.GraphConstraintRevisionChanged;
+            if (try partial(txn, manifest) != null) return error.GraphConstraintBusy;
+            // The cursor must follow the last installed row. Duplicates or
+            // late retries of an already durable skip are safe no-ops.
+            if (std.mem.order(u8, record.after, after.after) != .lt) return error.GraphConstraintRevisionChanged;
+            if (try skippedAfter(txn, manifest)) |previous| if (std.mem.order(u8, previous, after.after) != .lt) return;
+            try txn.put(&skippedKey(manifest), after.after);
+        }
 
         fn partialKey(manifest: Manifest) [fragment_prefix.len + 32]u8 {
             return fragment_prefix.* ++ manifest.cut.domain;
@@ -1732,6 +1808,8 @@ pub const AuthorityHandoff = struct {
             if (saved.activated or !std.meta.eql(saved.progress, expected) or order != .lt or expected.rows >= manifest.final.rows)
                 return error.GraphConstraintRevisionChanged;
             _ = try installedState(txn, manifest);
+            if (try skippedAfter(txn, manifest)) |after| if (std.mem.order(u8, after, chunk.key) != .lt)
+                return error.GraphConstraintRevisionChanged;
             var key_digest: Digest = undefined;
             Hash.hash(chunk.key, &key_digest, .{});
             var progress = (try partial(txn, manifest)) orelse Partial{ .key_digest = key_digest, .total = chunk.total, .received = 0 };
@@ -3311,6 +3389,19 @@ test "DAG authority handoff seals a quiescent ledger and pages its exact outcome
     try donor.delete(&foreign_archive);
     const certificate = page.activation_certificate;
     const start = try AuthorityHandoff.Progress.start(cut, certificate);
+    var bounded = try AuthorityHandoff.readPage(alloc, &donor, cut, null, .{
+        .scanned = 1,
+        .bytes = 1,
+        .report_oversized = true,
+    });
+    defer bounded.deinit();
+    const oversized = bounded.oversized.?;
+    try std.testing.expectEqualSlices(u8, &own_archive, oversized.cursor.after);
+    const archive: AuthorityHandoff.Page.Row = .{ .key = &own_archive, .value = try donor.get(&own_archive) };
+    try std.testing.expectEqualDeep(try start.advance(&.{archive}), try AuthorityHandoff.advanceOversized(&donor, cut, start, oversized));
+    var invalid_oversized = oversized;
+    invalid_oversized.value_bytes += 1;
+    try std.testing.expectError(error.InvalidDagAuthority, AuthorityHandoff.advanceOversized(&donor, cut, start, invalid_oversized));
     var final = start;
     while (page.next) |cursor| {
         const next = try AuthorityHandoff.readPage(alloc, &donor, cut, cursor, limit);

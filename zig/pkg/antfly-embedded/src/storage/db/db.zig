@@ -36685,7 +36685,7 @@ pub const DB = struct {
     fn applyOnlineSourceBatch(self: *DB, req: types.BatchRequest, opts: BatchExecutionOptions) !void {
         try @import("online_source_contract.zig").validateRequest(req);
         const command = req.online_source orelse return error.InvalidOnlineSourceCommand;
-        if (command == .seal_dag_handoff and opts.ordered_apply_receipt == null and
+        if ((command == .seal_dag_handoff or command == .scan_dag_handoff_manifest) and opts.ordered_apply_receipt == null and
             (opts.replication_applied_lsn_marker == null or opts.online_source_applied_index == null)) return error.OrderedApplyRequired;
         if (openModeRequiresReadOnlyBackends(self.open_mode)) return error.ReadOnly;
         // A committed admission retry must not need a later Raft GC command to

@@ -641,6 +641,111 @@ const Adapter = struct {
             try self.submit(owned, state, state.scope.fence.peer_group_id, request);
         }
     }
+    /// Advance one durable handoff operation after the native range copy
+    /// has finalized. Every turn starts from the donor's committed scan
+    /// receipts and the catalog's bound publication fence.
+    fn prepareDagHandoff(self: *Self, owned: Owned, state: online.State) !void {
+        const cut = switch (owned.context.authority) {
+            .quepaxa => |cut| cut,
+            .raft => return error.InvalidOnlineMergeCommand,
+        };
+        const source = @import("antfly_local_sources").storage_db_online_source;
+        const handoff = @import("antfly_local_sources").storage_db_dag_activation_contract.authority.AuthorityHandoff;
+        const plan = try self.fetch(source.DagHandoffPlan, owned, state, .{ .dag_handoff_plan = .{
+            .catalog_incarnation = cut.incarnation,
+            .final_cut_digest = state.final_cut_digest,
+        } });
+        const catalog = state.artifact_catalog orelse return error.OnlineMergeReceiptMismatch;
+        if (!std.meta.eql(plan.seal.scope, state.scope) or !std.meta.eql(plan.seal.final_cut_digest, state.final_cut_digest) or
+            !std.meta.eql(plan.catalog_semantics, catalog.semantic_digest) or
+            plan.seal.cuts.len != state.dag_enrollment.?.domain_count or plan.domains.len != plan.seal.cuts.len)
+            return error.OnlineMergeReceiptMismatch;
+        const receipt = try plan.seal.receipt();
+        if (!std.meta.eql(plan.seal.cuts[0].catalog_incarnation, cut.incarnation)) return error.OnlineMergeReceiptMismatch;
+        const donor = state.scope.fence.owner_group_id;
+        if (!plan.sealed) {
+            if (state.dag_publication != null) return error.OnlineMergeReceiptMismatch;
+            return self.submit(owned, state, donor, .{ .online_source = .{ .seal_dag_handoff = plan.seal } });
+        }
+        var manifests: [64]handoff.Manifest = undefined;
+        for (plan.domains, plan.seal.cuts, 0..) |domain, domain_cut, index| {
+            if (domain.manifest) |manifest| {
+                if (!std.meta.eql(domain_cut, manifest.cut)) return error.OnlineMergeReceiptMismatch;
+                manifests[index] = manifest;
+                continue;
+            }
+            if (state.dag_publication != null) return error.OnlineMergeReceiptMismatch;
+            const scan = try self.fetch(@import("antfly_local_sources").storage_db_online_source_contract.DagHandoffManifestScan, owned, state, .{
+                .dag_handoff_scan = .{ .seal = plan.seal, .domain_index = @intCast(index) },
+            });
+            if (!std.meta.eql(scan.scope, state.scope) or !std.meta.eql(scan.seal_receipt, receipt) or
+                scan.domain_index != index or !std.meta.eql(scan.cut, domain_cut) or scan.progress.step != domain.step +| 1)
+                return error.OnlineMergeReceiptMismatch;
+            return self.submit(owned, state, donor, .{ .online_source = .{ .scan_dag_handoff_manifest = scan } });
+        }
+        const publication: handoff.Publication = .{ .catalog_semantics = plan.catalog_semantics, .manifests = manifests[0..plan.domains.len] };
+        const fence = try publication.fence();
+        if (state.dag_publication) |bound| {
+            if (!std.meta.eql(bound, fence)) return error.OnlineMergeReceiptMismatch;
+        } else {
+            var next = state;
+            next.revision = try std.math.add(u64, state.revision, 1);
+            next.dag_publication = fence;
+            if (!online.updateAllowed(state, next) or !try self.catalog.vtable.compare_and_set(self.catalog.ptr, state, next, false, null))
+                return error.OnlineMergeRevisionChanged;
+            return;
+        }
+
+        const statuses = try self.fetch([]const ?handoff.Receiver.Status, owned, state, .{
+            .dag_handoff_import_status = .{ .publication = publication, .final_cut_digest = state.final_cut_digest },
+        });
+        if (statuses.len != publication.manifests.len) return error.OnlineMergeReceiptMismatch;
+        const receiver = state.scope.fence.peer_group_id;
+        const namespace = plan.seal.cuts[0].receiver;
+        var import: handoff.Import = .{ .publication = publication, .final_cut_digest = state.final_cut_digest, .step = .begin };
+        const commit: types.BatchRequest = .{ .dag_source_fence = .{ .namespace = namespace, .fence = fence, .action = .handoff_import, .handoff_import = import } };
+        for (statuses) |status| if (status == null) return self.submit(owned, state, receiver, commit);
+        for (statuses, publication.manifests, 0..) |optional, manifest, index| {
+            const status = optional.?;
+            if (std.meta.eql(status.progress, manifest.final)) continue;
+            const ordinal: u8 = @intCast(index);
+            const query: io_contract.DagHandoffExport = .{
+                .seal = plan.seal,
+                .domain_index = ordinal,
+                .offset = .{ .page = status.next_export },
+            };
+            const page_reply = try self.fetch(io_contract.DagHandoffExport.Page, owned, state, .{ .dag_handoff_export = query });
+            if (!std.meta.eql(page_reply.activation_certificate, manifest.activation_certificate)) return error.OnlineMergeReceiptMismatch;
+            if (page_reply.oversized) |row| {
+                const offset = if (status.partial) |partial| partial.received else 0;
+                if (row.value_bytes > std.math.maxInt(u32) or offset >= row.value_bytes) return error.OnlineMergeReceiptMismatch;
+                var read = query;
+                read.offset = .{ .row = .{ .cursor = row.cursor, .offset = offset } };
+                const bytes = try self.fetch([]const u8, owned, state, .{ .dag_handoff_export = read });
+                import.step = .{ .fragment = .{ .domain_index = ordinal, .expected = status.progress, .chunk = .{
+                    .key = row.cursor.after,
+                    .total = @intCast(row.value_bytes),
+                    .offset = offset,
+                    .bytes = bytes,
+                } } };
+            } else if (page_reply.rows.len != 0) {
+                import.step = .{ .page = .{ .domain_index = ordinal, .expected = status.progress, .rows = page_reply.rows } };
+            } else if (page_reply.next) |cursor| {
+                import.step = .{ .skip = .{ .domain_index = ordinal, .expected = status.progress, .cursor = cursor } };
+            } else return error.OnlineMergeReceiptMismatch;
+            var command = commit;
+            command.dag_source_fence.?.handoff_import = import;
+            return self.submit(owned, state, receiver, command);
+        }
+        for (statuses) |status| if (!status.?.activated) return self.submit(owned, state, receiver, .{ .dag_source_fence = .{
+            .namespace = namespace,
+            .fence = fence,
+            .action = .release,
+            .authority_handoff = publication,
+        } });
+        return error.OnlineMergePublicationPending;
+    }
+
     fn execute(ptr: *anyopaque, state: online.State, action: online.Action, observation: *const online.Observation) !void {
         const self: *Self = @ptrCast(@alignCast(ptr));
         const retained: *const Owned = @ptrCast(@alignCast(observation.execution_context orelse return error.OnlineMergeReceiptMismatch));
@@ -677,6 +782,8 @@ const Adapter = struct {
                 if (!receipt.source.eql(try state.sourceIdentity())) return error.OnlineMergeReceiptMismatch;
                 if (action == .cutover) {
                     if (receipt.phase != .complete or receipt.final_applied_index != state.final_applied_index or !std.mem.eql(u8, &receipt.final_cut_digest, &state.final_cut_digest)) return error.OnlineMergeReceiptMismatch;
+                    if (state.movesDagAuthority() and receiver.state.?.phase == .finalized)
+                        return self.prepareDagHandoff(owned, state);
                     return self.prepared(owned, state, .{ .checkpoint = try checkpoint(state, owned.context, if (receiver.state.?.bootstrap_complete) .finalize else .bootstrap_complete) });
                 }
                 switch (receipt.phase) {

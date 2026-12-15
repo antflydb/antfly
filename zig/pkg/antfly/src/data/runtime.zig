@@ -15746,14 +15746,16 @@ pub const DataServer = struct {
                 !std.mem.eql(u8, record.table_contract.table_name, table)) return error.OnlineSourceScopeChanged;
             try merge_write.validateProducerHandoff(state, group, namespace, query.publication);
         }
-        if (request.operation == .dag_handoff_export or request.operation == .dag_handoff_import_status) {
-            const HandoffRoute = struct { cut: DagAuthority.AuthorityHandoff.Cut, count: usize, final_cut_digest: [32]u8 };
-            const authority: HandoffRoute = if (request.operation == .dag_handoff_export) scope: {
-                const seal = request.operation.dag_handoff_export.seal;
-                break :scope .{ .cut = seal.cuts[0], .count = seal.cuts.len, .final_cut_digest = seal.final_cut_digest };
-            } else scope: {
-                const query = request.operation.dag_handoff_import_status;
-                break :scope .{ .cut = query.publication.manifests[0].cut, .count = query.publication.manifests.len, .final_cut_digest = query.final_cut_digest };
+        if (request.operation == .dag_handoff_export or request.operation == .dag_handoff_import_status or
+            request.operation == .dag_handoff_plan or request.operation == .dag_handoff_scan)
+        {
+            const HandoffRoute = struct { incarnation: [32]u8, count: ?usize, final_cut_digest: [32]u8 };
+            const authority: HandoffRoute = switch (request.operation) {
+                .dag_handoff_export => |query| .{ .incarnation = query.seal.cuts[0].catalog_incarnation, .count = query.seal.cuts.len, .final_cut_digest = query.seal.final_cut_digest },
+                .dag_handoff_scan => |query| .{ .incarnation = query.seal.cuts[0].catalog_incarnation, .count = query.seal.cuts.len, .final_cut_digest = query.seal.final_cut_digest },
+                .dag_handoff_import_status => |query| .{ .incarnation = query.publication.manifests[0].cut.catalog_incarnation, .count = query.publication.manifests.len, .final_cut_digest = query.final_cut_digest },
+                .dag_handoff_plan => |query| .{ .incarnation = query.catalog_incarnation, .count = null, .final_cut_digest = query.final_cut_digest },
+                else => unreachable,
             };
             var snapshot = (try self.status_source.linearizableSnapshot(context)) orelse return error.ReadUnavailable;
             defer self.status_source.freeAdminSnapshot(&snapshot);
@@ -15761,10 +15763,15 @@ pub const DataServer = struct {
             const state = record.online orelse return error.OnlineSourceScopeChanged;
             const enrollment = state.dag_enrollment orelse return error.OnlineSourceScopeChanged;
             try state.validateRecord(record);
+            if (request.operation == .dag_handoff_import_status) {
+                const publication = try request.operation.dag_handoff_import_status.publication.fence();
+                if (!std.meta.eql(state.dag_publication, @as(?@TypeOf(publication), publication)))
+                    return error.OnlineSourceScopeChanged;
+            }
             if (state.phase != .cutover or record.rollback_reason != null or !std.meta.eql(state.scope, request.scope) or
                 !std.meta.eql(state.final_cut_digest, authority.final_cut_digest) or
-                !enrollment.authority().eql(request.scope.fence.namespace) or enrollment.domain_count != authority.count or
-                !std.meta.eql(assignment.placement.metadata_incarnation, authority.cut.catalog_incarnation) or
+                !enrollment.authority().eql(request.scope.fence.namespace) or (if (authority.count) |count| enrollment.domain_count != count else false) or
+                !std.meta.eql(assignment.placement.metadata_incarnation, authority.incarnation) or
                 !std.mem.eql(u8, record.table_contract.table_name, table)) return error.OnlineSourceScopeChanged;
         }
         if (assignment.placement.retained_merge) |transition| {
@@ -21229,6 +21236,8 @@ pub const DataServer = struct {
         if (req.online_source) |command| {
             if (command == .seal_dag_handoff)
                 required = @max(required, @import("../common/data_raft_protocol.zig").batch_dag_authority_seal_protocol_version);
+            if (command == .scan_dag_handoff_manifest)
+                required = @max(required, @import("../common/data_raft_protocol.zig").batch_dag_manifest_scan_protocol_version);
             if (command == .admit) if (command.admit.dag_enrollment) |enrollment| {
                 required = @max(required, dagMergeBatchProtocolVersion(enrollment, command.admit.scope.receiver_namespace));
             };
@@ -21265,8 +21274,11 @@ pub const DataServer = struct {
                     @import("../common/data_raft_protocol.zig").batch_dag_producer_fence_protocol_version
                 else
                     @import("../common/data_raft_protocol.zig").batch_dag_authority_publication_protocol_version);
-            if (command.handoff_import != null)
-                required = @max(required, @import("../common/data_raft_protocol.zig").batch_dag_authority_import_protocol_version);
+            if (command.handoff_import) |handoff|
+                required = @max(required, if (handoff.step == .skip)
+                    @import("../common/data_raft_protocol.zig").batch_dag_manifest_scan_protocol_version
+                else
+                    @import("../common/data_raft_protocol.zig").batch_dag_authority_import_protocol_version);
         }
         return required;
     }
@@ -23124,7 +23136,7 @@ pub const DataServer = struct {
         try validateIndexOwnerProposal(alloc, group_id, table_name, req, route);
         // This irreversible control requires an authenticated catalog
         // cutover admission. The generic batch route carries no such proof.
-        if (req.online_source) |command| if (command == .seal_dag_handoff)
+        if (req.online_source) |command| if (command == .seal_dag_handoff or command == .scan_dag_handoff_manifest)
             return error.InvalidOnlineMergeCommand;
         if (req.dag_source_fence) |command| if (command.handoff_import != null or command.authority_handoff != null)
             return error.InvalidOnlineMergeCommand;

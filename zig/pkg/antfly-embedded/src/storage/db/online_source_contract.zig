@@ -177,12 +177,48 @@ pub const SealDagHandoff = struct {
     }
 };
 
+pub const DagHandoffManifestScan = struct {
+    const Handoff = @import("../../graph/dag_authority.zig").AuthorityHandoff;
+
+    pub const Progress = struct {
+        step: u64,
+        certificate: [33]u8,
+        hashed: Handoff.Progress,
+        next: ?Handoff.Cursor,
+
+        pub fn validate(self: Progress, cut: Handoff.Cut) !void {
+            const start = try Handoff.Progress.start(cut, self.certificate);
+            if (self.step == 0 or (self.hashed.rows == 0 and !std.meta.eql(start, self.hashed)))
+                return error.InvalidOnlineSourceCommand;
+            if (self.next) |cursor| {
+                if (cursor.after.len > 512 * 1024) return error.GraphConstraintCapacity;
+                try cursor.validate(cut);
+            }
+        }
+    };
+
+    scope: Scope,
+    seal_receipt: [32]u8,
+    domain_index: u8,
+    cut: Handoff.Cut,
+    progress: Progress,
+
+    fn validate(self: DagHandoffManifestScan) !void {
+        if (self.domain_index >= 64 or self.scope.authority != .raft or self.scope.fence.role != .merge_source or
+            std.mem.allEqual(u8, &self.seal_receipt, 0) or self.cut.transition != self.scope.fence.transition_id or
+            !std.meta.eql(self.cut.donor, self.scope.namespace()) or !std.meta.eql(self.cut.receiver, namespaceBytes(self.scope.receiver_namespace)))
+            return error.InvalidOnlineSourceCommand;
+        try self.progress.validate(self.cut);
+    }
+};
+
 pub const Command = union(enum) {
     admit: Admit,
     acknowledge: struct { scope: Scope, previous: u64, next: u64 },
     release: Scope,
     final_fence: struct { scope: Scope, expected_sequence: u64 },
     seal_dag_handoff: SealDagHandoff,
+    scan_dag_handoff_manifest: DagHandoffManifestScan,
     publish_certificate: struct { scope: Scope, certificate: @import("../source_snapshot.zig").Certificate },
     /// Explicit bounded maintenance; never reclaim an unacknowledged frame.
     reclaim: struct { scope: Scope, frame_limit: u8 = 16, byte_limit: u32 = 1024 * 1024 },
@@ -207,6 +243,7 @@ pub const Command = union(enum) {
                 }
             },
             .seal_dag_handoff => |value| try value.validate(),
+            .scan_dag_handoff_manifest => |value| try value.validate(),
             .acknowledge => |value| if (value.next < value.previous) return error.InvalidOnlineSourceCommand,
             .reclaim => |value| if (value.frame_limit == 0 or value.frame_limit > 128 or value.byte_limit == 0 or value.byte_limit > 16 * 1024 * 1024) return error.InvalidOnlineSourceCommand,
             .publish_certificate => |value| {

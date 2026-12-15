@@ -932,6 +932,11 @@ pub fn stageDagHandoffImport(alloc: std.mem.Allocator, txn: anytype, command: @i
             if (!std.meta.eql(fence, command.fence)) return error.GraphConstraintAttemptConflict;
             _ = try DagHandoff.Receiver.stage(scratch, txn, import.publication.manifests[page.domain_index], page.expected, page.rows);
         },
+        .skip => |skip| {
+            const fence = (try dag.SourceFence.read(txn)) orelse return error.GraphConstraintNotReady;
+            if (!std.meta.eql(fence, command.fence)) return error.GraphConstraintAttemptConflict;
+            try DagHandoff.Receiver.skipExportRows(txn, import.publication.manifests[skip.domain_index], skip.expected, skip.cursor);
+        },
         .fragment => |fragment| {
             const fence = (try dag.SourceFence.read(txn)) orelse return error.GraphConstraintNotReady;
             if (!std.meta.eql(fence, command.fence)) return error.GraphConstraintAttemptConflict;

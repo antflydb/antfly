@@ -499,6 +499,161 @@ fn stageDagHandoffSeal(txn: anytype, command: contract.SealDagHandoff, slot: usi
     try txn.put(&key(slot), &encode(progress));
 }
 
+const Handoff = @import("../../graph/dag_authority.zig").AuthorityHandoff;
+const ScanProgress = contract.DagHandoffManifestScan.Progress;
+const dag_scan_prefix = prefix ++ "dag-scan:";
+
+fn dagScanKey(slot: usize, ordinal: usize) [dag_scan_prefix.len + 2]u8 {
+    return dag_scan_prefix.* ++ @as([2]u8, .{ @intCast(slot), @intCast(ordinal) });
+}
+
+fn readDagScan(alloc: std.mem.Allocator, txn: anytype, slot: usize, ordinal: usize, receipt: [32]u8, cut: Handoff.Cut) !?std.json.Parsed(ScanProgress) {
+    const raw = txn.get(&dagScanKey(slot, ordinal)) catch |err| if (err == error.NotFound) return null else return err;
+    if (raw.len < 96 or !std.mem.eql(u8, raw[0..32], &receipt) or
+        !std.mem.eql(u8, raw[32..64], &try cut.digest()) or
+        !std.mem.eql(u8, raw[64..96], &digest(raw[96..]))) return error.OnlineSourceCorrupt;
+    const decoded = try std.json.parseFromSlice(ScanProgress, alloc, raw[96..], .{ .allocate = .alloc_always });
+    errdefer decoded.deinit();
+    try decoded.value.validate(cut);
+    return decoded;
+}
+
+pub const DagHandoffPlan = struct {
+    seal: contract.SealDagHandoff,
+    sealed: bool,
+    catalog_semantics: [32]u8,
+    domains: []const Domain,
+
+    pub const Domain = struct { step: u64 = 0, manifest: ?Handoff.Manifest = null };
+};
+
+pub fn readDagHandoffPlan(alloc: std.mem.Allocator, txn: anytype, scope: Scope, incarnation: [32]u8, final_cut: [32]u8) !DagHandoffPlan {
+    const located = try locate(txn, scope);
+    const progress = try status(txn, scope);
+    if (progress.phase != .fenced or progress.snapshot_phase != .published or
+        progress.acknowledged != progress.through_sequence or !std.meta.eql(progress.cut_digest, final_cut))
+        return error.SourceSnapshotCutMismatch;
+    const inventory = @import("artifact_inventory.zig");
+    const binding = progress.artifact_catalog orelse return error.ArtifactCatalogDrift;
+    const namespace = scope.namespace();
+    try inventory.requireReady(alloc, txn, namespace, binding);
+    const roster = try inventory.boundDagDomains(alloc, txn, namespace);
+    defer if (roster.len != 0) alloc.free(roster);
+    if (roster.len == 0 or roster.len > 64) return error.GraphConstraintOwnerChanged;
+    const cuts = try alloc.alloc(Handoff.Cut, roster.len);
+    errdefer alloc.free(cuts);
+    const domains = try alloc.alloc(DagHandoffPlan.Domain, roster.len);
+    errdefer alloc.free(domains);
+    const dag = @import("../../graph/dag_authority.zig");
+    for (roster, cuts) |domain, *cut| {
+        if (!std.meta.eql(domain.authority_namespace, namespace)) return error.GraphConstraintOwnerChanged;
+        cut.* = if (progress.dag_handoff_seal != null)
+            try Handoff.sealedCut(txn, domain.id)
+        else active: {
+            const state = try dag.Storage.requireActive(txn, domain.id);
+            break :active .{
+                .domain = domain.id,
+                .transition = scope.fence.transition_id,
+                .catalog_incarnation = incarnation,
+                .donor = namespace,
+                .receiver = contract.namespaceBytes(scope.receiver_namespace),
+                .owner_epoch = state.owner_epoch,
+                .revision = state.revision,
+            };
+        };
+        if (!std.meta.eql(cut.catalog_incarnation, incarnation)) return error.GraphConstraintOwnerChanged;
+    }
+    const seal: contract.SealDagHandoff = .{ .scope = scope, .final_cut_digest = final_cut, .cuts = cuts };
+    const receipt = try seal.receipt();
+    if (progress.dag_handoff_seal) |saved| if (!std.meta.eql(saved, receipt)) return error.GraphConstraintAttemptConflict;
+    for (cuts, domains, 0..) |cut, *domain, index| {
+        domain.* = .{};
+        if (progress.dag_handoff_seal == null) continue;
+        if (try readDagScan(alloc, txn, located.slot, index, receipt, cut)) |scan| {
+            defer scan.deinit();
+            const value = scan.value;
+            domain.step = value.step;
+            if (value.next == null) domain.manifest = .{ .cut = cut, .activation_certificate = value.certificate, .final = value.hashed };
+        }
+    }
+    return .{ .seal = seal, .sealed = progress.dag_handoff_seal != null, .catalog_semantics = binding.semantic_digest, .domains = domains };
+}
+
+fn requireDagScan(txn: anytype, scope: Scope, receipt: [32]u8, cut: Handoff.Cut) !Located {
+    const found = try locate(txn, scope);
+    if (found.progress.phase != .fenced or !std.meta.eql(found.progress.dag_handoff_seal, @as(?[32]u8, receipt)))
+        return error.GraphConstraintAttemptConflict;
+    if (!std.meta.eql(cut, try Handoff.sealedCut(txn, cut.domain))) return error.GraphConstraintAttemptConflict;
+    return found;
+}
+
+/// Scan one read-indexed page on the work owner. Replicate the resulting
+/// continuation, not a second physical scan on each replica.
+pub fn prepareDagManifestScan(alloc: std.mem.Allocator, txn: anytype, seal: contract.SealDagHandoff, index: u8) !contract.DagHandoffManifestScan {
+    if (index >= seal.cuts.len) return error.InvalidOnlineSourceCommand;
+    const receipt = try seal.receipt();
+    const cut = seal.cuts[index];
+    const found = try requireDagScan(txn, seal.scope, receipt, cut);
+    const saved = try readDagScan(alloc, txn, found.slot, index, receipt, cut);
+    defer if (saved) |value| value.deinit();
+    const previous = if (saved) |value| value.value else null;
+    if (previous) |value| if (value.next == null) return error.GraphConstraintAttemptConflict;
+    var page = try Handoff.readPage(alloc, txn, cut, if (previous) |value| value.next else null, .{
+        .scanned = 128,
+        .bytes = 512 * 1024,
+        .report_oversized = true,
+    });
+    defer page.deinit();
+    const certificate = page.activation_certificate;
+    const current = if (previous) |value| value.hashed else try Handoff.Progress.start(cut, certificate);
+    const hashed = if (page.oversized) |row| try Handoff.advanceOversized(txn, cut, current, row) else try current.advance(page.rows);
+    const next = if (page.next) |cursor| Handoff.Cursor{ .digest = cursor.digest, .after = try alloc.dupe(u8, cursor.after) } else null;
+    return .{
+        .scope = seal.scope,
+        .seal_receipt = receipt,
+        .domain_index = index,
+        .cut = cut,
+        .progress = .{ .step = if (previous) |value| try std.math.add(u64, value.step, 1) else 1, .certificate = certificate, .hashed = hashed, .next = next },
+    };
+}
+
+fn stageDagManifestScan(txn: anytype, command: contract.DagHandoffManifestScan) !void {
+    const found = try requireDagScan(txn, command.scope, command.seal_receipt, command.cut);
+    const alloc = std.heap.page_allocator;
+    const namespace = command.scope.namespace();
+    const roster = try @import("artifact_inventory.zig").boundDagDomains(alloc, txn, namespace);
+    defer if (roster.len != 0) alloc.free(roster);
+    if (command.domain_index >= roster.len or !std.meta.eql(roster[command.domain_index].id, command.cut.domain) or
+        !std.meta.eql(roster[command.domain_index].authority_namespace, namespace)) return error.GraphConstraintOwnerChanged;
+    const saved = try readDagScan(alloc, txn, found.slot, command.domain_index, command.seal_receipt, command.cut);
+    defer if (saved) |value| value.deinit();
+    const next = command.progress;
+    if (!std.meta.eql(next.certificate, try Handoff.sealedCertificate(txn, command.cut)))
+        return error.GraphConstraintAttemptConflict;
+    if (saved) |value| {
+        const previous = value.value;
+        if (next.step < previous.step) return;
+        if (next.step == previous.step) {
+            const left = if (next.next) |cursor| cursor.digest else null;
+            const right = if (previous.next) |cursor| cursor.digest else null;
+            if (!std.meta.eql(next.hashed, previous.hashed) or !std.meta.eql(left, right) or !std.meta.eql(next.certificate, previous.certificate))
+                return error.GraphConstraintAttemptConflict;
+            return;
+        }
+        const cursor = previous.next orelse return error.GraphConstraintAttemptConflict;
+        if (next.step != previous.step +| 1 or next.hashed.rows < previous.hashed.rows or
+            (next.hashed.rows == previous.hashed.rows and !std.meta.eql(next.hashed, previous.hashed)) or
+            !std.meta.eql(next.certificate, previous.certificate)) return error.GraphConstraintAttemptConflict;
+        if (next.next) |position| if (std.mem.order(u8, cursor.after, position.after) != .lt)
+            return error.GraphConstraintAttemptConflict;
+    } else if (next.step != 1) return error.GraphConstraintAttemptConflict;
+    const encoded = try std.json.Stringify.valueAlloc(alloc, next, .{ .emit_strings_as_arrays = true });
+    defer alloc.free(encoded);
+    const raw = try std.mem.concat(alloc, u8, &.{ &command.seal_receipt, &try command.cut.digest(), &digest(encoded), encoded });
+    defer alloc.free(raw);
+    try txn.put(&dagScanKey(found.slot, command.domain_index), raw);
+}
+
 pub fn stage(txn: anytype, command: Command, applied_index: u64) !void {
     return stageWithCatalogCheck(txn, command, applied_index, .materialized);
 }
@@ -507,7 +662,7 @@ pub fn stageWithCatalogCheck(txn: anytype, command: Command, applied_index: u64,
     try command.validate();
     // Snapshot certificates bind the source's explicit authority clock: Raft
     // index or atomically allocated native sequence, never a caller's guess.
-    if ((command == .admit or command == .final_fence or command == .seal_dag_handoff) and applied_index == 0) return error.InvalidOnlineSourceCommand;
+    if ((command == .admit or command == .final_fence or command == .seal_dag_handoff or command == .scan_dag_handoff_manifest) and applied_index == 0) return error.InvalidOnlineSourceCommand;
     const scope = command.scope();
     const existing = try find(txn, scope);
     if (command == .admit) {
@@ -563,6 +718,7 @@ pub fn stageWithCatalogCheck(txn: anytype, command: Command, applied_index: u64,
     switch (command) {
         .admit => unreachable,
         .seal_dag_handoff => |value| return stageDagHandoffSeal(txn, value, found.slot),
+        .scan_dag_handoff_manifest => |value| return stageDagManifestScan(txn, value),
         .publish_certificate => |value| return stageCertificate(txn, scope, value.certificate),
         .acknowledge => |value| {
             if (progress.phase == .fenced and value.next > progress.through_sequence) return error.RetainedEffectsCursorMismatch;
@@ -571,6 +727,11 @@ pub fn stageWithCatalogCheck(txn: anytype, command: Command, applied_index: u64,
         },
         .release => {
             if (progress.phase == .released) return;
+            if (progress.dag_handoff_seal != null) {
+                for (0..64) |ordinal| {
+                    txn.delete(&dagScanKey(found.slot, ordinal)) catch |err| if (err != error.NotFound) return err;
+                }
+            }
             try retained.release(txn, scope.namespace(), scope.consumer_epoch, scope.pin());
             progress.phase = .released;
             if (try @import("../source_pin_state.zig").load(txn)) |pending| if (std.mem.eql(u8, &pending.namespace, &progress.namespace) and std.mem.eql(u8, &pending.pin, &progress.pin)) try txn.delete(@import("../source_pin_state.zig").key);

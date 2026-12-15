@@ -74,6 +74,24 @@ pub fn executeJson(db: *DB, alloc: Allocator, request: wire.Request, cancellatio
             break :blk try std.json.Stringify.valueAlloc(alloc, command, .{});
         },
         .dag_handoff_export => |export_request| dagHandoffExportJson(db, alloc, export_request, cancellation),
+        .dag_handoff_plan => |query| blk: {
+            var read = try db.core.store.beginReadTxn();
+            defer read.abort();
+            var arena = std.heap.ArenaAllocator.init(alloc);
+            defer arena.deinit();
+            const plan = try source.readDagHandoffPlan(arena.allocator(), &read, request.scope, query.catalog_incarnation, query.final_cut_digest);
+            try cancellation.check();
+            break :blk std.json.Stringify.valueAlloc(alloc, plan, .{ .emit_strings_as_arrays = true });
+        },
+        .dag_handoff_scan => |query| blk: {
+            var read = try db.core.store.beginReadTxn();
+            defer read.abort();
+            var arena = std.heap.ArenaAllocator.init(alloc);
+            defer arena.deinit();
+            const scan = try source.prepareDagManifestScan(arena.allocator(), &read, query.seal, query.domain_index);
+            try cancellation.check();
+            break :blk std.json.Stringify.valueAlloc(alloc, scan, .{ .emit_strings_as_arrays = true });
+        },
         .dag_handoff_import_status => |query| blk: {
             const handoff = @import("../../graph/dag_authority.zig").AuthorityHandoff;
             var read = try db.core.store.beginReadTxn();
@@ -89,6 +107,8 @@ pub fn executeJson(db: *DB, alloc: Allocator, request: wire.Request, cancellatio
             const receipts = try arena.allocator().alloc(?handoff.Receiver.Status, manifests.len);
             for (receipts, manifests) |*receipt, manifest| {
                 receipt.* = handoff.Receiver.status(&read, manifest) catch |err| if (err == error.NotFound) null else return err;
+                if (receipt.*) |*status|
+                    status.next_export = try handoff.Receiver.exportCursor(arena.allocator(), &read, manifest);
             }
             try cancellation.check();
             break :blk try std.json.Stringify.valueAlloc(alloc, receipts, .{ .emit_strings_as_arrays = true });
@@ -1383,6 +1403,16 @@ test "relational index system DAG authority handoff resumes on reopened LSM root
     defer a.free(source_path);
     const receiver_path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/dag-incoming", .{tmp.sub_path});
     defer a.free(receiver_path);
+    const Unrelated = struct {
+        const count = 130;
+        fn key(ordinal: usize) [authority.TransactionParticipant.accepted_prefix.len + 48]u8 {
+            var transaction: [16]u8 = @splat(2);
+            transaction[15] = @intCast(ordinal);
+            return authority.TransactionParticipant.accepted_prefix.* ++ transaction ++ @as(authority.Digest, @splat(2));
+        }
+    };
+    var skipped_key: [authority.TransactionParticipant.accepted_prefix.len + 48]u8 = undefined;
+    var skipped_digest: authority.Digest = undefined;
     var donor_scope: source_contract.Scope = undefined;
     var donor_seal_receipt: authority.Digest = undefined;
     {
@@ -1415,6 +1445,7 @@ test "relational index system DAG authority handoff resumes on reopened LSM root
         try authority.TransactionParticipant.prepare(a, &write, token, versions, replacements, &budget, &witness);
         _ = try authority.TransactionParticipant.resolveRetainingVote(a, &write, id, cut.owner_epoch, attempt, .accepted);
         try write.put(&foreign_archive_key, "other domain");
+        for (0..Unrelated.count) |ordinal| try write.put(&Unrelated.key(ordinal), "other domain");
         _ = try Enroll.seed(&write, donor_ns, cut.donor);
         try write.commit();
     }
@@ -1460,6 +1491,27 @@ test "relational index system DAG authority handoff resumes on reopened LSM root
         changed = seal;
         changed.cuts = &.{stale};
         try std.testing.expectError(error.GraphConstraintAttemptConflict, apply(&donor, .{ .online_source = .{ .seal_dag_handoff = changed } }, .{ .term = 1, .index = 5 }));
+
+        const plan_json = try executeJson(&donor, a, .{ .scope = scope, .operation = .{ .dag_handoff_plan = .{
+            .catalog_incarnation = cut.catalog_incarnation,
+            .final_cut_digest = final_cut_digest,
+        } } }, .none);
+        defer a.free(plan_json);
+        const plan = try std.json.parseFromSlice(source.DagHandoffPlan, a, plan_json, .{});
+        defer plan.deinit();
+        try std.testing.expect(plan.value.sealed);
+        try std.testing.expectEqualDeep(seal, plan.value.seal);
+        try std.testing.expectEqual(@as(u64, 0), plan.value.domains[0].step);
+        const scan_json = try executeJson(&donor, a, .{ .scope = scope, .operation = .{ .dag_handoff_scan = .{ .seal = seal, .domain_index = 0 } } }, .none);
+        defer a.free(scan_json);
+        const scan = try std.json.parseFromSlice(source_contract.DagHandoffManifestScan, a, scan_json, .{});
+        defer scan.deinit();
+        try std.testing.expectEqual(@as(u64, 0), scan.value.progress.hashed.rows);
+        const skip = scan.value.progress.next.?;
+        @memcpy(&skipped_key, skip.after);
+        skipped_digest = skip.digest;
+        try apply(&donor, .{ .online_source = .{ .scan_dag_handoff_manifest = scan.value } }, .{ .term = 1, .index = 5 });
+        try apply(&donor, .{ .online_source = .{ .scan_dag_handoff_manifest = scan.value } }, .{ .term = 1, .index = 6 });
     }
 
     var donor = try DB.open(a, source_path, .{ .identity_namespace = donor_ns, .start_index_workers = false, .start_optional_runtimes = false });
@@ -1475,6 +1527,32 @@ test "relational index system DAG authority handoff resumes on reopened LSM root
         try std.testing.expectError(error.GraphConstraintNotReady, authority.Storage.requireActive(&scan, id));
         try std.testing.expectError(error.GraphConstraintOwnerChanged, handoff.requireSealedProjection(&scan, id, cut.donor, cut.transition + 1, receiver_ns.shard_id));
     }
+    const completed_manifest = blk: {
+        const scope = donor_scope;
+        const progress = try donor.onlineSourceStatus(scope);
+        const seal: source_contract.SealDagHandoff = .{ .scope = scope, .final_cut_digest = progress.cut_digest, .cuts = &.{cut} };
+        const request: wire.Request = .{ .scope = scope, .operation = .{ .dag_handoff_plan = .{
+            .catalog_incarnation = cut.catalog_incarnation,
+            .final_cut_digest = progress.cut_digest,
+        } } };
+        const scan_json = try executeJson(&donor, a, .{ .scope = scope, .operation = .{ .dag_handoff_scan = .{ .seal = seal, .domain_index = 0 } } }, .none);
+        defer a.free(scan_json);
+        const scan = try std.json.parseFromSlice(source_contract.DagHandoffManifestScan, a, scan_json, .{});
+        defer scan.deinit();
+        try std.testing.expectEqual(@as(u64, 2), scan.value.progress.step);
+        try std.testing.expectEqual(@as(u64, 5), scan.value.progress.hashed.rows);
+        try std.testing.expect(scan.value.progress.next == null);
+        try apply(&donor, .{ .online_source = .{ .scan_dag_handoff_manifest = scan.value } }, .{ .term = 1, .index = 7 });
+        const plan_json = try executeJson(&donor, a, request, .none);
+        defer a.free(plan_json);
+        const plan = try std.json.parseFromSlice(source.DagHandoffPlan, a, plan_json, .{});
+        defer plan.deinit();
+        var cleanup = try donor.core.store.beginWriteTxn();
+        errdefer cleanup.abort();
+        for (0..Unrelated.count) |ordinal| try cleanup.delete(&Unrelated.key(ordinal));
+        try cleanup.commit();
+        break :blk plan.value.domains[0].manifest.?;
+    };
     var before_cleanup = blk: {
         var scan = try donor.core.store.beginReadTxn();
         defer scan.abort();
@@ -1552,6 +1630,7 @@ test "relational index system DAG authority handoff resumes on reopened LSM root
         .activation_certificate = complete.activation_certificate,
         .final = try initial.advance(complete.rows),
     };
+    try std.testing.expectEqualDeep(manifest, completed_manifest);
     var first = try handoff.readPage(a, &read, cut, null, .{ .scanned = 2, .bytes = 4096 });
     defer first.deinit();
     var second = try handoff.readPage(a, &read, cut, first.next.?, .{ .scanned = 16, .bytes = 4096 });
@@ -1624,6 +1703,22 @@ test "relational index system DAG authority handoff resumes on reopened LSM root
         wrong_cut.dag_source_fence.?.handoff_import.?.final_cut_digest[0] ^= 1;
         try std.testing.expectError(error.GraphConstraintRevisionChanged, apply(&receiver, wrong_cut, .{ .term = 1, .index = 1 }));
         try apply(&receiver, import_request, .{ .term = 1, .index = 1 });
+        var skip = import_request;
+        skip.dag_source_fence.?.handoff_import.?.step = .{ .skip = .{
+            .domain_index = 0,
+            .expected = initial,
+            .cursor = .{ .after = &skipped_key, .digest = skipped_digest },
+        } };
+        try apply(&receiver, skip, .{ .term = 1, .index = 2 });
+        try apply(&receiver, skip, .{ .term = 1, .index = 3 });
+        {
+            var checkpoint = try receiver.core.store.beginReadTxn();
+            defer checkpoint.abort();
+            const cursor = (try handoff.Receiver.exportCursor(a, &checkpoint, manifest)).?;
+            defer a.free(cursor.after);
+            try std.testing.expectEqualSlices(u8, &skipped_key, cursor.after);
+            try std.testing.expectEqualDeep(initial, (try handoff.Receiver.status(&checkpoint, manifest)).progress);
+        }
         const first_row = first.rows[0];
         var fragment = import_request;
         fragment.dag_source_fence.?.handoff_import.?.step = .{ .fragment = .{
@@ -1631,11 +1726,11 @@ test "relational index system DAG authority handoff resumes on reopened LSM root
             .expected = initial,
             .chunk = .{ .key = first_row.key, .total = @intCast(first_row.value.len), .offset = 0, .bytes = first_row.value },
         } };
-        try apply(&receiver, fragment, .{ .term = 1, .index = 2 });
-        try apply(&receiver, fragment, .{ .term = 1, .index = 3 });
+        try apply(&receiver, fragment, .{ .term = 1, .index = 4 });
+        try apply(&receiver, fragment, .{ .term = 1, .index = 5 });
         var page = import_request;
         page.dag_source_fence.?.handoff_import.?.step = .{ .page = .{ .domain_index = 0, .expected = try initial.advance(first.rows[0..1]), .rows = first.rows[1..] } };
-        try apply(&receiver, page, .{ .term = 1, .index = 4 });
+        try apply(&receiver, page, .{ .term = 1, .index = 6 });
     }
 
     const receiver_release: types.BatchRequest = .{ .dag_source_fence = .{
@@ -1658,11 +1753,11 @@ test "relational index system DAG authority handoff resumes on reopened LSM root
         try std.testing.expectEqual(@as(usize, 1), parsed_status.value.len);
         try std.testing.expectEqualDeep(first_result, parsed_status.value[0].?.progress);
         try std.testing.expect(!parsed_status.value[0].?.activated);
-        try std.testing.expectError(error.GraphConstraintNotReady, apply(&receiver, receiver_release, .{ .term = 1, .index = 5 }));
+        try std.testing.expectError(error.GraphConstraintNotReady, apply(&receiver, receiver_release, .{ .term = 1, .index = 7 }));
         var page = import_request;
         page.dag_source_fence.?.handoff_import.?.step = .{ .page = .{ .domain_index = 0, .expected = first_result, .rows = second.rows } };
-        try apply(&receiver, page, .{ .term = 1, .index = 5 });
-        try apply(&receiver, page, .{ .term = 1, .index = 6 });
+        try apply(&receiver, page, .{ .term = 1, .index = 7 });
+        try apply(&receiver, page, .{ .term = 1, .index = 8 });
         {
             var pending = try receiver.core.store.beginReadTxn();
             defer pending.abort();
@@ -1670,15 +1765,15 @@ test "relational index system DAG authority handoff resumes on reopened LSM root
             try std.testing.expectError(error.GraphConstraintNotReady, authority.Storage.requireAccepted(&pending, id, 0, attempt));
             try Enroll.check(&pending, receiver_ns, id, cut.donor);
         }
-        try apply(&receiver, receiver_release, .{ .term = 1, .index = 7 });
-        try apply(&receiver, receiver_release, .{ .term = 1, .index = 8 });
+        try apply(&receiver, receiver_release, .{ .term = 1, .index = 9 });
+        try apply(&receiver, receiver_release, .{ .term = 1, .index = 10 });
 
         var changed = publication;
         changed.catalog_semantics[0] ^= 1;
         var conflicting = receiver_release;
         conflicting.dag_source_fence.?.authority_handoff = changed;
         conflicting.dag_source_fence.?.fence = try changed.fence();
-        try std.testing.expectError(error.GraphConstraintAttemptConflict, apply(&receiver, conflicting, .{ .term = 1, .index = 9 }));
+        try std.testing.expectError(error.GraphConstraintAttemptConflict, apply(&receiver, conflicting, .{ .term = 1, .index = 11 }));
     }
 
     var receiver = try DB.open(a, receiver_path, .{ .identity_namespace = receiver_ns, .start_index_workers = false, .start_optional_runtimes = false });

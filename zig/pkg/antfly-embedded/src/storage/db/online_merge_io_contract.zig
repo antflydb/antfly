@@ -72,6 +72,8 @@ pub const Request = struct {
         artifact_catalog: Side,
         source_catalog: void,
         dag_handoff_export: DagHandoffExport,
+        dag_handoff_plan: struct { catalog_incarnation: [32]u8, final_cut_digest: [32]u8 },
+        dag_handoff_scan: struct { seal: source.SealDagHandoff, domain_index: u8 },
         dag_handoff_import_status: struct { publication: DagHandoff.Publication, final_cut_digest: [32]u8 },
         dag_handoff_publication_status: struct {
             group_id: u64,
@@ -95,7 +97,7 @@ pub const Request = struct {
     pub fn ownerGroup(self: Request) u64 {
         return switch (self.operation) {
             .admission, .artifact_catalog, .status => |side| if (side == .donor) self.scope.fence.owner_group_id else self.scope.fence.peer_group_id,
-            .tail, .snapshot, .integrity, .publication, .artifact, .revoke, .rewrite_tail, .source_catalog, .dag_handoff_export => self.scope.fence.owner_group_id,
+            .tail, .snapshot, .integrity, .publication, .artifact, .revoke, .rewrite_tail, .source_catalog, .dag_handoff_export, .dag_handoff_plan, .dag_handoff_scan => self.scope.fence.owner_group_id,
             .cleanup, .checkpoint, .proof_adoption, .dag_handoff_import_status => self.scope.fence.peer_group_id,
             .dag_handoff_publication_status => |query| query.group_id,
         };
@@ -128,6 +130,17 @@ pub const Request = struct {
         }
         try self.scope.validate();
         if (self.operation == .dag_handoff_export) try self.operation.dag_handoff_export.validate(self.scope);
+        if (self.operation == .dag_handoff_plan) {
+            const query = self.operation.dag_handoff_plan;
+            if (self.scope.authority != .raft or std.mem.allEqual(u8, &query.catalog_incarnation, 0) or
+                std.mem.allEqual(u8, &query.final_cut_digest, 0)) return error.OnlineSourceScopeChanged;
+        }
+        if (self.operation == .dag_handoff_scan) {
+            const scan = self.operation.dag_handoff_scan;
+            if (!std.meta.eql(scan.seal.scope, self.scope) or scan.domain_index >= scan.seal.cuts.len)
+                return error.OnlineSourceScopeChanged;
+            _ = try scan.seal.receipt();
+        }
         if (self.operation == .dag_handoff_import_status) {
             const status = self.operation.dag_handoff_import_status;
             _ = try status.publication.fence();
