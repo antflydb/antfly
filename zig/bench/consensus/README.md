@@ -479,6 +479,25 @@ with an unknown outcome. None of the four new trials reproduced that failure.
 
 [Per-trial results and executable digests](results/hosted-enum-admission-2026-12-15-macos-arm64.jsonl)
 
+The public sequence recovery scenario exercises CREATE, NEXTVAL, a
+byte-for-byte retry of a counter mutation after cold quorum restart,
+concurrent allocations, ALTER RESTART, and DROP. The data gateways use
+all three metadata endpoints while the scenario leaves the first metadata
+voter stopped. Run from `zig/` with `engine=raft` or `engine=quepaxa`.
+
+```sh
+mkdir -p .zig-cache/tmp
+TMPDIR="$PWD/.zig-cache/tmp" python3 -u bench/consensus/hosted_catalog_recovery.py \
+  zig-out/bin/antfly-metadata --data-binary zig-out/bin/antfly-data \
+  --metadata-backend "$engine" --data-backend "$engine" --sql-sequence
+```
+
+Both stacks passed this scenario with stripped macOS arm64 metadata builds
+that use slot-bound proposals on QuePaxa. A separate matched mixed enum
+pair also recovered all 16 enum receipts through two endpoints per engine.
+The cold data voters verified 16 counters and 16 deletions per stack.
+[Recovery results and executable digests](results/hosted-journaled-catalog-2026-12-15-macos-arm64.jsonl)
+
 At 16 data clients, two interleaved pairs per condition ran 25 indexed
 update and strong-read cycles per client, with the writer admission limit set
 to 32 and up to eight concurrent reads per reader across two voters. The
