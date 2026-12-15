@@ -506,8 +506,8 @@ Compare both engines on matched acknowledged outcomes and consistency settings. 
 
 The public register history test checks the same strong read and write
 operations across a consensus network cut, writer loss, and a cold
-restart on both stacks. It checks real-time ordering for one serial
-writer and concurrent readers of a single document.
+restart on both stacks. It checks real-time ordering for one or two
+writers and concurrent readers of a single document.
 [Public register history](../../bench/consensus/README.md#public-register-history-across-a-consensus-partition)
 
 The public transaction suite runs the same cross-table optimistic transaction on three metadata voters and three data voters, with Raft or QuePaxa in both roles. It verifies two separate shard groups and checks that each publishes its committed row at the default sync level and at `write`. It also submits a write-level transaction through an API process that hosts neither group. [Public transaction suite](../../e2e/antfly/test_transactions.py)

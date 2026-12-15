@@ -25,6 +25,7 @@ import urllib.request
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, closing, contextmanager, nullcontext
+from graphlib import CycleError, TopologicalSorter
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from threading import Barrier, BoundedSemaphore, Event, Lock, Thread
@@ -4333,25 +4334,35 @@ class ConsensusLinkCut:
 
 
 def check_register_history(operations):
-    """Check a serial writer and concurrent readers of a uniquely versioned register."""
-    writes = sorted(
-        (op for op in operations if op["kind"] == "write"),
-        key=lambda op: op["start"],
-    )
-    assert [op["version"] for op in writes] == list(range(1, len(writes) + 1))
-    assert all(
-        before["end"] <= after["start"] for before, after in zip(writes, writes[1:])
-    )
+    """Find a write order consistent with reads and the recorded real-time edges."""
+    writes = [op["version"] for op in operations if op["kind"] == "write"]
+    assert len(set(writes)) == len(writes), "a write value was reused"
+    predecessors = {version: set() for version in writes}
     for op in operations:
-        assert op["start"] <= op["end"] and 1 <= op["version"] <= len(writes), op
-    # A read of v follows write v and precedes write v+1. The total ordering
-    # of these positions is legal exactly when it respects real-time edges.
-    for before in operations:
-        for after in operations:
-            if before["end"] <= after["start"]:
-                left = 2 * before["version"] + (before["kind"] == "read")
-                right = 2 * after["version"] + (after["kind"] == "read")
-                assert left <= right, (before, after)
+        assert op["kind"] in ("read", "write"), op
+        assert op["start"] <= op["end"] and op["version"] in predecessors, op
+
+    # A write and all reads of its unique value form one block in any
+    # linearization. Put the write first and respect real-time edges between
+    # reads within the block. Edges crossing blocks order the writes.
+    for i, before in enumerate(operations):
+        for j, after in enumerate(operations):
+            if i == j or before["end"] > after["start"]:
+                continue
+            left, right = before["version"], after["version"]
+            if left == right:
+                assert after["kind"] != "write", (
+                    "read before its write",
+                    before,
+                    after,
+                )
+            else:
+                predecessors[right].add(left)
+
+    try:
+        return list(TopologicalSorter(predecessors).static_order())
+    except CycleError as err:
+        raise AssertionError(("no legal register write order", err.args[1])) from err
 
 
 def assert_initial_placement(
@@ -4378,7 +4389,7 @@ def assert_initial_placement(
     mixed_rows=None,
     mixed_profile="custom_schema",
     mixed_voter_crash=False,
-    public_read_history=False,
+    public_read_history_writers=0,
     wal_disk_full=False,
     wal_disk_full_scope="wal",
     mixed_row_lifecycle=False,
@@ -4820,6 +4831,7 @@ def assert_initial_placement(
 
     def assert_public_read_history(stores, initial_writer):
         operations = []
+        write_overlap_by_phase = []
         read_path = "/db/v1/tables/placed/documents/first?consistency=read_index"
         batch_path = "/db/v1/tables/placed/batch"
         deadline_header = {"X-Antfly-Timeout-Ms": "2500"}
@@ -4843,18 +4855,21 @@ def assert_initial_placement(
             )
             return version
 
-        def traffic(writer, readers, versions):
-            ready = Barrier(len(readers) + 1)
+        def traffic(preferred, readers, versions):
+            first_operation = len(operations)
+            writers = tuple(dict.fromkeys((preferred, *readers)))[
+                :public_read_history_writers
+            ]
+            ready = Barrier(len(readers) + len(writers))
 
             def read_series(voter):
                 ready.wait(timeout=10)
                 for _ in versions:
                     observe(voter)
 
-            with ThreadPoolExecutor(max_workers=len(readers)) as pool:
-                tasks = [pool.submit(read_series, voter) for voter in readers]
+            def write_series(writer, assigned):
                 ready.wait(timeout=10)
-                for version in versions:
+                for version in assigned:
                     start = time.monotonic_ns()
                     status, body = json_request(
                         stores[writer]["api_url"] + batch_path,
@@ -4881,8 +4896,9 @@ def assert_initial_placement(
                         status == 201 and json.loads(body)["status"] == "committed"
                     ), (
                         writer,
+                        version,
                         status,
-                        body[:300],
+                        body[:500],
                     )
                     operations.append(
                         dict(
@@ -4893,8 +4909,37 @@ def assert_initial_placement(
                             end=end,
                         )
                     )
+
+            with ThreadPoolExecutor(max_workers=len(readers) + len(writers)) as pool:
+                tasks = [pool.submit(read_series, voter) for voter in readers]
+                tasks.extend(
+                    pool.submit(write_series, voter, versions[i :: len(writers)])
+                    for i, voter in enumerate(writers)
+                )
                 for task in tasks:
                     task.result()
+
+            writes = [
+                op for op in operations[first_operation:] if op["kind"] == "write"
+            ]
+            overlap = sum(
+                left["voter"] != right["voter"]
+                and left["start"] < right["end"]
+                and right["start"] < left["end"]
+                for i, left in enumerate(writes)
+                for right in writes[i + 1 :]
+            )
+            if len(writers) > 1:
+                assert overlap > 0, ("writers did not overlap", versions)
+            write_overlap_by_phase.append(overlap)
+
+            # Read the winner after all pending writes finish. The checker
+            # determines whether this value can legally be last in the phase.
+            final_version = observe(readers[0])
+            assert final_version in versions, (versions, final_version)
+            for voter in readers[1:]:
+                assert observe(voter) == final_version
+            return final_version
 
         # The fixture acknowledged version 1 before invoking this checker.
         seeded_at = time.monotonic_ns()
@@ -4908,7 +4953,7 @@ def assert_initial_placement(
             )
         )
         survivors = tuple(voter for voter in ids if voter != initial_writer)
-        traffic(initial_writer, survivors, range(2, 10))
+        before_partition = traffic(initial_writer, survivors, range(2, 10))
 
         consensus_link_cut.cut.set()
         partition_start = time.monotonic_ns()
@@ -4927,24 +4972,24 @@ def assert_initial_placement(
         # The survivor read must get a fresh quorum before running traffic
         # after the loss of the initial writer.
         assert_mixed_document(
-            stores[survivors[0]]["api_url"], "first", 9, False, cold=True
+            stores[survivors[0]]["api_url"], "first", before_partition, False, cold=True
         )
-        traffic(survivors[0], survivors, range(10, 18))
+        before_restart = traffic(survivors[0], survivors, range(10, 18))
 
         start_data(initial_writer)
         stores = await_data_restarts(
-            stores, (initial_writer,), read_path, expected_count=17
+            stores, (initial_writer,), read_path, expected_count=before_restart
         )
         for voter in ids:
-            assert observe(voter) == 17
+            assert observe(voter) == before_restart
         stores = cold_open_data_majority(
-            stores, survivors, read_path, expected_count=17
+            stores, survivors, read_path, expected_count=before_restart
         )
-        traffic(survivors[1], survivors, range(18, 26))
         for voter in survivors:
-            assert observe(voter) == 25
+            assert observe(voter) == before_restart
+        final_version = traffic(survivors[1], survivors, range(18, 26))
 
-        check_register_history(operations)
+        write_order = check_register_history(operations)
         writes = [op for op in operations if op["kind"] == "write"]
         reads = [op for op in operations if op["kind"] == "read"]
         overlapping_reads = sum(
@@ -4964,6 +5009,11 @@ def assert_initial_placement(
                     "killed_writer": initial_writer,
                     "blocked_read_statuses": blocked_read_statuses,
                     "writes": len(writes),
+                    "writers_per_phase": public_read_history_writers,
+                    "overlapping_write_pairs_by_phase": write_overlap_by_phase,
+                    "write_order": write_order,
+                    "before_cold_restart": before_restart,
+                    "final_version": final_version,
                     "reads": len(reads),
                     "reads_overlapping_writes": overlapping_reads,
                     "cold_voters": survivors,
@@ -8310,7 +8360,7 @@ def assert_initial_placement(
 
     fault_resources = ExitStack()
     consensus_link_cut = (
-        ConsensusLinkCut(fault_resources) if public_read_history else None
+        ConsensusLinkCut(fault_resources) if public_read_history_writers else None
     )
     try:
         if data_voters == 5:
@@ -8573,7 +8623,7 @@ def assert_initial_placement(
                         if wal_disk_full:
                             assert_public_wal_disk_full(stores, next(iter(groups)))
                             return intents
-                        if public_read_history:
+                        if public_read_history_writers:
                             assert_public_read_history(stores, 100)
                             return intents
                         if mixed_voter_crash:
@@ -8765,7 +8815,7 @@ def assert_initial_placement(
                         status,
                         body,
                     )
-                    if public_read_history:
+                    if public_read_history_writers:
                         assert_public_read_history(stores, leader)
                         return intents
                     if mixed_voter_crash:
@@ -10539,6 +10589,12 @@ if __name__ == "__main__":
         help="Check a public register history across loss of quorum, writer loss, and cold restart.",
     )
     parser.add_argument(
+        "--public-read-history-writers",
+        type=int,
+        choices=(1, 2),
+        help="Number of public register writers per phase (default: 1).",
+    )
+    parser.add_argument(
         "--quepaxa-catalog-disk-full",
         action="store_true",
         help="Exhaust isolated macOS filesystems for a QuePaxa metadata voter and its application store.",
@@ -10692,6 +10748,8 @@ if __name__ == "__main__":
         parser.error(
             "--sql-fk-partition-owner-loss requires --sql-fk-partition with QuePaxa metadata and data"
         )
+    if args.public_read_history_writers and not args.public_read_history:
+        parser.error("--public-read-history-writers requires --public-read-history")
     matching_backend_scenario = bool(
         args.grouped_source
         or args.sql_ddl
@@ -10973,7 +11031,8 @@ if __name__ == "__main__":
                 if args.voter_replacement in five_voter_modes
                 else 3,
                 mixed_voter_crash=args.mixed_voter_crash,
-                public_read_history=args.public_read_history,
+                public_read_history_writers=args.public_read_history_writers
+                or int(args.public_read_history),
                 wal_disk_full=args.quepaxa_wal_disk_full,
                 wal_disk_full_scope=args.quepaxa_wal_disk_full_scope or "wal",
                 previous_replacement_metadata_binary=args.replacement_previous_metadata_binary.resolve()

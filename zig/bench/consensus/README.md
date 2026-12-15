@@ -678,8 +678,9 @@ python3 -u bench/consensus/hosted_catalog_recovery.py zig-out/bin/antfly-metadat
   --root ".zig-cache/public-read-history-$engine"
 ```
 
-A serial writer assigns increasing document versions while two readers
-fetch the same document through the public `read_index` API. The fixture
+One writer assigns unique values while two readers fetch the same document
+through the public `read_index` API. Add `--public-read-history-writers 2`
+to submit overlapping writes through two separate data voters. The fixture
 blocks every advertised consensus endpoint while leaving the public APIs
 reachable. Every voter must now reject a strong read. The fixture kills
 the initial writing process before restoring the links, continues the
@@ -687,18 +688,27 @@ workload on the surviving majority, and checks that the restarted voter
 catches up. It then cold-restarts the majority and records another round
 of writes and strong reads.
 
-The checker requires each read of version `v` to follow its write and
-precede the write of version `v+1`. The resulting order must respect
-every observed non-overlapping pair of requests. The recorded histories
-use one key and one writer, with concurrent readers throughout the
-traffic phases.
+Every write has a distinct value. The checker groups the write with the
+reads that observed it, requires those reads to follow their write, and
+orders the groups using real-time edges between completed requests. A
+cycle means no legal order exists. The two-writer fixture requires
+overlapping writes through different voters in each traffic phase and
+checks that a cold majority recovers the last observed value.
 
-On macOS 27.0.1, each stack passed with 25 acknowledged versions and
-53 successful strong reads, including 48 that overlapped writes.
+On macOS 27.0.1, the single-writer run on each stack passed with 25
+acknowledged versions and 53 successful strong reads, including 48 that
+overlapped writes.
 During the partition, Raft returned HTTP 504 and QuePaxa returned
 HTTP 503 for all three strong reads. Both recovered version 17 on a
 cold majority and reached version 25 afterward.
-[Histories and executable digests](results/hosted-public-register-history-2026-12-15-macos-arm64.jsonl)
+[Single-writer histories and executable digests](results/hosted-public-register-history-2026-12-15-macos-arm64.jsonl)
+
+Using the same stripped binaries, each two-writer run passed with 25
+acknowledged versions, 59 strong reads, and 18 overlapping pairs of
+writes through different voters. Both cold majorities recovered value 17.
+Both histories ended at value 24 after overlapping writes of values
+24 and 25.
+[Two-writer histories and executable digests](results/hosted-public-concurrent-register-2026-12-15-macos-arm64.jsonl)
 
 #### Indexed inserts during a data writer crash
 
