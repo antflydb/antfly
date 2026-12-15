@@ -609,9 +609,9 @@ pub const Host = struct {
     /// Cut over under fresh placement admission. A deferred automatic
     /// candidate releases the staging slot. An explicit request keeps its
     /// staged WAL while a peer is temporarily unavailable.
-    pub fn reconcileCompaction(self: *Host, group: u64, authority: replica.PlacementAuthority) !?i96 {
-        const mounted = self.mountedReplica(group) orelse return null;
-        if (!self.compactionNeedsReconciliation(group, mounted)) return null;
+    pub fn reconcileCompaction(self: *Host, group: u64, authority: replica.PlacementAuthority) !bool {
+        const mounted = self.mountedReplica(group) orelse return false;
+        if (!self.compactionNeedsReconciliation(group, mounted)) return false;
         const automatic = self.compaction_requested != @as(?u64, group);
         var retry: CompactionRetryReason = .cooldown;
         errdefer self.deferCompaction(group, automatic, retry);
@@ -623,26 +623,25 @@ pub const Host = struct {
             } orelse unreachable;
             switch (staged) {
                 inline else => |stage| self.admitMountedCompaction(stage, authority) catch |err| {
-                    if (automatic) self.drainCompaction();
+                    if (automatic or err == error.InvalidApplicationSnapshot) self.drainCompaction();
                     return err;
                 },
             }
-            // From here, ordinary startup settles an ambiguous publication
-            // and reopens the voter. Consume the manual request before detach.
+            // Consume the manual request before detach. Ordinary startup
+            // settles a selection whose publication could not be confirmed.
             job.result = null;
             self.drainCompaction();
             if (!automatic) self.compaction_requested = null;
-            const started = std.Io.Clock.now(.awake, self.io).nanoseconds;
             switch (staged) {
                 inline else => |stage| try self.cutoverMountedCompaction(stage),
             }
             if (automatic) self.deferCompaction(group, true, .cooldown);
-            return started;
+            return true;
         }
         self.compaction = .{ .group = group, .source = mounted, .automatic = automatic };
         errdefer self.compaction = null;
         try self.compaction_tasks.concurrent(self.io, CompactionJob.prepare, .{&self.compaction.?});
-        return null;
+        return false;
     }
 
     /// Join before deinitializing the borrowed source replica.
@@ -667,23 +666,42 @@ pub const Host = struct {
         const R = @typeInfo(@TypeOf(pinned)).pointer.child;
         const group = pinned.log.config.group;
         const mounted = self.mountedReplica(group) orelse return error.WrongReplicaPlacement;
-        if (mounted.as(R) != pinned or !mounted.publicServing() or
+        if (mounted.as(R) != pinned or !mounted.publicServing() or pinned.application_quiesced or pinned.registration == null or
             mounted.placementVersion() != authority.assignment.intent.record.metadata_version or
             group != authority.assignment.genesis.group_id or
             pinned.mount.binding.metadata_group != authority.catalog.metadata_group_id or
             !std.meta.eql(pinned.mount.binding.metadata_incarnation, authority.catalog.metadata_incarnation))
             return error.WrongReplicaPlacement;
         try authority.requireLocalRoot(pinned.log.config.node);
+        try stage.requireSnapshotUnchanged();
         try pinned.peer.beginMaintenanceDrain();
     }
 
     fn cutoverMountedCompaction(self: *Host, stage: anytype) !void {
-        const pinned = stage.source;
-        const detached = self.takeReplica(pinned.log.config.group).?;
-        defer detached.deinit();
+        const source = stage.source;
+        const group = source.log.config.group;
+        const router = source.registration.?.peer.router;
+        const following = source.follower.started;
+        const started = std.Io.Clock.now(.awake, self.io).nanoseconds;
+        const detached = self.takeReplica(group).?;
+        var remounted = false;
+        defer if (!remounted) detached.deinit();
+        var selected: ?struct { generation: @TypeOf(stage.generation), archived: bool } = null;
+        defer if (selected) |active| source.reclaimSuperseded(active.generation, active.archived) catch |err| {
+            std.log.warn("QuePaxa superseded WAL cleanup deferred group_id={d} err={s}", .{ group, @errorName(err) });
+        };
         defer stage.deinit();
-        pinned.drainRoutes();
+        source.drainRoutes();
         try stage.publish();
+        const archived = source.checkpoint.results.?.archive != null;
+
+        try source.remountAfterCompaction(router);
+        if (following) try self.scheduleFollowing(detached);
+        self.publish(group, detached, null);
+        remounted = true;
+        selected = .{ .generation = stage.generation, .archived = archived };
+        const elapsed = std.Io.Clock.now(.awake, self.io).nanoseconds - started;
+        std.log.info("QuePaxa compaction reopened group_id={d} cutover_ms={d}", .{ group, @divTrunc(elapsed, std.time.ns_per_ms) });
     }
 
     pub fn scheduleFollowing(self: *Host, mounted: MountedReplica) !void {

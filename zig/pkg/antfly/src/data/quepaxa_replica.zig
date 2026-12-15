@@ -305,7 +305,7 @@ pub fn Replica(comptime voters: usize) type {
                 defer journal.close();
                 var log = try Log.recoverCompactedVoter(a, &journal, self.log.config, cut, compaction);
                 defer log.deinit();
-                try self.stageCompactionSnapshot(dir, &log, generation, key);
+                _ = try self.stageCompactionSnapshot(dir, &log, generation, key);
                 try self.verifyCompactedCheckpoint(dir, &log, generation);
             }
             publishing = true;
@@ -313,12 +313,22 @@ pub fn Replica(comptime voters: usize) type {
         }
 
         fn verifyCompactedCheckpoint(self: *Self, dir: std.Io.Dir, log: *Log, generation: voter_wal.Generation) !void {
-            if (generation.checkpoint == .copied) {
-                try self.checkpoint.stageCompactedCursor(dir, log, self.checkpoint.results.?.format == .compact);
-                var checkpoint = try Checkpoint.openWithResults(self.genesis.io, dir, log, self.machine.stateMachine(), .recover, self.results.observer());
-                defer checkpoint.deinit();
-                try checkpoint.confirmCompactedVoting(log);
-            } else try self.checkpoint.confirmCompactedVoting(log);
+            if (try self.openCompactedCheckpoint(dir, log, generation)) |cursor| {
+                var checkpoint = cursor;
+                checkpoint.deinit();
+            }
+        }
+
+        fn openCompactedCheckpoint(self: *Self, dir: std.Io.Dir, log: *Log, generation: voter_wal.Generation) !?Checkpoint {
+            if (generation.checkpoint != .copied) {
+                try self.checkpoint.confirmCompactedVoting(log);
+                return null;
+            }
+            try self.checkpoint.stageCompactedCursor(dir, log, self.checkpoint.results.?.format == .compact);
+            var checkpoint = try Checkpoint.openWithResults(self.genesis.io, dir, log, self.machine.stateMachine(), .recover, self.results.observer());
+            errdefer checkpoint.deinit();
+            try checkpoint.confirmCompactedVoting(log);
+            return checkpoint;
         }
 
         pub const MountedCompaction = struct {
@@ -326,6 +336,7 @@ pub fn Replica(comptime voters: usize) type {
             generation: voter_wal.Generation,
             journal: wal.WAL,
             rewrite: Log.PreparedVoterRewrite,
+            snapshot_stat: std.Io.File.Stat,
             publishing: bool = false,
 
             pub fn deinit(self: *MountedCompaction) void {
@@ -337,20 +348,49 @@ pub fn Replica(comptime voters: usize) type {
                 source.compaction_active.store(false, .release);
             }
 
-            /// Reopen through normal startup after publication, including
-            /// an error that may have occurred after selector replacement.
+            pub fn requireSnapshotUnchanged(self: *const MountedCompaction) !void {
+                const io = self.source.genesis.io;
+                const dir = try self.generation.openDir(io, self.source.genesis.dir);
+                defer dir.close(io);
+                try self.requireSnapshotIn(dir);
+            }
+
+            fn requireSnapshotIn(self: *const MountedCompaction, dir: std.Io.Dir) !void {
+                const actual = dir.statFile(self.source.genesis.io, voter_wal.snapshot_name, .{ .follow_symlinks = false }) catch |err| switch (err) {
+                    error.FileNotFound => return error.InvalidApplicationSnapshot,
+                    else => return err,
+                };
+                try requireSnapshotStat(self.snapshot_stat, actual);
+            }
+
+            /// Both routes have drained. Keep the already verified WAL and
+            /// cursor for remount. Normal startup resolves a selector failure.
             pub fn publish(self: *MountedCompaction) !void {
                 const source = self.source;
                 if (source.registration != null) return error.ReplicaStillServing;
                 const io = source.genesis.io;
                 const root = source.genesis.dir;
-                try self.rewrite.finish(&source.log);
                 const dir = try self.generation.openDir(io, root);
-                defer dir.close(io);
-                try source.verifyCompactedCheckpoint(dir, &self.rewrite.log, self.generation);
+                errdefer dir.close(io);
+                try self.requireSnapshotIn(dir);
+                try self.rewrite.finish(&source.log);
+                var replacement = try source.openCompactedCheckpoint(dir, &self.rewrite.log, self.generation);
+                defer if (replacement) |*cursor| cursor.deinit();
                 try self.journal.sync(true);
                 self.publishing = true;
                 try self.generation.publish(io, root);
+
+                std.mem.swap(wal.WAL, &source.journal, &self.journal);
+                source.log.exchangeVoterHistory(&self.rewrite.log);
+                source.log.store.wal = &source.journal;
+                self.rewrite.log.store.wal = &self.journal;
+                if (replacement) |*cursor| {
+                    std.mem.swap(Checkpoint, &source.checkpoint, cursor);
+                    cursor.deinit();
+                    replacement = null;
+                }
+                if (source.peer.voter_snapshot_dir) |old| old.close(io);
+                source.peer.voter_snapshot_dir = dir;
             }
         };
 
@@ -548,28 +588,39 @@ pub fn Replica(comptime voters: usize) type {
                 .generation = generation,
                 .journal = try wal.WAL.open(path, wal.WalOptions{ .backend = .lsm }),
                 .rewrite = undefined,
+                .snapshot_stat = undefined,
             };
             errdefer stage.journal.close();
             stage.rewrite = try pinned.prepare(a, &stage.journal, Peer.archiveCompaction(anchor, key));
             errdefer stage.rewrite.deinit();
-            try self.stageCompactionSnapshot(dir, &stage.rewrite.log, generation, key);
+            stage.snapshot_stat = try self.stageCompactionSnapshot(dir, &stage.rewrite.log, generation, key);
             return stage;
         }
 
-        fn stageCompactionSnapshot(self: *Self, dir: std.Io.Dir, log: *Log, generation: voter_wal.Generation, key: [32]u8) !void {
+        fn requireSnapshotStat(expected: std.Io.File.Stat, actual: std.Io.File.Stat) !void {
+            if (actual.kind != .file or expected.inode != actual.inode or expected.size != actual.size or
+                !std.meta.eql(expected.mtime, actual.mtime) or !std.meta.eql(expected.ctime, actual.ctime))
+                return error.InvalidApplicationSnapshot;
+        }
+
+        fn stageCompactionSnapshot(self: *Self, dir: std.Io.Dir, log: *Log, generation: voter_wal.Generation, key: [32]u8) !std.Io.File.Stat {
             const io = self.genesis.io;
             const file = try dir.openFile(io, voter_wal.snapshot_name, .{ .follow_symlinks = false });
             defer file.close(io);
+            const verified = try file.stat(io);
             const image = try checkedVoterSnapshot(io, file, log, generation, key);
             const Results = @import("../quepaxa/results.zig").Results;
             const results = self.checkpoint.results.?;
-            if (results.format != .compact) return;
-            if (results.archive) |archive| if (image.cut.index <= archive.index) {
-                // The requested application image can predate the receipt
-                // archive. Keep that already verified prefix intact.
-                return Results.Archive.reuse(io, self.checkpoint.dir, dir);
-            };
-            try Results.stageArchive(log, image.cut.index, io, dir, file, image.results_offset, image.results_len, image.results_encoding, self.results.observer());
+            if (results.format == .compact) {
+                if (results.archive != null and image.cut.index <= results.archive.?.index) {
+                    // A newer receipt archive already covers this cut.
+                    try Results.Archive.reuse(io, self.checkpoint.dir, dir);
+                } else {
+                    try Results.stageArchive(log, image.cut.index, io, dir, file, image.results_offset, image.results_len, image.results_encoding, self.results.observer());
+                }
+            }
+            try requireSnapshotStat(verified, try file.stat(io));
+            return verified;
         }
 
         fn discardGeneration(self: *Self, generation: voter_wal.Generation) void {
@@ -1121,7 +1172,7 @@ pub fn Replica(comptime voters: usize) type {
             // A learner checkpoint or full WAL replay can finish the handoff
             // even if a previous donor left an incomplete snapshot.
             if (successor != null) self.discardSnapshotDownload();
-            self.reclaimSuperseded(generation) catch |err| {
+            self.reclaimSuperseded(generation, self.checkpoint.results.?.archive != null) catch |err| {
                 if (err == error.Canceled) return err;
                 std.log.warn("QuePaxa superseded WAL cleanup deferred group_id={d} err={s}", .{ config.group, @errorName(err) });
             };
@@ -1150,12 +1201,12 @@ pub fn Replica(comptime voters: usize) type {
             _ = try checkedVoterSnapshot(io, file, log, generation, key);
         }
 
-        fn reclaimSuperseded(self: *Self, generation: ?voter_wal.Generation) !void {
+        pub fn reclaimSuperseded(self: *Self, generation: ?voter_wal.Generation, archived: bool) !void {
             const io = self.genesis.io;
             const root = self.genesis.dir;
             try voter_wal.Generation.reclaimSuperseded(generation, io, root);
             if (generation) |selected| {
-                if (selected.checkpoint == .copied and self.checkpoint.results.?.archive != null)
+                if (selected.checkpoint == .copied and archived)
                     try Checkpoint.reclaimRootJournal(io, root);
             }
         }
@@ -1472,6 +1523,12 @@ pub fn Replica(comptime voters: usize) type {
         pub fn startFollowing(self: *Self) !void {
             if (self.registration == null or self.application_quiesced) return error.ReplicaNotServing;
             try self.follower.start();
+        }
+
+        pub fn remountAfterCompaction(self: *Self, router: *Router) !void {
+            self.peer.endMaintenanceDrain();
+            self.follower = .{ .peer = &self.peer, .sink = &self.checkpoint, .idle_ms = 25, .entry_budget = self.mount.max_entries };
+            try self.publishServing(router);
         }
 
         pub fn scheduleFollowing(self: *Self, scheduler: *FollowerScheduler) !void {

@@ -2852,6 +2852,19 @@ const QuePaxaWorkHandoff = struct {
         try std.testing.expectError(error.WrongReplicaPlacement, lagging.host.publishMountedCompaction(stale, changed));
         try std.testing.expectEqualDeep(restored, (try voter_wal.Generation.read(io, replica_dir)).?);
 
+        const modified = try lagging.replica.prepareMountedCompaction(image);
+        {
+            const staged_dir = try modified.generation.openDir(io, replica_dir);
+            defer staged_dir.close(io);
+            const file = try staged_dir.openFile(io, voter_wal.snapshot_name, .{ .mode = .read_write });
+            defer file.close(io);
+            try file.setLength(io, image.len - 1);
+            try file.sync(io);
+        }
+        try std.testing.expectError(error.InvalidApplicationSnapshot, lagging.host.publishMountedCompaction(modified, reopened_options.authority));
+        try std.testing.expectEqual(lagging.replica, lagging.host.mountedReplica(group).?.as(Replica).?);
+        try std.testing.expectEqualDeep(restored, (try voter_wal.Generation.read(io, replica_dir)).?);
+
         // A WAL reader can stage a rewrite while this voter accepts writes.
         var staging = try io.concurrent(Replica.prepareMountedCompaction, .{ lagging.replica, image });
         const post_capture: app.db.types.BatchRequest = .{ .writes = &.{.{ .key = "after-capture", .value = "{\"count\":5}" }}, .sync_level = .write };
@@ -2902,7 +2915,12 @@ const QuePaxaWorkHandoff = struct {
         const old_receipts = try results.file.stat(io);
         try std.testing.expectEqual((recompaction_cut - cut) * 128, old_receipts.size);
         const receipt_name = Results.filenameFor(results.format);
+        const old_mount_generation = lagging.host.localMountGeneration(group).?;
         try lagging.host.publishMountedCompaction(stage, reopened_options.authority);
+        try std.testing.expectEqual(lagging.replica, lagging.host.mountedReplica(group).?.as(Replica).?);
+        try std.testing.expect(lagging.host.localMountGeneration(group).? > old_mount_generation);
+        try lagging.table_host.batchIdentified(a, fence, binding.table, post_stage, .none, 46);
+        try std.testing.expectEqual(recompaction_cut, try lagging.replica.appliedIndex());
         const compacted = (try voter_wal.Generation.read(io, replica_dir)) orelse return error.MissingVoterWalGeneration;
         try std.testing.expect(compacted.checkpoint == .copied);
         try std.testing.expectEqual(image_cut, compacted.snapshot.index);
@@ -2914,6 +2932,7 @@ const QuePaxaWorkHandoff = struct {
         try std.testing.expect(new_receipts.size < old_receipts.size);
         const archive = try compacted_dir.statFile(io, Results.Archive.filename, .{});
         try std.testing.expectEqual(100 + image_cut * 36 + ((image_cut + 15) / 16) * 74, archive.size);
+        lagging.host.retire(group);
         {
             // Reopen must authenticate the full file even though local
             // compaction reuses the already installed application image.
@@ -2925,7 +2944,7 @@ const QuePaxaWorkHandoff = struct {
             try file.writePositionalAll(io, &.{byte[0] ^ 1}, midpoint);
             try file.sync(io);
             try std.testing.expectError(error.InvalidApplicationSnapshot, Replica.open(lagging.table_host, &network.router, reopened_options));
-            try replica_dir.access(io, &restored.name(), .{});
+            try std.testing.expectEqualDeep(compacted, (try voter_wal.Generation.read(io, replica_dir)).?);
             try file.writePositionalAll(io, &byte, midpoint);
             try file.sync(io);
         }
@@ -2933,7 +2952,7 @@ const QuePaxaWorkHandoff = struct {
         const parked = "parked-cursor";
         try std.Io.Dir.renamePreserve(compacted_dir, cursor, compacted_dir, parked, io);
         try std.testing.expectError(error.FileNotFound, Replica.open(lagging.table_host, &network.router, reopened_options));
-        try replica_dir.access(io, &restored.name(), .{});
+        try std.testing.expectEqualDeep(compacted, (try voter_wal.Generation.read(io, replica_dir)).?);
         try std.testing.expectError(error.ReadUnavailable, lagging.table_host.readSafetyBarrier().waitReadSafe(group, "missing copied cursor"));
         try std.Io.Dir.renamePreserve(compacted_dir, parked, compacted_dir, cursor, io);
         lagging.replica = try Replica.open(lagging.table_host, &network.router, reopened_options);
@@ -2971,8 +2990,7 @@ const QuePaxaWorkHandoff = struct {
         defer next_dir.close(io);
         const reused_archive = try next_dir.statFile(io, Results.Archive.filename, .{});
         try std.testing.expectEqual(archive.inode, reused_archive.inode);
-        lagging.replica = try Replica.open(lagging.table_host, &network.router, reopened_options);
-        lagging.host.publish(group, .{ .three = lagging.replica }, null);
+        try std.testing.expectEqual(lagging.replica, lagging.host.mountedReplica(group).?.as(Replica).?);
         try std.testing.expectError(error.FileNotFound, replica_dir.access(io, &compacted.name(), .{}));
         try lagging.table_host.batchIdentified(a, fence, binding.table, new, .none, 44);
         try lagging.table_host.batchIdentified(a, fence, binding.table, post_stage, .none, 46);
@@ -3000,7 +3018,7 @@ const QuePaxaWorkHandoff = struct {
             lagging.replica.machine.snapshot_builder.?.vtable = &mismatch;
             defer lagging.replica.machine.snapshot_builder = builder;
             defer lagging.host.drainCompaction();
-            try std.testing.expectEqual(null, try lagging.host.reconcileCompaction(group, reopened_options.authority));
+            try std.testing.expect(!try lagging.host.reconcileCompaction(group, reopened_options.authority));
             const deadline = std.Io.Clock.Timestamp.fromNow(io, .{ .clock = .awake, .raw = .fromSeconds(5) });
             while (!lagging.host.compactionNeedsReconciliation(group, current_mount)) {
                 if (std.Io.Clock.Timestamp.now(io, .awake).compare(.gte, deadline)) return error.SnapshotStagingTimeout;

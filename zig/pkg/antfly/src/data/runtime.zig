@@ -31471,6 +31471,9 @@ pub const DataServer = struct {
         }
         const mounted = try host.mountedGroups(a);
         for (mounted) |id| {
+            if (host.mountedReplica(id)) |replica| switch (replica) {
+                inline else => |opened| opened.peer.pruneVoterSnapshotTransfers(),
+            };
             if (retained.contains(id)) continue;
             if (host.retainedMerge(id) != null) {
                 _ = desired.remove(id);
@@ -31633,12 +31636,12 @@ pub const DataServer = struct {
                 },
             };
             try placement_authority.requireLocalRoot(registration.node_id);
-            var compaction_started: ?i96 = null;
             if (needs_compaction) {
-                compaction_started = host.reconcileCompaction(id.*, placement_authority) catch |err| blk: {
+                const compacted = host.reconcileCompaction(id.*, placement_authority) catch |err| failed: {
                     std.log.warn("QuePaxa compaction deferred group_id={d} err={s}", .{ id.*, @errorName(err) });
-                    break :blk null;
+                    break :failed false;
                 };
+                if (compacted) self.markStoreStatusDirtyImmediate();
                 existing = host.mountedReplica(id.*);
                 if (existing != null) continue;
             }
@@ -31806,10 +31809,6 @@ pub const DataServer = struct {
             if (deferred_archives.get(id.*)) |archive| {
                 const elapsed = std.Io.Clock.now(.awake, host.io).nanoseconds - archive.detached_ns;
                 std.log.info("QuePaxa successor reopened group_id={d} cutover_ms={d}", .{ id.*, @divTrunc(elapsed, std.time.ns_per_ms) });
-            }
-            if (compaction_started) |started| {
-                const elapsed = std.Io.Clock.now(.awake, host.io).nanoseconds - started;
-                std.log.info("QuePaxa compaction reopened group_id={d} cutover_ms={d}", .{ id.*, @divTrunc(elapsed, std.time.ns_per_ms) });
             }
             if (authority == .linearizable and !deferred_archives.contains(id.*)) if (successor) |active| {
                 switch (opened) {
