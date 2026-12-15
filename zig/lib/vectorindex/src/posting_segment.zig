@@ -839,6 +839,7 @@ pub const VerifiedEntryIterator = struct {
 };
 
 pub const EntryKeyView = struct {
+    payload_offset: usize,
     index: usize,
     id: PostingId,
     kind: EntryKind,
@@ -873,7 +874,7 @@ pub const EntryKeyIterator = struct {
         const index = self.index;
         const entry = try reader.indexEntry(index);
         if (self.order != .reverse) self.index += 1;
-        return .{ .index = index, .id = entry.posting_id, .kind = entry.kind, .sequence = entry.sequence, .payload_len = entry.len };
+        return .{ .index = index, .payload_offset = entry.offset, .id = entry.posting_id, .kind = entry.kind, .sequence = entry.sequence, .payload_len = entry.len };
     }
 };
 
@@ -1131,6 +1132,7 @@ pub fn testVerifiedReaderMemoizesPayloadStatus() !void {
     defer corrupt_reader.deinit();
     var keys = corrupt_reader.keys();
     try std.testing.expectEqual(EntryKeyView{
+        .payload_offset = 0,
         .index = 0,
         .id = 1,
         .kind = .base,
