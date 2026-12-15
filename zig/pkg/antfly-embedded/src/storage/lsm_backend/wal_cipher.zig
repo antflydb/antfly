@@ -154,6 +154,12 @@ pub const Protection = struct {
         return self.directoryMarker("antfly/directory/required-mode/v2", "wal-runs-and-manifests");
     }
 
+    pub fn unloggedMarker(self: *const Protection) [64]u8 {
+        var marker = self.runMarker();
+        marker[0..32].* = self.controlTag("antfly/directory/sql-unlogged/v1", &marker);
+        return marker;
+    }
+
     pub fn legacyRunMarker(self: *const Protection) [64]u8 {
         return self.directoryMarker("antfly/directory/required-mode/v1", "wal-and-runs");
     }

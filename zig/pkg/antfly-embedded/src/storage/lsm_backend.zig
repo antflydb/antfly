@@ -490,6 +490,9 @@ pub const Options = struct {
     background_io_budget_bytes: u64 = 0,
     background_io_allow_oversized_single_job: bool = true,
     wal_enabled: bool = true,
+    /// Set only by catalog-owned SQL lifetimes. Disabling a WAL on an
+    /// ordinary encrypted mount must never bypass journal authentication.
+    sql_unlogged: bool = false,
     /// Borrowed for this backend's lifetime. Each directory store requires
     /// its own stable WAL scope, including when multiple stores share a DEK.
     wal_protection: ?*const wal_mod.Protection = null,
@@ -2192,7 +2195,11 @@ pub const Backend = struct {
     }
 
     pub fn admitWalProtection(self: *Backend) !void {
-        if ((self.options.wal_protection != null or self.options.directory_key != null) and !self.options.wal_enabled) return error.LsmWalDisabled;
+        if (self.options.sql_unlogged and self.options.wal_enabled) return error.LsmProtectionModeMismatch;
+        if (!self.options.wal_enabled and (self.options.wal_protection != null or self.options.directory_key != null)) {
+            if (!self.options.sql_unlogged) return error.LsmWalDisabled;
+            if (self.options.wal_protection) |scope| if (scope.runs == null) return error.LsmWalDisabled;
+        }
         try managed_directory.mount(self);
         if (self.options.wal_protection) |scope| if (scope.runs) |*runs| {
             const physical = self.storage.?;
@@ -2209,6 +2216,12 @@ pub const Backend = struct {
             self.root_generation = std.mem.readInt(u64, digest[0..8], .little);
         };
         const mode: wal_mod.OpenMode = if (self.options.backend.read_only) .read else if (self.options.backend.create_if_missing) .create else .write_existing;
+        if (self.options.sql_unlogged) {
+            if (self.options.wal_protection) |scope| {
+                try wal_mod.admitUnlogged(self.storage.?, self.allocator, self.root_dir.?, scope, mode);
+                return;
+            }
+        }
         const admitted = try wal_mod.admitForOpen(self.storage.?, self.allocator, self.root_dir.?, self.options.wal_protection, mode);
         self.read_only_standalone = mode == .read and admitted == .standalone;
     }
@@ -12562,6 +12575,72 @@ fn implementationTests() type {
                 try tmp.dir.writeFile(io, .{ .sub_path = filename, .data = wire[0 .. wire.len - 1] });
                 try std.testing.expectError(error.InvalidVectorWalExtent, backups.verifyDirectoryIndexWal(a, io, request, 4096));
             }
+        }
+
+        test "managed directory SQL unlogged stores fence WAL mode and preserve protected runs" {
+            const a = std.testing.allocator;
+            const io = std.testing.io;
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            const Keyring = @import("../common/secret_keyring.zig").Keyring;
+            try tmp.dir.writeFile(io, .{ .sub_path = "a.json", .data =
+                \\{"active":"a","keys":[{"id":"a","key":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]}
+            });
+            try tmp.dir.writeFile(io, .{ .sub_path = "b.json", .data =
+                \\{"active":"b","keys":[{"id":"b","key":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}]}
+            });
+            const pa = try tmp.dir.realPathFileAlloc(io, "a.json", a);
+            defer a.free(pa);
+            const pb = try tmp.dir.realPathFileAlloc(io, "b.json", a);
+            defer a.free(pb);
+            var old = Keyring{ .alloc = a, .io = io, .path = pa };
+            var new = Keyring{ .alloc = a, .io = io, .path = pb };
+            try tmp.dir.createDirPath(io, "primary");
+            const root = try tmp.dir.realPathFileAlloc(io, "primary", a);
+            defer a.free(root);
+            const logged: Options = .{ .directory_key = .{ .io = io, .provider = old.provider(), .owner = "sql-owner" } };
+            var opts = logged;
+            opts.wal_enabled = false;
+            try std.testing.expectError(error.LsmWalDisabled, Backend.open(a, root, opts));
+            opts.sql_unlogged = true;
+            {
+                var db = try Backend.open(a, root, opts);
+                defer db.close();
+                try db.ingestSortedTableEntries(&.{.{ .key = "first", .value = "retained unlogged value" }});
+                const bytes = try db.storage.?.readFileAlloc(a, db.runs.at(0).path.?, 1024 * 1024);
+                defer a.free(bytes);
+                try std.testing.expect(std.mem.indexOf(u8, bytes, "retained unlogged value") == null);
+                var txn = try db.beginWrite();
+                defer txn.abort();
+                try txn.put(.{}, "second", "flushed at close");
+                try txn.commit();
+            }
+            try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "primary/wal/index", .{}));
+            try std.testing.expectError(error.AuthenticationFailed, Backend.open(a, root, logged));
+            try std.testing.expectError(error.LsmDirectoryKeyRequired, Backend.open(a, root, .{}));
+            try Backend.rewrapClosedDirectoryKey(a, root, opts.directory_key.?, new.provider());
+            try std.testing.expectError(error.Unavailable, Backend.open(a, root, opts));
+            opts.directory_key.?.provider = new.provider();
+            opts.backend.create_if_missing = false;
+            {
+                var db = try Backend.open(a, root, opts);
+                defer db.close();
+                var txn = try db.beginRead();
+                defer txn.abort();
+                try std.testing.expectEqualStrings("retained unlogged value", try txn.get(.{}, "first"));
+                try std.testing.expectEqualStrings("flushed at close", try txn.get(.{}, "second"));
+            }
+            try tmp.dir.writeFile(io, .{ .sub_path = "primary/wal.protection", .data = &@as([64]u8, @splat(0)) });
+            try std.testing.expectError(error.AuthenticationFailed, Backend.open(a, root, opts));
+            try tmp.dir.deleteFile(io, "primary/wal.protection");
+            try std.testing.expectError(error.LsmWalProtectionMissing, Backend.open(a, root, opts));
+            try tmp.dir.createDirPath(io, "logged");
+            const other = try tmp.dir.realPathFileAlloc(io, "logged", a);
+            defer a.free(other);
+            var db = try Backend.open(a, other, logged);
+            db.close();
+            opts.directory_key = logged.directory_key;
+            try std.testing.expectError(error.LsmProtectionModeMismatch, Backend.open(a, other, opts));
         }
 
         test "managed directory key enrollment reopens after crash and rotates only the envelope" {

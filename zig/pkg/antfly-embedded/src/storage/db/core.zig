@@ -3691,6 +3691,7 @@ pub fn openCoreResourcesFromPrimaryStore(
         read_only,
     );
     journal_options.lsm_options.wal_enabled = row_wal_enabled;
+    journal_options.lsm_options.sql_unlogged = !row_wal_enabled;
     if (change_journal_directory_key) |directory_key| {
         if (journal_options.backend != .lsm) return error.InvalidPrimaryKeyPolicyBinding;
         journal_options.lsm_options.directory_key = directory_key;

@@ -286,6 +286,18 @@ def test_raft_sql_boot_claim_and_clean_adoption_after_pq_enrollment():
     [
         pytest.param({"backend": "raft", "auth_enabled": True}, id="raft"),
         _quepaxa_backend(auth_enabled=True),
+        pytest.param(
+            {
+                "backend": "raft",
+                "auth_enabled": True,
+                "protect_primary": True,
+                "protect_raft_transfer": True,
+            },
+            id="protected-raft",
+        ),
+        _quepaxa_backend(
+            test_id="protected-quepaxa", auth_enabled=True, protect_quepaxa_replica=True
+        ),
     ],
     indirect=True,
 )
@@ -297,6 +309,50 @@ def test_sql_boot_pin_survives_metadata_failover_and_owner_restart(
         cluster._enroll_store_roots()
         baseline = cluster.metadata_snapshot(0)["status"]
         assert baseline.get("store_registration_protocol_version", 0) == 0
+    node = cluster.data_node_ids[0]
+    writer = cluster.data_api_urls[0]
+    protected = (
+        f"ANTFLY_{cluster.backend.upper()}_PRIMARY_KEYRING" in cluster.process_env
+    )
+    if protected:
+        # Establish a classical predecessor on the live cluster before
+        # activating the ML-DSA enrollment. Both images use the same owner.
+        first = (
+            1
+            if cluster.backend == "quepaxa"
+            else cluster.metadata_stable_leader_id(timeout_s=30)
+        )
+        assert first, cluster.debug_logs()
+
+        def classical_ready():
+            value = _boot_observation(cluster.metadata_admin_urls[first - 1], node=node)
+            if (
+                not value
+                or not value.get("registration_current")
+                or not value.get("record")
+            ):
+                return None
+            return value if value["record"]["phase"] == "ready" else None
+
+        classical = wait_until(classical_ready, timeout_s=30)
+        assert classical, cluster.debug_logs()
+        assert not classical.get("sql_binding_pq_key_id")
+        created = _sql(
+            cluster,
+            "CREATE UNLOGGED TABLE prior_image (id BIGINT PRIMARY KEY)",
+            api_url=writer,
+        )
+        prior_table = int(created["ddl_receipt"]["table_id"])
+        assert (
+            _sql(cluster, "INSERT INTO prior_image VALUES (7)", api_url=writer)[
+                "rows_affected"
+            ]
+            == 1
+        )
+        prior = _boot_observation(
+            cluster.metadata_admin_urls[first - 1], prior_table, node=node
+        )["initialized"]
+        assert prior["kind"] == "initialized" and prior["version"] == 1
     cluster._enroll_store_roots(prepare_pq=True)
     if cluster.backend == "quepaxa":
         for index in range(len(cluster.metadata_procs)):
@@ -318,10 +374,8 @@ def test_sql_boot_pin_survives_metadata_failover_and_owner_restart(
         else cluster.metadata_stable_leader_id(timeout_s=30)
     )
     assert leader, cluster.debug_logs()
-    node = cluster.data_node_ids[0]
-    writer = cluster.data_api_urls[0]
 
-    def observe(voter, *, table_id=None, phase="ready"):
+    def observe(voter, *, table_id=None, phase="ready", after=0):
         def current():
             reply = _boot_observation(
                 cluster.metadata_admin_urls[voter - 1], table_id, node=node
@@ -334,9 +388,11 @@ def test_sql_boot_pin_survives_metadata_failover_and_owner_restart(
                 and not reply.get("sql_binding_pq_key_id")
             ):
                 return None
+            if reply["record"]["generation"] <= after:
+                return None
             return reply if reply["record"]["phase"] == phase else None
 
-        value = wait_until(current, timeout_s=30, interval_s=0.25)
+        value = wait_until(current, timeout_s=120 if after else 30, interval_s=0.25)
         assert value, cluster.debug_logs()
         return value
 
@@ -373,6 +429,17 @@ def test_sql_boot_pin_survives_metadata_failover_and_owner_restart(
     assert owner.wait(timeout=30) == 0, cluster.debug_logs()
     closed = observe(successor, phase="clean")
     assert closed["record"]["generation"] == original["boot_generation"]
+    if protected:
+        replicas = cluster.data_volumes[0] / f"data-{node}-replicas"
+        stores = list(replicas.glob("group-*/table-db"))
+        assert len(stores) == 2
+        for store in stores:
+            assert any((store / "runs").glob("*.tbl"))
+            for root in (store, store / "change_journal"):
+                assert (root / "directory.key").stat().st_size > 0
+                assert (root / "wal.protection").stat().st_size == 64
+                assert not (root / "wal.log").exists()
+                assert not any((root / "wal").glob("*"))
     cluster.restart_crashed_node(metadata=False, index=0)
     reopened = observe(successor)
     assert bytes(reopened["sql_binding_pq_key_id"]) == pin
@@ -390,3 +457,53 @@ def test_sql_boot_pin_survives_metadata_failover_and_owner_restart(
     assert _sql(cluster, "SELECT id FROM failover_image", api_url=writer)["rows"] == [
         ["8"]
     ]
+
+    if not protected:
+        return
+    assert _sql(cluster, "SELECT id FROM prior_image", api_url=writer)["rows"] == [
+        ["7"]
+    ]
+    upgraded = observe(successor, table_id=prior_table)["initialized"]
+    assert upgraded["version"] == 2 and upgraded["kind"] == "adopted"
+    assert upgraded["boot_generation"] == current["generation"]
+    assert (
+        upgraded["binding"]["physical_root_incarnation"]
+        == prior["binding"]["physical_root_incarnation"]
+    )
+
+    # Recover with the metadata voter which missed the clean adoption and
+    # only one of the two voters that accepted it. No warm catalog survives.
+    cluster.restart_cold_majority(metadata=True, voters=(leader - 1, successor - 1))
+    recovered = (
+        leader
+        if cluster.backend == "quepaxa"
+        else cluster.metadata_stable_leader_id(timeout_s=30)
+    )
+    assert recovered, cluster.debug_logs()
+    assert bytes(observe(recovered)["sql_binding_pq_key_id"]) == pin
+    assert observe(recovered, table_id=prior_table)["initialized"] == upgraded
+    assert observe(recovered, table_id=table)["initialized"] == adopted
+    for name, value in (("prior_image", "7"), ("failover_image", "8")):
+        assert _sql(cluster, f"SELECT id FROM {name}", api_url=writer)["rows"] == [
+            [value]
+        ]
+
+    # The extended drill also requires the cluster restore coordinator to
+    # publish two fresh generations. See the qualification gaps in ENCRYPTION.md.
+    if os.environ.get("ANTFLY_QUALIFY_SQL_OWNER_CRASH") != "1":
+        return
+    remaining = next(i for i in range(3) if i + 1 not in (leader, successor))
+    cluster.restart_crashed_node(metadata=True, index=remaining)
+    # A crash must reset both UNLOGGED images, including the one first
+    # initialized under the classical policy. The owner pin is durable.
+    owner = cluster.data_procs[0]
+    owner.kill()
+    owner.wait(timeout=10)
+    cluster.restart_crashed_node(metadata=False, index=0)
+    reset = observe(recovered, after=current["generation"])
+    assert bytes(reset["sql_binding_pq_key_id"]) == pin
+    assert reset["record"]["generation"] == current["generation"] + 1
+    assert reset["record"]["instance"] != current["instance"]
+    assert reset["record"]["unclean_restart"]
+    for name in ("prior_image", "failover_image"):
+        assert _sql(cluster, f"SELECT id FROM {name}", api_url=writer)["rows"] == []

@@ -243,6 +243,54 @@ pub const OpenMode = enum {
     check_create,
 };
 
+fn publishEmptyManifest(storage: storage_io.Storage, allocator: Allocator, root_dir: []const u8, key: *const Protection) !void {
+    const manifest_path = try std.fs.path.join(allocator, &.{ root_dir, "manifest.bin" });
+    defer allocator.free(manifest_path);
+    const empty = try @import("../lsm/manifest.zig").encodeAlloc(allocator, .{ .next_run_id = 1, .runs = &.{} });
+    defer allocator.free(empty);
+    const initial = try @import("wal_checkpoint.zig").seal(allocator, key, empty);
+    defer allocator.free(initial);
+    try replaceFileAtomically(storage, allocator, manifest_path, initial);
+}
+
+/// SQL UNLOGGED stores publish authenticated runs at clean shutdown but
+/// never create or replay a row journal. Bind that mode to the complete
+/// directory marker so a logged writer cannot mount the same live store.
+pub fn admitUnlogged(storage: storage_io.Storage, allocator: Allocator, root_dir: []const u8, key: *const Protection, mode: OpenMode) !void {
+    if (key.runs == null) return error.LsmProtectionModeMismatch;
+    const marker_path = try std.fs.path.join(allocator, &.{ root_dir, "wal.protection" });
+    defer allocator.free(marker_path);
+    const marker = key.unloggedMarker();
+    const legacy = try legacyPathAlloc(allocator, root_dir);
+    defer allocator.free(legacy);
+    if (storage.fileSize(legacy)) |_| return error.LsmProtectionModeMismatch else |err| if (err != error.FileNotFound) return err;
+    const dir = try walDirPathAlloc(allocator, root_dir);
+    defer allocator.free(dir);
+    if (!try emptyForEnrollment(storage, allocator, dir, false)) return error.LsmProtectionModeMismatch;
+
+    if (storage.fileSize(marker_path)) |size| {
+        if (size != marker.len) return error.LsmProtectionModeMismatch;
+        var tag: [64]u8 = undefined;
+        try storage.readFileRangeInto(allocator, marker_path, 0, &tag);
+        if (!std.crypto.timing_safe.eql([64]u8, tag, marker)) return error.AuthenticationFailed;
+        return;
+    } else |err| if (err != error.FileNotFound) return err;
+
+    if (mode != .create) return error.LsmWalProtectionMissing;
+    // A crash between the two publications leaves a sealed standalone
+    // manifest. Authenticate it before resuming, never adopt plaintext.
+    if (!try @import("wal_checkpoint.zig").verifyIfPresent(storage, allocator, root_dir, key, true)) {
+        const path = try std.fs.path.join(allocator, &.{ root_dir, "manifest.bin" });
+        defer allocator.free(path);
+        if (storage.fileSize(path)) |_| return error.LsmRunMigrationRequired else |err| if (err != error.FileNotFound) return err;
+        const runs = try std.fs.path.join(allocator, &.{ root_dir, "runs" });
+        defer allocator.free(runs);
+        if (!try emptyForEnrollment(storage, allocator, runs, false)) return error.LsmRunMigrationRequired;
+        try publishEmptyManifest(storage, allocator, root_dir, key);
+    }
+    try replaceFileAtomically(storage, allocator, marker_path, &marker);
+}
+
 pub fn admitForOpen(storage: storage_io.Storage, allocator: Allocator, root_dir: []const u8, protection: ?*const Protection, mode: OpenMode) !enum { journal, standalone } {
     const marker_path = try std.fs.path.join(allocator, &.{ root_dir, "wal.protection" });
     defer allocator.free(marker_path);
@@ -306,13 +354,7 @@ pub fn admitForOpen(storage: storage_io.Storage, allocator: Allocator, root_dir:
                 // An enrolled directory always has an authoritative manifest,
                 // even before its first flush. Publishing the empty cut first
                 // also makes an interrupted first enrollment resumable.
-                const manifest_path = try std.fs.path.join(allocator, &.{ root_dir, "manifest.bin" });
-                defer allocator.free(manifest_path);
-                const empty = try @import("../lsm/manifest.zig").encodeAlloc(allocator, .{ .next_run_id = 1, .runs = &.{} });
-                defer allocator.free(empty);
-                const initial = try @import("wal_checkpoint.zig").seal(allocator, key, empty);
-                defer allocator.free(initial);
-                try replaceFileAtomically(storage, allocator, manifest_path, initial);
+                try publishEmptyManifest(storage, allocator, root_dir, key);
             }
             if (marker_size == null) try replaceFileAtomically(storage, allocator, marker_path, if (key.runs != null) &key.runMarker() else &key.indexTag(0, 0));
             try writeBoundCurrentSegment(storage, allocator, root_dir, 1, 0, key);

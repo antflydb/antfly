@@ -51,12 +51,19 @@ fn publish(storage: Storage, a: Allocator, path: []const u8, bytes: []const u8) 
     try writer.finish();
 }
 
+// Envelope rotation keeps the existing persistence mode. Only admission
+// may choose a mode, using the SQL descriptor from the catalog.
+fn matchesMarker(scope: *const Protection, marker: [64]u8) bool {
+    return std.crypto.timing_safe.eql([64]u8, scope.runMarker(), marker) or
+        std.crypto.timing_safe.eql([64]u8, scope.unloggedMarker(), marker);
+}
+
 fn verified(alloc: Allocator, managed: envelope.Managed, encoded: []const u8, marker: [64]u8) !void {
     var check = try envelope.open(alloc, managed, encoded);
     defer check.deinit();
     var scope = Protection.initForManaged(managed.io, &check);
     defer scope.deinit();
-    if (!std.crypto.timing_safe.eql([64]u8, scope.runMarker(), marker)) return error.AuthenticationFailed;
+    if (!matchesMarker(&scope, marker)) return error.AuthenticationFailed;
 }
 
 fn environmentCipher(variable: [:0]const u8) !?envelope.WalCipher {
@@ -178,7 +185,7 @@ pub fn replaceEnvelope(a: Allocator, storage: Storage, root: []const u8, managed
     defer material.deinit();
     var scope = Protection.initForManaged(managed.io, &material);
     defer scope.deinit();
-    if (!std.crypto.timing_safe.eql([64]u8, marker, scope.runMarker())) return error.AuthenticationFailed;
+    if (!matchesMarker(&scope, marker)) return error.AuthenticationFailed;
     const encoded = try material.wrap(a, managed.io, next);
     errdefer a.free(encoded);
     if (active_id) |id| if (!std.mem.eql(u8, (try record.decode(encoded)).key_id, id))

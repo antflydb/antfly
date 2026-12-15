@@ -387,19 +387,16 @@ pub fn applyRelationPersistence(primary: *PrimaryBackend, indexes: *IndexBackend
         .mem, .lsm_memory => if (descriptor.kind == .unlogged) return error.InvalidSqlRelationPersistence,
         .lsm => |*options| {
             options.wal_enabled = false;
+            options.sql_unlogged = true;
             options.backend.durability = .full;
         },
     }
-    indexes.text_main_lsm_options.wal_enabled = false;
-    indexes.text_wal_lsm_options.wal_enabled = false;
-    indexes.dense_lsm_options.wal_enabled = false;
-    indexes.sparse_lsm_options.wal_enabled = false;
-    indexes.graph_reverse_lsm_options.wal_enabled = false;
-    indexes.text_main_lsm_options.backend.durability = .full;
-    indexes.text_wal_lsm_options.backend.durability = .full;
-    indexes.dense_lsm_options.backend.durability = .full;
-    indexes.sparse_lsm_options.backend.durability = .full;
-    indexes.graph_reverse_lsm_options.backend.durability = .full;
+    inline for (.{ "text_main_lsm_options", "text_wal_lsm_options", "dense_lsm_options", "sparse_lsm_options", "graph_reverse_lsm_options" }) |name| {
+        const options = &@field(indexes, name);
+        options.wal_enabled = false;
+        options.sql_unlogged = true;
+        options.backend.durability = .full;
+    }
     indexes.leann_replication = false;
 }
 

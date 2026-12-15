@@ -8634,6 +8634,33 @@ The stripped Debug CLI `89e2df812d54` also passed the four
 on encrypted APFS. Those standalone cases exercise clean restart and
 process loss without establishing cluster-wide hybrid enrollment.
 
+#### Encrypted UNLOGGED relations
+
+The catalog's SQL persistence descriptor selects a distinct authenticated
+directory marker for stores without a row WAL. The primary, change journal
+and configured LSM indexes retain encryption of runs and manifests. A
+logged mount rejects the marker. Disabling an ordinary protected store's
+WAL still fails. Seven managed directory tests passed, including cold
+reopen after rewrapping the directory key.
+
+On encrypted APFS, stripped Debug CLI `08aab3dd8757` passed the protected
+Raft and QuePaxa [boot tests](e2e/antfly/test_sql_boot_enrollment.py).
+Each six-process cluster initialized one image before ML-DSA-87 enrollment
+and another afterward. After metadata failover and a clean owner shutdown,
+both primaries and their change journals had key envelopes and protection
+markers with no row WAL. Reopening retained both rows and adopted both
+images under version 2. A cold metadata majority including the voter that
+missed adoption recovered the same enrollment and receipts.
+
+**Cluster owner crash recovery remains unqualified.** Set
+`ANTFLY_QUALIFY_SQL_OWNER_CRASH=1` and `ANTFLY_E2E_QUEPAXA=1` when running
+the protected boot tests to extend the drill. After restoring the third
+metadata voter, kill the owner and require a new unclean boot with the
+same pin and two empty tables. Raft reported `RestoreValidationPending`
+and QuePaxa reported `TableTopologyProtocolUpgradeRequired`. Neither
+cluster reached the required ready state in the extended drill. Keep
+this path out of production coverage until both resets pass.
+
 ### Operator and hosted acceptance
 
 Colony's operator already resolves backup and restore storage through
