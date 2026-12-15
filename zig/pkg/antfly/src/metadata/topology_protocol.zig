@@ -538,7 +538,9 @@ pub const managed_file_installation_pq_version: u16 = 338;
 pub const initial_fk_retirement_pq_version: u16 = 339;
 /// SQL relation boot requests can carry an ML-DSA-87 binding countersignature.
 pub const sql_binding_pq_version: u16 = 340;
-pub const current_version: u16 = sql_binding_pq_version;
+/// Raft index publication owners countersign fresh ACKs on enrolled roots.
+pub const raft_index_ack_pq_version: u16 = 341;
+pub const current_version: u16 = raft_index_ack_pq_version;
 
 pub const activation_prefix = "\x00\x00__metadata__:topology_activation_v1:";
 
@@ -799,6 +801,11 @@ test "metadata table topology protocol preserves ML-DSA proof requirements acros
     value.version = sql_binding_pq_version;
     const binding = try std.json.Stringify.valueAlloc(a, value, .{});
     defer a.free(binding);
+    value.version = raft_index_ack_pq_version;
+    const index_ack = try std.json.Stringify.valueAlloc(a, value, .{});
+    defer a.free(index_ack);
+    try requireRetainedProofActivation(a, binding, index_ack);
+    try std.testing.expectError(error.InvalidProofActivation, requireRetainedProofActivation(a, index_ack, binding));
     try requireRetainedProofActivation(a, retirement, binding);
     try std.testing.expectError(error.InvalidProofActivation, requireRetainedProofActivation(a, binding, retirement));
     try requireRetainedProofActivation(a, null, historic);
@@ -812,7 +819,7 @@ test "metadata table topology protocol preserves ML-DSA proof requirements acros
     value.membership_fingerprint = @splat(9);
     const expanded = try std.json.Stringify.valueAlloc(a, value, .{});
     defer a.free(expanded);
-    try requireRetainedProofActivation(a, binding, expanded);
+    try requireRetainedProofActivation(a, index_ack, expanded);
     value.incarnation[0] = '2';
     const foreign = try std.json.Stringify.valueAlloc(a, value, .{});
     defer a.free(foreign);

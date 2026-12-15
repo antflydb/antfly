@@ -5743,6 +5743,12 @@ damaged primary archive. The packaged server with SHA-256 prefix
 The selection used the successor file key and the retained capture
 still required the original transfer key.
 
+When transfer verification is enabled, the fleet retirement audit groups
+Raft copies by logical snapshot digest across voter-specific WAL wrappers.
+A disagreement about the group, index, term or transfer dependencies blocks
+clearance and keeps known key dependencies in the report. A WAL-only audit
+cannot clear the keys that protect the inner transfer.
+
 For a stopped physical generation with a sealed cohort manifest, the
 retirement audit authenticates the consensus WAL, apply sentinel and
 apply group directory envelopes, both primary wrappers, and the base
@@ -8765,6 +8771,18 @@ qualification in other deployment environments remains open.
 Antfly owns the remaining Ed25519 proof migrations and must verify that
 retained archives still recover under their enrolled historical verification
 policy.
+
+At topology version 341, an enrolled Raft physical root must countersign
+new [relational index publication acknowledgments](pkg/antfly/src/metadata/relational_index/publication.zig)
+with ML-DSA-87. The signature binds the Ed25519 receipt commitment, the
+enrolled key fingerprint and the digest of the canonical receipt and
+witnesses. Keep the full proof with the metadata. Recovery grants carry
+only the fingerprint and evidence digest and check the resulting commitment
+against the accepted owner state. A missing or mismatched signing key
+blocks the acknowledgment. Earlier receipts remain readable under the
+historical policy. This change covers Raft publication acknowledgments only.
+Native publication, separate physical witnesses and peer transport have
+independent verification requirements.
 
 Native SQL relation initialization, empty replacement and adoption use
 [version 2 bindings](pkg/antfly/src/metadata/sql/relation_lifecycle/attestation.zig)

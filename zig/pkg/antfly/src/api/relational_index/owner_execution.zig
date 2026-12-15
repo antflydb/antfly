@@ -116,7 +116,12 @@ pub const Result = union(enum) {
 
     pub fn deinit(self: *Result) void {
         switch (self.*) {
-            .acknowledged, .raft, .raft_build, .raft_validation, .raft_lifecycle, .raft_cancellation, .raft_recovery => {},
+            .acknowledged, .raft_build => {},
+            // Only the producer owns this detached signature. ControlResponse
+            // borrows it until serialization or uses its own decoding arena.
+            inline .raft, .raft_validation, .raft_lifecycle, .raft_cancellation, .raft_recovery => |*value| {
+                if (value.signed_ack) |*ack| ack.freeCountersignature(std.heap.page_allocator);
+            },
             .recovered => |value| value.deinit(),
             .applied => |value| value.deinit(),
             .controlled => |value| value.outcome.deinit(),

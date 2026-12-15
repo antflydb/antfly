@@ -4553,7 +4553,9 @@ fn baseRequiredCoordinatedDecoderVersion(a: std.mem.Allocator, command: metadata
     // table-definition profile can return a weaker decoder requirement.
     if (command == .complete_relational_index_source or command == .accept_relational_index_delivery)
         return metadata_topology_protocol.index_delivery_version;
-    if (command == .begin_relational_index_publication or command == .ack_relational_index_publication or command == .cancel_relational_index_publication)
+    if (command == .ack_relational_index_publication)
+        return @import("schema_reader_wire.zig").indexOwnerAckDecoderVersion(command.ack_relational_index_publication);
+    if (command == .begin_relational_index_publication or command == .cancel_relational_index_publication)
         return metadata_topology_protocol.index_publication_head_version;
     const has_reader_requirements = switch (command) {
         .upsert_table => |table| table.schema_reader_requirements != null,
@@ -4849,6 +4851,21 @@ test "relational index publication admission requires its own coordinated decode
     try std.testing.expect((try transitionRequiredCoordinatedDecoderVersion(std.heap.page_allocator, command)) > metadata_topology_protocol.checks_catalog_identity_version);
     const ack: metadata_storage.TransitionCommand = .{ .ack_relational_index_publication = "{}" };
     try std.testing.expectEqual(metadata_topology_protocol.index_publication_head_version, (try transitionRequiredCoordinatedDecoderVersion(std.heap.page_allocator, ack)));
+    const opaque_ack: metadata_storage.TransitionCommand = .{ .ack_relational_index_publication = "{\"signed\":{\"signature\":\"mldsa87\"}}" };
+    try std.testing.expectEqual(metadata_topology_protocol.index_publication_head_version, try transitionRequiredCoordinatedDecoderVersion(std.testing.allocator, opaque_ack));
+    for ([_][]const u8{
+        "{\"signed\":{\"mldsa87\":\"proof\"}}",
+        "{\"signed\":{\"mldsa87\":null}}",
+        "{\"owner_mldsa87\":null}",
+        "{\"owner_mldsa87\":\"proof\"}",
+        "{\"cancellation\":{\"predecessor_pq\":null}}",
+        "{\"cancellation\":{\"predecessor_pq\":{}}}",
+        "{\"signed\":{\"mldsa\\u00387\":{}}}",
+        "{\"signed\":",
+    }) |bytes| {
+        const hybrid: metadata_storage.TransitionCommand = .{ .ack_relational_index_publication = bytes };
+        try std.testing.expectEqual(metadata_topology_protocol.raft_index_ack_pq_version, try transitionRequiredCoordinatedDecoderVersion(std.testing.allocator, hybrid));
+    }
     const delivery: metadata_storage.TransitionCommand = .{ .accept_relational_index_delivery = "{}" };
     try std.testing.expectEqual(metadata_topology_protocol.index_delivery_version, (try transitionRequiredCoordinatedDecoderVersion(std.heap.page_allocator, delivery)));
     const completion: metadata_storage.TransitionCommand = .{ .complete_relational_index_source = "{}" };

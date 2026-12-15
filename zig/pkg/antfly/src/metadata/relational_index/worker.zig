@@ -84,17 +84,34 @@ const Owner = struct {
     stream: ?producer.Producer = null,
     deadline_ns: u64,
     retry_at_ns: u64 = 0,
-    fn deinit(self: *Owner) void {
+    // The parsed response is released at the end of this quantum. Keep the
+    // countersignature charged to the job until the ACK is resolved or reset.
+    fn retainAck(self: *Owner, alloc: std.mem.Allocator, borrowed: publication.Ack) !void {
+        var owned = borrowed;
+        if (borrowed.owner_mldsa87) |bytes| owned.owner_mldsa87 = try alloc.dupe(u8, bytes);
+        self.clearAck(alloc);
+        self.ack = owned;
+        self.stage = .acknowledge;
+    }
+
+    fn clearAck(self: *Owner, alloc: std.mem.Allocator) void {
+        if (self.ack) |ack| {
+            ack.freeCountersignature(alloc);
+            self.ack = null;
+        }
+    }
+
+    fn deinit(self: *Owner, alloc: std.mem.Allocator) void {
+        self.clearAck(alloc);
         if (self.stream) |*stream| stream.deinit();
         self.* = undefined;
     }
 
-    fn acceptRecovery(self: *Owner, response: execution.ControlResponse, request: execution.Request, identity: progress.Owner, now_ns: u64) !bool {
+    fn acceptRecovery(self: *Owner, alloc: std.mem.Allocator, response: execution.ControlResponse, request: execution.Request, identity: progress.Owner, now_ns: u64) !bool {
         if (response != .raft_recovery) return false;
         if (try response.recoveryAck(request)) |ack| {
             if (!std.meta.eql(ack.signed.receipt.owner, identity)) return error.InvalidIndexOwnerReceipt;
-            self.ack = ack;
-            self.stage = .acknowledge;
+            try self.retainAck(alloc, ack);
         } else self.retry_at_ns = now_ns +| retry_ns;
         return true;
     }
@@ -191,7 +208,7 @@ const Job = struct {
     }
     fn deinit(self: *Job) void {
         std.debug.assert(!self.executing);
-        for (&self.owners) |*slot| if (slot.*) |*owner| owner.deinit();
+        for (&self.owners) |*slot| if (slot.*) |*owner| owner.deinit(self.allocator());
         if (self.capture) |*capture| capture.deinit();
         if (self.cohort) |*cohort| cohort.deinit();
         if (self.table_name) |name| self.allocator().free(name);
@@ -214,7 +231,7 @@ const Job = struct {
         return std.json.parseFromSlice(publication.AckStatus, alloc, bytes, .{ .allocate = .alloc_always, .ignore_unknown_fields = false });
     }
     fn retireOwner(self: *Job, index: usize) void {
-        self.owners[index].?.deinit();
+        self.owners[index].?.deinit(self.allocator());
         self.owners[index] = null;
     }
     fn selectOwner(self: *Job, owner_count: usize, now_ns: u64) ?usize {
@@ -360,7 +377,7 @@ const Job = struct {
                 };
                 defer response.deinit();
                 try response.value.validate(request);
-                if (try owner.acceptRecovery(response.value, request, identity, now_ns)) return;
+                if (try owner.acceptRecovery(alloc, response.value, request, identity, now_ns)) return;
                 const ack = switch (response.value) {
                     .acknowledged => {
                         self.retireOwner(index);
@@ -375,8 +392,7 @@ const Job = struct {
                 if (ack) |value| {
                     try value.validate();
                     if (!std.meta.eql(value.signed.receipt.owner, identity)) return error.InvalidIndexOwnerReceipt;
-                    owner.ack = value;
-                    owner.stage = .acknowledge;
+                    try owner.retainAck(alloc, value);
                 } else {
                     owner.stage = .refresh;
                     owner.retry_at_ns = now_ns +| retry_ns;
@@ -391,7 +407,7 @@ const Job = struct {
                         return;
                     },
                     error.GenerationPublicationChanged, error.IndexOwnerReceiptChanged, error.MetadataReplicationPending => {
-                        owner.ack = null;
+                        owner.clearAck(alloc);
                         owner.stage = .refresh;
                         owner.retry_at_ns = now_ns +| retry_ns;
                         return;
@@ -408,7 +424,7 @@ const Job = struct {
                 if (acknowledged) self.retireOwner(index) else {
                     // A rejected pre-commit attempt or superseded root needs
                     // fresh permission, not indefinite stale-revision retries.
-                    owner.ack = null;
+                    owner.clearAck(alloc);
                     owner.stage = .refresh;
                     owner.retry_at_ns = now_ns +| retry_ns;
                 }
@@ -419,7 +435,7 @@ const Job = struct {
                     var response = result;
                     defer response.deinit();
                     try response.value.validate(request);
-                    if (try owner.acceptRecovery(response.value, request, identity, now_ns)) return;
+                    if (try owner.acceptRecovery(alloc, response.value, request, identity, now_ns)) return;
                     if (response.value == .acknowledged) {
                         self.retireOwner(index);
                         return;
@@ -498,7 +514,7 @@ const Job = struct {
                 };
                 defer response.deinit();
                 try response.value.validate(request);
-                if (try owner.acceptRecovery(response.value, request, identity, now_ns)) return;
+                if (try owner.acceptRecovery(alloc, response.value, request, identity, now_ns)) return;
                 if (response.value == .acknowledged) {
                     self.retireOwner(index);
                     return;
@@ -506,8 +522,7 @@ const Job = struct {
                 if (response.value != .canceling and response.value != .raft_cancellation) return error.InvalidPrivateIndexNativeReceipt;
                 if (try response.value.cancellationAck(request)) |ack| {
                     if (!std.meta.eql(ack.signed.receipt.owner, identity)) return error.InvalidIndexOwnerReceipt;
-                    owner.ack = ack;
-                    owner.stage = .acknowledge;
+                    try owner.retainAck(alloc, ack);
                 } else if (if (response.value == .raft_cancellation) response.value.raft_cancellation.progress == .cancel and response.value.raft_cancellation.progress.cancel.artifacts_retired and response.value.raft_cancellation.progress.cancel.claims_retired else response.value.canceling.step == .retired) {
                     owner.stage = .cleanup_complete;
                 } else owner.retry_at_ns = now_ns +| retry_ns;
@@ -523,7 +538,7 @@ const Job = struct {
                 };
                 defer response.deinit();
                 try response.value.validate(request);
-                if (try owner.acceptRecovery(response.value, request, identity, now_ns)) return;
+                if (try owner.acceptRecovery(alloc, response.value, request, identity, now_ns)) return;
                 if (response.value == .acknowledged) {
                     self.retireOwner(index);
                     return;
@@ -534,8 +549,7 @@ const Job = struct {
                     return;
                 };
                 if (!std.meta.eql(ack.signed.receipt.owner, identity)) return error.InvalidIndexOwnerReceipt;
-                owner.ack = ack;
-                owner.stage = .acknowledge;
+                try owner.retainAck(alloc, ack);
             },
             .install => {
                 const request: execution.Request = .{ .table_id = self.identity.table_id, .group_id = identity.group_id, .id = self.identity.id, .operation = .install, .build_budget = .{ .records = 128, .bytes = 16 * 1024 * 1024 } };
@@ -548,7 +562,7 @@ const Job = struct {
                 };
                 defer response.deinit();
                 try response.value.validate(request);
-                if (try owner.acceptRecovery(response.value, request, identity, now_ns)) return;
+                if (try owner.acceptRecovery(alloc, response.value, request, identity, now_ns)) return;
                 if (response.value == .acknowledged) {
                     self.retireOwner(index);
                     return;
@@ -572,8 +586,7 @@ const Job = struct {
                     return;
                 };
                 if (!std.meta.eql(ack.signed.receipt.owner, identity)) return error.InvalidIndexOwnerReceipt;
-                owner.ack = ack;
-                owner.stage = .acknowledge;
+                try owner.retainAck(alloc, ack);
             },
             .inventory => {
                 const request: execution.Request = .{ .table_id = self.identity.table_id, .group_id = identity.group_id, .id = self.identity.id, .operation = .validate, .build_budget = .{ .records = 128, .bytes = 16 * 1024 * 1024 } };
@@ -586,7 +599,7 @@ const Job = struct {
                 };
                 defer response.deinit();
                 try response.value.validate(request);
-                if (try owner.acceptRecovery(response.value, request, identity, now_ns)) return;
+                if (try owner.acceptRecovery(alloc, response.value, request, identity, now_ns)) return;
                 if (response.value == .acknowledged) {
                     self.retireOwner(index);
                     return;
@@ -603,8 +616,7 @@ const Job = struct {
                     }
                     if (try response.value.validationAck(request)) |ack| {
                         if (!std.meta.eql(ack.signed.receipt.owner, identity)) return error.InvalidIndexOwnerReceipt;
-                        owner.ack = ack;
-                        owner.stage = .acknowledge;
+                        try owner.retainAck(alloc, ack);
                     } else if (value.signing_failure != null) owner.retry_at_ns = now_ns +| retry_ns;
                     return;
                 }
@@ -628,8 +640,7 @@ const Job = struct {
                             return;
                         };
                         if (!std.meta.eql(ack.signed.receipt.owner, identity)) return error.InvalidIndexOwnerReceipt;
-                        owner.ack = ack;
-                        owner.stage = .acknowledge;
+                        try owner.retainAck(alloc, ack);
                     },
                     .inventory => |value| if (value.record.fields.phase == .failed) {
                         try owner.requestCancellation(.invalid_candidate);
@@ -884,7 +895,7 @@ test "relational index publication scheduler resolves failure cancellation witho
     for (std.enums.values(@FieldType(Host, "fault"))) |fault| {
         var host: Host = .{ .head = head, .fault = fault };
         var owner: Owner = .{ .ordinal = 0, .head = head, .deadline_ns = std.math.maxInt(u64) };
-        defer owner.deinit();
+        defer owner.deinit(a);
         try owner.requestCancellation(.invalid_candidate);
         try std.testing.expectEqual(Stage.cancel, owner.stage);
         if (fault == .foreign) {
@@ -934,16 +945,38 @@ test "relational index publication scheduler resolves failure cancellation witho
     try std.testing.expectEqual(@as(usize, 0), unused.reads);
 }
 
+test "relational index publication scheduler retains the owner countersignature across ACK retries" {
+    const alloc = std.testing.allocator;
+    var owner: Owner = .{ .ordinal = 0, .deadline_ns = 1 };
+    defer owner.deinit(alloc);
+    var ack = try publication.testing.fencedAck();
+    var response = [_]u8{ 1, 2, 3 };
+    ack.owner_mldsa87 = &response;
+    try owner.retainAck(alloc, ack);
+    response[0] = 4;
+    owner.stage = .resolve_ack;
+    try std.testing.expectEqualSlices(u8, &.{ 1, 2, 3 }, owner.ack.?.owner_mldsa87.?);
+    var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = 0 });
+    try std.testing.expectError(error.OutOfMemory, owner.retainAck(failing.allocator(), ack));
+    try std.testing.expectEqual(Stage.resolve_ack, owner.stage);
+    try std.testing.expectEqualSlices(u8, &.{ 1, 2, 3 }, owner.ack.?.owner_mldsa87.?);
+    try owner.retainAck(alloc, ack);
+    try std.testing.expectEqualSlices(u8, &response, owner.ack.?.owner_mldsa87.?);
+    owner.clearAck(alloc);
+    try std.testing.expect(owner.ack == null);
+    try owner.retainAck(alloc, ack);
+}
+
 test "relational index publication scheduler admits distinct owners and rotates blocked lanes" {
     const alloc = std.testing.allocator;
     var closing = std.atomic.Value(bool).init(false);
     // Selection does not need catalog or cohort storage; no authority/effects
     // are simulated by this scheduling-only fixture.
     var job: Job = .{ .base = alloc, .budget = null, .identity = undefined, .capture = null, .closing = &closing, .touched_ns = 1 };
-    defer for (&job.owners) |*slot| if (slot.*) |*owner| owner.deinit();
+    defer for (&job.owners) |*slot| if (slot.*) |*owner| owner.deinit(alloc);
     for (1..5) |count| {
         for (&job.owners) |*slot| {
-            if (slot.*) |*owner| owner.deinit();
+            if (slot.*) |*owner| owner.deinit(alloc);
             slot.* = null;
         }
         job.next_owner = 0;

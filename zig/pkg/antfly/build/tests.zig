@@ -860,7 +860,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     index_publication_step.dependOn(&index_publication_run.step);
     const index_publication_barrier_tests = b.addTest(.{
         .root_module = metadata_unit_baseline_mods[1],
-        .filters = &.{"relational index publication admission requires its own coordinated decoder floor"},
+        .filters = &.{ "relational index publication admission requires its own coordinated decoder floor", "metadata table topology protocol preserves ML-DSA", "store root enrollment activates the newest supported proof policy" },
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
     });
     index_publication_step.dependOn(&addFilteredTestRunArtifact(b, index_publication_barrier_tests).step);

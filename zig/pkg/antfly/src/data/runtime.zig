@@ -22111,6 +22111,7 @@ pub const DataServer = struct {
                 break :failure null;
             };
         }
+        errdefer if (response.signed_ack) |*ack| ack.freeCountersignature(std.heap.page_allocator);
         try response.validate(request);
         return .{ .raft = response };
     }
@@ -22180,11 +22181,12 @@ pub const DataServer = struct {
         const ready = if (response.audit) |audit| audit.seal != null else if (response.installation) |installed| installed.command != null and installed.installed != null else true;
         if (ready) response.signed_ack = signed: {
             const ack = if (response.state) |state| (if (grant.retained == .cancellation) grant.signCanceled(permission.head.revision, state, scope, root) else grant.sign(permission.head.revision, state, scope, root)) else if (response.audit) |audit| grant.signPhysical(permission.head.revision, audit.outcome, audit.seal, null, audit.outcome.audit.physical_root_incarnation, scope, root) else grant.signPhysical(permission.head.revision, response.installation.?.physical.?, null, response.installation.?.installed, response.installation.?.physical.?.audit.physical_root_incarnation, scope, root);
-            break :signed ack catch |err| {
+            break :signed self.finishRaftIndexAck(alloc, io, grant.signing, ack) catch |err| {
                 response.signing_failure = if (err == error.IndexOwnerReceiptChanged) .authority_changed else .signing_failed;
                 break :signed null;
             };
         };
+        errdefer if (response.signed_ack) |*ack| ack.freeCountersignature(std.heap.page_allocator);
         try response.validate(request);
         return .{ .raft_recovery = response };
     }
@@ -22244,11 +22246,13 @@ pub const DataServer = struct {
                 response.signing_failure = if (err == error.IndexOwnerReceiptChanged) .authority_changed else .signing_failed;
                 break :signed null;
             };
-            break :signed grant.signTerminal(permission.head.revision, response.terminal.?, response.terminal_retired, actual, root) catch |err| {
+            const ack = grant.signTerminal(permission.head.revision, response.terminal.?, response.terminal_retired, actual, root);
+            break :signed self.finishRaftIndexAck(alloc, io, grant.signing, ack) catch |err| {
                 response.signing_failure = if (err == error.IndexOwnerReceiptChanged) .authority_changed else .signing_failed;
                 break :signed null;
             };
         };
+        errdefer if (response.signed_ack) |*ack| ack.freeCountersignature(std.heap.page_allocator);
         try response.validate(request);
         return .{ .raft_recovery = response };
     }
@@ -22304,6 +22308,7 @@ pub const DataServer = struct {
             response.signing_failure = if (err == error.IndexOwnerReceiptChanged) .authority_changed else .signing_failed;
             break :failure null;
         };
+        errdefer if (response.signed_ack) |*ack| ack.freeCountersignature(std.heap.page_allocator);
         try response.validate(request);
         return .{ .raft_validation = response };
     }
@@ -22381,11 +22386,12 @@ pub const DataServer = struct {
                 .cancel => |state| permission.signRaftCancellation(lookup, state.completed.?, actual, root),
                 .release => |record| permission.signRaftCancellationRelease(lookup, record.?, actual, root),
             };
-            break :signed ack catch |err| {
+            break :signed self.finishRaftIndexAck(alloc, io, permission.raft_signing, ack) catch |err| {
                 response.signing_failure = if (err == error.IndexOwnerReceiptChanged) .authority_changed else .signing_failed;
                 break :signed null;
             };
         };
+        errdefer if (response.signed_ack) |*ack| ack.freeCountersignature(std.heap.page_allocator);
         try response.validate(request);
         return .{ .raft_cancellation = response };
     }
@@ -22431,11 +22437,12 @@ pub const DataServer = struct {
                 .install => |value| permission.signRaftInstallation(lookup, value.installed.?, value.physical.?, value.physical.?.audit.physical_root_incarnation, scope, root),
                 .release => |value| permission.signRaftRelease(lookup, value, scope, root),
             };
-            break :signed ack catch |err| {
+            break :signed self.finishRaftIndexAck(alloc, io, permission.raft_signing, ack) catch |err| {
                 response.signing_failure = if (err == error.IndexOwnerReceiptChanged) .authority_changed else .signing_failed;
                 break :signed null;
             };
         };
+        errdefer if (response.signed_ack) |*ack| ack.freeCountersignature(std.heap.page_allocator);
         try response.validate(request);
         return .{ .raft_lifecycle = response };
     }
@@ -22444,7 +22451,8 @@ pub const DataServer = struct {
         const runtime = try self.ensureBackendRuntime();
         const io = runtime.apiIo() orelse return error.BackendRuntimeUnavailable;
         const root = try @import("antfly_local_sources").storage_db_root_signing_identity.load(alloc, io, self.write_source.replica_root_dir);
-        return permission.signRaftValidation(lookup, audited, audited.outcome.audit.physical_root_incarnation, try self.raftIndexLocalScope(group_id, rooted, context), root);
+        const ack = permission.signRaftValidation(lookup, audited, audited.outcome.audit.physical_root_incarnation, try self.raftIndexLocalScope(group_id, rooted, context), root);
+        return self.finishRaftIndexAck(alloc, io, permission.raft_signing, ack);
     }
 
     fn signRaftIndexOwnerControl(self: *DataServer, alloc: std.mem.Allocator, group_id: u64, decision: *const @import("../metadata/relational_index/publication.zig").OwnerDecision, request_: @import("../metadata/relational_index/publication.zig").OwnerRequest, rooted: antfly.public_api.ProvisionedKernelOwnerSource.RootedRaftIndexOwnerObservation, context: antfly.public_api.operation.RequestContext) !@import("../metadata/relational_index/publication.zig").Ack {
@@ -22455,7 +22463,32 @@ pub const DataServer = struct {
         const io = runtime.apiIo() orelse return error.BackendRuntimeUnavailable;
         const root = try @import("antfly_local_sources").storage_db_root_signing_identity.load(alloc, io, self.write_source.replica_root_dir);
         const scope = try self.raftIndexLocalScope(group_id, rooted, context);
-        return decision.signRaftControl(request, rooted.observation, scope, root);
+        const ack = decision.signRaftControl(request, rooted.observation, scope, root);
+        return self.finishRaftIndexAck(alloc, io, decision.raft_signing, ack);
+    }
+
+    /// Use the same metadata grant for both signatures. Recovery grants
+    /// identify the new reporter even when the retained receipt predates it.
+    /// Let the caller report signing failure separately from committed effects.
+    fn finishRaftIndexAck(
+        self: *DataServer,
+        alloc: std.mem.Allocator,
+        io: std.Io,
+        signing_view: ?@import("../metadata/relational_index/publication.zig").RaftSigningView,
+        result: anyerror!@import("../metadata/relational_index/publication.zig").Ack,
+    ) !@import("../metadata/relational_index/publication.zig").Ack {
+        var ack = try result;
+        const view = signing_view orelse return error.IndexOwnerReceiptChanged;
+        const expected = view.ack_pq_key_id orelse return ack;
+        const signing = @import("antfly_local_sources").storage_db_root_signing_identity;
+        if (!std.meta.eql(ack.signed.proof.identity, view.identity)) return error.IndexOwnerReceiptChanged;
+        var pq = (try signing.loadPqIdentity(alloc, io, self.write_source.replica_root_dir, view.identity.root_incarnation)) orelse
+            return error.IndexOwnerReceiptChanged;
+        defer std.crypto.secureZero(u8, &pq.seed);
+        if (!std.crypto.timing_safe.eql([32]u8, expected, pq.key_id)) return error.IndexOwnerReceiptChanged;
+        // Result owns the detached signature after response validation.
+        try ack.countersign(std.heap.page_allocator, &pq);
+        return ack;
     }
 
     fn signRaftIndexSource(self: *DataServer, alloc: std.mem.Allocator, group_id: u64, decision: *const @import("../metadata/relational_index/publication.zig").OwnerDecision, request: @import("../metadata/relational_index/publication.zig").OwnerRequest, wire: @import("antfly_local_sources").storage_db_relational_index_owner_control.SourceWire, rooted: antfly.public_api.ProvisionedKernelOwnerSource.RootedRaftIndexOwnerObservation, context: antfly.public_api.operation.RequestContext) !@import("../metadata/relational_index/publication.zig").RootProof {
@@ -66259,6 +66292,54 @@ fn consumerTests() type {
             try std.testing.expectEqual(@as(u16, 12), try DataServer.requiredRaftBatchProtocolVersion(std.testing.allocator, .{
                 .restore_staging = .{ .finish = .{ .scope = @splat(4), .phase = .validated } },
             }));
+        }
+
+        test "raft index owner scope countersigns only under the enrolled physical root" {
+            const a = std.testing.allocator;
+            const io = std.testing.io;
+            const signing = @import("antfly_local_sources").storage_db_root_signing_identity;
+            const publication = @import("../metadata/relational_index/publication.zig");
+            var directory = try @import("antfly_local_sources").common_test_directory.TestDirectory.init("raft-index-owner-pq");
+            defer directory.cleanup();
+            const path = directory.path();
+            const root = try signing.loadOrCreate(a, io, path);
+            var server: DataServer = undefined;
+            server.write_source.replica_root_dir = path;
+            var ack = try publication.testing.fencedAck();
+            ack.signed.receipt.owner.authority = .raft;
+            ack.signed.receipt.position = .{ .raft = .{ .term = 2, .index = 5 } };
+            ack.signed.proof.authority = .{ .raft = 5 };
+            ack.signed.proof.identity.root_incarnation = root.root_incarnation;
+            ack.signed.proof.identity.public_key = root.public_key;
+            ack.signed.proof = try ack.signed.proof.sign(root, try ack.signed.receipt.digest());
+            var view: publication.RaftSigningView = .{
+                .identity = ack.signed.proof.identity,
+                .reporter_incarnation = 4,
+                .group_id = ack.signed.receipt.owner.group_id,
+                .namespace = ack.signed.receipt.owner.namespace,
+                .replica_id = 5,
+                .root_generation = 6,
+                .reported_term = 2,
+                .reported_applied_index = 5,
+            };
+            try std.testing.expect((try server.finishRaftIndexAck(a, io, view, ack)).owner_mldsa87 == null);
+            view.ack_pq_key_id = @splat(1);
+            try std.testing.expectError(error.IndexOwnerReceiptChanged, server.finishRaftIndexAck(a, io, view, ack));
+            try std.testing.expect(try signing.loadPqIdentity(a, io, path, root.root_incarnation) == null);
+            var pq = try signing.preparePqIdentity(a, io, path);
+            defer std.crypto.secureZero(u8, &pq.seed);
+            try std.testing.expectError(error.IndexOwnerReceiptChanged, server.finishRaftIndexAck(a, io, view, ack));
+            view.ack_pq_key_id = pq.key_id;
+            var result: antfly.public_api.relational_index_owner_execution.Result = .{ .raft_recovery = .{
+                .root_generation = view.root_generation,
+                .accepted = ack.signed,
+                .signed_ack = try server.finishRaftIndexAck(a, io, view, ack),
+            } };
+            defer result.deinit();
+            const hybrid = (try result.response()).raft_recovery.signed_ack.?;
+            try std.testing.expect(hybrid.owner_mldsa87 != null);
+            const public = (try signing.MLDSA87.KeyPair.generateDeterministic(pq.seed)).public_key.toBytes();
+            try hybrid.verifyEnrolled(&public);
         }
 
         test "raft index owner scope binds actual leadership and leased roots" {

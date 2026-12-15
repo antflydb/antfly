@@ -303,13 +303,87 @@ pub const SignedClaimDelivery = struct {
 /// must also check the enrolled current root/reporter and exact live placement
 /// in the SAME transaction as its progress CAS. Never accept a service ACK or
 /// caller-supplied verification boolean in place of those reads.
+const signing_keys = local.storage_db_root_signing_identity;
+pub const OwnerPqBinding = struct { key_id: Digest, evidence: Digest };
+const OwnerCountersignature = struct {
+    const context = "antfly/index-build-owner-ack/mldsa87/v1";
+    const b64 = std.base64.standard_no_pad;
+    const Raw = [@sizeOf(signing_keys.PqPublicKey) + @sizeOf(signing_keys.PqSignature) + 32]u8;
+    const Encoded = [b64.Encoder.calcSize(@sizeOf(Raw))]u8;
+    const public_end = @sizeOf(signing_keys.PqPublicKey);
+    const signature_end = public_end + @sizeOf(signing_keys.PqSignature);
+
+    fn message(legacy: Digest, key_id: Digest, evidence: Digest) [48]u8 {
+        var hash = std.crypto.hash.sha2.Sha384.init(.{});
+        hash.update(context ++ "\x00");
+        hash.update(&legacy);
+        hash.update(&key_id);
+        hash.update(&evidence);
+        return hash.finalResult();
+    }
+
+    fn sign(pq: *const signing_keys.PqIdentity, legacy: Digest, evidence: Digest) !Encoded {
+        var pair = try signing_keys.MLDSA87.KeyPair.generateDeterministic(pq.seed);
+        defer std.crypto.secureZero(u8, std.mem.asBytes(&pair.secret_key));
+        var raw: Raw = undefined;
+        raw[0..public_end].* = pair.public_key.toBytes();
+        if (!std.mem.eql(u8, &signing_keys.pqKeyId(raw[0..public_end]), &pq.key_id)) return error.InvalidIndexOwnerReceipt;
+        raw[public_end..signature_end].* = (try pair.signWithContext(&message(legacy, pq.key_id, evidence), null, context)).toBytes();
+        raw[signature_end..].* = evidence;
+        var encoded: Encoded = undefined;
+        _ = b64.Encoder.encode(&encoded, &raw);
+        return encoded;
+    }
+
+    fn decode(encoded: *const Encoded) !Raw {
+        var raw: Raw = undefined;
+        b64.Decoder.decode(&raw, encoded) catch return error.InvalidIndexOwnerReceipt;
+        return raw;
+    }
+
+    fn verify(encoded: []const u8, legacy: Digest) !OwnerPqBinding {
+        if (encoded.len != @sizeOf(Encoded)) return error.InvalidIndexOwnerReceipt;
+        const raw = try decode(encoded[0..@sizeOf(Encoded)]);
+        const public = raw[0..public_end];
+        const binding: OwnerPqBinding = .{ .key_id = signing_keys.pqKeyId(public), .evidence = raw[signature_end..].* };
+        const msg = message(legacy, binding.key_id, binding.evidence);
+        signing_keys.verifyPq(public, &msg, context, raw[public_end..signature_end]) catch return error.InvalidIndexOwnerReceipt;
+        return binding;
+    }
+};
+
 pub const SignedReceipt = struct {
     pub const encoded_len = 512;
     receipt: progress.Receipt,
     proof: RootProof,
 
-    pub fn commitment(self: SignedReceipt) !Digest {
+    mldsa87: ?OwnerPqBinding = null,
+
+    pub fn nativeJsonSkipField(self: @This(), comptime field: []const u8) bool {
+        return std.mem.eql(u8, field, "mldsa87") and self.mldsa87 == null;
+    }
+
+    pub fn jsonStringify(self: @This(), writer: anytype) @TypeOf(writer.*).Error!void {
+        try root_enrollment.writeFields(self, writer);
+    }
+
+    fn classicalCommitment(self: *const SignedReceipt) !Digest {
         return self.proof.commitment(try self.receipt.digest());
+    }
+
+    pub fn commitment(self: *const SignedReceipt) !Digest {
+        const legacy = try self.classicalCommitment();
+        const binding = self.mldsa87 orelse return legacy;
+        return digest(&OwnerCountersignature.message(legacy, binding.key_id, binding.evidence));
+    }
+
+    pub fn requireVerifier(self: *const SignedReceipt, trusted: ?*const signing_keys.PqPublicKey) !void {
+        const expected = trusted orelse {
+            if (self.mldsa87 != null) return error.InvalidIndexOwnerReceipt;
+            return;
+        };
+        const binding = self.mldsa87 orelse return error.InvalidIndexOwnerReceipt;
+        if (!std.mem.eql(u8, &binding.key_id, &signing_keys.pqKeyId(expected))) return error.InvalidIndexOwnerReceipt;
     }
 
     fn validateShape(self: SignedReceipt) !void {
@@ -338,6 +412,11 @@ pub const SignedReceipt = struct {
         try self.validateShape();
         const logical_digest = self.receipt.digest() catch return error.InvalidIndexOwnerReceipt;
         self.proof.verify(logical_digest) catch return error.InvalidIndexOwnerReceipt;
+        // Grants carry only a reference checked against the metadata commitment.
+        // ACK admission and StoredProof.decode verify the detached signature.
+        if (self.mldsa87) |binding| {
+            if (self.proof.authority != .raft or std.mem.allEqual(u8, &binding.key_id, 0) or std.mem.allEqual(u8, &binding.evidence, 0)) return error.InvalidIndexOwnerReceipt;
+        }
     }
 
     /// Canonical physical representation, not an ownership grant. Admission
@@ -368,6 +447,7 @@ pub const SignedReceipt = struct {
     }
     fn encodeFixed(self: SignedReceipt) ![encoded_len]u8 {
         try self.validateShape();
+        if (self.mldsa87 != null or self.proof.identity.pq_key_id != null) return error.InvalidIndexOwnerReceipt;
         var bytes: [encoded_len]u8 = @splat(0);
         @memcpy(bytes[0..4], "AIPR");
         bytes[4] = 1;
@@ -454,7 +534,7 @@ pub const SignedReceipt = struct {
 };
 pub const max_bytes = 8 * 1024 * 1024;
 pub const max_command_bytes = max_bytes + 16 * 1024;
-pub const max_ack_bytes = 32 * 1024;
+pub const max_ack_bytes = 48 * 1024;
 
 pub const ValidationWitness = struct {
     outcome: native_control.AuditOutcome,
@@ -592,6 +672,8 @@ fn requireWitnesses(signed: SignedReceipt, validation: ?ValidationWitness, insta
 /// Native validation/installation retain mandatory bounded physical witnesses;
 /// neither bare receipts nor older private witness formats are accepted.
 pub const StoredProof = struct {
+    pub const hybrid_magic = "AIPQ\x01\x00\x00\x00";
+    const hybrid_prefix = hybrid_magic.len + @sizeOf(OwnerCountersignature.Encoded);
     const magic = "AIVP\x05\x00\x00\x00";
     bytes: [max_ack_bytes]u8,
     len: usize,
@@ -605,6 +687,7 @@ pub const StoredProof = struct {
         try requireWitnesses(signed, validation, installation, cancellation, terminal);
         if (validation) |witness| try witness.verifyFor(signed) else if (installation) |witness| try witness.verifyFor(signed) else if (cancellation) |witness| try witness.verifyFor(signed) else try signed.verifySignature();
         if (terminal) |witness| try witness.verifyScope(signed);
+        if (signed.mldsa87 != null) return error.InvalidIndexOwnerReceipt;
         return encodeCanonical(signed, validation, installation, cancellation, terminal);
     }
     fn encodeCanonical(signed: SignedReceipt, validation: ?ValidationWitness, installation: ?InstallationWitness, cancellation: ?CancellationWitness, terminal: ?TerminalWitness) !StoredProof {
@@ -623,6 +706,18 @@ pub const StoredProof = struct {
         return result;
     }
     pub fn decode(alloc: Allocator, raw: []const u8) !Decoded {
+        if (!std.mem.startsWith(u8, raw, hybrid_magic)) return decodeClassical(alloc, raw);
+        if (raw.len <= hybrid_prefix or raw.len > max_ack_bytes) return error.InvalidCatalogRecord;
+        const inner = raw[hybrid_prefix..];
+        var decoded = try decodeClassical(alloc, inner);
+        const legacy = decoded.signed.classicalCommitment() catch return error.InvalidCatalogRecord;
+        const binding = OwnerCountersignature.verify(raw[hybrid_magic.len..hybrid_prefix], legacy) catch return error.InvalidCatalogRecord;
+        if (!std.mem.eql(u8, &binding.evidence, &digest(inner))) return error.InvalidCatalogRecord;
+        decoded.signed.mldsa87 = binding;
+        decoded.signed.verifySignature() catch return error.InvalidCatalogRecord;
+        return decoded;
+    }
+    fn decodeClassical(alloc: Allocator, raw: []const u8) !Decoded {
         if ((raw.len == SignedReceipt.encoded_len or raw.len == SignedReceipt.pinned_encoded_len) and std.mem.eql(u8, raw[0..4], "AIPR")) {
             const signed = try SignedReceipt.decode(raw);
             requireWitnesses(signed, null, null, null, null) catch return error.InvalidCatalogRecord;
@@ -676,6 +771,53 @@ pub const Ack = struct {
     cancellation: ?CancellationWitness = null,
     terminal: ?TerminalWitness = null,
 
+    owner_mldsa87: ?[]const u8 = null,
+
+    pub fn nativeJsonSkipField(self: @This(), comptime field: []const u8) bool {
+        return std.mem.eql(u8, field, "owner_mldsa87") and self.owner_mldsa87 == null;
+    }
+
+    pub fn jsonStringify(self: @This(), writer: anytype) @TypeOf(writer.*).Error!void {
+        try root_enrollment.writeFields(self, writer);
+    }
+
+    pub fn countersign(self: *Ack, a: Allocator, pq: *const signing_keys.PqIdentity) !void {
+        if (self.signed.mldsa87 != null or self.signed.proof.authority != .raft or
+            self.signed.proof.identity.root_incarnation != pq.root_incarnation) return error.InvalidIndexOwnerReceipt;
+        try self.validate();
+        const canonical = try StoredProof.encodeCanonical(self.signed, self.validation, self.installation, self.cancellation, self.terminal);
+        if (canonical.len > max_ack_bytes - StoredProof.hybrid_prefix) return error.InvalidIndexOwnerReceipt;
+        const evidence = digest(canonical.slice());
+        const encoded = try OwnerCountersignature.sign(pq, try self.signed.classicalCommitment(), evidence);
+        self.owner_mldsa87 = try a.dupe(u8, &encoded);
+        self.signed.mldsa87 = .{ .key_id = pq.key_id, .evidence = evidence };
+    }
+
+    pub fn freeCountersignature(self: *const Ack, a: Allocator) void {
+        if (self.owner_mldsa87) |encoded| a.free(encoded);
+    }
+
+    pub fn storedProof(self: *const Ack) !StoredProof {
+        try self.validate();
+        var classical = self.signed;
+        classical.mldsa87 = null;
+        var result = try StoredProof.encodeCanonical(classical, self.validation, self.installation, self.cancellation, self.terminal);
+        if (self.owner_mldsa87) |encoded| {
+            const proof_offset = StoredProof.hybrid_prefix;
+            if (result.len > max_ack_bytes - proof_offset) return error.InvalidIndexOwnerReceipt;
+            std.mem.copyBackwards(u8, result.bytes[proof_offset..][0..result.len], result.slice());
+            @memcpy(result.bytes[0..StoredProof.hybrid_magic.len], StoredProof.hybrid_magic);
+            @memcpy(result.bytes[StoredProof.hybrid_magic.len..proof_offset], encoded);
+            result.len += proof_offset;
+        }
+        return result;
+    }
+
+    pub fn verifyEnrolled(self: *const Ack, trusted: ?*const signing_keys.PqPublicKey) !void {
+        try self.signed.requireVerifier(trusted);
+        try self.validate();
+    }
+
     pub fn validate(self: Ack) !void {
         if (self.table_id == 0 or self.signed.receipt.owner.namespace.table_id != self.table_id or
             self.expected_revision == 0 or self.expected_revision == std.math.maxInt(u64)) return error.InvalidGenerationPublication;
@@ -683,6 +825,14 @@ pub const Ack = struct {
         try requireWitnesses(self.signed, self.validation, self.installation, self.cancellation, self.terminal);
         if (self.validation) |witness| try witness.verifyFor(self.signed) else if (self.installation) |witness| try witness.verifyFor(self.signed) else if (self.cancellation) |witness| try witness.verifyFor(self.signed) else try self.signed.verifySignature();
         if (self.terminal) |witness| try witness.verifyScope(self.signed);
+        if (self.signed.mldsa87) |binding| {
+            const encoded = self.owner_mldsa87 orelse return error.InvalidIndexOwnerReceipt;
+            var classical = self.signed;
+            classical.mldsa87 = null;
+            const canonical = try StoredProof.encodeCanonical(classical, self.validation, self.installation, self.cancellation, self.terminal);
+            if (!std.mem.eql(u8, &binding.evidence, &digest(canonical.slice()))) return error.InvalidIndexOwnerReceipt;
+            if (!std.meta.eql(binding, try OwnerCountersignature.verify(encoded, try self.signed.classicalCommitment()))) return error.InvalidIndexOwnerReceipt;
+        } else if (self.owner_mldsa87 != null) return error.InvalidIndexOwnerReceipt;
     }
 
     pub fn auditEvidence(self: @This()) ?AuditEvidence {
@@ -841,6 +991,16 @@ pub const RaftSigningView = struct {
     reported_term: u64,
     reported_applied_index: u64,
 
+    ack_pq_key_id: ?Digest = null,
+
+    pub fn nativeJsonSkipField(self: @This(), comptime field: []const u8) bool {
+        return std.mem.eql(u8, field, "ack_pq_key_id") and self.ack_pq_key_id == null;
+    }
+
+    pub fn jsonStringify(self: @This(), writer: anytype) @TypeOf(writer.*).Error!void {
+        try root_enrollment.writeFields(self, writer);
+    }
+
     pub fn validate(self: RaftSigningView, incarnation: local.metadata_incarnation.MetadataClusterIncarnation, owner: progress.Owner) !void {
         try owner.validate();
         self.identity.validate() catch return error.InvalidCatalogRecord;
@@ -939,6 +1099,15 @@ pub const ReleaseGrant = struct {
     installed: local.storage_db_relational_index_validation.Installed,
     decision_digest: Digest,
     installation_proof: RootProof,
+    predecessor_pq: ?OwnerPqBinding = null,
+
+    pub fn nativeJsonSkipField(self: @This(), comptime field: []const u8) bool {
+        return std.mem.eql(u8, field, "predecessor_pq") and self.predecessor_pq == null;
+    }
+
+    pub fn jsonStringify(self: @This(), writer: anytype) @TypeOf(writer.*).Error!void {
+        try root_enrollment.writeFields(self, writer);
+    }
 
     pub fn decisionDigest(group: u64, incarnation: local.metadata_incarnation.MetadataClusterIncarnation, head: progress.Head) !Digest {
         try head.validate();
@@ -960,7 +1129,7 @@ pub const ReleaseGrant = struct {
     pub fn validateFor(self: @This(), group: u64, incarnation: local.metadata_incarnation.MetadataClusterIncarnation, head: progress.Head, owner: progress.OwnerState) !void {
         try (InstallGrant{ .validation = self.installed.command.validation, .decision_digest = self.installed.command.metadata_decision }).validateFor(group, incarnation, head, owner);
         const receipt = try self.installed.command.receiptAt(self.installed.position);
-        const signed: SignedReceipt = .{ .receipt = receipt, .proof = self.installation_proof };
+        const signed: SignedReceipt = .{ .receipt = receipt, .proof = self.installation_proof, .mldsa87 = self.predecessor_pq };
         signed.verifySignature() catch return error.InvalidCatalogRecord;
         if (!std.mem.eql(u8, &self.decision_digest, &try decisionDigest(group, incarnation, head)) or
             !std.mem.eql(u8, &self.installation_proof.identity.metadata_incarnation, &incarnation) or
@@ -979,6 +1148,7 @@ pub fn requireReleaseReceipt(group: u64, incarnation: local.metadata_incarnation
         .installed = .{ .command = witness.command, .position = installed.signed.receipt.position },
         .decision_digest = try ReleaseGrant.decisionDigest(group, incarnation, head),
         .installation_proof = installed.signed.proof,
+        .predecessor_pq = installed.signed.mldsa87,
     };
     try grant.validateFor(group, incarnation, head, owner);
     if (!std.meta.eql(try grant.intent().receiptAt(signed.receipt.position), signed.receipt)) return error.IndexOwnerReceiptChanged;
@@ -1037,6 +1207,15 @@ pub const CancellationReleaseGrant = struct {
     canceled: local.storage_db_relational_index_owner_job.Canceled,
     decision_digest: Digest,
     cleanup_proof: RootProof,
+    predecessor_pq: ?OwnerPqBinding = null,
+
+    pub fn nativeJsonSkipField(self: @This(), comptime field: []const u8) bool {
+        return std.mem.eql(u8, field, "predecessor_pq") and self.predecessor_pq == null;
+    }
+
+    pub fn jsonStringify(self: @This(), writer: anytype) @TypeOf(writer.*).Error!void {
+        try root_enrollment.writeFields(self, writer);
+    }
 
     pub fn intent(self: @This()) @FieldType(native_control.CancellationReleaseOutcome, "intent") {
         return .{ .canceled = self.canceled, .metadata_decision = self.decision_digest };
@@ -1045,7 +1224,7 @@ pub const CancellationReleaseGrant = struct {
     pub fn validateFor(self: @This(), group: u64, incarnation: local.metadata_incarnation.MetadataClusterIncarnation, head: progress.Head, owner: progress.OwnerState) !void {
         try owner.validate();
         const receipt = try self.canceled.receipt();
-        const signed: SignedReceipt = .{ .receipt = receipt, .proof = self.cleanup_proof };
+        const signed: SignedReceipt = .{ .receipt = receipt, .proof = self.cleanup_proof, .mldsa87 = self.predecessor_pq };
         signed.verifySignature() catch return error.InvalidCatalogRecord;
         if (!std.mem.eql(u8, &self.cleanup_proof.identity.metadata_incarnation, &incarnation) or !std.meta.eql(receipt.owner, owner.owner) or
             !std.mem.eql(u8, &receipt.candidate_digest, &head.candidate_digest) or
@@ -1060,7 +1239,7 @@ pub const CancellationReleaseGrant = struct {
 /// A signed action tag alone is not evidence of the cohort release decision.
 pub fn requireCancellationReleaseReceipt(group: u64, incarnation: local.metadata_incarnation.MetadataClusterIncarnation, head: progress.Head, owner: progress.OwnerState, canceled: StoredProof.Decoded, signed: SignedReceipt, terminal: ?TerminalWitness) !void {
     const witness = canceled.cancellation orelse return error.InvalidCatalogRecord;
-    const grant: CancellationReleaseGrant = .{ .canceled = witness.record, .cleanup_proof = canceled.signed.proof, .decision_digest = try cancellationReleaseDecisionDigest(group, incarnation, head) };
+    const grant: CancellationReleaseGrant = .{ .canceled = witness.record, .cleanup_proof = canceled.signed.proof, .predecessor_pq = canceled.signed.mldsa87, .decision_digest = try cancellationReleaseDecisionDigest(group, incarnation, head) };
     try grant.validateFor(group, incarnation, head, owner);
     if (!std.meta.eql(try grant.intent().receiptAt(signed.receipt.position), signed.receipt)) return error.IndexOwnerReceiptChanged;
     if (terminal) |physical| {
@@ -1081,6 +1260,15 @@ pub const RaftTerminalGrant = struct {
     pub const Intent = union(enum) { release: raft_control.Release.Intent, cancel_release: raft_control.Release.CancellationIntent };
     metadata_decision: Digest,
     predecessor_proof: RootProof,
+    predecessor_pq: ?OwnerPqBinding = null,
+
+    pub fn nativeJsonSkipField(self: @This(), comptime field: []const u8) bool {
+        return std.mem.eql(u8, field, "predecessor_pq") and self.predecessor_pq == null;
+    }
+
+    pub fn jsonStringify(self: @This(), writer: anytype) @TypeOf(writer.*).Error!void {
+        try root_enrollment.writeFields(self, writer);
+    }
 
     pub fn intent(self: @This(), retained: RaftRecoveryGrant.Retained) !Intent {
         return switch (retained) {
@@ -1091,8 +1279,8 @@ pub const RaftTerminalGrant = struct {
     }
     pub fn validateFor(self: @This(), group: u64, incarnation: local.metadata_incarnation.MetadataClusterIncarnation, head: progress.Head, owner: progress.OwnerState, retained: RaftRecoveryGrant.Retained) !void {
         switch (try self.intent(retained)) {
-            .release => |value| try (ReleaseGrant{ .installed = value.installed, .decision_digest = value.metadata_decision, .installation_proof = self.predecessor_proof }).validateFor(group, incarnation, head, owner),
-            .cancel_release => |value| try (CancellationReleaseGrant{ .canceled = value.canceled, .decision_digest = value.metadata_decision, .cleanup_proof = self.predecessor_proof }).validateFor(group, incarnation, head, owner),
+            .release => |value| try (ReleaseGrant{ .installed = value.installed, .decision_digest = value.metadata_decision, .installation_proof = self.predecessor_proof, .predecessor_pq = self.predecessor_pq }).validateFor(group, incarnation, head, owner),
+            .cancel_release => |value| try (CancellationReleaseGrant{ .canceled = value.canceled, .decision_digest = value.metadata_decision, .cleanup_proof = self.predecessor_proof, .predecessor_pq = self.predecessor_pq }).validateFor(group, incarnation, head, owner),
         }
     }
 
@@ -1148,7 +1336,7 @@ pub const RaftRecoveryGrant = struct {
 
     pub fn initTerminal(group: u64, incarnation: local.metadata_incarnation.MetadataClusterIncarnation, head: progress.Head, owner: progress.OwnerState, dispatch: Dispatch, accepted: SignedReceipt, predecessor: StoredProof.Decoded, metadata_decision: Digest, signing: RaftSigningView) !@This() {
         try dispatch.requireOwner(owner.owner);
-        const terminal: RaftTerminalGrant = .{ .metadata_decision = metadata_decision, .predecessor_proof = predecessor.signed.proof };
+        const terminal: RaftTerminalGrant = .{ .metadata_decision = metadata_decision, .predecessor_proof = predecessor.signed.proof, .predecessor_pq = predecessor.signed.mldsa87 };
         var result: @This() = .{ .table_name = dispatch.table_name, .intent = .{ .id = head.plan_id, .plan_digest = head.plan_digest, .owner_digest = owner.owner.fence_digest, .ordinal = owner.owner.ordinal, .fence = try privateIndexFence(dispatch.id, dispatch.owner), .candidate_digest = head.candidate_digest, .reservation_digest = head.reservation_digest }, .accepted = accepted, .signing = signing, .terminal = terminal };
         if (predecessor.installation) |witness| result.retained = .{ .installation = .{ .command = witness.command, .position = predecessor.signed.receipt.position } } else if (predecessor.cancellation) |witness| result.retained = .{ .cancellation = .{ .record = witness.record, .predecessor_commitment = try cancellationPredecessorCommitment(owner) } } else return error.InvalidCatalogRecord;
         try terminal.validateFor(group, incarnation, head, owner, result.retained);
@@ -2936,6 +3124,7 @@ pub fn verifyOwned(a: Allocator, txn: anytype, group: u64, table: u64) !Verified
         delivery_rows[1] = std.math.add(u64, delivery_rows[1], accepted.target_rows) catch return error.InvalidCatalogRecord;
         var installed_proof: ?StoredProof.Decoded = null;
         var prior_cleanup: ?StoredProof.Decoded = null;
+        var hybrid_required = false;
         for (owner.receipts, 0..) |logical, action_index| {
             const action: progress.Action = @fromBackingInt(@intCast(action_index));
             if (std.mem.allEqual(u8, &logical, 0)) {
@@ -2945,6 +3134,10 @@ pub fn verifyOwned(a: Allocator, txn: anytype, group: u64, table: u64) !Verified
             const proof_bytes = try optionalGet(txn, try proofKey(&buf, group, table, @intCast(i), action));
             const retained = try storedProof(a, proof_bytes orelse return error.InvalidCatalogRecord, head, owner, action);
             const signed = retained.signed;
+            // Actions are ordered by publication stage, including the cancel
+            // branch. A replacement root cannot reset an admitted PQ floor.
+            if (hybrid_required and signed.mldsa87 == null) return error.InvalidCatalogRecord;
+            hybrid_required = signed.mldsa87 != null;
             if (action == .installed) installed_proof = retained;
             if (action == .fenced or action == .reserved or action == .validated) prior_cleanup = retained;
             if (retained.cancellation) |witness| {
@@ -2971,7 +3164,7 @@ pub fn verifyOwned(a: Allocator, txn: anytype, group: u64, table: u64) !Verified
             if (!std.mem.eql(u8, &signed.proof.identity.metadata_incarnation, &std.fmt.bytesToHex(parsed.value.table_guard.incarnation, .lower))) return error.InvalidCatalogRecord;
             // Usually all stages share one grant. Cache only a fixed-size
             // immutable identity in this pinned view, never a borrowed value.
-            if (cached_enrollment == null or !std.meta.eql(cached_enrollment.?, signed.proof.identity)) {
+            if (cached_enrollment == null or !cached_enrollment.?.matchesClaim(signed.proof.identity)) {
                 const enrolled_bytes = try optionalGet(txn, try root_enrollment.key(&buf, group, signed.proof.identity.store_id, signed.proof.identity.root_incarnation)) orelse return error.InvalidCatalogRecord;
                 if (enrolled_bytes.len > 1024) return error.InvalidCatalogRecord;
                 var enrolled = std.json.parseFromSlice(root_enrollment.Identity, a, enrolled_bytes, .{}) catch |err| switch (err) {
@@ -2979,8 +3172,17 @@ pub fn verifyOwned(a: Allocator, txn: anytype, group: u64, table: u64) !Verified
                     else => return error.InvalidCatalogRecord,
                 };
                 defer enrolled.deinit();
-                if (!std.meta.eql(enrolled.value, signed.proof.identity)) return error.InvalidCatalogRecord;
+                if (!enrolled.value.matchesClaim(signed.proof.identity)) return error.InvalidCatalogRecord;
                 cached_enrollment = enrolled.value;
+            }
+            if (signed.mldsa87 != null) {
+                const enrollment = cached_enrollment.?;
+                const id = enrollment.pq_key_id orelse return error.InvalidCatalogRecord;
+                const bytes = try optionalGet(txn, try root_enrollment.pqKey(&buf, group, enrollment.store_id, enrollment.root_incarnation)) orelse return error.InvalidCatalogRecord;
+                if (bytes.len != @sizeOf(signing_keys.PqPublicKey)) return error.InvalidCatalogRecord;
+                const public = bytes[0..@sizeOf(signing_keys.PqPublicKey)];
+                if (!std.mem.eql(u8, &id, &signing_keys.pqKeyId(public))) return error.InvalidCatalogRecord;
+                signed.requireVerifier(public) catch return error.InvalidCatalogRecord;
             }
             if (try owner.latestReceiptAction() == action and !std.meta.eql(signed.receipt.position, owner.position.?)) return error.InvalidCatalogRecord;
             receipt_count += 1;
@@ -3207,6 +3409,43 @@ test "relational index publication signatures bind owner authority position and 
         const encoded = try signed.encode();
         try std.testing.expectEqual(@as(usize, 512), encoded.len);
         try std.testing.expectEqualDeep(signed, try SignedReceipt.decode(&encoded));
+        if (authority == .raft) {
+            const pq_seed: [32]u8 = @splat(91);
+            const public = (try signing_keys.MLDSA87.KeyPair.generateDeterministic(pq_seed)).public_key.toBytes();
+            const pq: signing_keys.PqIdentity = .{ .seed = pq_seed, .root_incarnation = root.root_incarnation, .key_id = signing_keys.pqKeyId(&public) };
+            var ack: Ack = .{ .table_id = namespace.table_id, .expected_revision = 3, .signed = signed };
+            const historical = try StoredProof.encode(signed, null, null, null, null);
+            try std.testing.expectEqualSlices(u8, &encoded, historical.slice());
+            try std.testing.expectError(error.InvalidIndexOwnerReceipt, ack.verifyEnrolled(&public));
+            try ack.countersign(std.testing.allocator, &pq);
+            defer ack.freeCountersignature(std.testing.allocator);
+            var incomplete = ack;
+            incomplete.owner_mldsa87 = null;
+            try std.testing.expectError(error.InvalidIndexOwnerReceipt, incomplete.validate());
+            incomplete = ack;
+            incomplete.signed.mldsa87 = null;
+            try std.testing.expectError(error.InvalidIndexOwnerReceipt, incomplete.validate());
+            try ack.verifyEnrolled(&public);
+            try std.testing.expectError(error.InvalidIndexOwnerReceipt, ack.verifyEnrolled(null));
+            var wrong = public;
+            wrong[0] ^= 1;
+            try std.testing.expectError(error.InvalidIndexOwnerReceipt, ack.verifyEnrolled(&wrong));
+            const a = std.testing.allocator;
+            const wire = try std.json.Stringify.valueAlloc(a, ack, .{});
+            defer a.free(wire);
+            try std.testing.expect(wire.len <= max_ack_bytes);
+            var parsed = try std.json.parseFromSlice(Ack, a, wire, .{});
+            defer parsed.deinit();
+            try parsed.value.verifyEnrolled(&public);
+            var stored = try ack.storedProof();
+            const retained = try StoredProof.decode(a, stored.slice());
+            try retained.signed.requireVerifier(&public);
+            try std.testing.expectEqual(try ack.signed.commitment(), try retained.signed.commitment());
+            try std.testing.expect(!std.mem.eql(u8, &try signed.commitment(), &try retained.signed.commitment()));
+            stored.bytes[StoredProof.hybrid_magic.len + 4000] ^= 1;
+            try std.testing.expectError(error.InvalidCatalogRecord, StoredProof.decode(a, stored.slice()));
+            try std.testing.expectEqualDeep(signed, (try StoredProof.decode(a, historical.slice())).signed);
+        }
         if (authority == .native) {
             const pin: local.common_topology_records.RelationPersistence.PhysicalPin = .{ .physical_root_incarnation = std.math.maxInt(u128) - 1, .table_id = namespace.table_id, .shard_id = namespace.shard_id, .range_id = namespace.range_id, .data_generation = 9 };
             var pinned = signed;

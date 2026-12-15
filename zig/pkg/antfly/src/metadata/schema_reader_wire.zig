@@ -81,6 +81,11 @@ pub fn sqlRelationBootDecoderVersion(bytes: []const u8) u16 {
     return if (requiresMarker(bytes, "sql_binding_mldsa87") or requiresMarker(bytes, "boot_mldsa87")) protocol.sql_binding_pq_version else protocol.sql_relation_persistence_version;
 }
 
+pub fn indexOwnerAckDecoderVersion(bytes: []const u8) u16 {
+    const protocol = @import("topology_protocol.zig");
+    return if (requiresMarker(bytes, "@index-owner-ack")) protocol.raft_index_ack_pq_version else protocol.index_publication_head_version;
+}
+
 pub fn requiresNativeRestoreMldsa87(bytes: []const u8) bool {
     return requiresMarker(bytes, "native_restore_mldsa87");
 }
@@ -520,8 +525,14 @@ fn walk(comptime Requirements: type, comptime mode: Projection, comptime marker_
                             if (std.mem.eql(u8, name, "database")) return .empty_database;
                             return .none;
                         }
+                        // Presence, even explicit null, requires a decoder that recognizes the key.
+                        if (comptime std.mem.eql(u8, marker_name, "@index-owner-ack")) {
+                            inline for (.{ "mldsa87", "owner_mldsa87", "predecessor_pq" }) |key_name| {
+                                if (std.mem.eql(u8, name, key_name)) return .present;
+                            }
+                            return .none;
+                        }
                         if (!std.mem.eql(u8, name, marker_name)) return .none;
-                        // Legacy boot decoders reject the unknown key even when explicitly null.
                         return if (comptime std.mem.eql(u8, marker_name, "sql_binding_mldsa87") or std.mem.eql(u8, marker_name, "boot_mldsa87")) .present else .non_null;
                     }
                 };
