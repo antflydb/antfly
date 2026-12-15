@@ -2815,7 +2815,8 @@ const QuePaxaWorkHandoff = struct {
             // isolated voter still needs a surviving quorum to select it.
             network.isolated.store(members[2].node_id, .release);
             defer network.isolated.store(0, .release);
-            const local = try lagging.replica.captureMountedCompaction();
+            var blocked_at: ?u64 = null;
+            const local = try lagging.replica.captureMountedCompaction(&blocked_at);
             const local_cut = local.generation.snapshot.index;
             try std.testing.expectError(error.ApplicationDecoderUnavailable, lagging.host.publishMountedCompaction(local, reopened_options.authority));
             try std.testing.expectEqual(image_cut, local_cut);
@@ -2964,6 +2965,42 @@ const QuePaxaWorkHandoff = struct {
         try lagging.table_host.batchIdentified(a, fence, binding.table, new, .none, 44);
         try lagging.table_host.batchIdentified(a, fence, binding.table, post_stage, .none, 46);
         try std.testing.expectEqual(recompaction_cut, try lagging.replica.appliedIndex());
+
+        // A peer can learn a duplicate decision while the local projection
+        // is catching up. A mismatched snapshot must leave the selected WAL
+        // intact and become eligible as soon as that decision is applied.
+        const pending = try lagging.replica.log.slot(recompaction_cut + 1);
+        {
+            try lagging.replica.peer.mutex.lock(io);
+            defer lagging.replica.peer.mutex.unlock(io);
+            try lagging.replica.log.catchUp(members[1].node_id, pending, tail.value, tail.content.request, tail.content.bytes());
+        }
+        const current_mount = Host.MountedReplica{ .three = lagging.replica };
+        lagging.host.compaction_requested = group;
+        {
+            const builder = lagging.replica.machine.snapshot_builder.?;
+            var mismatch = builder.vtable.*;
+            mismatch.prepare_snapshot = struct {
+                fn prepare(_: *anyopaque, _: u64, _: u64) anyerror!?raft_engine.runtime.storage_iface.SnapshotSource {
+                    return error.AppliedSnapshotIndexMismatch;
+                }
+            }.prepare;
+            lagging.replica.machine.snapshot_builder.?.vtable = &mismatch;
+            defer lagging.replica.machine.snapshot_builder = builder;
+            defer lagging.host.drainCompaction();
+            try std.testing.expectEqual(null, try lagging.host.reconcileCompaction(group, reopened_options.authority));
+            const deadline = std.Io.Clock.Timestamp.fromNow(io, .{ .clock = .awake, .raw = .fromSeconds(5) });
+            while (!lagging.host.compactionNeedsReconciliation(group, current_mount)) {
+                if (std.Io.Clock.Timestamp.now(io, .awake).compare(.gte, deadline)) return error.SnapshotStagingTimeout;
+                try io.sleep(.fromMilliseconds(1), .awake);
+            }
+            try std.testing.expectError(error.AppliedSnapshotIndexMismatch, lagging.host.reconcileCompaction(group, reopened_options.authority));
+        }
+        try std.testing.expect(!lagging.host.compactionNeedsReconciliation(group, current_mount));
+        try std.testing.expectEqualDeep(next, (try voter_wal.Generation.read(io, replica_dir)).?);
+        try lagging.replica.peer.applyThrough(pending.index, &lagging.replica.checkpoint, 1);
+        try std.testing.expectEqual(pending.index, try lagging.replica.appliedIndex());
+        try std.testing.expect(lagging.host.compactionNeedsReconciliation(group, current_mount));
     }
 
     fn runHostedSplitSource(io: std.Io, dir: std.Io.Dir, root: []const u8) !void {

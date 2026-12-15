@@ -376,7 +376,15 @@ pub fn Replica(comptime voters: usize) type {
             encoded: []const u8,
         };
 
-        pub fn captureMountedCompaction(self: *Self) !*MountedCompaction {
+        pub fn tryCompactionAppliedIndex(self: *Self) ?u64 {
+            const io = self.peer.io;
+            if (!self.peer.mutex.tryLock()) return null;
+            defer self.peer.mutex.unlock(io);
+            return self.checkpoint.appliedIndex(self.log.config.group) catch null;
+        }
+
+        pub fn captureMountedCompaction(self: *Self, blocked_at: *?u64) !*MountedCompaction {
+            blocked_at.* = null;
             try self.beginMountedCompaction();
             errdefer self.compaction_active.store(false, .release);
             try self.follower.check();
@@ -390,7 +398,12 @@ pub fn Replica(comptime voters: usize) type {
                 _ = try self.log.readUpperBound();
                 if (self.log.sealed != null) return error.ConfigurationSealed;
                 const applied = try self.checkpoint.appliedIndex(self.log.config.group);
-                break :pinned try self.checkpoint.pinNativeSnapshot(self.alloc, &self.log, applied, staged_snapshot_limit);
+                break :pinned self.checkpoint.pinNativeSnapshot(self.alloc, &self.log, applied, staged_snapshot_limit) catch |err| {
+                    // A partially applied committed entry can leave one
+                    // projection ahead of the durable application cursor.
+                    if (err == error.AppliedSnapshotIndexMismatch and applied < self.log.committed) blocked_at.* = applied;
+                    return err;
+                };
             };
             defer pin.deinit();
             return self.stageMountedCompaction(pin.cut, .{ .pinned = &pin });

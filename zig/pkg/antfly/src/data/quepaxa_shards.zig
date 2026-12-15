@@ -35,21 +35,29 @@ pub fn learnerCheckpointPath(a: std.mem.Allocator, genesis_path: []const u8, pla
     return std.fmt.allocPrint(a, "{s}-learner-{s}.snapshot", .{ genesis_path, &std.fmt.bytesToHex(plan_digest, .lower) });
 }
 
-test "QuePaxa automatic compaction backs off when preflight loses quorum" {
+test "QuePaxa automatic compaction backs off and wakes on apply progress" {
     var retry: Host.CompactionRetry = .{};
     const jitter_ms = 999;
     for ([_]i96{ 1_000, 2_000, 4_000, 8_000, 10_000, 10_000 }) |delay_ms| {
         const now = retry.at;
-        retry.schedule(now, jitter_ms, true, true);
+        retry.schedule(now, jitter_ms, true, .preflight_quorum_unavailable);
         try std.testing.expectEqual(now + (delay_ms + jitter_ms) * std.time.ns_per_ms, retry.at);
     }
-    retry.schedule(0, 0, true, false);
+    retry.schedule(0, 0, true, .cooldown);
     try std.testing.expectEqual(@as(i96, 10 * std.time.ns_per_s), retry.at);
-    retry.schedule(0, 0, true, true);
+    retry.schedule(0, 0, true, .preflight_quorum_unavailable);
     try std.testing.expectEqual(@as(i96, std.time.ns_per_s), retry.at);
 
-    retry.schedule(0, jitter_ms, false, false);
+    retry.schedule(0, jitter_ms, false, .cooldown);
     try std.testing.expectEqual(@as(i96, 1_999 * std.time.ns_per_ms), retry.at);
+
+    retry.schedule(0, 0, true, .{ .application_checkpoint = 7 });
+    try std.testing.expect(!retry.ready(0, null));
+    try std.testing.expect(!retry.ready(0, 7));
+    try std.testing.expect(retry.ready(0, 8));
+    try std.testing.expect(retry.ready(retry.at, 7));
+    retry.schedule(0, 0, true, .cooldown);
+    try std.testing.expect(!retry.ready(0, 8));
 }
 
 pub const Host = struct {
@@ -154,7 +162,7 @@ pub const Host = struct {
         automatic: bool,
         ready: std.atomic.Value(bool) = .init(false),
         result: anyerror!?CompactionStage = null,
-        preflight_quorum_unavailable: bool = false,
+        retry: CompactionRetryReason = .cooldown,
 
         fn prepare(self: *CompactionJob) void {
             self.result = self.stage();
@@ -164,15 +172,17 @@ pub const Host = struct {
         fn stage(self: *CompactionJob) anyerror!?CompactionStage {
             if (self.automatic) switch (self.source) {
                 inline else => |opened| opened.peer.checkMaintenanceQuorum() catch |err| {
-                    self.preflight_quorum_unavailable = err == error.ApplicationDecoderUnavailable;
+                    if (err == error.ApplicationDecoderUnavailable) self.retry = .preflight_quorum_unavailable;
                     return err;
                 },
             };
-            const prepared: CompactionStage = switch (self.source) {
-                .three => |opened| .{ .three = try opened.captureMountedCompaction() },
-                .five => |opened| .{ .five = try opened.captureMountedCompaction() },
+            var blocked_at: ?u64 = null;
+            errdefer if (blocked_at) |index| {
+                self.retry = .{ .application_checkpoint = index };
             };
-            return prepared;
+            return switch (self.source) {
+                inline else => |opened, kind| @unionInit(CompactionStage, @tagName(kind), try opened.captureMountedCompaction(&blocked_at)),
+            };
         }
     };
 
@@ -207,13 +217,21 @@ pub const Host = struct {
         compaction_retry: CompactionRetry = .{},
     };
 
+    const CompactionRetryReason = union(enum) {
+        cooldown,
+        preflight_quorum_unavailable,
+        application_checkpoint: u64,
+    };
+
     const CompactionRetry = struct {
         at: i96 = 0,
         quorum_failures: u3 = 0,
+        apply_after: ?u64 = null,
 
-        fn schedule(self: *CompactionRetry, now: i96, jitter_ms: u16, automatic: bool, preflight_quorum_unavailable: bool) void {
+        fn schedule(self: *CompactionRetry, now: i96, jitter_ms: u16, automatic: bool, reason: CompactionRetryReason) void {
+            self.apply_after = if (reason == .application_checkpoint) reason.application_checkpoint else null;
             const automatic_delay_ms = 10_000;
-            const delay_ms: i96 = if (automatic and preflight_quorum_unavailable) retry: {
+            const delay_ms: i96 = if (automatic and reason == .preflight_quorum_unavailable) retry: {
                 // This check precedes snapshot I/O. Probe a returning voter
                 // promptly while limiting traffic during sustained outages.
                 const backoff = @min(automatic_delay_ms, @as(i96, 1_000) << self.quorum_failures);
@@ -224,6 +242,12 @@ pub const Host = struct {
                 break :cooldown if (automatic) automatic_delay_ms else 1_000;
             };
             self.at = now +| ((delay_ms + jitter_ms) * std.time.ns_per_ms);
+        }
+
+        fn ready(self: CompactionRetry, now: i96, applied: ?u64) bool {
+            if (now >= self.at) return true;
+            const blocked_at = self.apply_after orelse return false;
+            return if (applied) |index| index > blocked_at else false;
         }
     };
 
@@ -522,13 +546,13 @@ pub const Host = struct {
         self.snapshot_repair = null;
     }
 
-    fn compactionRetryAt(self: *Host, group: u64) i96 {
+    fn compactionRetry(self: *Host, group: u64) CompactionRetry {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
-        return if (self.groups.get(group)) |mount| mount.compaction_retry.at else 0;
+        return if (self.groups.get(group)) |mount| mount.compaction_retry else .{};
     }
 
-    fn deferCompaction(self: *Host, group: u64, automatic: bool, preflight_quorum_unavailable: bool) void {
+    fn deferCompaction(self: *Host, group: u64, automatic: bool, reason: CompactionRetryReason) void {
         // Retry independently per shard so a deferred candidate cannot keep
         // other mounted shards from taking the one staging slot.
         var draw: u16 = undefined;
@@ -536,17 +560,23 @@ pub const Host = struct {
         const now = std.Io.Clock.now(.awake, self.io).nanoseconds;
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
-        if (self.groups.getPtr(group)) |mount| mount.compaction_retry.schedule(now, draw % 1000, automatic, preflight_quorum_unavailable);
+        if (self.groups.getPtr(group)) |mount| mount.compaction_retry.schedule(now, draw % 1000, automatic, reason);
     }
 
     /// Reconciliation owns the staging slot. Poll without waiting on a busy
     /// application, and keep staging off the reconciliation and request paths.
     pub fn compactionNeedsReconciliation(self: *Host, group: u64, mounted: MountedReplica) bool {
-        if (std.Io.Clock.now(.awake, self.io).nanoseconds < self.compactionRetryAt(group)) return false;
-        if (self.compaction) |*job|
-            return job.group == group and job.ready.load(.acquire);
-        if (self.compaction_requested == @as(?u64, group)) return true;
-        if (self.compaction_after_slots == 0 or self.snapshot_repair != null) return false;
+        const requested = self.compaction_requested == @as(?u64, group);
+        if (self.compaction) |*job| {
+            if (job.group != group or !job.ready.load(.acquire)) return false;
+        } else if (!requested and (self.compaction_after_slots == 0 or self.snapshot_repair != null)) return false;
+        const retry = self.compactionRetry(group);
+        const now = std.Io.Clock.now(.awake, self.io).nanoseconds;
+        const applied = if (now < retry.at and retry.apply_after != null) switch (mounted) {
+            inline else => |opened| opened.tryCompactionAppliedIndex(),
+        } else null;
+        if (!retry.ready(now, applied)) return false;
+        if (self.compaction != null or requested) return true;
         return switch (mounted) {
             inline else => |opened| opened.needsWalCompaction(self.compaction_after_slots),
         };
@@ -559,11 +589,11 @@ pub const Host = struct {
         const mounted = self.mountedReplica(group) orelse return null;
         if (!self.compactionNeedsReconciliation(group, mounted)) return null;
         const automatic = self.compaction_requested != @as(?u64, group);
-        var preflight_quorum_unavailable = false;
-        errdefer self.deferCompaction(group, automatic, preflight_quorum_unavailable);
+        var retry: CompactionRetryReason = .cooldown;
+        errdefer self.deferCompaction(group, automatic, retry);
         if (self.compaction) |*job| {
             const staged = job.result catch |err| {
-                preflight_quorum_unavailable = job.preflight_quorum_unavailable;
+                retry = job.retry;
                 self.drainCompaction();
                 return err;
             } orelse unreachable;
@@ -582,7 +612,7 @@ pub const Host = struct {
             switch (staged) {
                 inline else => |stage| try self.cutoverMountedCompaction(stage),
             }
-            if (automatic) self.deferCompaction(group, true, false);
+            if (automatic) self.deferCompaction(group, true, .cooldown);
             return started;
         }
         self.compaction = .{ .group = group, .source = mounted, .automatic = automatic };

@@ -176,6 +176,9 @@ use that same selection to archive the sealed history and native snapshot.
 Live compaction pins the local durable applied checkpoint. The rewrite keeps
 the committed tail and outstanding votes beyond that cut. Publication still
 requires fresh placement admission and a surviving maintenance quorum.
+If snapshot capture finds an index mismatch while a committed entry is still
+unapplied, the next durable application checkpoint can wake the retry before
+its usual cooldown expires.
 For a compacted archive, publication, cold recovery, and WAL reclamation
 authenticate the package and check its retained receipts against the WAL
 using bounded reads.
