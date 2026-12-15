@@ -24440,6 +24440,18 @@ pub const ApplyStore = struct {
         var txn = try self.store.beginReadTxn();
         defer txn.abort();
         _ = try self.standbyRelationActivationTxn(&txn, group, topology_protocol.sql_relation_persistence_version);
+        if (query.initial_fk_after) |after| {
+            inline for (@typeInfo(sql_relation_boots.Query).@"struct".field_names) |field| {
+                if (comptime !std.mem.eql(u8, field, "initial_fk_after") and !std.mem.eql(u8, field, "node") and !std.mem.eql(u8, field, "limit")) if (@field(query, field) != null) return error.InvalidSqlRelationPersistence;
+            }
+            const node = query.node orelse return error.InvalidSqlRelationPersistence;
+            const boot = (try sql_relation_boots.read(alloc, &txn, group, node)) orelse return error.SqlRelationOwnerUnavailable;
+            if (boot.phase != .ready or !try self.sqlRelationRegistrationCurrentTxn(&txn, group, boot)) return error.SqlRelationOwnerChanged;
+            var arena = std.heap.ArenaAllocator.init(alloc);
+            defer arena.deinit();
+            const page = try sqlRelationInitialFkDiscoveryTxn(arena.allocator(), &txn, group, boot, after);
+            return std.json.Stringify.valueAlloc(alloc, sql_relation_boots.Observation{ .record = boot, .registration_current = true, .initial_fk_discovery = page }, .{});
+        }
         if (query.published_restore) |selected| {
             try selected.validate();
             if (query.node == null or query.binding_table != selected.table_id or !std.meta.eql(query.creation_scope, @as(?@import("../sql/relation_lifecycle/attestation.zig").CreationScope, selected.creation_scope))) return error.RestoreStagingScopeChanged;
@@ -25593,6 +25605,32 @@ pub const ApplyStore = struct {
             return false;
         if (publication.effectiveNativeChildBinding()) |proof| if (boot.generation <= proof.boot_generation) return false;
         return self.sqlRelationRegistrationCurrentTxn(txn, group, boot);
+    }
+
+    fn sqlRelationInitialFkDiscoveryTxn(a: std.mem.Allocator, txn: *docstore.DocStore.Txn, group: u64, boot: sql_relation_boots.Record, after: u64) !sql_relation_boots.InitialFkDiscovery {
+        if (after == std.math.maxInt(u64)) return .{};
+        var prefix_buffer: [160]u8 = undefined;
+        const prefix = try fk_generation_publication.initialWorkPrefixForGroup(&prefix_buffer, group);
+        var after_buffer: [160]u8 = undefined;
+        var cursor = try txn.openCursor();
+        defer cursor.close();
+        const row = (try cursor.seekAtOrAfter(try fk_generation_publication.initialWorkKey(&after_buffer, group, after + 1))) orelse return .{};
+        if (!std.mem.startsWith(u8, row.key, prefix)) return .{};
+        if (row.key.len != prefix.len + 16 or row.value.len != 16) return error.InvalidGenerationPublication;
+        const table = std.fmt.parseInt(u64, row.key[prefix.len..], 16) catch return error.InvalidGenerationPublication;
+        var page: sql_relation_boots.InitialFkDiscovery = .{ .after = table };
+        var key: [160]u8 = undefined;
+        const bytes = try txn.get(try fk_generation_publication.initialKey(&key, group, table));
+        const state = try std.json.parseFromSliceLeaky(fk_generation_publication.InitialPublication, a, bytes, .{ .allocate = .alloc_always });
+        if (state.plan.child.table_id != table or !std.mem.eql(u8, row.value, &state.plan.id)) return error.InvalidGenerationPublication;
+        if (!(if (boot.unclean_restart) state.canResumeNativeChild() else state.canAdoptNativeChild())) return page;
+        const initialized = state.effectiveNativeChildBinding() orelse return error.InvalidGenerationPublication;
+        if (!std.meta.eql(initialized.identity, boot.identity) or initialized.boot_generation >= boot.generation) return page;
+        try state.validateState(a);
+        const range = state.plan.child_ranges[0];
+        try requireHiddenInitialChildReservationTxn(txn, group, state, range);
+        page.owned = .{ .group_id = range.group_id, .initialized = initialized };
+        return page;
     }
 
     pub fn fkInitialCreateWorkJson(self: *ApplyStore, alloc: std.mem.Allocator, group_id: u64, after_child_table_id: u64) ![]u8 {

@@ -165,7 +165,18 @@ pub const ReportBasis = struct {
     }
 };
 
+/// One bounded entry from the pending initial FK index. A skipped entry
+/// still advances the cursor so another owner's work cannot stall recovery.
+pub const InitialFkDiscovery = struct {
+    after: ?u64 = null,
+    owned: ?struct {
+        group_id: u64,
+        initialized: @import("attestation.zig").SignedBinding,
+    } = null,
+};
+
 pub const Observation = struct {
+    initial_fk_discovery: ?InitialFkDiscovery = null,
     published_restore: ?PublishedRestoreProof = null,
     maintenance: ?MaintenanceLease = null,
     restore_terminal: ?@import("restore_terminal.zig").Proof = null,
@@ -187,6 +198,7 @@ pub const Observation = struct {
     lost_generation: ?@import("recovery.zig").RetiredGeneration = null,
 
     pub fn jsonStringify(self: Observation, writer: anytype) !void {
+        if (self.initial_fk_discovery != null) return writer.write(.{ .record = self.record, .registration_current = self.registration_current, .initial_fk_discovery = self.initial_fk_discovery });
         if (self.published_restore != null) return writer.write(.{ .record = self.record, .registration_current = self.registration_current, .initialized = self.initialized, .attempt = self.attempt, .published_restore = self.published_restore });
         if (self.maintenance != null) return writer.write(.{ .record = self.record, .registration_current = self.registration_current, .initialized = self.initialized, .maintenance = self.maintenance });
         if (self.restore_terminal != null) return writer.write(.{ .record = self.record, .registration_current = self.registration_current, .restore_terminal = self.restore_terminal });
@@ -230,6 +242,7 @@ pub const AbandonedTemporaryPage = struct {
 };
 
 pub const Query = struct {
+    initial_fk_after: ?u64 = null,
     published_restore: ?PublishedRestoreRequest = null,
     maintenance: ?MaintenanceRequest = null,
     restore_terminal: ?@import("restore_terminal.zig").Query = null,
@@ -254,7 +267,7 @@ pub const Query = struct {
     pub fn jsonStringify(self: Query, writer: anytype) !void {
         try writer.beginObject();
         inline for (@typeInfo(Query).@"struct".field_names) |field| {
-            if (comptime std.mem.eql(u8, field, "published_restore") or std.mem.eql(u8, field, "maintenance") or std.mem.eql(u8, field, "restore_terminal") or std.mem.eql(u8, field, "required_data_version") or std.mem.eql(u8, field, "binding_table") or std.mem.eql(u8, field, "report_group") or std.mem.eql(u8, field, "creation_scope") or std.mem.eql(u8, field, "temporary_namespaces") or std.mem.eql(u8, field, "temporary_retirement") or std.mem.eql(u8, field, "lost_generation") or std.mem.eql(u8, field, "lost_temporary") or std.mem.eql(u8, field, "temporary_abandonment") or std.mem.eql(u8, field, "unpublished_retirement") or std.mem.eql(u8, field, "unpublished_group") or std.mem.eql(u8, field, "recovery_capture") or std.mem.eql(u8, field, "retired_group")) {
+            if (comptime std.mem.eql(u8, field, "initial_fk_after") or std.mem.eql(u8, field, "published_restore") or std.mem.eql(u8, field, "maintenance") or std.mem.eql(u8, field, "restore_terminal") or std.mem.eql(u8, field, "required_data_version") or std.mem.eql(u8, field, "binding_table") or std.mem.eql(u8, field, "report_group") or std.mem.eql(u8, field, "creation_scope") or std.mem.eql(u8, field, "temporary_namespaces") or std.mem.eql(u8, field, "temporary_retirement") or std.mem.eql(u8, field, "lost_generation") or std.mem.eql(u8, field, "lost_temporary") or std.mem.eql(u8, field, "temporary_abandonment") or std.mem.eql(u8, field, "unpublished_retirement") or std.mem.eql(u8, field, "unpublished_group") or std.mem.eql(u8, field, "recovery_capture") or std.mem.eql(u8, field, "retired_group")) {
                 if (@field(self, field) != null) {
                     try writer.objectField(field);
                     try writer.write(@field(self, field));

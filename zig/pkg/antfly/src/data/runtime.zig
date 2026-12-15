@@ -6773,6 +6773,8 @@ pub const DataServer = struct {
     native_relation_retry_at_ns: std.atomic.Value(u64) = .init(0),
     native_initial_fk_cleanup: @import("native_initial_fk_retirement.zig").Cursor = .{},
     native_initial_fk_cleanup_after_ns: u64 = 0,
+    native_initial_fk_discovery_boot: u64 = 0,
+    native_initial_fk_discovery_after: ?u64 = null,
     native_relation_ready_after: ?u64 = null,
     native_relation_scan_after: ?u64 = null,
     native_relation_scan_boot: u64 = 0,
@@ -8013,6 +8015,37 @@ pub const DataServer = struct {
         server.native_relation_retry_at_ns.store(server.backgroundMonotonicNs() +| (if (did_work) @as(u64, 25 * std.time.ns_per_ms) else std.time.ns_per_s), .release);
     }
 
+    fn discoverNativeInitialFkImage(self: *DataServer, a: std.mem.Allocator, io: std.Io, boot: @import("../metadata/sql/relation_lifecycle/boots.zig").Record, context: antfly.public_api.operation.RequestContext) !void {
+        if (boot.phase != .ready) return;
+        if (self.native_initial_fk_discovery_boot != boot.generation) {
+            self.native_initial_fk_discovery_boot = boot.generation;
+            self.native_initial_fk_discovery_after = 0;
+        }
+        const after = self.native_initial_fk_discovery_after orelse return;
+        const observed = try self.write_source.catalog.sqlRelationBinding(a, .{ .node = boot.node_id, .initial_fk_after = after }, context.deadline_ns);
+        if (!std.meta.eql(boot, try observed.requireReady())) return error.SqlRelationOwnerChanged;
+        const page = observed.initial_fk_discovery orelse return error.InvalidSqlBackendResponse;
+        if (page.after) |next| if (next <= after) return error.InvalidSqlBackendResponse;
+        if (page.owned) |owned| {
+            const initialized = owned.initialized;
+            try initialized.verify();
+            const binding = initialized.binding;
+            const scope = initialized.creation_scope orelse return error.InitialChildPublicationChanged;
+            if (page.after != binding.table_id or !std.meta.eql(initialized.identity, boot.identity) or initialized.boot_generation >= boot.generation)
+                return error.InitialChildPublicationChanged;
+            const journal = @import("native_initial_fk_retirement.zig");
+            try journal.persist(a, io, self.write_source.replica_root_dir, .{
+                .group_id = owned.group_id,
+                .metadata_incarnation = boot.identity.metadata_incarnation,
+                .namespace = .{ .table_id = binding.table_id, .shard_id = binding.shard_id, .range_id = binding.range_id },
+                .plan_id = scope.plan_id,
+                .plan_digest = scope.plan_digest,
+                .descriptor_fingerprint = try binding.descriptor.fingerprint(),
+            });
+        }
+        self.native_initial_fk_discovery_after = page.after;
+    }
+
     fn recoverNativeInitialFkImage(self: *DataServer, a: std.mem.Allocator, io: std.Io, boot: @import("../metadata/sql/relation_lifecycle/boots.zig").Record, root: @import("antfly_local_sources").storage_db_root_signing_identity.State, context: antfly.public_api.operation.RequestContext) !void {
         const publication = @import("../metadata/fk_generation_publication.zig");
         const marker = (try self.native_initial_fk_cleanup.next(a, io, self.write_source.replica_root_dir)) orelse return;
@@ -8190,6 +8223,9 @@ pub const DataServer = struct {
             self.native_initial_fk_cleanup_after_ns = now +| std.time.ns_per_s;
             self.recoverNativeInitialFkImage(a, io, boot, root, context) catch |err| {
                 std.log.warn("native initial FK cleanup deferred store={d} err={s}", .{ registration.store_id, @errorName(err) });
+            };
+            self.discoverNativeInitialFkImage(a, io, boot, context) catch |err| {
+                std.log.warn("native initial FK discovery deferred store={d} err={s}", .{ registration.store_id, @errorName(err) });
             };
         }
         if (boot.phase == .recovering and (self.native_relation_scan_boot != boot.generation or !std.meta.eql(self.native_relation_seen_prefix, boot.recovery_after))) {

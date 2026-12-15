@@ -2230,6 +2230,17 @@ def assert_native_owner_recovery(
             cluster.stop(1)
         processes[owner].kill()
         assert processes[owner].wait(timeout=15) == -signal.SIGKILL
+        # Lose the local discovery journal while retaining the exact empty
+        # image and the store signing identity. Committed parent effects
+        # require the catalog to rediscover the child on the next boot.
+        child_group = previous["plan"]["child_ranges"][0]["group_id"]
+        owner_root = cluster.root / f"data-{owner}" / "data" / "replicas"
+        journal = owner_root / "native-initial-fk"
+        marker = journal / f"{child_group:016x}.json"
+        assert marker.is_file(), marker
+        marker.unlink()
+        (journal / f"{child_group:016x}.binding").unlink()
+        assert (owner_root / f"group-{child_group}" / "table-db").is_dir()
         start_data(owner)
 
         # Keep visibility paused until the replacement boot has submitted its
