@@ -32,12 +32,46 @@ pub fn serverBudgetMs(transport_timeout_ms: u32) !u32 {
 pub const max_request_bytes = 8 * 1024 * 1024;
 pub const max_response_bytes = 32 * 1024 * 1024;
 pub const SnapshotRequest = struct { receipt: pages.Progress, certificate: @import("../source_snapshot.zig").Certificate };
+const DagHandoff = @import("../../graph/dag_authority.zig").AuthorityHandoff;
+
+pub const DagHandoffExport = struct {
+    pub const max_bytes = 512 * 1024;
+    pub const Page = struct {
+        activation_certificate: [33]u8,
+        rows: []const DagHandoff.Page.Row,
+        next: ?DagHandoff.Cursor,
+        oversized: ?DagHandoff.OversizedRow,
+    };
+
+    seal: source.SealDagHandoff,
+    domain_index: u8,
+    offset: union(enum) {
+        page: ?DagHandoff.Cursor,
+        row: struct { cursor: DagHandoff.Cursor, offset: usize },
+    },
+    max_bytes_per_reply: usize = max_bytes,
+
+    fn validate(self: DagHandoffExport, scope: source.Scope) !void {
+        if (!std.meta.eql(scope, self.seal.scope) or self.domain_index >= self.seal.cuts.len)
+            return error.OnlineSourceScopeChanged;
+        if (self.max_bytes_per_reply == 0 or self.max_bytes_per_reply > max_bytes)
+            return error.GraphConstraintCapacity;
+        const cursor = switch (self.offset) {
+            .page => |cursor| cursor,
+            .row => |row| row.cursor,
+        };
+        if (cursor) |position| if (position.after.len > max_bytes) return error.GraphConstraintCapacity;
+        _ = try self.seal.receipt();
+    }
+};
+
 pub const Request = struct {
     scope: source.Scope,
     operation: union(enum) {
         admission: Side,
         artifact_catalog: Side,
         source_catalog: void,
+        dag_handoff_export: DagHandoffExport,
         status: Side,
         tail: pages.Progress,
         snapshot: SnapshotRequest,
@@ -54,7 +88,7 @@ pub const Request = struct {
     pub fn ownerGroup(self: Request) u64 {
         return switch (self.operation) {
             .admission, .artifact_catalog, .status => |side| if (side == .donor) self.scope.fence.owner_group_id else self.scope.fence.peer_group_id,
-            .tail, .snapshot, .integrity, .publication, .artifact, .revoke, .rewrite_tail, .source_catalog => self.scope.fence.owner_group_id,
+            .tail, .snapshot, .integrity, .publication, .artifact, .revoke, .rewrite_tail, .source_catalog, .dag_handoff_export => self.scope.fence.owner_group_id,
             .cleanup, .checkpoint, .proof_adoption => self.scope.fence.peer_group_id,
         };
     }
@@ -85,6 +119,7 @@ pub const Request = struct {
             return identity_only.validate();
         }
         try self.scope.validate();
+        if (self.operation == .dag_handoff_export) try self.operation.dag_handoff_export.validate(self.scope);
         if (self.operation == .artifact and !std.meta.eql(self.scope, self.operation.artifact.scope())) return error.OnlineSourceScopeChanged;
         if (self.operation == .checkpoint) {
             const checkpoint = self.operation.checkpoint;

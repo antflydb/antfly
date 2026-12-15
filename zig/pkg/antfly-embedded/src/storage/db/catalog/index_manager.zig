@@ -13438,18 +13438,33 @@ pub const IndexManager = struct {
         try self.addWithOptions(store, cfg, true, admission, old, prepared);
     }
 
-    fn requireGraphAdmission(self: *IndexManager, store: anytype, cfg: types.IndexConfig, graph: GraphConfig) !void {
+    fn requireGraphAdmission(self: *IndexManager, store: anytype, cfg: types.IndexConfig, graph: GraphConfig, opening_projection: bool) !bool {
         for (graph.edge_type_configs) |edge| {
             if (edge.topology == .dag) break;
-        } else return;
+        } else return false;
         var runtime_store = try initRuntimeStore(self.alloc, store);
         defer runtime_store.deinit();
         var read = try runtime_store.store.beginRead();
         defer read.abort();
         if (try @import("../doc_identity.zig").loadNamespaceTxn(&read)) |namespace| {
-            if (@import("../artifact_publication.zig").LocalDagBinding.requireDeclaredForProducer(self.alloc, &read, @import("../online_source_contract.zig").namespaceBytes(namespace), cfg.name, coverageGenerationForConfig(cfg), cfg.config_json)) |_| {
-                return;
+            const binding = @import("../artifact_publication.zig").LocalDagBinding;
+            const encoded = @import("../online_source_contract.zig").namespaceBytes(namespace);
+            if (binding.requireDeclaredForProducer(self.alloc, &read, encoded, cfg.name, coverageGenerationForConfig(cfg), cfg.config_json)) |_| {
+                return false;
             } else |err| if (err != error.GraphConstraintNotReady) return err;
+            if (opening_projection) {
+                const raw = read.get(index_catalog_key) catch |err| if (err == error.NotFound) return error.GraphConstraintNotReady else return err;
+                const configs = try deserializeCatalog(self.alloc, raw);
+                defer {
+                    for (configs) |*entry| entry.deinit(self.alloc);
+                    self.alloc.free(configs);
+                }
+                for (configs) |entry| {
+                    if (entry.kind == .graph and coverageGenerationForConfig(entry) == coverageGenerationForConfig(cfg) and
+                        std.mem.eql(u8, entry.name, cfg.name) and std.mem.eql(u8, entry.config_json, cfg.config_json))
+                        return binding.requirePublishedProjection(self.alloc, &read, encoded, cfg.name, coverageGenerationForConfig(cfg), cfg.config_json);
+                }
+            }
         }
         // Hosted admission can wait for its metadata activation job. A native
         // owner without a certificate has no such job to retry.
@@ -13490,7 +13505,7 @@ pub const IndexManager = struct {
         errdefer self.truncateResolvers(resolver_checkpoint);
         var stored = try indexConfigWithCoverageGeneration(self.alloc, self.io, cfg);
         errdefer stored.deinit(self.alloc);
-        try self.requireGraphAdmission(store, stored, validated);
+        _ = try self.requireGraphAdmission(store, stored, validated, false);
         try self.stageGraphReplacementResolvers(old, stored, pending.value);
         const needs_producer_replay = validated.artifact_sources.len > 0 or for (self.resolvers.items[resolver_checkpoint..]) |resolver| {
             if (self.getEnrichmentByName(resolver.source_artifact) != null) break true;
@@ -26201,7 +26216,7 @@ pub const IndexManager = struct {
                 var graph_cfg = try parseGraphConfig(self.alloc, cfg.config_json);
                 var graph_cfg_moved = false;
                 errdefer if (!graph_cfg_moved) graph_cfg.deinit(self.alloc);
-                try self.requireGraphAdmission(store, cfg, graph_cfg);
+                const sealed_donor = try self.requireGraphAdmission(store, cfg, graph_cfg, true);
                 // Fence legacy writers before backfill or any prepared source
                 // can publish the new private expiry accelerator namespace.
                 if (!read_only and graph_cfg.ttl_duration_ns != 0)
@@ -26312,7 +26327,7 @@ pub const IndexManager = struct {
                 }
 
                 if (graphEntryHasContributors(&entry) and !try entry.index.contributionOrderingReady()) {
-                    if (read_only) return error.GraphContributorMigrationRequired;
+                    if (read_only or sealed_donor) return error.GraphContributorMigrationRequired;
                     const ordering_started_ns = nowNs();
                     if (ordered_graph_generation) {
                         try entry.index.publishContributionOrderingReady();

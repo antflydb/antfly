@@ -72,6 +72,7 @@ pub fn executeJson(db: *DB, alloc: Allocator, request: wire.Request, cancellatio
             defer command.catalogs.deinit(alloc);
             break :blk try std.json.Stringify.valueAlloc(alloc, command, .{});
         },
+        .dag_handoff_export => |export_request| dagHandoffExportJson(db, alloc, export_request, cancellation),
         .source_catalog => blk: {
             const progress = try db.onlineSourceStatus(request.scope);
             if (progress.phase == .released or progress.snapshot_phase != .published) return error.OnlineSourceScopeChanged;
@@ -98,6 +99,41 @@ pub fn executeJson(db: *DB, alloc: Allocator, request: wire.Request, cancellatio
             break :blk std.json.Stringify.valueAlloc(alloc, certificate, .{});
         },
     };
+}
+
+fn dagHandoffExportJson(db: *DB, alloc: Allocator, request: wire.DagHandoffExport, cancellation: types.CancellationToken) ![]u8 {
+    const authority = @import("../../graph/dag_authority.zig").AuthorityHandoff;
+    var read = try db.core.store.beginReadTxn();
+    defer read.abort();
+    const progress = try source.status(&read, request.seal.scope);
+    const receipt = progress.dag_handoff_seal orelse return error.GraphConstraintNotReady;
+    if (progress.phase != .fenced or !std.meta.eql(receipt, try request.seal.receipt()))
+        return error.GraphConstraintAttemptConflict;
+    const cut = request.seal.cuts[request.domain_index];
+    const options: std.json.Stringify.Options = .{ .emit_strings_as_arrays = true };
+    switch (request.offset) {
+        .page => |cursor| {
+            var page = try authority.readPage(alloc, &read, cut, cursor, .{
+                .scanned = 128,
+                .bytes = request.max_bytes_per_reply,
+                .report_oversized = true,
+            });
+            defer page.deinit();
+            try cancellation.check();
+            return std.json.Stringify.valueAlloc(alloc, wire.DagHandoffExport.Page{
+                .activation_certificate = page.activation_certificate,
+                .rows = page.rows,
+                .next = page.next,
+                .oversized = page.oversized,
+            }, options);
+        },
+        .row => |range| {
+            const bytes = try authority.readRowChunk(alloc, &read, cut, range.cursor, range.offset, request.max_bytes_per_reply);
+            defer alloc.free(bytes);
+            try cancellation.check();
+            return std.json.Stringify.valueAlloc(alloc, bytes, options);
+        },
+    }
 }
 
 fn rewriteTailJson(db: *DB, alloc: Allocator, scope: source.Scope, after: u64, offset: u32, max_bytes: u32, cancellation: types.CancellationToken) ![]u8 {
@@ -801,7 +837,8 @@ fn sourceStatusJson(db: *DB, alloc: Allocator, scope: source.Scope, cancellation
     const preserve_dag = if (progress) |current| dag: {
         const enrollment = current.dag_enrollment orelse break :dag false;
         if (current.phase == .released) break :dag false;
-        try source.requireDagEnrollment(alloc, &txn, scope, enrollment, .materialized);
+        if (current.dag_handoff_seal == null)
+            try source.requireDagEnrollment(alloc, &txn, scope, enrollment, .materialized);
         break :dag true;
     } else false;
     const transferable_graph = graph: {
@@ -1352,6 +1389,16 @@ test "relational index system DAG authority handoff resumes on reopened LSM root
         _ = try authority.TransactionParticipant.resolveRetainingVote(a, &write, id, cut.owner_epoch, attempt, .accepted);
         try write.put(&foreign_archive_key, "other domain");
         _ = try Enroll.seed(&write, donor_ns, cut.donor);
+        try write.commit();
+    }
+    {
+        var donor = try DB.open(a, source_path, .{ .identity_namespace = donor_ns, .start_index_workers = false, .start_optional_runtimes = false });
+        defer donor.close();
+        const projection = donor.core.index_manager.graphIndex("network") orelse return error.TestUnexpectedResult;
+        try projection.index.addEdge("a", "b", "links", 1, 1, 1, "{}");
+        const scope = donor_scope;
+        var write = try donor.core.store.beginWriteTxn();
+        errdefer write.abort();
         const donor_catalog = (try inventory.status(a, &write, cut.donor)).ordered.?;
         try source.stage(&write, .{ .admit = .{ .scope = scope, .artifact_catalog = donor_catalog } }, 1);
         try source.stagePinned(&write, scope, @splat(12));
@@ -1391,6 +1438,16 @@ test "relational index system DAG authority handoff resumes on reopened LSM root
     var donor = try DB.open(a, source_path, .{ .identity_namespace = donor_ns, .start_index_workers = false, .start_optional_runtimes = false });
     defer donor.close();
     try std.testing.expectEqual(donor_seal_receipt, (try donor.onlineSourceStatus(donor_scope)).dag_handoff_seal.?);
+    const edges = try donor.getEdges(a, "network", "a", "links", .out);
+    defer @import("../../graph/graph.zig").GraphIndex.freeEdges(a, edges);
+    try std.testing.expectEqual(@as(usize, 1), edges.len);
+    try std.testing.expectEqualStrings("b", edges[0].target);
+    {
+        var scan = try donor.core.store.beginReadTxn();
+        defer scan.abort();
+        try std.testing.expectError(error.GraphConstraintNotReady, authority.Storage.requireActive(&scan, id));
+        try std.testing.expectError(error.GraphConstraintOwnerChanged, handoff.requireSealedProjection(&scan, id, cut.donor, cut.transition + 1, receiver_ns.shard_id));
+    }
     var before_cleanup = blk: {
         var scan = try donor.core.store.beginReadTxn();
         defer scan.abort();
@@ -1419,6 +1476,47 @@ test "relational index system DAG authority handoff resumes on reopened LSM root
     var resumed = try handoff.readPage(a, &read, cut, before_cleanup.next.?, .{ .scanned = 16, .bytes = 4096 });
     defer resumed.deinit();
     try std.testing.expect(resumed.next == null);
+    var export_request: wire.Request = .{
+        .scope = donor_scope,
+        .operation = .{ .dag_handoff_export = .{
+            .seal = .{ .scope = donor_scope, .final_cut_digest = (try donor.onlineSourceStatus(donor_scope)).cut_digest, .cuts = &.{cut} },
+            .domain_index = 0,
+            .offset = .{ .page = null },
+            .max_bytes_per_reply = 4096,
+        } },
+    };
+    {
+        const reply = try executeJson(&donor, a, export_request, .none);
+        defer a.free(reply);
+        const page = try std.json.parseFromSlice(wire.DagHandoffExport.Page, a, reply, .{});
+        defer page.deinit();
+        try std.testing.expectEqualDeep(complete.activation_certificate, page.value.activation_certificate);
+        try std.testing.expectEqualDeep(complete.rows, page.value.rows);
+        try std.testing.expect(page.value.next == null and page.value.oversized == null);
+    }
+    export_request.operation.dag_handoff_export.max_bytes_per_reply = 16;
+    {
+        const reply = try executeJson(&donor, a, export_request, .none);
+        defer a.free(reply);
+        const page = try std.json.parseFromSlice(wire.DagHandoffExport.Page, a, reply, .{});
+        defer page.deinit();
+        const oversized = page.value.oversized orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqualDeep(oversized.cursor, page.value.next.?);
+        try std.testing.expectEqual(complete.rows[0].value.len, oversized.value_bytes);
+        try std.testing.expectEqualSlices(u8, complete.rows[0].key, oversized.cursor.after);
+        export_request.operation.dag_handoff_export.offset = .{ .row = .{ .cursor = oversized.cursor, .offset = 16 } };
+        const response = try executeJson(&donor, a, export_request, .none);
+        defer a.free(response);
+        const chunk = try std.json.parseFromSlice([]const u8, a, response, .{});
+        defer chunk.deinit();
+        try std.testing.expectEqualSlices(u8, complete.rows[0].value[16..32], chunk.value);
+        export_request.operation.dag_handoff_export.offset.row.cursor.digest[0] ^= 1;
+        try std.testing.expectError(error.GraphConstraintAttemptConflict, executeJson(&donor, a, export_request, .none));
+    }
+    export_request.operation.dag_handoff_export.offset = .{ .page = null };
+    export_request.operation.dag_handoff_export.seal.final_cut_digest[0] ^= 1;
+    try std.testing.expectError(error.GraphConstraintAttemptConflict, executeJson(&donor, a, export_request, .none));
+
     const initial = try handoff.Progress.start(cut, complete.activation_certificate);
     const resumed_progress = try (try initial.advance(before_cleanup.rows)).advance(resumed.rows);
     try std.testing.expectEqualDeep(try initial.advance(complete.rows), resumed_progress);

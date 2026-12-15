@@ -1124,6 +1124,23 @@ pub const AuthorityHandoff = struct {
             return prefix.* ++ self.domain;
         }
 
+        fn read(txn: anytype, domain_id: Digest) !?Cut {
+            const raw = txn.get(&(prefix.* ++ domain_id)) catch |err| if (err == error.NotFound) return null else return err;
+            if (raw.len != encoded_size) return error.InvalidDagAuthority;
+            const cut: Cut = .{
+                .domain = raw[4..36].*,
+                .transition = std.mem.readInt(u64, raw[36..44], .little),
+                .donor = raw[44..68].*,
+                .receiver = raw[68..92].*,
+                .owner_epoch = std.mem.readInt(u64, raw[92..100], .little),
+                .revision = std.mem.readInt(u64, raw[100..108], .little),
+                .catalog_incarnation = raw[108..140].*,
+            };
+            if (!std.meta.eql(cut.domain, domain_id) or !std.mem.eql(u8, raw, &try cut.encode()))
+                return error.InvalidDagAuthority;
+            return cut;
+        }
+
         pub fn digest(self: Cut) !Digest {
             const encoded = try self.encode();
             return encoded[payload_size..].*;
@@ -1164,19 +1181,29 @@ pub const AuthorityHandoff = struct {
         const archive_prefix = TransactionParticipant.accepted_prefix;
         if (!std.mem.startsWith(u8, key, archive_prefix)) return false;
         const domain_id = try archivedDomain(key);
-        const raw = txn.get(&(prefix.* ++ domain_id)) catch |err| if (err == error.NotFound) return Receiver.isInstalling(txn, domain_id) else return err;
-        if (raw.len != Cut.encoded_size or !std.mem.eql(u8, raw[0..4], "DAH1") or
-            !std.mem.eql(u8, raw[4..36], &domain_id)) return error.InvalidDagAuthority;
-        var digest: Digest = undefined;
-        Hash.hash(raw[0..Cut.payload_size], &digest, .{});
-        if (!std.mem.eql(u8, raw[Cut.payload_size..], &digest)) return error.InvalidDagAuthority;
-        return true;
+        if (try Cut.read(txn, domain_id) != null) return true;
+        return Receiver.isInstalling(txn, domain_id);
+    }
+
+    /// A published graph projection can reopen on a frozen donor while
+    /// its ledger is being copied. A retiring domain without an exact
+    /// handoff seal, or an incoming receiver, confers no such authority.
+    pub fn requireSealedProjection(txn: anytype, domain_id: Digest, donor: [24]u8, transition: u64, receiver_group: u64) !void {
+        const cut = (try Cut.read(txn, domain_id)) orelse return error.GraphConstraintNotReady;
+        if (cut.transition != transition or !std.meta.eql(cut.donor, donor) or
+            std.mem.readInt(u64, cut.receiver[8..16], .big) != receiver_group)
+            return error.GraphConstraintOwnerChanged;
+        _ = try requireSealedState(txn, cut);
     }
 
     fn requireSealed(txn: anytype, cut: Cut) ![33]u8 {
         const encoded = try cut.encode();
         const saved = txn.get(&cut.key()) catch |err| if (err == error.NotFound) return error.GraphConstraintNotReady else return err;
         if (!std.mem.eql(u8, saved, &encoded)) return error.GraphConstraintAttemptConflict;
+        return requireSealedState(txn, cut);
+    }
+
+    fn requireSealedState(txn: anytype, cut: Cut) ![33]u8 {
         const state = try Storage.load(txn, cut.domain);
         if (state.phase != .retiring or state.owner_epoch != cut.owner_epoch or state.revision != cut.revision or state.pending != null)
             return error.InvalidDagAuthority;
@@ -1201,6 +1228,7 @@ pub const AuthorityHandoff = struct {
         activation_certificate: [33]u8,
         rows: []const Row,
         next: ?Cursor,
+        oversized: ?OversizedRow = null,
 
         pub const Row = struct { key: []const u8, value: []const u8 };
 
@@ -1210,11 +1238,31 @@ pub const AuthorityHandoff = struct {
         }
     };
 
+    pub const OversizedRow = struct {
+        cursor: Cursor,
+        value_bytes: usize,
+    };
+
+    /// A bounded read of an oversized row. Its cursor identifies the cut
+    /// and the exact key, and resumes the page scan strictly after that row.
+    pub fn readRowChunk(alloc: A, txn: anytype, cut: Cut, row: Cursor, offset: usize, capacity: usize) ![]u8 {
+        if (capacity == 0 or capacity > 512 * 1024 or row.after.len > 512 * 1024)
+            return error.GraphConstraintCapacity;
+        _ = try requireSealed(txn, cut);
+        if (!std.meta.eql(row.digest, Cursor.checksum(try cut.digest(), row.after)) or
+            !try Receiver.ownsLedgerKey(cut.domain, row.after))
+            return error.GraphConstraintAttemptConflict;
+        const value = txn.get(row.after) catch |err| if (err == error.NotFound) return error.GraphConstraintAttemptConflict else return err;
+        if (offset >= value.len) return error.GraphConstraintAttemptConflict;
+        return alloc.dupe(u8, value[offset..][0..@min(capacity, value.len - offset)]);
+    }
+
     pub const Limits = struct {
         /// Includes archived votes of unrelated domains inspected while
         /// scanning the legacy transaction-first archive.
         scanned: usize,
         bytes: usize,
+        report_oversized: bool = false,
     };
 
     // Canonical physical order. Prepared packets, activation scratch rows,
@@ -1290,7 +1338,20 @@ pub const AuthorityHandoff = struct {
                         if (include) {
                             const size = entry.key.len +| entry.value.len;
                             if (size > limits.bytes - bytes) {
-                                if (scanned == 0) return error.GraphConstraintCapacity;
+                                if (scanned == 0) {
+                                    if (!limits.report_oversized or entry.key.len > 512 * 1024) return error.GraphConstraintCapacity;
+                                    const row: Cursor = .{
+                                        .digest = Cursor.checksum(cut_digest, entry.key),
+                                        .after = try scratch.dupe(u8, entry.key),
+                                    };
+                                    return .{
+                                        .arena = arena,
+                                        .activation_certificate = certificate,
+                                        .rows = &.{},
+                                        .next = row,
+                                        .oversized = .{ .cursor = row, .value_bytes = entry.value.len },
+                                    };
+                                }
                                 more = true;
                                 break;
                             }

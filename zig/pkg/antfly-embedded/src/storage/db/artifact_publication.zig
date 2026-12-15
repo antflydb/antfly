@@ -1637,6 +1637,21 @@ pub const LocalDagBinding = struct {
     }
 
     pub fn requireDeclaredForProducer(alloc: std.mem.Allocator, txn: anytype, source_namespace: [24]u8, producer_name: []const u8, generation: u64, config_json: []const u8) !void {
+        _ = try checkDeclaredForProducer(alloc, txn, source_namespace, producer_name, generation, config_json, null);
+    }
+
+    /// Read admission for a previously published projection. New index
+    /// admission and catalog publication still require active authority.
+    pub fn requirePublishedProjection(alloc: std.mem.Allocator, txn: anytype, source_namespace: [24]u8, producer_name: []const u8, generation: u64, config_json: []const u8) !bool {
+        const topology = @import("relational/integrity/topology.zig");
+        const fence = try topology.current(txn);
+        return checkDeclaredForProducer(alloc, txn, source_namespace, producer_name, generation, config_json, if (fence) |value|
+            if (value.role == .merge_source and std.meta.eql(@import("online_source_contract.zig").namespaceBytes(value.namespace), source_namespace)) value else null
+        else
+            null);
+    }
+
+    fn checkDeclaredForProducer(alloc: std.mem.Allocator, txn: anytype, source_namespace: [24]u8, producer_name: []const u8, generation: u64, config_json: []const u8, donor_fence: ?@import("relational/integrity/topology.zig").Fence) !bool {
         const syntax = try std.json.parseFromSlice(std.json.Value, alloc, config_json, .{ .parse_numbers = false });
         defer syntax.deinit();
         var constrained: usize = 0;
@@ -1648,9 +1663,9 @@ pub const LocalDagBinding = struct {
                 if (topology == .string and std.mem.eql(u8, topology.string, "dag")) constrained += 1;
             };
         }
-        if (constrained == 0 and !try hasBindings(txn)) return;
+        if (constrained == 0 and !try hasBindings(txn)) return false;
         const parsed = (try readForProducer(alloc, txn, source_namespace, producer_name, generation)) orelse {
-            if (constrained == 0) return;
+            if (constrained == 0) return false;
             return error.GraphConstraintNotReady;
         };
         // A certified generation keeps its original domain membership.
@@ -1666,6 +1681,7 @@ pub const LocalDagBinding = struct {
                 return error.InvalidDagDomain;
         }
         const dag = @import("../../graph/dag_authority.zig");
+        var sealed = false;
         for (config.edge_type_configs) |edge| {
             if (edge.topology != .dag) continue;
             const found = for (parsed.value.edge_types) |name| {
@@ -1681,8 +1697,17 @@ pub const LocalDagBinding = struct {
             // A remote source binding was installed under the activation
             // fence. Catalog refresh preserves that binding while mutations
             // still require read-indexed evidence from its authority root.
-            if (remote == null) _ = try dag.Storage.requireActive(txn, id);
+            if (remote == null) {
+                _ = dag.Storage.requireActive(txn, id) catch |err| {
+                    if (err != error.GraphConstraintNotReady) return err;
+                    const fence = donor_fence orelse return err;
+                    try dag.AuthorityHandoff.requireSealedProjection(txn, id, source_namespace, fence.transition_id, fence.peer_group_id);
+                    sealed = true;
+                    continue;
+                };
+            }
         }
+        return sealed;
     }
 
     fn validate(self: LocalDagBinding) !void {

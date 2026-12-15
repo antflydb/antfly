@@ -842,8 +842,12 @@ same transaction. Checkpoint pages carry the adjacency, membership,
 contributor state, terminal receipts, and archived votes. Transaction cleanup preserves
 votes in the sealed donor and the staging receiver. A cursor can resume
 against the same sealed donor after restart, even when cleanup removed an
-unrelated vote at the cursor position. The receiver persists page progress
-with the data and activates at the next owner epoch only after matching
+unrelated vote at the cursor position. The donor can reopen its published
+graph projection under the merge fence while the sealed ledger denies new
+cycle reservations. Private export reads verify the exact ordered seal
+receipt. They page the ledger and return oversized row values in bounded
+chunks. The receiver persists page progress with the data and activates
+at the next owner epoch only after matching
 the authenticated manifest. The old epoch still serves historical
 receipts. Ordered data publication activates
 the receiver ledger, redirects each fenced producer to the new authority,

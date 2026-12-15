@@ -15732,6 +15732,20 @@ pub const DataServer = struct {
         const mounted = host.workRoutingMount(group, assignment.placement, token) orelse return error.ShardWorkChanged;
         const source = self.kernel_owner_source orelse return error.StorageKernelOwnerUnavailable;
         const contract = @import("../api/online_merge_io.zig").contract;
+        if (request.operation == .dag_handoff_export) {
+            const export_request = request.operation.dag_handoff_export;
+            var snapshot = (try self.status_source.linearizableSnapshot(context)) orelse return error.ReadUnavailable;
+            defer self.status_source.freeAdminSnapshot(&snapshot);
+            const record = try @import("../replication/online_merge_write.zig").catalogRecord(&snapshot, assignment.placement, group, request.scope.fence.transition_id);
+            const state = record.online orelse return error.OnlineSourceScopeChanged;
+            const enrollment = state.dag_enrollment orelse return error.OnlineSourceScopeChanged;
+            try state.validateRecord(record);
+            if (state.phase != .cutover or record.rollback_reason != null or !std.meta.eql(state.scope, request.scope) or
+                !std.meta.eql(state.final_cut_digest, export_request.seal.final_cut_digest) or
+                !enrollment.authority().eql(request.scope.fence.namespace) or enrollment.domain_count != export_request.seal.cuts.len or
+                !std.meta.eql(assignment.placement.metadata_incarnation, export_request.seal.cuts[0].catalog_incarnation) or
+                !std.mem.eql(u8, record.table_contract.table_name, table)) return error.OnlineSourceScopeChanged;
+        }
         if (assignment.placement.retained_merge) |transition| {
             if (request.operation != .status or request.operation.status != .donor or
                 request.scope.fence.transition_id != transition) return error.OnlineSourceScopeChanged;
