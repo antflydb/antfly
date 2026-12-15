@@ -377,6 +377,11 @@ pub const PrimaryStoreOwner = union(enum) {
         };
     }
 
+    pub fn walProtection(self: *PrimaryStoreOwner) ?*const lsm_backend_mod.WalProtection {
+        const backend = self.lsmBackend() orelse return null;
+        return backend.options.wal_protection;
+    }
+
     pub fn indexProtection(self: *PrimaryStoreOwner) db_config.IndexProtection {
         const backend = self.lsmBackend() orelse return .plaintext;
         if (backend.owned_directory_protection) |parent| return .{ .directory = parent };
@@ -3683,10 +3688,6 @@ pub fn openCoreResourcesFromPrimaryStore(
     };
     owned_index_repair_checkpoint = index_repair_checkpoint;
 
-    const change_journal_path = try std.fmt.allocPrint(alloc, "{s}/change_journal", .{path});
-    defer alloc.free(change_journal_path);
-    const change_journal_path_z = try alloc.dupeSentinel(u8, change_journal_path, 0);
-    defer alloc.free(change_journal_path_z);
     var journal_options = changeJournalOpenOptionsForPrimaryKind(
         map_size,
         no_sync,
@@ -3696,14 +3697,12 @@ pub fn openCoreResourcesFromPrimaryStore(
         change_journal_storage,
         read_only,
     );
-    journal_options.lsm_options.wal_enabled = row_wal_enabled;
-    journal_options.lsm_options.sql_unlogged = !row_wal_enabled;
     if (change_journal_directory_key) |directory_key| {
         if (journal_options.backend != .lsm) return error.InvalidPrimaryKeyPolicyBinding;
         journal_options.lsm_options.directory_key = directory_key;
         journal_options.lsm_options.backend.create_if_missing = create_managed_storage;
     }
-    change_journal.* = try change_journal_mod.Journal.open(change_journal_path_z, journal_options);
+    try change_journal_mod.openForPrimary(change_journal, alloc, path, journal_options, owned_primary_store_owner.walProtection(), row_wal_enabled);
     errdefer {
         change_journal.close();
     }

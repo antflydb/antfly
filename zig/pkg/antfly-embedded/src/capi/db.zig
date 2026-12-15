@@ -4215,6 +4215,26 @@ test "capi directory keyring admits the root and named tables and keeps imported
         defer a.free(table_envelope);
         try std.testing.expectEqualStrings(root_owner, (try record.decode(root_envelope)).identity.key);
         try std.testing.expect(!std.mem.eql(u8, root_owner, (try record.decode(table_envelope)).identity.key));
+
+        // Both the original and the imported generation must bind local
+        // journals to their own primary, including named table directories.
+        const mount = try @import("directory_keys.zig").Mount.init(a, .{ .owner = root_owner, .keyring_path = key_path });
+        defer mount.deinit();
+        var table_owner: [64]u8 = undefined;
+        for ([_]bool{ false, true }) |is_table| {
+            const managed = if (is_table) mount.table(2, &table_owner) else mount.root();
+            var material = try @import("../common/directory_key.zig").open(a, managed, if (is_table) table_envelope else root_envelope);
+            defer material.deinit();
+            var primary_scope = @import("../storage/lsm_backend/mod.zig").WalProtection.initForManaged(io, &material);
+            defer primary_scope.deinit();
+            var journal = primary_scope.deriveIndex("change_journal", "antfly/directory/change-journal/v1");
+            defer journal.deinit();
+            const marker_path = try std.fs.path.join(a, &.{ std.fs.path.dirname(if (is_table) named_key else root_key).?, "change_journal/wal.protection" });
+            defer a.free(marker_path);
+            const marker = try tmp.dir.readFileAlloc(io, marker_path, a, .limited(65));
+            defer a.free(marker);
+            try std.testing.expectEqualSlices(u8, &journal.runMarker(), marker);
+        }
     }
 }
 

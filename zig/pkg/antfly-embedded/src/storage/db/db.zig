@@ -30159,6 +30159,29 @@ pub const DB = struct {
                 }
             } else try db_core.importChangeJournalSnapshot(alloc, &opened_primary.store, snapshot_root);
         }
+        // A physical cut carries the primary replay state, not the local
+        // change journal. Seal the recipient's journal before the first
+        // read-only validation. Replica restores provision explicit journal
+        // envelopes separately when they rebind the primary.
+        if (physical_primary and opts.change_journal_directory_key == null) {
+            if (opened_primary.owner.walProtection()) |parent| {
+                const journal_opts = db_core.changeJournalOpenOptionsForPrimaryKind(
+                    opts.map_size,
+                    opts.no_sync,
+                    .lsm,
+                    db_config.resolvedPrimaryLsmStorage(opts.primary_backend, opts.storage),
+                    opts.change_journal_backend,
+                    opts.change_journal_storage,
+                    false,
+                );
+                if (journal_opts.backend == .lsm) {
+                    var journal: change_journal_mod.Journal = undefined;
+                    try change_journal_mod.openForPrimary(&journal, alloc, path, journal_opts, parent, opts.sql_persistence == null);
+                    defer journal.close();
+                    try journal.sync(true);
+                }
+            }
+        }
         // The candidate root owns its identity. Creating it while the staged
         // capability is still held makes identity part of the durable tree
         // that is sealed and atomically published, rather than an open-time
@@ -106401,6 +106424,95 @@ test "db managed primary key policy binds document and relational directory owne
         try db.batch(.{ .writes = &.{.{ .key = "row:1", .value = "{}" }} });
     }
     try std.testing.expectError(error.ImmutableTableStorageSettings, DB.open(a, historical_path.path(), opts));
+}
+
+test "db mounted primary protects change journal bytes and rejects owner substitution" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "ring", .data =
+        \\{"active":"a","keys":[{"id":"a","key":"abababababababababababababababababababababababababababababababab"}]}
+    });
+    const path = try tmp.dir.realPathFileAlloc(io, "ring", a);
+    defer a.free(path);
+    var ring = @import("../../common/secret_keyring.zig").Keyring{ .alloc = a, .io = io, .path = path };
+    const secret = "private-journal-data-26a2954fc801";
+    for ([_]bool{ false, true }) |explicit| {
+        var directory = try TestDirectory.init("journal-inheritance");
+        defer directory.cleanup();
+        const journal_path = try std.fmt.allocPrintSentinel(a, "{s}/change_journal", .{directory.path()}, 0);
+        defer a.free(journal_path);
+        var options = OpenOptions{ .start_optional_runtimes = false, .start_index_workers = false };
+        options.primary_backend.lsm.directory_key = .{ .io = io, .owner = "table", .provider = ring.provider(), .required_wal_cipher = .aes256_gcm };
+        if (explicit) options.change_journal_directory_key = .{ .io = io, .owner = "journal", .provider = ring.provider() };
+        var sequence: u64 = undefined;
+        {
+            var db = try DB.open(a, directory.path(), options);
+            defer db.close();
+            // Keep the live record in the mutable tree until the explicit
+            // checkpoint so both physical representations can be inspected.
+            db.core.change_journal.wal_impl.store_owner.lsm.backend.options.flush_threshold = 1 << 20;
+            sequence = try db.core.change_journal.appendOpaque(secret);
+            const physical = db.core.change_journal.wal_impl.store_owner.lsm.backend;
+            if (physical.options.wal_protection == null) return error.TestUnprotectedJournal;
+            if (!physical.options.wal_enabled) return error.TestJournalWalDisabled;
+            try std.testing.expectEqualStrings(journal_path, physical.root_dir.?);
+            var journal = try std.Io.Dir.cwd().openDir(io, journal_path, .{});
+            defer journal.close(io);
+            var logs = try journal.openDir(io, "wal", .{ .iterate = true });
+            defer logs.close(io);
+            var it = logs.iterate();
+            var seen: usize = 0;
+            while (try it.next(io)) |entry| {
+                if (!std.mem.endsWith(u8, entry.name, ".log")) continue;
+                const bytes = try logs.readFileAlloc(io, entry.name, a, .limited(16 << 20));
+                defer a.free(bytes);
+                if (bytes.len == 0) continue;
+                try std.testing.expect(bytes.len > secret.len);
+                try std.testing.expect(std.mem.indexOf(u8, bytes, secret) == null);
+                try std.testing.expectEqual(@as(u16, if (explicit) 2 else 3), std.mem.readInt(u16, bytes[4..6], .little));
+                seen += 1;
+            }
+            try std.testing.expect(seen > 0);
+            try db.core.change_journal.sync(true);
+            const marker = try journal.readFileAlloc(io, "wal.protection", a, .limited(65));
+            defer a.free(marker);
+            const primary = db.core.primary_store_owner.lsmBackend().?.owned_directory_protection.?;
+            if (std.mem.eql(u8, marker, &primary.runMarker())) return error.TestJournalKeyReuse;
+            if (!explicit) {
+                try std.testing.expectError(error.FileNotFound, journal.access(io, @import("../../common/directory_key.zig").basename, .{}));
+            }
+            try db.core.change_journal.checkpointAfterDurableBoundary();
+            var pin = try db.core.change_journal.wal_impl.pinNativeCheckpoint();
+            defer pin.deinit();
+            try std.testing.expect(pin.run_paths.len != 0);
+            for (pin.run_paths) |run| {
+                const raw = try pin.storage.readFileAlloc(a, run, 16 << 20);
+                defer a.free(raw);
+                try std.testing.expect(std.mem.indexOf(u8, raw, secret) == null);
+            }
+        }
+        if (explicit) {
+            var missing = options;
+            missing.change_journal_directory_key = null;
+            try std.testing.expectError(error.LsmDirectoryKeyRequired, DB.open(a, directory.path(), missing));
+        } else {
+            try std.testing.expectError(error.LsmWalKeyRequired, change_journal_mod.Journal.open(journal_path, .{}));
+            var wrong = lsm_backend_mod.WalProtection.initForDirectory(io, &@splat(8), @splat(1));
+            defer wrong.deinit();
+            try std.testing.expectError(error.AuthenticationFailed, change_journal_mod.Journal.open(journal_path, .{ .lsm_options = .{ .wal_protection = &wrong } }));
+        }
+        var db = try DB.open(a, directory.path(), options);
+        defer db.close();
+        const entries = try db.core.change_journal.iterateOpaqueFrom(a, sequence);
+        defer {
+            for (entries) |*entry| entry.deinit(a);
+            a.free(entries);
+        }
+        try std.testing.expectEqual(1, entries.len);
+        try std.testing.expectEqualStrings(secret, entries[0].payload);
+    }
 }
 
 test "db managed directory key splits with a durable independent child identity" {

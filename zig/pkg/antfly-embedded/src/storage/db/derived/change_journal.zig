@@ -24,6 +24,37 @@ pub const Journal = derived_log_mod.DerivedLog;
 pub const StorageBackend = derived_log_mod.StorageBackend;
 pub const OpenOptions = derived_log_mod.OpenOptions;
 
+/// Open at the journal's final address. Replica owners may supply their
+/// own independently wrapped journal key. Other durable journals inherit
+/// the mounted primary's cipher policy and a distinct WAL and run key.
+pub fn openForPrimary(
+    journal: *Journal,
+    alloc: Allocator,
+    root: []const u8,
+    options: OpenOptions,
+    primary: ?*const @import("../../lsm_backend/mod.zig").WalProtection,
+    row_wal_enabled: bool,
+) !void {
+    const path = try std.fmt.allocPrintSentinel(alloc, "{s}/change_journal", .{root}, 0);
+    defer alloc.free(path);
+    var opts = options;
+    opts.lsm_options.wal_enabled = row_wal_enabled;
+    opts.lsm_options.sql_unlogged = !row_wal_enabled;
+    if (comptime @import("builtin").os.tag != .freestanding) {
+        if (opts.backend == .lsm and opts.lsm_options.directory_key == null) {
+            if (primary) |owner| {
+                if (opts.lsm_options.wal_protection != null) return error.LsmProtectionModeMismatch;
+                journal.inherited_scope = owner.deriveIndex("change_journal", "antfly/directory/change-journal/v1");
+                errdefer journal.inherited_scope.?.deinit();
+                opts.lsm_options.wal_protection = &journal.inherited_scope.?;
+                journal.wal_impl = try Journal.openWal(path, opts);
+                return;
+            }
+        }
+    }
+    journal.* = try Journal.open(path, opts);
+}
+
 pub const TargetHint = enum {
     enrichment,
     full_text,

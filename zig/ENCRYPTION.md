@@ -2962,6 +2962,28 @@ coverage for every artifact. The macOS arm64 CLI `bad287d1ee05` passed
 six Lite checks covering independent keys, legacy wide keys, AFB and
 AFE restore, historical cipher reads and deferred index reopen.
 
+A durable [change journal](pkg/antfly-embedded/src/storage/db/derived/change_journal.zig)
+inherits the mounted LSM primary's protection unless the owner supplies
+an independent journal envelope. The inherited journal derives separate
+WAL and sorted-run keys under the `antfly/directory/change-journal/v1`
+domain at open. It follows the primary's write cipher policy and clears
+its keys after the final flush. Retain the primary envelope and wrapping
+key to recover these journals. Rewrapping the primary leaves the derived
+keys unchanged. Replica deployments with independent journal envelopes
+must retain those envelopes and their wrapping keys too.
+
+Native restore imports replay state into the primary. During staging it
+initializes the local journal before read-only validation. An existing
+protected journal must authenticate with its original key. A plaintext
+journal cannot be reopened as protected in place. Migrate released
+plaintext stores through a fresh protected destination. There is no
+upgrade path for intermediate encrypted PR formats.
+
+Stripped Debug checks inspected live journal WAL bytes and checkpoint
+runs, verified cold reads and rejected missing or substituted keys.
+The embedded C API test checked the journal protection markers against
+each root and named table's primary key before and after archive import.
+
 The [SQL spill manager](pkg/antfly-embedded/src/sql/spill.zig) owns the
 protection decision for all its files. Query operators, lake segment
 builders, distributed workers and search callers supply budgets and
