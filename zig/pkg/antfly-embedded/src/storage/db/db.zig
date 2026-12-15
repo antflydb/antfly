@@ -106460,6 +106460,9 @@ test "db mounted primary protects change journal bytes and rejects owner substit
             try std.testing.expectEqualStrings(journal_path, physical.root_dir.?);
             var journal = try std.Io.Dir.cwd().openDir(io, journal_path, .{});
             defer journal.close(io);
+            const primary_root = db.core.primary_store_owner.lsmBackend().?.root_dir.?;
+            const envelope = try std.fs.path.join(a, &.{ if (explicit) journal_path else primary_root, @import("../../common/directory_key.zig").basename });
+            defer a.free(envelope);
             var logs = try journal.openDir(io, "wal", .{ .iterate = true });
             defer logs.close(io);
             var it = logs.iterate();
@@ -106472,6 +106475,24 @@ test "db mounted primary protects change journal bytes and rejects owner substit
                 try std.testing.expect(bytes.len > secret.len);
                 try std.testing.expect(std.mem.indexOf(u8, bytes, secret) == null);
                 try std.testing.expectEqual(@as(u16, if (explicit) 2 else 3), std.mem.readInt(u16, bytes[4..6], .little));
+                const wal_path = try logs.realPathFileAlloc(io, entry.name, a);
+                defer a.free(wal_path);
+                const report = try @import("../../common/backup_files.zig").verifyDirectoryWalSegment(a, io, .{
+                    .path = wal_path,
+                    .envelope = envelope,
+                    .owner = if (explicit) "journal" else "table",
+                    .keyring = path,
+                    .lane = .main,
+                    .segment = try std.fmt.parseInt(u64, std.fs.path.stem(entry.name), 10),
+                    .lsm_scope = if (explicit) null else .change_journal,
+                    .index_name = if (explicit) null else "change_journal",
+                }, 16 << 20);
+                defer a.free(report);
+                const evidence = try std.json.parseFromSlice(std.json.Value, a, report, .{});
+                defer evidence.deinit();
+                try std.testing.expectEqualStrings("a", evidence.value.object.get("wrapping_key_id").?.string);
+                const count = if (explicit) "xchacha20_poly1305_records" else "aes256_gcm_records";
+                try std.testing.expect(evidence.value.object.get(count).?.integer > 0);
                 seen += 1;
             }
             try std.testing.expect(seen > 0);

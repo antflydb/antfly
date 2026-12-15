@@ -12287,11 +12287,16 @@ fn implementationTests() type {
             var parent = WalProtection.initForManaged(io, &material);
             defer parent.deinit();
             for (std.enums.values(backups.IndexLsmScope)) |scope_type| {
+                const scope_name = if (scope_type == .change_journal) "change_journal" else "profiles";
+                const wrong_name_error = if (scope_type == .change_journal) error.InvalidArgument else error.AuthenticationFailed;
                 const dir_name = @tagName(scope_type);
                 try tmp.dir.createDir(io, dir_name, .default_dir);
                 const root = try tmp.dir.realPathFileAlloc(io, dir_name, a);
                 defer a.free(root);
-                var scope = scope_type.derive(&parent, "profiles");
+                var scope = if (scope_type == .change_journal)
+                    parent.deriveIndex("change_journal", "antfly/directory/change-journal/v1")
+                else
+                    scope_type.derive(&parent, scope_name);
                 defer scope.deinit();
                 var db = try Backend.open(a, root, .{ .wal_protection = &scope, .compact_threshold_runs = 32 });
                 defer db.close();
@@ -12311,7 +12316,7 @@ fn implementationTests() type {
                     .lane = .main,
                     .segment = 1,
                     .lsm_scope = scope_type,
-                    .index_name = "profiles",
+                    .index_name = scope_name,
                 };
                 const wal_report = try backups.verifyDirectoryWalSegment(a, io, wal_request, 64 * 1024);
                 defer a.free(wal_report);
@@ -12319,8 +12324,8 @@ fn implementationTests() type {
                 defer decoded_wal.deinit();
                 try std.testing.expectEqual(@as(i64, 1), decoded_wal.value.object.get("aes256_gcm_records").?.integer);
                 wal_request.index_name = "another-index";
-                try std.testing.expectError(error.AuthenticationFailed, backups.verifyDirectoryWalSegment(a, io, wal_request, 64 * 1024));
-                wal_request.index_name = "profiles";
+                try std.testing.expectError(wrong_name_error, backups.verifyDirectoryWalSegment(a, io, wal_request, 64 * 1024));
+                wal_request.index_name = scope_name;
                 wal_request.lsm_scope = if (scope_type == .text_catalog) .text_wal else .text_catalog;
                 try std.testing.expectError(error.AuthenticationFailed, backups.verifyDirectoryWalSegment(a, io, wal_request, 64 * 1024));
                 try db.ingestSortedTableEntries(&.{.{ .key = "first-run", .value = "private" }});
@@ -12334,7 +12339,7 @@ fn implementationTests() type {
                     .kind = .lsm_run,
                     .artifact_id = run.id,
                     .lsm_scope = scope_type,
-                    .index_name = "profiles",
+                    .index_name = scope_name,
                 };
                 const run_report = try backups.verifyDirectoryIndexArtifact(a, io, run_request, 64 * 1024);
                 defer a.free(run_report);
@@ -12342,7 +12347,7 @@ fn implementationTests() type {
                 defer decoded_run.deinit();
                 try std.testing.expectEqualStrings("aes256-gcm", decoded_run.value.object.get("index_cipher").?.string);
                 run_request.index_name = "another-index";
-                try std.testing.expectError(error.AuthenticationFailed, backups.verifyDirectoryIndexArtifact(a, io, run_request, 64 * 1024));
+                try std.testing.expectError(wrong_name_error, backups.verifyDirectoryIndexArtifact(a, io, run_request, 64 * 1024));
                 const segment_id = db.manifest_journal.active_segment;
                 const journal = try manifest_set.pathAlloc(a, root, segment_id, .journal);
                 defer a.free(journal);
@@ -12357,7 +12362,7 @@ fn implementationTests() type {
                     .manifest_id = segment_id,
                     .sequence = std.mem.readInt(u64, wire[16..24], .little),
                     .lsm_scope = scope_type,
-                    .index_name = "profiles",
+                    .index_name = scope_name,
                 };
                 const journal_report = try backups.verifyDirectoryManifestArtifact(a, io, journal_request, 64 * 1024);
                 defer a.free(journal_report);
@@ -12365,7 +12370,7 @@ fn implementationTests() type {
                 defer decoded_journal.deinit();
                 try std.testing.expect(decoded_journal.value.object.get("aes256_gcm_frames").?.integer > 0);
                 journal_request.index_name = "another-index";
-                try std.testing.expectError(error.AuthenticationFailed, backups.verifyDirectoryManifestArtifact(a, io, journal_request, 64 * 1024));
+                try std.testing.expectError(wrong_name_error, backups.verifyDirectoryManifestArtifact(a, io, journal_request, 64 * 1024));
 
                 var cut = try db.pinNativeCheckpoint();
                 defer cut.deinit();
@@ -12382,7 +12387,7 @@ fn implementationTests() type {
 
                 // Earlier writers used XChaCha for the manifest even when the
                 // immutable runs in this index used AES.
-                var historical = scope_type.derive(&parent, "profiles");
+                var historical = scope_type.derive(&parent, scope_name);
                 defer historical.deinit();
                 historical.required_write_suite = null;
                 historical.setWriteSuite(.xchacha20_poly1305);
@@ -12392,7 +12397,7 @@ fn implementationTests() type {
                 defer a.free(old_copy);
                 _ = try cut.materialize(io, old_copy, .none);
 
-                const cut_identity: cuts.IndexCheckpoint = .{ .envelope = envelope, .lsm_scope = scope_type, .index_name = "profiles" };
+                const cut_identity: cuts.IndexCheckpoint = .{ .envelope = envelope, .lsm_scope = scope_type, .index_name = scope_name };
                 for ([_][]const u8{ copy, old_copy }, [_][]const u8{ "aes256-gcm", "xchacha20-poly1305" }) |path, manifest_suite| {
                     const report = try cuts.verifyIndexCheckpoint(a, io, path, managed, 128 * 1024, cut_identity);
                     defer a.free(report);
@@ -12400,12 +12405,12 @@ fn implementationTests() type {
                     defer parsed.deinit();
                     try std.testing.expectEqualStrings("directory_index_checkpoint", parsed.value.object.get("format").?.string);
                     try std.testing.expectEqualStrings(@tagName(scope_type), parsed.value.object.get("lsm_scope").?.string);
-                    try std.testing.expectEqualStrings("profiles", parsed.value.object.get("index_name").?.string);
+                    try std.testing.expectEqualStrings(scope_name, parsed.value.object.get("index_name").?.string);
                     try std.testing.expectEqualStrings(manifest_suite, parsed.value.object.get("manifest_cipher").?.string);
                     try std.testing.expectEqual(@as(i64, @intCast(cut.run_ids.len)), parsed.value.object.get("aes256_gcm_runs").?.integer);
                     var wrong_identity = cut_identity;
                     wrong_identity.index_name = "another-index";
-                    try std.testing.expectError(error.AuthenticationFailed, cuts.verifyIndexCheckpoint(a, io, path, managed, 128 * 1024, wrong_identity));
+                    try std.testing.expectError(wrong_name_error, cuts.verifyIndexCheckpoint(a, io, path, managed, 128 * 1024, wrong_identity));
                     try std.testing.expectError(error.BackupInputLimitExceeded, cuts.verifyIndexCheckpoint(a, io, path, managed, 1024, cut_identity));
                     var restored = try Backend.open(a, path, .{ .wal_protection = &scope, .backend = .{ .read_only = true, .create_if_missing = false } });
                     defer restored.close();

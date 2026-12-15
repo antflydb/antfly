@@ -28,15 +28,19 @@ pub const overhead = header_len + tag_len;
 pub const Lane = enum(u8) { main, changefeed };
 
 /// Domain separation shared by writers and retained-file readers for the
-/// index stores that use the directory LSM formats.
+/// child stores that use the directory LSM formats.
 pub const IndexLsmScope = enum {
     text_catalog,
     text_wal,
     sparse,
     hbc_compatibility,
+    change_journal,
+
+    pub const journal_name = "change_journal";
 
     pub fn minimumIndexFormat(self: IndexLsmScope) directory_key.IndexFormat {
         return switch (self) {
+            .change_journal => .primary,
             .text_catalog, .text_wal => .text,
             .sparse => .sparse,
             .hbc_compatibility => .dense_lsm,
@@ -45,6 +49,7 @@ pub const IndexLsmScope = enum {
 
     pub fn derive(self: IndexLsmScope, parent: *const Protection, index_name: []const u8) Protection {
         return switch (self) {
+            .change_journal => parent.deriveIndex(index_name, "antfly/directory/change-journal/v1"),
             .text_catalog => parent.deriveIndex(index_name, "antfly/directory/text-main/v1"),
             .text_wal => parent.deriveIndex(index_name, "antfly/directory/text-wal/v1"),
             .sparse => parent.deriveIndex(index_name, "antfly/directory/sparse-index/v1"),
@@ -58,6 +63,7 @@ pub const IndexLsmScope = enum {
 
     pub fn deriveEnrolled(self: IndexLsmScope, parent: *const Protection, index_name: []const u8) !Protection {
         if (index_name.len == 0) return error.InvalidArgument;
+        if (self == .change_journal and !std.mem.eql(u8, index_name, journal_name)) return error.InvalidArgument;
         if (!parent.index_format.includes(self.minimumIndexFormat())) return error.LsmDirectoryIndexProtectionRequired;
         return self.derive(parent, index_name);
     }

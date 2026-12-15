@@ -61,7 +61,13 @@ INDEX_ARTIFACT_KINDS = (
     "hbc_posting_segment",
     "lsm_run",
 )
-INDEX_LSM_SCOPES = ("text_catalog", "text_wal", "sparse", "hbc_compatibility")
+INDEX_LSM_SCOPES = (
+    "text_catalog",
+    "text_wal",
+    "sparse",
+    "hbc_compatibility",
+    "change_journal",
+)
 CONTROL_SEGMENT_KINDS = {
     "exact_vector": "exact_vector_block",
     "source_vector": "source_vector_block",
@@ -238,6 +244,28 @@ def valid_transfer_scope(scope):
         isinstance(scope, str)
         and re.fullmatch("[0-9a-f]{32}", scope)
         and int(scope, 16) != 0
+    )
+
+
+def valid_lsm_scope(copy):
+    scope = copy["lsm_scope"]
+    name = copy.get("index_name")
+    return (
+        copy["format"]
+        in (
+            "directory_wal_segment",
+            "directory_manifest_artifact",
+            "directory_index_artifact",
+            "directory_index_checkpoint",
+        )
+        and (
+            copy["format"] != "directory_index_artifact"
+            or copy.get("kind") == "lsm_run"
+        )
+        and scope in INDEX_LSM_SCOPES
+        and isinstance(name, str)
+        and bool(name)
+        and (scope != "change_journal" or name == "change_journal")
     )
 
 
@@ -501,18 +529,7 @@ def inventory(raw):
         ):
             raise ValueError(f"invalid index checkpoint envelope digest at index {i}")
         if "lsm_scope" in copy:
-            if (
-                fmt
-                not in (
-                    "directory_wal_segment",
-                    "directory_manifest_artifact",
-                    "directory_index_artifact",
-                    "directory_index_checkpoint",
-                )
-                or copy["lsm_scope"] not in INDEX_LSM_SCOPES
-                or not isinstance(copy.get("index_name"), str)
-                or not copy["index_name"]
-            ):
+            if not valid_lsm_scope(copy):
                 raise ValueError(f"invalid index LSM scope at index {i}")
         elif (
             fmt in ("directory_wal_segment", "directory_manifest_artifact")
@@ -657,6 +674,8 @@ def evidence_rows(rows):
 def retained_dependencies(copy, check_ciphers):
     """Decode the authenticated components, never a reported retirement verdict."""
     fmt = copy["format"]
+    if "lsm_scope" in copy and not valid_lsm_scope(copy):
+        raise ValueError("invalid index LSM scope")
     components = []
     complete = True if check_ciphers else None
 
@@ -796,7 +815,10 @@ def retained_dependencies(copy, check_ciphers):
             suites = ()
         else:
             raise ValueError("unknown local artifact format")
-        add("directory", copy["wrapping_key_id"], copy.get("index_name"), suites)
+        role = "directory"
+        if copy.get("lsm_scope") == "change_journal":
+            role = "change_journal"
+        add(role, copy["wrapping_key_id"], copy.get("index_name"), suites)
     return RetainedDependencies(tuple(components), complete)
 
 

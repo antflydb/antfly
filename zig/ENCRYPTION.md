@@ -2981,6 +2981,14 @@ upgrade path for intermediate encrypted PR formats.
 
 Stripped Debug checks inspected live journal WAL bytes and checkpoint
 runs, verified cold reads and rejected missing or substituted keys.
+The retention verifier authenticated WAL segments written by the database
+under both ownership modes. The macOS arm64 CLI `1f6f76100415` produced
+the same verification report as the native reader for an inherited WAL
+segment. Six directory SDK tests passed with the rebuilt library and CLI.
+The [retained-copy inventory](../docs/reference/backup-preflight.md)
+uses the fixed `change_journal` scope and name for inherited journal WALs,
+manifests, runs and sealed checkpoints. These checks cover the supplied
+copies. Fleet-wide retirement also requires a complete inventory.
 The embedded C API test checked the journal protection markers against
 each root and named table's primary key before and after archive import.
 
@@ -2991,6 +2999,12 @@ placement. They cannot request a plaintext spill. The manager seals
 aligned batches before dispatch, so background writers only receive
 ciphertext. It accounts for the resident page table separately from
 on-disk bytes.
+
+A [CI source check](../scripts/ci/test_zig_scratch_policy.py) flags new
+direct file writers and caller-controlled `protect_pages` settings in
+the covered SQL and lake operators. It counts reviewed writes by file,
+function and operation. It cannot follow arbitrary helper calls or prove
+what reached disk. Physical spill tests check the stored bytes.
 
 [Authenticated scratch](pkg/antfly-embedded/src/storage/authenticated_scratch.zig)
 owns disposable XChaCha20-Poly1305 keys and binds each write to its offset

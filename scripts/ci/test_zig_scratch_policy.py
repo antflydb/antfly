@@ -1,0 +1,111 @@
+# Copyright 2026 Antfly, Inc.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Flag new direct file writers in SQL and lake operators during review."""
+
+import unittest
+from collections import Counter
+from pathlib import Path
+
+from check_zig_checksum_usage import delimiter_pairs, tokens
+
+ROOT = Path(__file__).resolve().parents[2] / "zig/pkg"
+WRITERS = {
+    "createFile",
+    "createFileAbsolute",
+    "createFileAtomic",
+    "writeFile",
+    "writeFileAbsolute",
+    "atomicFile",
+}
+# Each entry covers one operation. Adding another write in the same function
+# requires review too. Remove staging entries as storage takes ownership.
+REVIEWED = {
+    ("antfly-embedded/src/sql/spill.zig", "create", "createFile"),  # sealed pages
+    ("antfly/src/api/sql/copy/io.zig", "open", "createFile"),  # explicit COPY output
+    ("antfly/src/api/lake_execution_qualification_support.zig", "set", "writeFile"),
+    # Lake staging still requires volume encryption.
+    ("antfly/src/api/lake_bulk_work.zig", "restorePartition", "createFile"),
+    ("antfly/src/api/lake_index_native_files.zig", "materialize", "createFile"),
+    ("antfly/src/api/lake_index_native_files.zig", "copy", "writeFileAbsolute"),
+    ("antfly/src/api/lake_index_native_files.zig", "write", "writeFileAbsolute"),
+}
+
+
+def operations(source):
+    if not any(name in source for name in WRITERS | {"protect_pages"}):
+        return
+    ts = tokens(source)
+    pairs = delimiter_pairs(ts)
+    skip_until = -1
+    function = None
+    for i, token in enumerate(ts):
+        if i <= skip_until:
+            continue
+        if token.kind == "identifier" and token.value == "test":
+            body = i + 1
+            if body < len(ts) and ts[body].kind == "string":
+                body += 1
+            if body < len(ts) and ts[body].value == "{":
+                skip_until = pairs[body]
+        if token.value == "fn" and i + 1 < len(ts) and ts[i + 1].kind == "identifier":
+            function = ts[i + 1].value
+        if token.value == "protect_pages" or (
+            i and ts[i - 1].value == "." and token.value in WRITERS
+        ):
+            yield function, token.value
+
+
+class ScratchPolicy(unittest.TestCase):
+    def test_new_operator_writes_require_review(self):
+        paths = set()
+        for directory in (
+            "antfly-embedded/src/sql",
+            "antfly/src/api/sql",
+            "antfly/src/serverless/sql",
+        ):
+            paths.update((ROOT / directory).rglob("*.zig"))
+        for directory in ("antfly/src/api", "antfly/src/serverless"):
+            paths.update((ROOT / directory).rglob("*lake*.zig"))
+            paths.update((ROOT / directory).glob("lake*/**/*.zig"))
+        actual = Counter(
+            (path.relative_to(ROOT).as_posix(), function, operation)
+            for path in paths
+            if not path.name.endswith("_test.zig")
+            for function, operation in operations(path.read_text())
+        )
+        expected = Counter(REVIEWED)
+        self.assertEqual(
+            actual,
+            expected,
+            "Use authenticated scratch for operator spills. "
+            f"New writes {actual - expected}. Removed {expected - actual}",
+        )
+
+    def test_operator_examples(self):
+        source = """
+        // dir.writeFile()
+        test "fixture" { if (true) { try dir.createFile(io); } }
+        fn sort() void {
+            const help = ".writeFile()";
+            const open = dir.createFile;
+            try dir.@"createFile"(io);
+            opts.protect_pages = false;
+        }
+        """
+        self.assertEqual(
+            list(operations(source)),
+            [("sort", "createFile"), ("sort", "createFile"), ("sort", "protect_pages")],
+        )

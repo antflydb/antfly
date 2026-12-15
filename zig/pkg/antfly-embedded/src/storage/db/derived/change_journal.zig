@@ -15,6 +15,7 @@
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
+const lsm = @import("../../lsm_backend/mod.zig");
 const derived_log_mod = @import("derived_log.zig");
 const derived_types = @import("derived_types.zig");
 const internal_keys = @import("../../internal_keys.zig");
@@ -32,7 +33,7 @@ pub fn openForPrimary(
     alloc: Allocator,
     root: []const u8,
     options: OpenOptions,
-    primary: ?*const @import("../../lsm_backend/mod.zig").WalProtection,
+    primary: ?*const lsm.WalProtection,
     row_wal_enabled: bool,
 ) !void {
     const path = try std.fmt.allocPrintSentinel(alloc, "{s}/change_journal", .{root}, 0);
@@ -44,7 +45,7 @@ pub fn openForPrimary(
         if (opts.backend == .lsm and opts.lsm_options.directory_key == null) {
             if (primary) |owner| {
                 if (opts.lsm_options.wal_protection != null) return error.LsmProtectionModeMismatch;
-                journal.inherited_scope = owner.deriveIndex("change_journal", "antfly/directory/change-journal/v1");
+                journal.inherited_scope = lsm.IndexLsmScope.change_journal.derive(owner, lsm.IndexLsmScope.journal_name);
                 errdefer journal.inherited_scope.?.deinit();
                 opts.lsm_options.wal_protection = &journal.inherited_scope.?;
                 journal.wal_impl = try Journal.openWal(path, opts);

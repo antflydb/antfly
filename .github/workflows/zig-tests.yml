@@ -353,6 +353,7 @@ jobs:
             .github/workflows/zig-vopr-soak.yml \
             scripts/ci/check_zig_checksum_usage.py \
             scripts/ci/test_check_zig_checksum_usage.py \
+            scripts/ci/test_zig_scratch_policy.py \
             scripts/ci/toolchain-policy.json \
             .github/actions/load-toolchain-policy/action.yml \
             scripts/test-backup-s3-integration.sh \
@@ -775,6 +776,9 @@ jobs:
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version-file: ts/package.json
+
+      - name: Check SQL and lake scratch storage boundaries
+        run: python3 -m unittest discover -s scripts/ci -p test_zig_scratch_policy.py
 
       - name: Verify Zig source cache round trip
         env:

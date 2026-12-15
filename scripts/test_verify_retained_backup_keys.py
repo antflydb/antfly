@@ -718,7 +718,7 @@ def test_file_cipher_audit_uses_native_evidence_and_fails_closed_for_other_forma
         ("aes256-gcm", "different_digest", 2, "unverified"),
     ],
 )
-@pytest.mark.parametrize("scope", [None, "text_catalog"])
+@pytest.mark.parametrize("scope", [None, "text_catalog", "change_journal"])
 def test_directory_checkpoint_audits_manifest_and_runs(
     tmp_path, monkeypatch, capsys, retiring, mode, exit_code, status, scope
 ):
@@ -735,8 +735,9 @@ def test_directory_checkpoint_audits_manifest_and_runs(
     checkpoint_format = (
         "directory_index_checkpoint" if scope else "directory_primary_checkpoint"
     )
+    name = "change_journal" if scope == "change_journal" else "profiles"
     identity = (
-        {"lsm_scope": scope, "index_name": "profiles", "envelope_sha256": "ef" * 32}
+        {"lsm_scope": scope, "index_name": name, "envelope_sha256": "ef" * 32}
         if scope
         else {}
     )
@@ -770,7 +771,7 @@ def test_directory_checkpoint_audits_manifest_and_runs(
             expected.append(envelope)
         expected.extend(("primary", str(ring)))
         if scope:
-            expected.extend(("--lsm-scope", scope, "--index-name", "profiles"))
+            expected.extend(("--lsm-scope", scope, "--index-name", name))
         assert command[1:] == expected + ["--max-input-bytes", "100"]
         if mode == "changed_run":
             run.write_bytes(b"different bytes")
@@ -1415,6 +1416,10 @@ def test_directory_index_audit_requires_the_format_specific_scope(
         ("directory_index_artifact", "sparse", "sparse", 1),
         ("directory_index_artifact", "hbc_compatibility", "sparse", 2),
         ("directory_wal_segment", "text_wal", None, 2),
+        ("directory_wal_segment", "change_journal", "change_journal", 1),
+        ("directory_manifest_artifact", "change_journal", "change_journal", 1),
+        ("directory_index_artifact", "change_journal", "change_journal", 1),
+        ("directory_index_artifact", "change_journal", "text_wal", 2),
     ],
 )
 def test_derived_index_lsm_audit_requires_scope_and_logical_index_name(
@@ -1426,6 +1431,7 @@ def test_derived_index_lsm_audit_requires_scope_and_logical_index_name(
     for path in (artifact, envelope, keyring):
         path.write_bytes(b"retained")
     inventory = tmp_path / "inventory.json"
+    name = "change_journal" if scope == "change_journal" else "profiles"
     common = {
         "ref": "index",
         "path": artifact.name,
@@ -1435,7 +1441,7 @@ def test_derived_index_lsm_audit_requires_scope_and_logical_index_name(
         "envelope_sha256": "bb" * 32,
         "owner": "primary",
         "lsm_scope": scope,
-        "index_name": "profiles",
+        "index_name": name,
     }
     position = {
         "directory_wal_segment": {"lane": "main", "segment": 4},
@@ -1454,7 +1460,7 @@ def test_derived_index_lsm_audit_requires_scope_and_logical_index_name(
             "--lsm-scope",
             scope,
             "--index-name",
-            "profiles",
+            name,
         ],
         "directory_manifest_artifact": [
             "journal",
@@ -1463,9 +1469,9 @@ def test_derived_index_lsm_audit_requires_scope_and_logical_index_name(
             "--lsm-scope",
             scope,
             "--index-name",
-            "profiles",
+            name,
         ],
-        "directory_index_artifact": ["lsm_run", "12", "profiles", "--lsm-scope", scope],
+        "directory_index_artifact": ["lsm_run", "12", name, "--lsm-scope", scope],
     }[format_name]
     command_name = {
         "directory_wal_segment": "verify-directory-wal-segment",
@@ -1513,8 +1519,19 @@ def test_derived_index_lsm_audit_requires_scope_and_logical_index_name(
     )
     result = json.loads(capsys.readouterr().out)["copies"][0]
     if exit_code == 1:
-        assert result["lsm_scope"] == scope and result["index_name"] == "profiles"
+        assert result["lsm_scope"] == scope and result["index_name"] == name
         assert result["matched_archive_ciphers"] == ["aes256-gcm"]
+        if scope == "change_journal":
+            (dependency,) = retention.retained_dependencies(result, True).components
+            assert dependency.role == "change_journal"
+            assert dependency.key_reference == "key"
+            assert dependency.ciphers == {"aes256-gcm"}
+            bad = {**common, **position, "index_name": "some-index"}
+            with pytest.raises(ValueError, match="invalid index LSM scope"):
+                retention.inventory(json.dumps({"version": 1, "copies": [bad]}))
+            for invalid in ({"format": "directory_key"}, {"index_name": "some-index"}):
+                with pytest.raises(ValueError, match="invalid index LSM scope"):
+                    retention.retained_dependencies({**result, **invalid}, True)
     else:
         assert result["reason"] == "invalid_identity"
         assert "lsm_scope" not in result

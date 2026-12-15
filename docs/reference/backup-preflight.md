@@ -525,8 +525,8 @@ For a sealed index LSM checkpoint, run
 `antfly storage verify-directory-index-checkpoint <sealed-index-directory> <parent-directory.key> <owner-id> <keyring> --lsm-scope S --index-name N`.
 Use a `directory_index_checkpoint` inventory entry with `owner`,
 `envelope`, `envelope_sha256`, `lsm_scope`, `index_name` and the reported
-`sha256`. Supported scopes are `text_catalog`, `text_wal`, `sparse` and
-`hbc_compatibility`. The keyring must open the retained parent envelope.
+`sha256`. Supported scopes are `text_catalog`, `text_wal`, `sparse`,
+`hbc_compatibility` and `change_journal`. The keyring must open the retained parent envelope.
 The verifier binds the scope and name to the evidence and authenticates
 the manifest and every run. A historically mixed cut can report an
 XChaCha20-Poly1305 manifest alongside AES-256-GCM runs.
@@ -625,6 +625,15 @@ with kind `lsm_run`, its run ID and logical index name, and the same
 the retained artifact. The HBC compatibility LSM scope covers that
 store's ordinary LSM files. The native HBC posting transaction log and
 exact-vector transaction log have separate formats.
+
+For a change journal that inherits its primary's protection, supply the
+primary envelope and owner. Use `--lsm-scope change_journal --index-name
+change_journal` for a WAL segment, manifest or sealed child checkpoint.
+For a run, pass `lsm_run <run-id> change_journal --lsm-scope change_journal`.
+In all four inventory formats, set both `lsm_scope` and `index_name` to
+`change_journal`. The name is fixed by the key derivation. If a replica
+wraps its journal independently, verify its WAL and manifests using the
+journal's own envelope and owner and omit both selectors.
 
 For a retained managed Raft snapshot file, run
 `antfly storage verify-raft-cohort-snapshot SNAPSHOT OWNER WAL_KEYRING TRANSFER_KEYRING GROUP TERM INDEX DONOR COHORT SCOPE`.
