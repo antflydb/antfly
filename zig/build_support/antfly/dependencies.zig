@@ -1422,6 +1422,7 @@ pub fn create(b: *std.Build, comptime asking_build_zig: type) ?Shared {
         .extraction_openapi = extraction_openapi_mod,
         .transcribing = transcribing_mod,
         .reader_config = reader_config_mod,
+        .documents = inference_graph.inference_mod.import_table.get("antfly_documents").?,
         .readers = readers_mod,
         .extracting = extracting_mod,
         .synthesizing = synthesizing_mod,

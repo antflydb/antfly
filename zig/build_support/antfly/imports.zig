@@ -109,6 +109,7 @@ pub const AntflyRootImports = struct {
     extraction_openapi: *std.Build.Module,
     transcribing: *std.Build.Module,
     reader_config: *std.Build.Module,
+    documents: *std.Build.Module,
     readers: *std.Build.Module,
     extracting: *std.Build.Module,
     synthesizing: *std.Build.Module,
@@ -191,6 +192,7 @@ pub const AntflyRootImports = struct {
         .{ .name = "antfly_extraction_openapi", .field = "extraction_openapi" },
         .{ .name = "antfly_transcribing", .field = "transcribing" },
         .{ .name = "antfly_reader_config", .field = "reader_config" },
+        .{ .name = "antfly_documents", .field = "documents" },
         .{ .name = "antfly_readers", .field = "readers" },
         .{ .name = "antfly_extracting", .field = "extracting" },
         .{ .name = "antfly_synthesizing", .field = "synthesizing" },
@@ -332,6 +334,7 @@ pub const AntflyRootImports = struct {
         // Document extraction carries cancellation through this shared contract.
         mod.addImport("antfly_inference_execution_context", self.inference_execution_context);
         self.addImport(mod, "chunking_api_openapi");
+        self.addImport(mod, "documents");
         inline for (.{
             "bloom",            "chunking",           "common_openapi",    "credentials",
             "embeddings",       "embeddings_openapi", "extracting",        "generating",

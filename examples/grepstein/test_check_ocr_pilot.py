@@ -16,7 +16,7 @@
 import hashlib
 import unittest
 
-from check_ocr_pilot import ALIAS, ROLES, check
+from check_ocr_pilot import ALIAS, ROLES, audit, check
 
 
 class PilotEvidence(unittest.TestCase):
@@ -102,3 +102,19 @@ class PilotEvidence(unittest.TestCase):
         )
         self.result["usage"]["physical_model_calls"] = 3
         self.assertEqual(self.verify()["producer"], ALIAS + "accurate")
+
+    def test_audit_old_batch(self):
+        good = self.result["data"][0]
+        rows = [
+            good,
+            dict(good, text="  "),
+            dict(
+                good,
+                text="<table><tr><th>A</th><th>B</th></tr><tr><td>B</td></tr></table>",
+            ),
+            dict(good, findings=["unresolved_table_markup"]),
+        ]
+        findings = list(audit({"data": rows}))
+        self.assertEqual([v["position"] for v in findings], [1, 2, 3])
+        for finding in findings:
+            self.assertEqual(set(finding), {"position", "reason"})

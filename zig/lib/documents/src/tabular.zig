@@ -145,3 +145,12 @@ test "OCR grid requires explicit gaps and respects merged cells" {
     try std.testing.expect(try hasInvalidTable(a, "<table><tr><td rowspan=2>A</table>"));
     try std.testing.expect(try hasInvalidTable(a, header));
 }
+
+/// A model stop token alone cannot establish that a page was read.
+pub fn emptyTranscript(bytes: []const u8) bool {
+    return std.mem.trim(u8, bytes, &std.ascii.whitespace).len == 0;
+}
+
+pub fn unresolvedOcr(a: A, bytes: []const u8) !bool {
+    return emptyTranscript(bytes) or try hasInvalidTable(a, bytes);
+}
