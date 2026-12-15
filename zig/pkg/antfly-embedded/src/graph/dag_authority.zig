@@ -543,7 +543,7 @@ pub const State = struct {
     domain: Digest,
     owner_epoch: u64,
     revision: u64 = 0,
-    phase: enum(u8) { validating, active, retiring } = .validating,
+    phase: enum(u8) { validating, active, retiring, incoming } = .validating,
     pending: ?Reservation = null,
 
     /// An activation certificate is intentionally not synthesized here. Only
@@ -589,6 +589,7 @@ pub const State = struct {
     /// not release a lock on a timer or reinterpret an unknown decision as abort.
     pub fn takeover(self: *State, expected_epoch: u64, new_epoch: u64) !void {
         if (self.owner_epoch != expected_epoch) return error.GraphConstraintOwnerChanged;
+        if (self.phase == .retiring or self.phase == .incoming) return error.GraphConstraintNotReady;
         if (new_epoch <= expected_epoch) return error.InvalidDagOwnerEpoch;
         self.owner_epoch = new_epoch;
     }
@@ -599,9 +600,14 @@ pub const State = struct {
     }
     pub fn retire(self: *State, epoch: u64) !void {
         if (epoch != self.owner_epoch) return error.GraphConstraintOwnerChanged;
+        if (self.phase == .incoming) return error.GraphConstraintNotReady;
         if (self.pending != null) return error.GraphConstraintBusy;
         self.phase = .retiring;
     }
+    fn servesReceipts(self: State) bool {
+        return self.phase == .active or self.phase == .retiring;
+    }
+
     fn require(self: *const State, token: Token) !void {
         if (self.owner_epoch != token.owner_epoch) return error.GraphConstraintOwnerChanged;
         if (!std.mem.eql(u8, &self.domain, &token.domain)) return error.InvalidDagDomain;
@@ -894,6 +900,7 @@ pub const Storage = struct {
             return err;
         };
         if (state.owner_epoch != epoch) return error.GraphConstraintOwnerChanged;
+        if (!state.servesReceipts()) return error.GraphConstraintNotReady;
         if (try readReceipt(txn, id, attempt)) |receipt| return .{ .terminal = receipt };
         if (require_unreserved and state.pending != null) return error.GraphConstraintBusy;
         _ = try Contributions.readActivationCertificate(txn, id);
@@ -952,6 +959,7 @@ pub const Storage = struct {
     fn resolve(txn: anytype, token: Token, outcome: Outcome) !Receipt {
         var state = try load(txn, token.domain);
         if (state.owner_epoch != token.owner_epoch) return error.GraphConstraintOwnerChanged;
+        if (!state.servesReceipts()) return error.GraphConstraintNotReady;
         if (try readReceipt(txn, token.domain, token.attempt)) |receipt| {
             if (receipt.outcome != outcome) return error.GraphConstraintAttemptConflict;
             return receipt;
@@ -1007,6 +1015,7 @@ pub const Storage = struct {
     /// Callers must separately fence the destination index incarnation.
     pub fn requireAccepted(txn: anytype, id: Digest, base_revision: u64, attempt: Attempt) !Receipt {
         const receipt = (try readReceipt(txn, id, attempt)) orelse return error.GraphConstraintNotValidated;
+        if (!(try load(txn, id)).servesReceipts()) return error.GraphConstraintNotReady;
         switch (receipt.outcome) {
             .semantic_rejection => {
                 if (receipt.revision != base_revision) return error.GraphConstraintRevisionChanged;
@@ -1044,6 +1053,404 @@ pub const Storage = struct {
                 else => return error.InvalidDagAuthority,
             },
         };
+    }
+};
+
+/// Ordered fence and bounded checkpoint reader for one retiring DAG domain.
+/// Topology authorizes the cut. Export pages must use the same immutable
+/// storage snapshot so independent transaction GC cannot trim evidence between
+/// pages. The receiver also needs the local producer bindings before serving.
+pub const AuthorityHandoff = struct {
+    const prefix = "\x00\x00__metadata__:dag-handoff:";
+    const Hash = std.crypto.hash.sha2.Sha256;
+    const A = std.mem.Allocator;
+
+    pub const Cut = struct {
+        domain: Digest,
+        transition: u64,
+        donor: [24]u8,
+        receiver: [24]u8,
+        catalog_incarnation: Digest,
+        owner_epoch: u64,
+        revision: u64,
+
+        const payload_size = 140;
+        const encoded_size = payload_size + @sizeOf(Digest);
+
+        fn encode(self: Cut) ![encoded_size]u8 {
+            if (self.transition == 0 or self.owner_epoch == 0 or self.owner_epoch == std.math.maxInt(u64) or
+                std.mem.allEqual(u8, &self.domain, 0) or std.mem.allEqual(u8, &self.catalog_incarnation, 0) or !validNamespace(&self.donor) or !validNamespace(&self.receiver) or
+                !std.mem.eql(u8, self.donor[0..8], self.receiver[0..8]) or
+                std.mem.eql(u8, self.donor[8..16], self.receiver[8..16]))
+                return error.InvalidDagAuthority;
+            var raw: [encoded_size]u8 = undefined;
+            raw[0..4].* = "DAH1".*;
+            raw[4..36].* = self.domain;
+            std.mem.writeInt(u64, raw[36..44], self.transition, .little);
+            raw[44..68].* = self.donor;
+            raw[68..92].* = self.receiver;
+            std.mem.writeInt(u64, raw[92..100], self.owner_epoch, .little);
+            std.mem.writeInt(u64, raw[100..108], self.revision, .little);
+            raw[108..140].* = self.catalog_incarnation;
+            Hash.hash(raw[0..payload_size], raw[payload_size..], .{});
+            return raw;
+        }
+
+        fn validNamespace(namespace: *const [24]u8) bool {
+            for (0..3) |i| if (std.mem.allEqual(u8, namespace[i * 8 ..][0..8], 0)) return false;
+            return true;
+        }
+
+        fn key(self: Cut) [prefix.len + @sizeOf(Digest)]u8 {
+            return prefix.* ++ self.domain;
+        }
+
+        pub fn successorEpoch(self: Cut) !u64 {
+            _ = try self.encode();
+            return self.owner_epoch + 1;
+        }
+    };
+
+    /// The caller aborts the serialized write transaction on failure. The
+    /// old owner can still answer exact historical receipt reads after sealing.
+    pub fn seal(txn: anytype, cut: Cut) !void {
+        const encoded = try cut.encode();
+        const key = cut.key();
+        if (txn.get(&key)) |existing| {
+            if (!std.mem.eql(u8, existing, &encoded)) return error.GraphConstraintAttemptConflict;
+            _ = try requireSealed(txn, cut);
+            return;
+        } else |err| if (err != error.NotFound) return err;
+        const state = try Storage.requireActive(txn, cut.domain);
+        if (state.owner_epoch != cut.owner_epoch) return error.GraphConstraintOwnerChanged;
+        if (state.revision != cut.revision) return error.GraphConstraintRevisionChanged;
+        if (state.pending != null or try SourceFence.read(txn) != null or try ActivationJobUpdate.hasPending(txn))
+            return error.GraphConstraintBusy;
+        if (txn.get(&TransactionParticipant.key(cut.domain))) |_| {
+            return error.GraphConstraintBusy;
+        } else |err| if (err != error.NotFound) return err;
+        try Storage.retire(txn, cut.domain, cut.owner_epoch);
+        try txn.put(&key, &encoded);
+    }
+
+    fn requireSealed(txn: anytype, cut: Cut) ![33]u8 {
+        const encoded = try cut.encode();
+        const saved = txn.get(&cut.key()) catch |err| if (err == error.NotFound) return error.GraphConstraintNotReady else return err;
+        if (!std.mem.eql(u8, saved, &encoded)) return error.GraphConstraintAttemptConflict;
+        const state = try Storage.load(txn, cut.domain);
+        if (state.phase != .retiring or state.owner_epoch != cut.owner_epoch or state.revision != cut.revision or state.pending != null)
+            return error.InvalidDagAuthority;
+        return Contributions.readActivationCertificate(txn, cut.domain);
+    }
+
+    pub const Cursor = struct {
+        cut_digest: Digest,
+        after: []const u8,
+    };
+
+    pub const Page = struct {
+        arena: std.heap.ArenaAllocator,
+        activation_certificate: [33]u8,
+        rows: []const Row,
+        next: ?Cursor,
+
+        pub const Row = struct { key: []const u8, value: []const u8 };
+
+        pub fn deinit(self: *Page) void {
+            self.arena.deinit();
+            self.* = undefined;
+        }
+    };
+
+    pub const Limits = struct {
+        /// Includes archived votes of unrelated domains inspected while
+        /// scanning the legacy transaction-first archive.
+        scanned: usize,
+        bytes: usize,
+    };
+
+    // Canonical physical order. Prepared packets, activation scratch rows,
+    // and mutable topology bindings never belong to a sealed ledger.
+    const families = .{
+        TransactionParticipant.accepted_prefix,
+        Adjacency.prefix,
+        Contributions.prefix,
+        Membership.prefix,
+        Storage.receipt_prefix,
+    };
+
+    pub fn readPage(alloc: A, txn: anytype, cut: Cut, after: ?Cursor, limits: Limits) !Page {
+        if (limits.scanned == 0 or limits.scanned > 4096 or limits.bytes == 0 or
+            limits.bytes > TransactionParticipant.max_accepted_bytes + 1024 * 1024) return error.GraphConstraintCapacity;
+        const certificate = try requireSealed(txn, cut);
+        const encoded = try cut.encode();
+        const cut_digest = encoded[Cut.payload_size..].*;
+        if (after) |position| {
+            if (!std.mem.eql(u8, &position.cut_digest, &cut_digest) or position.after.len == 0 or
+                position.after.len > TransactionParticipant.max_accepted_bytes)
+                return error.GraphConstraintAttemptConflict;
+        }
+
+        var arena = std.heap.ArenaAllocator.init(alloc);
+        errdefer arena.deinit();
+        const scratch = arena.allocator();
+        var rows: std.ArrayList(Page.Row) = .empty;
+        var last: std.ArrayList(u8) = .empty;
+        defer last.deinit(alloc);
+        var scanned: usize = 0;
+        var bytes: usize = 0;
+        var pending = after;
+        const Handle = @typeInfo(@TypeOf(txn)).pointer.child;
+        var cursor = if (comptime @hasDecl(Handle, "openPhysicalCursorAdapter"))
+            try txn.openPhysicalCursorAdapter()
+        else
+            try txn.openCursor();
+        defer cursor.close();
+
+        var more = false;
+        inline for (families, 0..) |family, index| {
+            if (!more) {
+                const scoped = if (index == 0)
+                    family.*
+                else if (index == families.len - 1)
+                    family.* ++ std.fmt.bytesToHex(cut.domain, .lower)
+                else
+                    family.* ++ cut.domain;
+                const resume_at: ?[]const u8 = if (pending) |position| blk: {
+                    if (!std.mem.startsWith(u8, position.after, &scoped)) break :blk null;
+                    pending = null;
+                    break :blk position.after;
+                } else null;
+                if (pending == null) {
+                    var item = try cursor.seekAtOrAfter(resume_at orelse &scoped);
+                    if (resume_at) |previous| {
+                        if (item == null or !std.mem.eql(u8, item.?.key, previous))
+                            return error.GraphConstraintAttemptConflict;
+                        item = try cursor.next();
+                    }
+                    while (item) |entry| : (item = try cursor.next()) {
+                        if (!std.mem.startsWith(u8, entry.key, &scoped)) break;
+                        if (scanned == limits.scanned) {
+                            more = true;
+                            break;
+                        }
+                        const include = if (index == 0) try archiveBelongsTo(entry.key, cut.domain) else true;
+                        if (include) {
+                            const size = entry.key.len +| entry.value.len;
+                            if (size > limits.bytes - bytes) {
+                                if (scanned == 0) return error.GraphConstraintCapacity;
+                                more = true;
+                                break;
+                            }
+                            try rows.append(scratch, .{ .key = try scratch.dupe(u8, entry.key), .value = try scratch.dupe(u8, entry.value) });
+                            bytes += size;
+                        }
+                        last.clearRetainingCapacity();
+                        try last.appendSlice(alloc, entry.key);
+                        scanned += 1;
+                    }
+                }
+            }
+        }
+        if (pending != null) return error.GraphConstraintAttemptConflict;
+        const next: ?Cursor = if (more) .{ .cut_digest = cut_digest, .after = try scratch.dupe(u8, last.items) } else null;
+        return .{ .arena = arena, .activation_certificate = certificate, .rows = rows.items, .next = next };
+    }
+
+    pub const Progress = struct {
+        rows: u64 = 0,
+        digest: Digest,
+
+        pub fn start(cut: Cut, certificate: [33]u8) !Progress {
+            if (certificate[0] > 1) return error.InvalidDagAuthority;
+            var hash = Hash.init(.{});
+            hash.update("antfly/dag-checkpoint/v1");
+            hash.update(&try cut.encode());
+            hash.update(&certificate);
+            return .{ .digest = hash.finalResult() };
+        }
+
+        pub fn advance(self: Progress, rows: []const Page.Row) !Progress {
+            var next = self;
+            for (rows) |row| {
+                var hash = Hash.init(.{});
+                hash.update(&next.digest);
+                Contributions.hashBytes(&hash, row.key);
+                Contributions.hashBytes(&hash, row.value);
+                next.digest = hash.finalResult();
+                next.rows = try std.math.add(u64, next.rows, 1);
+            }
+            return next;
+        }
+    };
+
+    /// The caller authenticates the manifest against the ordered donor seal
+    /// and immutable checkpoint before opening a receiver. The fingerprint
+    /// covers all rows in order and is independent of page boundaries.
+    pub const Manifest = struct {
+        cut: Cut,
+        activation_certificate: [33]u8,
+        final: Progress,
+
+        fn tag(self: Manifest) !Digest {
+            const start = try Progress.start(self.cut, self.activation_certificate);
+            if (self.final.rows == 0 and !std.meta.eql(start, self.final)) return error.InvalidDagAuthority;
+            var hash = Hash.init(.{});
+            hash.update("antfly/dag-checkpoint-manifest/v1");
+            hash.update(&start.digest);
+            var count: [8]u8 = undefined;
+            std.mem.writeInt(u64, &count, self.final.rows, .little);
+            hash.update(&count);
+            hash.update(&self.final.digest);
+            return hash.finalResult();
+        }
+    };
+
+    pub const Receiver = struct {
+        const progress_prefix = "\x00\x00__metadata__:dag-handoff-receive:";
+        const header_size = 77;
+
+        const Record = struct {
+            progress: Progress,
+            after: []const u8,
+            activated: bool = false,
+        };
+
+        fn key(manifest: Manifest) [progress_prefix.len + @sizeOf(Digest)]u8 {
+            return progress_prefix.* ++ manifest.cut.domain;
+        }
+
+        fn decode(raw: []const u8, tag: Digest) !Record {
+            if (raw.len < header_size + @sizeOf(Digest) or !std.mem.eql(u8, raw[0..4], "DAI1") or raw[76] > 1)
+                return error.InvalidDagAuthority;
+            const end = raw.len - @sizeOf(Digest);
+            var checksum: Digest = undefined;
+            Hash.hash(raw[0..end], &checksum, .{});
+            if (!std.mem.eql(u8, &checksum, raw[end..])) return error.InvalidDagAuthority;
+            if (!std.mem.eql(u8, &tag, raw[4..36])) return error.GraphConstraintAttemptConflict;
+            return .{
+                .progress = .{
+                    .rows = std.mem.readInt(u64, raw[36..44], .little),
+                    .digest = raw[44..76].*,
+                },
+                .after = raw[header_size..end],
+                .activated = raw[76] == 1,
+            };
+        }
+
+        fn write(alloc: A, txn: anytype, manifest: Manifest, tag: Digest, record: Record) !void {
+            const end = header_size + record.after.len;
+            const raw = try alloc.alloc(u8, end + @sizeOf(Digest));
+            defer alloc.free(raw);
+            raw[0..4].* = "DAI1".*;
+            raw[4..36].* = tag;
+            std.mem.writeInt(u64, raw[36..44], record.progress.rows, .little);
+            raw[44..76].* = record.progress.digest;
+            raw[76] = @intFromBool(record.activated);
+            @memcpy(raw[header_size..end], record.after);
+            var checksum: Digest = undefined;
+            Hash.hash(raw[0..end], &checksum, .{});
+            raw[end..][0..@sizeOf(Digest)].* = checksum;
+            try txn.put(&key(manifest), raw);
+        }
+
+        fn installedState(txn: anytype, manifest: Manifest) !State {
+            const state = try Storage.load(txn, manifest.cut.domain);
+            if (state.owner_epoch != try manifest.cut.successorEpoch() or state.revision != manifest.cut.revision or
+                state.phase != .incoming or state.pending != null) return error.GraphConstraintOwnerChanged;
+            return state;
+        }
+
+        /// Reserve an empty domain in an ordered receiver transaction. The
+        /// state remains non-serving through partial installs and restarts.
+        pub fn begin(alloc: A, txn: anytype, manifest: Manifest) !Progress {
+            const tag = try manifest.tag();
+            if (txn.get(&key(manifest))) |raw| {
+                const current = try decode(raw, tag);
+                if (!current.activated) _ = try installedState(txn, manifest);
+                return current.progress;
+            } else |err| if (err != error.NotFound) return err;
+            try Storage.requireEmptyLedger(txn, manifest.cut.domain);
+            const epoch = try manifest.cut.successorEpoch();
+            try Storage.create(txn, manifest.cut.domain, epoch);
+            try Storage.save(txn, .{ .domain = manifest.cut.domain, .owner_epoch = epoch, .revision = manifest.cut.revision, .phase = .incoming });
+            const start = try Progress.start(manifest.cut, manifest.activation_certificate);
+            try write(alloc, txn, manifest, tag, .{ .progress = start, .after = "" });
+            return start;
+        }
+
+        /// Install a bounded, ordered page and its continuation atomically.
+        /// The caller authenticates the page before submitting it. Repeating
+        /// the last page after a lost reply returns the same receipt.
+        pub fn stage(alloc: A, txn: anytype, manifest: Manifest, expected: Progress, rows: []const Page.Row) !Progress {
+            const tag = try manifest.tag();
+            const saved = try decode(try txn.get(&key(manifest)), tag);
+            if (rows.len == 0) {
+                if (!std.meta.eql(saved.progress, expected)) return error.GraphConstraintRevisionChanged;
+                return saved.progress;
+            }
+            if (rows.len > 4096) return error.GraphConstraintCapacity;
+            var bytes: usize = 0;
+            var previous: []const u8 = "";
+            for (rows) |row| {
+                bytes +|= row.key.len +| row.value.len;
+                if (bytes > TransactionParticipant.max_accepted_bytes + 1024 * 1024) return error.GraphConstraintCapacity;
+                if (std.mem.order(u8, previous, row.key) != .lt or !try ownsLedgerKey(manifest.cut.domain, row.key))
+                    return error.InvalidDagAuthority;
+                previous = row.key;
+            }
+            const next = try expected.advance(rows);
+            if (std.meta.eql(next, saved.progress) and std.mem.eql(u8, previous, saved.after)) return next;
+            if (saved.activated or !std.meta.eql(saved.progress, expected) or
+                std.mem.order(u8, saved.after, rows[0].key) != .lt or next.rows > manifest.final.rows or
+                (next.rows == manifest.final.rows and !std.meta.eql(next, manifest.final)))
+                return error.GraphConstraintRevisionChanged;
+            _ = try installedState(txn, manifest);
+            for (rows) |row| {
+                if (txn.get(row.key)) |_| return error.GraphConstraintAlreadyExists else |err| if (err != error.NotFound) return err;
+                try txn.put(row.key, row.value);
+            }
+            try write(alloc, txn, manifest, tag, .{ .progress = next, .after = previous });
+            return next;
+        }
+
+        /// The caller must have ordered authority to publish the receiver and
+        /// rebind graph producers. This publishes only the local cycle ledger.
+        pub fn activate(alloc: A, txn: anytype, manifest: Manifest) !void {
+            const tag = try manifest.tag();
+            var saved = try decode(try txn.get(&key(manifest)), tag);
+            if (!std.meta.eql(saved.progress, manifest.final)) return error.GraphConstraintNotReady;
+            if (saved.activated) return;
+            var state = try installedState(txn, manifest);
+            // The progress bytes are borrowed. Persist their terminal
+            // disposition before another operation can invalidate them.
+            saved.activated = true;
+            try write(alloc, txn, manifest, tag, saved);
+            try txn.put(&Contributions.activationCertificateKey(manifest.cut.domain), &manifest.activation_certificate);
+            state.phase = .active;
+            try Storage.save(txn, state);
+        }
+
+        fn ownsLedgerKey(domain_id: Digest, raw: []const u8) !bool {
+            inline for (families, 0..) |family, index| {
+                if (std.mem.startsWith(u8, raw, family)) {
+                    if (index == 0) return archiveBelongsTo(raw, domain_id);
+                    if (index == families.len - 1) {
+                        const receipt_prefix = family.* ++ std.fmt.bytesToHex(domain_id, .lower);
+                        return raw.len == receipt_prefix.len + 64 and std.mem.startsWith(u8, raw, &receipt_prefix);
+                    }
+                    const scoped = family.* ++ domain_id;
+                    return raw.len > scoped.len and std.mem.startsWith(u8, raw, &scoped);
+                }
+            }
+            return false;
+        }
+    };
+
+    fn archiveBelongsTo(key: []const u8, domain_id: Digest) !bool {
+        const offset = TransactionParticipant.accepted_prefix.len + @sizeOf(TransactionId);
+        if (key.len != offset + @sizeOf(Digest)) return error.InvalidDagAuthority;
+        return std.mem.eql(u8, key[offset..], &domain_id);
     }
 };
 
@@ -1926,6 +2333,7 @@ pub const TransactionParticipant = struct {
     fn resolveInternal(alloc: A, txn: anytype, domain_id: Digest, epoch: u64, attempt: Attempt, outcome: Outcome, retain_vote: bool) !Receipt {
         const state = try Storage.load(txn, domain_id);
         if (state.owner_epoch != epoch) return error.GraphConstraintOwnerChanged;
+        if (!state.servesReceipts()) return error.GraphConstraintNotReady;
         if (try Storage.readReceipt(txn, domain_id, attempt)) |receipt| {
             if (receipt.outcome != outcome) return error.GraphConstraintAttemptConflict;
             return receipt;
@@ -2184,75 +2592,80 @@ test "DAG membership emits removal only after the final effective owner leaves" 
     try std.testing.expectError(error.InvalidDagMutation, Membership.reconcile(alloc, &txn, id, &.{remove}, &updates, &adjacency, &budget));
 }
 
-test "DAG contribution acceptance persists full manifests and fences owner swaps" {
-    const Txn = struct {
-        const alloc = std.testing.allocator;
-        rows: std.StringHashMap([]const u8),
+const LedgerTestTxn = struct {
+    const alloc = std.testing.allocator;
+    rows: std.StringHashMap([]const u8),
 
-        fn get(self: *@This(), key: []const u8) ![]const u8 {
-            return self.rows.get(key) orelse error.NotFound;
+    fn get(self: *@This(), key: []const u8) ![]const u8 {
+        return self.rows.get(key) orelse error.NotFound;
+    }
+    fn put(self: *@This(), key: []const u8, value: []const u8) !void {
+        const stored = try alloc.dupe(u8, value);
+        errdefer alloc.free(stored);
+        const slot = try self.rows.getOrPut(key);
+        if (slot.found_existing) {
+            alloc.free(slot.value_ptr.*);
+        } else {
+            slot.key_ptr.* = alloc.dupe(u8, key) catch |err| {
+                _ = self.rows.remove(key);
+                return err;
+            };
         }
-        fn put(self: *@This(), key: []const u8, value: []const u8) !void {
-            const stored = try alloc.dupe(u8, value);
-            errdefer alloc.free(stored);
-            const slot = try self.rows.getOrPut(key);
-            if (slot.found_existing) {
-                alloc.free(slot.value_ptr.*);
-            } else {
-                slot.key_ptr.* = alloc.dupe(u8, key) catch |err| {
-                    _ = self.rows.remove(key);
-                    return err;
-                };
-            }
-            slot.value_ptr.* = stored;
-        }
-        fn delete(self: *@This(), key: []const u8) !void {
-            const row = self.rows.fetchRemove(key) orelse return error.NotFound;
-            alloc.free(row.key);
-            alloc.free(row.value);
-        }
-        const Cursor = struct {
-            const Entry = struct { key: []const u8 };
-            rows: *const std.StringHashMap([]const u8),
-            current: ?[]const u8 = null,
+        slot.value_ptr.* = stored;
+    }
+    fn delete(self: *@This(), key: []const u8) !void {
+        const row = self.rows.fetchRemove(key) orelse return error.NotFound;
+        alloc.free(row.key);
+        alloc.free(row.value);
+    }
+    const Cursor = struct {
+        const Entry = struct { key: []const u8, value: []const u8 };
+        rows: *const std.StringHashMap([]const u8),
+        current: ?[]const u8 = null,
 
-            fn close(_: *@This()) void {}
-            fn seekAtOrAfter(self: *@This(), key: []const u8) !?Entry {
-                return self.seek(key, false);
-            }
-            fn next(self: *@This()) !?Entry {
-                return self.seek(self.current orelse return null, true);
-            }
-            fn seek(self: *@This(), key: []const u8, exclusive: bool) ?Entry {
-                var keys = self.rows.keyIterator();
-                var best: ?[]const u8 = null;
-                while (keys.next()) |item| {
-                    const order = std.mem.order(u8, item.*, key);
-                    if (order == .lt or (exclusive and order == .eq)) continue;
-                    if (best) |prior| if (std.mem.order(u8, prior, item.*) != .gt) continue;
-                    best = item.*;
-                }
-                self.current = best;
-                return .{ .key = best orelse return null };
-            }
-        };
-        fn openCursor(self: *@This()) !Cursor {
-            return .{ .rows = &self.rows };
+        fn close(_: *@This()) void {}
+        fn seekAtOrAfter(self: *@This(), key: []const u8) !?Entry {
+            return self.seek(key, false);
         }
-        fn now(_: *anyopaque) u64 {
-            return 0;
+        fn next(self: *@This()) !?Entry {
+            return self.seek(self.current orelse return null, true);
+        }
+        fn seek(self: *@This(), key: []const u8, exclusive: bool) ?Entry {
+            var keys = self.rows.keyIterator();
+            var best: ?[]const u8 = null;
+            while (keys.next()) |item| {
+                const order = std.mem.order(u8, item.*, key);
+                if (order == .lt or (exclusive and order == .eq)) continue;
+                if (best) |prior| if (std.mem.order(u8, prior, item.*) != .gt) continue;
+                best = item.*;
+            }
+            self.current = best;
+            const found = best orelse return null;
+            return .{ .key = found, .value = self.rows.get(found).? };
         }
     };
-    const alloc = std.testing.allocator;
-    var txn: Txn = .{ .rows = .init(alloc) };
-    defer {
-        var rows = txn.rows.iterator();
+    fn openCursor(self: *@This()) !Cursor {
+        return .{ .rows = &self.rows };
+    }
+    fn deinit(self: *@This()) void {
+        var rows = self.rows.iterator();
         while (rows.next()) |row| {
             alloc.free(row.key_ptr.*);
             alloc.free(row.value_ptr.*);
         }
-        txn.rows.deinit();
+        self.rows.deinit();
     }
+
+    fn now(_: *anyopaque) u64 {
+        return 0;
+    }
+};
+
+test "DAG contribution acceptance persists full manifests and fences owner swaps" {
+    const Txn = LedgerTestTxn;
+    const alloc = std.testing.allocator;
+    var txn: Txn = .{ .rows = .init(alloc) };
+    defer txn.deinit();
     const id: Digest = @splat(1);
     const versions: Digest = @splat(7);
     const initial = [_]Contributions.Replacement{
@@ -2489,4 +2902,126 @@ test "DAG contribution acceptance persists full manifests and fences owner swaps
 
     try Storage.retire(&txn, id, epoch);
     try std.testing.expectError(error.GraphConstraintNotReady, Storage.activateNewIncarnation(&txn, id, epoch));
+}
+
+test "DAG authority handoff seals a quiescent ledger and pages its exact outcomes" {
+    const alloc = std.testing.allocator;
+    var donor: LedgerTestTxn = .{ .rows = .init(alloc) };
+    defer donor.deinit();
+    var restored: LedgerTestTxn = .{ .rows = .init(alloc) };
+    defer restored.deinit();
+    const id: Digest = @splat(3);
+    const epoch = 9;
+    const versions: Digest = @splat(4);
+    var cut: AuthorityHandoff.Cut = .{
+        .domain = id,
+        .transition = 11,
+        .donor = @as([8]u8, @splat(1)) ++ @as([8]u8, @splat(2)) ++ @as([8]u8, @splat(3)),
+        .receiver = @as([8]u8, @splat(1)) ++ @as([8]u8, @splat(4)) ++ @as([8]u8, @splat(5)),
+        .catalog_incarnation = @splat(8),
+        .owner_epoch = epoch,
+        .revision = 0,
+    };
+    const limit: AuthorityHandoff.Limits = .{ .scanned = 1, .bytes = 1024 };
+    try Storage.create(&donor, id, epoch);
+    try Storage.activateNewIncarnation(&donor, id, epoch);
+    try std.testing.expectError(error.GraphConstraintNotReady, AuthorityHandoff.readPage(alloc, &donor, cut, null, limit));
+
+    const outgoing: []const Contributions.Replacement = &.{.{ .owner = @splat(5), .source = "a", .targets = &.{"b"} }};
+    var accepted = testAttempt(2);
+    accepted.candidate = Contributions.candidate(versions, outgoing);
+    const token = (try Storage.begin(&donor, id, epoch, 0, accepted)).reserved;
+    var budget: validation_kernel.Budget = .{ .clock = .{ .context = &donor, .now = LedgerTestTxn.now } };
+    var witness: validation_kernel.Witness = .{};
+    try TransactionParticipant.prepare(alloc, &donor, token, versions, outgoing, &budget, &witness);
+    try std.testing.expectError(error.GraphConstraintBusy, AuthorityHandoff.seal(&donor, cut));
+    const original = try TransactionParticipant.resolveRetainingVote(alloc, &donor, id, epoch, accepted, .accepted);
+    try std.testing.expectError(error.GraphConstraintRevisionChanged, AuthorityHandoff.seal(&donor, cut));
+    cut.revision = original.revision;
+
+    const reverse: []const Contributions.Replacement = &.{.{ .owner = @splat(6), .source = "b", .targets = &.{"a"} }};
+    var rejected = testAttempt(3);
+    rejected.candidate = Contributions.candidate(versions, reverse);
+    const rejected_token = (try Storage.begin(&donor, id, epoch, cut.revision, rejected)).reserved;
+    try std.testing.expectError(error.GraphCycle, TransactionParticipant.prepare(alloc, &donor, rejected_token, versions, reverse, &budget, &witness));
+    _ = try TransactionParticipant.resolve(alloc, &donor, id, epoch, rejected, .semantic_rejection);
+
+    // A transaction-first archive may contain unrelated domains before the
+    // first matching archive. A scan budget can end on one of those rows.
+    const foreign_archive = TransactionParticipant.acceptedKey(@splat(1), @splat(7));
+    try donor.put(&foreign_archive, "unrelated domain");
+    try AuthorityHandoff.seal(&donor, cut);
+    try AuthorityHandoff.seal(&donor, cut);
+    var conflicting = cut;
+    conflicting.transition += 1;
+    try std.testing.expectError(error.GraphConstraintAttemptConflict, AuthorityHandoff.seal(&donor, conflicting));
+    try std.testing.expectError(error.GraphConstraintNotReady, Storage.begin(&donor, id, epoch, cut.revision, testAttempt(4)));
+    try std.testing.expectError(error.GraphConstraintNotReady, Storage.takeover(&donor, id, epoch, epoch + 1));
+    try std.testing.expectEqualDeep(original, try Storage.requireAccepted(&donor, id, 0, accepted));
+
+    var page = try AuthorityHandoff.readPage(alloc, &donor, cut, null, limit);
+    defer page.deinit();
+    try std.testing.expectEqual(@as(usize, 0), page.rows.len);
+    var invalid_cursor = page.next.?;
+    invalid_cursor.cut_digest[0] ^= 1;
+    try std.testing.expectError(error.GraphConstraintAttemptConflict, AuthorityHandoff.readPage(alloc, &donor, cut, invalid_cursor, limit));
+    const certificate = page.activation_certificate;
+    const start = try AuthorityHandoff.Progress.start(cut, certificate);
+    var final = start;
+    while (page.next) |cursor| {
+        const next = try AuthorityHandoff.readPage(alloc, &donor, cut, cursor, limit);
+        page.deinit();
+        page = next;
+        final = try final.advance(page.rows);
+    }
+    try std.testing.expectEqual(@as(u64, 6), final.rows);
+    const manifest: AuthorityHandoff.Manifest = .{ .cut = cut, .activation_certificate = certificate, .final = final };
+    const Receiver = AuthorityHandoff.Receiver;
+    try std.testing.expectEqualDeep(start, try Receiver.begin(alloc, &restored, manifest));
+    try std.testing.expectError(error.GraphConstraintNotReady, Receiver.activate(alloc, &restored, manifest));
+    const new_epoch = try cut.successorEpoch();
+    try std.testing.expectError(error.GraphConstraintNotReady, Storage.takeover(&restored, id, new_epoch, new_epoch + 1));
+    try std.testing.expectError(error.GraphConstraintNotReady, Storage.retire(&restored, id, new_epoch));
+
+    // Start a second pass over the pin and reopen the durable receiver
+    // continuation for every page, including retries after lost replies.
+    const first = try AuthorityHandoff.readPage(alloc, &donor, cut, null, limit);
+    page.deinit();
+    page = first;
+    var received = start;
+    while (page.next) |cursor| {
+        const next = try AuthorityHandoff.readPage(alloc, &donor, cut, cursor, limit);
+        page.deinit();
+        page = next;
+        if (page.next == null) {
+            const row = page.rows[0];
+            const corrupt: AuthorityHandoff.Page.Row = .{ .key = row.key, .value = "damaged final row" };
+            try std.testing.expectError(error.GraphConstraintRevisionChanged, Receiver.stage(alloc, &restored, manifest, received, &.{corrupt}));
+        }
+        const previous = received;
+        received = try Receiver.stage(alloc, &restored, manifest, previous, page.rows);
+        try std.testing.expectEqualDeep(received, try Receiver.begin(alloc, &restored, manifest));
+        try std.testing.expectEqualDeep(received, try Receiver.stage(alloc, &restored, manifest, previous, page.rows));
+    }
+    try std.testing.expectEqualDeep(final, received);
+    try std.testing.expect(!restored.rows.contains(&foreign_archive));
+    try std.testing.expect(!restored.rows.contains(&TransactionParticipant.key(id)));
+    try std.testing.expectError(error.GraphConstraintNotReady, Storage.requireAccepted(&restored, id, 0, accepted));
+    try std.testing.expectError(error.GraphConstraintNotReady, Storage.begin(&restored, id, new_epoch, cut.revision, accepted));
+    try Receiver.activate(alloc, &restored, manifest);
+    try std.testing.expectError(error.GraphConstraintOwnerChanged, Storage.begin(&restored, id, epoch, cut.revision, accepted));
+    try std.testing.expectEqualDeep(original, (try Storage.begin(&restored, id, new_epoch, cut.revision, accepted)).terminal);
+    try std.testing.expectError(error.GraphCycle, Storage.requireAccepted(&restored, id, cut.revision, rejected));
+
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const vote = (try TransactionParticipant.readAcceptedVote(arena.allocator(), &restored, accepted.transaction, id)).?;
+    try std.testing.expectEqualDeep(original, vote.receipt);
+    try std.testing.expectEqualDeep(outgoing, vote.replacements);
+    var fresh = testAttempt(4);
+    fresh.candidate = Contributions.candidate(versions, reverse);
+    const fresh_token = (try Storage.begin(&restored, id, new_epoch, cut.revision, fresh)).reserved;
+    try std.testing.expectError(error.GraphCycle, TransactionParticipant.prepare(alloc, &restored, fresh_token, versions, reverse, &budget, &witness));
+    try Receiver.activate(alloc, &restored, manifest);
+    try std.testing.expectEqualDeep(fresh_token, (try (try Storage.load(&restored, id)).recoveryToken(new_epoch)).?);
 }

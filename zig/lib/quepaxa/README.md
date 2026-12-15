@@ -833,6 +833,16 @@ leader offline in the Raft case. The recovered quorum serves the replayed edge
 and rejects a new cycle.
 [Active graph merge test](../../e2e/antfly/test_online_merge_recovery.py)
 
+The DAG authority handoff storage protocol seals a quiescent donor domain
+against its catalog incarnation, transition, owner epoch, and accepted
+revision. Checkpoint pages read one immutable donor snapshot and carry the
+adjacency, membership, contributor state, terminal receipts, and archived
+votes. The receiver persists page progress with the data and activates at
+the next owner epoch only after matching the authenticated manifest. The
+old epoch still serves historical receipts. Donor-owned merges also require
+an ordered catalog decision to publish the replacement authority and update
+the participating shards' producer bindings.
+
 The release gates include broader shard merge and relocation coverage, production
 worker fencing across every publishing path, larger membership and
 reconfiguration histories, snapshot compaction, rolling restarts of the

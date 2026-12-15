@@ -1209,6 +1209,115 @@ fn testDagMergeEnrollment(third_shard: bool) !void {
     try pages.requireDagCheckpoint(a, &txn, finalize, decoded.value, receiver_ns, .materialized);
 }
 
+test "relational index system DAG authority handoff resumes on reopened LSM roots" {
+    const a = std.testing.allocator;
+    const authority = @import("../../graph/dag_authority.zig");
+    const handoff = authority.AuthorityHandoff;
+    const namespaceBytes = @import("online_source_contract.zig").namespaceBytes;
+    const Namespace = @import("doc_identity_namespace.zig").Namespace;
+    const donor_ns: Namespace = .{ .table_id = 1, .shard_id = 2, .range_id = 3 };
+    const receiver_ns: Namespace = .{ .table_id = 1, .shard_id = 4, .range_id = 5 };
+    const id = try authority.domain(@splat(1), 1, "network", "links");
+    const versions: authority.Digest = @splat(2);
+    const replacements: []const authority.Contributions.Replacement = &.{.{ .owner = @splat(3), .source = "a", .targets = &.{"b"} }};
+    const attempt: authority.Attempt = .{
+        .id = @splat(4),
+        .transaction = @splat(5),
+        .candidate = authority.Contributions.candidate(versions, replacements),
+    };
+    const cut: handoff.Cut = .{
+        .domain = id,
+        .transition = 12,
+        .donor = namespaceBytes(donor_ns),
+        .receiver = namespaceBytes(receiver_ns),
+        .catalog_incarnation = @splat(6),
+        .owner_epoch = 3,
+        .revision = 1,
+    };
+    const Clock = struct {
+        fn now(_: *anyopaque) u64 {
+            return 0;
+        }
+    };
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const source_path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/dag-frozen-source", .{tmp.sub_path});
+    defer a.free(source_path);
+    const receiver_path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/dag-incoming", .{tmp.sub_path});
+    defer a.free(receiver_path);
+    {
+        var donor = try DB.open(a, source_path, .{ .identity_namespace = donor_ns, .start_index_workers = false, .start_optional_runtimes = false });
+        defer donor.close();
+        var write = try donor.core.store.beginWriteTxn();
+        errdefer write.abort();
+        try authority.Storage.create(&write, id, cut.owner_epoch);
+        try authority.Storage.activateNewIncarnation(&write, id, cut.owner_epoch);
+        const token = (try authority.Storage.begin(&write, id, cut.owner_epoch, 0, attempt)).reserved;
+        var budget: authority.validation_kernel.Budget = .{ .clock = .{ .context = &write, .now = Clock.now } };
+        var witness: authority.validation_kernel.Witness = .{};
+        try authority.TransactionParticipant.prepare(a, &write, token, versions, replacements, &budget, &witness);
+        _ = try authority.TransactionParticipant.resolveRetainingVote(a, &write, id, cut.owner_epoch, attempt, .accepted);
+        try handoff.seal(&write, cut);
+        try write.commit();
+    }
+
+    var donor = try DB.open(a, source_path, .{ .identity_namespace = donor_ns, .start_index_workers = false, .start_optional_runtimes = false });
+    defer donor.close();
+    var read = try donor.core.store.beginReadTxn();
+    defer read.abort();
+    const donor_receipt = try authority.Storage.requireAccepted(&read, id, 0, attempt);
+    var complete = try handoff.readPage(a, &read, cut, null, .{ .scanned = 16, .bytes = 4096 });
+    defer complete.deinit();
+    try std.testing.expect(complete.next == null);
+    try std.testing.expectEqual(5, complete.rows.len);
+    const initial = try handoff.Progress.start(cut, complete.activation_certificate);
+    const manifest: handoff.Manifest = .{
+        .cut = cut,
+        .activation_certificate = complete.activation_certificate,
+        .final = try initial.advance(complete.rows),
+    };
+    var first = try handoff.readPage(a, &read, cut, null, .{ .scanned = 2, .bytes = 4096 });
+    defer first.deinit();
+    var second = try handoff.readPage(a, &read, cut, first.next.?, .{ .scanned = 16, .bytes = 4096 });
+    defer second.deinit();
+    try std.testing.expect(second.next == null);
+
+    const first_result = blk: {
+        var receiver = try DB.open(a, receiver_path, .{ .identity_namespace = receiver_ns, .start_index_workers = false, .start_optional_runtimes = false });
+        defer receiver.close();
+        var write = try receiver.core.store.beginWriteTxn();
+        errdefer write.abort();
+        try std.testing.expectEqualDeep(initial, try handoff.Receiver.begin(a, &write, manifest));
+        const progress = try handoff.Receiver.stage(a, &write, manifest, initial, first.rows);
+        try write.commit();
+        break :blk progress;
+    };
+
+    {
+        var receiver = try DB.open(a, receiver_path, .{ .identity_namespace = receiver_ns, .start_index_workers = false, .start_optional_runtimes = false });
+        defer receiver.close();
+        var write = try receiver.core.store.beginWriteTxn();
+        errdefer write.abort();
+        try std.testing.expectEqualDeep(first_result, try handoff.Receiver.begin(a, &write, manifest));
+        try std.testing.expectEqualDeep(first_result, try handoff.Receiver.stage(a, &write, manifest, initial, first.rows));
+        try std.testing.expectError(error.GraphConstraintNotReady, handoff.Receiver.activate(a, &write, manifest));
+        try std.testing.expectEqualDeep(manifest.final, try handoff.Receiver.stage(a, &write, manifest, first_result, second.rows));
+        try std.testing.expectError(error.GraphConstraintNotReady, authority.Storage.requireAccepted(&write, id, 0, attempt));
+        try handoff.Receiver.activate(a, &write, manifest);
+        try write.commit();
+    }
+
+    var receiver = try DB.open(a, receiver_path, .{ .identity_namespace = receiver_ns, .start_index_workers = false, .start_optional_runtimes = false });
+    defer receiver.close();
+    var receiver_read = try receiver.core.store.beginReadTxn();
+    defer receiver_read.abort();
+    try std.testing.expectEqualDeep(donor_receipt, try authority.Storage.requireAccepted(&receiver_read, id, 0, attempt));
+    const state = try authority.Storage.requireActive(&receiver_read, id);
+    try std.testing.expectEqual(try cut.successorEpoch(), state.owner_epoch);
+    try std.testing.expectEqual(cut.revision, state.revision);
+}
+
 fn graphCatalogTransferable(alloc: Allocator, catalogs: @import("artifact_inventory.zig").Catalogs, preserve_dag: bool) !bool {
     if (catalogs.indexes.len == 0) return false;
     const indexes = @import("catalog/index_manager.zig");
