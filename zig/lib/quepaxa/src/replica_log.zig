@@ -478,14 +478,71 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
                 return .{ .pinned = pinned, .log = try recoverCompactedVoter(a, destination, pinned.config, cut, compaction) };
             }
 
-            /// A donor checkpoint supersedes the pinned history. The host
-            /// must still require matchesSource under its publication lock.
+            /// Stage the donor checkpoint off the publication lock. Finish
+            /// catch-up against the live source before selecting this WAL.
             pub fn prepareCatchUp(pinned: VoterRewrite, a: std.mem.Allocator, destination: *Wal, donor: anytype, compaction: Compaction) !Self {
                 if (destination == pinned.wal) return error.ExistingReplicaLog;
                 var view = try pinned.openPinned(a);
                 defer view.deinit();
                 try view.writeCaughtUpVoter(a, destination, donor, compaction);
                 return recoverCompactedVoter(a, destination, pinned.config, compaction.snapshot, compaction);
+            }
+
+            /// The caller holds the recipient's publication lock. A newer
+            /// authenticated cut supersedes decisions and votes it covers,
+            /// but the replacement must keep new payload custody. If the
+            /// source has caught up on its own, leave its WAL in service.
+            pub fn finishCatchUp(pinned: VoterRewrite, source: *Self, target: *Self) !bool {
+                try source.checkVoting();
+                try target.checkReady();
+                const cut = target.voter_compaction_cut orelse return error.InvalidArchiveSnapshot;
+                const snapshot = target.compacted_snapshot orelse return error.InvalidArchiveSnapshot;
+                if (!target.voter_compaction_complete or !std.meta.eql(cut, snapshot) or
+                    target.committed != cut.index or target.sealed != null or
+                    target.store.wal == pinned.wal or !std.meta.eql(target.config, pinned.config) or cut.index <= pinned.cut.index)
+                    return error.InvalidArchiveSnapshot;
+                if (pinned.wal != source.store.wal or !std.meta.eql(pinned.config, source.config) or
+                    !std.meta.eql(source.compacted_snapshot, if (pinned.prior) |prior| prior.compaction.?.snapshot else null) or
+                    source.store.last_lsn < pinned.lsn or source.committed < pinned.cut.index or
+                    source.sealed != null or source.committed >= cut.index or source.highest_observed > cut.index)
+                    return false;
+                if (!std.meta.eql(try source.prefixHash(source.committed), try target.prefixHash(source.committed)))
+                    return error.ConflictingDecision;
+                if (source.store.last_lsn == pinned.lsn) return true;
+
+                errdefer target.store.poisoned = true;
+                const a = target.store.a;
+                var tail: RewriteTail = .{ .log = target };
+                defer tail.clear();
+                var lsn = pinned.lsn;
+                while (lsn < source.store.last_lsn) {
+                    lsn += 1;
+                    const row = try source.store.wal.readAt(a, lsn) orelse return error.MissingConsensusRecord;
+                    var owns_row = true;
+                    defer if (owns_row) a.free(row.data);
+                    if (row.lsn != lsn) return error.WrongLogSequence;
+                    const frame = row.data;
+                    if (std.mem.startsWith(u8, frame, "QPX1")) {
+                        const event = try source.store.recorderFrame(frame);
+                        if (event.slot.index > cut.index) return error.WrongSlot;
+                        continue;
+                    }
+                    if (std.mem.startsWith(u8, frame, "QPD1")) {
+                        if (frame.len != 44) return error.InvalidConsensusRecord;
+                        const index = std.mem.readInt(u64, frame[4..12], .little);
+                        if (index > source.committed) return error.WrongSlot;
+                        continue;
+                    }
+                    if (!isPayloadFrame(frame)) return error.InvalidConsensusRecord;
+                    const content = try decodePayload(frame);
+                    if (content.kind == .slot_bound and target.lostSlotBoundProposal(cut.index, content.request, content.value))
+                        continue;
+                    if (target.payloads.get(content.value)) |payload| if (payload.lsn != 0) continue;
+                    try tail.queue(frame);
+                    owns_row = false;
+                }
+                try tail.flush();
+                return true;
             }
 
             /// Export an initial configuration's committed commands in slot
@@ -513,15 +570,6 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
                     cursor = entry.slot.index;
                 }
                 return written;
-            }
-
-            /// Compare the entire WAL cut, including newly recorded votes
-            /// and payload custody that do not advance the committed prefix.
-            pub fn matchesSource(pinned: VoterRewrite, source: *const Self) bool {
-                source.checkVoting() catch return false;
-                return pinned.wal == source.store.wal and std.meta.eql(pinned.config, source.config) and
-                    pinned.lsn == source.store.last_lsn and pinned.cut.index == source.committed and
-                    std.meta.eql(pinned.cut.hash, source.prefix_hash);
             }
         };
 

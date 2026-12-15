@@ -319,7 +319,7 @@ pub fn Host(comptime voters: usize, comptime Application: type) type {
         }
 
         /// Fetch a donor checkpoint while the existing voter remains live.
-        /// Publish only if the recipient's WAL still matches the pinned cut.
+        /// Finish against the recipient's live WAL before publication.
         pub fn recoverLiveCatalog(self: *Self, root: []const u8, key: [32]u8) !bool {
             const peer = &self.voter.peer;
             const io = self.genesis.io;
@@ -397,7 +397,7 @@ pub fn Host(comptime voters: usize, comptime Application: type) type {
 
             try peer.mutex.lock(io);
             defer peer.mutex.unlock(io);
-            if (!pinned.matchesSource(&self.log)) return false;
+            if (!try pinned.finishCatchUp(&self.log, &replacement)) return false;
             const applied = try self.voter.catalog.appliedIndex(cfg.group);
             const prior = if (applied == 0) null else try self.log.prefixHash(applied);
             publishing = true;

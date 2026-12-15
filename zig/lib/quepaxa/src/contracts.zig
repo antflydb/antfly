@@ -1694,24 +1694,28 @@ test "a lagging voter stages a donor snapshot with its own identity and custody"
     try compacted.confirmCompactedApplication(cut);
     try std.testing.expectError(error.SnapshotRequired, compacted.fetch(a, chosen));
 
-    // While a donor image is staged, another vote can change the WAL
-    // without changing the committed index. That image must not take over.
+    // Keep a staged image while the live recipient records another vote.
+    // Verify its later prefix and carry newly retained payloads into the image.
     var live_wal: TestWal = .{ .allocator = a };
     defer live_wal.deinit();
     const pinned = try recipient.pinVoterRewrite(null);
     var live = try pinned.prepareCatchUp(a, &live_wal, &compacted, options);
     defer live.deinit();
-    try std.testing.expect(pinned.matchesSource(&recipient));
+    var fault_wal: TestWal = .{ .allocator = a };
+    defer fault_wal.deinit();
+    var faulted = try pinned.prepareCatchUp(a, &fault_wal, &compacted, options);
+    defer faulted.deinit();
+    const arrived = Log.digest(6, "custody accepted during staging");
+    const lost_request = Log.slotBoundRequest(2, 8);
+    const lost = Log.slotBoundDigest(lost_request, "other proposal for the covered slot");
+    try recipient.retain(arrived, 6, "custody accepted during staging");
+    try recipient.retain(lost, lost_request, "other proposal for the covered slot");
     _ = try recipient.recordWithContent(.{
         .slot = local_vote.slot,
         .step = local_vote.step + 1,
         .proposal = local_vote.proposal,
     }, .{ .value = pending, .request = 2, .bytes = "retained only by the recipient" });
     try std.testing.expectEqual(pinned.cut.index, recipient.committed);
-    try std.testing.expect(!pinned.matchesSource(&recipient));
-    try std.testing.expectError(error.SnapshotRequired, live.readUpperBound());
-    try live.confirmCompactedApplication(cut);
-    try std.testing.expectEqual(@as(?u64, 2), try live.receipt(3, chosen));
 
     var staged: TestWal = .{ .allocator = a };
     defer staged.deinit();
@@ -1743,11 +1747,38 @@ test "a lagging voter stages a donor snapshot with its own identity and custody"
     try std.testing.expectEqual(@as(u64, 2), try recipient.readUpperBound());
     try std.testing.expectEqual(pending, (try recipient.recordedValue(local_vote.slot)).?);
 
+    try recipient.catchUp(2, try recipient.slot(2), chosen, 3, "chosen while the recipient was offline");
+    fault_wal.fail_sync = true;
+    try std.testing.expectError(error.SyncFailure, pinned.finishCatchUp(&recipient, &faulted));
+    try std.testing.expectError(error.RecoveryRequired, faulted.readUpperBound());
+    try std.testing.expectEqual(@as(?u64, 2), try recipient.receipt(3, chosen));
+    try std.testing.expect(try pinned.finishCatchUp(&recipient, &live));
+    try std.testing.expectError(error.SnapshotRequired, live.readUpperBound());
+    try live.confirmCompactedApplication(cut);
+    try std.testing.expectEqual(@as(?u64, 2), try live.receipt(3, chosen));
+    try std.testing.expectError(error.HistoricalSlot, live.record(local_vote));
+    try std.testing.expectError(error.MissingPayload, live.fetch(a, lost));
+    var reopened = try Log.recoverCompactedVoter(a, &live_wal, config, cut, options);
+    defer reopened.deinit();
+    try reopened.confirmCompactedApplication(cut);
+    const accepted = try reopened.fetch(a, arrived);
+    defer accepted.deinit(a);
+    try std.testing.expectEqualStrings("custody accepted during staging", accepted.bytes());
+
+    try recipient.catchUp(2, try recipient.slot(3), tip, 4, "last included command");
+    try std.testing.expect(!try pinned.finishCatchUp(&recipient, &live));
+
     var fork_wal: TestWal = .{ .allocator = a };
     defer fork_wal.deinit();
     var fork = try Log.create(a, &fork_wal, config);
     defer fork.deinit();
+    var staged_before_fork: TestWal = .{ .allocator = a };
+    defer staged_before_fork.deinit();
+    const fork_pin = try fork.pinVoterRewrite(null);
+    var diverging = try fork_pin.prepareCatchUp(a, &staged_before_fork, &compacted, options);
+    defer diverging.deinit();
     try fork.catchUp(3, try fork.slot(1), Log.digest(1, "different prefix"), 1, "different prefix");
+    try std.testing.expectError(error.ConflictingDecision, fork_pin.finishCatchUp(&fork, &diverging));
     var rejected: TestWal = .{ .allocator = a };
     defer rejected.deinit();
     try std.testing.expectError(error.ConflictingDecision, fork.writeCaughtUpVoter(a, &rejected, &compacted, options));
