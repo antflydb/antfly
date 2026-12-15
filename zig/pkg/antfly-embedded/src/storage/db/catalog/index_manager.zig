@@ -26383,8 +26383,9 @@ pub const IndexManager = struct {
 
     /// The caller holds catalog_mutex from before opening txn through commit
     /// and publication of the returned reader/envelope stamp.
-    pub fn alignRowDerivedArtifactCatalogNoLock(self: *IndexManager, txn: anytype, expected: @import("../artifact_inventory.zig").Catalogs, configs: []const types.IndexConfig) !CatalogReaderStamp {
-        if (self.count() != configs.len or self.text_indexes.items.len + self.dense_indexes.items.len + self.sparse_indexes.items.len != configs.len or self.resolvers.items.len != 0 or self.failed_index_loads.count() != 0) return error.ArtifactCatalogDrift;
+    pub fn alignLoadedArtifactCatalogNoLock(self: *IndexManager, txn: anytype, expected: @import("../artifact_inventory.zig").Catalogs, configs: []const types.IndexConfig) !CatalogReaderStamp {
+        const supported_count = self.text_indexes.items.len + self.dense_indexes.items.len + self.sparse_indexes.items.len + self.graph_indexes.items.len;
+        if (self.count() != configs.len or supported_count != configs.len or self.resolvers.items.len != 0 or self.failed_index_loads.count() != 0) return error.ArtifactCatalogDrift;
         const desired_encoding: resolver_catalog.CatalogEncoding = if (expected.resolvers.len == 0)
             .{ .minimum_reader_version = 1, .projection_dictionary = false }
         else
@@ -26402,7 +26403,7 @@ pub const IndexManager = struct {
             error.NotFound => null,
             else => return err,
         };
-        // Row-only reconciliation does not own private graph reservations.
+        // Catalog alignment does not own private graph reservations.
         if (reservation != null) return error.ArtifactCatalogDrift;
         if (expected.resolvers.len == 0) {
             if (self.retired_resolvers.items.len != 0) return error.ArtifactCatalogDrift;
@@ -26435,7 +26436,7 @@ pub const IndexManager = struct {
         // Validate every generation before changing even the in-memory order.
         for (configs) |config| {
             var matched = false;
-            inline for (.{ self.text_indexes.items, self.dense_indexes.items, self.sparse_indexes.items }) |entries| {
+            inline for (.{ self.text_indexes.items, self.dense_indexes.items, self.sparse_indexes.items, self.graph_indexes.items }) |entries| {
                 for (entries) |entry| {
                     if (config.kind == entry.config.kind and std.mem.eql(u8, config.name, entry.config.name) and coverageGenerationForConfig(config) == coverageGenerationForConfig(entry.config) and std.mem.eql(u8, config.config_json, entry.config.config_json)) matched = true;
                 }
@@ -26443,7 +26444,7 @@ pub const IndexManager = struct {
             if (!matched) return error.ArtifactCatalogDrift;
         }
         if (reader_version != current_reader) try txn.put(resolver_catalog.minimum_reader_key, try resolver_catalog.readerVersionBytes(reader_version));
-        inline for (.{ &self.text_indexes, &self.dense_indexes, &self.sparse_indexes }, .{ types.IndexKind.full_text, types.IndexKind.dense_vector, types.IndexKind.sparse_vector }) |entries, kind| {
+        inline for (.{ &self.text_indexes, &self.dense_indexes, &self.sparse_indexes, &self.graph_indexes }, .{ types.IndexKind.full_text, types.IndexKind.dense_vector, types.IndexKind.sparse_vector, types.IndexKind.graph }) |entries, kind| {
             var i: usize = 0;
             for (configs) |config| {
                 if (config.kind != kind) continue;

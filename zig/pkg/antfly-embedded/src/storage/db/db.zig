@@ -36980,7 +36980,7 @@ pub const DB = struct {
         errdefer txn.abort();
         try self.requireOnlineArtifactCatalogMutableWithContextLocked(&txn, context);
         try self.requireArtifactReconcileUnfenced(&txn, context);
-        const stamp = try self.core.index_manager.alignRowDerivedArtifactCatalogNoLock(&txn, command.catalogs, configs);
+        const stamp = try self.core.index_manager.alignLoadedArtifactCatalogNoLock(&txn, command.catalogs, configs);
         try txn.commit();
         self.core.index_manager.publishCatalogReaderStamp(stamp);
         self.core.index_manager.invalidateWritePlanSnapshot();
@@ -163638,6 +163638,36 @@ test "db ordered artifact inventory row reconciliation publishes envelopes and p
     var reopened = try DB.open(alloc, tmp.path(), .{ .open_mode = .query_readonly });
     defer reopened.close();
     try Check.ready(&reopened, committed.?);
+}
+
+test "db ordered artifact inventory graph publication reconciles an existing replica catalog" {
+    const alloc = std.testing.allocator;
+    const inventory = @import("artifact_inventory.zig");
+    var tmp = try TestDirectory.init("graph-inventory-envelope");
+    defer tmp.cleanup();
+    var db = try DB.open(alloc, tmp.path(), .{ .start_optional_runtimes = false });
+    defer db.close();
+    try db.addIndex(.{ .name = "network", .kind = .graph, .config_json = "{}" });
+    var expected = blk: {
+        var read = try db.core.store.beginReadTxn();
+        defer read.abort();
+        break :blk try inventory.copyCatalogs(alloc, &read);
+    };
+    defer expected.deinit(alloc);
+    const envelope = try resolver_catalog_mod.versionedCatalog(alloc, "[]", 4);
+    alloc.free(expected.resolvers);
+    expected.resolvers = envelope;
+    const command: inventory.Command = .{
+        .namespace = @import("online_source_contract.zig").namespaceBytes(db.core.identity_namespace),
+        .binding = .{ .epoch = 1, .digest = expected.digest(), .semantic_digest = try expected.semanticDigest(alloc), .effect_protocol = 15 },
+        .catalogs = expected,
+    };
+
+    try db.reconcileReplicatedArtifactAdmission(.{ .artifact_catalog = command }, .{ .term = 1, .index = 1 });
+    var read = try db.core.store.beginReadTxn();
+    defer read.abort();
+    try std.testing.expectEqual(command.binding.digest, (try inventory.local(&read)).digest);
+    try std.testing.expect(try db.artifactMaterializationsReady(&read, expected));
 }
 
 test "db ordered artifact inventory reader epoch upgrade refreshes digest and immutable plans" {
