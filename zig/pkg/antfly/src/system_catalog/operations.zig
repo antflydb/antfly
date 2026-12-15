@@ -635,7 +635,7 @@ pub fn mutateSqlType(svc: anytype, alloc: std.mem.Allocator, context: operation.
     defer if (locked) svc.unlockCatalogMutation();
     try svc.validateTableTopologyProtocolReadinessWithContext(context, readiness);
     try context.ensureActive();
-    const receipt = try svc.proposeTransitionCommandWithReceipt(.{ .apply_system_catalog = bytes });
+    const receipt = try @import("../metadata/service.zig").proposeCatalogWithContext(svc, context, .{ .apply_system_catalog = bytes });
     svc.unlockCatalogMutation();
     locked = false;
     svc.waitForTransitionAppliedWithContext(receipt, context) catch return error.MetadataMutationOutcomeUnknown;

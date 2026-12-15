@@ -9748,7 +9748,7 @@ test "public execution routing budgets translate the ingress executor clock" {
     try std.testing.expectError(error.DeadlineExceeded, MetadataHttpServer.privacyPolicyRequestContext(&ctx));
 }
 
-test "SQL pgwire native metadata handler distinguishes preflight from accepted failures" {
+test "SQL pgwire native metadata system catalog distinguishes preflight from accepted failures" {
     const a = std.testing.allocator;
     const Fixture = struct {
         mode: enum { preflight, accepted, not_applied } = .preflight,
@@ -9767,29 +9767,50 @@ test "SQL pgwire native metadata handler distinguishes preflight from accepted f
         }
     };
     var fixture: Fixture = .{};
-    var server = MetadataHttpServer.init(a, .{}, .{ .ptr = &fixture, .vtable = &.{ .status = Fixture.status, .admin_snapshot = Fixture.snapshot, .free_admin_snapshot = Fixture.freeSnapshot, .system_catalog = Fixture.catalog } });
-    const body = try std.json.Stringify.valueAlloc(a, @import("../system_catalog/server_call.zig").Call{ .mutate = .{ .mutation = .{ .action = .create, .kind = .database, .name = "submission" } } }, .{});
-    defer a.free(body);
-    for ([_]@FieldType(Fixture, "mode"){ .preflight, .accepted, .not_applied }) |mode| {
-        fixture.mode = mode;
-        var request = try httpx.Request.init(a, .POST, "/internal/v1/system-catalog");
-        defer request.deinit();
-        try request.setBody(body);
-        try request.headers.append(routes.Routes.raft_mutation_remaining_ms_header, "5000");
-        try request.headers.append(routes.Routes.raft_mutation_forwards_remaining_header, "0");
-        try request.headers.append(routes.Routes.raft_mutation_campaign_allowed_header, "false");
-        var context = httpx.Context.init(a, std.testing.io, &request);
-        defer context.deinit();
-        var response = try server.metadataSystemCatalog(&context);
-        defer response.deinit();
-        try std.testing.expect(response.status.code >= 400);
-        if (mode == .not_applied) try std.testing.expectEqual(@as(u16, 503), response.status.code);
-        const outcome = switch (mode) {
-            .preflight => routes.Routes.raft_mutation_outcome_not_proposed,
-            .accepted => routes.Routes.raft_mutation_outcome_unknown,
-            .not_applied => routes.Routes.raft_mutation_outcome_not_applied,
-        };
-        try std.testing.expectEqualStrings(outcome, response.headers.get(routes.Routes.raft_mutation_outcome_header).?);
+    const Call = @import("../system_catalog/server_call.zig").Call;
+    const authority = @import("../system_catalog/setting_authority.zig");
+    const secret = "sql-submission-fixture-secret";
+    const issuer = "sql-submission-fixture";
+    var server = MetadataHttpServer.init(a, .{ .setting_authority_secret = secret, .setting_authority_issuer = issuer }, .{ .ptr = &fixture, .vtable = &.{ .status = Fixture.status, .admin_snapshot = Fixture.snapshot, .free_admin_snapshot = Fixture.freeSnapshot, .system_catalog = Fixture.catalog } });
+    const calls = [_]Call{
+        .{ .mutate = .{ .mutation = .{ .action = .create, .kind = .database, .name = "submission" } } },
+        .{ .sql_type_mutate = .{
+            .admission = .{ .nonce = @splat(1), .head = 0 },
+            .target = .{ .table = "submission_enum" },
+            .namespace_id = 2,
+            .incarnation = @splat(7),
+            .operation = .{ .create_enum = .{ .labels = &.{"open"}, .owner = .auth_disabled } },
+        } },
+    };
+    for (calls) |call| {
+        const body = try std.json.Stringify.valueAlloc(a, call, .{});
+        defer a.free(body);
+        const now: i64 = @intCast(@divFloor(platform_time.realtimeNs(), std.time.ns_per_s));
+        const grant = try authority.sign(a, secret, issuer, .admin, body, now);
+        defer a.free(grant);
+        for ([_]@FieldType(Fixture, "mode"){ .preflight, .accepted, .not_applied }) |mode| {
+            fixture.mode = mode;
+            var request = try httpx.Request.init(a, .POST, "/internal/v1/system-catalog");
+            defer request.deinit();
+            try request.setBody(body);
+            try request.headers.append(@import("../api/internal_service_auth.zig").header_name, "host-verified-service-token");
+            try request.headers.append(authority.header_name, grant);
+            try request.headers.append(routes.Routes.raft_mutation_remaining_ms_header, "5000");
+            try request.headers.append(routes.Routes.raft_mutation_forwards_remaining_header, "0");
+            try request.headers.append(routes.Routes.raft_mutation_campaign_allowed_header, "false");
+            var context = httpx.Context.init(a, std.testing.io, &request);
+            defer context.deinit();
+            var response = try server.metadataSystemCatalog(&context);
+            defer response.deinit();
+            try std.testing.expect(response.status.code >= 400);
+            if (mode == .not_applied) try std.testing.expectEqual(@as(u16, 503), response.status.code);
+            const outcome = switch (mode) {
+                .preflight => routes.Routes.raft_mutation_outcome_not_proposed,
+                .accepted => routes.Routes.raft_mutation_outcome_unknown,
+                .not_applied => routes.Routes.raft_mutation_outcome_not_applied,
+            };
+            try std.testing.expectEqualStrings(outcome, response.headers.get(routes.Routes.raft_mutation_outcome_header).?);
+        }
     }
 }
 

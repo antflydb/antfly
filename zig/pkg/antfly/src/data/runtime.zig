@@ -42690,7 +42690,8 @@ const RemoteMetadataSource = struct {
             // Discovery can exhaust capacity before sending the mutation.
             // NotLeader here also proves non-admission: the forwarding client
             // requires an explicit owner response or proof of non-delivery.
-            if (input == .sql_sequence_mutate and (err == error.ConcurrencyUnavailable or err == error.NotLeader))
+            if ((input == .sql_sequence_mutate or input == .sql_type_mutate) and
+                (err == error.ConcurrencyUnavailable or err == error.NotLeader))
                 return error.MetadataMutationNotApplied;
             return err;
         };

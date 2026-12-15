@@ -561,9 +561,14 @@ fn AdapterFor(comptime Group: type) type {
             }
 
             pub fn proposeTransitionCommandWithReceipt(self: *@This(), command: storage.TransitionCommand) !Catalog.CommittedReceipt {
+                return self.proposeTransitionCommandWithReceiptObserved(command, null);
+            }
+
+            pub fn proposeTransitionCommandWithReceiptObserved(self: *@This(), command: storage.TransitionCommand, submitted: ?*bool) !Catalog.CommittedReceipt {
                 const cut = try self.admittedCut(command);
                 const entropy: std.Random.IoSource = .{ .io = self.group.peer.io };
                 const id = entropy.interface().int(u128) | 1;
+                if (submitted) |observed| observed.* = true;
                 const proposed = if (self.catalog_worker) |owner|
                     runRequest(Catalog.CommittedReceipt, self.group, self.request, Group.publishWorkAfter, .{ self.group, owner, cut, id, command })
                 else

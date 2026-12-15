@@ -66,6 +66,10 @@ test "metadata changefeed state transport discovery" {
     _ = http_server;
 }
 
+test "SQL pgwire native metadata system catalog HTTP discovery" {
+    _ = http_server;
+}
+
 test "index alias metadata HTTP discovery" {
     _ = http_server;
     _ = http_client;
