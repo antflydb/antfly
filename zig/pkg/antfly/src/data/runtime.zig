@@ -15733,7 +15733,8 @@ pub const DataServer = struct {
         const source = self.kernel_owner_source orelse return error.StorageKernelOwnerUnavailable;
         const contract = @import("../api/online_merge_io.zig").contract;
         if (request.operation == .dag_handoff_export or request.operation == .dag_handoff_import_status) {
-            const authority = if (request.operation == .dag_handoff_export) scope: {
+            const HandoffRoute = struct { cut: DagAuthority.AuthorityHandoff.Cut, count: usize, final_cut_digest: [32]u8 };
+            const authority: HandoffRoute = if (request.operation == .dag_handoff_export) scope: {
                 const seal = request.operation.dag_handoff_export.seal;
                 break :scope .{ .cut = seal.cuts[0], .count = seal.cuts.len, .final_cut_digest = seal.final_cut_digest };
             } else scope: {
