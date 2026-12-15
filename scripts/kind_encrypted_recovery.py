@@ -1,0 +1,324 @@
+#!/usr/bin/env python3
+# Copyright 2026 Antfly, Inc.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Run a disposable cold backup, rekey and PVC recovery drill in a local kind cluster."""
+
+import hashlib
+import json
+import secrets
+import subprocess
+from pathlib import Path
+
+from backup_recovery_drill import inspect_destination
+
+from recovery.kind import main
+from recovery.key_dependency import EnvelopeDependency
+
+
+def require(condition, message):
+    if not condition:
+        raise RuntimeError(message)
+
+
+def drill(kubeconfig, cluster, image):
+    """Rekey a Lite archive and recover to a fresh PVC with independent key mounts."""
+    namespace = "antfly-cold-" + secrets.token_hex(6)
+    kube = ["kubectl", "--kubeconfig", str(kubeconfig), "--context", "kind-" + cluster]
+
+    def kubectl(*args, data=None):
+        # Never echo input. Secret manifests and synthetic data travel over stdin.
+        return subprocess.run(
+            [*kube, *args],
+            input=data,
+            text=True,
+            check=True,
+            stdout=subprocess.PIPE,
+            timeout=210,
+        ).stdout
+
+    def create(kind, name, **spec):
+        manifest = dict(
+            apiVersion="v1",
+            kind=kind,
+            metadata=dict(name=name, namespace=namespace),
+            **spec,
+        )
+        kubectl("create", "-f", "-", data=json.dumps(manifest))
+
+    def start(role, claims, keys):
+        volumes = [dict(name="scratch", emptyDir=dict(medium="Memory"))]
+        mounts = [dict(name="scratch", mountPath="/scratch")]
+        for name, readonly in claims.items():
+            volumes.append(
+                dict(
+                    name=name,
+                    persistentVolumeClaim=dict(claimName=name, readOnly=readonly),
+                )
+            )
+            mounts.append(dict(name=name, mountPath="/" + name, readOnly=readonly))
+        for name in keys:
+            volumes.append(
+                dict(name=name, secret=dict(secretName=name, defaultMode=0o400))
+            )
+            mounts.append(dict(name=name, mountPath="/keys/" + name, readOnly=True))
+        create(
+            "Pod",
+            role,
+            spec=dict(
+                automountServiceAccountToken=False,
+                restartPolicy="Never",
+                terminationGracePeriodSeconds=1,
+                containers=[
+                    dict(
+                        name="cli",
+                        image=image,
+                        imagePullPolicy="Never",
+                        command=["sleep", "infinity"],
+                        workingDir="/scratch",
+                        volumeMounts=mounts,
+                    )
+                ],
+                volumes=volumes,
+            ),
+        )
+        kubectl("wait", "--for=condition=Ready", "pod/" + role, "--timeout=150s")
+        return kubectl(
+            "exec", role, "--", "sha256sum", "/usr/local/bin/antfly"
+        ).split()[0]
+
+    def run(role, *args):
+        return kubectl("exec", role, "--", "antfly", *args)
+
+    def denied(role, *args):
+        # Require a successful kubectl exec even for negative CLI checks.
+        kubectl(
+            "exec",
+            role,
+            "--",
+            "sh",
+            "-ec",
+            'if antfly "$@" >/dev/null 2>&1; then exit 1; else test "$?" -lt 126; fi',
+            "sh",
+            *args,
+        )
+
+    def key(name):
+        return "/keys/" + name + "/ring"
+
+    def verify(role, file, ring):
+        result = json.loads(
+            run(
+                role,
+                "--no-agent",
+                "backup",
+                "verify",
+                "--input",
+                file,
+                "--keyring",
+                key(ring),
+            )
+        )
+        EnvelopeDependency.read(result, "afe", required=True)
+        require(
+            result["wrapping_key_id"] == ring and result["payload_bytes"] > 0,
+            "invalid archive protection",
+        )
+        require(
+            result["sha256"]
+            == kubectl("exec", role, "--", "sha256sum", file).split()[0],
+            "archive digest mismatch",
+        )
+        return result
+
+    kubectl("create", "namespace", namespace)
+    kube.extend(["--namespace", namespace])
+    try:
+        for name in ("writer", "original", "replacement", "destination"):
+            ring = dict(active=name, keys=[dict(id=name, key=secrets.token_hex(32))])
+            create("Secret", name, stringData={"ring": json.dumps(ring)})
+        for name in ("vault", "recovered"):
+            create(
+                "PersistentVolumeClaim",
+                name,
+                spec=dict(
+                    storageClassName="standard",
+                    accessModes=["ReadWriteOnce"],
+                    resources=dict(requests=dict(storage="1Gi")),
+                ),
+            )
+        binary = start("exporter", {"vault": False}, ["writer", "original"])
+        marker = secrets.token_hex(32)
+        kubectl(
+            "exec",
+            "-i",
+            "exporter",
+            "--",
+            "sh",
+            "-ec",
+            "cat >batch.json",
+            data=json.dumps({"inserts": {"record": {"value": marker}}}),
+        )
+        source = ("lite", "--file-keyring", key("writer"))
+        original = "/vault/original.afe"
+        rotated = "/vault/new.afe"
+        target = "/recovered/database.aflite"
+        run("exporter", *source, "init", "db.aflite")
+        run("exporter", *source, "batch", "db.aflite", "--file", "batch.json")
+        run(
+            "exporter",
+            *source,
+            "backup",
+            "db.aflite",
+            "--out",
+            original,
+            "--keyring",
+            key("original"),
+        )
+        before = verify("exporter", original, "original")
+        kubectl("delete", "pod", "exporter", "--wait=true")
+        kubectl("delete", "secret", "writer")
+        require(
+            start("rotate", {"vault": False}, ["original", "replacement"]) == binary,
+            "binary changed",
+        )
+        run(
+            "rotate",
+            "--no-agent",
+            "backup",
+            "rekey",
+            "--input",
+            original,
+            "--out",
+            rotated,
+            "--keyring",
+            key("original"),
+            "--new-keyring",
+            key("replacement"),
+        )
+        after = verify("rotate", rotated, "replacement")
+        require(
+            before["stream_id"] != after["stream_id"]
+            and before["sha256"] != after["sha256"],
+            "expected a new data key stream",
+        )
+        denied(
+            "rotate",
+            "--no-agent",
+            "backup",
+            "verify",
+            "--input",
+            rotated,
+            "--keyring",
+            key("original"),
+        )
+        kubectl("delete", "pod", "rotate", "--wait=true")
+        kubectl("delete", "secret", "original")
+        require(
+            start(
+                "restore",
+                {"vault": True, "recovered": False},
+                ["replacement", "destination"],
+            )
+            == binary,
+            "binary changed",
+        )
+        require(
+            verify("restore", rotated, "replacement")["sha256"] == after["sha256"],
+            "archive replaced",
+        )
+        dest = ("lite", "--file-keyring", key("destination"))
+        kubectl("exec", "restore", "--", "mkdir", "staging")
+
+        def restore_args(archive):
+            return (
+                *dest,
+                "restore",
+                archive,
+                "--out",
+                target,
+                "--keyring",
+                key("replacement"),
+                "--staging-dir",
+                "staging",
+            )
+
+        # The original wrapping key is gone. Also try a torn copy of the
+        # successor stream before publishing to the same destination.
+        kubectl(
+            "exec",
+            "restore",
+            "--",
+            "sh",
+            "-ec",
+            'head -c -1 "$1" > torn.afe',
+            "sh",
+            rotated,
+        )
+        for invalid in (original, "torn.afe"):
+            denied("restore", *restore_args(invalid))
+            kubectl("exec", "restore", "--", "test", "!", "-e", target)
+            require(
+                not kubectl("exec", "restore", "--", "ls", "-A", "staging"),
+                "failed restore left staged content",
+            )
+        run("restore", *restore_args(rotated))
+        kubectl("exec", "restore", "--", "rmdir", "staging")
+        denied(
+            "restore", "lite", "--file-keyring", key("replacement"), "status", target
+        )
+        kubectl("delete", "pod", "restore", "--wait=true")
+        kubectl("delete", "secret", "replacement")
+        require(
+            start("reader", {"recovered": False}, ["destination"]) == binary,
+            "binary changed",
+        )
+        denied("reader", "lite", "status", target)
+        row = json.loads(run("reader", *dest, "lookup", target, "--key", "record"))
+        require(row["_source"]["value"] == marker, "cold read mismatch")
+
+        def inspect(*args):
+            return subprocess.run(
+                [*kube, "exec", "reader", "--", "antfly", *args],
+                capture_output=True,
+                timeout=120,
+            )
+
+        protection = inspect_destination(inspect, Path(target), key("destination"))
+        require(
+            protection["wrapping_key_id"] == "destination"
+            and protection["documents"] == 1,
+            "unexpected destination inventory",
+        )
+        require(
+            protection["sha256"]
+            == kubectl("exec", "reader", "--", "sha256sum", target).split()[0],
+            "destination replaced",
+        )
+        return dict(
+            file_protection=protection,
+            audit="kind-lite-recovery",
+            status="verified",
+            binary_sha256=binary,
+            archive_sha256=after["sha256"],
+            document_sha256=hashlib.sha256(marker.encode()).hexdigest(),
+        )
+    finally:
+        del kube[-2:]  # Namespace deletion is cluster scoped.
+        kubectl("delete", "namespace", namespace, "--wait=true", "--timeout=180s")
+
+
+if __name__ == "__main__":
+    main(drill)

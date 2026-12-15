@@ -1,0 +1,425 @@
+#!/usr/bin/env python3
+# Copyright 2026 Antfly, Inc.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Rotate journal and projection wrapping keys on three local QuePaxa voters.
+
+Use a kind cluster with three schedulable nodes (including its control plane),
+local-path storage, and a preloaded Antfly image with a POSIX shell. Each voter
+has a dedicated PVC. The drill removes its own namespace on exit.
+"""
+
+import json
+import secrets
+import selectors
+import subprocess
+import sys
+import time
+import urllib.error
+from pathlib import Path
+from types import SimpleNamespace
+
+from recovery.kind import main, rotation_evidence, rotation_script
+
+ZIG = Path(__file__).resolve().parents[1] / "zig"
+sys.path.insert(0, str(ZIG / "bench/consensus"))
+from hosted_catalog_recovery import request  # noqa: E402
+
+NODES = (1, 2, 3)
+GROUP = (1 << 63) | 1
+APP = int.from_bytes(b"AFMCATL1", "big")
+CLI = "/usr/local/bin/antfly"
+STORES = {"wal": "wal", "metadata": "metadata/metadata-apply-store"}
+
+
+def run(args, payload=None):
+    return subprocess.run(
+        args,
+        input=json.dumps(payload) if payload else None,
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=100,
+    ).stdout
+
+
+def keyring(key_id):
+    return json.dumps(
+        {"active": key_id, "keys": [{"id": key_id, "key": secrets.token_hex(32)}]}
+    )
+
+
+class Drill:
+    def __init__(self, kubeconfig, cluster, image):
+        self.base = [
+            "kubectl",
+            "--kubeconfig",
+            str(kubeconfig),
+            "--context",
+            "kind-" + cluster,
+        ]
+        self.image = image
+        self.namespace = "voter-rotation-" + secrets.token_hex(6)
+        self.kube = self.base + ["-n", self.namespace]
+        self.incarnation = secrets.token_hex(16)
+        self.api = SimpleNamespace(
+            cluster={},
+            credentials={
+                "ANTFLY_BOOTSTRAP_ADMIN_PASSWORD": secrets.token_hex(32),
+                "ANTFLY_QUEPAXA_PEER_KEY": secrets.token_hex(32),
+                "ANTFLY_INTERNAL_SERVICE_SECRET": secrets.token_hex(32),
+                "ANTFLY_INTERNAL_SERVICE_ISSUER": "kind-qualification",
+            },
+        )
+        self.forwards = {}
+        self.receipts = {}
+        self.peers = {}
+        self.evidence = []
+        self.binary = None
+
+    def create(self, kind, name, **fields):
+        run(
+            self.kube + ["create", "-f", "-"],
+            {
+                "apiVersion": "v1",
+                "kind": kind,
+                "metadata": {"name": name, **fields.pop("metadata", {})},
+                **fields,
+            },
+        )
+
+    def provision(self):
+        self.create("Secret", "peers", stringData=self.api.credentials)
+        for node in NODES:
+            name = f"voter-{node}"
+            self.create(
+                "Service",
+                name,
+                spec={
+                    "selector": {"voter": name},
+                    "publishNotReadyAddresses": True,
+                    "ports": [
+                        {"name": "peer", "port": 9010},
+                        {"name": "admin", "port": 9011},
+                    ],
+                },
+            )
+            ip = run(
+                self.kube + ["get", "service", name, "-o", "jsonpath={.spec.clusterIP}"]
+            )
+            self.peers[str(node)] = {
+                "raft_url": f"http://{ip}:9010",
+                "orchestration_url": f"http://{ip}:9011",
+            }
+            self.create(
+                "PersistentVolumeClaim",
+                name,
+                spec={
+                    "storageClassName": "standard",
+                    "accessModes": ["ReadWriteOnce"],
+                    "resources": {"requests": {"storage": "1Gi"}},
+                },
+            )
+            for generation, mode in enumerate(("provision", "recover"), 1):
+                keys = {role: keyring(f"{node}-{role}-{generation}") for role in STORES}
+                keys["profile"] = json.dumps(
+                    {"group": GROUP, "incarnation": self.incarnation, "mode": mode}
+                )
+                self.create("Secret", f"{name}-{generation}", stringData=keys)
+        for node in NODES:
+            self.launch(node, 1)
+
+    def stores(self, node):
+        return [
+            (
+                role,
+                suffix,
+                f"quepaxa-{role}/{self.incarnation.encode().hex()}/{APP}/{GROUP}/1/{node}",
+            )
+            for role, suffix in STORES.items()
+        ]
+
+    def rotation(self, node):
+        return rotation_script(CLI, self.stores(node), require_marker=True)
+
+    def launch(self, node, generation):
+        name = f"voter-{node}"
+        mounts = [
+            {"name": "disk", "mountPath": "/disk"},
+            {"name": "current", "mountPath": "/current", "readOnly": True},
+        ]
+        volumes = [
+            {"name": "disk", "persistentVolumeClaim": {"claimName": name}},
+            {
+                "name": "current",
+                "secret": {"secretName": f"{name}-{generation}", "defaultMode": 0o400},
+            },
+        ]
+        container = {
+            "image": self.image,
+            "imagePullPolicy": "Never",
+            "volumeMounts": mounts,
+        }
+        command = [
+            CLI,
+            "metadata",
+            "--id",
+            str(node),
+            "--cluster",
+            json.dumps(self.peers),
+            "--raft-host",
+            "0.0.0.0",
+            "--raft-port",
+            "9010",
+            "--api-host",
+            "0.0.0.0",
+            "--api-port",
+            "9011",
+            "--health",
+            "false",
+            "--auth",
+            "true",
+            "--data-dir",
+            "/disk/data",
+            "--replica-root-dir",
+            "/disk/replicas",
+            "--replica-catalog-path",
+            "/disk/catalog.txt",
+            "--snapshot-root-dir",
+            "/disk/snapshots",
+            "--quepaxa-catalog",
+            "/current/profile",
+        ]
+        spec = {
+            "restartPolicy": "Never",
+            "automountServiceAccountToken": False,
+            "terminationGracePeriodSeconds": 5,
+            "volumes": volumes,
+            "tolerations": [
+                {
+                    "key": "node-role.kubernetes.io/control-plane",
+                    "operator": "Exists",
+                    "effect": "NoSchedule",
+                }
+            ],
+            "affinity": {
+                "podAntiAffinity": {
+                    "requiredDuringSchedulingIgnoredDuringExecution": [
+                        {
+                            "labelSelector": {"matchLabels": {"app": "catalog"}},
+                            "topologyKey": "kubernetes.io/hostname",
+                        }
+                    ]
+                }
+            },
+            "containers": [
+                {
+                    **container,
+                    "name": "catalog",
+                    "command": command,
+                    "readinessProbe": {"tcpSocket": {"port": 9011}, "periodSeconds": 1},
+                    "envFrom": [{"secretRef": {"name": "peers"}}],
+                    "env": [
+                        {
+                            "name": f"ANTFLY_QUEPAXA_{role.upper()}_KEYRING",
+                            "value": f"/current/{role}",
+                        }
+                        for role in STORES
+                    ],
+                }
+            ],
+        }
+        if generation == 2:
+            volumes.append(
+                {
+                    "name": "old",
+                    "secret": {"secretName": f"{name}-1", "defaultMode": 0o400},
+                }
+            )
+            spec["initContainers"] = [
+                {
+                    **container,
+                    "name": "rotate",
+                    "command": ["sh", "-c", self.rotation(node)],
+                    "volumeMounts": mounts
+                    + [{"name": "old", "mountPath": "/old", "readOnly": True}],
+                }
+            ]
+        self.create(
+            "Pod",
+            name,
+            metadata={"labels": {"voter": name, "app": "catalog"}},
+            spec=spec,
+        )
+
+    def connect(self, node):
+        name = f"voter-{node}"
+        deadline = time.monotonic() + 75
+        while True:
+            status = json.loads(run(self.kube + ["get", "pod", name, "-o", "json"]))[
+                "status"
+            ]
+            if any(c.get("ready") for c in status.get("containerStatuses", [])):
+                break
+            if (
+                status.get("phase") in ("Failed", "Succeeded")
+                or time.monotonic() > deadline
+            ):
+                raise RuntimeError(f"{name} failed to start: {status.get('phase')}")
+            time.sleep(1)
+        digest = run(
+            self.kube + ["exec", name, "-c", "catalog", "--", "sha256sum", CLI]
+        ).split()[0]
+        if self.binary is not None and digest != self.binary:
+            raise RuntimeError(f"binary changed on {name}")
+        self.binary = digest
+        forward = subprocess.Popen(
+            self.kube
+            + ["port-forward", f"pod/{name}", ":9011", "--address", "127.0.0.1"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+        )
+        self.forwards[node] = forward
+        with selectors.DefaultSelector() as poll:
+            poll.register(forward.stdout, selectors.EVENT_READ)
+            if not poll.select(15):
+                raise TimeoutError(name)
+            address = forward.stdout.readline().split()
+            if not address or address[0] != "Forwarding":
+                raise RuntimeError(f"port-forward failed for {name}")
+        self.api.cluster[str(node)] = {"orchestration_url": "http://" + address[2]}
+
+    def disconnect(self, node):
+        proc = self.forwards.pop(node)
+        proc.terminate()
+        proc.wait(timeout=10)
+        proc.stdout.close()
+
+    def snapshot(self, node):
+        deadline = time.monotonic() + 60
+        while time.monotonic() < deadline:
+            try:
+                status, body = request(
+                    self.api,
+                    node,
+                    "POST",
+                    "/internal/v1/catalog/linearizable-snapshot",
+                    {},
+                )
+                if status == 200:
+                    return {
+                        row["name"]: row["table_id"]
+                        for row in json.loads(body)["tables"]
+                    }
+                if status not in (409, 503):
+                    raise RuntimeError((node, status, body))
+            except (TimeoutError, urllib.error.URLError, ConnectionError):
+                pass
+            time.sleep(0.4)
+        raise TimeoutError(f"catalog snapshot on {node}")
+
+    def check(self):
+        for node in self.forwards:
+            if self.snapshot(node) != self.receipts:
+                raise RuntimeError(f"catalog mismatch on {node}")
+
+    def commit(self, node):
+        table = "roll_" + secrets.token_hex(6)
+        status, body = request(
+            self.api, node, "POST", "/internal/v1/tables/" + table, {}
+        )
+        if status != 201:
+            raise RuntimeError((status, body))
+        self.receipts[table] = self.snapshot(node)[table]
+        self.check()
+
+    def exercise(self):
+        self.provision()
+        for node in NODES:
+            self.connect(node)
+        self.check()
+        self.commit(1)
+        for node in NODES:
+            name = f"voter-{node}"
+            print(f"Rotating {name}", file=sys.stderr, flush=True)
+            # The old pod is fully removed before the quorum-only write.
+            # The successor mounts its PVC and must catch up before we advance.
+            self.disconnect(node)
+            run(self.kube + ["delete", "pod", name, "--wait=true"])
+            self.check()
+            self.commit(next(iter(self.forwards)))
+            self.launch(node, 2)
+            self.connect(node)
+            # Kubernetes interleaves the CLI's stderr progress with its JSON reports.
+            log = run(self.kube + ["logs", name, "-c", "rotate"])
+            self.evidence.extend(rotation_evidence(log, node, self.stores(node)))
+            self.check()
+            self.commit(node)
+        if len({item["store_id"] for item in self.evidence}) != len(NODES) * len(
+            STORES
+        ):
+            raise RuntimeError("expected a distinct store for each voter and role")
+        return {
+            "audit": "kind-catalog-rotation",
+            "status": "verified",
+            "binary_sha256": self.binary,
+            "offline_writes": len(NODES),
+            "backend": "quepaxa-catalog",
+            "rotations": self.evidence,
+            "catalog_writes": len(self.receipts),
+        }
+
+    def execute(self):
+        run(self.base + ["create", "namespace", self.namespace])
+        print(self.namespace, file=sys.stderr, flush=True)
+        try:
+            return self.exercise()
+        except Exception:
+            subprocess.run(
+                self.kube + ["get", "pods", "-o", "wide"], check=False, timeout=10
+            )
+            for node in NODES:
+                subprocess.run(
+                    self.kube
+                    + ["logs", f"voter-{node}", "--all-containers", "--tail=10"],
+                    check=False,
+                    timeout=10,
+                )
+            raise
+        finally:
+            try:
+                for node in list(self.forwards):
+                    self.disconnect(node)
+            finally:
+                run(
+                    self.base
+                    + [
+                        "delete",
+                        "namespace",
+                        self.namespace,
+                        "--wait=true",
+                        "--timeout=90s",
+                    ]
+                )
+
+
+def drill(kubeconfig, cluster, image):
+    """Rotate wrapping keys on three separate QuePaxa catalog voters in local kind."""
+    return Drill(kubeconfig, cluster, image).execute()
+
+
+if __name__ == "__main__":
+    main(drill)
