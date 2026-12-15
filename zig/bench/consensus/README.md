@@ -1208,6 +1208,18 @@ on a cold quorum. Across the three trials per build, the first server-reported
 cutover took 125–193 ms before and 213–330 ms with the local applied cut.
 [Per-trial results and executable digests](results/hosted-local-compaction-2026-12-15-macos-arm64.jsonl)
 
+At `1b2c8854e0`, automatic compaction began retrying an unavailable
+maintenance quorum after one second plus jitter, with exponential backoff
+to the existing ten-second base delay. Two alternating four-client pairs
+used the same stripped metadata executable and compared stripped data
+builds. From restarting the offline peer to observing the first voter
+reopen, the baseline took 11.17 and 22.22 s and the new scheduler took
+0.74 and 2.44 s. The slower baseline also deferred once on a snapshot-index
+mismatch. All four trials preserved exact retries across two automatic
+compactions and a cold quorum restart. A separate eight-client run verified
+302 acknowledged writes after two competing compactions formed a cold quorum.
+[Per-trial results and executable digests](results/hosted-compaction-retry-2026-12-15-macos-arm64.jsonl)
+
 A larger trial used 128 documents with 256 KiB of generated payload each.
 With two clients, both the buffered and streaming builds compacted roughly
 43 MiB snapshots twice and recovered exact receipts. Peak sampled resident
