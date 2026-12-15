@@ -30,6 +30,9 @@ from pathlib import Path
 
 from backup_recovery_drill import (
     VerificationError,
+    inspect_destination,
+    lite_archive_evidence,
+    recovery_keyrings,
     recovery_cli,
     restore_lite_document,
     verify_recovery_archive,
@@ -849,6 +852,7 @@ def read_s3_version(
         "etag": head["ETag"],
         "object_key_arn": object_key,
         "verified_recovery_bytes": size,
+        **({"object_encryption": head["ServerSideEncryption"]} if download else {}),
     }
 
 
@@ -920,6 +924,28 @@ def verify_s3_recovery(
     return report
 
 
+def confirm_s3_restore(audit, recover, args, report):
+    scope = ["--bucket", args.bucket, "--expected-bucket-owner", args.bucket_owner]
+    verify_bucket_key(audit, scope, args.bucket_key_arn)
+    head = recover(
+        "s3api",
+        "head-object",
+        *scope,
+        "--key",
+        args.object_key,
+        "--version-id",
+        args.version_id,
+    )
+    if (
+        head["VersionId"] != args.version_id
+        or head["ContentLength"] != args.archive_size
+        or head["ETag"] != report["etag"]
+        or head.get("SSEKMSKeyId") != args.object_key_arn
+        or head.get("ServerSideEncryption") != report["object_encryption"]
+    ):
+        raise VerificationError("S3 object changed during recovery")
+
+
 def verify_s3_lite_restore(audit, recover, args):
     if args.version_id in ("", "null"):
         raise VerificationError("expected a non-null S3 recovery version ID")
@@ -929,9 +955,9 @@ def verify_s3_lite_restore(audit, recover, args):
         if not re.fullmatch(r"[0-9a-f]{64}", digest):
             raise VerificationError("expected lowercase SHA-256 digests")
 
-    archive_keyring = Path(args.archive_keyring).resolve(strict=True)
-    file_keyring = Path(args.file_keyring).resolve(strict=True)
-    observed = [recovery_generation(archive_keyring), recovery_generation(file_keyring)]
+    archive_keyring, file_keyring, observed = recovery_keyrings(
+        args.archive_keyring, args.file_keyring
+    )
     identity = recovery_identity(recover, args.recovery_role_id)
     with tempfile.TemporaryDirectory(
         prefix="antfly-s3-restore-", dir=Path(args.scratch_dir).resolve()
@@ -956,7 +982,7 @@ def verify_s3_lite_restore(audit, recover, args):
         protection = verify_recovery_archive(
             antfly, archive, archive_keyring, args.archive_size, args.archive_sha256
         )
-        suites = archive_ciphers(protection, require_envelope=True)
+        archive_report = lite_archive_evidence(protection)
         restore_lite_document(
             antfly,
             archive,
@@ -966,19 +992,22 @@ def verify_s3_lite_restore(audit, recover, args):
             args.document_key,
             args.document_sha256,
         )
+        observed.append(recovery_generation(destination))
+        file_protection = inspect_destination(antfly, destination, file_keyring)
+        confirm_s3_restore(audit, recover, args, report)
         confirm_recovery_identity(recover, identity)
         if not current_generations(observed):
-            raise VerificationError("archive or keyrings changed during verification")
+            raise VerificationError(
+                "archive or keyrings changed, or recovery destination replaced during verification"
+            )
+        report["region"] = args.region
         report["recovery_principal"] = identity["Arn"]
         report["recovery_role_id"] = args.recovery_role_id
-        report["archive"] = {
-            "sha256": protection["sha256"],
-            **suites,
-            "wrapping_key_id": protection["wrapping_key_id"],
-        }
+        report["archive"] = archive_report
         report["lite_restore"] = {
             "document_sha256": args.document_sha256,
             "file_key_required": True,
+            "file_protection": file_protection,
         }
         return report
 
@@ -1058,12 +1087,9 @@ def verify_s3_managed_restore(audit, recover, args):
         raise VerificationError(
             "expected positive recovery limits and a lowercase archive digest"
         )
-    archive_keyring = Path(args.archive_keyring).resolve(strict=True)
-    directory_keyring = Path(args.directory_keyring).resolve(strict=True)
-    observed = [
-        recovery_generation(archive_keyring),
-        recovery_generation(directory_keyring),
-    ]
+    archive_keyring, directory_keyring, observed = recovery_keyrings(
+        args.archive_keyring, args.directory_keyring
+    )
     config, checks_sha256 = load_managed_recovery_checks(
         Path(args.checks).absolute(), observed
     )
@@ -1119,6 +1145,7 @@ def verify_s3_managed_restore(audit, recover, args):
                 "could not verify protected rows in the retained archive"
             ) from None
         observed.extend(recovery_sources)
+        confirm_s3_restore(audit, recover, args, report)
         confirm_recovery_identity(recover, identity)
         if not current_generations(observed):
             raise VerificationError(
@@ -1940,6 +1967,11 @@ def main(argv=None):
         OSError,
         subprocess.TimeoutExpired,
     ) as error:
+        if args.mode in ("s3-restore", "s3-managed-restore") and not isinstance(
+            error, VerificationError
+        ):
+            # Subprocess errors can include private document keys and paths.
+            error = "recovery evidence unavailable or invalid"
         print(f"Storage encryption verification failed ({error})", file=sys.stderr)
         if retirement_mode:
             print(json.dumps({"status": "unverified"}))

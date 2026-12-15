@@ -1913,8 +1913,10 @@ def voter_plan(inventories, tmp_path):
         ),
     )
 
-    def publish():
-        path.write_text(json.dumps(dict(version=1, voters=receipts)))
+    def publish(document=None):
+        if document is None:
+            document = dict(version=1, voters=receipts)
+        path.write_text(json.dumps(document))
         plan["voter_recovery"]["sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
         return write()
 
@@ -4421,3 +4423,519 @@ def test_artifact_recovery_requires_an_actual_root(snapshot_plan, tmp_path):
     )
     result = evidence.reconcile(write(), lambda: now)
     assert result["fleet"]["artifact_recovery"]["status"] == evidence.UNVERIFIED
+
+
+def test_mixed_rollouts_cannot_establish_one_cluster_recovery(voter_plan):
+    plan, _, voters, _, publish, now = voter_plan
+    plan["voter_recovery"]["roster"][0]["rollout"] = voters[0]["rollout"] = "stale"
+    outcome = evidence.reconcile(publish(), lambda: now)
+    assert outcome["status"] == evidence.UNVERIFIED
+    assert "mixed rollout" in outcome["fleet"]["voter_recovery"]["reason"]
+
+
+@pytest.fixture
+def rolling_plan(voter_plan):
+    plan, reports, voters, _, publish, now = voter_plan
+    plan["scopes"] = [
+        scope for scope in plan["scopes"] if scope["id"] in ("local", "gcs")
+    ]
+    plan["fleet_retiring_keys"].remove("previous")
+    membership = "ab" * 32
+    ids = ["1", "2", "3"]
+    pin = dict(
+        membership_sha256=membership,
+        order=list(ids),
+        groups={"group-1": dict(voters=list(ids), quorum=2)},
+    )
+    plan["voter_recovery"]["rolling"] = {"cluster-1": pin}
+
+    def ago(seconds):
+        return (now - timedelta(seconds=seconds)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    for i, row in enumerate(voters):
+        row["restart"] = dict(
+            started_at=ago(45 - 10 * i),
+            membership_sha256=membership,
+            available_keys=["new"],
+            ready_before=list(ids),
+            ready_during=[v for v in ids if v != row["voter"]],
+            ready_after=list(ids),
+        )
+        row["recovered_at"] = ago(40 - 10 * i)
+    final = dict(
+        rollout="rotation-7",
+        membership_sha256=membership,
+        verified_at=ago(10),
+        ready=list(ids),
+        local_reads=list(ids),
+    )
+    document = dict(version=2, voters=voters, final={"cluster-1": final})
+
+    def reconcile():
+        return evidence.reconcile(publish(document), lambda: now)
+
+    return plan, reports, document, reconcile
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "empty_rollout",
+        "old_report",
+        "stale",
+        "order",
+        "overlap",
+        "zero_duration",
+        "membership",
+        "quorum",
+        "no_margin",
+        "member_missing",
+        "extra_group_member",
+        "old_key",
+        "old_kms_version",
+        "possible_alias",
+        "missing_key",
+        "missing_before",
+        "outage_includes_target",
+        "lost_majority",
+        "missing_after",
+        "early_final",
+        "wrong_final_membership",
+        "wrong_rollout",
+        "missing_final_read",
+        "missing_final_voter",
+        "duplicate_final",
+        "missing_final",
+    ],
+)
+def test_rolling_rotation_rejects_incomplete_or_inconsistent_evidence(
+    rolling_plan, fault
+):
+    plan, reports, document, reconcile = rolling_plan
+    pin = plan["voter_recovery"]["rolling"]["cluster-1"]
+    group = pin["groups"]["group-1"]
+    final = document["final"]["cluster-1"]
+    first, second, third = document["voters"]
+    restart = first["restart"]
+    kms = reports["gcs"]["retiring_keys"][0]
+    if fault == "empty_rollout":
+        plan["voter_recovery"]["rolling"] = {}
+    elif fault == "old_report":
+        document.update(version=1)
+        del document["final"]
+        for row in document["voters"]:
+            del row["restart"]
+    elif fault == "stale":
+        restart["started_at"] = plan["not_before"]
+    elif fault == "order":
+        pin["order"].reverse()
+    elif fault == "overlap":
+        second["restart"]["started_at"] = first["recovered_at"]
+    elif fault == "zero_duration":
+        restart["started_at"] = first["recovered_at"]
+    elif fault == "membership":
+        restart["membership_sha256"] = "ff" * 32
+    elif fault == "quorum":
+        group["quorum"] = True
+    elif fault == "no_margin":
+        group["quorum"] = 3
+    elif fault == "member_missing":
+        pin["order"].pop()
+    elif fault == "extra_group_member":
+        group["voters"].append("4")
+        group["quorum"] = 3
+    elif fault == "old_key":
+        restart["available_keys"].append("old")
+    elif fault == "old_kms_version":
+        restart["available_keys"].append(kms + "/cryptoKeyVersions/1")
+    elif fault == "possible_alias":
+        restart["available_keys"].append(kms.replace("/123/", "/tenant/"))
+    elif fault == "missing_key":
+        restart["available_keys"].clear()
+    elif fault == "missing_before":
+        restart["ready_before"].pop()
+    elif fault == "outage_includes_target":
+        restart["ready_during"].append("1")
+    elif fault == "lost_majority":
+        restart["ready_during"].pop()
+    elif fault == "missing_after":
+        restart["ready_after"].pop()
+    elif fault == "early_final":
+        final["verified_at"] = third["recovered_at"]
+    elif fault == "wrong_final_membership":
+        final["membership_sha256"] = "ff" * 32
+    elif fault == "wrong_rollout":
+        final["rollout"] = "old"
+    elif fault == "missing_final_read":
+        final["local_reads"].pop()
+    elif fault == "missing_final_voter":
+        final["ready"].pop()
+    elif fault == "duplicate_final":
+        final["ready"].append("2")
+    else:
+        del document["final"]["cluster-1"]
+    result = reconcile()
+    assert (
+        result["status"]
+        == result["fleet"]["voter_recovery"]["status"]
+        == evidence.UNVERIFIED
+    )
+    assert all(row["status"] == evidence.UNVERIFIED for row in result["fleet"]["keys"])
+
+
+def test_rolling_recovery_keeps_old_cloud_kms_versions_in_retirement_inventory(
+    rolling_plan,
+):
+    plan, reports, document, reconcile = rolling_plan
+    document["voters"].reverse()  # Chronology comes from timestamps, not report order.
+    result = reconcile()
+    assert result["status"] == evidence.CLEAR
+    assert result["fleet"]["voter_recovery"]["rolling"] == {
+        "cluster_count": 1,
+        "group_count": 1,
+    }
+    kms = reports["gcs"]["retiring_keys"][0]
+    retained = reports["local"]["copies"][0]
+    retained["wrapping_key_id"] = kms + "/cryptoKeyVersions/3"
+    result = reconcile()
+    assert result["status"] == evidence.DEPENDENCY
+    key = next(k for k in result["fleet"]["keys"] if k["key"] == kms)
+    assert key["dependencies"] == [
+        dict(scope_id="local", ref="generation", format="directory_key")
+    ]
+    retained["wrapping_key_id"] = kms.replace("/123/", "/tenant/")
+    assert reconcile()["status"] == evidence.UNVERIFIED
+
+
+def test_gcs_only_rolling_rotation_requires_complete_generation_recovery(
+    rolling_plan, tmp_path
+):
+    plan, reports, document, reconcile = rolling_plan
+    entry = next(scope for scope in plan["scopes"] if scope["audit"] == evidence.GCS)
+    audit = reports["gcs"]
+    audit.update(bucket_created_at="2025-04-10T00:00:00Z", bucket_metageneration="17")
+    source = audit["copies"][0]
+    del source["restore_token"]
+    source["state"] = "live"
+    inventory = tmp_path / entry["inventory"]
+    inventory.write_text(
+        json.dumps(
+            dict(
+                version=1,
+                **entry["scope"],
+                copies=[
+                    dict(
+                        name=source["name"],
+                        generation=source["generation"],
+                        state="live",
+                    )
+                ],
+            )
+        )
+    )
+    audit["inventory_sha256"] = entry["inventory_sha256"] = hashlib.sha256(
+        inventory.read_bytes()
+    ).hexdigest()
+    source.update(
+        size_bytes=512,
+        metageneration="2",
+        kms_key_name=audit["retiring_keys"][0] + "-new/cryptoKeyVersions/1",
+    )
+    local = tmp_path / "local-recovery.json"
+    local.write_text(
+        json.dumps(dict(version=1, recovery_identity="operator", copies=[]))
+    )
+    plan.update(
+        version=5,
+        backup_recovery=dict(
+            path=local.name,
+            sha256=hashlib.sha256(local.read_bytes()).hexdigest(),
+            recovery_identity="operator",
+        ),
+    )
+    assert reconcile()["status"] == evidence.UNVERIFIED
+    receipt = tmp_path / "gcs-recovery.json"
+    restore = dict(
+        audit="gcs-restore",
+        status="verified",
+        credential_source="google_application_default",
+        started_at=audit["completed_at"],
+        completed_at=audit["completed_at"],
+        **{
+            key: audit[key]
+            for key in (
+                "project_number",
+                "bucket",
+                "bucket_created_at",
+                "bucket_metageneration",
+            )
+        },
+        object=source["name"],
+        generation=source["generation"],
+        metageneration=source["metageneration"],
+        kms_key_name=source["kms_key_name"],
+        archive=dict(
+            size_bytes=512,
+            sha256="df" * 32,
+            cipher="aes256-gcm",
+            envelope_cipher="aes256-gcm",
+            stream_id="df" * 16,
+            wrapping_key_id="transport",
+            payload_format="embedded",
+        ),
+        lite_restore=dict(
+            file_key_required=True,
+            document_sha256="cf" * 32,
+            file_protection=dict(
+                documents=10,
+                file_id="cd" * 16,
+                sha256="cd" * 32,
+                wrapping_key_id="destination",
+                cipher="aes256-gcm",
+                envelope_cipher="aes256-gcm",
+            ),
+        ),
+    )
+    receipt.write_text(json.dumps(restore))
+    entry["archive_recoveries"] = [
+        dict(
+            name=source["name"],
+            generation=source["generation"],
+            archive_size=512,
+            archive_sha256="df" * 32,
+            document_sha256="cf" * 32,
+            report=receipt.name,
+            report_sha256=hashlib.sha256(receipt.read_bytes()).hexdigest(),
+        )
+    ]
+    result = reconcile()
+    assert result["status"] == evidence.CLEAR, result
+    assert result["fleet"]["backup_recovery"] == dict(
+        status="verified",
+        copy_count=0,
+        gcs_archive_count=1,
+        sha256=plan["backup_recovery"]["sha256"],
+    )
+    receipt.write_text("{}")
+    result = reconcile()
+    assert (
+        result["status"]
+        == result["fleet"]["backup_recovery"]["status"]
+        == evidence.UNVERIFIED
+    )
+
+
+def test_global_majority_cannot_hide_lost_shard_quorum(rolling_plan):
+    plan, reports, document, _ = rolling_plan
+    cluster = "cluster-1"
+    pins = plan["voter_recovery"]["rolling"]
+    voters = ["1", "2", "3", "4", "5"]
+    pins[cluster]["order"] = voters
+    pins[cluster]["groups"]["group-2"] = dict(voters=voters[2:], quorum=2)
+    first = document["voters"][0]
+    first["restart"].update(
+        ready_before=voters, ready_during=["3", "4", "5"], ready_after=voters
+    )
+    # The verifier must stop at the first restart. Group 1 has only voter 3.
+    with pytest.raises(ValueError, match="lost group quorum"):
+        evidence.check_rolling_recovery(
+            pins,
+            document["final"],
+            {(cluster, v): {"stores": {"primary": "new"}} for v in voters},
+            {(cluster, "1"): first},
+            {"local": (None, reports["local"])},
+            {"old"},
+            evidence.timestamp(document["final"][cluster]["verified_at"]),
+        )
+
+
+@pytest.fixture
+def compute_plan(inventories, tmp_path):
+    plan, reports, write, now = inventories
+    target = reports["gcs"]["retiring_keys"][0] + "-compute/cryptoKeyVersions/1"
+    plan["fleet_retiring_keys"].append(target)
+    scope = dict(
+        project="database-a",
+        require_cmek=True,
+        require_key_versions=True,
+        completed_snapshot_scopes=["global", "regions/us-west1"],
+    )
+    inventory = dict(
+        version=1,
+        project=scope["project"],
+        copies=[
+            dict(resource="zones/us-west1-a/disks/data", id="1"),
+            dict(resource="regions/us-west1/disks/data", id="2"),
+            dict(resource="global/snapshots/before", id="3"),
+            dict(resource="regions/us-west1/snapshots/after", id="4"),
+        ],
+    )
+    entry = dict(
+        id="compute",
+        audit=evidence.GCP_DISK,
+        scope=scope,
+        inventory="compute.inventory.json",
+        report="compute.json",
+        retiring_keys=[target],
+        retiring_archive_ciphers=[],
+    )
+    plan["scopes"].append(entry)
+    report = reports["compute"] = dict(
+        **deepcopy(scope),
+        audit=evidence.GCP_DISK,
+        status=evidence.CLEAR,
+        started_at=reports["gcs"]["started_at"],
+        completed_at=reports["gcs"]["completed_at"],
+        retiring_keys=[target],
+        incomplete_reasons=[],
+        copies=[
+            dict(
+                **copy,
+                kms_key_name=target[:-1] + "2",
+                required_retiring_keys=[],
+                unresolved_retiring_keys=[],
+            )
+            for copy in inventory["copies"]
+        ],
+    )
+
+    def publish():
+        raw = json.dumps(inventory).encode()
+        (tmp_path / entry["inventory"]).write_bytes(raw)
+        entry["inventory_sha256"] = report["inventory_sha256"] = hashlib.sha256(
+            raw
+        ).hexdigest()
+        entry["report_sha256"] = hashlib.sha256(json.dumps(report).encode()).hexdigest()
+        return write()
+
+    return plan, reports, entry, inventory, publish, now
+
+
+def test_compute_fleet_metadata_and_cross_scope_keys(compute_plan):
+    plan, reports, entry, inventory, publish, now = compute_plan
+
+    def audit():
+        return evidence.reconcile(publish(), lambda: now)
+
+    result = audit()
+    assert result["status"] == evidence.CLEAR, result
+    assert "snapshot_recovery" not in result["fleet"]
+    target = reports["gcs"]["retiring_keys"][0]
+    snapshot = reports["compute"]["copies"][-1]
+    snapshot["kms_key_name"] = target + "/cryptoKeyVersions/1"
+    result = audit()
+    assert result["status"] == evidence.DEPENDENCY
+    row = next(k for k in result["fleet"]["keys"] if k["key"] == target)
+    ref = dict(
+        scope_id="compute", project=inventory["project"], **inventory["copies"][-1]
+    )
+    assert row["dependencies"] == [ref]
+    snapshot["kms_key_name"] = snapshot["kms_key_name"].replace("/123/", "/my-project/")
+    result = audit()
+    assert result["status"] == evidence.UNVERIFIED
+    row = next(k for k in result["fleet"]["keys"] if k["key"] == target)
+    assert row["unresolved"] == [ref]
+    snapshot["kms_key_name"] = entry["retiring_keys"][0]
+    reports["compute"]["status"] = evidence.DEPENDENCY
+    snapshot["required_retiring_keys"] = entry["retiring_keys"]
+    assert audit()["status"] == evidence.DEPENDENCY
+    reports["gcs"]["copies"][0]["kms_key_name"] = snapshot["kms_key_name"]
+    result = audit()
+    row = next(
+        k for k in result["fleet"]["keys"] if k["key"] == snapshot["kms_key_name"]
+    )
+    assert {r["scope_id"] for r in row["dependencies"]} == {"compute", "gcs"}
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        lambda r: r.update(project="database-b"),
+        lambda r: r.update(require_cmek=1),
+        lambda r: r.update(require_key_versions=False),
+        lambda r: r.update(incomplete_reasons=["disks_listing_failed"]),
+        lambda r: r.update(started_at="1999-12-31T23:59:59Z"),
+        lambda r: r.update(completed_at="2099-12-31T23:59:59Z"),
+        lambda r: r["completed_snapshot_scopes"].pop(),
+        lambda r: r["copies"].append(r["copies"][0]),
+        lambda r: r["copies"].pop(),
+        lambda r: r["copies"][1].update(id="555"),
+        lambda r: r["copies"][1].update(kms_key_name=None),
+        lambda r: r["copies"][1].update(
+            kms_key_name="projects/123/locations/us/keyRings/r/cryptoKeys/other"
+        ),
+        lambda r: r["copies"][1].update(kms_key_name=r["retiring_keys"][0]),
+        lambda r: r["copies"][1].update(unresolved_retiring_keys=["unexpected"]),
+        lambda r: r["copies"][1].update(required_retiring_keys=["unexpected"]),
+    ],
+)
+def test_compute_fleet_rejects_partial_or_inconsistent_audit(compute_plan, change):
+    _, reports, _, _, publish, now = compute_plan
+    change(reports["compute"])
+    result = evidence.reconcile(publish(), lambda: now)
+    assert result["status"] == evidence.UNVERIFIED
+    assert result["fleet"]["unverified_scopes"] == ["compute"]
+    assert all(k["status"] == evidence.UNVERIFIED for k in result["fleet"]["keys"])
+
+
+@pytest.mark.parametrize(
+    "resource",
+    [
+        "zones/us-west1-a/instantSnapshots/fast",
+        "regions/europe-west1/snapshots/copy",
+        "global/images/data",
+    ],
+)
+def test_compute_fleet_cannot_clear_unsupported_scope_in_matching_inventory(
+    compute_plan, resource
+):
+    _, reports, _, inventory, publish, now = compute_plan
+    inventory["copies"][0]["resource"] = reports["compute"]["copies"][0]["resource"] = (
+        resource
+    )
+    assert evidence.reconcile(publish(), lambda: now)["status"] == evidence.UNVERIFIED
+
+
+@pytest.mark.parametrize("mode", ["inventory", "report"])
+def test_compute_fleet_requires_exact_report_and_inventory_bytes(compute_plan, mode):
+    _, _, entry, _, publish, now = compute_plan
+    path = publish()
+    with (path.parent / entry[mode]).open("a") as stream:
+        stream.write(" ")
+    result = evidence.reconcile(path, lambda: now)
+    assert result["status"] == evidence.UNVERIFIED
+    assert result["fleet"]["unverified_scopes"] == ["compute"]
+
+
+def test_compute_project_cannot_be_counted_twice_with_different_policy(compute_plan):
+    plan, _, entry, _, publish, now = compute_plan
+    publish()
+    other = deepcopy(entry)
+    other.update(id="alternate", report="alternate.json")
+    other["scope"]["require_cmek"] = False
+    plan["scopes"].append(other)
+    with pytest.raises(ValueError, match="duplicate evidence"):
+        evidence.reconcile(publish(), lambda: now)
+
+
+def test_compute_family_cannot_clear_an_exact_version_selected_in_another_scope(
+    compute_plan,
+):
+    plan, reports, entry, _, publish, now = compute_plan
+    family = reports["gcs"]["retiring_keys"][0]
+    version = family + "/cryptoKeyVersions/42"
+    plan["fleet_retiring_keys"].remove(family)
+    plan["fleet_retiring_keys"].append(version)
+    next(s for s in plan["scopes"] if s["id"] == "gcs")["retiring_keys"] = [version]
+    reports["gcs"]["retiring_keys"] = [version]
+    entry["scope"]["require_key_versions"] = reports["compute"][
+        "require_key_versions"
+    ] = False
+    row = reports["compute"]["copies"][0]
+    row["kms_key_name"] = family
+    result = evidence.reconcile(publish(), lambda: now)
+    key = next(k for k in result["fleet"]["keys"] if k["key"] == version)
+    assert key["status"] == evidence.UNVERIFIED
+    assert key["unresolved"][0]["resource"] == row["resource"]
+    row["kms_key_name"] = family + "/cryptoKeyVersions/43"
+    assert evidence.reconcile(publish(), lambda: now)["status"] == evidence.CLEAR

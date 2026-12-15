@@ -1381,6 +1381,7 @@ class AwsEncryptionTest(unittest.TestCase):
                 version="v2",
                 after_verify=None,
                 change_recovery_session=False,
+                changed_after_read=None,
             ):
                 argv = [
                     "--region",
@@ -1428,6 +1429,10 @@ class AwsEncryptionTest(unittest.TestCase):
                 }
 
                 document_read = False
+                if changed_after_read == "mount":
+                    mounted = root / "mounted-file.json"
+                    mounted.symlink_to(file_keyring)
+                    argv[argv.index("--file-keyring") + 1] = str(mounted)
 
                 def recovery_command(args, work):
                     antfly = recovery_cli(args, work)
@@ -1440,6 +1445,15 @@ class AwsEncryptionTest(unittest.TestCase):
                                 after_verify(work / "retained.afe")
                             if command[:1] == ("lite",) and "lookup" in command:
                                 document_read = True
+                                if changed_after_read == "mount":
+                                    mounted.unlink()
+                                    mounted.symlink_to(new_keyring("different"))
+                            if (
+                                "inspect" in command
+                                and changed_after_read == "destination"
+                            ):
+                                target = work / "recovered.aflite"
+                                target.write_bytes(target.read_bytes() + b"x")
                         return result
 
                     return run_command
@@ -1479,6 +1493,8 @@ class AwsEncryptionTest(unittest.TestCase):
                         arguments[arguments.index("--version-id") + 1], "v2"
                     )
                     if operation == "head-object":
+                        if document_read and changed_after_read == "object":
+                            return {**read, "ETag": '"changed"'}
                         return {**read, "VersionId": "v2"}
                     self.assertEqual(operation, "get-object")
                     self.assertNotIn("--range", arguments)
@@ -1510,6 +1526,15 @@ class AwsEncryptionTest(unittest.TestCase):
             report = json.loads(message)
             self.assertEqual(report["version"], "v2")
             self.assertEqual(report["verified_recovery_bytes"], len(retained))
+            self.assertRegex(report["archive"].pop("stream_id"), "^[a-f0-9]{32}$")
+            self.assertIn(
+                report["archive"].pop("payload_format"), ("other", "embedded")
+            )
+            self.assertEqual(report["archive"].pop("size_bytes"), len(retained))
+            proof = report["lite_restore"].pop("file_protection")
+            self.assertEqual(proof["documents"], 1)
+            self.assertEqual(proof["wrapping_key_id"], "destination")
+            self.assertRegex(proof["sha256"], "^[a-f0-9]{64}$")
             self.assertEqual(
                 report["archive"],
                 {
@@ -1530,6 +1555,13 @@ class AwsEncryptionTest(unittest.TestCase):
             damaged = retained[:-1] + bytes([retained[-1] ^ 1])
             for invalid, options, error in (
                 (damaged, {}, "could not authenticate"),
+                (retained, {"changed_after_read": "object"}, "S3 object changed"),
+                (retained, {"changed_after_read": "mount"}, "keyrings changed"),
+                (
+                    retained,
+                    {"changed_after_read": "destination"},
+                    "destination replaced",
+                ),
                 (
                     retained,
                     {"archive_hash": "0" * 64},

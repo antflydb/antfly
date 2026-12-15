@@ -1147,6 +1147,63 @@ check. An Application Default Credentials report does not independently
 establish which workload ran the drill. Keep the deployment identity
 evidence with the plan.
 
+## Verify a Colony native backup and its downloadable ZIP
+
+Run the read-only check under the isolated recovery workload using Google
+Application Default Credentials. Supply an independently recorded inventory
+from retention time. Use private encrypted scratch with room for the entire
+ZIP. The verifier streams native files and reads the ZIP without extracting it.
+
+```sh
+python3 scripts/verify_gcs_native_copies.py --inventory "$NATIVE_INVENTORY" \
+  --scratch-dir "$ENCRYPTED_SCRATCH"
+```
+
+Use this version 1 JSON shape with real object pins. Use canonical lowercase
+UUIDs, the native backup ID and the numeric Google Cloud project number as
+a string. Include every native object relative to the backup prefix.
+
+```json
+{
+  "version": 1,
+  "bucket": "example-recovery",
+  "project_number": "123456789012",
+  "organization_id": "11111111-1111-4111-8111-111111111111",
+  "instance_id": "22222222-2222-4222-8222-222222222222",
+  "record_id": "33333333-3333-4333-8333-333333333333",
+  "backup_id": "example-backup",
+  "objects": {
+    "manifest.json": {
+      "generation": "1780000000000001",
+      "metageneration": "1",
+      "size_bytes": 1234,
+      "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "kms_key_name": null
+    }
+  },
+  "zip": {
+    "generation": "1780000000000002",
+    "metageneration": "1",
+    "size_bytes": 1374,
+    "sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "kms_key_name": null
+  }
+}
+```
+
+Set `kms_key_name` to the precise Cloud KMS resource returned on each object,
+or null when absent. The verifier requires uniform bucket-level access,
+enforced public access prevention and at least seven days of soft deletion.
+It compares the live object set and metadata before and after reading the
+pinned generations. It verifies the ZIP record and source fingerprint,
+the whole ZIP digest and each uncompressed member against the native pins.
+
+Keep the report with the workload identity and trusted inventory. A pass
+establishes byte agreement for those live copies. Inventory noncurrent and
+soft-deleted generations separately. Restore the native repository into an
+isolated cluster with the intended recovery keys and verify known records
+before treating the backup as recoverable.
+
 ## Report version 1
 
 - `report_version` and `inspector_version` identify the contract and analysis.
@@ -1423,3 +1480,61 @@ metadata operation, retaining idempotent retries only for the same admitted
 job/source. Test concurrent create versus restore, two restore jobs targeting
 the same name, and recovery after reservation/publication. This preflight slice
 does not change restore admission semantics.
+
+## Check Compute Engine disks and snapshots before Cloud KMS retirement
+
+Run `scripts/verify_gcp_disk_retirement.py` separately for every Google Cloud
+project holding disks or snapshots. Use an independently maintained deployment
+and retention inventory. Include every resource in the project, including
+detached disks, replacement voters, restored copies, and snapshots of deleted
+disks. Freeze resource and key changes during the check. Record each
+project-relative resource path and immutable provider ID as a string. The
+following inventory describes one project with four resources.
+
+```json
+{
+  "version": 1,
+  "project": "tenant-a",
+  "copies": [
+    {"resource": "zones/us-west1-b/disks/data", "id": "123"},
+    {"resource": "regions/us-west1/disks/replica", "id": "124"},
+    {"resource": "global/snapshots/archive", "id": "125"},
+    {"resource": "regions/us-west1/snapshots/backup", "id": "126"}
+  ]
+}
+```
+
+Use a read-only identity with project-wide list access to Compute Engine
+regions, disks, snapshots and instant snapshots, and get access to the disks
+and snapshots. The verifier obtains an application-default token through
+`gcloud`. Select the full Cloud KMS CryptoKey path to check its entire family
+or append `/cryptoKeyVersions/N` for one version. Repeat `--retiring-key` for
+additional targets.
+
+```sh
+python3 scripts/verify_gcp_disk_retirement.py compute-inventory.json \
+  --retiring-key projects/123/locations/us/keyRings/r/cryptoKeys/data/cryptoKeyVersions/1 \
+  --require-cmek --require-key-versions > compute-retirement.json
+```
+
+The audit paginates [zonal and regional disks](https://cloud.google.com/compute/docs/reference/rest/v1/disks/aggregatedList),
+[instant snapshots](https://cloud.google.com/compute/docs/reference/rest/v1/instantSnapshots/aggregatedList),
+[global snapshots](https://cloud.google.com/compute/docs/reference/rest/v1/snapshots/list)
+and [regional snapshots](https://cloud.google.com/compute/docs/reference/rest/v1/regionSnapshots/list)
+in each listed region. It reads each disk and standard or archive snapshot
+individually to resolve its current encryption key. `--require-cmek` rejects
+resources without a customer-managed key. `--require-key-versions` requires
+the exact version for every customer-managed key. Even without these flags,
+an ambiguous project alias or missing version that could match a retirement
+target prevents clearance.
+
+Exit code 0 means `verified_clear` for this inventory and target set.
+Code 1 means `retirement_dependency`. Code 2 means `unverified`, including
+incomplete listings, changed IDs, inaccessible or unstable resources, and
+instant snapshots that lack independent key evidence. Keep the keys if any
+check fails. Pin the JSON and inventory digests in the
+[fleet plan](s3-storage.md#reconciling-retirement-evidence-across-storage-scopes)
+alongside GCS evidence. The check
+covers Compute Engine storage metadata only. Verify application keys, machine
+images, backup vaults, other projects and actual restore access independently
+before retirement.

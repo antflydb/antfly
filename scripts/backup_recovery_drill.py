@@ -18,8 +18,17 @@
 import hashlib
 import json
 import os
+import re
 import subprocess
 from pathlib import Path
+
+from verify_retained_backup_keys import (
+    archive_ciphers,
+    PLAIN_AFE_PAYLOADS,
+    recovery_generation,
+    unique_fields,
+    valid_lite_recovery,
+)
 
 
 class VerificationError(Exception):
@@ -61,7 +70,7 @@ def verify_recovery_archive(antfly, archive, archive_keyring, size, digest):
     )
     if verified.returncode:
         raise VerificationError("Antfly could not authenticate the retained archive")
-    protection = json.loads(verified.stdout)
+    protection = json.loads(verified.stdout, object_pairs_hook=unique_fields)
     if (
         protection["format"] != "afe"
         or protection["size_bytes"] != size
@@ -101,7 +110,7 @@ def restore_lite_document(
     found = antfly(*lite, "lookup", destination, "--key", document_key, "--readonly")
     if found.returncode:
         raise VerificationError("Antfly could not read the recovery document")
-    row = json.loads(found.stdout)
+    row = json.loads(found.stdout, object_pairs_hook=unique_fields)
     if row.get("found") is not True or row.get("_id") != document_key:
         raise VerificationError("recovery document was not found")
     document = json.dumps(
@@ -109,3 +118,77 @@ def restore_lite_document(
     )
     if hashlib.sha256(document.encode("utf-8")).hexdigest() != document_sha256:
         raise VerificationError("restored document differs from the expected digest")
+
+
+def inspect_destination(antfly, destination, file_keyring):
+    # A point lookup alone exercises only the pages needed for the canary.
+    # Reopen the closed file in a separate process for the full inventory.
+    inspected = antfly(
+        "--no-agent",
+        "backup",
+        "inspect",
+        "--input",
+        destination,
+        "--file-keyring",
+        file_keyring,
+        "--staging-dir",
+        destination.parent,
+    )
+    if inspected.returncode:
+        raise VerificationError("Antfly could not inspect the recovered Lite file")
+    report = json.loads(inspected.stdout, object_pairs_hook=unique_fields)
+    source = report["source"]
+    protection = source["file_protection"]
+    proof = {
+        "sha256": source["sha256"],
+        "file_id": protection["file_id"],
+        "envelope_cipher": protection.get("envelope_cipher"),
+        "cipher": protection["cipher"],
+        "wrapping_key_id": protection["wrapping_key_id"],
+        "documents": report["inventory"]["documents"],
+    }
+    if (
+        report["completeness"]["scan_complete"] is not True
+        or source["format"] != "lite"
+        or not valid_lite_recovery(proof)
+    ):
+        raise VerificationError("incomplete encrypted Lite recovery inventory")
+    return proof
+
+
+def lite_archive_evidence(protection):
+    suites = archive_ciphers(protection)
+    # Lite backups can be classified as "other" by the archive reader.
+    # Require the actual encrypted Lite restore and known document read
+    # below before attesting any such payload.
+    if (
+        protection.get("payload_format") not in PLAIN_AFE_PAYLOADS
+        or suites is None
+        or not isinstance(protection.get("wrapping_key_id"), str)
+        or not protection["wrapping_key_id"].strip()
+        or not isinstance(protection.get("stream_id"), str)
+        or not re.fullmatch("[0-9a-f]{32}", protection["stream_id"])
+        or type(protection["size_bytes"]) is not int
+    ):
+        raise VerificationError("expected an authenticated plain AFE archive")
+    return {
+        "sha256": protection["sha256"],
+        "size_bytes": protection["size_bytes"],
+        **suites,
+        "stream_id": protection["stream_id"],
+        "payload_format": protection["payload_format"],
+        "wrapping_key_id": protection["wrapping_key_id"],
+    }
+
+
+def recovery_keyrings(archive, destination):
+    # Observe both configured mounts and targets across symlink rotations.
+    paths = [Path(archive).absolute(), Path(destination).absolute()]
+    observed = [recovery_generation(path) for path in paths]
+    source, target = [path.resolve(strict=True) for path in paths]
+    if source.samefile(target):
+        raise VerificationError(
+            "archive and destination require separate keyring files"
+        )
+    observed.extend((recovery_generation(source), recovery_generation(target)))
+    return source, target, observed

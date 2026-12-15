@@ -27,6 +27,9 @@ from urllib.parse import quote
 
 from backup_recovery_drill import (
     VerificationError,
+    inspect_destination,
+    lite_archive_evidence,
+    recovery_keyrings,
     recovery_cli,
     restore_lite_document,
     verify_recovery_archive,
@@ -39,13 +42,9 @@ from verify_gcs_retirement import (
     gcs_response,
 )
 from verify_retained_backup_keys import (
-    archive_ciphers,
-    PLAIN_AFE_PAYLOADS,
     audit_timestamp,
     current_generations,
     recovery_generation,
-    unique_fields,
-    valid_lite_recovery,
 )
 
 
@@ -65,42 +64,6 @@ def download(token, path, selector, archive, size, timeout):
                 raise VerificationError("GCS media exceeds the retained archive size")
 
 
-def inspect_destination(antfly, destination, file_keyring):
-    # A point lookup alone exercises only the pages needed for the canary.
-    # Reopen the closed file in a separate process for the full inventory.
-    inspected = antfly(
-        "--no-agent",
-        "backup",
-        "inspect",
-        "--input",
-        destination,
-        "--file-keyring",
-        file_keyring,
-        "--staging-dir",
-        destination.parent,
-    )
-    if inspected.returncode:
-        raise VerificationError("Antfly could not inspect the recovered Lite file")
-    report = json.loads(inspected.stdout, object_pairs_hook=unique_fields)
-    source = report["source"]
-    protection = source["file_protection"]
-    proof = {
-        "sha256": source["sha256"],
-        "file_id": protection["file_id"],
-        "envelope_cipher": protection.get("envelope_cipher"),
-        "cipher": protection["cipher"],
-        "wrapping_key_id": protection["wrapping_key_id"],
-        "documents": report["inventory"]["documents"],
-    }
-    if (
-        report["completeness"]["scan_complete"] is not True
-        or source["format"] != "lite"
-        or not valid_lite_recovery(proof)
-    ):
-        raise VerificationError("incomplete encrypted Lite recovery inventory")
-    return proof
-
-
 def verify(args):
     for identifier in (args.project_number, args.generation):
         if not NUMBER.fullmatch(identifier):
@@ -115,20 +78,8 @@ def verify(args):
     if args.archive_size <= 0 or args.timeout_seconds <= 0:
         raise VerificationError("archive size and timeout must be positive")
 
-    # Mounted credentials can rotate by replacing the symlink while the
-    # original file remains unchanged. Track the configured names as well.
-    observed = [
-        recovery_generation(args.archive_keyring.absolute()),
-        recovery_generation(args.file_keyring.absolute()),
-    ]
-    archive_keyring = args.archive_keyring.resolve(strict=True)
-    file_keyring = args.file_keyring.resolve(strict=True)
-    if archive_keyring.samefile(file_keyring):
-        raise VerificationError(
-            "archive and Lite recovery require separate keyring files"
-        )
-    observed.extend(
-        (recovery_generation(archive_keyring), recovery_generation(file_keyring))
+    archive_keyring, file_keyring, observed = recovery_keyrings(
+        args.archive_keyring, args.file_keyring
     )
 
     token = gcs_access_token()
@@ -201,20 +152,7 @@ def verify(args):
         protection = verify_recovery_archive(
             antfly, archive, archive_keyring, args.archive_size, args.archive_sha256
         )
-        suites = archive_ciphers(protection)
-        # Lite backups can be classified as "other" by the archive reader.
-        # Require the actual encrypted Lite restore and known document read
-        # below before attesting any such payload.
-        if (
-            protection.get("payload_format") not in PLAIN_AFE_PAYLOADS
-            or suites is None
-            or not isinstance(protection.get("wrapping_key_id"), str)
-            or not protection["wrapping_key_id"].strip()
-            or not isinstance(protection.get("stream_id"), str)
-            or not re.fullmatch("[0-9a-f]{32}", protection["stream_id"])
-            or type(protection["size_bytes"]) is not int
-        ):
-            raise VerificationError("expected an authenticated plain AFE archive")
+        archive_report = lite_archive_evidence(protection)
         destination = work / "recovered.aflite"
         restore_lite_document(
             antfly,
@@ -244,14 +182,7 @@ def verify(args):
         "metageneration": obj["metageneration"],
         "kms_key_name": key,
         "credential_source": "google_application_default",
-        "archive": {
-            "sha256": protection["sha256"],
-            "size_bytes": protection["size_bytes"],
-            **suites,
-            "stream_id": protection["stream_id"],
-            "payload_format": protection["payload_format"],
-            "wrapping_key_id": protection["wrapping_key_id"],
-        },
+        "archive": archive_report,
         "lite_restore": {
             "file_key_required": True,
             "file_protection": file_protection,

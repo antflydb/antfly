@@ -526,6 +526,18 @@ def _drill_pinned_managed_rows(
     identity_reads = []
 
     def recover(*operation):
+        if operation[:2] == ("s3api", "get-bucket-encryption"):
+            default = {"SSEAlgorithm": "aws:kms", "KMSMasterKeyID": kms_key}
+            return {"ServerSideEncryptionConfiguration": {"Rules": [{"ApplyServerSideEncryptionByDefault": default}]}}
+        if operation[:2] == ("s3api", "head-object"):
+            assert operation[-2:] == ("--version-id", version)
+            return {
+                "ETag": '"pinned"',
+                "VersionId": version,
+                "ContentLength": len(ciphertext),
+                "ServerSideEncryption": "aws:kms",
+                "SSEKMSKeyId": kms_key,
+            }
         assert operation == ("sts", "get-caller-identity")
         identity_reads.append(operation)
         return identity
@@ -542,7 +554,7 @@ def _drill_pinned_managed_rows(
         path, size = download
         assert size == len(ciphertext)
         path.write_bytes(ciphertext)
-        return {"version": version, "etag": '"pinned"'}
+        return {"version": version, "etag": '"pinned"', "object_encryption": "aws:kms"}
 
     def aws(region, profile, *operation, timeout):
         assert region == args.region and profile is None

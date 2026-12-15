@@ -1,0 +1,299 @@
+# Copyright 2026 Antfly, Inc.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+import hashlib
+import json
+from copy import deepcopy
+
+import pytest
+
+import verify_gcp_disk_retirement as disks
+
+BASE = "/compute/v1/projects/tenant-a/"
+ZONE = "zones/us-west1-b"
+REGION = "regions/us-west1"
+DISK = ZONE + "/disks/data"
+REPLICA = REGION + "/disks/replica"
+SNAPSHOT = "global/snapshots/archive"
+REGIONAL = REGION + "/snapshots/backup"
+FAMILY = "projects/123/locations/us/keyRings/r/cryptoKeys/key"
+OLD = FAMILY + "/cryptoKeyVersions/1"
+NEW = FAMILY + "/cryptoKeyVersions/2"
+
+
+def item(resource, number):
+    return dict(
+        id=str(number),
+        name=resource.rsplit("/", 1)[1],
+        selfLink="https://www.googleapis.com" + BASE + resource,
+        status="READY",
+    )
+
+
+@pytest.fixture
+def provider(tmp_path, monkeypatch, capsys):
+    inventory = dict(version=1, project="tenant-a", copies=[])
+    data = {}
+
+    def page(path, items, token="", **extra):
+        data[path, token] = dict(
+            kind=disks.LIST_KINDS[path.split("/")[-1]], items=items, **extra
+        )
+
+    for i, resource in enumerate((DISK, REPLICA, SNAPSHOT, REGIONAL), 1):
+        row = item(resource, i)
+        inventory["copies"].append(dict(resource=resource, id=row["id"]))
+        field = "diskEncryptionKey" if i <= 2 else "snapshotEncryptionKey"
+        row[field] = {"kmsKeyName": FAMILY}
+        data[resource, None] = deepcopy(row)
+        data[resource, None][field]["kmsKeyName"] = NEW
+        if i == 1:
+            page("aggregated/disks", {ZONE: dict(disks=[row])}, nextPageToken="disk2")
+        elif i == 2:
+            page("aggregated/disks", {REGION: dict(disks=[row])}, "disk2")
+        else:
+            path = resource.rsplit("/", 1)[0]
+            page(path, [], nextPageToken="snap2")
+            page(path, [row], "snap2")
+    page("regions", [], nextPageToken="region2")
+    page("regions", [item(REGION, 12)], "region2")
+    page(
+        "aggregated/instantSnapshots",
+        {ZONE: dict(warning=dict(code="NO_RESULTS_ON_PAGE"))},
+    )
+    source = tmp_path / "project.json"
+
+    def get(path, params):
+        assert path.startswith(BASE)
+        if "/aggregated/" in path:
+            assert params["returnPartialSuccess"] == "false"
+            assert params["includeAllScopes"] == "true"
+        value = data[
+            path[len(BASE) :],
+            None if "fields" in params else params.get("pageToken", ""),
+        ]
+        if isinstance(value, Exception):
+            raise value
+        return value
+
+    monkeypatch.setattr(disks, "compute_client", lambda: get)
+
+    def run(status=2, target=OLD, *flags):
+        source.write_text(json.dumps(inventory))
+        code = disks.main([str(source), "--retiring-key", target, *flags])
+        result = json.loads(capsys.readouterr().out)
+        assert code == status, result
+        assert (
+            result["status"]
+            == ["verified_clear", "retirement_dependency", "unverified"][status]
+        )
+        return result
+
+    return inventory, data, source, run
+
+
+def test_paginated_disk_and_snapshot_audit(provider):
+    inventory, data, source, run = provider
+    report = run(0, OLD, "--require-cmek", "--require-key-versions")
+    assert report["completed_snapshot_scopes"] == ["global", REGION]
+    assert report["inventory_sha256"] == hashlib.sha256(source.read_bytes()).hexdigest()
+    assert [row["resource"] for row in report["copies"]] == sorted(
+        [DISK, REPLICA, SNAPSHOT, REGIONAL]
+    )
+    assert all(row["kms_key_name"] == NEW for row in report["copies"])
+    assert all(
+        row["required_retiring_keys"] == [FAMILY] for row in run(1, FAMILY)["copies"]
+    )
+    assert all(row["required_retiring_keys"] == [NEW] for row in run(1, NEW)["copies"])
+
+
+@pytest.mark.parametrize("resource", [DISK, REPLICA, SNAPSHOT, REGIONAL])
+def test_single_retained_dependency(provider, resource):
+    _, data, _, run = provider
+    field = "diskEncryptionKey" if "/disks/" in resource else "snapshotEncryptionKey"
+    data[resource, None][field]["kmsKeyName"] = OLD
+    assert [
+        row["resource"] for row in run(1)["copies"] if row["required_retiring_keys"]
+    ] == [resource]
+    data[resource, None][field]["kmsKeyName"] = FAMILY
+    assert "kms_key_version_unresolved" in run()["incomplete_reasons"]
+    run(0, FAMILY + "-other")
+    run(2, FAMILY + "-other", "--require-key-versions")
+
+
+def test_uncertain_project_alias_and_google_managed_keys(provider):
+    _, data, _, run = provider
+    run(2, NEW.replace("/123/", "/other-id/"))
+    run(0, OLD.replace("/123/", "/other-id/"))
+    del data[DISK, None]["diskEncryptionKey"]
+    run()
+    del data["aggregated/disks", ""]["items"][ZONE]["disks"][0]["diskEncryptionKey"]
+    run(0)
+    assert "cmek_required" in run(2, OLD, "--require-cmek")["incomplete_reasons"]
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"id": "5432"},
+        {"status": "CREATING"},
+        {"selfLink": "https://example.com"},
+        {"name": "different"},
+        {"diskEncryptionKey": {}},
+        {"diskEncryptionKey": None},
+        {"diskEncryptionKey": {"sha256": "unknown"}},
+        {"diskEncryptionKey": {"kmsKeyName": "bogus"}},
+        {"diskEncryptionKey": {"kmsKeyName": FAMILY + "-other"}},
+        {"error": {}},
+    ],
+)
+def test_unstable_or_unknown_disk(provider, change):
+    _, data, _, run = provider
+    data[DISK, None].update(change)
+    run()
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"unreachables": ["zones/hidden"]},
+        {"warning": {"code": "PARTIAL_SUCCESS"}},
+        {"items": None},
+        {"items": {ZONE: {"warning": {"code": "UNREACHABLE"}}}},
+        {"kind": "compute#snapshotList"},
+        {"items": {ZONE: {}}},
+        {"nextPageToken": "disk2"},
+        {"nextPageToken": False},
+        {"error": {"code": 403}},
+    ],
+)
+def test_incomplete_listing_preserves_other_dependencies(provider, change):
+    _, data, _, run = provider
+    data["aggregated/disks", "disk2"].update(change)
+    result = run(2, NEW)
+    assert "disks_listing_failed" in result["incomplete_reasons"]
+    assert any(
+        row["resource"] == REGIONAL and row["required_retiring_keys"] == [NEW]
+        for row in result["copies"]
+    )
+
+
+@pytest.mark.parametrize(
+    "key",
+    [
+        ("regions", "region2"),
+        ("aggregated/instantSnapshots", ""),
+        (REGION + "/snapshots", "snap2"),
+        (DISK, None),
+        ("global/snapshots", ""),
+    ],
+)
+def test_provider_failure_blocks_even_when_no_missing_expected_rows(provider, key):
+    inventory, data, _, run = provider
+    data[key] = OSError("provider failed")
+    run()
+
+
+def test_instant_snapshot_needs_independent_evidence(provider):
+    inventory, data, _, run = provider
+    resource = ZONE + "/instantSnapshots/quick"
+    inventory["copies"].append(dict(resource=resource, id="70"))
+    data["aggregated/instantSnapshots", ""]["items"][ZONE] = dict(
+        instantSnapshots=[item(resource, 70)]
+    )
+    assert (
+        "instant_snapshot_requires_separate_verification" in run()["incomplete_reasons"]
+    )
+
+
+def test_reconcile_missing_extra_duplicate_and_replaced(provider):
+    inventory, data, _, run = provider
+    snapshot = inventory["copies"].pop()
+    run()
+    inventory["copies"].extend([snapshot, snapshot])
+    run()
+    inventory["copies"].pop()
+    snapshot["id"] = "789"
+    run()
+    snapshot["id"] = "4"
+    data["global/snapshots", "snap2"]["items"] *= 2
+    run()
+
+
+def test_inventory_generation_changes(provider, monkeypatch):
+    _, _, _, run = provider
+    monkeypatch.setattr(disks, "current_generations", lambda sources: False)
+    assert "inventory changed during audit" in run()["incomplete_reasons"]
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"version": True},
+        {"project": "../other"},
+        {"copies": {}},
+        {"copies": [dict(resource="global/images/a", id="1")]},
+    ],
+)
+def test_malformed_inventory_before_adc(provider, monkeypatch, change):
+    inventory, _, _, run = provider
+    monkeypatch.setattr(disks, "compute_client", lambda: pytest.fail("no ADC needed"))
+    inventory.update(change)
+    run()
+
+
+@pytest.mark.parametrize(
+    "status,body",
+    [
+        (200, b'{"kind":"example"}'),
+        (200, b'{"kind":"a","kind":"b"}'),
+        (403, b"denied"),
+        (302, b"redirect"),
+    ],
+)
+def test_compute_client_get_only_and_rejects_redirects(monkeypatch, status, body):
+    calls = []
+
+    class Connection:
+        def __init__(self, host, timeout):
+            assert host == "compute.googleapis.com"
+            assert timeout > 0
+
+        def request(self, method, path, headers):
+            assert method == "GET"
+            assert path == BASE + "regions?pageToken=a%2Fb"
+            assert headers == {"Authorization": "Bearer example"}
+            calls.append(method)
+
+        def getresponse(self):
+            self.status = status
+            return self
+
+        def read(self, limit):
+            return body[:limit]
+
+        def close(self):
+            calls.append("closed")
+
+    monkeypatch.setattr(disks, "gcs_access_token", lambda: "example")
+    monkeypatch.setattr(disks.http.client, "HTTPSConnection", Connection)
+    get = disks.compute_client()
+    args = (BASE + "regions", {"pageToken": "a/b"})
+    if body == b'{"kind":"example"}':
+        assert get(*args) == dict(kind="example")
+    else:
+        with pytest.raises(ValueError):
+            get(*args)
+    assert calls == ["GET", "closed"]

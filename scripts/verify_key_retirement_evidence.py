@@ -26,6 +26,8 @@ the location specified in the independently pinned destruction registry.
 Version 4 also reconciles cold recovery of the planned live directory stores
 against an independently pinned operator report. List every other retained
 directory_key under voter_recovery.retained_directories by scope ID.
+Pin voter_recovery.rolling for a version 2 voter report with per-group
+quorum checks, successor-only restarts and a final cluster-wide check.
 Version 5 further requires
 restore, cold reopen and read evidence for retained local backup payloads
 and every audited S3 object version. Use stable, unique key identifiers
@@ -48,6 +50,11 @@ from verify_aws_storage_encryption import (
     backup_vault_inventory,
     ebs_retirement_inventory,
     s3_retirement_inventory,
+)
+from verify_gcp_disk_retirement import (
+    AUDIT as GCP_DISK,
+    NAME as COMPUTE_NAME,
+    inventory_copies as compute_inventory,
 )
 from verify_gcs_retirement import (
     AUDIT as GCS,
@@ -112,6 +119,12 @@ SCOPE_FIELDS = {
     VAULTS: ACCOUNT_SCOPE,
     S3: ("bucket", "bucket_owner", "region", "prefix", "recovery_role_id"),
     GCS: GCS_SCOPE,
+    GCP_DISK: (
+        "project",
+        "require_cmek",
+        "require_key_versions",
+        "completed_snapshot_scopes",
+    ),
 }
 CLEAR = "verified_clear"
 DEPENDENCY = "retirement_dependency"
@@ -183,6 +196,14 @@ def read_plan(raw, base):
         if not isinstance(entry, dict):
             raise ValueError("invalid retirement scope")
         expected = required
+        if entry.get("audit") == GCP_DISK:
+            if (
+                plan["version"] < 3
+                or not isinstance(entry.get("report_sha256"), str)
+                or not re.fullmatch("[0-9a-f]{64}", entry["report_sha256"])
+            ):
+                raise ValueError("Compute Engine needs a pinned inventory and audit")
+            expected = required | {"report_sha256"}
         if (
             plan["version"] >= 3
             and entry.get("audit") == GCS
@@ -278,6 +299,24 @@ def read_plan(raw, base):
                 if any(not Path(root).is_absolute() for root in string_set(roots)):
                     raise ValueError("local coverage roots must be absolute")
                 roots.sort()
+        elif mode == GCP_DISK:
+            completed = string_set(scope["completed_snapshot_scopes"])
+            if (
+                not isinstance(scope["project"], str)
+                or not re.fullmatch(r"[a-z][-a-z0-9]{4,28}[a-z0-9]", scope["project"])
+                or type(scope["require_cmek"]) is not bool
+                or type(scope["require_key_versions"]) is not bool
+                or "global" not in completed
+                or len(completed) < 2
+                or any(
+                    not re.fullmatch(rf"regions/{COMPUTE_NAME}", name)
+                    for name in completed - {"global"}
+                )
+            ):
+                raise ValueError(
+                    "invalid Compute Engine project policy or snapshot scope"
+                )
+            scope["completed_snapshot_scopes"].sort()
         elif any(
             not isinstance(value, str)
             or (not value.strip() and (mode, field, value) != (GCS, "prefix", ""))
@@ -287,7 +326,9 @@ def read_plan(raw, base):
         # Repeating a scope must not inflate evidence coverage.
         unique_scope = (
             mode,
-            json.dumps(
+            scope["project"]
+            if mode == GCP_DISK
+            else json.dumps(
                 {
                     k: v
                     for k, v in scope.items()
@@ -307,9 +348,12 @@ def read_plan(raw, base):
             or ciphers.difference(
                 RETIREMENT_CIPHERS if mode == LOCAL else ARCHIVE_CIPHERS
             )
-            or (ciphers and mode in (EBS, VAULTS))
+            or (ciphers and mode in (EBS, VAULTS, GCP_DISK))
             or (ciphers and mode == GCS and "archive_recoveries" not in entry)
-            or (mode == GCS and any(not GCS_KMS_KEY.fullmatch(key) for key in keys))
+            or (
+                mode in (GCS, GCP_DISK)
+                and any(not GCS_KMS_KEY.fullmatch(key) for key in keys)
+            )
         ):
             raise ValueError("invalid retirement targets for scope")
         ids.add(identity)
@@ -340,12 +384,8 @@ def read_plan(raw, base):
             continue
         recovery = plan[name]
         fields = {"path", "sha256", extra}
-        if (
-            name == "voter_recovery"
-            and isinstance(recovery, dict)
-            and "retained_directories" in recovery
-        ):
-            fields.add("retained_directories")
+        if name == "voter_recovery" and isinstance(recovery, dict):
+            fields.update({"retained_directories", "rolling"} & recovery.keys())
         if (
             not isinstance(recovery, dict)
             or recovery.keys() != fields
@@ -360,6 +400,18 @@ def read_plan(raw, base):
         recovery["path"] = (base / recovery["path"]).absolute()
         recoveries[name] = recovery
     return plan["scopes"], start, end, fleet, recoveries
+
+
+def application_dependencies(references, targets, kms_targets):
+    """Local IDs are opaque unless they identify a Cloud KMS resource."""
+    matched, unresolved = targets.intersection(references), set()
+    if kms_targets:
+        for key in references:
+            if key is not None and GCS_KMS_KEY.fullmatch(key):
+                used, unknown = gcs_key_dependencies(key, kms_targets)
+                matched.update(used)
+                unresolved.update(unknown)
+    return matched, unresolved - matched
 
 
 class FleetEvidence:
@@ -379,8 +431,11 @@ class FleetEvidence:
             for key in references
         ):
             raise ValueError("invalid fleet key evidence")
-        for key in sorted(self.targets.intersection(references)):
-            self.matches.append((key, resource))
+        matched, unresolved = application_dependencies(
+            references, self.targets, self.gcs_targets
+        )
+        self.matches.extend((key, resource) for key in sorted(matched))
+        self.unresolved.extend((key, resource) for key in sorted(unresolved))
 
     def gcs(self, reference, *, bucket_default=False, **resource):
         matches, unresolved = gcs_key_dependencies(
@@ -895,6 +950,42 @@ def cloud_status(mode, report, keys, ciphers, fleet):
                 )
                 for point in points
             )
+    elif mode == GCP_DISK:
+        if (
+            report["incomplete_reasons"] != []
+            or type(report["require_cmek"]) is not bool
+            or type(report["require_key_versions"]) is not bool
+        ):
+            raise ValueError("incomplete Compute Engine evidence")
+        copies = evidence_rows(report["copies"])
+        string_set([copy["resource"] for copy in copies])
+        for copy in copies:
+            path = copy["resource"]
+            key = copy["kms_key_name"]
+            if (
+                "/instantSnapshots/" in path
+                or (
+                    "/snapshots/" in path
+                    and path.rsplit("/", 2)[0]
+                    not in report["completed_snapshot_scopes"]
+                )
+                or (key is None and report["require_cmek"])
+                or (
+                    key is not None
+                    and report["require_key_versions"]
+                    and "/cryptoKeyVersions/" not in key
+                )
+            ):
+                raise ValueError("unverified Compute Engine resource or key version")
+            matched, unresolved = gcs_key_dependencies(key, keys)
+            if (
+                unresolved
+                or copy["unresolved_retiring_keys"] != []
+                or string_set(copy["required_retiring_keys"]) != set(matched)
+            ):
+                raise ValueError("inconsistent Compute Engine key evidence")
+            matches.append(bool(matched))
+            fleet.record([key], project=report["project"], resource=path, id=copy["id"])
     elif mode == GCS:
         if report["incomplete_reasons"] != []:
             raise ValueError("GCS generation coverage is incomplete")
@@ -1352,6 +1443,12 @@ def match_inventory(entry, report, raw, directory_paths=None):
             )
             for vault in report["vaults"]
         }
+    elif mode == GCP_DISK:
+        inventory = json.loads(raw, object_pairs_hook=unique_fields)
+        expected = compute_inventory(inventory)
+        if inventory["project"] != scope["project"]:
+            raise ValueError("Compute Engine project differs from plan")
+        actual = {row["resource"]: row["id"] for row in report["copies"]}
     elif mode == GCS:
         inventory = json.loads(raw, object_pairs_hook=unique_fields)
         expected = gcs_inventory(inventory)
@@ -1420,10 +1517,12 @@ def match_destruction_records(entry, report, sources, result):
     result["verified_destructions"] = len(destroyed)
 
 
-def voter_rows(rows, *, observed):
+def voter_rows(rows, *, observed, rolling=False):
     """Index a trusted plan roster or the operator's cold recovery results."""
     fields = {"cluster", "voter", "rollout", "scope_id", "stores"}
     if observed:
+        if rolling:
+            fields.add("restart")
         fields |= {
             "inventory_sha256",
             "recovered_at",
@@ -1434,6 +1533,7 @@ def voter_rows(rows, *, observed):
     if not isinstance(rows, list) or not rows:
         raise ValueError("expected a nonempty voter roster")
     members = {}
+    rollouts = {}
     for row in rows:
         if (
             not isinstance(row, dict)
@@ -1446,6 +1546,8 @@ def voter_rows(rows, *, observed):
             or not row["stores"]
         ):
             raise ValueError("invalid voter recovery member")
+        if rollouts.setdefault(row["cluster"], row["rollout"]) != row["rollout"]:
+            raise ValueError("mixed rollout IDs in one cluster")
         identity = (row["cluster"], row["voter"])
         if identity in members:
             raise ValueError("duplicate voter recovery member")
@@ -1480,20 +1582,134 @@ def audited_directory_stores(entry, report, scan):
     return by_ref
 
 
+def check_rolling_recovery(pins, final, planned, observed, reports, targets, now):
+    """Verify serial restarts against every pinned consensus group in each cluster."""
+    clusters = {}
+    for cluster, voter in planned:
+        clusters.setdefault(cluster, set()).add(voter)
+    if any(
+        not isinstance(rows, dict) or rows.keys() != clusters.keys()
+        for rows in (pins, final)
+    ):
+        raise ValueError("incomplete rolling recovery coverage")
+
+    kms_targets = {key for key in targets if GCS_KMS_KEY.fullmatch(key)}
+    group_count = 0
+    for cluster, voters in clusters.items():
+        pin = pins[cluster]
+        if (
+            not isinstance(pin, dict)
+            or pin.keys() != {"membership_sha256", "order", "groups"}
+            or not re.fullmatch("[0-9a-f]{64}", pin["membership_sha256"])
+            or string_set(pin["order"]) != voters
+            or not isinstance(pin["groups"], dict)
+            or not pin["groups"]
+        ):
+            raise ValueError("invalid rolling cluster plan")
+        groups = []
+        covered = set()
+        for name, group in pin["groups"].items():
+            if (
+                not name.strip()
+                or not isinstance(group, dict)
+                or group.keys() != {"voters", "quorum"}
+            ):
+                raise ValueError("invalid consensus group")
+            members = string_set(group["voters"])
+            quorum = group["quorum"]
+            if type(quorum) is not int or not len(members) // 2 < quorum < len(members):
+                raise ValueError("invalid quorum for one-at-a-time rotation")
+            groups.append((members, quorum))
+            covered.update(members)
+        if covered != voters:
+            raise ValueError("consensus membership differs from voter roster")
+        group_count += len(groups)
+
+        previous = None
+        for voter in pin["order"]:
+            row = observed[cluster, voter]
+            restart = row["restart"]
+            if (
+                not isinstance(restart, dict)
+                or restart.keys()
+                != {
+                    "membership_sha256",
+                    "started_at",
+                    "ready_before",
+                    "ready_during",
+                    "ready_after",
+                    "available_keys",
+                }
+                or restart["membership_sha256"] != pin["membership_sha256"]
+            ):
+                raise ValueError("missing restart evidence or changed membership")
+            started = timestamp(restart["started_at"])
+            recovered = timestamp(row["recovered_at"])
+            completed = timestamp(reports[row["scope_id"]][1]["completed_at"])
+            if not completed <= started < recovered or (
+                previous is not None and started <= previous
+            ):
+                raise ValueError("stale, overlapping or out-of-order voter restart")
+            previous = recovered
+            available = string_set(restart["available_keys"])
+            used, unknown = application_dependencies(available, targets, kms_targets)
+            if (
+                used
+                or unknown
+                or not set(planned[cluster, voter]["stores"].values()) <= available
+            ):
+                raise ValueError("incomplete successor-only recovery key set")
+            before, during, after = (
+                string_set(restart[field])
+                for field in ("ready_before", "ready_during", "ready_after")
+            )
+            # A global majority can hide an unavailable shard. Use the voters
+            # continuously ready during the whole outage for each group.
+            if (
+                before != voters
+                or after != voters
+                or not during <= voters - {voter}
+                or any(len(during & members) < quorum for members, quorum in groups)
+            ):
+                raise ValueError("incomplete readiness or lost group quorum")
+
+        result = final[cluster]
+        if (
+            not isinstance(result, dict)
+            or result.keys()
+            != {
+                "membership_sha256",
+                "rollout",
+                "verified_at",
+                "ready",
+                "local_reads",
+            }
+            or result["membership_sha256"] != pin["membership_sha256"]
+            or result["rollout"] != planned[cluster, pin["order"][0]]["rollout"]
+            or not previous < timestamp(result["verified_at"]) <= now
+            or string_set(result["ready"]) != voters
+            or string_set(result["local_reads"]) != voters
+        ):
+            raise ValueError("incomplete or stale final cluster verification")
+    return {"cluster_count": len(clusters), "group_count": group_count}
+
+
 def match_voter_recovery(recovery, raw, reports, targets, now):
     """Join each operator observation to an independently audited live envelope."""
     if hashlib.sha256(raw).hexdigest() != recovery["sha256"]:
         raise ValueError("voter recovery digest differs from plan")
     document = json.loads(raw, object_pairs_hook=unique_fields)
+    rolling = "rolling" in recovery
+    fields = {"version", "voters", "final"} if rolling else {"version", "voters"}
     if (
         not isinstance(document, dict)
-        or document.keys() != {"version", "voters"}
+        or document.keys() != fields
         or type(document["version"]) is not int
-        or document["version"] != 1
+        or document["version"] != (2 if rolling else 1)
     ):
         raise ValueError("invalid voter recovery report")
     planned = voter_rows(recovery["roster"], observed=False)
-    observed = voter_rows(document["voters"], observed=True)
+    observed = voter_rows(document["voters"], observed=True, rolling=rolling)
     if planned.keys() != observed.keys():
         raise ValueError("voter recovery roster differs from plan")
 
@@ -1561,12 +1777,23 @@ def match_voter_recovery(recovery, raw, reports, targets, now):
         raise ValueError(
             "directory envelope missing from voter roster or retained directories"
         )
-    return {
+    result = {
         "status": "verified",
         "voter_count": len(planned),
         "retained_directory_count": retained_count,
         "store_count": len(store_ids),
     }
+    if rolling:
+        result["rolling"] = check_rolling_recovery(
+            recovery["rolling"],
+            document["final"],
+            planned,
+            observed,
+            reports,
+            targets,
+            now,
+        )
+    return result
 
 
 def match_gcs_restore(pin, audit, copy, sources, now):
@@ -1973,6 +2200,11 @@ def reconcile(plan_path, clock):
             source = recovery_generation(entry["report"])
             evidence = source[0].read_bytes()
             result["report_sha256"] = hashlib.sha256(evidence).hexdigest()
+            if (
+                "report_sha256" in entry
+                and result["report_sha256"] != entry["report_sha256"]
+            ):
+                raise ValueError("audit digest differs from plan")
             report = json.loads(evidence, object_pairs_hook=unique_fields)
             fleet = FleetEvidence(targets) if targets else None
             status = match_report(entry, report, start, end, clock(), fleet)
@@ -2092,13 +2324,35 @@ def reconcile(plan_path, clock):
                     raise ValueError(
                         "missing or inconsistent backup audit for recovery"
                     )
+                # GCS reports are pinned per generation in each bucket scope.
+                # A GCS-only fleet can have zero local/S3 backup receipts.
+                gcs = [entry["id"] for entry in entries if entry["audit"] == GCS]
+                complete_gcs = all(
+                    scope in reports
+                    and results[scope]["status"] != UNVERIFIED
+                    and results[scope].get("archive_recovery_count", 0)
+                    == len(reports[scope][1]["copies"])
+                    for scope in gcs
+                )
+                if "rolling" in recoveries["voter_recovery"] and not complete_gcs:
+                    raise ValueError("incomplete GCS archive recovery for rotation")
+                gcs_count = (
+                    sum(
+                        results[scope].get("archive_recovery_count", 0) for scope in gcs
+                    )
+                    if complete_gcs
+                    else 0
+                )
                 outcome = match_backup_recovery(
                     recovery,
                     evidence,
                     reports,
                     clock(),
-                    allow_empty="snapshot_recovery" in recoveries,
+                    allow_empty="snapshot_recovery" in recoveries or gcs_count > 0,
                 )
+                if gcs_count:
+                    outcome["gcs_archive_count"] = gcs_count
+                    outcome["status"] = "verified"
         except (OSError, ValueError, TypeError, KeyError) as error:
             outcome = {"status": UNVERIFIED, "reason": str(error)}
             # Preserve known dependencies even when a recovery check fails.

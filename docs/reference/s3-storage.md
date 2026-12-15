@@ -341,9 +341,12 @@ python3 scripts/verify_aws_storage_encryption.py --region "$REGION" --profile au
 
 The command authenticates the exact S3 version, restores its single-table
 AFE archive to an encrypted Lite file, and checks that the file requires
-its keyring and contains the expected document. Before reporting success,
-it checks that the staged archive and both keyrings are unchanged and
-confirms the original recovery IAM session. Save the JSON report with
+its keyring and contains the expected document. It then scans the full
+closed file with the destination keyring and records the archive stream
+and file protection evidence. Both restore modes recheck the bucket key,
+pinned version metadata and original recovery IAM session. Mount distinct
+archive and destination keyring files directly. Changes to the staged
+archive or keyrings during the drill invalidate the result. Save the JSON report with
 the recovery drill. The command removes its staged files on exit.
 Use the separate cluster restore drill for native repositories and
 clustered recovery. Correlate the pinned S3 read and any KMS unwrap with
@@ -456,8 +459,8 @@ other copies before retiring a key.
 
 For fleet key retirement, prepare a trusted JSON plan with `version: 3`, a UTC `not_before` and
 `valid_until`, and an explicit `scopes` array. Include every relevant EC2
-account and Region, owned backup vault inventory, S3 and GCS prefixes, and
-local retention inventory. Keep the planned inventory digests independent of
+account and Region, owned backup vault inventory, Compute Engine project,
+S3 and GCS prefix, and local retention inventory. Keep the planned inventory digests independent of
 the reports. Collect each required report within the window using audit
 commands that emit the audit type, inventory digest and timestamps. Keep
 the files in a trusted evidence location.
@@ -531,6 +534,42 @@ the authenticated stream ID in `object_id` as 32 lowercase hexadecimal
 digits. Rerun audits that predate this field and use the updated reports.
 Rewrapping can preserve the stream ID while changing the ciphertext.
 Keep both generations in the inventory as long as both are retained.
+
+For Compute Engine, add one `gcp-disk-retirement` scope per project to a
+version 3 through 7 plan. Use the
+[Compute Engine audit](backup-preflight.md#check-compute-engine-disks-and-snapshots-before-cloud-kms-retirement)
+and pin the SHA-256 digest of the exact report bytes as well as the independent
+inventory digest. The example shows the shape for a project with one region
+in its region listing. Include `global` and **every listed region**, including
+regions with zero snapshots. Obtain the expected region list independently
+of the audit. Set both policy flags to match the required audit options.
+
+```json
+{
+  "id": "tenant-a-compute",
+  "audit": "gcp-disk-retirement",
+  "scope": {
+    "project": "tenant-a",
+    "require_cmek": true,
+    "require_key_versions": true,
+    "completed_snapshot_scopes": ["global", "regions/us-west1"]
+  },
+  "inventory": "compute-inventory.json",
+  "inventory_sha256": "<SHA-256 of the inventory bytes>",
+  "report": "compute-retirement.json",
+  "report_sha256": "<SHA-256 of the report bytes>",
+  "retiring_keys": ["projects/123/locations/us/keyRings/r/cryptoKeys/data/cryptoKeyVersions/1"],
+  "retiring_archive_ciphers": []
+}
+```
+
+The verifier checks project-relative paths and immutable disk and snapshot
+IDs. It compares each reported key with all Cloud KMS retirement targets,
+including keys selected only in other projects or GCS scopes. A possible
+project ID versus project number alias blocks clearance. An instant snapshot
+or a missing snapshot scope also blocks clearance. This scope only verifies
+metadata. Run a separate restoration drill for Compute Engine snapshots.
+The AWS snapshot recovery report cannot attest to those restores.
 
 For a version 3 through 7 local scope with destroyed copies, include
 `destruction_records` relative to the plan and pin the registry digest
@@ -611,8 +650,63 @@ the operator for actual recovery and the plan owner for correct classification.
 It cannot discover an entire storage location omitted from the trusted
 scope plan and all inventories.
 
+For a rolling rotation, include `rolling` under `voter_recovery` in the
+trusted plan (version 4 or later). Pin the digest of the authoritative
+membership export and the restart order for each cluster. List every
+consensus group with the quorum required to serve traffic throughout
+the restart. Each quorum must exceed half the group's voters and remain
+achievable with one voter offline. Use one rollout ID per cluster.
+
+```json
+{
+  "rolling": {
+    "tenant-a-incarnation-9": {
+      "membership_sha256": "<SHA-256 of the membership export>",
+      "order": ["4", "5", "6"],
+      "groups": {
+        "catalog": {"voters": ["4", "5", "6"], "quorum": 2},
+        "shard-7": {"voters": ["4", "5", "6"], "quorum": 2}
+      }
+    }
+  }
+}
+```
+
+Use operator report version 2 with this plan. Keep the version 1 voter
+fields and add a `restart` object to each voter. For voter 4 it might
+look like this.
+
+```json
+{
+  "restart": {
+    "membership_sha256": "<same membership digest>",
+    "started_at": "2026-12-14T13:10:00Z",
+    "ready_before": ["4", "5", "6"],
+    "ready_during": ["5", "6"],
+    "ready_after": ["4", "5", "6"],
+    "available_keys": ["table-next"]
+  }
+}
+```
+
+Record all available key identifiers, including Cloud KMS versions.
+Every planned replacement key must be available and every retiring
+key absent. Start after the corresponding audit completes. Record only
+voters continuously ready throughout the outage in `ready_during`.
+Stop if membership changes or any group loses quorum. Verify all voters
+ready before and after each restart. The next restart must begin
+strictly later than the preceding `recovered_at` in that cluster.
+
+After the last recovery, test a direct read on each voter again. Add a
+top-level `final` map to the report keyed by cluster. Each value must
+include the matching `membership_sha256` and `rollout`, a later UTC
+`verified_at`, and the full voter ID lists `ready` and `local_reads`.
+Check `fleet.voter_recovery.rolling` for cluster and group counts. The
+verifier checks operator evidence. The operator performs the restarts
+and health checks. Verification never changes or destroys keys.
+
 Use **version 5** when retiring keys for a fleet with live directory
-stores and retained local backups or S3 archives. Keep all version 4
+stores and retained local, S3 or GCS archives. Keep all version 4
 fields and add this top-level field to the trusted plan.
 
 ```json
@@ -673,7 +767,15 @@ The verifier trusts the operator to attest the identity, restore and
 read checks. It does not contact the provider. For dedicated GCS
 prefixes, use the
 [per-generation archive report checks](backup-preflight.md#reconcile-gcs-archive-recoveries-with-fleet-keys)
-in the GCS scope. EBS, AWS Backup, Raft generations and individual
+in the GCS scope. Rolling plans with backup recovery require these checks
+for every retained GCS generation, even when local or S3 backups exist.
+For a fleet with backups only in GCS, pin a local/S3 report with
+`"copies": []` and the designated recovery identity. The verifier requires
+at least one verified GCS archive for this version 5 exception and reports
+`gcs_archive_count` separately from the local/S3 `copy_count`. Metadata
+alone cannot establish recovery. Soft-deleted generations block this check.
+
+EBS, AWS Backup, Raft generations and individual
 directory artifacts remain in the dependency audit and require separate recovery drills. Version 5
 does not require individual restore receipts for those resources.
 
@@ -858,6 +960,7 @@ omitted scopes or identify the same key under unrelated IDs.
 | `ebs-retirement` or `backup-vault-retirement` | `account_id`, `region`, and expected `audit_principal` ARN |
 | `s3-retirement` | `bucket`, `bucket_owner`, `region`, `prefix`, and expected `recovery_role_id` |
 | `gcs-retirement` | `project_number`, `bucket` and `prefix` from the [GCS generation audit](backup-preflight.md#audit-retained-gcs-generations-before-retiring-a-cloud-kms-key) |
+| `gcp-disk-retirement` | `project`, `require_cmek`, `require_key_versions`, `completed_snapshot_scopes` and a separate `report_sha256` on the entry |
 | `retained-backup-keys` | `repository_roots` and `directory_envelope_roots`, each with the expected absolute paths or an empty list |
 
 ```sh
