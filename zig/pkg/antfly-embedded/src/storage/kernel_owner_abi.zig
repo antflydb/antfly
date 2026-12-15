@@ -88,7 +88,8 @@ pub const merged_main_owner_abi_version: u32 = 123;
 // Version 146 carries pre-compute artifact work authority across the owner ABI.
 // Version 147 holds a recovery context for one transaction record across the owner ABI.
 // Version 148 combines startup publication fencing with replica-local repair controls.
-pub const abi_version: u32 = 148;
+// Version 149 carries source shard work authority through entity promotion.
+pub const abi_version: u32 = 149;
 pub const Status = failure_abi.Status;
 pub const FailureBoundary = failure_abi.FailureBoundary;
 pub const FailureIdentity = failure_abi.FailureIdentity;
@@ -1092,6 +1093,8 @@ pub const EntitySinkConfig = extern struct {
     upsert_fn: ?EntityUpsertFn = null,
     upsert_batch_fn: ?EntityUpsertBatchFn = null,
     supports_curation_fn: ?EntitySupportsCurationFn = null,
+    acquire_work_fn: ?*const fn (?*anyopaque, u64, *ArtifactWorkToken) callconv(.c) Status = null,
+    upsert_owned_batch_fn: ?*const fn (?*anyopaque, u64, BorrowedBytes, BorrowedBytes, *const ArtifactWorkToken, ?[*]const EntityUpsert, u64) callconv(.c) Status = null,
 };
 
 pub const PromotionOwnerFn = *const fn (?*anyopaque, u64) callconv(.c) u8;

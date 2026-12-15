@@ -921,7 +921,34 @@ pub const StorageOwnerRuntimeHooks = struct {
         .upsert = entityUpsert,
         .upsert_batch = entityUpsertBatch,
         .supports_curation = entitySupportsCuration,
+        .acquire_promotion_work = acquireEntityPromotionWork,
+        .upsert_owned_batch = entityUpsertOwnedBatch,
     };
+
+    fn acquireEntityPromotionWork(ptr: *anyopaque) !?db_mod.EntitySink.WorkToken {
+        const self: *StorageOwnerRuntimeHooks = @ptrCast(@alignCast(ptr));
+        const callback = self.config.entity_sink.acquire_work_fn orelse return null;
+        var token: kernel_owner_abi.ArtifactWorkToken = undefined;
+        try kernel_error_identity.statusToError(callback(self.config.entity_sink.callback_ctx, self.group_id, &token));
+        if (std.mem.allEqual(u8, &token, 0)) return error.NotLeader;
+        return token;
+    }
+
+    fn entityUpsertOwnedBatch(ptr: *anyopaque, alloc: Allocator, entries: []const db_mod.EntityUpsert, source: db_mod.EntitySink.PromotionSource) !void {
+        const self: *StorageOwnerRuntimeHooks = @ptrCast(@alignCast(ptr));
+        const callback = self.config.entity_sink.upsert_owned_batch_fn orelse return error.EntityPromotionAtomicCommitUnavailable;
+        const encoded = try encodeEntityUpserts(alloc, entries);
+        defer alloc.free(encoded);
+        try kernel_error_identity.statusToError(callback(
+            self.config.entity_sink.callback_ctx,
+            self.group_id,
+            .fromSlice(self.table_name),
+            .fromSlice(source.key),
+            &source.work,
+            if (encoded.len == 0) null else encoded.ptr,
+            @intCast(encoded.len),
+        ));
+    }
 
     fn entitySupportsCuration(ptr: *anyopaque) anyerror!bool {
         const self: *StorageOwnerRuntimeHooks = @ptrCast(@alignCast(ptr));
@@ -959,8 +986,17 @@ pub const StorageOwnerRuntimeHooks = struct {
             for (entries) |entry| try entityUpsert(ptr, alloc, entry.table, entry.key, entry.doc_json);
             return;
         };
-        const encoded = try alloc.alloc(kernel_owner_abi.EntityUpsert, entries.len);
+        const encoded = try encodeEntityUpserts(alloc, entries);
         defer alloc.free(encoded);
+        try kernel_error_identity.statusToError(callback(
+            self.config.entity_sink.callback_ctx,
+            if (encoded.len == 0) null else encoded.ptr,
+            @intCast(encoded.len),
+        ));
+    }
+
+    fn encodeEntityUpserts(alloc: Allocator, entries: []const db_mod.EntityUpsert) ![]kernel_owner_abi.EntityUpsert {
+        const encoded = try alloc.alloc(kernel_owner_abi.EntityUpsert, entries.len);
         for (entries, encoded) |source, *destination| destination.* = .{
             .table = .fromSlice(source.table),
             .storage_table = .fromSlice(source.storage_table orelse ""),
@@ -969,11 +1005,7 @@ pub const StorageOwnerRuntimeHooks = struct {
             .delete = @intFromBool(source.delete),
             .skip_if_missing = @intFromBool(source.skip_if_missing),
         };
-        try kernel_error_identity.statusToError(callback(
-            self.config.entity_sink.callback_ctx,
-            if (encoded.len == 0) null else encoded.ptr,
-            @intCast(encoded.len),
-        ));
+        return encoded;
     }
 
     pub fn promotionOwner(self: *StorageOwnerRuntimeHooks) ?db_mod.PromotionOwner {
@@ -5150,12 +5182,12 @@ pub fn storageOwnerOpen(
         (runtime_hooks_config.resolution_candidates.callback_ctx == null or
             runtime_hooks_config.resolution_candidates.get_fn == null))
         return .invalid_argument;
-    const entity_sink_configured = runtime_hooks_config.entity_sink.upsert_fn != null or
-        runtime_hooks_config.entity_sink.upsert_batch_fn != null or
-        runtime_hooks_config.entity_sink.supports_curation_fn != null;
-    if (entity_sink_configured and
-        (runtime_hooks_config.entity_sink.callback_ctx == null or
-            runtime_hooks_config.entity_sink.upsert_fn == null))
+    const entity_sink = runtime_hooks_config.entity_sink;
+    const entity_sink_configured = entity_sink.upsert_fn != null or entity_sink.upsert_batch_fn != null or
+        entity_sink.supports_curation_fn != null or entity_sink.upsert_owned_batch_fn != null;
+    if ((entity_sink.acquire_work_fn == null) != (entity_sink.upsert_owned_batch_fn == null))
+        return .invalid_argument;
+    if (entity_sink_configured and (entity_sink.callback_ctx == null or entity_sink.upsert_fn == null))
         return .invalid_argument;
     if ((runtime_hooks_config.native_authority_ctx == null) != (runtime_hooks_config.native_authority_fn == null))
         return .invalid_argument;

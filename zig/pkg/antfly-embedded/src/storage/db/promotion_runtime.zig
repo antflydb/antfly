@@ -283,6 +283,20 @@ fn isPromotableDecision(decision: resolver_lib.Decision) bool {
     };
 }
 
+const PromotionSink = struct {
+    sink: EntitySink,
+    work: ?EntitySink.WorkToken = null,
+
+    fn publish(self: PromotionSink, gpa: Allocator, scratch: Allocator, resolution_key: []const u8, entries: []const EntityUpsert) !void {
+        const work = self.work orelse return self.sink.upsertBatch(gpa, entries);
+        // The artifact key binds the source document. Its group and physical
+        // table are supplied by the storage-owner bridge.
+        const source = (try internal_keys.parseResolutionArtifactKeyAlloc(scratch, resolution_key)) orelse
+            return error.InvalidEntityPromotionDocument;
+        try self.sink.upsertOwnedBatch(gpa, entries, .{ .key = source.doc_key, .work = work });
+    }
+};
+
 /// Read the resolution artifact at `resolution_key` and upsert a canonical
 /// entity document for each canonical decision through `sink`. Review-band
 /// decisions stay durable in the resolution artifact/review queue but are not
@@ -295,14 +309,14 @@ pub fn processResolutionArtifact(
     resolution_key: []const u8,
     sink: EntitySink,
 ) !usize {
-    return processResolutionArtifactWithCatalog(gpa, store, resolution_key, sink, null);
+    return processResolutionArtifactWithCatalog(gpa, store, resolution_key, .{ .sink = sink }, null);
 }
 
 fn processResolutionArtifactWithCatalog(
     gpa: Allocator,
     store: resolver_lib.ArtifactStore,
     resolution_key: []const u8,
-    sink: EntitySink,
+    sink: PromotionSink,
     resolver_configs: ?[]const ResolverConfig,
 ) !usize {
     var arena = std.heap.ArenaAllocator.init(gpa);
@@ -322,7 +336,7 @@ fn processResolutionArtifactWithCatalog(
             if (intent.version != 1) return error.UnsupportedPromotionIntent;
             var receipt = try parsePromotedKeysState(a, intent.pending.receipt);
             defer receipt.deinit(a);
-            try sink.upsertBatch(gpa, intent.pending.entries);
+            try sink.publish(gpa, a, resolution_key, intent.pending.entries);
             try store.put(state_key, intent.pending.receipt);
             prior_raw = try a.dupe(u8, intent.pending.receipt);
         }
@@ -379,7 +393,7 @@ fn processResolutionArtifactWithCatalog(
         };
     }
     const scope: ?[]const u8 = if (curation_config) |cfg| enabled: {
-        if (!try sink.supportsCuration()) return error.EntityCurationUnavailable;
+        if (!try sink.sink.supportsCuration()) return error.EntityCurationUnavailable;
         break :enabled try curationScope(a, store, cfg.name);
     } else null;
 
@@ -502,7 +516,7 @@ fn processResolutionArtifactWithCatalog(
         .receipt = state_value,
     } }, .{});
     try store.put(state_key, intent);
-    try sink.upsertBatch(gpa, entries.items);
+    try sink.publish(gpa, a, resolution_key, entries.items);
     // Replace the admitted intent only after the batch commits. A crash or
     // lost reply now re-emits its exact bytes before diffing a newer artifact.
     try store.put(state_key, state_value);
@@ -516,14 +530,14 @@ pub fn processRecordKeys(
     changed_artifact_keys: []const []const u8,
     sink: EntitySink,
 ) !void {
-    return try processRecordKeysMaybeSink(gpa, store, changed_artifact_keys, sink, null);
+    return try processRecordKeysMaybeSink(gpa, store, changed_artifact_keys, .{ .sink = sink }, null);
 }
 
 fn processRecordKeysMaybeSink(
     gpa: std.mem.Allocator,
     store: resolver_lib.ArtifactStore,
     changed_artifact_keys: []const []const u8,
-    sink: ?EntitySink,
+    sink: ?PromotionSink,
     resolver_configs: ?[]const ResolverConfig,
 ) !void {
     for (changed_artifact_keys) |key| {
@@ -561,7 +575,7 @@ pub fn catchUpWindow(
     from_sequence: u64,
     max_records: usize,
 ) !u64 {
-    const result = try catchUpWindowMaybeSink(gpa, replay_source, store, sink, from_sequence, max_records, null);
+    const result = try catchUpWindowMaybeSink(gpa, replay_source, store, .{ .sink = sink }, from_sequence, max_records, null);
     return result.max_seen;
 }
 
@@ -569,7 +583,7 @@ fn catchUpWindowMaybeSink(
     gpa: Allocator,
     replay_source: replay_source_mod.Source,
     store: resolver_lib.ArtifactStore,
-    sink: ?EntitySink,
+    sink: ?PromotionSink,
     from_sequence: u64,
     max_records: usize,
     catalog: ?*IndexManager,
@@ -577,7 +591,7 @@ fn catchUpWindowMaybeSink(
     const Ctx = struct {
         gpa: Allocator,
         store: resolver_lib.ArtifactStore,
-        sink: ?EntitySink,
+        sink: ?PromotionSink,
         catalog: ?*IndexManager,
         resolver_configs: ?[]ResolverConfig = null,
         max_seen: u64,
@@ -868,7 +882,10 @@ pub const PromotionRuntime = struct {
                     self.alloc,
                     self.replay_source,
                     das.artifactStore(),
-                    sink,
+                    .{ .sink = sink, .work = sink.acquirePromotionWork() catch |err| switch (err) {
+                        error.NotLeader, error.ShardWorkChanged => return,
+                        else => return err,
+                    } },
                     // from_sequence is exclusive (records with seq > from), matching
                     // the derived workers, which pass their applied_sequence.
                     applied,

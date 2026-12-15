@@ -6338,10 +6338,30 @@ pub const ProvisionedKernelOwnerSource = struct {
     ) callconv(.c) abi.Status {
         const self: *ProvisionedKernelOwnerSource = @ptrCast(@alignCast(ptr orelse return .invalid_argument));
         const sink = self.entity_sink orelse return .invalid_argument;
-        if (entry_count > 0 and entries_ptr == null) return .invalid_argument;
-        const encoded = if (entry_count == 0) &.{} else entries_ptr.?[0..@intCast(entry_count)];
-        const entries = self.alloc.alloc(runtime_callbacks.EntityUpsert, encoded.len) catch return .out_of_memory;
+        const entries = self.decodeEntityUpserts(entries_ptr, entry_count) catch |err| return kernel_error_identity.statusFromError(err);
         defer self.alloc.free(entries);
+        sink.upsertBatch(self.alloc, entries) catch |err| return kernel_error_identity.statusFromError(err);
+        return .ok;
+    }
+
+    fn entityUpsertOwnedBatch(ptr: ?*anyopaque, group: u64, table: abi.BorrowedBytes, key: abi.BorrowedBytes, token: *const abi.ArtifactWorkToken, entries_ptr: ?[*]const abi.EntityUpsert, entry_count: u64) callconv(.c) abi.Status {
+        const self: *ProvisionedKernelOwnerSource = @ptrCast(@alignCast(ptr orelse return .invalid_argument));
+        const sink = self.entity_sink orelse return .invalid_argument;
+        const entries = self.decodeEntityUpserts(entries_ptr, entry_count) catch |err| return kernel_error_identity.statusFromError(err);
+        defer self.alloc.free(entries);
+        sink.upsertOwnedBatch(self.alloc, entries, .{
+            .group = group,
+            .table = table.slice(),
+            .key = key.slice(),
+            .work = token.*,
+        }) catch |err| return kernel_error_identity.statusFromError(err);
+        return .ok;
+    }
+
+    fn decodeEntityUpserts(self: *ProvisionedKernelOwnerSource, entries_ptr: ?[*]const abi.EntityUpsert, entry_count: u64) ![]runtime_callbacks.EntityUpsert {
+        if (entry_count > 0 and entries_ptr == null) return error.InvalidArgument;
+        const encoded = if (entry_count == 0) &.{} else entries_ptr.?[0..@intCast(entry_count)];
+        const entries = try self.alloc.alloc(runtime_callbacks.EntityUpsert, encoded.len);
         for (encoded, entries) |source, *destination| destination.* = .{
             .table = source.table.slice(),
             .storage_table = if (source.storage_table.slice().len == 0) null else source.storage_table.slice(),
@@ -6350,9 +6370,7 @@ pub const ProvisionedKernelOwnerSource = struct {
             .delete = source.delete != 0,
             .skip_if_missing = source.skip_if_missing != 0,
         };
-        sink.upsertBatch(self.alloc, entries) catch |err|
-            return kernel_error_identity.statusFromError(err);
-        return .ok;
+        return entries;
     }
 
     fn promotionOwner(
@@ -6395,6 +6413,8 @@ pub const ProvisionedKernelOwnerSource = struct {
                 .upsert_fn = entityUpsert,
                 .upsert_batch_fn = entityUpsertBatch,
                 .supports_curation_fn = entitySupportsCuration,
+                .acquire_work_fn = if (self.entity_sink.?.vtable.upsert_owned_batch != null) acquireArtifactWork else null,
+                .upsert_owned_batch_fn = if (self.entity_sink.?.vtable.upsert_owned_batch != null) entityUpsertOwnedBatch else null,
             } else .{},
             .promotion_owner_ctx = if (self.promotion_leadership_source != null) self else null,
             .promotion_owner_fn = if (self.promotion_leadership_source != null) promotionOwner else null,

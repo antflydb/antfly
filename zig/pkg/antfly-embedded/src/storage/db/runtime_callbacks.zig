@@ -348,6 +348,15 @@ pub const MissingSinkPolicy = enum {
 };
 
 pub const EntitySink = struct {
+    pub const WorkToken = @import("artifact_publication.zig").WorkToken;
+
+    pub const PromotionSource = struct {
+        group: u64 = 0,
+        table: []const u8 = "",
+        key: []const u8,
+        work: WorkToken,
+    };
+
     const NativeBoundary = named.Boundary(VTable);
     callback_dispatch: named.Dispatch = NativeBoundary.local_dispatch,
     ptr: *anyopaque,
@@ -363,7 +372,19 @@ pub const EntitySink = struct {
         /// to per-entity upserts.
         upsert_batch: ?*const fn (ptr: *anyopaque, allocator: std.mem.Allocator, entries: []const EntityUpsert) anyerror!void = null,
         supports_curation: ?*const fn (ptr: *anyopaque) anyerror!bool = null,
+        acquire_promotion_work: ?*const fn (*anyopaque) anyerror!?WorkToken = null,
+        upsert_owned_batch: ?*const fn (*anyopaque, std.mem.Allocator, []const EntityUpsert, PromotionSource) anyerror!void = null,
     };
+
+    pub fn acquirePromotionWork(self: EntitySink) !?WorkToken {
+        const acquire = self.vtable.acquire_promotion_work orelse return null;
+        return NativeBoundary.call("acquire_promotion_work", self.callback_dispatch, acquire, .{self.ptr});
+    }
+
+    pub fn upsertOwnedBatch(self: EntitySink, allocator: std.mem.Allocator, entries: []const EntityUpsert, source: PromotionSource) !void {
+        const upsert_owned = self.vtable.upsert_owned_batch orelse return error.EntityPromotionAtomicCommitUnavailable;
+        return NativeBoundary.call("upsert_owned_batch", self.callback_dispatch, upsert_owned, .{ self.ptr, allocator, entries, source });
+    }
 
     pub fn upsert(self: EntitySink, allocator: std.mem.Allocator, table: []const u8, key: []const u8, doc_json: []const u8) anyerror!void {
         return NativeBoundary.call("upsert", self.callback_dispatch, self.vtable.upsert, .{ self.ptr, allocator, table, key, doc_json });

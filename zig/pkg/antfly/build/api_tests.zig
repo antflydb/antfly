@@ -1244,6 +1244,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "DistributedEntitySink overwrites the redirect for a merged tombstone",
             "DistributedEntitySink records a cross-table redirect",
             "DistributedEntitySink atomic promotion batch prefers stateless batch commit",
+            "DistributedEntitySink keeps a rejected scoped promotion out of ordinary commit",
             "DistributedEntitySink commits a re-key across pinned physical tables atomically",
             "DistributedEntitySink batch commit remains compatible with transaction-only sources",
             "DistributedEntitySink atomic mode fails closed when unsupported",

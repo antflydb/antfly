@@ -10388,7 +10388,14 @@ pub const DataServer = struct {
         // that open managed DBs.
         // Require atomic promotion: one fenced batch for a single shard and
         // 2PC only when the entity set spans multiple shards.
-        self.distributed_entity_sink = .{ .writes = self.write_source.source(), .reads = self.read_source.source(), .io = if (self.backend_runtime) |runtime| runtime.io() else null, .atomic_batch_required = true, .catalog_binding = .{ .ptr = self, .bind_fn = bindSystemCatalogTables } };
+        self.distributed_entity_sink = .{
+            .writes = self.write_source.source(),
+            .reads = self.read_source.source(),
+            .io = if (self.backend_runtime) |runtime| runtime.io() else null,
+            .atomic_batch_required = true,
+            .catalog_binding = .{ .ptr = self, .bind_fn = bindSystemCatalogTables },
+            .owned_commit = if (self.data_raft != null or self.quepaxa_shards != null) .{ .ptr = self, .commit = commitOwnedEntityPromotion } else null,
+        };
         const entity_sink = self.distributed_entity_sink.?.entitySink();
         _ = self.write_source.withEntitySink(entity_sink);
         if (self.data_raft_apply) |apply_sm| {
@@ -10414,7 +10421,7 @@ pub const DataServer = struct {
             _ = self.kernel_owner_source.?.withRuntimeHooks(
                 candidate_source,
                 entity_sink,
-                promotion_leadership,
+                self.promotionWorkSchedulingSource(),
             );
             _ = self.kernel_owner_source.?.withContextHost(&self.context_host.?);
         }
@@ -18758,6 +18765,77 @@ pub const DataServer = struct {
         try mounted.batchOwned(alloc, fence, table, .{ .relational_generation_gc = command, .sync_level = .write }, context.cancellation, token);
     }
 
+    fn commitOwnedEntityPromotion(
+        ptr: *anyopaque,
+        a: std.mem.Allocator,
+        source: antfly.db.EntitySink.PromotionSource,
+        tables: []const antfly.public_api.distributed_txn.TableCommitRequest,
+        sync_level: antfly.db.types.SyncLevel,
+    ) !?antfly.public_api.distributed_txn.CommitOutcome {
+        const self: *DataServer = @ptrCast(@alignCast(ptr));
+        if (source.group == 0 or source.table.len == 0 or source.key.len == 0) return error.InvalidParticipant;
+        const cancellation: antfly.db.types.CancellationToken = .fromAtomic(&self.background_jobs_shutdown);
+        try cancellation.check();
+        const work: ShardWork = switch (if (self.quepaxa_shards) |host| host.route(source.group) else .raft) {
+            .raft => .{ .raft = try decodeArtifactRaftWork(source.group, source.work) },
+            .mounted => .{ .quepaxa = @import("quepaxa_table.zig").WorkToken.decode(source.work) },
+            .unavailable => return error.NotLeader,
+        };
+        var budget = self.write_source.catalog.budget(null);
+        budget.deadline_ns = budget.nowNs() +| 5 * std.time.ns_per_s;
+        budget.cancellation = cancellation;
+        const fence = try captureQuePaxaWriteFence(a, self.write_source.catalog, source.group, source.table, budget);
+        var row = try self.read_source.source().lookupGroupLocal(a, source.group, source.table, source.key, .{
+            .execution_deadline_ns = budget.deadline_ns,
+            .execution_io = budget.io,
+            .cancellation = cancellation,
+            .include_primary_digest = true,
+        }, .read_index);
+        defer if (row) |*value| value.deinit(a);
+
+        // The source participates even when the entity batch is entirely
+        // remote. Commit requires a prepare ordered by its captured owner.
+        const inputs = try a.alloc(antfly.public_api.distributed_txn.TableCommitRequest, tables.len + 1);
+        defer a.free(inputs);
+        @memcpy(inputs[0..tables.len], tables);
+        const predicates = [_]antfly.db.types.TransactionVersionPredicate{.{
+            .key = source.key,
+            .expected_version = if (row) |value| value.version else 0,
+            .expected_content_digest = if (row) |value| value.expected_content_digest else null,
+        }};
+        inputs[tables.len] = .{ .table_name = source.table, .predicates = &predicates };
+        var sender: FencedPrepare = .{ .server = self, .group = source.group, .table_id = fence.table_id, .work = work };
+        return self.write_source.commitWithOwnedPrepare(a, inputs, sync_level, &.{
+            .group = source.group,
+            .table_id = fence.table_id,
+            .key = source.key,
+            .requirement = .compare,
+            .writer = sender.writer(),
+            .context = .{ .deadline_ns = budget.deadline_ns, .deadline_io = budget.io, .cancellation = cancellation },
+        });
+    }
+
+    fn promotionWorkSchedulingSource(self: *DataServer) ?antfly.public_api.table_writes.PromotionLeadershipSource {
+        if (self.quepaxa_shards == null) return self.promotionLeadershipSource();
+        return .{
+            .ptr = self,
+            .vtable = &.{
+                .is_local_leader = struct {
+                    fn maySchedule(ptr: *anyopaque, group: u64) bool {
+                        const server: *DataServer = @ptrCast(@alignCast(ptr));
+                        return switch (server.quepaxa_shards.?.route(group)) {
+                            // The status hook does no quorum work. The entity sink
+                            // acquires the committed assignment before replay.
+                            .mounted => true,
+                            .unavailable => false,
+                            .raft => if (server.promotionLeadershipSource()) |raft| raft.isLocalLeader(group) else false,
+                        };
+                    }
+                }.maySchedule,
+            },
+        };
+    }
+
     fn promotionLeadershipSource(self: *DataServer) ?antfly.public_api.table_writes.PromotionLeadershipSource {
         if (self.group_leadership_source == null) return null;
         return .{
@@ -18766,6 +18844,8 @@ pub const DataServer = struct {
                 .is_local_leader = struct {
                     fn isLocalLeader(ptr: *anyopaque, group_id: u64) bool {
                         const server: *DataServer = @ptrCast(@alignCast(ptr));
+                        if (!server.data_raft_mutex.tryLock()) return false;
+                        defer server.data_raft_mutex.unlock();
                         const source = server.group_leadership_source orelse return true;
                         return source.isLocalLeader(group_id);
                     }

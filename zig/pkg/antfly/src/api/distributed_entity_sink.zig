@@ -127,6 +127,11 @@ const PromotionMove = struct {
 /// Adapts the routing-aware `TableWriteSource` to the promoter's `EntitySink`.
 /// Holds only borrowed handles, so it must not outlive the write source.
 pub const DistributedEntitySink = struct {
+    pub const OwnedCommit = struct {
+        ptr: *anyopaque,
+        commit: *const fn (*anyopaque, std.mem.Allocator, EntitySink.PromotionSource, []const distributed_txn.TableCommitRequest, db_mod.types.SyncLevel) anyerror!?distributed_txn.CommitOutcome,
+    };
+
     writes: table_writes.TableWriteSource,
     reads: ?table_reads.TableReadSource = null,
     io: ?std.Io = null,
@@ -139,12 +144,19 @@ pub const DistributedEntitySink = struct {
     /// operations span groups. Unsupported sources fail closed instead of
     /// silently weakening document-level promotion atomicity.
     atomic_batch_required: bool = false,
+    owned_commit: ?OwnedCommit = null,
 
     pub fn entitySink(self: *DistributedEntitySink) EntitySink {
-        return .{ .ptr = self, .vtable = &vtable };
+        return .{ .ptr = self, .vtable = if (self.owned_commit != null) &owned_vtable else &vtable };
     }
 
     const vtable = EntitySink.VTable{ .upsert = upsertFn, .upsert_batch = upsertBatchFn, .supports_curation = supportsCuration };
+    const owned_vtable = EntitySink.VTable{
+        .upsert = upsertFn,
+        .upsert_batch = upsertBatchFn,
+        .supports_curation = supportsCuration,
+        .upsert_owned_batch = upsertOwnedBatchFn,
+    };
 
     fn supportsCuration(ptr: *anyopaque) anyerror!bool {
         const self: *DistributedEntitySink = @ptrCast(@alignCast(ptr));
@@ -162,8 +174,18 @@ pub const DistributedEntitySink = struct {
         entries: []const db_mod.EntityUpsert,
     ) anyerror!void {
         const self: *DistributedEntitySink = @ptrCast(@alignCast(ptr));
+        return self.publishBatch(allocator, entries, null);
+    }
+
+    fn upsertOwnedBatchFn(ptr: *anyopaque, allocator: std.mem.Allocator, entries: []const db_mod.EntityUpsert, source: EntitySink.PromotionSource) !void {
+        const self: *DistributedEntitySink = @ptrCast(@alignCast(ptr));
+        return self.publishBatch(allocator, entries, source);
+    }
+
+    fn publishBatch(self: *DistributedEntitySink, allocator: std.mem.Allocator, entries: []const db_mod.EntityUpsert, owned_source: ?EntitySink.PromotionSource) !void {
         if (entries.len == 0) return;
         if (!self.atomic_batch_required) {
+            if (owned_source != null) return error.EntityPromotionAtomicCommitUnavailable;
             for (entries) |e| {
                 if (!e.delete) {
                     const parsed = try std.json.parseFromSlice(std.json.Value, allocator, e.doc_json, .{});
@@ -173,7 +195,7 @@ pub const DistributedEntitySink = struct {
                 if (e.storage_table != null) return error.EntityPromotionAtomicCommitUnavailable;
             }
             for (entries) |e| {
-                try upsertFn(ptr, allocator, e.table, e.key, e.doc_json);
+                try upsertFn(self, allocator, e.table, e.key, e.doc_json);
             }
             return;
         }
@@ -342,7 +364,10 @@ pub const DistributedEntitySink = struct {
         // collapse a single-shard promotion to one fenced Raft batch. The
         // implementation still uses 2PC when the entities span groups, so the
         // document-level atomicity contract is unchanged.
-        const outcome = try self.writes.commitBatch(allocator, reqs.items, self.sync_level);
+        const outcome = if (owned_source) |authority| scoped: {
+            const commit = self.owned_commit orelse return error.EntityPromotionAtomicCommitUnavailable;
+            break :scoped try commit.commit(commit.ptr, allocator, authority, reqs.items, self.sync_level);
+        } else try self.writes.commitBatch(allocator, reqs.items, self.sync_level);
         if (outcome) |result| {
             switch (result) {
                 .committed => return,
@@ -779,6 +804,40 @@ test "DistributedEntitySink atomic promotion batch prefers stateless batch commi
     try testing.expectEqualStrings("person/ada_lovelace", fake.keys.items[0]);
     try testing.expectEqualStrings("org/antfly", fake.keys.items[1]);
     try testing.expect(std.mem.indexOf(u8, fake.transforms_json.items[0], "add_to_set aliases=\"Ada Lovelace\"") != null);
+}
+
+test "DistributedEntitySink keeps a rejected scoped promotion out of ordinary commit" {
+    const Capture = struct {
+        called: bool = false,
+
+        fn commit(ptr: *anyopaque, _: std.mem.Allocator, source: EntitySink.PromotionSource, tables: []const distributed_txn.TableCommitRequest, _: db_mod.types.SyncLevel) !?distributed_txn.CommitOutcome {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.called = true;
+            try testing.expectEqual(@as(u64, 7), source.group);
+            try testing.expectEqualStrings("document", source.key);
+            try testing.expectEqual(@as(EntitySink.WorkToken, @splat(8)), source.work);
+            try testing.expectEqual(@as(usize, 1), tables.len);
+            try testing.expectEqualStrings("entities", tables[0].table_name);
+            return error.ShardWorkChanged;
+        }
+    };
+
+    var capture: Capture = .{};
+    var ordinary: FakeTableWriteSource = .{ .alloc = testing.allocator, .table = "entities", .support_commit_batch = true };
+    defer ordinary.deinit();
+    var distributed: DistributedEntitySink = .{
+        .writes = ordinary.source(),
+        .atomic_batch_required = true,
+        .owned_commit = .{ .ptr = &capture, .commit = Capture.commit },
+    };
+    const sink = distributed.entitySink();
+    try testing.expectError(error.ShardWorkChanged, sink.upsertOwnedBatch(testing.allocator, &.{.{
+        .table = "entities",
+        .key = "person/ada",
+        .doc_json = "{\"canonical_name\":\"Ada\"}",
+    }}, .{ .group = 7, .table = "documents", .key = "document", .work = @splat(8) }));
+    try testing.expect(capture.called);
+    try testing.expectEqual(@as(usize, 0), ordinary.commit_batch_calls);
 }
 
 test "DistributedEntitySink commits a re-key across pinned physical tables atomically" {
