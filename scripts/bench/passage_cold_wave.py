@@ -488,7 +488,9 @@ def db_wave(path, plan, width, *, warm=False, precision=None):
     )
 
 
-def ordered_posting_trial(path, plan, width, span, rounds=10, *, recovery_metered=True):
+def ordered_posting_trial(
+    path, plan, width, span, rounds=10, *, recovery_metered=True, sparse_cap=None
+):
     """Verify a cold 4-bit posting trial with a separate sustained warm phase."""
     cold, warm = [
         db_wave(path, plan, width, warm=w, precision=4)[2] for w in (False, True)
@@ -511,7 +513,22 @@ def ordered_posting_trial(path, plan, width, span, rounds=10, *, recovery_metere
     builds = re.findall(r"passage_db_rebuild bits=4 rows=(\d+) ns=\d+$", log, re.M)
     if len(builds) != log.count("passage_db_rebuild ") or len(builds) > 1:
         raise ValueError("invalid posting rebuild receipt")
-    traffic = posting_traffic(log, span)
+    if sparse_cap is None:
+        traffic = posting_traffic(log, span)
+    else:
+        # Only the runner can attest the span when selection bypasses the
+        # ordered path. Require its container configuration receipt.
+        marker = f"passage_sparse_config mid_cap={sparse_cap} span={span}"
+        if (
+            type(sparse_cap) is not int
+            or sparse_cap <= 0
+            or span not in (262144, 1048576)
+            or log.count("passage_sparse_config ") != 1
+            or marker not in log.splitlines()
+            or "passage_ordered_reads " in log
+        ):
+            raise ValueError("invalid sparse posting control")
+        traffic = dict(calls=0, bytes=0, span=span, sparse_cap=sparse_cap)
     warm_runs = re.findall(
         r"^passage_sustained width=(\d+) samples=(\d+) p50_ns=(\d+) "
         r"p95_ns=(\d+) p99_ns=(\d+) max_ns=(\d+) reads=0 bytes=0$",
@@ -533,7 +550,9 @@ def ordered_posting_trial(path, plan, width, span, rounds=10, *, recovery_metere
     )
 
 
-def compare_posting_trials(paths, plan, width, oracle, *, recovery_metered=True):
+def compare_posting_trials(
+    paths, plan, width, oracle, *, recovery_metered=True, sparse_cap=None
+):
     """Compare two span sizes in ABBA order against independent shortlist digests."""
     if len(paths) != 4 or len({p.resolve() for p in paths}) != 4:
         raise ValueError("four distinct posting receipts required")
@@ -541,7 +560,12 @@ def compare_posting_trials(paths, plan, width, oracle, *, recovery_metered=True)
     trials = []
     for path, span in zip(paths, (262144, 1048576, 1048576, 262144)):
         trial = ordered_posting_trial(
-            path, plan, width, span, recovery_metered=recovery_metered
+            path,
+            plan,
+            width,
+            span,
+            recovery_metered=recovery_metered,
+            sparse_cap=sparse_cap,
         )
         if trials and trial["rebuilt_rows"] != trials[0]["rebuilt_rows"]:
             raise ValueError("posting rebuild population changed")
@@ -568,6 +592,8 @@ def compare_posting_trials(paths, plan, width, oracle, *, recovery_metered=True)
 
 def posting_traffic(log, span):
     """Logical ordered read calls are distinct from physical device operations."""
+    if "passage_sparse_config " in log:
+        raise ValueError("unexpected sparse posting control")
     if span not in (256 * 1024, 1024 * 1024):
         raise ValueError("invalid posting span")
     before, marker, after = log.partition("passage_page_io ")

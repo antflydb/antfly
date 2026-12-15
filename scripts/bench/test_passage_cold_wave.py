@@ -108,6 +108,37 @@ PASSAGE_PAGE callers=1 hits=100 wave_ns=102 warm=false
                 with self.assertRaises(ValueError):
                     ordered_posting_trial(path, plan, 1, 262144, recovery_metered=False)
 
+            marker = "passage_sparse_config mid_cap=96 span=262144"
+            sparse = log.replace(
+                "passage_ordered_reads calls=2 bytes=512000 span=262144", marker
+            )
+            for receipt, span in zip(paths, (262144, 1048576, 1048576, 262144)):
+                receipt.write_text(sparse.replace("span=262144", f"span={span}"))
+
+            def sparse_trials():
+                return compare_posting_trials(
+                    paths,
+                    plan,
+                    1,
+                    {"0": "c" * 64},
+                    recovery_metered=False,
+                    sparse_cap=96,
+                )
+
+            self.assertEqual(sparse_trials()["trials"][0]["posting"]["calls"], 0)
+            with self.assertRaisesRegex(ValueError, "sparse"):
+                compare_spans()
+            for bad in (
+                sparse.replace(marker, ""),
+                sparse.replace("mid_cap=96", "mid_cap=95"),
+                sparse.replace("span=262144", "span=1048576"),
+                sparse + marker + "\n",
+                log + marker + "\n",
+            ):
+                paths[0].write_text(bad)
+                with self.assertRaisesRegex(ValueError, "sparse"):
+                    sparse_trials()
+
     def test_posting_span_must_activate_before_the_cold_boundary(self):
         record = "passage_ordered_reads calls=2 bytes=512000 span=262144\n"
         empty = "passage_ordered_reads calls=0 bytes=0 span=262144\n"
