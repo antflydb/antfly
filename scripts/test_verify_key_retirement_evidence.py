@@ -370,6 +370,37 @@ def test_local_clear_requires_consistent_wrappers(retirement, details):
     assert evidence.reconcile(write(), lambda: now)["status"] == "unverified"
 
 
+def test_lite_envelope_dependency_is_recomputed_from_both_suites(retirement):
+    plan, reports, write, now = retirement
+    cipher = "xchacha20-poly1305"
+    local = reports["local"]
+    local["retiring_archive_ciphers"] = plan["scopes"][0][
+        "retiring_archive_ciphers"
+    ] = [cipher]
+    copy = dict(
+        ref="physical",
+        format="aflite",
+        wrapping_key_id="current",
+        archive_cipher="aes256-gcm",
+        matched_archive_ciphers=[],
+        status="verified_other_key",
+    )
+    local["copies"] = [copy]
+    assert evidence.reconcile(write(), lambda: now)["status"] == evidence.UNVERIFIED
+    copy["envelope_cipher"] = cipher
+    assert evidence.reconcile(write(), lambda: now)["status"] == evidence.UNVERIFIED
+    copy.update(status="uses_retiring_archive_cipher", matched_archive_ciphers=[cipher])
+    local["status"] = evidence.DEPENDENCY
+    assert evidence.reconcile(write(), lambda: now)["status"] == evidence.DEPENDENCY
+    copy.update(
+        envelope_cipher="aes256-gcm",
+        status="verified_other_key",
+        matched_archive_ciphers=[],
+    )
+    local["status"] = evidence.CLEAR
+    assert evidence.reconcile(write(), lambda: now)["status"] == evidence.CLEAR
+
+
 def test_local_retired_run_cipher_is_recomputed(retirement):
     plan, reports, write, now = retirement
     cipher = "chacha20-poly1305"
@@ -2019,7 +2050,7 @@ def test_same_scope_native_archive_requires_consistent_group_keys(
     assert result["fleet"]["unverified_scopes"] == ["local"]
 
 
-@pytest.mark.parametrize("field", ["wrapping_key_id", "object_id"])
+@pytest.mark.parametrize("field", ["wrapping_key_id", "object_id", "envelope_cipher"])
 def test_same_lite_file_requires_one_key_and_identity(inventories, tmp_path, field):
     plan, reports, write, now = inventories
     scope = next(s for s in plan["scopes"] if s["id"] == "local")
@@ -2037,6 +2068,7 @@ def test_same_lite_file_requires_one_key_and_identity(inventories, tmp_path, fie
                 status="verified_other_key",
                 wrapping_key_id="active",
                 object_id="ab" * 16,
+                envelope_cipher="aes256-gcm",
             )
         )
     inventory.write_text(json.dumps(document))
@@ -2045,7 +2077,11 @@ def test_same_lite_file_requires_one_key_and_identity(inventories, tmp_path, fie
     ).hexdigest()
     assert evidence.reconcile(write(), lambda: now)["status"] == evidence.CLEAR
     mirror = reports["local"]["copies"][-1]
-    mirror[field] = "cd" * 16 if field == "object_id" else "different"
+    mirror[field] = {
+        "object_id": "cd" * 16,
+        "wrapping_key_id": "different",
+        "envelope_cipher": "xchacha20-poly1305",
+    }[field]
     result = evidence.reconcile(write(), lambda: now)
     assert result["status"] == evidence.UNVERIFIED
     assert result["fleet"]["unverified_scopes"] == ["local"]

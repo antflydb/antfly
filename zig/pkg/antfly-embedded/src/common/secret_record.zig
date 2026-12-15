@@ -33,7 +33,17 @@ pub const header_bytes = 54;
 pub const max_record_bytes = header_bytes + 3 * contract.max_identity_bytes + max_wrapped_key_bytes + contract.max_value_bytes + Aead.tag_length;
 const magic = "AFSE";
 
-pub const Cipher = enum { xchacha20_poly1305, aes256_gcm };
+pub const Cipher = enum {
+    xchacha20_poly1305,
+    aes256_gcm,
+
+    pub fn name(self: Cipher) []const u8 {
+        return switch (self) {
+            .aes256_gcm => "aes256-gcm",
+            .xchacha20_poly1305 => "xchacha20-poly1305",
+        };
+    }
+};
 
 pub const WrappedKey = struct {
     /// Stable, concrete wrapping key identifier, not an alias whose target can change.

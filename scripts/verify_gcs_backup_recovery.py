@@ -87,6 +87,7 @@ def inspect_destination(antfly, destination, file_keyring):
     proof = {
         "sha256": source["sha256"],
         "file_id": protection["file_id"],
+        "envelope_cipher": protection.get("envelope_cipher"),
         "cipher": protection["cipher"],
         "wrapping_key_id": protection["wrapping_key_id"],
         "documents": report["inventory"]["documents"],

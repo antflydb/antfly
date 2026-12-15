@@ -5288,6 +5288,7 @@ pub const FileKey = redo_log.FileCipher;
 pub const FileCipherSuite = @import("file_cipher.zig").Suite;
 const liteWriteSuite = @import("file_cipher.zig").writeSuite;
 pub const FileKeyProvider = @import("../../common/secret_record.zig").KeyProvider;
+pub const FileKeyDependency = @import("../../common/secret_record.zig").KeyDependency;
 
 pub const OpenOptions = struct {
     /// Require an authenticated encrypted checkpoint file. The provider is
@@ -26874,14 +26875,12 @@ pub fn authenticateOpenFile(allocator: Allocator, io: std.Io, file: std.Io.File,
     return opened.cipher;
 }
 
-/// Unlock the exact header included in the inspection digest. The key ID
+/// Unlock the exact header included in the inspection digest. The dependency
 /// borrows the supplied header bytes and becomes evidence after a stable scan.
-pub fn authenticateInspectionHeader(allocator: Allocator, raw: *const [header_size]u8, provider: FileKeyProvider, wrapping_key_id: *[]const u8) !FileKey {
+pub fn authenticateInspectionHeader(allocator: Allocator, raw: *const [header_size]u8, provider: FileKeyProvider, dependency: *FileKeyDependency) !FileKey {
     var opened = try ProtectedHeader.unlock(allocator, provider, raw);
     defer opened.cipher.deinit();
-    const end = try ProtectedHeader.payloadStart(raw);
-    const envelope = try @import("../../common/secret_record.zig").decode(raw[ProtectedHeader.envelope_at..end]);
-    wrapping_key_id.* = envelope.key_id;
+    dependency.* = opened.dependency;
     return opened.cipher;
 }
 
@@ -27006,7 +27005,7 @@ const ProtectedHeader = struct {
     const geometry_len = text_fence_synced_offset + 1;
     const private_len = geometry_len + 4;
     const max_envelope = header_size - envelope_at - redo_log.FileCipher.overhead - private_len;
-    const Opened = struct { header: Header, cipher: redo_log.FileCipher };
+    const Opened = struct { header: Header, cipher: redo_log.FileCipher, dependency: FileKeyDependency };
 
     fn payloadStart(raw: *const [header_size]u8) !usize {
         if (!std.mem.eql(u8, raw[0..signature.len], signature)) return error.UnsupportedNativeFormatVersion;
@@ -27052,11 +27051,12 @@ const ProtectedHeader = struct {
         return decodeHeader(&clear);
     }
 
-    fn unlock(allocator: Allocator, provider: FileKeyProvider, raw: *const [header_size]u8) !Opened {
+    fn unlock(_: Allocator, provider: FileKeyProvider, raw: *const [header_size]u8) !Opened {
         const start = try payloadStart(raw);
-        var cipher = try redo_log.FileCipher.unlock(allocator, provider, raw[signature.len..][0..16].*, raw[envelope_at..start]);
+        var dependency: FileKeyDependency = undefined;
+        var cipher = try redo_log.FileCipher.unlockWithDependency(provider, raw[signature.len..][0..16].*, raw[envelope_at..start], &dependency);
         errdefer cipher.deinit();
-        return .{ .header = try decodeWithKey(raw, &cipher), .cipher = cipher };
+        return .{ .header = try decodeWithKey(raw, &cipher), .cipher = cipher, .dependency = dependency };
     }
 };
 

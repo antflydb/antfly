@@ -2907,7 +2907,15 @@ antfly lite --file-keyring db-keys.json backup patients.aflite --out patients.af
 antfly lite --file-keyring recovery-db-keys.json restore patients.afe --out recovered.aflite --keyring backup-keys.json
 ```
 
-To inspect the closed database, run `antfly backup inspect --input patients.aflite --file-keyring db-keys.json --staging-dir /encrypted/recovery`. A complete inspection records the authenticated file ID and wrapping key ID under `source.file_protection`, alongside the digest of the exact physical copy. Retain this report with the backup version. Without the file keyring, inspection reports `file_key_required` and leaves the inventory incomplete.
+To inspect the closed database, run `antfly backup inspect --input patients.aflite --file-keyring db-keys.json --staging-dir /encrypted/recovery`. A complete inspection records the authenticated file ID, wrapping key ID, page cipher (`cipher`) and file-key envelope cipher (`envelope_cipher`) under `source.file_protection`, alongside the digest of the exact physical copy. A physical Lite cipher retirement audit requires both suites, which can differ after rewrap. Retain this report with the backup version. Without the file keyring, inspection reports `file_key_required` and leaves the inventory incomplete.
+
+The [mixed-cipher retirement drill](e2e/antfly/test_encrypted_volume_recovery.py)
+passed on macOS with stripped Debug CLI `c17a3dc701fe`. It rewrapped an
+XChaCha20-Poly1305 file with an AES-256-GCM envelope, removed the original
+file and keyring, and read the document with the recovery key. Separate
+retirement checks identified both suites. This evidence covers physical
+Lite copies. A portable AFE payload cipher alone cannot establish the
+suite used by its key envelope.
 
 Before removing a wrapping key, check each retained Lite file, portable
 archive and directory key envelope against its immutable catalog digest.

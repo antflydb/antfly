@@ -636,7 +636,10 @@ def test_file_cipher_audit_uses_native_evidence_and_fails_closed_for_other_forma
     digest = hashlib.sha256(source.read_bytes()).hexdigest()
     manifest = tmp_path / "inventory.json"
     copy = dict(ref="copy:1", path=source.name, format="afe", sha256=digest)
-    lite_cipher = {"cipher": "xchacha20-poly1305"}
+    lite_cipher = {
+        "cipher": "xchacha20-poly1305",
+        "envelope_cipher": "xchacha20-poly1305",
+    }
 
     def native_scan(command, **kwargs):
         if command[3] == "inspect":
@@ -692,6 +695,26 @@ def test_file_cipher_audit_uses_native_evidence_and_fails_closed_for_other_forma
     )
     assert retention.main([*args, "aes256-gcm", *physical_args]) == 0
     assert json.loads(capsys.readouterr().out)["copies"][0]["status"] == "verified"
+    lite_cipher["envelope_cipher"] = "aes256-gcm"
+    assert retention.main([*args, "aes256-gcm", *physical_args]) == 1
+    entry = json.loads(capsys.readouterr().out)["copies"][0]
+    assert entry["envelope_cipher"] == "aes256-gcm"
+    assert entry["archive_cipher"] == "xchacha20-poly1305"
+    assert entry["matched_archive_ciphers"] == ["aes256-gcm"]
+    assert entry["status"] == "uses_retiring_archive_cipher"
+    assert retention.local_dependencies(entry, True)[1] == {
+        "xchacha20-poly1305",
+        "aes256-gcm",
+    }
+    del entry["envelope_cipher"]
+    with pytest.raises(ValueError):
+        retention.local_dependencies(entry, True)
+    del lite_cipher["envelope_cipher"]
+    assert retention.main([*args, "aes256-gcm", *physical_args]) == 2
+    assert (
+        json.loads(capsys.readouterr().out)["copies"][0]["reason"]
+        == "archive_cipher_unverified"
+    )
     lite_cipher.clear()
     assert retention.main([*args, "aes256-gcm", *physical_args]) == 2
     assert (

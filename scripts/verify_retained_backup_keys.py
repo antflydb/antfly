@@ -138,6 +138,7 @@ def valid_lite_recovery(proof):
         and isinstance(proof.get("file_id"), str)
         and re.fullmatch("[0-9a-f]{32}", proof["file_id"]) is not None
         and proof.get("cipher") in ARCHIVE_CIPHERS
+        and proof.get("envelope_cipher") in ARCHIVE_CIPHERS
         and isinstance(proof.get("wrapping_key_id"), str)
         and bool(proof["wrapping_key_id"].strip())
     )
@@ -864,10 +865,15 @@ def retained_dependencies(copy, check_ciphers):
                     row["role"], row["wrapping_key_id"], suites=suite(row.get("cipher"))
                 )
     elif fmt in BACKUP_FORMATS:
+        suites = suite(copy.get("archive_cipher"))
+        if fmt == "aflite":
+            # Rewrapping a file can change the envelope suite while
+            # preserving the data key and every page's original suite.
+            suites |= suite(copy.get("envelope_cipher"))
         add(
             "file" if fmt == "aflite" else "archive",
             copy["wrapping_key_id"],
-            suites=suite(copy.get("archive_cipher")),
+            suites=suites,
         )
         if fmt == "managed_afe":
             tables = evidence_rows(copy["tables"])
@@ -2673,6 +2679,9 @@ def verify(copy, args, verified_sources, blob_reports=None):
             protection = source["file_protection"]
             object_id, key = protection["file_id"], protection["wrapping_key_id"]
             cipher = protection.get("cipher")
+            envelope_cipher = protection.get("envelope_cipher")
+            if wants_cipher and envelope_cipher not in ARCHIVE_CIPHERS:
+                return {"status": "unverified", "reason": "archive_cipher_unverified"}
         else:
             if report["format"] != "afe":
                 return {"status": "unverified", "reason": "unexpected_format"}
@@ -2727,6 +2736,8 @@ def verify(copy, args, verified_sources, blob_reports=None):
     }
     if cipher in ARCHIVE_CIPHERS:
         result["archive_cipher"] = cipher
+    if fmt == "aflite" and envelope_cipher in ARCHIVE_CIPHERS:
+        result["envelope_cipher"] = envelope_cipher
     return retirement_result(args, copy, result)
 
 

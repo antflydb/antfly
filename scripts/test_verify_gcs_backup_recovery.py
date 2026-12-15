@@ -305,11 +305,13 @@ def test_no_evidence_if_recovery_changes_after_download(
         ("file_protection", "file_id", "AB" * 16),
         ("file_protection", "wrapping_key_id", " "),
         ("file_protection", "cipher", "plaintext"),
+        ("file_protection", "envelope_cipher", None),
     ],
 )
 def test_invalid_lite_inventory_cannot_prove_recovery(tmp_path, section, field, value):
     protection = {
         "file_id": "ab" * 16,
+        "envelope_cipher": "xchacha20-poly1305",
         "wrapping_key_id": "file",
         "cipher": "aes256-gcm",
     }
@@ -420,6 +422,7 @@ def test_recover_pinned_generation_with_packaged_antfly(
     assert protection["documents"] == len(documents)
     assert protection["wrapping_key_id"] == "file"
     assert protection["cipher"] in gcs.ARCHIVE_CIPHERS
+    assert protection["envelope_cipher"] in gcs.ARCHIVE_CIPHERS
     assert len(bytes.fromhex(protection["file_id"])) == 16
     assert len(bytes.fromhex(protection["sha256"])) == 32
     assert row["id"] not in str(report)

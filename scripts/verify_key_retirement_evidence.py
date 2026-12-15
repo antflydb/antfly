@@ -654,6 +654,8 @@ def retained_bindings(entry, report, scan):
         cipher_field = "archive_cipher" if local else "cipher"
         if cipher_field in copy:
             yield ("cipher", digest), copy[cipher_field]
+        if fmt == "aflite" and "envelope_cipher" in copy:
+            yield ("envelope_cipher", digest), copy["envelope_cipher"]
         if fmt == NATIVE_PRIMARY_AFE_FORMAT:
             # Match projections and WAL counts by physical shard, independent
             # of report order. Only the envelope cipher is fixed across
@@ -1628,6 +1630,7 @@ def match_gcs_archives(entry, audit, scan, sources, result, now):
                     ("aflite", lite["wrapping_key_id"], (lite["file_id"],)),
                 ),
                 (("cipher", lite["sha256"]), lite["cipher"]),
+                (("envelope_cipher", lite["sha256"]), lite["envelope_cipher"]),
                 (("lite_documents", lite["sha256"]), lite["documents"]),
             )
         )

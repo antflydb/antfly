@@ -280,6 +280,7 @@ def archive_plan(provider, tmp_path, capsys):
                         "file_id": "12" * 16,
                         "cipher": "aes256-gcm",
                         "wrapping_key_id": "scratch",
+                        "envelope_cipher": "xchacha20-poly1305",
                         "documents": 257,
                     },
                     "document_sha256": pin["document_sha256"],
@@ -411,6 +412,7 @@ def test_gcs_provider_listing_cannot_clear_archive_cipher(archive_plan):
         lambda r: r["lite_restore"]["file_protection"].update(file_id="abc"),
         lambda r: r["lite_restore"]["file_protection"].update(sha256="cd"),
         lambda r: r["lite_restore"]["file_protection"].update(cipher="none"),
+        lambda r: r["lite_restore"]["file_protection"].pop("envelope_cipher"),
         lambda r: r["lite_restore"]["file_protection"].update(wrapping_key_id=" "),
         lambda r: r["lite_restore"].update(file_key_required=1),
         lambda r: r["lite_restore"].update(document_sha256="ab" * 32),
@@ -479,6 +481,7 @@ def test_gcs_copies_of_identical_ciphertext_must_agree(archive_plan):
         {"wrapping_key_id": "replacement"},
         {"cipher": "xchacha20-poly1305"},
         {"documents": 256},
+        {"envelope_cipher": "aes256-gcm"},
     ],
 )
 def test_gcs_identical_lite_destinations_must_agree(archive_plan, change):

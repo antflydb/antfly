@@ -40,8 +40,9 @@ In either case the inventory is incomplete. Portable encrypted backup archives
 use the separate `--keyring` option below.
 
 A complete, stable scan returns `source.file_protection.file_id` (32 lowercase
-hex characters), `source.file_protection.wrapping_key_id` and the authenticated
-file cipher in `source.file_protection.cipher`. The wrapping key ID identifies
+hex characters), `source.file_protection.wrapping_key_id`, the page cipher
+in `source.file_protection.cipher` and the authenticated file-key envelope
+cipher in `source.file_protection.envelope_cipher`. The wrapping key ID identifies
 the key that opened this copy, even if the keyring now has a different active
 key. Record these fields, `source.sha256`, and the immutable
 storage location or object version for each retained copy. A physical rewrap
@@ -565,8 +566,13 @@ include any aliases still referenced by older copies.
 
 Use `--retiring-archive-cipher aes256-gcm` or
 `--retiring-archive-cipher xchacha20-poly1305` to check the authenticated
-payload cipher of a physical Lite copy or AFE object, including the catalog
-and shards in a signed native repository backup. For a `managed_afe` copy,
+payload cipher of an AFE object, including the catalog and shards in a
+signed native repository backup. For a physical `aflite` copy the audit
+checks both the page cipher (`archive_cipher` in the retention report)
+and the file-key envelope cipher (`envelope_cipher`). A rewrap can change
+the latter while preserving all page keys. Either match blocks retirement.
+Rescan older physical copies if the inspector omitted either cipher.
+For a `managed_afe` copy,
 the audit checks the outer AFE and the authenticated physical Lite file of
 each recovered managed table. This option can run on its own or with
 `--retiring-key`. When selected, exit 1 also covers a verified copy that
@@ -962,10 +968,11 @@ The drill streams the pinned generation to private scratch, verifies the
 archive before restore, and checks the document after reopening the Lite file.
 It verifies that the restored file rejects an unkeyed open, then scans the
 entire closed file with the destination keyring. The report records the
-file ID, digest, cipher, wrapping key ID and document count under
-`lite_restore.file_protection`. Rerun older canary-only drills before
-using their reports for retirement. The scratch file's wrapping key
-does not become a dependency of the retained archive. The drill returns
+file ID, digest, page cipher, envelope cipher, wrapping key ID and document
+count under `lite_restore.file_protection`. Rerun drills whose reports
+omit either cipher before using them for retirement. Reports for identical
+Lite bytes must agree on both suites. The temporary destination's key and
+ciphers do not become dependencies of the retained archive. The drill returns
 exit 0 with the authenticated archive and document evidence or exit 2 with
 an unverified result. Retain the recovery workload's identity evidence
 alongside the report. The Cloud Storage media API reads live and noncurrent

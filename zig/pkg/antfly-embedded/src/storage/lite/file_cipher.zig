@@ -112,10 +112,16 @@ pub const FileCipher = struct {
     }
 
     pub fn unlock(_: std.mem.Allocator, provider: record.KeyProvider, file_id: [16]u8, envelope: []const u8) !FileCipher {
+        var dependency: record.KeyDependency = undefined;
+        return unlockWithDependency(provider, file_id, envelope, &dependency);
+    }
+
+    /// The authenticated descriptor borrows the caller's envelope bytes.
+    pub fn unlockWithDependency(provider: record.KeyProvider, file_id: [16]u8, envelope: []const u8, dependency: *record.KeyDependency) !FileCipher {
         const suite = try envelopeSuite(file_id, envelope);
         const id = std.fmt.bytesToHex(file_id, .lower);
         var file: FileCipher = .{ .file_id = file_id, .key = undefined, .suite = suite };
-        _ = try (Envelope{ .provider = provider, .identity = identity(suite, &id) }).unlock(envelope, &file.key);
+        dependency.* = try (Envelope{ .provider = provider, .identity = identity(suite, &id) }).unlock(envelope, &file.key);
         return file;
     }
 

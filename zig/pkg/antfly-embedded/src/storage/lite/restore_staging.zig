@@ -228,11 +228,12 @@ fn inspectInput(allocator: Allocator, input_path: []const u8, options: preflight
         defer if (mounted) |*key| key.deinit();
         if (options.file_keyring) |path| {
             var keyring = Keyring{ .alloc = allocator, .io = io, .path = path };
-            var id: []const u8 = undefined;
-            mounted = try lite_backend.native.authenticateInspectionHeader(allocator, &raw_header, keyring.provider(), &id);
+            var dependency: lite_backend.native.FileKeyDependency = undefined;
+            mounted = try lite_backend.native.authenticateInspectionHeader(allocator, &raw_header, keyring.provider(), &dependency);
             protection = .{
                 .file_id = std.fmt.bytesToHex(mounted.?.file_id, .lower),
-                .wrapping_key_id = id,
+                .wrapping_key_id = dependency.key_id,
+                .envelope_cipher = dependency.cipher.name(),
                 .cipher = mounted.?.suite.name(),
             };
         }
@@ -258,6 +259,7 @@ fn inspectInput(allocator: Allocator, input_path: []const u8, options: preflight
         .file_id = p.file_id,
         .wrapping_key_id = try allocator.dupe(u8, p.wrapping_key_id),
         .cipher = p.cipher,
+        .envelope_cipher = p.envelope_cipher,
     };
 }
 
@@ -675,10 +677,7 @@ pub const StoreInspection = struct {
                 .group_id = group_id,
                 .wrapping_key_id = key_id,
                 .envelope_sha256 = preflight.hash(envelope),
-                .envelope_cipher = switch (view.cipher) {
-                    .aes256_gcm => "aes256-gcm",
-                    .xchacha20_poly1305 => "xchacha20-poly1305",
-                },
+                .envelope_cipher = view.cipher.name(),
                 .checkpoint_ciphers = ciphers,
                 .projection_ciphers = projection_ciphers,
                 .export_receipt_verified = export_receipt_verified,
@@ -3908,6 +3907,38 @@ test "lite restore staging inspector refuses an active archive writer" {
     var counter: InspectionCounter = .{};
     try std.testing.expectError(error.WriterLocked, portable_backup.inspectPortableFileBlocks(a, io, reader, .{}, &counter, InspectionCounter.visit));
     try std.testing.expectEqual(@as(usize, 0), counter.blocks);
+}
+
+test "backup preflight Lite reports the authenticated envelope independently of the file cipher" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root);
+    const path = try std.fs.path.join(a, &.{ root, "protected.aflite" });
+    defer a.free(path);
+    const keys = try std.fs.path.join(a, &.{ root, "keys" });
+    defer a.free(keys);
+    const credentials =
+        \\{"active":"current","keys":[{"id":"current","cipher":"aes256-gcm","key":"abababababababababababababababababababababababababababababababab"}]}
+    ;
+    try tmp.dir.writeFile(io, .{ .sub_path = "keys", .data = credentials });
+    var ring = @import("../../common/secret_keyring.zig").Keyring{ .alloc = a, .io = io, .path = keys };
+    {
+        var lite = try LiteDb.openOrCreateWithOptions(a, path, .{ .file_key_provider = ring.provider() });
+        defer lite.close();
+        try lite.db.batch(.{ .writes = &.{.{ .key = "row", .value = "{}" }} });
+    }
+    const json = try inspectInputJsonAlloc(a, path, null, .{ .file_keyring = keys, .staging_dir = root });
+    defer a.free(json);
+    var parsed = try std.json.parseFromSlice(std.json.Value, a, json, .{});
+    defer parsed.deinit();
+    try std.testing.expect(parsed.value.object.get("completeness").?.object.get("scan_complete").?.bool);
+    const evidence = parsed.value.object.get("source").?.object.get("file_protection").?.object;
+    try std.testing.expectEqualStrings("current", evidence.get("wrapping_key_id").?.string);
+    try std.testing.expectEqualStrings("aes256-gcm", evidence.get("envelope_cipher").?.string);
+    try std.testing.expectEqualStrings("xchacha20-poly1305", evidence.get("cipher").?.string);
 }
 
 test "backup preflight Lite and portable inspect all records without changing source" {

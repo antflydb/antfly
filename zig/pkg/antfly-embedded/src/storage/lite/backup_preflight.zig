@@ -98,6 +98,7 @@ pub const Requirement = struct {
 };
 pub const Evaluation = struct { requirement_sha256: []const u8, verdict: Verdict, reason_code: []const u8, remediation: []const u8 };
 pub const FileProtection = struct {
+    envelope_cipher: []const u8,
     file_id: [32]u8,
     wrapping_key_id: []const u8,
     cipher: []const u8,
@@ -215,6 +216,7 @@ pub const Report = struct {
             .source = .{
                 .file_protection = if (self.file_protection) |*p| .{
                     .file_id = p.file_id[0..],
+                    .envelope_cipher = p.envelope_cipher,
                     .wrapping_key_id = p.wrapping_key_id,
                     .cipher = p.cipher,
                 } else null,
