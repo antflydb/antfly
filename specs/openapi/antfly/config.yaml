@@ -405,6 +405,11 @@ components:
               type: string
               pattern: "^[0-9A-Fa-f]{64}$"
               description: Hexadecimal incarnation returned by spool provisioning.
+            keyring_path:
+              type: string
+              minLength: 1
+              maxLength: 4096
+              description: Absolute node-local path to the wrapping keyring for a protected spool. Required on all owners when provisioned with --keyring. Omit for an existing plaintext spool.
     Config:
       type: object
       properties:

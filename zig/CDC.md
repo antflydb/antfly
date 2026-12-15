@@ -18,9 +18,8 @@ checkpoint contracts; it does not imply those additional source APIs exist today
 
 For native CDC intake with exact cutover or automatic handoff, configure the
 same provisioned replication spool on every metadata node that can lead the
-catalog. Run `antfly storage provision-pgwire-spool DIRECTORY` on the shared
-mount, then set `pgwire.replication_spool.directory` and
-`pgwire.replication_spool.namespace` in those nodes' config. The intake worker
+catalog. Follow the [spool provisioning instructions](#replication-spool-encryption)
+and configure the same namespace and protection mode on those nodes. The intake worker
 uses the spool even when the pgwire listener is disabled.
 
 An existing scoped source can continue using its original delivery path during
@@ -108,17 +107,24 @@ table. The qualified deployment used one metadata node, one data node, and
 a dedicated local spool. The qualification driver and exact deployment details
 are recorded in the [Debezium README](e2e/antfly/clients/debezium/README.md).
 
-Provision a dedicated mounted directory for the slot spool. Every data node
-serving the publication or reclaiming its spool must see the same files and
-fencing inventory. The filesystem must provide cross-node advisory locking,
-atomic rename, and durable file and directory synchronization. Keep the volume
-mounted at the configured path while these nodes are active.
+### Replication spool encryption
+
+Mount a dedicated shared volume on every data or metadata node serving the
+publication, recovering CDC payloads or reclaiming uploads. The filesystem
+must support cross-node advisory locks, atomic rename, and durable file and
+directory synchronization. Keep the volume mounted while these nodes run.
+
+For a protected spool, choose a **new subdirectory** on the mount and keep
+the wrapping keyring outside that volume. Provision once from one node.
 
 ```sh
-antfly storage provision-pgwire-spool /srv/antfly/pgwire-spool
+antfly storage provision-pgwire-spool /srv/antfly/pgwire-spool \
+  --keyring /run/keys/replication.json
 ```
 
-Use the returned namespace in each participating data node's config.
+Copy the returned namespace into each participating node's configuration.
+The keyring path is local to that node. The provider must be able to unwrap
+the same envelope on each node, including nodes with the listener disabled.
 
 ```json
 {
@@ -127,11 +133,35 @@ Use the returned namespace in each participating data node's config.
     "replication_publication": "changes",
     "replication_spool": {
       "directory": "/srv/antfly/pgwire-spool",
-      "namespace": "<64 hexadecimal digits returned by provisioning>"
+      "namespace": "<64 hexadecimal digits returned by provisioning>",
+      "keyring_path": "/run/keys/replication.json"
     }
   }
 }
 ```
+
+The protected namespace binds the inventory incarnation to the spool data
+key. Back up the whole root including `artifact.key`, `artifact.key.lock`
+and the hidden upload inventory. Object names, sizes and fencing metadata
+remain visible. Keep volume encryption enabled.
+
+To rotate the wrapping key, stop the owners, keep both keyrings available,
+and run the following command once with the configured namespace.
+
+```sh
+antfly storage rewrap-pgwire-spool /srv/antfly/pgwire-spool "$NAMESPACE" \
+  /run/keys/replication.json /run/keys/successor.json
+```
+
+The command verifies the replacement key and reopens the same namespace.
+Update each owner's keyring path or mounted secret before restarting.
+Verify consumer resume and keep earlier wrapping keys for retained copies
+that still reference them. Rewrap preserves the data key and payloads.
+
+Existing plaintext spools keep their original configuration without
+`keyring_path`. The command `antfly storage provision-pgwire-spool DIRECTORY`
+without a keyring uses an existing directory and creates a plaintext spool
+identity if absent. Adding a keyring cannot convert that directory in place.
 
 Keep the namespace and the fencing inventory with the spool volume. At startup,
 a missing or different spool incarnation prevents the node from serving that

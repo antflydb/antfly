@@ -14234,7 +14234,7 @@ pub const DataServer = struct {
         var api_server_cfg = self.api_server_cfg;
         if (api_server_cfg.pgwire) |wire| if (wire.replication_spool) |spool| {
             if (api_server_cfg.pgwire_spool_store != null) return error.PgSpoolStorageUnsupported;
-            self.pgwire_spool_files = try @import("../serverless/artifacts/fs_store.zig").FsStore.initExisting(self.alloc, spool.directory);
+            self.pgwire_spool_files = try @import("../serverless/artifacts/fs_store.zig").FsStore.openReplicationSpool(self.alloc, spool.directory, spool.keyring_path);
             api_server_cfg.pgwire_spool_store = (&self.pgwire_spool_files.?).sharedSpoolArtifactStore(spool.namespace, .{}) catch |err| {
                 self.pgwire_spool_files.?.deinit();
                 self.pgwire_spool_files = null;

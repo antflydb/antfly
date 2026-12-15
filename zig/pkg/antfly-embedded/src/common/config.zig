@@ -148,6 +148,12 @@ pub const Config = struct {
         pub const ReplicationSpool = struct {
             directory: []const u8,
             namespace: [32]u8,
+            keyring_path: ?[]const u8 = null,
+
+            fn deinit(self: ReplicationSpool, alloc: std.mem.Allocator) void {
+                alloc.free(self.directory);
+                if (self.keyring_path) |path| alloc.free(path);
+            }
         };
     };
 
@@ -1078,7 +1084,7 @@ pub const Config = struct {
                     return error.InvalidConfig;
             }
             const spool: ?PgwireConfig.ReplicationSpool = if (object.get("replication_spool")) |spool_value| spool_config: {
-                try validateObjectMemberFields(object, "replication_spool", &.{ "directory", "namespace" });
+                try validateObjectMemberFields(object, "replication_spool", &.{ "directory", "namespace", "keyring_path" });
                 const fields = spool_value.object;
                 const directory = fields.get("directory") orelse return error.InvalidConfig;
                 const namespace = fields.get("namespace") orelse return error.InvalidConfig;
@@ -1089,9 +1095,15 @@ pub const Config = struct {
                 var id: [32]u8 = undefined;
                 _ = std.fmt.hexToBytes(&id, namespace.string) catch return error.InvalidConfig;
                 if (std.mem.allEqual(u8, &id, 0)) return error.InvalidConfig;
-                break :spool_config .{ .directory = try alloc.dupe(u8, directory.string), .namespace = id };
+                const keyring = if (fields.get("keyring_path")) |path| keyring: {
+                    if (path != .string or !std.fs.path.isAbsolute(path.string) or path.string.len > 4096 or
+                        std.mem.indexOfScalar(u8, path.string, 0) != null) return error.InvalidConfig;
+                    break :keyring try alloc.dupe(u8, path.string);
+                } else null;
+                errdefer if (keyring) |path| alloc.free(path);
+                break :spool_config .{ .directory = try alloc.dupe(u8, directory.string), .namespace = id, .keyring_path = keyring };
             } else null;
-            errdefer if (spool) |parsed_spool| alloc.free(parsed_spool.directory);
+            errdefer if (spool) |parsed_spool| parsed_spool.deinit(alloc);
             const owned_publication = if (publication) |name| try alloc.dupe(u8, name) else null;
             errdefer if (owned_publication) |name| alloc.free(name);
             pgwire = .{
@@ -1113,7 +1125,7 @@ pub const Config = struct {
         errdefer if (pgwire) |wire| {
             if (wire.bind_host) |host| alloc.free(host);
             if (wire.replication_publication) |publication| alloc.free(publication);
-            if (wire.replication_spool) |spool| alloc.free(spool.directory);
+            if (wire.replication_spool) |spool| spool.deinit(alloc);
         };
         return .{
             .pgwire = pgwire,
@@ -1420,7 +1432,7 @@ pub const Config = struct {
         if (self.pgwire) |wire| {
             if (wire.bind_host) |host| self.registry.allocator.free(host);
             if (wire.replication_publication) |publication| self.registry.allocator.free(publication);
-            if (wire.replication_spool) |spool| self.registry.allocator.free(spool.directory);
+            if (wire.replication_spool) |spool| spool.deinit(self.registry.allocator);
         }
         if (self.cors) |*cors| cors.deinit(self.registry.allocator);
         self.metadata.deinit(self.registry.allocator);
@@ -4543,6 +4555,19 @@ test "common config accepts hot_standby and rejects the removed ha key" {
     try std.testing.expectEqualStrings("primary-a", hs.primary_node_id.?);
 
     try std.testing.expectError(error.InvalidConfig, Config.parseFromSlice(alloc, "{\"ha\":{}}"));
+}
+
+test "common config validates protected pgwire spool keyring paths" {
+    const a = std.testing.allocator;
+    const prefix =
+        \\{"pgwire":{"replication_spool":{"directory":"/mnt/cdc","namespace":"4242424242424242424242424242424242424242424242424242424242424242","keyring_path":
+    ;
+    var config = try Config.parseFromSlice(a, prefix ++ "\"/run/keys/spool.json\"}}}");
+    defer config.deinit();
+    try std.testing.expectEqualStrings("/run/keys/spool.json", config.pgwire.?.replication_spool.?.keyring_path.?);
+    inline for (.{ "null", "false", "\"\"", "\"local.json\"", "\"/a\\u0000b\"" }) |invalid| {
+        try std.testing.expectError(error.InvalidConfig, Config.parseFromSlice(a, prefix ++ invalid ++ "}}}"));
+    }
 }
 
 test "common config parses bounded pgwire listener policy" {

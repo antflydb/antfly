@@ -227,6 +227,48 @@ pub const FsStore = struct {
         };
     }
 
+    const SpoolKeyring = @import("antfly_local_sources").common_secret_keyring.Keyring;
+    const spool_owner = "antfly/pgwire/replication-spool/v1";
+
+    /// The node-local provider only lives through envelope resolution. The
+    /// shared namespace is checked separately after the handle is in place.
+    pub fn openReplicationSpool(a: Allocator, directory: []const u8, keyring_path: ?[]const u8) !FsStore {
+        const path = keyring_path orelse return initExisting(a, directory);
+        var impl = threadedIo();
+        defer impl.deinit();
+        var ring = SpoolKeyring{ .alloc = a, .io = impl.io(), .path = path };
+        return openProtected(a, directory, .{ .owner = spool_owner, .provider = ring.provider() });
+    }
+
+    pub fn provisionReplicationSpool(a: Allocator, directory: []const u8, keyring_path: ?[]const u8) ![32]u8 {
+        var impl = threadedIo();
+        defer impl.deinit();
+        const io = impl.io();
+        var files = if (keyring_path) |path| protected_root: {
+            var ring = SpoolKeyring{ .alloc = a, .io = io, .path = path };
+            break :protected_root try createProtected(a, directory, .{ .owner = spool_owner, .provider = ring.provider() });
+        } else plain: {
+            const volume = try std.Io.Dir.cwd().openDir(io, directory, .{ .follow_symlinks = false });
+            volume.close(io);
+            break :plain try initExisting(a, directory);
+        };
+        defer files.deinit();
+        return (try files.spoolArtifactStore(.none)).namespace_identity.?;
+    }
+
+    pub fn rewrapReplicationSpool(a: Allocator, directory: []const u8, namespace: [32]u8, current: []const u8, replacement: []const u8) !void {
+        var files = try openReplicationSpool(a, directory, current);
+        defer files.deinit();
+        _ = try files.sharedSpoolArtifactStore(namespace, .none);
+        var impl = threadedIo();
+        defer impl.deinit();
+        var ring = SpoolKeyring{ .alloc = a, .io = impl.io(), .path = replacement };
+        try files.rewrap(.{ .owner = spool_owner, .provider = ring.provider() });
+        var reopened = try openReplicationSpool(a, directory, replacement);
+        defer reopened.deinit();
+        _ = try reopened.sharedSpoolArtifactStore(namespace, .none);
+    }
+
     /// Qualify an owned spool root. Reopening the same payload and its native
     /// fencing inventory preserves identity. A fresh root receives a new one.
     pub fn spoolArtifactStore(self: *FsStore, cancellation: CancellationToken) !artifact_store.ArtifactStore {
@@ -261,11 +303,12 @@ pub const FsStore = struct {
         defer self.alloc.free(path);
         var id: [32]u8 = undefined;
         const dir = std.Io.Dir.cwd();
+        const magic = if (self.mount != null) "ASI2" else "ASI1";
         if (dir.openFile(io, path, .{ .follow_symlinks = false })) |file| {
             defer file.close(io);
             var encoded: [68]u8 = undefined;
             if (try file.length(io) != encoded.len or try file.readPositionalAll(io, &encoded, 0) != encoded.len or
-                !std.mem.eql(u8, encoded[0..4], "ASI1")) return error.ArtifactUploadFenceCorrupt;
+                !std.mem.eql(u8, encoded[0..4], magic)) return error.ArtifactUploadFenceCorrupt;
             id = encoded[4..36].*;
             var checksum: [32]u8 = undefined;
             std.crypto.hash.sha2.Sha256.hash(encoded[0..36], &checksum, .{});
@@ -279,12 +322,20 @@ pub const FsStore = struct {
                     if (!std.mem.allEqual(u8, &id, 0)) break;
                 }
                 var encoded: [68]u8 = undefined;
-                encoded[0..4].* = "ASI1".*;
+                encoded[0..4].* = magic.*;
                 encoded[4..36].* = id;
                 std.crypto.hash.sha2.Sha256.hash(encoded[0..36], encoded[36..68], .{});
                 try writeFileAtomicallyWithCancellation(path, &encoded, cancellation);
             },
             else => return err,
+        }
+        // Bind the configured incarnation to both inventory and mounted key.
+        // Rewrapping preserves it. Replacing either root invalidates old slots.
+        if (self.mount) |mount| {
+            var mac = std.crypto.auth.hmac.sha2.HmacSha256.init(&mount.key);
+            mac.update("antfly/pgwire/spool-namespace/v1\x00");
+            mac.update(&id);
+            mac.final(&id);
         }
         if (expected) |incarnation| {
             if (!std.meta.eql(id, incarnation)) return error.PgSpoolStorageUnsupported;

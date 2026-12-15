@@ -204,7 +204,19 @@ pub const MetadataServer = struct {
             files.deinit();
             alloc.destroy(files);
         };
-        if (service_cfg.cdc_payload_store == null) {
+        const wire = cfg.api_server_cfg.pgwire orelse if (cfg.api_server_cfg.node_config) |node| node.pgwire else null;
+        const configured_spool = if (wire) |pgwire| pgwire.replication_spool else null;
+        if (configured_spool) |spool| {
+            if (service_cfg.cdc_payload_store != null or cfg.api_server_cfg.pgwire_spool_store != null)
+                return error.PgSpoolStorageUnsupported;
+            const files = try alloc.create(CdcPayloadFiles);
+            files.* = CdcPayloadFiles.openReplicationSpool(alloc, spool.directory, spool.keyring_path) catch |err| {
+                alloc.destroy(files);
+                return err;
+            };
+            owned_cdc_payload_files = files;
+            service_cfg.cdc_payload_store = try files.sharedSpoolArtifactStore(spool.namespace, .{});
+        } else if (service_cfg.cdc_payload_store == null) {
             const retention = @import("../api/source_payload_retention.zig");
             for ([_]?retention.Store{ cfg.api_server_cfg.pgwire_spool_store, cfg.api_server_cfg.document_artifact_store }) |candidate| {
                 if (candidate) |store| {
@@ -213,18 +225,6 @@ pub const MetadataServer = struct {
                         break;
                     }
                 }
-            }
-            if (service_cfg.cdc_payload_store == null) {
-                const wire = if (cfg.api_server_cfg.node_config) |node| node.pgwire else null;
-                if (wire) |pgwire| if (pgwire.replication_spool) |spool| {
-                    const files = try alloc.create(CdcPayloadFiles);
-                    files.* = CdcPayloadFiles.initExisting(alloc, spool.directory) catch |err| {
-                        alloc.destroy(files);
-                        return err;
-                    };
-                    owned_cdc_payload_files = files;
-                    service_cfg.cdc_payload_store = try files.sharedSpoolArtifactStore(spool.namespace, .{});
-                };
             }
         }
         service_cfg.internal_service_secret = cfg.api_server_cfg.internal_service_secret;
@@ -444,6 +444,7 @@ pub const MetadataServer = struct {
             owned_public_write_source = public_write_source;
 
             var api_server_cfg = cfg.api_server_cfg;
+            if (owned_cdc_payload_files != null) api_server_cfg.pgwire_spool_store = service_cfg.cdc_payload_store;
             api_server_cfg.session_maintenance_local_only = true;
             api_server_cfg.session_store_path_only = true;
             // Graph request IDs need one durable authority across issuers. The

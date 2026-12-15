@@ -179,16 +179,36 @@ pub const Cancellation = struct {
 };
 
 test "completion frozen plan shared payload survives owner reopen and fences late uploads" {
+    try exerciseSharedSpool(false);
+    try exerciseSharedSpool(true);
+}
+
+fn exerciseSharedSpool(encrypted: bool) !void {
     const a = std.testing.allocator;
     const FsStore = @import("../serverless/artifacts/fs_store.zig").FsStore;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/source-payload", .{tmp.sub_path});
     defer a.free(path);
-    var original = try FsStore.init(a, path);
+    const io = std.testing.io;
+    const directory = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(directory);
+    const current = try std.fs.path.join(a, &.{ directory, "key-a" });
+    defer a.free(current);
+    const successor = try std.fs.path.join(a, &.{ directory, "key-b" });
+    defer a.free(successor);
+    if (encrypted) {
+        try tmp.dir.writeFile(io, .{ .sub_path = "key-a", .data =
+            \\{"active":"a","keys":[{"id":"a","key":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]}
+        });
+        try tmp.dir.writeFile(io, .{ .sub_path = "key-b", .data =
+            \\{"active":"b","keys":[{"id":"b","key":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}]}
+        });
+    } else try std.Io.Dir.cwd().createDirPath(io, path);
+    const namespace = try FsStore.provisionReplicationSpool(a, path, if (encrypted) current else null);
+    var original = try FsStore.openReplicationSpool(a, path, if (encrypted) current else null);
     defer original.deinit();
-    const initialized = try original.spoolArtifactStore(.none);
-    var store = try original.sharedSpoolArtifactStore(initialized.namespace_identity.?, .none);
+    var store = try original.sharedSpoolArtifactStore(namespace, .none);
     const bytes: [native.frozen_header_bytes]u8 = @splat(19);
     var checksum: [32]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash(&bytes, &checksum, .{});
@@ -202,7 +222,40 @@ test "completion frozen plan shared payload survives owner reopen and fences lat
     try std.testing.expectError(error.SourcePayloadConflict, reference.put(&store, bytes[1..], .none));
     try reference.put(&store, &bytes, .none);
 
-    var replacement = try FsStore.init(a, path);
+    const id = try reference.upload.artifactId(&std.fmt.bytesToHex(checksum, .lower));
+    const suffix = try artifacts.storageSuffixAlloc(a, &id);
+    defer a.free(suffix);
+    const object = try std.fs.path.join(a, &.{ path, suffix });
+    defer a.free(object);
+    const physical = try std.Io.Dir.cwd().readFileAlloc(io, object, a, .limited(bytes.len + 4096));
+    defer a.free(physical);
+    if (!encrypted) try std.testing.expectEqualSlices(u8, &bytes, physical);
+    if (encrypted) {
+        try std.testing.expect(physical.len > bytes.len);
+        try std.testing.expect(std.mem.indexOf(u8, physical, &bytes) == null);
+        try std.testing.expectError(error.ArtifactKeyRequired, FsStore.openReplicationSpool(a, path, null));
+        try std.testing.expectError(error.PgSpoolStorageUnsupported, FsStore.rewrapReplicationSpool(a, path, @splat(2), current, successor));
+        const wire = try tmp.dir.readFileAlloc(io, "source-payload/artifact.key", a, .limited(128 * 1024));
+        defer a.free(wire);
+        // A different valid envelope under the same provider must not let
+        // a worker claim a retained slot with the old inventory.
+        const other = try std.fs.path.join(a, &.{ directory, "alternate" });
+        defer a.free(other);
+        _ = try FsStore.provisionReplicationSpool(a, other, current);
+        const swapped = try tmp.dir.readFileAlloc(io, "alternate/artifact.key", a, .limited(128 * 1024));
+        defer a.free(swapped);
+        try tmp.dir.writeFile(io, .{ .sub_path = "source-payload/artifact.key", .data = swapped });
+        var wrong = try FsStore.openReplicationSpool(a, path, current);
+        defer wrong.deinit();
+        try std.testing.expectError(error.PgSpoolStorageUnsupported, wrong.sharedSpoolArtifactStore(namespace, .none));
+        try tmp.dir.writeFile(io, .{ .sub_path = "source-payload/artifact.key", .data = wire });
+        try FsStore.rewrapReplicationSpool(a, path, namespace, current, successor);
+        try tmp.dir.deleteFile(io, "key-a");
+        const after = try std.Io.Dir.cwd().readFileAlloc(io, object, a, .limited(physical.len + 1));
+        defer a.free(after);
+        try std.testing.expectEqualSlices(u8, physical, after);
+    }
+    var replacement = try FsStore.openReplicationSpool(a, path, if (encrypted) successor else null);
     defer replacement.deinit();
     var reopened = try replacement.sharedSpoolArtifactStore(reference.namespace, .none);
     const retained = try reference.load(&reopened, a, .none);

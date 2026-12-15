@@ -15,6 +15,7 @@
 
 """Exercise coordinated SQL writes with stock PostgreSQL logical replication."""
 
+import json
 import os
 import shutil
 import subprocess
@@ -141,16 +142,126 @@ def test_journal_publication_requires_enrolled_root():
         server.stop()
 
 
+def _write_spool_keyring(path, key_id):
+    path.write_text(
+        json.dumps(
+            {"active": key_id, "keys": [{"id": key_id, "key": os.urandom(32).hex()}]}
+        )
+    )
+    path.chmod(0o600)
+
+
+@pytest.mark.e2e_resource("antfly_process")
+def test_protected_spool_provision_and_rewrap(tmp_path):
+    binary = harness.resolve_binary_path(
+        os.environ.get("ANTFLY_BIN", str(harness.DEFAULT_ANTFLY_BIN))
+    )
+    spool = tmp_path / "protected"
+    old = tmp_path / "old.json"
+    new = tmp_path / "new.json"
+    _write_spool_keyring(old, "one")
+    _write_spool_keyring(new, "two")
+
+    def storage(*args, succeeds=True):
+        result = subprocess.run(
+            [binary, "storage", *map(str, args)],
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        assert (result.returncode == 0) == succeeds, result.stderr
+        return result.stdout.strip()
+
+    namespace = storage("provision-pgwire-spool", spool, "--keyring", old)
+    assert len(bytes.fromhex(namespace)) == 32
+    before = (spool / "artifact.key").read_bytes()
+    storage("provision-pgwire-spool", spool, succeeds=False)
+    storage("provision-pgwire-spool", spool, "--keyring", old, succeeds=False)
+    storage("rewrap-pgwire-spool", spool, "01" * 32, old, new, succeeds=False)
+    assert (spool / "artifact.key").read_bytes() == before
+    storage("rewrap-pgwire-spool", spool, namespace, old, new)
+    after = (spool / "artifact.key").read_bytes()
+    assert before != after
+    storage("rewrap-pgwire-spool", spool, namespace, old, new, succeeds=False)
+    assert (spool / "artifact.key").read_bytes() == after
+    storage("rewrap-pgwire-spool", spool, namespace, new, old)
+
+
+@pytest.mark.e2e_resource("antfly_process")
+def test_quepaxa_protected_spool_cold_mount(tmp_path):
+    binary = harness.resolve_binary_path(
+        os.environ.get("ANTFLY_BIN", str(harness.DEFAULT_ANTFLY_BIN))
+    )
+    spool = tmp_path / "protected"
+    current = tmp_path / "current.json"
+    successor = tmp_path / "next.json"
+    _write_spool_keyring(current, "first")
+    _write_spool_keyring(successor, "second")
+    namespace = subprocess.check_output(
+        [binary, "storage", "provision-pgwire-spool", spool, "--keyring", current],
+        text=True,
+        timeout=15,
+    ).strip()
+    server = PgwireBackupCluster(
+        binary,
+        {
+            "replication_publication": "changes",
+            "replication_spool": {
+                "directory": str(spool),
+                "namespace": namespace,
+                "keyring_path": str(current),
+            },
+        },
+        backend="quepaxa",
+        protect_quepaxa_replica=True,
+    )
+    try:
+        for node in server.data_procs:
+            node.kill()
+            node.wait(timeout=15)
+        subprocess.run(
+            [
+                binary,
+                "storage",
+                "rewrap-pgwire-spool",
+                spool,
+                namespace,
+                current,
+                successor,
+            ],
+            check=True,
+            timeout=15,
+        )
+        # A stale keyring must prevent startup even if no slot is active.
+        offset = server.data_log_paths[0].stat().st_size
+        with pytest.raises(AssertionError):
+            server.restart_crashed_node(metadata=False, index=0, startup_timeout_s=8)
+        assert server.data_procs[0].wait(timeout=5) != 0
+        failure = server.data_log_paths[0].read_bytes()[offset:]
+        assert b"error.Unavailable" in failure, failure
+        successor.replace(current)
+        server.restart_crashed_node(metadata=False, index=0)
+        server.restart_crashed_nodes(
+            metadata=False, indices=range(1, len(server.data_procs))
+        )
+        server.assert_processes_alive()
+    finally:
+        server.stop()
+
+
 @pytest.mark.e2e_resource("antfly_process")
 @pytest.mark.parametrize(
-    "export_snapshot, multi_table, cross_node, topology",
+    "export_snapshot, multi_table, cross_node, topology, protected_spool",
     [
-        (False, False, False, False),
-        (True, False, False, False),
-        (False, True, False, False),
-        (True, True, False, False),
-        (False, False, True, False),
-        (False, False, True, True),
+        (False, False, False, False, False),
+        (True, False, False, False, False),
+        (False, True, False, False, False),
+        (True, True, False, False, False),
+        (False, False, True, False, False),
+        (False, False, True, True, False),
+        (False, False, False, False, True),
+        (False, False, True, False, True),
+        (False, False, True, True, True),
     ],
     ids=[
         "stream-only",
@@ -159,10 +270,19 @@ def test_journal_publication_requires_enrolled_root():
         "multi-table-snapshot",
         "cross-node",
         "split-merge",
+        "protected-spool",
+        "protected-cross-node",
+        "protected-split-merge",
     ],
 )
 def test_pg_recvlogical_resume_after_restart(
-    tmp_path, monkeypatch, export_snapshot, multi_table, cross_node, topology
+    tmp_path,
+    monkeypatch,
+    export_snapshot,
+    multi_table,
+    cross_node,
+    topology,
+    protected_spool,
 ):
     binary = harness.resolve_binary_path(
         os.environ.get("ANTFLY_BIN", str(harness.DEFAULT_ANTFLY_BIN))
@@ -173,16 +293,21 @@ def test_pg_recvlogical_resume_after_restart(
     )
     psql = os.environ.get("ANTFLY_TEST_PSQL_BIN") or shutil.which("psql")
     if not client or not psql:
-        pytest.skip("requires PostgreSQL 18.6 pg_recvlogical and psql")
+        pytest.skip("requires pg_recvlogical and psql")
     version = subprocess.check_output([client, "--version"], text=True, timeout=10)
-    if version.split()[2] != "18.6":
-        pytest.skip(f"qualified client is pg_recvlogical 18.6, found {version.strip()}")
+    clients = ("18.6", "18.7") if protected_spool else ("18.6",)
+    if version.split()[2] not in clients:
+        pytest.skip(f"requires pg_recvlogical {clients}, found {version.strip()}")
 
     spool = tmp_path / "spool"
-    spool.mkdir()
-    namespace = subprocess.check_output(
-        [binary, "storage", "provision-pgwire-spool", str(spool)], text=True, timeout=10
-    ).strip()
+    provision = [binary, "storage", "provision-pgwire-spool", str(spool)]
+    if protected_spool:
+        keyring = tmp_path / "current.json"
+        _write_spool_keyring(keyring, "first")
+        provision.extend(["--keyring", str(keyring)])
+    else:
+        spool.mkdir()
+    namespace = subprocess.check_output(provision, text=True, timeout=10).strip()
     port = find_free_port()
     env = {
         **os.environ,
@@ -347,6 +472,8 @@ def test_pg_recvlogical_resume_after_restart(
                 assert reader.returncode == 0, output_log
 
     spool_config = {"directory": str(spool), "namespace": namespace}
+    if protected_spool:
+        spool_config["keyring_path"] = str(keyring)
     if cross_node:
         secret = "pgwire-failover-principal-authority-secret-v1"
         issuer = "pgwire-failover"
@@ -368,6 +495,9 @@ def test_pg_recvlogical_resume_after_restart(
             "127.0.0.1",
             0,
             auth_enabled=True,
+            metadata_config={"pgwire": {"replication_spool": spool_config}}
+            if protected_spool
+            else None,
             data_config={
                 "pgwire": {
                     "enabled": True,
@@ -868,6 +998,23 @@ def test_pg_recvlogical_resume_after_restart(
             )
             assert b"retained-prepared-after-crash" not in first.read_bytes()
             server.pause(crash=True)
+            if protected_spool:
+                successor = tmp_path / "successor.json"
+                _write_spool_keyring(successor, "second")
+                subprocess.run(
+                    [
+                        binary,
+                        "storage",
+                        "rewrap-pgwire-spool",
+                        str(spool),
+                        namespace,
+                        str(keyring),
+                        str(successor),
+                    ],
+                    check=True,
+                    timeout=15,
+                )
+                successor.replace(keyring)
             server.resume()
         else:
             server.restart()

@@ -3117,9 +3117,28 @@ dependencies. Retained copies may still need the prior wrapping key.
 Stripped Debug tests reopened inline and paged lake checkpoints, recovered
 with only a successor keyring, rejected changed pages and cross-attempt
 substitution, and exercised range budgets with the keyring removed after
-open. This covers callers supplied a protected filesystem store. Server
-configuration, remote object-store clients, existing plaintext migration,
-root data-key replacement and fleet inventory remain separate work.
+open. This covers callers supplied a protected filesystem store. General
+lake server configuration, remote object-store clients, existing plaintext
+migration, root data-key replacement and fleet inventory remain separate work.
+
+[Replication spool encryption](CDC.md#replication-spool-encryption) uses
+the protected filesystem store for logical replication and retained CDC
+payloads. Set `pgwire.replication_spool.keyring_path` on all participating
+data and metadata nodes. The shared namespace incorporates both the
+inventory incarnation and a MAC under the mounted data key. A valid
+envelope from another spool cannot claim the configured namespace.
+Wrapping-key rotation preserves that namespace. The keyring is consulted
+during provisioning, mount and rotation. Individual reads and writes use
+the mounted key.
+
+Stripped Debug tests checked physical ciphertext, payload stability across
+rewrap, namespace substitution and stale writer rejection. PostgreSQL 18.7
+clients resumed after a crash and rewrap, and across Raft node changes and
+a range split and merge. A protected QuePaxa cluster rejected the stale
+keyring at startup and reopened all three data nodes with the successor.
+QuePaxa cross-node logical streaming remains unverified. Separate attempts
+stopped during DDL readiness or trusted-principal session admission before
+streaming began.
 
 ## Proposed native protection
 
