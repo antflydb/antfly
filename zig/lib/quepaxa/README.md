@@ -153,9 +153,10 @@ scoped command in another slot and compaction preserves its original position
 and outcome without adding a reusable request key to the lookup index.
 Identified API requests continue to use their durable logical keys.
 
-The hosted metadata catalog also uses slot-bound proposals for sequence DDL,
-sequence counter operations, named types, casts, and routines. Their catalog
-journals already record exact outcomes under the original operation identities.
+The hosted metadata catalog also uses slot-bound proposals for journaled
+SQL catalog mutations, native index changes, extension lifecycle, authorization,
+sequence DDL and counters, named types, casts, and routines. Their catalog
+journals record exact outcomes under the original operation identities.
 The metadata server verifies the executing slot and prefix before reading the
 applied journal. The journal holds the retry key and its admission window
 controls which operations can still be observed.

@@ -498,6 +498,12 @@ pair also recovered all 16 enum receipts through two endpoints per engine.
 The cold data voters verified 16 counters and 16 deletions per stack.
 [Recovery results and executable digests](results/hosted-journaled-catalog-2026-12-15-macos-arm64.jsonl)
 
+Use `--sql-journaled-ddl` with the same backend selectors to verify table,
+role, extension, and native index receipts through two gateways after a
+cold metadata restart. The fixture registers an immutable WASM package and
+calls its SQL function after recovery. Set `ANTFLY_WASMTIME_LIB` to the
+Wasmtime C API library when it is installed outside the system library paths.
+
 At 16 data clients, two interleaved pairs per condition ran 25 indexed
 update and strong-read cycles per client, with the writer admission limit set
 to 32 and up to eight concurrent reads per reader across two voters. The

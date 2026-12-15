@@ -823,7 +823,8 @@ def assert_exact_sql_catalog_receipt(api, receipt):
     token = json.loads(base64.urlsafe_b64decode(original + "=" * (-len(original) % 4)))
     # Keep the catalog binding and statement identical, with a nonce that
     # was never submitted. Matching the name alone would give a false commit.
-    token["request"]["admission"]["nonce"] = list(secrets.token_bytes(16))
+    admission = token["request"]["admission"]
+    admission.get("request", admission)["nonce"] = list(secrets.token_bytes(16))
     absent = base64.urlsafe_b64encode(json.dumps(token).encode()).decode().rstrip("=")
     unknown = observe_sql_catalog_operation(
         endpoint, {"recovery_token": absent}, timeout=5
@@ -1741,6 +1742,48 @@ def assert_public_sql_sequence_recovery(cluster, apis, metadata_backend):
     restart()
     status, reply = mutate(peer, f"SELECT nextval('{sequence}')")
     assert status != 200 and reply.get("code") == "42P01", (status, reply)
+
+
+def stage_catalog_extension(root):
+    # Core WASM exporting the Antfly allocation, release, and call ABI.
+    # The call returns the fixed SQL scalar reply {"sql_null":false,"text":"7"}.
+    module = bytes.fromhex(
+        "0061736d0100000001130360017f017f60027f7f0060047f7f7f7f017e03040300010205050101018001075f04066d65"
+        "6d6f7279020016616e74666c795f657874656e73696f6e5f616c6c6f6300001c616e74666c795f657874656e73696f6e"
+        "5f667265655f62756666657200011a616e74666c795f657874656e73696f6e5f63616c6c5f746f6f6c00020a14030500"
+        "4180200b02000b09004280808080d0030b0b23010041000b1d7b2273716c5f6e756c6c223a66616c73652c2274657874"
+        "223a2237227d"
+    )
+    digest = hashlib.sha256(module).hexdigest()
+    package = root / "sha256" / digest
+    package.mkdir(parents=True)
+    (package / "module.wasm").write_bytes(module)
+    manifest = {
+        "name": "qualification_extension",
+        "version": "1.0.0",
+        "digest": "sha256:" + digest,
+        "relocatable": True,
+        "artifacts": [
+            {"kind": "wasm", "path": "module.wasm", "digest": "sha256:" + digest}
+        ],
+        "install": {
+            "scopes_supported": ["embedded_db"],
+            "runtimes": [{"name": "sql", "mode": "wasm", "artifact": "module.wasm"}],
+        },
+        "sql": {
+            "default_version": "1.0.0",
+            "exports": [
+                {
+                    "name": "qualification_marker",
+                    "runtime": "sql",
+                    "export_name": "qualification_marker",
+                    "result": {"scalar": "int64"},
+                    "volatility": "immutable",
+                }
+            ],
+        },
+    }
+    (package / "extension.json").write_text(json.dumps(manifest))
 
 
 class NativeFkRecoveryFaults:
@@ -2862,6 +2905,7 @@ def assert_public_sql_recovery(
     native_fk_recovery_faults=None,
     sql_validation_cli=None,
     sql_unique_index_cli=None,
+    journaled_ddl=False,
 ):
     if sql_temp_cli:
         return assert_native_owner_recovery(
@@ -2912,10 +2956,11 @@ def assert_public_sql_recovery(
         assert status == 200, (status, body)
         return json.loads(body)["connection_id"]
 
-    def create(statement, database=logical_database):
+    def create(statement, database=logical_database, *, endpoint=None):
+        endpoint = endpoint or api
         deadline = time.monotonic() + 25
         while True:
-            status, reply = execute_sql(api, statement, 20, database)
+            status, reply = execute_sql(endpoint, statement, 20, database)
             if status == 200:
                 break
             receipt = reply.get("catalog_receipt") or {}
@@ -2927,7 +2972,7 @@ def assert_public_sql_recovery(
                 break
             if status == 409 and receipt.get("state") == "unknown":
                 reply["catalog_receipt"] = recover_sql_catalog_create(
-                    api, receipt, time.monotonic() + 25
+                    endpoint, receipt, time.monotonic() + 25
                 )
                 break
             # A retry needs a response proving that the DDL never ran.
@@ -2948,12 +2993,14 @@ def assert_public_sql_recovery(
     if prepare_retirement:
         tables[peer_relation] = peer_relation
     table_ids = {}
+    table_receipts = {}
     pending_activations = []
     for table, qualified in tables.items():
         reply = create(
             f"CREATE TABLE {qualified} (id TEXT PRIMARY KEY, score {score_type})"
         )
         assert reply["catalog_receipt"]["state"] == "committed", reply
+        table_receipts[table] = reply["catalog_receipt"]
         table_ids[table] = int(reply["ddl_receipt"]["table_id"])
         if reply["ddl_receipt"]["state"] == "pending":
             pending_activations.append((table, reply["ddl_receipt"]["schema_version"]))
@@ -4268,6 +4315,35 @@ def assert_public_sql_recovery(
                 assert status == 400 and reply.get("code") == "42P01", (status, reply)
         return
 
+    if journaled_ddl:
+        receipts = [table_receipts[relation]]
+        for statement in (
+            "CREATE ROLE qualification_reader",
+            "CREATE EXTENSION qualification_extension",
+            f"CREATE INDEX qualification_text ON {name} USING antfly_full_text(id)",
+        ):
+            reply = create(statement, endpoint=survivor)
+            assert reply["catalog_receipt"]["state"] == "committed", reply
+            receipts.append(reply["catalog_receipt"])
+        cluster.stop(1)
+        restart_metadata()
+        for node in (101, 102):
+            for receipt in receipts:
+                assert_exact_sql_catalog_receipt(apis[node], receipt)
+            read_rows(
+                apis[node] + "/db/v1/sql", "SELECT qualification_marker()", [["7"]]
+            )
+        print(
+            json.dumps(
+                {
+                    "phase": "cold_sql_catalog_receipts",
+                    "engine": metadata_backend,
+                    "verified_receipts": [receipt["kind"] for receipt in receipts],
+                    "verified_endpoints": 2,
+                }
+            ),
+            flush=True,
+        )
     write(survivor, f"UPDATE {name} SET score = 11 WHERE id = 'a'")
     read([["a", "11"]])
     write(survivor, f"DELETE FROM {name} WHERE id = 'a'")
@@ -4493,6 +4569,7 @@ def assert_initial_placement(
     metadata_backend="quepaxa",
     grouped_source=False,
     sql_ddl=False,
+    journaled_ddl=False,
     sql_drop=False,
     sql_fk=False,
     sql_fk_partition=False,
@@ -4859,6 +4936,7 @@ def assert_initial_placement(
             or voter_replacement == "coordinator"
             or sql_fk_partition
             or sql_sequence
+            or journaled_ddl
             or sql_temp_cli
             or sql_unique_index_cli
             or (metadata_backend == "raft" and (sql_ddl or sql_session or sql_drop))
@@ -9073,6 +9151,7 @@ def assert_initial_placement(
                                 native_fk_recovery_faults=native_fk_recovery_faults,
                                 sql_validation_cli=sql_validation_cli,
                                 sql_unique_index_cli=sql_unique_index_cli,
+                                journaled_ddl=journaled_ddl,
                             )
                             return intents
                         if worker_probe is not None:
@@ -9290,6 +9369,7 @@ def assert_initial_placement(
                             native_fk_recovery_faults=native_fk_recovery_faults,
                             sql_validation_cli=sql_validation_cli,
                             sql_unique_index_cli=sql_unique_index_cli,
+                            journaled_ddl=journaled_ddl,
                         )
                         return intents
                     leader = leaders[0]
@@ -10406,6 +10486,10 @@ def exercise_placed(
             ANTFLY_SETTING_AUTHORITY_SECRET=secrets.token_hex(32),
             ANTFLY_SETTING_AUTHORITY_ISSUER="placed-catalog-qualification",
         )
+        if workload.get("journaled_ddl"):
+            extension_store = cluster.root / "extension-store"
+            stage_catalog_extension(extension_store)
+            cluster.credentials["ANTFLY_EXTENSION_PACKAGE_STORE"] = str(extension_store)
         if sql_session or sql_fk_partition or sql_drop in FORCED_DATABASE_RETIREMENT:
             cluster.credentials.update(
                 ANTFLY_SQL_PREPARATION_SECRET=secrets.token_hex(32),
@@ -10966,6 +11050,11 @@ if __name__ == "__main__":
         help="Verify SQL table creation, cold metadata recovery and row writes after voter loss",
     )
     qualification.add_argument(
+        "--sql-journaled-ddl",
+        action="store_true",
+        help="Verify table, role, WASM extension, and native index receipts on cold metadata voters",
+    )
+    qualification.add_argument(
         "--sql-drop",
         action="store_const",
         const="restrict",
@@ -11405,6 +11494,21 @@ if __name__ == "__main__":
     if args.quepaxa_data and args.data_backend == "raft":
         parser.error("--quepaxa-data conflicts with --data-backend raft")
     args.quepaxa_data = args.quepaxa_data or args.data_backend == "quepaxa"
+    if args.sql_journaled_ddl:
+        if any(
+            (
+                args.sql_drop,
+                args.sql_fk,
+                args.sql_fk_partition,
+                args.sql_session,
+                args.sql_sequence,
+                args.sql_unique_index,
+                args.sql_temp,
+                args.sql_schema_validation,
+            )
+        ):
+            parser.error("--sql-journaled-ddl runs as its own SQL recovery scenario")
+        args.sql_ddl = True
     if args.sql_unique_index:
         if not args.sql_unique_index.is_file():
             parser.error(
@@ -11687,6 +11791,7 @@ if __name__ == "__main__":
                 args.quepaxa_data,
                 grouped_source=args.grouped_source,
                 sql_ddl=args.sql_ddl,
+                journaled_ddl=args.sql_journaled_ddl,
                 sql_drop=args.sql_drop,
                 sql_fk=args.sql_fk.resolve() if args.sql_fk else False,
                 sql_fk_partition=(
