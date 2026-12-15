@@ -18514,6 +18514,10 @@ pub const HBCIndex = struct {
         if (builtin.is_test) if (test_rerank_capture_ordinal) |ordinal| {
             if (@import("antfly_vectorindex").hbc_index.refinement_trace_ordinal != null) {
                 const set = &view.quantized.rabit;
+                const extent = directory.entryLocation(node_id) orelse return error.Corrupted;
+                std.debug.print("passage_extent ordinal={d} posting={d} slot={d} offset={d} bytes={d}\n", .{
+                    ordinal, node_id, handle.entry_index, extent.offset, extent.len,
+                });
                 std.debug.print("passage_plane ordinal={d} posting={d} rows={d} bits={d} code_bytes={d} factor_bytes={d}\n", .{
                     ordinal, node_id, set.getCount(), set.ex_bits, std.mem.sliceAsBytes(set.ex_codes).len, std.mem.sliceAsBytes(set.ex_factors).len,
                 });

@@ -27,9 +27,17 @@ def extract(lines):
     masks = [{} for _ in range(8)]
     ids = [[] for _ in range(8)]
     controls = {}
+    extents = {}
+    observed = set()
+    leaf_slots = {}
     for line in lines:
         tag = line.split(" ", 1)[0]
-        if tag not in {"passage_filter_total", "passage_eligible", "passage_leaf"}:
+        if tag not in {
+            "passage_filter_total",
+            "passage_eligible",
+            "passage_leaf",
+            "passage_extent",
+        }:
             continue
         f = dict(x.split("=", 1) for x in line.split()[1:])
         q = int(f["ordinal"])
@@ -41,14 +49,42 @@ def extract(lines):
             controls[q] = tuple(
                 int(f[k]) for k in ("eligible", "candidates", "rejected")
             )
+        elif tag == "passage_extent":
+            posting = int(f["posting"])
+            extent = tuple(int(f[key]) for key in ("slot", "offset", "bytes"))
+            if (
+                (q, posting) in observed
+                or min(extent) < 0
+                or extent[2] == 0
+                or extents.setdefault(posting, extent) != extent
+            ):
+                raise ValueError("invalid or inconsistent posting extent")
+            observed.add((q, posting))
         elif tag == "passage_leaf":
             ids[q].append(int(f["posting"]))
+            leaf_slots[q, int(f["posting"])] = int(f["slot"])
         else:
             key = (int(f["posting"]), int(f["start"]))
             if key in masks[q]:
                 raise ValueError("duplicate mask")
             masks[q][key] = int(f["mask"], 16)
+    if extents:
+        if observed != {(q, p) for q, postings in enumerate(ids) for p in postings}:
+            raise ValueError("partial extent capture")
+        if any(extents[p][0] != slot for (_, p), slot in leaf_slots.items()):
+            raise ValueError("slot does not match the pinned leaf")
+        end = 0
+        slots = set()
+        for slot, offset, length in sorted(extents.values(), key=lambda x: x[1]):
+            if offset < end or slot in slots:
+                raise ValueError("ambiguous directory")
+            end = offset + length
+            slots.add(slot)
     for i, query in enumerate(base["queries"]):
+        if len(ids[i]) != len(query["spans"]) or len(set(ids[i])) != len(ids[i]):
+            raise ValueError("incomplete leaf capture")
+        if extents:
+            query["extents"] = [[p, *extents[p]] for p in ids[i]]
         eligible = []
         expected = 0
         for p, (start, n) in zip(ids[i], query["spans"]):
@@ -126,7 +162,7 @@ if __name__ == "__main__":
     parser.add_argument("capture", type=Path)
     parser.add_argument("reference", type=Path)
     parser.add_argument("output", type=Path)
-    parser.add_argument("--charge-subgroups", type=int, choices=(16, 32, 64, 128))
+    parser.add_argument("--charge-subgroups", type=int, choices=(8, 16, 32, 64, 128))
     args = parser.parse_args()
     lines = args.capture.read_text().splitlines()
     if rankings(lines) != rankings(args.reference.read_text().splitlines()):
@@ -140,7 +176,7 @@ if __name__ == "__main__":
                 "unique_eligible": len(
                     {r for q in data["queries"] for r in q["eligible"]}
                 ),
-                "groups": [groups(data, k) for k in (16, 32, 64, 128, 1000000)],
+                "groups": [groups(data, k) for k in (8, 16, 32, 64, 128, 1000000)],
             }
         )
     )

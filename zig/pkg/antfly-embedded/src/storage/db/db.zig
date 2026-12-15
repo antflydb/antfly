@@ -149280,6 +149280,8 @@ test "filtered passage page projects top 100 only after a fresh wave release" {
 
 test "filtered passage page projects top 100 with bounded source reads" {
     const frozen = platform.env.getenv("ANTFLY_BENCH_FROZEN_SERVING_SHARD");
+    const sparse_fixture = platform.env.getenvBool("ANTFLY_BENCH_PASSAGE_TINY");
+    if (sparse_fixture and frozen != null) return error.SyntheticOnly;
     const manifest = platform.env.getenv("ANTFLY_BENCH_FROZEN_SERVING_QUERIES");
     if ((frozen == null) != (manifest == null)) return error.IncompleteFrozenServingFixture;
     const owner_mode = platform.env.getenv("ANTFLY_BENCH_PASSAGE_OWNER_MODE");
@@ -149355,7 +149357,7 @@ test "filtered passage page projects top 100 with bounded source reads" {
             w.* = .{ .key = key, .value = try std.json.Stringify.valueAlloc(scratch, .{
                 .tenant = @as([]const u8, if (i % 2 == 0) "archive" else "other"),
                 .page = key,
-                .retention_years = @as(u32, if (i % 16 == 0) 1 else 7),
+                .retention_years = @as(u32, if (i % 16 == 0) 1 else if (sparse_fixture and i % 32 == 2) 9 else 7),
                 .body = "private text",
                 ._embeddings = .{ .vec = &vector },
             }, .{}) };
@@ -149641,6 +149643,7 @@ test "filtered passage page projects top 100 with bounded source reads" {
         dispatched_ns: u64 = 0,
         finished_ns: u64 = 0,
         queued_ns: u64 = 0,
+        tiny: bool = false,
         target: usize,
         frozen_query: ?FrozenQuery,
         selection: ?*db_query_search.PassageFilter,
@@ -149719,6 +149722,10 @@ test "filtered passage page projects top 100 with bounded source reads" {
             vector[1] = 1;
             const waiting = platform_time.monotonicNs();
             if (r.wave.admission) |*gate| gate.waitUncancelable(std.testing.io);
+            db_query_search.passage_route = platform.env.getenv("ANTFLY_BENCH_PASSAGE_ROUTE");
+            defer db_query_search.passage_route = null;
+            db_query_search.passage_selected = null;
+            defer db_query_search.passage_selected = null;
             db_query_search.passage_filter = r.selection;
             defer db_query_search.passage_filter = null;
             covering.active = r.wave.cover;
@@ -149734,7 +149741,7 @@ test "filtered passage page projects top 100 with bounded source reads" {
                     .index_name = "vec",
                     .primary_text_index_name = if (r.frozen_query != null) "full_text_index_v0" else "text",
                     .limit = 100,
-                    .filter_query_json = if (r.frozen_query) |q| q.filter else "{\"conjuncts\":[{\"term\":{\"tenant\":\"archive\"}},{\"numeric_range\":{\"field\":\"retention_years\",\"min\":7,\"inclusive_min\":true}}]}",
+                    .filter_query_json = if (r.frozen_query) |q| q.filter else if (r.tiny) "{\"conjuncts\":[{\"term\":{\"tenant\":\"archive\"}},{\"numeric_range\":{\"field\":\"retention_years\",\"min\":9,\"inclusive_min\":true}}]}" else "{\"conjuncts\":[{\"term\":{\"tenant\":\"archive\"}},{\"numeric_range\":{\"field\":\"retention_years\",\"min\":7,\"inclusive_min\":true}}]}",
                     .fields = &.{"page"},
                     .include_all_fields = false,
                     .profile = r.profiled,
@@ -149761,6 +149768,9 @@ test "filtered passage page projects top 100 with bounded source reads" {
                     inline for (@typeInfo(@TypeOf(r.phases)).@"struct".field_names) |name|
                         @field(r.phases, name) = @field(profile, name);
                 }
+                if (db_query_search.passage_route) |mode| std.debug.print("passage_route control={s} selected={s} reason={s} eligible={d} exact_scored={d} elapsed_ns={d}\n", .{
+                    mode, db_query_search.passage_selected orelse return error.MissingRouteDecision, profile.route_reason, profile.native_filter_candidate_count, profile.hbc_exact_vectors_scored, r.elapsed,
+                });
                 r.eligible = profile.native_filter_candidate_count;
                 r.metadata = profile.hbc_rerank_metadata_lookup_ns;
                 r.artifact = profile.hbc_rerank_artifact_read_ns;
@@ -149768,12 +149778,12 @@ test "filtered passage page projects top 100 with bounded source reads" {
                 r.prepare = profile.request_prepare_ns;
                 r.inner = profile.total_ns;
                 r.projection = profile.load_projected_document_ns;
-                try std.testing.expectEqual(if (r.frozen_query) |q| q.eligible else @as(u64, 112), profile.native_filter_candidate_count);
+                try std.testing.expectEqual(if (r.frozen_query) |q| q.eligible else if (r.tiny) @as(u64, 8) else @as(u64, 112), profile.native_filter_candidate_count);
                 if (r.rebuilt == null) {
                     if (r.frozen_query) |q| try std.testing.expectEqual(q.candidates, r.candidates);
                 } else if (r.candidates == 0) return error.MissingRerank;
             } else if (r.profiled) return error.MissingDenseProfile;
-            try std.testing.expectEqual(@as(usize, 100), result.result.hits.len);
+            try std.testing.expectEqual(@as(usize, if (r.tiny) 8 else 100), result.result.hits.len);
             if (r.frozen_query) |q| {
                 var arena = std.heap.ArenaAllocator.init(r.db.alloc);
                 defer arena.deinit();
@@ -149798,7 +149808,8 @@ test "filtered passage page projects top 100 with bounded source reads" {
                 return;
             }
             var next: usize = r.target;
-            for (result.result.hits) |hit| {
+            for (result.result.hits, 0..) |hit, rank| {
+                if (r.tiny) next = 2 + 32 * (if (r.target == 0) rank else 7 - rank);
                 if (next % 16 == 0) next = if (r.target == 0) next + 2 else next - 2;
                 var buf: [24]u8 = undefined;
                 const expected = try std.fmt.bufPrint(&buf, "doc-{d}", .{next});
@@ -149852,7 +149863,7 @@ test "filtered passage page projects top 100 with bounded source reads" {
                 for (threads[0..spawned]) |t| t.join();
             }
             for (readers[0..width], threads[0..width], 0..) |*reader, *t, i| {
-                reader.* = .{ .selection = if (use_filters) selections[i] else null, .rebuilt = if (precision) |*fixture| fixture else null, .profiled = !public_mix or (if (plan) |queries| queries[i].ordinal == 0 else i == 0), .db = &db, .wave = &wave, .target = if (i % 2 == 0) 0 else 254, .frozen_query = if (plan) |queries| queries[i] else null };
+                reader.* = .{ .selection = if (use_filters) selections[i] else null, .rebuilt = if (precision) |*fixture| fixture else null, .profiled = !public_mix or (if (plan) |queries| queries[i].ordinal == 0 else i == 0), .db = &db, .wave = &wave, .tiny = sparse_fixture, .target = if (i % 2 == 0) 0 else 254, .frozen_query = if (plan) |queries| queries[i] else null };
                 t.* = try std.Thread.spawn(.{ .stack_size = 32 * 1024 * 1024 }, Reader.run, .{reader});
                 spawned += 1;
             }
@@ -149943,10 +149954,10 @@ test "filtered passage page projects top 100 with bounded source reads" {
         std.debug.print("passage_wave_admission inflight={d} max_queue_ns={d} warm={}\n", .{ limit, max_queue_ns, repetition != 0 });
         try std.testing.expect(wave_ns >= slowest.elapsed);
         if (!slowest.profiled) {
-            std.debug.print("PASSAGE_PAGE_UNPROFILED callers={d} hits=100 db_ns={d} wave_ns={d} warm={}\n", .{ width, slowest.elapsed, wave_ns, repetition != 0 });
+            std.debug.print("PASSAGE_PAGE_UNPROFILED callers={d} hits={d} db_ns={d} wave_ns={d} warm={}\n", .{ width, @as(usize, if (sparse_fixture) 8 else 100), slowest.elapsed, wave_ns, repetition != 0 });
             continue;
         }
-        std.debug.print("PASSAGE_PAGE callers={d} hits=100 db_ns={d} prepare_ns={d} dense_ns={d} projection_ns={d} wave_ns={d} warm={}\n", .{ width, slowest.elapsed, slowest.prepare, slowest.inner, slowest.projection, wave_ns, repetition != 0 });
+        std.debug.print("PASSAGE_PAGE callers={d} hits={d} db_ns={d} prepare_ns={d} dense_ns={d} projection_ns={d} wave_ns={d} warm={}\n", .{ width, @as(usize, if (sparse_fixture) 8 else 100), slowest.elapsed, slowest.prepare, slowest.inner, slowest.projection, wave_ns, repetition != 0 });
     }
     // Measure unprofiled single-request latency separately from the scheduled
     // waves. Each slot has already passed the cold and warm oracle checks.
