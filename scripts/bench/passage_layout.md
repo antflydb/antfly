@@ -127,3 +127,35 @@ Gathering warrants a DB-path experiment. These runs show no advantage for
 adding an adaptive selector over gathering alone on this trace. The synthetic
 page checksums and precomputed membership are optimistic. These results do
 not establish subsecond end-to-end search or justify a format migration.
+
+## When does exact search cost less?
+
+Run `python3 passage_layout.py --crossover` to vary physical placement while
+holding the eligible IDs and rerank order fixed. This is a synthetic I/O
+model. The frozen traces contain eligibility inside visited leaves only.
+Using those rows as the full exact search set could omit authorized hits.
+
+The model generates 291,000 rows and visits the first 212,000 in leaves of
+up to 192. The first 128 eligible IDs are sampled inside those leaves,
+then further draws can land anywhere. Exact scoring reads every eligible
+768-dimensional float32 vector. Each HBC route reads the same random sample
+of up to 144 eligible visited vectors for reranking. The model counts code
+and vector pages separately, with the same 1 MiB request cap and gap
+bridging rule. It charges selective routes for membership and checksums.
+It assumes the complete filter bitmap and vector addresses are available.
+It excludes CPU, routing, projections, queueing and cache effects.
+
+At the default cost of 64 pages per request, the paired model gives these
+request counts for 1,024 eligible vectors.
+
+| Placement | Exact | Broad | Groups of eight | Gather | Selected |
+|---|---:|---:|---:|---:|---|
+| Packed | 3 | 105 | 134 | 135 | Exact |
+| Scattered | 758 | 243 | 272 | 273 | Gather |
+
+Gather transfers 62.0 MB versus 108.1 MB for broad traversal in the
+scattered case. At 512 scattered vectors the winner changes from exact
+to gather as the request cost rises from 16 to 64 pages. The model
+replans ranges at each cost. A fixed eligible-count threshold misses
+both effects. These counts depend on the assumed rerank budget and
+placement. Measure the full DB path before changing routing defaults.
