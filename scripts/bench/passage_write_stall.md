@@ -6539,3 +6539,27 @@ as an improvement. The wider allocator starts with 256 KiB for short
 ranges and releases that buffer before requesting 1 MiB for a longer
 range. Run `zig build lib-vectorindex-test -Dtest-filter='ordered posting reads'`
 to exercise the allocation failure and retry paths.
+
+The matched 4-vCPU, 8-GiB run used the same `70766d6562` binary as
+the admission sweep. It predates the scratch allocator adjustment and
+adaptive routing. Recovery was isolated without separate recovery
+counters. Three earlier 4-bit captures agreed on all 1,157 shortlist
+positions and matched the independent scoped oracle. All 36 cold
+and 36 warm responses in this comparison matched those digests.
+
+| Width | Span KiB | Ordered calls | Device reads | Device MB | Slowest s | Wave s | Warm p95 ms | Preparation s |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 256 | 636 | 1,137 | 141.75 | 4.448 | 4.448 | 28.95 | 180.92 |
+| 1 | 1,024 | 176 | 636 | 140.41 | 2.430 | 2.430 | 29.40 | 179.19 |
+| 1 | 1,024 | 176 | 652 | 140.41 | 2.105 | 2.105 | 31.26 | 181.77 |
+| 1 | 256 | 636 | 1,155 | 141.75 | 3.807 | 3.807 | 32.50 | 181.71 |
+| 8 | 256 | 736 | 3,209 | 169.07 | 12.715 | 13.141 | 40.96 | 177.75 |
+| 8 | 1,024 | 220 | 2,647 | 168.65 | 9.352 | 11.119 | 38.25 | 183.26 |
+| 8 | 1,024 | 218 | 2,683 | 168.86 | 8.222 | 8.997 | 33.75 | 176.82 |
+| 8 | 256 | 736 | 3,198 | 168.12 | 10.310 | 10.626 | 33.54 | 180.05 |
+
+Ordered bytes were identical at each width (108,039,424 for one,
+112,586,176 for eight). Peak RSS including preparation was 2.74–4.01
+GiB. Both wider runs beat both controls on device reads and slowest
+caller at each width. Eight-caller wave ranges overlap. Keep the wider
+span experimental until the scheduled wave and sparse controls pass.
