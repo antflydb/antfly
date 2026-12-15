@@ -7152,3 +7152,23 @@ and zero closing observations. These are distinct reproducible paths to
 the same response. The historical logs lack the counters needed to
 identify a particular failed request. This test excludes network startup,
 and the separate numeric filter contention test exercises dense queries.
+
+### Retained four-bit snapshot preflight
+
+Before making the timed copy, run
+`python3 passage_snapshot.py /path/to/stopped/snapshot` inside the
+private VM against a read-only source. Reset the cache after verification.
+The check follows the two posting checkpoints' CURRENT pointers, ignores
+retired segments, validates the referenced AFPS directories and checks
+the AFQD member postings in every referenced base and delta. Streaming
+writers can omit the whole-directory CRC. Entry checksums cover the
+candidate data and exclude the separately verified projection plane.
+
+The retained four-bit source returned four segments covering sequence
+2274 and three covering sequence 8111. Physical memberships were
+301,933 and 2,073,375 respectively. These counts include old versions.
+The sequence describes checkpoint coverage before WAL replay. Neither
+value is a live row count or a freshness target. Check persisted
+precision and applied and target sequences again in the running engine.
+The earlier cold benchmark's original snapshot has one-bit postings and
+requires a separate four-bit rebuild.
