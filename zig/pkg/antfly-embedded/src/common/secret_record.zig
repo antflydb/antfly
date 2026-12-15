@@ -247,7 +247,7 @@ pub const KeyDependency = struct {
     key_id: []const u8,
     cipher: Cipher,
 
-    pub const Role = enum { directory, cache_envelope, root_envelope, backup_stream, file, field, raft_snapshot, raft_manifest, raft_projection, raft_primary, raft_selection };
+    pub const Role = enum { directory, cache_envelope, root_envelope, backup_stream, file, field, raft_snapshot, raft_manifest, raft_projection, raft_primary, raft_selection, raft_transfer_payload, raft_transfer_witness, raft_transfer_primary, raft_transfer_frozen };
     pub const Recovery = enum { cold_reopen_and_read, restore_and_read, disposable };
 
     /// Borrowed inventory projection. Only the authenticated envelope cipher
@@ -297,7 +297,7 @@ pub const KeyDependency = struct {
             .recovery = switch (role) {
                 .cache_envelope => .disposable,
                 .backup_stream => .restore_and_read,
-                .directory, .root_envelope, .file, .field, .raft_snapshot, .raft_manifest, .raft_projection, .raft_primary, .raft_selection => .cold_reopen_and_read,
+                .directory, .root_envelope, .file, .field, .raft_snapshot, .raft_manifest, .raft_projection, .raft_primary, .raft_selection, .raft_transfer_payload, .raft_transfer_witness, .raft_transfer_primary, .raft_transfer_frozen => .cold_reopen_and_read,
             },
         };
     }

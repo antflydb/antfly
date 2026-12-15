@@ -34,6 +34,13 @@ from pathlib import Path
 
 from recovery.key_dependency import (
     ARCHIVE_CIPHERS,
+    RAFT_SNAPSHOT_OWNER,
+    RUN_CIPHERS,
+    RAFT_TRANSFER_FIELDS,
+    valid_transfer_scope,
+    raft_transfer_roles,
+    raft_transfer_ciphers,
+    transfer_descriptors,
     BACKUP_FORMATS,
     BACKUP_RECOVERY_CHECKS as BACKUP_RECOVERY_CHECKS,
     NATIVE_PRIMARY_AFE_FORMAT,
@@ -73,10 +80,6 @@ PRIMARY_CIPHERS = {
 MANAGED_CIPHERS = tuple(
     field for fields in PRIMARY_CIPHERS.values() for field in fields.values()
 )
-RUN_CIPHERS = {
-    "aes256_gcm_runs": "aes256-gcm",
-    "chacha20_poly1305_runs": "chacha20-poly1305",
-}
 PROJECTION_CIPHERS = {
     "aes256_gcm_artifacts": "aes256-gcm",
     "chacha20_poly1305_artifacts": "chacha20-poly1305",
@@ -113,9 +116,6 @@ CONTROL_SEGMENT_KINDS = {
     "hbc_posting": "hbc_posting_segment",
 }
 SOURCE_CONTROL_NAMES = ("SOURCE_CHECKPOINT", "SOURCE_DIRECTORY", "GC_DEADLINE")
-RAFT_SNAPSHOT_OWNER = re.compile(
-    r"antfly/data-raft/wal/v1/([0-9a-f]{32})/([1-9][0-9]*)/([1-9][0-9]*)"
-)
 RAFT_COHORT_IDS = ("group", "term", "index", "donor")
 RAFT_DIRECTORY_SCANS = {
     "wal_ciphers": "--audit-wal-ciphers",
@@ -293,14 +293,6 @@ def match_history_pin(copy, row):
             copy["quepaxa_history"], sort_keys=True
         ) != json.dumps(row.get("quepaxa_history"), sort_keys=True):
             raise ValueError("QuePaxa history replay differs from inventory")
-
-
-def valid_transfer_scope(scope):
-    return (
-        isinstance(scope, str)
-        and re.fullmatch("[0-9a-f]{32}", scope)
-        and int(scope, 16) != 0
-    )
 
 
 def valid_lsm_scope(copy):
@@ -1129,8 +1121,15 @@ def retained_dependencies(copy, check_ciphers, *, owner=None):
             # The outer WAL can prove a dependency on its own but cannot
             # clear a cipher without authenticating the nested transfer.
             complete = bool(roles)
+        descriptors = transfer_descriptors(copy)
         for role, reference in roles:
-            add(role, reference, copy["transfer_scope"], transfer.get(role, ()))
+            add(
+                role,
+                reference,
+                copy["transfer_scope"],
+                transfer.get(role, ()),
+                descriptor=descriptors.get(role),
+            )
     else:
         if fmt in ("directory_primary_checkpoint", "directory_index_checkpoint"):
             suites = suite(copy.get("manifest_cipher")) | counts(
@@ -2513,95 +2512,6 @@ def verify_native_primary_archive(copy, args, source, verified_sources):
     )
 
 
-RAFT_TRANSFER_FIELDS = (
-    "transfer_scope",
-    "payload_key_id",
-    "witness_key_id",
-    "primary_key_id",
-    "frozen_key_id",
-)
-
-
-def raft_transfer_roles(receipt):
-    """Check the role of every transfer key before deduplicating dependencies."""
-    if not any(field in receipt for field in RAFT_TRANSFER_FIELDS):
-        return ()
-    if not valid_transfer_scope(receipt.get("transfer_scope")):
-        raise ValueError("invalid Raft snapshot transfer scope")
-    # Explicit nulls distinguish absent native stores from incomplete evidence.
-    primary = receipt["primary_key_id"]
-    frozen = receipt["frozen_key_id"]
-    witness = receipt["witness_key_id"]
-    if primary is None and (frozen is not None or witness is not None):
-        raise ValueError("Raft snapshot native evidence lacks a primary")
-    roles = [("payload", receipt["payload_key_id"])]
-    roles.extend(
-        (name, key)
-        for name, key in (
-            ("primary", primary),
-            ("frozen", frozen),
-            ("witness", witness),
-        )
-        if key is not None
-    )
-    if any(not isinstance(key, str) or not key.strip() for _, key in roles):
-        raise ValueError("invalid Raft snapshot transfer key evidence")
-    return roles
-
-
-def raft_transfer_ciphers(receipt, roles, required):
-    """Bind each authenticated inner suite to its transfer key role."""
-    if "transfer_ciphers" not in receipt:
-        if required and roles:
-            raise ValueError("Raft transfer cannot establish cipher coverage")
-        return {}
-    evidence = receipt["transfer_ciphers"]
-    expected = {"payload", "witness", "primary", "frozen"}
-    if (
-        not isinstance(evidence, dict)
-        or set(evidence) != expected
-        or {name for name in evidence if evidence[name] is not None}
-        != {name for name, _ in roles}
-        or not roles
-    ):
-        raise ValueError("inconsistent Raft transfer cipher roles")
-
-    def suite(name):
-        if name not in ARCHIVE_CIPHERS:
-            raise ValueError("invalid Raft transfer cipher")
-        return name
-
-    payload = evidence["payload"]
-    if not isinstance(payload, dict) or set(payload) != {"envelope_cipher", "cipher"}:
-        raise ValueError("invalid Raft transfer payload ciphers")
-    result = {"payload": {suite(value) for value in payload.values()}}
-    if evidence["witness"] is not None:
-        result["witness"] = {suite(evidence["witness"])}
-    for role in ("primary", "frozen"):
-        checkpoint = evidence[role]
-        if checkpoint is None:
-            continue
-        if (
-            not isinstance(checkpoint, dict)
-            or set(checkpoint)
-            != {"envelope_cipher", "manifest_cipher", "runs", *RUN_CIPHERS}
-            or any(
-                type(checkpoint[field]) is not int or checkpoint[field] < 0
-                for field in ("runs", *RUN_CIPHERS)
-            )
-            # native_snapshot.max_files includes the manifest and envelope.
-            or checkpoint["runs"] > 1_000_000 - 2
-            or sum(checkpoint[field] for field in RUN_CIPHERS) != checkpoint["runs"]
-        ):
-            raise ValueError("invalid Raft transfer checkpoint cipher counts")
-        result[role] = {
-            suite(checkpoint["envelope_cipher"]),
-            suite(checkpoint["manifest_cipher"]),
-            *(name for field, name in RUN_CIPHERS.items() if checkpoint[field]),
-        }
-    return result
-
-
 def raft_transfer_keys(receipt):
     return tuple(dict.fromkeys(key for _, key in raft_transfer_roles(receipt)))
 
@@ -3014,7 +2924,13 @@ def verify(copy, args, verified_sources, blob_reports=None):
                         *(RAFT_TRANSFER_FIELDS if transfer_keys else ()),
                         *(
                             report.keys()
-                            & {"envelope_cipher", "transfer_ciphers", "key_dependency"}
+                            & {
+                                "envelope_cipher",
+                                "transfer_ciphers",
+                                "key_dependency",
+                                "transfer_dependencies",
+                                "transfer_materialization",
+                            }
                         ),
                     )
                 },

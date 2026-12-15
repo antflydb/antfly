@@ -10243,9 +10243,20 @@ not identify a provider key version. Retain the separate payload cipher
 because a rewrap preserves the payload.
 
 Ordinary Raft snapshot verification and rewrap expose the outer
-snapshot descriptor. Keep the transfer key evidence and payload cipher
-checks separate. An outer descriptor alone cannot establish full
-transfer coverage.
+snapshot descriptor. With transfer verification enabled, the CLI also
+reports `transfer_dependencies` for the payload and each present native
+primary, frozen checkpoint and witness. The transfer scope, Raft group
+and index identify the payload. The witness additionally binds the
+authenticated materialization ID. The two checkpoints use separate
+directory owners. Retain each role even when provider IDs coincide.
+Fleet reconciliation compares the descriptors and materialization across
+identical logical snapshot digests, including after WAL rewrap.
+
+The descriptor pin requires all present transfer roles whenever transfer
+verification is requested. Pin `raft_snapshot_transfer_scopes` as well
+to require transfer coverage. An outer descriptor alone cannot establish
+that coverage. Keep manifest, run and payload cipher checks separate
+from envelope cipher checks.
 
 Raft cohort snapshots expose separate descriptors for the outer snapshot,
 manifest, projection and primary. Rotation captures contain the latter

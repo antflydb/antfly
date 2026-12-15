@@ -4318,10 +4318,17 @@ test "data raft apply store managed snapshot seals spool and logical export for 
     var reader: std.Io.Reader = .fixed(portable.written());
     const keys = try authority.verifyTransferKeys(a, io, 31, cut, 2, &reader, proof, portable.written().len);
     defer keys.deinit(a);
-    try std.testing.expectEqualStrings("k", keys.payload_key_id);
-    try std.testing.expectEqualStrings("k", keys.witness_key_id.?);
-    try std.testing.expectEqualStrings("primary", keys.primary_key_id.?);
-    try std.testing.expectEqualStrings("frozen", keys.frozen_key_id.?);
+    try std.testing.expectEqualStrings("k", keys.payload.key_id);
+    try std.testing.expectEqualStrings("k", keys.witness.?.key_id);
+    const descriptors = keys.descriptors();
+    try std.testing.expectEqualStrings(destination.primary.owner, descriptors.primary.?.member);
+    try std.testing.expectEqualStrings(destination.frozen.?.owner, descriptors.frozen.?.member);
+    try std.testing.expectEqualStrings("antfly/directory-primary-key/v1", descriptors.frozen.?.scope);
+    try std.testing.expectEqualStrings("antfly/data-raft/apply-snapshot/v1", descriptors.payload.scope);
+    try std.testing.expectEqualStrings(apply_snapshot.Authority.witness_scope, descriptors.witness.?.scope);
+    try std.testing.expect(std.mem.endsWith(u8, descriptors.witness.?.member, &std.fmt.bytesToHex(keys.materialization, .lower)));
+    try std.testing.expectEqualStrings("primary", keys.primary.?.key_id);
+    try std.testing.expectEqualStrings("frozen", keys.frozen.?.key_id);
     try std.testing.expectEqualStrings(keys.ciphers.payload.envelope_cipher, keys.ciphers.witness.?);
     {
         const suites = keys.ciphers;

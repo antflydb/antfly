@@ -5054,6 +5054,13 @@ def _raft_snapshot_command(
         assert report["witness_key_id"] == (key_id if manifest_len else None)
         assert report["primary_key_id"] == key_id
         assert report["frozen_key_id"] is None
+        dependencies = report["transfer_dependencies"]
+        assert dependencies["frozen"] is None
+        assert (dependencies["witness"] is not None) == bool(manifest_len)
+        for role, evidence in dependencies.items():
+            if evidence is not None:
+                assert evidence["role"] == f"raft_transfer_{role}"
+                assert evidence["key_reference"] == report[f"{role}_key_id"]
         suites = report["transfer_ciphers"]
         assert suites["frozen"] is None
         assert (suites["witness"] is not None) == bool(manifest_len)
@@ -5065,6 +5072,8 @@ def _raft_snapshot_command(
         )
     else:
         assert "transfer_ciphers" not in report
+        assert "transfer_dependencies" not in report
+        assert "transfer_materialization" not in report
     return report
 
 
@@ -5134,6 +5143,7 @@ def _audit_snapshot_keys(
                 profiles,
                 "--directory-envelope-root",
                 root,
+                "--require-key-descriptors",
                 "--snapshot-transfer-keyring",
                 transfer,
                 *(["--retiring-key", retiring] if retiring else []),
@@ -5253,6 +5263,7 @@ def _check_snapshot_fleet(inventory, root, report, scope, retiring, expected):
                     {
                         "id": "voter",
                         "audit": "retained-backup-keys",
+                        "key_dependency_version": 1,
                         "raft_snapshot_transfer_scopes": [scope],
                         "scope": {
                             "repository_roots": [],

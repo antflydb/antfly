@@ -650,6 +650,14 @@ def retained_bindings(entry, report, scan):
                 # WAL rewraps and independent voter encryption preserve the
                 # authenticated transfer bytes. Compare exact roles and counts,
                 # even if the same suites are present under different keys.
+                if "transfer_dependencies" in copy:
+                    yield (
+                        ("raft_transfer_dependencies", copy["digest"]),
+                        (
+                            copy["transfer_materialization"],
+                            copy["transfer_dependencies"],
+                        ),
+                    )
                 if "transfer_ciphers" in copy:
                     yield (
                         ("raft_transfer_ciphers", copy["digest"]),

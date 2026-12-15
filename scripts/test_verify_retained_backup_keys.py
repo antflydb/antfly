@@ -4046,6 +4046,28 @@ def test_raft_snapshot_cipher_retirement(
         cipher=receipt["envelope_cipher"],
         recovery="cold_reopen_and_read",
     )
+    if layer != "wal":
+        receipt["transfer_materialization"] = "ef" * 16
+        cut = f"{identity['transfer_scope']}/group-17/index-27"
+        evidence = receipt["transfer_dependencies"] = {}
+        for role, suite in receipt["transfer_ciphers"].items():
+            if suite is None:
+                evidence[role] = None
+                continue
+            scope, name = "antfly/directory-primary-key/v1", f"raft/native/{cut}/{role}"
+            if role == "payload":
+                scope, name = "antfly/data-raft/apply-snapshot/v1", cut
+            if role == "witness":
+                scope = "antfly/data-raft/apply-snapshot-witness/v1"
+                name = f"{cut}/{receipt['transfer_materialization']}"
+            evidence[role] = dict(
+                receipt["key_dependency"],
+                role=f"raft_transfer_{role}",
+                scope=scope,
+                member=name,
+                key_reference=receipt[f"{role}_key_id"],
+                cipher=suite if role == "witness" else suite["envelope_cipher"],
+            )
     args.append("--require-key-descriptors")
     assert retention.main(args) == code
     report = json.loads(capsys.readouterr().out)
@@ -4069,7 +4091,74 @@ def test_raft_snapshot_cipher_retirement(
         assert (
             fleet.local_status(report, scope, set(), {target}, None) == report["status"]
         )
+    if layer != "wal":
+        assert row["transfer_dependencies"] == evidence
+        retention.require_descriptors(row)
+        legacy = dict(row)
+        del legacy["transfer_dependencies"], legacy["transfer_materialization"]
+        with pytest.raises(ValueError):
+            retention.require_descriptors(legacy)
+        for field in (
+            "transfer_dependencies",
+            "transfer_materialization",
+            "transfer_ciphers",
+            "key_dependency",
+        ):
+            incomplete = dict(row)
+            del incomplete[field]
+            with pytest.raises(ValueError):
+                retention.retained_dependencies(incomplete, False)
+        for role, descriptor in evidence.items():
+            if descriptor is None:
+                continue
+            for field, wrong in (
+                ("role", "raft_snapshot"),
+                ("key_reference", "different"),
+                ("member", "stale"),
+                ("scope", "other"),
+                ("revision", 2),
+                ("cipher", "wrong"),
+            ):
+                changed = dict(evidence)
+                changed[role] = {**descriptor, field: wrong}
+                with pytest.raises(ValueError):
+                    fleet.local_dependencies(
+                        dict(row, transfer_dependencies=changed), False
+                    )
     if layer == "native":
+        with pytest.raises(ValueError):
+            retention.retained_dependencies(
+                dict(row, transfer_materialization="bc" * 16), False
+            )
+        assert {
+            item.role: item.envelope.role
+            for item in retention.retained_dependencies(row, True).components
+        } == {
+            "wal": "raft_snapshot",
+            **{role: "raft_transfer_" + role for role in evidence},
+        }
+    if layer == "native":
+        # Both voters can present internally consistent descriptors. Identical
+        # logical digests must still agree about the witness materialization.
+        mirror = json.loads(json.dumps(row))
+        targets = {"old"}
+        rows = {"source": row, "mirror": mirror}
+        reports = {
+            name: (
+                {"audit": fleet.LOCAL, "inventory": name},
+                {"copies": [copy]},
+                fleet.FleetEvidence(targets),
+            )
+            for name, copy in rows.items()
+        }
+        results = {name: {"status": fleet.CLEAR} for name in rows}
+        assert not fleet.fleet_status(targets, reports, results)["unverified_scopes"]
+        mirror["transfer_materialization"] = "bc" * 16
+        mirror["transfer_dependencies"]["witness"]["member"] = f"{cut}/{'bc' * 16}"
+        retention.require_descriptors(mirror)
+        assert set(
+            fleet.fleet_status(targets, reports, results)["unverified_scopes"]
+        ) == set(rows)
         dependencies = retention.retained_dependencies(row, True)
         assert {entry.role: entry.ciphers for entry in dependencies.components} == {
             "wal": {"aes256-gcm"},

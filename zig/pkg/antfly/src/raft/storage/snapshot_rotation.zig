@@ -71,10 +71,12 @@ fn encode(a: A, input: Input, result: *const encrypted.Verification, size: u64, 
         .changed = result.changed,
         .transfer_scope = if (input.transfer) |transfer| std.fmt.bytesToHex(transfer.scope, .lower) else null,
         .transfer_ciphers = if (keys) |ids| ids.ciphers else null,
-        .payload_key_id = if (keys) |ids| ids.payload_key_id else null,
-        .witness_key_id = if (keys) |ids| ids.witness_key_id else null,
-        .primary_key_id = if (keys) |ids| ids.primary_key_id else null,
-        .frozen_key_id = if (keys) |ids| ids.frozen_key_id else null,
+        .transfer_dependencies = if (keys) |ids| ids.descriptors() else null,
+        .transfer_materialization = if (keys) |ids| std.fmt.bytesToHex(ids.materialization, .lower) else null,
+        .payload_key_id = if (keys) |ids| ids.payload.key_id else null,
+        .witness_key_id = if (keys != null and keys.?.witness != null) keys.?.witness.?.key_id else null,
+        .primary_key_id = if (keys != null and keys.?.primary != null) keys.?.primary.?.key_id else null,
+        .frozen_key_id = if (keys != null and keys.?.frozen != null) keys.?.frozen.?.key_id else null,
     };
     const dep = result.dependency();
     if (keys != null) return dep.reportJson(a, .raft_snapshot, fields, .{});

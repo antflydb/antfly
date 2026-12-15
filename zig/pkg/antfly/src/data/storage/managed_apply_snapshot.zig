@@ -319,16 +319,34 @@ pub const TransferCiphers = struct {
 
 pub const TransferKeys = struct {
     ciphers: TransferCiphers,
-    payload_key_id: []u8,
-    witness_key_id: ?[]u8 = null,
-    primary_key_id: ?[]u8 = null,
-    frozen_key_id: ?[]u8 = null,
+    materialization: [16]u8,
+    payload: record.KeyDependency,
+    witness: ?record.KeyDependency = null,
+    primary: ?record.KeyDependency = null,
+    frozen: ?record.KeyDependency = null,
+
+    const Descriptor = record.KeyDependency.Descriptor;
+    const Dependencies = struct {
+        payload: Descriptor,
+        witness: ?Descriptor,
+        primary: ?Descriptor,
+        frozen: ?Descriptor,
+    };
+
+    pub fn descriptors(self: TransferKeys) Dependencies {
+        return .{
+            .payload = self.payload.describe(.raft_transfer_payload),
+            .witness = if (self.witness) |dep| dep.describe(.raft_transfer_witness) else null,
+            .primary = if (self.primary) |dep| dep.describe(.raft_transfer_primary) else null,
+            .frozen = if (self.frozen) |dep| dep.describe(.raft_transfer_frozen) else null,
+        };
+    }
 
     pub fn deinit(self: TransferKeys, a: Allocator) void {
-        a.free(self.payload_key_id);
-        if (self.witness_key_id) |id| a.free(id);
-        if (self.primary_key_id) |id| a.free(id);
-        if (self.frozen_key_id) |id| a.free(id);
+        self.payload.free(a);
+        if (self.witness) |dep| dep.free(a);
+        if (self.primary) |dep| dep.free(a);
+        if (self.frozen) |dep| dep.free(a);
     }
 };
 
@@ -515,12 +533,18 @@ pub const Authority = struct {
         if (index == 0 or term == 0 or witness.len > witness_limit) return error.InvalidSnapshot;
         var name_buf: [96]u8 = undefined;
         const expected = payloadIdentity(try self.name(&name_buf, group, index));
-        var keys: TransferKeys = .{ .payload_key_id = undefined, .ciphers = .{ .payload = undefined } };
-        var frames = try codec.Opener.initScopedWithKeyId(a, self.provider, reader, expected, @min(max_bytes, payload_limit), &keys.payload_key_id);
+        var payload_id: []u8 = undefined;
+        var frames = try codec.Opener.initScopedWithKeyId(a, self.provider, reader, expected, @min(max_bytes, payload_limit), &payload_id);
+        defer a.free(payload_id);
         defer frames.deinit(a);
-        errdefer keys.deinit(a);
-        keys.ciphers.payload = .{ .envelope_cipher = frames.header.envelope_cipher.name(), .cipher = frames.header.cipher.name() };
         if (frames.manifest.bytes.len != 16) return error.InvalidGroupStateSnapshot;
+        const payload: record.KeyDependency = .{ .identity = expected, .key_id = payload_id, .cipher = frames.header.envelope_cipher };
+        var keys: TransferKeys = .{
+            .payload = try payload.dupe(a),
+            .materialization = frames.manifest.bytes[0..16].*,
+            .ciphers = .{ .payload = .{ .envelope_cipher = payload.cipher.name(), .cipher = frames.header.cipher.name() } },
+        };
+        errdefer keys.deinit(a);
         var input = FrameInput{ .frames = &frames };
         const format = @import("../../replication/native_snapshot_delegate.zig");
         if (!try input.matches(format.snapshot_magic.len, format.snapshot_magic)) return error.InvalidGroupStateSnapshot;
@@ -552,12 +576,12 @@ pub const Authority = struct {
             hash.update(prefix[0..n]);
             var scope: PortableNativeScope = undefined;
             const native = try self.transferNativeKeys(io, group, index, identity.frozen_base != null, &scope, true);
-            keys.primary_key_id = try input.checkpointKeyId(a, &hash, std.mem.readInt(u64, header[64..72], .little), native.primary, &keys.ciphers.primary);
+            keys.primary = try input.checkpointDependency(a, &hash, std.mem.readInt(u64, header[64..72], .little), native.primary, &keys.ciphers.primary);
             if (native.frozen) |frozen| {
                 var count: [8]u8 = undefined;
                 try input.read(&count);
                 hash.update(&count);
-                keys.frozen_key_id = try input.checkpointKeyId(a, &hash, std.mem.readInt(u64, &count, .little), frozen, &keys.ciphers.frozen);
+                keys.frozen = try input.checkpointDependency(a, &hash, std.mem.readInt(u64, &count, .little), frozen, &keys.ciphers.frozen);
             }
             const digest = hash.finalResult();
             if (!try input.matches(digest.len, &digest) or input.position != total) return error.InvalidSnapshot;
@@ -572,7 +596,8 @@ pub const Authority = struct {
                 if (parsed.value.native_size != size or !std.meta.eql(parsed.value.stream.identity, identity) or
                     !std.mem.eql(u8, &parsed.value.stream.footer_digest, &digest)) return error.InvalidSnapshot;
                 const view = try record.decode(witness);
-                keys.witness_key_id = try a.dupe(u8, view.key_id);
+                const witness_dep: record.KeyDependency = .{ .identity = binding, .key_id = view.key_id, .cipher = view.cipher };
+                keys.witness = try witness_dep.dupe(a);
                 keys.ciphers.witness = view.cipher.name();
             }
         }
@@ -693,13 +718,13 @@ const FrameInput = struct {
 
     /// Validate the NRSP4 controls and file digests without staging any runs.
     /// Each envelope can predate the payload and have a distinct wrapping key.
-    fn checkpointKeyId(self: *FrameInput, a: Allocator, overall: *std.crypto.hash.sha2.Sha256, count: u64, owner: local.storage_lsm_backend.DirectoryKey, evidence: *?CheckpointCiphers) ![]u8 {
+    fn checkpointDependency(self: *FrameInput, a: Allocator, overall: *std.crypto.hash.sha2.Sha256, count: u64, owner: local.storage_lsm_backend.DirectoryKey, evidence: *?CheckpointCiphers) !record.KeyDependency {
         const Run = local.storage_lsm_backend_run_cipher.Reader;
         var scope: ?local.storage_lsm_backend_wal.Protection = null;
         defer if (scope) |*key| key.deinit();
         var counts: CheckpointCiphers = undefined;
-        var key_id: ?[]u8 = null;
-        errdefer if (key_id) |id| a.free(id);
+        var dependency: ?record.KeyDependency = null;
+        errdefer if (dependency) |dep| dep.free(a);
         const format = local.storage_lsm_backend.checkpoint_format;
         if (count < 2 or count > native_snapshot.max_files) return error.InvalidSnapshot;
         var manifest: []u8 = &.{};
@@ -742,7 +767,7 @@ const FrameInput = struct {
             if (i == 1) {
                 var view: record.KeyDependency = undefined;
                 scope = try format.openManagedControls(a, owner, control.?, manifest, &view);
-                key_id = try a.dupe(u8, view.key_id);
+                dependency = try view.dupe(a);
                 counts = .{
                     .envelope_cipher = view.cipher.name(),
                     .manifest_cipher = if (format.isAesVersion(format.version(manifest))) "aes256-gcm" else "xchacha20-poly1305",
@@ -759,7 +784,7 @@ const FrameInput = struct {
             }
         }
         evidence.* = counts;
-        return key_id orelse error.InvalidSnapshot;
+        return dependency orelse error.InvalidSnapshot;
     }
 
     fn requireNativeProjection(self: *FrameInput, a: Allocator, group: u64, byte_range: shard_state.AppliedDataRange, witness: native_snapshot.MaterializationWitness) !void {
@@ -927,11 +952,11 @@ test "data raft apply store verifies transfer keys only after the complete scope
     var reader: std.Io.Reader = .fixed(encoded);
     const keys = try authority.verifyTransferKeys(a, io, 17, 29, 3, &reader, "", encoded.len);
     defer keys.deinit(a);
-    try std.testing.expectEqualStrings("transfer", keys.payload_key_id);
+    try std.testing.expectEqualStrings("transfer", keys.payload.key_id);
     try std.testing.expectEqualStrings("xchacha20-poly1305", keys.ciphers.payload.cipher);
     try std.testing.expect(keys.ciphers.primary == null and keys.ciphers.frozen == null and keys.ciphers.witness == null);
-    try std.testing.expect(keys.witness_key_id == null);
-    try std.testing.expect(keys.primary_key_id == null and keys.frozen_key_id == null);
+    try std.testing.expect(keys.witness == null);
+    try std.testing.expect(keys.primary == null and keys.frozen == null);
     reader = .fixed(encoded);
     try std.testing.expectError(error.CorruptInput, authority.verifyTransferKeys(a, io, 18, 29, 3, &reader, "", encoded.len));
     reader = .fixed(encoded);
