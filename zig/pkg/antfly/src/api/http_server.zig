@@ -141,6 +141,9 @@ const internal_group_operations = @import("internal_group_operations.zig");
 const contextual_operations = @import("contextual_operations.zig");
 const http_route_helpers = @import("http_route_helpers.zig");
 var batch_conflict_diagnostic_gate: http_route_helpers.RelationalReadDiagnosticGate = .{};
+/// Public batches re-prepare a definite moved-range BEGIN refusal this often.
+const public_batch_topology_attempts: u8 = 3;
+const public_batch_topology_retry_ns: u64 = 10 * std.time.ns_per_ms;
 var batch_backpressure_diagnostic_gate: http_route_helpers.RelationalReadDiagnosticGate = .{};
 const transactions_api = @import("transactions.zig");
 const docstore_mod = if (builtin.is_test) @import("antfly_local_sources").storage_docstore else struct {};
@@ -17455,7 +17458,20 @@ pub const ApiHttpServer = struct {
         defer if (retained_preparation) |*prepared| prepared.deinit();
         db_mod.types.write_stall_trace.phase(stall_batch, "public_commit");
         if (profile_id) |id| std.log.info("antfly_bench_public_batch id={d} phase=commit", .{id});
-        const outcome = (self.commitPublicTableBatchWithIntegrity(alloc, source, &tables, req.sync_level, request, &retained_preparation) catch |err| switch (err) {
+        var attempt: u8 = 0;
+        const batch_result: anyerror!?distributed_txn.CommitOutcome = while (true) : (attempt += 1) {
+            const result = self.commitPublicTableBatchWithIntegrity(alloc, source, &tables, req.sync_level, request, &retained_preparation);
+            // A moving range refuses before any commit decision and the
+            // attempt is aborted. Re-prepare against the current topology;
+            // a transition that outlasts these retries is still a definite,
+            // retryable refusal rather than a data conflict.
+            if (result) |_| break result else |err| if (err != error.TopologyChanged) break result else if (attempt + 1 >= public_batch_topology_attempts) break error.IntegrityTopologyBusy;
+            if (retained_preparation) |*prepared| prepared.deinit();
+            retained_preparation = null;
+            try ensureTableOperationActive(request);
+            sleepNs(public_batch_topology_retry_ns << @intCast(attempt));
+        };
+        const outcome = (batch_result catch |err| switch (err) {
             error.GraphCycle, error.TransactionPrepareAbortedGraphCycle => return error.GraphCycle,
             error.GraphConstraintCapacity, error.TransactionPrepareAbortedGraphCapacity => return error.GraphConstraintCapacity,
             error.GraphConstraintNotReady, error.GraphConstraintBusy, error.GraphConstraintOwnerChanged, error.GraphConstraintRevisionChanged, error.TransactionPrepareAbortedGraphUnavailable => return error.GraphConstraintNotReady,
