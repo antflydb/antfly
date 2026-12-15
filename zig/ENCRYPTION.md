@@ -6096,8 +6096,10 @@ This compatibility profile requires one encryption-capable RSA subkey
 under a version 4 RSA, DSA, Ed25519 or ECDSA signing primary. RSA keys
 must have a 3,072-bit or 4,096-bit modulus and public exponent 65,537.
 Antfly checks the packet structure of DSA-3072 primaries with a 256-bit
-subgroup. For legacy OpenPGP Ed25519 and NIST P-256, P-384 and P-521
-ECDSA primaries it checks the curve identifier and point framing only.
+subgroup. For legacy OpenPGP Ed25519 and ECDSA signing primaries,
+Antfly checks the curve identifier and point framing only. Supported
+ECDSA curves are NIST P-256, P-384 and P-521, secp256k1, and Brainpool
+P256r1, P384r1 and P512r1.
 Only the RSA subkey is a recipient. The application must authenticate
 the certificate and check its binding, usage, expiration and revocation
 before passing it to SQL. Antfly parses the supplied key material without
@@ -6111,8 +6113,12 @@ against the statement work budget. PostgreSQL 18.7 decrypted text and
 binary results from stripped Debug CLI `578d9e6c6b56` with RSA-3072,
 RSA-4096 and DSA-3072 signing primaries and RSA encryption subkeys.
 Stripped Debug CLI `9b1320f7b498` passed all eight PostgreSQL 18.7 cases,
-including contiguous and fragmented certificates for all four supported
-elliptic-curve signing primaries with RSA-3072 encryption subkeys.
+including contiguous and fragmented certificates for four elliptic-curve
+signing primaries with RSA-3072 encryption subkeys. Stripped Debug CLI
+`75c9944c34b5` passed 12 PostgreSQL 18.7 cases. All 11 public certificate
+cases checked malformed-input redaction, scanned the stopped directory
+for a plaintext marker, reopened the table, matched ciphertext and
+recipient ID, and decrypted the recovered bytes in PostgreSQL.
 [Pgwire interoperability tests](e2e/antfly/test_pgcrypto.py)
 
 This classical OpenPGP profile provides no post-quantum protection.

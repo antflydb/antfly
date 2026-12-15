@@ -833,6 +833,11 @@ fn validatePrimary(body: []const u8) !void {
         .{ .algorithm = 19, .oid = "\x2a\x86\x48\xce\x3d\x03\x01\x07", .marker = 4, .payload_len = 64 },
         .{ .algorithm = 19, .oid = "\x2b\x81\x04\x00\x22", .marker = 4, .payload_len = 96 },
         .{ .algorithm = 19, .oid = "\x2b\x81\x04\x00\x23", .marker = 4, .payload_len = 132 },
+        // secp256k1 and the Brainpool P256r1, P384r1 and P512r1 curves.
+        .{ .algorithm = 19, .oid = "\x2b\x81\x04\x00\x0a", .marker = 4, .payload_len = 64 },
+        .{ .algorithm = 19, .oid = "\x2b\x24\x03\x03\x02\x08\x01\x01\x07", .marker = 4, .payload_len = 64 },
+        .{ .algorithm = 19, .oid = "\x2b\x24\x03\x03\x02\x08\x01\x01\x0b", .marker = 4, .payload_len = 96 },
+        .{ .algorithm = 19, .oid = "\x2b\x24\x03\x03\x02\x08\x01\x01\x0d", .marker = 4, .payload_len = 128 },
     };
     for (curves) |curve| {
         if (algo != curve.algorithm or !std.mem.eql(u8, oid, curve.oid)) continue;
@@ -1640,6 +1645,29 @@ test "pgcrypto S2K counts round upward across all OpenPGP work factors" {
     var limited: Context = .{ .alloc = std.testing.allocator, .remaining = 100 };
     const expensive = try parseOptions("s2k-count=65011712");
     try std.testing.expectError(error.SqlProgramLimitExceeded, encrypt(std.testing.allocator, expensive, .binary, "value", "pass", &entropy, 1024, &limited));
+}
+
+test "pgcrypto signing primary binds the ECDSA curve to canonical point framing" {
+    // Prefixes through the uncompressed point marker from GnuPG 2.5.
+    // The profile only inspects framing, never uses this point as a key.
+    for ([_]struct { []const u8, usize }{
+        .{ "046b20a04a13052b8104000a020304", 64 },
+        .{ "046b20a04b13092b2403030208010107020304", 64 },
+        .{ "046b20a04c13092b240303020801010b030304", 96 },
+        .{ "046b20a04d13092b240303020801010d040304", 128 },
+    }) |example| {
+        var bytes: [148]u8 = @splat(0);
+        const header = try std.fmt.hexToBytes(&bytes, example[0]);
+        const body = bytes[0 .. header.len + example[1]];
+        try validatePrimary(body);
+        try std.testing.expectError(error.InvalidPgpMessage, validatePrimary(body[0 .. body.len - 1]));
+        try std.testing.expectError(error.InvalidPgpMessage, validatePrimary(bytes[0 .. body.len + 1]));
+        header[header.len - 1] = 2; // compressed point
+        try std.testing.expectError(error.InvalidPgpMessage, validatePrimary(body));
+        header[header.len - 1] = 4;
+        header[header.len - 4] = 0xff;
+        try std.testing.expectError(error.UnsupportedPgpProfile, validatePrimary(body));
+    }
 }
 
 test "pgcrypto public sessions require one canonical encryption subkey and bounded work" {

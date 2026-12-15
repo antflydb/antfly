@@ -946,6 +946,9 @@ Expire-Date: 0
                 timeout=90,
             )
             public = subprocess.check_output([*command, "--export"], timeout=15)
+            certificate = subprocess.check_output(
+                [*command, "--armor", "--export"], text=True, timeout=15
+            )
             private = subprocess.check_output(
                 [*command, "--export-secret-keys"], timeout=15
             )
@@ -955,7 +958,7 @@ Expire-Date: 0
                 check=True,
                 timeout=15,
             )
-    return public, private
+    return public, private, certificate
 
 
 def _fragment_rsa_subkey(public, width):
@@ -993,6 +996,10 @@ def _fragment_rsa_subkey(public, width):
         ("nistp256", 3072),
         ("nistp384", 3072),
         ("nistp521", 3072),
+        ("secp256k1", 3072),
+        ("brainpoolP256r1", 3072),
+        ("brainpoolP384r1", 3072),
+        ("brainpoolP512r1", 3072),
     ],
 )
 def test_pgcrypto_public_recipient_through_pgwire(monkeypatch, primary, width):
@@ -1005,22 +1012,20 @@ def test_pgcrypto_public_recipient_through_pgwire(monkeypatch, primary, width):
     binary = harness.resolve_binary_path(
         os.environ.get("ANTFLY_BIN", str(harness.DEFAULT_ANTFLY_BIN))
     )
-    public, private = _recipient_keys(primary, width)
+    public, private, certificate = _recipient_keys(primary, width)
     server = harness.StandaloneAntflyServer(binary, "127.0.0.1", 0, pgwire=True)
     success = False
+    connection = {
+        "host": "127.0.0.1",
+        "port": server.pgwire_port,
+        "dbname": "default",
+        "user": "admin",
+        "password": harness.AUTH_BOOTSTRAP_PASSWORD,
+        "sslmode": "disable",
+        "autocommit": True,
+    }
     try:
-        with (
-            postgres() as reference,
-            psycopg.connect(
-                host="127.0.0.1",
-                port=server.pgwire_port,
-                dbname="default",
-                user="admin",
-                password=harness.AUTH_BOOTSTRAP_PASSWORD,
-                sslmode="disable",
-                autocommit=True,
-            ) as antfly,
-        ):
+        with postgres() as reference, psycopg.connect(**connection) as antfly:
             reference.execute("CREATE EXTENSION pgcrypto")
             expected = reference.execute("SELECT pgp_key_id(%s)", (public,)).fetchone()
             fragmented = _fragment_rsa_subkey(public, width)
@@ -1093,6 +1098,43 @@ def test_pgcrypto_public_recipient_through_pgwire(monkeypatch, primary, width):
             with pytest.raises(psycopg.Error) as failure:
                 antfly.execute("SELECT pgp_pub_encrypt('value','key'::text)")
             assert failure.value.sqlstate == "42883"
+
+            # A malformed certificate must not echo a literal plaintext in
+            # diagnostics or leave it in the stopped server's query logs.
+            marker = secrets.token_hex(32)
+            invalid_query = psycopg.sql.SQL(
+                "SELECT pgp_pub_encrypt({}, 'bad key'::bytea)"
+            ).format(psycopg.sql.Literal(marker))
+            with pytest.raises(psycopg.Error) as failure:
+                antfly.execute(invalid_query)
+            assert failure.value.sqlstate == "39000"
+            assert marker not in str(failure.value)
+
+            # Store a value addressed to the external recipient. Neither
+            # the SQL statement nor the restart needs a local private key.
+            assert reference.execute(
+                "SELECT dearmor(%s)", (certificate,), prepare=True
+            ).fetchone() == (public,)
+            antfly.execute("CREATE TABLE inbox (id BIGINT PRIMARY KEY, body bytea)")
+            antfly.execute(
+                "INSERT INTO inbox (id, body) VALUES "
+                "(1, pgp_pub_encrypt(%s, dearmor(%s), 'cipher-algo=aes256'))",
+                (marker, certificate),
+                prepare=True,
+            )
+            stored = antfly.execute("SELECT body FROM inbox WHERE id = 1").fetchone()[0]
+            antfly.close()
+            server.pause()
+            assert_no_cleartext(server.root, (marker.encode(),))
+            server.restart()
+            with psycopg.connect(**connection) as reopened:
+                recovered, recipient = reopened.execute(
+                    "SELECT body, pgp_key_id(body) FROM inbox WHERE id = 1"
+                ).fetchone()
+                assert (recovered, recipient) == (stored, expected[0])
+            assert reference.execute(
+                "SELECT pgp_pub_decrypt(%s, %s)", (recovered, private), prepare=True
+            ).fetchone() == (marker,)
         success = True
     finally:
         server.stop(test_failed=not success)
