@@ -7085,12 +7085,15 @@ a supported unsourced header, dimensions and exact component bits.
 A failed proof takes the ordinary read path. Run the standalone tests
 with `--suite-filter 'split matrix payload proof' --require-no-skips`
 both ways, then `--suite-filter 'replay matrix reads exact native base' --require-no-skips`.
-The mixed-origin cosine fixture with three source deltas reused
-526 of 789 candidates and checked all 834 transformed rows.
+To reproduce the mixed-origin fixture, set `ANTFLY_BENCH_SPLIT_COSINE=1`,
+`ANTFLY_BENCH_SPLIT_SOURCE_DELTAS=3` and `ANTFLY_BENCH_METRICS=1`.
+With proof enabled, the fixture reused 526 of 789 candidates and
+checked all 834 transformed rows.
 
 The table follows execution order. Times to applied sequence and
-broad rank one start at worker resume. Reads and bytes cover the
-replay interval. Open measures the cold standalone DB reopen.
+broad rank one start at final write acknowledgement, before the worker
+resumes. Device reads and bytes use a separate baseline sampled just
+before resume. Open measures the cold standalone DB reopen.
 
 | Arm | Target | Reads | Bytes | Applied s | Rank one s | Write p95 ms | Concurrent reads | Open s |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
