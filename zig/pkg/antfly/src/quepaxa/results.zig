@@ -603,7 +603,7 @@ pub const Results = struct {
                 cuts: u16 = 0,
                 buffer: [max_bytes]u8 = undefined,
 
-                fn append(self: *Writer, output: *std.Io.Writer, frame: *const CompactFrame, epoch: u64, prior: [32]u8) !void {
+                fn append(self: *Writer, output: *std.Io.Writer, value: u256, code: u32, epoch: u64, prior: [32]u8) !void {
                     if (self.count == 0) {
                         self.buffer[0..32].* = prior;
                         std.mem.writeInt(u64, self.buffer[32..40], epoch, .little);
@@ -614,8 +614,8 @@ pub const Results = struct {
                     }
                     self.epoch = epoch;
                     const record = self.buffer[Block.header_size + self.count * record_size ..][0..record_size];
-                    record[0..32].* = frame[28..60].*;
-                    record[32..36].* = frame[92..96].*;
+                    std.mem.writeInt(u256, record[0..32], value, .big);
+                    std.mem.writeInt(u32, record[32..36], code, .little);
                     self.count += 1;
                     if (self.count == capacity) try self.flush(output);
                 }
@@ -774,28 +774,38 @@ pub const Results = struct {
 
         fn writeCommitted(self: JournalWriter, frame: *const Frame, epoch: u64, prior: [32]u8) !void {
             if (self.block) |block| {
-                const compact = try encodeCompact(frame, self.tags);
-                return block.append(self.writer, &compact, epoch, prior);
+                const value = std.mem.readInt(u256, frame[28..60], .big);
+                return block.append(self.writer, value, try compactCode(frameObservation(frame), self.tags), epoch, prior);
             }
             return self.write(frame);
+        }
+
+        fn writeOutcome(self: JournalWriter, group: u64, application: u64, index: u64, value: u256, hash: [32]u8, observation: Observation, epoch: u64, prior: [32]u8) !void {
+            if (self.block) |block|
+                return block.append(self.writer, value, try compactCode(observation, self.tags), epoch, prior);
+            switch (self.format) {
+                .legacy => try self.writer.writeAll(&try encodeFrame(group, application, index, value, hash, observation)),
+                .compact => try self.writeCompact(&try encodeCompactOutcome(group, application, index, value, hash, observation, self.tags)),
+            }
         }
 
         fn write(self: JournalWriter, frame: *const Frame) !void {
             switch (self.format) {
                 .legacy => try self.writer.writeAll(frame),
-                .compact => {
-                    const compact = try encodeCompact(frame, self.tags);
-                    switch (self.archive orelse return self.writer.writeAll(&compact)) {
-                        .full_prefix => try self.writer.writeAll(compact[28..112]),
-                        .derived_prefix => {
-                            // Keep the checksum over the original full frame.
-                            // The reader supplies the prefix from the consensus history.
-                            try self.writer.writeAll(compact[28..60]);
-                            try self.writer.writeAll(compact[92..112]);
-                        },
-                        .blocked_prefix => unreachable,
-                    }
+                .compact => try self.writeCompact(&try encodeCompact(frame, self.tags)),
+            }
+        }
+
+        fn writeCompact(self: JournalWriter, compact: *const CompactFrame) !void {
+            switch (self.archive orelse return self.writer.writeAll(compact)) {
+                .full_prefix => try self.writer.writeAll(compact[28..112]),
+                .derived_prefix => {
+                    // Keep the checksum over the original full frame.
+                    // The reader supplies the prefix from the consensus history.
+                    try self.writer.writeAll(compact[28..60]);
+                    try self.writer.writeAll(compact[92..112]);
                 },
+                .blocked_prefix => unreachable,
             }
         }
     };
@@ -827,10 +837,16 @@ pub const Results = struct {
                 else => return error.InvalidApplicationResult,
             };
             const committed = try log.extendCommittedPrefix(slot, hash);
-            if (writer) |out| {
-                const frame = try encodeFrame(log.config.group, log.config.application, slot, committed.value, committed.hash, observation);
-                try out.writeCommitted(&frame, committed.epoch, hash);
-            }
+            if (writer) |out| try out.writeOutcome(
+                log.config.group,
+                log.config.application,
+                slot,
+                committed.value,
+                committed.hash,
+                observation,
+                committed.epoch,
+                hash,
+            );
             hash = committed.hash;
         }
         if (remaining != 0) return error.InvalidApplicationResultsLength;
@@ -916,20 +932,47 @@ pub const Results = struct {
         return frame;
     }
 
-    // Preserve the original scope, decision, prefix, and full checksum.
+    fn frameObservation(frame: *const Frame) Observation {
+        const len = frame[92];
+        if (len == 0) return .{};
+        return .{
+            .rejection = frame[93..][0..len],
+            .primary_effect_absent = len < tag_max and frame[primary_effect_absent_offset] == 1,
+        };
+    }
+
+    fn compactCode(result: Observation, tags: ?TagCodec) !u32 {
+        const tag = result.rejection orelse return 0;
+        if (tag.len == 0 or tag.len > tag_max) return error.InvalidApplicationResult;
+        const codec = tags orelse return error.UnsupportedApplicationResult;
+        const id = codec.encode(tag) orelse return error.UnsupportedApplicationResult;
+        const absent = result.primary_effect_absent and tag.len < tag_max;
+        return @as(u32, id) | (@as(u32, @intFromBool(absent)) << 31);
+    }
+
+    fn finishCompact(frame: *CompactFrame, code: u32) void {
+        std.mem.writeInt(u32, frame[92..96], code, .little);
+        std.crypto.hash.Blake3.hash(frame[0..96], frame[96..128], .{});
+    }
+
     // A stable tag ID and effect flag replace the legacy padded tag area.
     fn encodeCompact(frame: *const Frame, tags: ?TagCodec) !CompactFrame {
         var compact: CompactFrame = undefined;
         compact[0..4].* = "QOR2".*;
         compact[4..92].* = frame[4..92].*;
-        const n = frame[92];
-        const id: u31 = if (n == 0) 0 else blk: {
-            const codec = tags orelse return error.UnsupportedApplicationResult;
-            break :blk codec.encode(frame[93..][0..n]) orelse return error.UnsupportedApplicationResult;
-        };
-        const absent = n != 0 and n < tag_max and frame[primary_effect_absent_offset] == 1;
-        std.mem.writeInt(u32, compact[92..96], @as(u32, id) | (@as(u32, @intFromBool(absent)) << 31), .little);
-        std.crypto.hash.Blake3.hash(compact[0..96], compact[96..128], .{});
+        finishCompact(&compact, try compactCode(frameObservation(frame), tags));
+        return compact;
+    }
+
+    fn encodeCompactOutcome(group: u64, application: u64, index: u64, value: u256, hash: [32]u8, observation: Observation, tags: ?TagCodec) !CompactFrame {
+        var compact: CompactFrame = undefined;
+        compact[0..4].* = "QOR2".*;
+        std.mem.writeInt(u64, compact[4..12], group, .little);
+        std.mem.writeInt(u64, compact[12..20], application, .little);
+        std.mem.writeInt(u64, compact[20..28], index, .little);
+        std.mem.writeInt(u256, compact[28..60], value, .big);
+        compact[60..92].* = hash;
+        finishCompact(&compact, try compactCode(observation, tags));
         return compact;
     }
 
@@ -966,8 +1009,8 @@ pub const Results = struct {
                 try self.file.writePositionalAll(self.io, &frame, position);
             },
             .compact => {
-                const frame = try buildFrame(self.group, self.application, index, value, hash, result);
-                try self.file.writePositionalAll(self.io, &try encodeCompact(&frame, self.observer.compact_tags), position);
+                const frame = try encodeCompactOutcome(self.group, self.application, index, value, hash, result, self.observer.compact_tags);
+                try self.file.writePositionalAll(self.io, &frame, position);
             },
         }
         try self.file.sync(self.io);
@@ -1085,6 +1128,14 @@ test "packed receipt snapshots reconstruct original success and rejection outcom
         .base_index = 4,
         .format = .compact,
     };
+    var expected_compact: [384]u8 = undefined;
+    try std.testing.expectEqual(expected_compact.len, try compact_file.readPositionalAll(io, &expected_compact, 0));
+    try compact_results.append(5, 10, try log.prefixHash(5), .{});
+    try compact_results.append(6, 12, try log.prefixHash(6), .{ .rejection = "Conflict" });
+    try compact_results.append(7, 14, try log.prefixHash(7), .{ .rejection = "Conflict", .primary_effect_absent = true });
+    var direct_compact: @TypeOf(expected_compact) = undefined;
+    try std.testing.expectEqual(direct_compact.len, try compact_file.readPositionalAll(io, &direct_compact, 0));
+    try std.testing.expectEqualSlices(u8, &expected_compact, &direct_compact);
     try std.testing.expect((try compact_results.outcome(7, 14, try log.prefixHash(7))).primary_effect_absent);
     try std.testing.expectError(error.WrongApplicationResult, compact_results.outcome(7, 13, try log.prefixHash(7)));
     try std.testing.expectError(error.WrongApplicationHistory, compact_results.outcome(7, 14, try log.prefixHash(6)));
@@ -1109,6 +1160,17 @@ test "packed receipt snapshots reconstruct original success and rejection outcom
     rotated.archive = archive;
     try std.testing.expectEqual(.blocked_prefix, archive.layout);
     try std.testing.expectEqual(100 + 42 + 3 * 36 + 32, try archive.file.length(io));
+    // The compact archive is identical whether its source is a packed
+    // outcome stream or the original checksummed journal frames.
+    const framed_archive = try dir.dir.createFile(io, "framed-archive", .{ .read = true });
+    defer framed_archive.close(io);
+    var framed_input = std.Io.Reader.fixed(&original);
+    try Results.writeArchive(log, 7, io, framed_archive, &framed_input, original.len, .frames, compact_results.observer, .blocked_prefix);
+    var archived_bytes: [100 + 42 + 3 * 36 + 32]u8 = undefined;
+    var framed_bytes: @TypeOf(archived_bytes) = undefined;
+    try std.testing.expectEqual(archived_bytes.len, try archive.file.readPositionalAll(io, &archived_bytes, 0));
+    try std.testing.expectEqual(framed_bytes.len, try framed_archive.readPositionalAll(io, &framed_bytes, 0));
+    try std.testing.expectEqualSlices(u8, &archived_bytes, &framed_bytes);
     try std.testing.expect(!(try rotated.recover(log, 7, try log.prefixHash(7))));
     try std.testing.expect((try rotated.outcome(7, 14, try log.prefixHash(7))).primary_effect_absent);
     try std.testing.expectError(error.WrongApplicationHistory, rotated.outcome(7, 14, try log.prefixHash(6)));
