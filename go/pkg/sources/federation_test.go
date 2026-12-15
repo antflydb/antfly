@@ -22,6 +22,8 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"os/exec"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -83,6 +85,16 @@ func TestFederationStandaloneHTTP(t *testing.T) {
 	require.Equal(t, int32(1), calls.Load())
 	require.Len(t, out.Hits, 1)
 	require.Equal(t, "docs", out.Hits[0].SourceId)
+	if bin := os.Getenv("GREPAF_TEST_BINARY"); bin != "" {
+		cmd := exec.CommandContext(ctx, bin, "--source", "docs", "--search", "protocol", "--allow-live", "--json")
+		cmd.Env = []string{"HOME=" + t.TempDir(), "ANTFLY_SOURCES_URL=" + server.URL + "/sources/v1", "ANTFLY_SOURCES_TOKEN=" + svc.token}
+		raw, err := cmd.CombinedOutput()
+		require.NoError(t, err, "%s", raw)
+		var got management.RankedResponse
+		require.NoError(t, json.Unmarshal(raw, &got))
+		require.Equal(t, out.Hits, got.Hits)
+		require.Equal(t, int32(2), calls.Load())
+	}
 	req, _ := http.NewRequest("GET", server.URL+"/sources/v1/search/catalog", nil)
 	w := httptest.NewRecorder()
 	svc.ServeHTTP(w, req)
