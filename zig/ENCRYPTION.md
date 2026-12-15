@@ -41,10 +41,11 @@ verify recovery from a retained copy after rotation.
   MATCH predicates borrow the admitted source and keep their own decision
   caches. Resolver candidates bind the target table grant before point,
   bulk and ranked reads. For recorded context artifacts, keep the admitted
-  source names through execution. Recheck physical-to-logical mappings
-  and unrestricted producer grants before returning owned JSON, starting
-  a stream or handing off a typed or native graph result. A change during
-  an already started stream cannot retract bytes already delivered.
+  source names through execution. Preserve foreign target grants and
+  projection audiences across graph retries. Recheck those grants, audiences,
+  physical-to-logical mappings and unrestricted producer grants before returning
+  owned JSON, starting a stream or handing off a typed or native graph result.
+  Revocation cannot retract bytes already delivered.
 - **Proofs.** The [shared policy](pkg/antfly/src/metadata/hybrid_proof.zig)
   negotiates managed file, initial foreign key retirement, SQL binding and
   relational index proof versions. A durable hybrid requirement blocks
@@ -4229,17 +4230,30 @@ predicate or producer audience discards the assembled results. For local
 database users and API keys with a bound user instance, target and
 producer checks compare the request predicate to the current credential's
 resolved row policy, including metadata references. A change requires a
-fresh query. This check runs at the graph result boundary. It does not
-establish an atomic policy snapshot through later response delivery.
+fresh query. Each attempt checks its grants at the graph result boundary.
 
 The public query coordinator retains the recorded artifact producers
 through native and lake execution. At handoff it resolves their logical
 names again and checks unrestricted read access against the admitted
 identity and live policy. The guard runs before the stream starts or a
 typed or native graph consumer receives a borrowed result. If execution
-falls back to owned JSON, a failed check discards the response. This
-covers producer access for the admitted artifact audience. Foreign graph
-targets still have their own graph result boundary.
+falls back to owned JSON, a failed check discards the response.
+
+For graph queries the same handoff also rechecks foreign targets and
+projection audiences. The coordinator records successful admissions
+across attempts, including retries. It retains one copy per distinct
+physical target and ordered field list. Repeated projections must match
+the original audience. This request-wide record has a separate allocation
+limit equal to the graph retained state limit. When a system catalog is
+present, handoff resolves the targets at the admitted catalog revision
+using fresh forward and reverse lookup caches. These checks precede
+delivery and do not lock policy for the duration of a stream.
+
+Stripped Debug CLI `909f0bbbd533` passed all ten graph cases in
+[test_context_sources_auth.py](e2e/antfly/test_context_sources_auth.py)
+on directories and encrypted APFS volumes. The focused HTTP tests also
+changed the catalog revision or revoked a foreign grant between graph
+completion and handoff. Both changes blocked delivery.
 
 Stripped Debug CLI `3753f0812bbf` passed all 21 context source cases
 on local servers, including directory and encrypted APFS variants.

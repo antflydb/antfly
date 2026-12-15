@@ -236,7 +236,9 @@ class QueryAuthorizationPolicy(unittest.TestCase):
         source = (ROOT / "antfly/src/api/http_server.zig").read_text()
         start = source.index("fn executePlainPublicTableQueryWithDelivery(")
         ts = tokens(
-            source[start : source.index("const CatalogGraphReadContext", start)]
+            source[
+                start : source.index("const CatalogGraphReadContext = struct", start)
+            ]
         )
         values = [token.value for token in ts]
         body = values[values.index("{") + 1 :]
@@ -249,6 +251,25 @@ class QueryAuthorizationPolicy(unittest.TestCase):
         self.assertIn("lake_request,guarded_delivery,resolver.lake_scope", flow)
         self.assertIn("constnative_delivery=if(guarded_delivery)", flow)
         self.assertEqual(flow.count("returnrelease.finish(alloc,result);"), 2)
+
+    def test_graph_grants_reach_delivery_with_fresh_catalog_resolution(self):
+        source = (ROOT / "antfly/src/api/http_server.zig").read_text()
+        start = source.index("const DerivedRead = struct")
+        end = source.index("const CatalogGraphReadContext = struct", start)
+        guard, execution = source[start:end].split(
+            "fn executePlainPublicTableQueryWithDelivery("
+        )
+        guard = "".join(t.value for t in tokens(guard))
+        execution = "".join(t.value for t in tokens(execution))
+        self.assertIn("foreign=qa.ForeignReads.init(retained.allocator(),", execution)
+        self.assertIn("consttracked=foreign.authorizer();", execution)
+        self.assertIn("query_req.req.graph_table_read_authorizer=auth;", execution)
+        self.assertIn(".foreign=&foreign,", execution)
+        self.assertIn("fresh.resolver=&resolver;", guard)
+        self.assertIn(".revision=admitted.resolver.revision", guard)
+        self.assertIn(
+            "self.foreign.revalidateWith(self.alloc,fresh.authorizer())", guard
+        )
 
     def test_graph_attempt_rechecks_foreign_grants_before_returning_results(self):
         source = (ROOT / "antfly/src/api/distributed_graph.zig").read_text()

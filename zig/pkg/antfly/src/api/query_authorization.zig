@@ -148,7 +148,7 @@ pub const ForeignReads = struct {
     arena: std.heap.ArenaAllocator,
     original: ?types.GraphTableReadAuthorizer,
     tables: std.StringArrayHashMapUnmanaged(Table) = .empty,
-    projections: std.ArrayList(Projection) = .empty,
+    projections: std.HashMapUnmanaged(Projection, types.RecordedContextAudience, Projection.Context, 80) = .empty,
 
     const Table = struct {
         physical: []const u8,
@@ -166,7 +166,24 @@ pub const ForeignReads = struct {
     const Projection = struct {
         physical: []const u8,
         fields: []const []const u8,
-        audience: types.RecordedContextAudience,
+
+        const Context = struct {
+            pub fn hash(_: Context, key: Projection) u64 {
+                var h = std.hash.Wyhash.init(0);
+                append(&h, key.physical);
+                for (key.fields) |field| append(&h, field);
+                return h.final();
+            }
+
+            fn append(h: *std.hash.Wyhash, bytes: []const u8) void {
+                h.update(std.mem.asBytes(&bytes.len));
+                h.update(bytes);
+            }
+
+            pub fn eql(_: Context, left: Projection, right: Projection) bool {
+                return std.mem.eql(u8, left.physical, right.physical) and same(left.fields, right.fields);
+            }
+        };
     };
 
     pub fn init(alloc: std.mem.Allocator, original: ?types.GraphTableReadAuthorizer) ForeignReads {
@@ -214,17 +231,22 @@ pub const ForeignReads = struct {
     fn project(ctx: ?*const anyopaque, physical: []const u8, fields: []const []const u8) anyerror!types.RecordedContextAudience {
         const self: *ForeignReads = @ptrCast(@alignCast(@constCast(ctx.?)));
         const audience = try self.original.?.authorizeProjection(physical, fields);
-        // Both the requested field slice and the callback's borrowed audience
-        // can expire as soon as this operation finishes hydration.
+        // An attempt may revisit a projection during hydration or its own
+        // release check. Always ask for fresh admission, retaining one immutable
+        // snapshot per projection through the outer result handoff.
+        const key: Projection = .{ .physical = physical, .fields = fields };
+        if (self.projections.get(key)) |prior| {
+            try checkAudience(prior, audience);
+            return audience;
+        }
         const a = self.arena.allocator();
-        try self.projections.append(a, .{
+        try self.projections.put(a, .{
             .physical = try a.dupe(u8, physical),
             .fields = try strings(a, fields),
-            .audience = .{
-                .all_artifacts = audience.all_artifacts,
-                .artifacts = try strings(a, audience.artifacts),
-                .allowed_source_ids = try strings(a, audience.allowed_source_ids),
-            },
+        }, .{
+            .all_artifacts = audience.all_artifacts,
+            .artifacts = try strings(a, audience.artifacts),
+            .allowed_source_ids = try strings(a, audience.allowed_source_ids),
         });
         return audience;
     }
@@ -235,18 +257,32 @@ pub const ForeignReads = struct {
         return true;
     }
 
+    fn checkAudience(prior: types.RecordedContextAudience, current: types.RecordedContextAudience) !void {
+        if (current.all_artifacts != prior.all_artifacts or
+            !same(current.artifacts, prior.artifacts) or
+            !same(current.allowed_source_ids, prior.allowed_source_ids)) return error.Forbidden;
+    }
+
+    pub fn empty(self: *const ForeignReads) bool {
+        return self.tables.count() == 0 and self.projections.count() == 0;
+    }
+
     pub fn revalidate(self: *const ForeignReads, alloc: std.mem.Allocator) !void {
-        const original = self.original orelse return;
+        try self.revalidateWith(alloc, self.original orelse return);
+    }
+
+    /// At final delivery a new catalog resolver must look up physical owners
+    /// again. The admitted resolver's cache only describes the original cut.
+    pub fn revalidateWith(self: *const ForeignReads, alloc: std.mem.Allocator, original: types.GraphTableReadAuthorizer) !void {
         for (self.tables.keys(), self.tables.values()) |logical, prior| {
             var current = try original.authorize(alloc, logical);
             defer current.deinit(alloc);
             try prior.check(logical, current);
         }
-        for (self.projections.items) |prior| {
-            const current = try original.authorizeProjection(prior.physical, prior.fields);
-            if (current.all_artifacts != prior.audience.all_artifacts or
-                !same(current.artifacts, prior.audience.artifacts) or
-                !same(current.allowed_source_ids, prior.audience.allowed_source_ids)) return error.Forbidden;
+        var it = self.projections.iterator();
+        while (it.next()) |entry| {
+            const key = entry.key_ptr.*;
+            try checkAudience(entry.value_ptr.*, try original.authorizeProjection(key.physical, key.fields));
         }
     }
 };
@@ -296,10 +332,13 @@ test "artifact graph expansion rechecks foreign ownership rows and borrowed audi
     }
     var fields = [_][]const u8{"brief"};
     _ = try scoped.authorizeProjection("table:4", &fields);
+    _ = try scoped.authorizeProjection("table:4", &.{"brief"});
+    try std.testing.expectEqual(1, reads.projections.count());
     fields[0] = "changed";
     try reads.revalidate(a);
     try std.testing.expectEqual(@as(usize, 3), fixture.calls);
     fixture.source[2] = '2';
+    try std.testing.expectError(error.Forbidden, scoped.authorizeProjection("table:4", &.{"brief"}));
     try std.testing.expectError(error.Forbidden, reads.revalidate(a));
     fixture.source[2] = '1';
     fixture.physical = "table:5";

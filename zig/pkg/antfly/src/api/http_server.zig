@@ -20146,6 +20146,28 @@ pub const ApiHttpServer = struct {
         }
     }
 
+    const DerivedRead = struct {
+        alloc: std.mem.Allocator,
+        source: ?ArtifactRead,
+        foreign: *const @import("query_authorization.zig").ForeignReads,
+        catalog: ?*const CatalogGraphReadContext,
+
+        pub fn revalidate(self: *const DerivedRead) !void {
+            if (self.source) |source| try source.revalidate();
+            if (self.foreign.empty()) return;
+            const admitted = self.catalog orelse return self.foreign.revalidate(self.alloc);
+            try admitted.context.ensureActive();
+            // The query resolver caches both forward and reverse lookups.
+            // Reuse the admitted revision but neither cache nor response names.
+            var arena = std.heap.ArenaAllocator.init(self.alloc);
+            defer arena.deinit();
+            var resolver = CatalogQueryResolver{ .arena = arena.allocator(), .revision = admitted.resolver.revision };
+            var fresh = admitted.*;
+            fresh.resolver = &resolver;
+            try self.foreign.revalidateWith(self.alloc, fresh.authorizer());
+        }
+    };
+
     fn executePlainPublicTableQueryWithDelivery(
         self: *ApiHttpServer,
         alloc: std.mem.Allocator,
@@ -20243,13 +20265,10 @@ pub const ApiHttpServer = struct {
             error.InvalidSchemaUpdateRequest, error.InvalidTableIndexMetadata => return error.InvalidQueryRequest,
             else => return err,
         };
-        var release = @import("query_authorization.zig").Release(ArtifactRead){
-            .grant = if (authenticated_identity) |identity|
-                try self.requireContextIndexQueryRead(resolver, source, table_name, &query_req.req, identity)
-            else
-                null,
-        };
-        const guarded_delivery = release.wrap(delivery);
+        const source_grant = if (authenticated_identity) |identity|
+            try self.requireContextIndexQueryRead(resolver, source, table_name, &query_req.req, identity)
+        else
+            null;
         self.validateQuerySortWithResolver(table_name, query_req.req, resolver) catch |err| switch (err) {
             error.TableNotFound => return error.TableNotFound,
             error.InvalidSchemaUpdateRequest => return error.InvalidQueryRequest,
@@ -20271,14 +20290,39 @@ pub const ApiHttpServer = struct {
         const needs_graph_binding = query_req.req.graph_queries.len > 0 or
             query_req.req.graph_retrievers.len > 0 or
             @import("distributed_reachable.zig").requestHasLeaf(query_req.req);
-        if (self.source.vtable.system_catalog != null and needs_graph_binding) {
-            query_req.req.graph_table_read_authorizer = .{ .ctx = &graph_binding, .authorize_table = CatalogGraphReadContext.authorize, .authorize_projection = CatalogGraphReadContext.authorizeProjection, .response_names = &resolver.graph_response_names };
+        const catalog_graph = self.source.vtable.system_catalog != null and needs_graph_binding;
+        if (catalog_graph) {
+            query_req.req.graph_table_read_authorizer = graph_binding.authorizer();
         } else if (authenticated_identity) |*identity| {
             attachGraphTableReadAuthorizer(&query_req.req, identity);
         }
+
+        // Graph attempts have their own transient budget and release checks.
+        // Keep the union of admitted grants across retries until final delivery.
+        const qa = @import("query_authorization.zig");
+        const work = @import("antfly_local_sources").graph_work_budget;
+        var budget = work.WorkBudget.initWithLimits(query_req.req.graph_execution_limits);
+        var retained = work.RetainedAllocator{ .backing = alloc, .budget = &budget };
+        var foreign = qa.ForeignReads.init(retained.allocator(), if (needs_graph_binding) query_req.req.graph_table_read_authorizer else null);
+        defer foreign.deinit();
+        const tracked = foreign.authorizer();
+        if (tracked) |auth| query_req.req.graph_table_read_authorizer = auth;
+        var release = qa.Release(DerivedRead){
+            .grant = if (source_grant != null or tracked != null) .{
+                .alloc = alloc,
+                .source = source_grant,
+                .foreign = &foreign,
+                .catalog = if (catalog_graph) &graph_binding else null,
+            } else null,
+        };
+        const guarded_delivery = release.wrap(delivery);
         const lake_request: api_operation.RequestContext = .{ .deadline_ns = request_deadline_ns, .cancellation = cancellation orelse .none };
         if (try self.queryTableDefinition(resolver.arena, resolver, table_name, lake_request)) |table| {
-            if (try @import("lake_index_text_query.zig").executeScopedWithDelivery(alloc, self, table, query_req.req, lake_request, guarded_delivery, resolver.lake_scope)) |result| return release.finish(alloc, result);
+            const lake = @import("lake_index_text_query.zig").executeScopedWithDelivery(alloc, self, table, query_req.req, lake_request, guarded_delivery, resolver.lake_scope) catch |err| {
+                if (err == error.OutOfMemory and retained.denied) return error.GraphWorkBudgetExceeded;
+                return err;
+            };
+            if (lake) |result| return release.finish(alloc, result);
         }
         if (query_req.req.remote_snapshot != null and query_req.req.native_query_cut == null) return error.InvalidQueryRequest;
         // Source-program preparation is a physical delivery choice, not a
@@ -20304,6 +20348,7 @@ pub const ApiHttpServer = struct {
                 if (query_req.req.native_query_cut) |cut| if (!cut.create) return error.RetainedQuerySnapshotUnavailable;
                 return err;
             },
+            error.OutOfMemory => if (retained.denied) return error.GraphWorkBudgetExceeded else return err,
             error.InvalidArgument => return error.InvalidQueryRequest,
             else => return err,
         }) orelse return error.TableNotFound;
@@ -20317,6 +20362,10 @@ pub const ApiHttpServer = struct {
         resolver: *CatalogQueryResolver,
 
         reads: ?table_reads.TableReadSource = null,
+
+        fn authorizer(self: *CatalogGraphReadContext) db_mod.types.GraphTableReadAuthorizer {
+            return .{ .ctx = self, .authorize_table = authorize, .authorize_projection = authorizeProjection, .response_names = &self.resolver.graph_response_names };
+        }
 
         fn authorizeProjection(ctx: ?*const anyopaque, physical_name: []const u8, fields: []const []const u8) anyerror!db_mod.types.RecordedContextAudience {
             const self: *const @This() = @ptrCast(@alignCast(ctx orelse return error.Forbidden));
@@ -73462,7 +73511,7 @@ test "external lake query cleanup scheduler continues productive checkpoint reti
     }
 }
 
-test "system catalog graph physical endpoints recheck logical grants and binding epochs" {
+test "system catalog graph physical endpoints recheck logical grants and binding epochs at artifact graph expansion delivery" {
     const a = std.testing.allocator;
     const target: system_catalog.Target = .{ .database = "analytics", .table = "entities" };
     const key = try target.resourceNameAlloc(a);
@@ -73514,7 +73563,15 @@ test "system catalog graph physical endpoints recheck logical grants and binding
     defer arena.deinit();
     var resolver: ApiHttpServer.CatalogQueryResolver = .{ .arena = arena.allocator() };
     var context: ApiHttpServer.CatalogGraphReadContext = .{ .server = &server, .identity = identity, .context = .{}, .resolver = &resolver };
-    var allowed = try ApiHttpServer.CatalogGraphReadContext.authorize(&context, a, "table:entities");
+    const qa = @import("query_authorization.zig");
+    var foreign = qa.ForeignReads.init(a, context.authorizer());
+    defer foreign.deinit();
+    var attempt = qa.ForeignReads.init(a, foreign.authorizer());
+    defer attempt.deinit();
+    const release = qa.Release(ApiHttpServer.DerivedRead){
+        .grant = .{ .alloc = a, .source = null, .foreign = &foreign, .catalog = &context },
+    };
+    var allowed = try attempt.authorizer().?.authorize(a, "table:entities");
     defer allowed.deinit(a);
     try std.testing.expect(allowed.allowed);
     try std.testing.expectEqualStrings("table:entities", allowed.physical_table_name.?);
@@ -73523,12 +73580,27 @@ test "system catalog graph physical endpoints recheck logical grants and binding
     var basename = try ApiHttpServer.CatalogGraphReadContext.authorize(&context, a, "entities");
     defer basename.deinit(a);
     try std.testing.expect(!basename.allowed);
+    try attempt.revalidate(a);
+    try std.testing.expectEqual(@as(usize, 2), fake.reverse_reads);
+    try std.testing.expectEqual(@as(usize, 1), fake.forward_reads);
+
+    // The graph completed successfully. Neither the cached reverse lookup nor
+    // the original response names may satisfy a handoff at a new revision.
+    fake.revision += 1;
+    try std.testing.expectError(error.CatalogGenerationChanged, release.finish(a, .{ .json = try a.dupe(u8, "{}") }));
+    fake.revision -= 1;
+    var result = try release.finish(a, .{ .json = try a.dupe(u8, "{}") });
+    defer result.deinit(a);
+    try std.testing.expectEqual(@as(usize, 3), fake.reverse_reads);
+    try std.testing.expectEqual(@as(usize, 2), fake.forward_reads);
+
     try auth.manager.removePermissionFromUser("graph-reader", key, .table);
     var revoked = try ApiHttpServer.CatalogGraphReadContext.authorize(&context, a, "table:entities");
     defer revoked.deinit(a);
     try std.testing.expect(!revoked.allowed);
-    try std.testing.expectEqual(@as(usize, 2), fake.reverse_reads);
-    try std.testing.expectEqual(@as(usize, 1), fake.forward_reads);
+    try std.testing.expectError(error.Forbidden, release.finish(a, .{ .json = try a.dupe(u8, "{}") }));
+    try std.testing.expectEqual(@as(usize, 4), fake.reverse_reads);
+    try std.testing.expectEqual(@as(usize, 2), fake.forward_reads);
     fake.revision += 1;
     try std.testing.expectError(error.CatalogGenerationChanged, ApiHttpServer.CatalogGraphReadContext.authorize(&context, a, "table:another"));
 }
