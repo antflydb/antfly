@@ -2561,6 +2561,7 @@ pub const IndexManager = struct {
     };
 
     pub const DenseIndex = struct {
+        stores_fields: bool = false,
         snapshot_pins: DenseSnapshotPins = .{},
         apply_mutex: *std.atomic.Mutex,
         capture_incarnation: u64 = 0,
@@ -15895,6 +15896,7 @@ pub const IndexManager = struct {
         // The durable cleanup tombstone prevents same-name admission until
         // finalization succeeds, so checkpoint and filesystem I/O need not hold
         // the catalog lock used by unrelated indexes.
+        if (self.primary_store) |primary| try @import("../dense_stored.zig").retire(self.alloc, primary, name);
         try apply_state.clearAppliedSequence(store, name);
         // A native-catalog text backend keeps its records in the database
         // file under each generation path's scope, not in the directories
@@ -26072,6 +26074,7 @@ pub const IndexManager = struct {
                 errdefer if (apply_mutex_owned) self.destroyIndexApplyMutex(apply_mutex);
 
                 var entry = DenseIndex{
+                    .stores_fields = dense_cfg.stores_fields,
                     .apply_mutex = apply_mutex,
                     .capture_incarnation = self.allocateDenseCaptureIncarnation(),
                     .config = try types.IndexConfig.clone(self.alloc, cfg),
@@ -29525,9 +29528,12 @@ pub const IndexManager = struct {
             defer pending_mappings.deinit(self.alloc);
             var metadata_presence_memo = DenseVectorMetadataPresenceMemo{};
             defer metadata_presence_memo.deinit(self.alloc);
+            var covering_rows = std.heap.ArenaAllocator.init(self.alloc);
+            defer covering_rows.deinit();
             var mapping_batch = try runtime_store.store.beginBatch();
             errdefer mapping_batch.abort();
 
+            const covered = entry.stores_fields and try @import("../dense_stored.zig").backfillPage(covering_rows.allocator(), &mapping_batch, entry.config, page.items);
             for (page.items) |doc| {
                 if (!visibleBaseDocumentRowKey(self, doc.key)) continue;
                 const raw_key = (try internal_keys.decodeStoredDocumentRowKeyAlloc(self.alloc, doc.key)) orelse continue;
@@ -29574,6 +29580,8 @@ pub const IndexManager = struct {
             if (items.items.len > 0) {
                 try self.insertDenseItems(entry, items.items);
                 try self.commitDenseVectorMappingsWithRollback(&mapping_batch, &mapping_batch, entry, entry.config.name, pending_mappings.items);
+            } else if (covered) {
+                try mapping_batch.commit();
             } else {
                 mapping_batch.abort();
             }
@@ -38619,6 +38627,7 @@ test "index catalog preserves malformed vector config for quarantine" {
 }
 
 const DenseConfig = struct {
+    stores_fields: bool = false,
     field_name: []u8,
     dims: u32,
     metric: vector_mod.DistanceMetric,
@@ -39607,6 +39616,9 @@ fn parseDenseConfig(alloc: Allocator, raw: []const u8) !DenseConfig {
     const dims = root.object.get("dims") orelse return error.InvalidIndexConfig;
     const metric = root.object.get("metric");
     const leann = try parseLeannDenseOptions(root.object);
+    if (root.object.get("stored_fields")) |fields| {
+        if (leann != null or !@import("../dense_stored.zig").valid(fields)) return error.InvalidIndexConfig;
+    }
 
     const embedding_names = try parseArtifactSourcesAlloc(alloc, root.object);
     errdefer {
@@ -39626,6 +39638,7 @@ fn parseDenseConfig(alloc: Allocator, raw: []const u8) !DenseConfig {
             null,
         .embedding_names = embedding_names,
         .leann = leann,
+        .stores_fields = root.object.contains("stored_fields"),
         .external = if (root.object.get("external")) |value|
             switch (value) {
                 .bool => value.bool,

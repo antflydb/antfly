@@ -795,6 +795,8 @@ pub const CreateEmbeddingsIndexRequest = struct {
     leann: ?LeannIndexConfig = null,
     /// Whether to use in-memory only storage (dense only)
     mem_only: ?bool = null,
+    /// Top-level document fields to store for dense HBC projections. Queries fall back to the source document when coverage is incomplete.
+    stored_fields: ?[]const []const u8 = null,
     /// RaBitQ bits per dimension for dense indexes (dense only). Fixed when the index is created. HBC (default 4, or 1 for a single dimension): values above 1 also store extended RaBitQ codes and use them to rescore candidates, which improves recall and reduces exact reranking at the cost of index size (about dims * bits / 8 extra bytes per vector). Values above 1 enable a random rotation of vectors. LEANN (default 4 with the rabitq quantizer; pq allows only 1): more bits tighten the error bounds, so fewer candidates get exact distances (about 15x fewer at 4 bits than 1 on NYTimes-256), and codes take bits / 8 bytes per dimension.
     quantization_bits: ?i64 = null,
     quantization_refine: ?QuantizationRefine = null,
@@ -832,6 +834,7 @@ pub const CreateEmbeddingsIndexRequest = struct {
         .{ "algorithm", "algorithm", true },
         .{ "leann", "leann", true },
         .{ "mem_only", "mem_only", true },
+        .{ "stored_fields", "stored_fields", true },
         .{ "quantization_bits", "quantization_bits", true },
         .{ "quantization_refine", "quantization_refine", true },
         .{ "embedder", "embedder", false },
@@ -923,6 +926,10 @@ pub const CreateEmbeddingsIndexRequest = struct {
         }
         if (self.mem_only) |value| {
             try jw.objectField("mem_only");
+            try jw.write(value);
+        }
+        if (self.stored_fields) |value| {
+            try jw.objectField("stored_fields");
             try jw.write(value);
         }
         if (self.quantization_bits) |value| {
@@ -4046,6 +4053,8 @@ pub const EmbeddingsIndexConfig = struct {
     leann: ?LeannIndexConfig = null,
     /// Whether to use in-memory only storage (dense only)
     mem_only: ?bool = null,
+    /// Top-level document fields to store for dense HBC projections. Queries fall back to the source document when coverage is incomplete.
+    stored_fields: ?[]const []const u8 = null,
     /// RaBitQ bits per dimension for dense indexes (dense only). Fixed when the index is created. HBC (default 4, or 1 for a single dimension): values above 1 also store extended RaBitQ codes and use them to rescore candidates, which improves recall and reduces exact reranking at the cost of index size (about dims * bits / 8 extra bytes per vector). Values above 1 enable a random rotation of vectors. LEANN (default 4 with the rabitq quantizer; pq allows only 1): more bits tighten the error bounds, so fewer candidates get exact distances (about 15x fewer at 4 bits than 1 on NYTimes-256), and codes take bits / 8 bytes per dimension.
     quantization_bits: ?i64 = null,
     quantization_refine: ?QuantizationRefine = null,
@@ -4079,6 +4088,7 @@ pub const EmbeddingsIndexConfig = struct {
         .{ "algorithm", "algorithm", true },
         .{ "leann", "leann", true },
         .{ "mem_only", "mem_only", true },
+        .{ "stored_fields", "stored_fields", true },
         .{ "quantization_bits", "quantization_bits", true },
         .{ "quantization_refine", "quantization_refine", true },
         .{ "embedder", "embedder", false },
@@ -4157,6 +4167,10 @@ pub const EmbeddingsIndexConfig = struct {
         }
         if (self.mem_only) |value| {
             try jw.objectField("mem_only");
+            try jw.write(value);
+        }
+        if (self.stored_fields) |value| {
+            try jw.objectField("stored_fields");
             try jw.write(value);
         }
         if (self.quantization_bits) |value| {
@@ -10752,6 +10766,8 @@ pub const IndexConfig = struct {
     algorithm: ?DenseIndexAlgorithm = null,
     /// LEANN tuning (dense only; requires algorithm=leann).
     leann: ?LeannIndexConfig = null,
+    /// Top-level document fields to store for dense HBC projections. Queries fall back to the source document when coverage is incomplete.
+    stored_fields: ?[]const []const u8 = null,
     /// RaBitQ bits per dimension for dense indexes (dense only). Fixed when the index is created. HBC (default 4, or 1 for a single dimension): values above 1 also store extended RaBitQ codes and use them to rescore candidates, which improves recall and reduces exact reranking at the cost of index size (about dims * bits / 8 extra bytes per vector). Values above 1 enable a random rotation of vectors. LEANN (default 4 with the rabitq quantizer; pq allows only 1): more bits tighten the error bounds, so fewer candidates get exact distances (about 15x fewer at 4 bits than 1 on NYTimes-256), and codes take bits / 8 bytes per dimension.
     quantization_bits: ?i64 = null,
     quantization_refine: ?QuantizationRefine = null,
@@ -10818,6 +10834,7 @@ pub const IndexConfig = struct {
         .{ "distance_metric", "distance_metric", true },
         .{ "algorithm", "algorithm", true },
         .{ "leann", "leann", true },
+        .{ "stored_fields", "stored_fields", true },
         .{ "quantization_bits", "quantization_bits", true },
         .{ "quantization_refine", "quantization_refine", true },
         .{ "embedder", "embedder", false },
@@ -10938,6 +10955,10 @@ pub const IndexConfig = struct {
         }
         if (self.leann) |value| {
             try jw.objectField("leann");
+            try jw.write(value);
+        }
+        if (self.stored_fields) |value| {
+            try jw.objectField("stored_fields");
             try jw.write(value);
         }
         if (self.quantization_bits) |value| {

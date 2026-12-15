@@ -47472,6 +47472,19 @@ components:
           x-go-type-skip-optional-pointer: true
           type: boolean
           description: Whether to use in-memory only storage (dense only)
+        stored_fields:
+          type: array
+          minItems: 1
+          maxItems: 32
+          uniqueItems: true
+          items:
+            type: string
+            pattern: ^[A-Za-z][A-Za-z0-9_]{0,127}$
+          description: Top-level document fields to store for dense HBC projections. Queries fall back
+            to the source document when coverage is incomplete.
+          example:
+            - document_id
+            - page
         quantization_bits:
           x-go-type-skip-optional-pointer: true
           type: integer

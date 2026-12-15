@@ -3397,6 +3397,18 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                     &write_buffers.owned_store_values,
                 );
             }
+            var covering_rows = std.heap.ArenaAllocator.init(preparation_alloc);
+            defer covering_rows.deinit();
+            for (S.ownerField(self, "core").*.index_manager.dense_indexes.items) |*dense| {
+                if (!dense.stores_fields) continue;
+                try @import("dense_stored.zig").stage(
+                    S.ownerField(self, "alloc").*,
+                    covering_rows.allocator(),
+                    dense.config,
+                    &write_buffers.store_writes,
+                    write_buffers.delete_keys.items,
+                );
+            }
             var durable_replication_batch_payload: ?[]u8 = null;
             var durable_replication_replay_payload: ?[]u8 = null;
             var durable_replication_batch_outbox_key: ?[]const u8 = null;

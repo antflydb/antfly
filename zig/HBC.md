@@ -419,3 +419,7 @@ sequence.
   `publish_blocking_checkpoint_clean` assertion with the capture flag both on
   and off; the cause was not established
   ([history](../docs/design/dense-indexing/history/vectordbbench-2026-09-07-14.md)).
+
+## Stored fields
+
+For small projected fields on scoped dense searches, see [HBC stored fields](../docs/design/vector-store/stored-fields.md).

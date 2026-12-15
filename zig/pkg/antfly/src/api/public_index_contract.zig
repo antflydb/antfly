@@ -123,6 +123,7 @@ pub fn isAllowedConfigField(kind: Kind, field: []const u8) bool {
             std.mem.eql(u8, field, "leann") or
             std.mem.eql(u8, field, "mem_only") or
             std.mem.eql(u8, field, "quantization_bits") or
+            std.mem.eql(u8, field, "stored_fields") or
             std.mem.eql(u8, field, "quantization_refine") or
             std.mem.eql(u8, field, "embedder") or
             std.mem.eql(u8, field, "summarizer") or
@@ -455,6 +456,8 @@ pub fn rootFieldValueMatches(kind: Kind, field: []const u8, value: std.json.Valu
             isInteger(value)
         else if (std.mem.eql(u8, field, "quantization_bits"))
             value == .integer and value.integer >= 1 and value.integer <= 8
+        else if (std.mem.eql(u8, field, "stored_fields"))
+            isStringArray(value) and value.array.items.len > 0 and value.array.items.len <= 32
         else if (std.mem.eql(u8, field, "min_weight"))
             isNumber(value)
         else if (std.mem.eql(u8, field, "embedder") or
