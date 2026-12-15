@@ -3174,10 +3174,14 @@ The API server's lake provider transport holds one unwrapped KMS data
 key in memory for the filesystem root record. Readers share that key
 only when the keyring path, complete keyring bytes, associated data
 and wrapped key match. Each open still loads the keyring, authenticates
-the marker and checks its namespace. Concurrent opens share a successful
-unwrap. A changed binding wipes the previous entry before contacting KMS.
-A denied unwrap fails the request and the next open can retry. Other
-transport owners and standalone tools perform their own unwraps.
+the marker and checks its namespace. Concurrent opens share a fresh key
+only after all three checks succeed. A changed binding wipes the previous
+entry before contacting KMS. A denied unwrap fails the request and the
+next open can retry. A failed marker open or an unreadable or malformed
+keyring also clears the entry, even if the failure precedes the unwrap.
+Restoring identical files then requires fresh KMS access. Switching to
+a local provider clears the entry as well. Other transport owners and
+standalone tools perform their own unwraps.
 
 **Revocation requires stopping all owners of the mounted key.** Changing
 IAM permissions or credentials alone leaves keys already held in memory
@@ -3187,8 +3191,13 @@ requires access to KMS again.
 With the [lake recovery test](e2e/antfly/test_lake_sql.py), five warm
 readiness checks paired with ranked searches issued 30 additional KMS
 decrypt requests before reuse and zero afterward. Four concurrent
-readers after a keyring rewrite issued one decrypt. These are request
-counts from stripped Debug builds on macOS arm64 using a local signed
+readers after a keyring rewrite issued one decrypt. The same test
+rejected a second root's valid marker twice, with a fresh decrypt each
+time. After a malformed keyring, damaged marker or successful switch
+to a local key, restoring the original files while KMS denied access
+yielded no search results and failed the query. Reauthorizing KMS
+restored the original ranking. These are request counts and recovery
+checks from stripped Debug builds on macOS arm64 using a local signed
 KMS emulator. To repeat both HTTPS and strict post-quantum cases, set
 `ANTFLY_BIN` to the CLI and use the same `ANTFLY_KMS_TEST_TLS_*` settings
 as the packaged KMS test. Run `test_lake_kms_mount_reuses_authenticated_unwrap`

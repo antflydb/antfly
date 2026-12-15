@@ -228,6 +228,7 @@ pub const FsStore = struct {
     }
 
     const LocalKeyring = @import("antfly_local_sources").common_secret_keyring.Keyring;
+    const KmsMount = @import("antfly_local_sources").common_secret_keyring.KmsMount;
     const artifact_owner = "antfly/filesystem-objects/root/v1";
 
     fn objectNamespace(self: *const FsStore) [32]u8 {
@@ -249,13 +250,17 @@ pub const FsStore = struct {
         return openArtifactsWithMount(a, directory, path, namespace, null);
     }
 
-    pub fn openArtifactsWithMount(a: Allocator, directory: []const u8, path: []const u8, namespace: [32]u8, mount: ?*@import("antfly_local_sources").common_secret_keyring.KmsMount) !FsStore {
+    pub fn openArtifactsWithMount(a: Allocator, directory: []const u8, path: []const u8, namespace: [32]u8, mount: ?*KmsMount) !FsStore {
         var impl = threadedIo();
         defer impl.deinit();
-        var ring = LocalKeyring{ .alloc = a, .io = impl.io(), .path = path, .kms_mount = mount };
+        var attempt = KmsMount.Attempt{ .mount = mount };
+        var accepted = false;
+        defer attempt.finish(accepted);
+        var ring = LocalKeyring{ .alloc = a, .io = impl.io(), .path = path, .kms_attempt = &attempt };
         var root = try openProtected(a, directory, .{ .owner = artifact_owner, .provider = ring.provider() });
         errdefer root.deinit();
         if (!std.meta.eql(root.objectNamespace(), namespace)) return error.InvalidArtifactKey;
+        accepted = true;
         return root;
     }
 

@@ -7301,6 +7301,89 @@ def _exercise_lake_recovery(tmp_path, mode, kms=None):
             retry_at = len(calls)
             assert search() == before
             assert calls[retry_at:] == [("TrentService.Decrypt", arn)], calls
+
+            def rejected_query():
+                reply = _request_with_idle_ddl_retry(
+                    server, "POST", "/tables/events/query", query
+                )
+                assert not reply.ok and "prefix-" not in reply.text, reply.text
+
+            # Even a valid marker under the same ARN needs its own namespace.
+            # A successful unwrap followed by rejection must never be shared.
+            other = tmp_path / "other"
+            other_namespace = subprocess.check_output(
+                [binary, "storage", "provision-artifacts", other, "--keyring", current],
+                text=True,
+                timeout=20,
+            ).strip()
+            assert other_namespace != namespace
+            marker = directory / "artifact.key"
+            original = marker.read_bytes()
+            replacement.write_bytes((other / "artifact.key").read_bytes())
+            replacement.replace(marker)
+            for _ in range(2):
+                start = len(calls)
+                rejected_query()
+                assert ("TrentService.Decrypt", arn) in calls[start:]
+            replacement.write_bytes(original)
+            replacement.replace(marker)
+            assert search() == before
+
+            # Prepare a local envelope for the same namespace offline.
+            # Switching providers must release the previous KMS entry.
+            (other / "artifact.key").write_bytes(original)
+            subprocess.check_output(
+                [
+                    binary,
+                    "storage",
+                    "rewrap-artifacts",
+                    other,
+                    namespace,
+                    current,
+                    successor,
+                ],
+                timeout=20,
+            )
+            saved_ring = current.read_bytes()
+            denied.add(arn)
+            local_at = len(calls)
+            for target, data in (
+                (current, successor.read_bytes()),
+                (marker, (other / "artifact.key").read_bytes()),
+            ):
+                replacement.touch(mode=0o600)
+                replacement.write_bytes(data)
+                replacement.replace(target)
+            assert search() == before
+            assert len(calls) == local_at
+            for target, data in ((current, saved_ring), (marker, original)):
+                replacement.write_bytes(data)
+                replacement.replace(target)
+            rejected_query()
+            assert ("TrentService.Decrypt", arn) in calls[local_at:]
+            denied.remove(arn)
+            assert search() == before
+
+            # A failed open invalidates the previous mount even when the
+            # operator restores the exact same bytes before retrying.
+            for target in (current, marker):
+                saved = target.read_bytes()
+                denied.add(arn)
+                replacement.write_bytes(
+                    b"{" if target == current else saved[:-1] + bytes([saved[-1] ^ 1])
+                )
+                replacement.replace(target)
+                rejected_query()
+                replacement.write_bytes(saved)
+                replacement.replace(target)
+                restored_at = len(calls)
+                rejected_query()
+                assert ("TrentService.Decrypt", arn) in calls[restored_at:]
+                denied.remove(arn)
+                retry_at = len(calls)
+                assert search() == before
+                assert search() == before
+                assert calls[retry_at:] == [("TrentService.Decrypt", arn)], calls
             server.pause(crash=True)
             reopened = len(calls)
             server.resume()

@@ -44,7 +44,25 @@ pub const KmsMount = struct {
         self.binding = null;
     }
 
-    fn unwrap(self: *KmsMount, ring: *Keyring, loaded: *const Keyring.Loaded, associated: []const u8, bytes: []const u8, out: *record.DataKey) !void {
+    /// One envelope per attempt. Defer finish before opening the marker.
+    /// A miss holds the slot until the caller authenticates the record
+    /// and verifies its expected namespace. Hits authenticate in parallel.
+    pub const Attempt = struct {
+        mount: ?*KmsMount,
+        state: enum { unused, hit, locked } = .unused,
+
+        pub fn finish(self: *Attempt, accepted: bool) void {
+            const mount = self.mount orelse return;
+            if (accepted and self.state == .hit) return;
+            if (self.state != .locked) mount.mutex.lockUncancelable(mount.io);
+            defer mount.mutex.unlock(mount.io);
+            // Missing or invalid input, including failures before unwrap,
+            // and a switch to a local provider all retire the old key.
+            if (!accepted or self.state == .unused) mount.deinit();
+        }
+    };
+
+    fn unwrap(self: *KmsMount, attempt: *Attempt, ring: *Keyring, loaded: *const Keyring.Loaded, associated: []const u8, bytes: []const u8, out: *record.DataKey) !void {
         var hash = std.crypto.hash.sha2.Sha256.init(.{});
         hash.update("antfly/kms-mount/v1\x00");
         for ([_][]const u8{ ring.path, loaded.raw, associated, bytes }) |field| {
@@ -53,11 +71,14 @@ pub const KmsMount = struct {
         }
         const binding = hash.finalResult();
         // Coalesce simultaneous cold opens. No lock is held during object I/O.
+        if (attempt.state != .unused) return error.InvalidArgument;
         self.mutex.lockUncancelable(self.io);
-        defer self.mutex.unlock(self.io);
+        attempt.state = .locked;
         if (self.binding) |old| {
             if (std.crypto.timing_safe.eql([32]u8, old, binding)) {
                 out.* = self.key;
+                attempt.state = .hit;
+                self.mutex.unlock(self.io);
                 return;
             }
             self.deinit();
@@ -70,7 +91,7 @@ pub const KmsMount = struct {
 };
 
 pub const Keyring = struct {
-    kms_mount: ?*KmsMount = null,
+    kms_attempt: ?*KmsMount.Attempt = null,
     alloc: std.mem.Allocator,
     io: std.Io,
     path: []const u8,
@@ -239,7 +260,9 @@ pub const Keyring = struct {
         defer self.alloc.free(associated);
         if (loaded.entry.aws_kms) |options| {
             if (comptime @import("builtin").os.tag == .freestanding) return error.UnsupportedOperation;
-            if (self.kms_mount) |mount| return mount.unwrap(self, &loaded, associated, bytes, key);
+            if (self.kms_attempt) |attempt| {
+                if (attempt.mount) |mount| return mount.unwrap(attempt, self, &loaded, associated, bytes, key);
+            }
             return kms.unwrap(self.alloc, self.io, options, loaded.entry.id, associated, bytes, key);
         }
         errdefer std.crypto.secureZero(u8, key);
