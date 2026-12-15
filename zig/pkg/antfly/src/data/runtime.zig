@@ -11384,7 +11384,7 @@ pub const DataServer = struct {
         server: *DataServer,
         observation: *@import("../api/completion_recovery_queue.zig").Queue.Job,
         io: std.Io,
-        term: u64,
+        raft_work: ?RaftLocalWork,
         shard_work: ?@import("quepaxa_table.zig").WorkToken = null,
 
         fn quePaxaMount(self: *const CompletionRecoveryJob) !*@import("quepaxa_table.zig").TableHost {
@@ -11410,24 +11410,21 @@ pub const DataServer = struct {
         if (self.hotStandbyWriteGate()) |gate| try gate.check();
         // Native maintenance may hold a DB lease: defer any QuePaxa quorum
         // or ownership work until the job runs without a storage lease.
-        const term = blk: {
+        const raft_work: ?RaftLocalWork = blk: {
             if (self.quepaxa_shards) |host| switch (host.route(request.owner.group_id)) {
-                .mounted => break :blk 0,
+                .mounted => break :blk null,
                 .unavailable => return error.NotLeader,
                 .raft => {},
             };
             if (!self.data_raft_mutex.tryLock()) return error.ReadUnavailable;
             defer self.data_raft_mutex.unlock();
-            const raft = self.data_raft orelse return error.NotLeader;
-            const host = raft.host.http_host.host;
-            if (!host.isLocalLeader(request.owner.group_id)) return error.NotLeader;
-            break :blk (host.raftStatus(request.owner.group_id) orelse return error.NotLeader).hard.current_term;
+            break :blk self.localRaftWorkLocked(request.owner.group_id) orelse return error.NotLeader;
         };
         const observation = (try self.completion_recovery_queue.reserve(io, self.alloc, request)) orelse return;
         errdefer self.completion_recovery_queue.release(io, observation);
         const job = try self.alloc.create(CompletionRecoveryJob);
         errdefer self.alloc.destroy(job);
-        job.* = .{ .server = self, .observation = observation, .io = io, .term = term };
+        job.* = .{ .server = self, .observation = observation, .io = io, .raft_work = raft_work };
         const owner = try self.dataServerBackgroundOwnerId(runtime);
         try runtime.durable_jobs.submit(.{ .owner_id = owner, .class = .maintenance, .ptr = job, .run = runCompletionRecoveryJob, .deinit = deinitCompletionRecoveryJob });
     }
@@ -11452,17 +11449,15 @@ pub const DataServer = struct {
         // and outside participant transport locks, so bounded waiting is safe.
         try self.lockHistoryRaftOwner(context);
         defer self.data_raft_mutex.unlock();
-        const raft = self.data_raft orelse return error.NotLeader;
-        const host = raft.host.http_host.host;
-        const group = job.observation.request.owner.group_id;
-        if (!host.isLocalLeader(group) or (host.raftStatus(group) orelse return error.NotLeader).hard.current_term != job.term) return error.NotLeader;
+        const expected = job.raft_work orelse return error.NotLeader;
+        expected.requireCurrent(self.localRaftWorkLocked(job.observation.request.owner.group_id)) catch return error.NotLeader;
     }
 
     fn runCompletionRecoveryJob(ptr: *anyopaque) !void {
         const job: *CompletionRecoveryJob = @ptrCast(@alignCast(ptr));
         const self = job.server;
         const context: antfly.public_api.operation.RequestContext = .{ .deadline_ns = platform_time.monotonicNs() +| 5 * std.time.ns_per_s, .cancellation = .fromAtomic(&self.background_jobs_shutdown) };
-        if (job.term == 0) {
+        if (job.raft_work == null) {
             const mounted = job.quePaxaMount() catch return;
             job.shard_work = self.availableShardWork(mounted, job.observation.request.owner.group_id) catch |err| switch (err) {
                 error.NotLeader, error.Canceled, error.Cancelled => return,
@@ -11475,8 +11470,7 @@ pub const DataServer = struct {
         };
         var recovery = self.completionRecovery();
         recovery.guard = .{ .ptr = job, .check_fn = checkCompletionRecoveryLeadership };
-        if (job.shard_work != null)
-            recovery.participants = .{ .writer = .{ .ptr = job, .write_fn = writeCompletionRecoveryWork } };
+        recovery.participants = .{ .writer = .{ .ptr = job, .write_fn = writeCompletionRecoveryWork } };
         _ = recovery.runRetained(self.alloc, job.observation.request, context) catch |err| switch (err) {
             error.NotLeader, error.Canceled, error.Cancelled => return,
             else => return err,
@@ -11487,16 +11481,20 @@ pub const DataServer = struct {
 
     fn writeCompletionRecoveryWork(ptr: *anyopaque, alloc: std.mem.Allocator, authority: antfly.public_api.internal_group_operations.RoutedBatchAuthority, group: u64, table: []const u8, req: antfly.db.types.BatchRequest, forwarding: antfly.public_api.internal_batch_forwarding.Context, request: antfly.public_api.operation.RequestContext) !?void {
         const job: *CompletionRecoveryJob = @ptrCast(@alignCast(ptr));
-        const token = job.shard_work orelse return error.NotLeader;
-        // Followers replay the immutable coordinator decision. Only the
-        // coordinator advances publication and recovery progress under a
-        // conditional proposal checked against the current shard assignment.
-        if (group != token.group)
+        // Other participants replay the immutable coordinator decision.
+        // The coordinator's own shard validates the captured work authority.
+        if (group != job.observation.request.owner.group_id)
             return writeRoutedParticipantBatch(job.server, alloc, authority, group, table, req, forwarding, request);
         const fence = switch (authority) {
             .catalog => |value| value,
             else => return error.InvalidCatalogRouteFence,
         };
+        if (fence.route.group_id != group or fence.route.execution != .replicated) return error.InvalidCatalogRouteFence;
+        if (job.raft_work) |work| {
+            try job.server.proposeRoutedRaftBatch(alloc, fence, table, req, request.cancellation, work);
+            return {};
+        }
+        const token = job.shard_work orelse return error.NotLeader;
         const mounted = try job.quePaxaMount();
         if (@import("antfly_local_sources").api_internal_batch.requiresCompletionProtocol(req))
             try job.server.submitQuePaxaCompletion(mounted, alloc, fence, table, req, request, token)
@@ -60139,9 +60137,18 @@ fn consumerTests() type {
                 recovery_lane.pending = null;
                 defer deferred.deinit(deferred.ptr);
                 const scheduled_job: *DataServer.CompletionRecoveryJob = @ptrCast(@alignCast(deferred.ptr));
-                scheduled_job.term += 1;
-                try std.testing.expectError(error.NotLeader, DataServer.checkCompletionRecoveryLeadership(scheduled_job, .{ .deadline_ns = platform_time.monotonicNs() + 5 * std.time.ns_per_s }));
-                scheduled_job.term -= 1;
+                const captured_work = scheduled_job.raft_work.?;
+                const recovery_context: antfly.public_api.operation.RequestContext = .{ .deadline_ns = platform_time.monotonicNs() + 5 * std.time.ns_per_s };
+                try DataServer.checkCompletionRecoveryLeadership(scheduled_job, recovery_context);
+                // Simulate a remount at the same term between the guard and
+                // publishing. The proposal itself must reject the old worker.
+                scheduled_job.raft_work.?.replica_epoch +%= 1;
+                const scoped_participant: @import("../api/completion_participant.zig").Port = .{ .writer = .{
+                    .ptr = scheduled_job,
+                    .write_fn = DataServer.writeCompletionRecoveryWork,
+                } };
+                try std.testing.expectError(error.GroupLeaderUnavailable, scoped_participant.submit(a, &frozen, 0, route.fence().?, .{ .publish = certificate_bytes }, recovery_context));
+                scheduled_job.raft_work = captured_work;
                 try deferred.run(deferred.ptr);
                 const scheduled_publication = try server.historyPublicationPort().read(a, route.fence().?, "docs", .{ .version = 1, .owner = current_owner, .transaction_id = txn_id, .manifest_digest = (try plan.manifest(1001)).digest(), .commit_version = 1001, .minimum_applied_index = 1 }, .{});
                 try std.testing.expect(scheduled_publication.publication != null);
