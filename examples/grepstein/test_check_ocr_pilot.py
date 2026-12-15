@@ -16,7 +16,7 @@
 import hashlib
 import unittest
 
-from check_ocr_pilot import ALIAS, ROLES, audit, check
+from check_ocr_pilot import ALIAS, ROLES, audit, check, compare
 
 
 class PilotEvidence(unittest.TestCase):
@@ -118,3 +118,44 @@ class PilotEvidence(unittest.TestCase):
         self.assertEqual([v["position"] for v in findings], [1, 2, 3])
         for finding in findings:
             self.assertEqual(set(finding), {"position", "reason"})
+
+    def test_markdown_screen(self):
+        header = "|A|B|\n|---|---|\n"
+        good = self.result["data"][0]
+        rows = [
+            dict(good, text=header + row)
+            for row in ("Monday", "|a|b|c|", "||Monday|", r"|A\|B|Monday|")
+        ]
+        rows.append(dict(good, text="~~~\n" + header + "Monday\n~~~"))
+        self.assertEqual([f["position"] for f in audit({"data": rows})], [0, 1])
+
+    def test_verification_comparison(self):
+        def reply(text):
+            return {"data": [{"text": text, "status": "complete"}]}
+
+        source = reply("# Receipt\n<table><tr><td>Total</td><td>42</td></tr></table>")
+        self.assertEqual(compare(source, source), "exact_text")
+        self.assertEqual(
+            compare(source, reply("Receipt Total 42")), "same_words_different_cells"
+        )
+        self.assertEqual(compare(source, reply("Receipt Total 24")), "different_text")
+        self.assertEqual(
+            compare(
+                source,
+                reply("Receipt\n<table><tr><td>Total 42</td><td></td></tr></table>"),
+            ),
+            "same_words_different_cells",
+        )
+        self.assertEqual(
+            compare(reply("# Title\n42"), reply("Title 42")), "same_words_and_cells"
+        )
+        md = "A|B\n---|---\n||42|"
+        self.assertEqual(
+            compare(reply(md), reply(md.replace("||42|", "|42||"))),
+            "same_words_different_cells",
+        )
+        self.assertEqual(
+            compare(reply(md), reply(md + "\n\nTotal 41")), "different_text"
+        )
+        with self.assertRaises(ValueError):
+            compare(source, reply(""))

@@ -17,6 +17,7 @@
 const std = @import("std");
 const xml = @import("ooxml.zig");
 const A = std.mem.Allocator;
+const markdown = @import("ocr_markdown.zig");
 
 fn span(tag: xml.Tag, name: []const u8) !usize {
     var i = tag.name.len;
@@ -58,7 +59,7 @@ fn tableOpening(bytes: []const u8) ?usize {
 }
 
 pub fn hasInvalidTable(a: A, bytes: []const u8) !bool {
-    if (tableOpening(bytes) == null) return false;
+    if (tableOpening(bytes) == null and std.mem.indexOfScalar(u8, bytes, '|') == null) return false;
     var pos: usize = 0;
     while (pos < bytes.len) {
         const start = pos;
@@ -74,7 +75,24 @@ pub fn hasInvalidTable(a: A, bytes: []const u8) !bool {
             }
             continue;
         }
-        const open = start + (tableOpening(bytes[start..pos]) orelse continue);
+        const offset = tableOpening(bytes[start..pos]) orelse {
+            if (pos == bytes.len or std.mem.indexOfScalar(u8, line, '|') == null or markdown.Grounding.parse(line) != null) continue;
+            const end = lineEnd(bytes, pos);
+            const width = markdown.dividerWidth(bytes[pos..end]) orelse continue;
+            if (width != markdown.width(line) or width > 1_000_000) return true;
+            pos = end;
+            var rows: usize = 1;
+            while (pos < bytes.len) {
+                const next = lineEnd(bytes, pos);
+                const body = std.mem.trim(u8, bytes[pos..next], " \t\r\n");
+                if (markdown.endsMarkdownTable(body)) break;
+                rows += 1;
+                if (rows > 1_000_000 / width or markdown.width(body) != width) return true;
+                pos = next;
+            }
+            continue;
+        };
+        const open = start + offset;
         const close = std.ascii.findIgnoreCase(bytes[open..], "</table>") orelse return true;
         pos = open + close + "</table>".len;
         validate(a, bytes[open..pos]) catch |err| switch (err) {
@@ -153,4 +171,18 @@ pub fn emptyTranscript(bytes: []const u8) bool {
 
 pub fn unresolvedOcr(a: A, bytes: []const u8) !bool {
     return emptyTranscript(bytes) or try hasInvalidTable(a, bytes);
+}
+
+test "OCR Markdown requires explicit cells and preserves escaped pipes and code" {
+    const a = std.testing.allocator;
+    const header = "|Hidden|Date|\n|:---|---:|\n";
+    for ([_][]const u8{ "|Monday|", "Monday", "|a|b|c|", "|a\\|b|" }) |row| {
+        const text = try std.mem.concat(a, u8, &.{ header, row });
+        defer a.free(text);
+        try std.testing.expect(try hasInvalidTable(a, text));
+    }
+    try std.testing.expect(try hasInvalidTable(a, "A|B\n---|---|---\n1|2|3"));
+    try std.testing.expect(!try hasInvalidTable(a, header ++ "||Monday|\n|A\\|B|Tuesday|\n# Footer"));
+    try std.testing.expect(!try hasInvalidTable(a, "~~~\n" ++ header ++ "|Monday|\n~~~"));
+    try std.testing.expect(!try hasInvalidTable(a, "A|B\n---|---\nA|B\\\\|"));
 }

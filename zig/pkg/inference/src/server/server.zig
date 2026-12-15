@@ -55893,6 +55893,8 @@ test "hosted image reader routes the inference API alias to chat completions" {
 
 test "standalone OCR rejects empty and shifted pages over HTTP" {
     try checkHostedOcr("", "unresolved");
+    try checkHostedOcr("A|B\n---|---\nMonday", "unresolved");
+    try checkHostedOcr("A|B\n---|---\n||Monday|", "complete");
     try checkHostedOcr("  \n\t", "unresolved");
     try checkHostedOcr("<table><tr><th>A</th><th>B</th></tr><tr><td>B</td></tr></table>", "unresolved");
     try checkHostedOcr("<table><tr><th>A</th><th>B</th></tr><tr><td></td><td>B</td></tr></table>", "complete");
