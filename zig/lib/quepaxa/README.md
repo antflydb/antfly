@@ -237,8 +237,9 @@ incomplete stage can be discarded because the source remains authoritative.
 The data host can stage a replacement while the voter serves and consume
 the stage under fresh placement admission. Cutover drains the source routes,
 copies the tail and current checkpoint, and durably selects the replacement
-generation. Normal startup verifies the generation before reopening the
-voter.
+generation. The host then remounts the verified WAL and apply cursor under a
+fresh route generation. If selection or remount fails, normal startup
+verifies the selected files before admitting the voter.
 
 A QuePaxa data server schedules WAL compaction after 4,096 durably applied
 slots beyond the latest snapshot cut. A fresh voter starts at zero or its
