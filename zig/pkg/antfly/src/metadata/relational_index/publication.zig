@@ -266,12 +266,63 @@ pub const SignedClaimDelivery = struct {
     outcome: native_control.DeliveredClaims,
     proof: RootProof,
 
+    claim_mldsa87: ?[]const u8 = null,
+
+    pub const signature_bytes = @sizeOf(ClaimCountersignature.Encoded);
+
+    pub fn nativeJsonSkipField(self: @This(), comptime field: []const u8) bool {
+        return std.mem.eql(u8, field, "claim_mldsa87") and self.claim_mldsa87 == null;
+    }
+
+    pub fn jsonStringify(self: @This(), writer: anytype) @TypeOf(writer.*).Error!void {
+        try root_enrollment.writeFields(self, writer);
+    }
+
+    pub fn clone(self: @This(), a: Allocator) !@This() {
+        var result = self;
+        if (self.claim_mldsa87) |encoded| result.claim_mldsa87 = try a.dupe(u8, encoded);
+        return result;
+    }
+
+    pub fn freeCountersignature(self: @This(), a: Allocator) void {
+        if (self.claim_mldsa87) |encoded| a.free(encoded);
+    }
+
+    pub fn countersign(self: *@This(), a: Allocator, pq: *const signing_keys.PqIdentity) !void {
+        if (self.claim_mldsa87 != null or self.proof.identity.root_incarnation != pq.root_incarnation) return error.InvalidPrivateIndexClaimReceipt;
+        const logical = try self.outcome.deliveryDigest();
+        try self.proof.verify(logical);
+        const encoded = try ClaimCountersignature.sign(pq, try self.proof.commitment(logical), logical);
+        self.claim_mldsa87 = try a.dupe(u8, &encoded);
+    }
+
+    fn verifySignatures(self: @This()) !void {
+        const logical = try self.outcome.deliveryDigest();
+        self.proof.verify(logical) catch return error.InvalidPrivateIndexClaimReceipt;
+        if (self.claim_mldsa87) |encoded| {
+            const binding = ClaimCountersignature.verify(encoded, try self.proof.commitment(logical)) catch return error.InvalidPrivateIndexClaimReceipt;
+            if (!std.mem.eql(u8, &logical, &binding.evidence)) return error.InvalidPrivateIndexClaimReceipt;
+        }
+    }
+
+    /// Compare the verified signer with metadata in the same transaction.
+    pub fn requireVerifier(self: @This(), public: ?*const signing_keys.PqPublicKey) !void {
+        const trusted = public orelse {
+            if (self.claim_mldsa87 != null) return error.InvalidPrivateIndexClaimReceipt;
+            return;
+        };
+        const encoded = self.claim_mldsa87 orelse return error.InvalidPrivateIndexClaimReceipt;
+        if (encoded.len != signature_bytes) return error.InvalidPrivateIndexClaimReceipt;
+        const raw = ClaimCountersignature.decode(encoded[0..signature_bytes]) catch return error.InvalidPrivateIndexClaimReceipt;
+        if (!std.mem.eql(u8, trusted, raw[0..ClaimCountersignature.public_end])) return error.InvalidPrivateIndexClaimReceipt;
+    }
+
     pub fn verifyFor(self: SignedClaimDelivery, command: native_control.ClaimCommand) !void {
         try self.outcome.validateFor(command);
         if ((self.proof.authority == .native) != (self.outcome.binding.authority == .native)) return error.InvalidPrivateIndexClaimReceipt;
         if (self.proof.authority == .native) (NativeSigningView{ .identity = self.proof.identity, .reporter_incarnation = self.proof.reporter_incarnation, .binding_digest = self.proof.authority.native, .native_pin = self.proof.native_pin }).validate(self.proof.identity.metadata_incarnation) catch
             return error.InvalidPrivateIndexClaimReceipt;
-        self.proof.verify(try self.outcome.deliveryDigest()) catch return error.InvalidPrivateIndexClaimReceipt;
+        try self.verifySignatures();
     }
 
     pub fn verifyPartition(self: SignedClaimDelivery, plan: *const local.storage_db_relational_index_owner_job.private_claims.delivery.Plan, cohort: anytype, group_index: usize) !void {
@@ -280,14 +331,23 @@ pub const SignedClaimDelivery = struct {
     }
 
     pub fn commitment(self: SignedClaimDelivery) !Digest {
-        return self.proof.commitment(try self.outcome.deliveryDigest());
+        const legacy = try self.proof.commitment(try self.outcome.deliveryDigest());
+        const encoded = self.claim_mldsa87 orelse return legacy;
+        if (encoded.len != signature_bytes) return error.InvalidPrivateIndexClaimReceipt;
+        var state = std.crypto.hash.Blake3.init(.{});
+        state.update("antfly/index-claim-delivery/accepted/v1");
+        state.update(&legacy);
+        state.update(encoded);
+        var result: Digest = undefined;
+        state.final(&result);
+        return result;
     }
 
     /// Use only within a source-root-signed complete delivery statement, which
     /// authenticates the relation between this exact set and actual source rows.
     pub fn verifyRecorded(self: SignedClaimDelivery, logical_rows: usize) !void {
         try self.validateRecordedShape(logical_rows);
-        self.proof.verify(try self.outcome.deliveryDigest()) catch return error.InvalidPrivateIndexClaimReceipt;
+        try self.verifySignatures();
     }
 
     pub fn validateRecordedShape(self: SignedClaimDelivery, logical_rows: usize) !void {
@@ -305,52 +365,56 @@ pub const SignedClaimDelivery = struct {
 /// caller-supplied verification boolean in place of those reads.
 const signing_keys = local.storage_db_root_signing_identity;
 pub const OwnerPqBinding = struct { key_id: Digest, evidence: Digest };
-const OwnerCountersignature = struct {
-    const context = "antfly/index-build-owner-ack/mldsa87/v1";
-    const b64 = std.base64.standard_no_pad;
-    const Raw = [@sizeOf(signing_keys.PqPublicKey) + @sizeOf(signing_keys.PqSignature) + 32]u8;
-    const Encoded = [b64.Encoder.calcSize(@sizeOf(Raw))]u8;
-    const public_end = @sizeOf(signing_keys.PqPublicKey);
-    const signature_end = public_end + @sizeOf(signing_keys.PqSignature);
+const OwnerCountersignature = IndexCountersignature("antfly/index-build-owner-ack/mldsa87/v1");
+const ClaimCountersignature = IndexCountersignature("antfly/index-claim-delivery/mldsa87/v1");
 
-    fn message(legacy: Digest, key_id: Digest, evidence: Digest) [48]u8 {
-        var hash = std.crypto.hash.sha2.Sha384.init(.{});
-        hash.update(context ++ "\x00");
-        hash.update(&legacy);
-        hash.update(&key_id);
-        hash.update(&evidence);
-        return hash.finalResult();
-    }
+fn IndexCountersignature(comptime context: []const u8) type {
+    return struct {
+        const b64 = std.base64.standard_no_pad;
+        const Raw = [@sizeOf(signing_keys.PqPublicKey) + @sizeOf(signing_keys.PqSignature) + 32]u8;
+        const Encoded = [b64.Encoder.calcSize(@sizeOf(Raw))]u8;
+        const public_end = @sizeOf(signing_keys.PqPublicKey);
+        const signature_end = public_end + @sizeOf(signing_keys.PqSignature);
 
-    fn sign(pq: *const signing_keys.PqIdentity, legacy: Digest, evidence: Digest) !Encoded {
-        var pair = try signing_keys.MLDSA87.KeyPair.generateDeterministic(pq.seed);
-        defer std.crypto.secureZero(u8, std.mem.asBytes(&pair.secret_key));
-        var raw: Raw = undefined;
-        raw[0..public_end].* = pair.public_key.toBytes();
-        if (!std.mem.eql(u8, &signing_keys.pqKeyId(raw[0..public_end]), &pq.key_id)) return error.InvalidIndexOwnerReceipt;
-        raw[public_end..signature_end].* = (try pair.signWithContext(&message(legacy, pq.key_id, evidence), null, context)).toBytes();
-        raw[signature_end..].* = evidence;
-        var encoded: Encoded = undefined;
-        _ = b64.Encoder.encode(&encoded, &raw);
-        return encoded;
-    }
+        fn message(legacy: Digest, key_id: Digest, evidence: Digest) [48]u8 {
+            var hash = std.crypto.hash.sha2.Sha384.init(.{});
+            hash.update(context ++ "\x00");
+            hash.update(&legacy);
+            hash.update(&key_id);
+            hash.update(&evidence);
+            return hash.finalResult();
+        }
 
-    fn decode(encoded: *const Encoded) !Raw {
-        var raw: Raw = undefined;
-        b64.Decoder.decode(&raw, encoded) catch return error.InvalidIndexOwnerReceipt;
-        return raw;
-    }
+        fn sign(pq: *const signing_keys.PqIdentity, legacy: Digest, evidence: Digest) !Encoded {
+            var pair = try signing_keys.MLDSA87.KeyPair.generateDeterministic(pq.seed);
+            defer std.crypto.secureZero(u8, std.mem.asBytes(&pair.secret_key));
+            var raw: Raw = undefined;
+            raw[0..public_end].* = pair.public_key.toBytes();
+            if (!std.mem.eql(u8, &signing_keys.pqKeyId(raw[0..public_end]), &pq.key_id)) return error.InvalidIndexOwnerReceipt;
+            raw[public_end..signature_end].* = (try pair.signWithContext(&message(legacy, pq.key_id, evidence), null, context)).toBytes();
+            raw[signature_end..].* = evidence;
+            var encoded: Encoded = undefined;
+            _ = b64.Encoder.encode(&encoded, &raw);
+            return encoded;
+        }
 
-    fn verify(encoded: []const u8, legacy: Digest) !OwnerPqBinding {
-        if (encoded.len != @sizeOf(Encoded)) return error.InvalidIndexOwnerReceipt;
-        const raw = try decode(encoded[0..@sizeOf(Encoded)]);
-        const public = raw[0..public_end];
-        const binding: OwnerPqBinding = .{ .key_id = signing_keys.pqKeyId(public), .evidence = raw[signature_end..].* };
-        const msg = message(legacy, binding.key_id, binding.evidence);
-        signing_keys.verifyPq(public, &msg, context, raw[public_end..signature_end]) catch return error.InvalidIndexOwnerReceipt;
-        return binding;
-    }
-};
+        fn decode(encoded: *const Encoded) !Raw {
+            var raw: Raw = undefined;
+            b64.Decoder.decode(&raw, encoded) catch return error.InvalidIndexOwnerReceipt;
+            return raw;
+        }
+
+        fn verify(encoded: []const u8, legacy: Digest) !OwnerPqBinding {
+            if (encoded.len != @sizeOf(Encoded)) return error.InvalidIndexOwnerReceipt;
+            const raw = try decode(encoded[0..@sizeOf(Encoded)]);
+            const public = raw[0..public_end];
+            const binding: OwnerPqBinding = .{ .key_id = signing_keys.pqKeyId(public), .evidence = raw[signature_end..].* };
+            const msg = message(legacy, binding.key_id, binding.evidence);
+            signing_keys.verifyPq(public, &msg, context, raw[public_end..signature_end]) catch return error.InvalidIndexOwnerReceipt;
+            return binding;
+        }
+    };
+}
 
 pub const SignedReceipt = struct {
     pub const encoded_len = 512;
@@ -3850,6 +3914,23 @@ test "relational index publication Raft decisions bind immutable admission and e
     const claim_response: execution.ClaimResponse = .{ .raft_applied = .{ .root_generation = source_scope.root_generation, .outcome = delivered, .signed_delivery = claim_proof } };
     try claim_response.validate(claim_request);
     try (try claim_response.requireSignedDelivery(claim_request)).verifyFor(claim_command);
+    {
+        const seed_pq: [32]u8 = @splat(19);
+        const public = (try signing_keys.MLDSA87.KeyPair.generateDeterministic(seed_pq)).public_key.toBytes();
+        const pq: signing_keys.PqIdentity = .{ .seed = seed_pq, .root_incarnation = root.root_incarnation, .key_id = signing_keys.pqKeyId(&public) };
+        var target = try claim_response.requireSignedDelivery(claim_request);
+        const classical = try target.commitment();
+        try target.countersign(a, &pq);
+        defer target.freeCountersignature(a);
+        var hybrid = claim_response;
+        hybrid.raft_applied.claim_mldsa87 = target.claim_mldsa87;
+        const verified = try hybrid.requireSignedDelivery(claim_request);
+        try verified.requireVerifier(&public);
+        try std.testing.expect(!std.mem.eql(u8, &classical, &try verified.commitment()));
+        var other_public = public;
+        other_public[0] ^= 1;
+        try std.testing.expectError(error.InvalidPrivateIndexClaimReceipt, verified.requireVerifier(&other_public));
+    }
     var bad_claim = claim_response;
     bad_claim.raft_applied.outcome.position = .{ .native = .{ .namespace = reserved.fence.namespace, .sequence = 4 } };
     try std.testing.expectError(error.InvalidPrivateIndexClaimReceipt, bad_claim.validate(claim_request));

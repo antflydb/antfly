@@ -2346,7 +2346,10 @@ pub fn acceptRelationalIndexSource(svc: anytype, alloc: std.mem.Allocator, conte
     if (!context.index_publication_authority) return error.Forbidden;
     try context.ensureActive();
     try request.signed.verify();
-    const readiness = try svc.ensureTableTopologyProtocolReadyWithContext(context, protocol.index_delivery_version);
+    const required: u16 = for (request.signed.data.parts.items) |part| {
+        if (part.target.claim_mldsa87 != null) break protocol.index_ack_pq_version;
+    } else protocol.index_delivery_version;
+    const readiness = try svc.ensureTableTopologyProtocolReadyWithContext(context, required);
     try svc.ensureLinearizableReadWithContext(context);
     svc.lockCatalogMutation();
     var gate_held = true;

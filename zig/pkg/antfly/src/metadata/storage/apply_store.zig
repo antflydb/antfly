@@ -7150,6 +7150,7 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
         var closed = try complete.prepare(store.alloc, &source_read, &subset, .{ .ordinal = 1, .batch_digest = source_read.batch.?.header.digest(), .targets = .{ .items = &.{.{ .index = 0, .signed = signed }} } }, .{});
         defer closed.deinit();
         const closed_signed: complete.Signed = .{ .data = closed.data, .proof = try proof.sign(root, try closed.data.digest()) };
+        try testIndexClaimActivation(store, group, reserved.head, reserved.owner, current, root, closed_signed);
         const Fault = enum { none, signature, claims, binding, candidate, canceled, active_job, lifecycle, range, reporter, root_identity, root_generation, reader_role, reader_unknown, source_mode, source_namespace, source_cut, source_unknown, native_binding };
         inline for (std.meta.tags(Fault)) |fault| {
             var txn = try store.store.beginWriteTxn();
@@ -7245,6 +7246,55 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
                 .canceled, .active_job, .lifecycle, .range => try std.testing.expectError(error.GenerationPublicationChanged, store.prepareRelationalIndexSourceAcceptanceTxn(&txn, group, .{ .signed = closed_signed })),
                 else => try std.testing.expectError(error.IndexOwnerReceiptChanged, store.prepareRelationalIndexSourceAcceptanceTxn(&txn, group, .{ .signed = closed_signed })),
             }
+        }
+    }
+
+    fn testIndexClaimActivation(store: *ApplyStore, group: u64, head: index_progress.Head, owner: index_progress.OwnerState, current: metadata.StoreRecord, root: StoreRootSigning.State, classical: @import("../relational_index/source_delivery.zig").Signed) !void {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const identity = classical.proof.identity;
+        const public = (try StoreRootSigning.MLDSA87.KeyPair.generateDeterministic(@splat(14))).public_key.toBytes();
+        const pq: StoreRootSigning.PqIdentity = .{ .seed = @splat(14), .root_incarnation = root.root_incarnation, .key_id = StoreRootSigning.pqKeyId(&public) };
+        const http = @import("../../api/store_root_enrollment_http.zig");
+        const upgrade = try std.json.parseFromSliceLeaky(http.Request, a, try http.encodePqEnrollmentAlloc(a, identity, root, pq), .{});
+        var part = classical.data.parts.items[0];
+        try part.target.countersign(a, &pq);
+        var hybrid = classical;
+        hybrid.data.parts.items = &.{part};
+        hybrid.proof = try hybrid.proof.sign(root, try hybrid.data.digest());
+        const wire = try std.json.Stringify.valueAlloc(a, index_delivery.Request{ .signed = hybrid }, .{});
+        try std.testing.expectEqual(topology_protocol.index_ack_pq_version, @import("../schema_reader_wire.zig").indexDeliveryDecoderVersion(wire));
+        for ([_]bool{ false, true }) |historical| {
+            var txn = try store.store.beginWriteTxn();
+            defer txn.abort();
+            var buf: [192]u8 = undefined;
+            try txn.put(try index_publication.headKey(&buf, group, head.table_id), &try head.encode());
+            try txn.put(try index_publication.ownerKey(&buf, group, head.table_id, owner.owner.ordinal), &try owner.encode());
+            _ = try store.updateListingStoreTxn(&txn, group, current.store_id, current);
+            var activation: topology_protocol.Activation = .{ .version = topology_protocol.index_ack_pq_version - 1, .incarnation = identity.metadata_incarnation, .member_count = 3, .membership_fingerprint = @splat(7) };
+            const key = try ApplyStore.topologyActivationKeyForGroup(&buf, group);
+            try txn.put(key, try std.json.Stringify.valueAlloc(a, activation, .{}));
+            try store.applyStoreRootEnrollmentTxn(&txn, group, try std.json.Stringify.valueAlloc(a, try upgrade.toDomain(), .{}));
+            try std.testing.expectError(error.IndexOwnerReceiptChanged, store.verifyRelationalIndexSourceDeliveryTxn(&txn, group, hybrid));
+            var legacy = try store.prepareRelationalIndexSourceAcceptanceTxn(&txn, group, .{ .signed = classical });
+            defer legacy.deinit();
+            if (historical) try legacy.stage(&txn, group);
+            activation.version = topology_protocol.index_ack_pq_version;
+            try txn.put(key, try std.json.Stringify.valueAlloc(a, activation, .{}));
+            const source_key = try index_delivery.sourceKey(&buf, group, head.table_id, owner.owner.ordinal);
+            if (historical) {
+                try store.verifyStandbyIndexDeliveryTxn(&txn, group, source_key, legacy.source_bytes.?);
+            } else {
+                try std.testing.expectError(error.IndexOwnerReceiptChanged, store.verifyStandbyIndexDeliveryTxn(&txn, group, source_key, legacy.source_bytes.?));
+                try std.testing.expectError(error.IndexOwnerReceiptChanged, store.verifyRelationalIndexSourceDeliveryTxn(&txn, group, classical));
+                var prepared = try store.parseRelationalIndexSourceAcceptanceTxn(&txn, group, wire);
+                defer prepared.deinit();
+                try store.verifyStandbyIndexDeliveryTxn(&txn, group, source_key, prepared.source_bytes.?);
+                try prepared.stage(&txn, group);
+            }
+            const retained = try index_progress.OwnerState.decode(try txn.get(try index_publication.ownerKey(&buf, group, head.table_id, owner.owner.ordinal)));
+            _ = try index_delivery.verifyOwner(a, &txn, group, head, retained, identity.metadata_incarnation);
         }
     }
 
@@ -20828,7 +20878,15 @@ pub const ApplyStore = struct {
         const sql_prefix = try sql_binding_auth.proofPrefix(&sql_buf, descriptor.group_id);
         var index_proof_buf: [160]u8 = undefined;
         const index_proof_prefix = try index_publication.proofsPrefix(&index_proof_buf, descriptor.group_id);
+        var index_source_buf: [160]u8 = undefined;
+        const index_source_prefix = try index_delivery.sourcesPrefix(&index_source_buf, descriptor.group_id);
         while (try decoder.next()) |row| {
+            if (std.mem.startsWith(u8, row.key, index_source_prefix)) {
+                if (row.value) |value| self.verifyStandbyIndexDeliveryTxn(&txn, descriptor.group_id, row.key, value) catch |err| switch (err) {
+                    error.OutOfMemory, error.Canceled => return err,
+                    else => return error.InvalidMetadataHAEffect,
+                };
+            }
             if (std.mem.startsWith(u8, row.key, index_proof_prefix)) {
                 if (row.value) |value| self.verifyStandbyIndexProofTxn(&txn, descriptor.group_id, row.key, value) catch |err| switch (err) {
                     error.OutOfMemory, error.Canceled => return err,
@@ -33187,6 +33245,31 @@ pub const ApplyStore = struct {
         }
     };
 
+    fn requireIndexClaimVerifierTxn(self: *ApplyStore, txn: *docstore.DocStore.Txn, group: u64, signed: index_publication.SignedClaimDelivery) !void {
+        const public = self.indexAckVerifierTxn(txn, group, signed.proof.identity) catch |err| switch (err) {
+            error.StoreRootEnrollmentChanged => return error.IndexOwnerReceiptChanged,
+            else => return err,
+        };
+        signed.requireVerifier(public) catch return error.IndexOwnerReceiptChanged;
+    }
+
+    fn verifyStandbyIndexDeliveryTxn(self: *ApplyStore, txn: *docstore.DocStore.Txn, group: u64, key: []const u8, raw: []const u8) !void {
+        const next = try index_delivery.SourceRecord.peek(self.alloc, raw);
+        if (try stagingGet(txn, key)) |previous| {
+            const retained = try index_delivery.SourceRecord.peek(self.alloc, previous);
+            // Completion only changes the consumption prefix. Do not reapply a
+            // newly activated enrollment policy to an already accepted batch.
+            if (std.mem.eql(u8, next.signed_bytes, retained.signed_bytes)) return;
+        }
+        _ = try self.requireTopologyActivationTxn(txn, group, @import("../schema_reader_wire.zig").indexDeliveryDecoderVersion(next.signed_bytes));
+        var record = try index_delivery.SourceRecord.decode(self.alloc, raw);
+        defer record.deinit();
+        const source = record.signed.value.data.source;
+        var buf: [192]u8 = undefined;
+        if (!std.mem.eql(u8, key, try index_delivery.sourceKey(&buf, group, source.fence.namespace.table_id, source.ordinal))) return error.InvalidMetadataHAEffect;
+        for (record.signed.value.data.parts.items) |part| try self.requireIndexClaimVerifierTxn(txn, group, part.target);
+    }
+
     fn verifyStandbyIndexProofTxn(self: *ApplyStore, txn: *docstore.DocStore.Txn, group: u64, key: []const u8, raw: []const u8) !void {
         const hybrid = std.mem.startsWith(u8, raw, index_publication.StoredProof.hybrid_magic);
         const activation = try self.requireTopologyActivationTxn(txn, group, topology_protocol.index_publication_head_version);
@@ -33621,6 +33704,7 @@ pub const ApplyStore = struct {
         try signed.verifyFor(command);
         const cut = try self.currentIndexBuildOwnerTxn(txn, group_id, command.binding, null);
         try self.requireIndexOwnerRootProofTxn(txn, group_id, cut.owner, signed.outcome.position, signed.proof, cut.head.reader_requirements, false);
+        try self.requireIndexClaimVerifierTxn(txn, group_id, signed);
         return signed.commitment();
     }
 
@@ -33679,6 +33763,7 @@ pub const ApplyStore = struct {
             try part.target.verifyRecorded(part.rows);
             const target = try self.currentIndexBuildOwnerTxn(txn, group_id, part.target.outcome.binding, null);
             try self.requireIndexOwnerRootProofTxn(txn, group_id, target.owner, part.target.outcome.position, part.target.proof, target.head.reader_requirements, false);
+            try self.requireIndexClaimVerifierTxn(txn, group_id, part.target);
         }
         return signed.proof.commitment(try data.digest());
     }
@@ -33731,8 +33816,8 @@ pub const ApplyStore = struct {
     }
     fn parseRelationalIndexSourceAcceptanceTxn(self: *ApplyStore, txn: *docstore.DocStore.Txn, group: u64, bytes: []const u8) !index_delivery.Prepared {
         if (bytes.len == 0 or bytes.len > index_delivery.max_command_bytes) return error.InvalidGenerationPublication;
-        _ = try self.standbyRelationActivationTxn(txn, group, topology_protocol.index_delivery_version);
-        var request = try std.json.parseFromSlice(index_delivery.Request, self.alloc, bytes, .{ .max_value_len = 128 });
+        _ = try self.standbyRelationActivationTxn(txn, group, @import("../schema_reader_wire.zig").indexDeliveryDecoderVersion(bytes));
+        var request = try std.json.parseFromSlice(index_delivery.Request, self.alloc, bytes, .{ .max_value_len = index_publication.SignedClaimDelivery.signature_bytes });
         defer request.deinit();
         return self.prepareRelationalIndexSourceAcceptanceTxn(txn, group, request.value);
     }
@@ -71531,6 +71616,8 @@ fn validateSchemaReaderSnapshotCut(alloc: std.mem.Allocator, group_id: u64, rows
     const heads_prefix = try index_publication.headPrefix(&head_prefix_buf, group_id);
     var proof_prefix_buf: [160]u8 = undefined;
     const proof_prefix = try index_publication.proofsPrefix(&proof_prefix_buf, group_id);
+    var index_sources_buf: [160]u8 = undefined;
+    const index_sources = try index_delivery.sourcesPrefix(&index_sources_buf, group_id);
     var native_key_buf: [192]u8 = undefined;
     const native_key = try standalone_native_owner.key(&native_key_buf, group_id);
     const restart_prefix = try std.fmt.allocPrint(alloc, "\x00\x00__metadata__:store_report_cursor_v1:{d}:native_restart:", .{group_id});
@@ -71743,6 +71830,10 @@ fn validateSchemaReaderSnapshotCut(alloc: std.mem.Allocator, group_id: u64, rows
         } else if (std.mem.eql(u8, row.key, native_key)) {
             _ = try standalone_native_owner.decode(row.value);
             required_version = @max(required_version, topology_protocol.native_owner_binding_version);
+        } else if (std.mem.startsWith(u8, row.key, index_sources)) {
+            const retained = try index_delivery.SourceRecord.peek(alloc, row.value);
+            if (@import("../schema_reader_wire.zig").indexDeliveryDecoderVersion(retained.signed_bytes) == topology_protocol.index_ack_pq_version)
+                required_version = @max(required_version, topology_protocol.index_ack_pq_version);
         } else if (std.mem.startsWith(u8, row.key, proof_prefix)) {
             if (std.mem.startsWith(u8, row.value, index_publication.StoredProof.hybrid_magic))
                 required_version = @max(required_version, topology_protocol.index_ack_pq_version);

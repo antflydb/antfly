@@ -1137,7 +1137,14 @@ pub const RaftClaimResponse = struct {
     root_generation: u64,
     outcome: native.DeliveredClaims,
     signed_delivery: ?publication.RootProof = null,
+    claim_mldsa87: ?[]const u8 = null,
     signing_failure: ?SigningFailure = null,
+    pub fn nativeJsonSkipField(self: @This(), comptime field: []const u8) bool {
+        return std.mem.eql(u8, field, "claim_mldsa87") and self.claim_mldsa87 == null;
+    }
+    pub fn jsonStringify(self: @This(), writer: anytype) @TypeOf(writer.*).Error!void {
+        try @import("../../metadata/store_root_enrollment.zig").writeFields(self, writer);
+    }
 };
 
 pub const RaftConsumptionResponse = struct {
@@ -1158,7 +1165,14 @@ pub const ClaimResponse = union(enum) {
         root_generation: u64,
         outcome: native.ClaimOutcome,
         signed_delivery: ?publication.RootProof = null,
+        claim_mldsa87: ?[]const u8 = null,
         signing_failure: ?SigningFailure = null,
+        pub fn nativeJsonSkipField(self: @This(), comptime field: []const u8) bool {
+            return std.mem.eql(u8, field, "claim_mldsa87") and self.claim_mldsa87 == null;
+        }
+        pub fn jsonStringify(self: @This(), writer: anytype) @TypeOf(writer.*).Error!void {
+            try @import("../../metadata/store_root_enrollment.zig").writeFields(self, writer);
+        }
     },
 
     /// Transport success or an acknowledged phase is insufficient to retire
@@ -1166,11 +1180,12 @@ pub const ClaimResponse = union(enum) {
     /// consumer must still verify current metadata authority independently.
     pub fn requireSignedDelivery(self: ClaimResponse, request: ClaimRequest) !publication.SignedClaimDelivery {
         try self.validate(request);
-        if (self == .raft_applied) return .{ .outcome = self.raft_applied.outcome, .proof = self.raft_applied.signed_delivery orelse return error.InvalidPrivateIndexClaimReceipt };
+        if (self == .raft_applied) return .{ .outcome = self.raft_applied.outcome, .claim_mldsa87 = self.raft_applied.claim_mldsa87, .proof = self.raft_applied.signed_delivery orelse return error.InvalidPrivateIndexClaimReceipt };
         if (self != .applied) return error.InvalidPrivateIndexClaimReceipt;
         const value = self.applied;
         return .{
             .outcome = try native.DeliveredClaims.fromNative(value.outcome),
+            .claim_mldsa87 = value.claim_mldsa87,
             .proof = value.signed_delivery orelse return error.InvalidPrivateIndexClaimReceipt,
         };
     }
@@ -1213,9 +1228,10 @@ pub const ClaimResponse = union(enum) {
                     !std.mem.eql(u8, &b.id, &request.id) or b.fence.owner_group_id != request.group_id or b.fence.namespace.table_id != request.table_id) return error.InvalidPrivateIndexClaimReceipt;
                 const command: native.ClaimCommand = .{ .binding = b, .claims = request.claims };
                 try value.outcome.validateFor(command);
+                if (value.signed_delivery == null and value.claim_mldsa87 != null) return error.InvalidPrivateIndexClaimReceipt;
                 if (value.signed_delivery) |proof| {
                     if (value.signing_failure != null or proof.authority != .raft or proof.root_generation != value.root_generation) return error.InvalidPrivateIndexClaimReceipt;
-                    try (publication.SignedClaimDelivery{ .outcome = value.outcome, .proof = proof }).verifyFor(command);
+                    try (publication.SignedClaimDelivery{ .claim_mldsa87 = value.claim_mldsa87, .outcome = value.outcome, .proof = proof }).verifyFor(command);
                 }
             },
             .consumed => |value| {
@@ -1250,10 +1266,11 @@ pub const ClaimResponse = union(enum) {
                 if (value.root_generation == 0 or !std.mem.eql(u8, &binding.id, &request.id) or
                     binding.fence.owner_group_id != request.group_id or binding.fence.namespace.table_id != request.table_id)
                     return error.InvalidPrivateIndexClaimReceipt;
+                if (value.signed_delivery == null and value.claim_mldsa87 != null) return error.InvalidPrivateIndexClaimReceipt;
                 if (value.signed_delivery) |proof| {
                     if (value.signing_failure != null or proof.root_generation != value.root_generation or proof.authority != .native)
                         return error.InvalidPrivateIndexClaimReceipt;
-                    try (publication.SignedClaimDelivery{ .outcome = try native.DeliveredClaims.fromNative(value.outcome), .proof = proof }).verifyFor(.{ .binding = binding, .claims = request.claims });
+                    try (publication.SignedClaimDelivery{ .claim_mldsa87 = value.claim_mldsa87, .outcome = try native.DeliveredClaims.fromNative(value.outcome), .proof = proof }).verifyFor(.{ .binding = binding, .claims = request.claims });
                 } else try value.outcome.validateFor(.{ .binding = binding, .claims = request.claims });
             },
         }
@@ -1297,6 +1314,7 @@ pub const ClaimResult = union(enum) {
         outcome: std.json.Parsed(native.ClaimOutcome),
         signing: ?struct { view: publication.NativeSigningView, delivery_digest: ?[32]u8, root_generation: u64 } = null,
         signed_delivery: ?publication.RootProof = null,
+        claim_mldsa87: ?[]const u8 = null,
         signing_failure: ?SigningFailure = null,
     },
 
@@ -1310,10 +1328,32 @@ pub const ClaimResult = union(enum) {
         };
     }
 
+    pub fn nativeAckView(self: *const ClaimResult) ?publication.NativeSigningView {
+        if (self.* != .applied) return null;
+        return if (self.applied.signing) |signing| signing.view else null;
+    }
+
+    pub fn signNativeHybrid(self: *ClaimResult, request: ClaimRequest, root: local.storage_db_root_signing_identity.State, node_id: u64, store_id: u64, reporter_incarnation: u64, pq: *const local.storage_db_root_signing_identity.PqIdentity) !void {
+        const view = self.nativeAckView() orelse return error.NativeIndexSigningUnavailable;
+        const expected = view.ack_pq_key_id orelse return error.IndexOwnerReceiptChanged;
+        if (!std.crypto.timing_safe.eql([32]u8, expected, pq.key_id)) return error.IndexOwnerReceiptChanged;
+        var next = self.*;
+        try next.signClassical(root, node_id, store_id, reporter_incarnation);
+        var signed = try next.response().requireSignedDelivery(request);
+        try signed.countersign(next.applied.outcome.arena.allocator(), pq);
+        next.applied.claim_mldsa87 = signed.claim_mldsa87;
+        self.* = next;
+    }
+
     /// Post-commit decoration of exact delivery, never publication authority.
     /// Current enrollment/placement and complete source coverage still need
     /// independent verification before a source batch may be consumed.
     pub fn signNative(self: *ClaimResult, root: local.storage_db_root_signing_identity.State, node_id: u64, store_id: u64, reporter_incarnation: u64) !void {
+        if (self.nativeAckView()) |view| if (view.ack_pq_key_id != null) return error.IndexOwnerReceiptChanged;
+        return self.signClassical(root, node_id, store_id, reporter_incarnation);
+    }
+
+    fn signClassical(self: *ClaimResult, root: local.storage_db_root_signing_identity.State, node_id: u64, store_id: u64, reporter_incarnation: u64) !void {
         if (self.* == .consumed) {
             const value = &self.consumed;
             try value.view.validate(value.view.identity.metadata_incarnation);
@@ -1368,13 +1408,15 @@ pub const ClaimResult = union(enum) {
         }
         if (self.* == .applied) {
             self.applied.signed_delivery = null;
+            self.applied.claim_mldsa87 = null;
             self.applied.signing_failure = failure;
         }
     }
 
     pub fn deinit(self: *ClaimResult) void {
         switch (self.*) {
-            .acknowledged, .raft_applied, .raft_consumed => {},
+            .acknowledged, .raft_consumed => {},
+            .raft_applied => |value| if (value.claim_mldsa87) |bytes| std.heap.page_allocator.free(bytes),
             .raft_closed => |*value| value.owned.deinit(),
             .closed => |*value| value.owned.deinit(),
             .consumed => |value| value.outcome.deinit(),
@@ -1391,7 +1433,7 @@ pub const ClaimResult = union(enum) {
             .raft_closed => |*value| .{ .closed = .{ .root_generation = value.root_generation, .data = value.owned.data, .proof = value.proof, .signing_failure = value.signing_failure } },
             .consumed => |value| .{ .consumed = .{ .root_generation = value.root_generation, .outcome = value.outcome.value, .proof = value.proof, .signing_failure = value.signing_failure } },
             .closed => |*value| .{ .closed = .{ .root_generation = value.root_generation, .data = value.owned.data, .proof = value.proof, .signing_failure = value.signing_failure } },
-            .applied => |value| .{ .applied = .{ .root_generation = value.root_generation, .outcome = value.outcome.value, .signed_delivery = value.signed_delivery, .signing_failure = value.signing_failure } },
+            .applied => |value| .{ .applied = .{ .root_generation = value.root_generation, .outcome = value.outcome.value, .signed_delivery = value.signed_delivery, .claim_mldsa87 = value.claim_mldsa87, .signing_failure = value.signing_failure } },
         };
     }
 };
@@ -3083,6 +3125,26 @@ test "relational index publication claim receiver binds fresh build permission w
     result.applied.root_generation += 1;
     try std.testing.expectError(error.IndexOwnerReceiptChanged, result.signNative(root, 2, 3, 4));
     result.applied.root_generation -= 1;
+    {
+        const signing = local.storage_db_root_signing_identity;
+        const public = (try signing.MLDSA87.KeyPair.generateDeterministic(@splat(18))).public_key.toBytes();
+        const pq: signing.PqIdentity = .{ .seed = @splat(18), .root_incarnation = root.root_incarnation, .key_id = signing.pqKeyId(&public) };
+        var enrolled = result;
+        enrolled.applied.signing.?.view.ack_pq_key_id = pq.key_id;
+        try std.testing.expectError(error.IndexOwnerReceiptChanged, enrolled.signNative(root, 2, 3, 4));
+        try enrolled.signNativeHybrid(request, root, 2, 3, 4, &pq);
+        const bytes = try std.json.Stringify.valueAlloc(alloc, enrolled.response(), .{});
+        defer alloc.free(bytes);
+        var parsed = try std.json.parseFromSlice(ClaimResponse, alloc, bytes, .{});
+        defer parsed.deinit();
+        const signed_target = try parsed.value.requireSignedDelivery(request);
+        try signed_target.requireVerifier(&public);
+        try std.testing.expectError(error.InvalidPrivateIndexClaimReceipt, signed_target.requireVerifier(null));
+        const corrupt = try signed_target.clone(alloc);
+        defer corrupt.freeCountersignature(alloc);
+        @constCast(corrupt.claim_mldsa87.?)[3000] ^= 1;
+        try std.testing.expectError(error.InvalidPrivateIndexClaimReceipt, corrupt.verifyRecorded(1));
+    }
     try result.signNative(root, 2, 3, 4);
     try std.testing.expect(!result.needsSigning());
     try result.response().validate(request);

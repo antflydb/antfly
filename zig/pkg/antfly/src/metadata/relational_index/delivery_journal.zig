@@ -315,7 +315,7 @@ pub const SourceRecord = struct {
     pub fn decode(alloc: std.mem.Allocator, bytes: []const u8) !SourceRecord {
         const prefix_ = try peek(alloc, bytes);
         const head = prefix_.head;
-        var signed = try std.json.parseFromSlice(delivery.Signed, alloc, prefix_.signed_bytes, .{ .allocate = .alloc_always, .ignore_unknown_fields = false, .max_value_len = 128 });
+        var signed = try std.json.parseFromSlice(delivery.Signed, alloc, prefix_.signed_bytes, .{ .allocate = .alloc_always, .ignore_unknown_fields = false, .max_value_len = publication.SignedClaimDelivery.signature_bytes });
         errdefer signed.deinit();
         try signed.value.verify();
         for (signed.value.data.parts.items) |part| try part.target.verifyRecorded(part.rows);
@@ -652,7 +652,7 @@ pub fn frozenTargetForRecovery(alloc: std.mem.Allocator, reader: anytype, group:
     try dispatch.value.requireBinding(head, owner.owner, prefix_.binding, owner.owner.authority, incarnation);
     const source_scope: Source.Scope = .{ .table_name = dispatch.value.table_name, .generation = prefix_.header.bytes[72..88].*, .schema_version = std.mem.readInt(u32, prefix_.header.bytes[88..92], .little), .tuple_fingerprint = prefix_.header.bytes[192..224].*, .nulls_not_distinct = prefix_.header.bytes[185] != 0 };
     if (!equal(try source_scope.digest(), prefix_.head.scope_digest)) return error.InvalidCatalogRecord;
-    try requireEnrollment(alloc, reader, group, complete.proof, incarnation);
+    try requireEnrollment(alloc, reader, group, complete.proof, incarnation, null);
     var result: jobs.private_claims.TargetExpectation = .{
         .metadata_incarnation = incarnation,
         .binding_digest = prefix_.head.binding_digest,
@@ -675,7 +675,7 @@ pub fn frozenTargetForRecovery(alloc: std.mem.Allocator, reader: anytype, group:
     try result.requireOwnerBinding(prefix_.binding);
     return .{ .expected = result, .source_members = complete.rows, .source_position = complete.position };
 }
-fn requireEnrollment(alloc: std.mem.Allocator, reader: anytype, group: u64, proof: publication.RootProof, incarnation: Digest) !void {
+fn requireEnrollment(alloc: std.mem.Allocator, reader: anytype, group: u64, proof: publication.RootProof, incarnation: Digest, target: ?publication.SignedClaimDelivery) !void {
     const enrollment = @import("../store_root_enrollment.zig");
     if (!equal(proof.identity.metadata_incarnation, incarnation)) return error.InvalidCatalogRecord;
     var buf: [192]u8 = undefined;
@@ -683,7 +683,18 @@ fn requireEnrollment(alloc: std.mem.Allocator, reader: anytype, group: u64, proo
     if (bytes.len > 1024) return error.InvalidCatalogRecord;
     var identity = try std.json.parseFromSlice(enrollment.Identity, alloc, bytes, .{});
     defer identity.deinit();
-    if (!std.meta.eql(identity.value, proof.identity)) return error.InvalidCatalogRecord;
+    if (!identity.value.matchesClaim(proof.identity)) return error.InvalidCatalogRecord;
+    // Historical records remain valid after an enrollment upgrade. A retained
+    // hybrid proof must still match the exact enrolled verifier.
+    const signed = target orelse return;
+    if (signed.claim_mldsa87 == null) return;
+    const signing = local.storage_db_root_signing_identity;
+    const id = identity.value.pq_key_id orelse return error.InvalidCatalogRecord;
+    const raw = try reader.get(try enrollment.pqKey(&buf, group, identity.value.store_id, identity.value.root_incarnation));
+    if (raw.len != @sizeOf(signing.PqPublicKey)) return error.InvalidCatalogRecord;
+    const public = raw[0..@sizeOf(signing.PqPublicKey)];
+    if (!equal(id, signing.pqKeyId(public))) return error.InvalidCatalogRecord;
+    signed.requireVerifier(public) catch return error.InvalidCatalogRecord;
 }
 pub const Counts = struct { sources: usize = 0, targets: usize = 0, completed: u16 = 0, source_rows: u64 = 0, target_rows: u64 = 0 };
 /// Complete forward checkpoint verification; online acceptance never scans the
@@ -697,14 +708,14 @@ pub fn verifyOwner(alloc: std.mem.Allocator, reader: anytype, group: u64, head: 
         if (!equal(record.head.metadata_incarnation, incarnation) or record.signed.value.data.source.ordinal != owner.owner.ordinal) return error.InvalidCatalogRecord;
         if (owner.source_completed != (record.completion != null)) return error.InvalidCatalogRecord;
         if (record.completion) |complete| {
-            try requireEnrollment(alloc, reader, group, complete.proof, incarnation);
+            try requireEnrollment(alloc, reader, group, complete.proof, incarnation, null);
             result.completed = 1;
         }
         try requireRetainedBinding(alloc, reader, group, head, record.signed.value.data.source, incarnation);
-        try requireEnrollment(alloc, reader, group, record.signed.value.proof, incarnation);
+        try requireEnrollment(alloc, reader, group, record.signed.value.proof, incarnation, null);
         for (record.signed.value.data.parts.items) |part| {
             try requireRetainedBinding(alloc, reader, group, head, part.target.outcome.binding, incarnation);
-            try requireEnrollment(alloc, reader, group, part.target.proof, incarnation);
+            try requireEnrollment(alloc, reader, group, part.target.proof, incarnation, part.target);
         }
         result.sources = 1;
         result.source_rows = record.head.rows;

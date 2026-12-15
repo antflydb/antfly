@@ -42,7 +42,8 @@ const native_pin_property_bytes: usize = blk: {
     // Remove the two object braces and include the separating comma.
     break :blk writer.buffered().len - 1;
 };
-pub const max_wire_bytes = 512 * 1024 + (max_parts + 1) * native_pin_property_bytes;
+pub const max_wire_bytes = 512 * 1024 + (max_parts + 1) * native_pin_property_bytes +
+    max_parts * (publication.SignedClaimDelivery.signature_bytes + ",\"claim_mldsa87\":\"\"".len);
 
 pub const Delivered = struct { index: u16, signed: publication.SignedClaimDelivery };
 
@@ -55,10 +56,13 @@ pub const Targets = struct {
         if (try source.next() != .array_begin) return error.UnexpectedToken;
         var items: std.ArrayList(Delivered) = .empty;
         var limited = options;
-        limited.max_value_len = @min(options.max_value_len orelse std.math.maxInt(usize), 128);
+        limited.max_value_len = @min(options.max_value_len orelse std.math.maxInt(usize), publication.SignedClaimDelivery.signature_bytes);
         while (try source.peekNextTokenType() != .array_end) {
             if (items.items.len >= max_parts) return error.LengthMismatch;
-            try items.append(alloc, try std.json.innerParse(Delivered, alloc, source, limited));
+            const item = try std.json.innerParse(Delivered, alloc, source, limited);
+            // Borrowed unescaped JSON strings bypass the scanner's allocation limit.
+            if (item.signed.claim_mldsa87) |bytes| if (bytes.len > limited.max_value_len.?) return error.ValueTooLong;
+            try items.append(alloc, item);
         }
         _ = try source.next();
         return .{ .items = try items.toOwnedSlice(alloc) };
@@ -97,10 +101,13 @@ pub const Parts = struct {
         if (try source.next() != .array_begin) return error.UnexpectedToken;
         var items: std.ArrayList(Part) = .empty;
         var limited = options;
-        limited.max_value_len = @min(options.max_value_len orelse std.math.maxInt(usize), 128);
+        limited.max_value_len = @min(options.max_value_len orelse std.math.maxInt(usize), publication.SignedClaimDelivery.signature_bytes);
         while (try source.peekNextTokenType() != .array_end) {
             if (items.items.len >= max_parts) return error.LengthMismatch;
-            try items.append(alloc, try std.json.innerParse(Part, alloc, source, limited));
+            const item = try std.json.innerParse(Part, alloc, source, limited);
+            // Borrowed unescaped JSON strings bypass the scanner's allocation limit.
+            if (item.target.claim_mldsa87) |bytes| if (bytes.len > limited.max_value_len.?) return error.ValueTooLong;
+            try items.append(alloc, item);
         }
         _ = try source.next();
         return .{ .items = try items.toOwnedSlice(alloc) };
@@ -188,10 +195,30 @@ pub const Owned = struct {
     alloc: std.mem.Allocator,
     data: Data,
     pub fn deinit(self: *Owned) void {
+        for (self.data.parts.items) |part| part.target.freeCountersignature(self.alloc);
         self.alloc.free(self.data.parts.items);
         self.* = undefined;
     }
 };
+
+/// Retain detached signatures independently of the decoded transport arena.
+pub fn own(alloc: std.mem.Allocator, data: Data) !Owned {
+    const parts = try alloc.dupe(Part, data.parts.items);
+    errdefer alloc.free(parts);
+    return ownParts(alloc, data, parts);
+}
+
+fn ownParts(alloc: std.mem.Allocator, data: Data, parts: []Part) !Owned {
+    var count: usize = 0;
+    errdefer for (parts[0..count]) |part| part.target.freeCountersignature(alloc);
+    for (parts) |*part| {
+        part.target = try part.target.clone(alloc);
+        count += 1;
+    }
+    var result = data;
+    result.parts.items = parts;
+    return .{ .alloc = alloc, .data = result };
+}
 
 pub fn prepare(alloc: std.mem.Allocator, read: *const native.SourceRead, routes: *const delivery.Subset, request: Request, context: local.api_operation.RequestContext) !Owned {
     try context.ensureActive();
@@ -221,7 +248,7 @@ pub fn prepare(alloc: std.mem.Allocator, read: *const native.SourceRead, routes:
     for (used[0..routes.targets.len]) |present| if (!present) return error.InvalidPrivateIndexClaimReceipt;
     const data: Data = .{ .source = read.binding, .header = batch.header, .routes_digest = routes.digest, .parts = .{ .items = parts } };
     _ = try data.digest();
-    return .{ .alloc = alloc, .data = data };
+    return ownParts(alloc, data, parts);
 }
 
 pub const Signed = struct {

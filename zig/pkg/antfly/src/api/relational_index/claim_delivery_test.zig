@@ -366,6 +366,19 @@ test "relational index publication maximum typed delivery footprint fits its tra
     const proof: publication.RootProof = .{ .identity = .{ .metadata_incarnation = @splat(1), .node_id = 1, .store_id = 1, .root_incarnation = 1, .public_key = @splat(1) }, .reporter_incarnation = 1, .authority = .{ .native = @splat(1) }, .root_generation = 1, .signature = @splat(1) };
     var parts: [complete.max_parts]complete.Part = undefined;
     for (&parts) |*part| part.* = widestJson(complete.Part, .{ .index = 0, .rows = 1, .row_mask = @splat(0), .inventory_xor = @splat(1), .target = .{ .outcome = .{ .binding = binding, .claims_digest = @splat(1), .position = .{ .native = .{ .namespace = binding.fence.namespace, .sequence = 1 } }, .duplicate = false, .claims_added = 1 }, .proof = proof } });
+    const signature: [publication.SignedClaimDelivery.signature_bytes]u8 = @splat('A');
+    for (&parts) |*part| part.target.claim_mldsa87 = &signature;
+    const targets: complete.Targets = .{ .items = &.{.{ .index = 0, .signed = parts[0].target }} };
+    const subset: complete.Parts = .{ .items = parts[0..1] };
+    inline for (.{ targets, subset }) |value| {
+        const wire = try std.json.Stringify.valueAlloc(std.testing.allocator, value, .{});
+        defer std.testing.allocator.free(wire);
+        inline for (.{ std.json.AllocWhen.alloc_always, std.json.AllocWhen.alloc_if_needed }) |mode| {
+            try std.testing.expectError(error.ValueTooLong, std.json.parseFromSlice(@TypeOf(value), std.testing.allocator, wire, .{ .allocate = mode, .max_value_len = 128 }));
+        }
+        var parsed = try std.json.parseFromSlice(@TypeOf(value), std.testing.allocator, wire, .{ .allocate = .alloc_always });
+        defer parsed.deinit();
+    }
     const signed = widestJson(complete.Signed, .{ .data = .{ .source = binding, .header = .{ .bytes = @splat(0) }, .routes_digest = @splat(1), .parts = .{ .items = &parts } }, .proof = proof });
     const bytes = try std.json.Stringify.valueAlloc(std.testing.allocator, signed, .{});
     defer std.testing.allocator.free(bytes);

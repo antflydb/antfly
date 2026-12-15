@@ -90,7 +90,10 @@ pub const Producer = struct {
         self.read = null;
         if (self.plan) |plan| self.alloc.destroy(plan);
         self.plan = null;
-        if (self.delivered) |values| self.alloc.free(values);
+        if (self.delivered) |values| {
+            for (values[0..self.next_target]) |target| target.signed.freeCountersignature(self.alloc);
+            self.alloc.free(values);
+        }
         self.delivered = null;
     }
     fn releaseClosure(self: *Producer) void {
@@ -242,7 +245,7 @@ pub const Producer = struct {
                 }
                 const signed = try response.value.requireSignedDelivery(request);
                 try signed.verifyPartition(self.plan.?, self.cohort, self.next_target);
-                self.delivered.?[self.next_target] = .{ .index = @intCast(self.next_target), .signed = signed };
+                self.delivered.?[self.next_target] = .{ .index = @intCast(self.next_target), .signed = try signed.clone(self.alloc) };
                 self.next_target += 1;
                 if (self.next_target == self.plan.?.group_count) self.phase = .close;
             },
@@ -258,11 +261,7 @@ pub const Producer = struct {
                 if (response.value != .closed or !std.mem.eql(u8, &try response.value.closed.data.source.encode(), &try self.read.?.binding.encode()) or
                     !std.mem.eql(u8, &response.value.closed.data.header.bytes, &batch.header.bytes)) return error.InvalidPrivateIndexClaimReceipt;
                 self.closed = if (comptime @hasDecl(@TypeOf(response), "takeClosed")) try response.takeClosed() else blk: {
-                    var data = response.value.closed.data;
-                    // Validated parts contain fixed values and null error names.
-                    // Do not retain the remote JSON arena or borrowed row data.
-                    data.parts.items = try self.alloc.dupe(closure.Part, data.parts.items);
-                    break :blk .{ .owned = .{ .alloc = self.alloc, .data = data }, .proof = response.value.closed.proof.? };
+                    break :blk .{ .owned = try closure.own(self.alloc, response.value.closed.data), .proof = response.value.closed.proof.? };
                 };
                 // The compact signed closure owns all subsequent authority.
                 // Drop decoded rows and target reply storage before proposing.

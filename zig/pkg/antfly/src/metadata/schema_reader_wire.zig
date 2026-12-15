@@ -81,6 +81,11 @@ pub fn sqlRelationBootDecoderVersion(bytes: []const u8) u16 {
     return if (requiresMarker(bytes, "sql_binding_mldsa87") or requiresMarker(bytes, "boot_mldsa87")) protocol.sql_binding_pq_version else protocol.sql_relation_persistence_version;
 }
 
+pub fn indexDeliveryDecoderVersion(bytes: []const u8) u16 {
+    const protocol = @import("topology_protocol.zig");
+    return if (requiresMarker(bytes, "claim_mldsa87")) protocol.index_ack_pq_version else protocol.index_delivery_version;
+}
+
 pub fn indexOwnerAckDecoderVersion(bytes: []const u8) u16 {
     const protocol = @import("topology_protocol.zig");
     return if (requiresMarker(bytes, "@index-owner-ack")) protocol.index_ack_pq_version else protocol.index_publication_head_version;
@@ -533,7 +538,7 @@ fn walk(comptime Requirements: type, comptime mode: Projection, comptime marker_
                             return .none;
                         }
                         if (!std.mem.eql(u8, name, marker_name)) return .none;
-                        return if (comptime std.mem.eql(u8, marker_name, "sql_binding_mldsa87") or std.mem.eql(u8, marker_name, "boot_mldsa87")) .present else .non_null;
+                        return if (comptime std.mem.eql(u8, marker_name, "sql_binding_mldsa87") or std.mem.eql(u8, marker_name, "boot_mldsa87") or std.mem.eql(u8, marker_name, "claim_mldsa87")) .present else .non_null;
                     }
                 };
                 const marker = switch (key) {

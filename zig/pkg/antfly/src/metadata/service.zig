@@ -4551,7 +4551,9 @@ fn baseRequiredCoordinatedDecoderVersion(a: std.mem.Allocator, command: metadata
     if (command == .apply_sql_policies) return metadata_topology_protocol.sql_row_policy_intent_version;
     // AIPH v2 also applies to unmarked plans. Classify it before the older
     // table-definition profile can return a weaker decoder requirement.
-    if (command == .complete_relational_index_source or command == .accept_relational_index_delivery)
+    if (command == .accept_relational_index_delivery)
+        return @import("schema_reader_wire.zig").indexDeliveryDecoderVersion(command.accept_relational_index_delivery);
+    if (command == .complete_relational_index_source)
         return metadata_topology_protocol.index_delivery_version;
     if (command == .ack_relational_index_publication)
         return @import("schema_reader_wire.zig").indexOwnerAckDecoderVersion(command.ack_relational_index_publication);
@@ -4868,6 +4870,8 @@ test "relational index publication admission requires its own coordinated decode
     }
     const delivery: metadata_storage.TransitionCommand = .{ .accept_relational_index_delivery = "{}" };
     try std.testing.expectEqual(metadata_topology_protocol.index_delivery_version, (try transitionRequiredCoordinatedDecoderVersion(std.heap.page_allocator, delivery)));
+    const hybrid_delivery: metadata_storage.TransitionCommand = .{ .accept_relational_index_delivery = "{\"parts\":[{\"target\":{\"claim_mldsa87\":\"proof\"}}]}" };
+    try std.testing.expectEqual(metadata_topology_protocol.index_ack_pq_version, try transitionRequiredCoordinatedDecoderVersion(std.heap.page_allocator, hybrid_delivery));
     const completion: metadata_storage.TransitionCommand = .{ .complete_relational_index_source = "{}" };
     try std.testing.expectEqual(metadata_topology_protocol.index_delivery_version, (try transitionRequiredCoordinatedDecoderVersion(std.heap.page_allocator, completion)));
     try std.testing.expectEqual(metadata_topology_protocol.transaction_sessions_version, (try transitionRequiredCoordinatedDecoderVersion(std.heap.page_allocator, .{ .apply_transaction_sessions = &.{1} })));

@@ -21971,10 +21971,13 @@ pub const DataServer = struct {
             break :committed recovered.value orelse return error.InvalidPrivateIndexClaimReceipt;
         };
         var response: execution.RaftClaimResponse = .{ .root_generation = rooted.root_generation, .outcome = outcome };
-        response.signed_delivery = self.signRaftIndexClaims(alloc, group_id, &permission.value, lookup, command, outcome, rooted, context) catch |err| failure: {
+        if (self.signRaftIndexClaims(alloc, group_id, &permission.value, lookup, command, outcome, rooted, context)) |signed| {
+            response.signed_delivery = signed.proof;
+            response.claim_mldsa87 = signed.claim_mldsa87;
+        } else |err| {
             response.signing_failure = if (err == error.IndexOwnerReceiptChanged) .authority_changed else .signing_failed;
-            break :failure null;
-        };
+        }
+        errdefer if (response.claim_mldsa87) |bytes| std.heap.page_allocator.free(bytes);
         try (execution.ClaimResponse{ .raft_applied = response }).validate(request);
         return .{ .raft_applied = response };
     }
@@ -21986,12 +21989,21 @@ pub const DataServer = struct {
         return decision.signRaftConsumption(request, binding, record, try self.raftIndexLocalScope(group_id, rooted, context), root);
     }
 
-    fn signRaftIndexClaims(self: *DataServer, alloc: std.mem.Allocator, group_id: u64, decision: *const @import("../metadata/relational_index/publication.zig").OwnerDecision, request: @import("../metadata/relational_index/publication.zig").OwnerRequest, command: @import("antfly_local_sources").storage_db_relational_index_owner_control.ClaimCommand, outcome: @import("antfly_local_sources").storage_db_relational_index_owner_control.DeliveredClaims, rooted: antfly.public_api.ProvisionedKernelOwnerSource.RootedRaftIndexOwnerObservation, context: antfly.public_api.operation.RequestContext) !@import("../metadata/relational_index/publication.zig").RootProof {
+    fn signRaftIndexClaims(self: *DataServer, alloc: std.mem.Allocator, group_id: u64, decision: *const @import("../metadata/relational_index/publication.zig").OwnerDecision, request: @import("../metadata/relational_index/publication.zig").OwnerRequest, command: @import("antfly_local_sources").storage_db_relational_index_owner_control.ClaimCommand, outcome: @import("antfly_local_sources").storage_db_relational_index_owner_control.DeliveredClaims, rooted: antfly.public_api.ProvisionedKernelOwnerSource.RootedRaftIndexOwnerObservation, context: antfly.public_api.operation.RequestContext) !@import("../metadata/relational_index/publication.zig").SignedClaimDelivery {
         const runtime = try self.ensureBackendRuntime();
         const io = runtime.apiIo() orelse return error.BackendRuntimeUnavailable;
         const root = try @import("antfly_local_sources").storage_db_root_signing_identity.load(alloc, io, self.write_source.replica_root_dir);
         const scope = try self.raftIndexLocalScope(group_id, rooted, context);
-        return decision.signRaftClaims(request, command, outcome, scope, root);
+        var signed: @import("../metadata/relational_index/publication.zig").SignedClaimDelivery = .{ .outcome = outcome, .proof = try decision.signRaftClaims(request, command, outcome, scope, root) };
+        const view = decision.raft_signing orelse return error.IndexOwnerReceiptChanged;
+        if (view.ack_pq_key_id) |expected| {
+            const signing = @import("antfly_local_sources").storage_db_root_signing_identity;
+            var pq = (try signing.loadPqIdentity(alloc, io, self.write_source.replica_root_dir, view.identity.root_incarnation)) orelse return error.IndexOwnerReceiptChanged;
+            defer std.crypto.secureZero(u8, &pq.seed);
+            if (!std.crypto.timing_safe.eql([32]u8, expected, pq.key_id)) return error.IndexOwnerReceiptChanged;
+            try signed.countersign(std.heap.page_allocator, &pq);
+        }
+        return signed;
     }
 
     fn nativeIndexOwnerControl(ptr: *anyopaque, alloc: std.mem.Allocator, table_name: []const u8, group_id: u64, request: antfly.public_api.relational_index_owner_execution.Request, context: antfly.public_api.operation.RequestContext) !antfly.public_api.relational_index_owner_execution.Result {
@@ -22564,20 +22576,18 @@ pub const DataServer = struct {
             result.signingFailed(.identity_unavailable);
             return;
         };
-        if (comptime @hasDecl(@TypeOf(result.*), "nativeAckView")) {
-            if (result.nativeAckView()) |view| if (view.ack_pq_key_id != null) {
-                const signing = @import("antfly_local_sources").storage_db_root_signing_identity;
-                var pq = (signing.loadPqIdentity(alloc, io, self.write_source.replica_root_dir, view.identity.root_incarnation) catch null) orelse {
-                    result.signingFailed(.identity_unavailable);
-                    return;
-                };
-                defer std.crypto.secureZero(u8, &pq.seed);
-                result.signNativeHybrid(request, root, registration.node_id, registration.store_id, reporter, &pq) catch |err| {
-                    result.signingFailed(if (err == error.IndexOwnerReceiptChanged or err == error.InvalidGenerationPublication) .authority_changed else .signing_failed);
-                };
+        if (result.nativeAckView()) |view| if (view.ack_pq_key_id != null) {
+            const signing = @import("antfly_local_sources").storage_db_root_signing_identity;
+            var pq = (signing.loadPqIdentity(alloc, io, self.write_source.replica_root_dir, view.identity.root_incarnation) catch null) orelse {
+                result.signingFailed(.identity_unavailable);
                 return;
             };
-        }
+            defer std.crypto.secureZero(u8, &pq.seed);
+            result.signNativeHybrid(request, root, registration.node_id, registration.store_id, reporter, &pq) catch |err| {
+                result.signingFailed(if (err == error.IndexOwnerReceiptChanged or err == error.InvalidGenerationPublication) .authority_changed else .signing_failed);
+            };
+            return;
+        };
         result.signNative(root, registration.node_id, registration.store_id, reporter) catch |err| {
             result.signingFailed(if (err == error.IndexOwnerReceiptChanged or err == error.InvalidGenerationPublication) .authority_changed else .signing_failed);
         };
