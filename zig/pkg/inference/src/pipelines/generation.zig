@@ -2564,6 +2564,8 @@ const PlainKvDecode = struct {
     pending: ?Pending = null,
     /// The token slot the next pipelined step stages into.
     next_slot: usize = 0,
+    /// A pipelined step declined; this sequence takes ordinary steps.
+    pipeline_declined: bool = false,
 
     const Pending = struct {
         /// The token after the first `length` ids, on the device.
@@ -6303,8 +6305,12 @@ pub const NativeGenerationPipeline = struct {
             });
             break :made made;
         };
-        if (greedy and PlainKvDecode.pipelines(&self.cb)) {
+        if (greedy and !plain.pipeline_declined and PlainKvDecode.pipelines(&self.cb)) {
             if (try self.plainKvPipelinedStep(plain, allocator, ids, decode_state)) |token| return .{ .token = token };
+            // A model whose steps cannot hand their token over on the device
+            // (a quantized embedding table the backend cannot gather from a
+            // device index) declines every step the same way.
+            plain.pipeline_declined = true;
         }
         // An unpipelined step waits for its frame; one in flight finishes first.
         plain.drain(&self.cb);
@@ -6402,15 +6408,23 @@ pub const NativeGenerationPipeline = struct {
         const ctx = gpt_arch.DecodeContext{ .total_sequence_len = length, .query_sequence_len = 1, .kv_sequence_len = length, .plain_kv = &plain.cache };
         var forward = plan.backend();
         const slot = plain.next_slot;
+        // A host id goes up as the same kind of token tensor a step chooses,
+        // so every step makes one call sequence and one recording guides all.
+        const uploaded: ?ops.CT = switch (input) {
+            .id => |id| uploaded: {
+                const value = std.math.cast(i32, id) orelse return null;
+                break :uploaded (try self.cb.fromConstantBytes(std.mem.asBytes(&value), .i32, &.{1})) orelse return null;
+            },
+            .tensor => null,
+        };
+        defer if (uploaded) |tensor| self.cb.free(tensor);
+        const source = uploaded orelse input.tensor;
         var attempt: usize = 0;
         while (true) : (attempt += 1) {
-            plan.beginStep(plan_mod.key("gpt-plain-token-step", &.{@intFromBool(input == .tensor)}), length - 1, length);
+            plan.beginStep(plan_mod.key("gpt-plain-token-step", &.{}), length - 1, length);
             const failure: anyerror = blk: {
-                const step_input: gpt_arch.StepInput = switch (input) {
-                    .id => input,
-                    .tensor => |tensor| .{ .tensor = plan.adoptAs(tensor, 1) catch |err| break :blk err },
-                };
-                defer if (step_input == .tensor) forward.free(step_input.tensor);
+                const step_input: gpt_arch.StepInput = .{ .tensor = plan.adoptAs(source, 1) catch |err| break :blk err };
+                defer forward.free(step_input.tensor);
                 const chosen = (gpt_arch.forwardGreedyTokenTensor(&forward, allocator, self.gpt_config, step_input, length, &ctx) catch |err| break :blk err) orelse {
                     plan.abandon();
                     _ = plan.takeTokenStaged();

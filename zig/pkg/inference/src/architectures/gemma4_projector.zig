@@ -2568,8 +2568,8 @@ fn encodeAudioFeatureCohortResidentWithinStorage(cb: *const ComputeBackend, allo
     // As for the vision tower: Gemma 4 generation reduces norm rows across a
     // SIMD group; EmbeddingGemma 2 keeps its qualified scalar row order.
     const Metal = @import("../ops/metal_compute.zig").MetalCompute;
-    const audio_row_norm = store.gguf != null and Metal.setVisionRowNorm(cb, true);
-    defer if (audio_row_norm) {
+    const audio_row_norm = if (comptime @import("build_options").enable_metal) store.gguf != null and Metal.setVisionRowNorm(cb, true) else false;
+    defer if (comptime @import("build_options").enable_metal) if (audio_row_norm) {
         _ = Metal.setVisionRowNorm(cb, false);
     };
 
@@ -4878,8 +4878,8 @@ fn encodePositionedBatchResidentInto(cb: *const ComputeBackend, allocator: std.m
     // Gemma 4 generation towers reduce wide norm rows across a SIMD group;
     // EmbeddingGemma 2 keeps its qualified scalar row order.
     const Metal = @import("../ops/metal_compute.zig").MetalCompute;
-    const vision_row_norm = store.gguf != null and Metal.setVisionRowNorm(cb, true);
-    defer if (vision_row_norm) {
+    const vision_row_norm = if (comptime @import("build_options").enable_metal) store.gguf != null and Metal.setVisionRowNorm(cb, true) else false;
+    defer if (comptime @import("build_options").enable_metal) if (vision_row_norm) {
         _ = Metal.setVisionRowNorm(cb, false);
     };
     if (cfg.embedding_gemma2_f32_attention) if (cb.vtable.embeddingRotaryPrepare) |prepare| try prepare(cb.ptr, .{ .vision = true, .dim = @intCast(cfg.vision_hidden / cfg.head_count), .x = @intCast(geometry.grid_x), .y = @intCast(geometry.grid_y), .theta = cfg.rope_theta });
