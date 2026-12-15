@@ -503,6 +503,10 @@ role, extension, and native index receipts through two gateways after a
 cold metadata restart. The fixture registers an immutable WASM package and
 calls its SQL function after recovery. Set `ANTFLY_WASMTIME_LIB` to the
 Wasmtime C API library when it is installed outside the system library paths.
+Both stacks recovered all four receipts with the stripped macOS arm64
+builds. Each gateway also confirmed that a fresh nonce for the same object
+still had an unknown outcome.
+[Cold recovery results and executable digests](results/hosted-journaled-ddl-2026-12-15-macos-arm64.jsonl)
 
 At 16 data clients, two interleaved pairs per condition ran 25 indexed
 update and strong-read cycles per client, with the writer admission limit set
