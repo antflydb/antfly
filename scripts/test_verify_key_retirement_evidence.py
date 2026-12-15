@@ -546,6 +546,7 @@ def test_local_retired_run_cipher_is_recomputed(retirement):
         ref="checkpoint",
         format="directory_primary_checkpoint",
         wrapping_key_id="current",
+        envelope_cipher="xchacha20-poly1305",
         manifest_cipher="aes256-gcm",
         run_cipher_counts={"aes256-gcm": 3, cipher: 1},
         matched_archive_ciphers=[],
@@ -563,6 +564,57 @@ def test_local_retired_run_cipher_is_recomputed(retirement):
     copy.update(status="verified_other_key", matched_archive_ciphers=[])
     local["status"] = "verified_clear"
     assert evidence.reconcile(write(), lambda: now)["status"] == "verified_clear"
+
+
+@pytest.mark.parametrize(
+    "fmt,fields",
+    [
+        (
+            "directory_primary_checkpoint",
+            dict(
+                manifest_cipher="aes256-gcm",
+                run_cipher_counts={"aes256-gcm": 1, "chacha20-poly1305": 0},
+            ),
+        ),
+        (
+            "directory_wal_segment",
+            dict(wal_cipher_counts={"aes256-gcm": 0, "xchacha20-poly1305": 0}),
+        ),
+        ("directory_index_artifact", dict(index_cipher="chacha20-poly1305")),
+        ("directory_source_control", dict(control_cipher="aes256-gcm")),
+    ],
+)
+def test_directory_envelope_dependency_is_recomputed(retirement, fmt, fields):
+    plan, reports, write, now = retirement
+    target = "xchacha20-poly1305"
+    local = reports["local"]
+    row = dict(
+        ref="member",
+        format=fmt,
+        wrapping_key_id="current",
+        status="verified_other_key",
+        **fields,
+    )
+    local["copies"] = [row]
+    # Legacy reports can still establish key-only coverage.
+    assert evidence.reconcile(write(), lambda: now)["status"] == evidence.CLEAR
+    row["envelope_cipher"] = "invalid"
+    assert evidence.reconcile(write(), lambda: now)["status"] == evidence.UNVERIFIED
+    del row["envelope_cipher"]
+    local["retiring_archive_ciphers"] = plan["scopes"][0][
+        "retiring_archive_ciphers"
+    ] = [target]
+    row["matched_archive_ciphers"] = []
+    assert evidence.reconcile(write(), lambda: now)["status"] == evidence.UNVERIFIED
+    row["envelope_cipher"] = "chacha20-poly1305"
+    assert evidence.reconcile(write(), lambda: now)["status"] == evidence.UNVERIFIED
+    row["envelope_cipher"] = "aes256-gcm"
+    assert evidence.reconcile(write(), lambda: now)["status"] == evidence.CLEAR
+    row["envelope_cipher"] = target
+    assert evidence.reconcile(write(), lambda: now)["status"] == evidence.UNVERIFIED
+    row.update(status="uses_retiring_archive_cipher", matched_archive_ciphers=[target])
+    local["status"] = evidence.DEPENDENCY
+    assert evidence.reconcile(write(), lambda: now)["status"] == evidence.DEPENDENCY
 
 
 def test_partial_native_cipher_scan_only_establishes_positive_dependency(retirement):
@@ -1410,7 +1462,19 @@ def test_identical_directory_artifacts_across_rewraps(
     # metadata cannot change even if both keys are current.
     first, original, pin_first = add("before", "db", "current")
     item, row, pin = add("after", "dc", "new")
+    original["envelope_cipher"] = "aes256-gcm"
+    row["envelope_cipher"] = "xchacha20-poly1305"
     assert evidence.reconcile(write(), lambda: now)["status"] == evidence.CLEAR
+
+    # Identical envelope bytes cannot report distinct ciphers, even if
+    # the reports agree on the owner, wrapping key and store.
+    item["envelope_sha256"] = row["envelope_sha256"] = original["envelope_sha256"]
+    row["wrapping_key_id"] = original["wrapping_key_id"]
+    pin()
+    result = evidence.reconcile(write(), lambda: now)
+    assert result["fleet"]["unverified_scopes"] == ["before", "after"]
+    item["envelope_sha256"] = row["envelope_sha256"] = "dc" * 32
+    row["wrapping_key_id"] = "new"
     row.update(change)
     item.update({k: v for k, v in change.items() if k in identity})
     pin()
@@ -1439,6 +1503,12 @@ def test_identical_directory_artifacts_across_rewraps(
         row["wal_cipher_counts"]["aes256-gcm"] = 1
         result = evidence.reconcile(write(), lambda: now)
         assert result["fleet"]["unverified_scopes"] == ["after"]
+        row["wal_cipher_counts"]["aes256-gcm"] = 0
+        item["envelope_sha256"] = row["envelope_sha256"] = original["envelope_sha256"]
+        row["wrapping_key_id"] = original["wrapping_key_id"]
+        pin()
+        result = evidence.reconcile(write(), lambda: now)
+        assert result["fleet"]["unverified_scopes"] == ["before", "after"]
 
 
 @pytest.mark.parametrize(
@@ -2634,7 +2704,17 @@ def test_native_primary_binding_survives_archive_reencryption(
 
 @pytest.mark.parametrize(
     "change",
-    ["missing", "malformed", "store", "key", "owner", "mirror", "manifest", "runs"],
+    [
+        "missing",
+        "malformed",
+        "store",
+        "key",
+        "owner",
+        "mirror",
+        "manifest",
+        "runs",
+        "envelope-cipher",
+    ],
 )
 @pytest.mark.parametrize("index", [False, True])
 def test_checkpoint_reconciles_directory_envelope(inventories, tmp_path, change, index):
@@ -2644,6 +2724,7 @@ def test_checkpoint_reconciles_directory_envelope(inventories, tmp_path, change,
     document = json.loads(inventory.read_bytes())
     copies = reports["local"]["copies"]
     live = copies[0]
+    live["envelope_cipher"] = "aes256-gcm"
     for ref in ("cut", "mirror"):
         item = dict(
             ref=ref,
@@ -2661,6 +2742,7 @@ def test_checkpoint_reconciles_directory_envelope(inventories, tmp_path, change,
             expected_sha256=item["sha256"],
             object_id=live["object_id"],
             envelope_sha256=live["expected_sha256"],
+            envelope_cipher=live["envelope_cipher"],
             manifest_cipher="aes256-gcm",
             run_cipher_counts={"aes256-gcm": 1, "chacha20-poly1305": 0},
             wrapping_key_id=live["wrapping_key_id"],
@@ -2694,6 +2776,8 @@ def test_checkpoint_reconciles_directory_envelope(inventories, tmp_path, change,
         row["wrapping_key_id"] = "previous"
     elif change == "owner":
         item["owner"] = "another-owner"
+    elif change == "envelope-cipher":
+        live["envelope_cipher"] = "xchacha20-poly1305"
     elif change == "manifest":
         row["manifest_cipher"] = "xchacha20-poly1305"
     elif change == "runs":
@@ -2717,6 +2801,7 @@ def test_checkpoint_reconciles_directory_envelope(inventories, tmp_path, change,
         # store identity, encrypted runs and manifest remain unchanged.
         item["sha256"] = row["expected_sha256"] = "fb" * 32
         row["wrapping_key_id"] = "replacement"
+        row["envelope_cipher"] = "xchacha20-poly1305"
         assert reconcile()["status"] == evidence.CLEAR
 
 

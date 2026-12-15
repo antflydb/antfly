@@ -16,7 +16,7 @@ every durable copy when introducing a new backend.
 | Decision | Implementation |
 |---|---|
 | Where can an operator write temporary bytes? | Use the [SQL spill manager](pkg/antfly-embedded/src/sql/spill.zig) for queries and [platform scratch](lib/platform/src/scratch.zig) for disposable streams and rewritable blocks. Include tags and page metadata in the budget. |
-| When should a provider resolve a key? | For Lite and portable backup keys, construct [`KeyEnvelope`](pkg/antfly-embedded/src/common/secret_record.zig) from the trusted owner and revision. Unlock once at open. Keep the encoded envelope alive while using its borrowed dependency descriptor. |
+| When should a provider resolve a key? | For Lite and portable backup keys, construct [`KeyEnvelope`](pkg/antfly-embedded/src/common/secret_record.zig) from the trusted owner and revision. For directory keys, use `KeyEnvelopeSet` with the exact payload sizes supported by the directory format. Unlock once at open. Keep the encoded envelope alive while using its borrowed dependency descriptor. |
 | Which keys and ciphers must survive rotation? | Report wrapper and payload dependencies separately. [Retained inventory](../scripts/verify_retained_backup_keys.py) collects them and [fleet verification](../scripts/verify_key_retirement_evidence.py) reconciles copies. An incomplete inventory cannot clear retirement. |
 | Who can read the result? | Check row and field grants before releasing values or derived results. Storage keys confer no SQL privileges. Keep pgcrypto inputs, transport identities and signing keys separate from storage keys. |
 
@@ -7503,6 +7503,13 @@ Keep the original keys until all dependent cuts have expired or been replaced an
 replacement has passed a recovery drill. WAL rewrap preserves the
 transfer ciphertext. These checks do not qualify payload cipher
 migration or catalog-managed cohort rotation.
+
+Stripped Debug CLI `e118617a1e4f` passed the encrypted APFS checkpoint
+drills with three and five voters. For each stopped voter under audit,
+the test included the main WAL segments alongside the snapshots and
+directory key. It checked each segment's envelope digest and wrapping
+cipher before and after rewrap. The expected retirement set includes
+the wrapping cipher even when no record uses it.
 
 Stripped Debug CLI `a825065b8893` passed the three- and five-voter
 [checkpoint recovery drills](e2e/antfly/test_backup_restore.py) on

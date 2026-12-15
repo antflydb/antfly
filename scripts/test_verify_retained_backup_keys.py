@@ -790,11 +790,27 @@ def test_file_cipher_audit_uses_native_evidence_and_fails_closed_for_other_forma
         retention.local_dependencies({**blocked, "cipher_scope_complete": True}, True)
 
 
+def _directory_envelope_fields(mode):
+    if mode == "missing_envelope_cipher":
+        return {}
+    return {
+        "envelope_cipher": {
+            "envelope_only": "xchacha20-poly1305",
+            # Valid for a run but never for the wrapping record.
+            "invalid_envelope_cipher": "chacha20-poly1305",
+        }.get(mode, "aes256-gcm")
+    }
+
+
 @pytest.mark.parametrize(
     ("retiring", "mode", "exit_code", "status"),
     [
         ("chacha20-poly1305", "complete", 1, "uses_retiring_archive_cipher"),
         ("xchacha20-poly1305", "complete", 0, "verified"),
+        ("xchacha20-poly1305", "envelope_only", 1, "uses_retiring_archive_cipher"),
+        ("xchacha20-poly1305", "missing_envelope_cipher", 2, "unverified"),
+        ("xchacha20-poly1305", "invalid_envelope_cipher", 2, "unverified"),
+        ("xchacha20-poly1305", "wrong_envelope_digest", 2, "unverified"),
         ("aes256-gcm", "complete", 1, "uses_retiring_archive_cipher"),
         ("aes256-gcm", "changed_run", 2, "unverified"),
         ("aes256-gcm", "missing_run_evidence", 2, "unverified"),
@@ -810,17 +826,20 @@ def test_directory_checkpoint_audits_manifest_and_runs(
     runs.mkdir(parents=True)
     run = runs / "1.tbl"
     envelope = tmp_path / "directory.key" if scope else source / "directory.key"
-    for item in (envelope, source / "manifest.bin", run):
-        item.write_bytes(b"ciphertext")
+    # Distinguish the embedded envelope digest from the other cut members.
+    envelope.write_bytes(b"wrappedkey")
+    (source / "manifest.bin").write_bytes(b"manifest")
+    run.write_bytes(b"retained-run")
     ring = tmp_path / "keyring"
     ring.touch()
     inventory = tmp_path / "inventory.json"
+    envelope_digest = hashlib.sha256(envelope.read_bytes()).hexdigest()
     checkpoint_format = (
         "directory_index_checkpoint" if scope else "directory_primary_checkpoint"
     )
     name = "change_journal" if scope == "change_journal" else "profiles"
     identity = (
-        {"lsm_scope": scope, "index_name": name, "envelope_sha256": "ef" * 32}
+        {"lsm_scope": scope, "index_name": name, "envelope_sha256": envelope_digest}
         if scope
         else {}
     )
@@ -864,40 +883,36 @@ def test_directory_checkpoint_audits_manifest_and_runs(
             size_bytes=30,
             store_id="cd" * 16,
             wrapping_key_id="key",
-            sha256=("ff" if mode == "different_digest" and not scope else "ab") * 32,
+            sha256=("ff" if mode == "different_digest" else "ab") * 32,
             aes256_gcm_runs=0,
             chacha20_poly1305_runs=int(mode != "missing_run_evidence"),
             **identity,
+            **_directory_envelope_fields(mode),
         )
-        if mode == "different_digest" and scope:
+        if mode == "wrong_envelope_digest":
             report["envelope_sha256"] = "ff" * 32
+        elif mode != "missing_envelope_cipher":
+            report["envelope_sha256"] = envelope_digest
         return subprocess.CompletedProcess(command, 0, stdout=json.dumps(report))
 
     monkeypatch.setattr(retention.subprocess, "run", scan)
-    assert (
-        retention.main(
-            [
-                str(inventory),
-                "--directory-keyring",
-                str(ring),
-                "--retiring-archive-cipher",
-                retiring,
-                "--max-input-bytes",
-                "100",
-            ]
-        )
-        == exit_code
-    )
+    args = [
+        str(inventory),
+        "--directory-keyring",
+        str(ring),
+        "--max-input-bytes",
+        "100",
+    ]
+    assert retention.main([*args, "--retiring-archive-cipher", retiring]) == exit_code
     result = json.loads(capsys.readouterr().out)["copies"][0]
     assert result["status"] == status
-    if mode == "complete":
+    if mode in ("complete", "envelope_only"):
         assert result["manifest_cipher"] == "aes256-gcm"
+        assert result["envelope_cipher"] == (
+            "xchacha20-poly1305" if mode == "envelope_only" else "aes256-gcm"
+        )
         assert result["run_cipher_counts"] == {"aes256-gcm": 0, "chacha20-poly1305": 1}
-        if not scope:
-            assert (
-                result["envelope_sha256"]
-                == hashlib.sha256(envelope.read_bytes()).hexdigest()
-            )
+        assert result["envelope_sha256"] == envelope_digest
         for field, value in identity.items():
             assert result[field] == value
         assert result["matched_archive_ciphers"] == (
@@ -905,6 +920,12 @@ def test_directory_checkpoint_audits_manifest_and_runs(
         )
     else:
         assert "run_cipher_counts" not in result
+        if mode == "missing_envelope_cipher":
+            # Older receipts can still prove wrapping-key dependencies.
+            assert retention.main([*args, "--retiring-key", "key"]) == 1
+            legacy = json.loads(capsys.readouterr().out)["copies"][0]
+            assert legacy["status"] == "requires_key"
+            assert "envelope_cipher" not in legacy
 
 
 @pytest.mark.parametrize(
@@ -952,6 +973,7 @@ def test_directory_source_control_requires_original_name(
             sha256=copy["sha256"],
             envelope_sha256=copy["envelope_sha256"],
             control_cipher="aes256-gcm",
+            envelope_cipher="xchacha20-poly1305",
             control_name=name
             if same_name
             else next(
@@ -976,6 +998,10 @@ def test_directory_source_control_requires_original_name(
     if same_name:
         assert report["status"] == "uses_retiring_archive_cipher"
         assert report["control_name"] == name
+        assert retention.local_dependencies(report, True)[1] == {
+            "aes256-gcm",
+            "xchacha20-poly1305",
+        }
     else:
         assert report["reason"] == "invalid_identity"
 
@@ -990,6 +1016,8 @@ def test_directory_source_control_requires_original_name(
         ("missing_active", "index_control_extent_mismatch"),
         ("wrong_length", "index_control_extent_mismatch"),
         ("wrong_store", "index_control_extent_mismatch"),
+        ("wrong_wal_cipher", "index_control_extent_mismatch"),
+        ("wrong_segment_cipher", "index_control_segment_mismatch"),
         ("duplicate_extent", "index_control_extent_mismatch"),
         ("extra_extent", "index_control_extent_mismatch"),
         ("unlinked_extent", "index_control_extent_mismatch"),
@@ -1167,8 +1195,14 @@ def test_index_control_requires_authenticated_member_inventory(
             wrapping_key_id="key",
             sha256="aa" * 32,
             envelope_sha256="bb" * 32,
+            envelope_cipher="xchacha20-poly1305",
             **index,
         )
+        if (mode == "wrong_wal_cipher" and source in wal_copies) or (
+            mode == "wrong_segment_cipher" and source in segment_copies
+        ):
+            # Same envelope digest and key ID cannot imply different suites.
+            report["envelope_cipher"] = "aes256-gcm"
         return subprocess.CompletedProcess(command, 0, stdout=json.dumps(report))
 
     monkeypatch.setattr(retention.subprocess, "run", scan)
@@ -1195,6 +1229,9 @@ def test_index_control_requires_authenticated_member_inventory(
         )
     else:
         assert result["status"] == "uses_retiring_archive_cipher"
+        assert all(
+            row["envelope_cipher"] == "xchacha20-poly1305" for row in report["copies"]
+        )
         assert result["active_extent"] == active
         assert result["sealed_extents"] == [sealed]
         assert result["segments"] == [segment_descriptor]
@@ -1209,6 +1246,9 @@ def test_index_control_requires_authenticated_member_inventory(
     [
         ("mixed", 1, "uses_retiring_archive_cipher"),
         ("aes_only", 0, "verified"),
+        ("envelope_only", 1, "uses_retiring_archive_cipher"),
+        ("missing_envelope_cipher", 2, "unverified"),
+        ("invalid_envelope_cipher", 2, "unverified"),
         ("wrong_envelope", 2, "unverified"),
         ("changed_segment", 2, "unverified"),
         ("wrong_position", 2, "unverified"),
@@ -1275,8 +1315,9 @@ def test_directory_wal_retirement_requires_exact_envelope_and_segment(
             sha256="aa" * 32,
             envelope_sha256=("dd" if mode == "wrong_envelope" else "bb") * 32,
             aes256_gcm_records=1,
-            xchacha20_poly1305_records=int(mode != "aes_only"),
+            xchacha20_poly1305_records=int(mode == "mixed"),
             **identity,
+            **_directory_envelope_fields(mode),
         )
         if mode == "wrong_position":
             report["committed_bytes" if kind else "segment"] += 1
@@ -1299,8 +1340,14 @@ def test_directory_wal_retirement_requires_exact_envelope_and_segment(
     )
     result = json.loads(capsys.readouterr().out)["copies"][0]
     assert result["status"] == status
-    if mode in ("mixed", "aes_only"):
+    if mode in ("mixed", "aes_only", "envelope_only"):
         assert result["envelope_sha256"] == "bb" * 32
+        assert result["envelope_cipher"] == (
+            "xchacha20-poly1305" if mode == "envelope_only" else "aes256-gcm"
+        )
+        assert result["matched_archive_ciphers"] == (
+            [] if mode == "aes_only" else ["xchacha20-poly1305"]
+        )
         assert result["wal_cipher_counts"]["xchacha20-poly1305"] == int(mode == "mixed")
     else:
         assert "wal_cipher_counts" not in result
@@ -1369,6 +1416,7 @@ def test_directory_manifest_audit_covers_both_formats(
             sequence=int(mode == "wrong_sequence"),
             sha256="aa" * 32,
             envelope_sha256=("dd" if mode == "wrong_envelope" else "bb") * 32,
+            envelope_cipher="xchacha20-poly1305",
             aes256_gcm_frames=2 if mode == "wrong_count" else 1,
             chacha20_poly1305_frames=int(kind == "journal"),
         )
@@ -1390,6 +1438,7 @@ def test_directory_manifest_audit_covers_both_formats(
     result = json.loads(capsys.readouterr().out)["copies"][0]
     assert result["status"] == status
     if mode == "verified":
+        assert result["envelope_cipher"] == "xchacha20-poly1305"
         assert result["manifest_cipher_counts"] == {
             "aes256-gcm": 1,
             "chacha20-poly1305": int(kind == "journal"),
@@ -1463,6 +1512,7 @@ def test_directory_index_audit_requires_the_format_specific_scope(
             artifact_id=identity,
             sha256="aa" * 32,
             envelope_sha256="bb" * 32,
+            envelope_cipher="xchacha20-poly1305",
             index_cipher=cipher,
             **{selector: selector_report},
         )
@@ -1487,6 +1537,10 @@ def test_directory_index_audit_requires_the_format_specific_scope(
         assert "index_cipher" not in result
     else:
         assert result["index_cipher"] == cipher
+        assert retention.local_dependencies(result, True)[1] == {
+            cipher,
+            "xchacha20-poly1305",
+        }
         assert result[selector] == expected_selector
         assert result["matched_archive_ciphers"] == ([cipher] if exit_code == 1 else [])
 
@@ -1579,6 +1633,7 @@ def test_derived_index_lsm_audit_requires_scope_and_logical_index_name(
             "size_bytes": 8,
             "store_id": "cc" * 16,
             "wrapping_key_id": "key",
+            "envelope_cipher": "xchacha20-poly1305",
             "aes256_gcm_records": 1,
             "xchacha20_poly1305_records": 0,
             "aes256_gcm_frames": 1,
@@ -1608,7 +1663,7 @@ def test_derived_index_lsm_audit_requires_scope_and_logical_index_name(
             (dependency,) = retention.retained_dependencies(result, True).components
             assert dependency.role == "change_journal"
             assert dependency.key_reference == "key"
-            assert dependency.ciphers == {"aes256-gcm"}
+            assert dependency.ciphers == {"aes256-gcm", "xchacha20-poly1305"}
             bad = {**common, **position, "index_name": "some-index"}
             with pytest.raises(ValueError, match="invalid index LSM scope"):
                 retention.inventory(json.dumps({"version": 1, "copies": [bad]}))

@@ -510,6 +510,19 @@ def retained_bindings(entry, report, scan):
         fmt = copy.get("format", "afe")
         if local and copy["status"] == "destruction_confirmed":
             continue
+        if local and fmt.startswith("directory_"):
+            # Each envelope has its own cipher even when a rewrap preserves
+            # the encrypted artifact. This also applies to an empty WAL,
+            # which has no payload frames to associate with a file digest.
+            if "envelope_cipher" in copy:
+                envelope = (
+                    copy["expected_sha256"]
+                    if fmt == "directory_key"
+                    else copy["envelope_sha256"]
+                )
+                yield ("envelope_cipher", envelope), copy["envelope_cipher"]
+            if fmt == "directory_key":
+                continue
         if local and fmt in (
             "directory_primary_checkpoint",
             "directory_index_checkpoint",
@@ -539,13 +552,6 @@ def retained_bindings(entry, report, scan):
                 ),
             )
             yield copy["expected_sha256"], (fmt, {k: copy[k] for k in ROOT_EVIDENCE})
-            continue
-        if local and fmt == "directory_key":
-            if "envelope_cipher" in copy:
-                yield (
-                    ("envelope_cipher", copy["expected_sha256"]),
-                    copy["envelope_cipher"],
-                )
             continue
         if local and fmt == "raft_snapshot":
             # An offline voter can retain a different cut. A fleet cannot
@@ -597,7 +603,7 @@ def retained_bindings(entry, report, scan):
             if copy["ciphertext_digest"] != EMPTY_SHA256:
                 yield ("raft_snapshot_payload", copy["ciphertext_digest"]), identity
             continue
-        if local and fmt.startswith("directory_") and fmt != "directory_key":
+        if local and fmt.startswith("directory_"):
             # Rewrapping changes the envelope and wrapping key, not the
             # authenticated store, position or contents of a retained file.
             # An empty WAL has no authenticated frame and shares its digest

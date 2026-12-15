@@ -5016,7 +5016,26 @@ def _audit_snapshot_keys(
     # Rewrapping the WAL can change its envelope suite independently of
     # the snapshot frames. The WAL key alone cannot clear the directory.
     algorithms = ("aes256-gcm", "xchacha20-poly1305", "chacha20-poly1305")
-    cipher_report = audit(copies, 1, None, ciphers=algorithms)
+    envelope = copies[0]
+    segments = []
+    for path in sorted((wal / "wal").glob("*.log")):
+        with path.open("rb") as payload:
+            digest = hashlib.file_digest(payload, "sha256").hexdigest()
+        segments.append(
+            {
+                **envelope,
+                "format": "directory_wal_segment",
+                "ref": str(path.relative_to(root)),
+                "path": str(path),
+                "sha256": digest,
+                "lane": "main",
+                "segment": int(path.stem),
+                "envelope": envelope["path"],
+                "envelope_sha256": envelope["sha256"],
+            }
+        )
+    assert segments, wal
+    cipher_report = audit(copies + segments, 1, None, ciphers=algorithms)
     for row in cipher_report["copies"]:
         assert row["status"] == "uses_retiring_archive_cipher", row
         expected_envelope = (
@@ -5026,6 +5045,11 @@ def _audit_snapshot_keys(
         required_suites = {expected_envelope}
         if row["format"] == "directory_key":
             assert row["cipher_scope_complete"] is False
+        elif row["format"] == "directory_wal_segment":
+            assert "cipher_scope_complete" not in row
+            assert row["envelope_sha256"] == envelope["sha256"]
+            counts = row["wal_cipher_counts"]
+            required_suites.update(suite for suite, count in counts.items() if count)
         else:
             assert row["cipher_scope_complete"] is True
             suites = row["transfer_ciphers"]

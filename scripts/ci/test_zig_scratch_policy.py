@@ -96,7 +96,7 @@ def record_operations(source):
             continue
         if values[end : end + 1] == ["."]:
             method = values[end + 1]
-            if method in ("open", "seal", "KeyEnvelope"):
+            if method in ("open", "seal", "KeyEnvelope", "KeyEnvelopeSet"):
                 yield method
         elif i >= 3 and values[i - 3] == "const" and values[i - 1] == "=":
             aliases.add(values[i - 2])
@@ -125,6 +125,11 @@ class StorageKeyPolicy(unittest.TestCase):
                 }
             ),
         )
+
+    def test_directory_keys_use_bounded_envelopes(self):
+        path = ROOT / "antfly-embedded/src/common/directory_key.zig"
+        production = path.read_text().split('\ntest "', 1)[0]
+        self.assertEqual(list(record_operations(production)), ["KeyEnvelopeSet"])
 
     def test_direct_and_aliased_record_operations(self):
         source = """

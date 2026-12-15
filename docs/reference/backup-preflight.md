@@ -605,6 +605,14 @@ ChaCha20 runs. The primary checkpoint format covers one sealed LSM
 primary. Account for WAL, independently stored indexes and other
 artifacts separately.
 
+Directory checkpoint, WAL, manifest, index and control receipts report
+the authenticated `envelope_cipher` separately from the data ciphers.
+For example, AES-GCM runs can still require XChaCha20-Poly1305 to
+unwrap their directory key. A rewrap changes this dependency even if
+the data bytes stay identical. Refresh receipts missing this field before
+a cipher audit. Fleet verification compares the wrapping cipher across
+copies with the same envelope digest.
+
 The retention auditor also records the SHA-256 digest of the primary
 checkpoint's embedded `directory.key`. Refresh older version 3 through 7
 reports that include primary checkpoints before evaluating retirement.

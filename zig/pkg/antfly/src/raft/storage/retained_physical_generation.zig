@@ -537,12 +537,13 @@ const Scan = struct {
     fn auditDirectoryKey(self: *Scan, root: std.Io.Dir, path: []const u8, role: []const u8, managed: directory_key.Managed, owner_key: *?lsm_wal.Protection) !void {
         const member = try std.fs.path.join(self.a, &.{ path, directory_key.basename });
         const encoded = try self.readMember(self.a, root, member, directory_key.max_envelope_bytes);
-        var material = try directory_key.open(self.a, managed, encoded);
+        var dependency: record.KeyDependency = undefined;
+        var material = try directory_key.unlock(managed, encoded, &dependency);
         defer material.deinit();
         if (material.index_format != .primary) return error.UnsupportedSnapshotFormat;
         if (self.wal_ciphers != null or self.manifest_ciphers != null or self.run_ciphers != null)
             owner_key.* = lsm_wal.Protection.initForManaged(self.io, &material);
-        try self.wrappers.append(self.a, try Wrapper.authenticatedRecord(role, member, encoded));
+        try self.wrappers.append(self.a, .{ .role = role, .path = member, .wrapping_key_id = dependency.key_id, .cipher = dependency.cipher.name() });
     }
 
     fn auditManifest(self: *Scan, root: std.Io.Dir, cut: checkpoint.CohortCut, transfer: checkpoint.Authority) !void {

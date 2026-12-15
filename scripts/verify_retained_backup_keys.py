@@ -1129,11 +1129,15 @@ def retained_dependencies(copy, check_ciphers):
         elif fmt == "directory_key":
             # A positive envelope match blocks retirement. The writer policy
             # cannot establish historical WAL, run or index cipher coverage.
-            suites = suite(copy.get("envelope_cipher"))
+            suites = set()
             if check_ciphers:
                 complete = False
         else:
             raise ValueError("unknown local artifact format")
+        if check_ciphers or "envelope_cipher" in copy:
+            if copy.get("envelope_cipher") not in ARCHIVE_CIPHERS:
+                raise ValueError("invalid directory envelope cipher")
+            suites.add(copy["envelope_cipher"])
         role = "directory"
         if copy.get("lsm_scope") == "change_journal":
             role = "change_journal"
@@ -1647,6 +1651,16 @@ def managed_dependencies(copy, staging_dir, source, deadline, profile, *, checks
     return results, observed
 
 
+def directory_envelope_ciphers(report, required):
+    # Older receipts remain valid for key-only audits. A writer policy
+    # cannot stand in for the authenticated envelope suite.
+    if "envelope_cipher" not in report and not required:
+        return {}
+    if report.get("envelope_cipher") not in ARCHIVE_CIPHERS:
+        return None
+    return {"envelope_cipher": report["envelope_cipher"]}
+
+
 def verify_directory_checkpoint(
     copy, args, source, keyring, profile_generation, verified_sources
 ):
@@ -1712,10 +1726,20 @@ def verify_directory_checkpoint(
             return {"status": "unverified", "reason": "source_changed"}
         if report["format"] != copy["format"]:
             return {"status": "unverified", "reason": "unexpected_format"}
-        if report["sha256"] != copy["sha256"] or (
-            is_index and report["envelope_sha256"] != copy["envelope_sha256"]
+        if (
+            report["sha256"] != copy["sha256"]
+            or (is_index and report["envelope_sha256"] != copy["envelope_sha256"])
+            or (
+                not is_index
+                and report.get("envelope_sha256", envelope_digest) != envelope_digest
+            )
         ):
             return {"status": "unverified", "reason": "digest_mismatch"}
+        envelope_suites = directory_envelope_ciphers(
+            report, bool(getattr(args, "retiring_archive_ciphers", ()))
+        )
+        if envelope_suites is None:
+            return {"status": "unverified", "reason": "archive_cipher_unverified"}
         object_id, key = report["store_id"], report["wrapping_key_id"]
         if (
             not isinstance(key, str)
@@ -1748,6 +1772,7 @@ def verify_directory_checkpoint(
         args,
         copy,
         {
+            **envelope_suites,
             "wrapping_key_id": key,
             "object_id": object_id,
             "manifest_cipher": manifest_cipher,
@@ -1936,6 +1961,11 @@ def verify_directory_artifact(
             or report["envelope_sha256"] != copy["envelope_sha256"]
         ):
             return {"status": "unverified", "reason": "digest_mismatch"}
+        envelope_suites = directory_envelope_ciphers(
+            report, bool(getattr(args, "retiring_archive_ciphers", ()))
+        )
+        if envelope_suites is None:
+            return {"status": "unverified", "reason": "archive_cipher_unverified"}
         object_id, key = report["store_id"], report["wrapping_key_id"]
         if (
             not isinstance(key, str)
@@ -2010,6 +2040,7 @@ def verify_directory_artifact(
         args,
         copy,
         {
+            **envelope_suites,
             "wrapping_key_id": key,
             "object_id": object_id,
             **{field: report[field] for field in identity_fields},
@@ -2985,13 +3016,7 @@ def verify(copy, args, verified_sources, blob_reports=None):
     except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
         return {"status": "unverified", "reason": "verification_failed"}
     if fmt == "directory_key":
-        suites = archive_ciphers(
-            {"envelope_cipher": source["envelope_cipher"]}
-            if "envelope_cipher" in source
-            else {},
-            require_envelope=wants_cipher,
-            require_payload=False,
-        )
+        suites = directory_envelope_ciphers(source, wants_cipher)
     else:
         suites = local_archive_ciphers(protection, wants_cipher)
     if suites is None:
@@ -3347,7 +3372,13 @@ def reconcile_index_control_members(copies, results):
         if "control_ref" in copy:
             linked.setdefault(copy["control_ref"], []).append((copy, result))
 
-    identity_fields = ("index_name", "envelope_sha256", "object_id", "wrapping_key_id")
+    identity_fields = (
+        "index_name",
+        "envelope_sha256",
+        "envelope_cipher",
+        "object_id",
+        "wrapping_key_id",
+    )
     for copy, control in zip(copies, results, strict=True):
         if copy["format"] != "directory_index_control" or "disposition" in copy:
             continue

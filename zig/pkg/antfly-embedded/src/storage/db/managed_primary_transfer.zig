@@ -397,7 +397,8 @@ const Verification = struct {
     manifest_cipher: []const u8,
     aes256_gcm_runs: usize = 0,
     chacha20_poly1305_runs: usize = 0,
-    envelope_sha256: ?[64]u8 = null,
+    envelope_sha256: [64]u8,
+    envelope_cipher: []const u8,
     lsm_scope: ?wal.IndexLsmScope = null,
     index_name: ?[]const u8 = null,
 };
@@ -447,7 +448,8 @@ fn verifyCheckpointWithAnchor(a: Allocator, io: std.Io, path: []const u8, manage
     const encoded = try readControl(a, io, source, "manifest.bin", checkpoint.max_manifest_bytes);
     defer a.free(encoded);
     if (wrapped.len != key_stat.size or encoded.len != manifest_stat.size) return error.SourceFileChanged;
-    var material = try keys.open(a, managed, wrapped);
+    var dependency: @import("../../common/secret_record.zig").KeyDependency = undefined;
+    var material = try keys.unlock(managed, wrapped, &dependency);
     defer material.deinit();
     var parent = wal.Protection.initForManaged(managed.io, &material);
     defer parent.deinit();
@@ -460,10 +462,14 @@ fn verifyCheckpointWithAnchor(a: Allocator, io: std.Io, path: []const u8, manage
         parsed.deinit(a);
     }
     if (parsed.obsolete_paths.len != 0 or parsed.next_run_id == 0) return error.InvalidNativeCheckpoint;
+    var control_digest: [32]u8 = undefined;
+    Sha256.hash(wrapped, &control_digest, .{});
     var result: Verification = .{
         .sha256 = undefined,
         .store_id = std.fmt.bytesToHex(material.store_id, .lower),
-        .wrapping_key_id = (try @import("../../common/secret_record.zig").decode(wrapped)).key_id,
+        .wrapping_key_id = dependency.key_id,
+        .envelope_cipher = dependency.cipher.name(),
+        .envelope_sha256 = std.fmt.bytesToHex(control_digest, .lower),
         .size_bytes = cost,
         .manifest_cipher = if (checkpoint.isAesVersion(checkpoint.version(encoded))) "aes256-gcm" else "xchacha20-poly1305",
     };
@@ -481,9 +487,6 @@ fn verifyCheckpointWithAnchor(a: Allocator, io: std.Io, path: []const u8, manage
     } else {
         hash.update("antfly/directory-primary-checkpoint/digest/v1\x00");
     }
-    var control_digest: [32]u8 = undefined;
-    Sha256.hash(wrapped, &control_digest, .{});
-    if (index != null) result.envelope_sha256 = std.fmt.bytesToHex(control_digest, .lower);
     hash.update(&control_digest);
     Sha256.hash(encoded, &control_digest, .{});
     hash.update(&control_digest);

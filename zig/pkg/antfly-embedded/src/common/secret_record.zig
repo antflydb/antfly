@@ -186,29 +186,56 @@ pub fn decode(encoded: []const u8) !View {
     };
 }
 
-/// A fixed-size storage key payload. The engine constructs the identity
-/// from the trusted owner and generation. Framing, key resolution and
-/// authenticated key metadata stay at the provider boundary.
-pub fn KeyEnvelope(comptime size: usize, comptime bad_size: anyerror) type {
-    comptime std.debug.assert(size > 0 and size <= contract.max_value_bytes);
+/// Storage formats can have several distinct authenticated layouts. The
+/// allowed plaintext sizes are fixed by the owner, never by the envelope.
+pub fn KeyEnvelopeSet(comptime sizes: []const usize, comptime bad_size: anyerror) type {
+    comptime {
+        std.debug.assert(sizes.len > 0);
+        for (sizes) |size| std.debug.assert(size > 0 and size <= contract.max_value_bytes);
+    }
     return struct {
         const Self = @This();
         provider: KeyProvider,
         identity: Identity,
 
-        pub fn wrap(self: Self, a: std.mem.Allocator, io: std.Io, payload: *const [size]u8) ![]u8 {
+        pub fn wrap(self: Self, a: std.mem.Allocator, io: std.Io, payload: []const u8) ![]u8 {
+            if (std.mem.indexOfScalar(usize, sizes, payload.len) == null) return bad_size;
             return seal(a, io, self.provider, self.identity, payload);
         }
 
         /// The returned descriptor borrows the encoded envelope. No
         /// provider is retained by the unwrapped key or consulted per page.
-        pub fn unlock(self: Self, encoded: []const u8, out: *[size]u8) !KeyDependency {
+        pub fn unlock(self: Self, encoded: []const u8, out: []u8) !struct { len: usize, dependency: KeyDependency } {
             errdefer std.crypto.secureZero(u8, out);
             try self.identity.validate();
             const view = try decode(encoded);
-            if (view.ciphertext.len != size) return bad_size;
-            try authenticate(self.provider, self.identity, view, out);
-            return .{ .identity = view.identity, .key_id = view.key_id, .cipher = view.cipher };
+            const len = view.ciphertext.len;
+            if (len > out.len or std.mem.indexOfScalar(usize, sizes, len) == null) return bad_size;
+            try authenticate(self.provider, self.identity, view, out[0..len]);
+            std.crypto.secureZero(u8, out[len..]);
+            return .{ .len = len, .dependency = .{ .identity = view.identity, .key_id = view.key_id, .cipher = view.cipher } };
+        }
+    };
+}
+
+/// Preserve the fixed-size pointer contract for single-layout owners.
+pub fn KeyEnvelope(comptime size: usize, comptime bad_size: anyerror) type {
+    const Layout = KeyEnvelopeSet(&.{size}, bad_size);
+    return struct {
+        const Self = @This();
+        provider: KeyProvider,
+        identity: Identity,
+
+        fn layout(self: Self) Layout {
+            return .{ .provider = self.provider, .identity = self.identity };
+        }
+
+        pub fn wrap(self: Self, a: std.mem.Allocator, io: std.Io, payload: *const [size]u8) ![]u8 {
+            return self.layout().wrap(a, io, payload);
+        }
+
+        pub fn unlock(self: Self, encoded: []const u8, out: *[size]u8) !KeyDependency {
+            return (try self.layout().unlock(encoded, out)).dependency;
         }
     };
 }
@@ -431,4 +458,25 @@ test "secret record storage key envelope rejects malformed payloads before provi
     try std.testing.expectError(error.CorruptInput, envelope.unlock(encoded, &out));
     try std.testing.expect(std.mem.allEqual(u8, &out, 0));
     try std.testing.expectEqual(2, backend.unwrap_calls);
+}
+
+test "secret record storage key envelope set rejects gaps and wipes unused capacity" {
+    const a = std.testing.allocator;
+    var backend: TestProvider = .{};
+    const envelope: KeyEnvelopeSet(&.{ 4, 6 }, error.BadKeySize) = .{ .provider = backend.provider(), .identity = test_identity };
+    var out: [6]u8 = @splat(0xff);
+    try std.testing.expectError(error.BadKeySize, envelope.wrap(a, std.testing.io, "12345"));
+    const gap = try seal(a, std.testing.io, backend.provider(), test_identity, "12345");
+    defer a.free(gap);
+    try std.testing.expectError(error.BadKeySize, envelope.unlock(gap, &out));
+    try std.testing.expect(std.mem.allEqual(u8, &out, 0));
+    const encoded = try envelope.wrap(a, std.testing.io, "1234");
+    defer a.free(encoded);
+    try std.testing.expectError(error.BadKeySize, envelope.unlock(encoded, out[0..3]));
+    try std.testing.expectEqual(0, backend.unwrap_calls);
+    out = @splat(0xff);
+    const result = try envelope.unlock(encoded, &out);
+    try std.testing.expectEqual(4, result.len);
+    try std.testing.expectEqualStrings("1234\x00\x00", &out);
+    try std.testing.expectEqual(1, backend.unwrap_calls);
 }

@@ -129,14 +129,15 @@ pub fn open(allocator: std.mem.Allocator, protection: ?*const Protection, bytes:
 /// Authenticate a transported pair before admitting its immutable run frames.
 /// The trusted owner and provider come from the recipient's policy.
 pub fn verifyManagedControls(alloc: std.mem.Allocator, managed: directory_key.Managed, envelope: []const u8, manifest: []const u8) !void {
-    var scope = try openManagedControls(alloc, managed, envelope, manifest);
+    var dependency: @import("../../common/secret_record.zig").KeyDependency = undefined;
+    var scope = try openManagedControls(alloc, managed, envelope, manifest, &dependency);
     scope.deinit();
 }
 
 /// Keep the authenticated run keys for the duration of a streaming audit.
-pub fn openManagedControls(alloc: std.mem.Allocator, managed: directory_key.Managed, envelope: []const u8, manifest: []const u8) !Protection {
+pub fn openManagedControls(alloc: std.mem.Allocator, managed: directory_key.Managed, envelope: []const u8, manifest: []const u8, dependency: *@import("../../common/secret_record.zig").KeyDependency) !Protection {
     if (!isManagedVersion(version(manifest)) or manifest.len > max_manifest_bytes) return error.InvalidManifest;
-    var material = try directory_key.open(alloc, managed, envelope);
+    var material = try directory_key.unlock(managed, envelope, dependency);
     defer material.deinit();
     var scope = Protection.initForManaged(managed.io, &material);
     errdefer scope.deinit();

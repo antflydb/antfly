@@ -82,6 +82,12 @@ pub const Managed = struct {
     }
 };
 
+const Envelope = record.KeyEnvelopeSet(&.{ payload_bytes, payload_bytes + 1, pinned_payload_bytes }, error.CorruptInput);
+
+fn keyEnvelope(managed: Managed) Envelope {
+    return .{ .provider = managed.provider, .identity = managed.identity() };
+}
+
 pub const Material = struct {
     key: record.DataKey,
     store_id: [16]u8,
@@ -111,36 +117,43 @@ pub const Material = struct {
             std.mem.writeInt(u16, payload[payload_bytes + 1 ..][0..2], @backingInt(suite), .little);
             break :pinned pinned_payload_bytes;
         } else payload_bytes + @as(usize, @intFromBool(self.index_format != .primary));
-        return record.seal(alloc, io, managed.provider, managed.identity(), payload[0..len]);
+        return keyEnvelope(managed).wrap(alloc, io, payload[0..len]);
     }
 };
 
-pub fn open(alloc: std.mem.Allocator, managed: Managed, encoded: []const u8) !Material {
+pub fn open(_: std.mem.Allocator, managed: Managed, encoded: []const u8) !Material {
+    var dependency: record.KeyDependency = undefined;
+    return unlock(managed, encoded, &dependency);
+}
+
+/// The dependency borrows the authenticated input. Only the key material
+/// outlives the envelope on a normal directory mount.
+pub fn unlock(managed: Managed, encoded: []const u8, dependency: *record.KeyDependency) !Material {
     if (encoded.len > max_envelope_bytes) return error.CorruptInput;
-    const view = try record.decode(encoded);
-    if (view.ciphertext.len != payload_bytes and view.ciphertext.len != payload_bytes + 1 and
-        view.ciphertext.len != pinned_payload_bytes) return error.CorruptInput;
-    var payload = try record.open(alloc, managed.provider, managed.identity(), encoded);
-    defer payload.deinit(alloc);
-    const format: IndexFormat = if (payload.bytes.len == payload_bytes) .primary else blk: {
-        const encoded_format = std.enums.fromInt(IndexFormat, payload.bytes[payload_bytes]) orelse return error.CorruptInput;
-        if (encoded_format == .primary and payload.bytes.len != pinned_payload_bytes) return error.CorruptInput;
+    var buffer: [pinned_payload_bytes]u8 = undefined;
+    defer std.crypto.secureZero(u8, &buffer);
+    const opened = try keyEnvelope(managed).unlock(encoded, &buffer);
+    const payload = buffer[0..opened.len];
+    const format: IndexFormat = if (payload.len == payload_bytes) .primary else blk: {
+        const encoded_format = std.enums.fromInt(IndexFormat, payload[payload_bytes]) orelse return error.CorruptInput;
+        if (encoded_format == .primary and payload.len != pinned_payload_bytes) return error.CorruptInput;
         break :blk encoded_format;
     };
     if (!format.includes(managed.minimum_index_format)) return error.LsmDirectoryIndexProtectionRequired;
-    const required: ?WalCipher = if (payload.bytes.len == pinned_payload_bytes)
-        std.enums.fromInt(WalCipher, std.mem.readInt(u16, payload.bytes[payload_bytes + 1 ..][0..2], .little)) orelse return error.CorruptInput
+    const required: ?WalCipher = if (payload.len == pinned_payload_bytes)
+        std.enums.fromInt(WalCipher, std.mem.readInt(u16, payload[payload_bytes + 1 ..][0..2], .little)) orelse return error.CorruptInput
     else
         null;
-    return .{ .index_format = format, .required_wal_cipher = required, .store_id = payload.bytes[0..16].*, .key = payload.bytes[16..][0..32].* };
+    dependency.* = opened.dependency;
+    return .{ .index_format = format, .required_wal_cipher = required, .store_id = payload[0..16].*, .key = payload[16..][0..32].* };
 }
 
 /// Describe the exact retained envelope after authenticating its material
 /// against the owner from the independent retention catalog.
 pub fn verifyRetainedEnvelopeJson(alloc: std.mem.Allocator, managed: Managed, encoded: []const u8) ![]u8 {
-    var material = try open(alloc, managed, encoded);
+    var view: record.KeyDependency = undefined;
+    var material = try unlock(managed, encoded, &view);
     defer material.deinit();
-    const view = try record.decode(encoded);
     var digest: [32]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash(encoded, &digest, .{});
     return std.json.Stringify.valueAlloc(alloc, .{

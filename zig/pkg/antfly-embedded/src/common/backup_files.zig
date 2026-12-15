@@ -116,7 +116,7 @@ const DirectoryArtifact = struct {
     envelope_bytes: []u8,
     protection: directory_wal.Protection,
     envelope_sha256: [64]u8,
-    wrapping_key_id: []const u8,
+    dependency: @import("secret_record.zig").KeyDependency,
 
     fn open(alloc: Allocator, io: std.Io, request: anytype, max_input: u64) !DirectoryArtifact {
         const directory = @import("directory_key.zig");
@@ -134,9 +134,9 @@ const DirectoryArtifact = struct {
         if (try envelope.readPositionalAll(io, bytes, 0) != bytes.len) return error.SourceFileChanged;
         const ring_stat = try keyringStat(io, request.keyring);
         var keys: Keyring = .{ .alloc = alloc, .io = io, .path = request.keyring };
-        var material = try directory.open(alloc, .{ .io = io, .provider = keys.provider(), .owner = request.owner }, bytes);
+        var dependency: @import("secret_record.zig").KeyDependency = undefined;
+        var material = try directory.unlock(.{ .io = io, .provider = keys.provider(), .owner = request.owner }, bytes, &dependency);
         defer material.deinit();
-        const key_id = (try @import("secret_record.zig").decode(bytes)).key_id;
         var digest: [32]u8 = undefined;
         std.crypto.hash.sha2.Sha256.hash(bytes, &digest, .{});
         return .{
@@ -147,7 +147,7 @@ const DirectoryArtifact = struct {
             .envelope_bytes = bytes,
             .protection = directory_wal.Protection.initForManaged(io, &material),
             .envelope_sha256 = std.fmt.bytesToHex(digest, .lower),
-            .wrapping_key_id = key_id,
+            .dependency = dependency,
         };
     }
 
@@ -192,7 +192,8 @@ pub fn verifyDirectoryWalSegment(alloc: Allocator, io: std.Io, request: Director
         .sha256 = std.fmt.bytesToHex(verified.sha256, .lower),
         .envelope_sha256 = artifact.envelope_sha256,
         .store_id = std.fmt.bytesToHex(artifact.protection.scope_id, .lower),
-        .wrapping_key_id = artifact.wrapping_key_id,
+        .wrapping_key_id = artifact.dependency.key_id,
+        .envelope_cipher = artifact.dependency.cipher.name(),
         .aes256_gcm_records = verified.aes256_gcm_records,
         .xchacha20_poly1305_records = verified.xchacha20_poly1305_records,
     }, .{ .emit_null_optional_fields = false });
@@ -251,7 +252,8 @@ pub fn verifyDirectoryIndexWal(alloc: Allocator, io: std.Io, request: DirectoryI
         .sha256 = std.fmt.bytesToHex(verified.sha256, .lower),
         .envelope_sha256 = artifact.envelope_sha256,
         .store_id = std.fmt.bytesToHex(artifact.protection.scope_id, .lower),
-        .wrapping_key_id = artifact.wrapping_key_id,
+        .wrapping_key_id = artifact.dependency.key_id,
+        .envelope_cipher = artifact.dependency.cipher.name(),
         .aes256_gcm_records = verified.aes256_gcm_records,
         .xchacha20_poly1305_records = verified.xchacha20_poly1305_records,
     }, .{ .emit_null_optional_fields = false });
@@ -350,7 +352,8 @@ pub fn verifyDirectoryIndexControl(alloc: Allocator, io: std.Io, request: Direct
         .sha256 = std.fmt.bytesToHex(digest, .lower),
         .envelope_sha256 = artifact.envelope_sha256,
         .store_id = std.fmt.bytesToHex(artifact.protection.scope_id, .lower),
-        .wrapping_key_id = artifact.wrapping_key_id,
+        .wrapping_key_id = artifact.dependency.key_id,
+        .envelope_cipher = artifact.dependency.cipher.name(),
     }, .{ .emit_null_optional_fields = false });
 }
 
@@ -387,7 +390,8 @@ pub fn verifyDirectorySourceControl(alloc: Allocator, io: std.Io, request: Direc
         .sha256 = std.fmt.bytesToHex(digest, .lower),
         .envelope_sha256 = artifact.envelope_sha256,
         .store_id = std.fmt.bytesToHex(artifact.protection.scope_id, .lower),
-        .wrapping_key_id = artifact.wrapping_key_id,
+        .wrapping_key_id = artifact.dependency.key_id,
+        .envelope_cipher = artifact.dependency.cipher.name(),
     }, .{});
 }
 
@@ -434,7 +438,8 @@ pub fn verifyDirectoryManifestArtifact(alloc: Allocator, io: std.Io, request: Di
         .sha256 = std.fmt.bytesToHex(evidence.sha256, .lower),
         .envelope_sha256 = artifact.envelope_sha256,
         .store_id = std.fmt.bytesToHex(artifact.protection.scope_id, .lower),
-        .wrapping_key_id = artifact.wrapping_key_id,
+        .wrapping_key_id = artifact.dependency.key_id,
+        .envelope_cipher = artifact.dependency.cipher.name(),
         .aes256_gcm_frames = evidence.aes256_gcm_frames,
         .chacha20_poly1305_frames = evidence.chacha20_poly1305_frames,
     }, .{ .emit_null_optional_fields = false });
@@ -549,7 +554,8 @@ pub fn verifyDirectoryIndexArtifact(alloc: Allocator, io: std.Io, request: Direc
         .sha256 = std.fmt.bytesToHex(verified.sha256, .lower),
         .envelope_sha256 = artifact.envelope_sha256,
         .store_id = std.fmt.bytesToHex(artifact.protection.scope_id, .lower),
-        .wrapping_key_id = artifact.wrapping_key_id,
+        .wrapping_key_id = artifact.dependency.key_id,
+        .envelope_cipher = artifact.dependency.cipher.name(),
         .index_cipher = switch (verified.suite) {
             .aes_256_gcm => "aes256-gcm",
             .chacha20_poly1305 => "chacha20-poly1305",

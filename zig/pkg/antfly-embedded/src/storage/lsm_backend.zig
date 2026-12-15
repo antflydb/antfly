@@ -12350,6 +12350,7 @@ fn implementationTests() type {
                 defer a.free(wal_report);
                 const decoded_wal = try std.json.parseFromSlice(std.json.Value, a, wal_report, .{});
                 defer decoded_wal.deinit();
+                try std.testing.expectEqualStrings("xchacha20-poly1305", decoded_wal.value.object.get("envelope_cipher").?.string);
                 try std.testing.expectEqual(@as(i64, 1), decoded_wal.value.object.get("aes256_gcm_records").?.integer);
                 wal_request.index_name = "another-index";
                 try std.testing.expectError(wrong_name_error, backups.verifyDirectoryWalSegment(a, io, wal_request, 64 * 1024));
@@ -12373,6 +12374,7 @@ fn implementationTests() type {
                 defer a.free(run_report);
                 const decoded_run = try std.json.parseFromSlice(std.json.Value, a, run_report, .{});
                 defer decoded_run.deinit();
+                try std.testing.expectEqualStrings("xchacha20-poly1305", decoded_run.value.object.get("envelope_cipher").?.string);
                 try std.testing.expectEqualStrings("aes256-gcm", decoded_run.value.object.get("index_cipher").?.string);
                 run_request.index_name = "another-index";
                 try std.testing.expectError(wrong_name_error, backups.verifyDirectoryIndexArtifact(a, io, run_request, 64 * 1024));
@@ -12396,6 +12398,7 @@ fn implementationTests() type {
                 defer a.free(journal_report);
                 const decoded_journal = try std.json.parseFromSlice(std.json.Value, a, journal_report, .{});
                 defer decoded_journal.deinit();
+                try std.testing.expectEqualStrings("xchacha20-poly1305", decoded_journal.value.object.get("envelope_cipher").?.string);
                 try std.testing.expect(decoded_journal.value.object.get("aes256_gcm_frames").?.integer > 0);
                 journal_request.index_name = "another-index";
                 try std.testing.expectError(wrong_name_error, backups.verifyDirectoryManifestArtifact(a, io, journal_request, 64 * 1024));
@@ -12431,6 +12434,7 @@ fn implementationTests() type {
                     defer a.free(report);
                     const parsed = try std.json.parseFromSlice(std.json.Value, a, report, .{});
                     defer parsed.deinit();
+                    try std.testing.expectEqualStrings("xchacha20-poly1305", parsed.value.object.get("envelope_cipher").?.string);
                     try std.testing.expectEqualStrings("directory_index_checkpoint", parsed.value.object.get("format").?.string);
                     try std.testing.expectEqualStrings(@tagName(scope_type), parsed.value.object.get("lsm_scope").?.string);
                     try std.testing.expectEqualStrings(scope_name, parsed.value.object.get("index_name").?.string);

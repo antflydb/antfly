@@ -740,8 +740,8 @@ const FrameInput = struct {
             if (!try self.matches(digest.len, &digest)) return error.InvalidSnapshot;
             overall.update(&digest);
             if (i == 1) {
-                scope = try format.openManagedControls(a, owner, control.?, manifest);
-                const view = try record.decode(control.?);
+                var view: record.KeyDependency = undefined;
+                scope = try format.openManagedControls(a, owner, control.?, manifest, &view);
                 key_id = try a.dupe(u8, view.key_id);
                 counts = .{
                     .envelope_cipher = view.cipher.name(),
