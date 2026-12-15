@@ -1157,6 +1157,14 @@ the remaining voter does not acknowledge an identified increment. Restoring
 the original WAL lets a quorum finish the same increment exactly once. Either
 survivor can replay its receipt after both restart.
 
+Use `--live-voter-snapshot-repair` with the same stripped binaries to
+qualify snapshot recovery in a five-voter data shard. The fixture stops
+a voter before an identified increment and a later checkpoint boundary.
+After compacting a donor, it lets the lagging voter recover with only
+that donor reachable. It checks the published checkpoint and verifies
+that the same data process recovers the original receipt and commits a
+fresh write once a quorum is available.
+
 Use `--mounted-compaction` with the same binaries to exercise
 `--quepaxa-compact-group` on a serving data voter. The scenario inserts 128
 distinct documents with 8 KiB of generated payload each, stops a peer, and

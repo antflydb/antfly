@@ -5032,6 +5032,104 @@ def assert_initial_placement(
             flush=True,
         )
 
+    def assert_live_voter_snapshot_repair(stores, group):
+        donor, witness, *_, lagging = ids
+        batch_path = "/db/v1/tables/placed/batch"
+        read_path = "/db/v1/tables/placed/documents/first?consistency=read_index"
+
+        def await_selector(voter, checkpoint_kinds):
+            home = cluster.root / f"data-{voter}"
+            deadline = time.monotonic() + 60
+            while time.monotonic() < deadline:
+                for path in home.rglob("quepaxa-voter-wal.v1"):
+                    if f"group-{group}" not in path.parts:
+                        continue
+                    selection = path.read_bytes()
+                    if selection[:4] in checkpoint_kinds:
+                        return selection
+                if processes[voter].poll() is not None:
+                    break
+                time.sleep(0.2)
+            raise AssertionError(
+                f"Voter {voter} did not select a checkpoint: {logs[voter].read_text()[-8192:]}"
+            )
+
+        writer = stores[donor]["api_url"] + batch_path
+        status, body = json_request(
+            writer, "POST", {"inserts": {"first": {"count": 1}}, "sync_level": "write"}
+        )
+        assert status == 201 and json.loads(body)["status"] == "committed", (
+            status,
+            body,
+        )
+        assert_mixed_document(stores[lagging]["api_url"], "first", 1, False, cold=True)
+        processes[lagging].kill()
+        processes[lagging].wait(timeout=15)
+
+        headers = {"Idempotency-Key": f"{group}:snapshot-repair-increment"}
+        increment = increment_cutover_counter("first")
+        status, body = json_request(writer, "POST", increment, headers=headers)
+        assert status == 201 and json.loads(body)["transformed"] == 1, (
+            status,
+            body,
+        )
+        # Compaction retains the command at the checkpoint boundary. Advance
+        # past the missed increment so the follower needs the snapshot.
+        status, body = json_request(
+            writer,
+            "POST",
+            {"inserts": {"checkpoint-boundary": {"count": 0}}, "sync_level": "write"},
+        )
+        assert status == 201 and json.loads(body)["inserted"] == 1, (status, body)
+        processes[donor].kill()
+        processes[donor].wait(timeout=15)
+        start_data(donor, compact_group=group)
+        stores = await_data_restarts(stores, (donor,), read_path, 2)
+        donor_selection = await_selector(donor, (b"QWG1", b"QWG3"))
+
+        # Only the compacted donor can supply the missing snapshot. A full
+        # data quorum returns after this live process selects the new image.
+        for voter in ids[1:-1]:
+            processes[voter].kill()
+            processes[voter].wait(timeout=15)
+        start_data(lagging)
+        stores = await_data_restarts(stores, (lagging,))
+        receiver_pid = processes[lagging].pid
+        installed = await_selector(lagging, (b"QWG2",))
+        assert installed[60:100] == donor_selection[60:100]
+        assert processes[lagging].pid == receiver_pid
+        assert processes[lagging].poll() is None
+
+        start_data(witness)
+        stores = await_data_restarts(stores, (witness,), read_path, 2)
+        for store in (lagging, donor):
+            assert_mixed_document(
+                stores[store]["api_url"], "first", 2, False, cold=True
+            )
+        status, body = json_request(
+            stores[lagging]["api_url"] + batch_path, "POST", increment, headers=headers
+        )
+        assert status == 201 and json.loads(body)["transformed"] == 1, (
+            status,
+            body,
+        )
+        assert_mixed_document(stores[lagging]["api_url"], "first", 2, False, cold=True)
+        status, body = json_request(
+            stores[lagging]["api_url"] + batch_path,
+            "POST",
+            increment,
+            headers={"Idempotency-Key": f"{group}:after-snapshot-repair"},
+        )
+        assert status == 201 and json.loads(body)["transformed"] == 1, (status, body)
+        for voter in (lagging, donor):
+            assert_mixed_document(
+                stores[voter]["api_url"], "first", 3, False, cold=True
+            )
+        print(
+            "A running data voter selected the donor checkpoint, recovered the original receipt, and committed a fresh write.",
+            flush=True,
+        )
+
     def assert_five_voter_replacement(stores, placed):
         live_drain = voter_replacement == "automatic"
         group = placed[0]["record"]["group_id"]
@@ -8013,6 +8111,8 @@ def assert_initial_placement(
                                 continue
                             if voter_replacement in ("automatic", "outage"):
                                 assert_five_voter_replacement(stores, intents)
+                            elif voter_replacement == "live-snapshot-repair":
+                                assert_live_voter_snapshot_repair(stores, shard)
                             else:
                                 assert_five_voter_data(stores, shard)
                             return intents
@@ -9741,6 +9841,13 @@ if __name__ == "__main__":
         help="Replace one reserved successor root after sealing and recover with the other two",
     )
     qualification.add_argument(
+        "--live-voter-snapshot-repair",
+        dest="voter_replacement",
+        action="store_const",
+        const="live-snapshot-repair",
+        help="Recover an online five-voter replica from a compacted donor",
+    )
+    qualification.add_argument(
         "--mounted-compaction",
         dest="voter_replacement",
         action="store_const",
@@ -10285,7 +10392,11 @@ if __name__ == "__main__":
             )
             raise SystemExit(0)
         if args.mixed_rows or matching_backend_scenario or args.quepaxa_wal_disk_full:
-            five_voter_modes = {"five-live": "automatic", "five-outage": "outage"}
+            five_voter_modes = {
+                "five-live": "automatic",
+                "five-outage": "outage",
+                "live-snapshot-repair": "live-snapshot-repair",
+            }
             exercise_placed(
                 args.binary.resolve(),
                 Path(root),
@@ -10351,7 +10462,10 @@ if __name__ == "__main__":
                 print(
                     "Two scheduled WAL compactions preserved acknowledged writes and exact retries on a cold quorum."
                 )
-            elif args.voter_replacement:
+            elif (
+                args.voter_replacement
+                and args.voter_replacement != "live-snapshot-repair"
+            ):
                 print(
                     "A cold successor quorum recovered the original receipt and committed a new write."
                 )

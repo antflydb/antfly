@@ -2694,11 +2694,13 @@ const QuePaxaWorkHandoff = struct {
         // Make the compacted donor the only source while the follower
         // discovers that its first missing command has been pruned.
         network.isolated.store(members[1].node_id, .release);
+        lagging.replica = try Replica.open(lagging.table_host, &network.router, lagging_options);
+        try std.testing.expectError(error.FileNotFound, lagging_root.access(io, &abandoned.name(), .{}));
+        lagging.host.publish(group, .{ .three = lagging.replica }, null);
+        try lagging.host.scheduleFollowing(.{ .three = lagging.replica });
+        const late_command = "payload retained while the snapshot stage was live";
+        const late_value = @TypeOf(lagging.replica.log).digest(57, late_command);
         for ([_]bool{ true, false }) |superseded| {
-            lagging.replica = try Replica.open(lagging.table_host, &network.router, lagging_options);
-            try std.testing.expectError(error.FileNotFound, lagging_root.access(io, &abandoned.name(), .{}));
-            lagging.host.publish(group, .{ .three = lagging.replica }, null);
-            try lagging.host.scheduleFollowing(.{ .three = lagging.replica });
             const hint_deadline = std.Io.Clock.Timestamp.fromNow(io, .{ .clock = .awake, .raw = .fromSeconds(5) });
             while (!lagging.replica.hasSnapshotHint()) {
                 if (std.Io.Clock.Timestamp.now(io, .awake).compare(.gte, hint_deadline)) return error.MissingSnapshotHint;
@@ -2711,7 +2713,7 @@ const QuePaxaWorkHandoff = struct {
             {
                 defer network.release_snapshot.set(io);
                 try lagging.host.scheduleSnapshotRepair(group, lagging_options);
-                try std.testing.expect(lagging.host.mountedReplica(group) == null);
+                try std.testing.expectEqual(lagging.replica, lagging.host.mountedReplica(group).?.as(Replica).?);
                 if (superseded) {
                     const transfer_deadline = std.Io.Clock.Timestamp.fromNow(io, .{ .clock = .awake, .raw = .fromSeconds(10) });
                     while (!network.snapshot_entered.load(.acquire)) {
@@ -2719,6 +2721,7 @@ const QuePaxaWorkHandoff = struct {
                         try io.sleep(.fromMilliseconds(1), .awake);
                     }
                     try std.testing.expect(!try lagging.host.finishSnapshotRepair(group, lagging_options));
+                    try std.testing.expectEqual(old_index, try donor.replica.peer.probeVoter(members[2].node_id));
                     network.hold_snapshot.store(false, .release);
                 }
             }
@@ -2733,7 +2736,13 @@ const QuePaxaWorkHandoff = struct {
                 changed.authority.assignment.intent.record.metadata_version += 1;
                 try std.testing.expectError(error.WrongReplicaPlacement, lagging.host.finishSnapshotRepair(group, changed));
                 try std.testing.expectEqual(null, try Generation.read(io, lagging_root));
+                try std.testing.expectEqual(lagging.replica, lagging.host.mountedReplica(group).?.as(Replica).?);
             } else {
+                {
+                    try lagging.replica.peer.mutex.lock(io);
+                    defer lagging.replica.peer.mutex.unlock(io);
+                    try lagging.replica.log.retain(late_value, 57, late_command);
+                }
                 try std.testing.expect(try lagging.host.finishSnapshotRepair(group, lagging_options));
                 try std.testing.expect((try Generation.read(io, lagging_root)) != null);
             }
@@ -2770,6 +2779,9 @@ const QuePaxaWorkHandoff = struct {
         try lagging.init(io, dir, root, &network, catalog, 2);
         opened += 1;
         try std.testing.expectEqual(cut, try lagging.replica.appliedIndex());
+        const retained = try lagging.replica.log.fetch(a, late_value);
+        defer retained.deinit(a);
+        try std.testing.expectEqualStrings(late_command, retained.bytes());
         const Results = @import("quepaxa/results.zig").Results;
         const restored_results = lagging.replica.checkpoint.results.?;
         try std.testing.expectEqual(cut, restored_results.archive.?.index);

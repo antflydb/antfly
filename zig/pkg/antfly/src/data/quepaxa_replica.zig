@@ -579,20 +579,64 @@ pub fn Replica(comptime voters: usize) type {
             self.genesis.dir.deleteTree(io, &generation.name()) catch {};
         }
 
-        /// Stage a verified replacement under the detached replica's root
-        /// lock. Reconciliation decides whether it can still be selected.
-        pub fn prepareSnapshotCatchUp(self: *Self, root_path: []const u8, donor_node: u64, context: operation.RequestContext) !?voter_wal.Generation {
+        pub const MountedSnapshotCatchUp = struct {
+            source: *Self,
+            generation: voter_wal.Generation,
+            pinned: Log.VoterRewrite,
+            journal: wal.WAL,
+            log: Log,
+            publishing: bool = false,
+
+            pub fn deinit(self: *MountedSnapshotCatchUp) void {
+                const source = self.source;
+                self.log.deinit();
+                self.journal.close();
+                if (!self.publishing) source.discardGeneration(self.generation);
+                source.alloc.destroy(self);
+            }
+
+            /// Avoid draining a voter that recovered while staging ran.
+            pub fn stillNeeded(self: *const MountedSnapshotCatchUp) !bool {
+                const source = self.source;
+                try source.peer.mutex.lock(source.peer.io);
+                defer source.peer.mutex.unlock(source.peer.io);
+                return source.canCatchUpTo(self.generation.snapshot.index);
+            }
+
+            /// The host has drained both routes. Ordinary startup selects
+            /// the projection and settles an ambiguous selector publication.
+            pub fn publish(self: *MountedSnapshotCatchUp) !void {
+                const source = self.source;
+                if (source.registration != null) return error.ReplicaStillServing;
+                if (!try self.pinned.finishCatchUp(&source.log, &self.log)) return;
+                self.publishing = true;
+                try self.generation.publish(source.genesis.io, source.genesis.dir);
+            }
+        };
+
+        // The peer mutex protects the observed prefix and terminal state.
+        fn canCatchUpTo(self: *const Self, index: u64) bool {
+            return self.log.sealed == null and self.log.raftReturnCut() == null and
+                self.log.committed < index and self.log.highest_observed <= index;
+        }
+
+        /// Stage the donor's snapshot and history while the recipient serves.
+        /// Reconciliation owns both the mount and its private generation.
+        pub fn prepareSnapshotCatchUp(self: *Self, root_path: []const u8, donor_node: u64, context: operation.RequestContext) !?*MountedSnapshotCatchUp {
             if (comptime !linked_storage) return error.StorageKernelSnapshotUnavailable;
-            std.debug.assert(self.registration == null);
-            if (self.log.sealed != null) return error.ConfigurationSealed;
             const a = self.alloc;
             const io = self.genesis.io;
             const root = self.genesis.dir;
             try context.ensureActive();
             const donor = (try self.peer.voterSnapshotDonor(a, donor_node, context)) orelse return null;
-            if (donor.snapshot.index <= self.log.committed) return null;
+            {
+                try self.peer.mutex.lock(io);
+                defer self.peer.mutex.unlock(io);
+                if (!self.canCatchUpTo(donor.snapshot.index)) return null;
+            }
             const generation = try voter_wal.Generation.stageSnapshotInstall(io, root, donor.snapshot);
-            errdefer self.discardGeneration(generation);
+            var staged = false;
+            defer if (!staged) self.discardGeneration(generation);
             const dir = try generation.openDir(io, root);
             defer dir.close(io);
             {
@@ -601,36 +645,42 @@ pub fn Replica(comptime voters: usize) type {
                 if (!try donor.history.downloadSnapshot(a, io, file)) return error.ApplicationSnapshotUnavailable;
                 try file.sync(io);
             }
+            const key = self.peer.config.key;
+            const pinned = pinned: {
+                try self.peer.mutex.lock(io);
+                defer self.peer.mutex.unlock(io);
+                if (!self.canCatchUpTo(donor.snapshot.index)) return null;
+                const prior = if (self.log.compacted_snapshot) |snapshot| Peer.archiveCompaction(snapshot, key) else null;
+                break :pinned try self.log.pinVoterRewrite(prior);
+            };
             const path = try generation.walPath(a, root_path);
             defer a.free(path);
-            const key = self.peer.config.key;
-            const compaction = Peer.archiveCompaction(donor.snapshot, key);
-            {
-                var journal = try wal.WAL.open(path, wal.WalOptions{ .backend = .lsm });
-                defer journal.close();
-                var history = donor.history.stream();
-                defer history.deinit(a);
-                try self.log.writeCaughtUpVoter(a, &journal, &history, compaction);
-                try journal.sync(true);
-            }
-            {
-                var journal = try wal.WAL.open(path, wal.WalOptions{ .backend = .lsm, .read_only = true });
-                defer journal.close();
-                var log = try Log.recoverCompactedVoter(a, &journal, self.log.config, donor.snapshot, compaction);
-                defer log.deinit();
-                const file = try dir.openFile(io, voter_wal.snapshot_name, .{ .follow_symlinks = false });
-                defer file.close(io);
-                const image = try checkedVoterSnapshot(io, file, &log, generation, key);
-                const Results = @import("../quepaxa/results.zig").Results;
-                try Results.verifySnapshotFile(&log, image.cut.index, io, file, image.results_offset, image.results_len, image.results_encoding, TableApply.QuePaxaResults.rejection);
-                // The application checkpoint and outcomes start in the private
-                // generation. The existing physical projection is untouched
-                // until the selector has become durable.
-                var checkpoint = try Checkpoint.openWithResults(io, dir, &log, self.machine.stateMachine(), .create, self.results.observer());
-                checkpoint.deinit();
-            }
+            const candidate = try a.create(MountedSnapshotCatchUp);
+            errdefer a.destroy(candidate);
+            candidate.source = self;
+            candidate.generation = generation;
+            candidate.pinned = pinned;
+            candidate.publishing = false;
+            candidate.journal = try wal.WAL.open(path.ptr, wal.WalOptions{ .backend = .lsm });
+            errdefer candidate.journal.close();
+            var history = donor.history.stream();
+            defer history.deinit(a);
+            candidate.log = try pinned.prepareCatchUp(a, &candidate.journal, &history, Peer.archiveCompaction(donor.snapshot, key));
+            errdefer candidate.log.deinit();
+            try candidate.journal.sync(true);
+
+            const file = try dir.openFile(io, voter_wal.snapshot_name, .{ .follow_symlinks = false });
+            defer file.close(io);
+            const image = try checkedVoterSnapshot(io, file, &candidate.log, generation, key);
+            const Results = @import("../quepaxa/results.zig").Results;
+            try Results.verifySnapshotFile(&candidate.log, image.cut.index, io, file, image.results_offset, image.results_len, image.results_encoding, TableApply.QuePaxaResults.rejection);
+            // Provision only the private cursor. Startup installs the native
+            // projection after the generation selector is durable.
+            var checkpoint = try Checkpoint.openWithResults(io, dir, &candidate.log, self.machine.stateMachine(), .create, self.results.observer());
+            checkpoint.deinit();
             try context.ensureActive();
-            return generation;
+            staged = true;
+            return candidate;
         }
 
         fn recoverySuccessor(options: Options) ?Successor {

@@ -31506,7 +31506,8 @@ pub const DataServer = struct {
         const root = self.write_source.replica_root_dir;
         if (authority == .linearizable) try host.restoreHistory(root, registration.node_id, catalog);
         if (mounted.len == 0 and desired.count() == 0) return;
-        const changed = mounted.len != desired.count() or for (mounted) |id| {
+        const completed_repair = if (host.snapshotRepairTarget()) |repair| !host.snapshotRepairRunning(repair.group) else false;
+        const changed = completed_repair or mounted.len != desired.count() or for (mounted) |id| {
             const intent = desired.get(id) orelse break true;
             const replica = host.mountedReplica(id) orelse break true;
             if (replica.placementVersion() != intent.record.metadata_version or host.retainedMerge(id) != retained.get(id)) break true;
@@ -31582,14 +31583,15 @@ pub const DataServer = struct {
             const id = entry.key_ptr;
             try host.remember(id.*);
             if (host.snapshotRepairRunning(id.*)) continue;
+            const finishing_snapshot = if (host.snapshotRepairTarget()) |repair| repair.group == id.* else false;
             var existing = host.mountedReplica(id.*);
             const public_range = findRangeByGroupId(snapshot.ranges, id.*);
-            const needs_snapshot = existing != null and existing.?.publicServing() and existing.?.hasSnapshotHint() and
-                public_range != null and retained.get(id.*) == null;
-            const needs_compaction = !needs_snapshot and existing != null and existing.?.publicServing() and
+            const needs_snapshot = !finishing_snapshot and existing != null and existing.?.publicServing() and
+                existing.?.hasSnapshotHint() and public_range != null and retained.get(id.*) == null;
+            const needs_compaction = !finishing_snapshot and !needs_snapshot and existing != null and existing.?.publicServing() and
                 public_range != null and retained.get(id.*) == null and host.compactionNeedsReconciliation(id.*, existing.?);
             if (existing) |replica| {
-                if (replica.publicServing() and !needs_snapshot and !needs_compaction) continue;
+                if (replica.publicServing() and !needs_snapshot and !needs_compaction and !finishing_snapshot) continue;
             }
             if (existing != null and public_range == null) continue;
             const observed = entry.value_ptr.*;
@@ -31724,7 +31726,7 @@ pub const DataServer = struct {
                 const table = findTableById(snapshot.tables, range.table_id) orelse continue;
                 break :name table.name;
             };
-            if (existing != null and !needs_snapshot) continue;
+            if (existing != null and !needs_snapshot and !finishing_snapshot) continue;
             const layout = try antfly.raft.storage.ReplicaPathLayout.initForLocalNode(a, root, id.*, registration.node_id);
             try fs_paths.createDirPathPortable(host.io, std.fs.path.dirname(layout.root_dir).?);
             const successor = admission.successor;
@@ -31764,7 +31766,7 @@ pub const DataServer = struct {
                 std.log.warn("QuePaxa snapshot catch-up deferred group_id={d} err={s}", .{ id.*, @errorName(err) });
                 break :blk true;
             };
-            if (!ready) continue;
+            if (!ready or host.mountedReplica(id.*) != null) continue;
             const predecessor_path = if (successor) |active|
                 if (active.plan.predecessor_epoch == 1) layout.root_dir else try local_host.successorReplicaPath(a, layout.root_dir, active.plan.predecessor_epoch)
             else
