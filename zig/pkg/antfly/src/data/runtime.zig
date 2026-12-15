@@ -15744,7 +15744,7 @@ pub const DataServer = struct {
                 // At first admission every applying voter must understand
                 // the inventory's effect language as well as the basic row
                 // and copy commands. Retry an unreachable voter.
-                const minimum = switch (binding.effect_protocol) {
+                const minimum = if (parsed.value.dag_enrollment != null) versions.batch_dag_merge_enrollment_protocol_version else switch (binding.effect_protocol) {
                     15 => versions.batch_active_graph_merge_protocol_version,
                     16 => versions.batch_group_source_protocol_version,
                     17...std.math.maxInt(u16) => versions.batch_execution_identity_protocol_version,
@@ -15910,6 +15910,8 @@ pub const DataServer = struct {
             if (binding.effect_protocol == 15 and minimum_decoder < @import("../common/data_raft_protocol.zig").batch_active_graph_merge_protocol_version)
                 protocol_supported = false;
         }
+        if (parsed.value.dag_enrollment != null and minimum_decoder < @import("../common/data_raft_protocol.zig").batch_dag_merge_enrollment_protocol_version)
+            protocol_supported = false;
         parsed.value.eligible = parsed.value.eligible and protocol_supported;
         parsed.value.donor_term = authority.term;
         return std.json.Stringify.valueAlloc(alloc, parsed.value, .{});

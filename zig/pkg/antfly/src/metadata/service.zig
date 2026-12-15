@@ -4665,7 +4665,11 @@ fn baseRequiredCoordinatedDecoderVersion(a: std.mem.Allocator, command: metadata
         // durable metadata. Its admission proof must survive through the
         // final append, not just the public workflow's earlier probe.
         .apply_fk_initial_create, .upsert_fk_initial_replica_intent, .remove_fk_initial_replica_intent => return metadata_topology_protocol.fk_initial_create_version,
-        .compare_and_set_online_merge => |update| if (update.next.artifact_catalog != null) return metadata_topology_protocol.ordered_merge_artifact_version else true,
+        .compare_and_set_online_merge => |update| blk: {
+            if (update.next.dag_enrollment != null) return metadata_topology_protocol.dag_merge_enrollment_version;
+            if (update.next.artifact_catalog != null) return metadata_topology_protocol.ordered_merge_artifact_version;
+            break :blk true;
+        },
         .apply_restore_staging, .create_restore_job_with_staging, .compare_and_set_backup_cohort => true,
         .upsert_table => |table| table.relational_retirement_json.len != 0 or table.requiresStorageMetadataExtension(),
         .compare_and_replace_table => |cas| cas.expected.relational_retirement_json.len != 0 or cas.replacement.relational_retirement_json.len != 0 or cas.expected.requiresStorageMetadataExtension() or cas.replacement.requiresStorageMetadataExtension(),
@@ -4685,9 +4689,16 @@ fn baseRequiredCoordinatedDecoderVersion(a: std.mem.Allocator, command: metadata
         },
         .admit_split_transition => |admission| admission.record.table_contract.integrity_protocol != .none or admission.record.table_contract.read_schema_json.len != 0,
         .upsert_split_transition => |record| record.table_contract.integrity_protocol != .none or record.table_contract.read_schema_json.len != 0,
-        .admit_online_merge => |admission| if (admission.next.artifact_catalog != null) return metadata_topology_protocol.ordered_merge_artifact_version else true,
+        .admit_online_merge => |admission| blk: {
+            if (admission.next.dag_enrollment != null) return metadata_topology_protocol.dag_merge_enrollment_version;
+            if (admission.next.artifact_catalog != null) return metadata_topology_protocol.ordered_merge_artifact_version;
+            break :blk true;
+        },
         .upsert_merge_transition => |record| blk: {
-            if (record.online) |online| if (online.artifact_catalog != null) return metadata_topology_protocol.ordered_merge_artifact_version;
+            if (record.online) |online| {
+                if (online.dag_enrollment != null) return metadata_topology_protocol.dag_merge_enrollment_version;
+                if (online.artifact_catalog != null) return metadata_topology_protocol.ordered_merge_artifact_version;
+            }
             break :blk record.online != null or record.table_contract.integrity_protocol != .none or record.table_contract.read_schema_json.len != 0;
         },
         else => false,

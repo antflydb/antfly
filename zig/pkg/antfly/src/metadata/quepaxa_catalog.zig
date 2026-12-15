@@ -863,9 +863,18 @@ pub fn Group(comptime Peer: type) type {
                 const observed = try self.readOwnership();
                 if (!std.meta.eql(work, try self.requireWork(observed))) return error.NotLeader;
                 if (prefix.? != observed.index) return error.PrefixChanged;
-                const version = topology_protocol.quepaxa_online_merge_work_version;
-                if (!try self.decoderCapabilityReady(online_merge_work_decoder_key, version)) return error.ApplicationDecoderUnavailable;
-                try self.peer.requireDecoderQuorum(version);
+                const work_version = topology_protocol.quepaxa_online_merge_work_version;
+                if (!try self.decoderCapabilityReady(online_merge_work_decoder_key, work_version)) return error.ApplicationDecoderUnavailable;
+                const dag_enrollment = switch (command) {
+                    .admit_online_merge => |admission| admission.next.dag_enrollment,
+                    .compare_and_set_online_merge => |update| update.next.dag_enrollment,
+                    else => unreachable,
+                };
+                const version = if (dag_enrollment != null) topology_protocol.dag_merge_enrollment_version else work_version;
+                if (command == .admit_online_merge and dag_enrollment != null)
+                    try self.peer.requireDecoderVersion(version)
+                else
+                    try self.peer.requireDecoderQuorum(version);
             }
             if (command == .activate_topology_protocol) {
                 var parsed = try std.json.parseFromSlice(topology_protocol.Activation, self.peer.alloc, command.activate_topology_protocol, .{});
