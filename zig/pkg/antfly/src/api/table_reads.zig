@@ -7838,7 +7838,20 @@ pub const HostedProvisionedTableReadSource = struct {
             lookupRoutingDeadline(hosted.catalog, opts),
         );
         var fence = routed.fence() orelse return lookupWithoutRoute(consistency);
-        if (!try @import("native_sql_lock_read.zig").isPrivateControl(alloc, key, opts, fence))
+        // Restore validation reads the unpublished generation. Preserve its
+        // exact scope before taking the native route, including when the
+        // public table of the same name still refers to the lost generation.
+        var native_opts = opts;
+        const native_scope = if (fence.route.execution == .native_local) try hosted.catalog.restoreScopeForGroup(table_name, fence.route.group_id) else null;
+        if (native_scope) |scope| {
+            const plan = (try hosted.catalog.restorePlanForGroup(table_name, fence.route.group_id)) orelse return error.RestoreStagingScopeChanged;
+            if (consistency != .read_index) return error.RestoreStagingScopeChanged;
+            if (opts.restore_staging_scope) |prior| if (!std.mem.eql(u8, &prior, &scope)) return error.RestoreStagingScopeChanged;
+            if (opts.restore_staging_plan_id) |prior| if (!std.mem.eql(u8, &prior, &plan)) return error.RestoreStagingScopeChanged;
+            try hosted.catalog.pinNativeRestoreParticipant(alloc, table_name, &fence, scope, plan, lookupRoutingDeadline(hosted.catalog, opts));
+            native_opts.restore_staging_scope = scope;
+            native_opts.restore_staging_plan_id = plan;
+        } else if (!try @import("native_sql_lock_read.zig").isPrivateControl(alloc, key, opts, fence))
             try bindLookupRelationOwner(&fence, opts);
         var route_storage: [1]table_catalog.CatalogGroupRoute = undefined;
         var pinned = routePinnedCatalogForFence(hosted.catalog, table_name, fence, &route_storage);
@@ -7847,9 +7860,20 @@ pub const HostedProvisionedTableReadSource = struct {
         const self = &routed_source;
         const group_id = fence.route.group_id;
         if (fence.route.execution == .native_local) {
+            if (native_scope != null) {
+                // The scoped group-local receiver is deliberately local. Do
+                // the single-owner hop here, retaining the pinned route.
+                var destination = (try table_router.resolveCapturedGroupRoute(alloc, self.catalog, self.router.withBudget(.fromRequest(native_opts)), fence, .prefer_leader)) orelse return error.SqlRelationOwnerUnavailable;
+                defer destination.deinit(alloc);
+                if (destination == .remote)
+                    return lookupRemote(self.internalExecutor(), alloc, destination.remote.base_uri, group_id, table_name, key, native_opts, consistency) catch |err| switch (err) {
+                        error.AuthoritativeLookupMissing => null,
+                        else => return err,
+                    };
+            }
             var captured_source = self.source();
             captured_source.route_fence = fence;
-            return captured_source.lookupGroupLocal(alloc, group_id, table_name, key, opts, consistency);
+            return captured_source.lookupGroupLocal(alloc, group_id, table_name, key, native_opts, consistency);
         }
         try checkLookupOptionsActive(opts);
         var route = (try table_router.resolveGroupRoute(alloc, self.catalog, self.router.withBudget(.fromRequest(opts)), group_id, routePolicyForConsistency(consistency))) orelse {

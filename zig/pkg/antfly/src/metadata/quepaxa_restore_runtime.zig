@@ -115,7 +115,24 @@ pub fn Runtime(comptime Group: type) type {
         }
 
         pub fn port(self: *Self) catalog_runtime.RestorePort {
-            return .{ .ptr = self, .register = register, .update = update, .available = available };
+            return .{ .ptr = self, .register = register, .update = update, .available = available, .native_recovery = .{ .ptr = self, .execute = recoverNative } };
+        }
+
+        fn recoverNative(ptr: *anyopaque, a: std.mem.Allocator, context: @import("antfly_local_sources").api_operation.RequestContext, request: @import("query_population_job.zig").Request) ![]u8 {
+            if (!context.setting_admin) return error.Forbidden;
+            switch (request) {
+                .recover_native_entry, .cancel_lost_native => {},
+                else => return error.UnsupportedOperation,
+            }
+            try context.ensureActive();
+            const self: *Self = @ptrCast(@alignCast(ptr));
+            // A cached scheduler assignment may outlive a quorum change.
+            // Prove ownership before planning. Publication fences it again.
+            _ = capture(ptr, self.ready_generation.load(.acquire)) catch |err| switch (err) {
+                error.NotLeader => return error.MetadataMutationNotApplied,
+                else => return err,
+            };
+            return self.api.executeQueryPopulationJob(a, context, request);
         }
 
         fn register(ptr: *anyopaque, server: *@import("httpx").Server) !void {

@@ -12573,6 +12573,17 @@ pub const ProvisionedKernelOwnerSource = struct {
         }, .read_index);
     }
 
+    // Standalone validation can obtain the initialized binding directly on
+    // this owner. A coordinator that captured a pin must still be reading
+    // that exact physical root when the owner rejoins the current Boot.
+    fn checkRestoreReadPin(fence: metadata_api.CatalogRouteFence, initialized: ?@import("antfly_local_sources").common_topology_records.RelationPersistence.NativeBinding) !void {
+        const pin = fence.native_participant orelse return;
+        const binding = initialized orelse return error.SqlRelationRecoveryIncomplete;
+        const current = try @import("antfly_local_sources").common_topology_records.RelationPersistence.PhysicalPin.fromBinding(binding);
+        if (fence.route.execution != .native_local or !fence.route.execution.native_local.eql(binding.descriptor) or !pin.eql(current))
+            return error.SqlRelationOwnerChanged;
+    }
+
     fn lookupRestoreStaging(self: *ProvisionedKernelOwnerSource, alloc: std.mem.Allocator, group_id: u64, table_name: []const u8, key: []const u8, opts: db_types.LookupOptions, fence: ?metadata_api.CatalogRouteFence) !?table_read_source.LookupResponse {
         const scope = opts.restore_staging_scope orelse return error.RestoreStagingScopeChanged;
         const handoff_identity = std.mem.eql(u8, opts.relational_topology_json, "{\"mode\":\"generation_handoff_identity\"}");
@@ -12601,6 +12612,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         // Hidden reads certify UNIQUE/FK activation. Never use the ordinary
         // observational NotLeader -> stale fallback for those proofs.
         const controls = try self.prepareDescriptorControls(descriptor.view(), ReadControls.from(opts));
+        if (fence) |expected| try checkRestoreReadPin(expected, controls.native_initialized);
         // Native owners have no data-Raft read index. The fresh canonical
         // Boot/initialized image above and actual lease Pin below provide this
         // private scope's authority; public serving reads stay unchanged.
@@ -19281,4 +19293,44 @@ test "source owner privacy projection retirement and abandoned replacement prese
     try std.testing.expectEqual(@as(usize, 0), source.physical_catalogs.entries.count());
     try std.testing.expectEqualStrings(expected, retained.bytes);
     try std.testing.expectEqualStrings(expected, winner.bytes);
+}
+
+test "distributed txn staged native read pin rejects a replacement physical root or owner" {
+    const Native = @import("antfly_local_sources").common_topology_records.RelationPersistence;
+    const binding: Native.NativeBinding = .{
+        .native_instance = @splat(1),
+        .descriptor = .{ .kind = .unlogged, .owner_node_id = 4, .owner_store_id = 8, .generation_instance = @splat(1), .data_generation = 2 },
+        .table_id = 10,
+        .shard_id = 20,
+        .range_id = 21,
+        .physical_root_incarnation = 22,
+        .schema_version = 1,
+        .schema_digest = @splat(2),
+        .catalog_generation = 3,
+        .catalog_fingerprint = @splat(3),
+    };
+    var fence: metadata_api.CatalogRouteFence = .{
+        .metadata_group_id = 1,
+        .metadata_incarnation = @splat(1),
+        .catalog_revision = 2,
+        .table_id = binding.table_id,
+        .topology_epoch = 3,
+        .route = .{
+            .group_id = binding.shard_id,
+            .range_id = binding.range_id,
+            .identity_namespace = .{ .table_id = binding.table_id, .shard_id = binding.shard_id, .range_id = binding.range_id },
+            .execution = .{ .native_local = binding.descriptor },
+        },
+    };
+    try ProvisionedKernelOwnerSource.checkRestoreReadPin(fence, binding);
+    fence.native_participant = try Native.PhysicalPin.fromBinding(binding);
+    try fence.validate();
+    try ProvisionedKernelOwnerSource.checkRestoreReadPin(fence, binding);
+    try std.testing.expectError(error.SqlRelationRecoveryIncomplete, ProvisionedKernelOwnerSource.checkRestoreReadPin(fence, null));
+    var replacement = binding;
+    replacement.physical_root_incarnation += 1;
+    try std.testing.expectError(error.SqlRelationOwnerChanged, ProvisionedKernelOwnerSource.checkRestoreReadPin(fence, replacement));
+    replacement = binding;
+    replacement.descriptor.owner_store_id += 1;
+    try std.testing.expectError(error.SqlRelationOwnerChanged, ProvisionedKernelOwnerSource.checkRestoreReadPin(fence, replacement));
 }

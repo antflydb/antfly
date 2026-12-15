@@ -24989,8 +24989,7 @@ pub const DataServer = struct {
         table_name: []const u8,
         req: antfly.db.types.BatchRequest,
     ) !void {
-        const self: *DataServer = @ptrCast(@alignCast(ptr));
-        try self.proposeRaftBatchGroup(alloc, group_id, table_name, req, .{ .discovery = .cached });
+        return localRaftBatchGroupLocalWithCancellation(ptr, alloc, group_id, table_name, req, .none);
     }
 
     fn localRaftBatchGroupLocalWithCancellation(
@@ -25001,6 +25000,11 @@ pub const DataServer = struct {
         req: antfly.db.types.BatchRequest,
         cancellation: antfly.db.types.CancellationToken,
     ) !void {
+        // Hidden RESOLVE and ACK arrive through the ordinary batch callback.
+        // They must recover the same descriptor as BEGIN and PREPARE before
+        // choosing a native owner or a replicated group.
+        if (req.transaction != null and req.restore_staging_scope != null)
+            return localRaftBatchGroupLocalWithPreDecisionContext(ptr, alloc, group_id, table_name, req, .{ .cancellation = cancellation });
         const self: *DataServer = @ptrCast(@alignCast(ptr));
         try self.proposeRaftBatchGroup(alloc, group_id, table_name, req, .{
             .discovery = .cached,
@@ -25044,7 +25048,10 @@ pub const DataServer = struct {
             }
         }
         if (context.deadline_ns == null)
-            return try localRaftBatchGroupLocalWithCancellation(ptr, alloc, group_id, table_name, req, context.cancellation);
+            return self.proposeRaftBatchGroup(alloc, group_id, table_name, req, .{
+                .discovery = .cached,
+                .visibility_cancellation = context.cancellation,
+            });
         const leader_wait_ns = preDecisionLeaderWaitNs(context) orelse return error.PreDecisionDeadlineExceeded;
         var cancellation = antfly.raft.transport.http_common.RequestCancellation.fromToken(context.cancellation);
         try self.proposeRaftBatchGroupWithLeaderWait(

@@ -2175,6 +2175,7 @@ pub const MetadataHttpServer = struct {
 
     alloc: std.mem.Allocator = std.heap.page_allocator,
     transfers: snapshot_transfer.Transfers = .{},
+    native_recovery: ?@import("query_population_job.zig").Port = null,
     source: AdminSource,
     secret_publication: ?*@import("secret_store.zig").Backend = null,
     changefeed_scan: ?@import("../api/changefeed_metadata.zig").ScanPort = null,
@@ -2258,7 +2259,7 @@ pub const MetadataHttpServer = struct {
         try self.registerSystemCatalog(server);
         try self.registerSchemaValidation(server);
         try self.registerTableRetirement(server);
-        try server.postWithBodyLimit(routes.Routes.internal_query_population_job, @import("query_population_job.zig").max_command_bytes, httpx.Handler.bind(self, metadataQueryPopulationJob));
+        try self.registerQueryPopulationJob(server);
         try self.registerScopeRetirement(server);
         try self.registerCatalogPublicationChecks(server);
         try server.post(routes.Routes.internal_catalog_group_retirement_check, httpx.Handler.bind(self, metadataCatalogGroupRetirementCheck));
@@ -2338,6 +2339,10 @@ pub const MetadataHttpServer = struct {
 
     fn metadataScopeRetirement(self: *MetadataHttpServer, ctx: *httpx.Context) !httpx.Response {
         return self.metadataSystemCatalogImpl(ctx, .scope);
+    }
+
+    pub fn registerQueryPopulationJob(self: *MetadataHttpServer, server: *httpx.Server) !void {
+        try server.postWithBodyLimit(routes.Routes.internal_query_population_job, @import("query_population_job.zig").max_command_bytes, httpx.Handler.bind(self, metadataQueryPopulationJob));
     }
 
     fn metadataQueryPopulationJob(self: *MetadataHttpServer, ctx: *httpx.Context) !httpx.Response {
@@ -2454,7 +2459,12 @@ pub const MetadataHttpServer = struct {
         // failure must not preserve a stale not-proposed response header.
         try ctx.setHeader(routes.Routes.raft_mutation_outcome_header, routes.Routes.raft_mutation_outcome_unknown);
         if (input.isMutation() and !input.tracksSQLSubmission()) context.markSQLSubmission();
-        const response = callback(self.source.ptr, ctx.allocator, context, input) catch |err| {
+        // A QuePaxa restore worker has its own fenced ownership generation.
+        // Use the same authenticated ingress and outcome tracking as Raft.
+        const response = (if (raw_population and self.native_recovery != null)
+            self.native_recovery.?.execute(self.native_recovery.?.ptr, ctx.allocator, context, input.query_population_job)
+        else
+            callback(self.source.ptr, ctx.allocator, context, input)) catch |err| {
             if (err == error.MetadataMutationNotApplied) return metadataMutationError(ctx, err);
             if (!submitted) try ctx.setHeader(routes.Routes.raft_mutation_outcome_header, routes.Routes.raft_mutation_outcome_not_proposed);
             return ctx.status(system_catalog.httpStatus(err)).text(@errorName(err));

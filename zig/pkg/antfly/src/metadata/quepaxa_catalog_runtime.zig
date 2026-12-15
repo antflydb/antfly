@@ -61,6 +61,7 @@ pub fn lockMetadataRoot(a: std.mem.Allocator, io: std.Io, root: []const u8, engi
 }
 
 pub const RestorePort = struct {
+    native_recovery: @import("query_population_job.zig").Port,
     ptr: *anyopaque,
     register: *const fn (*anyopaque, *httpx.Server) anyerror!void,
     update: *const fn (*anyopaque, ?@import("job_state.zig").WorkToken) anyerror!void,
@@ -176,6 +177,10 @@ pub fn Server(comptime voters: usize) type {
             try self.admin.registerStoreReporting(&self.http_server);
             try self.admin.registerSchemaProgress(&self.http_server);
             try self.admin.registerSystemCatalog(&self.http_server);
+            if (credentials.restore) |restore| {
+                self.admin.native_recovery = restore.native_recovery;
+                try self.admin.registerQueryPopulationJob(&self.http_server);
+            }
             try self.admin.registerSchemaValidation(&self.http_server);
             try self.admin.registerTableRetirement(&self.http_server);
             try self.admin.registerScopeRetirement(&self.http_server);

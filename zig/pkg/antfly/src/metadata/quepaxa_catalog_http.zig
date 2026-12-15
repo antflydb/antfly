@@ -321,7 +321,8 @@ fn AdapterFor(comptime Group: type) type {
                 if (ready <= Catalog.table_topology_version) return;
                 // Hybrid root enrollment requires the full SQL proof decoder.
                 // Neither a restore nor a lower intermediate floor enables it.
-                const proof = ready == topology_protocol.pq_store_root_version or ready == topology_protocol.sql_binding_pq_version;
+                const proof = ready == topology_protocol.pq_store_root_version or ready == topology_protocol.sql_binding_pq_version or
+                    (self.restore_control and ready == topology_protocol.native_restore_mldsa87_version);
                 if (!proof and Catalog.restoreTopologyDecoderVersion(ready) == null) return error.TableTopologyProtocolUpgradeRequired;
                 if (!proof and self.restore_control and ready != Catalog.graph_topology_version) return;
                 // Some ordinary operations inherit the stored decoder floor.
@@ -474,6 +475,11 @@ fn AdapterFor(comptime Group: type) type {
                 const activation = try self.group.store.topologyActivation(cut.group);
                 const supported = if (command == .apply_sql_relation_boot and required == topology_protocol.sql_binding_pq_version)
                     activation != null and activation.?.satisfies(self.group.topologyActivation(required))
+                else if (self.restore_control and command == .apply_restore_staging and required == topology_protocol.native_restore_mldsa87_version)
+                    // A hybrid receipt may use the enrolled SQL proof decoder.
+                    // Never activate a separate restore floor or admit other
+                    // commands just because a prior membership enrolled.
+                    activation != null and activation.?.satisfies(self.group.topologyActivation(topology_protocol.sql_binding_pq_version))
                 else if (self.restore_control and command == .apply_restore_staging)
                     Catalog.restoreTopologyDecoderVersion(required) != null
                 else
@@ -1487,6 +1493,11 @@ fn AdapterFor(comptime Group: type) type {
             return result.*;
         }
 
+        fn sqlRelationBoot(raw: *anyopaque, a: std.mem.Allocator, query: @import("sql/relation_lifecycle/boots.zig").Query, deadline_ns: ?u64) !@import("sql/relation_lifecycle/boots.zig").Observation {
+            const group: *Group = @ptrCast(@alignCast(raw));
+            return @import("../api/table_catalog.zig").readSqlRelationBoot(restoreStatusSource(group), a, query, deadline_ns);
+        }
+
         fn adminSnapshot(raw: *anyopaque) !api.AdminSnapshot {
             return linearizableAdminSnapshot(raw, .{});
         }
@@ -1688,6 +1699,7 @@ pub fn catalogSource(group: anytype) @import("../api/table_catalog.zig").Catalog
         .table_routing_snapshot = Adapter.observedTableSnapshot,
         .linearizable_table_routing_snapshot = Adapter.observedTableSnapshot,
         .free_routing_snapshot = Adapter.freeSnapshot,
+        .sql_relation_boot = Adapter.sqlRelationBoot,
         .requires_linearizable_publication_fence = true,
         .validate_publication = Adapter.validatePublication,
         .validate_table_publication = Adapter.validateTablePublication,

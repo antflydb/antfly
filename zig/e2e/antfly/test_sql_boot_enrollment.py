@@ -185,6 +185,59 @@ def test_sql_boot_preserves_enrolled_verifier_across_restart_and_crash():
         server.stop()
 
 
+def _check_quepaxa_recovery_authority(cluster, boot, image):
+    # A live, clean boot is never authority to discard this image, even
+    # when the service and request grant are authentic.
+    binding = image["binding"]
+    body = json.dumps(
+        {
+            "recover_native_entry": {
+                "boot": boot,
+                "entry": {
+                    "table_id": binding["table_id"],
+                    "descriptor": binding["descriptor"],
+                    "initialized": image,
+                },
+            }
+        }
+    ).encode()
+    header = "X-Antfly-Raft-Mutation-Outcome"
+
+    def post(url, grant):
+        return requests.post(
+            url + "/internal/v1/query-population-job",
+            data=body,
+            headers={
+                **internal_service_headers(),
+                **grant,
+                "Content-Type": "application/octet-stream",
+                "X-Antfly-Raft-Mutation-Remaining-Ms": "3000",
+                "X-Antfly-Raft-Mutation-Forwards-Remaining": "0",
+                "X-Antfly-Raft-Mutation-Campaign-Allowed": "false",
+            },
+            timeout=4,
+        )
+
+    for url in cluster.metadata_admin_urls:
+        for grant in ({}, setting_authority_header(body + b" ", "admin")):
+            response = post(url, grant)
+            assert response.status_code == 403
+            assert response.headers[header] == "not-proposed-v1"
+
+    def rejected_by_owner():
+        for url in cluster.metadata_admin_urls:
+            response = post(url, setting_authority_header(body, "admin"))
+            if response.status_code == 503:
+                continue
+            assert response.headers[header] == "not-proposed-v1"
+            assert response.status_code == 409, response.text
+            assert response.text == "SqlRelationOwnerChanged"
+            return True
+        return False
+
+    assert wait_until(rejected_by_owner, timeout_s=20), cluster.debug_logs()
+
+
 def _boot_observation(metadata_url, table_id=None, *, node=2):
     query = {"node": node}
     if table_id is not None:
@@ -411,6 +464,9 @@ def test_sql_boot_pin_survives_metadata_failover_and_owner_restart(
     assert original["kind"] == "initialized" and original["version"] == 2
     assert original["boot_generation"] == before["record"]["generation"]
 
+    if protected and cluster.backend == "quepaxa":
+        _check_quepaxa_recovery_authority(cluster, before["record"], original)
+
     # Keep the original metadata voter offline for the drain and new claim.
     old = cluster.metadata_procs[leader - 1]
     old.kill()
@@ -488,10 +544,6 @@ def test_sql_boot_pin_survives_metadata_failover_and_owner_restart(
             [value]
         ]
 
-    # The extended drill also requires the cluster restore coordinator to
-    # publish two fresh generations. See the qualification gaps in ENCRYPTION.md.
-    if os.environ.get("ANTFLY_QUALIFY_SQL_OWNER_CRASH") != "1":
-        return
     remaining = next(i for i in range(3) if i + 1 not in (leader, successor))
     cluster.restart_crashed_node(metadata=True, index=remaining)
     # A crash must reset both UNLOGGED images, including the one first
@@ -505,5 +557,34 @@ def test_sql_boot_pin_survives_metadata_failover_and_owner_restart(
     assert reset["record"]["generation"] == current["generation"] + 1
     assert reset["record"]["instance"] != current["instance"]
     assert reset["record"]["unclean_restart"]
-    for name in ("prior_image", "failover_image"):
+    for name, value in (("prior_image", 17), ("failover_image", 18)):
         assert _sql(cluster, f"SELECT id FROM {name}", api_url=writer)["rows"] == []
+        result = _sql(cluster, f"INSERT INTO {name} VALUES ({value})", api_url=writer)
+        assert result["rows_affected"] == 1
+
+    snapshot = cluster.metadata_snapshot(recovered - 1, request_timeout_s=5)
+    replacements = {int(item["table_id"]) for item in snapshot["tables"]}
+    assert len(replacements) == 2 and replacements.isdisjoint({prior_table, table})
+    for replacement in replacements:
+        receipt = observe(recovered, table_id=replacement)["initialized"]
+        assert receipt["version"] == 2 and receipt["kind"] == "initialized"
+        assert receipt["boot_generation"] == reset["record"]["generation"]
+        assert receipt["binding"]["descriptor"]["data_generation"] == 2
+        for previous in (adopted, upgraded):
+            assert (
+                receipt["binding"]["physical_root_incarnation"]
+                != previous["binding"]["physical_root_incarnation"]
+            )
+
+    owner = cluster.data_procs[0]
+    owner.send_signal(signal.SIGTERM)
+    assert owner.wait(timeout=30) == 0, cluster.debug_logs()
+    observe(recovered, phase="clean")
+    cluster.restart_crashed_node(metadata=False, index=0)
+    final = observe(recovered, after=reset["record"]["generation"])
+    assert bytes(final["sql_binding_pq_key_id"]) == pin
+    assert not final["record"]["unclean_restart"]
+    for name, value in (("prior_image", "17"), ("failover_image", "18")):
+        assert _sql(cluster, f"SELECT id FROM {name}", api_url=writer)["rows"] == [
+            [value]
+        ]
