@@ -30,7 +30,7 @@ const header_size = 160;
 const tag_size = 32;
 const job_voter_count = 3;
 const roster_size = job_voter_count * @sizeOf(u64);
-pub const max_package_bytes = 3 * @as(u64, qp.wire.Protocol(job_voter_count).max_handoff_snapshot_bytes) + header_size + roster_size + tag_size;
+pub const max_package_bytes = 3 * @as(u64, qp.wire.Protocol(job_voter_count).legacy_max_handoff_snapshot_bytes) + header_size + roster_size + tag_size;
 
 fn startTag(key: [32]u8) Hmac {
     var mac = Hmac.init(&key);

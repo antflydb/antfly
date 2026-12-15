@@ -189,17 +189,20 @@ pub fn Client(comptime Log: type) type {
             var chunk: Wire.SnapshotChunk = .{
                 .offset = 0,
                 .max_total = Wire.max_handoff_snapshot_bytes,
-                .limit = @intCast(@min(self.max_bytes - Wire.handoff_piece_overhead, Wire.max_handoff_snapshot_bytes)),
+                .limit = @intCast(@min(self.max_bytes - Wire.handoff_piece_overhead, std.math.maxInt(u32))),
             };
             var total: u64 = 0;
             while (true) {
                 var received = self.call(a, terminal, @unionInit(Wire.Message, @tagName(kind), chunk)) catch |err| {
                     if (err != error.HandoffSnapshotUnsupported) return err;
                     if (chunk.offset != 0) return error.IncompleteApplicationSnapshot;
-                    if (chunk.max_total == Wire.max_inline_handoff_snapshot_bytes) return err;
-                    // Negotiate the older chunk limit before a spool has any
-                    // bytes. An in-progress transfer must keep its exact cut.
-                    chunk.max_total = Wire.max_inline_handoff_snapshot_bytes;
+                    // Older peers reject the advertised size before sending
+                    // bytes. Once the first piece pins a cut, keep that limit.
+                    chunk.max_total = switch (chunk.max_total) {
+                        Wire.max_handoff_snapshot_bytes => Wire.legacy_max_handoff_snapshot_bytes,
+                        Wire.legacy_max_handoff_snapshot_bytes => Wire.max_inline_handoff_snapshot_bytes,
+                        else => return err,
+                    };
                     continue;
                 };
                 defer received.response.deinit(a);
@@ -368,14 +371,14 @@ pub fn Client(comptime Log: type) type {
     };
 }
 
-test "QuePaxa streams and authenticates a native package above the inline limit" {
+test "QuePaxa streams and authenticates a native package above the legacy snapshot limit" {
     const Wire = @import("quepaxa").wire.Protocol(3);
     const Download = Client(struct {
         pub const PeerProtocol = Wire;
     });
     const Snapshot = @import("application_snapshot.zig").Snapshot;
     const Native = struct {
-        const size = Wire.max_inline_handoff_snapshot_bytes;
+        const size = Wire.legacy_max_handoff_snapshot_bytes;
         fn len(_: *anyopaque) u64 {
             return size;
         }
@@ -482,7 +485,7 @@ test "QuePaxa streams and authenticates a native package above the inline limit"
         .file = archive,
         .image = try Snapshot.openNativeFile(io, archive, key, null, Wire.max_handoff_snapshot_bytes),
     };
-    try std.testing.expect(donor.image.length > Wire.max_inline_handoff_snapshot_bytes);
+    try std.testing.expect(donor.image.length > Wire.legacy_max_handoff_snapshot_bytes);
     const client: Download = .{
         .group = cut.group,
         .epoch = 1,
@@ -496,4 +499,64 @@ test "QuePaxa streams and authenticates a native package above the inline limit"
     };
     try std.testing.expect(try client.downloadApplicationSnapshot(std.testing.allocator, io, spool, cut.index));
     try std.testing.expectEqualDeep(donor.image, try Snapshot.openNativeFile(io, spool, key, null, Wire.max_handoff_snapshot_bytes));
+}
+
+test "QuePaxa negotiates earlier snapshot transfer limits before accepting bytes" {
+    const Wire = @import("quepaxa").wire.Protocol(3);
+    const Download = Client(struct {
+        pub const PeerProtocol = Wire;
+    });
+    const Legacy = struct {
+        const frame_limit = 256;
+        const key: [32]u8 = @splat(0x33);
+        const image: [32]u8 = @splat(0x42);
+        accepted: u64,
+        calls: usize = 0,
+
+        fn execute(ptr: *anyopaque, a: std.mem.Allocator, request: http.HttpRequest) !http.HttpResponse {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            const frame = try Wire.decode(&key, frame_limit, request.body);
+            const chunk = frame.message.voter_snapshot_chunk;
+            try std.testing.expectEqual(@as(u64, 0), chunk.offset);
+            const limits = [_]u64{ Wire.max_handoff_snapshot_bytes, Wire.legacy_max_handoff_snapshot_bytes, Wire.max_inline_handoff_snapshot_bytes };
+            try std.testing.expectEqual(limits[self.calls], chunk.max_total);
+            self.calls += 1;
+            if (chunk.max_total != self.accepted) return .{ .status = 400, .body = try a.dupe(u8, "") };
+            return .{ .status = 200, .body = try Wire.encode(a, &key, frame_limit, .{
+                .from = frame.to,
+                .to = frame.from,
+                .slot = frame.slot,
+                .correlation = try Wire.tag(request.body),
+                .message = .{ .handoff_snapshot_piece = .{
+                    .image_id = image,
+                    .total = image.len,
+                    .offset = 0,
+                    .bytes = &image,
+                } },
+            }) };
+        }
+    };
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    for ([_]u64{ Wire.legacy_max_handoff_snapshot_bytes, Wire.max_inline_handoff_snapshot_bytes }, 2..) |limit, calls| {
+        const spool = try tmp.dir.createFile(io, "spool", .{ .read = true });
+        defer spool.close(io);
+        var donor: Legacy = .{ .accepted = limit };
+        const client: Download = .{
+            .group = 1,
+            .epoch = 1,
+            .donor = 1,
+            .receiver = 2,
+            .key = Legacy.key,
+            .endpoint = "http://donor.test",
+            .transport = .{ .ptr = &donor, .vtable = &.{ .execute = Legacy.execute } },
+            .max_bytes = Legacy.frame_limit,
+            .timeout_ms = 5000,
+        };
+        try std.testing.expect(try client.downloadVoterSnapshot(a, io, spool, 11));
+        try std.testing.expectEqual(calls, donor.calls);
+        try std.testing.expectEqual(@as(u64, Legacy.image.len), try spool.length(io));
+    }
 }

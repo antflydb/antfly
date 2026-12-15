@@ -52,9 +52,10 @@ pub fn Protocol(comptime voters: usize) type {
         pub const handoff_image_overhead = envelope_size;
         pub const handoff_piece_overhead = envelope_size + 48;
         pub const handoff_chunk_request_max_size = envelope_size + 52;
-        // Chunk transfers spool directly to disk. Match the maximum used
-        // for Raft replica snapshots without increasing the inline frame cap.
-        pub const max_handoff_snapshot_bytes = 1 << 30;
+        // Extended packages spool to disk. Frame limits still bound each
+        // chunk, and the inline format retains its own smaller limit.
+        pub const max_handoff_snapshot_bytes = 16 << 30;
+        pub const legacy_max_handoff_snapshot_bytes = 1 << 30;
         pub const max_inline_handoff_snapshot_bytes = 256 * 1024 * 1024;
         pub const SnapshotChunk = struct {
             offset: u64,
@@ -1059,11 +1060,11 @@ test "snapshot pieces bind the transfer identity offset and advertised limits" {
     try std.testing.expectError(error.InvalidFrame, W.encode(a, &key, 256, response));
 }
 
-test "snapshot chunks cross the inline image limit with bounded frames" {
+test "snapshot chunks use 64-bit offsets with bounded frames" {
     const W = Protocol(3);
     const a = std.testing.allocator;
     const key: [32]u8 = @splat(29);
-    const offset = W.max_inline_handoff_snapshot_bytes;
+    const offset = @as(u64, std.math.maxInt(u32)) + 1;
     var request: W.Frame = .{
         .from = 2,
         .to = 1,

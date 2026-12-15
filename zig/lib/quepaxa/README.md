@@ -116,7 +116,7 @@ application replay through the inherited cut before mounting the peer and
 table routes together. The data-server root retains an epoch-specific
 admission marker so a later lost WAL cannot trigger another predecessor import.
 
-This protocol pauses new writes between the terminal decision and activation of a successor majority. A fresh data voter can install the full sealed history or use an authenticated native application snapshot. Snapshot-backed staging retains decision identities, request fingerprints, and the replay suffix. The voter stays fenced until the installed application checkpoint matches the snapshot's prefix. Peer transfer bounds each chunk by the frame budget and caps the complete handoff package at 1 GiB.
+This protocol pauses new writes between the terminal decision and activation of a successor majority. A fresh data voter can install the full sealed history or use an authenticated native application snapshot. Snapshot-backed staging retains decision identities, request fingerprints, and the replay suffix. The voter stays fenced until the installed application checkpoint matches the snapshot's prefix. Peer transfer bounds each chunk by the frame budget and streams up to 16 GiB per handoff package. The receiver can retry with the earlier 1 GiB or 256 MiB limits before accepting the first chunk.
 
 When a compacted voter retires, the data host publishes a sealed read-only archive before reclaiming its replica WAL. A fresh voter can also recover inherited history from an active successor that retains the snapshot. Keep a donor for the sealed cut available until a successor majority has installed it durably. A surviving old majority can recover a chosen terminal entry whose proposer crashed before announcing it. [Hosted replacement trials](../../bench/consensus/README.md#quepaxa-voter-replacement) measure the public write interruption during automatic replacement and verify cold recovery after restoring an admitted voter's original WAL. A compacted predecessor advertises its checkpoint boundary, and successor staging requests bounded pages of authenticated history through the sealed cut. For a reserved placement change, the metadata worker can copy a checkpoint to a new voter root while the predecessor serves writes. The copy stays outside the voter WAL until the destination checks its prefix against the sealed history. If pre-copy is unavailable, staging can still use a sealed donor.
 
@@ -253,8 +253,11 @@ against the retained WAL and checks archived records when serving a
 retry. Receipt history remains available across later compactions.
 The new cursor is durable before the selector changes, and startup
 reclaims superseded local files after verifying the selected generation.
-The application snapshot package is capped at 1 GiB. The server logs the
-time from drain to reopen as `cutover_ms`.
+The streamed application snapshot package is capped at 16 GiB. Inline handoff
+images are capped at 256 MiB. The server logs the time from drain to reopen
+as `cutover_ms`. The linked transfer tests stream and authenticate a native
+package just above 1 GiB and verify that the receiver can negotiate both
+earlier transfer limits before writing the first chunk. [Snapshot transfer tests](../../pkg/antfly/src/quepaxa/handoff_client.zig)
 
 The [maintenance model](../../specs/tla/QuePaxaMaintenance.tla) explores
 delayed probes, deferral, unmount, and reopen on fixed three- and five-voter
