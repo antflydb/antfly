@@ -1633,6 +1633,15 @@ drains and verified 18 acknowledged commits and three explicit aborts
 from the traffic streams. Both cold voters agreed on every row pair for
 the 74 requests whose outcomes were unconfirmed in the client response.
 Activation of both shard rosters took 0.84–4.92 s across four cutovers.
+
+The stateless preflight probe removes the other data voter after the first
+cold restart. The isolated voter must return
+`X-Antfly-Txn-Pre-Decision-Outcome: not-proposed-v1` when the request cannot
+validate its read set. After quorum recovery both proposed rows must be
+absent. In two runs with the outcome header, the cutover streams observed
+47 definite preflight rejections, 13 acknowledged commits, six explicit
+aborts, and two inconclusive responses. The cold voters agreed on the
+atomic row pairs for all of them.
 [Per-trial results and executable digests](results/hosted-cross-shard-replacement-2026-12-15-macos-arm64.jsonl)
 
 Three earlier runs of the single-drain scenario with stripped production
