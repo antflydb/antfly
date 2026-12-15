@@ -1680,7 +1680,7 @@ def managed_dependencies(copy, staging_dir, source, deadline, profile, *, checks
         if "key_dependencies" in table:
             entry["key_dependencies"] = table["key_dependencies"]
         results.append(entry)
-    managed_descriptors(results)
+    managed_descriptors(results, required=checks is not None)
     return results, observed
 
 

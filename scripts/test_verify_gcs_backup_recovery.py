@@ -566,3 +566,17 @@ def test_recover_pinned_generation_with_packaged_antfly(
         == "Antfly could not authenticate the retained archive"
     )
     assert not list((tmp_path / "scratch").iterdir())
+
+
+@pytest.mark.parametrize("mixed", [True, False])
+def test_gcs_recovery_requires_one_complete_mode(tmp_path, provider, mixed):
+    flags = arguments(tmp_path, provider.payload, "archive", "file")
+    if not mixed:
+        for flag in ("--file-keyring", "--document-key", "--document-sha256"):
+            index = flags.index(flag)
+            del flags[index : index + 2]
+    flags.extend(["--checks", "probes.json"])
+    with pytest.raises(SystemExit) as error:
+        gcs.main(flags)
+    assert error.value.code == 2
+    assert provider.downloads == 0

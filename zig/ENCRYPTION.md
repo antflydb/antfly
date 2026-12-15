@@ -10496,7 +10496,7 @@ The recovery drill now scans the closed encrypted Lite destination after
 the canary read and rechecks object metadata and both keyring mounts.
 A simulated GCS recovery with stripped CLI `75c9944c34b5` covered 257
 documents and two destination keys. Fleet verification requires a complete
-Lite inspection for each requested recovery. It also rejects conflicting
+Lite inspection for each requested Lite recovery. It also rejects conflicting
 owners for the same physical directory store ID across retained copies
 and voter inventories, including copies with rewrapped keys.
 
@@ -10509,6 +10509,17 @@ restored a retained archive to encrypted Lite on encrypted APFS using
 simulated GCS responses. The fleet verifier cleared an unrelated Cloud
 KMS version and blocked the archive wrapping key. Production recovery
 identity and mixed native repository prefixes need separate evidence.
+
+The [managed GCS drill](../docs/reference/backup-preflight.md#recover-managed-tables-from-a-retained-gcs-generation)
+shares the S3 recovery worker. It reopens an encrypted directory and
+checks authorized document and relational probes. Fleet plans pin the
+checks digest, probe count and table inventory for each managed generation.
+Reconciliation compares the archive stream, scoped file keys, field keys,
+cipher requirements and physical generation identities with local and
+S3 copies. A local test using simulated provider responses, a real archive
+and the stripped CLI and SDK blocked retirement of a retained field key.
+It also rejected a mismatched protected column digest. Hosted recovery
+and provider identity checks remain open.
 
 For fleet plans 3–7, inventory audits of the same bucket must agree
 on the S3 owner, region and default key or the GCS project and default

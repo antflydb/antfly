@@ -4750,8 +4750,9 @@ def test_rolling_recovery_keeps_old_cloud_kms_versions_in_retirement_inventory(
     assert reconcile()["status"] == evidence.UNVERIFIED
 
 
+@pytest.mark.parametrize("managed", [False, True])
 def test_gcs_only_rolling_rotation_requires_complete_generation_recovery(
-    rolling_plan, tmp_path
+    rolling_plan, tmp_path, managed
 ):
     plan, reports, document, reconcile = rolling_plan
     entry = next(scope for scope in plan["scopes"] if scope["audit"] == evidence.GCS)
@@ -4882,6 +4883,63 @@ def test_gcs_only_rolling_rotation_requires_complete_generation_recovery(
         return reconcile()["status"]
 
     assert repin() == evidence.UNVERIFIED
+    if managed:
+        pin = entry["archive_recoveries"][0]
+        del pin["document_sha256"]
+        pin.update(
+            managed_checks_sha256="ab" * 32,
+            probe_count=2,
+            tables=["relations", "documents"],
+            ordinary_tables=["ordinary"],
+        )
+        assert repin() == evidence.UNVERIFIED
+        del restore["lite_restore"]
+        archive["payload_format"] = "managed_embedded"
+        tables = []
+        for i, name in enumerate(reversed(pin["tables"]), 1):
+            row = dict(
+                table=name,
+                file_cipher="xchacha20-poly1305",
+                file_envelope_cipher="aes256-gcm",
+                file_scope_cipher="xchacha20-poly1305",
+                field_value_cipher="xchacha20-poly1305",
+                field_envelope_cipher="aes256-gcm",
+                file_wrapping_key_id="disk",
+                field_wrapping_key_id="field",
+            )
+            describe_managed_table(row, i)
+            row["key_dependencies"]["field"]["cipher"] = row["field_envelope_cipher"]
+            tables.append(row)
+        recovery = restore["managed_restore"] = dict(
+            checks_sha256=pin["managed_checks_sha256"],
+            verified_probe_count=2,
+            ordinary_tables=["ordinary"],
+            tables=tables,
+        )
+        assert repin() == evidence.CLEAR
+        for field, value in (
+            ("checks_sha256", "cd" * 32),
+            ("verified_probe_count", 1),
+            ("ordinary_tables", []),
+            ("tables", tables[:1]),
+        ):
+            original = recovery[field]
+            recovery[field] = value
+            assert repin() == evidence.UNVERIFIED
+            recovery[field] = original
+        for role in ("file", "field"):
+            table = tables[0]
+            record = table["key_dependencies"][role]
+            original = record["key_reference"]
+            record["key_reference"] = "old"
+            assert repin() == evidence.UNVERIFIED
+            table[role + "_wrapping_key_id"] = "old"
+            assert repin() == evidence.DEPENDENCY
+            table[role + "_wrapping_key_id"] = record["key_reference"] = original
+        assert repin() == evidence.CLEAR
+        entry["retiring_archive_ciphers"] = ["xchacha20-poly1305"]
+        assert repin() == evidence.DEPENDENCY
+        return
     lite = restore["lite_restore"]["file_protection"]
     lite["key_dependency"] = dict(
         descriptor,

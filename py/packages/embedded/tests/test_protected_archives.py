@@ -596,9 +596,14 @@ def _drill_pinned_managed_rows(
     assert len(identity_reads) == 2
     assert not list(scratch.iterdir())
 
+    rerun_gcs = _drill_managed_gcs(monkeypatch, args, archive, checks, ciphertext, receipt)
     tampered = json.loads(checks_path.read_bytes())
     tampered["probes"][1]["private_columns_sha256"]["reading"] = "00" * 32
     checks_path.write_text(json.dumps(tampered))
+    with redirect_stdout(io.StringIO()) as output:
+        assert rerun_gcs() == 2
+    assert "managed_restore" not in json.loads(output.getvalue())
+    assert not list(scratch.iterdir())
     with pytest.raises(storage_audit.VerificationError, match="could not verify protected rows"):
         storage_audit.verify_s3_managed_restore(None, recover, args)
     checks_path.write_text(json.dumps(checks))
@@ -606,9 +611,123 @@ def _drill_pinned_managed_rows(
     (archive.parent / f"{table}.proof").write_bytes(
         _proof(secret, policy, [roles["read_role"]], "read", relational=False)
     )
+    with redirect_stdout(io.StringIO()) as output:
+        assert rerun_gcs() == 2
+    assert "managed_restore" not in json.loads(output.getvalue())
     with pytest.raises(storage_audit.VerificationError, match="could not verify protected rows"):
         storage_audit.verify_s3_managed_restore(None, recover, args)
     assert not list(scratch.iterdir())
+
+
+def _drill_managed_gcs(monkeypatch, args, archive, checks, ciphertext, receipt):
+    key, scratch, checks_path = args.object_key, args.scratch_dir, args.checks
+    # Keep the real archive, SDK, CLI and proof reads. Substitute only GCS I/O.
+    import verify_gcs_backup_recovery as gcs
+
+    cloud_key = "projects/backup/locations/global/keyRings/recovery/cryptoKeys/storage/cryptoKeyVersions/4"
+    bucket_path = "/storage/v1/b/backups"
+    object_path = bucket_path + "/o/vault%2Fmixed.afe"
+
+    def metadata(path, params):
+        if path == bucket_path:
+            return dict(name="backups", projectNumber="123", timeCreated="2026-01-01T00:00:00Z", metageneration="2")
+        assert path == object_path
+        assert params["generation"] == params["ifGenerationMatch"] == "42"
+        return dict(
+            bucket="backups",
+            name=key,
+            generation="42",
+            metageneration="3",
+            size=str(len(ciphertext)),
+            kmsKeyName=cloud_key,
+        )
+
+    def gcs_download(token, path, selector, target, size, timeout):
+        assert path == object_path and size == len(ciphertext)
+        assert selector == dict(generation="42", ifGenerationMatch="42", ifMetagenerationMatch="3", alt="media")
+        target.write_bytes(ciphertext)
+
+    monkeypatch.setattr(gcs, "gcs_access_token", lambda: "test")
+    monkeypatch.setattr(gcs, "gcs_client", lambda token: metadata)
+    monkeypatch.setattr(gcs, "download", gcs_download)
+    gcs_args = {
+        name: getattr(args, name)
+        for name in (
+            "archive_size",
+            "archive_sha256",
+            "archive_keyring",
+            "directory_keyring",
+            "checks",
+            "managed_options",
+            "managed_operator_secret",
+            "scratch_dir",
+            "antfly",
+            "bucket",
+        )
+    }
+    gcs_args.update(
+        directory_owner="gcs-recovery", project_number="123", object=key, generation="42", kms_key=cloud_key
+    )
+    flags = [item for label, value in gcs_args.items() for item in ("--" + label.replace("_", "-"), str(value))]
+    with redirect_stdout(io.StringIO()) as output:
+        assert gcs.main(flags) == 0, output.getvalue()
+    recovered = json.loads(output.getvalue())
+    assert recovered["archive"] == receipt["archive"]
+    assert recovered["managed_restore"] == receipt["managed_restore"]
+    assert recovered["managed_restore"]["ordinary_tables"] == ["ordinary"]
+    assert not list(scratch.iterdir())
+
+    # Reconcile the exact receipt, including the field wrapper beneath both child files.
+    import verify_key_retirement_evidence as fleet
+
+    path = archive.parent / "gcs-recovery.json"
+    path.write_text(output.getvalue())
+    pin = dict(
+        name=key,
+        generation="42",
+        archive_size=len(ciphertext),
+        archive_sha256=args.archive_sha256,
+        managed_checks_sha256=hashlib.sha256(checks_path.read_bytes()).hexdigest(),
+        tables=checks["tables"],
+        ordinary_tables=["ordinary"],
+        probe_count=2,
+        report=path,
+        report_sha256=hashlib.sha256(path.read_bytes()).hexdigest(),
+    )
+    audit = dict(
+        project_number="123",
+        bucket="backups",
+        bucket_created_at="2026-01-01T00:00:00Z",
+        bucket_metageneration="2",
+        completed_at=recovered["started_at"],
+        copies=[
+            dict(
+                name=key,
+                generation="42",
+                metageneration="3",
+                state="noncurrent",
+                kms_key_name=cloud_key,
+                size_bytes=len(ciphertext),
+            )
+        ],
+    )
+    scan = fleet.FleetEvidence({"retained-field"})
+    result = {}
+    fleet.match_gcs_archives(
+        dict(archive_recoveries=[pin], retiring_archive_ciphers=["aes256-gcm"], key_dependency_version=1),
+        audit,
+        scan,
+        [],
+        result,
+        fleet.timestamp(recovered["completed_at"]),
+    )
+    assert result["archive_recovery_count"] == 1, result
+    assert result["status"] == fleet.DEPENDENCY
+    assert scan.matches == [
+        ("retained-field", dict(name=key, generation="42", state="noncurrent", format="managed_afe"))
+    ]
+
+    return lambda: gcs.main(flags)
 
 
 def test_packaged_managed_directory_restore_requires_destination_authority(require_native, tmp_path, monkeypatch):

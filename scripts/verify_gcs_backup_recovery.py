@@ -14,7 +14,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Verify a generation-pinned GCS archive by recovering it to encrypted Lite."""
+"""Verify a generation-pinned GCS archive by recovering encrypted Lite or managed tables."""
 
 import argparse
 import http.client
@@ -30,6 +30,8 @@ from backup_recovery_drill import (
     inspect_destination,
     lite_archive_evidence,
     recovery_keyrings,
+    load_managed_recovery_checks,
+    restore_managed_archive,
     recovery_cli,
     restore_lite_document,
     verify_recovery_archive,
@@ -72,15 +74,23 @@ def verify(args):
         raise VerificationError("invalid GCS bucket name")
     if not KMS_KEY.fullmatch(args.kms_key):
         raise VerificationError("expected a Cloud KMS key or key version resource name")
-    for digest in (args.archive_sha256, args.document_sha256):
+    managed = args.checks is not None
+    digests = [args.archive_sha256]
+    if not managed:
+        digests.append(args.document_sha256)
+    for digest in digests:
         if not re.fullmatch(r"[0-9a-f]{64}", digest):
             raise VerificationError("expected lowercase SHA-256 digests")
     if args.archive_size <= 0 or args.timeout_seconds <= 0:
         raise VerificationError("archive size and timeout must be positive")
 
-    archive_keyring, file_keyring, observed = recovery_keyrings(
-        args.archive_keyring, args.file_keyring
+    archive_keyring, destination_keyring, observed = recovery_keyrings(
+        args.archive_keyring, args.directory_keyring if managed else args.file_keyring
     )
+    if managed:
+        config, checks_sha256 = load_managed_recovery_checks(
+            args.checks.absolute(), observed
+        )
 
     token = gcs_access_token()
     meta = gcs_client(token)
@@ -148,23 +158,45 @@ def verify(args):
         )
         check_provider()
         observed.append(recovery_generation(archive))
-        antfly = recovery_cli(args, work)
-        protection = verify_recovery_archive(
-            antfly, archive, archive_keyring, args.archive_size, args.archive_sha256
-        )
-        archive_report = lite_archive_evidence(protection)
-        destination = work / "recovered.aflite"
-        restore_lite_document(
-            antfly,
-            archive,
-            archive_keyring,
-            destination,
-            file_keyring,
-            args.document_key,
-            args.document_sha256,
-        )
-        observed.append(recovery_generation(destination))
-        file_protection = inspect_destination(antfly, destination, file_keyring)
+        if managed:
+            evidence = restore_managed_archive(
+                args,
+                work,
+                archive,
+                archive_keyring,
+                destination_keyring,
+                config,
+                checks_sha256,
+                observed,
+            )
+        else:
+            antfly = recovery_cli(args, work)
+            protection = verify_recovery_archive(
+                antfly, archive, archive_keyring, args.archive_size, args.archive_sha256
+            )
+            archive_report = lite_archive_evidence(protection)
+            destination = work / "recovered.aflite"
+            restore_lite_document(
+                antfly,
+                archive,
+                archive_keyring,
+                destination,
+                destination_keyring,
+                args.document_key,
+                args.document_sha256,
+            )
+            observed.append(recovery_generation(destination))
+            file_protection = inspect_destination(
+                antfly, destination, destination_keyring
+            )
+            evidence = {
+                "archive": archive_report,
+                "lite_restore": {
+                    "file_key_required": True,
+                    "file_protection": file_protection,
+                    "document_sha256": args.document_sha256,
+                },
+            }
         # A long local restore can outlive the generation's retention
         # window. Confirm provider state again before issuing evidence.
         check_provider()
@@ -182,12 +214,7 @@ def verify(args):
         "metageneration": obj["metageneration"],
         "kms_key_name": key,
         "credential_source": "google_application_default",
-        "archive": archive_report,
-        "lite_restore": {
-            "file_key_required": True,
-            "file_protection": file_protection,
-            "document_sha256": args.document_sha256,
-        },
+        **evidence,
     }
 
 
@@ -200,15 +227,39 @@ def main(argv=None):
         "generation",
         "kms-key",
         "archive-sha256",
-        "document-key",
-        "document-sha256",
     ):
         parser.add_argument("--" + field, required=True)
-    for field in ("archive-keyring", "file-keyring", "scratch-dir", "antfly"):
+    parser.add_argument("--document-key")
+    parser.add_argument("--document-sha256")
+    parser.add_argument("--file-keyring", type=Path)
+    parser.add_argument("--directory-owner")
+    for field in (
+        "directory-keyring",
+        "checks",
+        "managed-options",
+        "managed-operator-secret",
+    ):
+        parser.add_argument("--" + field, type=Path)
+    for field in ("archive-keyring", "scratch-dir", "antfly"):
         parser.add_argument("--" + field, type=Path, required=True)
     parser.add_argument("--archive-size", type=int, required=True)
     parser.add_argument("--timeout-seconds", type=int, default=300)
     args = parser.parse_args(argv)
+    lite = (args.file_keyring, args.document_key, args.document_sha256)
+    managed = (
+        args.directory_keyring,
+        args.directory_owner,
+        args.checks,
+        args.managed_options,
+        args.managed_operator_secret,
+    )
+    required, forbidden = (
+        (managed, lite) if args.checks is not None else (lite, managed)
+    )
+    if not all(required) or any(value is not None for value in forbidden):
+        parser.error(
+            "supply exactly one complete Lite or managed recovery configuration"
+        )
     report = {"audit": "gcs-restore", "started_at": audit_timestamp()}
     try:
         report.update(verify(args), status="verified")

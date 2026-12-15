@@ -1072,6 +1072,39 @@ alongside the report. The Cloud Storage media API reads live and noncurrent
 generations. Recovering a soft-deleted generation requires a separate
 provider restore and a new pinned generation. [Cloud Storage object reads](https://docs.cloud.google.com/storage/docs/json_api/v1/objects/get)
 
+### Recover managed tables from a retained GCS generation
+
+Use the same project, bucket, generation, Cloud KMS and ciphertext pins
+as the Lite drill. For a managed embedded archive, supply a recovery
+directory keyring distinct from the archive keyring, historical table
+authority, and a trusted checks file. Install the matching
+`antfly_embedded` Python SDK and native library in the recovery workload.
+Use the [version 1 managed checks format](s3-storage.md#recovering-managed-rows-from-a-retained-s3-archive)
+shared with S3. Include every managed and ordinary table name and at least
+one authorized probe per managed table. Keep the operator secret and
+short-lived proofs in mounted files.
+
+```sh
+python3 scripts/verify_gcs_backup_recovery.py \
+  --antfly "$ANTFLY_BIN" --project-number "$PROJECT_NUMBER" \
+  --bucket "$BUCKET" --object "$OBJECT" --generation "$GENERATION" \
+  --kms-key "$CLOUD_KMS_KEY_OR_VERSION_RESOURCE" \
+  --archive-size "$ARCHIVE_SIZE" --archive-sha256 "$ARCHIVE_SHA256" \
+  --archive-keyring "$ARCHIVE_KEYS" --scratch-dir "$ENCRYPTED_SCRATCH" \
+  --directory-keyring "$RECOVERY_DIRECTORY_KEYRING" \
+  --directory-owner "$RECOVERY_DIRECTORY_OWNER" \
+  --managed-options "$HISTORICAL_AUTHORITY" \
+  --managed-operator-secret "$OPERATOR_SECRET_FILE" \
+  --checks "$RECOVERY_CHECKS" > gcs-managed-restore.json
+```
+
+The worker restores the authenticated stream to a temporary encrypted
+directory, closes it and reopens it read-only. It compares the inventory,
+checks public and decrypted reads and reports file and field key
+dependencies for each managed table. The report omits proof contents,
+row keys and recovered values. The drill deletes its temporary directory.
+Keep the report with the recovery workload's identity evidence.
+
 ### Reconcile GCS archive recoveries with fleet keys
 
 For a dedicated prefix of portable AFE backups, version 3 through 7
@@ -1079,7 +1112,7 @@ retirement plans can check the Antfly archive wrapping keys alongside
 the Cloud KMS keys. Run the generation audit first, then the restore
 drill above for each live and noncurrent generation. Keep the prefix
 stable throughout. Use the expected archive size, ciphertext digest
-and known document digest from independent retention records. Pin the
+and either a document digest or managed checks from independent retention records. Pin the
 exact bytes of each successful JSON report in the trusted plan.
 
 When only the Antfly wrapping key is being retired, collect bucket and
@@ -1118,7 +1151,27 @@ relative to the plan. The example assumes one retained generation.
 }
 ```
 
-The verifier matches the bucket creation time, bucket and object
+For a managed generation, replace `document_sha256` in the corresponding
+`archive_recoveries` entry with the following four fields. Pin the digest
+of the exact trusted checks file bytes. Set `probe_count` to the length
+of its `probes` array. Use an empty array for `ordinary_tables` when
+there are none.
+
+```json
+{
+  "managed_checks_sha256": "<SHA-256 of the checks file>",
+  "probe_count": 2,
+  "tables": ["reports", "vitals"],
+  "ordinary_tables": ["ordinary"]
+}
+```
+
+Managed recovery requires version 1 descriptors for the archive and both
+key records on every managed table. The verifier includes the scoped file
+and field keys and their cipher requirements in retirement decisions.
+A temporary directory key does not become a retained archive dependency.
+
+For Lite recoveries, the verifier matches the bucket creation time, bucket and object
 metagenerations, project, name, generation, Cloud KMS resource, size,
 ciphertext digest and restored document digest. The report must show
 that the recovery file required its own key. It checks the authenticated

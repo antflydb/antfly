@@ -34,6 +34,8 @@ from backup_recovery_drill import (
     inspect_destination,
     lite_archive_evidence,
     recovery_keyrings,
+    load_managed_recovery_checks,
+    restore_managed_archive,
     recovery_cli,
     restore_lite_document,
     verify_recovery_archive,
@@ -1013,71 +1015,6 @@ def verify_s3_lite_restore(audit, recover, args):
         return report
 
 
-def load_managed_recovery_checks(path, observed):
-    source = recovery_generation(path)
-    observed.append(source)
-    raw = path.read_bytes()
-    config = json.loads(raw, object_pairs_hook=unique_fields)
-    if (
-        not isinstance(config, dict)
-        or not {"version", "tables", "probes"}
-        <= config.keys()
-        <= {"version", "tables", "ordinary_tables", "probes"}
-        or type(config["version"]) is not int
-        or config["version"] != 1
-        or not isinstance(config["probes"], list)
-    ):
-        raise VerificationError("invalid managed recovery checks")
-    tables, _ = managed_table_inventory(config)
-    covered = set()
-    required = {
-        "table",
-        "key",
-        "proof_file",
-        "public_sha256",
-        "decrypted_json_sha256",
-        "private_columns_sha256",
-    }
-    for probe in config["probes"]:
-        if (
-            not isinstance(probe, dict)
-            or probe.keys() != required
-            or probe["table"] not in tables
-            or any(
-                not isinstance(probe[field], str) or not probe[field]
-                for field in ("key", "proof_file")
-            )
-            or any(
-                not isinstance(probe[field], str)
-                or not re.fullmatch(r"[0-9a-f]{64}", probe[field])
-                for field in ("public_sha256", "decrypted_json_sha256")
-            )
-        ):
-            raise VerificationError("invalid managed recovery probe")
-        columns = probe["private_columns_sha256"]
-        if columns is not None and (
-            not isinstance(columns, dict)
-            or not columns
-            or any(
-                not name
-                or not isinstance(digest, str)
-                or not re.fullmatch(r"[0-9a-f]{64}", digest)
-                for name, digest in columns.items()
-            )
-        ):
-            raise VerificationError("invalid protected column digests")
-        identity = (probe["table"], probe["key"], probe["proof_file"])
-        if identity in covered:
-            raise VerificationError("duplicate managed recovery probe")
-        covered.add(identity)
-        proof = path.parent / probe["proof_file"]
-        observed.append(recovery_generation(proof))
-        probe["proof_file"] = str(proof)
-    if {table for table, _, _ in covered} != set(tables):
-        raise VerificationError("expected a recovery probe for each managed table")
-    return config, hashlib.sha256(raw).hexdigest()
-
-
 def verify_s3_managed_restore(audit, recover, args):
     s3_version_ref("", args.object_key, args.version_id)
     if (
@@ -1094,18 +1031,6 @@ def verify_s3_managed_restore(audit, recover, args):
     config, checks_sha256 = load_managed_recovery_checks(
         Path(args.checks).absolute(), observed
     )
-    profile = {
-        "archive_keyring": archive_keyring,
-        "options": args.managed_options,
-        "operator_secret": args.managed_operator_secret,
-    }
-    checks = {
-        "mount": {
-            "directory_keyring": str(directory_keyring),
-            "directory_owner": args.directory_owner,
-        },
-        "probes": config["probes"],
-    }
     identity = recovery_identity(recover, args.recovery_role_id)
     with tempfile.TemporaryDirectory(
         prefix="antfly-s3-managed-restore-", dir=Path(args.scratch_dir).resolve()
@@ -1124,28 +1049,16 @@ def verify_s3_managed_restore(audit, recover, args):
             download=(archive, args.archive_size),
         )
         observed.append(recovery_generation(archive))
-        deadline = time.monotonic() + args.timeout_seconds
-        protection = verify_recovery_archive(
-            recovery_cli(args, work),
+        evidence = restore_managed_archive(
+            args,
+            work,
             archive,
             archive_keyring,
-            args.archive_size,
-            args.archive_sha256,
+            directory_keyring,
+            config,
+            checks_sha256,
+            observed,
         )
-        suites = archive_ciphers(protection, require_envelope=True)
-        if protection.get("payload_format") != "managed_embedded":
-            raise VerificationError(
-                "expected an authenticated managed S3 archive payload"
-            )
-        try:
-            tables, recovery_sources = managed_dependencies(
-                config, work, archive, deadline, profile, checks=checks
-            )
-        except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
-            raise VerificationError(
-                "could not verify protected rows in the retained archive"
-            ) from None
-        observed.extend(recovery_sources)
         confirm_s3_restore(audit, recover, args, report)
         confirm_recovery_identity(recover, identity)
         if not current_generations(observed):
@@ -1159,16 +1072,7 @@ def verify_s3_managed_restore(audit, recover, args):
             "region": args.region,
             "recovery_principal": identity["Arn"],
             "recovery_role_id": args.recovery_role_id,
-            "archive": {
-                "sha256": protection["sha256"],
-                **suites,
-                "wrapping_key_id": protection["wrapping_key_id"],
-            },
-            "managed_restore": {
-                "checks_sha256": checks_sha256,
-                "verified_probe_count": len(config["probes"]),
-                "tables": tables,
-            },
+            **evidence,
         }
 
 

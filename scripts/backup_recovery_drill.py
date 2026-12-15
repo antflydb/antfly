@@ -13,18 +13,24 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Shared Antfly archive authentication and encrypted Lite recovery checks."""
+"""Shared archive authentication, encrypted Lite and managed table recovery checks."""
 
 import hashlib
 import json
 import os
 import re
 import subprocess
+import time
 from pathlib import Path
 
-from recovery.key_dependency import EnvelopeDependency, descriptor_fields
+from recovery.key_dependency import (
+    EnvelopeDependency,
+    descriptor_fields,
+)
 from verify_retained_backup_keys import (
     archive_ciphers,
+    managed_dependencies,
+    managed_table_inventory,
     PLAIN_AFE_PAYLOADS,
     recovery_generation,
     unique_fields,
@@ -177,6 +183,11 @@ def lite_archive_evidence(protection):
         or type(protection["size_bytes"]) is not int
     ):
         raise VerificationError("expected an authenticated plain AFE archive")
+    return archive_evidence(protection, suites)
+
+
+def archive_evidence(protection, suites):
+    """Use the same authenticated stream identity for both recovery modes."""
     return {
         "sha256": protection["sha256"],
         "size_bytes": protection["size_bytes"],
@@ -199,3 +210,125 @@ def recovery_keyrings(archive, destination):
         )
     observed.extend((recovery_generation(source), recovery_generation(target)))
     return source, target, observed
+
+
+def load_managed_recovery_checks(path, observed):
+    source = recovery_generation(path)
+    observed.append(source)
+    raw = path.read_bytes()
+    config = json.loads(raw, object_pairs_hook=unique_fields)
+    if (
+        not isinstance(config, dict)
+        or not {"version", "tables", "probes"}
+        <= config.keys()
+        <= {"version", "tables", "ordinary_tables", "probes"}
+        or type(config["version"]) is not int
+        or config["version"] != 1
+        or not isinstance(config["probes"], list)
+    ):
+        raise VerificationError("invalid managed recovery checks")
+    tables, _ = managed_table_inventory(config)
+    covered = set()
+    required = {
+        "table",
+        "key",
+        "proof_file",
+        "public_sha256",
+        "decrypted_json_sha256",
+        "private_columns_sha256",
+    }
+    for probe in config["probes"]:
+        if (
+            not isinstance(probe, dict)
+            or probe.keys() != required
+            or probe["table"] not in tables
+            or any(
+                not isinstance(probe[field], str) or not probe[field]
+                for field in ("key", "proof_file")
+            )
+            or any(
+                not isinstance(probe[field], str)
+                or not re.fullmatch(r"[0-9a-f]{64}", probe[field])
+                for field in ("public_sha256", "decrypted_json_sha256")
+            )
+        ):
+            raise VerificationError("invalid managed recovery probe")
+        columns = probe["private_columns_sha256"]
+        if columns is not None and (
+            not isinstance(columns, dict)
+            or not columns
+            or any(
+                not name
+                or not isinstance(digest, str)
+                or not re.fullmatch(r"[0-9a-f]{64}", digest)
+                for name, digest in columns.items()
+            )
+        ):
+            raise VerificationError("invalid protected column digests")
+        identity = (probe["table"], probe["key"], probe["proof_file"])
+        if identity in covered:
+            raise VerificationError("duplicate managed recovery probe")
+        covered.add(identity)
+        proof = path.parent / probe["proof_file"]
+        observed.append(recovery_generation(proof))
+        probe["proof_file"] = str(proof)
+    if {table for table, _, _ in covered} != set(tables):
+        raise VerificationError("expected a recovery probe for each managed table")
+    return config, hashlib.sha256(raw).hexdigest()
+
+
+def restore_managed_archive(
+    args,
+    work,
+    archive,
+    archive_keyring,
+    directory_keyring,
+    config,
+    checks_sha256,
+    observed,
+):
+    """Authenticate a retained stream and cold-read the managed tables under grants."""
+    if not args.directory_owner.strip():
+        raise VerificationError("expected a recovery directory owner")
+    profile = {
+        "archive_keyring": archive_keyring,
+        "options": args.managed_options,
+        "operator_secret": args.managed_operator_secret,
+    }
+    checks = {
+        "mount": {
+            "directory_keyring": str(directory_keyring),
+            "directory_owner": args.directory_owner,
+        },
+        "probes": config["probes"],
+    }
+    deadline = time.monotonic() + args.timeout_seconds
+    protection = verify_recovery_archive(
+        recovery_cli(args, work),
+        archive,
+        archive_keyring,
+        args.archive_size,
+        args.archive_sha256,
+    )
+    suites = archive_ciphers(protection)
+    if protection.get("payload_format") != "managed_embedded" or suites is None:
+        raise VerificationError("expected an authenticated managed archive payload")
+    try:
+        EnvelopeDependency.read(protection, "managed_afe", required=True)
+        tables, recovery_sources = managed_dependencies(
+            config, work, archive, deadline, profile, checks=checks
+        )
+    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+        raise VerificationError(
+            "could not verify protected rows in the retained archive"
+        ) from None
+    observed.extend(recovery_sources)
+    return {
+        "archive": archive_evidence(protection, suites),
+        "managed_restore": {
+            "checks_sha256": checks_sha256,
+            "verified_probe_count": len(config["probes"]),
+            "tables": tables,
+            "ordinary_tables": config.get("ordinary_tables", []),
+        },
+    }
