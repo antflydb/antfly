@@ -1139,6 +1139,135 @@ def test_same_envelope_requires_one_fleet_binding(inventories, tmp_path, changed
 
 
 @pytest.mark.parametrize(
+    "fmt,identity,details,change",
+    [
+        ("directory_wal_segment", dict(lane="main", segment=9), {}, dict(segment=8)),
+        (
+            "directory_index_wal",
+            dict(
+                kind="hbc_posting", index_name="dense", generation=3, committed_bytes=64
+            ),
+            {},
+            dict(index_name="other"),
+        ),
+        (
+            "directory_manifest_artifact",
+            dict(kind="journal", manifest_id=2, sequence=3),
+            {},
+            dict(sequence=4),
+        ),
+        (
+            "directory_source_control",
+            dict(control_name="GC_DEADLINE"),
+            dict(control_cipher="aes256-gcm"),
+            dict(control_cipher="xchacha20-poly1305"),
+        ),
+        (
+            "directory_index_control",
+            dict(kind="exact_vector"),
+            dict(
+                control_cipher="aes256-gcm",
+                active_extent=dict(generation=1, committed_bytes=0),
+                sealed_extents=[],
+                segments=[],
+            ),
+            dict(active_extent=dict(generation=2, committed_bytes=0)),
+        ),
+        (
+            "directory_index_artifact",
+            dict(kind="exact_vector_block", artifact_id=3, shard=4),
+            dict(index_cipher="aes256-gcm", admission_checksum=7),
+            dict(admission_checksum=8),
+        ),
+        (
+            "directory_index_artifact",
+            dict(kind="text_segment", artifact_id=2, index_name="body"),
+            dict(index_cipher="aes256-gcm"),
+            dict(object_id="03" * 16),
+        ),
+    ],
+)
+def test_identical_directory_artifacts_across_rewraps(
+    inventories, tmp_path, fmt, identity, details, change
+):
+    plan, reports, write, now = inventories
+    template = next(s for s in plan["scopes"] if s["id"] == "local")
+    if fmt in ("directory_wal_segment", "directory_index_wal"):
+        details = {"wal_cipher_counts": {"aes256-gcm": 1, "xchacha20-poly1305": 0}}
+    if fmt == "directory_manifest_artifact":
+        details = {"manifest_cipher_counts": {"aes256-gcm": 1, "chacha20-poly1305": 0}}
+
+    def add(name, digest, key):
+        scope = deepcopy(template)
+        scope.update(id=name, report=name + ".json", inventory=name + ".inventory")
+        scope["scope"]["directory_envelope_roots"] = []
+        plan["scopes"].append(scope)
+        report = reports[name] = deepcopy(reports["local"])
+        report["directory_envelope_coverage"] = []
+        common = dict(ref=name, format=fmt, envelope_sha256=digest * 32, **identity)
+        item = dict(
+            **common,
+            path=name,
+            envelope="directory.key",
+            owner="node",
+            sha256="da" * 32,
+        )
+        row = dict(
+            **common,
+            **details,
+            expected_sha256=item["sha256"],
+            object_id="02" * 16,
+            wrapping_key_id=key,
+            status="verified_other_key",
+        )
+        report["copies"] = [row]
+
+        def pin():
+            raw = json.dumps(dict(version=1, copies=[item])).encode()
+            (tmp_path / scope["inventory"]).write_bytes(raw)
+            scope["inventory_sha256"] = report["inventory_sha256"] = hashlib.sha256(
+                raw
+            ).hexdigest()
+
+        pin()
+        return item, row, pin
+
+    # The ciphertext and store survive a rewrap, but their authenticated
+    # metadata cannot change even if both keys are current.
+    first, original, pin_first = add("before", "db", "current")
+    item, row, pin = add("after", "dc", "new")
+    assert evidence.reconcile(write(), lambda: now)["status"] == evidence.CLEAR
+    row.update(change)
+    item.update({k: v for k, v in change.items() if k in identity})
+    pin()
+    result = evidence.reconcile(write(), lambda: now)
+    assert result["status"] == evidence.UNVERIFIED
+    assert result["fleet"]["unverified_scopes"] == ["before", "after"]
+
+    # A conflicting observation cannot erase a known dependency selected
+    # only by the S3 scope.
+    original["wrapping_key_id"] = "previous"
+    result = evidence.reconcile(write(), lambda: now)
+    assert result["status"] == evidence.UNVERIFIED
+    previous = next(key for key in result["fleet"]["keys"] if key["key"] == "previous")
+    assert previous["dependencies"] == [
+        dict(scope_id="before", ref="before", format=fmt)
+    ]
+
+    if fmt == "directory_wal_segment":
+        # Independently created empty WALs at different positions can share
+        # a digest. Their envelopes still count toward key retirement.
+        for entry, copy, update in ((first, original, pin_first), (item, row, pin)):
+            entry["sha256"] = copy["expected_sha256"] = hashlib.sha256(b"").hexdigest()
+            copy["wal_cipher_counts"] = {"aes256-gcm": 0, "xchacha20-poly1305": 0}
+            update()
+        assert evidence.reconcile(write(), lambda: now)["status"] == evidence.DEPENDENCY
+        row["wal_cipher_counts"]["aes256-gcm"] = 1
+        result = evidence.reconcile(write(), lambda: now)
+        assert result["fleet"]["unverified_scopes"] == ["after"]
+
+
+@pytest.mark.parametrize(
     "change",
     ["extent", "control", "shard", "length", "store", "missing", "duplicate", "type"],
 )

@@ -506,6 +506,15 @@ each retained generation separately. Keep the inventories and reports
 stable through reconciliation.
 The verifier checks their file generations again before publishing the result.
 
+Rewrapping a directory can leave the same encrypted files under different
+envelopes. For identical WAL segments, manifest files, controls and index
+artifacts, the verifier compares the authenticated store ID, position,
+reported cipher evidence and index metadata across inventories. Matching
+controls must describe the same committed extents and segments. Keep the
+original and replacement envelope dependencies until each copy is retired.
+Empty WALs have no authenticated frames to compare and can occur in
+unrelated stores.
+
 For identical Raft artifacts, the verifier compares the inventory
 identity and the wrapping key assigned to each role and snapshot path.
 Reordering the entries is safe. Swapping keys between roles blocks

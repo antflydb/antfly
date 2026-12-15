@@ -100,6 +100,7 @@ SCOPE_FIELDS = {
 CLEAR = "verified_clear"
 DEPENDENCY = "retirement_dependency"
 UNVERIFIED = "unverified"
+EMPTY_SHA256 = hashlib.sha256(b"").hexdigest()
 
 
 def timestamp(value):
@@ -612,6 +613,42 @@ def retained_bindings(entry, report, scan):
                 if field in copy:
                     yield (field, copy["expected_sha256"]), copy[field]
             continue
+        if local and fmt.startswith("directory_") and fmt != "directory_key":
+            # Rewrapping changes the envelope and wrapping key, not the
+            # authenticated store, position or contents of a retained file.
+            # An empty WAL has no authenticated frame and shares its digest
+            # with every other empty WAL, even across unrelated stores.
+            digest = copy["expected_sha256"]
+            if fmt == "directory_wal_segment" and digest == EMPTY_SHA256:
+                continue
+            _, _, fields = directory_artifact_identity(copy)
+            yield digest, (fmt, copy["object_id"], {k: copy[k] for k in fields})
+            for field in (
+                "wal_cipher_counts",
+                "manifest_cipher_counts",
+                "index_cipher",
+                "control_cipher",
+                "admission_checksum",
+                "segment_checksum",
+                "logical_bytes",
+            ):
+                if field in copy:
+                    yield (field, digest), copy[field]
+            if fmt == "directory_index_control":
+                # Local control references may differ. Compare authenticated
+                # membership independent of the order of segment descriptors.
+                yield (
+                    ("control_members", digest),
+                    (
+                        copy["active_extent"],
+                        copy["sealed_extents"],
+                        {
+                            (s["generation"], s.get("shard")): s
+                            for s in copy["segments"]
+                        },
+                    ),
+                )
+            continue
         if local and fmt == "native_repository":
             # A manifest fixes its logical paths and blob identities. The
             # same encrypted blob can also appear under another manifest,
@@ -1062,6 +1099,11 @@ def match_local_artifact(item, row):
             fields += ("control_ref",)
         if fmt == "directory_index_control":
             index_control_members(item, row)
+        if fmt == "directory_wal_segment" and "wal_cipher_counts" in row:
+            counts = row["wal_cipher_counts"]
+            nonempty = item["sha256"] != EMPTY_SHA256
+            if not isinstance(counts, dict) or any(counts.values()) != nonempty:
+                raise ValueError("WAL cipher counts disagree with content digest")
     else:
         return
     for field in fields:
