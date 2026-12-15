@@ -7341,3 +7341,77 @@ Each interrupts one replay worker while the other reaches the final write.
 Both require the incumbent's scoped projection throughout the pause and
 targeted visibility and broad rank one after both workers catch up. This
 models the blocked worker without filling a filesystem.
+
+### Four-bit incremental leaf publication
+
+Run the read-only classifier against a stopped, ordinary four-bit posting
+generation. It uses the files named by CURRENT, checks each segment's
+admission checksum (or full checksum for older descriptors), and verifies
+the directory and scored rows. It keeps the segment buffers in memory
+and needs additional space for membership maps. It excludes WAL tails.
+Only accept output from a successful exit with an unchanged manifest.
+The input is the legacy layout before enabling native row deltas.
+
+```sh
+cd zig
+zig build test-quantized-reuse
+zig build install-quantized-reuse -Doptimize=ReleaseFast
+zig-out/bin/quantized-reuse /path/to/posting-segments
+zig build antfly-cold-split-test
+```
+
+The source below is an earlier retained OfficeQA insertion chain. Its base
+has 888,448 memberships. The 516.7 MB delta from qualification was on
+a separate disposable volume. These are independent measurements.
+
+| Observed | Delta 21 | Delta 22 |
+|---|---:|---:|
+| Segment bytes | 457,418,947 | 466,033,410 |
+| Quantized directory bytes | 313,521,960 | 326,636,752 |
+| Published leaf directories | 5,042 | 5,252 |
+| Unchanged scoring rows throughout leaf | 274 | 180 |
+| Compatible append | 3,859 | 3,959 |
+| Cross-leaf movement | 891 | 828 |
+| Split sources inferred from one-to-many placement | 249 | 233 |
+| Output leaves touched by inferred splits | 502 | 482 |
+| No prior serving view | 18 | 285 |
+| Prior view invalidated without a replacement directory | 430 | 363 |
+| Compatible append within 25% of prior count | 3,429 | 3,697 |
+| Existing directory bytes for those appends | 220,545,284 | 238,183,284 |
+| Encoded appended chunk bytes | 15,944,592 | 14,660,944 |
+| Encoded manifest bytes | 630,936 | 680,248 |
+| Equivalent base chunk and origin bytes | 204,806,432 | 223,744,160 |
+
+A 768-dimensional row has 96 bytes of sign codes and 384 bytes of
+four-bit extension codes. Match the centroid and norm bitwise, check
+metric and widths, and compare every old ID, code and factor in order.
+Exclude structural changes, reordered subgroups and stored projections
+from encoding. A missing prior view can also mean a deferred build.
+Split counts are inferred from member movement and can include rebalancing.
+Leaf tombstones count previously observed serving leaves only. Neither
+transition had an explicit deletion of a tracked serving leaf or a
+nonstructural partially changed or requantized directory.
+
+For each qualifying leaf independently, construct a compact base with
+the native chunk writer and append one chunk with its original origin.
+Encode a new two-run manifest and compare every run's member IDs and
+scoring columns against the full replacement. Across 7,126 leaf transitions
+the appended chunks and manifests totaled 31.92 MB versus 458.73 MB for
+the corresponding full directories. Creating equivalent bases cost another
+428.55 MB across those independent comparisons. With resident bases, simple
+substitution models a 46.2% reduction across both segments. That estimate
+excludes WAL, segment framing, redirects, compaction and repeated appends.
+It does not establish sustained throughput, recall or query latency.
+
+The existing experimental native row path uses
+`ANTFLY_EXPERIMENT_POSTING_ROW_DELTAS=1` on supported native indexes.
+Use disposable indexes for evaluation. The writer records origin,
+chunk and manifest dependencies inside the posting WAL transaction.
+Queries score borrowed runs and updates replace row references. Idle
+maintenance and already-required checkpoints can consolidate after
+four appended chunks, above 25% tail growth relative to surviving base
+rows, or at 20% removed rows. During writes the separate trigger retains
+the prior 16-chunk, 25%-removed and 30-second pressure limits. The
+hard WAL and row limits remain unchanged. This separation lets small
+changes share a checkpoint during ingestion. The cold split suite covers
+deletes, replacement, concurrent publication, repacking and reopen.

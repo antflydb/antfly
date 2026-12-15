@@ -507,6 +507,20 @@ pub fn create(b: *std.Build) ?Artifacts {
     const run_lib_compress_tests = b.addRunArtifact(lib_compress_tests);
     b.step("lib-compress-test", "Run bounded native compression and differential decoder tests").dependOn(&run_lib_compress_tests.step);
 
+    const reuse_module = b.createModule(.{
+        .root_source_file = b.path("lib/vectorindex/quantized_reuse.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    reuse_module.addImport("vectorindex", vectorindex_mod);
+    reuse_module.addImport("antfly_hash", hash_mod);
+    const reuse_bench = b.addExecutable(.{ .name = "quantized-reuse", .root_module = reuse_module });
+    b.step("install-quantized-reuse", "Measure immutable HBC leaf reuse across checkpoints")
+        .dependOn(&b.addInstallArtifact(reuse_bench, .{}).step);
+    const reuse_tests = b.addTest(.{ .root_module = reuse_module });
+    b.step("test-quantized-reuse", "Test HBC checkpoint reuse classification")
+        .dependOn(&b.addRunArtifact(reuse_tests).step);
+
     const lib_vectorindex_tests = b.addTest(.{
         .root_module = vectorindex_mod,
         .filters = buildArguments(b) orelse &.{},

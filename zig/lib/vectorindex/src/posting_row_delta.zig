@@ -52,6 +52,7 @@ pub const ManifestStats = struct {
     rows: u64,
     runs: usize,
     chunks: usize,
+    base_live_rows: u64 = 0,
     physical_rows: u64,
     physical_bytes: u64,
 
@@ -93,7 +94,7 @@ pub const ManifestStats = struct {
     pub fn decode(bytes: []const u8) !ManifestStats {
         try validateFrame(bytes, "AFRM");
         if (bytes.len < manifest_header_len) return error.InvalidPostingRows;
-        const result: ManifestStats = .{
+        var result: ManifestStats = .{
             .identity = readIdentity(bytes),
             .revision = get(u64, bytes, 40),
             .first_debt_revision = get(u64, bytes, 72),
@@ -108,12 +109,23 @@ pub const ManifestStats = struct {
             result.physical_bytes > Policy.hard_bytes or result.rows > result.physical_rows or
             bytes.len != manifest_header_len + result.runs * run_len or get(u32, bytes, 100) != 0 or
             (result.first_debt_revision != 0) != (result.chunks > 1 or result.physical_rows > result.rows)) return error.InvalidPostingRows;
+        // The oldest surviving chunk is the base. Deletions can split
+        // it into several runs. Count those runs without opening payloads.
+        if (result.chunks > 1) {
+            const base = get(u64, bytes, manifest_header_len);
+            for (0..result.runs) |i| {
+                const off = manifest_header_len + i * run_len;
+                if (get(u64, bytes, off) == base) result.base_live_rows += get(u32, bytes, off + 32);
+            }
+            if (result.base_live_rows > result.rows) return error.InvalidPostingRows;
+        }
         return result;
     }
 
     pub fn needsRepack(self: ManifestStats, policy: Policy, age_ns: u64) bool {
         const removed = self.physical_rows -| self.rows;
         return self.runs > policy.soft_runs or self.chunks > policy.soft_chunks or
+            policy.tailDue(self.rows, self.base_live_rows) or
             (self.first_debt_revision != 0 and self.physical_bytes > policy.soft_bytes) or
             (removed != 0 and removed *| 100 >= self.physical_rows *| policy.tombstone_percent) or
             (self.first_debt_revision != 0 and age_ns >= policy.max_age_ns);
@@ -846,14 +858,27 @@ pub const Policy = struct {
     pub const hard_chunks = 256;
     pub const hard_bytes = 64 * 1024 * 1024;
     soft_runs: usize = 128,
-    soft_chunks: usize = 16,
+    // One base plus up to three incremental blocks. This policy only
+    // affects the experimental row-manifest representation.
+    soft_chunks: usize = 4,
+    max_tail_percent: ?u8 = 25,
     soft_bytes: u64 = 8 * 1024 * 1024,
-    tombstone_percent: u8 = 25,
+    tombstone_percent: u8 = 20,
     max_age_ns: u64 = 30 * std.time.ns_per_s,
 
+    fn tailDue(self: Policy, rows: u64, base: u64) bool {
+        const percent = self.max_tail_percent orelse return false;
+        return base != 0 and (rows -| base) *| 100 > base *| percent;
+    }
+
     pub fn needsRepack(self: Policy, view: *const Snapshot, debt_age_ns: u64) bool {
+        var base: u64 = 0;
+        if (view.chunk_count > 1) for (view.runs) |run| {
+            if (run.chunk.serial == view.runs[0].chunk.serial) base += run.len;
+        };
         const removed = view.physical_rows -| view.row_count;
         return view.runs.len > self.soft_runs or view.chunk_count > self.soft_chunks or
+            self.tailDue(view.row_count, base) or
             ((view.chunk_count > 1 or removed != 0) and view.physical_bytes > self.soft_bytes) or
             (removed != 0 and removed *| 100 >= view.physical_rows *| self.tombstone_percent) or
             (view.chunk_count > 1 or removed != 0) and debt_age_ns >= self.max_age_ns;
@@ -1866,4 +1891,21 @@ test "posting row chunks carry extended codes through scans, repacks and scoring
     try std.testing.expectEqual(@as(usize, 4), sink.count);
     try std.testing.expectEqualSlices(usize, &.{ 1, 2, 3, 0 }, sink.rows[0..4]);
     try std.testing.expectEqualSlices(bool, &.{ true, true, true, false }, sink.ex[0..4]);
+}
+
+test "incremental row policy bounds tail runs and tombstones" {
+    const policy: Policy = .{};
+    var stats: ManifestStats = .{ .identity = test_identity, .revision = 5, .first_debt_revision = 2, .rows = 125, .base_live_rows = 100, .runs = 4, .chunks = 4, .physical_rows = 125, .physical_bytes = 1024 };
+    try std.testing.expect(!stats.needsRepack(policy, 0));
+    stats.chunks = 5;
+    stats.runs = 5;
+    try std.testing.expect(stats.needsRepack(policy, 0));
+    stats.chunks = 2;
+    stats.runs = 2;
+    stats.base_live_rows = 99;
+    try std.testing.expect(stats.needsRepack(policy, 0));
+    stats.rows = 101;
+    try std.testing.expect(!stats.needsRepack(policy, 0));
+    stats.rows = 100;
+    try std.testing.expect(stats.needsRepack(policy, 0));
 }
