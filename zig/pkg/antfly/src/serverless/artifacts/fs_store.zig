@@ -16,6 +16,7 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const fs_paths = @import("antfly_runtime_fs").fs_paths;
+const protected = @import("protected_file.zig");
 const artifact_store = @import("store.zig");
 const CancellationToken = @import("antfly_cancellation").CancellationToken;
 
@@ -57,6 +58,7 @@ pub const FsStore = struct {
 
     retention: @import("retained_closure.zig") = .{},
     alloc: Allocator,
+    mount: ?*protected.Mount = null,
     root_dir: []u8,
     inventory_root: []u8,
     durable_dirs: @import("objectstore").durable_directory.Cache = .{},
@@ -86,6 +88,99 @@ pub const FsStore = struct {
         return initExistingWithInventory(alloc, root_dir, inventory);
     }
     pub fn initExistingWithInventory(alloc: Allocator, root_dir: []const u8, inventory_root: []const u8) !FsStore {
+        var impl = threadedIo();
+        defer impl.deinit();
+        for ([_][]const u8{ protected.marker, protected.lock_name }) |name| {
+            const path = try std.fs.path.join(alloc, &.{ root_dir, name });
+            defer alloc.free(path);
+            if (std.Io.Dir.cwd().statFile(impl.io(), path, .{ .follow_symlinks = false })) |_| {
+                return error.ArtifactKeyRequired;
+            } else |err| if (err != error.FileNotFound) return err;
+        }
+        return initPaths(alloc, root_dir, inventory_root);
+    }
+
+    pub const Protection = protected.Config;
+
+    /// A new incarnation is never installed over an existing namespace.
+    pub fn createProtected(alloc: Allocator, root_dir: []const u8, config: Protection) !FsStore {
+        var impl = threadedIo();
+        defer impl.deinit();
+        const io = impl.io();
+        const path = try std.fs.path.join(alloc, &.{ root_dir, protected.marker });
+        defer alloc.free(path);
+        var key: [32]u8 = undefined;
+        defer std.crypto.secureZero(u8, &key);
+        try io.randomSecure(&key);
+        const encoded = try config.envelope().wrap(alloc, io, &key);
+        defer alloc.free(encoded);
+        try std.Io.Dir.cwd().createDir(io, root_dir, .default_dir);
+        // Keep a stable lock inode across envelope replacements. Its presence
+        // also blocks an unprotected mount if the envelope is missing.
+        const lock_path = try std.fs.path.join(alloc, &.{ root_dir, protected.lock_name });
+        defer alloc.free(lock_path);
+        const lock = try std.Io.Dir.cwd().createFile(io, lock_path, .{ .exclusive = true, .permissions = .fromMode(0o600) });
+        defer lock.close(io);
+        try lock.sync(io);
+        try writeFileAtomically(path, encoded);
+        try fs_paths.syncDirPortable(io, std.fs.path.dirname(root_dir) orelse ".");
+        return openProtected(alloc, root_dir, config);
+    }
+
+    pub fn openProtected(alloc: Allocator, root_dir: []const u8, config: Protection) !FsStore {
+        var impl = threadedIo();
+        defer impl.deinit();
+        const inventory = try std.fs.path.join(alloc, &.{ root_dir, ".upload-inventory" });
+        defer alloc.free(inventory);
+        const path = try std.fs.path.join(alloc, &.{ root_dir, protected.marker });
+        defer alloc.free(path);
+        var store = try initPaths(alloc, root_dir, inventory);
+        errdefer store.deinit();
+        const mount = try alloc.create(protected.Mount);
+        errdefer alloc.destroy(mount);
+        mount.* = try protected.Mount.open(alloc, impl.io(), path, config);
+        store.mount = mount;
+        return store;
+    }
+
+    /// Borrows the authenticated envelope until rewrap or deinit.
+    pub fn keyDependency(self: *const FsStore) ?protected.Dependency {
+        return if (self.mount) |mount| mount.dependency else null;
+    }
+
+    /// Requires exclusive access to this handle. Other mounted readers keep
+    /// their data key. A stale writer cannot replace a newer envelope.
+    pub fn rewrap(self: *FsStore, replacement: Protection) !void {
+        const mount = self.mount orelse return error.ArtifactKeyRequired;
+        const envelope = replacement.envelope();
+        if (!envelope.identity.eql(mount.dependency.identity)) return error.InvalidArtifactOwner;
+        var impl = threadedIo();
+        defer impl.deinit();
+        const io = impl.io();
+        const encoded = try envelope.wrap(self.alloc, io, &mount.key);
+        errdefer self.alloc.free(encoded);
+        var recovered: [32]u8 = undefined;
+        defer std.crypto.secureZero(u8, &recovered);
+        const dependency = try envelope.unlock(encoded, &recovered);
+        if (!std.crypto.timing_safe.eql([32]u8, mount.key, recovered)) return error.InvalidArtifactKey;
+        const lock_path = try std.fs.path.join(self.alloc, &.{ self.root_dir, protected.lock_name });
+        defer self.alloc.free(lock_path);
+        const lock = try std.Io.Dir.cwd().openFile(io, lock_path, .{ .mode = .read_write, .follow_symlinks = false });
+        defer lock.close(io);
+        try lock.lock(io, .exclusive);
+        defer lock.unlock(io);
+        const path = try std.fs.path.join(self.alloc, &.{ self.root_dir, protected.marker });
+        defer self.alloc.free(path);
+        const current = try std.Io.Dir.cwd().readFileAlloc(io, path, self.alloc, .limited(protected.max_envelope));
+        defer self.alloc.free(current);
+        if (!std.mem.eql(u8, current, mount.encoded)) return error.StaleArtifactEnvelope;
+        try writeFileAtomically(path, encoded);
+        self.alloc.free(mount.encoded);
+        mount.encoded = encoded;
+        mount.dependency = dependency;
+    }
+
+    fn initPaths(alloc: Allocator, root_dir: []const u8, inventory_root: []const u8) !FsStore {
         const root = try alloc.dupe(u8, root_dir);
         errdefer alloc.free(root);
         return .{ .alloc = alloc, .root_dir = root, .inventory_root = try alloc.dupe(u8, inventory_root) };
@@ -108,6 +203,10 @@ pub const FsStore = struct {
     }
 
     pub fn deinit(self: *FsStore) void {
+        if (self.mount) |mount| {
+            mount.deinit(self.alloc);
+            self.alloc.destroy(mount);
+        }
         self.retention.deinit(self.alloc);
         self.durable_dirs.deinit(self.alloc);
         lockAtomic(&self.verified_mu);
@@ -228,6 +327,10 @@ pub const FsStore = struct {
         defer self.alloc.free(path);
 
         const existing_valid = if (fileExists(path)) blk: {
+            if (self.mount) |mount| {
+                try mount.verify(write_io.io(), path, artifact_id, contents.len, checksum, cancellation);
+                break :blk true;
+            }
             verifyPathContent(path, @intCast(contents.len), checksum, cancellation) catch |err| switch (err) {
                 error.ArtifactIntegrityMismatch, error.FileNotFound => break :blk false,
                 else => return err,
@@ -254,8 +357,13 @@ pub const FsStore = struct {
                 defer lock.close(directory_io.io());
                 try lock.lock(directory_io.io(), .exclusive);
                 defer lock.unlock(directory_io.io());
-                try writeFileAtomicallyAt(path, contents, cancellation, "pending-v2");
-            } else try writeFileAtomicallyWithCancellation(path, contents, cancellation);
+                try publishFile(path, contents, cancellation, "pending-v2", self.alloc, self.mount, artifact_id);
+            } else {
+                var random: [16]u8 = undefined;
+                write_io.io().random(&random);
+                const suffix = "tmp-" ++ std.fmt.bytesToHex(&random, .lower);
+                try publishFile(path, contents, cancellation, suffix, self.alloc, self.mount, artifact_id);
+            }
         }
 
         return .{
@@ -278,6 +386,11 @@ pub const FsStore = struct {
         try cancellation.check();
         const path = try pathForArtifactIdAlloc(self.alloc, self.root_dir, artifact_id);
         defer self.alloc.free(path);
+        if (self.mount) |mount| {
+            var impl = threadedIo();
+            defer impl.deinit();
+            return mount.read(alloc, impl.io(), path, artifact_id, 0, null, null, null, cancellation);
+        }
         return try readFileAllocWithCancellation(alloc, path, cancellation);
     }
 
@@ -296,6 +409,11 @@ pub const FsStore = struct {
         try cancellation.check();
         const path = try pathForArtifactIdAlloc(self.alloc, self.root_dir, artifact_id);
         defer self.alloc.free(path);
+        if (self.mount) |mount| {
+            var impl = threadedIo();
+            defer impl.deinit();
+            return mount.read(alloc, impl.io(), path, artifact_id, offset, len, null, null, cancellation);
+        }
         return try readFileRangeAllocWithCancellation(alloc, path, offset, len, cancellation);
     }
 
@@ -334,6 +452,7 @@ pub const FsStore = struct {
         var io_impl = threadedIo();
         defer io_impl.deinit();
         const io = io_impl.io();
+        if (self.mount) |mount| return mount.read(alloc, io, path, artifact_id, offset, len, expected_byte_len, remaining, cancellation);
         const file = if (std.fs.path.isAbsolute(path))
             try std.Io.Dir.openFileAbsolute(io, path, .{})
         else
@@ -378,12 +497,18 @@ pub const FsStore = struct {
 
         var io_impl = threadedIo();
         defer io_impl.deinit();
-        const file_stat = try std.Io.Dir.cwd().statFile(io_impl.io(), path, .{});
+        const logical_size = if (self.mount) |mount| blk: {
+            const file = try std.Io.Dir.cwd().openFile(io_impl.io(), path, .{ .follow_symlinks = false });
+            defer file.close(io_impl.io());
+            var reader = try mount.reader(file, io_impl.io(), artifact_id, cancellation);
+            defer reader.deinit();
+            break :blk reader.length;
+        } else (try std.Io.Dir.cwd().statFile(io_impl.io(), path, .{})).size;
         try cancellation.check();
 
         return .{
             .artifact_id = artifact_id_copy,
-            .byte_len = @intCast(file_stat.size),
+            .byte_len = logical_size,
             .checksum = checksum,
         };
     }
@@ -402,6 +527,7 @@ pub const FsStore = struct {
         defer self.alloc.free(path);
         var io_impl = threadedIo();
         defer io_impl.deinit();
+        if (self.mount) |mount| return mount.verify(io_impl.io(), path, artifact_id, expected_byte_len, checksum, cancellation);
         const before = try std.Io.Dir.cwd().statFile(io_impl.io(), path, .{});
         if (before.size != expected_byte_len) return error.ArtifactIntegrityMismatch;
         const verified = VerifiedFile.fromStat(before);
@@ -1531,6 +1657,10 @@ pub fn writeFileAtomicallyWithCancellation(path: []const u8, contents: []const u
     return writeFileAtomicallyAt(path, contents, cancellation, suffix);
 }
 fn writeFileAtomicallyAt(path: []const u8, contents: []const u8, cancellation: CancellationToken, suffix: []const u8) !void {
+    return publishFile(path, contents, cancellation, suffix, std.heap.page_allocator, null, "");
+}
+
+fn publishFile(path: []const u8, contents: []const u8, cancellation: CancellationToken, suffix: []const u8, alloc: Allocator, mount: ?*const protected.Mount, id: []const u8) !void {
     try cancellation.check();
     var io_impl = threadedIo();
     defer io_impl.deinit();
@@ -1553,13 +1683,17 @@ fn writeFileAtomicallyAt(path: []const u8, contents: []const u8, cancellation: C
 
         var buf: [4096]u8 = undefined;
         var writer = file.writer(io, &buf);
-        const cancellation_chunk_bytes = 1024 * 1024;
-        var offset: usize = 0;
-        while (offset < contents.len) {
-            try cancellation.check();
-            const len = @min(cancellation_chunk_bytes, contents.len - offset);
-            try writer.interface.writeAll(contents[offset..][0..len]);
-            offset += len;
+        if (mount) |owner| {
+            try owner.write(alloc, io, id, contents, &writer.interface, cancellation);
+        } else {
+            const cancellation_chunk_bytes = 1024 * 1024;
+            var offset: usize = 0;
+            while (offset < contents.len) {
+                try cancellation.check();
+                const len = @min(cancellation_chunk_bytes, contents.len - offset);
+                try writer.interface.writeAll(contents[offset..][0..len]);
+                offset += len;
+            }
         }
         try writer.end();
         try file.sync(io);

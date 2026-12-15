@@ -3085,10 +3085,41 @@ scored every vector for each of eight held-out queries and matched all
 index. This single run checks exhaustive scoring and persistence. It
 does not measure approximate recall or isolate encryption overhead.
 
-Local scratch protection ends at publication. Published lake objects
-still require independent storage protection. Extending the mounted
-context to every durable artifact and checkpoint owner and sharing
-streaming readers across engines remain open work.
+### Protected filesystem artifact roots
+
+Local scratch protection ends at publication. The
+[filesystem artifact store](pkg/antfly/src/serverless/artifacts/fs_store.zig)
+can independently protect a new root with `FsStore.createProtected`.
+The caller supplies a trusted owner and a wrapping provider. Recovery
+uses `openProtected` with the same owner and the retained `artifact.key`.
+Keep the envelope, lock file, upload inventory and objects together.
+Ordinary filesystem opens reject a root with either enrollment file.
+Creation refuses an existing directory. There is no automatic conversion
+of older plaintext roots.
+
+The [artifact codec](pkg/antfly/src/serverless/artifacts/protected_file.zig)
+and LSM runs share [authenticated pages](pkg/antfly-embedded/src/common/authenticated_pages.zig).
+Ordinary and scoped uploads encrypt directly into the atomic staging file.
+Object keys bind the complete logical ID, including the domain and attempt
+for scoped uploads. A fresh publication salt separates writes. The footer
+authenticates the length and first 20 bytes. Remaining pages hold up to
+4 KiB each with 16-byte tags. Range reads authenticate the footer and
+touched pages. The budget includes the footer and excess page traffic.
+Full verification also compares the plaintext SHA-256 with the ID.
+Content digests, equality, lengths, paths and fencing metadata remain visible.
+
+`keyDependency` identifies the mounted envelope and wrapping key.
+`rewrap` verifies the replacement before atomically switching envelopes
+under a file lock. It rejects a stale envelope or a different owner.
+Use an exclusive handle and reopen other handles before collecting live
+dependencies. Retained copies may still need the prior wrapping key.
+
+Stripped Debug tests reopened inline and paged lake checkpoints, recovered
+with only a successor keyring, rejected changed pages and cross-attempt
+substitution, and exercised range budgets with the keyring removed after
+open. This covers callers supplied a protected filesystem store. Server
+configuration, remote object-store clients, existing plaintext migration,
+root data-key replacement and fleet inventory remain separate work.
 
 ## Proposed native protection
 

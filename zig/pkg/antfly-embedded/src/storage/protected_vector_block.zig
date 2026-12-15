@@ -59,7 +59,7 @@ pub const Sink = struct {
     }
 
     pub fn len(self: *const Sink) usize {
-        return if (self.encrypted) |encrypted| encrypted.pages.length else self.raw.len();
+        return if (self.encrypted) |encrypted| encrypted.pages.logicalLength() else self.raw.len();
     }
     pub fn appendSlice(self: *Sink, bytes: []const u8) !void {
         if (self.encrypted) |encrypted| {

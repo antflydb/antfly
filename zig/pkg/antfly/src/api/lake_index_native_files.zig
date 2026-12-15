@@ -784,15 +784,19 @@ test "external lake managed directory checkpoint retains the wrapped key in inli
     const out = arena.allocator();
     var directory = try local.common_test_directory.TestDirectory.init("managed-lake-cut");
     defer directory.cleanup();
-    var fs = try @import("../serverless/artifacts/fs_store.zig").FsStore.init(a, directory.path());
-    defer fs.deinit();
-    var store = fs.artifactStore();
-    store.upload_scope = .{ .domain = @splat(7), .attempt = @splat(3) };
+    try std.Io.Dir.cwd().createDirPath(io, directory.path());
     const key_path = try std.fs.path.join(out, &.{ directory.path(), "ring.json" });
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = key_path, .data =
         \\{"active":"test","keys":[{"id":"test","key":"abababababababababababababababababababababababababababababababab"}]}
     });
     var ring = local.common_secret_keyring.Keyring{ .alloc = a, .io = io, .path = key_path };
+    const Fs = @import("../serverless/artifacts/fs_store.zig").FsStore;
+    const objects = try std.fs.path.join(out, &.{ directory.path(), "artifacts" });
+    const config = Fs.Protection{ .owner = "managed-lake/17", .provider = ring.provider() };
+    var fs = try Fs.createProtected(a, objects, config);
+    defer fs.deinit();
+    var store = fs.artifactStore();
+    store.upload_scope = .{ .domain = @splat(7), .attempt = @splat(3) };
     const path = try std.fs.path.join(out, &.{ directory.path(), "index" });
     var backend = try local.storage_lsm_backend.Backend.open(a, path, .{ .directory_key = .{ .provider = ring.provider(), .io = io, .owner = "index/17" } });
     defer backend.close();
@@ -806,8 +810,10 @@ test "external lake managed directory checkpoint retains the wrapped key in inli
     var budget: u64 = 8 * 1024 * 1024;
     const inline_root = try publishCheckpoint(a, out, &checkpoint, &store, .none, &budget, null);
     const paged_root = try publishCheckpointPaged(a, &checkpoint, .{ .version = 2, .domain = inline_root.domain }, "", &store, .none, &budget, null);
+    var recovery = try Fs.openProtected(a, objects, config);
+    defer recovery.deinit();
     for ([_]Root{ inline_root, paged_root }) |root| {
-        var reader = Reader{ .root = root, .prefix = "/lake", .store = store, .context = .{}, .scratch = a };
+        var reader = Reader{ .root = root, .prefix = "/lake", .store = recovery.artifactStore(), .context = .{}, .scratch = a };
         defer reader.deinit();
         const remote = try reader.storage().readFileAlloc(a, "/lake/directory.key", envelope.len);
         defer a.free(remote);
@@ -1686,4 +1692,112 @@ test "external lake execution missing native chunks remain artifact failures" {
         reader = .{ .root = root, .prefix = "/missing", .store = store, .context = .{}, .scratch = a };
         try std.testing.expectError(error.LakeIndexArtifactUnavailable, reader.storage().readFileRangeAlloc(a, "/missing/manifest.bin", 0, 8));
     }
+}
+
+test "external lake protected filesystem artifacts seal staged uploads and authenticate scoped ranges after reopen" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    const Fs = @import("../serverless/artifacts/fs_store.zig").FsStore;
+    var dir = std.testing.tmpDir(.{});
+    defer dir.cleanup();
+    const parent = try dir.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(parent);
+    const root = try std.fs.path.join(a, &.{ parent, "objects" });
+    defer a.free(root);
+    const key = try std.fs.path.join(a, &.{ parent, "key" });
+    defer a.free(key);
+    try dir.dir.writeFile(io, .{ .sub_path = "key", .data =
+        \\{"active":"a","keys":[{"id":"a","key":"abababababababababababababababababababababababababababababababab"}]}
+    });
+    var ring = local.common_secret_keyring.Keyring{ .alloc = a, .io = io, .path = key };
+    const config = Fs.Protection{ .provider = ring.provider(), .owner = "tenant/42/lake" };
+    const payload = try a.alloc(u8, 300001);
+    defer a.free(payload);
+    @memset(payload, 57);
+    const marker = "protected document identifiers and text";
+    @memcpy(payload[4098..][0..marker.len], marker);
+    const scope = stores.UploadScope{ .domain = @splat(3), .attempt = @splat(4) };
+    var meta = blk: {
+        var fs = try Fs.createProtected(a, root, config);
+        defer fs.deinit();
+        var store = fs.artifactStore();
+        for ([_][]const u8{ "", "small", payload }) |bytes| {
+            var item = try store.put(bytes);
+            defer item.deinit(a);
+            const body = try store.getVerifiedAllocWithCancellation(item.artifact_id, item.byte_len, item.checksum, .none);
+            defer a.free(body);
+            try std.testing.expectEqualSlices(u8, bytes, body);
+        }
+        break :blk try store.putScoped(scope, payload, .none);
+    };
+    defer meta.deinit(a);
+    try std.testing.expectError(error.PathAlreadyExists, Fs.createProtected(a, root, config));
+    try std.testing.expectError(error.ArtifactKeyRequired, Fs.initExisting(a, root));
+    try std.testing.expectError(error.CorruptInput, Fs.openProtected(a, root, .{ .provider = ring.provider(), .owner = "tenant/43/lake" }));
+    var fs = try Fs.openProtected(a, root, config);
+    defer fs.deinit();
+    try std.testing.expectEqualStrings("a", fs.keyDependency().?.key_id);
+    var store = fs.artifactStore();
+    var stale = try Fs.openProtected(a, root, config);
+    defer stale.deinit();
+    try dir.dir.writeFile(io, .{ .sub_path = "replacement", .data =
+        \\{"active":"b","keys":[{"id":"b","key":"cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd"}]}
+    });
+    const new_path = try std.fs.path.join(a, &.{ parent, "replacement" });
+    defer a.free(new_path);
+    var successor = local.common_secret_keyring.Keyring{ .alloc = a, .io = io, .path = new_path };
+    const next = Fs.Protection{ .provider = successor.provider(), .owner = config.owner };
+    try std.testing.expectError(error.InvalidArtifactOwner, fs.rewrap(.{ .provider = successor.provider(), .owner = "other" }));
+    try fs.rewrap(next);
+    try std.testing.expectEqualStrings("b", fs.keyDependency().?.key_id);
+    try std.testing.expectError(error.StaleArtifactEnvelope, stale.rewrap(config));
+    try std.testing.expectError(error.Unavailable, Fs.openProtected(a, root, config));
+    var restored = try Fs.openProtected(a, root, next);
+    defer restored.deinit();
+    const restored_body = try restored.getAlloc(a, meta.artifact_id);
+    defer a.free(restored_body);
+    try std.testing.expectEqualSlices(u8, payload, restored_body);
+    try dir.dir.deleteFile(io, "replacement");
+    // The mounted root must not consult the provider again on ordinary I/O.
+    try dir.dir.deleteFile(io, "key");
+    var repeated = try store.putScoped(scope, payload, .none);
+    defer repeated.deinit(a);
+    try std.testing.expectEqualStrings(meta.artifact_id, repeated.artifact_id);
+    var stat = try store.stat(meta.artifact_id);
+    defer stat.deinit(a);
+    try std.testing.expectEqual(payload.len, stat.byte_len);
+    const suffix = try stores.storageSuffixAlloc(a, meta.artifact_id);
+    defer a.free(suffix);
+    const path = try std.fs.path.join(a, &.{ root, suffix });
+    defer a.free(path);
+    const wire = try std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(400000));
+    defer a.free(wire);
+    try std.testing.expect(wire.len > payload.len);
+    try std.testing.expect(std.mem.indexOf(u8, wire, marker) == null);
+    var budget: u64 = 9000;
+    const range = try store.getVerifiedRangeAllocWithBudget(a, meta.artifact_id, meta.byte_len, meta.checksum, 4098, marker.len, .none, &budget);
+    defer a.free(range);
+    try std.testing.expectEqualStrings(marker, range);
+    try std.testing.expect(budget < 9000 - 8192);
+    try std.testing.expectError(error.ArtifactReadBudgetExceeded, store.getVerifiedRangeAllocWithBudget(a, meta.artifact_id, meta.byte_len, meta.checksum, 4098, marker.len, .none, &budget));
+    try store.verifyContentWithCancellationUsingAllocator(a, meta.artifact_id, meta.byte_len, meta.checksum, .none);
+    var alt = scope;
+    alt.attempt = @splat(5);
+    var other = try store.putScoped(alt, payload, .none);
+    defer other.deinit(a);
+    const other_suffix = try stores.storageSuffixAlloc(a, other.artifact_id);
+    defer a.free(other_suffix);
+    const other_path = try std.fs.path.join(a, &.{ root, other_suffix });
+    defer a.free(other_path);
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = other_path, .data = wire });
+    try std.testing.expectError(error.ArtifactIntegrityMismatch, store.getAlloc(other.artifact_id));
+    wire[14] ^= 1;
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = wire });
+    try std.testing.expectError(error.ArtifactIntegrityMismatch, store.getRangeAlloc(meta.artifact_id, 21, 1));
+    try std.testing.expectError(error.ArtifactIntegrityMismatch, store.verifyContentWithCancellationUsingAllocator(a, meta.artifact_id, meta.byte_len, meta.checksum, .none));
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = payload });
+    try std.testing.expectError(error.ArtifactIntegrityMismatch, store.stat(meta.artifact_id));
+    try dir.dir.deleteFile(io, "objects/artifact.key");
+    try std.testing.expectError(error.ArtifactKeyRequired, Fs.init(a, root));
+    try std.testing.expectError(error.FileNotFound, Fs.openProtected(a, root, next));
 }
