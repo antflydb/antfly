@@ -7249,3 +7249,48 @@ After a write exception, keep the partial acknowledgement totals and
 discard the disposable trial. Restart checks run separately after
 same-process convergence. These helpers do not establish that the
 retained qualification ran.
+
+### HBC delta locality and checkpoint amplification
+
+Use a disposable, offline AFPS v4 delta on a Linux block filesystem. Stop the
+owner before eviction. The following probe drops only this file's cached pages
+on a best-effort basis. It checks the footer, directory and each vector
+membership and metadata payload. It emits only aggregates.
+
+```sh
+python3 scripts/bench/passage_delta_order.py --evict-disposable /path/to/segment.afps
+```
+
+Compare directory order, file order, file order, directory order. The probe
+counts jumps over 64 KiB between consecutive payloads. It includes the offset
+sort in elapsed time and limits sorting to 262,144 references per batch.
+Measure on an otherwise idle disk because device counters include other users.
+The Python probe reads all membership records in one file. Production selects
+winners across segments, resolves patches and writes a new generation.
+
+On the four-bit insertion fixture at eed4d259f5, the final 516,674,200-byte
+delta contained 391,770,288 bytes of quantized directories and 55,592,436 bytes
+of patches. The 199,845 membership and metadata records totaled 5,949,736 bytes.
+The verification comparison below used that existing hash-ordered file on the
+4-vCPU, 8-GiB VM. The capped runs used a transient service with IOReadIOPSMax
+set to 300 on the parent disk.
+
+| Order | Jumps | Reads at cap | Process bytes read | Seconds at cap | Seconds uncapped |
+|---|---:|---:|---:|---:|---:|
+| Directory | 199,525 | 1,067 | 96,301,056 | 3.593–3.598 | 0.133–0.134 |
+| Offset | 96 | 953 | 96,804,864 | 3.303–3.310 | 0.187–0.190 |
+
+Fewer jumps translated to 10.7% fewer device reads and about 8% lower elapsed
+time at the cap. Uncapped runs favored directory order. These measurements
+isolate membership verification. The sorted writer and complete checkpoint
+still need a matched comparison. Include bytes written per family, foreground
+write latency, time to searchable coverage, and peak temporary space.
+
+For insertion trials, verify the first batch is absent before timing. Budget
+space for staged checkpoints, pinned generations and text work files above
+the filesystem safety floor. Check both text and dense replay positions and
+require a tenant-filtered positive hit. In this run dense reached 8770 while
+text remained at 8651 with CapacityUnavailable. The final vector missed both
+600-second windows. A separate diagnostic reproduced the miss, released disk
+space and observed text reach 8770 with targeted and broad rank one in the
+same process. Record that as diagnostic evidence separately from qualification.
