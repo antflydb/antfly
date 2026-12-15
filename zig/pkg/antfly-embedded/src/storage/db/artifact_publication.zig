@@ -1779,10 +1779,27 @@ pub const LocalDagBinding = struct {
         try self.save(alloc, txn, localDagBindingKeyFor(namespace, name, generation));
     }
 
-    fn save(self: LocalDagBinding, alloc: std.mem.Allocator, txn: anytype, key: [local_dag_prefix.len + 32]u8) !void {
-        const raw = try std.json.Stringify.valueAlloc(alloc, self, .{ .emit_strings_as_arrays = true, .emit_null_optional_fields = false });
+    /// The ordered handoff publisher has checked the exact producer roster
+    /// and holds its source fence. Keep the existing generation and fields.
+    pub fn rebindAuthority(self: LocalDagBinding, alloc: std.mem.Allocator, txn: anytype, namespace: [24]u8, name: []const u8, generation: u64, donor: [24]u8, receiver: [24]u8) !void {
+        if (!std.meta.eql(self.authority_namespace orelse namespace, donor)) return error.GraphConstraintOwnerChanged;
+        var updated = self;
+        updated.authority_namespace = if (std.meta.eql(namespace, receiver)) null else receiver;
+        const raw = try updated.encode(alloc);
         defer alloc.free(raw);
+        try txn.put(&localDagBindingKeyFor(namespace, name, generation), raw);
+    }
+
+    fn encode(self: LocalDagBinding, alloc: std.mem.Allocator) ![]u8 {
+        const raw = try std.json.Stringify.valueAlloc(alloc, self, .{ .emit_strings_as_arrays = true, .emit_null_optional_fields = false });
+        errdefer alloc.free(raw);
         if (raw.len > local_dag_max_bytes) return error.GraphConstraintCapacity;
+        return raw;
+    }
+
+    fn save(self: LocalDagBinding, alloc: std.mem.Allocator, txn: anytype, key: [local_dag_prefix.len + 32]u8) !void {
+        const raw = try self.encode(alloc);
+        defer alloc.free(raw);
         if (txn.get(&key)) |old| {
             if (!std.mem.eql(u8, old, raw)) return error.GraphConstraintAttemptConflict;
         } else |err| {

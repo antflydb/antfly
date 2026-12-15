@@ -38348,7 +38348,8 @@ pub const DB = struct {
         if (!std.mem.eql(u8, &command.namespace, &@import("online_source_contract.zig").namespaceBytes(self.core.identity_namespace)))
             return error.GraphConstraintRevisionChanged;
 
-        const changes_catalog = command.action == .acquire or (command.action == .release and command.bindings != null);
+        const changes_catalog = command.action == .acquire or
+            (command.action == .release and (command.bindings != null or command.authority_handoff != null));
         const indexes = self.core.index_manager;
         if (changes_catalog) indexes.catalog_mutex.lockExclusive();
         defer if (changes_catalog) indexes.catalog_mutex.unlockExclusive();
@@ -38382,7 +38383,9 @@ pub const DB = struct {
                 try @import("artifact_inventory.zig").stageDagReaderFloor(scratch.allocator(), &txn);
             },
             .release => {
-                if (command.bindings) |bindings| {
+                if (command.authority_handoff != null) {
+                    try @import("artifact_inventory.zig").stageDagAuthorityPublication(self.alloc, &txn, command);
+                } else if (command.bindings) |bindings| {
                     if (!try command.alreadyReleased(&txn)) {
                         var scratch = std.heap.ArenaAllocator.init(self.alloc);
                         defer scratch.deinit();

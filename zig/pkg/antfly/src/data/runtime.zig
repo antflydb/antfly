@@ -18880,6 +18880,8 @@ pub const DataServer = struct {
     };
 
     fn authorizeDagSourceFence(self: *DataServer, a: std.mem.Allocator, table: []const u8, fence: antfly.metadata_api.CatalogRouteFence, command: DagAuthority.SourceFenceCommand, context: antfly.public_api.operation.RequestContext) !DagSourceFenceAdmission {
+        // Activation participants cannot authorize a topology handoff.
+        if (command.authority_handoff != null) return error.InvalidBatchRequest;
         try context.ensureActive();
         const catalog = self.write_source.catalog;
         const table_catalog = antfly.public_api.table_catalog;
@@ -21218,6 +21220,9 @@ pub const DataServer = struct {
         if (forwarding.retirementControlProtocol(req)) |version| required = @max(required, version);
         if (req.relational_index_owner_control != null) required = @max(required, data_raft_batch.index_owner_control_protocol_version);
         if (batchRequiresDagConstraintProtocol(req)) required = @max(required, @import("../common/data_raft_protocol.zig").batch_dag_constraint_protocol_version);
+        if (req.dag_source_fence) |command| if (command.authority_handoff != null) {
+            required = @max(required, @import("../common/data_raft_protocol.zig").batch_dag_authority_publication_protocol_version);
+        };
         return required;
     }
 

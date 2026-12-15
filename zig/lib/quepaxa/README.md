@@ -839,9 +839,12 @@ revision. Checkpoint pages read one immutable donor snapshot and carry the
 adjacency, membership, contributor state, terminal receipts, and archived
 votes. The receiver persists page progress with the data and activates at
 the next owner epoch only after matching the authenticated manifest. The
-old epoch still serves historical receipts. Donor-owned merges also require
-an ordered catalog decision to publish the replacement authority and update
-the participating shards' producer bindings.
+old epoch still serves historical receipts. Ordered data publication activates
+the receiver ledger, redirects each fenced producer to the new authority,
+and rebuilds its field-write plan before releasing the fence. Its receipt
+binds the catalog incarnation, transition, domain manifests, and producer
+catalog. Donor-owned merges still need the catalog cutover to drive and
+confirm publication on every surviving producer shard.
 
 The release gates include broader shard merge and relocation coverage, production
 worker fencing across every publishing path, larger membership and

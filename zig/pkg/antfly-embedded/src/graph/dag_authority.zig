@@ -346,6 +346,21 @@ pub const SourceFenceCommand = struct {
     activation_job: ?ActivationJobUpdate = null,
 
     bindings: ?RemoteBindings = null,
+    authority_handoff: ?AuthorityHandoff.Publication = null,
+
+    pub fn jsonStringify(self: SourceFenceCommand, stream: anytype) @TypeOf(stream.*).Error!void {
+        try stream.beginObject();
+        inline for (comptime std.meta.fieldNames(SourceFenceCommand)) |name| {
+            const value = @field(self, name);
+            const skip_null = std.mem.eql(u8, name, "authority_handoff") or !stream.options.emit_null_optional_fields;
+            const emit = if (comptime @typeInfo(@TypeOf(value)) == .optional) value != null or !skip_null else true;
+            if (emit) {
+                try stream.objectField(name);
+                try stream.write(value);
+            }
+        }
+        try stream.endObject();
+    }
 
     pub const RemoteBindings = struct {
         authority_namespace: [24]u8,
@@ -468,6 +483,10 @@ pub const SourceFenceCommand = struct {
             if (command.action != .release or bindings.producers.len == 0 or bindings.producers.len > 64 or
                 std.mem.eql(u8, &command.namespace, &bindings.authority_namespace))
                 return error.InvalidBatchRequest;
+        }
+        if (command.authority_handoff) |publication| {
+            if (command.action != .release or command.bindings != null) return error.InvalidBatchRequest;
+            try publication.validateSource(command.namespace, command.fence);
         }
         if (command.scan) |scan| {
             if (scan.owner_epoch == 0) return error.InvalidBatchRequest;
@@ -1303,6 +1322,52 @@ pub const AuthorityHandoff = struct {
             hash.update(&count);
             hash.update(&self.final.digest);
             return hash.finalResult();
+        }
+    };
+
+    /// Ordered publication of the complete set of domains moving from one
+    /// authority root. The activation ID identifies the catalog decision.
+    /// The snapshot digest also binds its exact manifests and producer catalog.
+    pub const Publication = struct {
+        catalog_semantics: Digest,
+        manifests: []const Manifest,
+
+        pub fn fence(self: Publication) !SourceFence {
+            if (self.manifests.len == 0 or self.manifests.len > 64 or std.mem.allEqual(u8, &self.catalog_semantics, 0))
+                return error.InvalidDagAuthority;
+            const first = self.manifests[0].cut;
+            var activation = Hash.init(.{});
+            activation.update("antfly/dag-handoff-publication/v1");
+            activation.update(&first.catalog_incarnation);
+            var transition: [8]u8 = undefined;
+            std.mem.writeInt(u64, &transition, first.transition, .little);
+            activation.update(&transition);
+            activation.update(&first.donor);
+            activation.update(&first.receiver);
+            const id = activation.finalResult();
+
+            var snapshot = Hash.init(.{});
+            snapshot.update("antfly/dag-handoff-manifests/v1");
+            snapshot.update(&id);
+            snapshot.update(&self.catalog_semantics);
+            for (self.manifests, 0..) |manifest, i| {
+                const cut = manifest.cut;
+                if (cut.transition != first.transition or !std.meta.eql(cut.catalog_incarnation, first.catalog_incarnation) or
+                    !std.meta.eql(cut.donor, first.donor) or !std.meta.eql(cut.receiver, first.receiver) or
+                    (i != 0 and std.mem.order(u8, &self.manifests[i - 1].cut.domain, &cut.domain) != .lt))
+                    return error.InvalidDagAuthority;
+                snapshot.update(&try manifest.tag());
+            }
+            return .{ .activation = id, .snapshot = snapshot.finalResult() };
+        }
+
+        pub fn validateSource(self: Publication, namespace: [24]u8, expected: SourceFence) !void {
+            if (!std.meta.eql(try self.fence(), expected)) return error.GraphConstraintAttemptConflict;
+            const cut = self.manifests[0].cut;
+            if (!Cut.validNamespace(&namespace) or !std.mem.eql(u8, namespace[0..8], cut.donor[0..8]) or
+                std.mem.eql(u8, namespace[8..16], cut.donor[8..16]) or
+                (std.mem.eql(u8, namespace[8..16], cut.receiver[8..16]) and !std.meta.eql(namespace, cut.receiver)))
+                return error.GraphConstraintOwnerChanged;
         }
     };
 
@@ -2977,6 +3042,29 @@ test "DAG authority handoff seals a quiescent ledger and pages its exact outcome
     try std.testing.expectEqual(@as(u64, 6), final.rows);
     const manifest: AuthorityHandoff.Manifest = .{ .cut = cut, .activation_certificate = certificate, .final = final };
     const Receiver = AuthorityHandoff.Receiver;
+    const publication: AuthorityHandoff.Publication = .{ .catalog_semantics = @splat(9), .manifests = &.{manifest} };
+    const fence = try publication.fence();
+    try publication.validateSource(cut.receiver, fence);
+    try std.testing.expectError(error.GraphConstraintOwnerChanged, publication.validateSource(cut.donor, fence));
+    var stale_range = cut.receiver;
+    stale_range[23] ^= 1;
+    try std.testing.expectError(error.GraphConstraintOwnerChanged, publication.validateSource(stale_range, fence));
+    var changed = publication;
+    changed.catalog_semantics[0] ^= 1;
+    try std.testing.expectEqual((try changed.fence()).activation, fence.activation);
+    try std.testing.expectError(error.GraphConstraintAttemptConflict, changed.validateSource(cut.receiver, fence));
+
+    var command: SourceFenceCommand = .{ .namespace = cut.receiver, .action = .release, .fence = fence };
+    const legacy = try std.json.Stringify.valueAlloc(alloc, command, .{});
+    defer alloc.free(legacy);
+    try std.testing.expect(std.mem.indexOf(u8, legacy, "authority_handoff") == null);
+    command.authority_handoff = publication;
+    const encoded = try std.json.Stringify.valueAlloc(alloc, command, .{});
+    defer alloc.free(encoded);
+    const parsed = try std.json.parseFromSlice(SourceFenceCommand, alloc, encoded, .{});
+    defer parsed.deinit();
+    try std.testing.expectEqualDeep(command, parsed.value);
+
     try std.testing.expectEqualDeep(start, try Receiver.begin(alloc, &restored, manifest));
     try std.testing.expectError(error.GraphConstraintNotReady, Receiver.activate(alloc, &restored, manifest));
     const new_epoch = try cut.successorEpoch();

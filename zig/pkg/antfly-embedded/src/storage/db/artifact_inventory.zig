@@ -825,6 +825,55 @@ pub fn stageRemoteDagCatalog(scratch: std.mem.Allocator, txn: anytype, namespace
     try stageOrdered(scratch, txn, desired, applied);
 }
 
+/// Publish new authority bindings and the field-write projection in the
+/// same replica transaction. The receiver also activates its staged ledgers.
+pub fn stageDagAuthorityPublication(alloc: std.mem.Allocator, txn: anytype, command: @import("../../graph/dag_authority.zig").SourceFenceCommand) !void {
+    const dag = @import("../../graph/dag_authority.zig");
+    const publication = command.authority_handoff orelse return error.InvalidDagAuthority;
+    try publication.validateSource(command.namespace, command.fence);
+    if (try command.alreadyReleased(txn)) return;
+    const current = (try dag.SourceFence.read(txn)) orelse return error.GraphConstraintNotReady;
+    if (!std.meta.eql(current, command.fence)) return error.GraphConstraintAttemptConflict;
+    const cut = publication.manifests[0].cut;
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+
+    const ordered = (try load(scratch, txn)) orelse return error.GraphConstraintNotReady;
+    defer ordered.deinit();
+    const catalog = ordered.value.command;
+    if (!std.meta.eql(catalog.namespace, command.namespace) or
+        !std.meta.eql(catalog.binding.semantic_digest, publication.catalog_semantics))
+        return error.GraphConstraintRevisionChanged;
+    try checkDagCatalog(scratch, txn, catalog, &.{}, false);
+
+    const domains = try boundDagDomains(scratch, txn, command.namespace);
+    var next: usize = 0;
+    for (domains) |domain| {
+        if (!std.meta.eql(domain.authority_namespace, cut.donor)) continue;
+        if (next == publication.manifests.len or !std.meta.eql(domain.id, publication.manifests[next].cut.domain))
+            return error.GraphConstraintOwnerChanged;
+        next += 1;
+    }
+    if (next != publication.manifests.len) return error.GraphConstraintOwnerChanged;
+
+    if (std.meta.eql(command.namespace, cut.receiver)) {
+        for (publication.manifests) |manifest| try dag.AuthorityHandoff.Receiver.activate(scratch, txn, manifest);
+    }
+    const BindingRecord = @import("artifact_publication.zig").LocalDagBinding;
+    var indexes = try @import("artifact_catalog_view.zig").Iterator.init(catalog.catalogs.indexes);
+    while (try indexes.next()) |index| {
+        if (index.kind != 3) continue;
+        const bound = (try BindingRecord.readForProducer(scratch, txn, command.namespace, index.name, index.generation)) orelse continue;
+        defer bound.deinit();
+        if (std.meta.eql(bound.value.authority_namespace orelse command.namespace, cut.donor)) {
+            try bound.value.rebindAuthority(scratch, txn, command.namespace, index.name, index.generation, cut.donor, cut.receiver);
+        }
+    }
+    try @import("dag_graph_effects.zig").stageFieldPlan(scratch, txn, command.namespace, catalog.catalogs.indexes);
+    try command.stageRelease(txn);
+}
+
 pub const ActiveDagDomain = struct {
     id: [32]u8,
     owner_epoch: u64,

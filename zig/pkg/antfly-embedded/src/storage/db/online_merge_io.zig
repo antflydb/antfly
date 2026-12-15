@@ -1211,12 +1211,15 @@ fn testDagMergeEnrollment(third_shard: bool) !void {
 
 test "relational index system DAG authority handoff resumes on reopened LSM roots" {
     const a = std.testing.allocator;
+    const inventory = @import("artifact_inventory.zig");
+    const apply = @import("antfly_server_test_sources").local_test_sources.storage_server_db_adapter.applyOrdered;
     const authority = @import("../../graph/dag_authority.zig");
     const handoff = authority.AuthorityHandoff;
     const namespaceBytes = @import("online_source_contract.zig").namespaceBytes;
     const Namespace = @import("doc_identity_namespace.zig").Namespace;
     const donor_ns: Namespace = .{ .table_id = 1, .shard_id = 2, .range_id = 3 };
     const receiver_ns: Namespace = .{ .table_id = 1, .shard_id = 4, .range_id = 5 };
+    const source_ns: Namespace = .{ .table_id = 1, .shard_id = 6, .range_id = 7 };
     const id = try authority.domain(@splat(1), 1, "network", "links");
     const versions: authority.Digest = @splat(2);
     const replacements: []const authority.Contributions.Replacement = &.{.{ .owner = @splat(3), .source = "a", .targets = &.{"b"} }};
@@ -1237,6 +1240,52 @@ test "relational index system DAG authority handoff resumes on reopened LSM root
     const Clock = struct {
         fn now(_: *anyopaque) u64 {
             return 0;
+        }
+    };
+    const Enroll = struct {
+        fn seed(txn: anytype, namespace: Namespace, donor: [24]u8) !authority.Digest {
+            const config = "{\"edge_types\":[{\"name\":\"links\",\"topology\":\"dag\",\"field\":\"neighbors\"}]}";
+            const indexes = try @import("catalog/index_manager.zig").catalogWithGraphDeclaration(a, "", .{
+                .name = "network",
+                .kind = .graph,
+                .config_json = config,
+                .coverage_generation = 1,
+            });
+            defer a.free(indexes);
+            const encoded = namespaceBytes(namespace);
+            try @import("doc_identity.zig").writeNamespaceTxn(txn, namespace);
+            try txn.put(inventory.index_key, indexes);
+            const fence: authority.SourceFence = .{ .activation = @splat(7), .snapshot = @splat(8) };
+            try fence.acquire(txn);
+            const binding: @import("artifact_publication.zig").LocalDagBinding = .{
+                .table_identity = @splat(1),
+                .edge_types = &.{"links"},
+                .fields = &.{.{ .edge_type = "links", .field_name = "neighbors" }},
+                .authority_namespace = donor,
+            };
+            try binding.stageRemoteSource(a, txn, encoded, "network", 1, fence);
+            try fence.release(txn);
+            const observed = try inventory.status(a, txn, encoded);
+            const command = try inventory.desiredCommand(a, txn, encoded, try inventory.catalogs(txn), observed, 16);
+            try inventory.stageOrdered(a, txn, command, 1);
+            return command.binding.semantic_digest;
+        }
+
+        fn check(txn: anytype, namespace: Namespace, domain: authority.Digest, owner: [24]u8) !void {
+            var arena = std.heap.ArenaAllocator.init(a);
+            defer arena.deinit();
+            const scratch = arena.allocator();
+            const encoded = namespaceBytes(namespace);
+            const domains = try inventory.boundDagDomains(scratch, txn, encoded);
+            try std.testing.expectEqualDeep(@as([]const inventory.BoundDagDomain, &.{.{ .id = domain, .authority_namespace = owner }}), domains);
+            const effects = @import("dag_graph_effects.zig");
+            var fields: effects.FieldPreimages = .empty;
+            try fields.put(scratch, try @import("../internal_keys.zig").documentKeyAlloc(scratch, "sample"), null);
+            var budget: authority.validation_kernel.Budget = .{ .clock = .{ .context = txn, .now = Clock.now } };
+            const changes = try effects.withFieldChanges(scratch, txn, encoded, &fields, &.{}, .legacy_projection, &budget);
+            try std.testing.expectEqual(1, changes.len);
+            try std.testing.expectEqual(domain, changes[0].domain);
+            try std.testing.expectEqual(owner, changes[0].authority_namespace.?);
         }
     };
 
@@ -1283,29 +1332,49 @@ test "relational index system DAG authority handoff resumes on reopened LSM root
     defer second.deinit();
     try std.testing.expect(second.next == null);
 
+    var publication: handoff.Publication = .{ .catalog_semantics = undefined, .manifests = &.{manifest} };
     const first_result = blk: {
         var receiver = try DB.open(a, receiver_path, .{ .identity_namespace = receiver_ns, .start_index_workers = false, .start_optional_runtimes = false });
         defer receiver.close();
         var write = try receiver.core.store.beginWriteTxn();
         errdefer write.abort();
+        publication.catalog_semantics = try Enroll.seed(&write, receiver_ns, cut.donor);
+        try @import("../transactions.zig").TxnManager.stageDagSourceFence(&write, try publication.fence());
         try std.testing.expectEqualDeep(initial, try handoff.Receiver.begin(a, &write, manifest));
         const progress = try handoff.Receiver.stage(a, &write, manifest, initial, first.rows);
         try write.commit();
         break :blk progress;
     };
 
+    const receiver_release: types.BatchRequest = .{ .dag_source_fence = .{
+        .namespace = cut.receiver,
+        .action = .release,
+        .fence = try publication.fence(),
+        .authority_handoff = publication,
+    } };
     {
         var receiver = try DB.open(a, receiver_path, .{ .identity_namespace = receiver_ns, .start_index_workers = false, .start_optional_runtimes = false });
         defer receiver.close();
-        var write = try receiver.core.store.beginWriteTxn();
-        errdefer write.abort();
-        try std.testing.expectEqualDeep(first_result, try handoff.Receiver.begin(a, &write, manifest));
-        try std.testing.expectEqualDeep(first_result, try handoff.Receiver.stage(a, &write, manifest, initial, first.rows));
-        try std.testing.expectError(error.GraphConstraintNotReady, handoff.Receiver.activate(a, &write, manifest));
-        try std.testing.expectEqualDeep(manifest.final, try handoff.Receiver.stage(a, &write, manifest, first_result, second.rows));
-        try std.testing.expectError(error.GraphConstraintNotReady, authority.Storage.requireAccepted(&write, id, 0, attempt));
-        try handoff.Receiver.activate(a, &write, manifest);
-        try write.commit();
+        try std.testing.expectError(error.GraphConstraintNotReady, apply(&receiver, receiver_release, .{ .term = 1, .index = 1 }));
+        {
+            var write = try receiver.core.store.beginWriteTxn();
+            errdefer write.abort();
+            try std.testing.expectEqualDeep(first_result, try handoff.Receiver.begin(a, &write, manifest));
+            try std.testing.expectEqualDeep(first_result, try handoff.Receiver.stage(a, &write, manifest, initial, first.rows));
+            try std.testing.expectEqualDeep(manifest.final, try handoff.Receiver.stage(a, &write, manifest, first_result, second.rows));
+            try std.testing.expectError(error.GraphConstraintNotReady, authority.Storage.requireAccepted(&write, id, 0, attempt));
+            try Enroll.check(&write, receiver_ns, id, cut.donor);
+            try write.commit();
+        }
+        try apply(&receiver, receiver_release, .{ .term = 1, .index = 1 });
+        try apply(&receiver, receiver_release, .{ .term = 1, .index = 2 });
+
+        var changed = publication;
+        changed.catalog_semantics[0] ^= 1;
+        var conflicting = receiver_release;
+        conflicting.dag_source_fence.?.authority_handoff = changed;
+        conflicting.dag_source_fence.?.fence = try changed.fence();
+        try std.testing.expectError(error.GraphConstraintAttemptConflict, apply(&receiver, conflicting, .{ .term = 1, .index = 3 }));
     }
 
     var receiver = try DB.open(a, receiver_path, .{ .identity_namespace = receiver_ns, .start_index_workers = false, .start_optional_runtimes = false });
@@ -1316,6 +1385,29 @@ test "relational index system DAG authority handoff resumes on reopened LSM root
     const state = try authority.Storage.requireActive(&receiver_read, id);
     try std.testing.expectEqual(try cut.successorEpoch(), state.owner_epoch);
     try std.testing.expectEqual(cut.revision, state.revision);
+    try Enroll.check(&receiver_read, receiver_ns, id, cut.receiver);
+    try std.testing.expect((try authority.SourceFence.read(&receiver_read)) == null);
+
+    const other_path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/dag-other-producer", .{tmp.sub_path});
+    defer a.free(other_path);
+    var other = try DB.open(a, other_path, .{ .identity_namespace = source_ns, .start_index_workers = false, .start_optional_runtimes = false });
+    defer other.close();
+    {
+        var write = try other.core.store.beginWriteTxn();
+        errdefer write.abort();
+        try std.testing.expectEqual(publication.catalog_semantics, try Enroll.seed(&write, source_ns, cut.donor));
+        try @import("../transactions.zig").TxnManager.stageDagSourceFence(&write, try publication.fence());
+        try write.commit();
+    }
+    var source_release = receiver_release;
+    source_release.dag_source_fence.?.namespace = namespaceBytes(source_ns);
+    try apply(&other, source_release, .{ .term = 1, .index = 1 });
+    try apply(&other, source_release, .{ .term = 1, .index = 2 });
+    var other_read = try other.core.store.beginReadTxn();
+    defer other_read.abort();
+    try Enroll.check(&other_read, source_ns, id, cut.receiver);
+    try std.testing.expectError(error.NotFound, authority.Storage.load(&other_read, id));
+    try std.testing.expect((try authority.SourceFence.read(&other_read)) == null);
 }
 
 fn graphCatalogTransferable(alloc: Allocator, catalogs: @import("artifact_inventory.zig").Catalogs, preserve_dag: bool) !bool {
