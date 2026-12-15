@@ -150,6 +150,7 @@ pub const Session = struct {
     fn initInternal(a: Allocator, graph: *const ml.Graph, seeds: []const ml.autodiff.Seed, wrt: []const Id, options: Options, direct: bool) !Session {
         var differentiated = try ml.autodiff.gradientWithSeeds(a, graph, seeds, wrt, options.gradient);
         errdefer differentiated.deinit();
+        try ml.passes.cse.shareAdjoints(a, &differentiated.graph, differentiated.forward_node_count);
         var arena = std.heap.ArenaAllocator.init(a);
         defer arena.deinit();
         const scratch = arena.allocator();

@@ -246,6 +246,11 @@ pub fn addGliner25(ctx: Context) *std.Build.Module {
     core_bench.root_module.addImport("inference_linalg", ctx.graph.inference_linalg_mod);
     core_bench.root_module.link_libc = true;
     ctx.step("bench-gliner25-core-build", "Build prepared GLiNER2.5 encoder/classifier comparison").dependOn(&b.addInstallArtifact(core_bench, .{}).step);
+    if (ctx.backend.enable_cuda) {
+        const head = b.addExecutable(.{ .name = "train-gemma4-head", .root_module = b.createModule(.{ .root_source_file = ctx.path("src/bench/gemma4_head.zig"), .target = ctx.target, .optimize = ctx.optimize, .link_libc = true }) });
+        head.root_module.addImport("inference_internal", ctx.graph.inference_internal_mod);
+        ctx.step("train-gemma4-head", "Build Gemma 4 frozen decoder CUDA qualification").dependOn(&b.addInstallArtifact(head, .{}).step);
+    }
     const gemma4_core = b.addExecutable(.{ .name = "antfly-gemma4-core", .root_module = b.createModule(.{ .root_source_file = ctx.path("src/bench/gemma4_core.zig"), .target = ctx.target, .optimize = ctx.optimize }) });
     gemma4_core.root_module.strip = ctx.strip;
     gemma4_core.root_module.addImport("inference_internal", ctx.graph.inference_internal_mod);

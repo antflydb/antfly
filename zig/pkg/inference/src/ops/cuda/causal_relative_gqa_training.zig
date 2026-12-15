@@ -15,6 +15,8 @@
 
 //! Contiguous BF16 causal GQA forward and deterministic F32 adjoints.
 const std = @import("std");
+const regions = @import("ml").graph.training.regions;
+const Attention = @import("ml").graph.training.Attention;
 const context = @import("context.zig");
 const Context = context.CudaContext;
 const buffer = @import("buffer.zig");
@@ -167,6 +169,7 @@ comptime {
 pub const Module = struct {
     program: Program = .{},
     tensor_scratch: Buffer = .{},
+    streaming: ?regions.Program(regions.Relative) = null,
 
     pub fn deinit(self: *Module, ctx: *Context) void {
         self.tensor_scratch.free(ctx);
@@ -234,24 +237,32 @@ pub const Module = struct {
             var matrix_rows: u32 = params.rows;
             var pack_args = [_]?*anyopaque{ &params, &pointers[0], &pointers[1], &pointers[2], &pointers[3], &matrix_rows, &first_head };
             try self.program.launch(ctx, .adjoint_pack, matrix_rows, batch_heads, head_dim, &pack_args);
-            for ([_]Buffer{ vector[0], vector[3] }, [_]Buffer{ vector[1], vector[2] }, [_]Buffer{ score, d_weight }) |lhs, rhs, dst| {
-                var dim: u32 = head_dim;
-                var score_product: u32 = 2;
-                var operands = [_]u64{ dst.ptr, lhs.ptr, rhs.ptr };
-                var args = [_]?*anyopaque{ &operands[0], &operands[1], &operands[2], &matrix_rows, &matrix_rows, &dim, &score_product };
-                try self.program.launch(ctx, .adjoint_contract_k8, (matrix_rows + 15) / 16, batch_heads * ((matrix_rows + 7) / 8), 32, &args);
-            }
-            var scores = [_]u64{ score.ptr, d_weight.ptr, probability.ptr, d_score.ptr };
-            var weight_args = [_]?*anyopaque{ &params, &scores[0], &scores[1], &scores[2], &scores[3], &matrix_rows, &first_head };
-            try self.program.launch(ctx, .adjoint_weights, matrix_rows, batch_heads, 128, &weight_args);
-            for ([_]Buffer{ d_score, d_score, probability }, [_]Buffer{ vector[1], vector[0], vector[3] }, vector[4..7], [_]bool{ false, true, true }) |lhs, rhs, dst, transpose| {
-                var m = matrix_rows;
-                var n: u32 = head_dim;
-                var k = matrix_rows;
-                var tr: u32 = @intFromBool(transpose);
-                var operands = [_]u64{ dst.ptr, lhs.ptr, rhs.ptr };
-                var args = [_]?*anyopaque{ &operands[0], &operands[1], &operands[2], &m, &n, &k, &tr };
-                try self.program.launch(ctx, .adjoint_contract_k8, (m + 15) / 16, batch_heads * ((n + 7) / 8), 32, &args);
+            const shape = Attention{ .rows = matrix_rows, .width = head_dim };
+            const reg = Attention.Registers(Buffer).init(.{
+                .q = vector[0],
+                .k = vector[1],
+                .v = vector[2],
+                .dc = vector[3],
+                .dq = vector[4],
+                .dk = vector[5],
+                .dv = vector[6],
+                .score = score,
+                .dp = d_weight,
+                .p = probability,
+                .ds = d_score,
+            });
+            inline for (comptime Attention.backward(.replay_scores)) |dst| {
+                if (dst == .ds) {
+                    var scores = [_]u64{ score.ptr, d_weight.ptr, probability.ptr, d_score.ptr };
+                    var weight_args = [_]?*anyopaque{ &params, &scores[0], &scores[1], &scores[2], &scores[3], &matrix_rows, &first_head };
+                    try self.program.launch(ctx, .adjoint_weights, matrix_rows, batch_heads, 128, &weight_args);
+                } else {
+                    var op = shape.product(dst);
+                    var tr: u32 = if (op.transpose_right) 2 else @intFromBool(op.transpose_left);
+                    var operands = [_]u64{ reg.get(dst).ptr, reg.get(op.left).ptr, reg.get(op.right).ptr };
+                    var args = [_]?*anyopaque{ &operands[0], &operands[1], &operands[2], &op.m, &op.n, &op.k, &tr };
+                    try self.program.launch(ctx, .adjoint_contract_k8, (op.m + 15) / 16, batch_heads * ((op.n + 7) / 8), 32, &args);
+                }
             }
             var grads = [_]u64{ vector[4].ptr, vector[5].ptr, vector[6].ptr };
             var publish_args = [_]?*anyopaque{ &params, &grads[0], &grads[1], &grads[2], &matrix_rows, &first_head };
@@ -291,7 +302,11 @@ pub const Module = struct {
 
     fn streamingBackward(self: *Module, ctx: *Context, params: *Params) !void {
         var args = [_]?*anyopaque{params};
-        try self.program.launch(ctx, .query_vjp, params.rows, params.q_heads, blockThreads(params.rows), &args);
-        try self.program.launch(ctx, .kv_vjp, params.keys, params.kv_heads, blockThreads(params.rows), &args);
+        if (self.streaming == null) self.streaming = try regions.relative(std.heap.smp_allocator, true);
+        for (self.streaming.?.steps()) |step| switch (step.op) {
+            .relative_query_vjp => try self.program.launch(ctx, .query_vjp, params.rows, params.q_heads, blockThreads(params.rows), &args),
+            .relative_kv_vjp => try self.program.launch(ctx, .kv_vjp, params.keys, params.kv_heads, blockThreads(params.rows), &args),
+            else => return error.InvalidTrainingGraph,
+        };
     }
 };

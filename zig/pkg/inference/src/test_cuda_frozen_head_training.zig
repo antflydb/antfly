@@ -96,6 +96,34 @@ fn checkGradients(softcap: bool) !void {
     var trainer = try training.Trainer.initWithProjection(allocator, &ctx, &blas, if (softcap) device_head else widened, hidden, vocab, rank, rows, if (softcap) .{ .softcapped_bf16 = cap } else .uncapped_f32, 7);
     defer trainer.deinit();
 
+    // Norm reductions reuse the BLAS workspace. An extra gradient can
+    // span several chunks, and must not overwrite the two head norms.
+    const extra_values = try allocator.alloc(f32, 65537);
+    defer allocator.free(extra_values);
+    @memset(extra_values, 0);
+    extra_values[0] = 3;
+    extra_values[65536] = 4;
+    var extra = try cuda.DeviceBuffer.alloc(&ctx, extra_values.len * 4);
+    defer extra.free(&ctx);
+    try extra.copyFromHost(&ctx, std.mem.sliceAsBytes(extra_values));
+    try trainer.a.gradient.copyFromHost(&ctx, std.mem.sliceAsBytes(extra_values)[0..trainer.a.gradient.len]);
+    try trainer.b.gradient.copyFromHost(&ctx, std.mem.sliceAsBytes(extra_values)[0..trainer.b.gradient.len]);
+    trainer.norm_plan.enabled = false;
+    const initial_norms = try trainer.gradientNorms(extra);
+    trainer.norm_plan.enabled = true;
+    try std.testing.expectEqualDeep(initial_norms, try trainer.gradientNorms(extra));
+    extra_values[0] = 0;
+    try extra.copyFromHost(&ctx, std.mem.sliceAsBytes(extra_values));
+    try std.testing.expectEqual(@as(f64, 4), (try trainer.gradientNorms(extra)).extra);
+    try std.testing.expectEqual(1, trainer.norm_plan.replays);
+    try std.testing.expectEqual(@as(f64, 0), (try trainer.gradientNorms(try extra.borrowRange(0, 4))).extra);
+    try std.testing.expectEqual(@as(f64, 4), (try trainer.gradientNorms(try extra.borrowRange(65536 * 4, 4))).extra);
+    try std.testing.expectEqual(1, trainer.norm_plan.replays);
+    try std.testing.expectError(error.InvalidShape, trainer.gradientNorms(try extra.borrowRange(0, 3)));
+    try std.testing.expectApproxEqAbs(@sqrt(@as(f64, 18)), initial_norms.head, 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f64, 5), initial_norms.extra, 1e-6);
+    try std.testing.expectEqual(initial_norms.head, try trainer.gradientNorm());
+
     var a: [rank * hidden]f32 = undefined;
     var b: [vocab * rank]f32 = undefined;
     for (&a, 0..) |*v, i| v.* = @as(f32, @floatFromInt(@as(i32, @intCast(i % 7)) - 3)) / 32;
@@ -122,6 +150,26 @@ fn checkGradients(softcap: bool) !void {
             entry.* = saved;
             try std.testing.expectApproxEqAbs((high - low) / (2 * eps), @as(f64, actual), 0.00001);
         }
+    }
+    if (softcap) {
+        // Reuse the raw projection from the first forward. The softcap and
+        // adapter VJP must be identical for a quantized decoder's cached logits.
+        var cached = try training.Trainer.init(allocator, &ctx, &blas, null, hidden, vocab, rank, rows, cap, 7);
+        defer cached.deinit();
+        try std.testing.expectEqual(0, cached.base_logits.len);
+        try cached.replaceWeights(std.mem.asBytes(&a), std.mem.asBytes(&b));
+        const projected: training.Batch = .{ .f32 = batch.f32, .projected = trainer.base_logits, .targets = batch.targets, .rows = rows };
+        try std.testing.expectError(error.InvalidShape, cached.evaluate(batch));
+        try std.testing.expectError(error.InvalidShape, trainer.evaluate(projected));
+        const replay = try cached.train(projected, 1, 0.01);
+        try std.testing.expectEqual(result.loss, replay.loss);
+        var replay_a: @TypeOf(a) = undefined;
+        var replay_b: @TypeOf(b) = undefined;
+        try cached.a.gradient.copyToHost(&ctx, std.mem.asBytes(&replay_a));
+        try cached.b.gradient.copyToHost(&ctx, std.mem.asBytes(&replay_b));
+        try ctx.synchronize();
+        try std.testing.expectEqualSlices(f32, &grad_a, &replay_a);
+        try std.testing.expectEqualSlices(f32, &grad_b, &replay_b);
     }
     const new_loss = try trainer.evaluate(batch);
     try std.testing.expect(new_loss < result.loss);
@@ -228,6 +276,101 @@ test "CUDA frozen vocabulary LoRA FP32 AdamW reproduces fused optimizer weights 
             try ctx.synchronize();
             try std.testing.expectEqualSlices(u32, &expected, &actual);
         }
+    }
+}
+
+test "CUDA frozen vocabulary LoRA checkpoint restores all slots and rejects a finite bit flip" {
+    const state = @import("finetune/cuda_lora_state.zig");
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(dir);
+    const file = try std.fs.path.join(a, &.{ dir, state.file_name });
+    defer a.free(file);
+    var ctx = try Context.initDefault();
+    defer ctx.deinit();
+    const values = [_]f32{ -1, -2, 3, 4, 5, 6 };
+    var device = try cuda.DeviceBuffer.alloc(&ctx, 24);
+    defer device.free(&ctx);
+    var slots: [6]cuda.DeviceBuffer = undefined;
+    for (&slots, 0..) |*slot, i| slot.* = try device.borrowRange(i * 4, 4);
+    try device.copyFromHost(&ctx, std.mem.asBytes(&values));
+    const identity: state.Digest = @splat(7);
+    try state.save(a, io, dir, &ctx, slots, 3, identity);
+    var restored: [6]f32 = @splat(0);
+    try device.copyFromHost(&ctx, std.mem.asBytes(&restored));
+    try ctx.synchronize();
+    try std.testing.expectError(error.InvalidLoraTrainingState, state.restore(a, io, file, &ctx, slots, 3, identity));
+    try std.testing.expectError(error.LoraTrainingStateConfigurationMismatch, state.restore(a, io, file, &ctx, slots, 4, @splat(8)));
+    try std.testing.expectEqual(3, try state.restore(a, io, file, &ctx, slots, 4, identity));
+    try device.copyToHost(&ctx, std.mem.asBytes(&restored));
+    try ctx.synchronize();
+    try std.testing.expectEqualSlices(f32, &values, &restored);
+    const bytes = try tmp.dir.readFileAlloc(io, state.file_name, a, .limited(8192));
+    defer a.free(bytes);
+    const offset = 8 + std.mem.readInt(u64, bytes[0..8], .little);
+    bytes[offset + 4] ^= 1;
+    try tmp.dir.writeFile(io, .{ .sub_path = state.file_name, .data = bytes });
+    try std.testing.expectError(error.TrainingStateChecksumMismatch, state.restore(a, io, file, &ctx, slots, 4, identity));
+}
+
+test "CUDA frozen vocabulary LoRA validation history covers all optimizer slots" {
+    const state = @import("finetune/cuda_lora_state.zig");
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(dir);
+    const file = try std.fs.path.join(a, &.{ dir, state.file_name });
+    defer a.free(file);
+    var ctx = try Context.initDefault();
+    defer ctx.deinit();
+    const values = [_]f32{ -1, -2, 3, 4, 5, 6, 7, 8, 9 };
+    var device = try cuda.DeviceBuffer.alloc(&ctx, @sizeOf(@TypeOf(values)));
+    defer device.free(&ctx);
+    var slots: [9]cuda.DeviceBuffer = undefined;
+    for (&slots, 0..) |*slot, i| slot.* = try device.borrowRange(i * 4, 4);
+    try device.copyFromHost(&ctx, std.mem.asBytes(&values));
+    const identity: state.Digest = @splat(7);
+    const history: state.History = @splat(15);
+    try state.saveProgress(a, io, dir, &ctx, slots, 3, identity, &history);
+    var restored: state.History = undefined;
+    try std.testing.expectEqual(3, try state.restoreProgress(a, io, file, &ctx, slots, 4, identity, &restored));
+    try std.testing.expectEqual(history, restored);
+    const bytes = try tmp.dir.readFileAlloc(io, state.file_name, a, .limited(8192));
+    defer a.free(bytes);
+    const offset = 8 + std.mem.readInt(u64, bytes[0..8], .little);
+    // Corrupt the last moment, then a validation-history byte.
+    for ([_]usize{ 8, 9 + 34 }) |idx| {
+        bytes[offset + idx * 4] ^= 1;
+        try tmp.dir.writeFile(io, .{ .sub_path = state.file_name, .data = bytes });
+        try std.testing.expectError(error.TrainingStateChecksumMismatch, state.restoreProgress(a, io, file, &ctx, slots, 4, identity, &restored));
+        bytes[offset + idx * 4] ^= 1;
+    }
+}
+
+test "CUDA frozen vocabulary LoRA accumulation and clipping reuse the window" {
+    const Window = @import("finetune/cuda_gradient_window.zig").Window(1);
+    var ctx = try Context.initDefault();
+    defer ctx.deinit();
+    var grad = try cuda.DeviceBuffer.alloc(&ctx, 4 * 4);
+    defer grad.free(&ctx);
+    var window = try Window.init(&ctx, .{grad}, true, true);
+    defer window.deinit(&ctx);
+    const gradients = [_][4]f32{ .{ 2, -2, 1, 2 }, .{ 1, -4, 4, 0 }, .{ 3, 3, -2, 4 } };
+    for (0..2) |_| {
+        for (&gradients, 0..) |*row, i| {
+            try grad.copyFromHost(&ctx, std.mem.asBytes(row));
+            try window.add(&ctx, .{grad}, i, 3);
+        }
+        try window.scale(&ctx, .{grad}, 0.5);
+        var actual: [4]f32 = undefined;
+        try grad.copyToHost(&ctx, std.mem.asBytes(&actual));
+        try ctx.synchronize();
+        try std.testing.expectEqualSlices(f32, &.{ 1, -0.5, 0.5, 1 }, &actual);
     }
 }
 

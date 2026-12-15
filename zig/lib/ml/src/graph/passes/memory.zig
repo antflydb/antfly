@@ -246,21 +246,15 @@ pub fn planBuffers(
             iv.buffer_slot = slot;
         } else {
             // Try to reuse an expired slot with sufficient size
-            var best_slot: ?u32 = null;
+            var fit = BestFit{ .required = size };
             for (slot_ends.items, 0..) |end, idx| {
-                if (end < iv.start and slot_sizes.items[idx] >= size) {
-                    best_slot = @intCast(idx);
-                    break;
-                }
+                if (end < iv.start) fit.consider(idx, slot_sizes.items[idx]);
             }
 
-            if (best_slot) |slot| {
+            if (fit.index) |index| {
+                const slot: u32 = @intCast(index);
                 iv.buffer_slot = slot;
                 slot_ends.items[slot] = iv.end;
-                // Grow slot if this tensor is larger
-                if (size > slot_sizes.items[slot]) {
-                    slot_sizes.items[slot] = size;
-                }
             } else {
                 // Allocate new slot
                 const slot: u32 = @intCast(slot_ends.items.len);
@@ -488,4 +482,32 @@ test "alias liveness caller scratch matches owned results and validates before m
     try std.testing.expectEqualSlices(u32, &original, &result);
     try std.testing.expectError(error.InvalidAliasScratch, computeAliasLastUseInto(&result, &original, &sources, &.{}, .{}));
     try std.testing.expectEqualSlices(u32, &original, &result);
+}
+
+/// Shared storage policy for graph slots, resident allocations and arena
+/// holes. Callers filter for liveness, backend, alignment and aliasing.
+/// Stable ties preserve recording order.
+pub const BestFit = struct {
+    required: u64,
+    index: ?usize = null,
+    capacity: u64 = 0,
+
+    pub fn consider(self: *BestFit, index: usize, capacity: u64) void {
+        if (capacity < self.required or (self.index != null and capacity >= self.capacity)) return;
+        self.index = index;
+        self.capacity = capacity;
+    }
+};
+
+pub fn alignedBytes(bytes: usize, alignment: usize) !usize {
+    if (!std.math.isPowerOfTwo(alignment)) return error.InvalidAlignment;
+    return (try std.math.add(usize, bytes, alignment - 1)) & ~(alignment - 1);
+}
+
+test "arena placement respects capacities, stable ties and alignment overflow" {
+    var fit = BestFit{ .required = 7 };
+    for ([_]u64{ 4, 20, 8, 8 }, 0..) |capacity, i| fit.consider(i, capacity);
+    try std.testing.expectEqual(2, fit.index.?);
+    try std.testing.expectEqual(512, try alignedBytes(257, 256));
+    try std.testing.expectError(error.Overflow, alignedBytes(std.math.maxInt(usize), 256));
 }

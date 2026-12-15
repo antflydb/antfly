@@ -457,3 +457,70 @@ pub const Module = struct {
         ctx.noteKernelLaunch();
     }
 };
+
+/// One stream-local norm schedule per trainer. Revalidate every binding on
+/// entry, including the optional third gradient. Only kernel launches enter
+/// capture. Callers synchronize after reading the results and before teardown.
+pub const NormPlan = struct {
+    const Key = struct {
+        inputs: [3]u64 = @splat(0),
+        lengths: [3]usize = @splat(0),
+        workspace: u64,
+        workspace_len: usize,
+    };
+    enabled: bool = false,
+    exec: driver.CUgraphExec = null,
+    key: ?Key = null,
+    replays: usize = 0,
+
+    pub fn deinit(self: *NormPlan, ctx: *Context) void {
+        ctx.destroyGraphExecChecked(&self.exec) catch @import("antfly_platform").inference_process_supervisor.restartWorker();
+        self.* = .{};
+    }
+
+    fn enqueue(math: *const Module, ctx: *Context, gradients: []const Buffer, results: Buffer, partial: Buffer) !void {
+        for (gradients, 0..) |g, i| {
+            const count = g.len / 4;
+            try math.launchNorm(ctx, .chunks, partial, g, count);
+            try math.launchNorm(ctx, .finish, try results.borrowRange(i * 4, 4), partial, (count - 1) / 65536 + 1);
+        }
+    }
+
+    fn capture(math: *const Module, ctx: *Context, gradients: []const Buffer, results: Buffer, partial: Buffer) !driver.CUgraph {
+        try ctx.beginStreamCapture(driver.CU_STREAM_CAPTURE_MODE_THREAD_LOCAL);
+        enqueue(math, ctx, gradients, results, partial) catch |err| {
+            if (ctx.endStreamCapture()) |aborted| ctx.destroyGraph(aborted) else |_| {}
+            return err;
+        };
+        return ctx.endStreamCapture();
+    }
+
+    pub fn run(self: *NormPlan, math: *const Module, ctx: *Context, gradients: []const Buffer, workspace: Buffer) !Buffer {
+        if (gradients.len == 0 or gradients.len > 3 or workspace.len <= 256) return error.InvalidShape;
+        const results = try workspace.borrowRange(0, gradients.len * 4);
+        const partial = try workspace.borrowRange(256, workspace.len - 256);
+        var key = Key{ .workspace = workspace.ptr, .workspace_len = workspace.len };
+        for (gradients, 0..) |g, i| {
+            const count = g.len / 4;
+            if (count == 0 or g.len % 4 != 0 or count > std.math.maxInt(i32) or (count - 1) / 65536 + 1 > partial.len / 4) return error.InvalidShape;
+            try @import("buffer.zig").validateRegions(2, .{ g, workspace }, .{ g.len, workspace.len }, .{ 4, 4 }, 1);
+            key.inputs[i] = g.ptr;
+            key.lengths[i] = g.len;
+        }
+        if (!self.enabled) {
+            try enqueue(math, ctx, gradients, results, partial);
+        } else if (self.exec != null and std.meta.eql(self.key.?, key)) {
+            try ctx.launchGraph(self.exec);
+            self.replays += 1;
+        } else {
+            try ctx.destroyGraphExecChecked(&self.exec);
+            self.key = null;
+            const graph = try capture(math, ctx, gradients, results, partial);
+            defer ctx.destroyGraph(graph);
+            self.exec = try ctx.instantiateGraph(graph);
+            self.key = key;
+            try ctx.launchGraph(self.exec);
+        }
+        return results;
+    }
+};

@@ -236,7 +236,7 @@ fn runImpl(io: std.Io, model: []const u8, adapter: []const u8, output: []const u
     var gpu: cuda.Runtime = undefined;
     if (use_cuda) try gpu.init();
     defer if (use_cuda) gpu.deinit();
-    const provider = if (use_cuda) {} else try Provider.create();
+    var provider = if (use_cuda) {} else try Provider.create();
     defer if (!use_cuda) provider.deinitOwned();
     const rt = if (use_cuda) &gpu else provider.raw_decode_runtime orelse return error.MetalUnavailable;
     const permissions = blk: {

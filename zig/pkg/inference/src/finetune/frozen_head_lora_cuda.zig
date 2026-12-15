@@ -13,7 +13,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! LoRA training on a frozen BF16 vocabulary projection. Each batch contains
+//! LoRA training on a frozen BF16 or precomputed vocabulary projection. Each batch contains
 //! only features for supervised tokens. A, B and optimizer state stay on CUDA.
 const std = @import("std");
 const cuda = @import("../ops/cuda/buffer.zig");
@@ -26,30 +26,59 @@ const Buffer = cuda.DeviceBuffer;
 const linear_lora = @import("../ops/cuda/linear_lora_f32.zig");
 
 pub const Batch = struct {
+    projected: Buffer = .{},
     bf16: Buffer = .{},
     f32: Buffer = .{},
     targets: Buffer = .{},
     rows: u32,
 
-    pub fn init(ctx: *Context, loss: *Loss, features: Buffer, targets: []const u32, width: u32, vocab: u32) !Batch {
+    fn checkedRows(targets: []const u32, width: u32, vocab: u32) !u32 {
         const rows = std.math.cast(u32, targets.len) orelse return error.InvalidShape;
         const count = try std.math.mul(u32, rows, width);
         if (count == 0) return error.InvalidShape;
         for (targets) |target| if (target >= vocab) return error.InvalidTrainingTarget;
+        return rows;
+    }
+
+    /// The caller retains all three regions until the readout VJP finishes.
+    /// No feature copy or device allocation when a tape is already live.
+    pub fn borrow(ctx: *Context, loss: *Loss, features: Buffer, targets: []const u32, width: u32, vocab: u32, widened: Buffer, indices: Buffer) !Batch {
+        const rows = try checkedRows(targets, width, vocab);
+        const count = rows * width;
+        const sizes = [3]usize{ @as(usize, count) * 2, @as(usize, count) * 4, targets.len * 4 };
+        try cuda.validateRegions(3, .{ features, widened, indices }, sizes, .{ 2, 4, 4 }, 1);
+        const batch = Batch{
+            .rows = rows,
+            .bf16 = try features.borrowRange(0, sizes[0]),
+            .f32 = try widened.borrowRange(0, sizes[1]),
+            .targets = try indices.borrowRange(0, sizes[2]),
+        };
+        try batch.prepare(ctx, loss, targets, count);
+        return batch;
+    }
+
+    pub fn init(ctx: *Context, loss: *Loss, features: Buffer, targets: []const u32, width: u32, vocab: u32) !Batch {
+        const rows = try checkedRows(targets, width, vocab);
+        const count = rows * width;
         var batch: Batch = .{ .rows = rows };
         errdefer batch.deinit(ctx);
         batch.bf16 = try Buffer.alloc(ctx, @as(usize, count) * 2);
         batch.f32 = try Buffer.alloc(ctx, @as(usize, count) * 4);
         batch.targets = try Buffer.alloc(ctx, targets.len * 4);
-        errdefer ctx.synchronize() catch @import("antfly_platform").inference_process_supervisor.restartWorker();
         try batch.bf16.copyFromDevice(ctx, features, batch.bf16.len);
-        try loss.convertBf16(ctx, batch.f32, batch.bf16, count);
-        try batch.targets.copyFromHost(ctx, std.mem.sliceAsBytes(targets));
-        try ctx.synchronize();
+        try batch.prepare(ctx, loss, targets, count);
         return batch;
     }
 
+    fn prepare(batch: Batch, ctx: *Context, loss: *Loss, targets: []const u32, count: u32) !void {
+        errdefer ctx.synchronize() catch @import("antfly_platform").inference_process_supervisor.restartWorker();
+        try loss.convertBf16(ctx, batch.f32, batch.bf16, count);
+        try batch.targets.copyFromHost(ctx, std.mem.sliceAsBytes(targets));
+        try ctx.synchronize();
+    }
+
     pub fn deinit(self: *Batch, ctx: *Context) void {
+        self.projected.free(ctx);
         self.targets.free(ctx);
         self.f32.free(ctx);
         self.bf16.free(ctx);
@@ -62,18 +91,24 @@ pub fn validLearningRate(rate: f64) bool {
 }
 
 pub const Parameter = struct {
+    storage: Buffer = .{},
     values: Buffer = .{},
     gradient: Buffer = .{},
     first_moment: Buffer = .{},
     second_moment: Buffer = .{},
 
     pub fn init(allocator: std.mem.Allocator, ctx: *Context, count: usize, values: ?[]const f32) !Parameter {
-        var p: Parameter = .{};
+        if (count == 0 or (values != null and values.?.len != count)) return error.InvalidShape;
+        const bytes = try std.math.mul(usize, count, @sizeOf(f32));
+        const Slot = enum { values, gradient, m, v };
+        const plan = try cuda.WorkspaceLayout(Slot).initAligned(.init(.{ .values = bytes, .gradient = bytes, .m = bytes, .v = bytes }), 16);
+        var p = Parameter{ .storage = try Buffer.alloc(ctx, plan.bytes) };
         errdefer p.deinit(ctx);
-        p.values = try Buffer.alloc(ctx, count * 4);
-        p.gradient = try Buffer.alloc(ctx, count * 4);
-        p.first_moment = try Buffer.alloc(ctx, count * 4);
-        p.second_moment = try Buffer.alloc(ctx, count * 4);
+        const views = try plan.bindNamed(p.storage);
+        p.values = views.get(.values);
+        p.gradient = views.get(.gradient);
+        p.first_moment = views.get(.m);
+        p.second_moment = views.get(.v);
         const zeros = try allocator.alloc(f32, count);
         defer allocator.free(zeros);
         @memset(zeros, 0);
@@ -86,10 +121,8 @@ pub const Parameter = struct {
     }
 
     pub fn deinit(self: *Parameter, ctx: *Context) void {
-        self.second_moment.free(ctx);
-        self.first_moment.free(ctx);
-        self.gradient.free(ctx);
-        self.values.free(ctx);
+        self.storage.free(ctx);
+        self.* = .{};
     }
 
     pub fn update(self: Parameter, ctx: *Context, optimizer: *AdamW, step: u32, rate: f64) !void {
@@ -97,15 +130,19 @@ pub const Parameter = struct {
     }
 };
 
+const parallel = @import("../ops/cuda/data_parallel.zig");
 pub const Projection = union(enum) { softcapped_bf16: f32, uncapped_f32 };
-
 pub const Trainer = struct {
+    world: parallel.World = .{},
+    group: ?*parallel.Group = null,
     ctx: *Context,
     blas: *Blas,
     loss: Loss = .{},
     math: TrainingMath,
+    plans: std.EnumArray(regions.ReadoutMode, ?regions.Program(regions.Readout)) = .initFill(null),
+    norm_plan: @import("../ops/cuda/training_math.zig").NormPlan = .{},
     optimizer: AdamW = .{},
-    head: Buffer,
+    head: ?Buffer,
     hidden: u32,
     vocab: u32,
     rank: u32,
@@ -119,15 +156,14 @@ pub const Trainer = struct {
     rank_rows: Buffer = .{},
     rank_gradient: Buffer = .{},
     loss_rows: Buffer = .{},
-    norm_partial: Buffer = .{},
-    norms: Buffer = .{},
+    scratch: Buffer = .{},
     host: cuda.HostBuffer = .{},
 
     pub fn init(
         allocator: std.mem.Allocator,
         ctx: *Context,
         blas: *Blas,
-        head: Buffer,
+        head: ?Buffer,
         hidden: u32,
         vocab: u32,
         rank: u32,
@@ -142,7 +178,7 @@ pub const Trainer = struct {
         allocator: std.mem.Allocator,
         ctx: *Context,
         blas: *Blas,
-        head: Buffer,
+        head: ?Buffer,
         hidden: u32,
         vocab: u32,
         rank: u32,
@@ -160,15 +196,17 @@ pub const Trainer = struct {
         const element_bytes: usize = if (projection == .softcapped_bf16) 2 else 4;
         const head_bytes = try std.math.mul(usize, @as(usize, hidden) * vocab, element_bytes);
         const rank_bytes = try std.math.mul(usize, @as(usize, max_rows) * rank, 4);
-        _ = switch (projection) {
-            .softcapped_bf16 => try cuda.validateRegion(head, head_bytes, 2),
-            .uncapped_f32 => try cuda.validateRegion(head, head_bytes, 4),
-        };
-
+        if (head) |weight| {
+            _ = switch (projection) {
+                .softcapped_bf16 => try cuda.validateRegion(weight, head_bytes, 2),
+                .uncapped_f32 => try cuda.validateRegion(weight, head_bytes, 4),
+            };
+        } else if (projection == .uncapped_f32) return error.InvalidShape;
         var self: Trainer = .{
             .ctx = ctx,
             .blas = blas,
             .math = try TrainingMath.init(ctx),
+            .norm_plan = .{ .enabled = @import("antfly_platform").env.getenvBoolDefault("ANTFLY_CUDA_TRAIN_NORM_REPLAY", false) },
             .head = head,
             .hidden = hidden,
             .vocab = vocab,
@@ -177,6 +215,13 @@ pub const Trainer = struct {
             .projection = projection,
         };
         errdefer self.deinit();
+        for (std.meta.tags(regions.ReadoutMode)) |mode| {
+            if ((mode == .features or mode == .joint) and (head == null or projection == .uncapped_f32)) continue;
+            self.plans.set(mode, try regions.readout(allocator, mode, head == null, .{
+                .linear = .{ .rows = max_rows, .inputs = hidden, .outputs = vocab },
+                .rank = rank,
+            }));
+        }
         const initial = try allocator.alloc(f32, a_count);
         defer allocator.free(initial);
         var prng = std.Random.DefaultPrng.init(seed);
@@ -185,22 +230,31 @@ pub const Trainer = struct {
         for (initial) |*value| value.* = (2 * random.float(f32) - 1) * bound;
         self.a = try Parameter.init(allocator, ctx, a_count, initial);
         self.b = try Parameter.init(allocator, ctx, b_count, null);
-        self.workspace = try Buffer.alloc(ctx, 8 * 1024 * 1024);
-        self.base_logits = try Buffer.alloc(ctx, logits_bytes);
-        self.delta = try Buffer.alloc(ctx, logits_bytes);
-        self.rank_rows = try Buffer.alloc(ctx, rank_bytes);
-        self.rank_gradient = try Buffer.alloc(ctx, self.rank_rows.len);
-        self.loss_rows = try Buffer.alloc(ctx, @as(usize, max_rows) * 4);
-        self.norm_partial = try Buffer.alloc(ctx, ((@max(a_count, b_count) - 1) / 65536 + 1) * 4);
-        self.norms = try Buffer.alloc(ctx, 8);
-        self.host = try cuda.HostBuffer.alloc(ctx, @max(self.loss_rows.len, self.norms.len));
+        const Slot = enum { workspace, rank_rows, rank_gradient, delta, base, loss };
+        const plan = try cuda.WorkspaceLayout(Slot).initAligned(.init(.{
+            .workspace = 8 * 1024 * 1024,
+            .rank_rows = rank_bytes,
+            .rank_gradient = rank_bytes,
+            .delta = logits_bytes,
+            .base = if (head != null) logits_bytes else 0,
+            .loss = @as(usize, max_rows) * 4,
+        }), 16);
+        self.scratch = try Buffer.alloc(ctx, plan.bytes);
+        const views = try plan.bindNamed(self.scratch);
+        self.workspace = views.get(.workspace);
+        self.rank_rows = views.get(.rank_rows);
+        self.rank_gradient = views.get(.rank_gradient);
+        self.delta = views.get(.delta);
+        self.base_logits = views.get(.base);
+        self.loss_rows = views.get(.loss);
+        self.host = try cuda.HostBuffer.alloc(ctx, @max(self.loss_rows.len, 3 * @sizeOf(f32)));
         return self;
     }
 
     pub fn deinit(self: *Trainer) void {
         self.ctx.synchronize() catch @import("antfly_platform").inference_process_supervisor.restartWorker();
-        for ([_]*Buffer{ &self.norms, &self.norm_partial, &self.loss_rows, &self.rank_gradient, &self.rank_rows, &self.delta, &self.base_logits, &self.workspace }) |allocation|
-            allocation.free(self.ctx);
+        self.norm_plan.deinit(self.ctx);
+        self.scratch.free(self.ctx);
         self.host.free(self.ctx);
         self.b.deinit(self.ctx);
         self.a.deinit(self.ctx);
@@ -210,22 +264,18 @@ pub const Trainer = struct {
     }
 
     pub fn evaluate(self: *Trainer, batch: Batch) !f64 {
-        if (batch.rows == 0 or batch.rows > self.max_rows) return error.InvalidShape;
-        if (self.projection == .softcapped_bf16) {
-            try self.blas.matmulBf16WeightF32Out(self.ctx, self.base_logits, batch.bf16, self.head, self.workspace, batch.rows, self.hidden, self.vocab);
-        } else {
-            try self.blas.matmulF32WeightF32OutWithWorkspace(self.ctx, self.base_logits, batch.f32, self.head, self.workspace, batch.rows, self.hidden, self.vocab);
-        }
-        try self.blas.matmulF32WeightF32OutWithWorkspace(self.ctx, self.rank_rows, batch.f32, self.a.values, self.workspace, batch.rows, self.hidden, self.rank);
-        try self.blas.matmulF32WeightF32OutWithWorkspace(self.ctx, self.delta, self.rank_rows, self.b.values, self.workspace, batch.rows, self.rank, self.vocab);
+        return self.runReadout(batch, .score, .{});
+    }
+
+    fn readLoss(self: *Trainer, rows: u32, delta: Buffer, base: Buffer, targets: Buffer) !f64 {
         switch (self.projection) {
-            .uncapped_f32 => try self.loss.lossAndVjp(self.ctx, self.delta, self.loss_rows, self.base_logits, batch.targets, batch.rows, self.vocab, 1, .uncapped),
+            .uncapped_f32 => try self.loss.lossAndVjp(self.ctx, delta, self.loss_rows, base, targets, rows, self.vocab, 1, .uncapped),
             .softcapped_bf16 => |cap| {
                 const wide = self.blas.training_classic_bf16 != null and self.vocab >= 65536 and std.math.isFinite(1.0 / cap);
-                try self.loss.lossAndVjp(self.ctx, self.delta, self.loss_rows, self.base_logits, batch.targets, batch.rows, self.vocab, cap, if (wide) .wide_log_softmax else .fused);
+                try self.loss.lossAndVjp(self.ctx, delta, self.loss_rows, base, targets, rows, self.vocab, cap, if (wide) .wide_log_softmax else .fused);
             },
         }
-        const host = self.host.bytes()[0 .. @as(usize, batch.rows) * 4];
+        const host = self.host.bytes()[0 .. @as(usize, rows) * 4];
         try self.loss_rows.copyToHost(self.ctx, host);
         try self.ctx.synchronize();
         var total: f64 = 0;
@@ -233,7 +283,7 @@ pub const Trainer = struct {
             if (!std.math.isFinite(nll)) return error.NonFiniteTrainingLoss;
             total += nll;
         }
-        return total / @as(f64, @floatFromInt(batch.rows));
+        return total / @as(f64, @floatFromInt(rows));
     }
 
     fn adapterAdjoint(self: *const Trainer, batch: Batch) linear_lora.Adjoint {
@@ -250,77 +300,125 @@ pub const Trainer = struct {
     /// supervised vocabulary loss. The frozen BF16 contraction reads rounded
     /// logit gradients and accumulates to F32. The LoRA branch stays F32.
     pub fn seedFeatureGradient(self: *Trainer, batch: Batch, output: Buffer) !f64 {
-        return self.featureAdjoint(batch, output, false);
+        return self.runReadout(batch, .features, output);
     }
 
     pub fn seedTrainingGradient(self: *Trainer, batch: Batch, output: Buffer) !f64 {
-        return self.featureAdjoint(batch, output, true);
+        return self.runReadout(batch, .joint, output);
     }
 
-    fn featureAdjoint(self: *Trainer, batch: Batch, output: Buffer, train_head: bool) !f64 {
-        if (self.projection == .uncapped_f32) return error.UnsupportedFeatureAdjoint;
-        const count = try std.math.mul(u32, batch.rows, self.hidden);
-        const logit_count = try std.math.mul(u32, batch.rows, self.vocab);
-        try cuda.validateRegions(3, .{ batch.bf16, batch.f32, output }, .{
-            @as(usize, count) * 2, @as(usize, count) * 4, @as(usize, count) * 4,
-        }, .{ 2, 4, 4 }, 2);
-        const loss = try self.evaluate(batch);
-        const rounded = try self.base_logits.borrowRange(0, @as(usize, logit_count) * 2);
-        var adapter = try Buffer.alloc(self.ctx, @as(usize, count) * 4);
-        defer adapter.free(self.ctx);
-        errdefer self.ctx.synchronize() catch @import("antfly_platform").inference_process_supervisor.restartWorker();
-        try self.loss.convertF32(self.ctx, rounded, self.delta, logit_count);
-        _ = try self.blas.matmulBf16WeightInputGradientF32OutWithTuning(
-            self.ctx,
-            output,
-            rounded,
-            self.head,
-            self.workspace,
-            batch.rows,
-            self.hidden,
-            self.vocab,
-            .{},
-        );
+    fn runReadout(self: *Trainer, batch: Batch, mode: regions.ReadoutMode, output: Buffer) !f64 {
+        const program = if (self.plans.getPtrConst(mode).*) |*plan| plan else return error.UnsupportedFeatureAdjoint;
+        if (batch.rows == 0 or batch.rows > self.max_rows or (self.head != null and batch.projected.len != 0)) return error.InvalidShape;
+        const features = mode == .features or mode == .joint;
+        const count = if (features) try std.math.mul(u32, batch.rows, self.hidden) else 0;
+        const logit_count = if (features) try std.math.mul(u32, batch.rows, self.vocab) else 0;
+        var overflow: Buffer = .{};
+        defer overflow.free(self.ctx);
         var backward = self.adapterAdjoint(batch);
-        backward.input = adapter;
-        if (train_head) backward.weights = .{ .a = self.a.gradient, .b = self.b.gradient };
-        try linear_lora.backward(self.ctx, self.blas, backward);
-        try self.loss.accumulateF32(self.ctx, output, adapter, count);
-        try self.ctx.synchronize();
-        return loss;
+        if (features) {
+            try cuda.validateRegions(3, .{ batch.bf16, batch.f32, output }, .{
+                @as(usize, count) * 2, @as(usize, count) * 4, @as(usize, count) * 4,
+            }, .{ 2, 4, 4 }, 2);
+            // The rounded frozen gradient dies before the adapter input VJP.
+            const bytes = @as(usize, count) * 4;
+            if (bytes > self.base_logits.len) overflow = try Buffer.alloc(self.ctx, bytes);
+            backward.input = if (overflow.len != 0) overflow else try self.base_logits.borrowRange(0, bytes);
+        }
+        if (mode == .weights or mode == .joint) backward.weights = .{ .a = self.a.gradient, .b = self.b.gradient };
+        const rule = if (mode != .score) try linear_lora.validate(backward) else null;
+        const lowering = linear_lora.Lowering{ .ctx = self.ctx, .blas = self.blas, .workspace = self.workspace };
+        const reg = std.EnumArray(regions.Readout, Buffer).init(.{
+            .x = batch.f32,
+            .frozen = self.head orelse .{},
+            .a = self.a.values,
+            .b = self.b.values,
+            .labels = batch.targets,
+            .policy = .{},
+            .cached = batch.projected,
+            .base = self.base_logits,
+            .rank = self.rank_rows,
+            .delta = self.delta,
+            .seed = self.delta,
+            .frozen_dx = output,
+            .dz = self.rank_gradient,
+            .db = self.b.gradient,
+            .da = self.a.gradient,
+            .dx = backward.input,
+            .combined = output,
+        });
+        var loss: ?f64 = null;
+        errdefer self.ctx.synchronize() catch @import("antfly_platform").inference_process_supervisor.restartWorker();
+        for (program.steps()) |step| {
+            const dst = reg.get(step.dst);
+            const lhs = reg.get(step.args[0]);
+            const rhs = reg.get(step.args[1]);
+            switch (step.op) {
+                .frozen_projection => if (self.projection == .uncapped_f32)
+                    try self.blas.matmulF32WeightF32OutWithWorkspace(self.ctx, dst, lhs, rhs, self.workspace, batch.rows, self.hidden, self.vocab)
+                else
+                    try self.blas.matmulBf16WeightF32Out(self.ctx, dst, batch.bf16, rhs, self.workspace, batch.rows, self.hidden, self.vocab),
+                .linear => {
+                    const inner = step.dst == .rank;
+                    try self.blas.matmulF32WeightF32OutWithWorkspace(self.ctx, dst, lhs, rhs, self.workspace, batch.rows, if (inner) self.hidden else self.rank, if (inner) self.rank else self.vocab);
+                },
+                .vocabulary_loss_vjp => loss = try self.readLoss(batch.rows, lhs, rhs, reg.get(step.args[2])),
+                .frozen_projection_vjp => {
+                    const rounded = try self.base_logits.borrowRange(0, @as(usize, logit_count) * 2);
+                    try self.loss.convertF32(self.ctx, rounded, lhs, logit_count);
+                    _ = try self.blas.matmulBf16WeightInputGradientF32OutWithTuning(self.ctx, dst, rounded, rhs, self.workspace, batch.rows, self.hidden, self.vocab, .{});
+                },
+                .linear_input_vjp, .linear_weight_vjp => switch (step.dst) {
+                    inline .dz, .db, .da, .dx => |name| {
+                        const target = comptime std.meta.stringToEnum(graph.LowRank.Target, @tagName(name)).?;
+                        try lowering.contract(target, rule.?.product(target), dst, lhs, rhs);
+                    },
+                    else => unreachable,
+                },
+                .accumulate => try self.loss.accumulateF32(self.ctx, lhs, rhs, count),
+                else => unreachable,
+            }
+        }
+        if (features) try self.ctx.synchronize();
+        return loss orelse error.InvalidTrainingGraph;
     }
 
     pub fn train(self: *Trainer, batch: Batch, step: u32, rate: f64) !struct { loss: f64, gradient_norm: f64 } {
         if (step == 0 or step > 16777216 or !validLearningRate(rate)) return error.InvalidOptimizerState;
-        const loss = try self.evaluate(batch);
-        var backward = self.adapterAdjoint(batch);
-        backward.weights = .{ .a = self.a.gradient, .b = self.b.gradient };
-        try linear_lora.backward(self.ctx, self.blas, backward);
-        const norm = try self.gradientNorm();
-        try self.update(step, rate);
-        try self.ctx.synchronize();
-        return .{ .loss = loss, .gradient_norm = norm };
+        var region = HeadUpdate{ .trainer = self, .batch = batch, .step = step, .rate = rate };
+        const result = try graph.Update.single(&region);
+        return .{ .loss = result.loss, .gradient_norm = result.gradient_norm };
     }
 
     pub fn gradientNorm(self: *Trainer) !f64 {
-        for ([_]Parameter{ self.a, self.b }, 0..) |p, i| {
-            const count = p.gradient.len / 4;
-            const chunks = (count - 1) / 65536 + 1;
-            try self.math.launchNorm(self.ctx, .chunks, self.norm_partial, p.gradient, count);
-            try self.math.launchNorm(self.ctx, .finish, try self.norms.borrowRange(i * 4, 4), self.norm_partial, chunks);
-        }
-        const host = self.host.bytes()[0..8];
-        try self.norms.copyToHost(self.ctx, host);
+        const norms = try self.gradientNorms(null);
+        return norms.head;
+    }
+
+    /// GEMM workspace is idle during reduction. Combine all device scalars
+    /// into one readback while retaining the original head-first FP64 norm.
+    pub fn gradientNorms(self: *Trainer, extra: ?Buffer) !struct { head: f64, extra: f64 } {
+        const bytes: usize = if (extra != null) 12 else 8;
+        const gradients = [_]Buffer{ self.a.gradient, self.b.gradient, extra orelse .{} };
+        const results = try self.norm_plan.run(&self.math, self.ctx, gradients[0 .. bytes / 4], self.workspace);
+        const host = self.host.bytes()[0..bytes];
+        try results.copyToHost(self.ctx, host);
         try self.ctx.synchronize();
         const norms = std.mem.bytesAsSlice(f32, host);
-        const norm = @sqrt(@as(f64, norms[0]) * norms[0] + @as(f64, norms[1]) * norms[1]);
-        if (!std.math.isFinite(norm)) return error.NonFiniteTrainingGradient;
-        return norm;
+        for (norms) |value| if (!std.math.isFinite(value)) return error.NonFiniteTrainingGradient;
+        return .{ .head = @sqrt(@as(f64, norms[0]) * norms[0] + @as(f64, norms[1]) * norms[1]), .extra = if (extra != null) norms[2] else 0 };
     }
 
     pub fn update(self: *Trainer, step: u32, rate: f64) !void {
         try self.a.update(self.ctx, &self.optimizer, step, rate);
         try self.b.update(self.ctx, &self.optimizer, step, rate);
+    }
+
+    pub fn verifyState(self: *Trainer) !void {
+        if (self.group) |group| try group.verifyState(self.ctx, [_]Buffer{
+            self.a.values, self.a.first_moment, self.a.second_moment,
+            self.b.values, self.b.first_moment, self.b.second_moment,
+        });
     }
 
     pub fn weights(self: *const Trainer) [2]Buffer {
@@ -333,5 +431,31 @@ pub const Trainer = struct {
         try self.a.values.copyFromHost(self.ctx, weights_a);
         try self.b.values.copyFromHost(self.ctx, weights_b);
         try self.ctx.synchronize();
+    }
+};
+
+const regions = graph.regions;
+const graph = @import("ml").graph.training;
+
+const HeadUpdate = struct {
+    trainer: *Trainer,
+    batch: Batch,
+    step: u32,
+    rate: f64,
+
+    pub fn lossAndVjp(self: *@This(), _: usize) !f64 {
+        return self.trainer.runReadout(self.batch, .weights, .{});
+    }
+    pub fn reduce(self: *@This(), comptime op: graph.Reduction) !void {
+        if (op != .mean) @compileError("expected mean of independent gradients");
+        const t = self.trainer;
+        if (t.group) |group| try group.average([_]Buffer{ t.a.gradient, t.b.gradient });
+    }
+    pub fn norm(self: *@This()) !f64 {
+        return self.trainer.gradientNorm();
+    }
+    pub fn apply(self: *@This()) !void {
+        try self.trainer.update(self.step, self.rate);
+        try self.trainer.ctx.synchronize();
     }
 };

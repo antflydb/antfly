@@ -27,7 +27,7 @@ const Context = @import("../ops/cuda/context.zig").CudaContext;
 const Math = @import("../ops/cuda/softcapped_cross_entropy.zig").Module;
 const Buffer = cuda.DeviceBuffer;
 
-pub const block_slots = 5;
+pub const block_slots = checkpoint.residual_slots;
 pub const Bindings = [checkpoint.layer_count]attn_backward.Adapters;
 const captured_slots = checkpoint.visit_count + 1;
 
@@ -36,9 +36,6 @@ pub const Visit = struct {
     ffn_input: Buffer,
     convolved_attention: Buffer,
     residual: Buffer,
-    stack: [block_slots]usize = undefined,
-    depth: usize = undefined,
-    bank: [2]usize = undefined,
 };
 
 pub const Temp = enum {
@@ -71,7 +68,11 @@ pub const Temp = enum {
 
 pub const BackwardStage = enum { ffn_output, ffn_input, attention_stencil, attention_projected, query_source, key_source, value_source, residual };
 
+const ir = @import("ml").graph.training.regions;
+const VisitPlans = std.EnumArray(ir.VisitMode, ir.Program(ir.Visit));
+
 pub const Tape = struct {
+    programs: VisitPlans,
     round_residual_updates: bool = false,
     ctx: *Context,
     rows: u32,
@@ -87,9 +88,7 @@ pub const Tape = struct {
     ffn: moe.Workspace,
     math: Math = .{},
     adapters: *const Bindings,
-    stack: [block_slots]usize = @splat(0),
-    bank: [2]usize = @splat(0),
-    prelude: usize = 0,
+    plan: checkpoint.TrainingPlan = undefined,
     ready: bool = false,
     backward_replay: if (builtin.is_test) ?struct { stage: BackwardStage, values: Buffer } else void = if (builtin.is_test) null else {},
     backward_trace: if (builtin.is_test) Buffer else void = if (builtin.is_test) .{} else {},
@@ -172,18 +171,12 @@ pub const Tape = struct {
             .a_grad = adapter * weights.lora_projection_weights.len,
             .b_grad = adapter * weights.lora_projection_weights.len,
         });
-        offset = 0;
-        var starts: std.EnumArray(Temp, usize) = undefined;
-        for (std.enums.values(Temp)) |id| {
-            offset = std.mem.alignForward(usize, offset, 256);
-            starts.set(id, offset);
-            offset = try std.math.add(usize, offset, sizes.get(id));
-        }
-        var scratch = try Buffer.alloc(ctx, offset);
+        const plan = try cuda.WorkspaceLayout(Temp).init(sizes);
+        var scratch = try Buffer.alloc(ctx, plan.bytes);
         errdefer scratch.free(ctx);
-        var regions: std.EnumArray(Temp, Buffer) = undefined;
-        for (std.enums.values(Temp)) |id|
-            regions.set(id, try scratch.borrowRange(starts.get(id), sizes.get(id)));
+        var programs = VisitPlans.initUndefined();
+        for (std.meta.tags(ir.VisitMode)) |mode| programs.set(mode, try ir.routedVisit(std.heap.smp_allocator, mode));
+        const regions = try plan.bindNamed(scratch);
         return .{
             .ctx = ctx,
             .rows = rows,
@@ -192,6 +185,7 @@ pub const Tape = struct {
             .forward_storage = forward,
             .scratch = scratch,
             .regions = regions,
+            .programs = programs,
             .visits = visits,
             .input = initial,
             .features = features,

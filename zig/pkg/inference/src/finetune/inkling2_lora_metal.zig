@@ -149,28 +149,57 @@ const Model = struct {
     fn step(m: *Model, e: Example, step_number: u32, per_token: ?[]f32, captured_gradient: ?[]f32) !f64 {
         var t = tape.Tape.init(m.decoder.runtime, false);
         defer t.deinit();
+        var region = UpdateRegion{ .model = m, .tape_state = &t, .example = e, .step_number = step_number, .per_token = per_token, .captured_gradient = captured_gradient };
+        return (try training.Update.single(&region)).loss;
+    }
+};
+
+const training = @import("ml").graph.training;
+const UpdateRegion = struct {
+    model: *Model,
+    tape_state: *tape.Tape,
+    example: Example,
+    step_number: u32,
+    per_token: ?[]f32,
+    captured_gradient: ?[]f32,
+
+    pub fn lossAndVjp(self: *@This(), _: usize) !f64 {
+        const m = self.model;
         {
-            try metal.beginFrame(t.rt);
-            errdefer metal.cancelFrame(t.rt) catch {};
-            try t.zero(&m.flat.gradient);
-            try metal.submitFrame(t.rt);
-            try metal.waitFrame(t.rt);
+            try metal.beginFrame(m.decoder.runtime);
+            errdefer metal.cancelFrame(m.decoder.runtime) catch {};
+            try self.tape_state.zero(&m.flat.gradient);
+            try metal.submitFrame(m.decoder.runtime);
+            try metal.waitFrame(m.decoder.runtime);
         }
-        const loss = try graph.run(m.decoder, &m.bindings(), e.inputs, e.targets, true, per_token, null);
+
+        return graph.run(m.decoder, &m.bindings(), self.example.inputs, self.example.targets, true, self.per_token, null);
+    }
+    pub fn reduce(_: *@This(), comptime op: training.Reduction) !void {
+        if (op != .mean) @compileError("expected per-conversation mean");
+        // Single-rank Metal already holds the complete gradient.
+    }
+    pub fn norm(self: *@This()) !f64 {
+        const m = self.model;
         var sums = try allocate(m.provider, 1);
         defer sums.deinit();
         const g = m.flat.gradient;
         if (!try metal.decoderRuntimeTrainingSumSquaresManyF32(m.provider, &.{g}, &.{g.elemCount()}, sums)) return error.MetalGradientNormUnavailable;
-        var norm: [1]f32 = undefined;
-        try sums.downloadF32Into(&norm);
-        if (!std.math.isFinite(norm[0]) or norm[0] <= 0) return error.InvalidTrainingGradient;
-        if (captured_gradient) |out| try g.downloadF32Into(out);
+        var squared: [1]f32 = undefined;
+        try sums.downloadF32Into(&squared);
+        if (!std.math.isFinite(squared[0]) or squared[0] <= 0) return error.InvalidTrainingGradient;
+        if (self.captured_gradient) |out| try g.downloadF32Into(out);
+
+        return @sqrt(@as(f64, squared[0]));
+    }
+    pub fn apply(self: *@This()) !void {
+        const m = self.model;
+        const t = self.tape_state;
         try metal.beginFrame(t.rt);
         errdefer metal.cancelFrame(t.rt) catch {};
-        try t.adamStep(&m.flat.values, &m.flat.gradient, &m.flat.m, &m.flat.v, m.opts.rate, step_number);
+        try t.adamStep(&m.flat.values, &m.flat.gradient, &m.flat.m, &m.flat.v, m.opts.rate, self.step_number);
         try metal.submitFrame(t.rt);
         try metal.waitFrame(t.rt);
-        return loss;
     }
 };
 const training_version = "metal-sequence-routed-lora-v10";

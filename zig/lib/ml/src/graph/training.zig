@@ -1,0 +1,610 @@
+// Copyright 2026 Antfly, Inc.
+// SPDX-License-Identifier: Apache-2.0
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Resident training regions for fused operators with custom adjoints.
+//! Specialize at comptime so the executor can keep device values opaque,
+//! inline command encoding, and never allocate a graph per update.
+//! A lowering owns the buffers and stream. Only scalars cross this boundary.
+const std = @import("std");
+pub const regions = @import("training_regions.zig");
+test {
+    _ = regions;
+}
+
+pub const Reduction = enum { sum, mean };
+
+/// A shared objective consumes all partitions before it can seed any VJP.
+/// Each rank replays only the rows it contributed. Normalization belongs
+/// to the objective, so both the embedding and gradient joins are sums.
+pub fn jointVjp(executor: anytype, partitions: usize) !f32 {
+    if (partitions == 0) return error.EmptyTrainingBatch;
+    for (0..partitions) |i| try executor.forward(i);
+    try executor.join(.sum);
+    const loss = try executor.loss();
+    for (0..partitions) |i| try executor.vjp(i);
+    try executor.reduce(.sum);
+    return loss;
+}
+
+/// Independent per-example objectives. The VJP produces a fresh local
+/// gradient. Fold the window locally, reduce once, then measure and clip
+/// the *reduced* gradient before touching weights or optimizer state.
+/// With one microbatch the gradient already occupies its destination.
+pub const Update = struct {
+    microbatches: u32 = 1,
+
+    pub fn single(executor: anytype) !Result {
+        return (Update{}).run(executor, false);
+    }
+
+    pub const Result = struct { loss: f64, gradient_norm: f64, scale: f32 };
+
+    pub fn execute(plan: Update, executor: anytype) !Result {
+        return plan.run(executor, true);
+    }
+
+    fn run(plan: Update, executor: anytype, comptime window: bool) !Result {
+        if (plan.microbatches == 0) return error.EmptyTrainingBatch;
+        var total: f64 = 0;
+        for (0..plan.microbatches) |i| {
+            total += try executor.lossAndVjp(i);
+            if (window and plan.microbatches > 1) try executor.accumulate(i, plan.microbatches);
+        }
+        const loss = total / @as(f64, @floatFromInt(plan.microbatches));
+        try executor.reduce(.mean);
+        const norm = try executor.norm();
+        if (!std.math.isFinite(loss)) return error.NonFiniteTrainingLoss;
+        if (!std.math.isFinite(norm) or norm < 0) return error.NonFiniteTrainingGradient;
+        const scale: f32 = if (window) try executor.clip(norm) else 1;
+        try executor.apply();
+        return .{ .loss = loss, .gradient_norm = norm, .scale = scale };
+    }
+};
+
+test "resident graph folds before reducing, clips before applying and aborts on failure" {
+    const Probe = struct {
+        gradient: f64 = 0,
+        sum: f64 = 0,
+        updates: usize = 0,
+        fail: bool = false,
+        pub fn lossAndVjp(p: *@This(), i: usize) !f64 {
+            p.gradient = if (i == 0) 2 else 6;
+            return p.gradient;
+        }
+        pub fn accumulate(p: *@This(), _: usize, count: u32) !void {
+            p.sum += p.gradient / @as(f64, @floatFromInt(count));
+            p.gradient = p.sum;
+        }
+        pub fn reduce(p: *@This(), op: Reduction) !void {
+            try std.testing.expectEqual(Reduction.mean, op);
+            try std.testing.expectEqual(4, p.gradient);
+            p.gradient = (p.gradient + 8) / 2;
+        }
+        pub fn norm(p: *@This()) !f64 {
+            return p.gradient;
+        }
+        pub fn clip(p: *@This(), value: f64) !f32 {
+            if (p.fail) return error.Abort;
+            p.gradient = value / 2;
+            return 0.5;
+        }
+        pub fn apply(p: *@This()) !void {
+            try std.testing.expectEqual(3, p.gradient);
+            p.updates += 1;
+        }
+    };
+    const plan = Update{ .microbatches = 2 };
+    var probe = Probe{};
+    const result = try plan.execute(&probe);
+    try std.testing.expectEqual(4, result.loss);
+    try std.testing.expectEqual(6, result.gradient_norm);
+    try std.testing.expectEqual(1, probe.updates);
+    var aborted = Probe{ .fail = true };
+    try std.testing.expectError(error.Abort, plan.execute(&aborted));
+    try std.testing.expectEqual(0, aborted.updates);
+}
+
+test "resident graph joint objective seeds all VJPs before a single gradient SUM" {
+    const Probe = struct {
+        next: usize = 0,
+        pub fn forward(p: *@This(), i: usize) !void {
+            try std.testing.expectEqual(p.next, i);
+            p.next += 1;
+        }
+        pub fn join(p: *@This(), op: Reduction) !void {
+            try std.testing.expectEqual(2, p.next);
+            try std.testing.expectEqual(Reduction.sum, op);
+            p.next += 1;
+        }
+        pub fn loss(p: *@This()) !f32 {
+            try std.testing.expectEqual(3, p.next);
+            p.next += 1;
+            return 0.5;
+        }
+        pub fn vjp(p: *@This(), i: usize) !void {
+            try std.testing.expectEqual(4 + i, p.next);
+            p.next += 1;
+        }
+        pub fn reduce(p: *@This(), op: Reduction) !void {
+            try std.testing.expectEqual(6, p.next);
+            try std.testing.expectEqual(Reduction.sum, op);
+            p.next += 1;
+        }
+    };
+    var probe = Probe{};
+    try std.testing.expectError(error.EmptyTrainingBatch, jointVjp(&probe, 0));
+    try std.testing.expectEqual(0.5, try jointVjp(&probe, 2));
+    try std.testing.expectEqual(7, probe.next);
+}
+
+/// Reverse-mode traversal for a chain with tied parameters. A visit owns
+/// its activation record. Several visits may contribute to one parameter
+/// slot, so only the first reverse visit can overwrite its cotangent.
+pub fn TiedVjp(comptime Visit: type, comptime slots: usize, comptime slotFor: fn (Visit) usize) type {
+    return struct {
+        pending: []const Visit,
+        written: [slots]bool = @splat(false),
+
+        const Instruction = struct { ordinal: usize, visit: Visit, accumulate: bool };
+
+        pub fn next(self: *@This()) !?Instruction {
+            if (self.pending.len == 0) return null;
+            const index = self.pending.len - 1;
+            const visit = self.pending[index];
+            const slot = slotFor(visit);
+            if (slot >= slots) return error.InvalidGradientSlot;
+            const accumulate = self.written[slot];
+            self.written[slot] = true;
+            self.pending.len = index;
+            return .{ .ordinal = index, .visit = visit, .accumulate = accumulate };
+        }
+    };
+}
+
+test "resident graph tied visits initialize each parameter gradient exactly once" {
+    const Chain = TiedVjp(usize, 3, struct {
+        fn slot(i: usize) usize {
+            return i;
+        }
+    }.slot);
+    var it = Chain{ .pending = &.{ 0, 1, 1, 2, 1 } };
+    for ([_]bool{ false, false, true, true, false }, 0..) |expected, i| {
+        const op = (try it.next()).?;
+        try std.testing.expectEqual(4 - i, op.ordinal);
+        try std.testing.expectEqual(expected, op.accumulate);
+    }
+    try std.testing.expectEqual(null, try it.next());
+    var bad = Chain{ .pending = &.{3} };
+    try std.testing.expectError(error.InvalidGradientSlot, bad.next());
+}
+
+/// Row-major Y = X W^T. Keep the reduction axis and transposition in
+/// the graph. Device lowerings choose arithmetic and publication policy.
+pub const Linear = struct {
+    rows: usize,
+    inputs: usize,
+    outputs: usize,
+
+    pub const Product = struct { m: usize, n: usize, k: usize, transpose_left: bool };
+
+    pub fn inputGradient(s: Linear) Product {
+        return .{ .m = s.rows, .n = s.inputs, .k = s.outputs, .transpose_left = false };
+    }
+
+    pub fn weightGradient(s: Linear) Product {
+        return .{ .m = s.outputs, .n = s.inputs, .k = s.rows, .transpose_left = true };
+    }
+};
+
+/// Z = X A^T, Y = Z B^T. Both consumers of dZ run after its producer.
+/// The two independent products at the first layer of reverse execution
+/// may be reordered to preserve the backend's existing scratch schedule.
+pub const LowRank = struct {
+    linear: Linear,
+    rank: usize,
+
+    pub const Order = enum { rank_first, weight_first };
+    pub const Target = enum { dz, db, da, dx };
+
+    pub fn product(s: LowRank, comptime target: Target) Linear.Product {
+        const outer = Linear{ .rows = s.linear.rows, .inputs = s.rank, .outputs = s.linear.outputs };
+        const inner = Linear{ .rows = s.linear.rows, .inputs = s.linear.inputs, .outputs = s.rank };
+        return switch (target) {
+            .dz => outer.inputGradient(),
+            .db => outer.weightGradient(),
+            .da => inner.weightGradient(),
+            .dx => inner.inputGradient(),
+        };
+    }
+
+    pub fn backward(s: LowRank, comptime order: Order, buffers: anytype, executor: anytype) !void {
+        if (s.rank == 0 or s.linear.rows == 0 or s.linear.inputs == 0 or s.linear.outputs == 0 or
+            (buffers.weights == null and buffers.dx == null)) return error.InvalidShape;
+        const sequence: [4]Target = if (order == .rank_first) .{ .dz, .db, .da, .dx } else .{ .db, .dz, .da, .dx };
+        inline for (sequence) |target| {
+            switch (target) {
+                .dz => try executor.contract(target, s.product(target), buffers.dz, buffers.dy, buffers.b),
+                .db => if (buffers.weights) |dw| try executor.contract(target, s.product(target), dw.b, buffers.dy, buffers.z),
+                .da => if (buffers.weights) |dw| try executor.contract(target, s.product(target), dw.a, buffers.dz, buffers.x),
+                .dx => if (buffers.dx) |dx| try executor.contract(target, s.product(target), dx, buffers.dz, buffers.a),
+            }
+        }
+    }
+};
+
+test "resident graph low rank gradients respect shapes, ordering and requested outputs" {
+    const Probe = struct {
+        calls: usize = 0,
+        pub fn contract(p: *@This(), comptime target: LowRank.Target, shape: Linear.Product, dst: []f64, lhs: []const f64, rhs: []const f64) !void {
+            try std.testing.expectEqual(shape.m * shape.n, dst.len);
+            try std.testing.expectEqual(shape.k * shape.n, rhs.len);
+            try std.testing.expectEqual(shape.m * shape.k, lhs.len);
+            try std.testing.expectEqual(target == .da or target == .db, shape.transpose_left);
+            for (0..shape.m) |i| for (0..shape.n) |j| {
+                var sum: f64 = 0;
+                for (0..shape.k) |k| sum += lhs[if (shape.transpose_left) k * shape.m + i else i * shape.k + k] * rhs[k * shape.n + j];
+                dst[i * shape.n + j] = sum;
+            };
+            p.calls += 1;
+        }
+    };
+    const shape = LowRank{ .linear = .{ .rows = 2, .inputs = 3, .outputs = 2 }, .rank = 1 };
+    const Weights = struct { a: []f64, b: []f64 };
+    inline for (.{ LowRank.Order.rank_first, LowRank.Order.weight_first }) |order| {
+        var dz: [2]f64 = undefined;
+        var da: [3]f64 = undefined;
+        var db: [2]f64 = undefined;
+        var dx: [6]f64 = undefined;
+        var inputs = .{
+            .x = &[_]f64{ 1, 2, 3, 4, 5, 6 },
+            .a = &[_]f64{ 1, 0, -1 },
+            .b = &[_]f64{ 2, 3 },
+            .z = &[_]f64{ -2, -2 },
+            .dy = &[_]f64{ 1, 2, 3, 4 },
+            .dz = &dz,
+            .dx = @as(?[]f64, &dx),
+            .weights = @as(?Weights, .{ .a = &da, .b = &db }),
+        };
+        var p = Probe{};
+        try shape.backward(order, inputs, &p);
+        try std.testing.expectEqualSlices(f64, &.{ 8, 18 }, &dz);
+        try std.testing.expectEqualSlices(f64, &.{ 80, 106, 132 }, &da);
+        try std.testing.expectEqualSlices(f64, &.{ -8, -12 }, &db);
+        try std.testing.expectEqualSlices(f64, &.{ 8, 0, -8, 18, 0, -18 }, &dx);
+        inputs.weights = null;
+        try shape.backward(order, inputs, &p);
+        try std.testing.expectEqual(6, p.calls);
+        inputs.dx = null;
+        try std.testing.expectError(error.InvalidShape, shape.backward(order, inputs, &p));
+    }
+}
+
+/// Products for one head of S = Q Kᵀ, P = softmax(S), C = P V.
+/// Layout transforms, scaling, masking and precision belong to the lowering.
+/// The relative-position path recomputes S and fuses P with the softmax VJP.
+pub const Attention = struct {
+    rows: u32,
+    width: u32,
+
+    pub const Value = enum { q, k, v, score, p, dc, dp, ds, dq, dk, dv };
+
+    pub fn Registers(comptime T: type) type {
+        return std.EnumArray(Value, T);
+    }
+    pub const Schedule = enum { saved, reuse_query, replay_scores };
+    pub const Product = struct {
+        left: Value,
+        right: Value,
+        m: u32,
+        n: u32,
+        k: u32,
+        transpose_left: bool = false,
+        transpose_right: bool = false,
+    };
+
+    /// dS consumes dP before its buffer can be reused. The packed schedule
+    /// publishes dK before dQ overwrites Q. Replay produces P alongside dS.
+    pub fn backward(comptime schedule: Schedule) []const Value {
+        return switch (schedule) {
+            .saved => &.{ .dv, .dp, .ds, .dq, .dk },
+            .reuse_query => &.{ .dv, .dp, .ds, .dk, .dq },
+            .replay_scores => &.{ .score, .dp, .ds, .dq, .dk, .dv },
+        };
+    }
+
+    pub fn product(a: Attention, comptime dst: Value) Product {
+        return switch (dst) {
+            .score, .dp => .{
+                .left = if (dst == .score) .q else .dc,
+                .right = if (dst == .score) .k else .v,
+                .m = a.rows,
+                .n = a.rows,
+                .k = a.width,
+                .transpose_right = true,
+            },
+            .dq, .dk, .dv => .{
+                .left = if (dst == .dv) .p else .ds,
+                .right = switch (dst) {
+                    .dq => .k,
+                    .dk => .q,
+                    .dv => .dc,
+                    else => unreachable,
+                },
+                .m = a.rows,
+                .n = a.width,
+                .k = a.rows,
+                .transpose_left = dst != .dq,
+            },
+            else => @compileError("expected an attention contraction"),
+        };
+    }
+};
+
+/// Stable permutation for fixed top-k routes. Each token contributes at most
+/// once to each expert. The inverse maps expert outputs back to token order.
+pub fn groupRoutes(ids: []const u32, top_k: u32, starts: []u32, order: []u32, inverse: []u32) !void {
+    if (top_k == 0 or starts.len <= top_k or ids.len % top_k != 0 or ids.len > std.math.maxInt(u32) or
+        order.len != ids.len or inverse.len != ids.len) return error.InvalidTrainingRoute;
+    @memset(starts, 0);
+    var row: usize = 0;
+    while (row < ids.len) : (row += top_k) {
+        const selected = ids[row..][0..top_k];
+        for (selected, 0..) |expert, i| {
+            if (expert >= starts.len - 1 or std.mem.indexOfScalar(u32, selected[0..i], expert) != null) return error.InvalidTrainingRoute;
+            starts[expert] += 1;
+        }
+    }
+    for (1..starts.len) |i| starts[i] += starts[i - 1];
+    // Fill from the end so the final cursors are the prefix offsets.
+    var i = ids.len;
+    while (i > 0) {
+        i -= 1;
+        const slot = &starts[ids[i]];
+        slot.* -= 1;
+        order[slot.*] = @intCast(i);
+        inverse[i] = slot.*;
+    }
+}
+
+/// Two projections with a pointwise (possibly gated) activation. The route
+/// weight VJP consumes the projected output, even for frozen experts. Dense
+/// blocks can elide that product during replay. Each binding keeps the exact
+/// expanded weight used in forward alive until its last reverse consumer.
+pub const FeedForward = struct {
+    pub const Mode = enum { forward, backward, routed_backward };
+    pub const Layer = enum { expand, project };
+
+    pub fn run(comptime mode: Mode, op: anytype, x: anytype, dy: if (mode == .forward) void else @TypeOf(x)) !@TypeOf(x) {
+        const first = try op.linear(.expand, x);
+        const act = try op.activation(first);
+        if (mode == .forward) return op.linear(.project, act);
+        if (mode == .routed_backward) _ = try op.linear(.project, act);
+        const da = try op.linearVjp(.project, act, dy);
+        const dz = try op.activationVjp(first, da);
+        return op.linearVjp(.expand, x, dz);
+    }
+};
+
+test "resident graph attention schedules match directional differences for all three inputs" {
+    const Ref = struct {
+        const Vec = [6]f64;
+        const Inputs = struct { q: Vec, k: Vec, v: Vec };
+        const seed: Vec = .{ -0.6, 0.1, 0.4, 0.3, -0.2, 0.7 };
+
+        // Direct evaluation of the two-key scalar objective, independent of
+        // the matrix descriptors and their operand/transposition choices.
+        fn loss(x: Inputs, p: *Vec) f64 {
+            var result: f64 = 0;
+            for (0..2) |i| {
+                var diff: f64 = 0;
+                for (0..3) |j| diff += x.q[3 * i + j] * (x.k[3 + j] - x.k[j]);
+                const a = 1 / (1 + @exp(diff));
+                p[2 * i] = a;
+                p[2 * i + 1] = 1 - a;
+                for (0..3) |j| result += seed[3 * i + j] * (a * x.v[j] + (1 - a) * x.v[3 + j]);
+            }
+            return result;
+        }
+    };
+    const x = Ref.Inputs{
+        .q = .{ 0.2, 0.3, 0.4, -0.2, 0.7, 0.6 },
+        .k = .{ 0.1, -0.4, 0.6, 0.4, 0.2, 0.5 },
+        .v = .{ 0.4, -0.2, 0.9, -0.7, 0.8, 0.1 },
+    };
+    const shape = Attention{ .rows = 2, .width = 3 };
+    inline for (comptime std.meta.tags(Attention.Schedule)) |schedule| {
+        var reg = Attention.Registers(Ref.Vec).initFill(@splat(std.math.nan(f64)));
+        reg.set(.q, x.q);
+        reg.set(.k, x.k);
+        reg.set(.v, x.v);
+        reg.set(.dc, Ref.seed);
+        if (schedule != .replay_scores) _ = Ref.loss(x, reg.getPtr(.p));
+        inline for (comptime Attention.backward(schedule)) |dst| {
+            const out = reg.getPtr(dst);
+            if (dst == .ds) {
+                const p = reg.getPtr(.p);
+                const dp = reg.get(.dp);
+                for ([_]usize{ 0, 2 }) |i| {
+                    if (schedule == .replay_scores) {
+                        const s = reg.get(.score);
+                        p[i] = @exp(s[i]) / (@exp(s[i]) + @exp(s[i + 1]));
+                        p[i + 1] = 1 - p[i];
+                    }
+                    const dot = p[i] * dp[i] + p[i + 1] * dp[i + 1];
+                    for (i..i + 2) |j| out[j] = p[j] * (dp[j] - dot);
+                }
+            } else {
+                const op = shape.product(dst);
+                const lhs = reg.get(op.left);
+                const rhs = reg.get(op.right);
+                for (0..op.m) |i| {
+                    for (0..op.n) |j| {
+                        var sum: f64 = 0;
+                        for (0..op.k) |k| sum += lhs[if (op.transpose_left) k * op.m + i else i * op.k + k] *
+                            rhs[if (op.transpose_right) j * op.k + k else k * op.n + j];
+                        out[i * op.n + j] = sum;
+                    }
+                }
+            }
+        }
+        inline for (.{ "q", "k", "v" }, .{ Attention.Value.dq, .dk, .dv }) |name, dst| {
+            for (reg.get(dst), 0..) |grad, i| {
+                var plus = x;
+                var minus = x;
+                const eps = 1e-5;
+                @field(plus, name)[i] += eps;
+                @field(minus, name)[i] -= eps;
+                var p: Ref.Vec = undefined;
+                const fd = (Ref.loss(plus, &p) - Ref.loss(minus, &p)) / (2 * eps);
+                try std.testing.expectApproxEqAbs(fd, grad, 1e-9);
+            }
+        }
+    }
+}
+
+test "resident graph stable route groups skip empty experts and invert every assignment" {
+    var starts: [5]u32 = undefined;
+    var order: [6]u32 = undefined;
+    var inverse: [6]u32 = undefined;
+    try groupRoutes(&.{ 3, 0, 2, 3, 0, 2 }, 2, &starts, &order, &inverse);
+    try std.testing.expectEqualSlices(u32, &.{ 0, 2, 2, 4, 6 }, &starts);
+    try std.testing.expectEqualSlices(u32, &.{ 1, 4, 2, 5, 0, 3 }, &order);
+    for (order, 0..) |id, i| try std.testing.expectEqual(i, inverse[id]);
+    try std.testing.expectError(error.InvalidTrainingRoute, groupRoutes(&.{ 3, 0, 2, 2, 0, 2 }, 2, &starts, &order, &inverse));
+    try std.testing.expectError(error.InvalidTrainingRoute, groupRoutes(&.{ 3, 4, 2, 1, 0, 2 }, 2, &starts, &order, &inverse));
+    try std.testing.expectError(error.InvalidTrainingRoute, groupRoutes(&.{ 3, 0, 2, 1, 0, 2 }, 0, &starts, &order, &inverse));
+}
+
+test "resident graph dense and routed feed-forward VJPs share derivatives and preserve router inputs" {
+    const Op = struct {
+        projected: ?f64 = null,
+        d_expand: f64 = 0,
+        d_project: f64 = 0,
+
+        pub fn linear(o: *@This(), comptime layer: FeedForward.Layer, x: f64) !f64 {
+            if (layer == .expand) return x * 2;
+            o.projected = x * 3;
+            return o.projected.?;
+        }
+        pub fn linearVjp(o: *@This(), comptime layer: FeedForward.Layer, x: f64, dy: f64) !f64 {
+            if (layer == .expand) {
+                o.d_expand = dy * x;
+                return dy * 2;
+            }
+            o.d_project = dy * x;
+            return dy * 3;
+        }
+        pub fn activation(_: *@This(), x: f64) !f64 {
+            return x * x;
+        }
+        pub fn activationVjp(_: *@This(), x: f64, dy: f64) !f64 {
+            return 2 * x * dy;
+        }
+    };
+    const x: f64 = 0.5;
+    var f = Op{};
+    try std.testing.expectEqual(3, try FeedForward.run(.forward, &f, x, {}));
+    inline for (.{ FeedForward.Mode.backward, .routed_backward }) |mode| {
+        var op = Op{};
+        try std.testing.expectEqual(-6, try FeedForward.run(mode, &op, x, -0.5));
+        try std.testing.expectEqual(-1.5, op.d_expand);
+        try std.testing.expectEqual(-0.5, op.d_project);
+        try std.testing.expectEqual(if (mode == .backward) null else f.projected, op.projected);
+    }
+}
+
+/// Logical tape for a tied residual stack. Each visit replaces the current
+/// value or publishes it as a new prefix. A restore passes both completed
+/// loop outputs to the next invocation. Physical tensors stay backend-owned.
+pub const ResidualAction = enum { none, save, restore };
+pub const ResidualVisit = struct { action: ResidualAction = .none, publish: bool };
+
+pub fn ResidualPlan(comptime count: usize, comptime slots: usize) type {
+    return struct {
+        pub const Step = struct {
+            action: ResidualAction,
+            stack: [slots]usize,
+            depth: usize,
+            bank: [2]usize,
+            bank_version: usize,
+            bank_slot: usize,
+            before: usize,
+            after: usize,
+
+            pub fn publishes(step: Step) bool {
+                return step.before != step.after;
+            }
+        };
+        steps: [count]Step = undefined,
+        stack: [slots]usize = @splat(0),
+        versions: usize = 1,
+
+        pub fn compile(visits: *const [count]ResidualVisit) !@This() {
+            var plan = @This(){};
+            var depth: usize = 0;
+            var version: usize = 0;
+            var saved: ?struct { depth: usize, version: usize, stack: [slots]usize } = null;
+            var bank: [2]usize = @splat(0);
+            var bank_version: usize = 0;
+            var bank_slot: usize = 0;
+            for (visits, &plan.steps, 1..) |visit, *step, value| {
+                switch (visit.action) {
+                    .none => {},
+                    .save => saved = .{ .depth = depth, .version = version, .stack = plan.stack },
+                    .restore => {
+                        const prefix = saved orelse return error.InvalidResidualSchedule;
+                        if (depth != prefix.depth + 2) return error.InvalidResidualSchedule;
+                        bank = .{ plan.stack[depth - 1], plan.stack[depth] };
+                        bank_version = version;
+                        bank_slot = depth - 1;
+                        depth = prefix.depth;
+                        version = prefix.version;
+                        plan.stack = prefix.stack;
+                    },
+                }
+                step.* = .{ .action = visit.action, .stack = plan.stack, .depth = depth, .bank = bank, .bank_version = bank_version, .bank_slot = bank_slot, .before = version, .after = version };
+                if (visit.publish) {
+                    depth += 1;
+                    if (depth >= slots) return error.InvalidResidualSchedule;
+                    version = plan.versions;
+                    plan.versions += 1;
+                    step.after = version;
+                }
+                plan.stack[depth] = value;
+            }
+            if (depth + 1 != slots) return error.InvalidResidualSchedule;
+            return plan;
+        }
+    };
+}
+
+test "residual plan records repeated restores, message sources and distinct adjoint versions" {
+    const save = ResidualVisit{ .action = .save, .publish = true };
+    const next = ResidualVisit{ .publish = true };
+    const restore = ResidualVisit{ .action = .restore, .publish = true };
+    const replace = ResidualVisit{ .publish = false };
+    const p = try ResidualPlan(8, 4).compile(&.{ next, save, next, replace, restore, next, restore, next });
+    try std.testing.expectEqualDeep([2]usize{ 2, 4 }, p.steps[4].bank);
+    try std.testing.expectEqualDeep([2]usize{ 5, 6 }, p.steps[6].bank);
+    try std.testing.expectEqual(1, p.steps[6].before);
+    try std.testing.expectEqual(5, p.steps[6].bank_version);
+    try std.testing.expectEqual(2, p.steps[6].bank_slot);
+    try std.testing.expectEqualDeep([4]usize{ 0, 1, 7, 8 }, p.stack);
+    try std.testing.expectEqual(8, p.versions);
+    try std.testing.expectError(error.InvalidResidualSchedule, ResidualPlan(1, 2).compile(&.{restore}));
+    try std.testing.expectError(error.InvalidResidualSchedule, ResidualPlan(2, 2).compile(&.{ save, restore }));
+    try std.testing.expectError(error.InvalidResidualSchedule, ResidualPlan(1, 1).compile(&.{next}));
+    try std.testing.expectError(error.InvalidResidualSchedule, ResidualPlan(1, 2).compile(&.{replace}));
+}

@@ -17,6 +17,8 @@
 //! projections in stable expert order and differentiate the selected
 //! router weights while holding the discrete top-k IDs fixed.
 const std = @import("std");
+const graph = @import("ml").graph.training;
+const regions = graph.regions;
 const checkpoint = @import("inkling2_checkpoint.zig");
 const moe = @import("inkling2_moe_cuda.zig");
 const buffer = @import("../ops/cuda/buffer.zig");
@@ -31,11 +33,9 @@ const Buffer = buffer.DeviceBuffer;
 const Temp = enum {
     logits,
     d_logits,
-    router_f32,
     ids,
     weights,
-    order,
-    inverse,
+    permutation,
     d_weights,
     expert_inputs,
     expert_upstream,
@@ -45,7 +45,7 @@ const Temp = enum {
     d_activated,
     d_gate,
     d_expert,
-    expanded_gate,
+    router_or_gate,
     expanded_down,
     blas,
 };
@@ -61,8 +61,12 @@ pub const Workspace = struct {
     storage: Buffer,
     temps: std.EnumArray(Temp, Buffer),
     route_host: buffer.HostBuffer,
+    order: Buffer,
+    inverse: Buffer,
     operations: routed.Module = .{},
     packed_projection: Packed.Module = .{},
+    forward_plan: regions.Program(regions.Expert),
+    backward_plan: regions.Program(regions.Expert),
     math: Math = .{},
     training_blas: ?*Cublas = null,
 
@@ -94,11 +98,9 @@ pub const Workspace = struct {
         const sizes = std.EnumArray(Temp, usize).init(.{
             .logits = logits,
             .d_logits = logits,
-            .router_f32 = @as(usize, experts) * text.hidden_size * 4,
             .ids = metadata,
             .weights = metadata,
-            .order = metadata,
-            .inverse = metadata,
+            .permutation = 2 * metadata,
             .d_weights = metadata,
             .expert_inputs = have_hidden * 2,
             .expert_upstream = have_hidden * 2,
@@ -108,22 +110,18 @@ pub const Workspace = struct {
             .d_activated = have_intermediate * 4,
             .d_gate = have_intermediate * 4,
             .d_expert = have_hidden * 4,
-            .expanded_gate = try gate.expansionBytes(),
+            // Router weights are widened before dispatch and again after
+            // all gate adjoints. No expert reads them between those points.
+            .router_or_gate = @max(try gate.expansionBytes(), @as(usize, experts) * text.hidden_size * 4),
             .expanded_down = try down.expansionBytes(),
             .blas = 8 * 1024 * 1024,
         });
-        var offsets: std.EnumArray(Temp, usize) = undefined;
-        var bytes: usize = 0;
-        for (std.enums.values(Temp)) |temp| {
-            bytes = std.mem.alignForward(usize, bytes, 256);
-            offsets.set(temp, bytes);
-            bytes = try std.math.add(usize, bytes, sizes.get(temp));
-        }
-        var storage = try Buffer.alloc(ctx, bytes);
+        const layout = try buffer.WorkspaceLayout(Temp).init(sizes);
+        var storage = try Buffer.alloc(ctx, layout.bytes);
         errdefer storage.free(ctx);
-        var temps: std.EnumArray(Temp, Buffer) = undefined;
-        for (std.enums.values(Temp)) |temp|
-            temps.set(temp, try storage.borrowRange(offsets.get(temp), sizes.get(temp)));
+        const temps = try layout.bindNamed(storage);
+        // Both permutations are scalar u32 arrays uploaded in a single copy.
+        const permutation = temps.get(.permutation);
         return .{
             .ctx = ctx,
             .text = text,
@@ -133,6 +131,10 @@ pub const Workspace = struct {
             .down = down,
             .storage = storage,
             .temps = temps,
+            .order = try permutation.borrowRange(0, metadata),
+            .inverse = try permutation.borrowRange(metadata, metadata),
+            .forward_plan = try regions.expert(std.heap.smp_allocator, false),
+            .backward_plan = try regions.expert(std.heap.smp_allocator, true),
             .route_host = try buffer.HostBuffer.alloc(ctx, metadata * 3),
         };
     }
@@ -161,7 +163,7 @@ pub const Workspace = struct {
             .{ .name = "logits.f32", .buffer = self.get(.logits) },
             .{ .name = "ids.u32", .buffer = self.get(.ids) },
             .{ .name = "weights.f32", .buffer = self.get(.weights) },
-            .{ .name = "order.u32", .buffer = self.get(.order) },
+            .{ .name = "order.u32", .buffer = self.order },
             .{ .name = "expert_inputs.bf16", .buffer = self.get(.expert_inputs) },
             .{ .name = "expert_upstream.bf16", .buffer = self.get(.expert_upstream) },
             .{ .name = "gate_up.bf16", .buffer = self.get(.gate_up) },
@@ -184,51 +186,36 @@ pub const Workspace = struct {
         const data: []align(@alignOf(u32)) u8 = @alignCast(self.route_host.bytes());
         try self.get(.ids).copyIndexMetadataToHost(self.ctx, data[0..route_bytes]);
         try self.ctx.synchronize();
-        const ids = std.mem.bytesAsSlice(u32, data[0..route_bytes]);
-        const order = std.mem.bytesAsSlice(u32, data[route_bytes..][0..route_bytes]);
-        const inverse = std.mem.bytesAsSlice(u32, data[2 * route_bytes ..][0..route_bytes]);
+        const metadata = std.mem.bytesAsSlice(u32, data);
+        const ids = metadata[0..self.routes];
+        const order = metadata[self.routes..][0..self.routes];
+        const inverse = metadata[2 * self.routes ..][0..self.routes];
         const n = self.text.n_routed_experts;
         const topk = self.text.num_experts_per_tok;
         var starts: [257]u32 = @splat(0);
-        var row: usize = 0;
-        while (row < ids.len) : (row += topk) {
-            const selected = ids[row..][0..topk];
-            for (selected, 0..) |expert, i| {
-                if (expert >= n or std.mem.indexOfScalar(u32, selected[0..i], expert) != null) return error.InvalidTrainingRoute;
-                starts[expert + 1] += 1;
-            }
-        }
-        for (0..n) |i| starts[i + 1] += starts[i];
-        var next = starts;
-        for (ids, 0..) |expert, route| {
-            const index = next[expert];
-            order[index] = @intCast(route);
-            inverse[route] = index;
-            next[expert] += 1;
-        }
-        try self.get(.order).copyFromHost(self.ctx, std.mem.sliceAsBytes(order));
-        try self.get(.inverse).copyFromHost(self.ctx, std.mem.sliceAsBytes(inverse));
+        try graph.groupRoutes(ids, topk, starts[0 .. @as(usize, n) + 1], order, inverse);
+        try self.get(.permutation).copyFromHost(self.ctx, data[route_bytes..][0 .. 2 * route_bytes]);
         return starts;
     }
 
     fn stageRoutes(self: *Workspace, input: Buffer, upstream: Buffer) !void {
-        var ptrs = [_]u64{ self.get(.expert_inputs).ptr, self.get(.expert_upstream).ptr, input.ptr, upstream.ptr, self.get(.order).ptr, self.get(.weights).ptr };
+        var ptrs = [_]u64{ self.get(.expert_inputs).ptr, self.get(.expert_upstream).ptr, input.ptr, upstream.ptr, self.order.ptr, self.get(.weights).ptr };
         var width: u32 = self.text.hidden_size;
         var topk: u32 = self.text.num_experts_per_tok;
         var args = [_]?*anyopaque{ &ptrs[0], &ptrs[1], &ptrs[2], &ptrs[3], &ptrs[4], &ptrs[5], &width, &topk };
         try self.operations.program.launch(self.ctx, .training_pack, (width - 1) / threads + 1, self.routes, threads, &args);
     }
 
-    fn activation(self: *Workspace, start: u32, count: u32, backward: bool) !void {
+    fn activate(self: *Workspace, start: u32, count: u32, x: Temp, dy: ?Temp) !Temp {
         var width: u32 = self.text.intermediate_size;
-        const source = try self.segment(.gate_up, start, count, @as(usize, width) * 4);
-        const output = if (backward) try self.segment(.d_gate, start, count, @as(usize, width) * 4) else try self.segment(.activated, start, count, @as(usize, width) * 2);
+        const source = try self.segment(x, start, count, @as(usize, width) * 4);
+        const output = if (dy != null) try self.segment(.d_gate, start, count, @as(usize, width) * 4) else try self.segment(.activated, start, count, @as(usize, width) * 2);
         var ptr = [_]u64{ output.ptr, source.ptr };
         var gate_cap = self.text.mlp_gate_softcap;
         var up_cap = self.text.mlp_up_softcap;
         const blocks = (width - 1) / threads + 1;
-        if (backward) {
-            var upstream = (try self.segment(.d_activated, start, count, @as(usize, width) * 4)).ptr;
+        if (dy) |gradient| {
+            var upstream = (try self.segment(gradient, start, count, @as(usize, width) * 4)).ptr;
             var args = [_]?*anyopaque{ &ptr[0], &ptr[1], &upstream, &width, &gate_cap, &up_cap };
             const fused_gate = self.training_blas != null;
             try self.operations.program.launch(self.ctx, if (fused_gate) .training_activation_fused_gate_vjp else .training_activation_vjp, blocks, count, threads, &args);
@@ -236,10 +223,11 @@ pub const Workspace = struct {
             var args = [_]?*anyopaque{ &ptr[0], &ptr[1], &width, &gate_cap, &up_cap };
             try self.operations.program.launch(self.ctx, .training_activation, blocks, count, threads, &args);
         }
+        return if (dy == null) .activated else .d_gate;
     }
 
-    fn project(self: *Workspace, blas: *Blas, bank: routed.PackedWeights, g: Packed.Geometry, expert: u32, start: u32, count: u32, input: Temp, output: Temp, expansion: Temp) !Packed.Expanded {
-        return self.packed_projection.expandAndRun(self.ctx, blas, .{
+    fn expand(self: *Workspace, bank: routed.PackedWeights, g: Packed.Geometry, expert: u32, start: u32, count: u32, input: Temp, output: Temp, expansion: Temp) !Packed.Prepared {
+        return self.packed_projection.expand(self.ctx, .{
             .geometry = g,
             .weight = bank,
             .expert = expert,
@@ -262,7 +250,7 @@ pub const Workspace = struct {
         var experts: u32 = self.text.n_routed_experts;
         var topk: u32 = self.text.num_experts_per_tok;
         var scale = self.text.route_scale;
-        var weight_ptr = [_]u64{ self.get(.d_weights).ptr, self.get(.projected).ptr, upstream.ptr, self.get(.order).ptr };
+        var weight_ptr = [_]u64{ self.get(.d_weights).ptr, self.get(.projected).ptr, upstream.ptr, self.order.ptr };
         var weight_args = [_]?*anyopaque{ &weight_ptr[0], &weight_ptr[1], &weight_ptr[2], &weight_ptr[3], &hidden, &topk };
         const reference = self.training_blas;
         // The reference forward selects distinct top-8 routes. Its adjoint
@@ -282,21 +270,21 @@ pub const Workspace = struct {
         } else {
             try self.operations.program.launch(self.ctx, .training_router_vjp, self.rows, 1, threads, &router_args);
         }
-        try self.math.convertBf16(self.ctx, self.get(.router_f32), layer.router_weight, experts * hidden);
+        try self.math.convertBf16(self.ctx, self.get(.router_or_gate), layer.router_weight, experts * hidden);
         if (reference) |classic| {
-            try classic.matrix(self.ctx.stream, @ptrFromInt(output.ptr), @ptrFromInt(self.get(.d_logits).ptr), @ptrFromInt(self.get(.router_f32).ptr), self.rows, experts, hidden, false, false, false);
+            try classic.matrix(self.ctx.stream, @ptrFromInt(output.ptr), @ptrFromInt(self.get(.d_logits).ptr), @ptrFromInt(self.get(.router_or_gate).ptr), self.rows, experts, hidden, false, false, false);
         } else {
-            try blas.matmulAttentionStridedTyped(self.ctx, output, self.get(.d_logits), self.get(.router_f32), self.get(.blas), self.rows, hidden, experts, experts, hidden, hidden, 1, 0, 0, 0, false, false, true, 1, .f32);
+            try blas.matmulAttentionStridedTyped(self.ctx, output, self.get(.d_logits), self.get(.router_or_gate), self.get(.blas), self.rows, hidden, experts, experts, hidden, hidden, 1, 0, 0, 0, false, false, true, 1, .f32);
         }
 
-        var combine_ptr = [_]u64{ output.ptr, self.get(.d_expert).ptr, self.get(.inverse).ptr };
+        var combine_ptr = [_]u64{ output.ptr, self.get(.d_expert).ptr, self.inverse.ptr };
         var combine_args = [_]?*anyopaque{ &combine_ptr[0], &combine_ptr[1], &combine_ptr[2], &hidden, &topk };
         try self.operations.program.launch(self.ctx, if (reference != null) .training_combine_vjp_bf16 else .training_combine_vjp, (hidden - 1) / threads + 1, self.rows, threads, &combine_args);
     }
 
     pub fn forward(self: *Workspace, blas: *Blas, layer: *const moe.Layer, input: Buffer, output: Buffer) !void {
         try self.replay(blas, layer, input, .{}, output, false);
-        var pointers = [4]u64{ output.ptr, self.get(.projected).ptr, self.get(.weights).ptr, self.get(.inverse).ptr };
+        var pointers = [4]u64{ output.ptr, self.get(.projected).ptr, self.get(.weights).ptr, self.inverse.ptr };
         var width: u32 = self.text.hidden_size;
         var topk: u32 = self.text.num_experts_per_tok;
         var args = [_]?*anyopaque{ &pointers[0], &pointers[1], &pointers[2], &pointers[3], &width, &topk };
@@ -307,6 +295,33 @@ pub const Workspace = struct {
         if (upstream.ptr == 0) return error.InvalidShape;
         try self.replay(blas, layer, input, upstream, output, true);
         try self.finish(blas, layer, upstream, output);
+    }
+
+    // Both expanded banks are borrowed until the graph finishes this
+    // group. The next expert can immediately reuse them on the same stream.
+    fn runExpert(self: *Workspace, plan: *const regions.Program(regions.Expert), blas: *Blas, layer: *const moe.Layer, id: u32, start: u32, count: u32) !void {
+        var gate: Packed.Prepared = undefined;
+        var down: Packed.Prepared = undefined;
+        for (plan.steps()) |step| switch (step.op) {
+            .expand_block_scaled => switch (step.args[0]) {
+                .gate_bank => gate = try self.expand(layer.gate_up, self.gate, id, start, count, .expert_inputs, .gate_up, .router_or_gate),
+                .down_bank => down = try self.expand(layer.down, self.down, id, start, count, .activated, .projected, .expanded_down),
+                else => return error.InvalidTrainingGraph,
+            },
+            .project_bf16 => switch (step.args[1]) {
+                .gate => try gate.project(self.ctx, blas),
+                .down => try down.project(self.ctx, blas),
+                else => return error.InvalidTrainingGraph,
+            },
+            .softcap_gate => _ = try self.activate(start, count, .gate_up, null),
+            .softcap_gate_vjp => _ = try self.activate(start, count, .gate_up, .d_activated),
+            .project_input_vjp => switch (step.args[1]) {
+                .gate => try self.adjoint(blas, gate.weight(), start, .d_gate, .d_expert),
+                .down => try self.adjoint(blas, down.weight(), start, .expert_upstream, .d_activated),
+                else => return error.InvalidTrainingGraph,
+            },
+            else => return error.InvalidTrainingGraph,
+        };
     }
 
     fn replay(self: *Workspace, blas: *Blas, layer: *const moe.Layer, input: Buffer, upstream: Buffer, output: Buffer, comptime backward: bool) !void {
@@ -326,14 +341,7 @@ pub const Workspace = struct {
             const start = starts[expert];
             const count = starts[expert + 1] - start;
             if (count == 0) continue;
-            const gate = try self.project(blas, layer.gate_up, self.gate, @intCast(expert), start, count, .expert_inputs, .gate_up, .expanded_gate);
-            try self.activation(start, count, false);
-            const down = try self.project(blas, layer.down, self.down, @intCast(expert), start, count, .activated, .projected, .expanded_down);
-            if (backward) {
-                try self.adjoint(blas, down, start, .expert_upstream, .d_activated);
-                try self.activation(start, count, true);
-                try self.adjoint(blas, gate, start, .d_gate, .d_expert);
-            }
+            try self.runExpert(if (backward) &self.backward_plan else &self.forward_plan, blas, layer, @intCast(expert), start, count);
         }
     }
 
@@ -345,7 +353,7 @@ pub const Workspace = struct {
         const weights = self.get(.weights);
         if (self.training_blas) |classic| {
             const inputs = try self.get(.d_expert).borrowRange(0, @as(usize, self.rows) * hidden * 4);
-            const router = self.get(.router_f32);
+            const router = self.get(.router_or_gate);
             var expert_count: u32 = experts;
             var topk: u32 = self.text.num_experts_per_tok;
             if (topk != 8 or experts > 256) return error.InvalidShape;

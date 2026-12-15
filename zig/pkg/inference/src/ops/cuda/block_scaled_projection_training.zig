@@ -91,6 +91,27 @@ pub const Expanded = struct {
     }
 };
 
+/// A validated projection whose expanded bank is live on this stream.
+/// Keep the validated input and output views together across dispatches.
+pub const Prepared = struct {
+    request: Request,
+    direction: Direction,
+
+    pub fn project(self: *const Prepared, ctx: *Context, blas: *Blas) !void {
+        const r = self.request;
+        const g = r.geometry;
+        switch (self.direction) {
+            .forward => try blas.matmulBf16WeightBf16Out(ctx, r.output, r.input, r.expansion, r.workspace, r.rows, g.in_dim, g.out_dim),
+            .input_gradient => _ = try blas.matmulBf16WeightInputGradientF32OutWithTuning(ctx, r.output, r.input, r.expansion, r.workspace, r.rows, g.in_dim, g.out_dim, .{}),
+        }
+    }
+
+    pub fn weight(self: *const Prepared) Expanded {
+        const r = self.request;
+        return .{ .geometry = r.geometry, .packed_weights = r.weight, .rows = r.rows, .expansion = r.expansion, .workspace = r.workspace };
+    }
+};
+
 pub const Module = struct {
     program: Program = .{},
 
@@ -122,10 +143,11 @@ pub const Module = struct {
     }
 
     pub fn run(self: *Module, ctx: *Context, blas: *Blas, r: Request, direction: Direction) !void {
-        _ = try self.expandAndRun(ctx, blas, r, direction);
+        const prepared = try self.expand(ctx, r, direction);
+        try prepared.project(ctx, blas);
     }
 
-    pub fn expandAndRun(self: *Module, ctx: *Context, blas: *Blas, r: Request, direction: Direction) !Expanded {
+    pub fn expand(self: *Module, ctx: *Context, r: Request, direction: Direction) !Prepared {
         const g = r.geometry;
         const elements = try g.elements();
         if (r.weight.interleaved or r.expert >= g.experts or r.rows == 0) return error.InvalidShape;
@@ -161,10 +183,6 @@ pub const Module = struct {
             try self.program.launch(ctx, .nvfp4, grid, 1, threads, &fp4_args);
         } else try self.program.launch(ctx, .mxfp8, grid, 1, threads, &args);
 
-        switch (direction) {
-            .forward => try blas.matmulBf16WeightBf16Out(ctx, r.output, r.input, r.expansion, r.workspace, r.rows, g.in_dim, g.out_dim),
-            .input_gradient => _ = try blas.matmulBf16WeightInputGradientF32OutWithTuning(ctx, r.output, r.input, r.expansion, r.workspace, r.rows, g.in_dim, g.out_dim, .{}),
-        }
-        return .{ .geometry = g, .packed_weights = r.weight, .rows = r.rows, .expansion = r.expansion, .workspace = r.workspace };
+        return .{ .request = r, .direction = direction };
     }
 };

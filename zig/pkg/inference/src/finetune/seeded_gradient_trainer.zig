@@ -273,7 +273,11 @@ fn validateSchedule(schedule: optimizers.LearningRateSchedule) !void {
     }
 }
 
+const parallel = @import("../ops/cuda/data_parallel.zig");
 pub const Trainer = struct {
+    collective: ?*parallel.Group = null,
+    defer_gradient_sync: bool = false,
+    local_accumulation: bool = false,
     pytorch_clip_order: ?[]usize = null,
     owner: real.RealAutodiffTrainer,
     groups: []Group,
@@ -524,6 +528,8 @@ pub const Trainer = struct {
         staged.last_restore_receipt = .{ .state_sha256 = state_digest, .identity = staged.identity(), .accumulated_microbatches = staged.owner.accum_count, .checkpoint = .{ .size_bytes = snapshot.len, .sha256 = snapshot_hash.finalResult() } };
         if (self.execution != .native) try staged.initializeDevice(control);
         try check(control);
+        staged.collective = self.collective;
+        staged.defer_gradient_sync = self.defer_gradient_sync;
         self.deinit();
         self.* = staged;
     }
@@ -621,7 +627,7 @@ pub const Trainer = struct {
     /// matching GLiNER2.5's _renormalize_partial_accumulation. Parameters absent
     /// for the entire window retain grad=None, including their weight decay.
     pub fn flush(self: *Trainer, expected: Identity, control: ?Control) !Result {
-        if (self.execution != .native) return self.updateResident(expected, null, &.{}, true, control);
+        if (self.execution != .native) return self.updateResident(expected, null, &.{}, .flush, control);
         return self.update(expected, null, &.{}, true, control);
     }
 
@@ -629,7 +635,7 @@ pub const Trainer = struct {
     /// these still-owned resident gradients. No gradient payload is downloaded.
     pub fn submitResident(self: *Trainer, expected: Identity, loss: f32, gradients: []const ResidentGradient, control: ?Control) !Result {
         if (!std.math.isFinite(loss)) return error.NonFiniteTrainingUpdate;
-        return self.updateResident(expected, loss, gradients, false, control);
+        return self.updateResident(expected, loss, gradients, .submit, control);
     }
 
     /// Conservative all-slot flush admission for the enclosing run. This is
@@ -674,7 +680,17 @@ pub const Trainer = struct {
         return device_transaction.estimate(.{ .identity = prospective, .accumulated_microbatches = self.owner.config.grad_accum_steps - 1, .grad_accum_steps = self.owner.config.grad_accum_steps, .max_grad_norm = self.owner.config.max_grad_norm, .pytorch_clip_order = self.pytorch_clip_order, .slots = slots, .groups = groups }, .{ .expected = prospective, .action = .submit, .loss = 0, .gradients = gradients }, try residentTransactionLimits(self.limits));
     }
 
-    fn updateResident(self: *Trainer, expected: Identity, loss: ?f32, gradients: []const ResidentGradient, flush_only: bool, control: ?Control) !Result {
+    /// Publish a synchronized unfinished window without advancing Adam or
+    /// the microbatch cursor. Failure leaves the original buffers untouched.
+    pub fn synchronizeWindow(self: *Trainer, control: ?Control) !void {
+        if (self.local_accumulation) _ = try self.updateResident(self.identity(), null, &.{}, .synchronize, control);
+    }
+
+    fn updateResident(self: *Trainer, expected: Identity, loss: ?f32, gradients: []const ResidentGradient, action: device_transaction.Action, control: ?Control) !Result {
+        const synchronize = switch (action) {
+            .submit => !self.defer_gradient_sync or self.owner.accum_count + 1 == self.owner.config.grad_accum_steps,
+            .flush, .synchronize => self.local_accumulation,
+        };
         try check(control);
         if (self.execution == .native) return error.UnsupportedSeededTrainingBackend;
         if (self.active_binding) return error.TrainingTapeStillLive;
@@ -710,11 +726,12 @@ pub const Trainer = struct {
             .accumulated_microbatches = self.owner.accum_count,
             .grad_accum_steps = self.owner.config.grad_accum_steps,
             .max_grad_norm = self.owner.config.max_grad_norm,
+            .collective = if (synchronize) self.collective else null,
             .pytorch_clip_order = self.pytorch_clip_order,
             .slots = slots,
             .groups = groups,
             .committed_finite = self.device_state_proven,
-        }, .{ .expected = .{ .optimizer_step = expected.optimizer_step, .microbatch_step = expected.microbatch_step }, .action = if (flush_only) .flush else .submit, .loss = loss, .gradients = incoming }, transaction_limits, control);
+        }, .{ .expected = .{ .optimizer_step = expected.optimizer_step, .microbatch_step = expected.microbatch_step }, .action = action, .loss = loss, .gradients = incoming }, transaction_limits, control);
         defer pending.deinit();
         try check(control);
         if (!std.meta.eql(expected, self.identity()) or self.active_binding) return error.TrainingTapeIdentityMismatch;
@@ -740,6 +757,7 @@ pub const Trainer = struct {
             self.present[next.slot] = next.present;
         }
         const receipt = pending.receipt;
+        self.local_accumulation = self.collective != null and action == .submit and !synchronize;
         self.owner.step_count = receipt.identity.microbatch_step;
         self.owner.optimizer_step_count = receipt.identity.optimizer_step;
         self.owner.optimizer_state.step_count = @intCast(receipt.identity.optimizer_step);

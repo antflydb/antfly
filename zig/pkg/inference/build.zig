@@ -2073,7 +2073,30 @@ pub fn build(b: *std.Build) void {
     cli_test_step.dependOn(&run_cli_tests.step);
 
     const finetune_ctx = finetune_common.fromWorkflow(workflow_ctx);
-    _ = finetune_tools.register(finetune_ctx);
+    const training_commands = finetune_tools.register(finetune_ctx);
+    if (enable_cuda) {
+        const install = b.step("install-cuda-trainers", "Install resident CUDA training commands for distributed launches");
+        if (target.result.os.tag == .linux) {
+            const launcher = b.addExecutable(.{
+                .name = "cuda-train-launch",
+                .root_module = b.createModule(.{
+                    .root_source_file = b.path("src/cuda_train_launch.zig"),
+                    .target = target,
+                    .optimize = optimize,
+                    .link_libc = true,
+                }),
+            });
+            const install_launcher = b.addInstallArtifact(launcher, .{});
+            b.step("cuda-train-launch", "Build the native Linux NCCL training launcher").dependOn(&install_launcher.step);
+            install.dependOn(&install_launcher.step);
+        }
+        for (training_commands) |command| {
+            const name = command.executable.name;
+            if (std.mem.eql(u8, name, "train-glide") or std.mem.eql(u8, name, "merge-glide") or
+                std.mem.eql(u8, name, "train-embeddinggemma2") or std.mem.eql(u8, name, "train-gliner25"))
+                install.dependOn(&b.addInstallArtifact(command.executable, .{}).step);
+        }
+    }
     _ = finetune_workflows.register(finetune_ctx);
     const finetune_test_step = finetune_tests.addTests(finetune_ctx, "test-finetune");
     finetune_test_step.dependOn(finetune_common.addCommandChecks(finetune_ctx, &(finetune_tools.specs ++ finetune_workflows.specs)));

@@ -72,6 +72,7 @@ pub const pipelines = struct {
     pub const gliner_boundary_pipeline = @import("pipelines/gliner_boundary_pipeline.zig");
 };
 pub const finetune = struct {
+    pub const gemma4_head_cuda = @import("finetune/gemma4_head_cuda.zig");
     pub const embedding_gemma2_job = @import("finetune/embedding_gemma2_job.zig");
     pub const embedding_gemma2_runner = @import("finetune/embedding_gemma2_runner.zig");
     pub const embedding_gemma2_data = @import("finetune/embedding_gemma2_data.zig");

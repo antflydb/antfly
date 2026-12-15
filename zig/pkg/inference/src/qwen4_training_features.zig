@@ -80,7 +80,12 @@ fn capture(a: std.mem.Allocator, io: std.Io, gpu: *Device, model: *core.Model, t
     }
 }
 
-pub const Dataset = struct { input: []const u8, output: []const u8 };
+pub const Dataset = struct {
+    input: []const u8,
+    output: []const u8,
+    durable: bool = false,
+    world: @import("ops/cuda/data_parallel.zig").World = .{},
+};
 
 pub fn writeDatasets(a: std.mem.Allocator, io: std.Io, model_dir: []const u8, datasets: []const Dataset) !void {
     var arena = std.heap.ArenaAllocator.init(a);
@@ -96,6 +101,8 @@ pub fn writeDatasets(a: std.mem.Allocator, io: std.Io, model_dir: []const u8, da
     var model = core.Model{ .modelopt = try core.nvfp4.load(a, arena.allocator(), &man, &gpu) };
     if (model.modelopt.needs_dense_staging) gpu.dense_staging = try gpu.allocateWithPurpose(core.nvfp4.dense_staging_bytes, .command_workspace);
 
+    var completed: usize = 0;
+    errdefer for (datasets[0..completed]) |dataset| std.Io.Dir.cwd().deleteFile(io, dataset.output) catch {};
     for (datasets) |dataset| {
         const data = try std.Io.Dir.cwd().readFileAlloc(io, dataset.input, a, .limited(64 << 20));
         defer a.free(data);
@@ -103,18 +110,31 @@ pub fn writeDatasets(a: std.mem.Allocator, io: std.Io, model_dir: []const u8, da
         errdefer std.Io.Dir.cwd().deleteFile(io, dataset.output) catch {};
         defer out.close(io);
         var lines = std.mem.splitScalar(u8, data, '\n');
+        // Consecutive records preserve the original token order when each
+        // worker maps the shards in rank order, even for variable replies.
+        var total: usize = 0;
+        while (lines.next()) |line| {
+            if (std.mem.trim(u8, line, " \r\t").len != 0) total += 1;
+        }
+        lines.reset();
+        const w = dataset.world;
+        const begin = (total * w.rank + w.size - 1) / w.size;
+        const end = (total * (w.rank + 1) + w.size - 1) / w.size;
         var count: usize = 0;
         var line_no: usize = 0;
         while (lines.next()) |line| {
             line_no += 1;
             if (std.mem.trim(u8, line, " \r\t").len == 0) continue;
+            count += 1;
+            if (count <= begin or count > end) continue;
             capture(a, io, &gpu, &model, hf.tokenizer(), line, out) catch |err| {
                 std.log.err("{s}:{d}: {s}", .{ dataset.input, line_no, @errorName(err) });
                 return err;
             };
-            count += 1;
         }
         if (count == 0) return error.EmptyTrainingDataset;
+        if (dataset.durable) try out.sync(io);
+        completed += 1;
     }
 }
 

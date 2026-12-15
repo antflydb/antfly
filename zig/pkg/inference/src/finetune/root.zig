@@ -103,6 +103,7 @@ pub const runners = @import("runners.zig");
 
 test {
     _ = lora;
+    _ = @import("training_controls.zig");
     // The isolated model-training root imports inference_internal as a separate
     // module, whose tests Zig does not discover. Keep these model-backed tests
     // reachable from the main inference test root as well.

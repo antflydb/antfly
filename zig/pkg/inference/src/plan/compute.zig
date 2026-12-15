@@ -305,6 +305,9 @@ pub const OpProfile = struct { op: Op, calls: u64, ns: u64 };
 pub const RegionPolicy = enum { hidden, fallback };
 
 pub const Options = struct {
+    /// Semantic graph capture binds host inputs by slice identity. Dispatch
+    /// calls borrowing host data before a segment can copy that operand.
+    preserve_host_identity: bool = false,
     executor: Executor = .{},
     /// Submit each segment as one command frame of the wrapped backend
     /// (`regions.commands`: Metal frames, WebGPU command batches). Ignored
@@ -534,6 +537,18 @@ pub const PlanCompute = struct {
         self.arena.deinit();
         self.scratch.deinit();
         allocator.destroy(self);
+    }
+
+    /// A view into a settled plan. Ownership stays with the plan handle.
+    pub fn borrow(self: *PlanCompute, tensor: CT) !CT {
+        const handle = try handleOf(tensor);
+        if (handle.pending or handle.pending_uses != 0) try self.flush();
+        return handle.inner orelse error.PlanValueUnavailable;
+    }
+
+    pub fn fromBackend(cb: *const ComputeBackend) ?*PlanCompute {
+        if (cb.vtable.backendKind != Wrapper(.backendKind).entry) return null;
+        return @ptrCast(@alignCast(cb.ptr));
     }
 
     /// Hand a forward's result back as the wrapped backend's tensor: pending
@@ -1554,7 +1569,8 @@ pub const PlanCompute = struct {
         const shape = shape_of(self.inner.ptr, tensor, self.scratch.allocator()) catch return 0;
         var elements: u64 = 1;
         for (shape) |dim| elements *|= @intCast(@max(dim, 0));
-        return elements *| @sizeOf(f32);
+        const dtype = self.inner.tensorDType(tensor) catch return elements *| @sizeOf(f32);
+        return elements *| dtype.byteSize();
     }
 
     fn weight(self: *PlanCompute, name: []const u8) !CT {
@@ -1734,6 +1750,28 @@ fn hashOperand(self: *PlanCompute, hasher: *std.hash.Wyhash, comptime T: type, v
 
 fn translateOperand(self: *PlanCompute, comptime T: type, value: T) !T {
     const scratch = self.scratch.allocator();
+    if (T == ComputeBackend.ResidualOperation) {
+        switch (value) {
+            inline else => |operands, tag| {
+                var translated = operands;
+                inline for (@typeInfo(@TypeOf(operands)).@"struct".field_names) |name| {
+                    @field(translated, name) = try translateOperand(self, CT, @field(operands, name));
+                }
+                return @unionInit(T, @tagName(tag), translated);
+            },
+        }
+    }
+    if (T == ops.AttentionContext) {
+        var copy = value;
+        copy.attention_sink.per_head_tensor = try translateOperand(self, ?CT, value.attention_sink.per_head_tensor);
+        return copy;
+    }
+    if (T == *const ops.SegmentAttentionGrouped) {
+        const copy = try scratch.create(ops.SegmentAttentionGrouped);
+        copy.* = value.*;
+        copy.metadata = try translateOperand(self, ?CT, value.metadata);
+        return copy;
+    }
     switch (comptime paramKind(T)) {
         .tensor => {
             const handle = try self.operandHandle(value);
@@ -1857,7 +1895,7 @@ fn Results(comptime R: type) type {
     return if (@typeInfo(payload) == .optional) @typeInfo(payload).optional.child else payload;
 }
 
-const Class = enum { lazy, effect, eager, free, weight, query, unsupported };
+const Class = enum { lazy, effect, eager, borrowed, free, weight, query, unsupported };
 
 fn classify(comptime op: Op) Class {
     @setEvalBranchQuota(200_000);
@@ -1868,6 +1906,10 @@ fn classify(comptime op: Op) Class {
     if (comptime std.mem.eql(u8, name, "freeTensor")) return .free;
     if (comptime std.mem.eql(u8, name, "getWeight")) return .weight;
     if (comptime traits.isQuery(name)) return .query;
+    // Nested tensor operands and caller-owned execution metadata. Settle
+    // producers first and translate the tensors without copying state into
+    // a segment or predicting a result from an incomplete signature.
+    if (op == .residual or op == .segmentAttentionGrouped or op == .gqaPagedAttention) return .borrowed;
     var deferrable = true;
     for (info.param_types[1..]) |param| switch (paramKind(param.?)) {
         .hidden => return .unsupported,
@@ -1893,7 +1935,7 @@ pub const coverage: Coverage = blk: {
         if (FnOf(field_type) == null) continue;
         switch (classify(@field(Op, field_name))) {
             .lazy, .effect => out.lazy += 1,
-            .eager, .free, .weight, .query => out.eager += 1,
+            .eager, .borrowed, .free, .weight, .query => out.eager += 1,
             .unsupported => out.unsupported += 1,
         }
     }
@@ -2414,6 +2456,14 @@ fn Wrapper(comptime op: Op) type {
             return value;
         }
 
+        fn borrowsHost() bool {
+            for (info.param_types[1..]) |T| switch (paramKind(T.?)) {
+                .slice, .opt_slice, .request => return true,
+                else => {},
+            };
+            return false;
+        }
+
         fn call(args: Args) R {
             if (comptime class == .unsupported) {
                 if (comptime P(0) == *anyopaque) {
@@ -2423,6 +2473,13 @@ fn Wrapper(comptime op: Op) type {
                 return zero();
             }
             const self: *PlanCompute = @ptrCast(@alignCast(args[0]));
+            if (comptime (class == .lazy or class == .effect) and borrowsHost()) {
+                if (self.options.preserve_host_identity) {
+                    const sig = try signature(self, &args);
+                    _ = self.guard(sig);
+                    return eager(self, &args, sig);
+                }
+            }
             switch (comptime class) {
                 .unsupported => unreachable,
                 .free => return self.freeHandle(args[1]),
@@ -2432,6 +2489,7 @@ fn Wrapper(comptime op: Op) type {
                     direct[0] = self.inner.ptr;
                     return @call(.auto, innerFn(self), direct);
                 },
+                .borrowed => return eager(self, &args, null),
                 .lazy => return lazy(self, &args),
                 .effect => return effect(self, &args),
                 .eager => {

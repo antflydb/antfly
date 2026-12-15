@@ -17,8 +17,10 @@
 //! block boundaries survive the forward pass. Backward replays each block
 //! with the same projection, rotary, gating and interpolation operations.
 const std = @import("std");
+const graph = @import("ml").graph.training;
 const train = @import("glide_training.zig");
 const ops = @import("../ops/ops.zig");
+const parallel = @import("../ops/cuda/data_parallel.zig");
 const kernels = @import("../ops/cuda/bidirectional_delta_training.zig");
 const Frame = kernels.Frame;
 const CT = ops.CT;
@@ -132,7 +134,7 @@ const DecoderLayer = struct {
         const dxk = try f.inputGrad(try f.reshape(try l.rms(k, knw, dk, d), n, kd), kw, n, h, kd);
         return f.add(try f.add(dx, dxk), try f.inputGrad(dv, vw, n, h, kd));
     }
-    fn mixer(l: DecoderLayer, x: CT, dy: ?CT) !CT {
+    pub fn applyMixer(l: DecoderLayer, x: CT, dy: ?CT) !CT {
         // Reclaim the attention workspace before the MLP or the adjoint.
         var scope = Frame{ .d = l.f.d };
         defer scope.deinit();
@@ -142,24 +144,18 @@ const DecoderLayer = struct {
         return l.f.own(scope.take(result));
     }
     fn apply(l: DecoderLayer, x: CT, dy: ?CT) !CT {
-        const f = l.f;
-        const h = l.config.hidden_size;
-        const k = l.config.intermediate_size;
-        const wi = try l.weight("input_layernorm.weight");
-        const wm = try l.weight("post_attention_layernorm.weight");
-        const u = try l.rms(x, wi, null, h);
-        const res = try f.add(x, try l.mixer(u, null));
-        const y = try l.rms(res, wm, null, h);
-        const gw = try l.weight("mlp.gate_proj.weight");
-        const uw = try l.weight("mlp.up_proj.weight");
-        const dw = try l.weight("mlp.down_proj.weight");
-        const gate = try f.project(y, gw, null, l.n, h, k);
-        const up = try f.project(y, uw, null, l.n, h, k);
-        const dg, const du = try f.activate(.silu, gate, up, if (dy) |g| try f.inputGrad(g, dw, l.n, k, h) else null);
-        if (dy == null) return f.add(res, try f.project(dg, dw, null, l.n, k, h));
-        const dff = try f.add(try f.inputGrad(dg, gw, l.n, h, k), try f.inputGrad(du.?, uw, l.n, h, k));
-        const dr = try f.add(dy.?, try l.rms(res, wm, dff, h));
-        return f.add(dr, try l.rms(x, wi, try l.mixer(u, dr), h));
+        return l.f.gatedBlock(.{
+            .input_norm = try l.weight("input_layernorm.weight"),
+            .post_norm = try l.weight("post_attention_layernorm.weight"),
+            .gate = try l.weight("mlp.gate_proj.weight"),
+            .up = try l.weight("mlp.up_proj.weight"),
+            .down = try l.weight("mlp.down_proj.weight"),
+            .rows = l.n,
+            .hidden = l.config.hidden_size,
+            .intermediate = l.config.intermediate_size,
+            .eps = l.config.norm_eps,
+            .offset = l.config.norm_weight_offset,
+        }, l, x, dy);
     }
 };
 
@@ -179,7 +175,8 @@ const Adapter = struct {
         return w;
     }
     fn accumulate(a: *Adapter, f: *Frame, x: CT, dy: CT, n: usize) !void {
-        const dw = try f.dot(dy, x, a.output, n, a.input, true, false);
+        const product = (graph.Linear{ .rows = n, .outputs = a.output, .inputs = a.input }).weightGradient();
+        const dw = try f.dot(dy, x, product.m, product.k, product.n, product.transpose_left, false);
         if (a.dense) |old| {
             const sum = try f.add(old, dw);
             f.d.cb.free(old);
@@ -209,6 +206,26 @@ const Projection = struct {
     }
 };
 
+const DenseBlock = struct {
+    frame: *Frame,
+    expand: Projection,
+    project: Projection,
+    op: Frame.Activation,
+
+    pub fn linear(b: DenseBlock, comptime layer: graph.FeedForward.Layer, x: CT) !CT {
+        return @field(b, @tagName(layer)).forward(b.frame, x);
+    }
+    pub fn linearVjp(b: DenseBlock, comptime layer: graph.FeedForward.Layer, x: CT, dy: CT) !CT {
+        return @field(b, @tagName(layer)).backward(b.frame, x, dy);
+    }
+    pub fn activation(b: DenseBlock, x: CT) !CT {
+        return (try b.frame.activate(b.op, x, null, null))[0];
+    }
+    pub fn activationVjp(b: DenseBlock, x: CT, dy: CT) !CT {
+        return (try b.frame.activate(b.op, x, null, dy))[0];
+    }
+};
+
 const VisionLayer = struct {
     f: *Frame,
     adapters: []Adapter,
@@ -234,7 +251,7 @@ const VisionLayer = struct {
     fn norm(l: VisionLayer, x: CT, comptime name: []const u8, dy: ?CT) !CT {
         return l.f.norm(x, try l.weight(name ++ ".weight"), try l.weight(name ++ ".bias"), dy, l.c.vision_hidden_size, 1e-6, 0);
     }
-    fn mlp(l: VisionLayer, x: CT, dy: ?CT, comptime merge: bool) !CT {
+    fn run(l: VisionLayer, x: CT, dy: ?CT, comptime merge: bool) !CT {
         const f = l.f;
         const area: usize = l.c.vision_spatial_merge_size * l.c.vision_spatial_merge_size;
         const h: usize = l.c.vision_hidden_size;
@@ -243,39 +260,72 @@ const VisionLayer = struct {
         const rows = if (merge) l.n / area else l.n;
         const prefix = if (merge) "" else "mlp.";
         const name = if (merge) "norm" else "norm2";
-        const fc1 = try l.projection(prefix ++ "linear_fc1", rows, k, size);
-        const fc2 = try l.projection(prefix ++ "linear_fc2", rows, size, if (merge) l.c.hidden_size else h);
-        const input = try f.reshape(try l.norm(x, name, null), rows, k);
-        const up = try fc1.forward(f, input);
-        const op: Frame.Activation = if (!merge and l.c.vision_use_gelu_tanh) .gelu_tanh else .gelu;
-        const act = (try f.activate(op, up, null, null))[0];
-        if (dy) |g| {
-            const dact = try fc2.backward(f, act, g);
-            const dup = (try f.activate(op, up, null, dact))[0];
-            const dx = try fc1.backward(f, input, dup);
-            const grad = try l.norm(x, name, dx);
-            return if (merge) grad else f.add(g, grad);
-        }
-        const result = try fc2.forward(f, act);
-        return if (merge) result else f.add(x, result);
-    }
-    fn block(l: VisionLayer, x: CT, dy: ?CT) !CT {
-        const f = l.f;
-        const h = l.c.vision_hidden_size;
         const heads = l.c.vision_num_attention_heads;
-        const qkv = try l.projection("attn.qkv", l.n, h, h * 3);
-        const out = try l.projection("attn.proj", l.n, h, h);
-        const u = try l.norm(x, "norm1", null);
-        const z = try qkv.forward(f, u);
-        const p = Frame.Attention{ .n = l.n, .heads = heads, .kv = heads, .dim = h / heads, .rotary = h / heads, .theta = 10000, .height = -1, .width = 0, .pos = l.pos };
-        const attn = try f.attention(p, try sliced(f, z, 0, h), try sliced(f, z, h, h * 2), try sliced(f, z, h * 2, h * 3));
-        const v = try f.attend(p, attn);
-        const r = try f.add(x, try out.forward(f, v));
-        const value = try l.mlp(r, dy, false);
-        if (dy == null) return value;
-        const dq, const dk, const dv = try f.attentionGrad(p, attn, try out.backward(f, v, value));
-        const d = try concat(f, try concat(f, dq, dk, l.n, h, h), dv, l.n, h * 2, h);
-        return f.add(value, try l.norm(x, "norm1", try qkv.backward(f, u, d)));
+        const p = if (!merge) Frame.Attention{ .n = l.n, .heads = heads, .kv = heads, .dim = h / heads, .rotary = h / heads, .theta = 10000, .height = -1, .width = 0, .pos = l.pos } else undefined;
+        const V = graph.regions.Vision;
+        var reg = std.EnumArray(V, CT).initUndefined();
+        reg.set(.x, x);
+        if (dy) |g| reg.set(.dy, g);
+        const qkv = if (!merge) try l.projection("attn.qkv", l.n, h, h * 3) else undefined;
+        const out = if (!merge) try l.projection("attn.proj", l.n, h, h) else undefined;
+        const dense = DenseBlock{
+            .frame = f,
+            .expand = try l.projection(prefix ++ "linear_fc1", rows, k, size),
+            .project = try l.projection(prefix ++ "linear_fc2", rows, size, if (merge) l.c.hidden_size else h),
+            .op = if (!merge and l.c.vision_use_gelu_tanh) .gelu_tanh else .gelu,
+        };
+        var saved: ?Frame.Heads = null;
+        const program = &f.d.vision_plans[@intFromBool(merge)][@intFromBool(dy != null)];
+        for (program.steps()) |step| {
+            const a = reg.get(step.args[0]);
+            const b = step.args[1];
+            const value = switch (step.op) {
+                .affine_norm => if (b == .pre) try l.norm(a, "norm1", null) else try f.reshape(try l.norm(a, name, null), rows, k),
+                .affine_norm_vjp => if (b == .pre) try l.norm(a, "norm1", reg.get(step.args[2])) else try l.norm(a, name, reg.get(step.args[2])),
+                .dense => switch (b) {
+                    .expand => try dense.linear(.expand, a),
+                    .project => try dense.linear(.project, a),
+                    .qkv => if (merge) return error.InvalidTrainingGraph else try qkv.forward(f, a),
+                    .output => if (merge) return error.InvalidTrainingGraph else try out.forward(f, a),
+                    else => return error.InvalidTrainingGraph,
+                },
+                .dense_vjp => blk: {
+                    const g = reg.get(step.args[2]);
+                    break :blk switch (b) {
+                        .expand => try dense.linearVjp(.expand, a, g),
+                        .project => try dense.linearVjp(.project, a, g),
+                        .qkv => if (merge) return error.InvalidTrainingGraph else try qkv.backward(f, a, g),
+                        .output => if (merge) return error.InvalidTrainingGraph else try out.backward(f, a, g),
+                        else => return error.InvalidTrainingGraph,
+                    };
+                },
+                .activation => try dense.activation(a),
+                .activation_vjp => try dense.activationVjp(a, reg.get(step.args[2])),
+                .residual => try f.add(a, reg.get(b)),
+                .packed_attention => blk: {
+                    if (merge) return error.InvalidTrainingGraph;
+                    saved = try f.attention(p, try sliced(f, a, 0, h), try sliced(f, a, h, 2 * h), try sliced(f, a, 2 * h, 3 * h));
+                    break :blk try f.attend(p, saved.?);
+                },
+                .packed_attention_vjp => blk: {
+                    if (merge) return error.InvalidTrainingGraph;
+                    const dq, const dk, const dv = try f.attentionGrad(p, saved orelse return error.InvalidTrainingGraph, reg.get(step.args[2]));
+                    break :blk try concat(f, try concat(f, dq, dk, l.n, h, h), dv, l.n, h * 2, h);
+                },
+                else => return error.InvalidTrainingGraph,
+            };
+            reg.set(step.dst, value);
+            for (step.args, step.retire) |arg, last| {
+                if (!last) continue;
+                f.release(reg.get(arg));
+                if (arg == .context) {
+                    const tape = saved orelse return error.InvalidTrainingGraph;
+                    for ([_]CT{ tape.q, tape.k, tape.v, tape.prob }) |item| f.release(item);
+                    saved = null;
+                }
+            }
+        }
+        return reg.get(program.steps()[program.len - 1].dst);
     }
 };
 
@@ -317,7 +367,7 @@ const Job = struct {
         const merge = i == j.c.vision_num_hidden_layers;
         var buf: [100]u8 = undefined;
         const l = VisionLayer{ .f = f, .c = j.c, .adapters = j.adapters, .n = image.n, .pos = image.pos, .prefix = if (merge) "model.visual.merger" else try std.fmt.bufPrint(&buf, "model.visual.blocks.{d}", .{i}) };
-        return if (merge) l.mlp(x, dy, true) else l.block(x, dy);
+        return if (merge) l.run(x, dy, true) else l.run(x, dy, false);
     }
     fn row(j: Job, file: []const u8, r: Row, denominator: usize) !train.Metrics {
         var arena = std.heap.ArenaAllocator.init(j.a);
@@ -539,7 +589,7 @@ fn update(j: Job, t: *controller.Trainer, batch: Split, capture: ?[]const u8) !f
     return m.nll;
 }
 
-pub fn run(a: A, io: std.Io, cfg: train.Config, session: Session, cb: *ops.ComputeBackend, tok: Tokenizer, head: *const glide.Head) !void {
+pub fn run(a: A, io: std.Io, cfg: train.Config, collective: ?*parallel.Group, session: Session, cb: *ops.ComputeBackend, tok: Tokenizer, head: *const glide.Head) !void {
     const c = factory.getGptConfig(session) orelse return error.UnsupportedGlideBackbone;
     if (!head.config.midloop or !c.hasQwen35VisionArchitectureContract() or c.num_hidden_layers != 64 or
         c.qwen35_linear_key_head_dim != 128 or c.qwen35_linear_value_head_dim != 128 or c.qwen35_linear_conv_kernel_dim != 4 or
@@ -554,32 +604,57 @@ pub fn run(a: A, io: std.Io, cfg: train.Config, session: Session, cb: *ops.Compu
     const first = if (std.mem.startsWith(u8, adapters[0].name, "model.visual.merger.")) c.vision_num_hidden_layers else if (cfg.vision_layers == .all) 0 else c.vision_num_hidden_layers - 1;
     const j = Job{ .a = a, .io = io, .d = &d, .c = c, .tok = tok, .session = session, .head = head, .adapters = adapters, .first = first };
     var ids = train.Digests.init(tmp);
-    const training = try j.load(tmp, cfg.train_file, &ids, true);
+    const global = try j.load(tmp, cfg.train_file, &ids, true);
     const evaluation = try j.load(tmp, cfg.eval_file, &ids, false);
+    // Validate the complete ordered input before any rank starts its local
+    // forward. A shard may contain only text, even when the global job
+    // contains images. It must still submit every zero factor gradient.
+    const world: parallel.World = if (collective) |group| group.world else .{};
+    if (global.rows.len % world.size != 0) return error.TrainingBatchNotDivisibleByWorldSize;
+    var digest = std.crypto.hash.sha2.Sha256.init(.{});
+    digest.update(std.mem.sliceAsBytes(head.readout));
+    for ([_]Split{ global, evaluation }) |split| {
+        digest.update(std.mem.asBytes(&split.rows.len));
+        for (split.rows) |r| {
+            digest.update(&r.digest);
+            digest.update(std.mem.asBytes(&r.record.target));
+        }
+    }
+    const identity = digest.finalResult();
+    if (collective) |group| try group.agree(&d.compute.ctx, identity);
+    const local = try tmp.alloc(Row, global.rows.len / world.size);
+    for (local, 0..) |*r, i| r.* = global.rows[world.rank + i * world.size];
+    const training = Split{ .file = global.file, .rows = local };
     var t = try initTrainer(a, cb, adapters, cfg);
+    t.collective = collective;
     defer t.deinit();
     bind(j, &t);
     var stage = try Staging.create(a, io, cfg.output_dir, "training");
     defer stage.deinit();
     if (cfg.capture_trajectory) try snapshot(j, &t, stage.path, "initial.safetensors", &.{});
-    const initial_train = try j.metrics(training, false);
+    const initial_train = try train.globalMetrics(collective, &d.compute.ctx, try j.metrics(training, false));
     const initial_eval = try j.metrics(evaluation, false);
     var losses: std.ArrayList(f64) = .empty;
     for (0..cfg.epochs) |_| {
         var start: usize = 0;
         while (start < training.rows.len) : (start += cfg.batch_size) {
             const batch = Split{ .file = training.file, .rows = training.rows[start..@min(start + cfg.batch_size, training.rows.len)] };
-            try losses.append(tmp, try update(j, &t, batch, if (cfg.capture_trajectory) stage.path else null));
+            const loss = try update(j, &t, batch, if (cfg.capture_trajectory) stage.path else null);
+            try losses.append(tmp, if (collective) |group| try group.meanLoss(&d.compute.ctx, loss) else loss);
         }
     }
-    const final_train = try j.metrics(training, false);
+    if (collective) |group| try group.agree(&d.compute.ctx, try t.stateFingerprint(identity, null));
+    const final_train = try train.globalMetrics(collective, &d.compute.ctx, try j.metrics(training, false));
     const final_eval = try j.metrics(evaluation, false);
+    if (world.rank != 0) return;
     try snapshot(j, &t, stage.path, "adapter_model.safetensors", &.{});
     const names = try tmp.alloc([]const u8, adapters.len);
     for (adapters, names) |item, *name| name.* = item.name;
     const report = try std.json.Stringify.valueAlloc(tmp, .{
         .backend = "cuda",
         .trainer = "zig",
+        .world_size = world.size,
+        .training_metrics = "global",
         .method = "lora",
         .target = "vision",
         .backbone = "decoder",
@@ -721,4 +796,67 @@ test "GLiDE CUDA vision factor gradients cross the resident optimizer boundary" 
     try std.testing.expect(result.optimizer_stepped);
     try t.ensureHostState(null);
     for (t.owner.regular_params.items[1].weights) |value| try std.testing.expectApproxEqAbs(@as(f32, 0.001), @abs(value), 1e-6);
+}
+
+test "GLiDE CUDA vision shared block matches directional derivatives for inputs and both adapter weights" {
+    const a = std.testing.allocator;
+    var device = try @import("../graph/resident_training_fixture.zig").CudaDevice.init(a);
+    defer device.deinit();
+    var cb = device.backend.computeBackend();
+    var d = try kernels.Device.init(&cb);
+    defer d.deinit();
+    try d.compute.enableResidentTrainingMath();
+    for ([_]Frame.Activation{ .gelu_tanh, .gelu }) |op| {
+        var f = Frame{ .d = &d };
+        defer f.deinit();
+        var expand = Adapter{ .name = "expand", .input = 8, .output = 16, .rank = 2, .scale = 1 };
+        var project = Adapter{ .name = "project", .input = 16, .output = 4, .rank = 2, .scale = 1 };
+        defer expand.clear(&cb);
+        defer project.clear(&cb);
+        const block = DenseBlock{
+            .frame = &f,
+            .op = op,
+            .expand = .{
+                .weight = try f.reshape(try testData(&f, 16 * 8, 1), 16, 8),
+                .bias = try testData(&f, 16, 2),
+                .adapter = &expand,
+                .rows = 3,
+                .input = 8,
+                .output = 16,
+            },
+            .project = .{
+                .weight = try f.reshape(try testData(&f, 4 * 16, 3), 4, 16),
+                .bias = try testData(&f, 4, 4),
+                .adapter = &project,
+                .rows = 3,
+                .input = 16,
+                .output = 4,
+            },
+        };
+        const x = try f.reshape(try testData(&f, 24, 5), 3, 8);
+        const dy = try f.reshape(try testData(&f, 12, 6), 3, 4);
+        const dx = try graph.FeedForward.run(.backward, block, x, dy);
+        // Perturb the effective weights directly. This isolates dW before
+        // the separate conversion to low-rank factor gradients.
+        for ([_]CT{ dx, expand.dense.?, project.dense.? }, 0..) |grad, i| {
+            const rows = [_]usize{ 3, 16, 4 };
+            const cols = [_]usize{ 8, 8, 16 };
+            const tangent = try f.reshape(try testData(&f, kernels.count(grad), 7 + i), rows[i], cols[i]);
+            const eps = 0.002;
+            var pair: [2]f64 = undefined;
+            for ([_]f32{ eps, -eps }, 0..) |sign, side| {
+                var trial = block;
+                var input = x;
+                const slot = switch (i) {
+                    0 => &input,
+                    1 => &trial.expand.weight,
+                    else => &trial.project.weight,
+                };
+                slot.* = try f.add(slot.*, try f.scale(tangent, sign));
+                pair[side] = try inner(&f, try graph.FeedForward.run(.forward, trial, input, {}), dy);
+            }
+            const numeric = (pair[0] - pair[1]) / (2 * eps);
+            try std.testing.expectApproxEqAbs(numeric, try inner(&f, grad, tangent), 0.001 + 0.003 * @abs(numeric));
+        }
+    }
 }

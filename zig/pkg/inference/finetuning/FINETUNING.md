@@ -4,6 +4,10 @@ antfly-inference-zig supports training and fine-tuning through reverse-mode auto
 
 ---
 
+## Multi-GPU CUDA training
+
+See [Distributed CUDA training](distributed-cuda.md) for the native Zig launcher, supported objectives, cluster preflight, checkpoint rules and qualification procedure.
+
 ## Unified Recipes
 
 The recipe runner gives post-training one stable entry point:

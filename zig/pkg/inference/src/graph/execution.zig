@@ -572,13 +572,20 @@ pub fn ensureGraphEntry(
             // including offline artifacts and native graph execution.
             tc.require_resident_outputs = true;
             tc.setRuntimeEmbeddingIds(input_ids);
-            var tc_cb = tc.backend();
+            // Only record on cache misses. Subsequent executions reuse
+            // the optimized graph for the same specialization.
+            var recording = std.heap.ArenaAllocator.init(allocator);
+            defer recording.deinit();
+            const recorder = try tc.record(recording.allocator(), key.config_hash, null);
+            defer recorder.destroy();
+            var tc_cb = recorder.backend();
             var trace_dc = decode_context.*;
             trace_dc.cleanup = .{}; // tracing records math, never caller authority
             trace_dc.moe_runtime = null;
             const logits = try gpt_arch.forwardLogitsTensor(&tc_cb, allocator, pipeline.gpt_config.*, input_ids, batch, seq_len, &trace_dc);
             defer tc_cb.free(logits);
-            var output = try tc.markOutput(logits);
+            try recorder.end();
+            var output = try tc.markOutput(try recorder.borrow(logits));
             const transform = gpt_arch.finalLogitTransform(pipeline.gpt_config.*);
             var builder = @import("ml").graph.Builder.init(tc.getGraphMut());
             // These are public F32 logit operations, after tensor publication.
