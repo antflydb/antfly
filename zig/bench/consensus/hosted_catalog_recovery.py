@@ -527,7 +527,9 @@ def exercise_public_cutover_traffic(
     return active, counts
 
 
-def submit_relocation_transaction(writer, tables, read_set, key, document):
+def submit_relocation_transaction(
+    writer, tables, read_set, key, document, *, require_preflight_proof=False
+):
     payload = {
         "sync_level": "write",
         "read_set": read_set,
@@ -537,11 +539,20 @@ def submit_relocation_transaction(writer, tables, read_set, key, document):
         },
     }
     try:
-        status, body = json_request(
+        status, body, headers = json_response(
             writer + "/db/v1/transactions/commit", "POST", payload, timeout=15
         )
     except (urllib.error.URLError, TimeoutError, ConnectionError):
+        if require_preflight_proof:
+            raise
         return "unknown"
+    proof = headers.get("X-Antfly-Txn-Pre-Decision-Outcome")
+    if require_preflight_proof:
+        assert status in (503, 504) and proof == "not-proposed-v1", (
+            status,
+            proof,
+            body,
+        )
     if status in (200, 202):
         result = json.loads(body)
         assert result["status"] in (
@@ -555,7 +566,10 @@ def submit_relocation_transaction(writer, tables, read_set, key, document):
     if status == 409:
         assert json.loads(body)["status"] == "aborted", (status, body)
         return "aborted"
-    if status == 503:
+    if status in (503, 504) and proof == "not-proposed-v1":
+        assert not body.startswith(b"transaction outcome is unknown"), body
+        return "not_proposed"
+    if status in (503, 504):
         failure = json.loads(body) if body.startswith(b"{") else {}
         return "aborted" if failure.get("status") == "aborted" else "unknown"
     assert status == 500 and body.startswith(b"transaction outcome is unknown;"), (
@@ -664,7 +678,11 @@ def verify_relocated_transactions(api_url, tables, attempts):
                 time.sleep(0.05)
         accepted = [document] * len(tables)
         aborted = [None] * len(tables)
-        expected = {"committed": (accepted,), "aborted": (aborted,)}
+        expected = {
+            "committed": (accepted,),
+            "aborted": (aborted,),
+            "not_proposed": (aborted,),
+        }
         assert read_rows in expected.get(outcome, (accepted, aborted)), (
             api_url,
             key,
@@ -7266,6 +7284,37 @@ def assert_initial_placement(
             assert visible[0] == visible[1], visible
             print(
                 "Both cold voters verified atomic outcomes across the relocated shards",
+                flush=True,
+            )
+            # With just one data voter, the stateless read set cannot reach a
+            # quorum. Confirm that ingress reports definite nonadmission and
+            # that neither proposed row exists after restoring the quorum.
+            processes[replacement].kill()
+            processes[replacement].wait(timeout=15)
+            probe_key = "relocation-preflight-minority"
+            probe_document = {"count": 17}
+            try:
+                outcome = submit_relocation_transaction(
+                    restarted[donor]["api_url"],
+                    tables,
+                    relocation_read_set,
+                    probe_key,
+                    probe_document,
+                    require_preflight_proof=True,
+                )
+                assert outcome == "not_proposed", outcome
+            finally:
+                start_data(replacement)
+            restarted = await_data_restarts(restarted, (replacement,), read_path)
+            fresh = restarted[replacement]["api_url"]
+            for voter in quorum:
+                verify_relocated_transactions(
+                    restarted[voter]["api_url"],
+                    tables,
+                    [(probe_key, probe_document, outcome, None)],
+                )
+            print(
+                "The isolated voter proved stateless preflight nonadmission",
                 flush=True,
             )
             # The read versions were captured on the original placement.

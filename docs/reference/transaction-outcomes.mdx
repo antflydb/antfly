@@ -5,11 +5,12 @@ description: How to reconcile commits, conflicts, and pending visibility before 
 ---
 
 A write response describes both its durable outcome and requested visibility.
-Inspect the response diagnostic `code`, transaction `status`, and conflict details
-before deciding to retry; HTTP status alone is insufficient.
+Check the outcome header, response diagnostic `code`, transaction `status`, and
+conflict details before deciding to retry.
 
 | HTTP response and diagnostic | Meaning | Client action |
 | --- | --- | --- |
+| 503 or 504 with `X-Antfly-Txn-Pre-Decision-Outcome: not-proposed-v1` on a stateless transaction or multi-table batch | Read-only preflight failed before the server proposed the mutation. | Retry the same request. Honor `Retry-After` when the response supplies it. |
 | 409 with `status: "aborted"` and a structured `conflict` (for example `kind: "version_conflict"`) | Optimistic predicates or another transaction condition prevented this attempt from committing. | Refresh the read set and recompute writes after a version conflict. For other conflicts, inspect `retryable`, `retry_scope`, and `retry_after_ms` before retrying. |
 | 409 with `code: "transaction_outcome_unknown"` and `retryable: false` | The request may already have committed. | Do not replay the stateless mutation, even with a new ID. Retain `transaction_id` and follow the response's `recovery` guidance. |
 | 202 with `committed_visibility_pending` or `committed_recovery_pending` | The commit decision is durable; visibility or participant resolution is pending. | Observe/reconcile the committed transaction. Do not submit the business mutation again. |

@@ -7436,10 +7436,11 @@ pub const AntflyApiHandler = struct {
             _ = ctx.status(404);
             return ctx.text("not found");
         };
-        self.api_server.bindCatalogTransaction(alloc, operationContext(ctx, authenticated_identity), commit_req, &authenticated_identity) catch |err| return textResponse(ctx, system_catalog.httpStatus(err), @errorName(err));
+        self.api_server.bindCatalogTransaction(alloc, operationContext(ctx, authenticated_identity), commit_req, &authenticated_identity) catch |err|
+            return statelessPreflightResponse(try textResponse(ctx, system_catalog.httpStatus(err), @errorName(err)), err);
         const inspection_context = operationContext(ctx, authenticated_identity);
         const authorized = self.api_server.transactionRequestAuthorizedControlled(authenticated_identity, commit_req.*, inspection_context) catch |err|
-            return self.transactionPreparationError(ctx, err);
+            return statelessPreflightResponse(try self.transactionPreparationError(ctx, err), err);
         if (!authorized) {
             _ = ctx.status(403);
             return ctx.text("forbidden");
@@ -7460,13 +7461,13 @@ pub const AntflyApiHandler = struct {
                 return ctx.text("invalid transaction commit request");
             },
             error.TableNotFound => return textResponse(ctx, 404, "not found"),
-            error.ResourceTemporarilyUnavailable, error.CatalogRoutingUnavailable, error.CatalogProjectionRefreshRequired => return textResponse(ctx, 503, "catalog validation unavailable"),
-            error.CatalogRoutingSnapshotTimeout, error.Timeout, error.DeadlineExceeded => return textResponse(ctx, 504, "request deadline exceeded"),
+            error.ResourceTemporarilyUnavailable, error.CatalogRoutingUnavailable, error.CatalogProjectionRefreshRequired => return statelessPreflightResponse(try textResponse(ctx, 503, "catalog validation unavailable"), err),
+            error.CatalogRoutingSnapshotTimeout, error.Timeout, error.DeadlineExceeded => return statelessPreflightResponse(try textResponse(ctx, 504, "request deadline exceeded"), err),
             error.Canceled, error.Cancelled => return textResponse(ctx, 408, "request canceled"),
-            else => return self.transactionPreparationError(ctx, err),
+            else => return statelessPreflightResponse(try self.transactionPreparationError(ctx, err), err),
         };
         const read_conflict = self.api_server.validateCommitReadSetControlled(commit_req.*, inspection_context) catch |err|
-            return self.transactionPreparationError(ctx, err);
+            return statelessPreflightResponse(try self.transactionPreparationError(ctx, err), err);
         if (read_conflict) |conflict| {
             var arena_impl = std.heap.ArenaAllocator.init(ctx.allocator);
             defer arena_impl.deinit();
@@ -8101,6 +8102,16 @@ pub const AntflyApiHandler = struct {
         defer arena_impl.deinit();
         const response = try transactions_api.buildRollbackResponse(arena_impl.allocator(), info);
         return ctx.openApiJson(response);
+    }
+
+    // Only use at the stateless ingress read boundary, before integrity,
+    // defaults, triggers, or participant work can run.
+    fn statelessPreflightResponse(response: httpx.Response, err: anyerror) !httpx.Response {
+        var result = response;
+        errdefer result.deinit();
+        if (err != error.SessionWriteOutcomeUnknown and (result.status.code == 503 or result.status.code == 504))
+            try result.headers.set(distributed_txn_contract.pre_decision_outcome_header, distributed_txn_contract.pre_decision_not_proposed_v1);
+        return result;
     }
 
     // These failures happen before any participant decision. Keep this mapping
@@ -15853,7 +15864,19 @@ test "public transaction preparation generation transition is retryable without 
         try std.testing.expectEqualStrings("transaction preparation temporarily unavailable", response.body.?);
         try std.testing.expect(response.headers.get(distributed_txn_contract.pre_decision_outcome_header) == null);
         try std.testing.expect(std.mem.indexOf(u8, response.body.?, "aborted") == null);
+        var preflight_ctx = httpx.Context.init(std.testing.allocator, std.testing.io, &request);
+        defer preflight_ctx.deinit();
+        var preflight = try AntflyApiHandler.statelessPreflightResponse(try handler.transactionPreparationError(&preflight_ctx, failure), failure);
+        defer preflight.deinit();
+        try std.testing.expectEqual(@as(u16, 503), preflight.status.code);
+        try std.testing.expectEqualStrings("1", preflight.headers.get("Retry-After").?);
+        try std.testing.expectEqualStrings(distributed_txn_contract.pre_decision_not_proposed_v1, preflight.header(distributed_txn_contract.pre_decision_outcome_header).?);
     }
+    var unknown_ctx = httpx.Context.init(std.testing.allocator, std.testing.io, &request);
+    defer unknown_ctx.deinit();
+    var unknown = try AntflyApiHandler.statelessPreflightResponse(try handler.transactionPreparationError(&unknown_ctx, error.SessionWriteOutcomeUnknown), error.SessionWriteOutcomeUnknown);
+    defer unknown.deinit();
+    try std.testing.expect(unknown.header(distributed_txn_contract.pre_decision_outcome_header) == null);
 }
 
 test "internal transaction HTTP size rejection is actionable without claiming not proposed" {
