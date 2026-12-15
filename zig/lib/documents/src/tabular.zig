@@ -27,6 +27,10 @@ const max_cells = 1_000_000;
 pub const Block = types.MarkupBlock;
 
 pub const Structure = struct {
+    pub fn status(self: Structure, bytes: []const u8) []const u8 {
+        return if (emptyTranscript(bytes) or self.findings.len != 0) "unresolved" else "complete";
+    }
+
     tables: []const Table = &.{},
     blocks: []const Block = &.{},
     findings: []const []const u8 = &.{},
@@ -302,11 +306,19 @@ pub const TextFormat = enum {
     }
 };
 
+pub const Report = struct { json: []u8, complete: bool };
+
 pub fn reportAlloc(allocator: A, bytes: []const u8, index: usize) ![]u8 {
+    return (try checkedReportAlloc(allocator, bytes, index)).json;
+}
+
+pub fn checkedReportAlloc(allocator: A, bytes: []const u8, index: usize) !Report {
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
     const structure = try TextFormat.ocr_markup.structure(arena.allocator(), bytes);
-    return std.json.Stringify.valueAlloc(allocator, .{ .object = "read", .index = index, .status = "complete", .text = bytes, .tables = structure.tables, .blocks = structure.blocks, .findings = structure.findings }, .{ .emit_null_optional_fields = false });
+    const status = structure.status(bytes);
+    const json = try std.json.Stringify.valueAlloc(allocator, .{ .object = "read", .index = index, .status = status, .text = bytes, .tables = structure.tables, .blocks = structure.blocks, .findings = structure.findings }, .{ .emit_null_optional_fields = false });
+    return .{ .json = json, .complete = std.mem.eql(u8, status, "complete") };
 }
 
 fn lineEnd(bytes: []const u8, start: usize) usize {
@@ -606,4 +618,13 @@ test "OCR rejects missing cells without shifting data across redacted columns" {
     try std.testing.expectEqual(1, explicit.tables[0].cells[3].column);
     const merged = try transcription(a, header ++ "<tr><td colspan='2'>Monday</td></tr></table>");
     try std.testing.expectEqual(0, merged.findings.len);
+}
+
+/// A model stop token alone cannot establish that a page was read.
+pub fn emptyTranscript(bytes: []const u8) bool {
+    return std.mem.trim(u8, bytes, &std.ascii.whitespace).len == 0;
+}
+
+pub fn unresolvedOcr(a: A, bytes: []const u8) !bool {
+    return emptyTranscript(bytes) or try hasInvalidTable(a, bytes);
 }

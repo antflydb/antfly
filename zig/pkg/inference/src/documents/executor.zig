@@ -167,8 +167,10 @@ pub fn readPageReported(a: A, def: c.Definition, driver: Driver, page_index: usi
         page.status = .unresolved;
         try ir.finding(a, &page, "unresolved_table_markup", true);
     }
+    const empty_image = page.kind != .audio and !meaningful(page.text);
+    if (empty_image and page.status == .complete) page.status = .unresolved;
     var refined_whole = false;
-    if (invalid_table or (missing_native and !supported_repair) or page.status == .truncated) {
+    if (empty_image or invalid_table or (missing_native and !supported_repair) or page.status == .truncated) {
         // A truncated region list cannot identify the missing page tail.
         page = try refine(a, def, driver, page_index, page, null, run);
         refined_whole = true;
@@ -1313,11 +1315,12 @@ test "composed OCR retries shifted table cells and never accepts a ragged replac
         const bad = header ++ "<tr><td>Monday</td></tr></table>";
         const good = header ++ "<tr><td></td><td>Monday</td></tr></table>";
         fixed: bool,
+        initial: []const u8,
         calls: usize = 0,
         fn read(raw: *anyopaque, _: A, binding: c.Binding, _: usize, _: ?[4]f64, _: *c.Run) !Candidate {
             const self: *@This() = @ptrCast(@alignCast(raw));
             self.calls += 1;
-            return .{ .text = if (self.fixed and std.mem.eql(u8, binding.model, "accurate")) good else bad, .status = .complete };
+            return .{ .text = if (self.fixed and std.mem.eql(u8, binding.model, "accurate")) good else self.initial, .status = .complete };
         }
         fn validate(_: *anyopaque, _: c.Page, _: ?c.Region, candidate: Candidate, _: *c.Run) !Validation {
             try std.testing.expectEqualStrings(good, candidate.text);
@@ -1325,16 +1328,16 @@ test "composed OCR retries shifted table cells and never accepts a ragged replac
         }
     };
     const def: c.Definition = .{ .models = &.{ .{ .name = "fast", .model = "fast", .operation = .read }, .{ .name = "accurate", .model = "accurate", .operation = .read } }, .read = .{ .reader = "fast", .accurate_reader = "accurate" } };
-    for ([_]bool{ true, false }) |fixed| {
+    for ([_][]const u8{ Fake.bad, "", " \t" }) |initial| for ([_]bool{ true, false }) |fixed| {
         var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
         defer arena.deinit();
         var run = c.Run{ .limits = def.budget };
         defer run.deinit();
-        var fake = Fake{ .fixed = fixed };
+        var fake = Fake{ .fixed = fixed, .initial = initial };
         const result = try readPage(arena.allocator(), def, .{ .ptr = &fake, .read_fn = Fake.read, .validate_fn = Fake.validate }, 0, .{ .source_id = "redacted", .number = 1, .kind = .page }, &run);
         try std.testing.expectEqual(2, fake.calls);
         try std.testing.expectEqual(if (fixed) c.Status.complete else c.Status.unresolved, result.status);
-        try std.testing.expectEqual(!fixed, ir.hasFinding(result, "unresolved_table_markup"));
-        try std.testing.expectEqualStrings(if (fixed) Fake.good else Fake.bad, result.text);
-    }
+        try std.testing.expectEqual(!fixed and std.mem.eql(u8, initial, Fake.bad), ir.hasFinding(result, "unresolved_table_markup"));
+        try std.testing.expectEqualStrings(if (fixed) Fake.good else initial, result.text);
+    };
 }

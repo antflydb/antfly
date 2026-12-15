@@ -41,6 +41,7 @@ def page(response):
         item.get("status") == "complete"
         and not item.get("error")
         and not item.get("truncated")
+        and "unresolved_table_markup" not in (item.get("findings") or [])
         and item["text"].strip(),
         "incomplete page",
     )
@@ -84,8 +85,30 @@ class FlatTable(HTMLParser):
             return
         require(self.stack and self.stack.pop() == tag, "unbalanced table")
         if tag == "tr":
-            require(self.cells == self.columns, "unexpected table width")
+            if self.columns is None:
+                self.columns = self.cells
+            require(
+                self.cells > 0 and self.cells == self.columns, "unexpected table width"
+            )
             self.rows += 1
+
+
+def audit(response):
+    """Return positions to inspect in a saved /read image batch."""
+    items = response.get("data")
+    require(
+        isinstance(items, list) and items and not response.get("error"), "invalid batch"
+    )
+    for position, item in enumerate(items):
+        try:
+            text = page({"data": [item]})["text"]
+            if re.search(r"<table(?=[\s>])", text, re.I):
+                grid = FlatTable(None)
+                grid.feed(text)
+                grid.close()
+                require(not grid.stack and grid.rows, "unexpected table structure")
+        except ValueError as exc:
+            yield {"position": position, "reason": str(exc)}
 
 
 def check(image, response, required, rows=0, columns=0):
@@ -152,12 +175,29 @@ def check(image, response, required, rows=0, columns=0):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("image", type=Path)
-    parser.add_argument("response", type=Path)
-    parser.add_argument("--require", action="append", required=True)
+    parser.add_argument(
+        "--audit",
+        type=Path,
+        nargs="+",
+        help="Screen saved image responses for manual review",
+    )
+    parser.add_argument("image", type=Path, nargs="?")
+    parser.add_argument("response", type=Path, nargs="?")
+    parser.add_argument("--require", action="append")
     parser.add_argument("--rows", type=int, default=0)
     parser.add_argument("--columns", type=int, default=0)
     args = parser.parse_args()
+    if args.audit:
+        if args.image or args.response or args.require or args.rows or args.columns:
+            parser.error("--audit takes only saved response paths")
+        flagged = False
+        for path in args.audit:
+            for finding in audit(json.loads(path.read_text())):
+                print(json.dumps({"file": str(path), **finding}))
+                flagged = True
+        raise SystemExit(int(flagged))
+    if not args.image or not args.response or not args.require:
+        parser.error("qualification requires image, response and --require")
     print(
         json.dumps(
             check(
