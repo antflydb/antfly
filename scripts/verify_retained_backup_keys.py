@@ -621,13 +621,86 @@ def path_absent(path):
     return False
 
 
+MAX_ROOT_FILES = 2 * 1024 * 1024
+DEFAULT_ROOT_BYTES = 64 * 1024**3
+
+
+@dataclass(frozen=True)
+class RootGeneration:
+    files: int
+    size: int
+    digest: bytes
+
+    def matches(self, path):
+        try:
+            return root_generation(path, self.size, self.files) == self
+        except (OSError, ValueError):
+            return False
+
+
+def root_generation(root, byte_limit, file_limit=MAX_ROOT_FILES):
+    """Local change detector only. The native reader authenticates the bytes."""
+    path = os.fsencode(root)
+    info = os.lstat(path)
+    if not stat.S_ISDIR(info.st_mode):
+        raise ValueError("expected artifact directory")
+
+    # Directory iteration order is filesystem-dependent. Sort fixed-size
+    # child hashes per directory, releasing each subtree before its sibling.
+    # Use a stack so deeply nested object names need no Python recursion.
+    files = size = 0
+    stack = []
+    try:
+        stack.append((path, info, os.scandir(path), []))
+        while stack:
+            path, before, entries, children = stack[-1]
+            entry = next(entries, None)
+            if entry is None:
+                entries.close()
+                after = os.lstat(path)
+                if not stat.S_ISDIR(after.st_mode) or file_generation(
+                    before
+                ) != file_generation(after):
+                    raise ValueError("artifact directory changed")
+                digest = hashlib.sha256(b"dir\0" + os.path.basename(path) + b"\0")
+                digest.update(repr(file_generation(before)).encode("ascii"))
+                children.sort()
+                for child in children:
+                    digest.update(child)
+                stack.pop()
+                if not stack:
+                    return RootGeneration(files, size, digest.digest())
+                stack[-1][3].append(digest.digest())
+                continue
+            info = entry.stat(follow_symlinks=False)
+            if stat.S_ISDIR(info.st_mode):
+                stack.append((entry.path, info, os.scandir(entry.path), []))
+            elif stat.S_ISREG(info.st_mode):
+                files += 1
+                size += info.st_size
+                if files > file_limit or size > byte_limit:
+                    raise ValueError("artifact root exceeds scan limits")
+                leaf = hashlib.sha256(b"file\0" + entry.name + b"\0")
+                leaf.update(repr(file_generation(info)).encode("ascii"))
+                children.append(leaf.digest())
+            else:
+                raise ValueError("unexpected artifact root member")
+    finally:
+        for _, _, entries, _ in stack:
+            entries.close()
+
+
 def current_generations(sources):
-    return all(
-        path_absent(path)
-        if observed is None
-        else file_generation(path.stat()) == observed
-        for path, observed in sources
-    )
+    for path, observed in sources:
+        if isinstance(observed, RootGeneration):
+            if not observed.matches(path):
+                return False
+        elif observed is None:
+            if not path_absent(path):
+                return False
+        elif file_generation(path.stat()) != observed:
+            return False
+    return True
 
 
 RAFT_WRAPPER_ROLES = {
@@ -2271,19 +2344,11 @@ def verify_artifact_root(
         observed = [recovery_generation(Path(keyring).absolute())]
         if profile_generation is not None:
             observed.append(profile_generation)
-        pending = [root.absolute()]
-        files = size = 0
-        while pending:
-            path = pending.pop()
-            info = path.lstat()
-            observed.append((path, file_generation(info)))
-            if stat.S_ISDIR(info.st_mode):
-                pending.extend(path.iterdir())
-            elif stat.S_ISREG(info.st_mode):
-                files += 1
-                size += info.st_size
-            else:
-                raise ValueError("unexpected artifact root member")
+        limit = (
+            DEFAULT_ROOT_BYTES if args.max_input_bytes is None else args.max_input_bytes
+        )
+        generation = root_generation(root.absolute(), limit)
+        observed.append((root.absolute(), generation))
         command = [
             args.antfly,
             "storage",
@@ -2302,8 +2367,8 @@ def verify_artifact_root(
                 report[field] != copy[field]
                 for field in ("format", "sha256", "namespace", "envelope_sha256")
             )
-            or report["file_count"] != files
-            or report["physical_bytes"] != size
+            or report["file_count"] != generation.files
+            or report["physical_bytes"] != generation.size
         ):
             return {"status": "unverified", "reason": "root_inventory_mismatch"}
         evidence = {field: report[field] for field in ROOT_EVIDENCE}

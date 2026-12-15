@@ -3562,6 +3562,10 @@ def test_retained_root_reconciliation(tmp_path, monkeypatch, fmt):
     assert row["status"] == "requires_key"
     assert row["matched_archive_ciphers"] == ["chacha20-poly1305"]
     assert retention.current_generations(sources["daily"])
+    assert (
+        len(sources["daily"]) == 2
+    )  # One keyring and one root, independent of file count.
+    assert isinstance(sources["daily"][-1][1], retention.RootGeneration)
     fleet.match_local_artifact(copy, row)
     with pytest.raises(ValueError):
         fleet.match_local_artifact(copy, dict(row, namespace="ff" * 32))
@@ -3609,3 +3613,54 @@ def test_retained_root_reconciliation(tmp_path, monkeypatch, fmt):
     assert retention.verify(copy, args, {})["reason"] == "source_changed"
     (root / "link").symlink_to(ring)
     assert retention.verify(copy, args, {})["status"] == "unverified"
+
+
+def test_root_generation_nested_members_and_limits(tmp_path):
+    root = tmp_path / "store"
+    nested = root / "objects" / "private"
+    nested.mkdir(parents=True)
+    (root / "empty").mkdir()
+    (root / "lock").touch()
+    payload = nested / "payload"
+    payload.write_bytes(b"old")
+    pin = retention.root_generation(root, 3, 2)
+    assert (pin.files, pin.size) == (2, 3)
+    assert pin.matches(root)
+    with pytest.raises(ValueError, match="scan limits"):
+        retention.root_generation(root, 2, 2)
+    with pytest.raises(ValueError, match="scan limits"):
+        retention.root_generation(root, 3, 1)
+    # Preserve the length and mtime. A replacement still changes the generation.
+    replacement = tmp_path / "replacement"
+    replacement.write_bytes(b"new")
+    stamp = payload.stat().st_mtime_ns
+    os.utime(replacement, ns=(stamp, stamp))
+    replacement.replace(payload)
+    assert not pin.matches(root)
+    pin = retention.root_generation(root, 3)
+    (root / "empty").rmdir()
+    assert not pin.matches(root)
+    pin = retention.root_generation(root, 3)
+    (nested / "alias").symlink_to(payload)
+    assert not retention.current_generations([(root, pin)])
+    with pytest.raises(ValueError, match="unexpected artifact"):
+        retention.root_generation(root, 3)
+    alias = tmp_path / "alias"
+    alias.symlink_to(root, target_is_directory=True)
+    assert not pin.matches(alias)
+
+
+def test_root_generation_detects_mutation_during_enumeration(tmp_path, monkeypatch):
+    root = tmp_path / "store"
+    root.mkdir()
+    (root / "file").touch()
+    scan = os.scandir
+
+    def change_directory(path):
+        (root / "late").touch()
+        os.utime(root, ns=(0, 0))
+        return scan(path)
+
+    monkeypatch.setattr(retention.os, "scandir", change_directory)
+    with pytest.raises(ValueError, match="directory changed"):
+        retention.root_generation(root, 100)

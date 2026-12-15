@@ -281,7 +281,12 @@ The default input bound is 64 GiB of files per root. Use
 `--max-input-bytes` for larger snapshots. The scan supports up to 2,097,152
 files per root. It rejects symlinks, unknown payload paths and unfinished
 object uploads. The audit reads ciphertext separately from payload
-verification and tracks file generations until the end of the local audit.
+verification. The local verifier scans metadata before and after native
+verification and again before issuing the final report. It retains one
+fingerprint per root covering names, file and directory identities, sizes
+and modification and change times. The scan sorts child hashes within
+each directory, so wide directories require more temporary memory.
+This local fingerprint is separate from the portable tree digest.
 Keep evidence for each independent copy. A rewrap changes both digests.
 A previously captured copy still depends on its own envelope.
 
