@@ -561,6 +561,151 @@
           }
         }
       }
+    },
+    "/search/catalog": {
+      "get": {
+        "operationId": "rankedCatalog",
+        "responses": {
+          "200": {
+            "description": "Authorized ranked search",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RankedCatalog"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "limit",
+            "in": "query",
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 100,
+              "default": 20
+            }
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ]
+      }
+    },
+    "/search": {
+      "post": {
+        "operationId": "rankedSearch",
+        "responses": {
+          "200": {
+            "description": "Authorized ranked search",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RankedResponse"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RankedRequest"
+              }
+            }
+          }
+        }
+      }
+    },
+    "/inference": {
+      "get": {
+        "operationId": "getSourceInference",
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/InferenceSettings"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "operationId": "postSourceInference",
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/InferenceSettings"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/InferenceChange"
+              }
+            }
+          }
+        }
+      }
     }
   },
   "components": {
@@ -634,6 +779,9 @@
           "revision_preconditions": {
             "type": "boolean",
             "description": "PUT /sources/{source_id} honors If-Match declaration revisions and If-None-Match: * create-only writes."
+          },
+          "federated_search": {
+            "type": "boolean"
           }
         }
       },
@@ -1748,6 +1896,333 @@
             "additionalProperties": true
           }
         }
+      },
+      "RankedSource": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "id",
+          "name",
+          "provider",
+          "mode",
+          "status"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "provider": {
+            "type": "string"
+          },
+          "mode": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string"
+          },
+          "methods": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "filters": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "last_sync": {
+            "type": "integer"
+          }
+        }
+      },
+      "RankedCatalog": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "revision",
+          "data"
+        ],
+        "properties": {
+          "revision": {
+            "type": "string"
+          },
+          "data": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/RankedSource"
+            }
+          },
+          "next_cursor": {
+            "type": "string"
+          }
+        }
+      },
+      "RankedRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "sources",
+          "text",
+          "revision"
+        ],
+        "properties": {
+          "sources": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "text": {
+            "type": "string"
+          },
+          "revision": {
+            "type": "string"
+          },
+          "limit": {
+            "type": "integer"
+          },
+          "allow_live": {
+            "type": "boolean"
+          },
+          "require_snapshot": {
+            "type": "boolean"
+          },
+          "method": {
+            "type": "string"
+          },
+          "filters": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "string"
+            }
+          },
+          "task": {
+            "type": "string",
+            "description": "Omit for ranked retrieval. ask filters evidence with decisions. answer also requests a cited generation."
+          },
+          "threshold": {
+            "type": "number",
+            "format": "double",
+            "minimum": 0,
+            "maximum": 1,
+            "x-go-type-skip-optional-pointer": false
+          },
+          "decider": {
+            "type": "string"
+          },
+          "generator": {
+            "type": "string"
+          }
+        }
+      },
+      "RankedHit": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "source_id",
+          "item_id",
+          "title"
+        ],
+        "properties": {
+          "source_id": {
+            "type": "string"
+          },
+          "item_id": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          },
+          "uri": {
+            "type": "string"
+          },
+          "snippet": {
+            "type": "string"
+          },
+          "probability": {
+            "type": "number",
+            "format": "double",
+            "minimum": 0,
+            "maximum": 1,
+            "x-go-type-skip-optional-pointer": false
+          }
+        }
+      },
+      "RankedOutcome": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "source_id",
+          "status",
+          "observed_at"
+        ],
+        "properties": {
+          "source_id": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string"
+          },
+          "observed_at": {
+            "type": "integer"
+          },
+          "method": {
+            "type": "string"
+          },
+          "consistency": {
+            "type": "string"
+          },
+          "truncated": {
+            "type": "boolean"
+          },
+          "retry_after": {
+            "type": "integer"
+          }
+        }
+      },
+      "RankedResponse": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "hits",
+          "outcomes",
+          "partial",
+          "truncated"
+        ],
+        "properties": {
+          "hits": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/RankedHit"
+            }
+          },
+          "outcomes": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/RankedOutcome"
+            }
+          },
+          "partial": {
+            "type": "boolean"
+          },
+          "truncated": {
+            "type": "boolean"
+          },
+          "answer": {
+            "type": "string"
+          },
+          "answer_status": {
+            "type": "string"
+          }
+        }
+      },
+      "SourceModel": {
+        "type": "object",
+        "properties": {
+          "provider": {
+            "type": "string"
+          },
+          "model": {
+            "type": "string"
+          },
+          "api_key_ref": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "provider",
+          "model"
+        ],
+        "additionalProperties": false
+      },
+      "InferenceSettings": {
+        "type": "object",
+        "properties": {
+          "generators": {
+            "type": "object",
+            "additionalProperties": {
+              "$ref": "#/components/schemas/SourceModel"
+            }
+          },
+          "deciders": {
+            "type": "object",
+            "additionalProperties": {
+              "$ref": "#/components/schemas/SourceModel"
+            }
+          },
+          "decider": {
+            "type": "string"
+          },
+          "generator": {
+            "type": "string"
+          },
+          "threshold": {
+            "type": "number",
+            "format": "double",
+            "minimum": 0,
+            "maximum": 1,
+            "x-go-type-skip-optional-pointer": false
+          },
+          "allow_live_inference": {
+            "type": "boolean",
+            "x-go-type-skip-optional-pointer": false
+          }
+        },
+        "required": [
+          "generators",
+          "deciders"
+        ],
+        "additionalProperties": false
+      },
+      "InferenceChange": {
+        "type": "object",
+        "properties": {
+          "action": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "provider": {
+            "type": "string"
+          },
+          "model": {
+            "type": "string"
+          },
+          "api_key_ref": {
+            "type": "string"
+          },
+          "decider": {
+            "type": "string"
+          },
+          "generator": {
+            "type": "string"
+          },
+          "threshold": {
+            "type": "number",
+            "format": "double",
+            "minimum": 0,
+            "maximum": 1,
+            "x-go-type-skip-optional-pointer": false
+          },
+          "allow_live_inference": {
+            "type": "boolean",
+            "x-go-type-skip-optional-pointer": false
+          },
+          "value": {
+            "type": "string",
+            "writeOnly": true
+          }
+        },
+        "required": [
+          "action"
+        ],
+        "additionalProperties": false
       }
     }
   }

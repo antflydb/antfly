@@ -86,7 +86,10 @@ pub fn run(search: anytype) !void {
         }
     }
     const selectors = if (search.options.sourced()) search.options.sources.items else search.options.tables.items;
-    const selected_tables = try resolveTableSelection(search.a, config.tables, selectors, search.options.sourced());
+    const selected_tables = if (search.options.source_ids) |ids|
+        try selectSourceIDs(search.a, config.tables, ids)
+    else
+        try resolveTableSelection(search.a, config.tables, selectors, search.options.sourced());
     defer search.a.free(selected_tables);
     for (search.options.artifacts.items) |requested| {
         var found = false;
@@ -585,6 +588,18 @@ fn streamReadiness(search: anytype, http: *httpx.Client, config: Config, table: 
 // exclusively, preserving their existing namespace. Alias ambiguity is an error, not
 // authority to widen the search to every matching source. Keep discovery order
 // and deduplicate repeated selectors without affecting independent connections.
+// Never reinterpret a service-approved ID as a database alias or wildcard.
+fn selectSourceIDs(a: A, tables: []const Table, ids: []const []const u8) ![]bool {
+    var by_id: std.StringHashMapUnmanaged(usize) = .empty;
+    defer by_id.deinit(a);
+    for (tables, 0..) |table, i| try by_id.put(a, table.name, i);
+    const selected = try a.alloc(bool, tables.len);
+    errdefer a.free(selected);
+    @memset(selected, false);
+    for (ids) |id| selected[by_id.get(id) orelse return error.DiscoveryChanged] = true;
+    return selected;
+}
+
 fn resolveTableSelection(a: A, tables: []const Table, selectors: []const []const u8, source_selection: bool) ![]bool {
     const selected = try a.alloc(bool, tables.len);
     errdefer a.free(selected);

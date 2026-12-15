@@ -81,6 +81,24 @@ class CatalogTests(unittest.TestCase):
                 self.wfile.write(raw)
 
             def do_GET(self):
+                if self.path.startswith("/sources/v1/search/catalog?"):
+                    if self.headers.get("Authorization") != "Bearer source-token":
+                        return self.reply(403, {})
+                    return self.reply(
+                        200,
+                        {
+                            "revision": "r1",
+                            "data": [
+                                {
+                                    "id": test.service_id,
+                                    "name": "engineering",
+                                    "mode": "indexed",
+                                    "status": "searchable",
+                                    "provider": "local",
+                                }
+                            ],
+                        },
+                    )
                 if self.path != "/db/v1/tables/documents/indexes/full_text_index_v0":
                     return self.reply(404, {})
                 self.reply(
@@ -241,6 +259,45 @@ class CatalogTests(unittest.TestCase):
             capture_output=True,
             timeout=15,
         )
+
+    def test_exact_selection_uses_service_ids_only(self):
+        self.service_id = self.records[0]["_id"]
+        env = {
+            "HOME": self.temp.name,
+            "ANTFLY_URL": self.endpoint,
+            "ANTFLY_TOKEN": "table-token",
+            "ANTFLY_SOURCES_URL": self.endpoint.replace("/db/v1", "/sources/v1"),
+            "ANTFLY_SOURCES_TOKEN": "source-token",
+        }
+
+        def search(selector):
+            return subprocess.run(
+                [BINARY, "--source", selector, "retry budget"],
+                check=False,
+                env=env,
+                capture_output=True,
+                timeout=15,
+            )
+
+        for selector in ("engineering", "all"):
+            self.pages.clear()
+            self.content_requests.clear()
+            result = search(selector)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertTrue(self.content_requests)
+            self.assertTrue(
+                all(
+                    self.service_id in json.dumps(q["filter_query"])
+                    for q in self.content_requests
+                )
+            )
+        self.service_id = "manuals"
+        self.pages.clear()
+        self.content_requests.clear()
+        result = search("engineering")
+        self.assertEqual(result.returncode, 2)
+        self.assertIn(b"DiscoveryChanged", result.stderr)
+        self.assertFalse(self.content_requests)
 
     def test_listing_reads_the_self_hosted_catalog_snapshot_only(self):
         result = self.invoke("sources", "--json")

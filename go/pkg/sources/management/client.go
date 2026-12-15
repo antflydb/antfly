@@ -31,9 +31,10 @@ import (
 // Client targets an explicit source-management mount, not a database listener.
 // Credential installation remains a hosting-runtime operation.
 type Client struct {
-	base  string
-	token func(context.Context) (string, error)
-	http  *http.Client
+	base          string
+	token         func(context.Context) (string, error)
+	http          *http.Client
+	inferenceHTTP *http.Client
 }
 
 func NewClient(base, token string) (*Client, error) {
@@ -75,7 +76,11 @@ func (c *Client) call(ctx context.Context, method, path, key string, input, outp
 			}
 		}
 	}
-	response, err := c.http.Do(r)
+	client := c.http
+	if q, ok := input.(RankedRequest); ok && q.Task != "" && c.inferenceHTTP != nil {
+		client = c.inferenceHTTP
+	}
+	response, err := client.Do(r)
 	if err != nil {
 		return transportFailure(ctx, err)
 	}
@@ -117,6 +122,15 @@ func transportFailure(ctx context.Context, err error) error {
 }
 func (c *Client) Capabilities(ctx context.Context) (out Capabilities, err error) {
 	err = c.call(ctx, "GET", "/capabilities", "", nil, &out)
+	return
+}
+func (c *Client) RankedCatalog(ctx context.Context, limit int, cursor string) (out RankedCatalog, err error) {
+	q := url.Values{"limit": {fmt.Sprint(limit)}, "cursor": {cursor}}
+	err = c.call(ctx, "GET", "/search/catalog?"+q.Encode(), "", nil, &out)
+	return
+}
+func (c *Client) RankedSearch(ctx context.Context, input RankedRequest) (out RankedResponse, err error) {
+	err = c.call(ctx, "POST", "/search", "", input, &out)
 	return
 }
 func (c *Client) ListSources(ctx context.Context, limit int, cursor string) (out SourcePage, err error) {
@@ -202,4 +216,13 @@ func (c *Client) QueryKnowledge(ctx context.Context, id string, input KnowledgeR
 	}
 	err := c.call(ctx, http.MethodPost, "/sources/"+id+"/knowledge-query", "", input, &out)
 	return out, err
+}
+
+func (c *Client) ManageInference(ctx context.Context, change *InferenceChange) (out InferenceSettings, err error) {
+	if change == nil {
+		err = c.call(ctx, "GET", "/inference", "", nil, &out)
+	} else {
+		err = c.call(ctx, "POST", "/inference", "", change, &out)
+	}
+	return
 }

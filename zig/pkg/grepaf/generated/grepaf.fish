@@ -4,6 +4,8 @@ complete -c grepaf -n '__fish_seen_subcommand_from workspace; and not __fish_see
 complete -c grepaf -l after-context -r
 complete -c grepaf -l agent -r -f -a 'codex claude-code opencode'
 complete -c grepaf -l all-artifacts
+complete -c grepaf -l allow-live
+complete -c grepaf -l answer -r
 complete -c grepaf -l artifact -r
 complete -c grepaf -l ask -r
 complete -c grepaf -l auto-hybrid-regex
@@ -33,6 +35,7 @@ complete -c grepaf -l count
 complete -c grepaf -l count-matches
 complete -c grepaf -l crlf
 complete -c grepaf -l debug
+complete -c grepaf -l decider -r
 complete -c grepaf -l decision-batch-wait-ms -r
 complete -c grepaf -l decision-concurrency -r
 complete -c grepaf -l decision-context -r -f -a 'legacy shared-v1'
@@ -55,6 +58,7 @@ complete -c grepaf -l filter -r
 complete -c grepaf -l fixed-strings
 complete -c grepaf -l follow
 complete -c grepaf -l generate -r -f -a 'man complete-bash complete-zsh complete-fish complete-powershell'
+complete -c grepaf -l generator -r
 complete -c grepaf -l glob -r
 complete -c grepaf -l glob-case-insensitive
 complete -c grepaf -l global
@@ -166,6 +170,7 @@ complete -c grepaf -l replace -r
 complete -c grepaf -l require-complete
 complete -c grepaf -l require-git
 complete -c grepaf -l retries -r
+complete -c grepaf -l search -r
 complete -c grepaf -l search-zip
 complete -c grepaf -l smart-case
 complete -c grepaf -l sort -r -f -a 'none path modified accessed created'

@@ -16,6 +16,7 @@
 const std = @import("std");
 pub const interrupt = @import("interrupt.zig");
 pub const concurrency = @import("concurrency.zig");
+pub const federation = @import("federation.zig");
 pub const connection = @import("connection.zig");
 pub const catalog = @import("catalog.zig");
 pub const setup = @import("setup.zig");
