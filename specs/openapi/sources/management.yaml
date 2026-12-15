@@ -1035,6 +1035,11 @@
           "readers"
         ],
         "properties": {
+          "mode": {
+            "type": "string",
+            "description": "Omit for static readers. provider requires delegated per-item authorization with public false and no readers.",
+            "pattern": "^provider$"
+          },
           "public": {
             "type": "boolean"
           },
@@ -2031,6 +2036,10 @@
         "properties": {
           "source_id": {
             "type": "string"
+          },
+          "activity_at": {
+            "type": "string",
+            "description": "Optional provider activity time as RFC 3339 or an all-day calendar date (YYYY-MM-DD). Never the indexing time."
           },
           "item_id": {
             "type": "string"
