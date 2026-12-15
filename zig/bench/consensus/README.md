@@ -711,9 +711,10 @@ Raft and 29.0 to 51.6 ms for QuePaxa.
 #### A full disk on a QuePaxa data voter
 
 On macOS, run this scenario with both production server roles built with
-`-Dstrip=true`. The fixture creates a private 256 MiB APFS disk image for
-data voter 100 and ejects it on exit. Server logs stay in the worktree
-outside the image. Use a fresh root for each run.
+`-Dstrip=true`. The fixture mounts the initialized consensus WAL of
+data voter 100 on a private 256 MiB APFS disk image and ejects it on exit.
+The application store and process logs stay outside the image. Use a
+fresh root for each run.
 
 ```sh
 python3 -u bench/consensus/hosted_catalog_recovery.py zig-out/bin/antfly-metadata \
@@ -722,19 +723,28 @@ python3 -u bench/consensus/hosted_catalog_recovery.py zig-out/bin/antfly-metadat
   --root .zig-cache/hosted-wal-disk-full
 ```
 
-The fixture stops one healthy voter, fills the image, and checks that the
-mounted voter reports `NoSpaceLeft` in a consensus WAL append. With only
-one writable voter, public writes and strong reads through both gateways
-must report unavailability or an uncertain write outcome. The fixture
-restarts the other healthy voter and retries the same identified mutation.
-It checks the payload and the single increment on the healthy pair. The
-fixture stops the writer, frees space, and requires the formerly full voter
+The fixture stops one healthy voter and fills the image until a consensus
+WAL append reports `NoSpaceLeft`. It leaves some reported free space on
+the image because an append can still fail when the filesystem requires
+more blocks than the logical record size. With only one writable voter,
+public writes and strong reads through both gateways must report
+unavailability or an uncertain write outcome. The fixture restarts the
+other healthy voter, retries the same identified mutation, and checks the
+payload and single increment on the healthy pair. It checks that the full
+voter makes no WAL reopen attempt under the same pressure, then stops
+the writer and frees space. The formerly full voter must
 to form a majority with the other survivor and commit a new identified
 update in the same process. It then cold-restarts that majority, verifies
 that both identified writes replay exactly once, and checks a fresh update
 through point reads, scans, and queries.
 
-Two live recovery runs on macOS 27.0.1 acknowledged a fresh write 976 ms
+With the dedicated WAL on macOS 27.0.1, the previous binary attempted a
+reopen under pressure and encountered `NoSpaceLeft` again. The updated
+binary resumed writes in 488–561 ms across two runs after space returned.
+Before each run removed the filler file, the filesystem still reported
+about 5.6 MiB available despite the earlier failed append.
+
+Two earlier live recovery runs on macOS 27.0.1 acknowledged a fresh write 976 ms
 and 690 ms after space was freed. While the disk was full, both gateways
 returned HTTP 503 for strong reads. Both cold majorities recovered the
 live write and replayed the identified requests without incrementing

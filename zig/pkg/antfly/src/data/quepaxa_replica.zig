@@ -384,6 +384,7 @@ pub fn Replica(comptime voters: usize) type {
                 source.log.exchangeVoterHistory(&self.rewrite.log);
                 source.log.store.wal = &source.journal;
                 self.rewrite.log.store.wal = &self.journal;
+                source.log.store.capacity_observer = .{ .ptr = source, .freeBytes = observeWalFreeBytes };
                 if (replacement) |*cursor| {
                     std.mem.swap(Checkpoint, &source.checkpoint, cursor);
                     cursor.deinit();
@@ -1048,6 +1049,7 @@ pub fn Replica(comptime voters: usize) type {
                 };
             }
             errdefer self.log.deinit();
+            self.log.store.capacity_observer = .{ .ptr = self, .freeBytes = observeWalFreeBytes };
             if (generation) |selected| {
                 if (selected.checkpoint != .install_snapshot)
                     try verifyVoterSnapshot(io, generation_dir.?, &self.log, selected, peer_config.key);
@@ -1571,23 +1573,35 @@ pub fn Replica(comptime voters: usize) type {
             return self.checkpoint.appliedIndex(self.log.config.group);
         }
 
-        /// The failure was recorded under the peer lock. A local capacity
-        /// observation only schedules recovery. The durable WAL still has
-        /// to reopen and validate before the new mount can vote.
-        pub fn diskSpaceAllowsWalRecovery(self: *Self) bool {
+        fn observeWalFreeBytes(ptr: *anyopaque) ?u64 {
+            const self: *Self = @ptrCast(@alignCast(ptr));
+            return self.availableWalBytes();
+        }
+
+        fn availableWalBytes(self: *Self) ?u64 {
             const fs = @import("antfly_platform").filesystem;
-            if (!fs.capacity_supported or !self.peer.mutex.tryLock()) return false;
+            if (!fs.capacity_supported) return null;
+            const selected = voter_wal.Generation.read(self.genesis.io, self.genesis.dir) catch return null;
+            const path = if (selected) |generation|
+                generation.walPath(self.alloc, self.root_path) catch return null
+            else
+                std.fmt.allocPrintSentinel(self.alloc, "{s}/{s}", .{ self.root_path, voter_wal.wal_name }, 0) catch return null;
+            defer self.alloc.free(path);
+            const capacity = fs.capacity(path) catch return null;
+            return capacity.available_bytes;
+        }
+
+        /// Reported free space can exceed the logical record size when an
+        /// append fails. Wait for additional capacity on the active WAL's
+        /// filesystem before draining and replaying the fenced replica.
+        pub fn diskSpaceAllowsWalRecovery(self: *Self) bool {
+            if (!self.peer.mutex.tryLock()) return false;
             const required = self.log.store.disk_full_bytes;
+            const free_at_failure = self.log.store.disk_full_free_bytes orelse 0;
             self.peer.mutex.unlock(self.peer.io);
             const bytes_needed = required orelse return false;
-            const selected = voter_wal.Generation.read(self.peer.io, self.genesis.dir) catch return false;
-            const path = if (selected) |generation|
-                generation.walPath(self.alloc, self.root_path) catch return false
-            else
-                std.fmt.allocPrintSentinel(self.alloc, "{s}/{s}", .{ self.root_path, voter_wal.wal_name }, 0) catch return false;
-            defer self.alloc.free(path);
-            const capacity = fs.capacity(path) catch return false;
-            return capacity.available_bytes > bytes_needed;
+            const available = self.availableWalBytes() orelse return false;
+            return available -| free_at_failure >= bytes_needed;
         }
 
         pub fn drainRoutes(self: *Self) void {

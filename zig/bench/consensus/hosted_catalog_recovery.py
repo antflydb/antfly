@@ -4213,6 +4213,17 @@ def isolated_full_disk_volume(home):
         volume.unlink(missing_ok=True)
 
 
+@contextmanager
+def isolate_initialized_store(path, original):
+    # Enrollment already completed. Move the store while the voter is
+    # offline, then copy its durable contents to the scratch filesystem.
+    path.rename(original)
+    with isolated_full_disk_volume(path):
+        assert path.stat().st_dev != original.stat().st_dev
+        shutil.copytree(original, path, dirs_exist_ok=True)
+        yield
+
+
 def exhaust_scratch_volume(home, *, reserve=0):
     capacity = shutil.disk_usage(home).total
     if not home.is_mount() or not 0 < capacity <= SCRATCH_VOLUME_BYTES:
@@ -4706,14 +4717,23 @@ def assert_initial_placement(
         home = cluster.root / f"data-{full}"
         batch_path = "/db/v1/tables/placed/batch"
         read_path = "/db/v1/tables/placed/documents/first?consistency=read_index"
+        wal_dir = home / "data" / "replicas" / f"group-{group}" / f"node-{full}" / "wal"
+        processes[full].kill()
+        processes[full].wait(timeout=15)
+        wal_pressure.enter_context(
+            isolate_initialized_store(wal_dir, cluster.root / "data-wal-before-mount")
+        )
+        start_data(full)
+        stores = await_data_restarts(stores, (full,), read_path)
         for voter in ids:
             assert_mixed_document(stores[voter]["api_url"], "first", 1, False)
         processes[stopped].kill()
         processes[stopped].wait(timeout=15)
         full_log_offset = logs[full].stat().st_size
-        filler = exhaust_scratch_volume(home)
-        # A small record can still fit in a block already allocated to the WAL.
-        payload = base64.b64encode(os.urandom(256 * 1024)).decode()
+        # Leave reported free space so the test can detect a reopen based
+        # solely on the logical record size while the volume is still full.
+        filler = exhaust_scratch_volume(wal_dir, reserve=4 * 1024 * 1024)
+        payload = base64.b64encode(os.urandom(704 * 1024)).decode()
         increment = {
             "transforms": [
                 {
@@ -4743,13 +4763,8 @@ def assert_initial_placement(
         with logs[full].open("rb") as log:
             log.seek(full_log_offset)
             fault_log = log.read()
-        # A background write can hit the limit during fill. The recovery
-        # marker also proves a typed no-space failure in this voter's WAL.
-        recovery_marker = (
-            f"QuePaxa disk-full WAL reopen deferred group_id={group} err=NoSpaceLeft"
-        )
-        assert recovery_marker.encode() in fault_log or any(
-            b"lsm appendFileAbsolute write failed" in line
+        assert any(
+            b"lsm appendFileAbsolute" in line
             and b"/wal/wal/" in line
             and b"err=NoSpaceLeft" in line
             for line in fault_log.splitlines()
@@ -4795,7 +4810,25 @@ def assert_initial_placement(
         for voter in (writer, stopped):
             expect_recovered_row(healthy[voter]["api_url"])
 
+        reopened = f"QuePaxa disk-full WAL reopened group_id={group}"
+        reopening_failed = f"QuePaxa disk-full WAL reopen deferred group_id={group}"
+        # Let the healthy pair drive ordinary reconciliation while the
+        # affected volume is still at the capacity that failed the append.
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline:
+            assert processes[full].poll() is None
+            with logs[full].open("rb") as log:
+                log.seek(full_log_offset)
+                recovery_log = log.read()
+                assert reopened.encode() not in recovery_log, (
+                    "WAL reopened under pressure"
+                )
+                assert reopening_failed.encode() not in recovery_log, (
+                    "WAL replay attempted under pressure"
+                )
+            time.sleep(0.1)
         reserved_bytes = filler.stat().st_size
+        available_bytes_under_pressure = shutil.disk_usage(wal_dir).free
         processes[writer].kill()
         processes[writer].wait(timeout=15)
         full_process = processes[full]
@@ -4819,9 +4852,7 @@ def assert_initial_placement(
                     break
                 assert status in (503, 504), (gateway, status, body)
                 time.sleep(0.1)
-        assert (
-            f"QuePaxa disk-full WAL reopened group_id={group}" in logs[full].read_text()
-        )
+        assert reopened in logs[full].read_text()
         status, body = json_request(
             full_endpoint + batch_path, "POST", increment, headers=headers, timeout=35
         )
@@ -4897,6 +4928,7 @@ def assert_initial_placement(
                 {
                     "phase": "quepaxa_wal_disk_full_recovery",
                     "isolated_volume_bytes_written": reserved_bytes,
+                    "available_bytes_under_pressure": available_bytes_under_pressure,
                     "unavailable_write_status": failed_write,
                     "unavailable_read_statuses": read_statuses,
                     "unavailable_full_voter_write_status": failed_direct_write,
@@ -7984,6 +8016,7 @@ def assert_initial_placement(
                 kind=mixed_catalog_kind,
             )
 
+    wal_pressure = ExitStack()
     try:
         if data_voters == 5:
             tablespace = catalog_call(
@@ -8512,13 +8545,16 @@ def assert_initial_placement(
             f"Shard exercise failed: {err}. Metadata voters: {metadata_logs}. Data logs: {output}"
         ) from err
     finally:
-        for proc in processes.values():
-            if proc.poll() is None:
-                proc.kill()
-        for proc in processes.values():
-            proc.wait(timeout=15)
-        if native_fk_recovery_faults is not None:
-            native_fk_recovery_faults.close()
+        try:
+            for proc in processes.values():
+                if proc.poll() is None:
+                    proc.kill()
+            for proc in processes.values():
+                proc.wait(timeout=15)
+            if native_fk_recovery_faults is not None:
+                native_fk_recovery_faults.close()
+        finally:
+            wal_pressure.close()
 
 
 def await_catalog_work_generation(cluster, node):
@@ -8938,11 +8974,9 @@ def exercise_catalog_disk_full(
             # Enrollment requires an empty replica root. Isolate the chosen
             # initialized store while its voter is offline.
             cluster.stop(full)
-            original = root / "store-before-mount"
-            pressure_volume.rename(original)
-            pressure.enter_context(isolated_full_disk_volume(pressure_volume))
-            assert pressure_volume.stat().st_dev != original.stat().st_dev
-            shutil.copytree(original, pressure_volume, dirs_exist_ok=True)
+            pressure.enter_context(
+                isolate_initialized_store(pressure_volume, root / "store-before-mount")
+            )
             start((full,), "recover")
             await_ready(cluster, (full,))
         seed = prepare(writer, "before_pressure", "acknowledged before disk pressure")
@@ -9349,12 +9383,7 @@ def exercise_placed(
     mixed_metadata_crash=False,
     **workload,
 ):
-    disk = (
-        isolated_full_disk_volume(root / "data-100")
-        if workload.get("wal_disk_full")
-        else nullcontext()
-    )
-    with disk, MetadataCluster(str(binary), root) as cluster:
+    with MetadataCluster(str(binary), root) as cluster:
         cluster.credentials.update(
             ANTFLY_INTERNAL_SERVICE_ROLLOUT_MODE="enforce",
             ANTFLY_SETTING_AUTHORITY_SECRET=secrets.token_hex(32),
