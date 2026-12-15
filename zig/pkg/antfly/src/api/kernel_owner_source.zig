@@ -181,6 +181,7 @@ fn exerciseStagedColdOwnerBatch() !void {
         batch_acknowledged: bool = false,
         prior_reader: ?Source.Lease = null,
         inspections: usize = 0,
+        entered_inspection: bool = false,
         reader_fenced_publication: bool = false,
         failure: ?anyerror = null,
 
@@ -197,13 +198,26 @@ fn exerciseStagedColdOwnerBatch() !void {
             const options: db_types.ArtifactRepairRunOptions = .{
                 .startup_publication = .{ .ptr = f, .try_begin = admitInspection },
             };
-            for (0..67) |_| {
+            const deadline = platform_time.monotonicNs() + 5 * std.time.ns_per_s;
+            while (f.inspections < 67) {
+                try f.expectLiveInspection(source, options, deadline);
+                f.inspections += 1;
+            }
+        }
+
+        fn expectLiveInspection(f: *@This(), source: anytype, options: db_types.ArtifactRepairRunOptions, deadline_ns: i128) !void {
+            while (true) {
+                f.entered_inspection = false;
                 var observation = (try source.reconcileTableGroupLocalObserved(std.testing.allocator, 2, "docs", null, false, options, false)) orelse return error.MissingTable;
                 defer observation.deinit(std.testing.allocator);
-                if (observation.result.state == .busy) return error.ConfiguredInspectionBlockedByQuery;
+                // Fail immediately if the reader blocked shared inspection.
+                // Inside the kernel, the child fence and the optional runtime
+                // sample each try shared DB admission against background apply.
+                if (!f.entered_inspection) return error.ConfiguredInspectionBlockedByQuery;
                 try std.testing.expectEqual(0, observation.result.indexes_added);
-                if (observation.runtime_status == null) return error.MissingLiveOwnerStatus;
-                f.inspections += 1;
+                if (observation.result.state != .busy and observation.runtime_status != null) return;
+                if (platform_time.monotonicNs() >= deadline_ns) return error.MissingLiveOwnerStatus;
+                try std.testing.io.sleep(.fromMilliseconds(1), .awake);
             }
         }
 
@@ -304,7 +318,7 @@ fn exerciseStagedColdOwnerBatch() !void {
         f.source = &owner;
         const src = owner.pairedWriteSource();
         defer f.releaseReader();
-        owner.test_apply_control_hooks = .{ .ptr = &f, .before_close = Fixture.beforeClose };
+        owner.test_apply_control_hooks = .{ .ptr = &f, .before_close = Fixture.beforeClose, .entered_inspection = &f.entered_inspection };
         for ([_]bool{ true, false, true }) |change| {
             f.change_catalog = change;
             const deadline = platform_time.monotonicNs() +| 5 * std.time.ns_per_s;
@@ -360,10 +374,7 @@ fn exerciseStagedColdOwnerBatch() !void {
                 const options: db_types.ArtifactRepairRunOptions = .{
                     .startup_publication = .{ .ptr = &f, .try_begin = Check.admit },
                 };
-                var observed = (try src.reconcileTableGroupLocalObserved(a, 2, "docs", null, false, options, false)) orelse return error.MissingTable;
-                defer observed.deinit(a);
-                if (observed.result.state == .busy) return error.ConfiguredInspectionBlockedByReader;
-                try std.testing.expectEqual(0, observed.result.indexes_added);
+                try f.expectLiveInspection(src, options, platform_time.monotonicNs() + 5 * std.time.ns_per_s);
                 try std.testing.expect(!held.entry.exclusive_active);
                 f.revision += 1;
                 var stale = (try src.reconcileTableGroupLocalObserved(a, 2, "docs", null, false, options, false)) orelse return error.MissingTable;
@@ -1756,6 +1767,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         in_recovery: ?*const fn (*anyopaque, u64) void = null,
         primary_available: ?*const fn (*anyopaque) void = null,
         before_kernel_query: ?*const fn (*anyopaque) anyerror!void = null,
+        entered_inspection: ?*bool = null,
         primary_saturated: ?*const fn (*anyopaque) void = null,
         ptr: *anyopaque,
         before_open: ?*const fn (*anyopaque) void = null,
@@ -5401,7 +5413,11 @@ pub const ProvisionedKernelOwnerSource = struct {
                 // promotion. Preparation is discarded. Sample live debt rather
                 // than replaying the previous turn's counters or completion.
                 report(trace_id, group_id, "inspect_configured");
+                if (@import("builtin").is_test) if (self.test_apply_control_hooks) |hooks| {
+                    if (hooks.entered_inspection) |entered| entered.* = true;
+                };
                 staged_result = try pin.owner().inspectConfigured(table_name, descriptor.schema_json);
+                if (staged_result.?.state == .busy) report(trace_id, group_id, "inspect_configured_busy");
             }
             if (staged_result.?.state == .busy) {
                 retry_preparation = if (publication.reader_conflict) .reader_conflict else .busy;
@@ -5501,7 +5517,10 @@ pub const ProvisionedKernelOwnerSource = struct {
             // structural reconcile above is already authoritative, so retain
             // its result and let the periodic status refresher observe the
             // owner after apply releases its writer guard.
-            error.StorageBusy => null,
+            error.StorageBusy => busy: {
+                report(trace_id, group_id, "runtime_status_busy");
+                break :busy null;
+            },
             else => return err,
         };
         defer if (response) |*value| value.deinit();
