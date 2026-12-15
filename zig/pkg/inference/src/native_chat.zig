@@ -41,6 +41,7 @@ const Qwen4 = @import("architectures/qwen4_session.zig");
 const InklingCuda = @import("architectures/inkling2_session.zig");
 const InklingMetal = @import("architectures/inkling2_session_metal.zig");
 const InklingOptions = @import("architectures/inkling2_chat.zig").ChatOptions;
+const chat_media = @import("chat_media.zig");
 const print = std.debug.print;
 
 const default_max_tokens: i32 = 512;
@@ -107,7 +108,17 @@ const Options = struct {
     /// until both local and server paths can preserve correct behavior.
     prompt_cache: bool = false,
     print_timing: bool = false,
+    /// `--image`/`--audio`: attached at the start of the first message.
+    startup_media: [max_startup_media]StartupMedia = undefined,
+    startup_media_len: usize = 0,
+
+    fn startupMedia(self: *const Options) []const StartupMedia {
+        return self.startup_media[0..self.startup_media_len];
+    }
 };
+
+const max_startup_media = 8;
+const StartupMedia = struct { kind: chat_media.Kind, path: []const u8 };
 
 /// Sampling parameters the REPL can mutate via `/set`.
 const ChatParams = struct {
@@ -139,6 +150,8 @@ const ReplCommand = union(enum) {
     show,
     help,
     set: struct { param: []const u8, value: []const u8 },
+    /// `/image <path>`, `/audio <path>`: attach to the next message.
+    attach: struct { kind: chat_media.Kind, path: []const u8 },
     unknown: []const u8,
 };
 
@@ -162,6 +175,11 @@ fn classifyReplLine(line: []const u8) ReplLine {
     if (std.mem.eql(u8, cmd, "/clear")) return .{ .command = .clear };
     if (std.mem.eql(u8, cmd, "/show")) return .{ .command = .show };
     if (std.mem.eql(u8, cmd, "/help")) return .{ .command = .help };
+    if (std.mem.eql(u8, cmd, "/image") or std.mem.eql(u8, cmd, "/audio")) {
+        const path = std.mem.trim(u8, trimmed[cmd.len..], " \t");
+        if (path.len == 0) return .{ .command = .{ .unknown = trimmed } };
+        return .{ .command = .{ .attach = .{ .kind = if (std.mem.eql(u8, cmd, "/image")) .image else .audio, .path = path } } };
+    }
     if (std.mem.eql(u8, cmd, "/set")) {
         const param = it.next() orelse return .{ .command = .{ .unknown = trimmed } };
         const value = it.next() orelse return .{ .command = .{ .unknown = trimmed } };
@@ -244,6 +262,34 @@ const ChatHistory = struct {
         try self.messages.append(self.arena.allocator(), .{ .role = "user", .content = owned });
     }
 
+    /// A user message with media, kept in the order the user wrote it.
+    fn appendUserMedia(self: *ChatHistory, text: []const u8, parts: []const chat_media.Part, attachments: []const chat_media.Attachment) !void {
+        const a = self.arena.allocator();
+        var images: std.ArrayListUnmanaged([]const u8) = .empty;
+        var clips: std.ArrayListUnmanaged([]const u8) = .empty;
+        const ordered = try a.alloc(generation.Message.ContentPart, parts.len);
+        for (parts, ordered) |part, *out| out.* = switch (part) {
+            .text => |segment| .{ .text = try a.dupe(u8, segment) },
+            .media => |index| switch (attachments[index].kind) {
+                .image => image: {
+                    try images.append(a, try a.dupe(u8, attachments[index].bytes));
+                    break :image .{ .image = images.items.len - 1 };
+                },
+                .audio => audio: {
+                    try clips.append(a, try a.dupe(u8, attachments[index].bytes));
+                    break :audio .{ .audio = clips.items.len - 1 };
+                },
+            },
+        };
+        try self.messages.append(a, .{
+            .role = "user",
+            .content = try a.dupe(u8, text),
+            .image_bytes = if (images.items.len != 0) images.items else null,
+            .audio_bytes = if (clips.items.len != 0) clips.items else null,
+            .content_parts = ordered,
+        });
+    }
+
     fn appendAssistant(self: *ChatHistory, text: []const u8, reasoning: ?[]const u8) !void {
         const owned = try self.arena.allocator().dupe(u8, text);
         try self.messages.append(self.arena.allocator(), .{
@@ -309,6 +355,16 @@ const ChatHistory = struct {
                 .role = msg.role,
                 .content = try replacement_allocator.dupe(u8, msg.content),
                 .reasoning_content = if (msg.reasoning_content) |thought| try replacement_allocator.dupe(u8, thought) else null,
+                .image_bytes = try dupeMedia(replacement_allocator, msg.image_bytes),
+                .audio_bytes = try dupeMedia(replacement_allocator, msg.audio_bytes),
+                .content_parts = if (msg.content_parts) |parts| parts: {
+                    const copied = try replacement_allocator.alloc(generation.Message.ContentPart, parts.len);
+                    for (parts, copied) |part, *out| out.* = switch (part) {
+                        .text => |segment| .{ .text = try replacement_allocator.dupe(u8, segment) },
+                        else => part,
+                    };
+                    break :parts copied;
+                } else null,
             });
         }
 
@@ -319,6 +375,62 @@ const ChatHistory = struct {
         self.start = self.system_count;
     }
 };
+
+fn dupeMedia(allocator: std.mem.Allocator, items: ?[]const []const u8) !?[]const []const u8 {
+    const list = items orelse return null;
+    const copied = try allocator.alloc([]const u8, list.len);
+    for (list, copied) |bytes, *out| out.* = try allocator.dupe(u8, bytes);
+    return copied;
+}
+
+/// Media attached with `/image`, `/audio` or a startup flag, waiting for the
+/// next message.
+const PendingMedia = struct {
+    arena: std.heap.ArenaAllocator,
+    items: std.ArrayListUnmanaged(chat_media.Attachment) = .empty,
+
+    fn init(allocator: std.mem.Allocator) PendingMedia {
+        return .{ .arena = std.heap.ArenaAllocator.init(allocator) };
+    }
+
+    fn deinit(self: *PendingMedia) void {
+        self.arena.deinit();
+    }
+
+    fn clear(self: *PendingMedia) void {
+        self.items = .empty;
+        _ = self.arena.reset(.retain_capacity);
+    }
+
+    fn add(self: *PendingMedia, path: []const u8, kind: chat_media.Kind, support: ?chat_media.Support) !void {
+        const a = self.arena.allocator();
+        const attachment = try chat_media.load(a, path, kind, chat_media.Resolver.disk(), support);
+        try self.items.append(a, attachment);
+        echoAttachment(attachment);
+    }
+};
+
+fn echoAttachment(attachment: chat_media.Attachment) void {
+    switch (attachment.kind) {
+        .image => if (@import("pipelines/image.zig").inspectEncodedForInference(attachment.bytes, null)) |info| {
+            print("attached {s} ({d}x{d})\n", .{ attachment.name, info.width, info.height });
+        } else |_| {
+            print("attached {s} (image, {d} KB)\n", .{ attachment.name, attachment.bytes.len / 1024 });
+        },
+        .audio => print("attached {s} (audio, {d} KB)\n", .{ attachment.name, attachment.bytes.len / 1024 }),
+    }
+}
+
+fn printMediaRefusal(err: anyerror) bool {
+    switch (err) {
+        error.UnsupportedImageInput => print("this model has no image encoder; nothing was sent\n", .{}),
+        error.UnsupportedAudioInput => print("this model has no audio encoder; nothing was sent\n", .{}),
+        error.FileNotFound => print("no such media file\n", .{}),
+        error.UnexpectedMediaKind => print("that file is not the kind of media the command attaches (images: png jpg jpeg webp gif; audio: wav mp3 m4a)\n", .{}),
+        else => return false,
+    }
+    return true;
+}
 
 /// Set from the SIGINT handler; polled by the token callback so Ctrl-C stops
 /// the in-flight generation instead of killing the REPL. A second Ctrl-C
@@ -452,6 +564,7 @@ const LocalChatSession = struct {
     effective_max_context: usize,
     print_timing: bool,
     ansi: bool,
+    media: chat_media.Support = .{},
 
     fn promptBudget(self: *const LocalChatSession, params: ChatParams) usize {
         const reserved = @as(usize, @intCast(@max(params.max_tokens, 1))) + context_slack_tokens;
@@ -557,6 +670,10 @@ const LocalChatSession = struct {
         try streamLocalTurn(self.io, self.ansi, history, &printer, &pipeline, messages, config);
     }
 
+    fn mediaSupport(self: *LocalChatSession) ?chat_media.Support {
+        return self.media;
+    }
+
     fn showInfo(self: *LocalChatSession, params: ChatParams) void {
         print("model: {s}\n", .{self.model_dir});
         print("backend: {s}\n", .{@tagName(self.model.session.backend())});
@@ -641,6 +758,11 @@ fn runResidentChat(comptime Pipeline: type, allocator: std.mem.Allocator, io: st
             try streamLocalTurn(self.io, supportsAnsi(self.io), history, &printer, &pipeline, messages.items, config);
         }
 
+        /// Inkling 2 has a vision encoder; Qwen4 here is text only.
+        fn mediaSupport(_: *@This()) ?chat_media.Support {
+            return if (is_qwen4) .{} else .{ .image = true };
+        }
+
         fn showInfo(self: *@This(), params: ChatParams) void {
             const default_effort = ChatEffort{ .name = if (is_qwen4) "off" else "none" };
             print("{s} {s}, context {d}", .{
@@ -666,7 +788,7 @@ fn runResidentChat(comptime Pipeline: type, allocator: std.mem.Allocator, io: st
     if (params.reasoning_effort) |level| try level.validate(params.effort_model);
     installSigintHandler();
     session.showInfo(params);
-    return runRepl(allocator, io, &history, &params, &session);
+    return runRepl(allocator, io, &history, &params, &session, opts.startupMedia());
 }
 
 const StreamPrinter = struct {
@@ -736,6 +858,12 @@ fn printReplHelp() void {
         \\  /clear                  reset conversation history
         \\  /set <param> <value>    temperature, top-p, top-k, max-tokens, repetition-penalty, reasoning-effort
         \\  /show                   model, parameter, and prompt-cache info
+        \\  /image <path>           attach an image to your next message
+        \\  /audio <path>           attach an audio clip to your next message
+        \\
+        \\media: a path to an existing image (png jpg jpeg webp gif) or audio clip
+        \\(wav mp3 m4a) inside a message is sent in its place; quoted, escaped
+        \\(My\ Shots) and ~ paths work. Start a token with \ to keep it as text.
         \\  /help                   this list
         \\  """                     begin/end multi-line input
         \\
@@ -871,6 +999,7 @@ fn runLocalChat(allocator: std.mem.Allocator, io: std.Io, opts: Options) !void {
         .effective_max_context = effective_max_context,
         .print_timing = opts.print_timing,
         .ansi = ansi,
+        .media = localMediaSupport(allocator, model, gpt_config),
     };
 
     var history = try ChatHistory.init(allocator, opts.system);
@@ -878,7 +1007,22 @@ fn runLocalChat(allocator: std.mem.Allocator, io: std.Io, opts: Options) !void {
     var params = ChatParams.fromOptions(opts, 0.7);
 
     installSigintHandler();
-    try runRepl(allocator, io, &history, &params, &session);
+    try runRepl(allocator, io, &history, &params, &session, opts.startupMedia());
+}
+
+/// What a generation model's projector (or built-in vision config) takes.
+fn localMediaSupport(allocator: std.mem.Allocator, model: *model_manager_mod.LoadedModel, config: gpt_mod.Config) chat_media.Support {
+    const projector = @import("architectures/projector_format.zig");
+    if (model.manifest.gguf_projector_path) |path| {
+        const kind = projector.detectPath(allocator, path) catch return .{ .image = config.isMultimodal() };
+        return switch (kind) {
+            .clip_gemma4_image_audio => .{ .image = true, .audio = true },
+            .clip_gemma4_audio => .{ .audio = true },
+            .unknown => .{ .image = config.isMultimodal() },
+            else => .{ .image = true },
+        };
+    }
+    return .{ .image = config.isMultimodal() };
 }
 
 fn supportsAnsi(io: std.Io) bool {
@@ -893,7 +1037,14 @@ fn runRepl(
     history: *ChatHistory,
     params: *ChatParams,
     runner: anytype,
+    startup: []const StartupMedia,
 ) !void {
+    var pending = PendingMedia.init(allocator);
+    defer pending.deinit();
+    for (startup) |media| pending.add(media.path, media.kind, runner.mediaSupport()) catch |err| {
+        if (!printMediaRefusal(err)) print("cannot attach {s}: {s}\n", .{ media.path, @errorName(err) });
+        return err;
+    };
     var stdin_buf: [64 * 1024]u8 = undefined;
     // readerStreaming: piped stdin stats as size 0, so the positional
     // File.reader would report EOF immediately (scripted use, smoke tests).
@@ -918,7 +1069,7 @@ fn runRepl(
             if (std.mem.eql(u8, trimmed, "\"\"\"")) {
                 const message = std.mem.trim(u8, buf.items, " \t\r\n");
                 if (message.len > 0) {
-                    try submitMessage(history, params.*, runner, message);
+                    try submitMessage(history, params.*, runner, message, &pending);
                 }
                 buf.deinit(allocator);
                 multiline = null;
@@ -934,12 +1085,16 @@ fn runRepl(
             .multiline_toggle => {
                 multiline = .empty;
             },
-            .message => |text| try submitMessage(history, params.*, runner, text),
+            .message => |text| try submitMessage(history, params.*, runner, text, &pending),
             .command => |cmd| switch (cmd) {
                 .bye => break,
                 .clear => {
                     try history.clear();
+                    pending.clear();
                     print("conversation cleared\n", .{});
+                },
+                .attach => |media| pending.add(media.path, media.kind, runner.mediaSupport()) catch |err| {
+                    if (!printMediaRefusal(err)) print("cannot attach {s}: {s}\n", .{ media.path, @errorName(err) });
                 },
                 .show => runner.showInfo(params.*),
                 .help => printReplHelp(),
@@ -958,8 +1113,32 @@ fn runRepl(
     }
 }
 
-fn submitMessage(history: *ChatHistory, params: ChatParams, runner: anytype, text: []const u8) !void {
-    try history.appendUser(text);
+fn submitMessage(history: *ChatHistory, params: ChatParams, runner: anytype, text: []const u8, pending: *PendingMedia) !void {
+    var scratch = std.heap.ArenaAllocator.init(history.arena.child_allocator);
+    defer scratch.deinit();
+    const a = scratch.allocator();
+    const parsed = chat_media.parse(a, text, chat_media.Resolver.disk(), runner.mediaSupport()) catch |err| {
+        if (printMediaRefusal(err)) return;
+        return err;
+    };
+    if (pending.items.items.len == 0 and parsed.attachments.len == 0) {
+        try history.appendUser(text);
+    } else {
+        // Attached media goes first, then the message in the order written.
+        const offset = pending.items.items.len;
+        const attachments = try a.alloc(chat_media.Attachment, offset + parsed.attachments.len);
+        @memcpy(attachments[0..offset], pending.items.items);
+        @memcpy(attachments[offset..], parsed.attachments);
+        const parts = try a.alloc(chat_media.Part, offset + parsed.parts.len);
+        for (parts[0..offset], 0..) |*part, index| part.* = .{ .media = index };
+        for (parsed.parts, parts[offset..]) |part, *out| out.* = switch (part) {
+            .text => part,
+            .media => |index| .{ .media = index + offset },
+        };
+        for (parsed.attachments) |attachment| echoAttachment(attachment);
+        try history.appendUserMedia(parsed.text, parts, attachments);
+        pending.clear();
+    }
     runner.runTurn(history, params) catch |err| {
         history.popLast();
         if (err == error.ChatInterrupted) {
@@ -1060,7 +1239,7 @@ const ServerChatSession = struct {
                 .user;
             messages[i] = .{
                 .role = role,
-                .content = .{ .string = msg.content },
+                .content = if (msg.content_parts) |parts| try serverContentParts(turn_allocator, msg, parts) else .{ .string = msg.content },
                 .reasoning_content = msg.reasoning_content,
             };
         }
@@ -1113,6 +1292,11 @@ const ServerChatSession = struct {
         try history.appendAssistant(capture.items, if (thought.items.len == 0) null else thought.items);
     }
 
+    /// The server checks media against the model it loads.
+    fn mediaSupport(_: *ServerChatSession) ?chat_media.Support {
+        return null;
+    }
+
     fn showInfo(self: *ServerChatSession, params: ChatParams) void {
         if (params.reasoning_effort) |level| print("reasoning effort: {f}\n", .{level});
         print("server: {s}\n", .{self.url});
@@ -1130,6 +1314,34 @@ const ServerChatSession = struct {
         });
     }
 };
+
+/// A message with media as ordered `text` and `media` parts.
+fn serverContentParts(allocator: std.mem.Allocator, msg: generation.Message, parts: []const generation.Message.ContentPart) !std.json.Value {
+    var array = std.json.Array.init(allocator);
+    for (parts) |part| {
+        var object: std.json.ObjectMap = .empty;
+        switch (part) {
+            .text => |text| {
+                try object.put(allocator, "type", .{ .string = "text" });
+                try object.put(allocator, "text", .{ .string = text });
+            },
+            .image, .audio => {
+                const kind: chat_media.Kind = if (part == .image) .image else .audio;
+                const list = (if (kind == .image) msg.image_bytes else msg.audio_bytes) orelse return error.InvalidMessageMedia;
+                const index = if (part == .image) part.image else part.audio;
+                if (index >= list.len) return error.InvalidMessageMedia;
+                const bytes = list[index];
+                const encoded = try allocator.alloc(u8, std.base64.standard.Encoder.calcSize(bytes.len));
+                _ = std.base64.standard.Encoder.encode(encoded, bytes);
+                try object.put(allocator, "type", .{ .string = "media" });
+                try object.put(allocator, "data", .{ .string = encoded });
+                try object.put(allocator, "mime_type", .{ .string = chat_media.sniffMime(bytes, kind) });
+            },
+        }
+        try array.append(.{ .object = object });
+    }
+    return .{ .array = array };
+}
 
 fn serverBackendOverride(choice: native_backend_choice.Choice) ?api.ModelBackend {
     return switch (choice) {
@@ -1195,7 +1407,7 @@ fn runServerChat(allocator: std.mem.Allocator, io: std.Io, opts: Options, server
 
     print("chatting with {s} via {s}. Type /help for commands, /bye to exit.\n", .{ model_name, server_url });
     installSigintHandler();
-    try runRepl(allocator, io, &history, &params, &session);
+    try runRepl(allocator, io, &history, &params, &session, opts.startupMedia());
 }
 
 fn parseArgs(args: []const []const u8) !Options {
@@ -1277,6 +1489,11 @@ fn parseArgs(args: []const []const u8) !Options {
             opts.prompt_cache = false;
         } else if (std.mem.eql(u8, arg, "--print-timing")) {
             opts.print_timing = true;
+        } else if (std.mem.eql(u8, arg, "--image") or std.mem.eql(u8, arg, "--audio")) {
+            i += 1;
+            if (i >= args.len or opts.startup_media_len >= max_startup_media) return error.InvalidArguments;
+            opts.startup_media[opts.startup_media_len] = .{ .kind = if (std.mem.eql(u8, arg, "--image")) .image else .audio, .path = args[i] };
+            opts.startup_media_len += 1;
         } else if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) {
             printUsage();
             return error.HelpRequested;
@@ -1597,6 +1814,10 @@ test "runRepl drives a stub runner through commands and messages" {
             _ = params;
             self.shows += 1;
         }
+
+        fn mediaSupport(_: *@This()) ?chat_media.Support {
+            return null;
+        }
     };
 
     // Exercise the pure line-classification plus history plumbing the way the
@@ -1611,8 +1832,10 @@ test "runRepl drives a stub runner through commands and messages" {
         .repetition_penalty = 1.0,
     };
     var runner = StubRunner{};
+    var pending = PendingMedia.init(std.testing.allocator);
+    defer pending.deinit();
 
-    try submitMessage(&history, params, &runner, "hello");
+    try submitMessage(&history, params, &runner, "hello", &pending);
     try std.testing.expectEqual(@as(usize, 1), runner.turns);
     try std.testing.expectEqualStrings("hello", runner.last_message[0..runner.last_message_len]);
     try std.testing.expectEqual(@as(usize, 2), history.messages.items.len);
@@ -1628,4 +1851,41 @@ test "runRepl drives a stub runner through commands and messages" {
 
     try history.clear();
     try std.testing.expectEqual(@as(usize, 0), history.messages.items.len);
+}
+
+test "chat history keeps media parts in order and through trims" {
+    const attachments = [_]chat_media.Attachment{
+        .{ .kind = .image, .bytes = "png-bytes", .name = "a.png", .mime = "image/png" },
+        .{ .kind = .audio, .bytes = "wav-bytes", .name = "b.wav", .mime = "audio/wav" },
+    };
+    const parts = [_]chat_media.Part{ .{ .text = "look at " }, .{ .media = 0 }, .{ .text = " and hear " }, .{ .media = 1 } };
+    var fresh = try ChatHistory.init(std.testing.allocator, null);
+    defer fresh.deinit();
+    try fresh.appendUserMedia("look at  and hear ", &parts, &attachments);
+    try fresh.appendUser("next");
+    try fresh.trimOldest(0 + 1);
+    try fresh.appendUserMedia("look at  and hear ", &parts, &attachments);
+    try fresh.appendAssistant("ok", null);
+    try fresh.trimOldest(1);
+    const retained = fresh.messages.items[fresh.start];
+    try std.testing.expectEqualStrings("look at ", retained.content_parts.?[0].text);
+    try std.testing.expectEqualStrings("png-bytes", retained.image_bytes.?[retained.content_parts.?[1].image]);
+    try std.testing.expectEqualStrings("wav-bytes", retained.audio_bytes.?[retained.content_parts.?[3].audio]);
+}
+
+test "/image and /audio commands carry their path" {
+    switch (classifyReplLine("/image '/Users/me/My Shots/a.png'")) {
+        .command => |cmd| switch (cmd) {
+            .attach => |media| {
+                try std.testing.expectEqual(chat_media.Kind.image, media.kind);
+                try std.testing.expectEqualStrings("'/Users/me/My Shots/a.png'", media.path);
+            },
+            else => return error.TestUnexpectedResult,
+        },
+        else => return error.TestUnexpectedResult,
+    }
+    switch (classifyReplLine("/audio")) {
+        .command => |cmd| try std.testing.expect(cmd == .unknown),
+        else => return error.TestUnexpectedResult,
+    }
 }

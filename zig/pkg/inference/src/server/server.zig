@@ -20607,6 +20607,38 @@ pub const Node = struct {
                                 } else {
                                     return error.UnsupportedGenerateMediaMimeType;
                                 }
+                            } else if (std.mem.eql(u8, ptype, "input_audio")) {
+                                // OpenAI's audio part: base64 data and its format.
+                                media_part_count += 1;
+                                if (media_part_count > max_generate_media_parts_per_item)
+                                    return error.GenerateMediaPartLimitExceeded;
+                                const input = obj.get("input_audio") orelse return error.GenerateMediaContentPartMissingData;
+                                if (input != .object) return error.GenerateMediaContentPartMissingData;
+                                const data_value = input.object.get("data") orelse return error.GenerateMediaContentPartMissingData;
+                                if (data_value != .string) return error.GenerateMediaContentPartMissingData;
+                                if (input.object.get("format")) |format| {
+                                    if (format != .string) return error.UnsupportedGenerateMediaMimeType;
+                                    const known = [_][]const u8{ "wav", "mp3", "m4a", "mp4", "aac", "ogg", "opus", "flac", "webm" };
+                                    for (known) |name| {
+                                        if (std.ascii.eqlIgnoreCase(name, format.string)) break;
+                                    } else return error.UnsupportedGenerateMediaMimeType;
+                                }
+                                const decoded_payload = decodeMediaDataWithBudget(allocator, data_value.string, media_budget) catch |err| switch (err) {
+                                    error.OutOfMemory, error.RemoteContentTooLarge => return err,
+                                    else => return error.InvalidGenerateMediaBase64,
+                                };
+                                defer if (decoded_payload.mime_type) |mime_type| allocator.free(mime_type);
+                                var owns_decoded_data = true;
+                                errdefer if (owns_decoded_data) allocator.free(decoded_payload.data);
+                                if (decoded_payload.mime_type) |mime_type| if (!std.ascii.startsWithIgnoreCase(mime_type, "audio/"))
+                                    return error.GenerateMediaDataMimeTypeMismatch;
+                                try decoded_audio.ensureUnusedCapacity(allocator, 1);
+                                try decoded_audio_owned.ensureUnusedCapacity(allocator, 1);
+                                decoded_audio.appendAssumeCapacity(decoded_payload.data);
+                                decoded_audio_owned.appendAssumeCapacity(true);
+                                owns_decoded_data = false;
+                                try msg_audio.append(allocator, decoded_payload.data);
+                                try msg_parts.append(allocator, .{ .audio = msg_audio.items.len - 1 });
                             } else {
                                 return error.UnsupportedGenerateContentPart;
                             }
@@ -37894,6 +37926,29 @@ test "generate parser consumes generic image and audio media parts strictly" {
     try std.testing.expect(messages.messages[0].content_parts.?[1] == .image);
     try std.testing.expect(messages.messages[0].content_parts.?[2] == .audio);
 
+    // OpenAI's audio part goes where it appears, like a generic one.
+    const input_audio_json =
+        \\{"model":"m","messages":[{"role":"user","content":[{"type":"input_audio","input_audio":{"data":"AwQ=","format":"wav"}},{"type":"text","text":"transcribe"}]}]}
+    ;
+    var input_audio = try std.json.parseFromSlice(api.GenerateRequest, alloc, input_audio_json, .{ .ignore_unknown_fields = true });
+    defer input_audio.deinit();
+    var input_audio_budget = RequestMediaBudget.init(128);
+    var input_audio_messages = try node.parseGenerateMessagesWithBudget(alloc, input_audio.value, &input_audio_budget);
+    defer input_audio_messages.deinit();
+    try std.testing.expectEqualSlices(u8, &.{ 3, 4 }, input_audio_messages.messages[0].audio_bytes.?[0]);
+    try std.testing.expect(input_audio_messages.messages[0].content_parts.?[0] == .audio);
+    try std.testing.expectEqualStrings("transcribe", input_audio_messages.messages[0].content_parts.?[1].text);
+    const input_audio_shape = generateRequestMediaShape(input_audio.value);
+    try std.testing.expect(input_audio_shape.has_audio);
+    try std.testing.expectEqual(@as(usize, "AwQ=".len), input_audio_shape.inline_transport_bytes);
+    const bad_format_json =
+        \\{"model":"m","messages":[{"role":"user","content":[{"type":"input_audio","input_audio":{"data":"AwQ=","format":"midi"}}]}]}
+    ;
+    var bad_format = try std.json.parseFromSlice(api.GenerateRequest, alloc, bad_format_json, .{ .ignore_unknown_fields = true });
+    defer bad_format.deinit();
+    var bad_format_budget = RequestMediaBudget.init(128);
+    try std.testing.expectError(error.UnsupportedGenerateMediaMimeType, node.parseGenerateMessagesWithBudget(alloc, bad_format.value, &bad_format_budget));
+
     const unknown_json =
         \\{"model":"m","messages":[{"role":"user","content":[{"type":"metadata"}]}]}
     ;
@@ -48002,6 +48057,15 @@ fn generateRequestMediaShapeWithAttachments(
             if (std.mem.eql(u8, part_type.string, "image_url")) {
                 const image_url = part.object.get("image_url") orelse continue;
                 shape.addImageUrl(image_url);
+                continue;
+            }
+            if (std.mem.eql(u8, part_type.string, "input_audio")) {
+                const input = part.object.get("input_audio") orelse continue;
+                if (input != .object) continue;
+                const data = input.object.get("data") orelse continue;
+                if (data != .string) continue;
+                shape.addEncodedInline(data.string, false);
+                shape.has_audio = true;
                 continue;
             }
             if (!std.mem.eql(u8, part_type.string, "media")) continue;
