@@ -7067,3 +7067,46 @@ no redirect table. The isolated cold gains on repeated and mixed inputs
 do not establish the concurrent ingestion, p95 or restart gates. The
 comparison varies sharing itself and cannot isolate the cost of CRC
 reuse from the earlier collector.
+
+### Exact payload reuse during guarded four-bit splits
+
+ReleaseFast v0.3.x `a2498a2be2` ran on the matched 4-vCPU, 8 GiB
+Linux VM at 300 read IOPS. The standalone arm64 binary had SHA-256
+`c731b94e3a7e018bd97109ed5e108194819ddf9b439b8523ef2f3e5858ffd1fe`.
+Use the populated 128-batch replacement workload with the retained
+four-bit shard and default split routing. Set the test-only variable
+`ANTFLY_BENCH_DISABLE_SPLIT_PROOF=1` for the control. No offline
+sharing image or approximate routing override was used.
+
+The loader borrows raw float32 bytes within one pinned matrix load.
+A checksum nominates a candidate. Reuse requires a SHA-256 match
+against the resolved artifact reference using the requesting key,
+a supported unsourced header, dimensions and exact component bits.
+A failed proof takes the ordinary read path. Run the standalone tests
+with `--suite-filter 'split matrix payload proof' --require-no-skips`
+both ways, then `--suite-filter 'replay matrix reads exact native base' --require-no-skips`.
+The mixed-origin cosine fixture with three source deltas reused
+526 of 789 candidates and checked all 834 transformed rows.
+
+The table follows execution order. Times to applied sequence and
+broad rank one start at worker resume. Reads and bytes cover the
+replay interval. Open measures the cold standalone DB reopen.
+
+| Arm | Target | Reads | Bytes | Applied s | Rank one s | Write p95 ms | Concurrent reads | Open s |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Enabled A | 8845 | 22,098 | 271,237,120 | 78.21 | 79.64 | 335.4 | 7,277 | 48.65 |
+| Control A | 8844 | 29,325 | 337,563,648 | 102.10 | 104.04 | 291.3 | 9,615 | 56.99 |
+| Control B | 8845 | 30,170 | 332,689,408 | 105.26 | 107.07 | 333.0 | 9,739 | 55.07 |
+| Enabled B | 8844 | 23,021 | 276,836,352 | 79.91 | 81.48 | 281.5 | 7,412 | 55.18 |
+
+Both controls failed the 90-second deadline and later converged.
+All arms began at 8715 and requested 14,247 old vectors across
+90 guarded splits. Each enabled arm verified 7,862 candidates.
+Control A and Enabled B had identical committed sequences. The
+other pair each deferred two reservations at different positions.
+Every gap was accounted for. All active readers reported zero errors,
+100 projected hits passed scope checks and each child verified 100
+ordered HBC hits against its own pre-close result. These runs did
+not record cross-arm ranking digests. Cold DB open and public
+document readiness are separate measurements. This bounded trial
+does not qualify full-corpus serving latency.
