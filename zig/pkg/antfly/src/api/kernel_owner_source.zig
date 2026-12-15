@@ -9489,7 +9489,9 @@ test "committed owner apply never opens or closes storage under the raft apply l
     // Idempotency uses the same admission contract: the successful apply wakes
     // release reconciliation, which can briefly contend with this retry.
     try gate.applyCommitted(&source, second, second_batch, 2);
-    var lease = try source.acquireDescriptorOnce(1, "docs", path, second, .shared, .resident, .{ .historical_raft_apply = true });
+    // The duplicate apply also wakes release reconciliation. This final
+    // read is outside the Raft mutex and can wait for registry admission.
+    var lease = try source.acquireDescriptorWithMode(1, "docs", path, second, false, .resident, .{ .historical_raft_apply = true });
     defer lease.deinit();
     var value = try lease.owner().lookupJson("docs", "{\"key\":\"doc:a\",\"include_all_fields\":true}");
     defer value.deinit();
