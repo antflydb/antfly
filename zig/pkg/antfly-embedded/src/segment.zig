@@ -5681,7 +5681,7 @@ fn buildStreamingSortedMergePlanWithScratch(alloc: Allocator, inputs: []const Me
         // A zero threshold explicitly forces files for tests and callers.
         // Account for the two independent authenticated page buffers and
         // partial tails before electing to spill a protected coordinate plan.
-        const cipher_bytes: u64 = if (options.encrypted_runs) 2 * @sizeOf(@import("storage/lite/artifact_spool.zig").RunFile) else 0;
+        const cipher_bytes: u64 = if (options.encrypted_runs) 2 * @sizeOf(@import("storage/artifact_spool.zig").RunFile) else 0;
         const file_overhead = try std.math.add(u64, 128 * 1024 + cipher_bytes, try std.math.mul(u64, inputs.len, 68 * 1024));
         const crossover = if (options.in_memory_plan_bytes == 0) 0 else @max(options.in_memory_plan_bytes, try std.math.mul(u64, file_overhead, 2));
         break :blk if (coordinate_bytes > crossover) try FileSortedPlan.create(alloc, inputs, options) else null;

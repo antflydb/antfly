@@ -2860,7 +2860,24 @@ test "distributed SQL admitted spill isolates real file and byte quotas between 
     defer sibling.close();
     try files[0].writeRaw(0, &@as([1024]u8, @splat('a')));
     try std.testing.expectError(error.SqlProgramLimitExceeded, files[0].writeRaw(1024, "x"));
-    try sibling.writeRaw(0, &@as([1024]u8, @splat('b')));
+    // Equal payloads at the same offset in separate admitted tasks must
+    // produce unrelated ciphertext and reject cross-task substitution.
+    const plain: [1024]u8 = @splat('a');
+    try sibling.writeRaw(0, &plain);
+    try files[0].seal();
+    try sibling.seal();
+    var left: [1024]u8 = undefined;
+    var right: [1024]u8 = undefined;
+    try std.testing.expectEqual(left.len, try files[0].file.readPositionalAll(std.testing.io, &left, 0));
+    try std.testing.expectEqual(right.len, try sibling.file.readPositionalAll(std.testing.io, &right, 0));
+    try std.testing.expect(!std.mem.eql(u8, &plain, &left));
+    try std.testing.expect(!std.mem.eql(u8, &plain, &right));
+    try std.testing.expect(!std.mem.eql(u8, &left, &right));
+    try sibling.file.writePositionalAll(std.testing.io, &left, 0);
+    var decoded: [1024]u8 = undefined;
+    try std.testing.expectError(error.InvalidSqlSpill, sibling.readRaw(0, &decoded));
+    try files[0].readRaw(0, &decoded);
+    try std.testing.expectEqualSlices(u8, &plain, &decoded);
     try std.testing.expectEqual(@as(u64, 1024), first.live_bytes);
     try std.testing.expectEqual(@as(u64, 1024), second.live_bytes);
 }

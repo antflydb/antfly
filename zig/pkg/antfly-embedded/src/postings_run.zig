@@ -17,7 +17,7 @@
 //! the descriptor owns an unlinked inode, and every exit closes the owner.
 const std = @import("std");
 const source = @import("segment_source.zig");
-const crypto_spool = @import("storage/lite/artifact_spool.zig");
+const crypto_spool = @import("storage/artifact_spool.zig");
 const Allocator = std.mem.Allocator;
 
 pub const Location = struct {

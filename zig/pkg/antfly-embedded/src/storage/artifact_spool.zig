@@ -16,19 +16,18 @@
 //! Random-access scratch for one index builder. Only the running builder
 //! holds the ephemeral key. Completed blocks can be patched and re-sealed.
 const std = @import("std");
-const FileCipher = @import("file_cipher.zig").FileCipher;
+const ScratchKey = @import("authenticated_scratch.zig").ScratchKey;
 
 pub const block_size = 64 * 1024;
-const wire_size = block_size + FileCipher.overhead;
-const domain = "antfly/lite/artifact-spool/v2";
+const wire_size = block_size + ScratchKey.tag_len;
 
 pub fn wireLength(length: u64) u64 {
-    return length + (std.math.divCeil(u64, length, block_size) catch unreachable) * FileCipher.overhead;
+    return length + (std.math.divCeil(u64, length, block_size) catch unreachable) * ScratchKey.tag_len;
 }
 
 pub const Spool = struct {
     allocator: std.mem.Allocator,
-    key: FileCipher,
+    key: ScratchKey,
     // An old page at the same offset still has a valid tag under this key.
     // Keep its expected generation outside the file, including offsets
     // reclaimed by compaction. Append-only runs need no generation array.
@@ -40,7 +39,7 @@ pub const Spool = struct {
     pub fn create(allocator: std.mem.Allocator, io: std.Io) !*Spool {
         const spool = try allocator.create(Spool);
         errdefer allocator.destroy(spool);
-        spool.* = .{ .allocator = allocator, .key = try FileCipher.create(io) };
+        spool.* = .{ .allocator = allocator, .key = try ScratchKey.init(io) };
         return spool;
     }
 
@@ -55,9 +54,8 @@ pub const Spool = struct {
         self.rewrites.deinit(self.allocator);
     }
 
-    fn generation(self: *const Spool, index: usize) [4]u8 {
-        const value: u32 = if (index < self.rewrites.items.len) self.rewrites.items[index] else 0;
-        return std.mem.toBytes(std.mem.nativeToLittle(u32, value));
+    fn generation(self: *const Spool, index: usize) u64 {
+        return if (index < self.rewrites.items.len) self.rewrites.items[index] else 0;
     }
 
     fn beginWrite(self: *Spool, index: usize) !void {
@@ -71,7 +69,7 @@ pub const Spool = struct {
             try self.rewrites.resize(self.allocator, index + 1);
             @memset(self.rewrites.items[old..], 0);
         }
-        // Consume the generation even if sealing or writing subsequently fails.
+        // Never reuse a nonce, even when the file write subsequently fails.
         self.rewrites.items[index] = try std.math.add(u32, self.rewrites.items[index], 1);
     }
 
@@ -83,10 +81,13 @@ pub const Spool = struct {
     pub fn writeBlock(self: *Spool, file: std.Io.File, io: std.Io, start: usize, data: []const u8) !void {
         std.debug.assert(data.len != 0 and data.len <= block_size);
         self.cached_start = null;
-        const wire = self.block[0 .. data.len + FileCipher.overhead];
+        const wire = self.block[0 .. data.len + ScratchKey.tag_len];
         const index = start / block_size;
         try self.beginWrite(index);
-        try self.key.sealAt(io, domain, start, &self.generation(index), data, wire);
+        // The offset and in-memory generation identify the write under
+        // this run's key. Only ciphertext and its tag go to the file.
+        const tag = self.key.seal(start, self.generation(index), data, wire[0..data.len]);
+        wire[data.len..][0..ScratchKey.tag_len].* = tag;
         try file.writePositionalAll(io, wire, physical(start));
     }
 
@@ -95,9 +96,10 @@ pub const Spool = struct {
         const plain = self.block[0..size];
         if (self.cached_start == start) return plain;
         self.cached_start = null;
-        const wire = self.block[0 .. size + FileCipher.overhead];
+        const wire = self.block[0 .. size + ScratchKey.tag_len];
         if (try file.readPositionalAll(io, wire, physical(start)) != wire.len) return error.EndOfStream;
-        try self.key.openAt(domain, start, &self.generation(start / block_size), wire, plain);
+        const tag = wire[size..][0..ScratchKey.tag_len].*;
+        try self.key.open(start, self.generation(start / block_size), wire[0..size], tag, plain);
         self.cached_start = start;
         return plain;
     }
@@ -141,7 +143,7 @@ pub const RunFile = struct {
     pub fn create(a: std.mem.Allocator, io: std.Io) !*RunFile {
         const self = try a.create(RunFile);
         errdefer a.destroy(self);
-        self.* = .{ .spool = .{ .allocator = a, .key = try FileCipher.create(io) } };
+        self.* = .{ .spool = .{ .allocator = a, .key = try ScratchKey.init(io) } };
         return self;
     }
 
@@ -210,16 +212,25 @@ test "encrypted full text scratch rejects replay after truncation and regrowth" 
     @memset(bytes, 'x');
     try run.append(file, io, 0, bytes);
     try std.testing.expectEqual(0, run.spool.rewrites.capacity);
+    try std.testing.expectEqual(3 * (block_size + 16), (try file.stat(io)).size);
     const previous = try a.alloc(u8, wire_size);
     defer a.free(previous);
     try std.testing.expectEqual(previous.len, try file.readPositionalAll(io, previous, 2 * wire_size));
+
+    var sample: [64]u8 = undefined;
+    try std.testing.expectEqual(sample.len, try file.readPositionalAll(io, &sample, 0));
+    try std.testing.expect(!std.mem.eql(u8, &sample, previous[0..sample.len]));
 
     // The partial second block moves into the tail. Both the second and
     // third offsets are reused when the compacted run grows again.
     const retained = block_size + 37;
     try run.truncate(file, io, bytes.len, retained);
-    @memset(bytes[retained..], 'y');
+    @memset(bytes[retained .. 2 * block_size], 'y');
     try run.append(file, io, retained, bytes[retained..]);
+    // The third page has identical plaintext at the same offset. It must
+    // use a different nonce after compaction recycled its physical space.
+    try std.testing.expectEqual(sample.len, try file.readPositionalAll(io, &sample, 2 * wire_size));
+    try std.testing.expect(!std.mem.eql(u8, &sample, previous[0..sample.len]));
     const out = try a.alloc(u8, bytes.len);
     defer a.free(out);
     try run.read(file, io, bytes.len, 0, out);

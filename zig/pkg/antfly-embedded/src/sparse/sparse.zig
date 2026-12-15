@@ -10703,7 +10703,7 @@ test "encrypted sparse scratch scores spill to authenticated file blocks" {
     const run = scores.sort.?.run;
     try std.testing.expect(run.cipher != null);
     const wire_bytes = (try run.file.stat(io)).size;
-    const spool = @import("../storage/lite/artifact_spool.zig");
+    const spool = @import("../storage/artifact_spool.zig");
     try std.testing.expect(wire_bytes >= spool.wireLength(spool.block_size));
     try std.testing.expectEqual(spool.wireLength(run.persisted - run.persisted % spool.block_size), wire_bytes);
     for (0..10000) |i| {
@@ -10718,7 +10718,7 @@ test "enrolled sparse index encrypts live compaction runs even with ordinary cal
     if (comptime builtin.os.tag == .freestanding) return error.SkipZigTest;
     const a = std.testing.allocator;
     const io = std.testing.io;
-    const spool = @import("../storage/lite/artifact_spool.zig");
+    const spool = @import("../storage/artifact_spool.zig");
     var dir = try @import("../common/test_directory.zig").TestDirectory.init("sparse-live-runs");
     defer dir.cleanup();
     var parent = lsm_backend.WalProtection.initForDirectory(io, &@splat(45), @splat(67));

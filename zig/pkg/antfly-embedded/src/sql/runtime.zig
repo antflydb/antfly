@@ -353,15 +353,14 @@ fn runBound(alloc: std.mem.Allocator, arena: std.mem.Allocator, backend: catalog
     return runWithBinding(alloc, arena, backend, compiled, binding, parameters, limits, sink, false);
 }
 
-/// Protected reads own their cipher state even when the execution host
-/// supplies a shared manager. Borrow only its directory and quota.
-pub fn statementSpill(alloc: std.mem.Allocator, backend: catalog.Backend, limits: Limits, protected_read: bool) ?@import("spill.zig").Manager {
+/// SQL expressions, temporary relations and ordinary columns can contain
+/// plaintext without a managed field binding. Every statement owns its
+/// protected runs and borrows only the host's directory and quota.
+pub fn statementSpill(alloc: std.mem.Allocator, backend: catalog.Backend, limits: Limits) ?@import("spill.zig").Manager {
     if (limits.spill_bytes == 0) return null;
     if (backend.spill_manager) |parent| {
-        if (!protected_read) return null;
         var child = parent.scoped(alloc);
         child.max_bytes = @min(child.max_bytes, limits.spill_bytes);
-        child.protect_pages = true;
         return child;
     }
     const io = backend.execution_io orelse return null;
@@ -374,7 +373,6 @@ pub fn statementSpill(alloc: std.mem.Allocator, backend: catalog.Backend, limits
         .max_bytes = limits.spill_bytes,
         .buffer_bytes = @min(4096, @max(128, limits.retained_bytes / 512)),
         .max_record_bytes = limits.retained_bytes,
-        .protect_pages = protected_read,
     };
 }
 
@@ -391,8 +389,8 @@ fn runWithBinding(alloc: std.mem.Allocator, arena: std.mem.Allocator, backend: c
         const budget = limits.memory_accounting orelse return error.UnsupportedSqlExecution;
         budget.erase_on_free = true;
         statement_backend.distributed_join = null;
-        statement_backend.spill_manager = null;
     }
+    statement_backend.spill_manager = null;
     var owns_frame = false;
     if (binding.parameter_invocation) |invocation| if (invocation.phase == .binding) {
         try invocation.prepareNativeOrJson(alloc, parameters, limits.parameter_cells, .{ .bytes = limits.retained_bytes, .wire_bytes = limits.retained_bytes, .error_context = backend.error_context, .payload_owner = limits.parameter_owner });
@@ -401,12 +399,12 @@ fn runWithBinding(alloc: std.mem.Allocator, arena: std.mem.Allocator, backend: c
     defer if (owns_frame) binding.parameter_invocation.?.deinitFrame();
     if ((compiled.statement == .select or compiled.statement == .effect_block) and !expressions_prepared) try @import("execution_prepare.zig").validate(alloc, backend, binding);
     const prepared_parameters = if (binding.parameter_invocation) |invocation| try invocation.compatibilityValues(arena) else parameters;
-    var manager = statementSpill(alloc, backend, limits, protected_read);
+    var manager = statementSpill(alloc, backend, limits);
     defer if (manager) |*owned| owned.deinit();
     var attribution = try IndexAttribution.init(arena, binding);
     if (backend.index_attribution) |host| host.bind(host.ptr, attribution.observer());
     defer if (backend.index_attribution) |host| host.bind(host.ptr, null);
-    const context = Context{ .alloc = alloc, .arena = arena, .backend = statement_backend, .binding = binding, .parameters = prepared_parameters, .limits = limits, .spill = statement_backend.spill_manager orelse if (manager) |*owned| owned else null, .sink = sink, .typed_output = sink != null };
+    const context = Context{ .alloc = alloc, .arena = arena, .backend = statement_backend, .binding = binding, .parameters = prepared_parameters, .limits = limits, .spill = if (manager) |*owned| owned else null, .sink = sink, .typed_output = sink != null };
     const stage = if (limits.profile) |profile| try profile.registerStage(@tagName(compiled.statement), if (binding.table) |table| table.physical_name else null) else null;
     const started = if (limits.profile) |profile| profile.now() else null;
     const rows_before = if (limits.profile) |profile| profile.result_rows else 0;

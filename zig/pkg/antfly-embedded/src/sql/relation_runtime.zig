@@ -1178,6 +1178,9 @@ fn Engine(comptime Context: type) type {
     return struct {
         const Self = @This();
         context: Context,
+        // Only managed inputs require the smaller decoded-page budget and
+        // streaming probe strategy. Ordinary encrypted runs can partition.
+        managed_plaintext: bool = false,
         cursors: []const catalog.Cursor,
         ordered_scan: ?usize = null,
         visited: usize = 0,
@@ -1798,9 +1801,7 @@ fn Engine(comptime Context: type) type {
                 var target = limits.retained_bytes / 32;
                 // Hidden comparison keys remain live until projection, even
                 // when the result contains only public IDs.
-                if (self.engine.context.spill) |manager| {
-                    if (manager.protect_pages) target = @min(target, limits.page_bytes);
-                }
+                if (self.engine.managed_plaintext) target = @min(target, limits.page_bytes);
                 if (self.node.operation == .scan) {
                     if (self.engine.context.binding.relation) |relation| {
                         const scan = relation.scans[self.node.operation.scan.index];
@@ -3198,7 +3199,7 @@ fn Engine(comptime Context: type) type {
                     // Protected joins also retain decoded private pages and ciphertext
                     // during transfer. Leave room for both scans under the live
                     // transport budget, which can be below the statement limit.
-                    const protected = if (self.engine.context.spill) |manager| manager.protect_pages else false;
+                    const protected = self.engine.managed_plaintext;
                     const available = if (protected) @import("memory_budget.zig").headroom(self.engine.context.alloc) orelse retained else retained;
                     const build_bytes = if (protected)
                         @min(available / 4, retained / 4, 4 * 1024 * 1024)
@@ -4136,7 +4137,7 @@ fn Source(comptime Context: type) type {
         fn createProjected(context: Context, complete_query: bool, force_prefix: bool) !*Self {
             const relation = context.binding.relation orelse return error.InvalidSqlBackendResponse;
             const self = try context.alloc.create(Self);
-            self.* = .{ .alloc = context.alloc, .regex_execution = .init(context.alloc, @min(16 * 1024 * 1024, context.limits.retained_bytes)), .engine = .{ .context = context, .cursors = &.{}, .cache_arena = .init(context.alloc) } };
+            self.* = .{ .alloc = context.alloc, .regex_execution = .init(context.alloc, @min(16 * 1024 * 1024, context.limits.retained_bytes)), .engine = .{ .context = context, .managed_plaintext = context.spill != null and context.binding.projectsManagedPlaintext(), .cursors = &.{}, .cache_arena = .init(context.alloc) } };
             errdefer self.close();
             if (self.engine.context.backend.regex_execution == null) self.engine.context.backend.regex_execution = &self.regex_execution;
             var search_arena = std.heap.ArenaAllocator.init(context.alloc);

@@ -14,7 +14,8 @@
 // limitations under the License.
 
 //! Buffered, quota-accounted native segment output shared by canonical and
-//! cross-file compaction. Its unlinked spill file stays operation-private.
+//! cross-file compaction. Adaptive overflow uses the same authenticated
+//! spill pages as directly staged segments.
 const std = @import("std");
 const local = @import("antfly_local_sources");
 const stores = @import("../serverless/artifacts/store.zig");
@@ -108,7 +109,7 @@ pub const LocalSegment = struct {
     }
     fn resident(raw: *anyopaque) usize {
         const self = owner(raw);
-        return @sizeOf(LocalSegment) + self.file.write_buffer.len + self.file.read_buffer.len;
+        return @sizeOf(LocalSegment) + self.file.write_buffer.len + self.file.read_buffer.len + self.file.protectionBytes();
     }
     pub fn captureStatistics(self: *LocalSegment, manager: *local.sql_spill.Manager) void {
         std.debug.assert(self.statistics == null);
@@ -285,4 +286,57 @@ test "external lake segment spill releases file locks across admission and read 
     try std.testing.expectEqual(@as(usize, 2), probe.begins);
     try std.testing.expectEqual(probe.begins, probe.finishes);
     try std.testing.expectEqual(@as(usize, 0), probe.aborted);
+}
+
+test "external lake segment spill encrypts adaptive overflow and rejects replay after cross-page patches" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var store: stores.ArtifactStore = undefined;
+    store.io_phase = null;
+    const Check = struct {
+        fn check(_: *anyopaque) !void {}
+    };
+    var marker: u8 = 0;
+    var manager: local.sql_spill.Manager = .{ .alloc = a, .io = io, .context = &marker, .checkpoint = Check.check };
+    defer manager.deinit();
+    const secret = "private-lake-segment-row-marker";
+    const patch = "private-patched-directory";
+    const length = 8197;
+    const patch_at = 4092;
+    manager.max_bytes = length;
+    {
+        var adaptive = AdaptiveSink.init(a, &manager, &store);
+        defer adaptive.deinit();
+        adaptive.threshold = secret.len;
+        var sink = adaptive.sink();
+        try sink.appendSlice(secret);
+        try std.testing.expect(adaptive.staged == null);
+        try sink.appendNTimes(42, length - secret.len);
+        const staged = adaptive.staged.?;
+        try staged.seal();
+        try std.testing.expectEqual(@as(u64, length), manager.live_bytes);
+        try std.testing.expect(staged.file.protectionBytes() > 0);
+        try std.testing.expectEqual(@sizeOf(LocalSegment) + staged.file.protectionBytes(), sink.residentBytes());
+
+        var before: [length]u8 = undefined;
+        const disk = staged.file.file;
+        try std.testing.expectEqual(before.len, try disk.readPositionalAll(io, &before, 0));
+        try std.testing.expect(std.mem.indexOf(u8, &before, secret) == null);
+        try sink.writeAt(patch_at, patch);
+        try staged.seal();
+        var after: [length]u8 = undefined;
+        try std.testing.expectEqual(after.len, try disk.readPositionalAll(io, &after, 0));
+        try std.testing.expect(std.mem.indexOf(u8, &after, patch) == null);
+        try std.testing.expect(!std.mem.eql(u8, before[0..4096], after[0..4096]));
+        try std.testing.expect(!std.mem.eql(u8, before[4096..8192], after[4096..8192]));
+        try std.testing.expectEqualSlices(u8, before[8192..], after[8192..]);
+        const clear = try staged.materialize(a);
+        defer a.free(clear);
+        try std.testing.expectEqualStrings(secret, clear[0..secret.len]);
+        try std.testing.expectEqualStrings(patch, clear[patch_at..][0..patch.len]);
+        try disk.writePositionalAll(io, before[4096..8192], 4096);
+        try std.testing.expectError(error.InvalidSqlSpill, staged.materialize(a));
+    }
+    try std.testing.expectEqual(@as(u64, 0), manager.live_bytes);
+    try std.testing.expectEqual(@as(usize, 0), manager.files);
 }

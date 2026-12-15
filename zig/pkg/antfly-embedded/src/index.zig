@@ -1452,6 +1452,20 @@ test "optional numeric range cursor ordinal spill preserves newest mappings acro
     try frontier.put(a, 1, prefix ++ "absent");
     try frontier.put(a, 2, prefix ++ "zz");
     try frontier.put(a, 3, prefix);
+    // Force the on-disk key directory even for this tiny segment. Inspect
+    // its unlinked handle before the first read can populate the page cache.
+    projection.key_ranges[0] = try projection.buildKeySpill(a, snapshot, lease.entry, 0, .{});
+    const keys = &projection.key_file.?;
+    try keys.flush();
+    const io = keys.manager.io;
+    var raw: [5 * (prefix.len + 1)]u8 = undefined;
+    try std.testing.expectEqual(raw.len, keys.size);
+    try std.testing.expectEqual(raw.len, try keys.file.readPositionalAll(io, &raw, 0));
+    try std.testing.expect(std.mem.indexOf(u8, &raw, prefix) == null);
+    try keys.file.writePositionalAll(io, &.{raw[0] ^ 1}, 0);
+    try std.testing.expectError(error.InvalidSqlSpill, snapshot.collectSortKeyFrontierDocNumsAlloc(a, frontier, .{}, &projection));
+    try std.testing.expect(!projection.spill_disabled);
+    try keys.file.writePositionalAll(io, raw[0..1], 0);
     var key_matches = try snapshot.collectSortKeyFrontierDocNumsAlloc(a, frontier, .{}, &projection);
     defer key_matches.deinit();
     try std.testing.expectEqual(@as(usize, 1), key_matches.ordinals.count());

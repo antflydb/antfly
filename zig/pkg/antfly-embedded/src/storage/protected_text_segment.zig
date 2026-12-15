@@ -21,7 +21,7 @@ const Allocator = std.mem.Allocator;
 const sources = @import("../segment_source.zig");
 const cipher = @import("lsm_backend/run_cipher.zig");
 const storage_io = @import("lsm_backend/storage_io.zig");
-const RunFile = @import("lite/artifact_spool.zig").RunFile;
+const RunFile = @import("artifact_spool.zig").RunFile;
 pub const Protection = cipher.Protection;
 const DirectoryProtection = @import("lsm_backend/wal_cipher.zig").Protection;
 

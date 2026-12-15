@@ -540,7 +540,6 @@ test "protected spill ordered single table retains typed binary projections" {
     defer compiled.deinit();
     const stream = (try Stream.open(a, backend, &compiled, &.{}, .{})).?;
     defer stream.close();
-    try std.testing.expect(stream.spool.?.manager.protect_pages);
     var page = try stream.nextBatch(4);
     defer page.deinit();
     try std.testing.expectEqual(@as(usize, 4), page.values.len());
@@ -1176,8 +1175,8 @@ pub const Stream = struct {
         if (protected_read) {
             self.budget.erase_on_free = true;
             statement_backend.distributed_join = null;
-            statement_backend.spill_manager = null;
         }
+        statement_backend.spill_manager = null;
         self.parameter_invocation = binding.parameter_invocation;
         statement_backend.parameter_invocation = binding.parameter_invocation;
         if (self.parameter_invocation) |invocation| try invocation.prepareNativeOrJson(self.budget.allocator(), parameters, limits.parameter_cells, .{ .bytes = limits.retained_bytes, .wire_bytes = limits.retained_bytes, .error_context = limits.error_context, .payload_owner = limits.parameter_owner });
@@ -1248,14 +1247,13 @@ pub const Stream = struct {
             // defaults. Its owned manager needs this stable heap address before
             // the run can borrow it; rows become valid only after init succeeds.
             owner.* = .{
-                .manager = if (protected_read) runtime.statementSpill(self.budget.allocator(), backend, limits, true).? else .{ .alloc = self.budget.allocator(), .io = backend.execution_io orelse backend.spill_manager.?.io, .context = backend.ptr, .checkpoint = backend.vtable.checkpoint, .root = limits.spill_root, .max_bytes = limits.spill_bytes, .buffer_bytes = @min(4096, @max(128, limits.retained_bytes / 512)), .max_record_bytes = limits.retained_bytes },
-                .shared = if (protected_read) null else backend.spill_manager,
+                .manager = runtime.statementSpill(self.budget.allocator(), backend, limits).?,
                 .a = self.budget.allocator(),
                 .width = binding.columns.len,
                 .rows = undefined,
             };
-            const manager = owner.shared orelse &owner.manager;
-            errdefer if (owner.shared == null) owner.manager.deinit();
+            const manager = &owner.manager;
+            errdefer owner.manager.deinit();
             owner.rows = try @import("spill.zig").Sequential.init(manager, @max(128, @min(32 * 1024, limits.retained_bytes / 64)));
             errdefer owner.rows.close();
             self.context.spill = manager;
@@ -1325,12 +1323,12 @@ pub const Stream = struct {
         if (!self.exhausted) {
             if (binding.relation != null) {
                 if (limits.spill_bytes != 0) {
-                    if (runtime.statementSpill(self.budget.allocator(), backend, limits, protected_read)) |owned| {
+                    if (runtime.statementSpill(self.budget.allocator(), backend, limits)) |owned| {
                         const manager = try self.budget.allocator().create(@import("spill.zig").Manager);
                         manager.* = owned;
                         self.stream_manager = manager;
                         self.context.spill = manager;
-                    } else self.context.spill = statement_backend.spill_manager;
+                    }
                 }
                 self.cursor = try @import("relation_runtime.zig").openCursor(self.context);
             } else {
@@ -3152,7 +3150,6 @@ fn checkBinaryKeySpill(outer: bool) !void {
         seen[7] = true;
     }
     try std.testing.expect(std.mem.allEqual(bool, &seen, true));
-    try std.testing.expect(stream.stream_manager.?.protect_pages);
     try std.testing.expect(stream.stream_manager.?.written_bytes != 0);
 }
 
@@ -3196,7 +3193,6 @@ fn checkWideSpill(protected: bool) !void {
         const spool = sorted.spool.?;
         try std.testing.expect(sorted.budget.erase_on_free);
         try std.testing.expect(spool.shared == null);
-        try std.testing.expect(spool.manager.protect_pages);
         try std.testing.expect(spool.manager.quota_parent == &parent);
         try std.testing.expect(spool.manager.written_bytes > 0);
         var remaining: i64 = 8000;
@@ -3228,7 +3224,6 @@ fn checkWideSpill(protected: bool) !void {
     const stream = (try Stream.open(a, backend, &compiled, &.{}, .{ .retained_bytes = 2 * 1024 * 1024 })).?;
     defer stream.close();
     try std.testing.expect(stream.stream_manager != null);
-    try std.testing.expectEqual(protected, stream.stream_manager.?.protect_pages);
     if (protected) {
         try std.testing.expect(stream.budget.erase_on_free);
         try std.testing.expect(stream.stream_manager.?.quota_parent == &parent);
@@ -3659,4 +3654,41 @@ test "index alias SQL attribution detaches when streaming declines" {
     defer compiled.deinit();
     try std.testing.expect((try Stream.open(a, backend, &compiled, &.{}, .{})) == null);
     try std.testing.expect(host.bound == null);
+}
+
+test "protected spill ordinary SQL spools encrypt before delivery under host and statement quotas" {
+    const a = std.testing.allocator;
+    for ([_]bool{ false, true }) |hosted| {
+        var fixture: Fixture = .{ .count = 4 };
+        var backend = fixture.backend();
+        var parent: @import("spill.zig").Manager = .{ .alloc = a, .io = std.testing.io, .context = &fixture, .checkpoint = Fixture.checkpoint, .compression = .none };
+        defer parent.deinit();
+        if (hosted) backend.spill_manager = &parent else backend.execution_io = std.testing.io;
+        const marker = "ordinary-private-value-1234567890";
+        var compiled = try compiler.compile(a, "SELECT '" ++ marker ++ "', count(*) FROM docs GROUP BY n", .{});
+        defer compiled.deinit();
+        try std.testing.expect(runtime.statementSpill(a, backend, .{ .spill_bytes = 0 }) == null);
+        {
+            const stream = (try Stream.open(a, backend, &compiled, &.{}, .{ .spill_bytes = 65536 })).?;
+            defer stream.close();
+            const spool = stream.spool.?;
+            try std.testing.expect(spool.shared == null);
+            try std.testing.expectEqual(65536, spool.manager.max_bytes);
+            // Force the small result out of its in-memory append buffer.
+            try spool.rows.seal();
+            if (hosted) try std.testing.expect(spool.manager.quota_parent == &parent and parent.live_bytes != 0);
+            const file = &spool.rows.file;
+            try std.testing.expect(file.protectionBytes() != 0);
+            const raw = try a.alloc(u8, @intCast(file.size));
+            defer a.free(raw);
+            try std.testing.expectEqual(raw.len, try file.file.readPositionalAll(std.testing.io, raw, 0));
+            try std.testing.expect(std.mem.indexOf(u8, raw, marker) == null);
+            var page = try stream.next(4);
+            defer page.deinit();
+            try std.testing.expectEqual(4, page.output.rows.len);
+            for (page.output.rows) |row| try std.testing.expectEqualStrings(marker, row[0].string);
+        }
+        try std.testing.expectEqual(0, parent.live_bytes);
+        try std.testing.expectEqual(0, parent.files);
+    }
 }

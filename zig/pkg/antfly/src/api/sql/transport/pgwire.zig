@@ -7864,7 +7864,7 @@ test "pgwire protected grouped keys spill under a shared retained portal allowan
     const a = statement.allocator();
     {
         var marker: u8 = 0;
-        var manager: local.sql_spill.Manager = .{ .alloc = a, .io = std.testing.io, .context = &marker, .checkpoint = Fixture.check, .protect_pages = true, .max_record_bytes = limits.retained_bytes };
+        var manager: local.sql_spill.Manager = .{ .alloc = a, .io = std.testing.io, .context = &marker, .checkpoint = Fixture.check, .max_record_bytes = limits.retained_bytes };
         defer manager.deinit();
         const group = try local.sql_operators.Grouped.create(a, &.{ .{ .kind = .count }, .{ .kind = .sum, .input_type = .integer, .input_element = .int32 } }, .{ .bytes = limits.retained_bytes / 2, .spill = &manager });
         defer group.deinit();
