@@ -34,6 +34,7 @@ import subprocess
 import sys
 import threading
 import time
+from collections import Counter
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import AbstractContextManager, ExitStack, contextmanager
@@ -5880,6 +5881,28 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
                 prepare=True,
             ).fetchall()
 
+        def full_residual():
+            # Protected keys are used only for matching. A failed residual
+            # must preserve both input rows independently, even after spill.
+            return Counter(
+                reads.execute(
+                    "SELECT r._id, l._id FROM range_records r FULL OUTER JOIN range_labels l "
+                    "ON r.notes = l.notes AND r.visits <> l.visits",
+                    prepare=True,
+                ).fetchall()
+            )
+
+        expected_full = Counter(
+            [
+                ("0-lower", "z-upper"),
+                (split_key, None),
+                ("z-upper", None),
+                (None, "0-lower"),
+                (None, "label-only"),
+                (None, "y-duplicate"),
+            ]
+        )
+
         def both_residual():
             return reads.execute(
                 "SELECT r._id FROM range_records r JOIN range_labels l "
@@ -6103,6 +6126,7 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
                 (split_key, None),
                 ("z-upper", None),
             ]
+            assert full_residual() == expected_full
             assert both_residual() == [("0-lower",), ("z-upper",)]
             assert branch_residual() == [("0-lower",), ("z-upper",)]
             assert mixed_residual() == [(11,)]
@@ -6266,6 +6290,7 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
             mixed_boolean_filter,
             boolean_count,
             outer_residual,
+            full_residual,
             both_residual,
             branch_residual,
             mixed_residual,
@@ -6372,6 +6397,7 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
             mixed_boolean_filter,
             boolean_count,
             outer_residual,
+            full_residual,
             both_residual,
             branch_residual,
             mixed_residual,
@@ -6667,6 +6693,12 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
                 )
                 expected_matches.sort()
 
+            expected_full.update((load_key(i), None) for i in range(load_rows))
+            if wide_join:
+                expected_full.update(
+                    (None, load_key(i, other)) for i in range(load_rows)
+                )
+
             # Setup can outlast the Pgwire idle timeout.
             reads = refreshed.enter_context(connect(reader))
             load_query = "SELECT _id, visits, notes FROM range_records WHERE visits < 0"
@@ -6744,6 +6776,7 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
                 )
                 extra_keys = [load_key(i, other) for i in range(load_rows)]
                 check_mixed_outer(extra_keys)
+                assert full_residual() == expected_full
                 assert wide_outer() == expected_outer
                 # Observe the private query directory while the server owns
                 # the unlinked files. A clean directory afterward is also
@@ -6843,6 +6876,8 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
                 with pytest.raises(psycopg.errors.InsufficientPrivilege):
                     matched_ids()
                 with pytest.raises(psycopg.errors.InsufficientPrivilege):
+                    full_residual()
+                with pytest.raises(psycopg.errors.InsufficientPrivilege):
                     wide_outer()
                 with pytest.raises(psycopg.errors.InsufficientPrivilege):
                     mixed_outer()
@@ -6925,6 +6960,8 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
             matched_ids()
         with pytest.raises(psycopg.errors.InsufficientPrivilege):
             both_residual()
+        with pytest.raises(psycopg.errors.InsufficientPrivilege):
+            full_residual()
         with pytest.raises(psycopg.errors.InsufficientPrivilege):
             projected_comparisons()
         for query in (

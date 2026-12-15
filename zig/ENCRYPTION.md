@@ -4534,6 +4534,13 @@ revocation, and absence of the private markers on all three replicas.
 Stripped Debug CLI `6ef5479fa580` repeated the 15 MiB workload with
 protected equality keys after leader replacement, matching the one pair
 of IDs and denying access after revocation. Only one input was large.
+A prepared `FULL OUTER JOIN` on stripped Debug CLI `a825065b8893`
+used protected equality keys omitted from the output. An additional
+condition rejected all 256 added pairs. The result contained 518 rows,
+including both unmatched rows for each rejected pair. The encrypted
+APFS runs also checked grant revocation and leader replacement. The
+wide workload exercised spill and checked cleanup.
+
 Protected joins and ordered protected reads can use authenticated
 temporary files, including the result spool for paged delivery. The streaming and materialized executors both check the
 bound scans, including protected keys omitted from the output. Each
