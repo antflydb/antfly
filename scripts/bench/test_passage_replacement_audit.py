@@ -14,7 +14,12 @@
 # limitations under the License.
 
 import unittest
-from passage_replacement_audit import audit, compare_images, compare_matching
+from passage_replacement_audit import (
+    audit,
+    compare_images,
+    compare_matching,
+    compare_proof,
+)
 
 
 def trial():
@@ -72,6 +77,33 @@ passage_image_results ordered_hbc={"a" * 64} timed={"b" * 64}
 
 
 class AuditTest(unittest.TestCase):
+    def test_proof_requires_order_even_at_equal_recall(self):
+        base = images(False).split("passage_replacement_images")[0]
+        base += "passage_source_deferrals counts=[" + ",".join(["0"] * 128) + "]\n"
+        base += "passage_replacement_route timed=hbc\n"
+        base += f"passage_replacement_order ordered_hbc={'a' * 64} timed={'b' * 64}\n"
+        base += f"passage_oracle_order queries=32 digest={'c' * 64}\n"
+        for i in range(32):
+            base += f"split_recall ordinal={i} eligible={7680 if i % 2 else 8704} returned=100 hits10=1 hits100=3 search_ns=10\n"
+        base += "split_recall_total queries=32 hits10=32 hits100=96\n"
+        control = base + "passage_split_proof disabled=true\n"
+        enabled = base + "antfly_bench_split_proof attempts=2 hits=1\n"
+        self.assertTrue(compare_proof(control, enabled)["same_replay_window"])
+        with self.assertRaises(ValueError):
+            compare_proof(enabled, control)
+        for bad in (
+            *(enabled.replace(ch * 64, "d" * 64) for ch in "abc"),
+            enabled.replace("ordinal=31 ", "ordinal=30 "),
+            enabled.replace("timed=hbc", "timed=exact_native_filter"),
+            enabled.replace("timed=hbc", "timed=unknown"),
+            enabled.replace("attempts=2 hits=1", "attempts=2 hits=0"),
+            enabled.replace("attempts=2 hits=1", "attempts=0 hits=1"),
+            enabled.replace("hits100=96", "hits100=95"),
+            enabled.replace("queries=32 digest", "queries=31 digest"),
+        ):
+            with self.assertRaises(ValueError):
+                compare_proof(control, bad)
+
     def test_image_comparison_requires_matched_work_and_repeats(self):
         control, shared = images(True), images(False)
         pair = compare_images([control], [shared])

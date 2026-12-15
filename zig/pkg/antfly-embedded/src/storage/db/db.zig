@@ -136820,6 +136820,11 @@ test "passage replacement times final acknowledgement through autonomous dense c
             const previous = db_query_search.passage_verify_hbc;
             db_query_search.passage_verify_hbc = true;
             defer db_query_search.passage_verify_hbc = previous;
+            // Bind every ordered, authorized result to its query. Fixed-width
+            // values keep boundaries unambiguous even for short result sets.
+            var ranking = std.crypto.hash.sha2.Sha256.init(.{});
+            ranking.update("passage-split-ranking-v1");
+            var encoded: [8]u8 = undefined;
             var total10: usize = 0;
             var total100: usize = 0;
             for (0..count) |ordinal| {
@@ -136856,6 +136861,11 @@ test "passage replacement times final acknowledgement through autonomous dense c
                 });
                 defer result.deinit();
                 const elapsed = monotonicTimeNs() - started;
+                std.mem.writeInt(u64, &encoded, ordinal, .little);
+                ranking.update(&encoded);
+                ranking.update(&.{@intFromBool(archive)});
+                std.mem.writeInt(u64, &encoded, result.hits.len, .little);
+                ranking.update(&encoded);
                 @memset(seen, false);
                 var hits10: usize = 0;
                 var hits100: usize = 0;
@@ -136867,6 +136877,8 @@ test "passage replacement times final acknowledgement through autonomous dense c
                     if ((id <= 1024 or id % 2 == 0) != archive) return error.PrimaryTenantMismatch;
                     if (seen[id - 1]) return error.DuplicateOracleHit;
                     seen[id - 1] = true;
+                    std.mem.writeInt(u64, &encoded, id, .little);
+                    ranking.update(&encoded);
                     const doc = try std.json.parseFromSlice(std.json.Value, recall_alloc, hit.stored_data orelse return error.MissingPageProjection, .{});
                     defer doc.deinit();
                     try std.testing.expectEqualStrings(tenant, try projectedString(doc.value, "tenant"));
@@ -136881,6 +136893,7 @@ test "passage replacement times final acknowledgement through autonomous dense c
                 total100 += hits100;
                 std.debug.print("split_recall ordinal={} eligible={} returned={} hits10={} hits100={} search_ns={}\n", .{ ordinal, eligible, result.hits.len, hits10, hits100, elapsed });
             }
+            std.debug.print("passage_oracle_order queries={d} digest={s}\n", .{ count, std.fmt.bytesToHex(ranking.finalResult(), .lower) });
             std.debug.print("split_recall_total queries={} hits10={} hits100={}\n", .{ count, total10, total100 });
         }
 
@@ -137344,6 +137357,7 @@ test "passage replacement times final acknowledgement through autonomous dense c
         const Probe = struct {
             db: *DB,
             query: Fixture.Query,
+            matched_route: ?[]const u8 = null,
             projection: ?*Fixture.ProjectionReceipt = null,
             progress_reader: ?*Reader = null,
             baseline_reads: usize = 0,
@@ -137380,7 +137394,18 @@ test "passage replacement times final acknowledgement through autonomous dense c
                         }
                         break :blk seq >= self.target_sequence;
                     },
-                    .broad_read => try Fixture.lookup(self.db, self.query, false, self.projection),
+                    .broad_read => blk: {
+                        // Observe the planner's choice without overriding it.
+                        const saved_route = db_query_search.passage_route;
+                        const saved_selected = db_query_search.passage_selected;
+                        defer db_query_search.passage_route = saved_route;
+                        defer db_query_search.passage_selected = saved_selected;
+                        db_query_search.passage_route = "auto";
+                        db_query_search.passage_selected = null;
+                        const found = try Fixture.lookup(self.db, self.query, false, self.projection);
+                        if (found) self.matched_route = db_query_search.passage_selected;
+                        break :blk found;
+                    },
                 };
             }
 
@@ -137496,6 +137521,8 @@ test "passage replacement times final acknowledgement through autonomous dense c
             // recovery and a fresh search are measured separately below.
             var original_hbc: Fixture.ProjectionReceipt = .{ .alloc = projection_arena.allocator(), .tenant = query.tenant };
             try Fixture.verifyHbc(&replacement, query, &original_hbc);
+            if (!prepare_images) std.debug.print("passage_replacement_route timed={s}\n", .{probes[2].matched_route orelse "unknown"});
+            if (!prepare_images) std.debug.print("passage_replacement_order ordered_hbc={s} timed={s}\n", .{ original_hbc.digest(), projection.digest() });
             if (prepare_images) std.debug.print("passage_image_results ordered_hbc={s} timed={s}\n", .{ original_hbc.digest(), projection.digest() });
             const closing = monotonicTimeNs();
             replacement.close();
