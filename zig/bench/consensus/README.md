@@ -1188,6 +1188,26 @@ deferrals and a longest acknowledgment gap of 1.29 s. The server reported
 cutover durations of 686 ms and 210 ms for the two generations.
 [Trial results and executable digests](results/hosted-settled-proposals-2026-12-15-macos-arm64.jsonl)
 
+At `80bbb9cda7`, staging used the durable local applied cut and kept the
+committed tail for the WAL rewrite. Two four-client pairs alternated data
+builds, followed by one pair with the scheduled harness's client count set
+to eight. The metadata executable stayed fixed and both data binaries used
+`-Dstrip=true`.
+
+| Clients | Data build | Time to observe first cutover | Longest write acknowledgment gap |
+| ---: | --- | ---: | ---: |
+| 4 | Before | 10.39 s | 727 ms |
+| 4 | Local applied cut | 10.17 s | 121 ms |
+| 8 | Before | 10.43 s | 151 ms |
+| 8 | Local applied cut | 10.21 s | 111 ms |
+
+The four-client rows are medians across two trials. The earlier writer-admission
+deferrals did not recur in these six trials. Every run deferred once for the
+offline peer, finished two automatic compactions, and recovered exact retries
+on a cold quorum. Across the three trials per build, the first server-reported
+cutover took 125–193 ms before and 213–330 ms with the local applied cut.
+[Per-trial results and executable digests](results/hosted-local-compaction-2026-12-15-macos-arm64.jsonl)
+
 A larger trial used 128 documents with 256 KiB of generated payload each.
 With two clients, both the buffered and streaming builds compacted roughly
 43 MiB snapshots twice and recovered exact receipts. Peak sampled resident
