@@ -9462,11 +9462,6 @@ pub const DataServer = struct {
         group_id: u64,
     };
 
-    /// Leader-only LEANN replication: on a group this node leads, asks the
-    /// local DB to plan the next record of each replicated LEANN index and
-    /// proposes it. Every replica (this one included) applies committed
-    /// records in log order; see storage/leann_replicated.zig. Dispatch
-    /// only, like graph endpoint cleanup.
     // ---- Context-source host primitives (#1634) ----
 
     const ShardWork = union(enum) {
@@ -9789,17 +9784,26 @@ pub const DataServer = struct {
         // Keep planning until nothing is pending (each committed record
         // applies before the next plan), within a budget, so `full_index`
         // writers waiting on graph coverage are not paced by control rounds.
+        const authority = blk: {
+            lockAtomic(&server.data_raft_mutex);
+            defer server.data_raft_mutex.unlock();
+            break :blk server.localRaftWorkLocked(job.group_id) orelse return error.NotLeader;
+        };
         const budget_end = server.dataRaftMonotonicNs() +| 2 * std.time.ns_per_s;
         for (0..leann_replication_max_plans_per_job) |_| {
-            if (server.group_leadership_source) |leadership| if (!leadership.isLocalLeader(job.group_id)) return error.NotLeader;
-            if (!try runLeannReplicationPlan(server, job)) return;
+            {
+                lockAtomic(&server.data_raft_mutex);
+                defer server.data_raft_mutex.unlock();
+                try authority.requireCurrent(server.localRaftWorkLocked(job.group_id));
+            }
+            if (!try runLeannReplicationPlan(server, job, authority)) return;
             if (server.dataRaftMonotonicNs() >= budget_end) return;
         }
     }
     const leann_replication_max_plans_per_job = 256;
     /// Plans and proposes one round of records. Returns false when nothing
     /// was pending.
-    fn runLeannReplicationPlan(server: *DataServer, job: *LeannReplicationJob) !bool {
+    fn runLeannReplicationPlan(server: *DataServer, job: *LeannReplicationJob, authority: RaftLocalWork) !bool {
         const budget = server.dataRaftBudget(5 * std.time.ns_per_s);
         var response = (try server.read_source.source().lookupGroupLocal(server.alloc, job.group_id, job.table, "", .{ .relational_topology_json = "{\"mode\":\"leann_plan\"}", .execution_deadline_ns = budget.deadline_ns, .execution_io = budget.io, .cancellation = .fromAtomic(&server.background_jobs_shutdown) }, .leader_lease)) orelse return false;
         defer response.deinit(server.alloc);
@@ -9814,7 +9818,13 @@ pub const DataServer = struct {
             try decoder.decode(record, encoded);
             // Records of one proposal (generation chunks, then the record)
             // must commit in order, so each waits for the previous one.
-            try server.proposeRaftBatchGroupWithLeaderWait(server.alloc, job.group_id, job.table, .{ .leann_record = .{ .index_name = proposal.index_name, .record = record }, .sync_level = .write }, .{ .discovery = .cached, .allow_remote_forward = false, .visibility_cancellation = .fromAtomic(&server.background_jobs_shutdown), .admission_deadline_ns = server.dataRaftMonotonicNs() +| 5 * std.time.ns_per_s }, 5 * std.time.ns_per_s);
+            try server.proposeRaftBatchGroupWithLeaderWait(server.alloc, job.group_id, job.table, .{ .leann_record = .{ .index_name = proposal.index_name, .record = record }, .sync_level = .write }, .{
+                .discovery = .cached,
+                .allow_remote_forward = false,
+                .required_local_work = authority,
+                .visibility_cancellation = .fromAtomic(&server.background_jobs_shutdown),
+                .admission_deadline_ns = server.dataRaftMonotonicNs() +| 5 * std.time.ns_per_s,
+            }, 5 * std.time.ns_per_s);
         };
         return true;
     }
