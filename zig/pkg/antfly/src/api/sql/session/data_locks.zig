@@ -239,6 +239,7 @@ fn submitOnce(server: *Server, a: A, context: operation.RequestContext, table: [
             .remaining_ms = @min((try context.remainingTimeoutMs()) orelse forwarding.max_remaining_ms, forwarding.max_remaining_ms),
             .forwards_remaining = forwarding.max_forwards,
             .campaign_allowed = false,
+            .locally_originated = true,
         }, context)) orelse return error.GroupLeaderUnavailable;
     } else if (server.cfg.deployment_mode != .standalone) {
         // Metadata/compute ingress does not own a data Raft writer. Its

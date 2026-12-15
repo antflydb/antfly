@@ -20648,7 +20648,7 @@ pub const DataServer = struct {
         if (leader_wait_ns == 0) return error.LeaderUnavailable;
         // A local SQL gateway can originate a lock for a group it does not
         // host. Only the receiver of a forwarded request must avoid blind hops.
-        const origin_lock = authority == .transaction and req.sql_lock != null and request.sql_command_fence != null;
+        const origin_lock = authority == .transaction and req.sql_lock != null and forwarding.locally_originated;
         try self.proposeRaftBatchGroupWithLeaderWait(
             alloc,
             group_id,
@@ -23903,7 +23903,13 @@ pub const DataServer = struct {
         try fence.validate();
         var rows = req;
         rows.seed_report = null;
-        if (!rows.hasOnlyOrdinaryDocumentEffects()) return false;
+        if (rows.activate_range_tracking) {
+            // A SQL gateway can need to activate read guards on a remote
+            // shard before staging its first mutation. Permit only the
+            // standalone marker under the exact captured catalog route.
+            if (id != null or fence.route.execution != .replicated or req.sync_level != .write) return false;
+            try @import("antfly_local_sources").storage_range_protection.validateRequest(req);
+        } else if (!rows.hasOnlyOrdinaryDocumentEffects()) return false;
 
         const clock = antfly.public_api.table_catalog.RoutingBudget.initIo(null, self.dataRaftIo());
         const deadline = @min(

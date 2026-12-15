@@ -2445,11 +2445,8 @@ def assert_native_owner_recovery(
 
     session_endpoint = endpoint
     if fk_faults.lose_store:
-        # Run distributed SQL through a serving parent voter while the
-        # freshly enrolled host remains the native child's only owner.
-        session_endpoint = current_sql_endpoint(
-            next(node for node in apis if node != owner)
-        )
+        # Use the new owner as the gateway. Its disk never hosted the
+        # replicated parent, so guarded SQL must reach a surviving voter.
         deadline = time.monotonic() + 25
         for relation, rows in (
             ("forward_fk_parent", [["1"]]),
