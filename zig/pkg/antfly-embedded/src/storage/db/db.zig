@@ -123371,6 +123371,10 @@ test "passage replacement times final acknowledgement through autonomous dense c
         platform.env.getenvBool("ANTFLY_BENCH_REPLACEMENT_MAINTENANCE")
     else
         large;
+    // The no-proof control changes which native payloads are read. Keep
+    // its receipt distinct even if this run found no duplicate vectors.
+    if (builtin.link_libc and std.c.getenv("ANTFLY_BENCH_DISABLE_SPLIT_PROOF") != null)
+        std.debug.print("passage_split_proof disabled=true\n", .{});
     if (timing) std.debug.print("passage_replacement_schedule maintenance={} batch_size={d} batches={d}\n", .{ scheduled_maintenance, batch_size, batch_count });
     if (scheduled_maintenance) {
         Maintenance.repair_turns.store(0, .monotonic);

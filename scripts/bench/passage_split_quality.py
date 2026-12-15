@@ -251,15 +251,17 @@ ROUTE_MODES = ("batch_route", "guard_route", "representative_route", "all_groups
 def route_budget(text, diagnostic):
     """Count requested prefix vectors. Device reads may be shared or cached."""
     records = re.findall(
-        r"split_route_budget members=(\d+) groups=(\d+) prefix=(\d+) requested=(\d+)",
+        r"split_route_budget members=(\d+) groups=(\d+) prefix=(\d+) requested=(\d+)(?=\n|$)",
         text,
     )
     activations = re.findall(
-        r"split_reuse members=(\d+) decoded=(\d+) exact_suffix=(\d+)", text
+        r"split_reuse members=(\d+) decoded=(\d+) exact_suffix=(\d+)(?=\n|$)", text
     )
     if (
         diagnostic not in ROUTE_MODES
         or not activations
+        or len(activations) != text.count("split_reuse ")
+        or len(records) != text.count("split_route_budget ")
         or len(records) != len(activations)
     ):
         raise ValueError("missing routing budget")
@@ -292,7 +294,7 @@ def route_budget(text, diagnostic):
 def matching_budget(text):
     """Check complete-row representatives separately from extended-code groups."""
     reused = re.findall(
-        r"split_reuse members=(\d+) decoded=(\d+) exact_suffix=(\d+)", text
+        r"split_reuse members=(\d+) decoded=(\d+) exact_suffix=(\d+)(?=\n|$)", text
     )
     matching = re.findall(
         r"split_matching members=(\d+) guarded=(true|false) groups=(\d+) prefix=(\d+) requested=(\d+)(?=\n|$)",
@@ -300,6 +302,7 @@ def matching_budget(text):
     )
     if (
         not reused
+        or len(reused) != text.count("split_reuse ")
         or len(reused) != len(matching)
         or text.count("split_matching ") != len(matching)
     ):

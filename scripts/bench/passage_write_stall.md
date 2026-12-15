@@ -6639,7 +6639,9 @@ A decrease in either counter invalidates freshness even if the
 replacement later recovers. A flat backlog may still pass. The
 negative controls inject 2/4 followed by 3/3 or 1/4 and then 4/4.
 The first two transitions respectively lower the target and the
-applied sequence. The positive control repeats 2/4 before 4/4.
+applied sequence. Another control starts at 3/3 before dispatch,
+drops to 2/4 on the first post-write sample and recovers to 4/4.
+The positive control repeats 2/4 before 4/4.
 These checks can detect a discontinuity in sampled progress. Also
 verify the server process identity across the trial because a restart
 can restore monotonic counters.
@@ -6719,7 +6721,10 @@ Run `python3 scripts/bench/passage_replacement_audit.py LOG` with
 `--mode` matching the diagnostic, if any. It checks both process
 summaries, applied coverage, three observation times, the reader,
 write percentiles, restart and routing counters. A diagnostic receipt
-cannot serve as a default pass. This check covers the bounded DB trial.
+cannot serve as a default pass. Leave `ANTFLY_BENCH_DISABLE_SPLIT_PROOF`
+unset for timed comparisons. Its presence disables document-bound
+digest reuse even when the value is zero. The audit rejects this control
+and logs with per-member capture enabled. This check covers the bounded DB trial.
 Public HTTP qualification and separately paired recall remain required.
 
 ### Complete encoded-row representatives

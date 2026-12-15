@@ -30,6 +30,7 @@ def extract(lines):
     extents = {}
     observed = set()
     leaf_slots = {}
+    directories = {}
     for line in lines:
         tag = line.split(" ", 1)[0]
         if tag not in {
@@ -62,7 +63,11 @@ def extract(lines):
             observed.add((q, posting))
         elif tag == "passage_leaf":
             ids[q].append(int(f["posting"]))
-            leaf_slots[q, int(f["posting"])] = int(f["slot"])
+            posting = int(f["posting"])
+            leaf_slots[q, posting] = int(f["slot"])
+            # Match the directory identity used by passage_refinement_plan.
+            size = int(f["directory_rows"])
+            directories[posting] = (size, posting if size == 1 else 0)
         else:
             key = (int(f["posting"]), int(f["start"]))
             if key in masks[q]:
@@ -73,13 +78,16 @@ def extract(lines):
             raise ValueError("partial extent capture")
         if any(extents[p][0] != slot for (_, p), slot in leaf_slots.items()):
             raise ValueError("slot does not match the pinned leaf")
-        end = 0
-        slots = set()
-        for slot, offset, length in sorted(extents.values(), key=lambda x: x[1]):
-            if offset < end or slot in slots:
+        # Offsets restart in each directory, including single-entry overlays.
+        # The plan already checked slot uniqueness within each directory.
+        ends = {}
+        for posting, (_, offset, length) in sorted(
+            extents.items(), key=lambda x: x[1][0]
+        ):
+            directory = directories[posting]
+            if offset < ends.get(directory, 0):
                 raise ValueError("ambiguous directory")
-            end = offset + length
-            slots.add(slot)
+            ends[directory] = offset + length
     for i, query in enumerate(base["queries"]):
         if len(ids[i]) != len(query["spans"]) or len(set(ids[i])) != len(ids[i]):
             raise ValueError("incomplete leaf capture")

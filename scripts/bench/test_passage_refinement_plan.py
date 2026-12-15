@@ -62,6 +62,25 @@ class RefinementPlanTest(unittest.TestCase):
                 [line.replace("slot=5 offset", "slot=2 offset") for line in self.lines]
             )
 
+    def test_overlay_extents_are_relative_to_independent_directories(self):
+        for q in range(8):
+            self.lines.extend(
+                [
+                    f"passage_eligible ordinal={q} posting=3 start=0 mask=400",
+                    f"passage_filter_total ordinal={q} eligible=1 candidates=11 rejected=10",
+                    f"passage_extent ordinal={q} posting=3 slot=0 offset=64 bytes=6800",
+                ]
+            )
+        lines = [
+            line.replace("slot=5", "slot=0")
+            .replace("directory_rows=9", "directory_rows=1")
+            .replace("posting=3", "posting=4" if "ordinal=0 " in line else "posting=3")
+            for line in self.lines
+        ]
+        data, _ = extract(lines)
+        self.assertEqual(data["rows"], 22)
+        self.assertEqual(data["queries"][0]["extents"], [[4, 0, 64, 6800]])
+
     def test_shared_straddling_row(self):
         data, _ = plan(self.lines)
         self.assertEqual(11, data["rows"])

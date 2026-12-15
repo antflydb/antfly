@@ -39,6 +39,8 @@ def _verify(text, mode, *, late_control, images=False):
         "passage_replacement_images ",
     ):
         require(text.count(tag) == int(images), "wrong storage treatment")
+    require("passage_split_proof " not in text, "disabled split proof control")
+    require("antfly_bench_split_member " not in text, "member capture changes timing")
     require("split_routing_check " not in text, "routing oracle changes timed I/O")
     require(
         "passage_replay_inventory " not in text, "journal inventory changes timed I/O"

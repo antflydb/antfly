@@ -553,9 +553,9 @@ class ProbeTest(unittest.TestCase):
                 self.assertEqual(result["freshness_passed"], not any(errors))
 
     def test_sequence_regression_invalidates_eventual_catch_up(self):
-        for stale in ((3, 3), (1, 4), (2, 4)):
+        for initial, stale in ((1, (3, 3)), (1, (1, 4)), (1, (2, 4)), (3, (3, 4))):
             with self.subTest(stale=stale), TemporaryDirectory() as td:
-                samples = iter([(1, 1), (2, 4), stale])
+                samples = iter([(initial, initial), (2, 4), stale])
 
                 def status():
                     applied, target = next(samples, (4, 4))
@@ -577,7 +577,7 @@ class ProbeTest(unittest.TestCase):
                     write=lambda: None,
                     timeout=1,
                 )
-                self.assertEqual(result["initial_target"], 1)
+                self.assertEqual(result["initial_target"], initial)
                 self.assertEqual(result["highest_target"], 4)
                 self.assertEqual(result["last_applied"], 4)
                 self.assertIsNotNone(result["first_caught_up_s"])
