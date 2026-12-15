@@ -49,18 +49,23 @@ pub fn isGuardedDocumentViewTable(table: @import("table_manager.zig").TableRecor
     return requirements.semantic_version >= @import("antfly_local_sources").common_schema_readers.sql_view_index_semantic_version;
 }
 
-pub fn isGuardedDocumentViewCommand(command: storage.TransitionCommand) bool {
+/// Catalog commands that require a dedicated, membership-scoped activation
+/// above the ordinary QuePaxa topology profile.
+pub fn preparedCatalogDecoder(command: storage.TransitionCommand) ?u16 {
+    const document_views = topology_protocol.sql_document_view_indexes_version;
     return switch (command) {
         .apply_system_catalog => |bytes| blk: {
             const wire = @import("schema_reader_wire.zig");
-            break :blk wire.requiresSqlViewIndexProofs(bytes) or wire.requiresSqlDocumentViewReaders(bytes);
+            if (wire.requiresSqlViewIndexProofs(bytes) or wire.requiresSqlDocumentViewReaders(bytes)) break :blk document_views;
+            if (wire.requiresSqlCollationDdl(bytes)) break :blk topology_protocol.sql_collation_catalog_version;
+            break :blk null;
         },
         .apply_table_topology => |topology| switch (topology) {
-            .create => |create| isGuardedDocumentViewTable(create.table),
-            else => false,
+            .create => |create| if (isGuardedDocumentViewTable(create.table)) document_views else null,
+            else => null,
         },
-        .compare_and_replace_table => |change| isGuardedDocumentViewTable(change.expected) or isGuardedDocumentViewTable(change.replacement),
-        else => false,
+        .compare_and_replace_table => |change| if (isGuardedDocumentViewTable(change.expected) or isGuardedDocumentViewTable(change.replacement)) document_views else null,
+        else => null,
     };
 }
 
@@ -906,10 +911,10 @@ pub fn Group(comptime Peer: type) type {
                     try self.peer.requireDecoderVersion(decoder);
                 }
             }
-            if (isGuardedDocumentViewCommand(command)) {
+            if (preparedCatalogDecoder(command)) |decoder| {
                 if (prefix == null) return error.WrongCatalogCut;
                 const active = (try self.store.topologyActivation(cfg.group)) orelse return error.ApplicationDecoderUnavailable;
-                if (!active.satisfies(self.topologyActivation(topology_protocol.sql_document_view_indexes_version))) return error.ApplicationDecoderUnavailable;
+                if (!active.satisfies(self.topologyActivation(decoder))) return error.ApplicationDecoderUnavailable;
             }
             const index_wire = @import("schema_reader_wire.zig");
             const index_decoder: u16 = switch (command) {

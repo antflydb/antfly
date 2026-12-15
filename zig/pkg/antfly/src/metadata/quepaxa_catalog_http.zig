@@ -496,6 +496,7 @@ fn AdapterFor(comptime Group: type) type {
                     required_version != topology_protocol.native_initial_fk_forward_recovery_version and
                     required_version != topology_protocol.native_initial_fk_image_replacement_version and
                     required_version != topology_protocol.store_root_replacement_version and
+                    required_version != topology_protocol.sql_collation_catalog_version and
                     required_version != topology_protocol.sql_document_view_indexes_version and
                     required_version != topology_protocol.sql_partition_membership_version and
                     required_version != topology_protocol.quepaxa_schema_prefix_version and
@@ -532,7 +533,7 @@ fn AdapterFor(comptime Group: type) type {
                 const graph_receipt_admission = command == .apply_sql_prepared_transaction and
                     (required == Catalog.graph_receipt_topology_version or required == topology_protocol.graph_unadmitted_abort_version);
                 const graph_definition = command == .apply_system_catalog and required == topology_protocol.graph_definition_version;
-                const guarded_document_view = required == topology_protocol.sql_document_view_indexes_version and Catalog.isGuardedDocumentViewCommand(command);
+                const prepared_catalog = required > limit and Catalog.preparedCatalogDecoder(command) == required;
                 const partition_membership = (command == .apply_fk_initial_create or command == .apply_schema_validation) and
                     required == topology_protocol.sql_partition_membership_version;
                 const schema_prefix = command == .apply_schema_validation and
@@ -545,7 +546,7 @@ fn AdapterFor(comptime Group: type) type {
                     (command == .apply_fk_initial_create and
                         (required == topology_protocol.fenced_initial_create_version or required == topology_protocol.native_initial_fk_receipt_version or required == topology_protocol.native_initial_fk_cancel_version or required == topology_protocol.native_initial_fk_adoption_version or required == topology_protocol.native_initial_fk_provision_recovery_version or required == topology_protocol.native_initial_fk_forward_recovery_version or required == topology_protocol.native_initial_fk_image_replacement_version or required == topology_protocol.store_root_replacement_version));
                 const root_replacement = command == .apply_store_root_enrollment and required == topology_protocol.store_root_replacement_version;
-                if ((required > limit and !graph_receipt_admission and !graph_definition and !guarded_document_view and !partition_membership and !schema_prefix and !index_delivery and !index_receipt and !fenced_fk_publication and !root_replacement) or
+                if ((required > limit and !graph_receipt_admission and !graph_definition and !prepared_catalog and !partition_membership and !schema_prefix and !index_delivery and !index_receipt and !fenced_fk_publication and !root_replacement) or
                     (activation != null and Catalog.topologyActivationDecoder(activation.?.version) == null)) return error.TableTopologyProtocolUpgradeRequired;
                 const entropy: std.Random.IoSource = .{ .io = self.group.peer.io };
                 const id = entropy.interface().int(u128) | 1;
@@ -868,6 +869,10 @@ fn AdapterFor(comptime Group: type) type {
         ) bool {
             if (relation_action) |action| return view == null and mutation.kind == .table and mutation.action == action;
             if (mutation.kind == .graph or mutation.kind == .query_source) return false;
+            if (mutation.kind == .collation) return view == null and switch (mutation.action) {
+                .create, .rename, .drop => true,
+                else => false,
+            };
             if (mutation.kind != .view) return supportsOrdinaryCatalogMutation(mutation);
             return view != null;
         }
@@ -1291,7 +1296,7 @@ fn AdapterFor(comptime Group: type) type {
                 .relation_schema_mutate, .relation_description_mutate, .relation_replace => return retryUnapplied(&session, request, operations.callRelationMutation, .{ a, request, input }),
                 .sql_catalog_prepare => |prepare| {
                     if (!supportsPreparedCatalogMutation(prepare.request.mutation, if (prepare.view) |view| view.mutation else null, if (prepare.relation) |relation| relation.action() else null)) return error.UnsupportedOperation;
-                    return operations.prepareSqlCatalog(&session, a, request, prepare);
+                    return retryUnapplied(&session, request, operations.prepareSqlCatalog, .{ a, request, prepare });
                 },
                 .sql_catalog_mutate => |command| {
                     if (!supportsPreparedCatalogMutation(command.mutation, command.sql_view, if (command.sql_relation) |relation| relation.action() else null)) return error.UnsupportedOperation;

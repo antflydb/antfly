@@ -1645,6 +1645,63 @@ def test_distributed_materialized_view_lifecycle(three_by_three_backup_cluster):
         assert not_found.json().get("code") == "42P01", not_found.text
 
 
+@_replication_backends(auth_enabled=True)
+def test_distributed_sql_collation_catalog_survives_cold_majority(
+    three_by_three_backup_cluster,
+):
+    cluster = three_by_three_backup_cluster
+    writer = cluster.data_api_urls[0]
+    survivors = (1, 2)
+    create = (
+        "CREATE COLLATION case_insensitive (provider = icu, locale = 'und-u-ks-level2')"
+    )
+    rename = "ALTER COLLATION case_insensitive RENAME TO ci_text"
+    drop = "DROP COLLATION ci_text"
+    with requests.Session() as session:
+        session.auth = ("admin", AUTH_BOOTSTRAP_PASSWORD)
+
+        def sql(origin, statement, command_tag):
+            result = _execute_distributed_sql(cluster, session, origin, statement)
+            assert result["command_tag"] == command_tag, result
+            receipt = result["catalog_receipt"]
+            assert receipt["state"] == "committed", receipt
+            return receipt
+
+        created = sql(writer, create, "CREATE COLLATION")
+        renamed = sql(writer, rename, "ALTER COLLATION")
+        assert created["object_id"] == renamed["object_id"]
+        assert int(renamed["catalog_revision"]) > int(created["catalog_revision"])
+
+        cluster.restart_cold_majority(metadata=True, voters=survivors)
+        for index in survivors:
+            origin = cluster.data_api_urls[index]
+            for receipt in (created, renamed):
+                recovered = _committed_sql_catalog_receipt(
+                    cluster, session, origin, receipt["recovery_token"]
+                )
+                assert recovered["catalog_revision"] == receipt["catalog_revision"]
+                assert recovered["object_id"] == created["object_id"]
+
+        origin = cluster.data_api_urls[survivors[0]]
+
+        def assert_absent(name):
+            skipped = _execute_distributed_sql(
+                cluster, session, origin, f"DROP COLLATION IF EXISTS {name}"
+            )
+            assert skipped["command_tag"] == "DROP COLLATION", skipped
+            assert skipped["notices"] == [
+                {
+                    "code": "00000",
+                    "message": f'collation "{name}" does not exist, skipping',
+                }
+            ]
+
+        assert_absent("case_insensitive")
+        dropped = sql(origin, drop, "DROP COLLATION")
+        assert int(dropped["catalog_revision"]) > int(renamed["catalog_revision"])
+        assert_absent("ci_text")
+
+
 @both_replication_backends
 def test_distributed_sql_view_cascade_survives_cold_majority(
     three_by_three_backup_cluster,
