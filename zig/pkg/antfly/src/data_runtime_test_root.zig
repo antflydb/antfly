@@ -2166,10 +2166,15 @@ test "QuePaxa routed rows survive a linked owner restart" {
             try std.testing.expectEqual(seal_cut, (try archive.log.handoffInfo(a)).anchor);
             try std.testing.expectEqual(@as(u64, 4), archive.log.compacted_snapshot.?.index);
             try std.testing.expectError(error.ConfigurationSealed, archive.log.readUpperBound());
-            try archive.reclaimOriginalWal(a, options.root);
-            try archive.reclaimOriginalWal(a, options.root);
+            try archive.reclaimOriginalRecoveryFiles(a, options.root);
+            try archive.reclaimOriginalRecoveryFiles(a, options.root);
             const replica_dir = try std.Io.Dir.cwd().openDir(io, options.root, .{});
             defer replica_dir.close(io);
+            const voter_wal = @import("quepaxa/voter_wal.zig");
+            const generation = (try voter_wal.Generation.read(io, replica_dir)) orelse return error.MissingVoterWalGeneration;
+            const selected = try generation.openDir(io, replica_dir);
+            defer selected.close(io);
+            try std.testing.expectError(error.FileNotFound, selected.access(io, voter_wal.snapshot_name, .{}));
             // Even an unrelated WAL directory cannot override the selector.
             try replica_dir.createDir(io, "wal", .default_dir);
             try std.testing.expectError(error.FileNotFound, Replica.open(&table_host, &peer_routes, options));

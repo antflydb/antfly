@@ -933,7 +933,7 @@ pub const Host = struct {
         const tag = if (R == Replica) "three" else "five";
         self.history_archives.appendAssumeCapacity(@unionInit(HistoryArchive, tag, archive));
         self.reclaimHistorySource(root, archive) catch |err| {
-            std.log.warn("QuePaxa retired WAL reclamation failed name={s} err={s}", .{ name, @errorName(err) });
+            std.log.warn("QuePaxa retired recovery file reclamation failed name={s} err={s}", .{ name, @errorName(err) });
         };
     }
 
@@ -941,10 +941,10 @@ pub const Host = struct {
         const cfg = archive.log.config;
         var layout = try @import("../raft/storage/mod.zig").ReplicaPathLayout.initForLocalNode(self.alloc, root, cfg.group, cfg.node);
         defer layout.deinit(self.alloc);
-        if (cfg.epoch == 1) return archive.reclaimOriginalWal(self.alloc, layout.root_dir);
+        if (cfg.epoch == 1) return archive.reclaimOriginalRecoveryFiles(self.alloc, layout.root_dir);
         const source = try successorReplicaPath(self.alloc, layout.root_dir, cfg.epoch);
         defer self.alloc.free(source);
-        try archive.reclaimOriginalWal(self.alloc, source);
+        try archive.reclaimOriginalRecoveryFiles(self.alloc, source);
     }
 
     pub const HistoryProbe = struct { group: u64, predecessor_epoch: u64 };

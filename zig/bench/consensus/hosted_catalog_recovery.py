@@ -8350,14 +8350,17 @@ def assert_initial_placement(
                             if f"group-{group}" in root.parts and root.is_dir()
                         )
                         active = selected_checkpoint_dir(replica)
-                        if not (active / "wal").exists() and not list(
-                            active.glob("quepaxa-retired-wal-*")
+                        source_package = active / "quepaxa-compaction-snapshot.v1"
+                        if (
+                            not (active / "wal").exists()
+                            and not source_package.exists()
+                            and not list(active.glob("quepaxa-retired-wal-*"))
                         ):
                             break
                     time.sleep(0.2)
                 else:
                     raise AssertionError(
-                        "The retired compacted voter did not publish and reclaim its WAL"
+                        "The retired compacted voter did not publish and reclaim its WAL and snapshot alias"
                     )
                 print(
                     "Retired a compacted voter after persisting its snapshot and sealed archive",
@@ -8365,6 +8368,13 @@ def assert_initial_placement(
                 )
                 processes[retiring].kill()
                 processes[retiring].wait(timeout=15)
+                # Recreate an alias from a disk layout that predates source
+                # cleanup and check it again through a cold remount.
+                os.link(package, source_package)
+                different_package = active / "quepaxa-handoff-archive.v1"
+                different_bytes = bytearray(package.read_bytes())
+                different_bytes[-1] ^= 1
+                different_package.write_bytes(different_bytes)
                 archive_root = package.parent.parent
                 staging = archive_root / f".pending-{group}-2"
                 staging.mkdir()
@@ -8402,6 +8412,7 @@ def assert_initial_placement(
                                 assert unrelated.is_dir(), unrelated
                                 assert symlink.is_symlink(), symlink
                                 assert package.is_file(), package
+                                assert source_package.is_file(), source_package
                                 break
                             assert processes[retiring].poll() is None, output
                             assert time.monotonic() < deadline, output
@@ -8421,13 +8432,14 @@ def assert_initial_placement(
                 start_data(retiring)
                 try:
                     deadline = time.monotonic() + 30
-                    while retired_learner_source.exists():
+                    while retired_learner_source.exists() or source_package.exists():
                         assert (
                             processes[retiring].poll() is None
                             and time.monotonic() < deadline
                         ), retired_learner_source
                         time.sleep(0.2)
                     assert package.is_file(), package
+                    assert different_package.read_bytes() == different_bytes
                 finally:
                     processes[retiring].kill()
                     processes[retiring].wait(timeout=15)

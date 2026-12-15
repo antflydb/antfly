@@ -218,6 +218,15 @@ pub const Snapshot = struct {
         results_offset: usize,
         results_len: usize,
         results_encoding: ReceiptEncoding,
+
+        /// Compare a candidate copy with this verified package's stored tag.
+        /// Reads from the candidate remain untrusted.
+        pub fn matchesTrailer(self: NativeFile, io: std.Io, file: std.Io.File) !bool {
+            if (try file.length(io) != self.length) return false;
+            var tag: [tag_len]u8 = undefined;
+            return try file.readPositionalAll(io, &tag, self.length - tag.len) == tag.len and
+                std.crypto.timing_safe.eql([tag_len]u8, tag, self.tag);
+        }
     };
 
     /// Authenticate an immutable native package without loading its image.
