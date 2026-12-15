@@ -173,6 +173,9 @@ generation pointer. Restart verifies the selected generation and its application
 checkpoint before publishing the peer and table routes. Startup fails closed
 when the selected generation is incomplete or missing. Live and cold retirement
 use that same selection to archive the sealed history and native snapshot.
+Live compaction pins the local durable applied checkpoint. The rewrite keeps
+the committed tail and outstanding votes beyond that cut. Publication still
+requires fresh placement admission and a surviving maintenance quorum.
 For a compacted archive, publication, cold recovery, and WAL reclamation
 authenticate the package and check its retained receipts against the WAL
 using bounded reads.

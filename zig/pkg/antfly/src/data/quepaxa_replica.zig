@@ -380,8 +380,18 @@ pub fn Replica(comptime voters: usize) type {
             try self.beginMountedCompaction();
             errdefer self.compaction_active.store(false, .release);
             try self.follower.check();
-            const entropy: std.Random.IoSource = .{ .io = self.peer.io };
-            const pin = try self.checkpoint.captureNativeSnapshotPin(self.alloc, &self.peer, entropy.interface(), self.mount.max_entries, self.mount.max_rounds, staged_snapshot_limit);
+            // Local compaction preserves the committed and unresolved WAL
+            // tail after this checkpoint. Keep advancing that tail through
+            // the normal apply path while the immutable image is staged.
+            const pin = pinned: {
+                const io = self.peer.io;
+                try self.peer.mutex.lock(io);
+                defer self.peer.mutex.unlock(io);
+                _ = try self.log.readUpperBound();
+                if (self.log.sealed != null) return error.ConfigurationSealed;
+                const applied = try self.checkpoint.appliedIndex(self.log.config.group);
+                break :pinned try self.checkpoint.pinNativeSnapshot(self.alloc, &self.log, applied, staged_snapshot_limit);
+            };
             defer pin.deinit();
             return self.stageMountedCompaction(pin.cut, .{ .pinned = &pin });
         }

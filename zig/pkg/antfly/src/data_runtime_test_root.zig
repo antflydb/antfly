@@ -2809,6 +2809,17 @@ const QuePaxaWorkHandoff = struct {
         const image = try lagging.replica.captureApplicationSnapshot(a, @import("quepaxa").wire.Protocol(3).max_handoff_snapshot_bytes);
         defer a.free(image);
         const image_cut = try lagging.replica.appliedIndex();
+        {
+            // A local checkpoint is enough to stage a rewrite. The same
+            // isolated voter still needs a surviving quorum to select it.
+            network.isolated.store(members[2].node_id, .release);
+            defer network.isolated.store(0, .release);
+            const local = try lagging.replica.captureMountedCompaction();
+            const local_cut = local.generation.snapshot.index;
+            try std.testing.expectError(error.ApplicationDecoderUnavailable, lagging.host.publishMountedCompaction(local, reopened_options.authority));
+            try std.testing.expectEqual(image_cut, local_cut);
+            try std.testing.expectEqualDeep(restored, (try voter_wal.Generation.read(io, replica_dir)).?);
+        }
         const snapshot_limit = @import("quepaxa").wire.Protocol(3).max_handoff_snapshot_bytes;
         const pin = pinned: {
             try lagging.replica.peer.mutex.lock(io);
