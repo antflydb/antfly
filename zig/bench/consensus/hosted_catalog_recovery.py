@@ -279,6 +279,25 @@ def snapshot_receipt_bytes(path):
     return packed, original
 
 
+def compact_receipt_archive_bytes(path, cut):
+    header_size = 100
+    with path.open("rb") as file:
+        header = file.read(header_size)
+    assert len(header) == header_size, path
+    magic = header[:4]
+    assert magic in (b"QRA2", b"QRA3"), (path, magic)
+    assert int.from_bytes(header[20:28], "little") == 0, path
+    assert int.from_bytes(header[28:36], "little") == cut and cut > 0, (path, cut)
+    if magic == b"QRA3":
+        block_count = (cut + 15) // 16
+        expected = header_size + cut * 36 + block_count * (42 + 32)
+    else:
+        expected = header_size + cut * 52
+    actual = path.stat().st_size
+    assert actual == expected, (path, magic, actual, expected)
+    return actual
+
+
 def selected_checkpoint_dir(root):
     selector = root / "quepaxa-voter-wal.v1"
     if not selector.exists():
@@ -5492,10 +5511,7 @@ def assert_initial_placement(
                 == (quepaxa_applied_index(cursor_path) - archive_cut) * 128
             )
             archive = journal_dir / "quepaxa-results-prefix.v1"
-            with archive.open("rb") as file:
-                assert file.read(4) == b"QRA2", archive
-            archive_bytes = archive.stat().st_size
-            assert archive_bytes == 100 + archive_cut * 52
+            archive_bytes = compact_receipt_archive_bytes(archive, archive_cut)
             assert not (selector.parent / "quepaxa-results.v2").exists()
             print(
                 json.dumps(
@@ -7123,9 +7139,7 @@ def assert_initial_placement(
             applied = int.from_bytes(cursor[20:28], "little")
             archived = int.from_bytes(cursor[60:68], "big")
             archive = checkpoint_dir / "quepaxa-results-prefix.v1"
-            with archive.open("rb") as file:
-                assert file.read(4) == b"QRA2", archive
-            assert archive.stat().st_size == 100 + 52 * archived, archive
+            compact_receipt_archive_bytes(archive, archived)
             journal = checkpoint_dir / "quepaxa-results.v2"
             assert journal.stat().st_size == 128 * (applied - archived), journal
             print(
