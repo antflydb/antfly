@@ -25,7 +25,7 @@ const compat = @import("../io/compat.zig");
 const safetensors = @import("../models/safetensors.zig");
 const checkpoint = @import("safetensors_checkpoint.zig");
 const catalog = @import("../registry/embedding_gemma2_catalog.zig");
-const fs_support = @import("embedding_gemma2_fs.zig");
+const fs_support = @import("checkpoint_publication.zig");
 const job = @import("embedding_gemma2_job.zig");
 
 pub const default_rank: usize = 16;
@@ -116,9 +116,7 @@ pub fn exportBundle(allocator: std.mem.Allocator, options: Options, adapters: []
     defer allocator.free(output_sha);
     try writeIdentityFiles(allocator, staging.path, options, adapters, actual_base_sha, output_sha);
 
-    try syncDirectory(staging.path);
-    try staging.publish(options.output_dir);
-    try syncDirectory(std.fs.path.dirname(options.output_dir) orelse ".");
+    try staging.publishSynced(options.output_dir, null);
 
     var digest: [64]u8 = undefined;
     @memcpy(&digest, output_sha);
@@ -346,7 +344,7 @@ fn copyRequired(allocator: std.mem.Allocator, base_dir: []const u8, staging: []c
         try output.writeStreamingAll(compat.io(), buffer[0..n]);
     }
     try output.sync(compat.io());
-    if (std.fs.path.dirname(dst)) |dir| try syncDirectory(dir);
+    if (std.fs.path.dirname(dst)) |dir| try fs_support.syncDirectory(compat.io(), dir);
 }
 
 fn verifyPinnedSidecars(allocator: std.mem.Allocator, base_dir: []const u8) !void {
@@ -373,14 +371,7 @@ fn writeFileSynced(allocator: std.mem.Allocator, dir: []const u8, name: []const 
     var file = try compat.cwd().openFile(compat.io(), path, .{});
     defer file.close(compat.io());
     try file.sync(compat.io());
-    try syncDirectory(dir);
-}
-
-fn syncDirectory(path: []const u8) !void {
-    var dir = try compat.cwd().openDir(compat.io(), path, .{ .iterate = true });
-    defer dir.close(compat.io());
-    const file = std.Io.File{ .handle = dir.handle, .flags = .{ .nonblocking = false } };
-    try file.sync(compat.io());
+    try fs_support.syncDirectory(compat.io(), dir);
 }
 
 fn sha256FileHex(allocator: std.mem.Allocator, path: []const u8) ![]u8 {

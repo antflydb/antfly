@@ -24,6 +24,7 @@ pub const grad_check = @import("grad_check.zig");
 pub const optimizers = @import("optimizers.zig");
 pub const lora = @import("lora.zig");
 pub const training = @import("training.zig");
+pub const calls = @import("calls.zig");
 pub const checkpoint = @import("checkpoint.zig");
 
 pub const Shape = shape.Shape;
@@ -57,4 +58,5 @@ test {
     _ = lora;
     _ = checkpoint;
     _ = training;
+    _ = calls;
 }

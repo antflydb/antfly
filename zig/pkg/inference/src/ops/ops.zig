@@ -3054,7 +3054,6 @@ pub const ComputeBackend = struct {
     };
 
     pub const AudioAttentionRegion = struct {
-        localRelative: ?*const fn (ctx: *anyopaque, q: CT, k: CT, v: CT, rel: CT, q_dim_scales: CT, valid: CT, params: Gemma4AudioLocalAttentionParams) anyerror!?CT = null,
         localRelativeInto: ?*const fn (ctx: *anyopaque, q: CT, k: CT, v: CT, rel: CT, q_dim_scales: CT, valid: CT, params: Gemma4AudioLocalAttentionParams, destination: LocalRelativeDestination, control: ?InferenceExecutionControl) anyerror!bool = null,
         packedLocalRelative: ?*const fn (ctx: *anyopaque, q: CT, k: CT, v: CT, rel: CT, q_dim_scales: CT, valid: CT, params: Gemma4AudioLocalAttentionParams) anyerror!?CT = null,
     };
@@ -3870,6 +3869,7 @@ pub const ComputeBackend = struct {
         /// Transformer-XL relative-position attention over one sequence; see
         /// `ComputeBackend.relativeShiftAttention`. Null declines.
         relativeShiftAttention: ?*const fn (ctx: *anyopaque, q_content: CT, q_position: CT, K: CT, V: CT, positions: CT, seq_len: usize, num_heads: usize, head_dim: usize, scale: f32) anyerror!?CT = null,
+        localRelativeAttention: ?*const fn (ctx: *anyopaque, q: CT, k: CT, v: CT, rel: CT, q_dim_scales: CT, valid: CT, params: Gemma4AudioLocalAttentionParams) anyerror!?CT = null,
         /// Segment-masked attention for tree-packed sequences; see
         /// `SegmentAttention`. Null declines to the host implementation.
         segmentAttention: ?*const fn (ctx: *anyopaque, Q: CT, K: CT, V: CT, request: *const SegmentAttention) anyerror!?CT = null,
@@ -6515,7 +6515,7 @@ pub const ComputeBackend = struct {
     }
 
     pub fn gemma4AudioLocalAttention(self: *const ComputeBackend, q: CT, k: CT, v: CT, rel: CT, q_dim_scales: CT, valid: CT, params: Gemma4AudioLocalAttentionParams) !?CT {
-        const op = self.vtable.regions.audio_attention.localRelative orelse return null;
+        const op = self.vtable.localRelativeAttention orelse return null;
         return op(self.ptr, q, k, v, rel, q_dim_scales, valid, params);
     }
 

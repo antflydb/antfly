@@ -46,6 +46,9 @@
 const std = @import("std");
 const platform = @import("antfly_platform");
 const ops = @import("../ops/ops.zig");
+const ml_graph = @import("ml").graph;
+const dispatch = @import("../graph/tensor_dispatch.zig");
+const call_ir = @import("ml").graph.calls;
 const traits = @import("traits.zig");
 const memory = @import("memory.zig");
 const arena_mod = @import("arena.zig");
@@ -55,7 +58,7 @@ const ComputeBackend = ops.ComputeBackend;
 const VTable = ComputeBackend.VTable;
 
 /// One entry of the backend interface.
-pub const Op = std.meta.FieldEnum(VTable);
+pub const Op = traits.Op;
 
 const op_count = @typeInfo(Op).@"enum".field_names.len;
 
@@ -73,6 +76,12 @@ const Handle = struct {
     freed: bool = false,
     /// Produced by a node that has not run yet.
     pending: bool = false,
+    /// Producer in the current segment, valid only while pending.
+    producer: u32 = call_ir.external,
+    port: u32 = 0,
+    // Logical matrix dimensions carried across a segment split. Recomputed
+    // from each invocation, never copied from the cached graph.
+    matrix: [2]u32 = .{ 0, 0 },
     /// Owned by the caller of `adopt`; never freed here.
     external: bool = false,
     /// A shared weight lookup: one handle per name for the plan's lifetime.
@@ -92,7 +101,8 @@ const Node = struct {
     /// Runs this node and `consumer` as one fused entry; false to decline.
     fuse: ?*const fn (*PlanCompute, *Node, *Node) anyerror!bool = null,
     pure: bool,
-    dead: bool = false,
+    consumer: u32 = call_ir.external,
+    instruction: call_ir.Instruction = .fused_backend_call,
     done: bool = false,
     /// Part of a rewrite that runs at the rewrite's output node.
     absorbed: bool = false,
@@ -187,6 +197,7 @@ const max_host_hash_bytes = 1 << 16;
 /// A relaunchable frame whose host data changed this often under one place
 /// in its forward is recorded each time instead.
 const max_static_key_changes = 3;
+const max_schedules = 64;
 
 const StaticKey = struct { last: u64, changes: u8 = 0 };
 
@@ -199,6 +210,24 @@ pub const Guides = struct {
     lock: std.atomic.Mutex = .unlocked,
     plans: std.AutoHashMapUnmanaged(u64, []CallRecord) = .empty,
     retired: std.ArrayListUnmanaged([]CallRecord) = .empty,
+    // Immutable, pointer-free schedules can be shared even while a plan
+    // is running. A topology miss stays local once the cache fills.
+    schedules: std.AutoHashMapUnmanaged(u64, call_ir.Schedule) = .empty,
+
+    fn lookup(self: *Guides, id: u64) ?call_ir.Schedule {
+        platform.sync.lockYielding(&self.lock);
+        defer self.lock.unlock();
+        return self.schedules.get(id);
+    }
+
+    fn remember(self: *Guides, id: u64, schedule: call_ir.Schedule) !void {
+        platform.sync.lockYielding(&self.lock);
+        defer self.lock.unlock();
+        if (self.schedules.count() >= max_schedules or self.schedules.contains(id)) return;
+        try self.schedules.ensureUnusedCapacity(self.allocator, 1);
+        const copy = try schedule.clone(self.allocator);
+        self.schedules.putAssumeCapacity(id, copy);
+    }
 
     pub fn init(allocator: std.mem.Allocator) Guides {
         return .{ .allocator = allocator };
@@ -210,6 +239,9 @@ pub const Guides = struct {
         self.plans.deinit(self.allocator);
         for (self.retired.items) |records| self.allocator.free(records);
         self.retired.deinit(self.allocator);
+        var compiled = self.schedules.valueIterator();
+        while (compiled.next()) |schedule| schedule.deinit(self.allocator);
+        self.schedules.deinit(self.allocator);
         self.* = undefined;
     }
 
@@ -253,6 +285,11 @@ pub const Stats = struct {
     guided_forwards: u64 = 0,
     divergences: u64 = 0,
     segments: u64 = 0,
+    ir_compilations: u64 = 0,
+    ir_reuses: u64 = 0,
+    ir_tensor_calls: u64 = 0,
+    ir_backend_calls: u64 = 0,
+    ir_group_calls: u64 = 0,
     /// Calls deferred into segments.
     nodes: u64 = 0,
     /// Calls that ended a segment and ran immediately.
@@ -408,6 +445,9 @@ pub const PlanCompute = struct {
     plans: std.AutoHashMapUnmanaged(u64, []CallRecord) = .empty,
     /// The forward's next segment, counted from `begin`.
     segment_ordinal: u32 = 0,
+    // At most one topology per segment position. Rebinding never relies
+    // on a guide hash or retains a device address.
+    schedules: std.ArrayList(?call_ir.Schedule) = .empty,
     /// Frame attempts failed in a row per segment (forward key and ordinal).
     /// A recording can fail where the next would not (a cold allocation
     /// cache under CUDA capture, a decode step that opens a KV page); after
@@ -468,6 +508,7 @@ pub const PlanCompute = struct {
     /// an unguided forward need not end a segment to ask again.
     outcomes: std.AutoHashMapUnmanaged(u64, Outcome) = .empty,
 
+    opaque_by_op: [op_count]u64 = @splat(0),
     eager_by_op: [op_count]u64 = @splat(0),
     profile_calls: [op_count]u64 = @splat(0),
     profile_ns: [op_count]u64 = @splat(0),
@@ -509,6 +550,8 @@ pub const PlanCompute = struct {
         var it = self.plans.valueIterator();
         while (it.next()) |trace| allocator.free(trace.*);
         self.plans.deinit(allocator);
+        for (self.schedules.items) |*item| if (item.*) |*schedule| schedule.deinit(allocator);
+        self.schedules.deinit(allocator);
         self.no_frame.deinit(allocator);
         self.skip_frame.deinit(allocator);
         self.static_keys.deinit(allocator);
@@ -728,14 +771,394 @@ pub const PlanCompute = struct {
         return self.listing_text.items;
     }
 
+    const Source = struct {
+        nodes: []*Node,
+        eliminate: bool,
+        dtype: ops.GraphDType,
+
+        fn supported(s: Source) bool {
+            return switch (s.dtype) {
+                .f32, .f16, .bf16 => true,
+                else => false,
+            };
+        }
+
+        pub fn len(s: Source) usize {
+            return s.nodes.len;
+        }
+        pub fn count(s: Source, i: usize) usize {
+            return s.nodes[i].inputs.len;
+        }
+        pub fn opcode(s: Source, i: usize) u32 {
+            const node = s.nodes[i];
+            const code: u32 = @intCast(@backingInt(node.op));
+            // Two operand flags and two full dtype tags. A cast target
+            // is a rounding boundary even when the transport is FP32.
+            var key = (code << 18) | (@as(u32, @backingInt(s.dtype)) << 10);
+            if (node.op == .convertDType) {
+                const args: *const Wrapper(.convertDType).Arguments = @ptrCast(@alignCast(node.args));
+                key |= @as(u32, @backingInt(args[2])) << 2;
+            }
+            // Optional calls can split the first forward at different
+            // points. A later forward may know a previously opaque input.
+            if (node.op == .add or node.op == .multiply or node.op == .subtract or node.op == .divide) {
+                for (node.inputs, 0..) |input, j| {
+                    if (!input.pending and input.matrix[0] != 0 and input.matrix[1] != 0)
+                        key |= @as(u32, 1) << @intCast(j);
+                }
+            }
+            return key;
+        }
+        pub fn producer(s: Source, i: usize, j: usize) u32 {
+            const input = s.nodes[i].inputs[j];
+            return if (input.pending) input.producer else call_ir.external;
+        }
+        pub fn port(s: Source, i: usize, j: usize) u32 {
+            return s.nodes[i].inputs[j].port;
+        }
+
+        /// Bind the result ports in backend field order. Keep the grouped
+        /// launch even when the Q and KV projections have different widths.
+        pub fn expand(s: Source, g: *ml_graph.Graph, i: usize, operands: []const u32) !bool {
+            if (!s.supported()) return false;
+            const node = s.nodes[i];
+            switch (node.op) {
+                inline .linearPair, .linearTriple, .linearNoBiasPair, .linearNoBiasQkv => |op| {
+                    const bias = op == .linearPair or op == .linearTriple;
+                    const lanes = if (op == .linearPair or op == .linearNoBiasPair) 2 else 3;
+                    const stride = if (bias) 2 else 1;
+                    if (operands.len != 1 + stride * lanes or node.extra.len != lanes - 1) return false;
+                    // Validate both shapes before appending any nodes.
+                    const first = projection(op, node, 0) orelse return false;
+                    const rest = projection(op, node, 1) orelse return false;
+                    for (0..lanes) |lane| {
+                        const attrs = if (lane == 0) first else rest;
+                        _ = try g.addNode(.{
+                            .op = if (bias) .{ .fused_linear = attrs } else .{ .fused_linear_no_bias = attrs },
+                            .inputs = .{ operands[0], operands[1 + lane * stride], if (bias) operands[2 + lane * stride] else call_ir.external, call_ir.external },
+                            .num_inputs = if (bias) 3 else 2,
+                            .output_shape = ml_graph.Shape.init(s.dtype, &.{ attrs.rows, attrs.out_dim }),
+                        });
+                    }
+                    return true;
+                },
+                else => return false,
+            }
+        }
+
+        fn projection(comptime op: Op, node: *Node, lane: usize) ?ml_graph.node.LinearAttrs {
+            const args: *const Wrapper(op).Arguments = @ptrCast(@alignCast(node.args));
+            const first = switch (op) {
+                .linearTriple => 8,
+                .linearPair => 6,
+                .linearNoBiasQkv => 5,
+                .linearNoBiasPair, .linear => 4,
+                .linearNoBias => 3,
+                else => unreachable,
+            };
+            return .{
+                .rows = std.math.cast(u32, args[first]) orelse return null,
+                .in_dim = std.math.cast(u32, args[first + 1]) orelse return null,
+                .out_dim = std.math.cast(u32, if (op == .linearNoBiasQkv and lane != 0) args[8] else args[first + 2]) orelse return null,
+            };
+        }
+
+        /// The backend contract specifies the logical view at a projection
+        /// or normalization boundary. Never inspect or convert device storage.
+        pub fn binding(s: Source, i: usize, j: usize) ?ml_graph.Shape {
+            if (!s.supported()) return null;
+            const node = s.nodes[i];
+            switch (node.op) {
+                inline .embeddingLookup, .embeddingLookupTensor => |op| {
+                    const args: *const Wrapper(op).Arguments = @ptrCast(@alignCast(node.args));
+                    const dim = std.math.cast(u32, args[4]) orelse return null;
+                    if (j != 0 or dim == 0) return null;
+                    return ml_graph.Shape.init(s.dtype, &.{ -1, dim });
+                },
+                inline .segmentAttention, .segmentAttentionGrouped => |op| {
+                    if (j == 3) return ml_graph.Shape.init(.i32, &.{-1});
+                    const args: *const Wrapper(op).Arguments = @ptrCast(@alignCast(node.args));
+                    const r = if (op == .segmentAttention) args[4] else &args[4].visibility;
+                    const heads = if (op == .segmentAttentionGrouped and j != 0) args[4].num_kv_heads else r.num_heads;
+                    const width = std.math.mul(usize, heads, r.head_dim) catch return null;
+                    return ml_graph.Shape.init(s.dtype, &.{ std.math.cast(u32, if (j == 0) r.queries else r.keys) orelse return null, std.math.cast(u32, width) orelse return null });
+                },
+                .gqaPagedAttention => {
+                    // The visible prefix can include previously cached rows.
+                    // K and V can also be placeholders for a read-only donor.
+                    const a = attentionAttrs(.gqaPagedAttention, node) orelse return null;
+                    if (j == 3) return ml_graph.Shape.init(s.dtype, &.{-1});
+                    const width = std.math.mul(u32, if (j == 0) a.num_heads else a.num_kv_heads, a.head_dim) catch return null;
+                    const rows: i64 = if (j == 0) std.math.mul(u32, a.batch, a.seq_len) catch return null else -1;
+                    return ml_graph.Shape.init(s.dtype, &.{ rows, width });
+                },
+                inline .scaledDotProductAttention, .scaledDotProductAttentionFull, .causalSelfAttention, .gqaCausalAttention => |op| {
+                    if (j >= 3) return null;
+                    const a = attentionAttrs(op, node) orelse return null;
+                    const heads = if (j != 0 and op == .gqaCausalAttention) a.num_kv_heads else a.num_heads;
+                    const rows = std.math.mul(u32, a.batch, a.seq_len) catch return null;
+                    const width = std.math.mul(u32, heads, a.head_dim) catch return null;
+                    return ml_graph.Shape.init(s.dtype, &.{ rows, width });
+                },
+                .add, .multiply, .subtract, .divide => {
+                    const dims = node.inputs[j].matrix;
+                    if (dims[0] == 0 or dims[1] == 0) return null;
+                    return ml_graph.Shape.init(s.dtype, &.{ dims[0], dims[1] });
+                },
+                inline .linear, .linearNoBias, .linearTriple, .linearPair, .linearNoBiasPair, .linearNoBiasQkv => |op| {
+                    const a = projection(op, node, j -| 1) orelse return null;
+                    if (j == 0) return ml_graph.Shape.init(s.dtype, &.{ a.rows, a.in_dim });
+                    return if (op == .linearNoBiasPair or op == .linearNoBiasQkv or j % 2 == 1) ml_graph.Shape.init(s.dtype, &.{ a.out_dim, a.in_dim }) else ml_graph.Shape.init(s.dtype, &.{a.out_dim});
+                },
+                inline .layerNorm, .rmsNorm => |op| {
+                    if (j == 0) return null;
+                    const args: *const Wrapper(op).Arguments = @ptrCast(@alignCast(node.args));
+                    const dim = std.math.cast(u32, args[if (op == .layerNorm) 4 else 3]) orelse return null;
+                    return ml_graph.Shape.init(s.dtype, &.{dim});
+                },
+                else => return null,
+            }
+        }
+
+        fn attentionAttrs(comptime op: Op, node: *Node) ?ml_graph.node.AttentionAttrs {
+            const args: *const Wrapper(op).Arguments = @ptrCast(@alignCast(node.args));
+            if (op == .gqaPagedAttention) return dispatch.pagedAttrs(args[5], args[6], args[7], args[8], args[9]) catch null;
+            const start = if (op == .scaledDotProductAttention) 6 else 5;
+            const grouped = op == .gqaCausalAttention;
+            const length = std.math.cast(u32, args[start + 1]) orelse return null;
+            return .{
+                .batch = std.math.cast(u32, args[start]) orelse return null,
+                .seq_len = length,
+                .num_heads = std.math.cast(u32, args[start + 2]) orelse return null,
+                .head_dim = std.math.cast(u32, args[start + if (grouped) 4 else 3]) orelse return null,
+                .num_kv_heads = if (grouped) std.math.cast(u32, args[start + 3]) orelse return null else 0,
+                .kv_seq_len = if (grouped) length else 0,
+                .functional_kv = true,
+                .sliding_window = 0,
+            };
+        }
+
+        /// Use tensor IR when rank and storage are known without a device
+        /// query. Retain opaque bindings at precision and state boundaries.
+        pub fn lower(s: Source, g: *ml_graph.Graph, i: usize, inst: *ml_graph.Node) !void {
+            if (!s.supported()) return;
+            const node = s.nodes[i];
+            switch (node.op) {
+                inline .segmentAttention, .segmentAttentionGrouped => |op| {
+                    const args: *const Wrapper(op).Arguments = @ptrCast(@alignCast(node.args));
+                    const r = args[4];
+                    const attrs = (if (op == .segmentAttention) dispatch.segmentAttrs(r, 0, null, false) else dispatch.segmentAttrs(&r.visibility, r.num_kv_heads, r.score_scale, r.bf16_probability)) catch return;
+                    const width = std.math.mul(u32, attrs.num_heads, attrs.head_dim) catch return;
+                    if (inst.num_inputs == 3) {
+                        var builder = ml_graph.Builder.init(g);
+                        inst.inputs[3] = try builder.parameter("visibility", ml_graph.Shape.init(.i32, &.{-1}));
+                        inst.num_inputs = 4;
+                    }
+                    inst.op = .{ .fused_segment_attention = attrs };
+                    inst.output_shape = ml_graph.Shape.init(s.dtype, &.{ attrs.queries, width });
+                },
+                .roundBf16F32 => {
+                    const shape = g.node(inst.inputs[0]).output_shape;
+                    if (shape.dtype != .f32) return;
+                    var narrow = inst.*;
+                    narrow.op = .{ .convert_dtype = .{ .target = .bf16 } };
+                    narrow.output_shape = shape;
+                    narrow.output_shape.dtype = .bf16;
+                    inst.inputs[0] = try g.addNode(narrow);
+                    inst.op = .{ .convert_dtype = .{ .target = .f32 } };
+                    inst.output_shape = shape;
+                },
+                .convertDType => {
+                    const args: *const Wrapper(.convertDType).Arguments = @ptrCast(@alignCast(node.args));
+                    inst.op = .{ .convert_dtype = .{ .target = args[2] } };
+                    inst.output_shape = g.node(inst.inputs[0]).output_shape;
+                    inst.output_shape.dtype = args[2];
+                },
+                inline .fromFloat32Shape, .fromInt32Shape => |op| {
+                    const args: *const Wrapper(op).Arguments = @ptrCast(@alignCast(node.args));
+                    const shape = args[2];
+                    var dims: [ml_graph.shape.max_rank]i64 = undefined;
+                    if (shape.len > dims.len) return;
+                    for (shape, 0..) |d, k| {
+                        if (d < 0) return;
+                        dims[k] = d;
+                    }
+                    inst.output_shape = ml_graph.Shape.init(if (op == .fromInt32Shape) .i32 else .f32, dims[0..shape.len]);
+                    if (op == .fromInt32Shape) {
+                        var buf: [48]u8 = undefined;
+                        const name = try g.internString(try std.fmt.bufPrint(&buf, "ids_{d}", .{i}));
+                        inst.op = .{ .parameter = .{ .name_offset = name.offset, .name_len = name.len } };
+                    } else inst.op = .{ .fused_from_float32 = {} };
+                },
+                inline .embeddingLookup, .embeddingLookupTensor => |op| {
+                    const args: *const Wrapper(op).Arguments = @ptrCast(@alignCast(node.args));
+                    const total = std.math.cast(u32, args[3]) orelse return;
+                    const dim = std.math.cast(u32, args[4]) orelse return;
+                    if (op == .embeddingLookup) {
+                        if (args[2].len < total) return;
+                        // As in semantic tracing, host IDs are runtime inputs.
+                        inst.inputs[1] = try g.addNode(.{ .op = .{ .fused_from_float32 = {} }, .output_shape = ml_graph.Shape.init(.i64, &.{total}) });
+                        inst.num_inputs = 2;
+                    }
+                    inst.op = .{ .fused_embedding_lookup = .{ .total = total, .dim = dim } };
+                    inst.output_shape = ml_graph.Shape.init(s.dtype, &.{ total, dim });
+                },
+                .rope => {
+                    const args: *const Wrapper(.rope).Arguments = @ptrCast(@alignCast(node.args));
+                    inst.op = .{ .fused_rope = .{
+                        .seq_len = std.math.cast(u32, args[2]) orelse return,
+                        .head_dim = std.math.cast(u32, args[3]) orelse return,
+                        .rope_dim = std.math.cast(u32, args[4]) orelse return,
+                        .theta = args[5],
+                        .freq_scale = args[6],
+                        .position_offset = std.math.cast(u32, args[7]) orelse return,
+                        .consecutive_pairs = args[8],
+                    } };
+                    inst.output_shape = g.node(inst.inputs[0]).output_shape;
+                    inst.output_shape.dtype = s.dtype;
+                },
+                inline .scaledDotProductAttention, .scaledDotProductAttentionFull, .causalSelfAttention, .gqaCausalAttention, .gqaPagedAttention => |op| {
+                    const attrs = attentionAttrs(op, node) orelse return;
+                    inst.op = @unionInit(ml_graph.OpCode, @tagName(traits.entry(op).tensor.?), attrs);
+                    inst.output_shape = g.node(inst.inputs[0]).output_shape;
+                    inst.output_shape.dtype = s.dtype;
+                },
+                inline .linear, .linearNoBias => |op| {
+                    const attrs = projection(op, node, 0) orelse return;
+                    inst.output_shape = ml_graph.Shape.init(s.dtype, &.{ attrs.rows, attrs.out_dim });
+                    inst.op = @unionInit(ml_graph.OpCode, @tagName(traits.entry(op).tensor.?), attrs);
+                },
+                inline .layerNorm, .rmsNorm => |op| {
+                    const args: *const Wrapper(op).Arguments = @ptrCast(@alignCast(node.args));
+                    const first = if (op == .layerNorm) 4 else 3;
+                    const dim = std.math.cast(u32, args[first]) orelse return;
+                    const shape = g.node(inst.inputs[0]).output_shape;
+                    if (shape.rank() == 0 or shape.dim(shape.rank() - 1) != dim) return;
+                    inst.output_shape = shape;
+                    inst.output_shape.dtype = s.dtype;
+                    inst.op = @unionInit(ml_graph.OpCode, @tagName(traits.entry(op).tensor.?), .{ .dim = dim, .eps = args[first + 1] });
+                },
+                inline .gelu, .relu, .silu, .quickGelu, .sigmoid, .tanh_act, .add, .multiply, .negate, .sqrtOp, .rsqrtOp, .expOp, .logOp, .sinOp, .cosOp, .tanhOp, .erfOp, .absOp, .subtract, .divide, .geluExact => |op| {
+                    const shape = g.node(inst.inputs[0]).output_shape;
+                    if (inst.num_inputs == 2 and !shape.eq(g.node(inst.inputs[1]).output_shape)) return;
+                    inst.output_shape = shape;
+                    inst.output_shape.dtype = s.dtype;
+                    inst.op = @unionInit(ml_graph.OpCode, @tagName(traits.entry(op).tensor.?), {});
+                },
+                else => {},
+            }
+        }
+
+        pub fn root(s: Source, i: usize) bool {
+            const node = s.nodes[i];
+            if (!s.eliminate or !node.pure or !node.out.freed) return true;
+            for (node.extra) |extra| if (!extra.freed) return true;
+            return false;
+        }
+    };
+
+    /// Lower a cold segment once, then validate the exact topology on
+    /// reuse. The cache is bounded even for forwards with many readbacks.
+    fn prepareSegment(self: *PlanCompute, ordinal: u32, recorded: []*Node) ![]*Node {
+        const source = Source{ .nodes = recorded, .eliminate = self.options.eliminate_dead, .dtype = self.inner.arithmetic_publication_dtype };
+        const index = ordinal % max_schedules;
+        while (self.schedules.items.len <= index) try self.schedules.append(self.allocator, null);
+        const slot = &self.schedules.items[index];
+        const shared_key = if (self.key) |key| frameKey(key, ordinal) else null;
+        const schedule = blk: {
+            if (slot.*) |old| if (old.matches(source)) {
+                self.stats.ir_reuses += 1;
+                break :blk old;
+            };
+            if (self.options.guides) |guides| if (shared_key) |id| {
+                if (guides.lookup(id)) |saved| if (saved.matches(source)) {
+                    self.stats.ir_reuses += 1;
+                    break :blk saved;
+                };
+            };
+            // Graph nodes can dwarf the execution scratch. Keep only the
+            // compact schedule, including when compilation fails midway.
+            defer _ = self.scratch.reset(.free_all);
+            const compiled = try call_ir.compile(self.allocator, self.scratch.allocator(), source);
+            if (slot.*) |*old| old.deinit(self.allocator);
+            slot.* = compiled;
+            if (self.options.guides) |guides| if (shared_key) |id| {
+                guides.remember(id, compiled) catch {};
+            };
+            self.stats.ir_compilations += 1;
+            break :blk compiled;
+        };
+        if (self.options.capture_listing) self.appendListing(source.nodes, schedule) catch {};
+        // Discard dead calls *before* dispatch. Their references still
+        // count until discard, so no later cleanup can touch a freed handle.
+        var live: u32 = 0;
+        for (source.nodes, schedule.entries) |node, entry| {
+            if (!entry.live) {
+                self.discard(node);
+                self.stats.dead_nodes += 1;
+                continue;
+            }
+            node.consumer = entry.consumer;
+            node.instruction = entry.instruction;
+            switch (entry.instruction) {
+                .fused_backend_call, .fused_from_float32, .parameter => {},
+                else => if (entry.results == 1) {
+                    node.exec = executeTensor;
+                },
+            }
+            node.position = live;
+            node.out.producer = live;
+            for (node.extra) |other| other.producer = live;
+            source.nodes[live] = node;
+            live += 1;
+        }
+        std.debug.assert(live == schedule.live);
+        return source.nodes[0..live];
+    }
+
+    /// A request is an ordered, synchronous segment. It bypasses command
+    /// frames and outcome prediction so no cached replay can repeat a KV
+    /// write or retain a caller-owned page table or visibility mask. Only
+    /// the schedule escapes.
+    fn runBorrowedAttention(self: *PlanCompute, comptime op: Op, args: Wrapper(op).Arguments) !?CT {
+        try self.flush();
+        defer _ = self.scratch.reset(.retain_capacity);
+        var stored = args;
+        var inputs: [4]*Handle = undefined;
+        inline for (1..4) |i| inputs[i - 1] = try self.operandHandle(args[i]);
+        const extra: ?CT = switch (op) {
+            .gqaPagedAttention => args[4],
+            .segmentAttentionGrouped => args[4].metadata,
+            .segmentAttention => null,
+            else => unreachable,
+        };
+        if (extra) |tensor| inputs[3] = try self.operandHandle(tensor);
+        const out = try self.newHandle();
+        errdefer self.release(out, false);
+        var node = Node{ .op = op, .args = &stored, .inputs = inputs[0 .. 3 + @as(usize, @intFromBool(extra != null))], .out = out, .exec = Wrapper(op).exec, .pure = false };
+        var segment = [_]*Node{&node};
+        self.stats.nodes += 1;
+        self.stats.segments += 1;
+        const ordinal = self.segment_ordinal;
+        self.segment_ordinal +%= 1;
+        const scheduled = try self.prepareSegment(ordinal, &segment);
+        std.debug.assert(scheduled.len == 1);
+        try self.runNode(&node);
+        if (out.inner == null) {
+            self.destroyHandle(out);
+            return null;
+        }
+        self.produced(out, false);
+        return @ptrCast(out);
+    }
+
     /// Run every pending node.
     pub fn flush(self: *PlanCompute) !void {
         if (self.deferred_error) |err| {
             self.deferred_error = null;
             return err;
         }
-        const nodes = self.nodes.items;
-        if (nodes.len == 0) return;
+        if (self.nodes.items.len == 0) return;
         defer {
             self.nodes.clearRetainingCapacity();
             _ = self.arena.reset(.retain_capacity);
@@ -744,30 +1167,17 @@ pub const PlanCompute = struct {
         const ordinal = self.segment_ordinal;
         self.segment_ordinal +%= 1;
 
-        // Dead nodes: result freed unread, operator pure. Reverse order so a
-        // chain feeding only dead nodes dies with them.
-        if (self.options.eliminate_dead) {
-            var i = nodes.len;
-            while (i > 0) {
-                i -= 1;
-                const node = nodes[i];
-                if (!node.pure or !node.out.freed or node.out.pending_uses != 0) continue;
-                const extras_unread = for (node.extra) |other| {
-                    if (!other.freed or other.pending_uses != 0) break false;
-                } else true;
-                if (!extras_unread) continue;
-                node.dead = true;
-                self.stats.dead_nodes += 1;
-                for (node.inputs) |input| input.pending_uses -= 1;
-            }
-        }
-        if (self.options.fuse and self.options.rewrites.len != 0) try self.matchRewrites(nodes);
-        if (self.options.capture_listing) self.appendListing(nodes) catch {};
+        const nodes = self.prepareSegment(ordinal, self.nodes.items) catch |err| {
+            for (self.nodes.items) |node| self.discard(node);
+            return err;
+        };
+        if (self.options.fuse and self.options.rewrites.len != 0) self.matchRewrites(nodes) catch |err| {
+            for (nodes) |node| self.discard(node);
+            return err;
+        };
 
         if (self.options.executor.begin_segment) |begin_segment| {
-            var live: usize = 0;
-            for (nodes) |node| live += @intFromBool(!node.dead);
-            begin_segment(self.options.executor.ctx, live) catch |err| {
+            begin_segment(self.options.executor.ctx, nodes.len) catch |err| {
                 for (nodes) |node| self.discard(node);
                 return err;
             };
@@ -781,7 +1191,7 @@ pub const PlanCompute = struct {
         // Uploads read only host data, so they can run before the frame
         // opens: a device recording (a CUDA graph) cannot hold host copies.
         if (may_frame) for (nodes) |node| {
-            if (node.dead or node.done or node.inputs.len != 0 or node.extra.len != 0 or !isUpload(node.op)) continue;
+            if (node.done or node.inputs.len != 0 or node.extra.len != 0 or !isUpload(node.op)) continue;
             self.runNode(node) catch |err| {
                 for (nodes) |other| if (!other.done) self.discard(other);
                 return err;
@@ -818,16 +1228,10 @@ pub const PlanCompute = struct {
             if (failure == null) failed_op = node.op;
             // The device starts on the frame while the host is still
             // encoding it, rather than idling until the last call.
-            if (stream_every != 0 and unstreamed >= stream_at and failure == null and !node.dead and !node.done and !node.absorbed) {
+            if (stream_every != 0 and unstreamed >= stream_at and failure == null and !node.done and !node.absorbed) {
                 self.inner.decoderRuntimeStreamFrame();
                 unstreamed = 0;
                 stream_at = stream_every;
-            }
-            if (node.dead) {
-                self.releaseInputs(node, false);
-                self.destroyHandle(node.out);
-                for (node.extra) |other| self.destroyHandle(other);
-                continue;
             }
             if (node.done) {
                 self.releaseInputs(node, false);
@@ -928,7 +1332,7 @@ pub const PlanCompute = struct {
         if (self.guide == null or !self.guide_ok or !relaunchEnabled()) return false;
         var live: usize = 0;
         for (nodes) |node| {
-            if (node.dead or node.done) continue;
+            if (node.done) continue;
             if (node.opaque_host or (node.steps and (self.step == null or !self.step_ops.contains(node.op)))) {
                 self.relaunch_blocked = node.op;
                 return false;
@@ -946,7 +1350,7 @@ pub const PlanCompute = struct {
     fn staticKey(self: *PlanCompute, place: u64, nodes: []*Node) ?u64 {
         var hasher = std.hash.Wyhash.init(place);
         for (nodes) |node| {
-            if (node.dead or node.done) continue;
+            if (node.done) continue;
             hasher.update(std.mem.asBytes(&node.sig));
             hasher.update(std.mem.asBytes(&node.host_hash));
         }
@@ -979,7 +1383,7 @@ pub const PlanCompute = struct {
         var seen: std.AutoHashMapUnmanaged(*Handle, void) = .empty;
         var kept: std.ArrayList(*Handle) = .empty;
         for (nodes) |node| {
-            if (node.dead or node.done) continue;
+            if (node.done) continue;
             for (node.inputs) |input| {
                 if (input.pending) continue;
                 if ((try seen.getOrPut(arena, input)).found_existing) continue;
@@ -1015,12 +1419,6 @@ pub const PlanCompute = struct {
         for (survivors, outputs) |handle, tensor| handle.inner = tensor;
         for (nodes, 0..) |node, index| {
             const early = index + 1 < nodes.len;
-            if (node.dead) {
-                self.releaseInputs(node, false);
-                self.destroyHandle(node.out);
-                for (node.extra) |other| self.destroyHandle(other);
-                continue;
-            }
             if (!node.done) {
                 self.produced(node.out, early);
                 for (node.extra) |other| self.produced(other, early);
@@ -1075,8 +1473,7 @@ pub const PlanCompute = struct {
     /// A backend's own segment submission (`regions.plan_segment`, a CUDA
     /// graph) is preferred to a command frame.
     fn beginFrame(self: *PlanCompute, nodes: []*Node, frame: *const ops.ComputeBackend.PlanSegmentFrame) bool {
-        var live: usize = 0;
-        for (nodes) |node| live += @intFromBool(!node.dead);
+        const live = nodes.len;
         if (live < 2) return false;
         if (self.inner.vtable.regions.plan_segment.begin) |begin_segment| {
             self.segment_submission = begin_segment(self.inner.ptr, frame) catch false;
@@ -1121,6 +1518,107 @@ pub const PlanCompute = struct {
         self.inner.decoderRuntimeCancelFrame() catch {};
     }
 
+    fn requirePredicted(self: *PlanCompute, comptime op: Op, stored: *const Wrapper(op).Arguments, result: ?CT) !CT {
+        return result orelse {
+            self.outcomes.put(self.allocator, Wrapper(op).shapeKey(stored), .mixed) catch {};
+            return error.PlanDiverged;
+        };
+    }
+
+    // Only the instruction survives specialization. All data, including
+    // dynamic row counts, comes from the current segment. Plan handles keep
+    // their ordinary lifetime rules even when the interpreter can donate.
+    fn executeTensor(self: *PlanCompute, node: *Node) anyerror!void {
+        const lhs = node.inputs[0].inner orelse return error.PlanValueUnavailable;
+        self.stats.ir_tensor_calls += 1;
+        node.out.inner = switch (node.instruction) {
+            .convert_dtype => blk: {
+                node.out.matrix = node.inputs[0].matrix;
+                if (node.op == .roundBf16F32) {
+                    const round: *const Wrapper(.roundBf16F32).Arguments = @ptrCast(@alignCast(node.args));
+                    break :blk try self.requirePredicted(.roundBf16F32, round, try self.inner.tryRoundBf16F32(lhs));
+                }
+                const args: *const Wrapper(.convertDType).Arguments = @ptrCast(@alignCast(node.args));
+                break :blk try self.requirePredicted(.convertDType, args, try dispatch.convert(&self.inner, lhs, args[2]));
+            },
+            .fused_embedding_lookup => blk: {
+                if (node.op == .embeddingLookup) {
+                    const args: *const Wrapper(.embeddingLookup).Arguments = @ptrCast(@alignCast(node.args));
+                    node.out.matrix = .{ std.math.cast(u32, args[3]) orelse 0, std.math.cast(u32, args[4]) orelse 0 };
+                    break :blk try dispatch.embedding(&self.inner, lhs, args[2], args[3], args[4]);
+                }
+                const args: *const Wrapper(.embeddingLookupTensor).Arguments = @ptrCast(@alignCast(node.args));
+                node.out.matrix = .{ std.math.cast(u32, args[3]) orelse 0, std.math.cast(u32, args[4]) orelse 0 };
+                const ids = node.inputs[1].inner orelse return error.PlanValueUnavailable;
+                break :blk try self.requirePredicted(.embeddingLookupTensor, args, try dispatch.embeddingTensor(&self.inner, lhs, ids, args[3], args[4]));
+            },
+            .fused_rope => blk: {
+                const args: *const Wrapper(.rope).Arguments = @ptrCast(@alignCast(node.args));
+                break :blk try dispatch.rotary(&self.inner, lhs, args[2], args[3], args[4], args[5], args[6], args[7], args[8]);
+            },
+            .fused_segment_attention => switch (node.op) {
+                inline .segmentAttention, .segmentAttentionGrouped => |op| blk: {
+                    const args: *const Wrapper(op).Arguments = @ptrCast(@alignCast(node.args));
+                    const request = try translateOperand(self, @TypeOf(args[4]), args[4]);
+                    const k = node.inputs[1].inner orelse return error.PlanValueUnavailable;
+                    const v = node.inputs[2].inner orelse return error.PlanValueUnavailable;
+                    break :blk try dispatch.segment(&self.inner, lhs, k, v, request);
+                },
+                else => unreachable,
+            },
+            .fused_sdpa, .fused_causal_self_attention, .fused_gqa_causal_attention => blk: {
+                const k = node.inputs[1].inner orelse return error.PlanValueUnavailable;
+                const v = node.inputs[2].inner orelse return error.PlanValueUnavailable;
+                const bias = if (node.inputs.len == 4) node.inputs[3].inner orelse return error.PlanValueUnavailable else null;
+                switch (node.op) {
+                    .gqaPagedAttention => {
+                        const args: *const Wrapper(.gqaPagedAttention).Arguments = @ptrCast(@alignCast(node.args));
+                        const ctx = try translateOperand(self, ops.AttentionContext, args[5]);
+                        const rows = std.math.mul(usize, args[6], ctx.query_sequence_len) catch 0;
+                        const width = std.math.mul(usize, args[7], args[9]) catch 0;
+                        node.out.matrix = .{ std.math.cast(u32, rows) orelse 0, std.math.cast(u32, width) orelse 0 };
+                        break :blk try dispatch.attention(&self.inner, .{ .paged = .{ .context = ctx, .kv_heads = args[8] } }, lhs, k, v, bias, args[6], ctx.query_sequence_len, args[7], args[9]);
+                    },
+                    inline .scaledDotProductAttention, .scaledDotProductAttentionFull, .causalSelfAttention, .gqaCausalAttention => |op| {
+                        const args: *const Wrapper(op).Arguments = @ptrCast(@alignCast(node.args));
+                        if (op == .scaledDotProductAttentionFull) break :blk try self.requirePredicted(op, args, try dispatch.fullAttention(&self.inner, lhs, k, v, bias, args[5], args[6], args[7], args[8]));
+                        const mode: dispatch.Attention = switch (op) {
+                            .scaledDotProductAttention => .{ .dense = args[4] },
+                            .gqaCausalAttention => .{ .grouped = args[8] },
+                            .causalSelfAttention => .causal,
+                            else => unreachable,
+                        };
+                        const start = if (op == .scaledDotProductAttention) 6 else 5;
+                        break :blk try dispatch.attention(&self.inner, mode, lhs, k, v, bias, args[start], args[start + 1], args[start + 2], args[if (op == .gqaCausalAttention) 9 else start + 3]);
+                    },
+                    else => unreachable,
+                }
+            },
+            inline .fused_linear, .fused_linear_no_bias => |instruction| blk: {
+                const op = if (instruction == .fused_linear) Op.linear else Op.linearNoBias;
+                const args: *const Wrapper(op).Arguments = @ptrCast(@alignCast(node.args));
+                const matrix = node.inputs[1].inner orelse return error.PlanValueUnavailable;
+                const bias = if (op == .linear) node.inputs[2].inner orelse return error.PlanValueUnavailable else null;
+                const start = if (op == .linear) 4 else 3;
+                if (Source.projection(op, node, 0)) |a| node.out.matrix = .{ a.rows, a.out_dim };
+                break :blk try dispatch.linear(&self.inner, lhs, matrix, bias, args[start], args[start + 1], args[start + 2]);
+            },
+            inline .fused_layer_norm, .fused_rms_norm => |instruction| blk: {
+                const op = if (instruction == .fused_layer_norm) Op.layerNorm else Op.rmsNorm;
+                const args: *const Wrapper(op).Arguments = @ptrCast(@alignCast(node.args));
+                const scale = node.inputs[1].inner orelse return error.PlanValueUnavailable;
+                const shift = if (op == .layerNorm) node.inputs[2].inner orelse return error.PlanValueUnavailable else null;
+                const first = if (op == .layerNorm) 4 else 3;
+                node.out.matrix = node.inputs[0].matrix;
+                break :blk try dispatch.normalize(&self.inner, lhs, scale, shift, args[first], args[first + 1], false);
+            },
+            else => blk: {
+                if (node.inputs.len == 1 or std.meta.eql(node.inputs[0].matrix, node.inputs[1].matrix)) node.out.matrix = node.inputs[0].matrix;
+                break :blk try dispatch.elementwise(node.instruction, &self.inner, lhs, if (node.inputs.len == 2) node.inputs[1].inner else null, false);
+            },
+        };
+    }
+
     fn runNode(self: *PlanCompute, node: *Node) anyerror!void {
         if (!self.options.profile) return node.exec(self, node);
         const start = monotonicNs();
@@ -1136,9 +1634,20 @@ pub const PlanCompute = struct {
     /// forward asks the host for something. `ns` is zero. The caller frees
     /// the slice.
     pub fn segmentBreaks(self: *const PlanCompute, allocator: std.mem.Allocator) ![]OpProfile {
+        return callCounts(allocator, &self.eager_by_op);
+    }
+
+    /// Actual opaque dispatches, including cold calls whose operands have
+    /// no known shape yet. Excludes dead nodes, eager breaks and rewrites.
+    /// The caller owns the returned slice.
+    pub fn opaqueCalls(self: *const PlanCompute, allocator: std.mem.Allocator) ![]OpProfile {
+        return callCounts(allocator, &self.opaque_by_op);
+    }
+
+    fn callCounts(allocator: std.mem.Allocator, counts: *const [op_count]u64) ![]OpProfile {
         var out: std.ArrayList(OpProfile) = .empty;
         errdefer out.deinit(allocator);
-        for (self.eager_by_op, 0..) |calls, at| {
+        for (counts, 0..) |calls, at| {
             if (calls != 0) try out.append(allocator, .{ .op = @fromBackingInt(@intCast(at)), .calls = calls, .ns = 0 });
         }
         std.mem.sort(OpProfile, out.items, {}, struct {
@@ -1250,21 +1759,16 @@ pub const PlanCompute = struct {
     /// among rules for one output node, the first that matches wins.
     fn matchRewrites(self: *PlanCompute, nodes: []*Node) !void {
         const allocator = self.arena.allocator();
-        var producers: std.AutoHashMapUnmanaged(*Handle, *Node) = .empty;
-        for (nodes, 0..) |node, i| {
-            node.position = @intCast(i);
-            if (!node.dead and !node.done) try producers.put(allocator, node.out, node);
-        }
         var matched: [max_pattern_nodes]?*Node = undefined;
         var at = nodes.len;
         while (at > 0) {
             at -= 1;
             const root = nodes[at];
-            if (root.dead or root.done or root.absorbed or root.rewrite != null) continue;
+            if (root.done or root.absorbed or root.rewrite != null) continue;
             for (self.options.rewrites) |*rule| {
                 const pattern = rule.pattern;
                 if (pattern.len < 2 or pattern.len > max_pattern_nodes or pattern[pattern.len - 1].op != root.op) continue;
-                if (!matchPattern(pattern, root, &producers, matched[0..pattern.len])) continue;
+                if (!matchPattern(pattern, root, nodes, matched[0..pattern.len])) continue;
                 const found = try allocator.alloc(*Node, pattern.len);
                 for (found, matched[0..pattern.len]) |*slot, node| slot.* = node.?;
                 for (found[0 .. found.len - 1]) |node| node.absorbed = true;
@@ -1278,7 +1782,7 @@ pub const PlanCompute = struct {
 
     const max_pattern_nodes = 16;
 
-    fn matchPattern(pattern: []const PatternNode, root: *Node, producers: *const std.AutoHashMapUnmanaged(*Handle, *Node), matched: []?*Node) bool {
+    fn matchPattern(pattern: []const PatternNode, root: *Node, nodes: []*Node, matched: []?*Node) bool {
         @memset(matched, null);
         matched[pattern.len - 1] = root;
         var reads: [max_pattern_nodes]u32 = @splat(0);
@@ -1286,11 +1790,13 @@ pub const PlanCompute = struct {
         while (i > 0) {
             i -= 1;
             const node = matched[i] orelse return false;
-            if (node.op != pattern[i].op or node.extra.len != 0 or node.dead or node.done or node.absorbed) return false;
+            if (node.op != pattern[i].op or node.extra.len != 0 or node.done or node.absorbed) return false;
             if (i + 1 != pattern.len and node.rewrite != null) return false;
             for (pattern[i].inputs) |edge| {
                 if (edge.from >= i or edge.operand >= node.inputs.len) return false;
-                const producer = producers.get(node.inputs[edge.operand]) orelse return false;
+                const handle = node.inputs[edge.operand];
+                if (!handle.pending) return false;
+                const producer = nodes[handle.producer];
                 if (matched[edge.from]) |existing| {
                     if (existing != producer) return false;
                 } else {
@@ -1364,10 +1870,9 @@ pub const PlanCompute = struct {
     fn tryFuse(self: *PlanCompute, nodes: []*Node, index: usize) !bool {
         const node = nodes[index];
         if (node.extra.len != 0 or !node.out.freed or node.out.pending_uses != 1) return false;
-        const consumer = for (nodes[index + 1 ..]) |candidate| {
-            if (candidate.dead or candidate.done) continue;
-            if (std.mem.indexOfScalar(*Handle, candidate.inputs, node.out) != null) break candidate;
-        } else return false;
+        if (node.consumer == call_ir.external) return false;
+        const consumer = nodes[node.consumer];
+        if (consumer.done) return false;
         if (consumer.extra.len != 0 or consumer.absorbed or consumer.rewrite != null) return false;
         if (self.options.executor.allow_fusion) |allow| {
             if (!allow(self.options.executor.ctx, node.op, consumer.op)) return false;
@@ -1389,7 +1894,7 @@ pub const PlanCompute = struct {
 
     fn releaseInputs(self: *PlanCompute, node: *Node, early: bool) void {
         for (node.inputs) |input| {
-            if (!node.dead) input.pending_uses -= 1;
+            input.pending_uses -= 1;
             if (input.freed and input.pending_uses == 0 and !input.pending) self.release(input, early);
         }
     }
@@ -1408,7 +1913,7 @@ pub const PlanCompute = struct {
     /// Drop a node that will not run.
     fn discard(self: *PlanCompute, node: *Node) void {
         for (node.inputs) |input| {
-            if (!node.dead and input.pending_uses > 0) input.pending_uses -= 1;
+            if (input.pending_uses > 0) input.pending_uses -= 1;
             if (input.freed and input.pending_uses == 0 and !input.pending) self.release(input, false);
         }
         // A later node of the same failed segment may still read this
@@ -1534,12 +2039,12 @@ pub const PlanCompute = struct {
         self.release(handle, false);
     }
 
-    fn appendListing(self: *PlanCompute, nodes: []*Node) !void {
+    fn appendListing(self: *PlanCompute, nodes: []*Node, schedule: call_ir.Schedule) !void {
         const a = self.allocator;
         const header = try std.fmt.allocPrint(a, "segment {d}: {d} nodes\n", .{ self.stats.segments, nodes.len });
         defer a.free(header);
         try self.listing_text.appendSlice(a, header);
-        for (nodes) |node| {
+        for (nodes, schedule.entries) |node, entry| {
             const line = try std.fmt.allocPrint(a, "  %{d} = {s}(", .{ self.localId(node.out) & ~(@as(u64, 1) << 63), @tagName(node.op) });
             defer a.free(line);
             try self.listing_text.appendSlice(a, line);
@@ -1549,7 +2054,9 @@ pub const PlanCompute = struct {
                 defer a.free(text);
                 try self.listing_text.appendSlice(a, text);
             }
-            try self.listing_text.appendSlice(a, if (node.dead) ") dead\n" else ")\n");
+            try self.listing_text.appendSlice(a, if (!entry.live) ") dead " else ") ");
+            try self.listing_text.appendSlice(a, @tagName(entry.instruction));
+            try self.listing_text.append(a, '\n');
         }
     }
 };
@@ -1840,13 +2347,14 @@ fn classify(comptime op: Op) Class {
     const F = FnOf(@FieldType(VTable, name)).?;
     const info = @typeInfo(F).@"fn";
     if (info.param_types.len == 0 or info.param_types[0].? != *anyopaque) return .unsupported;
-    if (comptime std.mem.eql(u8, name, "freeTensor")) return .free;
-    if (comptime std.mem.eql(u8, name, "getWeight")) return .weight;
-    if (comptime traits.isQuery(name)) return .query;
-    // Nested tensor operands and caller-owned execution metadata. Settle
-    // producers first and translate the tensors without copying state into
-    // a segment or predicting a result from an incomplete signature.
-    if (op == .residual or op == .segmentAttentionGrouped or op == .gqaPagedAttention) return .borrowed;
+    const behavior = comptime traits.entry(op).behavior;
+    switch (behavior) {
+        .free => return .free,
+        .weight => return .weight,
+        .query => return .query,
+        .borrowed => return .borrowed,
+        else => {},
+    }
     var deferrable = true;
     for (info.param_types[1..]) |param| switch (paramKind(param.?)) {
         .hidden => return .unsupported,
@@ -1854,7 +2362,7 @@ fn classify(comptime op: Op) Class {
         else => {},
     };
     const R = info.return_type.?;
-    if (deferrable and R == anyerror!void and traits.writesOperand(name)) return .effect;
+    if (deferrable and R == anyerror!void and behavior == .write) return .effect;
     if (!resultSupported(Payload(R))) return .unsupported;
     if (deferrable and (R == anyerror!CT or R == anyerror!?CT or isTensorStruct(Results(R))) and !traits.borrowsOperands(name)) return .lazy;
     return .eager;
@@ -2046,21 +2554,39 @@ fn RegionFallback(comptime F: type, comptime name: []const u8) type {
 /// wrapped backend lacks, or that the plan layer cannot represent, stay
 /// absent so callers take their ordinary fallback.
 fn buildVTable(inner: *const VTable) VTable {
+    var table = bindEntries(inner, null);
+    table.mrope_strided_prefix = inner.mrope_strided_prefix;
+    table.wraps = true;
+    return table;
+}
+
+pub fn traceVTable(comptime callback: anytype) VTable {
+    return bindEntries(null, callback);
+}
+
+/// Generate both vtables from the same field walk. A graph lowering must
+/// survive wrapping by PlanCompute. Reject drift at compile time.
+fn bindEntries(inner: ?*const VTable, comptime callback: anytype) VTable {
     var vtable: VTable = undefined;
-    @setEvalBranchQuota(200_000);
+    @setEvalBranchQuota(2_000_000);
     const fields = @typeInfo(VTable).@"struct";
     inline for (fields.field_names, fields.field_types, fields.field_attrs) |field_name, field_type, field_attrs| {
         if (comptime FnOf(field_type) != null) {
             const op = @field(Op, field_name);
-            if (@typeInfo(field_type) == .optional) {
-                @field(vtable, field_name) = if (comptime classify(op) == .unsupported) null else if (@field(inner, field_name) != null) Wrapper(op).entry else null;
+            if (comptime @TypeOf(callback) != @TypeOf(null)) {
+                if (comptime traits.entry(op).trace) |method| {
+                    if (comptime classify(op) == .unsupported) @compileError("unrecordable graph callback: " ++ field_name);
+                    @field(vtable, field_name) = callback(method, field_type);
+                } else if (comptime field_attrs.defaultValue(field_type)) |value| {
+                    @field(vtable, field_name) = value;
+                } else @compileError("missing required graph callback: " ++ field_name);
+            } else if (@typeInfo(field_type) == .optional) {
+                @field(vtable, field_name) = if (comptime classify(op) == .unsupported) null else if (@field(inner.?, field_name) != null) Wrapper(op).entry else null;
             } else @field(vtable, field_name) = Wrapper(op).entry;
         } else if (comptime field_attrs.defaultValue(field_type)) |value| {
             @field(vtable, field_name) = value;
         } else @compileError("ComputeBackend.VTable field without a default: " ++ field_name);
     }
-    vtable.mrope_strided_prefix = inner.mrope_strided_prefix;
-    vtable.wraps = true;
     return vtable;
 }
 
@@ -2178,7 +2704,7 @@ fn Wrapper(comptime op: Op) type {
         /// `eager`, remembering whether an optional entry declined.
         fn ask(self: *PlanCompute, args: *const Args, sig: u64) R {
             const result = eager(self, args, sig);
-            if (comptime fallible and @typeInfo(Payload(R)) == .optional and !traits.answersByState(@tagName(op))) {
+            if (comptime fallible and @typeInfo(Payload(R)) == .optional and traits.entry(op).behavior != .stateful) {
                 if (result) |value| self.learn(shapeKey(args), value == null) else |_| {}
             }
             return result;
@@ -2200,7 +2726,7 @@ fn Wrapper(comptime op: Op) type {
 
         /// Run now: finish the pending segment first.
         fn eager(self: *PlanCompute, args: *const Args, sig: ?u64) R {
-            const settled = if (comptime traits.isReadback(name) and P(1) == CT) blk: {
+            const settled = if (comptime traits.entry(op).behavior == .readback and P(1) == CT) blk: {
                 const handle = PlanCompute.handleOf(args[1]) catch break :blk false;
                 if (!handle.persistent) self.readback = handle;
                 break :blk handle.persistent;
@@ -2237,11 +2763,17 @@ fn Wrapper(comptime op: Op) type {
         }
 
         fn exec(self: *PlanCompute, node: *Node) anyerror!void {
+            if (node.instruction == .fused_backend_call) {
+                self.stats.ir_backend_calls += 1;
+                self.opaque_by_op[@backingInt(op)] += 1;
+            } else if (node.extra.len != 0) self.stats.ir_group_calls += 1;
             const stored: *const Args = @ptrCast(@alignCast(node.args));
             const call_args = try translate(self, stored);
             const result = try @call(.auto, innerFn(self), call_args);
             if (comptime Payload(R) == void) return;
             const value = if (comptime @typeInfo(Payload(R)) == .optional) result orelse {
+                // Synchronous borrowed calls may decline on any invocation.
+                if (comptime op == .segmentAttention or op == .segmentAttentionGrouped) return;
                 self.outcomes.put(self.allocator, shapeKey(stored), .mixed) catch {};
                 return error.PlanDiverged;
             } else result;
@@ -2252,6 +2784,9 @@ fn Wrapper(comptime op: Op) type {
             inline for (comptime @typeInfo(@TypeOf(value)).@"struct".field_names, 0..) |field_name, i| {
                 const handle = if (i == 0) node.out else node.extra[i - 1];
                 handle.inner = @field(value, field_name);
+                if (comptime op == .linearPair or op == .linearTriple or op == .linearNoBiasPair or op == .linearNoBiasQkv) {
+                    if (PlanCompute.Source.projection(op, node, i)) |a| handle.matrix = .{ a.rows, a.out_dim };
+                }
             }
         }
 
@@ -2332,12 +2867,16 @@ fn Wrapper(comptime op: Op) type {
             var at: usize = 0;
             inline for (1..info.param_types.len) |i| stored[i] = try storeOperand(self, arena, P(i), args[i], inputs, &at);
             const out = try self.newHandle();
+            errdefer self.destroyHandle(out);
             out.pending = true;
             out.freed = true;
             const node = try arena.create(Node);
             node.* = .{ .op = op, .args = stored, .inputs = inputs, .out = out, .exec = exec, .pure = false, .sig = sig, .steps = self.sig_steps, .host_hash = self.sig_host, .opaque_host = self.sig_opaque };
-            try self.nodes.append(self.allocator, node);
+            try self.nodes.ensureUnusedCapacity(self.allocator, 1);
             try self.trace.append(self.allocator, .{ .sig = sig, .null_result = false, .slots = self.sig_slots });
+            node.out.producer = @intCast(self.nodes.items.len);
+            for (node.extra) |other| other.producer = node.out.producer;
+            self.nodes.appendAssumeCapacity(node);
             for (inputs) |input| input.pending_uses += 1;
             self.stats.nodes += 1;
         }
@@ -2368,7 +2907,7 @@ fn Wrapper(comptime op: Op) type {
             errdefer self.destroyHandle(out);
             out.pending = true;
             const node = try arena.create(Node);
-            node.* = .{ .op = op, .args = stored, .inputs = inputs, .out = out, .exec = exec, .fuse = if (has_fusion) fuse else null, .pure = comptime traits.isPure(name), .sig = sig, .steps = self.sig_steps, .host_hash = self.sig_host, .opaque_host = self.sig_opaque };
+            node.* = .{ .op = op, .args = stored, .inputs = inputs, .out = out, .exec = exec, .fuse = if (has_fusion) fuse else null, .pure = comptime traits.entry(op).behavior == .pure, .sig = sig, .steps = self.sig_steps, .host_hash = self.sig_host, .opaque_host = self.sig_opaque };
             const Value = Results(R);
             var value: Value = undefined;
             if (comptime Value == CT) {
@@ -2378,16 +2917,20 @@ fn Wrapper(comptime op: Op) type {
                 const extra = try arena.alloc(*Handle, names.len - 1);
                 var made: usize = 0;
                 errdefer for (extra[0..made]) |other| self.destroyHandle(other);
-                for (extra) |*slot| {
+                for (extra, 1..) |*slot, index| {
                     slot.* = try self.newHandle();
+                    slot.*.port = @intCast(index);
                     slot.*.pending = true;
                     made += 1;
                 }
                 node.extra = extra;
                 inline for (names, 0..) |field_name, i| @field(value, field_name) = @ptrCast(if (i == 0) out else extra[i - 1]);
             }
-            try self.nodes.append(self.allocator, node);
+            try self.nodes.ensureUnusedCapacity(self.allocator, 1);
             try self.trace.append(self.allocator, .{ .sig = sig, .null_result = false, .slots = self.sig_slots });
+            node.out.producer = @intCast(self.nodes.items.len);
+            for (node.extra) |other| other.producer = node.out.producer;
+            self.nodes.appendAssumeCapacity(node);
             for (inputs) |input| input.pending_uses += 1;
             self.stats.nodes += 1;
             return value;
@@ -2426,7 +2969,11 @@ fn Wrapper(comptime op: Op) type {
                     direct[0] = self.inner.ptr;
                     return @call(.auto, innerFn(self), direct);
                 },
-                .borrowed => return eager(self, &args, null),
+                .borrowed => switch (comptime op) {
+                    .gqaPagedAttention => return (try self.runBorrowedAttention(op, args)) orelse error.PlanValueUnavailable,
+                    .segmentAttention, .segmentAttentionGrouped => return self.runBorrowedAttention(op, args),
+                    else => return eager(self, &args, null),
+                },
                 .lazy => return lazy(self, &args),
                 .effect => return effect(self, &args),
                 .eager => {

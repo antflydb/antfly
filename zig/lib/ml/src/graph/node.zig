@@ -947,6 +947,9 @@ pub const OpCode = union(enum) {
     fused_segment_attention: SegmentAttentionAttrs,
     /// Post-autodiff resident operations. Bind all varying policies as inputs.
     fused_training: @import("training_regions.zig").Op,
+    /// Dependency token for a late-bound invocation. A null slot joins
+    /// operands of a variable-arity call. The segment owns all payloads.
+    fused_backend_call: struct { slot: NodeId, opcode: u32 },
 
     pub fn isFused(self: OpCode) bool {
         return switch (self) {

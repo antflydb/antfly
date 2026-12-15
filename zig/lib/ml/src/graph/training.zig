@@ -38,6 +38,122 @@ pub fn jointVjp(executor: anytype, partitions: usize) !f32 {
     return loss;
 }
 
+/// Forward and replay must use identical row ranges and owners. Each
+/// partition starts at ordinal zero. Remote rows need a zero contribution
+/// during capture and no work during replay. Idle ranks still join both sums.
+pub const RowSchedule = struct {
+    rows: usize,
+    width: usize,
+    next_row: usize = 0,
+
+    pub const Span = struct { start: usize, end: usize, local: bool };
+
+    pub fn init(rows: usize, width: usize) !RowSchedule {
+        if (width == 0) return error.EmptyTrainingBatch;
+        return .{ .rows = rows, .width = width };
+    }
+
+    pub fn next(self: *RowSchedule, world: anytype) ?Span {
+        const start = self.next_row;
+        if (start == self.rows) return null;
+        self.next_row += @min(self.rows - start, self.width);
+        return .{ .start = start, .end = self.next_row, .local = world.owns(start / self.width) };
+    }
+};
+
+test "joint VJP partitions cover the tail once and replay on the same rank" {
+    const World = struct {
+        rank: usize,
+        pub fn owns(w: @This(), index: usize) bool {
+            return index % 4 == w.rank;
+        }
+    };
+    try std.testing.expectError(error.EmptyTrainingBatch, RowSchedule.init(7, 0));
+    var counts: [7]u8 = @splat(0);
+    for (0..4) |rank| {
+        const world = World{ .rank = rank };
+        var capture = try RowSchedule.init(7, 3);
+        var replay = capture;
+        var owned: usize = 0;
+        while (capture.next(world)) |span| {
+            try std.testing.expectEqual(span, replay.next(world).?);
+            if (!span.local) continue;
+            for (counts[span.start..span.end]) |*count| count.* += 1;
+            owned += span.end - span.start;
+        }
+        try std.testing.expectEqual(([_]usize{ 3, 3, 1, 0 })[rank], owned);
+        try std.testing.expectEqual(null, replay.next(world));
+    }
+    try std.testing.expectEqualSlices(u8, &[_]u8{ 1, 1, 1, 1, 1, 1, 1 }, &counts);
+}
+
+/// A causal readout consumes the last supervised rows of a sequence.
+/// Keep offsets in elements so BF16 feature and F32 adjoint views always
+/// describe the same tokens. Publication rounds the complete seed once,
+/// after both the frozen and trainable contributions have accumulated.
+pub const SupervisedSuffix = struct {
+    prefix: u32,
+    supervised: u32,
+
+    pub const Publication = enum { f32, bf16_values_f32 };
+
+    pub fn init(rows: usize, labels: usize, width: u32) !SupervisedSuffix {
+        if (labels == 0 or labels > rows or width == 0) return error.InvalidShape;
+        const total = try std.math.mul(u32, std.math.cast(u32, rows) orelse return error.InvalidShape, width);
+        const supervised = @as(u32, @intCast(labels)) * width;
+        return .{ .prefix = total - supervised, .supervised = supervised };
+    }
+
+    pub fn view(self: SupervisedSuffix, comptime T: type, buffer: anytype) !@TypeOf(buffer) {
+        return buffer.borrowRange(try std.math.mul(usize, self.prefix, @sizeOf(T)), try std.math.mul(usize, self.supervised, @sizeOf(T)));
+    }
+
+    pub fn backward(self: SupervisedSuffix, publication: Publication, executor: anytype) !f64 {
+        if (self.prefix != 0) try executor.zeroPrefix(self.prefix);
+        const loss = try executor.readoutVjp(self);
+        if (publication == .bf16_values_f32) try executor.roundSeed(self.prefix + self.supervised);
+        try executor.decoderVjp();
+        return loss;
+    }
+};
+
+test "supervised suffix seeds the matching rows before decoder backward" {
+    const Probe = struct {
+        order: u32 = 0,
+        fail: bool = false,
+        pub fn zeroPrefix(self: *@This(), count: u32) !void {
+            try std.testing.expectEqual(6, count);
+            self.order = self.order * 10 + 1;
+        }
+        pub fn readoutVjp(self: *@This(), layout: SupervisedSuffix) !f64 {
+            try std.testing.expectEqual(4, layout.supervised);
+            self.order = self.order * 10 + 2;
+            if (self.fail) return error.Abort;
+            return 0.75;
+        }
+        pub fn roundSeed(self: *@This(), count: u32) !void {
+            try std.testing.expectEqual(10, count);
+            self.order = self.order * 10 + 3;
+        }
+        pub fn decoderVjp(self: *@This()) !void {
+            self.order = self.order * 10 + 4;
+        }
+    };
+    const plan = try SupervisedSuffix.init(5, 2, 2);
+    var probe = Probe{};
+    try std.testing.expectEqual(@as(f64, 0.75), try plan.backward(.bf16_values_f32, &probe));
+    try std.testing.expectEqual(1234, probe.order);
+    probe = .{};
+    _ = try (try SupervisedSuffix.init(2, 2, 2)).backward(.f32, &probe);
+    try std.testing.expectEqual(24, probe.order);
+    probe = .{ .fail = true };
+    try std.testing.expectError(error.Abort, plan.backward(.bf16_values_f32, &probe));
+    try std.testing.expectEqual(12, probe.order);
+    try std.testing.expectError(error.InvalidShape, SupervisedSuffix.init(1, 2, 1));
+    try std.testing.expectError(error.InvalidShape, SupervisedSuffix.init(1, 0, 1));
+    try std.testing.expectError(error.Overflow, SupervisedSuffix.init(std.math.maxInt(u32), 1, 2));
+}
+
 /// Independent per-example objectives. The VJP produces a fresh local
 /// gradient. Fold the window locally, reduce once, then measure and clip
 /// the *reduced* gradient before touching weights or optimizer state.

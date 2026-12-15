@@ -17,6 +17,7 @@
 # Check native vocabulary-head gradients, exports and cross-version Qwen4
 # continuation on the same frozen features. Use one worker for both binaries.
 set -euo pipefail
+source "$(dirname "$0")/training_sample.sh"
 if [[ $# != 5 ]]; then
     echo "usage: $0 qwen4|gemma4 BASELINE CANDIDATE chats.jsonl|job.json NEW_RESULTS_DIR" >&2
     exit 2
@@ -34,12 +35,13 @@ mkdir "$5"
 root=$(realpath "$5")
 sha256sum "$baseline" "$candidate" "$data" > "$root/inputs.sha256"
 
-run_job() {
+run_head() {
     local bin=$1 run="$root/$2" start=$3
     mkdir "$run"
     if [[ $model == gemma4 ]]; then
         jq --arg path "$run/export" '.output_dir = $path | .steps = 32' "$data" > "$run/job.json"
-        "$bin" "$run/job.json" > "$run/log" 2>&1
+        run_training_sample "$run" "$bin" "$run/job.json"
+        grep -q '^Gemma4 .* rank=0/1$' "$run/log"
         grep '^rank=0 step=' "$run/log" > "$run/updates"
         grep '^rank=0 example=' "$run/log" > "$run/scores"
         test "$(wc -l < "$run/scores")" -eq "$(jq '.examples | length' "$data")"
@@ -50,8 +52,8 @@ run_job() {
         elif [[ $2 == control ]]; then
             extra=(--checkpoint-every 16)
         fi
-        "$bin" train "$ANTFLY_QWEN4_MODEL_DIR" "$data" "$run/export" --feature-cache "$root/features" \
-            --steps 32 --rank 4 --batch-size 3 --save-state "${extra[@]}" > "$run/log" 2>&1
+        run_training_sample "$run" "$bin" train "$ANTFLY_QWEN4_MODEL_DIR" "$data" "$run/export" --feature-cache "$root/features" \
+            --steps 32 --rank 4 --batch-size 3 --save-state "${extra[@]}"
         jq -e --argjson start "$start" --argjson hit "$([[ $2 == control ]] && echo false || echo true)" '
             .resumed_steps == $start and .feature_cache_hit == $hit and .world_size == 1 and
             .steps == 32 and .train_tokens > 0 and (.train_nll_after | type == "number" and isfinite)
@@ -71,7 +73,16 @@ run_job() {
     fi
 }
 
-run_job "$baseline" control 0
-run_job "$candidate" candidate 0
-if [[ $model == qwen4 ]]; then run_job "$candidate" resumed 16; fi
+run_head "$baseline" control 0
+run_head "$candidate" candidate 0
+if [[ $model == qwen4 ]]; then run_head "$candidate" resumed 16; fi
 echo "$model head updates, scores and exports matched"
+
+# Keep cache preparation, checkpoint I/O and resume outside timing.
+if [[ ${ANTFLY_TRAIN_WINDOW:-0} == 1 ]]; then
+    run_job() {
+        run_head "$2" "$1" 0
+        read_training_window "$root/$1" "$1" 32
+    }
+    compare_training_orders window_mean
+fi

@@ -186,6 +186,7 @@ pub fn run(backing: std.mem.Allocator, io: std.Io, c: job.Config, options: Optio
     const limits = @import("embedding_gemma2_cuda.zig").Limits{ .max_device_bytes = @intCast(c.max_device_bytes), .max_host_bytes = @intCast(c.max_host_bytes), .resident_base_bytes = compute.ctx.device_allocations.snapshot().live };
     var adapters = try session.ResidentAdapterState.init(a, &compute, config, train_plan, c.microbatch_size, @max(c.query_max_tokens, c.document_max_tokens), limits, c.seed);
     defer adapters.deinit();
+    const objective_plan = try graph.regions.retrieval(a, true);
     var encoder = try encoder_mod.Encoder.init(a, &compute, config, train_plan, &adapters, limits);
     defer encoder.deinit();
     const train_indices = try a.alloc(u64, @intCast(manifest.train_records));
@@ -256,6 +257,7 @@ pub fn run(backing: std.mem.Allocator, io: std.Io, c: job.Config, options: Optio
             try adapters.beginLogicalBatch(adapters.optimizer_step, adapters.microbatch_step);
             errdefer adapters.abortLogicalBatch();
             var region = ObjectiveRegion{
+                .program = &objective_plan,
                 .a = ba,
                 .world = world,
                 .group = if (group) |*active| active else null,
@@ -279,7 +281,7 @@ pub fn run(backing: std.mem.Allocator, io: std.Io, c: job.Config, options: Optio
             }
             try event(io, .{ .event = "step", .step = adapters.optimizer_step - 1, .loss = loss, .learning_rate = lr, .step_ms = elapsed_ms, .queries = batch.queries.len, .candidates = candidates.len, .tracked_device_bytes = compute.ctx.device_allocations.snapshot().live });
             if (adapters.optimizer_step % c.checkpoint_every_steps == 0) {
-                if (group) |*active| try active.verifyState(&compute.ctx, [_]@TypeOf(adapters.master){ adapters.master, adapters.first_moment, adapters.second_moment });
+                if (group) |*active| try active.verifyState(&compute.ctx, adapters.buffers.weights.checkpoint());
                 if (world.rank == 0)
                     try save(a, c, &adapters, epoch, cursor, total_steps, &fingerprint, &dataset_digest, manifest.preprocessing_sha256, control);
                 last_saved = adapters.optimizer_step;
@@ -289,7 +291,7 @@ pub fn run(backing: std.mem.Allocator, io: std.Io, c: job.Config, options: Optio
         if (paused) break;
     }
     if (last_saved == null or last_saved.? != adapters.optimizer_step) {
-        if (group) |*active| try active.verifyState(&compute.ctx, [_]@TypeOf(adapters.master){ adapters.master, adapters.first_moment, adapters.second_moment });
+        if (group) |*active| try active.verifyState(&compute.ctx, adapters.buffers.weights.checkpoint());
         if (world.rank == 0)
             try save(a, c, &adapters, epoch, cursor, total_steps, &fingerprint, &dataset_digest, manifest.preprocessing_sha256, control);
     }
@@ -320,6 +322,7 @@ fn input(a: std.mem.Allocator, sequences: []const batch_mod.Sequence, maximum: u
 
 const graph = @import("ml").graph.training;
 const ObjectiveRegion = struct {
+    program: *const objective_mod.Program,
     a: std.mem.Allocator,
     world: parallel.World,
     group: ?*parallel.Group,
@@ -330,8 +333,33 @@ const ObjectiveRegion = struct {
     micro: u32,
     control: ?Control,
 
+    fn runRows(self: *@This(), i: usize, comptime backward: bool) !void {
+        const queries = i == 0;
+        const sequences = self.sets[i];
+        var schedule = try graph.RowSchedule.init(sequences.len, self.micro);
+        while (schedule.next(self.world)) |span| {
+            const start: u32 = @intCast(span.start);
+            const count: u32 = @intCast(span.end - span.start);
+            if (!span.local) {
+                if (!backward) try self.objective.remoteRows(queries, start, count);
+                continue;
+            }
+            const padded = try input(self.a, sequences[span.start..span.end], self.limits[i]);
+            defer self.a.free(padded.token_ids);
+            defer self.a.free(padded.attention_mask);
+            if (backward) {
+                const gradient = if (queries) try self.objective.queryGradient(start, count) else try self.objective.candidateGradient(start, count);
+                try self.encoder.replayBackward(padded, gradient, self.control);
+            } else {
+                var output = try self.encoder.encode(padded, self.control);
+                defer self.encoder.releaseOutput(&output);
+                if (queries) try self.objective.captureQueries(start, count, output.buffer) else try self.objective.captureCandidates(start, count, output.buffer);
+            }
+        }
+    }
+
     pub fn forward(self: *@This(), i: usize) !void {
-        try capture(self.a, self.world, self.encoder, self.objective, self.sets[i], self.limits[i], self.micro, i == 0, self.control);
+        try self.runRows(i, false);
     }
     pub fn join(self: *@This(), comptime op: graph.Reduction) !void {
         if (op != .sum) @compileError("expected disjoint embeddings");
@@ -339,53 +367,17 @@ const ObjectiveRegion = struct {
         if (self.group) |group| try group.reduce(buffer.ptr, buffer.len / 4, .sum);
     }
     pub fn loss(self: *@This()) !f32 {
-        return self.objective.evaluate();
+        return self.objective.evaluate(self.program);
     }
     pub fn vjp(self: *@This(), i: usize) !void {
-        try replay(self.a, self.world, self.encoder, self.objective, self.sets[i], self.limits[i], self.micro, i == 0, self.control);
+        try self.runRows(i, true);
     }
     pub fn reduce(self: *@This(), comptime op: graph.Reduction) !void {
         if (op != .sum) @compileError("joint objective already normalized");
         const adapters = self.encoder.adapters;
-        if (self.group) |group| try group.reduce(adapters.current_grad.ptr, @intCast(adapters.layout.total_parameter_elements), .sum);
+        if (self.group) |group| try group.reduce(adapters.buffers.current_grad.ptr, @intCast(adapters.layout.total_parameter_elements), .sum);
     }
 };
-
-fn capture(a: std.mem.Allocator, world: parallel.World, encoder: *encoder_mod.Encoder, objective: *objective_mod.ResidentObjective, sequences: []const batch_mod.Sequence, maximum: u32, micro: u32, queries: bool, control: ?Control) !void {
-    var start: usize = 0;
-    while (start < sequences.len) {
-        const end = @min(sequences.len, start + micro);
-        if (!world.owns(start / micro)) {
-            try objective.remoteRows(queries, @intCast(start), @intCast(end - start));
-            start = end;
-            continue;
-        }
-        const padded = try input(a, sequences[start..end], maximum);
-        defer a.free(padded.token_ids);
-        defer a.free(padded.attention_mask);
-        var output = try encoder.encode(padded, control);
-        defer encoder.releaseOutput(&output);
-        if (queries) try objective.captureQueries(@intCast(start), @intCast(end - start), output.buffer) else try objective.captureCandidates(@intCast(start), @intCast(end - start), output.buffer);
-        start = end;
-    }
-}
-
-fn replay(a: std.mem.Allocator, world: parallel.World, encoder: *encoder_mod.Encoder, objective: *objective_mod.ResidentObjective, sequences: []const batch_mod.Sequence, maximum: u32, micro: u32, queries: bool, control: ?Control) !void {
-    var start: usize = 0;
-    while (start < sequences.len) {
-        const end = @min(sequences.len, start + micro);
-        if (!world.owns(start / micro)) {
-            start = end;
-            continue;
-        }
-        const padded = try input(a, sequences[start..end], maximum);
-        defer a.free(padded.token_ids);
-        defer a.free(padded.attention_mask);
-        const gradient = if (queries) try objective.queryGradient(@intCast(start), @intCast(end - start)) else try objective.candidateGradient(@intCast(start), @intCast(end - start));
-        try encoder.replayBackward(padded, gradient, control);
-        start = end;
-    }
-}
 
 pub fn tensorSpecs(a: std.mem.Allocator, layout: @import("embedding_gemma2_adapter_state.zig").Layout) ![]checkpoint.TensorSpec {
     const specs = try a.alloc(checkpoint.TensorSpec, 169 * 6);

@@ -16,6 +16,9 @@
 //! GPU-resident asymmetric MRL contrastive objective for EG2 training.
 
 const std = @import("std");
+const training_graph = @import("ml").graph.training;
+const regions = training_graph.regions;
+pub const Program = regions.Program(regions.Retrieval);
 const cuda_compute = @import("../ops/cuda/cuda_compute.zig");
 const eg2_module = @import("../ops/cuda/encoder_multimodal.zig");
 const buffer_mod = @import("../ops/cuda/buffer.zig");
@@ -136,10 +139,10 @@ pub const ResidentObjective = struct {
 
     /// Returns the mean weighted loss. This is the sole objective readback;
     /// embeddings, coefficients and gradients remain resident.
-    pub fn evaluate(self: *ResidentObjective) !f32 {
+    pub fn evaluate(self: *ResidentObjective, program: *const Program) !f32 {
         if (self.evaluated != null or self.captured_queries != self.query_count or self.captured_candidates != self.candidate_count)
             return error.InvalidEmbeddingGemma2ObjectiveCapture;
-        var result = try run(self.compute, .{ .embeddings = self.embeddings, .query_count = self.query_count, .candidate_count = self.candidate_count, .valid = self.valid, .targets = self.targets, .dimensions = &.{ 128, 256, 512, 768 }, .temperature = self.temperature });
+        var result = try execute(self.compute, program, .{ .embeddings = self.embeddings, .query_count = self.query_count, .candidate_count = self.candidate_count, .valid = self.valid, .targets = self.targets, .dimensions = &.{ 128, 256, 512, 768 }, .temperature = self.temperature });
         errdefer result.deinit();
         const host_losses = try std.heap.page_allocator.alloc(f32, result.loss_count);
         defer std.heap.page_allocator.free(host_losses);
@@ -182,6 +185,12 @@ pub const ResidentObjective = struct {
 };
 
 pub fn run(compute: *CudaCompute, request: Request) !Result {
+    const program = try regions.retrieval(std.heap.smp_allocator, true);
+    return execute(compute, &program, request);
+}
+
+fn execute(compute: *CudaCompute, program: *const Program, request: Request) !Result {
+    if (program.len == 0 or program.steps()[program.len - 1].dst != .grad) return error.InvalidTrainingGraph;
     try request.validate();
     const module = try compute.encoderMultimodalModule();
     const rows: usize = @as(usize, request.query_count) + request.candidate_count;
@@ -233,40 +242,57 @@ pub fn run(compute: *CudaCompute, request: Request) !Result {
     const objective_weight = 1.0 / @as(f32, @floatFromInt(request.dimensions.len));
     for (request.dimensions, 0..) |dimension, dimension_index| {
         const width: usize = dimension;
-        try module.launchPrefixNormalize(compute.embeddingGemma2TrainingContext(), normalized, request.embeddings, .{ .rows = @intCast(rows), .width = dimension, .input_stride = 768 });
         const query_bytes = try mul(try mul(request.query_count, width), @sizeOf(f32));
-        const candidate_elements = try mul(request.candidate_count, width);
-        const candidate_bytes = try mul(candidate_elements, @sizeOf(f32));
-        const query_normalized = try normalized.borrowRange(0, query_bytes);
-        const candidate_normalized = try normalized.borrowRange(query_bytes, candidate_bytes);
-        const query_gradient = try normalized_gradients.borrowRange(0, query_bytes);
-        const candidate_gradient = try normalized_gradients.borrowRange(query_bytes, candidate_bytes);
+        const candidate_bytes = try mul(try mul(request.candidate_count, width), @sizeOf(f32));
         const loss_offset = try mul(try mul(dimension_index, request.query_count), @sizeOf(f32));
         const losses = DeviceBuffer{ .ptr = result.losses.ptr + loss_offset, .len = @as(usize, request.query_count) * @sizeOf(f32) };
         // Match eager cross_entropy's FP32 tensor boundaries: strict GEMM
         // logits, log_softmax coefficients scaled before the two GEMM VJPs.
         const cublas = try compute.embeddingGemma2TrainingBlas();
         const ctx = compute.embeddingGemma2TrainingContext();
-        try cublas.linear(ctx.stream, @ptrFromInt(logits.ptr), @ptrFromInt(query_normalized.ptr), @ptrFromInt(candidate_normalized.ptr), request.query_count, width, request.candidate_count, false);
-        module.noteCublasF32Matmul();
-        try module.launchContrastiveCoefficients(
-            ctx,
-            coefficients,
-            losses,
-            logits,
-            valid,
-            targets,
-            .{ .queries = request.query_count, .candidates = request.candidate_count, .width = dimension, .temperature = request.temperature, .objective_weight = objective_weight },
-            request.loss_scale,
-        );
-        const similarity = @import("ml").graph.training.Linear{ .rows = request.query_count, .inputs = width, .outputs = request.candidate_count };
-        const dq = similarity.inputGradient();
-        const dc = similarity.weightGradient();
-        try cublas.matrix(ctx.stream, @ptrFromInt(query_gradient.ptr), @ptrFromInt(coefficients.ptr), @ptrFromInt(candidate_normalized.ptr), dq.m, dq.k, dq.n, dq.transpose_left, false, false);
-        module.noteCublasF32Matmul();
-        try cublas.matrix(ctx.stream, @ptrFromInt(candidate_gradient.ptr), @ptrFromInt(coefficients.ptr), @ptrFromInt(query_normalized.ptr), dc.m, dc.k, dc.n, dc.transpose_left, false, false);
-        module.noteCublasF32Matmul();
-        try module.launchPrefixNormalizeVjp(compute.embeddingGemma2TrainingContext(), result.embedding_gradients, normalized_gradients, request.embeddings, .{ .rows = @intCast(rows), .width = dimension, .input_stride = 768 }, 1);
+        const similarity = training_graph.Linear{ .rows = request.query_count, .inputs = width, .outputs = request.candidate_count };
+        var reg = std.EnumArray(regions.Retrieval, DeviceBuffer).initFill(.{});
+        reg.set(.embeddings, request.embeddings);
+        reg.set(.normalized, normalized);
+        reg.set(.logits, logits);
+        reg.set(.loss, coefficients);
+        reg.set(.dq, try normalized_gradients.borrowRange(0, query_bytes));
+        reg.set(.dc, try normalized_gradients.borrowRange(query_bytes, candidate_bytes));
+        reg.set(.grad, result.embedding_gradients);
+        for (program.steps()) |step| {
+            const lhs = reg.get(step.args[0]);
+            const rhs = reg.get(step.args[1]);
+            const dst = reg.get(step.dst);
+            switch (step.op) {
+                .prefix_normalize => try module.launchPrefixNormalize(ctx, dst, lhs, .{ .rows = @intCast(rows), .width = dimension, .input_stride = 768 }),
+                .row_view => reg.set(step.dst, switch (step.args[1]) {
+                    .query_range => try lhs.borrowRange(0, query_bytes),
+                    .candidate_range => try lhs.borrowRange(query_bytes, candidate_bytes),
+                    else => unreachable,
+                }),
+                .linear => {
+                    try cublas.linear(ctx.stream, @ptrFromInt(dst.ptr), @ptrFromInt(lhs.ptr), @ptrFromInt(rhs.ptr), request.query_count, width, request.candidate_count, false);
+                    module.noteCublasF32Matmul();
+                },
+                .contrastive_loss_vjp => try module.launchContrastiveCoefficients(
+                    ctx,
+                    dst,
+                    losses,
+                    lhs,
+                    valid,
+                    targets,
+                    .{ .queries = request.query_count, .candidates = request.candidate_count, .width = dimension, .temperature = request.temperature, .objective_weight = objective_weight },
+                    request.loss_scale,
+                ),
+                .linear_input_vjp, .linear_weight_vjp => {
+                    const product = if (step.op == .linear_input_vjp) similarity.inputGradient() else similarity.weightGradient();
+                    try cublas.matrix(ctx.stream, @ptrFromInt(dst.ptr), @ptrFromInt(lhs.ptr), @ptrFromInt(rhs.ptr), product.m, product.k, product.n, product.transpose_left, false, false);
+                    module.noteCublasF32Matmul();
+                },
+                .prefix_normalize_vjp => try module.launchPrefixNormalizeVjp(ctx, dst, normalized_gradients, reg.get(step.args[2]), .{ .rows = @intCast(rows), .width = dimension, .input_stride = 768 }, 1),
+                else => unreachable,
+            }
+        }
     }
     return result;
 }

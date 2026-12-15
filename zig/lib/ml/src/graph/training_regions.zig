@@ -36,6 +36,11 @@ pub const Op = enum {
     relative_kv_vjp,
     rotary_heads,
     rotary_heads_vjp,
+    pack_heads,
+    unpack_heads,
+    widen_bf16,
+    narrow_bf16,
+    attention_context,
     attention_scores,
     scaled_softmax,
     scaled_softmax_vjp,
@@ -71,6 +76,8 @@ pub const Op = enum {
     packed_attention,
     packed_attention_vjp,
 
+    matrix_product,
+    add_low_rank_bf16,
     frozen_projection,
     vocabulary_loss_vjp,
     frozen_projection_vjp,
@@ -106,10 +113,27 @@ pub const Op = enum {
     stack_attention_vjp,
     stack_sources_vjp,
     controller_bank_vjp,
+    controller_pair,
+    controller_gates,
+    controller_blend,
+    controller_blend_vjp,
+    controller_pair_vjp,
+    controller_message_vjp,
+
+    prefix_normalize,
+    row_view,
+    contrastive_loss_vjp,
+    prefix_normalize_vjp,
+
+    gradient_copy,
+    gradient_sum,
+    gradient_scale,
+    adamw_f32,
 
     fn arity(op: Op) u8 {
         return switch (op) {
-            .expand_block_scaled => 1,
+            .expand_block_scaled, .gradient_copy, .widen_bf16, .narrow_bf16 => 1,
+            .contrastive_loss_vjp, .prefix_normalize_vjp, .adamw_f32 => 4,
             .affine_norm_vjp,
             .dense_vjp,
             .activation_vjp,
@@ -126,11 +150,16 @@ pub const Op = enum {
             .routed_experts_vjp,
             .stack_attention_vjp,
             .controller_bank_vjp,
+            .add_low_rank_bf16,
+            .controller_gates,
+            .controller_blend,
+            .controller_pair_vjp,
             .post_norm_add,
             .conditioned_residual,
             .post_norm_add_vjp,
             .adapter_projection_vjp,
             => 3,
+            .controller_blend_vjp,
             .delta_scan_vjp,
             .gated_rms_vjp,
             .delta_gates_vjp,
@@ -226,6 +255,15 @@ fn Region(comptime V: type) type {
             defer result.deinit();
             const last = try memory.computeLastUse(self.graph.allocator, &result.graph, .{ .validate_schedule = true });
             defer self.graph.allocator.free(last);
+            // A row slice borrows the normalized matrix. Keep its owner
+            // live through both contractions and never release a view as
+            // an independent allocation.
+            var aliases: [std.meta.tags(V).len]node.NodeId = @splat(node.null_node);
+            if (last.len > aliases.len) return error.InvalidTrainingGraph;
+            for (result.graph.nodes.items, 0..) |*n, id| {
+                if (n.op == .fused_training and n.op.fused_training == .row_view) aliases[id] = n.inputs[0];
+            }
+            try memory.computeAliasLastUseInto(last, last, aliases[0..last.len], &.{}, .{ .propagation = .sources });
             var out = Program(V){};
             var names: [std.meta.tags(V).len]?V = @splat(null);
             var it = self.ids.iterator();
@@ -243,7 +281,7 @@ fn Region(comptime V: type) type {
                 // These kernels overwrite their input. A rewrite must never
                 // clobber a saved output or a still-live sibling consumer.
                 const destructive: ?usize = switch (n.op.fused_training) {
-                    .accumulate, .rounded_sum, .layer_scale, .vocabulary_loss_vjp, .scaled_softmax, .scaled_softmax_vjp => 0,
+                    .add_low_rank_bf16, .accumulate, .rounded_sum, .layer_scale, .vocabulary_loss_vjp, .scaled_softmax, .scaled_softmax_vjp => 0,
                     .depthwise_l2_vjp => 3,
                     else => null,
                 };
@@ -256,7 +294,7 @@ fn Region(comptime V: type) type {
                 for (n.getInputs(), 0..) |src, i| {
                     if (src >= id) return error.InvalidTrainingGraph;
                     step.args[i] = names[src] orelse return error.UnboundTrainingInput;
-                    if (last[src] != id or result.graph.node(src).op == .parameter) continue;
+                    if (last[src] != id or aliases[src] != node.null_node or result.graph.node(src).op == .parameter) continue;
                     if (destructive) |index| if (src == n.inputs[index]) continue;
                     step.retire[i] = std.mem.indexOfScalar(node.NodeId, n.getInputs()[0..i], src) == null;
                 }
@@ -414,6 +452,99 @@ pub fn delta(a: Allocator, backward: bool) !Program(Delta) {
     try r.emit(.dgates, .delta_gates_vjp, &.{ .a, .decay, .gates, .dscan }, bundle);
     try r.emit(.dx, .depthwise_l2_vjp, &.{ .mixed, .conv, .qkv, .dscan }, matrix);
     return r.compile(if (backward) &.{ .dx, .dout, .dgates } else &.{.y});
+}
+
+/// Layout bindings specify head replication, reduction, masking and
+/// scaling. Forward retains FP32 probabilities while PV reads BF16.
+/// Backward repacks Q and K after the last read of the context gradient.
+pub const PackedHeads = enum {
+    q_layout,
+    kv_layout,
+    mask,
+    raw_q,
+    raw_k,
+    raw_v,
+    dy,
+    q,
+    k,
+    v,
+    score,
+    wide_score,
+    probabilities,
+    p,
+    context,
+    output,
+    dc,
+    dv,
+    dp,
+    wide_dp,
+    wide_ds,
+    ds,
+    dk,
+    dq,
+    out_v,
+    out_k,
+    out_q,
+};
+
+pub fn packedHeads(a: Allocator, backward: bool) !Program(PackedHeads) {
+    var r = Region(PackedHeads){ .graph = Graph.init(a) };
+    defer r.graph.deinit();
+    for ([_]PackedHeads{ .q_layout, .kv_layout }) |x| try r.input(x, binding);
+    for ([_]PackedHeads{ .raw_q, .raw_k, .raw_v }) |x| try r.input(x, bf);
+    const packed_shape = Shape.init(.bf16, &.{ -1, -1, -1 });
+    const wide = Shape.init(.f32, &.{ -1, -1, -1 });
+    if (!backward) {
+        try r.input(.mask, binding);
+        try r.emit(.q, .pack_heads, &.{ .raw_q, .q_layout }, packed_shape);
+        try r.emit(.k, .pack_heads, &.{ .raw_k, .kv_layout }, packed_shape);
+        try r.emit(.v, .pack_heads, &.{ .raw_v, .kv_layout }, packed_shape);
+        try r.emit(.score, .attention_scores, &.{ .q, .k }, packed_shape);
+        try r.emit(.wide_score, .widen_bf16, &.{.score}, wide);
+        try r.emit(.probabilities, .scaled_softmax, &.{ .wide_score, .mask }, wide);
+        try r.emit(.p, .narrow_bf16, &.{.probabilities}, packed_shape);
+        try r.emit(.context, .attention_context, &.{ .p, .v }, packed_shape);
+        try r.emit(.output, .unpack_heads, &.{ .context, .q_layout }, bf);
+        const plan = try r.compile(&.{ .output, .probabilities });
+        // Reuse K for context, Q for output and score for P.
+        try plan.requireOrder(&.{ .score, .wide_score, .p, .context, .output });
+        return plan;
+    }
+    try r.input(.dy, matrix);
+    try r.input(.probabilities, wide);
+    try r.emit(.dc, .pack_heads, &.{ .dy, .q_layout }, packed_shape);
+    try r.emit(.v, .pack_heads, &.{ .raw_v, .kv_layout }, packed_shape);
+    try r.emit(.p, .narrow_bf16, &.{.probabilities}, packed_shape);
+    try r.emit(.dv, .attention_dv, &.{ .p, .dc }, packed_shape);
+    try r.emit(.out_v, .unpack_heads, &.{ .dv, .kv_layout }, matrix);
+    try r.emit(.dp, .attention_dp, &.{ .dc, .v }, packed_shape);
+    try r.emit(.wide_dp, .widen_bf16, &.{.dp}, wide);
+    try r.emit(.wide_ds, .scaled_softmax_vjp, &.{ .wide_dp, .probabilities, .q_layout }, wide);
+    try r.emit(.ds, .narrow_bf16, &.{.wide_ds}, packed_shape);
+    try r.emit(.k, .pack_heads, &.{ .raw_k, .kv_layout }, packed_shape);
+    try r.emit(.q, .pack_heads, &.{ .raw_q, .q_layout }, packed_shape);
+    try r.emit(.dk, .attention_dk, &.{ .ds, .q }, packed_shape);
+    try r.emit(.out_k, .unpack_heads, &.{ .dk, .kv_layout }, matrix);
+    try r.emit(.dq, .attention_dq, &.{ .ds, .k }, packed_shape);
+    try r.emit(.out_q, .unpack_heads, &.{ .dq, .q_layout }, matrix);
+    const plan = try r.compile(&.{ .out_q, .out_k, .out_v });
+    // P/dP/dS, dC/K, Q/dQ and dV/dK/output Q each share storage.
+    try plan.requireOrder(&.{ .dv, .dp, .wide_dp, .ds });
+    try plan.requireOrder(&.{ .dp, .k });
+    try plan.requireOrder(&.{ .out_v, .dk, .out_k, .dq, .out_q });
+    return plan;
+}
+
+test "packed heads keep the wide tape and release repeated heads before workspace reuse" {
+    const f = try packedHeads(std.testing.allocator, false);
+    const b = try packedHeads(std.testing.allocator, true);
+    try std.testing.expectEqual(9, f.len);
+    try std.testing.expectEqual(15, b.len);
+    try std.testing.expect(!f.steps()[6].retire[0]);
+    try std.testing.expectEqual(PackedHeads.probabilities, b.steps()[7].args[1]);
+    try std.testing.expect(b.steps()[5].retire[0]); // dC
+    try std.testing.expect(b.steps()[11].retire[1]); // Q
+    try std.testing.expectError(error.UnsafeWorkspaceOrder, b.requireOrder(&.{ .dq, .dk }));
 }
 
 pub const Heads = enum {
@@ -659,6 +790,43 @@ test "vision replay keeps all weight derivatives and drops the redundant output 
     }
 }
 
+/// Adapters materialized as a dense weight before the forward. The
+/// optimizer receives separate FP32 gradients after all uses of W have
+/// contributed to dW. Scaling each product after contraction preserves
+/// the rounding order of the resident implementation.
+pub const DenseAdapter = enum { base, left, right, scale, dw, adjustment, effective, da, scaled_a, db, scaled_b };
+
+pub fn denseAdapter(a: Allocator, backward: bool) !Program(DenseAdapter) {
+    var r = Region(DenseAdapter){ .graph = Graph.init(a) };
+    defer r.graph.deinit();
+    for ([_]DenseAdapter{ .left, .right, .dw }) |v| try r.input(v, matrix);
+    try r.input(.base, binding);
+    try r.input(.scale, binding);
+    try r.emit(.adjustment, .matrix_product, &.{ .right, .left }, matrix);
+    // Round to BF16 values in the FP32 product allocation.
+    try r.emit(.effective, .add_low_rank_bf16, &.{ .adjustment, .base, .scale }, matrix);
+    try r.emit(.da, .linear_weight_vjp, &.{ .right, .dw }, matrix);
+    try r.emit(.scaled_a, .gradient_scale, &.{ .da, .scale }, matrix);
+    try r.emit(.db, .linear, &.{ .dw, .left }, matrix);
+    try r.emit(.scaled_b, .gradient_scale, &.{ .db, .scale }, matrix);
+    return r.compile(if (backward) &.{ .scaled_a, .scaled_b } else &.{.effective});
+}
+
+test "materialized low rank adapter only contracts live factors in the required orientation" {
+    const a = std.testing.allocator;
+    const fwd = try denseAdapter(a, false);
+    const vjp = try denseAdapter(a, true);
+    try std.testing.expectEqual(2, fwd.len);
+    try std.testing.expectEqual(4, vjp.len);
+    try fwd.requireOrder(&.{ .adjustment, .effective });
+    try vjp.requireOrder(&.{ .da, .scaled_a, .db, .scaled_b });
+    try std.testing.expect(!fwd.steps()[1].retire[0]);
+    try std.testing.expect(vjp.steps()[1].retire[0] and vjp.steps()[3].retire[0]);
+    try std.testing.expectEqualSlices(DenseAdapter, &.{ .right, .left }, fwd.steps()[0].args[0..2]);
+    try std.testing.expectEqualSlices(DenseAdapter, &.{ .right, .dw }, vjp.steps()[0].args[0..2]);
+    try std.testing.expectEqualSlices(DenseAdapter, &.{ .dw, .left }, vjp.steps()[2].args[0..2]);
+}
+
 pub const Readout = enum { x, frozen, a, b, labels, policy, cached, base, rank, delta, seed, frozen_dx, dz, db, da, dx, combined };
 pub const ReadoutMode = enum { score, weights, features, joint };
 
@@ -709,6 +877,78 @@ pub fn readout(a: Allocator, mode: ReadoutMode, cached: bool, rule: @import("tra
     // input gradient. A legal topological reorder could violate that lease.
     if (mode == .joint or mode == .features) try plan.requireOrder(&.{ .seed, .frozen_dx, .dx, .combined });
     return plan;
+}
+
+/// Lower to backends exposing one LoRA forward and one paired adapter
+/// adjoint. Match the actual operands, not just the number of products.
+/// Reject cached logits and feature gradients rather than silently losing
+/// a requested output. Rows are dynamic at execution.
+pub const FusedReadout = struct {
+    pub const Stage = enum { frozen, adapter, loss, backward };
+    stages: [4]Stage = undefined,
+    len: usize = 0,
+
+    pub fn steps(self: *const FusedReadout) []const Stage {
+        return self.stages[0..self.len];
+    }
+
+    pub fn lower(plan: *const Program(Readout)) !FusedReadout {
+        var out = FusedReadout{};
+        var seen = std.EnumSet(Readout).initMany(&.{});
+        for (plan.steps()) |step| {
+            if (seen.contains(step.dst)) return error.UnsupportedReadoutFusion;
+            const inputs: []const Readout = switch (step.dst) {
+                .base => &.{ .x, .frozen },
+                .rank => &.{ .x, .a },
+                .delta => &.{ .rank, .b },
+                .seed => &.{ .delta, .base, .labels, .policy },
+                .dz => &.{ .seed, .b },
+                .da => &.{ .dz, .x },
+                .db => &.{ .seed, .rank },
+                else => return error.UnsupportedReadoutFusion,
+            };
+            const op: Op = switch (step.dst) {
+                .base => .frozen_projection,
+                .rank, .delta => .linear,
+                .seed => .vocabulary_loss_vjp,
+                .dz => .linear_input_vjp,
+                .da, .db => .linear_weight_vjp,
+                else => unreachable,
+            };
+            if (step.op != op or !std.mem.eql(Readout, inputs, step.args[0..op.arity()])) return error.UnsupportedReadoutFusion;
+            seen.insert(step.dst);
+            const stage: Stage = switch (step.dst) {
+                .base => .frozen,
+                .delta => if (seen.contains(.base) and seen.contains(.rank)) .adapter else return error.UnsupportedReadoutFusion,
+                .seed => if (seen.contains(.delta)) .loss else return error.UnsupportedReadoutFusion,
+                .da, .db, .dz => blk: {
+                    if (!seen.contains(.seed)) return error.UnsupportedReadoutFusion;
+                    if (!seen.contains(.da) or !seen.contains(.db) or !seen.contains(.dz)) continue;
+                    break :blk .backward;
+                },
+                .rank => continue,
+                else => unreachable,
+            };
+            out.stages[out.len] = stage;
+            out.len += 1;
+        }
+        if (!seen.contains(.seed) or (seen.count() != 4 and seen.count() != 7)) return error.UnsupportedReadoutFusion;
+        return out;
+    }
+};
+
+test "paired readout kernels consume exactly the score or both weight gradients" {
+    const a = std.testing.allocator;
+    const rule = @import("training.zig").LowRank{ .linear = .{ .rows = 1, .inputs = 8, .outputs = 16 }, .rank = 2 };
+    const score = try FusedReadout.lower(&try readout(a, .score, false, rule));
+    try std.testing.expectEqualSlices(FusedReadout.Stage, &.{ .frozen, .adapter, .loss }, score.steps());
+    var plan = try readout(a, .weights, false, rule);
+    const weights = try FusedReadout.lower(&plan);
+    try std.testing.expectEqualSlices(FusedReadout.Stage, &.{ .frozen, .adapter, .loss, .backward }, weights.steps());
+    plan.storage[1].args[1] = .b;
+    try std.testing.expectError(error.UnsupportedReadoutFusion, FusedReadout.lower(&plan));
+    try std.testing.expectError(error.UnsupportedReadoutFusion, FusedReadout.lower(&try readout(a, .joint, false, rule)));
+    try std.testing.expectError(error.UnsupportedReadoutFusion, FusedReadout.lower(&try readout(a, .score, true, rule)));
 }
 
 test "readout plans specialize cached logits, scoring and each gradient selection" {
@@ -863,6 +1103,80 @@ test "encoder separates replay and reverse, preserves independent adapters and r
     try std.testing.expectEqual(Encoder.dx, b.steps()[b.len - 1].dst);
 }
 
+/// A two-source controller. The bank binding carries the stream query,
+/// and the normalization binding includes an optional prior destination
+/// adjoint. The pair update publishes destination and message together.
+pub const Controller = enum {
+    input,
+    bank,
+    down,
+    gain,
+    forget,
+    norm,
+    dy,
+    pair,
+    hidden,
+    gates,
+    output,
+    direct,
+    d_gain,
+    d_forget,
+    sum,
+    rank_grad,
+    pair_grad,
+    sources,
+    bank_grad,
+};
+pub const ControllerMode = enum { forward, separate, grouped };
+
+pub fn controller(a: Allocator, mode: ControllerMode) !Program(Controller) {
+    var r = Region(Controller){ .graph = Graph.init(a) };
+    defer r.graph.deinit();
+    for ([_]Controller{ .input, .bank, .norm, .dy }) |v| try r.input(v, binding);
+    for ([_]Controller{ .down, .gain, .forget }) |v| try r.input(v, bf);
+    try r.emit(.pair, .controller_pair, &.{ .input, .bank }, bundle);
+    try r.emit(.hidden, .project_bf16, &.{ .pair, .down }, bf);
+    try r.emit(.gates, .controller_gates, &.{ .hidden, .gain, .forget }, bundle);
+    try r.emit(.output, .controller_blend, &.{ .pair, .gates, .norm }, bf);
+
+    try r.emit(.direct, .controller_blend_vjp, &.{ .pair, .gates, .norm, .dy }, bundle);
+    try r.emit(.d_gain, .project_input_vjp, &.{ .direct, .gain }, matrix);
+    try r.emit(.d_forget, .project_input_vjp, &.{ .direct, .forget }, matrix);
+    try r.emit(.sum, .accumulate, &.{ .d_gain, .d_forget }, matrix);
+    try r.emit(.rank_grad, .narrow_bf16, &.{.sum}, bf);
+    try r.emit(.pair_grad, .project_input_vjp, &.{ .rank_grad, .down }, matrix);
+    try r.emit(.sources, .controller_pair_vjp, &.{ .direct, .pair, .pair_grad }, bundle);
+    try r.emit(.bank_grad, .controller_message_vjp, &.{ .sources, .bank }, bundle);
+    const program = try r.compile(switch (mode) {
+        .forward => &.{.output},
+        .separate => &.{ .sources, .bank_grad },
+        .grouped => &.{.sources},
+    });
+    // The two projections share a conversion scratch. The classic BF16
+    // schedule recycles the packed pair after the last down projection.
+    if (mode != .forward) try program.requireOrder(&.{ .hidden, .direct, .d_gain, .d_forget, .sum, .rank_grad, .pair_grad, .sources });
+    return program;
+}
+
+test "controller gradients preserve lane identity and prune deferred bank publication" {
+    const a = std.testing.allocator;
+    const fwd = try controller(a, .forward);
+    const separate = try controller(a, .separate);
+    const grouped = try controller(a, .grouped);
+    try std.testing.expectEqual(4, fwd.len);
+    try std.testing.expectEqual(Controller.output, fwd.steps()[3].dst);
+    try std.testing.expectEqual(10, grouped.len);
+    try std.testing.expectEqual(11, separate.len);
+    for (separate.steps()[0..grouped.len], grouped.steps()) |x, y| {
+        try std.testing.expectEqual(x.dst, y.dst);
+        try std.testing.expectEqualDeep(x.args, y.args);
+    }
+    try std.testing.expectEqual(Controller.gain, grouped.steps()[4].args[1]);
+    try std.testing.expectEqual(Controller.forget, grouped.steps()[5].args[1]);
+    try std.testing.expectEqual(Controller.sources, grouped.steps()[9].dst);
+    try std.testing.expectEqual(Controller.bank_grad, separate.steps()[10].dst);
+}
+
 pub const Visit = enum {
     stack,
     layer,
@@ -920,4 +1234,120 @@ test "routed visits retain adapter partials and prune unused stack and bank cota
             try std.testing.expectEqual(Visit.stencil, plan.steps()[2].args[1]);
         }
     }
+}
+
+/// One resident parameter slot. Each graph describes fresh logical
+/// results. The lowering can update the first operand in place only after
+/// verifying last use and exclusive storage. Moments are an ordered pair.
+pub const Slot = enum { gradient, partial, factor, weights, moments, policy, saved, sum, mean, scaled, next };
+pub const SlotPhase = enum { first, middle, last, clipped_update, update };
+
+pub fn slotProgram(a: Allocator, phase: SlotPhase) !Program(Slot) {
+    var r = Region(Slot){ .graph = Graph.init(a) };
+    defer r.graph.deinit();
+    try r.input(.gradient, bundle);
+    try r.input(.partial, bundle);
+    try r.input(.factor, binding);
+    try r.input(.weights, bundle);
+    try r.input(.moments, bundle);
+    try r.input(.policy, binding);
+    // Preserve operand order and the destination on the final fold.
+    try r.emit(.saved, .gradient_copy, &.{.gradient}, bundle);
+    const final = phase == .last;
+    try r.emit(.sum, .gradient_sum, if (final) &.{ .gradient, .partial } else &.{ .partial, .gradient }, bundle);
+    try r.emit(.mean, .gradient_scale, &.{ .sum, .factor }, bundle);
+    try r.emit(.scaled, .gradient_scale, &.{ .gradient, .factor }, bundle);
+    try r.emit(.next, .adamw_f32, &.{ .weights, if (phase == .clipped_update) .scaled else .gradient, .moments, .policy }, bundle);
+    const root: Slot = switch (phase) {
+        .first => .saved,
+        .middle => .sum,
+        .last => .mean,
+        .clipped_update, .update => .next,
+    };
+    const plan = try r.compile(&.{root});
+    if (final) {
+        try plan.requireOrder(&.{ .sum, .mean });
+        if (!plan.steps()[1].retire[0]) return error.LiveTrainingInput;
+    }
+    if (phase == .clipped_update) {
+        try plan.requireOrder(&.{ .scaled, .next });
+        if (!plan.steps()[1].retire[1]) return error.LiveTrainingInput;
+    }
+    return plan;
+}
+
+/// Select the graph for a rank-local microbatch. The last result stays
+/// in the caller's gradient for grouped reduction and clipping.
+pub fn foldPhase(micro: usize, count: u32) !?SlotPhase {
+    if (micro >= count) return error.InvalidMicrobatch;
+    if (count == 1) return null;
+    return if (micro == 0) .first else if (micro + 1 == count) .last else .middle;
+}
+
+test "resident FP32 slot prunes unused phases and keeps the final rounding boundary" {
+    const a = std.testing.allocator;
+    try std.testing.expectError(error.InvalidMicrobatch, foldPhase(0, 0));
+    try std.testing.expectError(error.InvalidMicrobatch, foldPhase(2, 2));
+    try std.testing.expect(try foldPhase(0, 1) == null);
+    for ([_]SlotPhase{ .first, .middle, .last }, 0..) |phase, i| try std.testing.expectEqual(phase, (try foldPhase(i, 3)).?);
+    for (std.meta.tags(SlotPhase)) |phase| {
+        const plan = try slotProgram(a, phase);
+        const ops = plan.steps();
+        try std.testing.expectEqual(if (phase == .last or phase == .clipped_update) @as(usize, 2) else 1, ops.len);
+        switch (phase) {
+            .first => try std.testing.expectEqual(Op.gradient_copy, ops[0].op),
+            .middle => try std.testing.expectEqualSlices(Slot, &.{ .partial, .gradient }, ops[0].args[0..2]),
+            .last => {
+                try std.testing.expectEqualSlices(Slot, &.{ .gradient, .partial }, ops[0].args[0..2]);
+                try std.testing.expectEqualSlices(Slot, &.{ .sum, .factor }, ops[1].args[0..2]);
+                try std.testing.expect(ops[1].retire[0]);
+            },
+            .clipped_update => {
+                try std.testing.expectEqualSlices(Slot, &.{ .gradient, .factor }, ops[0].args[0..2]);
+                try std.testing.expectEqualSlices(Slot, &.{ .weights, .scaled, .moments, .policy }, &ops[1].args);
+                try std.testing.expect(ops[1].retire[1]);
+            },
+            .update => try std.testing.expectEqualSlices(Slot, &.{ .weights, .gradient, .moments, .policy }, &ops[0].args),
+        }
+    }
+}
+
+pub const Retrieval = enum { embeddings, width, query_range, candidate_range, mask, targets, policy, normalized, queries, candidates, logits, loss, dq, dc, grad };
+
+/// One prefix width of a weighted contrastive objective. The loss tuple
+/// publishes row losses and a shared coefficient matrix. The two cotangents
+/// are adjacent views of the same matrix for the normalization adjoint.
+pub fn retrieval(a: Allocator, backward: bool) !Program(Retrieval) {
+    var r = Region(Retrieval){ .graph = Graph.init(a) };
+    defer r.graph.deinit();
+    try r.input(.embeddings, matrix);
+    for ([_]Retrieval{ .width, .query_range, .candidate_range, .mask, .targets, .policy }) |v| try r.input(v, binding);
+    try r.emit(.normalized, .prefix_normalize, &.{ .embeddings, .width }, matrix);
+    try r.emit(.queries, .row_view, &.{ .normalized, .query_range }, matrix);
+    try r.emit(.candidates, .row_view, &.{ .normalized, .candidate_range }, matrix);
+    try r.emit(.logits, .linear, &.{ .queries, .candidates }, matrix);
+    try r.emit(.loss, .contrastive_loss_vjp, &.{ .logits, .mask, .targets, .policy }, bundle);
+    try r.emit(.dq, .linear_input_vjp, &.{ .loss, .candidates }, matrix);
+    try r.emit(.dc, .linear_weight_vjp, &.{ .loss, .queries }, matrix);
+    try r.emit(.grad, .prefix_normalize_vjp, &.{ .dq, .dc, .embeddings, .width }, matrix);
+    const plan = try r.compile(if (backward) &.{ .loss, .grad } else &.{.loss});
+    // Logits share the packed gradient storage on device.
+    for (plan.steps()) |step| if (step.dst == .loss and !step.retire[0]) return error.UnsafeWorkspaceOrder;
+    return plan;
+}
+
+test "contrastive objective separates query and candidate views and shares coefficients" {
+    const a = std.testing.allocator;
+    const scores = try retrieval(a, false);
+    const both = try retrieval(a, true);
+    try std.testing.expectEqual(5, scores.len);
+    try std.testing.expectEqual(8, both.len);
+    try std.testing.expectEqualSlices(Retrieval, &.{ .queries, .candidates }, both.steps()[3].args[0..2]);
+    try std.testing.expectEqualSlices(Retrieval, &.{ .loss, .candidates }, both.steps()[5].args[0..2]);
+    try std.testing.expectEqualSlices(Retrieval, &.{ .loss, .queries }, both.steps()[6].args[0..2]);
+    try std.testing.expect(!both.steps()[2].retire[0]);
+    try std.testing.expect(!both.steps()[5].retire[1]);
+    try std.testing.expect(!both.steps()[6].retire[1]);
+    try std.testing.expect(both.steps()[4].retire[0]);
+    try std.testing.expectEqual(Retrieval.grad, both.steps()[7].dst);
 }

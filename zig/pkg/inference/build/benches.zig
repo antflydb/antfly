@@ -394,3 +394,16 @@ pub fn addGliner25(ctx: Context) *std.Build.Module {
     ctx.step("gliner25-trained-check-build", "Build the bounded trained GLiNER2.5 CPU/Metal artifact execution worker").dependOn(&install_gliner25_trained_check.step);
     return gliner25_trained_check_module;
 }
+
+pub fn addPlanInference(ctx: Context) void {
+    const root = ctx.b.createModule(.{
+        .root_source_file = ctx.path("src/plan_inference_bench.zig"),
+        .target = ctx.target,
+        .optimize = ctx.optimize,
+        .link_libc = true,
+    });
+    var imports = ctx.graph.inference_internal_mod.import_table.iterator();
+    while (imports.next()) |entry| root.addImport(entry.key_ptr.*, entry.value_ptr.*);
+    const exe = ctx.b.addExecutable(.{ .name = "bench-plan-inference", .root_module = root });
+    ctx.step("build-plan-inference-bench", "Build an eager and planned CUDA encoder and decoder comparison").dependOn(&ctx.b.addInstallArtifact(exe, .{}).step);
+}

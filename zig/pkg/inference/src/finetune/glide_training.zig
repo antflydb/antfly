@@ -28,7 +28,7 @@ const Shape = @import("../ops/resident_program_ops.zig").Shape;
 const controller = @import("seeded_gradient_trainer.zig");
 const checkpoint = @import("safetensors_checkpoint.zig");
 const parallel = @import("../ops/cuda/data_parallel.zig");
-const Staging = @import("embedding_gemma2_fs.zig").OwnedStagingDir;
+const Staging = @import("checkpoint_publication.zig").OwnedStagingDir;
 const A = std.mem.Allocator;
 const platform = @import("antfly_platform");
 

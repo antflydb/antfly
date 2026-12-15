@@ -138,7 +138,7 @@ pub fn eliminate(allocator: std.mem.Allocator, graph: *const Graph) !CseResult {
 
         // Don't deduplicate parameters or constants.
         switch (n.op) {
-            .parameter, .constant => continue,
+            .parameter, .constant, .fused_backend_call => continue,
             else => {},
         }
 

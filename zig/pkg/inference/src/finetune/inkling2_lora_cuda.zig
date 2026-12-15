@@ -173,7 +173,7 @@ pub const Trainer = struct {
         self.parameters.deinit(ctx);
     }
 
-    fn forward(self: *Trainer, tokens: []const u32, targets: []const u32) !frozen.Batch {
+    fn forward(self: *Trainer, tokens: []const u32, targets: []const u32) !struct { batch: frozen.Batch, suffix: training.SupervisedSuffix } {
         if (tokens.len < targets.len or targets.len == 0 or targets.len > self.head.max_rows or tokens.len > decoder.max_prefill_chunk_rows)
             return error.InvalidInkling2TrainingLength;
         const rows: u32 = @intCast(tokens.len);
@@ -192,18 +192,18 @@ pub const Trainer = struct {
         request.use_native_prefill = rows >= decoder.native_prefill_min_rows;
         try request.appendTrainingGraph(tokens, tape);
         const width = tape.width;
-        const bytes = @as(usize, width) * 2;
-        const supervised = try tape.features.borrowRange((tokens.len - targets.len) * bytes, targets.len * bytes);
+        const suffix = try training.SupervisedSuffix.init(tokens.len, targets.len, width);
+        const supervised = try suffix.view(u16, tape.features);
         // These two planes are first written by the decoder VJP, after
         // the readout consumed the supervised suffix and seeded feature_grad.
-        return frozen.Batch.borrow(ctx, &tape.math, supervised, targets, width, self.head.vocab, tape.get(.ffn_grad), tape.get(.attention_grad));
+        return .{ .suffix = suffix, .batch = try frozen.Batch.borrow(ctx, &tape.math, supervised, targets, width, self.head.vocab, tape.get(.ffn_grad), tape.get(.attention_grad)) };
     }
 
     pub fn evaluate(self: *Trainer, tokens: []const u32, targets: []const u32) !f64 {
         defer if (self.reference != null) ReferenceSchedule.unbind(self.model);
-        var batch = try self.forward(tokens, targets);
-        defer batch.deinit(self.model.ctx);
-        return self.head.evaluate(batch);
+        var result = try self.forward(tokens, targets);
+        defer result.batch.deinit(self.model.ctx);
+        return self.head.evaluate(result.batch);
     }
 
     /// Materialize both the vocabulary and all tied attention gradients.
@@ -212,22 +212,33 @@ pub const Trainer = struct {
     }
 
     pub fn localBackward(self: *Trainer, tokens: []const u32, targets: []const u32) !f64 {
-        const ctx = self.model.ctx;
         defer if (self.reference != null) ReferenceSchedule.unbind(self.model);
-        var batch = try self.forward(tokens, targets);
-        defer batch.deinit(ctx);
+        var result = try self.forward(tokens, targets);
+        defer result.batch.deinit(self.model.ctx);
         const tape = &self.tape.?;
-        const bytes = @as(usize, tape.width) * 4;
-        const skip = tokens.len - targets.len;
-        const grad = tape.get(.feature_grad);
-        if (skip != 0) try tape.math.zeroF32(ctx, grad, @intCast(skip * tape.width));
-        const loss = try self.head.seedTrainingGradient(batch, try grad.borrowRange(skip * bytes, targets.len * bytes));
-        // The vocabulary head consumes an F32 view of a BF16 decoder output.
-        // Its cotangent crosses the same BF16 boundary before decoder backward.
-        if (self.reference != null) try tape.math.roundF32ThroughBf16(ctx, grad, grad, tape.values);
-        try self.model.trainingGraphVjp(tape);
-        return loss;
+        var binding = SeedBinding{ .trainer = self, .tape = tape, .batch = result.batch, .grad = tape.get(.feature_grad) };
+        return result.suffix.backward(if (self.reference != null) .bf16_values_f32 else .f32, &binding);
     }
+
+    const SeedBinding = struct {
+        trainer: *Trainer,
+        tape: *graph.Tape,
+        batch: frozen.Batch,
+        grad: Buffer,
+
+        pub fn zeroPrefix(self: *@This(), count: u32) !void {
+            try self.tape.math.zeroF32(self.trainer.model.ctx, self.grad, count);
+        }
+        pub fn readoutVjp(self: *@This(), suffix: training.SupervisedSuffix) !f64 {
+            return self.trainer.head.seedTrainingGradient(self.batch, try suffix.view(f32, self.grad));
+        }
+        pub fn roundSeed(self: *@This(), count: u32) !void {
+            try self.tape.math.roundF32ThroughBf16(self.trainer.model.ctx, self.grad, self.grad, count);
+        }
+        pub fn decoderVjp(self: *@This()) !void {
+            try self.trainer.model.trainingGraphVjp(self.tape);
+        }
+    };
 
     pub fn gradients(self: *Trainer) [3]Buffer {
         return .{ self.parameters.gradient, self.head.a.gradient, self.head.b.gradient };
@@ -258,10 +269,12 @@ pub const Trainer = struct {
     }
 
     pub fn applyUpdate(self: *Trainer, step: u32, rate: f64) !void {
-        if (step == 0 or step > 16777216 or !frozen.validLearningRate(rate)) return error.InvalidOptimizerState;
+        try self.updateSlots(step, rate, null, 1);
+    }
+
+    fn updateSlots(self: *Trainer, step: u32, rate: f64, window: ?*GradientWindow, scale: f32) !void {
         const ctx = self.model.ctx;
-        try self.parameters.update(ctx, &self.head.optimizer, step, rate);
-        try self.head.update(step, rate);
+        try self.head.optimizer.run(ctx, 3, .{ self.parameters, self.head.a, self.head.b }, step, rate, window, scale);
         try ctx.synchronize();
     }
 };
@@ -281,6 +294,7 @@ pub const UpdateRegion = struct {
     input_tokens: usize = 0,
     supervised: usize = 0,
     attention_gradient_norm: f64 = 0,
+    clip_scale: f32 = 1,
 
     pub fn execute(self: *@This()) !training.Update.Result {
         if (self.window == null or self.examples.len == 0 or self.step == 0) return error.InvalidOptimizerState;
@@ -307,11 +321,10 @@ pub const UpdateRegion = struct {
         return result.gradient_norm;
     }
     pub fn clip(self: *@This(), value: f64) !f32 {
-        const scale = try self.config.clipScale(value);
-        try self.window.?.scale(self.trainer.model.ctx, self.trainer.gradients(), scale);
-        return scale;
+        self.clip_scale = try self.config.clipScale(value);
+        return self.clip_scale;
     }
     pub fn apply(self: *@This()) !void {
-        try self.trainer.applyUpdate(self.step, self.rate);
+        try self.trainer.updateSlots(self.step, self.rate, self.window, self.clip_scale);
     }
 };

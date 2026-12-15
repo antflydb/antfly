@@ -263,10 +263,26 @@ test "CUDA frozen vocabulary LoRA FP32 AdamW reproduces fused optimizer weights 
     };
     const expected_mean = [4]u32{ 0x33013c51, 0xbba3d70c, 0x362f526b, 0x3c3fb15e };
     const expected_variance = [4]u32{ 0x24cf8689, 0x37a3b4f2, 0x2b89dcda, 0x3765a90c };
+    const slots = @import("finetune/cuda_adam_slots.zig");
+    var plan = try slots.Update.init(std.testing.allocator);
+    defer plan.deinit(&ctx);
     for ([_]f32{ 0, 0.01 }, expected_weights) |decay, weights| {
         var p = try training.Parameter.init(std.testing.allocator, &ctx, initial.len, &initial);
         defer p.deinit(&ctx);
+        var window = try @import("finetune/cuda_gradient_window.zig").Window(1).init(std.testing.allocator, &ctx, .{p.gradient}, false, true);
+        defer window.deinit(&ctx);
+        // Reject aliasing across parameters before either slot is mutated.
+        try std.testing.expectError(error.InvalidShape, plan.run(&ctx, 2, .{ p, p }, 1, 0.0002, null, 1));
         for (&gradients, 1..) |*gradient, step| {
+            if (decay == 0) {
+                const factor: f32 = if (step == 1) 0.5 else 1;
+                var raw = gradient.*;
+                for (&raw) |*v| v.* /= factor;
+                try p.gradient.copyFromHost(&ctx, std.mem.asBytes(&raw));
+                try plan.run(&ctx, 1, .{p}, @intCast(step), 0.0002, &window, factor);
+                try ctx.synchronize();
+                continue;
+            }
             try p.gradient.copyFromHost(&ctx, std.mem.asBytes(gradient));
             try optimizer.update(&ctx, .{ p.values, p.gradient, p.first_moment, p.second_moment }, @intCast(step), 0.0002, .{ .weight_decay = decay });
         }
@@ -358,8 +374,11 @@ test "CUDA frozen vocabulary LoRA accumulation and clipping reuse the window" {
     defer ctx.deinit();
     var grad = try cuda.DeviceBuffer.alloc(&ctx, 4 * 4);
     defer grad.free(&ctx);
-    var window = try Window.init(&ctx, .{grad}, true, true);
+    var window = try Window.init(std.testing.allocator, &ctx, .{grad}, true, true);
     defer window.deinit(&ctx);
+    try std.testing.expectError(error.InvalidMicrobatch, window.add(&ctx, .{grad}, 3, 3));
+    try std.testing.expectError(error.InvalidShape, window.add(&ctx, .{window.sums[0]}, 0, 2));
+    try std.testing.expectError(error.InvalidShape, window.add(&ctx, .{try grad.borrowRange(0, 4)}, 0, 2));
     const gradients = [_][4]f32{ .{ 2, -2, 1, 2 }, .{ 1, -4, 4, 0 }, .{ 3, 3, -2, 4 } };
     for (0..2) |_| {
         for (&gradients, 0..) |*row, i| {

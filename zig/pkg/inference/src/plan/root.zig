@@ -286,6 +286,7 @@ pub fn stats_requested() bool {
 pub fn logStats(plan: *const PlanCompute) void {
     const stats = plan.stats;
     std.log.info("plan: {d} forwards ({d} guided), {d} segments, {d} nodes, {d} eager calls, {d} fused, {d} rewritten, {d} dead, {d} as one submission ({d} relaunched), {d} declined", .{ stats.forwards, stats.guided_forwards, stats.segments, stats.nodes, stats.eager_calls, stats.fused_nodes, stats.rewritten_nodes, stats.dead_nodes, stats.frames, stats.relaunched, stats.declined_frames });
+    std.log.info("plan ML IR compiled={d} reused={d} tensor={d} groups={d} opaque={d}", .{ stats.ir_compilations, stats.ir_reuses, stats.ir_tensor_calls, stats.ir_group_calls, stats.ir_backend_calls });
     if (plan.declined_error) |err| {
         std.log.info("plan: last declined frame: {s} at {s}", .{ @errorName(err), if (plan.declined_op) |op| @tagName(op) else "submit" });
     }
@@ -387,6 +388,8 @@ test "plan compute matches eager execution and drops unread work" {
     defer a.free(second);
     try plan.end();
     try std.testing.expectEqualSlices(f32, expected, second);
+    try std.testing.expectEqual(1, plan.stats.ir_compilations);
+    try std.testing.expectEqual(1, plan.stats.ir_reuses);
     try std.testing.expectEqual(@as(u64, 1), plan.stats.guided_forwards);
     try std.testing.expectEqual(@as(u64, 0), plan.stats.divergences);
 
@@ -398,8 +401,321 @@ test "plan compute matches eager execution and drops unread work" {
     defer a.free(third);
     try plan.end();
     try std.testing.expectEqualSlices(f32, expected_extra, third);
+    try std.testing.expectEqual(2, plan.stats.ir_compilations);
     try std.testing.expectEqual(@as(u64, 1), plan.stats.divergences);
     try std.testing.expectEqual(@as(u64, 1), plan.stats.guided_forwards);
+}
+
+test "plan compute rebinds live tensor instructions and changes roots under one key" {
+    const a = std.testing.allocator;
+    var native = try TestBackend.init(a);
+    defer native.deinit(a);
+    const plan = try PlanCompute.create(a, native.cb, .{ .fuse = false });
+    defer plan.destroy();
+    const cb = plan.backend();
+    for (0..3) |i| {
+        const x: f32 = @floatFromInt(i + 1);
+        plan.begin(11);
+        const input = try cb.fromFloat32Shape(&.{ -1, x }, &.{ 1, 2 });
+        const w = try cb.fromFloat32Shape(&.{ 1, 2 }, &.{ 1, 2 });
+        const y = try cb.linearNoBias(input, w, 1, 2, 1);
+        cb.free(w);
+        cb.free(input);
+        const active = try cb.relu(y);
+        cb.free(y);
+        const doubled = try cb.add(active, active);
+        if (i == 2) cb.free(doubled);
+        const result = try cb.toFloat32(if (i == 2) active else doubled, a);
+        defer a.free(result);
+        try std.testing.expectEqual((2 * x - 1) * @as(f32, if (i == 2) 1 else 2), result[0]);
+        cb.free(active);
+        if (i != 2) cb.free(doubled);
+        try plan.end();
+    }
+    try std.testing.expectEqual(1, plan.stats.ir_reuses);
+    try std.testing.expectEqual(2, plan.stats.ir_compilations);
+    try std.testing.expectEqual(8, plan.stats.ir_tensor_calls);
+    try std.testing.expectEqual(1, plan.stats.dead_nodes);
+}
+
+test "plan compute binds resident weights and dynamic rows without capturing parameters" {
+    const a = std.testing.allocator;
+    var native = try TestBackend.init(a);
+    defer native.deinit(a);
+    const plan = try PlanCompute.create(a, native.cb, .{ .fuse = false });
+    defer plan.destroy();
+    const cb = plan.backend();
+    const data = [_]f32{ 1, 2, 3, 4, 5, 6 };
+    for (1..4) |rows| {
+        const v: f32 = @floatFromInt(rows);
+        const dims = [_]i32{ @intCast(rows), 2 };
+        const raw = try native.cb.fromFloat32Shape(data[0 .. 2 * rows], &dims);
+        defer native.cb.free(raw);
+        const w = try native.cb.fromFloat32Shape(&.{ 1, v, -1, 0 }, &.{ 2, 2 });
+        defer native.cb.free(w);
+        const scale = try native.cb.fromFloat32Shape(&.{ v, 1 }, &.{2});
+        defer native.cb.free(scale);
+        const y = try native.cb.linearNoBias(raw, w, rows, 2, 2);
+        defer native.cb.free(y);
+        const norm = try native.cb.rmsNorm(y, scale, 2, v * 0.01);
+        defer native.cb.free(norm);
+        const expected = try native.cb.toFloat32(norm, a);
+        defer a.free(expected);
+        plan.begin(39);
+        const x = try plan.adopt(raw);
+        const m = try plan.adopt(w);
+        const gamma = try plan.adopt(scale);
+        const projected = try cb.linearNoBias(x, m, rows, 2, 2);
+        cb.free(x);
+        cb.free(m);
+        const result = try cb.rmsNorm(projected, gamma, 2, v * 0.01);
+        cb.free(gamma);
+        cb.free(projected);
+        const output = try cb.toFloat32(result, a);
+        defer a.free(output);
+        cb.free(result);
+        try plan.end();
+        try std.testing.expectEqualSlices(f32, expected, output);
+    }
+    try std.testing.expectEqual(1, plan.stats.ir_compilations);
+    try std.testing.expectEqual(2, plan.stats.ir_reuses);
+    try std.testing.expectEqual(6, plan.stats.ir_tensor_calls);
+}
+
+test "plan compute discards construction memory after a long unreachable chain" {
+    const a = std.testing.allocator;
+    var native = try TestBackend.init(a);
+    defer native.deinit(a);
+    const plan = try PlanCompute.create(a, native.cb, .{});
+    defer plan.destroy();
+    const cb = plan.backend();
+    for (0..2) |_| {
+        plan.begin(37);
+        var value = try cb.fromFloat32Shape(&.{1}, &.{1});
+        for (0..512) |_| {
+            const next = try cb.relu(value);
+            cb.free(value);
+            value = next;
+        }
+        cb.free(value);
+        try plan.end();
+        try std.testing.expectEqual(0, plan.scratch.queryCapacity());
+    }
+    try std.testing.expectEqual(1026, plan.stats.dead_nodes);
+    try std.testing.expectEqual(1, plan.stats.ir_reuses);
+}
+
+test "plan compute guards shared tensor schedules by arithmetic mode" {
+    const a = std.testing.allocator;
+    var native = try TestBackend.init(a);
+    defer native.deinit(a);
+    var guides = Guides.init(a);
+    defer guides.deinit();
+    for ([_]ops.GraphDType{ .f32, .bf16, .f16, .f64 }) |dtype| {
+        var backend = native.cb;
+        backend.arithmetic_publication_dtype = dtype;
+        const typed = dtype != .f64;
+        const plan = try PlanCompute.create(a, backend, .{ .guides = &guides, .capture_listing = true, .fuse = false });
+        defer plan.destroy();
+        const cb = plan.backend();
+        plan.begin(43);
+        const input = try cb.fromFloat32Shape(&.{ -1, 2 }, &.{2});
+        const out = try cb.relu(input);
+        cb.free(input);
+        const values = try cb.toFloat32(out, a);
+        defer a.free(values);
+        cb.free(out);
+        try plan.end();
+        try std.testing.expectEqualSlices(f32, &.{ 0, 2 }, values);
+        try std.testing.expectEqual(1, plan.stats.ir_compilations);
+        try std.testing.expectEqual(0, plan.stats.ir_reuses);
+        try std.testing.expectEqual(@as(u64, @intFromBool(typed)), plan.stats.ir_tensor_calls);
+        try std.testing.expectEqual(if (typed) @as(u64, 0) else 2, plan.stats.ir_backend_calls);
+        try std.testing.expect(std.mem.indexOf(u8, plan.listing(), if (typed) "fused_relu" else "fused_backend_call") != null);
+    }
+}
+
+test "plan compute preserves explicit BF16 and FP16 rounding across rebinds" {
+    const a = std.testing.allocator;
+    var native = try TestBackend.init(a);
+    defer native.deinit(a);
+    const plan = try PlanCompute.create(a, native.cb, .{ .capture_listing = true, .fuse = false });
+    defer plan.destroy();
+    const cb = plan.backend();
+    for ([_]ops.GraphDType{ .bf16, .f16 }) |dtype| {
+        for (0..4) |iteration| {
+            plan.begin(8);
+            const sign: f32 = if (iteration % 2 == 0) 1 else -1;
+            const x = try cb.fromFloat32Shape(&.{sign * 1.002}, &.{1});
+            defer cb.free(x);
+            const y = (try cb.tryConvertDType(x, dtype)).?;
+            defer cb.free(y);
+            const z = (try cb.tryConvertDType(y, .f32)).?;
+            defer cb.free(z);
+            const values = try cb.toFloat32(z, a);
+            defer a.free(values);
+            try plan.end();
+            try std.testing.expectEqual(sign * @as(f32, if (dtype == .bf16) 1 else 1.001953125), values[0]);
+        }
+        try std.testing.expectEqual(2, std.mem.count(u8, plan.listing(), "convert_dtype"));
+    }
+    try std.testing.expect(plan.stats.ir_reuses > 0);
+}
+
+test "plan compute rebinds paged requests synchronously and honors failed writes" {
+    const Probe = struct {
+        var calls: usize = 0;
+        var inner: ops.ComputeBackend = undefined;
+        fn run(_: *anyopaque, q: ops.CT, k: ops.CT, v: ops.CT, bias: ?ops.CT, ctx: ops.AttentionContext, b: usize, h: usize, kv: usize, d: usize) anyerror!ops.CT {
+            const i = calls;
+            calls += 1;
+            try std.testing.expect(b == 1 and h == 2 and kv == 1 and d == 2);
+            try std.testing.expect(ctx.layer_index == i and ctx.skip_kv_write == (i % 2 == 1));
+            try std.testing.expect(ctx.mode == .paged_decode and ctx.kv_sequence_len == i + 3);
+            try std.testing.expect(ctx.attn_or_mask.?[0] == i and ctx.sliding_window == i);
+            try std.testing.expect(ctx.attention_sink.per_head_tensor.? == k and k == v and bias.? == q);
+            if (i == 2) return error.InvalidPagedKvBatch;
+            return inner.relu(q);
+        }
+    };
+    const a = std.testing.allocator;
+    var native = try TestBackend.init(a);
+    defer native.deinit(a);
+    Probe.calls = 0;
+    Probe.inner = native.cb;
+    var vt = native.cb.vtable.*;
+    vt.gqaPagedAttention = Probe.run;
+    const planner = try PlanCompute.create(a, .{ .ptr = native.cb.ptr, .vtable = &vt }, .{ .capture_listing = true, .frames = true });
+    defer planner.destroy();
+    const cb = planner.backend();
+    for (0..4) |i| {
+        planner.begin(45);
+        var mask = [_]u8{@intCast(i)};
+        const q = try cb.fromFloat32Shape(&.{ 1, -2, 3, -4 }, &.{ 1, 4 });
+        defer cb.free(q);
+        const k = try cb.fromFloat32Shape(&.{ 1, 2 }, &.{ 1, 2 });
+        defer cb.free(k);
+        const result = cb.gqaPagedAttention(q, k, k, q, .{ .mode = .paged_decode, .attn_or_mask = &mask, .attention_sink = .{ .per_head_tensor = k }, .total_sequence_len = i + 3, .query_sequence_len = 1, .kv_sequence_len = i + 3, .skip_kv_write = i % 2 == 1, .layer_index = i, .sliding_window = i }, 1, 2, 1, 2);
+        mask[0] = 255;
+        try std.testing.expectEqual(i + 1, Probe.calls);
+        if (i == 2) try std.testing.expectError(error.InvalidPagedKvBatch, result) else cb.free(try result);
+        try planner.end();
+        try std.testing.expect(std.mem.indexOf(u8, planner.listing(), "gqaPagedAttention") != null);
+        try std.testing.expect(std.mem.indexOf(u8, planner.listing(), "fused_gqa_causal_attention") != null);
+    }
+    try std.testing.expectEqual(0, planner.stats.ir_backend_calls);
+    try std.testing.expectEqual(6, planner.stats.ir_reuses);
+}
+
+test "plan compute segmented attention rebinds visibility and permits late declines" {
+    const Probe = struct {
+        var calls: usize = 0;
+        var inner: ops.ComputeBackend = undefined;
+        fn run(_: *anyopaque, q: ops.CT, _: ops.CT, v: ops.CT, request: *const ops.SegmentAttentionGrouped) anyerror!?ops.CT {
+            const i = calls;
+            calls += 1;
+            try std.testing.expectEqual(@as(i32, @intCast(i)), request.visibility.query_positions[0]);
+            try std.testing.expect(request.bf16_probability == (i % 2 == 0));
+            try std.testing.expectEqual(@as(f32, @floatFromInt(i + 1)), request.score_scale);
+            try std.testing.expect(request.metadata.? == v);
+            if (i == 1) return null;
+            if (i == 2) return error.InvalidAttentionShape;
+            return inner.add(q, v);
+        }
+        fn decline(_: *anyopaque, _: ops.CT, _: ops.CT, _: ops.CT, _: *const ops.SegmentAttention) anyerror!?ops.CT {
+            return null;
+        }
+    };
+    const a = std.testing.allocator;
+    var native = try TestBackend.init(a);
+    defer native.deinit(a);
+    Probe.calls = 0;
+    Probe.inner = native.cb;
+    var vt = native.cb.vtable.*;
+    vt.segmentAttentionGrouped = Probe.run;
+    vt.segmentAttention = Probe.decline;
+    const planner = try PlanCompute.create(a, .{ .ptr = native.cb.ptr, .vtable = &vt }, .{ .capture_listing = true, .frames = true });
+    defer planner.destroy();
+    const cb = planner.backend();
+    for (0..4) |i| {
+        planner.begin(46);
+        const q = try cb.fromFloat32Shape(&.{ 1, 2 }, &.{ 1, 2 });
+        defer cb.free(q);
+        const kv = try cb.fromFloat32Shape(&.{ 3, 4 }, &.{ 1, 2 });
+        defer cb.free(kv);
+        var pos = [_]i32{@intCast(i)};
+        const visibility = ops.SegmentAttention{ .ranges = &.{ 0, 1, 0, 0, 0, 0 }, .query_positions = &pos, .key_positions = &pos, .queries = 1, .keys = 1, .num_heads = 1, .head_dim = 2 };
+        const result = cb.vtable.segmentAttentionGrouped.?(cb.ptr, q, kv, kv, &.{ .visibility = visibility, .metadata = kv, .num_kv_heads = 1, .score_scale = @floatFromInt(i + 1), .bf16_probability = i % 2 == 0 });
+        pos[0] = 100;
+        try std.testing.expectEqual(i + 1, Probe.calls);
+        switch (i) {
+            1 => try std.testing.expect((try result) == null),
+            2 => try std.testing.expectError(error.InvalidAttentionShape, result),
+            else => cb.free((try result).?),
+        }
+        const out = try cb.segmentAttention(a, q, kv, kv, &visibility);
+        defer cb.free(out);
+        const actual = try cb.toFloat32(out, a);
+        defer a.free(actual);
+        try std.testing.expectEqualSlices(f32, &.{ 3, 4 }, actual);
+        try planner.end();
+        try std.testing.expect(std.mem.indexOf(u8, planner.listing(), "fused_segment_attention") != null);
+    }
+    try std.testing.expectEqual(8, planner.stats.ir_tensor_calls);
+    try std.testing.expect(planner.stats.ir_reuses > 0);
+}
+
+test "plan compute schedules all six local relative attention operands" {
+    const Run = struct {
+        fn run(cb: *const ops.ComputeBackend) !ops.CT {
+            const p = ops.Gemma4AudioLocalAttentionParams{ .rows = 5, .hidden = 4, .heads = 2, .head_dim = 2, .chunk = 2, .context_left = 3, .context = 4, .k_scale = 0.7, .logit_cap = 50, .invalid_value = -1e9, .exclude_farthest_key = true };
+            const x = try cb.fromFloat32Shape(&.{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20 }, &.{ 5, 4 });
+            defer cb.free(x);
+            const rel = try cb.fromFloat32Shape(&.{ 0.1, -0.2, 0.3, 0.4, -0.3, 0.2, -0.1, 0.1, 0.2, -0.4, 0.3, 0.1 }, &.{ 3, 4 });
+            defer cb.free(rel);
+            const scale = try cb.fromFloat32Shape(&.{ 0.7, 0.9 }, &.{2});
+            defer cb.free(scale);
+            const mask = try cb.fromFloat32Shape(&.{ 1, 1, 0, 1, 1 }, &.{5});
+            defer cb.free(mask);
+            return (try cb.gemma4AudioLocalAttention(x, x, x, rel, scale, mask, p)) orelse return error.UnsupportedPrimitiveOp;
+        }
+        fn eval(cb: *const ops.ComputeBackend) ![]f32 {
+            const out = try run(cb);
+            defer cb.free(out);
+            return cb.toFloat32(out, std.testing.allocator);
+        }
+    };
+    const a = std.testing.allocator;
+    var native = try TestBackend.init(a);
+    defer native.deinit(a);
+    const expected = try Run.eval(&native.cb);
+    defer a.free(expected);
+    const planner = try PlanCompute.create(a, native.cb, .{ .capture_listing = true, .frames = false });
+    defer planner.destroy();
+    const cb = planner.backend();
+    for (0..3) |_| {
+        planner.begin(47);
+        const actual = try Run.eval(&cb);
+        defer a.free(actual);
+        try planner.end();
+        try std.testing.expectEqualSlices(f32, expected, actual);
+    }
+    try std.testing.expect(std.mem.indexOf(u8, planner.listing(), "localRelativeAttention") != null);
+    try std.testing.expect(planner.stats.ir_reuses > 0);
+
+    // Semantic recording decomposes the same operation into graph math.
+    var tracer = @import("../graph/tracing_compute.zig").TracingCompute.init(a);
+    defer tracer.deinit();
+    const recorder = try tracer.record(a, 47, null);
+    defer recorder.destroy();
+    const recording = recorder.backend();
+    const output = try Run.run(&recording);
+    defer recording.free(output);
+    try recorder.end();
+    const last = try tracer.markOutput(try recorder.borrow(output));
+    const graph = tracer.getGraph();
+    try std.testing.expect(graph.node(last).op == .where_select);
+    for (0..graph.nodeCount()) |id| try std.testing.expect(graph.node(@intCast(id)).op != .fused_backend_call);
 }
 
 test "plan compute without rewrites runs every node" {
@@ -1278,6 +1594,128 @@ test "plan compute shares recorded plans across plans made per call" {
     }
 }
 
+test "plan compute shares IR across independent recorders without retaining input values" {
+    const a = std.testing.allocator;
+    var native = try TestBackend.init(a);
+    defer native.deinit(a);
+    var guides = Guides.init(a);
+    defer guides.deinit();
+    for (0..3) |i| {
+        const plan = try PlanCompute.create(a, native.cb, .{ .guides = &guides, .fuse = false });
+        defer plan.destroy();
+        const cb = plan.backend();
+        const v: f32 = @floatFromInt(i);
+        const values = [_]f32{ v, -1, 2, 3, 0.25, -0.75 };
+        const expected = try tinyForward(&native.cb, a, &values, false);
+        defer a.free(expected);
+        plan.begin(32);
+        const output = try tinyForward(&cb, a, &values, false);
+        defer a.free(output);
+        try plan.end();
+        try std.testing.expectEqualSlices(f32, expected, output);
+        try std.testing.expectEqual(@as(u64, @intFromBool(i != 0)), plan.stats.ir_reuses);
+        try std.testing.expectEqual(@as(u64, @intFromBool(i == 0)), plan.stats.ir_compilations);
+        try std.testing.expect(plan.stats.ir_tensor_calls > 0);
+    }
+}
+
+test "plan compute CUDA dispatches segmented attention with changing ranges and compact heads" {
+    if (comptime !@import("build_options").enable_cuda) return;
+    const a = std.testing.allocator;
+    try @import("../graph/resident_training_fixture.zig").CudaDevice.requireAvailable();
+    const device = try @import("../ops/cuda/cuda_compute.zig").CudaCompute.create(a);
+    device.glide.cuda = true;
+    const eager = device.computeBackend();
+    defer eager.deinit();
+    const planner = try PlanCompute.create(a, eager, .{ .capture_listing = true });
+    defer planner.destroy();
+    const cb = planner.backend();
+    const zeros: [512]f32 = @splat(0);
+    for (0..4) |i| {
+        planner.begin(99);
+        const first: u32 = @intCast(i % 2);
+        const ranges = [_]u32{ first, first + 1, 0, 0, 0, 0 };
+        for ([_]usize{ 64, 256 }) |dim| {
+            const grouped = dim == 256;
+            const heads: usize = if (grouped) 2 else 1;
+            var values: [512]f32 = undefined;
+            @memset(values[0..dim], 1);
+            @memset(values[dim .. 2 * dim], -2);
+            const q = try cb.fromFloat32Shape(zeros[0 .. dim * heads], &.{ 1, @intCast(dim * heads) });
+            defer cb.free(q);
+            const k = try cb.fromFloat32Shape(zeros[0 .. dim * 2], &.{ 2, @intCast(dim) });
+            defer cb.free(k);
+            const v = try cb.fromFloat32Shape(values[0 .. dim * 2], &.{ 2, @intCast(dim) });
+            defer cb.free(v);
+            const visibility = ops.SegmentAttention{ .ranges = &ranges, .query_positions = &.{0}, .key_positions = &.{ 0, 0 }, .queries = 1, .keys = 2, .num_heads = heads, .head_dim = dim };
+            // Require both device entries to accept. The public ungrouped
+            // call also supports host fallback, which would mask a decline.
+            const out = (if (grouped) try cb.vtable.segmentAttentionGrouped.?(cb.ptr, q, k, v, &.{ .visibility = visibility, .num_kv_heads = 1, .score_scale = 0.0625, .bf16_probability = i >= 2 }) else try cb.vtable.segmentAttention.?(cb.ptr, q, k, v, &visibility)) orelse return error.UnsupportedBackendOp;
+            defer cb.free(out);
+            const actual = try cb.toFloat32(out, a);
+            defer a.free(actual);
+            try std.testing.expectEqual(dim * heads, actual.len);
+            for (actual) |x| try std.testing.expectEqual(if (first == 0) @as(f32, 1) else -2, x);
+        }
+        try planner.end();
+    }
+    try std.testing.expectEqual(8, planner.stats.ir_tensor_calls);
+    try std.testing.expect(planner.stats.ir_reuses > 0);
+}
+
+test "plan compute CUDA rounds BF16 in FP32 transport across schedule reuse" {
+    if (comptime !@import("build_options").enable_cuda) return;
+    const a = std.testing.allocator;
+    try @import("../graph/resident_training_fixture.zig").CudaDevice.requireAvailable();
+    const device = try @import("../ops/cuda/cuda_compute.zig").CudaCompute.create(a);
+    const eager = device.computeBackend();
+    defer eager.deinit();
+    const planner = try PlanCompute.create(a, eager, .{ .capture_listing = true });
+    defer planner.destroy();
+    const cb = planner.backend();
+    for (0..4) |i| {
+        planner.begin(97);
+        const sign: f32 = if (i % 2 == 0) 1 else -1;
+        const x = try cb.fromFloat32Shape(&.{ sign * 1.002, sign * 1.006 }, &.{ 1, 2 });
+        defer cb.free(x);
+        const y = (try cb.tryRoundBf16F32(x)) orelse return error.UnsupportedBackendOp;
+        defer cb.free(y);
+        const values = try cb.toFloat32(y, a);
+        defer a.free(values);
+        try planner.end();
+        try std.testing.expectEqualSlices(f32, &.{ sign, sign * 1.0078125 }, values);
+    }
+    try std.testing.expect(std.mem.indexOf(u8, planner.listing(), "roundBf16F32") != null);
+    try std.testing.expect(planner.stats.ir_reuses > 0);
+    try std.testing.expectEqual(0, planner.stats.ir_backend_calls);
+}
+
+test "plan compute CUDA rebinds input data through the shared tensor executor" {
+    if (comptime !@import("build_options").enable_cuda) return;
+    const a = std.testing.allocator;
+    try @import("../graph/resident_training_fixture.zig").CudaDevice.requireAvailable();
+    const device = try @import("../ops/cuda/cuda_compute.zig").CudaCompute.create(a);
+    const eager = device.computeBackend();
+    defer eager.deinit();
+    const plan = try PlanCompute.create(a, eager, .{ .fuse = false });
+    defer plan.destroy();
+    const cb = plan.backend();
+    for (0..3) |i| {
+        const x: f32 = @floatFromInt(i);
+        const values = [_]f32{ x, -1, 2, 3, 0.25, -0.75 };
+        const expected = try tinyForward(&eager, a, &values, false);
+        defer a.free(expected);
+        plan.begin(98);
+        const output = try tinyForward(&cb, a, &values, false);
+        defer a.free(output);
+        try plan.end();
+        try std.testing.expectEqualSlices(f32, expected, output);
+    }
+    try std.testing.expectEqual(1, plan.stats.ir_compilations);
+    try std.testing.expectEqual(2, plan.stats.ir_reuses);
+    try std.testing.expectEqual(6, plan.stats.ir_tensor_calls);
+}
+
 test "plan compute takes the wrapped backend's tensors with adopt_foreign" {
     const a = std.testing.allocator;
     var native = try TestBackend.init(a);
@@ -1348,6 +1786,186 @@ test "plan compute guides decode steps whose position is a dynamic input" {
     // Steps 6 to 11 follow the plan step 5 recorded under one key.
     try std.testing.expectEqual(@as(u64, 6), plan.stats.guided_forwards);
     try std.testing.expectEqual(@as(u64, 0), plan.stats.divergences);
+}
+
+test "plan compute rebinds host embedding ids rotary offsets and attention masks through tensor IR" {
+    const Forward = struct {
+        fn run(cb: *const ops.ComputeBackend, a: std.mem.Allocator, offset: usize) ![]f32 {
+            const w = try cb.fromFloat32Shape(&.{ 1, 2, 0, 1, 3, -1 }, &.{ 3, 2 });
+            defer cb.free(w);
+            const ids = [_]i64{ 0, @intCast(1 + offset) };
+            const x = try cb.embeddingLookup(w, &ids, 2, 2);
+            defer cb.free(x);
+            const q = try cb.rope(x, 2, 2, 2, 10000, 1, offset, false);
+            defer cb.free(q);
+            const mask = [_]i64{ 1, @intCast(offset) };
+            const y = try cb.scaledDotProductAttention(q, x, x, &mask, null, 1, 2, 1, 2);
+            defer cb.free(y);
+            const z = try cb.gqaCausalAttention(q, x, y, null, 1, 2, 1, 1, 2);
+            defer cb.free(z);
+            const out = try cb.causalSelfAttention(q, y, z, null, 1, 2, 1, 2);
+            defer cb.free(out);
+            return cb.toFloat32(out, a);
+        }
+    };
+    const a = std.testing.allocator;
+    var native = try TestBackend.init(a);
+    defer native.deinit(a);
+    const planner = try PlanCompute.create(a, native.cb, .{ .fuse = false, .capture_listing = true });
+    defer planner.destroy();
+    const cb = planner.backend();
+    for (0..2) |i| {
+        const expected = try Forward.run(&native.cb, a, i);
+        defer a.free(expected);
+        planner.begin(55);
+        const result = try Forward.run(&cb, a, i);
+        defer a.free(result);
+        try planner.end();
+        try std.testing.expectEqualSlices(f32, expected, result);
+        for ([_][]const u8{ "fused_embedding_lookup", "fused_rope", "fused_sdpa", "fused_gqa_causal_attention", "fused_causal_self_attention" }) |name| try std.testing.expect(std.mem.indexOf(u8, planner.listing(), name) != null);
+    }
+    try std.testing.expectEqual(1, planner.stats.ir_compilations);
+    try std.testing.expectEqual(1, planner.stats.ir_reuses);
+    try std.testing.expectEqual(10, planner.stats.ir_tensor_calls);
+    try std.testing.expectEqual(0, planner.stats.ir_backend_calls);
+}
+
+test "plan compute retains residual dimensions across readbacks" {
+    const a = std.testing.allocator;
+    var native = try TestBackend.init(a);
+    defer native.deinit(a);
+    const planner = try PlanCompute.create(a, native.cb, .{ .fuse = false });
+    defer planner.destroy();
+    const cb = planner.backend();
+    for (1..3) |i| {
+        const x: f32 = @floatFromInt(i);
+        planner.begin(19);
+        const input = try cb.fromFloat32Shape(&.{ x, 2 }, &.{ 1, 2 });
+        const w = try cb.fromFloat32Shape(&.{ 1, 0, 0, 1 }, &.{ 2, 2 });
+        const skip = try cb.linearNoBias(input, w, 1, 2, 2);
+        const read = try cb.toFloat32(skip, a);
+        defer a.free(read);
+        const projected = try cb.linearNoBias(input, w, 1, 2, 2);
+        cb.free(input);
+        cb.free(w);
+        const sum = try cb.add(skip, projected);
+        cb.free(skip);
+        cb.free(projected);
+        const out = try cb.toFloat32(sum, a);
+        defer a.free(out);
+        cb.free(sum);
+        try planner.end();
+        try std.testing.expectEqualSlices(f32, &.{ 2 * x, 4 }, out);
+    }
+    try std.testing.expectEqual(6, planner.stats.ir_tensor_calls);
+    try std.testing.expectEqual(0, planner.stats.ir_backend_calls);
+    try std.testing.expectEqual(2, planner.stats.ir_reuses);
+}
+
+test "plan compute promotes an opaque residual when the preceding segment learns its shape" {
+    const a = std.testing.allocator;
+    var native = try TestBackend.init(a);
+    defer native.deinit(a);
+    const planner = try PlanCompute.create(a, native.cb, .{ .fuse = false, .capture_listing = true });
+    defer planner.destroy();
+    const cb = planner.backend();
+    for (0..3) |i| {
+        planner.begin(67);
+        const x = try cb.fromFloat32Shape(&.{ 1, 2 }, &.{ 1, 2 });
+        const residual = if (i == 0) x else blk: {
+            const w = try cb.fromFloat32Shape(&.{ 1, 0, 0, 1 }, &.{ 2, 2 });
+            defer cb.free(w);
+            defer cb.free(x);
+            break :blk try cb.linearNoBias(x, w, 1, 2, 2);
+        };
+        try planner.flush();
+        const y = try cb.fromFloat32Shape(&.{ 2, 3 }, &.{ 1, 2 });
+        const sum = try cb.add(residual, y);
+        cb.free(residual);
+        cb.free(y);
+        const values = try cb.toFloat32(sum, a);
+        defer a.free(values);
+        cb.free(sum);
+        try planner.end();
+        try std.testing.expectEqualSlices(f32, &.{ 3, 5 }, values);
+        try std.testing.expect(std.mem.indexOf(u8, planner.listing(), if (i == 0) "fused_backend_call" else "fused_elem_add") != null);
+    }
+    try std.testing.expectEqual(2, planner.stats.ir_reuses);
+    const untyped = try planner.opaqueCalls(a);
+    defer a.free(untyped);
+    try std.testing.expectEqual(1, untyped.len);
+    try std.testing.expectEqual(.add, untyped[0].op);
+    try std.testing.expectEqual(1, untyped[0].calls);
+}
+
+fn arithmeticForward(cb: *const ops.ComputeBackend, input: f32) ![]f32 {
+    const x = try cb.fromFloat32Shape(&.{ input, 2.25 }, &.{ 1, 2 });
+    defer cb.free(x);
+    const denominator = try cb.fromFloat32Shape(&.{ 1.5, 2 }, &.{ 1, 2 });
+    defer cb.free(denominator);
+    const negative = try cb.primNegate(x);
+    defer cb.free(negative);
+    const absolute = try cb.primAbs(negative);
+    defer cb.free(absolute);
+    const root = try cb.primSqrt(absolute);
+    defer cb.free(root);
+    const inv = try cb.primRsqrt(root);
+    defer cb.free(inv);
+    const logged = try cb.primLog(inv);
+    defer cb.free(logged);
+    const exponent = try cb.primExp(logged);
+    defer cb.free(exponent);
+    const sine = try cb.primSin(exponent);
+    defer cb.free(sine);
+    const cosine = try cb.primCos(exponent);
+    defer cb.free(cosine);
+    const delta = try cb.primSubtract(sine, cosine);
+    defer cb.free(delta);
+    const quotient = try cb.primDivide(delta, denominator);
+    defer cb.free(quotient);
+    const hyperbolic = try cb.primTanh(quotient);
+    defer cb.free(hyperbolic);
+    const erf = try cb.primErf(hyperbolic);
+    defer cb.free(erf);
+    const out = (try cb.geluExact(erf)) orelse return error.UnsupportedPrimitiveOp;
+    defer cb.free(out);
+    return cb.toFloat32(out, std.testing.allocator);
+}
+
+fn checkArithmetic(eager: ops.ComputeBackend) !void {
+    const a = std.testing.allocator;
+    const planner = try PlanCompute.create(a, eager, .{ .fuse = false, .capture_listing = true });
+    defer planner.destroy();
+    const cb = planner.backend();
+    for ([_]f32{ 0.75, 1.25, 3.5 }) |x| {
+        const expected = try arithmeticForward(&eager, x);
+        defer a.free(expected);
+        planner.begin(68);
+        const actual = try arithmeticForward(&cb, x);
+        defer a.free(actual);
+        try planner.end();
+        try std.testing.expectEqualSlices(f32, expected, actual);
+    }
+    try std.testing.expectEqual(39, planner.stats.ir_tensor_calls);
+    try std.testing.expectEqual(0, planner.stats.ir_backend_calls);
+    try std.testing.expect(planner.stats.ir_reuses > 0);
+    try std.testing.expect(std.mem.indexOf(u8, planner.listing(), "fused_gelu_exact") != null);
+}
+
+test "plan compute reuses primitive arithmetic IR with exact GELU" {
+    const a = std.testing.allocator;
+    var native = try TestBackend.init(a);
+    defer native.deinit(a);
+    try checkArithmetic(native.cb);
+    if (comptime @import("build_options").enable_cuda) {
+        try @import("../graph/resident_training_fixture.zig").CudaDevice.requireAvailable();
+        const device = try @import("../ops/cuda/cuda_compute.zig").CudaCompute.create(a);
+        const cuda = device.computeBackend();
+        defer cuda.deinit();
+        const window = try @import("../finetune/cuda_training_window.zig").Window.begin(&device.ctx);
+        try checkArithmetic(cuda);
+        try window.finish(&device.ctx, 1);
+    }
 }
 
 test "plan compute cache attention with grouped key heads matches causal attention" {
@@ -1670,4 +2288,127 @@ test {
     _ = rewrites;
     _ = arena;
     _ = compute;
+}
+
+test "plan compute binds projection pairs and unequal QKV ports as single launches" {
+    const Probe = struct {
+        var native: ops.ComputeBackend = undefined;
+        var launches: usize = 0;
+        fn qkv(_: *anyopaque, x: ops.CT, wq: ops.CT, wk: ops.CT, wv: ops.CT, rows: usize, dim: usize, q: usize, kv: usize) anyerror!?ops.LinearNoBiasTripleResult {
+            launches += 1;
+            return try native.linearNoBiasQkv(x, wq, wk, wv, rows, dim, q, kv);
+        }
+    };
+    const a = std.testing.allocator;
+    var native = try TestBackend.init(a);
+    defer native.deinit(a);
+    Probe.native = native.cb;
+    Probe.launches = 0;
+    var table = native.cb.vtable.*;
+    table.linearNoBiasQkv = Probe.qkv;
+    var backend = native.cb;
+    backend.vtable = &table;
+    const planner = try PlanCompute.create(a, backend, .{ .capture_listing = true, .frames = false });
+    defer planner.destroy();
+    const cb = planner.backend();
+    for (0..4) |i| {
+        planner.begin(901);
+        const value: f32 = @floatFromInt(i + 1);
+        const x = try cb.fromFloat32Shape(&.{ value, 2 }, &.{ 1, 2 });
+        defer cb.free(x);
+        const q = try cb.fromFloat32Shape(&.{ 1, 0, 0, 1 }, &.{ 2, 2 });
+        defer cb.free(q);
+        const k = try cb.fromFloat32Shape(&.{ 2, 1 }, &.{ 1, 2 });
+        defer cb.free(k);
+        const v = try cb.fromFloat32Shape(&.{ 3, 4 }, &.{ 1, 2 });
+        defer cb.free(v);
+        const triple = try cb.linearNoBiasQkv(x, q, k, v, 1, 2, 2, 1);
+        defer cb.free(triple.first);
+        defer cb.free(triple.second);
+        defer cb.free(triple.third);
+        const pair = try cb.linearNoBiasPair(triple.first, k, v, 1, 2, 1);
+        cb.free(pair.first);
+        defer cb.free(pair.second);
+        const total = try cb.add(pair.second, triple.second);
+        defer cb.free(total);
+        const data = try cb.toFloat32(total, a);
+        defer a.free(data);
+        const third = try cb.toFloat32(triple.third, a);
+        defer a.free(third);
+        try planner.end();
+        try std.testing.expectEqualSlices(f32, &.{5 * value + 10}, data);
+        try std.testing.expectEqualSlices(f32, &.{3 * value + 8}, third);
+    }
+    try std.testing.expectEqual(4, Probe.launches);
+    try std.testing.expect(planner.stats.ir_group_calls >= 6);
+    try std.testing.expect(planner.stats.ir_reuses > 0);
+    try std.testing.expect(std.mem.count(u8, planner.listing(), "fused_linear_no_bias") >= 2);
+}
+
+test "plan compute CUDA projects rounded inputs with physical FP16 and BF16 weights" {
+    if (comptime !@import("build_options").enable_cuda) return;
+    const a = std.testing.allocator;
+    try @import("../graph/resident_training_fixture.zig").CudaDevice.requireAvailable();
+    const device = try @import("../ops/cuda/cuda_compute.zig").CudaCompute.create(a);
+    var eager = device.computeBackend();
+    defer eager.deinit();
+    const width = 128;
+    const rows = 16;
+    var shape = [_]i64{ width, width };
+    var weights: [width * width]u16 = @splat(0);
+    var values: [rows * width]f32 = undefined;
+    // Each output selects one input. Both the coefficient and the
+    // activation round differently in the two formats. Check the exact
+    // FP32 product after both operands have been rounded.
+    for ([_]ops.GraphDType{ .f16, .bf16 }) |dtype| {
+        const half = dtype == .f16;
+        const name = if (half) "half.weight" else "brain.weight";
+        for (0..width) |i| weights[i * width + i] = if (half) 0x3c02 else 0x3f80;
+        const tensor = @import("../backends/tensor.zig").Tensor{ .data = std.mem.sliceAsBytes(&weights), .shape = &shape, .name = name, .allocator = a, .owns_data = false, .owns_shape = false, .dtype = if (half) .f16 else .bf16 };
+        if (half) try device.insertF16WeightFromTensor(try a.dupe(u8, name), &tensor) else try device.insertBf16WeightFromTensor(try a.dupe(u8, name), &tensor);
+        try device.ctx.synchronize();
+        eager.arithmetic_publication_dtype = dtype;
+        const graph = @import("ml").graph;
+        var g = graph.Graph.init(a);
+        defer g.deinit();
+        var builder = graph.Builder.init(&g);
+        const input = try builder.parameter("x", graph.Shape.init(.f32, &.{ rows, width }));
+        const matrix = try builder.parameter(name, graph.Shape.init(dtype, &.{ width, width }));
+        const narrowed = try builder.convertDtype(input, dtype);
+        try g.markOutput(try builder.linearNoBias(narrowed, matrix, rows, width, width));
+        const planner = try PlanCompute.create(a, eager, .{ .capture_listing = true, .frames = false });
+        defer planner.destroy();
+        const cb = planner.backend();
+        for (0..4) |pass| {
+            for (&values, 0..) |*v, i| v.* = (if ((i + pass) % 2 == 0) @as(f32, 1) else -1) * (if (i % 3 == 0) @as(f32, 1.002) else 2);
+            planner.begin(405);
+            const x = try cb.fromFloat32Shape(&values, &.{ rows, width });
+            defer cb.free(x);
+            const weight = try cb.getWeight(name);
+            defer cb.free(weight);
+            const rounded = (try cb.tryConvertDType(x, dtype)) orelse return error.UnsupportedTensorType;
+            defer cb.free(rounded);
+            const output = try cb.linearNoBias(rounded, weight, rows, width, width);
+            defer cb.free(output);
+            const got = try cb.toFloat32(output, a);
+            defer a.free(got);
+            try planner.end();
+            const raw = try eager.fromFloat32Shape(&values, &.{ rows, width });
+            defer eager.free(raw);
+            var result = try @import("../graph/interpreter.zig").execute(a, &g, &eager, .{ .runtime_inputs = &.{.{ .node_id = input, .value = raw }} });
+            defer result.deinit(&eager);
+            const actual = try eager.toFloat32(result.outputs[0], a);
+            defer a.free(actual);
+            try std.testing.expectEqualSlices(f32, got, actual);
+            try std.testing.expectEqual(values.len, got.len);
+            for (got, values, 0..) |y, v, i| {
+                const sign: f32 = if (v < 0) -1 else 1;
+                const scalar: f32 = if (half) 1.001953125 else 1;
+                try std.testing.expectEqual(sign * (if (i % 3 == 0) scalar else @as(f32, 2)) * scalar, y);
+            }
+        }
+        try std.testing.expect(planner.stats.ir_reuses > 0);
+        try std.testing.expect(std.mem.indexOf(u8, planner.listing(), "convert_dtype") != null);
+        try std.testing.expect(std.mem.indexOf(u8, planner.listing(), "fused_linear_no_bias") != null);
+    }
 }

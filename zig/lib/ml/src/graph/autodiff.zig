@@ -1408,8 +1408,8 @@ fn applyVjp(
             try accumulate(b, adjoints, ins[0], grad_logits);
         },
 
-        // Already differentiated regions cannot supply higher derivatives.
-        .fused_training => return error.NoVjpRule,
+        // Neither opaque calls nor post-autodiff regions supply a derivative.
+        .fused_backend_call, .fused_training => return error.NoVjpRule,
 
         // ── Fused ops should not appear after lowering ───────────────
         else => {

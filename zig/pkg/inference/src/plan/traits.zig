@@ -18,55 +18,149 @@
 
 const std = @import("std");
 
-/// Entries whose only effect is the tensor they return. A pure node whose
-/// result is freed unread is not run. Anything not listed always runs.
-const pure = [_][]const u8{
-    "linear",       "linearNoBias", "linearRelu",       "linearGelu",     "linearQuickGelu", "linearSilu",
-    "conv1d",       "conv2d",       "add",              "relu",           "gelu",            "geluExact",
-    "geluNew",      "quickGelu",    "sigmoid",          "concat",         "concatRows2D",    "sliceRows2D",
-    "reshape2D",    "zeroTensor",   "fromFloat32Shape", "fromInt32Shape", "layerNorm",       "rmsNorm",
-    "addLayerNorm",
+pub const Op = std.meta.FieldEnum(@import("../ops/ops.zig").ComputeBackend.VTable);
+
+/// The signature determines whether a call can be deferred. This catalog
+/// records the exceptions and the corresponding graph lowering together.
+/// Unlisted entries retain effects and have no optional trace callback.
+pub const Entry = struct {
+    behavior: enum {
+        ordinary,
+        pure, // An unread tensor can be dropped.
+        write, // Ordered mutation with no result.
+        query, // Fixed backend property, no segment boundary.
+        readback, // Shared immutable weights can bypass pending work.
+        stateful, // Optional answer depends on residency, never predict.
+        borrowed, // Settle producers before translating nested operands.
+        free,
+        weight,
+    } = .ordinary,
+    trace: ?[]const u8 = null,
+    tensor: ?@import("ml").graph.calls.Instruction = null,
 };
 
-pub fn isPure(comptime name: []const u8) bool {
-    for (pure) |entry| if (std.mem.eql(u8, entry, name)) return true;
-    return false;
+pub fn entry(comptime op: Op) Entry {
+    return switch (op) {
+        .backendKind => .{ .behavior = .query, .trace = "backendKind" },
+        .deinitBackend => .{ .trace = "deinitBackend" },
+        .freeTensor => .{ .behavior = .free, .trace = "freeTensor" },
+        .getWeight => .{ .behavior = .weight, .trace = "getWeight" },
+        .acquireWeight => .{ .trace = "getWeight" },
+        .prefetchWeightHint => .{ .trace = "prefetchWeightHint" },
+        .drainPrefetchBudget => .{ .trace = "drainPrefetchBudget" },
+        .embeddingLookupTensor => .{ .tensor = .fused_embedding_lookup },
+        .scaledDotProductAttentionFull => .{ .tensor = .fused_sdpa },
+        .embeddingLookup => .{ .tensor = .fused_embedding_lookup, .trace = "embeddingLookup" },
+        .linear => .{ .tensor = .fused_linear, .behavior = .pure, .trace = "linearOp" },
+        .linearNoBias => .{ .tensor = .fused_linear_no_bias, .behavior = .pure, .trace = "linearNoBiasOp" },
+        .layerNorm => .{ .tensor = .fused_layer_norm, .behavior = .pure, .trace = "layerNormOp" },
+        .rmsNorm => .{ .tensor = .fused_rms_norm, .behavior = .pure, .trace = "rmsNormOp" },
+        .gelu => .{ .tensor = .fused_gelu, .behavior = .pure, .trace = "geluOp" },
+        .geluExact => .{ .tensor = .fused_gelu_exact, .behavior = .pure, .trace = "geluExactOp" },
+        .relu => .{ .tensor = .fused_relu, .behavior = .pure, .trace = "reluOp" },
+        .silu => .{ .tensor = .fused_silu, .trace = "siluOp" },
+        .quickGelu => .{ .tensor = .fused_quick_gelu, .behavior = .pure, .trace = "quickGeluOp" },
+        .sigmoid => .{ .tensor = .fused_sigmoid, .behavior = .pure, .trace = "sigmoidOp" },
+        .tanh_act => .{ .tensor = .fused_tanh_act, .trace = "tanhActOp" },
+        .concat => .{ .behavior = .pure, .trace = "concatOp" },
+        .add => .{ .tensor = .fused_elem_add, .behavior = .pure, .trace = "addOp" },
+        .residual => .{ .behavior = .borrowed, .trace = "residualOp" },
+        .addMultiplyScalarTensor => .{ .trace = "addMultiplyScalarTensorOp" },
+        .scaledDotProductAttention => .{ .tensor = .fused_sdpa, .trace = "sdpaOp" },
+        .causalSelfAttention => .{ .tensor = .fused_causal_self_attention, .trace = "causalSelfAttentionOp" },
+        .localRelativeAttention => .{ .trace = "localRelativeOp" },
+        .crossAttention => .{ .trace = "crossAttentionOp" },
+        .relativePositionBias => .{ .trace = "relativePositionBiasOp" },
+        .disentangledRelativeAttention => .{ .trace = "debertaOp" },
+        .disentangledRelativeAttentionBackward => .{ .trace = "debertaBackwardOp" },
+        .windowedSelfAttention => .{ .trace = "windowedSelfAttentionOp" },
+        .channelSelfAttention => .{ .trace = "channelSelfAttentionOp" },
+        .segmentAttention => .{ .behavior = .borrowed, .tensor = .fused_segment_attention, .trace = "segmentAttentionOp" },
+        .segmentAttentionGrouped => .{ .behavior = .borrowed, .tensor = .fused_segment_attention, .trace = "segmentAttentionGroupedOp" },
+        .tokenGridConv2d => .{ .trace = "tokenGridConv2dOp" },
+        .multiply => .{ .tensor = .fused_elem_multiply, .trace = "multiplyOp" },
+        .conv1d => .{ .behavior = .pure, .trace = "conv1dOp" },
+        .conv2d => .{ .behavior = .pure, .trace = "conv2dOp" },
+        .channelLayerNormRelu => .{ .trace = "channelNormReluOp" },
+        .flattenChannelsTimeFreq => .{ .trace = "flattenChannelsOp" },
+        .gluRows => .{ .trace = "gluRowsOp" },
+        .clampScalar => .{ .trace = "clampScalarOp" },
+        .depthwiseCausalConv1d => .{ .trace = "depthwiseCausalOp" },
+        .depthwiseGatedDelta => .{ .trace = "depthwiseGatedDeltaOp" },
+        .rope => .{ .tensor = .fused_rope, .trace = "ropeOp" },
+        .ropePerItem => .{ .trace = "ropePerItemOp" },
+        .visionRope => .{ .trace = "visionRopeOp" },
+        .mrope => .{ .trace = "mropeOp" },
+        .gqaCausalAttention => .{ .tensor = .fused_gqa_causal_attention, .trace = "gqaCausalAttentionOp" },
+        .gqaPagedAttention => .{ .tensor = .fused_gqa_causal_attention, .behavior = .borrowed, .trace = "gqaPagedAttentionOp" },
+        .fromFloat32 => .{ .trace = "fromFloat32Op" },
+        .fromFloat32Shape => .{ .behavior = .pure, .trace = "fromFloat32ShapeOp" },
+        .toFloat32 => .{ .behavior = .readback, .trace = "toFloat32Op" },
+        .multiplyScalar => .{ .trace = "multiplyScalarOp" },
+        .maskedMeanBatch => .{ .trace = "maskedMeanBatchOp" },
+        .tensorShape => .{ .trace = "tensorShapeOp" },
+        .tensorShapeMatches => .{ .trace = "tensorShapeMatchesOp" },
+        .tensorDType => .{ .trace = "tensorDTypeOp" },
+        .roundBf16F32 => .{ .tensor = .convert_dtype, .trace = "roundBf16F32Op" },
+        .convertDType => .{ .tensor = .convert_dtype, .trace = "convertDTypeOp" },
+        .takeRows => .{ .trace = "takeRowsOp" },
+        .zeroTensor => .{ .behavior = .pure, .trace = "zeroTensorOp" },
+        .reshape2d => .{ .trace = "reshape2dOp" },
+        .cloneTensorShape => .{ .trace = "cloneTensorShapeOp" },
+        .sliceLastDim => .{ .trace = "sliceLastDimOp" },
+        .linearNoBiasPair => .{ .trace = "linearNoBiasPairOp" },
+        .linearNoBiasQkv => .{ .trace = "linearNoBiasQkvOp" },
+        .mulMatId => .{ .trace = "moeLinearNoBiasOp" },
+        .moeLinearNoBias => .{ .trace = "moeLinearNoBiasOp" },
+        .moeLinearNoBiasPair => .{ .trace = "moeLinearNoBiasPairOp" },
+        .moeScatterAdd => .{ .trace = "moeScatterAddOp" },
+        .moeSelectRoutes => .{ .trace = "moeSelectRoutesOp" },
+        .setMoeExpertScale => .{ .trace = "setMoeExpertScaleOp" },
+        .evalTensor => .{ .trace = "evalTensorOp" },
+        .argmaxLastRow => .{ .trace = "argmaxLastRowOp" },
+        .negate => .{ .tensor = .neg, .trace = "primitiveNegate" },
+        .sqrtOp => .{ .tensor = .sqrt, .trace = "primitiveSqrtOp" },
+        .rsqrtOp => .{ .tensor = .rsqrt, .trace = "primitiveRsqrtOp" },
+        .expOp => .{ .tensor = .exp, .trace = "primitiveExpOp" },
+        .logOp => .{ .tensor = .log, .trace = "primitiveLogOp" },
+        .sinOp => .{ .tensor = .sin, .trace = "primitiveSinOp" },
+        .cosOp => .{ .tensor = .cos, .trace = "primitiveCosOp" },
+        .tanhOp => .{ .tensor = .tanh, .trace = "primitiveTanhOp" },
+        .erfOp => .{ .tensor = .erf, .trace = "primitiveErfOp" },
+        .absOp => .{ .tensor = .abs, .trace = "primitiveAbsOp" },
+        .subtract => .{ .tensor = .sub, .trace = "primitiveSubtract" },
+        .divide => .{ .tensor = .div, .trace = "primitiveDivide" },
+        .reduceSumOp => .{ .trace = "primitiveReduceSumOp" },
+        .reduceMaxOp => .{ .trace = "primitiveReduceMaxOp" },
+        .reduceMeanOp => .{ .trace = "primitiveReduceMeanOp" },
+        .sliceRows2D => .{ .behavior = .pure, .trace = "sliceRows2DOp" },
+        .fromInt32Shape => .{ .behavior = .pure, .trace = "fromInt32ShapeOp" },
+        .fromConstantBytes => .{ .trace = "fromConstantBytesOp" },
+        .gatherOp => .{ .trace = "primitiveGather" },
+        .lessThan => .{ .trace = "primitiveLessThan" },
+        .whereSelect => .{ .trace = "primitiveWhereSelect" },
+        .reshapeOp => .{ .trace = "primitiveReshape" },
+        .transposeOp => .{ .trace = "primitiveTranspose" },
+        .broadcastInDimOp => .{ .trace = "primitiveBroadcast" },
+        .concatPrimOp => .{ .trace = "primitiveConcat" },
+        .backendTraits => .{ .behavior = .query },
+        .cacheWrite => .{ .behavior = .write },
+        .kvCacheWrite => .{ .behavior = .write },
+        .ensureDeviceResident => .{ .behavior = .stateful },
+        .linearRelu => .{ .behavior = .pure },
+        .linearGelu => .{ .behavior = .pure },
+        .linearQuickGelu => .{ .behavior = .pure },
+        .linearSilu => .{ .behavior = .pure },
+        .geluNew => .{ .behavior = .pure },
+        .concatRows2D => .{ .behavior = .pure },
+        .reshape2D => .{ .behavior = .pure },
+        .addLayerNorm => .{ .behavior = .pure },
+        else => .{},
+    };
 }
 
-/// Entries whose effect is a write into an operand (a long-lived cache), with
-/// no result. The plan defers them like any node, keeps them in recording
-/// order, and never drops one as dead.
-pub fn writesOperand(comptime name: []const u8) bool {
-    for ([_][]const u8{ "cacheWrite", "kvCacheWrite" }) |entry| if (std.mem.eql(u8, entry, name)) return true;
-    return false;
-}
-
-/// Entries that answer from the backend's fixed properties. They take no
-/// tensors, depend on no pending work, and so never end a segment.
-pub fn isQuery(comptime name: []const u8) bool {
-    for ([_][]const u8{ "backendKind", "backendTraits" }) |entry| if (std.mem.eql(u8, entry, name)) return true;
-    return false;
-}
-
-/// Entries that only copy a tensor's contents to the host. Reading a shared
-/// weight this way does not depend on pending work, because weights are
-/// immutable, so it does not end the segment.
-pub fn isReadback(comptime name: []const u8) bool {
-    for ([_][]const u8{"toFloat32"}) |entry| if (std.mem.eql(u8, entry, name)) return true;
-    return false;
-}
-
-/// Entries that keep a caller's slice past the call. They run immediately,
-/// with the caller's memory, instead of being deferred with a copy.
-/// Optional entries whose answer depends on the operands' state, not their
-/// shapes: `ensureDeviceResident` declines a tensor that already is
-/// resident and copies one that is not. Their answers are never predicted
-/// from earlier calls with other operands.
-pub fn answersByState(comptime name: []const u8) bool {
-    for ([_][]const u8{"ensureDeviceResident"}) |entry| if (std.mem.eql(u8, entry, name)) return true;
-    return false;
-}
-
+/// These signatures can keep caller memory after return. Never defer a
+/// borrowed slice by copying it to a segment.
 pub fn borrowsOperands(comptime name: []const u8) bool {
     for ([_][]const u8{ "Borrowed", "ReadOnly", "Mapped", "Alias", "View" }) |marker| {
         if (std.mem.indexOf(u8, name, marker) != null) return true;

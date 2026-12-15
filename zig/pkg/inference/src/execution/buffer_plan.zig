@@ -95,18 +95,7 @@ pub const AllocationKind = enum {
     auxiliary,
 };
 
-pub const PhysicalAllocation = struct {
-    id: AllocationId,
-    kind: AllocationKind,
-    backend: BackendKind,
-    storage: TensorStorageClass,
-    byte_size: u64,
-    first_use: u32,
-    last_use: u32,
-    reusable: bool,
-    alignment: u32 = 1,
-    slot_count: u32 = 0,
-};
+pub const PhysicalAllocation = ml.graph.passes.memory.Allocation(AllocationKind, BackendKind, TensorStorageClass);
 
 pub const TransferEdge = struct {
     source_node: NodeId,
@@ -613,7 +602,7 @@ pub fn build(
             slots[@intCast(source_slot)].roles.transfer_source = true;
             const target_storage = partition_mod.tensorStorageForBackend(part.backend);
             const byte_size = tensorByteSize(slots[@intCast(source_slot)].desc.shape);
-            const transfer_allocation = try appendAllocation(allocator, &allocations, .{
+            const transfer_allocation = try PhysicalAllocation.reserve(allocator, &allocations, .{
                 .kind = .transfer,
                 .backend = part.backend,
                 .storage = target_storage,
@@ -681,26 +670,7 @@ fn assignSlotAllocation(
     if (slot.kind != .allocation) return;
 
     const byte_size = tensorByteSize(slot.desc.shape);
-    if (slot.reusable) {
-        var fit = ml.graph.passes.memory.BestFit{ .required = byte_size };
-        for (allocations.items, 0..) |allocation, i| {
-            if (!allocation.reusable) continue;
-            if (allocation.kind != .tensor) continue;
-            if (allocation.backend != slot.backend or allocation.storage != slot.storage) continue;
-            if (lifetimesOverlap(allocation.first_use, allocation.last_use, slot.first_use, slot.last_use)) continue;
-            fit.consider(i, allocation.byte_size);
-        }
-        if (fit.index) |index| {
-            const allocation = &allocations.items[index];
-            allocation.first_use = @min(allocation.first_use, slot.first_use);
-            allocation.last_use = @max(allocation.last_use, slot.last_use);
-            allocation.slot_count += 1;
-            slot.allocation = allocation.id;
-            return;
-        }
-    }
-
-    slot.allocation = try appendAllocation(allocator, allocations, .{
+    slot.allocation = try PhysicalAllocation.reserve(allocator, allocations, .{
         .kind = .tensor,
         .backend = slot.backend,
         .storage = slot.storage,
@@ -709,40 +679,6 @@ fn assignSlotAllocation(
         .last_use = slot.last_use,
         .reusable = slot.reusable,
     });
-}
-
-const AllocationInit = struct {
-    kind: AllocationKind,
-    backend: BackendKind,
-    storage: TensorStorageClass,
-    byte_size: u64,
-    first_use: u32,
-    last_use: u32,
-    reusable: bool,
-};
-
-fn appendAllocation(
-    allocator: std.mem.Allocator,
-    allocations: *std.ArrayListUnmanaged(PhysicalAllocation),
-    init: AllocationInit,
-) !AllocationId {
-    const id: AllocationId = @intCast(allocations.items.len);
-    try allocations.append(allocator, .{
-        .id = id,
-        .kind = init.kind,
-        .backend = init.backend,
-        .storage = init.storage,
-        .byte_size = init.byte_size,
-        .first_use = init.first_use,
-        .last_use = init.last_use,
-        .reusable = init.reusable,
-        .slot_count = 1,
-    });
-    return id;
-}
-
-fn lifetimesOverlap(a_first: u32, a_last: u32, b_first: u32, b_last: u32) bool {
-    return a_first <= b_last and b_first <= a_last;
 }
 
 fn computeLastUse(allocator: std.mem.Allocator, graph: *const Graph, output_nodes: []const NodeId, positions: []const u32) ![]u32 {

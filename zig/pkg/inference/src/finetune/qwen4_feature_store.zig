@@ -21,7 +21,7 @@ const Context = @import("../ops/cuda/context.zig").CudaContext;
 const cuda = @import("../ops/cuda/buffer.zig");
 const capture = @import("../qwen4_training_features.zig");
 const state = @import("cuda_lora_state.zig");
-const Staging = @import("embedding_gemma2_fs.zig").OwnedStagingDir;
+const Staging = @import("checkpoint_publication.zig").OwnedStagingDir;
 const cwd = std.Io.Dir.cwd();
 const Allocator = std.mem.Allocator;
 const Digest = state.Digest;
@@ -176,8 +176,6 @@ pub const Store = struct {
             try file.writeStreamingAll(self.io, bytes);
             try file.sync(self.io);
         }
-        try state.syncDirectory(self.io, stage.path);
-        try stage.publish(dir);
-        try state.syncDirectory(self.io, std.fs.path.dirname(dir) orelse ".");
+        try stage.publishSynced(dir, null);
     }
 };

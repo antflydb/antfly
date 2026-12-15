@@ -46,6 +46,7 @@ fn sub(x: *Tensor, off: usize, n: usize) !Tensor {
     return x.retainedView(off * 4, n * 4, &.{@intCast(n)});
 }
 const Model = struct {
+    program: graph.Forward,
     flat: Flat,
     slots: [count]Slot,
     names: [modules][]const u8,
@@ -59,6 +60,7 @@ const Model = struct {
         return m.slots[0 .. 2 * m.moduleCount()];
     }
     fn init(m: *Model, arena: std.mem.Allocator, dec: *decoder.Decoder, provider: *Provider, opts: Options) !void {
+        m.program = try training.regions.routedVisit(arena, .forward);
         m.decoder = dec;
         m.provider = provider;
         m.opts = opts;
@@ -125,8 +127,7 @@ const Model = struct {
         m.flat.deinit();
     }
     fn bindings(m: *Model) graph.Parameters {
-        var p: graph.Parameters = undefined;
-        p.head = null;
+        var p: graph.Parameters = .{ .program = &m.program };
         for (0..m.moduleCount()) |i| {
             const x = &m.slots[2 * i];
             const y = &m.slots[2 * i + 1];

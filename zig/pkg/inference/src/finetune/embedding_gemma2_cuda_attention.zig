@@ -16,7 +16,10 @@
 //! Exact bounded resident attention forward/VJP for EG2 training (S <= 512).
 
 const std = @import("std");
-const Attention = @import("ml").graph.training.Attention;
+const training = @import("ml").graph.training;
+const regions = training.regions;
+const Program = regions.Program(regions.PackedHeads);
+const Registers = std.EnumArray(regions.PackedHeads, DeviceBuffer);
 const cuda_compute = @import("../ops/cuda/cuda_compute.zig");
 const buffer_mod = @import("../ops/cuda/buffer.zig");
 const module_mod = @import("../ops/cuda/encoder_multimodal.zig");
@@ -40,9 +43,7 @@ pub const Shape = struct {
 };
 
 pub const ForwardBuffers = struct {
-    q_packed_f32: DeviceBuffer,
-    k_packed_f32: DeviceBuffer,
-    v_packed_f32: DeviceBuffer,
+    packed_scores_bf16: DeviceBuffer,
     scores_f32: DeviceBuffer,
     probabilities_f32: DeviceBuffer,
     context_packed_f32: DeviceBuffer,
@@ -50,129 +51,116 @@ pub const ForwardBuffers = struct {
     workspace: DeviceBuffer,
 };
 
-pub fn forward(compute: *CudaCompute, q_bf16: DeviceBuffer, k_bf16: DeviceBuffer, v_bf16: DeviceBuffer, mask_i64: DeviceBuffer, shape: Shape, buffers: ForwardBuffers) !void {
+/// Q occupies the output until QK finishes. K and V share the context
+/// arena, and the PV contraction overwrites the dead packed K.
+pub fn forward(plan: *const Program, compute: *CudaCompute, q: DeviceBuffer, k: DeviceBuffer, v: DeviceBuffer, mask: DeviceBuffer, shape: Shape, buffers: ForwardBuffers) !void {
     try shape.validate();
-    try validateForward(q_bf16, k_bf16, v_bf16, mask_i64, shape, buffers);
-    return forwardPacked(compute, q_bf16, k_bf16, v_bf16, mask_i64, shape, buffers);
-}
-
-/// Both official attention topologies match eager's flattened B*H GEMMs.
-/// Per-head contractions can choose different BF16 reductions by shape.
-/// Reuse existing arenas: Q occupies the output until QK finishes, K and V
-/// share the F32-sized context arena, and PV overwrites the dead packed K.
-fn forwardPacked(compute: *CudaCompute, q: DeviceBuffer, k: DeviceBuffer, v: DeviceBuffer, mask: DeviceBuffer, shape: Shape, buffers: ForwardBuffers) !void {
-    const module = try compute.encoderMultimodalModule();
-    const ctx = compute.embeddingGemma2TrainingContext();
-    const lt = try compute.embeddingGemma2TrainingCublasLt();
-    const elements = try tensorElements(shape.batch, shape.sequence, shape.query_heads, shape.head_dim);
-    const bytes = try mul(elements, @sizeOf(u16));
-    const head_elements = try mul(shape.sequence, shape.head_dim);
-    const score_stride = try mul(shape.sequence, shape.sequence);
-    const scores = try scoreElements(shape);
-    const batches = try mul(shape.batch, shape.query_heads);
-    const packed_q = try region(buffers.context_bf16, 0, bytes);
-    const packed_k = try region(buffers.context_packed_f32, 0, bytes);
-    const packed_v = try region(buffers.context_packed_f32, bytes, bytes);
-    const packed_scores = try region(buffers.q_packed_f32, 0, try mul(scores, @sizeOf(u16)));
-    try module.launchTrainingPackBhsdBf16(ctx, packed_q, q, shape.batch, shape.sequence, shape.query_heads, shape.query_heads, shape.head_dim, false);
-    try module.launchTrainingPackBhsdBf16(ctx, packed_k, k, shape.batch, shape.sequence, shape.kv_heads, shape.query_heads, shape.head_dim, false);
-    try module.launchTrainingPackBhsdBf16(ctx, packed_v, v, shape.batch, shape.sequence, shape.kv_heads, shape.query_heads, shape.head_dim, false);
-    try lt.matmulEmbeddingGemma2Attention(ctx, packed_scores, packed_q, packed_k, buffers.workspace, shape.sequence, shape.sequence, shape.head_dim, shape.head_dim, shape.head_dim, shape.sequence, batches, head_elements, head_elements, score_stride, false, true, false, 1.0);
-    try module.launchBf16ToF32(ctx, buffers.scores_f32, packed_scores, try count32(scores));
-    try module.launchTrainingSoftmax(ctx, buffers.probabilities_f32, buffers.scores_f32, mask, attentionShape(shape));
-    try module.launchF32ToBf16(ctx, packed_scores, buffers.probabilities_f32, try count32(scores));
-    try lt.matmulEmbeddingGemma2Attention(ctx, packed_k, packed_scores, packed_v, buffers.workspace, shape.sequence, shape.head_dim, shape.sequence, shape.sequence, shape.head_dim, shape.head_dim, batches, score_stride, head_elements, head_elements, false, false, false, 1.0);
-    try module.launchTrainingUnpackBhsdBf16(ctx, buffers.context_bf16, packed_k, shape.batch, shape.sequence, shape.query_heads, shape.query_heads, shape.head_dim, false);
-    module.noteAttentionLaunch();
+    try validateForward(q, k, v, mask, shape, buffers);
+    const bytes = try mul(try tensorElements(shape.batch, shape.sequence, shape.query_heads, shape.head_dim), @sizeOf(u16));
+    const packed_k = try buffers.context_packed_f32.borrowRange(0, bytes);
+    const reg = Registers.initDefault(.{}, .{
+        .raw_q = q,
+        .raw_k = k,
+        .raw_v = v,
+        .mask = mask,
+        .q = try buffers.context_bf16.borrowRange(0, bytes),
+        .k = packed_k,
+        .v = try buffers.context_packed_f32.borrowRange(bytes, bytes),
+        .score = buffers.packed_scores_bf16,
+        .wide_score = buffers.scores_f32,
+        .probabilities = buffers.probabilities_f32,
+        .p = buffers.packed_scores_bf16,
+        .context = packed_k,
+        .output = buffers.context_bf16,
+    });
+    try execute(plan, compute, shape, &reg, buffers.workspace);
+    (try compute.encoderMultimodalModule()).noteAttentionLaunch();
 }
 
 pub const BackwardBuffers = struct {
-    q_packed_f32: DeviceBuffer,
-    k_packed_f32: DeviceBuffer,
-    v_packed_f32: DeviceBuffer,
+    packed_scores_bf16: DeviceBuffer,
     dcontext_packed_f32: DeviceBuffer,
     dprobabilities_f32: DeviceBuffer,
     dscores_f32: DeviceBuffer,
     dq_packed_f32: DeviceBuffer,
-    dk_packed_f32: DeviceBuffer,
-    dv_packed_f32: DeviceBuffer,
     dq_f32: DeviceBuffer,
     dk_f32: DeviceBuffer,
     dv_f32: DeviceBuffer,
     workspace: DeviceBuffer,
 };
 
-pub fn backward(compute: *CudaCompute, q_bf16: DeviceBuffer, k_bf16: DeviceBuffer, v_bf16: DeviceBuffer, probabilities_f32: DeviceBuffer, dcontext_f32: DeviceBuffer, shape: Shape, buffers: BackwardBuffers) !void {
+pub fn backward(plan: *const Program, compute: *CudaCompute, q: DeviceBuffer, k: DeviceBuffer, v: DeviceBuffer, probabilities: DeviceBuffer, dcontext: DeviceBuffer, shape: Shape, buffers: BackwardBuffers) !void {
     try shape.validate();
-    try validateBackward(q_bf16, k_bf16, v_bf16, probabilities_f32, dcontext_f32, shape, buffers);
-    return backwardPacked(compute, q_bf16, k_bf16, v_bf16, probabilities_f32, dcontext_f32, shape, buffers);
+    try validateBackward(q, k, v, probabilities, dcontext, shape, buffers);
+    const bytes = try mul(try tensorElements(shape.batch, shape.sequence, shape.query_heads, shape.head_dim), @sizeOf(u16));
+    const dc = try buffers.dcontext_packed_f32.borrowRange(0, bytes);
+    const packed_q = try buffers.dq_packed_f32.borrowRange(0, bytes);
+    // Repeated KV heads need the full query width before reduction.
+    const grad = try buffers.dq_f32.borrowRange(0, bytes);
+    const reg = Registers.initDefault(.{}, .{
+        .raw_q = q,
+        .raw_k = k,
+        .raw_v = v,
+        .dy = dcontext,
+        .q = packed_q,
+        .k = dc,
+        .v = try buffers.dcontext_packed_f32.borrowRange(bytes, bytes),
+        .dc = dc,
+        .probabilities = probabilities,
+        .p = buffers.packed_scores_bf16,
+        .dp = buffers.packed_scores_bf16,
+        .wide_dp = buffers.dprobabilities_f32,
+        .wide_ds = buffers.dscores_f32,
+        .ds = buffers.packed_scores_bf16,
+        .dq = packed_q,
+        .dk = grad,
+        .dv = grad,
+        .out_q = buffers.dq_f32,
+        .out_k = buffers.dk_f32,
+        .out_v = buffers.dv_f32,
+    });
+    try execute(plan, compute, shape, &reg, buffers.workspace);
 }
 
-fn backwardPacked(compute: *CudaCompute, q: DeviceBuffer, k: DeviceBuffer, v: DeviceBuffer, probabilities: DeviceBuffer, dcontext: DeviceBuffer, shape: Shape, buffers: BackwardBuffers) !void {
+/// The graph supplies both contraction operands and all rounding boundaries.
+/// Keep the flattened batch * heads GEMMs for both attention topologies.
+fn execute(plan: *const Program, compute: *CudaCompute, shape: Shape, reg: *const Registers, workspace: DeviceBuffer) !void {
     const module = try compute.encoderMultimodalModule();
     const ctx = compute.embeddingGemma2TrainingContext();
     const lt = try compute.embeddingGemma2TrainingCublasLt();
-    const elements = try tensorElements(shape.batch, shape.sequence, shape.query_heads, shape.head_dim);
-    const bytes = try mul(elements, @sizeOf(u16));
-    const head_elements = try mul(shape.sequence, shape.head_dim);
-    const score_stride = try mul(shape.sequence, shape.sequence);
-    const scores = try scoreElements(shape);
+    const head = try mul(shape.sequence, shape.head_dim);
+    const score = try mul(shape.sequence, shape.sequence);
+    const scores = try count32(try scoreElements(shape));
     const batches = try mul(shape.batch, shape.query_heads);
-    const packed_dc = try region(buffers.dcontext_packed_f32, 0, bytes);
-    const packed_v = try region(buffers.dcontext_packed_f32, bytes, bytes);
-    const packed_scores = try region(buffers.q_packed_f32, 0, try mul(scores, @sizeOf(u16)));
-    const packed_q = try region(buffers.dq_packed_f32, 0, bytes);
-    // KV-sized arenas cannot hold the four repeated-head contributions. Use
-    // the not-yet-produced dQ output as sequential dV/dK BF16 scratch instead.
-    const packed_grad = try region(buffers.dq_f32, 0, bytes);
-    try module.launchTrainingPackBhsdBf16(ctx, packed_dc, dcontext, shape.batch, shape.sequence, shape.query_heads, shape.query_heads, shape.head_dim, true);
-    try module.launchTrainingPackBhsdBf16(ctx, packed_v, v, shape.batch, shape.sequence, shape.kv_heads, shape.query_heads, shape.head_dim, false);
-    try module.launchF32ToBf16(ctx, packed_scores, probabilities, try count32(scores));
-    // P -> dP -> dS share the score region. Load K over dC only after
-    // both consumers have run. Publish each repeated-head gradient before
-    // reusing its storage, reducing KV heads in F32 with a single cast.
-    const geometry = Attention{ .rows = shape.sequence, .width = shape.head_dim };
-    const reg = Attention.Registers(DeviceBuffer).init(.{
-        .q = packed_q,
-        .k = packed_dc,
-        .v = packed_v,
-        .dc = packed_dc,
-        .p = packed_scores,
-        .dp = packed_scores,
-        .ds = packed_scores,
-        .score = .{},
-        .dq = packed_q,
-        .dk = packed_grad,
-        .dv = packed_grad,
-    });
-    inline for (comptime Attention.backward(.reuse_query)) |dst| {
-        if (dst == .ds) {
-            try module.launchBf16ToF32(ctx, buffers.dprobabilities_f32, packed_scores, try count32(scores));
-            try module.launchTrainingSoftmaxVjp(ctx, buffers.dscores_f32, buffers.dprobabilities_f32, probabilities, attentionShape(shape));
-            try module.launchF32ToBf16(ctx, packed_scores, buffers.dscores_f32, try count32(scores));
-            try module.launchTrainingPackBhsdBf16(ctx, packed_dc, k, shape.batch, shape.sequence, shape.kv_heads, shape.query_heads, shape.head_dim, false);
-            try module.launchTrainingPackBhsdBf16(ctx, packed_q, q, shape.batch, shape.sequence, shape.query_heads, shape.query_heads, shape.head_dim, false);
-        } else {
-            const op = geometry.product(dst);
-            try lt.matmulEmbeddingGemma2Attention(ctx, reg.get(dst), reg.get(op.left), reg.get(op.right), buffers.workspace, op.m, op.n, op.k, if (op.transpose_left) op.m else op.k, if (op.transpose_right) op.k else op.n, op.n, batches, if (dst == .dp) head_elements else score_stride, head_elements, if (dst == .dp) score_stride else head_elements, op.transpose_left, op.transpose_right, false, 1.0);
-            if (dst != .dp) {
-                const output = switch (dst) {
-                    .dv => buffers.dv_f32,
-                    .dk => buffers.dk_f32,
-                    .dq => buffers.dq_f32,
+    const geometry = training.Attention{ .rows = shape.sequence, .width = shape.head_dim };
+    for (plan.steps()) |step| {
+        const dst = reg.get(step.dst);
+        const left = reg.get(step.args[0]);
+        const right = reg.get(step.args[1]);
+        const heads = if (step.args[1] == .kv_layout) shape.kv_heads else shape.query_heads;
+        switch (step.op) {
+            .pack_heads => try module.launchTrainingPackBhsdBf16(ctx, dst, left, shape.batch, shape.sequence, heads, shape.query_heads, shape.head_dim, step.args[0] == .dy),
+            .unpack_heads => try module.launchTrainingUnpackBhsdBf16(ctx, dst, left, shape.batch, shape.sequence, shape.query_heads, heads, shape.head_dim, step.dst != .output),
+            .widen_bf16 => try module.launchBf16ToF32(ctx, dst, left, scores),
+            .narrow_bf16 => try module.launchF32ToBf16(ctx, dst, left, scores),
+            .scaled_softmax => try module.launchTrainingSoftmax(ctx, dst, left, right, attentionShape(shape)),
+            .scaled_softmax_vjp => try module.launchTrainingSoftmaxVjp(ctx, dst, left, right, attentionShape(shape)),
+            .attention_context => try lt.matmulEmbeddingGemma2Attention(ctx, dst, left, right, workspace, shape.sequence, shape.head_dim, shape.sequence, shape.sequence, shape.head_dim, shape.head_dim, batches, score, head, head, false, false, false, 1.0),
+            inline .attention_scores, .attention_dv, .attention_dp, .attention_dk, .attention_dq => |tag| {
+                const op = geometry.product(switch (tag) {
+                    .attention_scores => .score,
+                    .attention_dv => .dv,
+                    .attention_dp => .dp,
+                    .attention_dk => .dk,
+                    .attention_dq => .dq,
                     else => unreachable,
-                };
-                try module.launchTrainingUnpackBhsdBf16(ctx, output, reg.get(dst), shape.batch, shape.sequence, shape.query_heads, if (dst == .dq) shape.query_heads else shape.kv_heads, shape.head_dim, true);
-            }
+                });
+                const square = tag == .attention_scores or tag == .attention_dp;
+                try lt.matmulEmbeddingGemma2Attention(ctx, dst, left, right, workspace, op.m, op.n, op.k, if (op.transpose_left) op.m else op.k, if (op.transpose_right) op.k else op.n, op.n, batches, if (square) head else score, head, if (square) score else head, op.transpose_left, op.transpose_right, false, 1.0);
+            },
+            else => return error.InvalidTrainingGraph,
         }
     }
-}
-
-fn region(buffer: DeviceBuffer, offset: usize, bytes: usize) !DeviceBuffer {
-    const end = std.math.add(usize, offset, bytes) catch return error.InvalidEmbeddingGemma2TrainingAttention;
-    try require(buffer, end);
-    const ptr = std.math.add(@TypeOf(buffer.ptr), buffer.ptr, @intCast(offset)) catch return error.InvalidEmbeddingGemma2TrainingAttention;
-    return .{ .ptr = ptr, .len = bytes };
 }
 
 fn attentionShape(shape: Shape) module_mod.Attention {
@@ -201,8 +189,8 @@ fn validateForward(q: DeviceBuffer, k: DeviceBuffer, v: DeviceBuffer, mask: Devi
     try require(k, try mul(kv_elements, @sizeOf(u16)));
     try require(v, try mul(kv_elements, @sizeOf(u16)));
     try require(mask, try mul(try mul(shape.batch, shape.sequence), @sizeOf(i64)));
-    for ([_]DeviceBuffer{ buffers.q_packed_f32, buffers.context_packed_f32 }) |buffer| try require(buffer, try mul(q_elements, @sizeOf(f32)));
-    for ([_]DeviceBuffer{ buffers.k_packed_f32, buffers.v_packed_f32 }) |buffer| try require(buffer, try mul(kv_elements, @sizeOf(f32)));
+    try require(buffers.context_packed_f32, try mul(q_elements, @sizeOf(f32)));
+    try require(buffers.packed_scores_bf16, try mul(scores, @sizeOf(u16)));
     try require(buffers.scores_f32, try mul(scores, @sizeOf(f32)));
     try require(buffers.probabilities_f32, try mul(scores, @sizeOf(f32)));
     try require(buffers.context_bf16, try mul(q_elements, @sizeOf(u16)));
@@ -216,8 +204,9 @@ fn validateBackward(q: DeviceBuffer, k: DeviceBuffer, v: DeviceBuffer, probabili
     try require(v, try mul(kv_elements, @sizeOf(u16)));
     try require(probabilities, try mul(scores, @sizeOf(f32)));
     try require(dcontext, try mul(q_elements, @sizeOf(f32)));
-    for ([_]DeviceBuffer{ buffers.q_packed_f32, buffers.dcontext_packed_f32, buffers.dq_packed_f32, buffers.dq_f32 }) |buffer| try require(buffer, try mul(q_elements, @sizeOf(f32)));
-    for ([_]DeviceBuffer{ buffers.k_packed_f32, buffers.v_packed_f32, buffers.dk_packed_f32, buffers.dv_packed_f32, buffers.dk_f32, buffers.dv_f32 }) |buffer| try require(buffer, try mul(kv_elements, @sizeOf(f32)));
+    for ([_]DeviceBuffer{ buffers.dcontext_packed_f32, buffers.dq_packed_f32, buffers.dq_f32 }) |buffer| try require(buffer, try mul(q_elements, @sizeOf(f32)));
+    for ([_]DeviceBuffer{ buffers.dk_f32, buffers.dv_f32 }) |buffer| try require(buffer, try mul(kv_elements, @sizeOf(f32)));
+    try require(buffers.packed_scores_bf16, try mul(scores, @sizeOf(u16)));
     for ([_]DeviceBuffer{ buffers.dprobabilities_f32, buffers.dscores_f32 }) |buffer| try require(buffer, try mul(scores, @sizeOf(f32)));
 }
 

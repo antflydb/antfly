@@ -77,6 +77,8 @@ const regions = @import("ml").graph.training.regions;
 const LayerProgram = regions.Program(regions.Encoder);
 
 pub const Encoder = struct {
+    attention_forward: regions.Program(regions.PackedHeads),
+    attention_backward: regions.Program(regions.PackedHeads),
     forward_plan: LayerProgram,
     backward_plan: LayerProgram,
     allocator: std.mem.Allocator,
@@ -108,6 +110,8 @@ pub const Encoder = struct {
             .compute = compute,
             .config = config,
             .training_plan = training_plan,
+            .attention_forward = try regions.packedHeads(allocator, false),
+            .attention_backward = try regions.packedHeads(allocator, true),
             .forward_plan = try regions.encoder(allocator, false),
             .backward_plan = try regions.encoder(allocator, true),
             .adapters = adapters,
@@ -184,10 +188,7 @@ pub const Encoder = struct {
     }
 };
 
-const schedule = @import("ml").graph.checkpoint.Segments.init(24, .{ .layer_interval = tape_mod.segment_layers }) catch unreachable;
-comptime {
-    if (schedule.count + 1 != tape_mod.checkpoint_count) @compileError("checkpoint layout mismatch");
-}
+const schedule = tape_mod.schedule;
 
 // Typed device lowering for the graph's checkpointed chain. Only device
 // views cross layer boundaries. The immutable input also feeds skip paths.
@@ -338,7 +339,7 @@ fn backwardLayer(encoder: *Encoder, forward: *ForwardScratch, backward: *Backwar
             try module.launchTrainingRmsNormInputVjp(ctx, backward.g[6], backward.g[5], attention_branch, try encoder.compute.embeddingGemma2Bf16Weight(try arch.layerWeightName(&name, layer, "post_attention_layernorm.weight")), @intCast(rows), 512, encoder.config.rms_norm_eps);
         },
         .masked_attention_vjp => {
-            try attention.backward(encoder.compute, (try segment.slot(relative, .q_post_rope)).buffer, (try segment.slot(relative, .k_post_rope)).buffer, (try segment.slot(relative, .v_post_norm)).buffer, (try segment.slot(relative, .attention_probabilities)).buffer, backward.g[7], shape, .{ .q_packed_f32 = forward.q_packed, .k_packed_f32 = forward.k_packed, .v_packed_f32 = forward.v_packed, .dcontext_packed_f32 = forward.context_packed, .dprobabilities_f32 = forward.scores, .dscores_f32 = backward.score, .dq_packed_f32 = backward.g[1], .dk_packed_f32 = backward.g[2], .dv_packed_f32 = backward.g[3], .dq_f32 = backward.g[4], .dk_f32 = backward.g[5], .dv_f32 = backward.g[6], .workspace = forward.workspace });
+            try attention.backward(&encoder.attention_backward, encoder.compute, (try segment.slot(relative, .q_post_rope)).buffer, (try segment.slot(relative, .k_post_rope)).buffer, (try segment.slot(relative, .v_post_norm)).buffer, (try segment.slot(relative, .attention_probabilities)).buffer, backward.g[7], shape, .{ .packed_scores_bf16 = forward.packed_scores, .dcontext_packed_f32 = forward.context_packed, .dprobabilities_f32 = forward.scores, .dscores_f32 = backward.score, .dq_packed_f32 = backward.g[1], .dq_f32 = backward.g[4], .dk_f32 = backward.g[5], .dv_f32 = backward.g[6], .workspace = forward.workspace });
         },
         .normalized_heads_vjp => {
             const layer_config = try encoder.config.layer(layer);
@@ -391,30 +392,26 @@ const ForwardScratch = struct {
     b: DeviceBuffer,
     c: DeviceBuffer,
     d: DeviceBuffer,
-    q_packed: DeviceBuffer,
-    k_packed: DeviceBuffer,
-    v_packed: DeviceBuffer,
+    packed_scores: DeviceBuffer,
     scores: DeviceBuffer,
     context_packed: DeviceBuffer,
     final_norm: DeviceBuffer,
     projected: DeviceBuffer,
 
     fn init(encoder: *Encoder, rows: usize, batch: u32, sequence: u32) !ForwardScratch {
-        const Slot = enum { a, b, c, d, delta, q_packed, k_packed, v_packed, context_packed, scores, mask, low_rank };
+        const Slot = enum { a, b, c, d, delta, packed_scores, context_packed, scores, mask, low_rank };
         const wide = try checkedBytes(rows, 2048, @sizeOf(u16));
         const packed_bytes = try checkedBytes(rows, 2048, @sizeOf(f32));
-        const kv = try checkedBytes(rows, 512, @sizeOf(f32));
+        const score_rows = try checkedMul(try checkedMul(batch, 4), sequence);
         const plan = try buffer_mod.WorkspaceLayout(Slot).init(.init(.{
             .a = wide,
             .b = wide,
             .c = wide,
             .d = wide,
             .delta = wide,
-            .q_packed = packed_bytes,
-            .k_packed = kv,
-            .v_packed = kv,
+            .packed_scores = try checkedBytes(score_rows, sequence, @sizeOf(u16)),
             .context_packed = packed_bytes,
-            .scores = try checkedBytes(try checkedMul(try checkedMul(batch, 4), sequence), sequence, @sizeOf(f32)),
+            .scores = try checkedBytes(score_rows, sequence, @sizeOf(f32)),
             .mask = try checkedBytes(rows, 1, @sizeOf(i64)),
             .low_rank = try checkedBytes(rows, encoder.training_plan.rank, @sizeOf(u16)),
         }));
@@ -435,9 +432,7 @@ const ForwardScratch = struct {
             .workspace = workspace,
             .low_rank = views.get(.low_rank),
             .delta = views.get(.delta),
-            .q_packed = views.get(.q_packed),
-            .k_packed = views.get(.k_packed),
-            .v_packed = views.get(.v_packed),
+            .packed_scores = views.get(.packed_scores),
             .context_packed = views.get(.context_packed),
             .scores = views.get(.scores),
             .ids = try views.get(.a).borrowRange(0, views.get(.mask).len),
@@ -534,7 +529,7 @@ fn forwardLayer(encoder: *Encoder, scratch: *ForwardScratch, segment: *tape_mod.
             },
             .masked_attention => {
                 try module.launchTrainingRope(ctx, q_rot, k_rot, scratch.mask, .{ .batch = shape.batch, .seq = shape.sequence, .q_heads = 4, .kv_heads = shape.kv_heads, .head_dim = shape.head_dim, .local_radius = shape.local_radius }, layer_config.rope_theta, 1);
-                try attention.forward(encoder.compute, q_rot, k_rot, v_norm, scratch.mask, shape, .{ .q_packed_f32 = scratch.q_packed, .k_packed_f32 = scratch.k_packed, .v_packed_f32 = scratch.v_packed, .scores_f32 = scratch.scores, .probabilities_f32 = probabilities, .context_packed_f32 = scratch.context_packed, .context_bf16 = context, .workspace = scratch.workspace });
+                try attention.forward(&encoder.attention_forward, encoder.compute, q_rot, k_rot, v_norm, scratch.mask, shape, .{ .packed_scores_bf16 = scratch.packed_scores, .scores_f32 = scratch.scores, .probabilities_f32 = probabilities, .context_packed_f32 = scratch.context_packed, .context_bf16 = context, .workspace = scratch.workspace });
             },
             .conditioned_residual => {
                 const ple_all = try encoder.compute.embeddingGemma2Bf16Weight(arch.WeightNames.ple_projection);

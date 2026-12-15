@@ -160,7 +160,10 @@ const Layer = struct {
     }
 };
 
+const controller_ir = @import("ml").graph.training.regions;
+
 pub const Decoder = struct {
+    controller_plan: controller_ir.Program(controller_ir.Controller),
     ctx: *Context,
     blas: Blas,
     text: checkpoint.TextConfig,
@@ -190,6 +193,7 @@ pub const Decoder = struct {
 
     pub fn load(allocator: std.mem.Allocator, ctx: *Context, source: *const checkpoint.Checkpoint, options: LoadOptions) !Decoder {
         var model: Decoder = .{
+            .controller_plan = try controller_ir.controller(allocator, .forward),
             .ctx = ctx,
             .blas = try Blas.openWithAllocator(allocator, ctx),
             .text = source.config.value.text_config,
@@ -328,68 +332,83 @@ pub const Decoder = struct {
         const pair = tape.get(.pair);
         const hidden = tape.get(.rank);
         const blas = tape.get(.blas);
-        try self.controllerPair(shape, id, stream, first, second, dest, message, pair);
-        try self.blas.matmulBf16WeightBf16Out(ctx, hidden, pair, down, blas, tape.rows, 2 * @as(usize, tape.width), rank);
         const weight_elements: u32 = tape.width * rank;
-        if (!try self.trainingControllerGate(shape, hidden, gate, tape.get(.gates))) {
-            for (0..2) |lane| {
-                try self.blas.matmulBf16WeightF32Out(ctx, row(tape.get(.gates), lane, bytes), hidden, row(gate, lane, @as(usize, weight_elements) * 2), blas, tape.rows, rank, tape.width);
-            }
-        }
+        const rank_values = tape.rows * rank;
         const d_dest = tape.get(.mix_grad);
         const d_message = tape.get(.message_grad);
         const dg = [2]DeviceBuffer{ row(tape.get(.gate_grads), 0, bytes), row(tape.get(.gate_grads), 1, bytes) };
-        try self.mix.blendInputVjp(ctx, .{
-            .shape = shape,
-            .input = dest,
-            .message = message,
-            .gain = row(tape.get(.gates), 0, bytes),
-            .forget = row(tape.get(.gates), 1, bytes),
-            .gamma = gamma,
-            .epsilon = self.text.rms_norm_eps,
-            .upstream = upstream,
-            .output = .{ d_dest, d_message, dg[0], dg[1] },
-        });
-        if (prior_dest.ptr != 0) try tape.math.accumulateF32(ctx, d_dest, prior_dest, tape.values);
         const d_rank = tape.get(.rank_grad);
         const d_rank_alt = tape.get(.rank_extra);
-        for (dg, [_]DeviceBuffer{ d_rank, d_rank_alt }, 0..) |source_grad, output, lane| {
-            const matrix = tape.get(.gate_weights);
-            try tape.math.convertBf16(ctx, matrix, row(gate, lane, @as(usize, weight_elements) * 2), weight_elements);
-            try self.blas.matmulAttentionStridedTyped(ctx, output, source_grad, matrix, blas, tape.rows, rank, tape.width, tape.width, rank, rank, 1, 0, 0, 0, false, false, true, 1, .f32);
-        }
-        const rank_values = tape.rows * rank;
-        try tape.math.accumulateF32(ctx, d_rank, d_rank_alt, rank_values);
-        try tape.math.convertF32(ctx, tape.get(.rank_bf16), d_rank, rank_values);
         const d_pair = tape.get(.pair_grad);
-        if (self.blas.training_classic_bf16) |schedule| {
-            try schedule.blas.linearBf16(ctx.stream, @ptrFromInt(pair.ptr), @ptrFromInt(tape.get(.rank_bf16).ptr), @ptrFromInt(down.ptr), tape.rows, rank, 2 * @as(usize, tape.width), schedule.arithmetic, @ptrFromInt(schedule.workspace.ptr), schedule.workspace.len, ctx.info.compute_major, .{ .weight_layout = .column_major, .output_type = .bf16 });
-            try tape.math.convertBf16(ctx, d_pair, pair, tape.values * 2);
-        } else _ = try self.blas.matmulBf16WeightInputGradientF32OutWithTuning(ctx, d_pair, tape.get(.rank_bf16), down, blas, tape.rows, 2 * @as(usize, tape.width), rank, .{});
-        if (publish_pair) try tape.math.roundF32ThroughBf16(ctx, d_pair, d_pair, tape.values * 2);
-        try self.mix.accumulatePairInputVjp(ctx, shape, .{ dest, message }, d_pair, .{ d_dest, d_message });
-        if (grouped_message.len == 4 * bytes) {
-            try row(grouped_message, @backingInt(stream), bytes).copyFromDevice(ctx, d_message, bytes);
-            return d_dest;
-        }
-        const d_bank = tape.get(.mixed_grads);
-        try self.mix.mixInputVjp(ctx, .{
-            .shape = shape,
-            .blocks = first,
-            .last = second,
-            .sources = 2,
-            .query = query,
-            .upstream = d_message,
-            .output = d_bank,
-        });
-        for (bank, 0..) |index, lane| {
-            const gradient = row(d_bank, lane, bytes);
-            if (grouped_message.ptr == 0) {
-                try tape.addResidualGradient(index, gradient);
-            } else {
-                try tape.math.accumulateF32(ctx, row(grouped_message, lane, bytes), gradient, tape.values);
-            }
-        }
+        const grouped = grouped_message.len == 4 * bytes;
+        const plan = if (grouped) &tape.controller_grouped else &tape.controller_separate;
+        for (plan.steps()) |step| switch (step.dst) {
+            .pair => try self.controllerPair(shape, id, stream, first, second, dest, message, pair),
+            .hidden => try self.blas.matmulBf16WeightBf16Out(ctx, hidden, pair, down, blas, tape.rows, 2 * @as(usize, tape.width), rank),
+            .gates => {
+                if (!try self.trainingControllerGate(shape, hidden, gate, tape.get(.gates))) {
+                    for (0..2) |lane| {
+                        try self.blas.matmulBf16WeightF32Out(ctx, row(tape.get(.gates), lane, bytes), hidden, row(gate, lane, @as(usize, weight_elements) * 2), blas, tape.rows, rank, tape.width);
+                    }
+                }
+            },
+            .direct => {
+                try self.mix.blendInputVjp(ctx, .{
+                    .shape = shape,
+                    .input = dest,
+                    .message = message,
+                    .gain = row(tape.get(.gates), 0, bytes),
+                    .forget = row(tape.get(.gates), 1, bytes),
+                    .gamma = gamma,
+                    .epsilon = self.text.rms_norm_eps,
+                    .upstream = upstream,
+                    .output = .{ d_dest, d_message, dg[0], dg[1] },
+                });
+                if (prior_dest.ptr != 0) try tape.math.accumulateF32(ctx, d_dest, prior_dest, tape.values);
+            },
+            .d_gain, .d_forget => {
+                const lane: usize = if (step.args[1] == .gain) 0 else 1;
+                const source_grad = dg[lane];
+                const output = if (step.dst == .d_gain) d_rank else d_rank_alt;
+                const matrix = tape.get(.gate_weights);
+                try tape.math.convertBf16(ctx, matrix, row(gate, lane, @as(usize, weight_elements) * 2), weight_elements);
+                try self.blas.matmulAttentionStridedTyped(ctx, output, source_grad, matrix, blas, tape.rows, rank, tape.width, tape.width, rank, rank, 1, 0, 0, 0, false, false, true, 1, .f32);
+            },
+            .sum => try tape.math.accumulateF32(ctx, d_rank, d_rank_alt, rank_values),
+            .rank_grad => try tape.math.convertF32(ctx, tape.get(.rank_bf16), d_rank, rank_values),
+            .pair_grad => {
+                if (self.blas.training_classic_bf16) |schedule| {
+                    try schedule.blas.linearBf16(ctx.stream, @ptrFromInt(pair.ptr), @ptrFromInt(tape.get(.rank_bf16).ptr), @ptrFromInt(down.ptr), tape.rows, rank, 2 * @as(usize, tape.width), schedule.arithmetic, @ptrFromInt(schedule.workspace.ptr), schedule.workspace.len, ctx.info.compute_major, .{ .weight_layout = .column_major, .output_type = .bf16 });
+                    try tape.math.convertBf16(ctx, d_pair, pair, tape.values * 2);
+                } else _ = try self.blas.matmulBf16WeightInputGradientF32OutWithTuning(ctx, d_pair, tape.get(.rank_bf16), down, blas, tape.rows, 2 * @as(usize, tape.width), rank, .{});
+                if (publish_pair) try tape.math.roundF32ThroughBf16(ctx, d_pair, d_pair, tape.values * 2);
+            },
+            .sources => {
+                try self.mix.accumulatePairInputVjp(ctx, shape, .{ dest, message }, d_pair, .{ d_dest, d_message });
+                if (grouped) try row(grouped_message, @backingInt(stream), bytes).copyFromDevice(ctx, d_message, bytes);
+            },
+            .bank_grad => {
+                const d_bank = tape.get(.mixed_grads);
+                try self.mix.mixInputVjp(ctx, .{
+                    .shape = shape,
+                    .blocks = first,
+                    .last = second,
+                    .sources = 2,
+                    .query = query,
+                    .upstream = d_message,
+                    .output = d_bank,
+                });
+                for (bank, 0..) |index, lane| {
+                    const gradient = row(d_bank, lane, bytes);
+                    if (grouped_message.ptr == 0) {
+                        try tape.addResidualGradient(index, gradient);
+                    } else {
+                        try tape.math.accumulateF32(ctx, row(grouped_message, lane, bytes), gradient, tape.values);
+                    }
+                }
+            },
+            else => return error.InvalidTrainingGraph,
+        };
         return d_dest;
     }
 
@@ -1079,17 +1098,15 @@ pub const Request = struct {
         try m.blas.matmulBf16WeightBf16Out(m.ctx, hidden, pair, weights[@backingInt(ControllerWeight.down)], self.get(.blas), self.workspace.rows, 2 * @as(usize, m.text.hidden_size), m.text.loop_config.gate_rank);
     }
 
-    fn projectController(self: *Request, layer: *const Layer, stream: Stream, pair: DeviceBuffer, gate: DeviceBuffer) !void {
+    fn projectControllerGates(self: *Request, layer: *const Layer, stream: Stream, hidden: DeviceBuffer, gate: DeviceBuffer) !void {
         const m = self.model;
         const text = m.text;
         const ctx = m.ctx;
         const width = text.hidden_size;
         const rank = text.loop_config.gate_rank;
         const bytes = @as(usize, width) * 2;
-        const hidden = self.get(.rank);
         const blas_space = self.get(.blas);
         const weights = layer.controllers[@backingInt(stream)];
-        try self.projectControllerDown(layer, stream, pair, hidden);
         const gate_weight = weights[@backingInt(ControllerWeight.gain_forget)];
         if (try m.trainingControllerGate(self.shape(), hidden, gate_weight, gate)) return;
         if (self.use_dense and self.workspace.rows == 1) {
@@ -1111,9 +1128,13 @@ pub const Request = struct {
         const msg = self.get(.message);
         const pair = self.get(.pair);
         const gate = self.get(.gain_forget);
-        try m.controllerPair(self.shape(), layer_id, stream, row(bank, 0, bytes), row(bank, 1, bytes), input, msg, pair);
-        try self.projectController(layer, stream, pair, gate);
-        try m.mix.blend(m.ctx, self.shape(), input, msg, row(gate, 0, bytes * 2), row(gate, 1, bytes * 2), gamma, m.text.rms_norm_eps, output);
+        for (m.controller_plan.steps()) |instruction| switch (instruction.dst) {
+            .pair => try m.controllerPair(self.shape(), layer_id, stream, row(bank, 0, bytes), row(bank, 1, bytes), input, msg, pair),
+            .hidden => try self.projectControllerDown(layer, stream, pair, self.get(.rank)),
+            .gates => try self.projectControllerGates(layer, stream, self.get(.rank), gate),
+            .output => try m.mix.blend(m.ctx, self.shape(), input, msg, row(gate, 0, bytes * 2), row(gate, 1, bytes * 2), gamma, m.text.rms_norm_eps, output),
+            else => return error.InvalidTrainingGraph,
+        };
     }
 
     fn groupControllers(self: *Request, layer: *const Layer, layer_id: usize, gammas: [3]DeviceBuffer) !void {
@@ -1128,49 +1149,60 @@ pub const Request = struct {
         var queries: [3]DeviceBuffer = undefined;
         for (attention_streams, &queries) |stream, *query| query.* = m.controllerQuery(layer_id, stream);
         const group: residual.RowGroup = .{ .width = m.text.hidden_size, .broadcast_destination = layer.attn.local };
-        try m.mix.mixThreePairs(m.ctx, group, row(bank, 0, bytes), row(bank, 1, bytes), queries, dest, messages, pairs);
-        if (self.use_dense and m.text.loop_config.gate_rank == 64) {
-            const rank_rows = self.get(.rank);
-            const rank: usize = 64;
-            const columns = @as(usize, m.text.hidden_size) * 2;
-            const batched = blk: {
-                m.blas.matmulAttentionStridedTyped(
-                    m.ctx,
-                    rank_rows,
-                    pairs,
-                    layer.attention_controller_down,
-                    self.get(.blas),
-                    1,
-                    rank,
-                    columns,
-                    columns,
-                    columns,
-                    rank,
-                    3,
-                    columns,
-                    columns * rank,
-                    rank,
-                    false,
-                    true,
-                    false,
-                    1.0,
-                    .bf16,
-                ) catch |err| switch (err) {
-                    error.CublasLtUnsupported => break :blk false,
-                    else => return err,
+        const rank_rows = self.get(.rank);
+        const rank: usize = m.text.loop_config.gate_rank;
+        const dense64 = self.use_dense and rank == 64;
+        // The grouped decoder has three independent rank rows. Bind the
+        // same controller program by stage, even when strided GEMM declines.
+        for (m.controller_plan.steps()) |instruction| switch (instruction.dst) {
+            .pair => try m.mix.mixThreePairs(m.ctx, group, row(bank, 0, bytes), row(bank, 1, bytes), queries, dest, messages, pairs),
+            .hidden => {
+                const columns = @as(usize, m.text.hidden_size) * 2;
+                const batched = dense64 and blk: {
+                    m.blas.matmulAttentionStridedTyped(
+                        m.ctx,
+                        rank_rows,
+                        pairs,
+                        layer.attention_controller_down,
+                        self.get(.blas),
+                        1,
+                        rank,
+                        columns,
+                        columns,
+                        columns,
+                        rank,
+                        3,
+                        columns,
+                        columns * rank,
+                        rank,
+                        false,
+                        true,
+                        false,
+                        1.0,
+                        .bf16,
+                    ) catch |err| switch (err) {
+                        error.CublasLtUnsupported => break :blk false,
+                        else => return err,
+                    };
+                    break :blk true;
                 };
-                break :blk true;
-            };
-            var weights: [3]DeviceBuffer = undefined;
-            for (attention_streams, 0..) |stream, i| {
-                if (!batched) try self.projectControllerDown(layer, stream, row(pairs, i, 2 * bytes), row(rank_rows, i, rank * 2));
-                weights[i] = layer.controllers[@backingInt(stream)][@backingInt(ControllerWeight.gain_forget)];
-            }
-            try m.matvec.runThreeF32x64(m.ctx, gates, rank_rows, weights, @as(u32, m.text.hidden_size) * 2);
-        } else {
-            for (attention_streams, 0..) |stream, i| try self.projectController(layer, stream, row(pairs, i, 2 * bytes), row(gates, i, 4 * bytes));
-        }
-        try m.mix.blendThree(m.ctx, group, dest, messages, gates, gammas, m.text.rms_norm_eps, self.get(.inputs));
+
+                if (!batched) for (attention_streams, 0..) |stream, i| {
+                    try self.projectControllerDown(layer, stream, row(pairs, i, 2 * bytes), row(rank_rows, i, rank * 2));
+                };
+            },
+            .gates => {
+                if (dense64) {
+                    var weights: [3]DeviceBuffer = undefined;
+                    for (attention_streams, 0..) |stream, i| weights[i] = layer.controllers[@backingInt(stream)][@backingInt(ControllerWeight.gain_forget)];
+                    try m.matvec.runThreeF32x64(m.ctx, gates, rank_rows, weights, @as(u32, m.text.hidden_size) * 2);
+                } else {
+                    for (attention_streams, 0..) |stream, i| try self.projectControllerGates(layer, stream, row(rank_rows, i, rank * 2), row(gates, i, 4 * bytes));
+                }
+            },
+            .output => try m.mix.blendThree(m.ctx, group, dest, messages, gates, gammas, m.text.rms_norm_eps, self.get(.inputs)),
+            else => return error.InvalidTrainingGraph,
+        };
     }
 
     fn prepareAttention(self: *Request, visit: checkpoint.Visit, ordinal: usize, stack_depth: usize, replay: ?attention.Replay, raw_heads: ?DeviceBuffer) !void {

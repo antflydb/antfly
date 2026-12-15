@@ -168,7 +168,7 @@ fn runImpl(io: std.Io, model: []const u8, adapter: []const u8, output: []const u
     defer arena.deinit();
     const scratch = arena.allocator();
     const cwd = Dir.cwd();
-    var stage = try @import("embedding_gemma2_fs.zig").OwnedStagingDir.forNewOutput(a, io, output);
+    var stage = try @import("checkpoint_publication.zig").OwnedStagingDir.forNewOutput(a, io, output);
     defer stage.deinit();
     var src = try cwd.openDir(io, model, .{ .iterate = true });
     defer src.close(io);

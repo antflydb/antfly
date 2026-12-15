@@ -73,6 +73,8 @@ const VisitPlans = std.EnumArray(ir.VisitMode, ir.Program(ir.Visit));
 
 pub const Tape = struct {
     programs: VisitPlans,
+    controller_separate: ir.Program(ir.Controller),
+    controller_grouped: ir.Program(ir.Controller),
     round_residual_updates: bool = false,
     ctx: *Context,
     rows: u32,
@@ -186,6 +188,8 @@ pub const Tape = struct {
             .scratch = scratch,
             .regions = regions,
             .programs = programs,
+            .controller_separate = try ir.controller(std.heap.smp_allocator, .separate),
+            .controller_grouped = try ir.controller(std.heap.smp_allocator, .grouped),
             .visits = visits,
             .input = initial,
             .features = features,

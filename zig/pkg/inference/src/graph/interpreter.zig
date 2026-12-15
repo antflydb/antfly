@@ -30,6 +30,7 @@ const InferenceExecutionControl = @import("../execution_control.zig").InferenceE
 const build_options = @import("build_options");
 const platform = @import("antfly_platform");
 const ml = @import("ml");
+const tensor_dispatch = @import("tensor_dispatch.zig");
 const ops_mod = @import("../ops/ops.zig");
 const contracts = @import("backend_contracts.zig");
 const transpose_utils = @import("transpose_utils.zig");
@@ -2561,6 +2562,15 @@ pub fn executeNode(
             const value = try cb.acquireWeight(name);
             if (n.output_shape.dtype == .bf16 or n.output_shape.dtype == .f16) {
                 errdefer cb.free(value);
+                // A resident weight may already have its declared physical
+                // format. Keep the acquired handle and let the projection
+                // consume it directly instead of rounding it a second time.
+                const physical = cb.tensorDType(value) catch |err| switch (err) {
+                    error.UnsupportedTensorType => null,
+                    else => return err,
+                };
+                if ((physical == .f16 and n.output_shape.dtype == .f16) or
+                    (physical == .bf16 and n.output_shape.dtype == .bf16)) return value;
                 const converted = (try cb.tryConvertDType(value, n.output_shape.dtype)) orelse return error.UnsupportedTensorType;
                 if (converted != value) cb.free(value);
                 return converted;
@@ -2573,7 +2583,7 @@ pub fn executeNode(
         // ── Fused ops → backend dispatch ──────────────────────────────
 
         .fused_linear => |attrs| {
-            return cb.linear(V.get(ins[0]), V.get(ins[1]), V.get(ins[2]), attrs.rows, attrs.in_dim, attrs.out_dim);
+            return tensor_dispatch.linear(cb, V.get(ins[0]), V.get(ins[1]), V.get(ins[2]), attrs.rows, attrs.in_dim, attrs.out_dim);
         },
 
         .fused_linear_no_bias => |attrs| {
@@ -2588,7 +2598,7 @@ pub fn executeNode(
                     attrs.num_projections,
                 );
             }
-            return cb.linearNoBias(V.get(ins[0]), V.get(ins[1]), attrs.rows, attrs.in_dim, attrs.out_dim);
+            return tensor_dispatch.linear(cb, V.get(ins[0]), V.get(ins[1]), null, attrs.rows, attrs.in_dim, attrs.out_dim);
         },
 
         .fused_embedding_lookup => |attrs| {
@@ -2600,10 +2610,7 @@ pub fn executeNode(
         },
 
         .fused_layer_norm => |attrs| {
-            if (state.isLastUseBy(ins[0], node_id) and !isNonDonatedRuntimeInput(state.options, ins[0])) {
-                if (try cb.layerNormConsumeInput(V.get(ins[0]), V.get(ins[1]), V.get(ins[2]), attrs.dim, attrs.eps)) |consumed| return consumed;
-            }
-            return cb.layerNorm(V.get(ins[0]), V.get(ins[1]), V.get(ins[2]), attrs.dim, attrs.eps);
+            return tensor_dispatch.normalize(cb, V.get(ins[0]), V.get(ins[1]), V.get(ins[2]), attrs.dim, attrs.eps, state.isLastUseBy(ins[0], node_id) and !isNonDonatedRuntimeInput(state.options, ins[0]));
         },
 
         .fused_rope_table => |attrs| {
@@ -2625,17 +2632,11 @@ pub fn executeNode(
         },
 
         .fused_rms_norm => |attrs| {
-            if (state.isLastUseBy(ins[0], node_id) and !isNonDonatedRuntimeInput(state.options, ins[0])) {
-                if (try cb.rmsNormConsumeInput(V.get(ins[0]), V.get(ins[1]), attrs.dim, attrs.eps)) |consumed| return consumed;
-            }
-            return cb.rmsNorm(V.get(ins[0]), V.get(ins[1]), attrs.dim, attrs.eps);
+            return tensor_dispatch.normalize(cb, V.get(ins[0]), V.get(ins[1]), null, attrs.dim, attrs.eps, state.isLastUseBy(ins[0], node_id) and !isNonDonatedRuntimeInput(state.options, ins[0]));
         },
 
-        .fused_gelu => {
-            if (state.isLastUseBy(ins[0], node_id) and !isNonDonatedRuntimeInput(state.options, ins[0])) {
-                if (try cb.unaryConsume(.gelu, V.get(ins[0]))) |consumed| return consumed;
-            }
-            return cb.gelu(V.get(ins[0]));
+        .fused_gelu, .fused_relu, .fused_silu, .fused_quick_gelu, .fused_sigmoid, .fused_tanh_act, .fused_elem_add, .fused_elem_multiply, .neg, .sqrt, .rsqrt, .exp, .log, .sin, .cos, .tanh, .erf, .abs => {
+            return tensor_dispatch.elementwise(std.meta.activeTag(n.op), cb, V.get(ins[0]), if (ins.len == 2) V.get(ins[1]) else null, state.isLastUseBy(ins[0], node_id) and !isNonDonatedRuntimeInput(state.options, ins[0]));
         },
 
         .fused_gelu_exact => {
@@ -2667,13 +2668,6 @@ pub fn executeNode(
             return executeGeluBackwardFallback(graph.allocator, graph.node(ins[0]).output_shape, cb, V.get(ins[0]), V.get(ins[1]), true);
         },
 
-        .fused_relu => {
-            if (state.isLastUseBy(ins[0], node_id) and !isNonDonatedRuntimeInput(state.options, ins[0])) {
-                if (try cb.unaryConsume(.relu, V.get(ins[0]))) |consumed| return consumed;
-            }
-            return cb.relu(V.get(ins[0]));
-        },
-
         .fused_silu_backward, .fused_sigmoid_backward, .fused_prefix_scan_v1, .frozen_span_features_v1 => return error.UnsupportedPrimitiveOp,
         .fused_gated_delta => |params| {
             if (ins.len != 3) return error.InvalidInputShape;
@@ -2687,47 +2681,6 @@ pub fn executeNode(
             const output = try @import("../ops/gated_delta_recurrence.zig").fullPrefix(allocator, mixed, beta, decay, params);
             defer allocator.free(output);
             return cb.fromFloat32Shape(output, &.{ @intCast(params.rows), @intCast(@as(usize, params.value_heads) * params.value_dim) });
-        },
-        .fused_silu => {
-            if (state.isLastUseBy(ins[0], node_id) and !isNonDonatedRuntimeInput(state.options, ins[0])) {
-                if (try cb.unaryConsume(.silu, V.get(ins[0]))) |consumed| return consumed;
-            }
-            return cb.silu(V.get(ins[0]));
-        },
-
-        .fused_quick_gelu => {
-            if (state.isLastUseBy(ins[0], node_id) and !isNonDonatedRuntimeInput(state.options, ins[0])) {
-                if (try cb.unaryConsume(.quick_gelu, V.get(ins[0]))) |consumed| return consumed;
-            }
-            return cb.quickGelu(V.get(ins[0]));
-        },
-
-        .fused_sigmoid => {
-            if (state.isLastUseBy(ins[0], node_id) and !isNonDonatedRuntimeInput(state.options, ins[0])) {
-                if (try cb.unaryConsume(.sigmoid, V.get(ins[0]))) |consumed| return consumed;
-            }
-            return cb.sigmoid(V.get(ins[0]));
-        },
-
-        .fused_tanh_act => {
-            if (state.isLastUseBy(ins[0], node_id) and !isNonDonatedRuntimeInput(state.options, ins[0])) {
-                if (try cb.unaryConsume(.tanh_act, V.get(ins[0]))) |consumed| return consumed;
-            }
-            return cb.tanh_act(V.get(ins[0]));
-        },
-
-        .fused_elem_add => {
-            if (state.isLastUseBy(ins[0], node_id) and !isNonDonatedRuntimeInput(state.options, ins[0])) {
-                if (try cb.addConsumeLeft(V.get(ins[0]), V.get(ins[1]))) |consumed| return consumed;
-            }
-            return cb.add(V.get(ins[0]), V.get(ins[1]));
-        },
-
-        .fused_elem_multiply => {
-            if (state.isLastUseBy(ins[0], node_id) and !isNonDonatedRuntimeInput(state.options, ins[0])) {
-                if (try cb.multiplyConsumeLeft(V.get(ins[0]), V.get(ins[1]))) |consumed| return consumed;
-            }
-            return cb.multiply(V.get(ins[0]), V.get(ins[1]));
         },
 
         .fused_selected_tied_head_logits => |attrs| {
@@ -2830,7 +2783,7 @@ pub fn executeNode(
                 }
             }
             if (cb.kind() == .cuda and state.options.sdpa_mask == null and batch != 0 and seq_len != 0 and num_heads != 0 and head_dim != 0) {
-                if (try cb.scaledDotProductAttentionFull(V.get(ins[0]), V.get(ins[1]), V.get(ins[2]), V.getOpt(if (n.num_inputs == 4) ins[3] else null_node), batch, seq_len, num_heads, head_dim)) |output|
+                if (try tensor_dispatch.fullAttention(cb, V.get(ins[0]), V.get(ins[1]), V.get(ins[2]), V.getOpt(if (n.num_inputs == 4) ins[3] else null_node), batch, seq_len, num_heads, head_dim)) |output|
                     return output;
             }
             var synthesized_mask: ?[]i64 = null;
@@ -2849,11 +2802,12 @@ pub fn executeNode(
                 synthesized_mask = full_mask;
                 break :blk full_mask;
             };
-            return cb.scaledDotProductAttention(
+            return tensor_dispatch.attention(
+                cb,
+                .{ .dense = mask },
                 V.get(ins[0]),
                 V.get(ins[1]),
                 V.get(ins[2]),
-                mask,
                 V.getOpt(if (n.num_inputs > 3) ins[3] else null_node),
                 batch,
                 seq_len,
@@ -2862,30 +2816,11 @@ pub fn executeNode(
             );
         },
 
-        .fused_causal_self_attention => |attrs| {
-            // If an attention context is provided, use paged attention
-            // path (auto-incrementing layer_index).
-            if (state.options.attention) |base_attn| {
-                var attn = base_attn;
-                attn.layer_index = if (attrs.layer_index == std.math.maxInt(u32))
-                    state.attention_layer
-                else
-                    attrs.layer_index;
-                attn.skip_kv_write = attrs.skip_kv_write;
-                state.attention_layer += 1;
-                return cb.gqaPagedAttention(
-                    V.get(ins[0]),
-                    V.get(ins[1]),
-                    V.get(ins[2]),
-                    V.getOpt(if (n.num_inputs > 3) ins[3] else null_node),
-                    attn,
-                    attrs.batch,
-                    attrs.num_heads,
-                    attrs.num_heads, // kv_heads = num_heads for non-GQA
-                    attrs.head_dim,
-                );
-            }
-            return cb.causalSelfAttention(
+        inline .fused_causal_self_attention, .fused_gqa_causal_attention => |attrs, tag| {
+            const mode = tensor_dispatch.causalMode(tag == .fused_gqa_causal_attention, attrs, state.options.attention, &state.attention_layer);
+            return tensor_dispatch.attention(
+                cb,
+                mode,
                 V.get(ins[0]),
                 V.get(ins[1]),
                 V.get(ins[2]),
@@ -2908,45 +2843,6 @@ pub fn executeNode(
                 attrs.dec_seq,
                 attrs.enc_seq,
                 attrs.num_heads,
-                attrs.head_dim,
-            );
-        },
-
-        .fused_gqa_causal_attention => |attrs| {
-            // If an attention context is provided, route through
-            // gqaPagedAttention with auto-incremented layer_index.
-            const key_rows = if (attrs.kv_seq_len == 0) attrs.seq_len else attrs.kv_seq_len;
-            const request_attention = if (attrs.functional_kv) null else state.options.attention;
-            if (request_attention != null or (attrs.sliding_window orelse 0) != 0 or key_rows != attrs.seq_len) {
-                var attn = request_attention orelse contracts.AttentionContext{ .total_sequence_len = key_rows, .query_sequence_len = attrs.seq_len, .kv_sequence_len = key_rows };
-                attn.layer_index = if (attrs.layer_index == std.math.maxInt(u32))
-                    state.attention_layer
-                else
-                    attrs.layer_index;
-                attn.skip_kv_write = attrs.skip_kv_write;
-                if (attrs.sliding_window) |window| attn.sliding_window = window;
-                state.attention_layer += 1;
-                return cb.gqaPagedAttention(
-                    V.get(ins[0]),
-                    V.get(ins[1]),
-                    V.get(ins[2]),
-                    V.getOpt(if (n.num_inputs > 3) ins[3] else null_node),
-                    attn,
-                    attrs.batch,
-                    attrs.num_heads,
-                    attrs.num_kv_heads,
-                    attrs.head_dim,
-                );
-            }
-            return cb.gqaCausalAttention(
-                V.get(ins[0]),
-                V.get(ins[1]),
-                V.get(ins[2]),
-                V.getOpt(if (n.num_inputs > 3) ins[3] else null_node),
-                attrs.batch,
-                attrs.seq_len,
-                attrs.num_heads,
-                attrs.num_kv_heads,
                 attrs.head_dim,
             );
         },
@@ -3067,7 +2963,8 @@ pub fn executeNode(
         .fused_rope => |attrs| {
             const rope_dim: usize = if (attrs.rope_dim > 0) attrs.rope_dim else attrs.head_dim;
             const position_offset = (try ropePositionOverride(state.options.attention)) orelse attrs.position_offset;
-            return cb.rope(
+            return tensor_dispatch.rotary(
+                cb,
                 V.get(ins[0]),
                 attrs.seq_len,
                 attrs.head_dim,
@@ -3128,14 +3025,14 @@ pub fn executeNode(
             if (metadata.len != try std.math.add(usize, ranges_len, try std.math.add(usize, attrs.queries, attrs.keys))) return error.InvalidAttentionMetadata;
             const ranges: []const u32 = @ptrCast(metadata[0..ranges_len]);
             if (attrs.num_kv_heads != 0) {
-                const run = cb.vtable.segmentAttentionGrouped orelse return error.UnsupportedGroupedAttention;
-                return (try run(cb.ptr, V.get(ins[0]), V.get(ins[1]), V.get(ins[2]), &.{
+                const request = ops_mod.SegmentAttentionGrouped{
                     .visibility = .{ .ranges = ranges, .query_positions = metadata[ranges_len..][0..attrs.queries], .key_positions = metadata[ranges_len + attrs.queries ..], .window = attrs.window, .queries = attrs.queries, .keys = attrs.keys, .num_heads = attrs.num_heads, .head_dim = attrs.head_dim },
                     .num_kv_heads = attrs.num_kv_heads,
                     .bf16_probability = attrs.bf16_probability,
                     .score_scale = attrs.score_scale orelse (1 / @sqrt(@as(f32, @floatFromInt(attrs.head_dim)))),
                     .control = state.options.execution_control,
-                })) orelse error.UnsupportedGroupedAttention;
+                };
+                return (try tensor_dispatch.segment(cb, V.get(ins[0]), V.get(ins[1]), V.get(ins[2]), &request)) orelse error.UnsupportedGroupedAttention;
             }
             return cb.segmentAttention(state.allocator orelse graph.allocator, V.get(ins[0]), V.get(ins[1]), V.get(ins[2]), &.{ .ranges = ranges, .query_positions = metadata[ranges_len..][0..attrs.queries], .key_positions = metadata[ranges_len + attrs.queries ..], .window = attrs.window, .queries = attrs.queries, .keys = attrs.keys, .num_heads = attrs.num_heads, .head_dim = attrs.head_dim });
         },
@@ -3290,7 +3187,7 @@ pub fn executeNode(
         // This opt-in backward profile requires the resident executor's
         // admitted FP32 reduction kernel. CPU/Metal default VJPs remain
         // decomposed; do not silently replace requested fused arithmetic.
-        .fused_training, .fused_softmax_backward, .fused_boundary_training_attention_v1, .fused_boundary_training_attention_backward_v1 => return error.UnsupportedResidentProgramInstruction,
+        .fused_backend_call, .fused_training, .fused_softmax_backward, .fused_boundary_training_attention_v1, .fused_boundary_training_attention_backward_v1 => return error.UnsupportedResidentProgramInstruction,
 
         .fused_softmax => |attrs| {
             const input_ct = V.get(ins[0]);
@@ -3375,66 +3272,6 @@ pub fn executeNode(
         // The ordinary alias/liveness machinery transfers or clones this
         // identity exactly like other backend-consumed operation outputs.
         .stop_gradient => return V.get(ins[0]),
-        .neg => {
-            if (state.isLastUseBy(ins[0], node_id) and !isNonDonatedRuntimeInput(state.options, ins[0])) {
-                if (try cb.unaryConsume(.negate, V.get(ins[0]))) |consumed| return consumed;
-            }
-            return cb.primNegate(V.get(ins[0]));
-        },
-        .sqrt => {
-            if (state.isLastUseBy(ins[0], node_id) and !isNonDonatedRuntimeInput(state.options, ins[0])) {
-                if (try cb.unaryConsume(.sqrt, V.get(ins[0]))) |consumed| return consumed;
-            }
-            return cb.primSqrt(V.get(ins[0]));
-        },
-        .rsqrt => {
-            if (state.isLastUseBy(ins[0], node_id) and !isNonDonatedRuntimeInput(state.options, ins[0])) {
-                if (try cb.unaryConsume(.rsqrt, V.get(ins[0]))) |consumed| return consumed;
-            }
-            return cb.primRsqrt(V.get(ins[0]));
-        },
-        .exp => {
-            if (state.isLastUseBy(ins[0], node_id) and !isNonDonatedRuntimeInput(state.options, ins[0])) {
-                if (try cb.unaryConsume(.exp, V.get(ins[0]))) |consumed| return consumed;
-            }
-            return cb.primExp(V.get(ins[0]));
-        },
-        .log => {
-            if (state.isLastUseBy(ins[0], node_id) and !isNonDonatedRuntimeInput(state.options, ins[0])) {
-                if (try cb.unaryConsume(.log, V.get(ins[0]))) |consumed| return consumed;
-            }
-            return cb.primLog(V.get(ins[0]));
-        },
-        .sin => {
-            if (state.isLastUseBy(ins[0], node_id) and !isNonDonatedRuntimeInput(state.options, ins[0])) {
-                if (try cb.unaryConsume(.sin, V.get(ins[0]))) |consumed| return consumed;
-            }
-            return cb.primSin(V.get(ins[0]));
-        },
-        .cos => {
-            if (state.isLastUseBy(ins[0], node_id) and !isNonDonatedRuntimeInput(state.options, ins[0])) {
-                if (try cb.unaryConsume(.cos, V.get(ins[0]))) |consumed| return consumed;
-            }
-            return cb.primCos(V.get(ins[0]));
-        },
-        .tanh => {
-            if (state.isLastUseBy(ins[0], node_id) and !isNonDonatedRuntimeInput(state.options, ins[0])) {
-                if (try cb.unaryConsume(.tanh_prim, V.get(ins[0]))) |consumed| return consumed;
-            }
-            return cb.primTanh(V.get(ins[0]));
-        },
-        .erf => {
-            if (state.isLastUseBy(ins[0], node_id) and !isNonDonatedRuntimeInput(state.options, ins[0])) {
-                if (try cb.unaryConsume(.erf, V.get(ins[0]))) |consumed| return consumed;
-            }
-            return cb.primErf(V.get(ins[0]));
-        },
-        .abs => {
-            if (state.isLastUseBy(ins[0], node_id) and !isNonDonatedRuntimeInput(state.options, ins[0])) {
-                if (try cb.unaryConsume(.abs, V.get(ins[0]))) |consumed| return consumed;
-            }
-            return cb.primAbs(V.get(ins[0]));
-        },
         .add, .mul, .sub, .div, .less_than => {
             // For backends that track tensor shapes (MLX), ensure inputs
             // match their declared shapes before the binary op. The native
@@ -3541,8 +3378,7 @@ pub fn executeNode(
             const result = switch (n.op) {
                 .add => cb.add(a_ct, b_ct),
                 .mul => cb.multiply(a_ct, b_ct),
-                .sub => cb.primSubtract(a_ct, b_ct),
-                .div => cb.primDivide(a_ct, b_ct),
+                .sub, .div => tensor_dispatch.elementwise(std.meta.activeTag(n.op), cb, a_ct, b_ct, false),
                 .less_than => cb.primLessThan(a_ct, b_ct) catch |err| {
                     if (err == error.ShapeMismatch) {
                         std.log.warn("less_than execution failed node_id={d} lhs_id={d} rhs_id={d} lhs_shape={any} rhs_shape={any}", .{
@@ -4294,8 +4130,14 @@ pub fn executeNode(
                 return V.get(ins[0]);
             }
 
-            if (try cb.tryConvertDType(V.get(ins[0]), attrs.target)) |converted| {
+            if (try tensor_dispatch.convert(cb, V.get(ins[0]), attrs.target)) |converted| {
                 return converted;
+            }
+
+            // Some backends publish BF16 through an owning F32 tensor.
+            // A declined storage conversion still needs the rounding step.
+            if (attrs.target == .bf16) {
+                if (try cb.tryRoundBf16F32(V.get(ins[0]))) |rounded| return rounded;
             }
 
             // The native interpreter stores all tensors as f32 buffers.
@@ -4328,8 +4170,9 @@ pub fn executeNode(
                     }
                     return cb.fromFloat32(data);
                 },
-                // float → float (f32/f16/bf16): the underlying buffer is
-                // already f32 in the native backend, so pass through.
+                // A declined narrowing must never silently keep extra
+                // precision. Widening an F32 transport is an identity.
+                .f16, .bf16 => return error.UnsupportedTensorType,
                 else => return V.get(ins[0]),
             }
         },
@@ -8855,10 +8698,10 @@ pub const EmbeddingIndices = union(enum) { host: []const i64, tensor: CT };
 
 pub fn executeEmbeddingLookup(allocator: std.mem.Allocator, cb: *const ComputeBackend, weight: CT, source: EmbeddingIndices, total: usize, dim: usize) !CT {
     const indices = switch (source) {
-        .host => |ids| return cb.embeddingLookup(weight, ids, total, dim),
+        .host => |ids| return tensor_dispatch.embedding(cb, weight, ids, total, dim),
         .tensor => |tensor| tensor,
     };
-    if (try cb.embeddingLookupTensor(weight, indices, total, dim)) |device_result| {
+    if (try tensor_dispatch.embeddingTensor(cb, weight, indices, total, dim)) |device_result| {
         return device_result;
     }
     var owned_ids: ?[]i64 = null;
@@ -8889,7 +8732,7 @@ pub fn executeEmbeddingLookup(allocator: std.mem.Allocator, cb: *const ComputeBa
         owned_ids = converted;
         break :blk converted;
     };
-    return cb.embeddingLookup(weight, ids, total, dim);
+    return tensor_dispatch.embedding(cb, weight, ids, total, dim);
 }
 
 /// Preserve the ordinary interpreter's per-invocation attention position when

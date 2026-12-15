@@ -55,6 +55,15 @@ pub const OwnedStagingDir = struct {
         self.owned = false;
     }
 
+    /// Callers sync payload files first. A failed final parent sync
+    /// reports a durability error but leaves the published tree intact.
+    pub fn publishSynced(self: *OwnedStagingDir, destination: []const u8, control: ?@import("../execution_control.zig").InferenceExecutionControl) !void {
+        try syncDirectory(self.io, self.path);
+        if (control) |active| try active.check();
+        try self.publish(destination);
+        try syncDirectory(self.io, std.fs.path.dirname(destination) orelse ".");
+    }
+
     pub fn deinit(self: *OwnedStagingDir) void {
         if (self.owned) std.Io.Dir.cwd().deleteTree(self.io, self.path) catch {};
         self.allocator.free(self.path);
@@ -91,4 +100,34 @@ test "owned staging never adopts or deletes a collision" {
     staging.deinit();
     try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(std.testing.io, created, .{}));
     try std.Io.Dir.cwd().access(std.testing.io, collision, .{});
+}
+
+pub fn syncDirectory(io: std.Io, path: []const u8) !void {
+    var dir = try std.Io.Dir.cwd().openDir(io, path, .{ .iterate = true });
+    defer dir.close(io);
+    const file = std.Io.File{ .handle = dir.handle, .flags = .{ .nonblocking = false } };
+    try file.sync(io);
+}
+
+test "owned staging cancellation at the publication boundary never exposes a checkpoint" {
+    const Cancel = struct {
+        fn check(_: ?*anyopaque) !void {
+            return error.Cancelled;
+        }
+    };
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realPathFileAlloc(std.testing.io, ".", a);
+    defer a.free(dir);
+    const dest = try std.fs.path.join(a, &.{ dir, "checkpoint" });
+    defer a.free(dest);
+    var stage = try OwnedStagingDir.forNewOutput(a, std.testing.io, dest);
+    defer stage.deinit();
+    try std.testing.expectError(error.Cancelled, stage.publishSynced(dest, .{ .check_fn = Cancel.check }));
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(std.testing.io, dest, .{}));
+    try std.testing.expect(stage.owned);
+    try stage.publishSynced(dest, null);
+    try std.testing.expect(!stage.owned);
+    try std.Io.Dir.cwd().access(std.testing.io, dest, .{});
 }

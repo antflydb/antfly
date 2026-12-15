@@ -37,7 +37,7 @@ const Session = @import("../backends/session.zig").Session;
 const Tokenizer = @import("inference_tokenizer").Tokenizer;
 const controller = @import("seeded_gradient_trainer.zig");
 const checkpoint = @import("safetensors_checkpoint.zig");
-const Staging = @import("embedding_gemma2_fs.zig").OwnedStagingDir;
+const Staging = @import("checkpoint_publication.zig").OwnedStagingDir;
 const modules = [_][]const u8{ "attn.qkv", "attn.proj", "mlp.linear_fc1", "mlp.linear_fc2", "merger.linear_fc1", "merger.linear_fc2" };
 
 pub fn validateModules(names: []const []const u8) !void {
@@ -169,10 +169,11 @@ const Adapter = struct {
     right: CT = undefined,
     dense: ?CT = null,
 
+    fn factors(a: Adapter) Frame.Factors {
+        return .{ .left = a.left, .right = a.right, .inputs = a.input, .outputs = a.output, .rank = a.rank, .scale = a.scale };
+    }
     fn effective(a: Adapter, f: *Frame, base: CT) !CT {
-        const w = try f.dot(a.right, a.left, a.output, a.rank, a.input, false, false);
-        try f.effective(base, w, a.scale);
-        return w;
+        return f.materialize(a.factors(), base);
     }
     fn accumulate(a: *Adapter, f: *Frame, x: CT, dy: CT, n: usize) !void {
         const product = (graph.Linear{ .rows = n, .outputs = a.output, .inputs = a.input }).weightGradient();
@@ -573,9 +574,7 @@ fn update(j: Job, t: *controller.Trainer, batch: Split, capture: ?[]const u8) !f
             @memset(zeros, 0);
             item.dense = f.take(try upload(&f, zeros, item.output, item.input));
         }
-        const dw = item.dense.?;
-        const da = try f.factorGradient(try f.dot(item.right, dw, item.rank, item.output, item.input, true, false), item.scale);
-        const db = try f.factorGradient(try f.dot(dw, item.left, item.output, item.input, item.rank, false, true), item.scale);
+        const da, const db = try f.factorGradients(item.factors(), item.dense.?);
         gradients[2 * i] = .{ .name = slots[2 * i].name, .value = .{ .tensor = da } };
         gradients[2 * i + 1] = .{ .name = slots[2 * i + 1].name, .value = .{ .tensor = db } };
     }
@@ -635,6 +634,7 @@ pub fn run(a: A, io: std.Io, cfg: train.Config, collective: ?*parallel.Group, se
     const initial_train = try train.globalMetrics(collective, &d.compute.ctx, try j.metrics(training, false));
     const initial_eval = try j.metrics(evaluation, false);
     var losses: std.ArrayList(f64) = .empty;
+    const update_window = try @import("cuda_training_window.zig").Window.begin(&d.compute.ctx);
     for (0..cfg.epochs) |_| {
         var start: usize = 0;
         while (start < training.rows.len) : (start += cfg.batch_size) {
@@ -643,6 +643,7 @@ pub fn run(a: A, io: std.Io, cfg: train.Config, collective: ?*parallel.Group, se
             try losses.append(tmp, if (collective) |group| try group.meanLoss(&d.compute.ctx, loss) else loss);
         }
     }
+    try update_window.finish(&d.compute.ctx, losses.items.len);
     if (collective) |group| try group.agree(&d.compute.ctx, try t.stateFingerprint(identity, null));
     const final_train = try train.globalMetrics(collective, &d.compute.ctx, try j.metrics(training, false));
     const final_eval = try j.metrics(evaluation, false);
@@ -787,8 +788,18 @@ test "GLiDE CUDA vision factor gradients cross the resident optimizer boundary" 
     const left = slots[0].device.?.weight;
     const right = slots[1].device.?.weight;
     const step = try f.reshape(try testData(&f, 32, 17), 4, 8);
-    const da = try f.factorGradient(try f.dot(right, step, 2, 4, 8, true, false), 2);
-    const db = try f.factorGradient(try f.dot(step, left, 4, 8, 2, false, true), 2);
+    const expected_a = try f.factorGradient(try f.dot(right, step, 2, 4, 8, true, false), 2);
+    const expected_b = try f.factorGradient(try f.dot(step, left, 4, 8, 2, false, true), 2);
+    adapters[0].left = left;
+    adapters[0].right = right;
+    const da, const db = try f.factorGradients(adapters[0].factors(), step);
+    for ([_]CT{ da, db }, [_]CT{ expected_a, expected_b }) |actual, expected| {
+        const x = try cb.toFloat32(actual, a);
+        defer a.free(x);
+        const y = try cb.toFloat32(expected, a);
+        defer a.free(y);
+        try std.testing.expectEqualSlices(f32, y, x);
+    }
     const result = try t.submitResident(t.identity(), 0.5, &.{
         .{ .name = slots[0].name, .value = .{ .tensor = da } },
         .{ .name = slots[1].name, .value = .{ .tensor = db } },

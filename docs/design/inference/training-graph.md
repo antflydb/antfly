@@ -34,9 +34,23 @@ Three entry points use the same recorder.
   and the GLiDE decoder share `training.GatedMlp`. The GLiDE encoder
   selects its packed GEGLU layout.
 
-The generated plan vtable records operations and lowers each segment through
-the trace backend into the ML graph. Host slices and requests are consumed
-before their storage identity can change. Otherwise an embedding ID or
+Declare each graph callback and any effect override together in
+`src/plan/traits.zig`. The shared vtable generator checks the callback
+signature and rejects a graph lowering that the wrapper cannot record.
+Local relative audio attention uses the generated six-input wrapper.
+Every deferred segment uses
+[ML call scheduling](plan-execution.md#segment-ir) for reachability and
+execution order. Embedding lookup, projection, rotary positions, attention,
+normalization, dtype conversion and elementwise instructions share dispatch
+with the ML interpreter. Paged and segmented attention run as synchronous segments
+so the executor can borrow request metadata for just that call. Opaque calls retain their backend
+bindings. Keep this distinction when assessing coverage for #2128.
+A scheduled call can still need a semantic lowering for differentiation
+or partitioning.
+
+During semantic capture the generated plan vtable lowers operations through
+the trace backend into the differentiable ML graph. Capture consumes host
+slices and requests before their storage identity can change. Otherwise an embedding ID or
 runtime input could become a constant. Keep plan fusion off during capture.
 Differentiate before applying device-specific rewrites. Capture owns temporary
 plan handles and the tracer owns its IR. The session owns the differentiated
@@ -67,14 +81,74 @@ and leave device buffer ownership and kernel selection with the lowering.
 
 | Path | Shared work | Device-specific work retained |
 | --- | --- | --- |
-| EmbeddingGemma2 | Encoder forward and reverse programs, `ml.graph.checkpoint.Segments`, `training.jointVjp`, `Linear`, `LowRank` and `Attention` | BF16 packing, F32 softmax VJP, fused retrieval loss and transactional state |
-| Inkling 2 | CUDA visit programs, checkpoint visit order, `training.ResidualPlan`, `training.TiedVjp`, `training.Update`, CUDA grouped attention products, route grouping, packed expert and streaming attention graphs | Expansion kernels, router derivatives, streaming kernel geometry, residual adjoints, Metal tape and CUDA replay buffers |
-| Frozen vocabulary heads for Inkling 2, Qwen4 and Gemma 4 | Shared readout programs, `training.Update.single`, `LowRank` and gradient norm reduction | Feature staging, projection arithmetic and optimizer kernels |
+| EmbeddingGemma2 | Encoder, packed attention and retrieval programs, `ml.graph.checkpoint.Segments` and `Tape`, `training.RowSchedule`, `training.jointVjp`, `Linear`, `LowRank`, `Attention` and `PackedAdam` | BF16 conversion, F32 softmax VJP, fused retrieval loss and buffer bindings |
+| Inkling 2 | CUDA and Metal forward visits, CUDA adjoint programs, checkpoint visit order, `training.ResidualPlan`, `training.TiedVjp`, `training.Update`, CUDA gradient accumulation, clipping and AdamW slot programs, residual controller forward and reverse programs on CUDA, grouped attention products, route grouping, packed expert and streaming attention graphs | Expansion kernels, router derivatives, streaming kernel geometry, residual adjoints, Metal tape and CUDA replay buffers |
+| Frozen vocabulary heads for Inkling 2, Qwen4 and Gemma 4 | Shared readout programs, Inkling Metal paired contractions, CUDA `training.Update.single`, `LowRank`, gradient norm reduction and AdamW slot programs | Feature staging, projection arithmetic and optimizer kernels |
 | GLiDE decision adapters | PlanCompute forward, seeded ML graph, resident program and seeded trainer | CUDA projection and reduction policies |
 | GLiDE vision | Image block and patch merger, pre-norm decoder block, rotary attention and recurrent graphs, `FeedForward`, dense weight gradients and resident optimizer transaction | Rotary and striped scan kernels, activation and norm primitives, frame ownership |
 | GLiNER 2.5 boundary | Immutable graph, seeded, staged or recomputed training in `gliner/boundary_train_step.zig` | Backend setup, bounded cache and resident weights |
 | Laya | Explicit ML graph and seeded trainer in `laya/training.zig` | Frozen weight binding and Metal buffer residency |
 | Real-autodiff trainers including GLiNER and Gemma | ML builder, autodiff, interpreter or compiled session | Architecture binders and separately selected optimized routes |
+
+### Device training boundaries
+
+* EmbeddingGemma2 compiles one retrieval program before the batch loop.
+  Each prefix normalizes rows, creates two borrowed views and contracts
+  queries with candidates. The loss publishes a coefficient matrix shared
+  by both gradients. Logits can donate storage after their last read.
+  The normalization adjoint adds the two adjacent row ranges into the
+  full-width gradient. Forward and replay use identical microbatch ranges.
+  Remote rows contribute zero during capture and skip local replay.
+  The same checkpoint schedule now drives encoder replay and the
+  `ml.graph.checkpoint.Tape` layout. The planner sizes and aligns BF16
+  and FP32 slots, checks boundary compatibility and aliases each layer's
+  output with the next input. The CUDA binding supplies the layer
+  geometry and creates borrowed views of the resident allocation.
+  `finetune/packed_adam.zig` owns the packed master weights, both moments,
+  gradient storage and low-precision mirror. The same owner publishes a
+  prepared optimizer step or restores a complete generation. The CUDA
+  binding supplies allocation, conversion, stream synchronization and
+  tensor ownership transfer. The model adapter supplies LoRA layout,
+  initialization and the names, shapes and validation of checkpoint data.
+  `finetune/checkpoint_publication.zig` provides exclusive staging and
+  no-overwrite publication. Retrieval checkpoints, merged exports and the
+  Qwen4 feature cache sync their payload files before calling
+  `publishSynced`. It syncs the staging directory, checks cancellation
+  when supplied, renames it and syncs the parent. A parent sync error
+  after rename leaves the published checkpoint in place.
+* Inkling's Metal sequence trainer uses the CUDA forward visit program
+  for both capture and rematerialization. The Metal tape still records
+  primitive operations and reverses them in their original rounding order.
+  The vocabulary trainer lowers the shared score and weight graphs to
+  paired Metal LoRA operations. It rejects cached projections and feature
+  gradients. Those modes need different lowering support.
+* The remaining direct device calls under `src/finetune` include CUDA
+  encoder and attention bindings, GLiDE adapter and vision dispatch,
+  frozen-head products, Inkling expert and tape operations, and device
+  transactions. Feature stores, checkpoint I/O, merge utilities and
+  validation tools also touch device buffers. These calls do not all
+  represent separate training loops. Keep the device implementations
+  until their replacements pass the same workload on that backend.
+
+### Resident gradient and optimizer programs
+
+`ml.graph.training.regions.slotProgram` compiles separate entry points for
+the first, intermediate and final microbatch and for plain and clipped
+updates. The compiler removes unused operations and checks last reads
+before the CUDA binding can reuse the final sum or the clipped gradient.
+The logical AdamW output contains the next weights and both moments.
+The policy binds the iteration, rate and optimizer settings.
+
+`finetune/cuda_gradient_window.zig` binds the rank-local sum and current
+gradient. The first microbatch copies into the sum. The last adds the
+sum into the fresh gradient and divides by the microbatch count. A
+single microbatch bypasses the fold. The trainer reduces once and then
+measures the norm. `finetune/cuda_adam_slots.zig` checks every slot for
+shape and storage overlap before mutation. A clipped step scales all
+gradients before updating any weight. The same binding serves a pair of
+vocabulary factors or the attention slot followed by both factors.
+The resident CUDA kernels retain their FP32 arithmetic. The trainer
+still owns the collective, clipping policy and final synchronization.
 
 ### Optimization of resident training operations
 
@@ -146,6 +220,15 @@ separate mechanism for reducing launch overhead.
   controller bank. The tape's versioned stack and tied-gradient schedule
   supply the bindings. Grouped attention and packed expert kernels still
   run inside those operations.
+* `regions.controller` compiles the residual pair, down projection,
+  gain and forget projections and blend once for a decoder. Single-token
+  grouped attention binds three lanes to the same four stages. A backend
+  can still batch the projections. The reverse programs recompute the
+  gates, reduce the two projection gradients in order, narrow the sum to
+  BF16 and propagate it to the two sources. The separate path also emits
+  the message gradient to the bank. The grouped path leaves that last
+  operation to the shared bank update. The tape owns the two programs and
+  the device scratch reused between projections.
 * `regions.encoder` compiles a replay program and a reverse program for
   EmbeddingGemma2. The tape bridges them across two-layer checkpoint
   segments. Each projection has a distinct binding. The reverse program
@@ -186,12 +269,14 @@ replay their own rows and sum the gradients. Averaging again would divide
 the update by world size. Keep state agreement, pause, resume and export
 outside those regions.
 
-The ML slot allocator, physical buffer planner and plan arena share a
-stable best-fit policy. Graph slots respect last use and aliasing. The
-physical planner also checks backend and storage class. Arena placement
-can split and coalesce byte ranges. Typed checkpoint views and replay
-arenas use checked alignment. Keep packed storage and device workspaces
-in the device admission budget.
+The ML graph and partition executor both reserve whole buffers through
+`ml.graph.passes.memory.Allocation`. Last reads count as live. Slots must
+match allocation kind, backend, storage, capacity, alignment and ownership.
+Host and CUDA plan arenas consume the same module's `Arena.place` with
+ordered lifetime events. An arena can split and coalesce free byte ranges.
+Whole allocations cannot. Both policies choose the smallest sufficient
+capacity and retain the first equal fit. Device admission still needs to
+account for packed storage, checkpoint views and kernel workspaces.
 
 ### Linear products and temporary storage
 
@@ -265,6 +350,7 @@ export ZIG_GLOBAL_CACHE_DIR="$PWD/.zig-cache/global"
 zig test -lc --dep antfly_platform -Mroot=../../lib/ml/src/graph/root.zig \
   -Mantfly_platform=../../lib/platform/src/root.zig
 zig build test-training-graph -Dcuda=false -Dmetal=false -Doptimize=Debug
+ANTFLY_REQUIRE_CUDA_TESTS=1 zig build test-training-graph -Dcuda=true -Dmetal=false -Doptimize=Debug
 # Set ANTFLY_INKLING2_MODEL_DIR to the original packed checkpoint directory.
 zig build test-cuda-inkling2-backward-readout test-cuda-frozen-head-training \
   -Dcuda=true -Dmetal=false -Doptimize=ReleaseFast
@@ -282,6 +368,16 @@ scripts/compare_training_graph.sh inkling2 "$BASE_INK" "$NEW_INK" "$CHATS" .zig-
 scripts/compare_training_graph.sh inkling2-head "$BASE_INK" "$NEW_INK" "$CHATS" .zig-cache/head-pair
 ANTFLY_QWEN4_MODEL_DIR="$QWEN4" scripts/compare_frozen_heads.sh qwen4 "$BASE_QWEN" "$NEW_QWEN" "$CHATS" .zig-cache/qwen-head
 scripts/compare_frozen_heads.sh gemma4 "$BASE_GEMMA" "$NEW_GEMMA" "$GEMMA_JOB" .zig-cache/gemma-head
+```
+
+For retrieval rank coverage, use a prepared dataset with at least three
+distinct pairs and no explicit negatives. The two native launchers share
+one CUDA device on Linux. The test requires CUDA headers, a C compiler
+and jq. Set `CUDA_HOME` if the toolkit is outside `/usr/local/cuda`.
+
+```bash
+zig build cuda-train-launch -Dcuda=true -Dmetal=false -Doptimize=ReleaseFast
+scripts/test_retrieval_graph_ranks.sh "$BASE_EG" "$NEW_EG" "$JOB" .zig-cache/eg-ranks
 ```
 
 Use an image-only vision LoRA job with at least eight equal-work updates.
@@ -745,3 +841,614 @@ host training suite passed 125. Focused CUDA suites passed 57 GLiDE,
 five Inkling backward and nine vocabulary-head tests. The earlier two-GPU
 qualification predates this migration. Multi-rank execution of these
 programs and Apple hardware qualification remain open.
+
+### Shared planning and retrieval on 2026-12-15
+
+The control was the submitted branch at `8c1d4e88e6`. These checks ran
+on one GB10 with the pinned Zig 0.17.0 ReleaseFast CUDA build. The control
+and candidate retrieval binaries had SHA-256 prefixes `0429735141c5e215`
+and `ec609be598bff60a`.
+
+EmbeddingGemma2 used rank eight, alpha 16, global batch three, microbatch
+one and 32-token limits. Four 16-update launches ran in control, candidate,
+candidate, control order. After three warm-up steps per launch, the mean
+of each pair of medians was 229.839 ms for the control and 229.487 ms
+for the candidate. All losses and checkpoint hashes matched. Both tracked
+peaks were 680,309,589 device bytes. This passes the comparison gate.
+The small difference does not establish a throughput improvement.
+
+A separate rank-16 job used microbatch two and alpha 13. Resuming a
+control checkpoint at step two reproduced the uninterrupted four-step
+losses, optimizer tensors and metadata exactly. Both restores peaked at
+784,461,737 tracked device bytes. Two-process comparisons at global
+batches two and three also reproduced the control losses and checkpoint
+files exactly. With microbatch two these exercise an idle worker and an
+uneven split. The native launchers ran over loopback with the repository's
+simulated collective library. Physical NCCL and multi-host validation
+remain open for these changes.
+
+Inkling 2 Mini used fast arithmetic with 97 targets, 48 decoder visits,
+rank eight, two local accumulation steps and a clipping limit of 0.2.
+The PR build ran four updates and a separate two-step prefix. Continuing
+that prefix for two steps with the new CUDA trainer reproduced all four
+losses and both the adapter and optimizer files byte for byte. The
+binary SHA-256 prefixes were `99b6cb38675784db` and `100c125e4764d664`.
+
+The graph suite passed 294 tests, the host integration suite passed 125,
+and the CUDA frozen-head and Inkling backward suites passed nine and five
+respectively. The Inkling Metal trainer and its test target passed arm64
+macOS Zig semantic checks on Linux. Apple framework linking, execution,
+numerical comparisons and performance measurements require a Mac. Keep
+the Metal tape and device kernels until that evidence is available.
+
+### Shared checkpoint layout on 2026-12-15
+
+The same GB10 comparison used the PR control `0429735141c5e215` and
+the tape migration build `aebf32f89687d521`. The mean of the warmed
+rank-eight medians across both orders was 227.753 ms for the control
+and 227.530 ms for the candidate. Both peaked at 680,309,589 tracked
+device bytes. All 16 losses and final checkpoint hashes matched for
+each pair. The small timing difference is consistent with parity.
+
+The rank-16 step-two restore reproduced the uninterrupted losses and
+state exactly at 784,461,737 tracked bytes on both binaries. Two workers
+using simulated transport on the same device also matched the control
+at global batches two and three. These measurements cover the retrieval
+tape change. They do not measure inference or physical multi-GPU scaling.
+
+### Deferred inference segments on 2026-12-15
+
+The ML suite passed 296 tests. The focused integration suite passed 131
+checks in each of the host and CUDA Debug builds. The CUDA build required
+a working device. Three successive projections with different inputs
+matched eager CUDA exactly with one compilation and two schedule hits.
+Host cases cover changing roots, weights, row counts and normalization
+epsilon. They also check that a change in arithmetic mode invalidates
+the cached instructions and that dropping a 513-call chain releases
+the graph construction arena.
+
+### Reproducing the CUDA inference comparison
+
+Build `build-plan-inference-bench` in both worktrees with the same pinned
+compiler. For the older revision, copy only the benchmark root and its
+build wiring from this branch. No model download is needed.
+
+```bash
+export ZIG_GLOBAL_CACHE_DIR="$PWD/.zig-cache/global"
+zig build build-plan-inference-bench -Dcuda=true -Dmetal=false -Doptimize=ReleaseFast
+scripts/compare_plan_inference.sh "$BASE_BENCH" zig-out/bin/bench-plan-inference .zig-cache/plan-pairs
+ANTFLY_PLAN_LISTING=1 zig-out/bin/bench-plan-inference
+```
+
+The executable runs production BERT and Qwen2 forwards over deterministic
+FP32 weights with four layers, width 384, six heads, Qwen2 KV heads two,
+intermediate width 1536, batch one and sequences of 16 and 128 tokens.
+It alternates two token arrays, tests every output against eager execution,
+and hashes all planned outputs. Each launch alternates the order of eager
+and planned execution. Five of 56 calls per mode warm up the device.
+The first planned call includes segment construction and excludes
+model setup, weight upload and the eager reference calls. Timed forwards
+include final readback. Command frames are disabled to isolate scheduling.
+Peak device bytes cover both modes and are cumulative within a model.
+The script runs four launches per binary in balanced order, verifies
+hashes, and reports medians of per-launch measurements. A separate
+candidate launch saves the warmed operation lists in `listing.log`.
+The script checks the node counts, embedding and residual instructions,
+four typed attention operations per case, Qwen2 rotary positions and
+zero opaque operations in those lists. See `coverage.txt` for counts.
+The script does not impose a speedup threshold.
+
+### Single-device CUDA measurements on 2026-12-15
+
+The control for both comparisons was `8c1d4e88e6`. The runs used one GB10,
+Zig 0.17.0 from the pinned Nix package and ReleaseFast. The inference
+binary SHA-256 prefixes were `24358136ea91b833` and `b5c34d4d7e9d9397`.
+The hashes for the first eager reference and all planned outputs
+matched across revisions. The largest absolute difference from eager
+was about 1.19e-6. Times are microseconds. Eager uses the candidate.
+
+| Forward | Tokens | Control plan | ML plan | p95 control / ML | Eager | Peak bytes, control / ML | Schedules compiled / reused |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| BERT | 16 | 522.6 | 512.8 | 583.5 / 648.5 | 528.1 | 30,472,576 / 30,472,576 | 5 / 53 |
+| BERT | 128 | 2693.0 | 2695.3 | 3014.1 / 3059.7 | 1965.3 | 34,995,968 / 34,995,968 | 3 / 54 |
+| Qwen2 | 16 | 2056.7 | 2058.1 | 2070.9 / 2070.5 | 2060.8 | 37,029,760 / 37,029,760 | 11 / 269 |
+| Qwen2 | 128 | 3973.3 | 3973.0 | 4097.0 / 4026.1 | 3966.1 | 45,550,848 / 45,550,848 | 10 / 270 |
+
+The largest change in median planned latency was a 1.9% decrease for
+BERT at 16 tokens. Its p95 increased by 11.1%. Individual p95 values
+ranged from 525 to 714 µs on the control and 593 to 710 µs on the
+candidate. These short runs do not establish a tail latency improvement.
+BERT at 128 tokens took longer under both planners than it did with
+eager execution. Investigate the backend execution differences before
+using these results to change dispatch policy. This comparison covers
+two small FP32 workloads without CUDA frame capture.
+
+Each warmed BERT listing had 49 calls and each Qwen2 listing had 67.
+All four lists contained zero `fused_backend_call` entries. The first
+passes still made opaque calls while optional operators settled. Across
+56 planned forwards, BERT made 35 and 15 such calls at 16 and 128
+tokens. Qwen2 made 91 and 45. These are dispatch counts. A fused
+launch can serve several tensor instructions. These benchmark inputs exclude paged cache mutation,
+reduced precision and backend-specific regions. See the separate
+qualification below.
+
+The EmbeddingGemma2 control was `0429735141c5e215`. An initial packed
+optimizer build missed the timing gate at 229.021 ms versus 227.985 ms
+while builds were running. The final build `2a0bd00ea3c83d4e` fences
+mirror conversion and gradient clearing together before publication.
+Two blocks in opposite orders used the same rank-eight workload as
+above, with three warm-up steps and 13 measured steps per launch.
+
+| Launch order | Control ms | Packed optimizer ms |
+| --- | ---: | ---: |
+| Control first | 228.195 | 227.179 |
+| Candidate first | 227.229 | 227.292 |
+| Mean of launch medians | 227.712 | 227.236 |
+
+The final build met the time gate in the control-first block and
+missed by 0.063 ms in the candidate-first block. Its mean across
+both orders was 0.21% lower. This supports comparable performance.
+The measurements cannot isolate the effect of changing the fence.
+
+Each pair reproduced all reported losses and the checkpoint and metadata
+hashes exactly. Both builds peaked at 680,309,589 tracked device bytes.
+A separate rank-16 job with alpha 13 and microbatch two restored the
+control's step-two checkpoint and reproduced the uninterrupted
+four-step losses, optimizer state and metadata exactly. Both restores
+peaked at 784,461,737 tracked device bytes.
+
+Local tests passed 297 ML cases, 141 focused integration cases each
+on host and CUDA, and 25 EmbeddingGemma2 and publication cases.
+The Qwen4 trainer passed Zig semantic analysis. These checks cover
+the local migration. Apple hardware, multi-GPU runs and multi-host
+transport remain unqualified for this revision.
+
+### Paged attention, precision and resident CUDA slots on 2026-12-15
+
+The single-device runs used the same GB10. The original PR control
+for Inkling 2 Mini was `99b6cb38675784db`. The optimizer comparison
+used the ReleaseFast binary `d8699e47593ac607`, the original packed
+checkpoint, fast arithmetic, rank eight, seed seven, two microbatches
+per update and a clipping threshold of 0.2. Both four-step jobs
+produced exactly the same losses, adapter and optimizer files. The
+first two updates clipped and the remaining two did not. The full
+jobs both peaked at 19,165,376,240 tracked device bytes. Restoring
+the control's step-two checkpoint on the candidate also reproduced
+the full trajectory and final files. The adapter SHA-256 begins
+`ddca84323929ae26` and the training state begins `399a9c11b56fea22`.
+This short fixture tests the update order and exact continuation.
+It cannot establish training throughput.
+
+The CUDA frozen-head tests compare clipped and unclipped updates to
+fixed FP32 weight and moment patterns. They also exercise accumulation
+with a reused window, invalid microbatch indices, overlapping or
+truncated buffers, checkpoint integrity and Qwen4 cache identity.
+The graph setup and validation run before weight mutation. CUDA
+execution itself has no rollback after a failed kernel.
+
+The attention tests cover two distinct cache layouts.
+
+* Four 1,025-token sequences exceed the packet capacity. Repeated
+  planned writes of different suffixes matched the fallback output
+  and a uniform-attention reference. The duplicate sequence test
+  rejected the request before the write counter changed.
+* Two reserved FP16 cache entries hold 17 and 33 tokens. A separate
+  FP64 softmax reference checked the eager read. Three planned reads
+  matched eager exactly. K/V and table pointers, capacity generation
+  and device write count remained unchanged.
+
+Host tests change masks, sliding windows, donor flags and sequence
+lengths on the same schedule. They exercise failure recovery, explicit
+and automatic layer selection and functional grouped attention with
+rectangular K/V. Native FP16 and BF16 conversion tests distinguish the
+formats with the same FP32 inputs. The BF16 narrowing and widening
+test also checks the original input after tracing and ML interpretation
+on both native and CUDA backends. FP16 cache storage and native FP16
+conversion do not qualify arbitrary CUDA FP16 arithmetic.
+
+The ML suite passed 298 tests. The integration suite passed 150 on
+CUDA and 148 on host, where the two physical cache tests skipped.
+The ReleaseFast build included the Inkling 2 Mini and Qwen4 CUDA
+trainers and passed all nine frozen-head tests. Only Inkling ran a
+full checkpoint comparison in this round. The Qwen4 executable
+SHA-256 begins `e775326c4a3fa16a`.
+
+The final inference comparison used the same eight-launch method above
+and candidate `d56a5d633a311e3f`. Times are microseconds.
+
+| Forward | Tokens | PR median | New median | PR p95 | New p95 | New eager median |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| BERT | 16 | 514.7 | 501.1 | 592.7 | 582.3 | 516.3 |
+| BERT | 128 | 2695.6 | 2694.5 | 3034.9 | 3017.5 | 1965.6 |
+| Qwen2 | 16 | 2054.9 | 2057.6 | 2069.4 | 2071.0 | 2059.2 |
+| Qwen2 | 128 | 3972.0 | 3974.8 | 3993.3 | 4263.3 | 3964.7 |
+
+Output hashes and tracked peak bytes matched the PR in all four
+cases. Every warmed listing contained zero opaque calls. Qwen2 at
+128 tokens showed a 6.8% higher p95 on this repeat, with less than
+0.1% change in the median. The earlier comparison moved in the
+opposite direction for p95. Investigate tail latency and the persistent
+BERT 128-token gap to eager execution before drawing performance
+conclusions. These dense forwards do not measure paged decoding or
+optimizer throughput. Metal and physical multi-GPU qualification
+remain open for the new paths.
+
+
+### Packed attention and single-device execution on 2026-12-15
+
+The encoder compiles `training.regions.packedHeads` once for each
+direction. The forward program packs Q/K/V, computes scores, widens
+for masked softmax and retains FP32 probabilities. A rounded copy feeds
+the context projection. The reverse program packs the context gradient,
+reuses the saved probabilities and orders the four attention contractions,
+softmax VJP, casts and grouped-head reductions. CUDA binds storage and
+lowers the steps to the existing pack, unpack, softmax and batched
+cuBLASLt operations. Both directions keep the flattened batch by head
+geometry. No new numerical kernel is required.
+
+The compiler checks the ordering required by the shared workspace
+after optimization. For example, dP must finish reading dC before K
+can occupy that space. The KV reductions must publish their gradients
+before dQ overwrites the repeated-head scratch. The forward workspace
+now reserves a BF16 matrix of exactly batch × heads × sequence² elements
+for scores, P, dP and dS. It no longer reserves separate expanded K and V
+banks. The admission estimate includes the packed matrix and alignment
+gaps in both workspace layouts.
+
+The ReleaseFast control `2a0bd00ea3c83d4e` and candidate
+`505d2954275a0edd` used the same prepared retrieval fixture on one
+GB10. In both cases the new trainer restored the control checkpoint at
+step two. The two prefix and two resumed losses, step-four optimizer
+state and metadata exactly matched the uninterrupted control. The
+peaks below compare the same restore phase on both binaries.
+
+| Rank | Alpha | Microbatch | Old bytes | New bytes | Final state SHA-256 prefix |
+| ---: | ---: | ---: | ---: | ---: | --- |
+| 8 | 16 | 1 | 680309589 | 680139349 | `4ac9e641075aa26e` |
+| 16 | 13 | 2 | 784461737 | 784121001 | `57d59c74e03687f1` |
+
+One initial timing block and an initial resume attempt stopped during
+CUDA context creation with an out-of-memory error on the shared host.
+The first timing pair had identical losses and checkpoints. Neither
+partial experiment contributes to the timing statistics.
+
+The complete rerun alternated control, candidate, candidate, control at
+rank eight, logical batch three, microbatch one and 32-token limits.
+All four runs produced the same 16 losses, training state (SHA-256
+prefix `7b7cd790c40f4ad0`) and metadata (`886755f53f787946`).
+After three warm-up updates, the control medians were 229.453 and
+235.051 ms. The candidate medians were 229.454 and 229.992 ms.
+The mean of medians met the timing check at 229.723 versus 232.252 ms.
+The first pair was essentially tied. The spread between controls is
+larger than the mean improvement, so this supports comparable speed
+on this fixture.
+
+The ML graph suite passed 299 tests and the CUDA integration suite
+passed 152. The host build passed 150 and skipped two CUDA-only tests.
+The precision cases exercise recorded FP16 and BF16 conversions, signs
+and input preservation, then compare the interpreter and planner on
+physical 128 × 128 diagonal weights. Each projection checks an exact
+FP32 result after rounding both operands. This covers the cast and
+weight contracts for these projections. It does not establish uniform
+low-precision arithmetic across a model. The FP16 rounding path uses
+three existing device launches and a scratch allocation. Its throughput
+was not measured separately.
+
+Run the CUDA microbenchmark from `zig/pkg/inference` with the pinned
+release toolchain.
+
+```sh
+zig build build-plan-inference-bench -Doptimize=ReleaseFast -Dcuda=true -Dmetal=false
+ANTFLY_PLAN_DECODE_BENCH=1 zig-out/bin/bench-plan-inference
+```
+
+Each case uses one sequence, two query heads, one KV head of width 64
+and 16-token pages. A single changed value row contributes to uniform
+attention over the entire prefix. Every write changes sign. Each read
+supplies the opposite sign with writes disabled. The expected result
+is the stored value rounded to the cache precision and divided by the
+visible length. The check rejects stale results, wrong write counts,
+host fallback, opaque calls and missed schedule reuse. Only the FP16
+case requests advance reservation, which is an FP16 storage feature.
+The first attempt also requested it on FP32 and stopped with
+`DeviceWriteUnsupported` before timing that format.
+
+All 24 cases over three launches had zero maximum absolute error,
+211 schedule reuses in 212 planned calls and no host fallback. Each
+interval includes synchronized output readback. The table gives the
+median of three launch medians in microseconds. Each launch alternated
+dispatch order, discarded five warm-ups and measured 101 pairs per
+operation. A write includes the subsequent attention computation.
+
+| Cache | Tokens | Eager write | Planned write | Eager read | Planned read |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| FP16 | 129 | 21.727 | 21.823 | 19.567 | 19.776 |
+| FP16 | 1025 | 46.510 | 46.910 | 44.095 | 44.382 |
+| FP32 | 129 | 187.785 | 187.849 | 183.257 | 183.545 |
+| FP32 | 1025 | 1523.065 | 1523.178 | 1518.089 | 1518.730 |
+
+This measures a single cache boundary. Full autoregressive throughput,
+driver graph replay and multi-sequence scheduler throughput require
+separate tests. FP32 cache execution remains much slower in both paths.
+
+For dense forwards, the original control was `24358136ea91b833` and
+the final benchmark was `1a959497f9c0798b`. An intermediate build
+(`db23b0355d0af0c0`) declined large FP32 linear plus GELU fusion on
+SM121. The ordinary cuBLASLt path closed the BERT gap, but peak memory
+grew by 786,432 bytes at 128 tokens. The final version retains the
+vendor projection and applies GELU to its private output in place.
+A separate comparison to that intermediate build reproduced all four
+output digests exactly. Final peak bytes matched the original control
+for every fixture.
+
+Reproduce the original-to-final comparison with the original benchmark
+in `BASE_BENCH`. The default script requires identical output digests.
+For this deliberate change of reduction order, the opt-in check accepts
+a changed digest only if the eager reference hash is unchanged, each
+revision's digest is stable, all old launches have measurable error
+within tolerance and every candidate element matches eager exactly.
+
+```sh
+ANTFLY_PLAN_ALLOW_EXACT_EAGER=1 bash scripts/compare_plan_inference.sh \
+  "$BASE_BENCH" zig-out/bin/bench-plan-inference .zig-cache/plan-vendor-check
+```
+
+Times are in microseconds, using the eight-launch method above.
+
+| Model | Tokens | Old plan | New plan | Eager | Old p95 | New p95 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| BERT | 16 | 508.6 | 509.9 | 526.1 | 605.2 | 668.0 |
+| BERT | 128 | 2698.8 | 1959.7 | 1969.3 | 3119.5 | 2388.6 |
+| Qwen2 | 16 | 2061.9 | 2059.3 | 2064.6 | 2138.7 | 2318.7 |
+| Qwen2 | 128 | 3976.8 | 3974.9 | 3960.1 | 4227.5 | 4338.5 |
+
+The BERT 128-token maximum error fell from 1.1921e-6 to zero. The
+other three output digests were unchanged. All warmed listings had
+zero opaque calls. The measured FP32 projection was 384 to 1536
+features. Other shapes may have different crossovers.
+
+An initial final-build run overlapped another inference workload and
+showed multi-millisecond stalls even on short inputs. These tables use
+a separate rerun after four idle GPU samples. Another process remained
+resident and its device memory changed during this run. Qwen2 at 128
+tokens had a stable median but per-launch p95 ranged from 4.04 to
+6.60 ms for the control and 4.01 to 6.51 ms for the candidate. These
+measurements do not establish a tail-latency improvement. Metal and
+physical multi-GPU tests remain deferred.
+
+## Residual controllers and attention dispatch on 2026-12-15
+
+On a single GB10 the ML graph suite passed 300 tests. The Debug
+`test-training-graph` suite passed all 155 cases with CUDA required.
+The host build passed 153 and skipped two. The plan tests include the following checks.
+
+* Changing visibility and nested metadata on reused schedules, including
+  an optional backend that accepts, declines, fails and accepts again.
+  A separate CUDA test requires the plain 64-wide and grouped 256-wide
+  GLiDE entries to produce the value from the selected range. Both
+  grouped heads share one KV head. Host fallback fails this check.
+* Local relative audio attention compared to native execution on a
+  masked sequence, including repeated calls. The semantic trace ends in
+  a mask selection and contains no opaque backend instructions.
+  Ordinary call scheduling still uses a backend binding for this operation.
+
+The ReleaseFast `test-cuda-inkling2-decoder` suite passed all 16 cases
+with the released packed model. The grouped controller path matched
+the separate-controller logits exactly at the sampled positions in a
+130-token replay with 127 CUDA Graph submissions. Batched image prefill
+matched serial greedy tokens with maximum logit difference 0.78294.
+That last check covers inference only.
+
+### Cross-version controller checks
+
+The old trainer was `99b6cb38675784db` and the candidate was
+`9d24d006e7eca747` (SHA-256 prefixes). The two-chat fixture was
+`94c64ec017dce5bd` and the base checkpoint BLAKE3 prefix was
+`20b6d48daa04b984`. Both trainers used all targets, LoRA rank eight,
+seed seven, learning rate 0.001, two microbatches per update and a clipping threshold of
+0.2. Each arithmetic mode has its own control. Compare a fresh
+four-update run and a continuation from the old step-two checkpoint
+to the old uninterrupted job. The commands under checkpoint compatibility
+above exercise the continuation. For the fresh comparison, repeat the
+four-update command with the candidate and a fresh output directory.
+
+In both modes, the candidate reproduced all four losses in both
+the uninterrupted and split comparisons. The adapter and complete
+optimizer state matched the control byte for byte. Each reload was
+exact. The table reports SHA-256 prefixes and the tracked peak bytes
+for the uninterrupted job, which also matched the control.
+
+| Arithmetic | Final step loss | Adapter | Training state | Peak bytes |
+| --- | ---: | --- | --- | ---: |
+| Fast | 0.00006163485545 | `ddca84323929ae26` | `399a9c11b56fea22` | 19165376240 |
+| GB10 reference | 0.00013137869325 | `27bb8d58fd2b00fd` | `e44c4a2b0412093f` | 19202250736 |
+
+### Timing and coverage
+
+The new inference benchmark `83dd28489d701b4d` matched the previous
+`1a959497f9c0798b` on all four output digests and tracked memory peaks.
+All outputs matched eager execution exactly. The warmed listings had
+49 nodes for BERT and 67 for Qwen2, with four attention instructions
+and zero opaque calls per listing at both lengths.
+
+Run on a dedicated host with a fresh results directory. The optional
+idle check uses `nvidia-smi` across all visible devices before and after
+each timed launch. It can miss work that starts and finishes during
+a launch. Leave it off on a shared host for correctness checks.
+
+```sh
+ANTFLY_PLAN_REQUIRE_IDLE=1 ANTFLY_PLAN_TAIL_BENCH=1 \
+  bash scripts/compare_plan_inference.sh "$BASE_BENCH" \
+  zig-out/bin/bench-plan-inference .zig-cache/plan-tail-check
+```
+
+The tail mode preserves the short cross-version comparison and adds
+four launches of the candidate. Each discards 20 pairs and measures
+400 eager and planned pairs per case. Each input runs equally often
+in each order. The nearest-rank p95 and p99 include output readback.
+Paired deltas subtract eager duration from planned duration before
+sorting. `tail.json` summarizes each metric by its median over launches.
+`tail-runs.json` retains the individual launch summaries.
+
+The shared-host run passed the numerical and dispatch checks. A second
+compute client was present before all four extended launches. Its
+reported memory varied from 11,647 to 20,952 MiB. Planned Qwen2 p95
+at 128 tokens ranged from 4.38 to 8.85 ms. Planned BERT p95 at 16
+tokens ranged from 0.56 to 7.60 ms. These measurements leave the
+latency comparison inconclusive. The dedicated-host check separately
+rejected a busy host before the first launch.
+
+For cluster requalification, rebuild the exact candidate on the target
+host. Repeat the physical NCCL probes, the unequal-length Inkling
+comparison at fixed global batch, clipping and exact two-rank resume,
+and the GLiDE text comparison. Use fast arithmetic on SM86. Test
+multi-rank vision training separately. The earlier two-A6000 results
+predate these controller and attention changes.
+
+### Dispatch audit and isolated CUDA comparisons on 2026-12-15
+
+This round used one NVIDIA GB10, Nix Zig 0.17.0, ReleaseFast, CUDA
+enabled and Metal disabled. SHA-256 prefixes identify the binaries.
+All comparisons are local. No multi-rank or Apple result transfers to
+these changes. All 302 ML graph tests passed. The CUDA-required
+integration suite passed 162 of 162 tests. The host suite passed 157
+and skipped five CUDA cases.
+
+**Which execution decisions moved into the graph?**
+
+* The ordinary plan and interpreter share 13 more arithmetic operations.
+  On known shapes the native and CUDA tests executed 39 tensor calls
+  across three forwards, reused the schedule and recorded no opaque calls.
+  A separate test covers the initial dispatch with missing dimensions.
+* The causal readout uses `ml.graph.training.SupervisedSuffix`. It validates
+  the row range and element count, selects matching BF16 feature and FP32
+  gradient views, zeros the unsupervised prefix and runs the readout
+  before decoder backward. Reference arithmetic rounds the complete seed
+  once. Inkling still binds its packed decoder tape and attention kernels.
+* GLiDE vision compiles a two-instruction effective weight calculation
+  and a four-instruction factor backward program per device. The graph
+  checks that the product can be overwritten and releases each temporary
+  contraction after scaling. CUDA keeps the optimizer-owned allocations
+  and performs BF16 rounding in FP32 storage. The CUDA test compares both
+  factor gradients with the original contractions, submits an optimizer
+  update and checks the resulting weights. Separate directional tests
+  cover the shared vision block and the recurrent attention adjoints.
+
+**Single-device training**
+
+Set `ANTFLY_PLAN_REQUIRE_IDLE=1` on a dedicated machine. The comparison
+scripts sample compute clients on every GPU before and after the job and
+roughly every 500 ms during training. The trainer must be observed. A
+single direct child running the same executable is accepted for supervised
+workers. Another client, an unverified PID or a failed query rejects the
+launch. The sampling interval can miss very short overlaps. Host builds
+can still affect timing. One comparison rejected a concurrent CUDA test.
+Only complete, isolated training comparisons enter the table.
+
+The two-chat fixture was `94c64ec017dce5bd` and the retrieval job was
+`d77452997a5e2150`. The packed Inkling checkpoint stayed mapped across
+launches. Control and candidate prefixes were `9d24d006e7eca747` and
+`d8c4031f0209c076` for Inkling, `505d2954275a0edd` and
+`53a5aa0c4f846023` for EmbeddingGemma2. The table uses the mean of
+individual warmed medians in milliseconds. A slower candidate or a larger
+maximum tracked device peak fails the gate. The peaks matched in every
+comparison.
+
+| Trainer | Updates per job | Launches | Control ms | Candidate ms | Peak bytes | Gate |
+| --- | ---: | ---: | ---: | ---: | ---: | --- |
+| EmbeddingGemma2 | 16 | 8 | 232.779 | 232.464 | 680139349 | Pass |
+| Inkling head | 256 | 4 | 7.450 | 7.450 | 20682817088 | Pass |
+| Inkling all, fast | 16 | 8 | 763.251 | 771.963 | 19105447600 | Fail |
+| Inkling all, fast | 64 | 4 | 746.771 | 748.951 | 19105447600 | Fail |
+
+For the all-target comparison, the control-first block measured 760.192
+versus 765.382 ms. The candidate-first block measured 766.311 versus
+778.544 ms in the same column order. The combined slowdown was 1.14%.
+The data do not isolate a cause. Retain the tuned device path.
+
+The 64-update follow-up ran after compilation and CUDA tests finished.
+Set `INKLING_STEPS=64` for the all-target comparison. In launch order the
+medians were 751.825 ms (control), 743.115 ms and 754.787 ms (candidate),
+and 741.718 ms (control). The candidate was 0.29% slower overall.
+Each binary won one pair. At sampled GPU utilization of at least 80%,
+SM clocks ranged from 2398 to 2405 MHz. The final adapter and training
+state SHA-256 prefixes were `8b678968fb642fa1` and `231159ff134e1f53` on all four jobs.
+
+All loss and state checks passed. The head comparison uses printed
+losses, full endpoint scores and adapter bytes. The all-target comparison
+checks the complete optimizer state too. Both fast and GB10 reference
+arithmetic resumed the earlier step-two rank-eight checkpoint with two
+microbatches and clipping at 0.2. Each matched the uninterrupted four-step
+losses, adapter, optimizer state and tracked device peak listed under
+cross-version controller checks.
+
+**Synchronized training windows**
+
+For GLiDE decision or vision and Qwen4 or Gemma4 head training, build
+both executables with identical window instrumentation. Run the existing
+trajectory and resume checks separately. These examples use the paths
+from the comparison commands above.
+
+```bash
+export ANTFLY_PLAN_REQUIRE_IDLE=1 ANTFLY_TRAIN_BOTH_ORDERS=1
+ANTFLY_TRAIN_WINDOW=1 bash scripts/compare_vision_graph.sh \
+  "$BASE_GLIDE" "$NEW_GLIDE" "$VISION_JOB" .zig-cache/vision-window
+ANTFLY_TRAIN_WINDOW=1 ANTFLY_QWEN4_MODEL_DIR="$QWEN4" \
+  bash scripts/compare_frozen_heads.sh qwen4 "$BASE_QWEN" "$NEW_QWEN" \
+  "$CHATS" .zig-cache/qwen-window
+ANTFLY_TRAIN_WINDOW=1 bash scripts/compare_frozen_heads.sh gemma4 \
+  "$BASE_GEMMA" "$NEW_GEMMA" "$GEMMA_JOB" .zig-cache/gemma-window
+```
+
+The timing option drains the stream at both loop boundaries. Its mean
+includes the first update, host work and in-loop logging. The reported
+peak is the CUDA allocator's lifetime physical peak through the end of
+the loop, including setup. GLiDE disables trajectory writes for timing
+and requires eight or more updates. Frozen heads take 32 updates.
+Qwen4 prepares the feature cache and verifies continuation before timing
+cache hits. The default four launches run in ABBA order. The second
+order adds BAAB. The scripts check identical outputs, then compare the
+mean of per-launch update times and the largest peak. Missing or duplicate
+markers, invalid durations, zero peaks and inconsistent counts fail.
+
+Run `bash scripts/test_training_sample.sh` for the host parser, ordering
+and regression checks. The three CLI entry points passed Zig semantic checks. The window ran
+on CUDA. Script fixtures exercised both orders and a deliberately slower
+candidate. Matched instrumented binaries and end-to-end model runs are
+still required for performance qualification of these paths.
+
+**Inference timing and remaining dispatch**
+
+The plan benchmark compared control `83dd28489d701b4d` to candidate
+`3758ed9436a8a540`. The outputs matched eager and the control exactly.
+Peaks matched in all four cases. The table gives planned medians in
+microseconds for two eight-launch comparisons. Each measured launch
+passed the idle checks before and after execution. The first run also
+measured the candidate's tail latencies in four separate launches of
+400 pairs per case.
+
+| Model | Tokens | Control 1 | Candidate 1 | Control 2 | Candidate 2 | Eager p95 | Planned p95 | Eager p99 | Planned p99 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| BERT | 16 | 516.32 | 528.01 | 518.96 | 516.16 | 539.37 | 520.92 | 720.39 | 681.40 |
+| BERT | 128 | 1957.49 | 1955.05 | 1956.55 | 1957.25 | 1976.61 | 1968.28 | 2174.53 | 1990.11 |
+| Qwen2 | 16 | 2059.18 | 2059.79 | 2059.57 | 2057.63 | 2071.54 | 2068.59 | 2112.20 | 2075.26 |
+| Qwen2 | 128 | 3969.45 | 3972.24 | 3972.01 | 3970.68 | 3964.40 | 3984.70 | 4185.54 | 4279.56 |
+
+Each median difference changed sign between the two comparisons.
+`ANTFLY_PLAN_REQUIRE_PERFORMANCE=1` makes any increase in planned
+median latency or maximum tracked peak fail the script. The second
+comparison used this gate and failed on BERT at 128 tokens. Qwen2 at
+128 tokens also deserves investigation against eager execution.
+These results do not establish universal speed parity.
+
+The final warmed listings still had 49 BERT or 67 Qwen2 nodes, four
+attention instructions and zero opaque instructions. The new per-op
+audit in `opaque-dispatch.tsv` counts actual opaque dispatches over the
+whole case including startup. BERT had 35 and 15 calls at 16 and 128
+tokens. These included linear projections, grouped projections, full
+attention, embedding lookup and residual addition. Qwen2 had 91 and
+45 calls, including projections, RMS normalization, rotary embedding,
+grouped causal attention, embedding lookup and addition. The script
+cross-checks the sum against each runtime counter. These are synthetic
+inference workloads. They do not establish full capture of production
+decoders or removal of model-specific device kernels.

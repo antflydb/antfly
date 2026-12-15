@@ -22,6 +22,8 @@ const metal = @import("../backends/metal_runtime.zig");
 const decoder = @import("inkling2_decoder_metal.zig");
 const checkpoint = @import("inkling2_checkpoint.zig");
 const weights = @import("inkling2_attention_weights.zig");
+const ir = @import("ml").graph.training.regions;
+pub const Forward = ir.Program(ir.Visit);
 const T = tape.Tape;
 pub const V = tape.Value;
 const Tensor = tape.Tensor;
@@ -29,6 +31,7 @@ const Config = checkpoint.TextConfig;
 const Layer = decoder.Layer;
 pub const Factors = struct { a: V, b: V, scale: f32 = 1 };
 pub const Parameters = struct {
+    program: *const Forward,
     attention: [checkpoint.layer_count][4]?Factors = @splat(@splat(null)),
     head: ?Factors = null,
 };
@@ -92,10 +95,10 @@ fn control(t: *T, sources: MixSources, layer: *const Layer, stream: checkpoint.C
     const mixed = try t.pair(.add, try t.pair(.forget_gate, dest, forget), try t.pair(.tanh_gate, message, gain));
     return rms(t, mixed, gamma, c, true);
 }
-fn visit(t: *T, s: Inputs, layer: *const Layer, op: checkpoint.Visit, params: [4]?Factors, c: Config, rows: u32, saved_expert: ?*tape.ExpertState) !V {
+const Attention = struct { output: V, messages: ?MixSources };
+fn stackAttention(t: *T, s: Inputs, layer: *const Layer, op: checkpoint.Visit, params: [4]?Factors, c: Config, rows: u32) !Attention {
     const local = layer.attention.local;
     const looped = op.pass != 0;
-    const boundary = op.weight_layer % c.n_layers_per_attn_res_block == 0;
     // Each bank is normalized once for all its queries. In reverse, their
     // FP32 contributions meet before the gradient crosses the BF16 bank.
     const attention_sources = if (op.weight_layer != 0) try MixSources.init(t, s.stack[0 .. s.depth + 1], c, rows, if (local) 1 else 3) else null;
@@ -144,18 +147,40 @@ fn visit(t: *T, s: Inputs, layer: *const Layer, op: checkpoint.Visit, params: [4
     const gate = try project(t, src[0], layer, .gate, null, rows);
     const heads = try t.attention(q, k, v, relative, sink, gate, .{ .rows = rows, .heads = c.num_attention_heads, .groups = c.num_key_value_heads, .width = c.head_dim, .depth = c.rel_extent, .stride = if (local) c.sliding_window_size else 0, .scale = 1 / @sqrt(@as(f32, @floatFromInt(c.head_dim))) });
     const attn = try project(t, heads, layer, .out, params[3], rows);
-    const a = try t.causalTaps(attn, layer.weight(.attn_taps), null, rows, 1, @sqrt(@as(f32, 5)));
-    const partial = if (boundary) a else try t.pair(.add, s.current(), a);
-    var blocks = s.stack;
-    const depth = s.depth + @intFromBool(boundary);
-    blocks[depth] = partial;
-    const mixed = try mix(t, blocks[0 .. depth + 1], layer.weight(.mlp_query), c, rows);
-    const norm = layer.weight(.mlp_norm);
-    const x = if (looped) try control(t, message_sources.?, layer, .mlp, mixed, norm, c, rows) else try rms(t, mixed, norm, c, true);
-    const experts = &layer.experts;
-    const ffn = try t.routedSaved(x, experts.geometry(c, rows), &experts.router_weight, &experts.router_bias, experts.gate_up.bind(), experts.down.bind(), saved_expert);
-    const e = try t.causalTaps(ffn, layer.weight(.mlp_taps), null, rows, 1, @sqrt(@as(f32, 5)));
-    return t.rounded(try t.pair(.add, partial, e));
+    return .{ .output = attn, .messages = message_sources };
+}
+
+// The same optimized program drives the original visit and rematerialization.
+// Metal records the lowered primitives on the tape to preserve BF16 cast order.
+fn visit(program: *const Forward, t: *T, s: Inputs, layer: *const Layer, op: checkpoint.Visit, params: [4]?Factors, c: Config, rows: u32, saved_expert: ?*tape.ExpertState) !V {
+    var attention: Attention = undefined;
+    var partial: V = undefined;
+    var x: V = undefined;
+    var ffn: V = undefined;
+    for (program.steps()) |step| switch (step.op) {
+        .stack_attention => attention = try stackAttention(t, s, layer, op, params, c, rows),
+        .stack_mixer => {
+            const boundary = op.weight_layer % c.n_layers_per_attn_res_block == 0;
+            const a = try t.causalTaps(attention.output, layer.weight(.attn_taps), null, rows, 1, @sqrt(@as(f32, 5)));
+            partial = if (boundary) a else try t.pair(.add, s.current(), a);
+            var blocks = s.stack;
+            const depth = s.depth + @intFromBool(boundary);
+            blocks[depth] = partial;
+            const mixed = try mix(t, blocks[0 .. depth + 1], layer.weight(.mlp_query), c, rows);
+            const norm = layer.weight(.mlp_norm);
+            x = if (attention.messages) |messages| try control(t, messages, layer, .mlp, mixed, norm, c, rows) else try rms(t, mixed, norm, c, true);
+        },
+        .routed_experts => {
+            const experts = &layer.experts;
+            ffn = try t.routedSaved(x, experts.geometry(c, rows), &experts.router_weight, &experts.router_bias, experts.gate_up.bind(), experts.down.bind(), saved_expert);
+        },
+        .stencil_residual => {
+            const e = try t.causalTaps(ffn, layer.weight(.mlp_taps), null, rows, 1, @sqrt(@as(f32, 5)));
+            return t.rounded(try t.pair(.add, partial, e));
+        },
+        else => unreachable,
+    };
+    unreachable;
 }
 fn finish(rt: *tape.Runtime) !void {
     try metal.submitFrame(rt);
@@ -305,7 +330,7 @@ pub fn run(model: *decoder.Decoder, p: *const Parameters, tokens: []const u32, t
             try checkpoints.zero(grad);
             break :blk V{ .v = &snapshots[i], .g = grad, .bf16 = true };
         } else blk: {
-            const output = try visit(&t, state, &model.layers[op.weight_layer], op, p.attention[op.weight_layer], c, rows, null);
+            const output = try visit(p.program, &t, state, &model.layers[op.weight_layer], op, p.attention[op.weight_layer], c, rows, null);
             const value = try save(&checkpoints, output, false);
             try t.copy(false, value.v, &replay_trace.?[i], rows, c.hidden_size, c.hidden_size, 0, false, false);
             break :blk value;
@@ -377,7 +402,7 @@ pub fn run(model: *decoder.Decoder, p: *const Parameters, tokens: []const u32, t
                     if (parent.g) |gradient| try t.accumulateBf16(child.g.?, gradient, parent.len());
                 }
             }
-            const out = try visit(&t, rec.before, &model.layers[op.weight_layer], op, p.attention[op.weight_layer], c, rows, &experts[idx]);
+            const out = try visit(p.program, &t, rec.before, &model.layers[op.weight_layer], op, p.attention[op.weight_layer], c, rows, &experts[idx]);
             try t.copy(false, rec.out.g.?, out.g.?, 1, out.len(), out.len(), 0, false, false);
             try t.backward();
             try finish(rt);
