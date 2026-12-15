@@ -1633,7 +1633,7 @@ func (c *AntflyClient) MultiBatchWithOptions(ctx context.Context, request MultiB
 	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode >= 300 && resp.StatusCode != http.StatusConflict {
-		return nil, fmt.Errorf("multi-batch failed: %w", readErrorResponse(resp))
+		return nil, fmt.Errorf("multi-batch failed: %w", statelessTransactionError(resp, readErrorResponse(resp)))
 	}
 
 	respBody, truncated, err := readLimitedBody(resp.Body, opts.MaxResponseBytes)
@@ -1798,5 +1798,5 @@ func (tx *Transaction) CommitWithOptions(ctx context.Context, writes map[string]
 		return &result, nil
 	}
 
-	return nil, fmt.Errorf("commit transaction failed (%d): %s", resp.StatusCode, string(respBody))
+	return nil, statelessTransactionError(resp, fmt.Errorf("commit transaction failed (%d): %s", resp.StatusCode, string(respBody)))
 }

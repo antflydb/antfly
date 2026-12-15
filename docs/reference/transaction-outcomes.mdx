@@ -33,7 +33,12 @@ the session remains available. Its `outcome_unknown` state is not permission to
 repeat writes under a new ID. Session leases and retention still apply.
 
 The stateless `/db/v1/transactions/commit` endpoint submits a read set and writes
-in one request. It cannot give a client that lost its response the same retry
+in one request. In the Go SDK, use `errors.As` with
+`*sdk.TransactionNotProposedError` to detect the preflight proof from
+`Transaction.Commit` or `MultiBatch`. The error exposes the server's delay in
+`RetryAfterSeconds` when a positive `Retry-After` value is available.
+
+A stateless commit cannot give a client that lost its response the same retry
 contract as an explicit session. The implementation's unknown-outcome response
 says to use an explicit session for client-retryable commits; see
 [public write recovery guidance](https://github.com/antflydb/antfly/blob/main/zig/pkg/antfly/src/api/public_table_http.zig)
