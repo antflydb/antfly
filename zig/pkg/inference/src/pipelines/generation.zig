@@ -7935,7 +7935,17 @@ pub const NativeGenerationPipeline = struct {
     }
 
     fn plainKvEnabled(self: *const NativeGenerationPipeline) bool {
-        return PlainKvDecode.enabled(&self.cb, gpt_arch.plainKvServes(&self.gpt_config), self.execution_lock == null);
+        return PlainKvDecode.enabled(&self.cb, self.plannedStepServes(), self.execution_lock == null);
+    }
+
+    /// Whether this model decodes through planned steps by default. Gemma 4's
+    /// step decodes at its gated decoder's speed and pays its first recording
+    /// in every new process (about 9 ms on E2B), so it runs only when asked
+    /// for (`ANTFLY_GPT_PLAIN_KV=1`).
+    fn plannedStepServes(self: *const NativeGenerationPipeline) bool {
+        const gemma_requested = self.gpt_config.family != .gemma or
+            std.mem.eql(u8, platform.env.getenv("ANTFLY_GPT_PLAIN_KV") orelse "", "1");
+        return gpt_arch.plainKvServes(&self.gpt_config) and gemma_requested;
     }
 
     /// Paged views read cache row `r` as position `r`: a sequence whose
@@ -8257,7 +8267,7 @@ pub const NativeGenerationPipeline = struct {
     /// this does not ask for it alone.
     fn plannedBatch(self: *NativeGenerationPipeline) ?*@import("../execution/planned_batch.zig").PlannedBatch {
         if (self.planned_batch) |batch| return batch;
-        if (self.compiledWholeModel() or !PlainKvDecode.enabled(&self.cb, gpt_arch.plainKvServes(&self.gpt_config), true)) return null;
+        if (self.compiledWholeModel() or !PlainKvDecode.enabled(&self.cb, self.plannedStepServes(), true)) return null;
         self.planned_batch = @import("../execution/planned_batch.zig").PlannedBatch.create(self.allocator, self.cb) catch return null;
         return self.planned_batch;
     }
