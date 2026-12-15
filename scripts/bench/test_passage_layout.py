@@ -16,7 +16,16 @@
 import itertools
 import unittest
 
-from passage_layout import CODE, PAGE, adaptive, fixture, layout, replay
+from passage_layout import (
+    CODE,
+    PAGE,
+    adaptive,
+    crossover,
+    fixture,
+    layout,
+    replay,
+    vector_io,
+)
 
 
 class LayoutTest(unittest.TestCase):
@@ -81,3 +90,33 @@ class LayoutTest(unittest.TestCase):
                     self.assertNotEqual(choice, "broad")
         with self.assertRaises(ValueError):
             replay(data, 8, "auto", offsets[::-1])
+
+    def test_scattered_exact_cost(self):
+        self.assertEqual(vector_io([]), (0, 0))
+        self.assertEqual(vector_io([1, 1]), (1, 2))
+        self.assertEqual(vector_io(range(4)), (1, 3))
+        self.assertEqual(vector_io([0, 4096]), (2, 2))
+        with self.assertRaises(ValueError):
+            vector_io([-1])
+
+    def test_crossover_pairs(self):
+        runs = {(r["eligible"], r["placement"]): r for r in crossover()}
+        self.assertEqual(len(runs), 16)
+        self.assertEqual(runs[8, "scattered"]["choice"], "exact")
+        self.assertEqual(runs[1024, "packed"]["choice"], "exact")
+        self.assertNotEqual(runs[1024, "scattered"]["choice"], "exact")
+        for (count, placement), run in runs.items():
+            self.assertEqual(run["rerank"], runs[count, "packed"]["rerank"])
+            if placement == "packed":
+                self.assertEqual(run["routes"]["exact"]["bytes"], count * 3072)
+            self.assertEqual(
+                run["choice"],
+                min(
+                    run["routes"],
+                    key=lambda r: (
+                        64 * PAGE * run["routes"][r]["reads"]
+                        + run["routes"][r]["bytes"],
+                        run["routes"][r]["reads"],
+                    ),
+                ),
+            )

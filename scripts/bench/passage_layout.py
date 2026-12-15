@@ -197,6 +197,58 @@ def layout(data, width, group, partition=None):
     )
 
 
+def io_cost(io, seek_pages=64):
+    return io[0] * seek_pages + io[1], io[0]
+
+
+def posting_costs(query, selected, group, policy="auto", seek_pages=64):
+    eligible = set(selected)
+
+    def candidate(route):
+        pages = set()
+        groups = members = 0
+        for start, n in query["spans"]:
+            members += n
+            groups += (n + group - 1) // group
+            if route == "broad":
+                pages.update(
+                    range(
+                        start * CODE // PAGE,
+                        ((start + n) * CODE + PAGE - 1) // PAGE,
+                    )
+                )
+            elif route == "group":
+                for first in range(start, start + n, group):
+                    end = min(first + group, start + n)
+                    if not eligible.isdisjoint(range(first, end)):
+                        pages.update(
+                            range(
+                                first * CODE // PAGE,
+                                (end * CODE + PAGE - 1) // PAGE,
+                            )
+                        )
+        if route == "gather":
+            for row in eligible:
+                pages.update(
+                    range(row * CODE // PAGE, ((row + 1) * CODE + PAGE - 1) // PAGE)
+                )
+        intervals = []
+        reads, transferred = adaptive(pages, seek_pages, intervals=intervals)
+        if route != "broad":
+            membership = members * 4 + 12 * len(query["spans"])
+            # Group CRCs or one CRC per payload page for gathering.
+            checksums = (
+                groups if route == "group" else (members * CODE + PAGE - 1) // PAGE
+            )
+            metadata = membership + 4 * ((membership + PAGE - 1) // PAGE + checksums)
+            reads += (metadata + SPAN - 1) // SPAN
+            transferred += (metadata + PAGE - 1) // PAGE
+        return reads, transferred, intervals
+
+    routes = ("broad", "group", "gather") if policy == "auto" else (policy,)
+    return {route: candidate(route) for route in routes}
+
+
 def replay(data, group, policy, arrivals, sparse=False, decisions=None):
     """Produce private per-query device controls. Never plan using future arrivals."""
     layout(data, 8, group)
@@ -212,56 +264,9 @@ def replay(data, group, policy, arrivals, sparse=False, decisions=None):
     queries = []
     for query, arrival in zip(data["queries"], arrivals):
         selected = query["eligible"][:1] if sparse else query["eligible"]
-        eligible = set(selected)
-
-        def candidate(route):
-            pages = set()
-            groups = members = 0
-            step = 1 if route == "gather" else group
-            for start, n in query["spans"]:
-                members += n
-                groups += (n + group - 1) // group
-                if route == "broad":
-                    pages.update(
-                        range(
-                            start * CODE // PAGE,
-                            ((start + n) * CODE + PAGE - 1) // PAGE,
-                        )
-                    )
-                elif route == "group":
-                    for first in range(start, start + n, step):
-                        end = min(first + step, start + n)
-                        if not eligible.isdisjoint(range(first, end)):
-                            pages.update(
-                                range(
-                                    first * CODE // PAGE,
-                                    (end * CODE + PAGE - 1) // PAGE,
-                                )
-                            )
-            if route == "gather":
-                for row in eligible:
-                    pages.update(
-                        range(row * CODE // PAGE, ((row + 1) * CODE + PAGE - 1) // PAGE)
-                    )
-            intervals = []
-            reads, transferred = adaptive(pages, intervals=intervals)
-            if route != "broad":
-                membership = members * 4 + 12 * len(query["spans"])
-                # Group CRCs or one CRC per payload page for gathering.
-                checksums = (
-                    groups if route == "group" else (members * CODE + PAGE - 1) // PAGE
-                )
-                metadata = membership + 4 * (
-                    (membership + PAGE - 1) // PAGE + checksums
-                )
-                reads += (metadata + SPAN - 1) // SPAN
-                transferred += (metadata + PAGE - 1) // PAGE
-            return (reads * 64 + transferred, reads), route, intervals
-
-        routes = ("broad", "group", "gather") if policy == "auto" else (policy,)
-        _, choice, intervals = min(
-            (candidate(route) for route in routes), key=lambda trial: trial[0]
-        )
+        costs = posting_costs(query, selected, group, policy)
+        choice = min(costs, key=lambda r: io_cost(costs[r]))
+        intervals = costs[choice][2]
         if decisions is not None:
             decisions.append(choice)
         queries.append(
@@ -274,6 +279,61 @@ def replay(data, group, policy, arrivals, sparse=False, decisions=None):
             )
         )
     return dict(rows=data["rows"], queries=queries)
+
+
+def vector_io(slots, seek_pages=64):
+    """Page footprint of packed float32[768] payloads at known physical slots."""
+    pages = set()
+    for slot in slots:
+        if slot < 0:
+            raise ValueError("invalid vector location")
+        start = slot * 3072
+        pages.update(range(start // PAGE, (start + 3072 + PAGE - 1) // PAGE))
+    return adaptive(pages, seek_pages)
+
+
+def crossover(seed=42, seek_pages=64):
+    """Synthetic full bitmap versus HBC with a fixed rerank budget.
+
+    Never infer the global exact candidate set from just the visited leaves.
+    Vary only payload placement between paired trials. Supply the same
+    independent random permutation of eligible IDs as the rerank order.
+    """
+    rng = random.Random(seed)
+    rows, selected = 291000, 212000
+    # Keep the small selections inside the visited leaves. For larger
+    # selections include eligible IDs beyond them to charge exact scoring.
+    eligible = rng.sample(range(selected), 128)
+    rest = rng.sample(range(rows), 16384)
+    initial = set(eligible)
+    eligible.extend(i for i in rest if i not in initial)
+    scattered = rng.sample(range(rows), 16384)
+    leaf_rows = 192
+    spans = [[i, min(leaf_rows, selected - i)] for i in range(0, selected, leaf_rows)]
+    for count in (8, 100, 128, 256, 512, 1024, 4096, 16384):
+        hits = [i for i in range(count) if eligible[i] < selected]
+        # Do not compare a search that could not return enough hits.
+        if len(hits) < min(100, count):
+            continue
+        rerank = rng.sample(hits, min(144, len(hits)))
+        query = dict(spans=spans, eligible=[eligible[i] for i in hits])
+        posting = posting_costs(query, query["eligible"], 8, seek_pages=seek_pages)
+        for placement, slots in (("packed", range(count)), ("scattered", scattered)):
+            exact = vector_io(slots[:count], seek_pages)
+            reads, pages = vector_io((slots[i] for i in rerank), seek_pages)
+            costs = {"exact": exact}
+            for route, (ops, transferred, _) in posting.items():
+                costs[route] = reads + ops, pages + transferred
+            yield dict(
+                seek_pages=seek_pages,
+                eligible=count,
+                placement=placement,
+                rerank=len(rerank),
+                routes={
+                    r: dict(reads=ops, bytes=n * PAGE) for r, (ops, n) in costs.items()
+                },
+                choice=min(costs, key=lambda r: io_cost(costs[r], seek_pages)),
+            )
 
 
 def report(data):
@@ -295,7 +355,19 @@ if __name__ == "__main__":
         "--schedule", type=Path, help="private JSON array of eight nanosecond offsets"
     )
     parser.add_argument("--sparse", action="store_true")
+    parser.add_argument(
+        "--crossover", action="store_true", help="synthetic exact and HBC I/O model"
+    )
     args = parser.parse_args()
+    if args.crossover:
+        if args.plan or args.device or args.schedule or args.sparse:
+            parser.error("crossover requires a complete synthetic eligibility set")
+        print(
+            json.dumps(
+                [row for cost in (16, 64, 256) for row in crossover(seek_pages=cost)]
+            )
+        )
+        raise SystemExit
     if args.device:
         if not args.plan or not args.schedule:
             parser.error("device plan requires a capture and schedule")
