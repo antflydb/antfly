@@ -460,6 +460,25 @@ and exact receipts after cold quorum recovery. Both cold data voters
 verified all 16 counters and 16 deletions in each completed trial.
 [Per-trial results and executable digests](results/hosted-enum-catalog-read-reuse-2026-12-13-macos-arm64.jsonl)
 
+The named-type DDL path now records submission at the metadata proposal
+boundary. The gateway returns a retryable rejection when it has proof and
+a receipt when admission is uncertain.
+
+Two alternating pairs repeated the mixed enum workload above with
+`--mixed-catalog-creates 16` and `-Dstrip=true` on macOS arm64. All four
+trials confirmed all 16 enum receipts through two endpoints after a cold
+metadata quorum restart and checked 16 counters and 16 deletions on both
+cold data voters. One QuePaxa trial retried a confirmed rejection. In two
+earlier pairs, one trial per engine exhausted the receipt lookup budget
+with an unknown outcome. None of the four new trials reproduced that failure.
+
+| Stack | Data ops/s across two trials | Creates/s | Create p99 | Cold enum receipt verification |
+| --- | ---: | ---: | ---: | ---: |
+| Raft | 217.26–222.28 | 42.62–49.90 | 111–182 ms | 3.66–3.76 s |
+| QuePaxa | 194.89–226.16 | 16.81–25.32 | 223–570 ms | 1.34–1.42 s |
+
+[Per-trial results and executable digests](results/hosted-enum-admission-2026-12-15-macos-arm64.jsonl)
+
 At 16 data clients, two interleaved pairs per condition ran 25 indexed
 update and strong-read cycles per client, with the writer admission limit set
 to 32 and up to eight concurrent reads per reader across two voters. The
