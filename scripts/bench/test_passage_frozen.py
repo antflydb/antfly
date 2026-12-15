@@ -120,6 +120,11 @@ class FrozenTest(unittest.TestCase):
             calls.append(json.loads(payload)["sync_level"])
             return 200, dict(status="committed" if len(calls) < 3 else "pending")
 
+        first = next(batches())
+        first[1] = first.pop("0")  # Collides with "1" on the wire.
+        with self.assertRaisesRegex(ValueError, "invalid or reused batch"):
+            FrozenWrites(post, [first], marker)
+
         write = FrozenWrites(post, batches(), marker)
         with self.assertRaises(RuntimeError):
             write()

@@ -115,7 +115,13 @@ class FrozenWrites:
         self.payloads = []
         seen = set()
         for batch in batches:
-            if len(batch) != 128 or not seen.isdisjoint(batch):
+            # JSON object keys are strings. Reject implicit conversions
+            # before checking uniqueness within and across requests.
+            if (
+                len(batch) != 128
+                or any(not isinstance(key, str) or not key for key in batch)
+                or not seen.isdisjoint(batch)
+            ):
                 raise ValueError("invalid or reused batch")
             for doc in batch.values():
                 vec = doc["_embeddings"]["vec"]
