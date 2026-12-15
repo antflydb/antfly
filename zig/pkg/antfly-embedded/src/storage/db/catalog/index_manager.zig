@@ -2810,6 +2810,8 @@ pub const IndexManager = struct {
         matrix_payload_ns: u64 = 0,
         matrix_advised_windows: usize = 0,
         matrix_redirects: usize = 0,
+        matrix_proof_attempts: usize = 0,
+        matrix_proof_hits: usize = 0,
         matrix_generation_attempts: u64 = 0,
         matrix_generation_rejections: u64 = 0,
         matrix_generation_vectors: u64 = 0,
@@ -2838,6 +2840,7 @@ pub const IndexManager = struct {
         pub fn deinit(self: *@This()) void {
             if (benchMetricsEnabled() and (self.matrix_generation_attempts != 0 or self.matrix_captured_vectors != 0)) {
                 const batch = self.source_batch_reads;
+                if (self.matrix_proof_attempts != 0) logDenseBenchmark("antfly_bench_split_proof attempts={d} hits={d}", .{ self.matrix_proof_attempts, self.matrix_proof_hits });
                 if (self.split_reference_advice.issued != 0) {
                     logDenseBenchmark("antfly_bench_split_reference_advice cold_rows={d} advised_bytes={d}", .{
                         self.split_reference_advice.cold_rows, self.split_reference_advice.issued,
@@ -34874,8 +34877,18 @@ pub const IndexManager = struct {
                 std.crypto.secureZero(u8, read_buffer.allocatedSlice());
                 read_buffer.deinit(manager.alloc);
             }
-            const LocatedRead = struct { artifact: DenseArtifactReadKey, located: vector_block_store_mod.LocatedValue };
+            const LocatedRead = struct {
+                artifact: DenseArtifactReadKey,
+                located: vector_block_store_mod.LocatedValue,
+                digest: ?source_payload_mod.Digest,
+            };
             var wave: [64]LocatedRead = undefined;
+            // Borrow only validated, raw immutable bytes within this generation
+            // lease. The CRC selects a hint, never a document or a proof.
+            const Hint = struct { checksum: u32, bytes: []const u8 };
+            var hints: [256]Hint = undefined;
+            var occupied: [256]bool = @splat(false);
+            const reuse = entry.external and key_count >= 8 and !(builtin.is_test and getenv("ANTFLY_BENCH_DISABLE_SPLIT_PROOF") != null);
             const timed = load_session != null and benchMetricsEnabled();
             const advise_refs = load_session != null and @import("../../dense_perf_experiments.zig").enabled("ANTFLY_EXPERIMENT_SPLIT_REFERENCE_ADVICE");
             // Offline diagnostic only. Hash the sorted keys before consuming
@@ -34896,14 +34909,32 @@ pub const IndexManager = struct {
                 const location_start = if (timed or advise_refs) platform_time.monotonicNs() else 0;
                 if (advise_refs) load_session.?.split_reference_advice.submit(&generation.opened);
                 var wave_count: usize = 0;
+                var deferred = wave.len;
+                var seen: [256]bool = @splat(false);
+                var checksums: [256]u32 = undefined;
                 for (artifact_reads[offset..end]) |artifact_read| {
-                    const found = generation.opened.locateMatrixPayload(artifact_read.key, artifact_read.block_hash, if (timed) &load_session.?.matrix_redirects else null) catch null;
+                    var digest: ?source_payload_mod.Digest = null;
+                    const found = generation.opened.locateMatrixWithDigest(artifact_read.key, artifact_read.block_hash, if (timed) &load_session.?.matrix_redirects else null, &digest) catch null;
                     if (found == null or found.? != .vector) {
                         artifact_reads[remaining_count] = artifact_read;
                         remaining_count += 1;
                         continue;
                     }
-                    wave[wave_count] = .{ .artifact = artifact_read, .located = found.?.vector };
+                    const read: LocatedRead = .{ .artifact = artifact_read, .located = found.?.vector, .digest = if (reuse) digest else null };
+                    if (read.digest != null and read.located.block.location.dims == dims) {
+                        const crc = read.located.block.location.vector_checksum;
+                        const bucket: u8 = @truncate(crc);
+                        // Defer likely duplicates before submitting read-ahead.
+                        // The two ends together never exceed the input wave.
+                        if ((seen[bucket] and checksums[bucket] == crc) or (occupied[bucket] and hints[bucket].checksum == crc)) {
+                            deferred -= 1;
+                            wave[deferred] = read;
+                            continue;
+                        }
+                        seen[bucket] = true;
+                        checksums[bucket] = crc;
+                    }
+                    wave[wave_count] = read;
                     wave_count += 1;
                 }
                 // The reference shard and the physical payload can be in
@@ -34912,36 +34943,71 @@ pub const IndexManager = struct {
                 const payload_start = if (timed or advise_refs) platform_time.monotonicNs() else 0;
                 if (advise_refs) load_session.?.split_reference_advice.observe(end - offset, payload_start -| location_start);
                 if (timed) load_session.?.matrix_location_ns += payload_start -| location_start;
-                generation.opened.orderPayloadReadsByLocation(LocatedRead, wave[0..wave_count]);
                 var payload_window: vector_block_store_mod.MappedPayloadWindow = .{};
-                var start_read: usize = 0;
-                while (start_read < wave_count) {
-                    const end_read = payload_window.end(&generation.opened, wave[0..wave_count], start_read);
-                    for (wave[start_read..end_read]) |read| {
-                        const artifact_read = read.artifact;
-                        const value = generation.opened.viewExactWithReadBuffer(read.located, &read_buffer, manager.alloc) catch {
-                            artifact_reads[remaining_count] = artifact_read;
-                            remaining_count += 1;
-                            continue;
-                        };
-                        if (value.dims != dims) {
-                            artifact_reads[remaining_count] = artifact_read;
-                            remaining_count += 1;
-                            continue;
+                while (true) {
+                    generation.opened.orderPayloadReadsByLocation(LocatedRead, wave[0..wave_count]);
+                    var start_read: usize = 0;
+                    while (start_read < wave_count) {
+                        const end_read = payload_window.end(&generation.opened, wave[0..wave_count], start_read);
+                        for (wave[start_read..end_read]) |read| {
+                            const artifact_read = read.artifact;
+                            const value = generation.opened.viewExactWithReadBuffer(read.located, &read_buffer, manager.alloc) catch {
+                                artifact_reads[remaining_count] = artifact_read;
+                                remaining_count += 1;
+                                continue;
+                            };
+                            if (value.dims != dims) {
+                                artifact_reads[remaining_count] = artifact_read;
+                                remaining_count += 1;
+                                continue;
+                            }
+                            const vector = value.vectorView() orelse value.decodeExactInto(scratch) catch {
+                                artifact_reads[remaining_count] = artifact_read;
+                                remaining_count += 1;
+                                continue;
+                            };
+                            if (read.digest != null and value.bytes.len == dims * @sizeOf(f32)) {
+                                const crc = read.located.block.location.vector_checksum;
+                                const bucket: u8 = @truncate(crc);
+                                hints[bucket] = .{ .checksum = crc, .bytes = value.bytes };
+                                occupied[bucket] = true;
+                            }
+                            const slot = artifact_read.position;
+                            const matrix_start = matrix_positions[slot] * dims; // Bounds checked above.
+                            _ = transform(index, vector, matrix[matrix_start..][0..dims]);
+                            // Only successful reads leave the fallback prefix. This loop
+                            // has no error exits while the ownership wave_count is being rebuilt.
+                            manager.alloc.free(artifact_read.key);
                         }
-                        const vector = value.vectorView() orelse value.decodeExactInto(scratch) catch {
-                            artifact_reads[remaining_count] = artifact_read;
-                            remaining_count += 1;
-                            continue;
-                        };
-                        const slot = artifact_read.position;
-                        const matrix_start = matrix_positions[slot] * dims; // Bounds checked above.
-                        _ = transform(index, vector, matrix[matrix_start..][0..dims]);
-                        // Only successful reads leave the fallback prefix. This loop
-                        // has no error exits while the ownership wave_count is being rebuilt.
-                        manager.alloc.free(artifact_read.key);
+                        start_read = end_read;
                     }
-                    start_read = end_read;
+                    if (deferred == wave.len) break;
+                    wave_count = 0;
+                    for (wave[deferred..]) |read| {
+                        const crc = read.located.block.location.vector_checksum;
+                        const bucket: u8 = @truncate(crc);
+                        if (occupied[bucket] and hints[bucket].checksum == crc) {
+                            // Copy before hashing so even unaligned mapped bytes can
+                            // be used. Transform precisely the bytes we verified.
+                            const candidate = scratch[0..dims];
+                            @memcpy(std.mem.sliceAsBytes(candidate), hints[bucket].bytes);
+                            if (@import("builtin").cpu.arch.endian() != .little) {
+                                for (candidate) |*x| x.* = @bitCast(@byteSwap(@as(u32, @bitCast(x.*))));
+                            }
+                            if (load_session) |session| session.matrix_proof_attempts += 1;
+                            if (source_payload_mod.Reference.matchesUnsourced(read.artifact.key, read.digest.?, candidate)) {
+                                if (load_session) |session| session.matrix_proof_hits += 1;
+                                const matrix_start = matrix_positions[read.artifact.position] * dims;
+                                _ = transform(index, candidate, matrix[matrix_start..][0..dims]);
+                                manager.alloc.free(read.artifact.key);
+                                continue;
+                            }
+                        }
+                        // Failed proofs and bucket collisions use ordinary reads.
+                        wave[wave_count] = read;
+                        wave_count += 1;
+                    }
+                    deferred = wave.len;
                 }
                 if (timed) {
                     load_session.?.matrix_payload_ns += platform_time.monotonicNs() -| payload_start;
@@ -56397,6 +56463,41 @@ test "dense repair primary matrix projects bounded source-only waves without der
 }
 
 test "replay matrix reads exact native base across five qualification-sized leaf splits" {
+    try exerciseSplitMatrix(false, false);
+}
+
+test "split matrix payload proof requires the correct document and exact float bytes" {
+    const alloc = std.testing.allocator;
+    const vec = [_]f32{ 1, -0.0 };
+    const Proof = source_payload_mod.Reference;
+    for (0..3) |origin| {
+        const artifact = switch (origin) {
+            0 => try enrichment_artifact_codec.encodeAuthoredDenseEmbeddingAlloc(alloc, &vec),
+            1 => try enrichment_artifact_codec.encodeDenseEmbeddingAlloc(alloc, null, &vec),
+            else => try enrichment_artifact_codec.encodeDenseEmbeddingAlloc(alloc, 42, &vec),
+        };
+        defer alloc.free(artifact);
+        const ref = try Proof.forArtifact("key", artifact);
+        try std.testing.expectEqual(origin != 2, Proof.matchesUnsourced("key", ref.digest, &vec));
+        try std.testing.expect(!Proof.matchesUnsourced("other", ref.digest, &vec));
+        try std.testing.expect(!Proof.matchesUnsourced("key", ref.digest, &.{ 1, 0 }));
+        try std.testing.expect(!Proof.matchesUnsourced("key", ref.digest, &.{1}));
+    }
+}
+
+test "split matrix payload proof handles mixed origins and failed proofs in native waves" {
+    try exerciseSplitMatrix(true, false);
+}
+
+test "split matrix payload proof never borrows authenticated range scratch" {
+    try exerciseSplitMatrix(true, true);
+}
+
+fn exerciseSplitMatrix(duplicates: bool, protected: bool) !void {
+    var protection = lsm_backend_mod.WalProtection.initForDirectory(std.testing.io, &@splat(69), @splat(13));
+    defer protection.deinit();
+    protection.index_format = .vector_blocks;
+    const owner = if (protected) &protection else null;
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -56421,7 +56522,7 @@ test "replay matrix reads exact native base across five qualification-sized leaf
     const vectors = try alloc.alloc([768]f32, count);
     defer alloc.free(vectors);
     var records: [count]vector_block_store_mod.BatchRecord = undefined;
-    const direct = getenv("ANTFLY_BENCH_SPLIT_DIRECT") != null;
+    const direct = !protected and getenv("ANTFLY_BENCH_SPLIT_DIRECT") != null;
     const source_deltas = if (getenv("ANTFLY_BENCH_SPLIT_SOURCE_DELTAS")) |value| try std.fmt.parseInt(usize, std.mem.span(value), 10) else 0;
     if (source_deltas > 22 or (direct and source_deltas != 0)) return error.InvalidSplitHistory;
     var digests: [count][32]u8 = undefined;
@@ -56440,7 +56541,7 @@ test "replay matrix reads exact native base across five qualification-sized leaf
         ids[i] = member + 1;
         positions[i] = count - 1 - i;
         vectors[i] = @splat(0);
-        vectors[i][0] = @floatFromInt(member);
+        vectors[i][0] = @floatFromInt(if (duplicates) member % 9 else member);
         vectors[i][767] = 1;
         records[i] = .{
             .kind = .upsert,
@@ -56451,6 +56552,15 @@ test "replay matrix reads exact native base across five qualification-sized leaf
         };
         initialized += 1;
         std.crypto.hash.sha2.Sha256.hash(std.mem.sliceAsBytes(vectors[i][0..]), &digests[i], .{});
+        if (duplicates) {
+            const artifact = switch (i % 3) {
+                0 => try enrichment_artifact_codec.encodeAuthoredDenseEmbeddingAlloc(alloc, &vectors[i]),
+                1 => try enrichment_artifact_codec.encodeDenseEmbeddingAlloc(alloc, null, &vectors[i]),
+                else => try enrichment_artifact_codec.encodeDenseEmbeddingAlloc(alloc, i, &vectors[i]),
+            };
+            defer alloc.free(artifact);
+            digests[i] = (try source_payload_mod.Reference.forArtifact(records[i].key, artifact)).digest;
+        }
         source_records[i] = records[i];
         source_records[i].key = &digests[i];
         if (!direct) {
@@ -56465,12 +56575,12 @@ test "replay matrix reads exact native base across five qualification-sized leaf
     for ([_][]const u8{ root, payload_root }, 0..) |dir, plane| {
         if (direct and plane == 1) break;
         {
-            var writer = try vector_block_store_mod.Store.open(alloc, native.storage(), dir);
+            var writer = try vector_block_store_mod.Store.openWriter(alloc, native.storage(), dir, owner);
             defer writer.deinit();
             try writer.publishEmptyBase(1, 0, .{ .encoding = if (!direct and plane == 0) .artifact_reference else .float32 });
             try writer.appendBatch(1, if (plane == 0) &records else source_records, 1, .{});
         }
-        var builder = try vector_block_store_mod.Store.openWithBlocks(alloc, native.storage(), dir);
+        var builder = try vector_block_store_mod.Store.openReaders(alloc, native.storage(), dir, owner, false, null);
         defer builder.deinit();
         try std.testing.expect(try builder.compactDeltasToBaseWithShardCount(128, 64 * 1024));
     }
@@ -56487,24 +56597,24 @@ test "replay matrix reads exact native base across five qualification-sized leaf
                 record.* = .{ .kind = .upsert, .key = digest, .source_sequence = sequence, .revision = sequence, .vector = v };
             }
             {
-                var writer = try vector_block_store_mod.Store.open(alloc, native.storage(), payload_root);
+                var writer = try vector_block_store_mod.Store.openWriter(alloc, native.storage(), payload_root, owner);
                 defer writer.deinit();
                 try writer.appendBatch(sequence, source_records, sequence, .{});
             }
-            var builder = try vector_block_store_mod.Store.openWithBlocks(alloc, native.storage(), payload_root);
+            var builder = try vector_block_store_mod.Store.openReaders(alloc, native.storage(), payload_root, owner, false, null);
             defer builder.deinit();
             try std.testing.expect(try builder.checkpointWalToDeltaWithPolicy(true, true));
         }
     }
     {
         const generation = generation: {
-            var opened = try vector_block_store_mod.Store.openWithBlocks(alloc, native.storage(), root);
+            var opened = try vector_block_store_mod.Store.openReaders(alloc, native.storage(), root, owner, false, null);
             errdefer opened.deinit();
             break :generation try manager.createVectorBlockGeneration(opened);
         };
         errdefer generation.release();
         if (!direct) {
-            generation.source_snapshot = try vector_block_store_mod.Store.openWithBlocks(alloc, native.storage(), payload_root);
+            generation.source_snapshot = try vector_block_store_mod.Store.openReaders(alloc, native.storage(), payload_root, owner, false, null);
             const source = &generation.source_snapshot.?;
             if (source_deltas != 0) {
                 const manifest = source.store.manifest.?;
@@ -56529,7 +56639,7 @@ test "replay matrix reads exact native base across five qualification-sized leaf
     defer entry.index.cancelExperimentalPostingMutationCapture();
     const ctx = entry.vector_loader_context.?;
     const benchmark_io = @import("../../benchmark_device_io.zig");
-    const cold = getenv("ANTFLY_BENCH_SPLIT_COLD") != null;
+    const cold = !protected and getenv("ANTFLY_BENCH_SPLIT_COLD") != null;
     var evicted_pages: usize = 0;
     if (cold) {
         const generation = manager.acquireVectorBlockGeneration() orelse return error.MissingBenchmarkGeneration;
@@ -56584,12 +56694,19 @@ test "replay matrix reads exact native base across five qualification-sized leaf
             // both physical order and the loader. Compare all coordinates
             // in the index's space (four-bit HBC rotates before scoring).
             var source: [768]f32 = @splat(0);
-            source[0] = @floatFromInt(id - 1);
+            source[0] = @floatFromInt(if (duplicates) (id - 1) % 9 else id - 1);
             source[767] = 1;
             var expected: [768]f32 = undefined;
             _ = entry.index.transformVector(&source, &expected);
             try std.testing.expectEqualSlices(f32, &expected, row);
         }
+        if (protected) {
+            try std.testing.expectEqual(0, session.matrix_proof_attempts);
+            try std.testing.expectEqual(0, session.matrix_proof_hits);
+        } else if (duplicates and !direct and getenv("ANTFLY_BENCH_DISABLE_SPLIT_PROOF") == null) {
+            try std.testing.expect(session.matrix_proof_hits > count / 2);
+            try std.testing.expect(session.matrix_proof_attempts > session.matrix_proof_hits);
+        } else try std.testing.expectEqual(0, session.matrix_proof_hits);
         try std.testing.expectEqual(@as(u64, 5), session.matrix_generation_attempts);
         try std.testing.expectEqual(@as(u64, 0), session.matrix_generation_rejections);
         try std.testing.expectEqual(@as(u64, count), session.matrix_generation_vectors);

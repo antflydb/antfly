@@ -97,6 +97,10 @@ pub const commands = [_]Command{
     .{ .name = "restore", .description = "Restore tables", .route = .cli },
     .{ .name = "sync", .description = "Stage a complete one-way Lite replacement", .route = .cli },
     .{ .name = "storage", .description = "Manage table storage", .route = .storage, .subcommands = &.{ "migrate", "verify-lake-cache-key", "rewrap-lake-cache-key", "verify-artifacts", "verify-pgwire-spool", "provision-artifacts", "encrypt-artifacts", "rekey-artifacts", "rewrap-artifacts", "provision-pgwire-spool", "rewrap-pgwire-spool" } },
+    .{ .name = "sources", .description = "Configure source inference", .route = .cli, .subcommands = &.{ "configure", "settings" } },
+    .{ .name = "secrets", .description = "Manage source secrets", .route = .cli, .subcommands = &.{"set"} },
+    .{ .name = "generators", .description = "Manage source generators", .route = .cli, .subcommands = &.{ "list", "create", "set", "delete" } },
+    .{ .name = "deciders", .description = "Manage source deciders", .route = .cli, .subcommands = &.{ "list", "create", "set", "delete" } },
     .{ .name = "connections", .description = "Manage provider connections", .route = .cli, .subcommands = &connections_subcommands },
     .{ .name = "auth", .description = "Manage users and authorization", .route = .cli, .subcommands = &auth_subcommands },
     .{ .name = "internal", .description = "Run internal cluster commands", .route = .cli, .subcommands = &internal_subcommands },
@@ -310,6 +314,8 @@ test "zsh completion contains nested inference and completion commands" {
     var output: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer output.deinit();
     try write(.zsh, &output.writer);
+    try std.testing.expect(std.mem.indexOf(u8, output.written(), "storage) subcommands=(migrate verify-lake-cache-key rewrap-lake-cache-key verify-artifacts") != null);
+    try std.testing.expect(std.mem.indexOf(u8, output.written(), "sources) subcommands=(configure settings)") != null);
     try std.testing.expect(std.mem.indexOf(u8, output.written(), "inference) subcommands=(run embed classify") != null);
     try std.testing.expect(std.mem.indexOf(u8, output.written(), "completion) subcommands=(bash zsh fish)") != null);
     try std.testing.expect(std.mem.indexOf(u8, output.written(), "else subcommands=(create drop list get wait maintenance)") != null);

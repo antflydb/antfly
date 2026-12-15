@@ -33,9 +33,11 @@ import (
 )
 
 type connection struct {
-	URL     string   `json:"url"`
-	Command []string `json:"credential_command"`
-	Proofs  bool     `json:"require_publication_proofs"`
+	SourcesURL     string   `json:"sources_url,omitempty"`
+	SourcesCommand []string `json:"sources_credential_command,omitempty"`
+	URL            string   `json:"url"`
+	Command        []string `json:"credential_command"`
+	Proofs         bool     `json:"require_publication_proofs"`
 }
 
 func apiURL(raw string) string {

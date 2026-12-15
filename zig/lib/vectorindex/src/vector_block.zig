@@ -740,6 +740,14 @@ pub const Writer = struct {
         self.count += 1;
     }
 
+    /// The checksum already appended for the last row of this open page.
+    /// This is only a lookup hint. Equal checksums do not imply equal vectors.
+    pub fn lastVectorChecksum(self: *const Writer) u32 {
+        std.debug.assert(!self.finished and self.count != 0);
+        const offset = self.index.items.len - index_entry_size;
+        return readU32(self.index.items[offset + 56 ..][0..4]);
+    }
+
     pub fn build(self: *Writer) ![]u8 {
         if (self.finished) return error.VectorBlockWriterFinished;
         self.finished = true;

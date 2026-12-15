@@ -8303,6 +8303,14 @@ sealed WALs and charge active ciphertext bytes to the copy budget. The
 portable backup reader resolves payload references against the pinned source
 store.
 
+During HBC leaf splits, duplicate detection can retain a borrowed vector
+only while its bytes remain stable under the generation lease. Authenticated
+range reads reuse a buffer that the next read can overwrite. The loader
+excludes these bytes from duplicate detection and wipes the buffer before
+growth and release. The [split test](pkg/antfly-embedded/src/storage/db/catalog/index_manager.zig)
+checks all 768 coordinates of each of 834 vectors across five leaves with
+encrypted references and payloads. It requires zero fallback reads.
+
 On arm64 macOS, 128 source embeddings of 512 float32 dimensions took a
 median 71.5 ms to write and checkpoint with the earlier format and 125 ms with
 the protected format. Reopening took 1.35 ms and 11.3 ms respectively. A

@@ -16,6 +16,7 @@
 package sources
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"strings"
@@ -34,7 +35,9 @@ func bindingPointer(field string) string {
 // preserving all constraints. Unknown filters are rejected, never dropped.
 func canonicalSearchFilter(raw json.RawMessage) (any, error) {
 	var object map[string]any
-	if len(raw) == 0 || json.Unmarshal(raw, &object) != nil || len(object) == 0 {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	if !json.Valid(raw) || dec.Decode(&object) != nil || len(object) == 0 {
 		return nil, fmt.Errorf("source search requires an explicit scope filter")
 	}
 	var convert func(map[string]any, int) (any, error)
