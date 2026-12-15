@@ -554,6 +554,16 @@ on Raft and 28 creates/s on QuePaxa. All four trials recovered the counters,
 deletions, and exact catalog receipts on cold quorums.
 [Per-trial results and executable digests](results/hosted-stack-direct-receipts-2026-12-15-macos-arm64.jsonl)
 
+A QuePaxa-only comparison used that same workload and data executable
+with metadata builds before and after `8e0cfb6f4d`. The new build answers
+sequence preparation from decoder activation for the exact membership.
+All four trials passed the cold checks. Median catalog throughput was
+22.47 creates/s before the change and 22.70 after it. Each build had one
+trial with two relation-publication admission retries and a catalog p99
+above one second. Median data throughput was 468 ops/s before the
+change and 416 after it.
+[Per-trial results and executable digests](results/hosted-sequence-prepare-2026-12-15-macos-arm64.jsonl)
+
 The same 64-client profile also exercised a temporary 25 ms wait for a
 buffered HTTP/1 request to obtain a handler permit. The experiment set
 `h1_request_admission_wait_ms` in the public data listener and kept its 32
