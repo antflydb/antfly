@@ -139,6 +139,8 @@ pub const Trainer = struct {
     blas: *Blas,
     loss: Loss = .{},
     math: TrainingMath,
+    plans: std.EnumArray(regions.ReadoutMode, ?regions.Program(regions.Readout)) = .initFill(null),
+    norm_plan: @import("../ops/cuda/training_math.zig").NormPlan = .{},
     optimizer: AdamW = .{},
     head: ?Buffer,
     hidden: u32,
@@ -204,6 +206,7 @@ pub const Trainer = struct {
             .ctx = ctx,
             .blas = blas,
             .math = try TrainingMath.init(ctx),
+            .norm_plan = .{ .enabled = @import("antfly_platform").env.getenvBoolDefault("ANTFLY_CUDA_TRAIN_NORM_REPLAY", false) },
             .head = head,
             .hidden = hidden,
             .vocab = vocab,
@@ -212,6 +215,13 @@ pub const Trainer = struct {
             .projection = projection,
         };
         errdefer self.deinit();
+        for (std.meta.tags(regions.ReadoutMode)) |mode| {
+            if ((mode == .features or mode == .joint) and (head == null or projection == .uncapped_f32)) continue;
+            self.plans.set(mode, try regions.readout(allocator, mode, head == null, .{
+                .linear = .{ .rows = max_rows, .inputs = hidden, .outputs = vocab },
+                .rank = rank,
+            }));
+        }
         const initial = try allocator.alloc(f32, a_count);
         defer allocator.free(initial);
         var prng = std.Random.DefaultPrng.init(seed);
@@ -243,6 +253,7 @@ pub const Trainer = struct {
 
     pub fn deinit(self: *Trainer) void {
         self.ctx.synchronize() catch @import("antfly_platform").inference_process_supervisor.restartWorker();
+        self.norm_plan.deinit(self.ctx);
         self.scratch.free(self.ctx);
         self.host.free(self.ctx);
         self.b.deinit(self.ctx);
@@ -253,25 +264,18 @@ pub const Trainer = struct {
     }
 
     pub fn evaluate(self: *Trainer, batch: Batch) !f64 {
-        if (batch.rows == 0 or batch.rows > self.max_rows) return error.InvalidShape;
-        const base = if (self.head) |weight| blk: {
-            if (batch.projected.len != 0) return error.InvalidShape;
-            if (self.projection == .uncapped_f32)
-                try self.blas.matmulF32WeightF32OutWithWorkspace(self.ctx, self.base_logits, batch.f32, weight, self.workspace, batch.rows, self.hidden, self.vocab)
-            else
-                try self.blas.matmulBf16WeightF32Out(self.ctx, self.base_logits, batch.bf16, weight, self.workspace, batch.rows, self.hidden, self.vocab);
-            break :blk self.base_logits;
-        } else batch.projected;
-        try self.blas.matmulF32WeightF32OutWithWorkspace(self.ctx, self.rank_rows, batch.f32, self.a.values, self.workspace, batch.rows, self.hidden, self.rank);
-        try self.blas.matmulF32WeightF32OutWithWorkspace(self.ctx, self.delta, self.rank_rows, self.b.values, self.workspace, batch.rows, self.rank, self.vocab);
+        return self.runReadout(batch, .score, .{});
+    }
+
+    fn readLoss(self: *Trainer, rows: u32, delta: Buffer, base: Buffer, targets: Buffer) !f64 {
         switch (self.projection) {
-            .uncapped_f32 => try self.loss.lossAndVjp(self.ctx, self.delta, self.loss_rows, base, batch.targets, batch.rows, self.vocab, 1, .uncapped),
+            .uncapped_f32 => try self.loss.lossAndVjp(self.ctx, delta, self.loss_rows, base, targets, rows, self.vocab, 1, .uncapped),
             .softcapped_bf16 => |cap| {
                 const wide = self.blas.training_classic_bf16 != null and self.vocab >= 65536 and std.math.isFinite(1.0 / cap);
-                try self.loss.lossAndVjp(self.ctx, self.delta, self.loss_rows, base, batch.targets, batch.rows, self.vocab, cap, if (wide) .wide_log_softmax else .fused);
+                try self.loss.lossAndVjp(self.ctx, delta, self.loss_rows, base, targets, rows, self.vocab, cap, if (wide) .wide_log_softmax else .fused);
             },
         }
-        const host = self.host.bytes()[0 .. @as(usize, batch.rows) * 4];
+        const host = self.host.bytes()[0 .. @as(usize, rows) * 4];
         try self.loss_rows.copyToHost(self.ctx, host);
         try self.ctx.synchronize();
         var total: f64 = 0;
@@ -279,7 +283,7 @@ pub const Trainer = struct {
             if (!std.math.isFinite(nll)) return error.NonFiniteTrainingLoss;
             total += nll;
         }
-        return total / @as(f64, @floatFromInt(batch.rows));
+        return total / @as(f64, @floatFromInt(rows));
     }
 
     fn adapterAdjoint(self: *const Trainer, batch: Batch) linear_lora.Adjoint {
@@ -296,49 +300,87 @@ pub const Trainer = struct {
     /// supervised vocabulary loss. The frozen BF16 contraction reads rounded
     /// logit gradients and accumulates to F32. The LoRA branch stays F32.
     pub fn seedFeatureGradient(self: *Trainer, batch: Batch, output: Buffer) !f64 {
-        return self.featureAdjoint(batch, output, false);
+        return self.runReadout(batch, .features, output);
     }
 
     pub fn seedTrainingGradient(self: *Trainer, batch: Batch, output: Buffer) !f64 {
-        return self.featureAdjoint(batch, output, true);
+        return self.runReadout(batch, .joint, output);
     }
 
-    fn featureAdjoint(self: *Trainer, batch: Batch, output: Buffer, train_head: bool) !f64 {
-        if (self.projection == .uncapped_f32 or self.head == null) return error.UnsupportedFeatureAdjoint;
-        const count = try std.math.mul(u32, batch.rows, self.hidden);
-        const logit_count = try std.math.mul(u32, batch.rows, self.vocab);
-        try cuda.validateRegions(3, .{ batch.bf16, batch.f32, output }, .{
-            @as(usize, count) * 2, @as(usize, count) * 4, @as(usize, count) * 4,
-        }, .{ 2, 4, 4 }, 2);
-        const loss = try self.evaluate(batch);
-        const rounded = try self.base_logits.borrowRange(0, @as(usize, logit_count) * 2);
-        // The frozen input product is the last consumer of rounded logits.
-        // Recycle their storage on the same stream for the LoRA input VJP.
-        const bytes = @as(usize, count) * 4;
+    fn runReadout(self: *Trainer, batch: Batch, mode: regions.ReadoutMode, output: Buffer) !f64 {
+        const program = if (self.plans.getPtrConst(mode).*) |*plan| plan else return error.UnsupportedFeatureAdjoint;
+        if (batch.rows == 0 or batch.rows > self.max_rows or (self.head != null and batch.projected.len != 0)) return error.InvalidShape;
+        const features = mode == .features or mode == .joint;
+        const count = if (features) try std.math.mul(u32, batch.rows, self.hidden) else 0;
+        const logit_count = if (features) try std.math.mul(u32, batch.rows, self.vocab) else 0;
         var overflow: Buffer = .{};
         defer overflow.free(self.ctx);
-        if (bytes > self.base_logits.len) overflow = try Buffer.alloc(self.ctx, bytes);
-        const adapter = if (overflow.len != 0) overflow else try self.base_logits.borrowRange(0, bytes);
-        errdefer self.ctx.synchronize() catch @import("antfly_platform").inference_process_supervisor.restartWorker();
-        try self.loss.convertF32(self.ctx, rounded, self.delta, logit_count);
-        _ = try self.blas.matmulBf16WeightInputGradientF32OutWithTuning(
-            self.ctx,
-            output,
-            rounded,
-            self.head orelse return error.FrozenProjection,
-            self.workspace,
-            batch.rows,
-            self.hidden,
-            self.vocab,
-            .{},
-        );
         var backward = self.adapterAdjoint(batch);
-        backward.input = adapter;
-        if (train_head) backward.weights = .{ .a = self.a.gradient, .b = self.b.gradient };
-        try linear_lora.backward(self.ctx, self.blas, backward);
-        try self.loss.accumulateF32(self.ctx, output, adapter, count);
-        try self.ctx.synchronize();
-        return loss;
+        if (features) {
+            try cuda.validateRegions(3, .{ batch.bf16, batch.f32, output }, .{
+                @as(usize, count) * 2, @as(usize, count) * 4, @as(usize, count) * 4,
+            }, .{ 2, 4, 4 }, 2);
+            // The rounded frozen gradient dies before the adapter input VJP.
+            const bytes = @as(usize, count) * 4;
+            if (bytes > self.base_logits.len) overflow = try Buffer.alloc(self.ctx, bytes);
+            backward.input = if (overflow.len != 0) overflow else try self.base_logits.borrowRange(0, bytes);
+        }
+        if (mode == .weights or mode == .joint) backward.weights = .{ .a = self.a.gradient, .b = self.b.gradient };
+        const rule = if (mode != .score) try linear_lora.validate(backward) else null;
+        const lowering = linear_lora.Lowering{ .ctx = self.ctx, .blas = self.blas, .workspace = self.workspace };
+        const reg = std.EnumArray(regions.Readout, Buffer).init(.{
+            .x = batch.f32,
+            .frozen = self.head orelse .{},
+            .a = self.a.values,
+            .b = self.b.values,
+            .labels = batch.targets,
+            .policy = .{},
+            .cached = batch.projected,
+            .base = self.base_logits,
+            .rank = self.rank_rows,
+            .delta = self.delta,
+            .seed = self.delta,
+            .frozen_dx = output,
+            .dz = self.rank_gradient,
+            .db = self.b.gradient,
+            .da = self.a.gradient,
+            .dx = backward.input,
+            .combined = output,
+        });
+        var loss: ?f64 = null;
+        errdefer self.ctx.synchronize() catch @import("antfly_platform").inference_process_supervisor.restartWorker();
+        for (program.steps()) |step| {
+            const dst = reg.get(step.dst);
+            const lhs = reg.get(step.args[0]);
+            const rhs = reg.get(step.args[1]);
+            switch (step.op) {
+                .frozen_projection => if (self.projection == .uncapped_f32)
+                    try self.blas.matmulF32WeightF32OutWithWorkspace(self.ctx, dst, lhs, rhs, self.workspace, batch.rows, self.hidden, self.vocab)
+                else
+                    try self.blas.matmulBf16WeightF32Out(self.ctx, dst, batch.bf16, rhs, self.workspace, batch.rows, self.hidden, self.vocab),
+                .linear => {
+                    const inner = step.dst == .rank;
+                    try self.blas.matmulF32WeightF32OutWithWorkspace(self.ctx, dst, lhs, rhs, self.workspace, batch.rows, if (inner) self.hidden else self.rank, if (inner) self.rank else self.vocab);
+                },
+                .vocabulary_loss_vjp => loss = try self.readLoss(batch.rows, lhs, rhs, reg.get(step.args[2])),
+                .frozen_projection_vjp => {
+                    const rounded = try self.base_logits.borrowRange(0, @as(usize, logit_count) * 2);
+                    try self.loss.convertF32(self.ctx, rounded, lhs, logit_count);
+                    _ = try self.blas.matmulBf16WeightInputGradientF32OutWithTuning(self.ctx, dst, rounded, rhs, self.workspace, batch.rows, self.hidden, self.vocab, .{});
+                },
+                .linear_input_vjp, .linear_weight_vjp => switch (step.dst) {
+                    inline .dz, .db, .da, .dx => |name| {
+                        const target = comptime std.meta.stringToEnum(graph.LowRank.Target, @tagName(name)).?;
+                        try lowering.contract(target, rule.?.product(target), dst, lhs, rhs);
+                    },
+                    else => unreachable,
+                },
+                .accumulate => try self.loss.accumulateF32(self.ctx, lhs, rhs, count),
+                else => unreachable,
+            }
+        }
+        if (features) try self.ctx.synchronize();
+        return loss orelse error.InvalidTrainingGraph;
     }
 
     pub fn train(self: *Trainer, batch: Batch, step: u32, rate: f64) !struct { loss: f64, gradient_norm: f64 } {
@@ -357,15 +399,8 @@ pub const Trainer = struct {
     /// into one readback while retaining the original head-first FP64 norm.
     pub fn gradientNorms(self: *Trainer, extra: ?Buffer) !struct { head: f64, extra: f64 } {
         const bytes: usize = if (extra != null) 12 else 8;
-        const results = try self.workspace.borrowRange(0, bytes);
-        const partial = try self.workspace.borrowRange(256, self.workspace.len - 256);
         const gradients = [_]Buffer{ self.a.gradient, self.b.gradient, extra orelse .{} };
-        for (gradients[0 .. bytes / 4], 0..) |g, i| {
-            const count = g.len / 4;
-            if (count == 0 or g.len % 4 != 0) return error.InvalidShape;
-            try self.math.launchNorm(self.ctx, .chunks, partial, g, count);
-            try self.math.launchNorm(self.ctx, .finish, try results.borrowRange(i * 4, 4), partial, (count - 1) / 65536 + 1);
-        }
+        const results = try self.norm_plan.run(&self.math, self.ctx, gradients[0 .. bytes / 4], self.workspace);
         const host = self.host.bytes()[0..bytes];
         try results.copyToHost(self.ctx, host);
         try self.ctx.synchronize();
@@ -399,6 +434,7 @@ pub const Trainer = struct {
     }
 };
 
+const regions = graph.regions;
 const graph = @import("ml").graph.training;
 
 const HeadUpdate = struct {
@@ -408,12 +444,7 @@ const HeadUpdate = struct {
     rate: f64,
 
     pub fn lossAndVjp(self: *@This(), _: usize) !f64 {
-        const t = self.trainer;
-        const loss = try t.evaluate(self.batch);
-        var backward = t.adapterAdjoint(self.batch);
-        backward.weights = .{ .a = t.a.gradient, .b = t.b.gradient };
-        try linear_lora.backward(t.ctx, t.blas, backward);
-        return loss;
+        return self.trainer.runReadout(self.batch, .weights, .{});
     }
     pub fn reduce(self: *@This(), comptime op: graph.Reduction) !void {
         if (op != .mean) @compileError("expected mean of independent gradients");

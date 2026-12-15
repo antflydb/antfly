@@ -218,18 +218,27 @@ pub const LowRank = struct {
     pub const Order = enum { rank_first, weight_first };
     pub const Target = enum { dz, db, da, dx };
 
-    pub fn backward(s: LowRank, comptime order: Order, buffers: anytype, executor: anytype) !void {
+    pub fn product(s: LowRank, comptime target: Target) Linear.Product {
         const outer = Linear{ .rows = s.linear.rows, .inputs = s.rank, .outputs = s.linear.outputs };
         const inner = Linear{ .rows = s.linear.rows, .inputs = s.linear.inputs, .outputs = s.rank };
+        return switch (target) {
+            .dz => outer.inputGradient(),
+            .db => outer.weightGradient(),
+            .da => inner.weightGradient(),
+            .dx => inner.inputGradient(),
+        };
+    }
+
+    pub fn backward(s: LowRank, comptime order: Order, buffers: anytype, executor: anytype) !void {
         if (s.rank == 0 or s.linear.rows == 0 or s.linear.inputs == 0 or s.linear.outputs == 0 or
             (buffers.weights == null and buffers.dx == null)) return error.InvalidShape;
         const sequence: [4]Target = if (order == .rank_first) .{ .dz, .db, .da, .dx } else .{ .db, .dz, .da, .dx };
         inline for (sequence) |target| {
             switch (target) {
-                .dz => try executor.contract(target, outer.inputGradient(), buffers.dz, buffers.dy, buffers.b),
-                .db => if (buffers.weights) |dw| try executor.contract(target, outer.weightGradient(), dw.b, buffers.dy, buffers.z),
-                .da => if (buffers.weights) |dw| try executor.contract(target, inner.weightGradient(), dw.a, buffers.dz, buffers.x),
-                .dx => if (buffers.dx) |dx| try executor.contract(target, inner.inputGradient(), dx, buffers.dz, buffers.a),
+                .dz => try executor.contract(target, s.product(target), buffers.dz, buffers.dy, buffers.b),
+                .db => if (buffers.weights) |dw| try executor.contract(target, s.product(target), dw.b, buffers.dy, buffers.z),
+                .da => if (buffers.weights) |dw| try executor.contract(target, s.product(target), dw.a, buffers.dz, buffers.x),
+                .dx => if (buffers.dx) |dx| try executor.contract(target, s.product(target), dx, buffers.dz, buffers.a),
             }
         }
     }
@@ -514,4 +523,88 @@ test "resident graph dense and routed feed-forward VJPs share derivatives and pr
         try std.testing.expectEqual(-0.5, op.d_project);
         try std.testing.expectEqual(if (mode == .backward) null else f.projected, op.projected);
     }
+}
+
+/// Logical tape for a tied residual stack. Each visit replaces the current
+/// value or publishes it as a new prefix. A restore passes both completed
+/// loop outputs to the next invocation. Physical tensors stay backend-owned.
+pub const ResidualAction = enum { none, save, restore };
+pub const ResidualVisit = struct { action: ResidualAction = .none, publish: bool };
+
+pub fn ResidualPlan(comptime count: usize, comptime slots: usize) type {
+    return struct {
+        pub const Step = struct {
+            action: ResidualAction,
+            stack: [slots]usize,
+            depth: usize,
+            bank: [2]usize,
+            bank_version: usize,
+            bank_slot: usize,
+            before: usize,
+            after: usize,
+
+            pub fn publishes(step: Step) bool {
+                return step.before != step.after;
+            }
+        };
+        steps: [count]Step = undefined,
+        stack: [slots]usize = @splat(0),
+        versions: usize = 1,
+
+        pub fn compile(visits: *const [count]ResidualVisit) !@This() {
+            var plan = @This(){};
+            var depth: usize = 0;
+            var version: usize = 0;
+            var saved: ?struct { depth: usize, version: usize, stack: [slots]usize } = null;
+            var bank: [2]usize = @splat(0);
+            var bank_version: usize = 0;
+            var bank_slot: usize = 0;
+            for (visits, &plan.steps, 1..) |visit, *step, value| {
+                switch (visit.action) {
+                    .none => {},
+                    .save => saved = .{ .depth = depth, .version = version, .stack = plan.stack },
+                    .restore => {
+                        const prefix = saved orelse return error.InvalidResidualSchedule;
+                        if (depth != prefix.depth + 2) return error.InvalidResidualSchedule;
+                        bank = .{ plan.stack[depth - 1], plan.stack[depth] };
+                        bank_version = version;
+                        bank_slot = depth - 1;
+                        depth = prefix.depth;
+                        version = prefix.version;
+                        plan.stack = prefix.stack;
+                    },
+                }
+                step.* = .{ .action = visit.action, .stack = plan.stack, .depth = depth, .bank = bank, .bank_version = bank_version, .bank_slot = bank_slot, .before = version, .after = version };
+                if (visit.publish) {
+                    depth += 1;
+                    if (depth >= slots) return error.InvalidResidualSchedule;
+                    version = plan.versions;
+                    plan.versions += 1;
+                    step.after = version;
+                }
+                plan.stack[depth] = value;
+            }
+            if (depth + 1 != slots) return error.InvalidResidualSchedule;
+            return plan;
+        }
+    };
+}
+
+test "residual plan records repeated restores, message sources and distinct adjoint versions" {
+    const save = ResidualVisit{ .action = .save, .publish = true };
+    const next = ResidualVisit{ .publish = true };
+    const restore = ResidualVisit{ .action = .restore, .publish = true };
+    const replace = ResidualVisit{ .publish = false };
+    const p = try ResidualPlan(8, 4).compile(&.{ next, save, next, replace, restore, next, restore, next });
+    try std.testing.expectEqualDeep([2]usize{ 2, 4 }, p.steps[4].bank);
+    try std.testing.expectEqualDeep([2]usize{ 5, 6 }, p.steps[6].bank);
+    try std.testing.expectEqual(1, p.steps[6].before);
+    try std.testing.expectEqual(5, p.steps[6].bank_version);
+    try std.testing.expectEqual(2, p.steps[6].bank_slot);
+    try std.testing.expectEqualDeep([4]usize{ 0, 1, 7, 8 }, p.stack);
+    try std.testing.expectEqual(8, p.versions);
+    try std.testing.expectError(error.InvalidResidualSchedule, ResidualPlan(1, 2).compile(&.{restore}));
+    try std.testing.expectError(error.InvalidResidualSchedule, ResidualPlan(2, 2).compile(&.{ save, restore }));
+    try std.testing.expectError(error.InvalidResidualSchedule, ResidualPlan(1, 1).compile(&.{next}));
+    try std.testing.expectError(error.InvalidResidualSchedule, ResidualPlan(1, 2).compile(&.{replace}));
 }

@@ -55,6 +55,32 @@ const device_mesh = @import("device_mesh.zig");
 const multi_executor = @import("multi_executor.zig");
 const io_compat = @import("../io/compat.zig");
 
+/// Backend-authored forward shared by top-level recordings and embedded
+/// regions. Operands are x, gate, up, down or x, packed gate/up, down.
+pub const GatedMlp = struct {
+    rows: u32,
+    hidden: u32,
+    intermediate: u32,
+    layout: enum { swiglu, packed_geglu } = .swiglu,
+
+    pub fn forward(self: GatedMlp, cb: *const ComputeBackend, args: []const CT) !CT {
+        const split = self.layout == .packed_geglu;
+        if (args.len != @as(usize, if (split) 3 else 4)) return error.InvalidProgramBinding;
+        const width = self.intermediate;
+        const projected = try cb.linearNoBias(args[0], args[1], self.rows, self.hidden, if (split) try std.math.mul(u32, 2, width) else width);
+        defer cb.free(projected);
+        const gate = if (split) try cb.sliceLastDim(projected, 0, width) else projected;
+        defer if (split) cb.free(gate);
+        const up = if (split) try cb.sliceLastDim(projected, width, 2 * width) else try cb.linearNoBias(args[0], args[2], self.rows, self.hidden, width);
+        defer cb.free(up);
+        const activated = if (split) (try cb.geluExact(gate)) orelse return error.UnsupportedOperation else try cb.silu(gate);
+        defer cb.free(activated);
+        const product = try cb.multiply(activated, up);
+        defer cb.free(product);
+        return cb.linearNoBias(product, args[args.len - 1], self.rows, width, self.hidden);
+    }
+};
+
 pub const TrainStepResult = struct {
     loss: f32,
     gradients: std.StringHashMapUnmanaged([]f32), // param_name -> gradient f32 data
@@ -479,16 +505,7 @@ pub const CompiledTrainSession = struct {
         model: anytype,
         options: TrainStepOptions,
     ) !CompiledTrainSession {
-        var scratch = std.heap.ArenaAllocator.init(allocator);
-        defer scratch.deinit();
-        const recorder = try tracer.record(scratch.allocator(), key, guides);
-        defer recorder.destroy();
-        tracer.require_resident_outputs = true;
-        const cb = recorder.backend();
-        const loss = try model.forwardLoss(&cb);
-        defer cb.free(loss);
-        try recorder.end();
-        const id = try tracer.markOutput(try recorder.borrow(loss));
+        const id = try tracer.captureTraining(key, guides, model, .forwardLoss);
         return init(allocator, tracer.getGraph(), id, options);
     }
 
@@ -539,6 +556,9 @@ pub const CompiledTrainSession = struct {
             profile.peak_resident_bytes = @max(profile.peak_resident_bytes, currentResidentBytes());
             compiledDiag("checkpoint done checkpoint_ms={d:.3} rss={}", .{ nsToMs(profile.checkpoint_ns), profile.peak_resident_bytes });
         }
+
+        if (options.checkpoint_config == null)
+            try ml.graph.passes.cse.shareAdjoints(allocator, &grad_result.graph, grad_result.forward_node_count);
 
         const lowered_loss = grad_result.id_map[loss_node];
         compiledDiag("mark outputs begin lowered_loss={} existing_outputs={} rss={}", .{ lowered_loss, grad_result.graph.outputs.items.len, currentResidentBytes() });

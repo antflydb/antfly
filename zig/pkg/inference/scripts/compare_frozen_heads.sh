@@ -1,0 +1,77 @@
+#!/usr/bin/env bash
+# Copyright 2026 Antfly, Inc.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Check native vocabulary-head gradients, exports and cross-version Qwen4
+# continuation on the same frozen features. Use one worker for both binaries.
+set -euo pipefail
+if [[ $# != 5 ]]; then
+    echo "usage: $0 qwen4|gemma4 BASELINE CANDIDATE chats.jsonl|job.json NEW_RESULTS_DIR" >&2
+    exit 2
+fi
+model=$1
+baseline=$(realpath -e "$2")
+candidate=$(realpath -e "$3")
+data=$(realpath -e "$4")
+case "$model" in
+    qwen4) : "${ANTFLY_QWEN4_MODEL_DIR:?set the Qwen4 NVFP4 directory}" ;;
+    gemma4) jq -e '.examples | length > 0' "$data" >/dev/null ;;
+    *) exit 2 ;;
+esac
+mkdir "$5"
+root=$(realpath "$5")
+sha256sum "$baseline" "$candidate" "$data" > "$root/inputs.sha256"
+
+run_job() {
+    local bin=$1 run="$root/$2" start=$3
+    mkdir "$run"
+    if [[ $model == gemma4 ]]; then
+        jq --arg path "$run/export" '.output_dir = $path | .steps = 32' "$data" > "$run/job.json"
+        "$bin" "$run/job.json" > "$run/log" 2>&1
+        grep '^rank=0 step=' "$run/log" > "$run/updates"
+        grep '^rank=0 example=' "$run/log" > "$run/scores"
+        test "$(wc -l < "$run/scores")" -eq "$(jq '.examples | length' "$data")"
+    else
+        local -a extra=()
+        if (( start )); then
+            extra=(--resume-state "$root/control/export.checkpoints/step-16/training_state.safetensors")
+        elif [[ $2 == control ]]; then
+            extra=(--checkpoint-every 16)
+        fi
+        "$bin" train "$ANTFLY_QWEN4_MODEL_DIR" "$data" "$run/export" --feature-cache "$root/features" \
+            --steps 32 --rank 4 --batch-size 3 --save-state "${extra[@]}" > "$run/log" 2>&1
+        jq -e --argjson start "$start" --argjson hit "$([[ $2 == control ]] && echo false || echo true)" '
+            .resumed_steps == $start and .feature_cache_hit == $hit and .world_size == 1 and
+            .steps == 32 and .train_tokens > 0 and (.train_nll_after | type == "number" and isfinite)
+        ' "$run/export/result.json" >/dev/null
+        grep '^step=' "$run/log" > "$run/updates"
+        jq -c '[.features_blake3,.base_head_sha256,.train_tokens,.train_nll_after]' "$run/export/result.json" > "$run/scores"
+        sha256sum < "$run/export/training_state.safetensors" > "$run/state.sha256"
+    fi
+    test "$(wc -l < "$run/updates")" -eq "$((32-start))"
+    if grep -Eiq '=[-+]?(nan|inf)' "$run/updates" "$run/scores"; then exit 1; fi
+    sha256sum < "$run/export/adapter_model.safetensors" > "$run/adapter.sha256"
+    if [[ $2 != control ]]; then
+        tail -n "$((32-start))" "$root/control/updates" | cmp - "$run/updates"
+        cmp "$root/control/scores" "$run/scores"
+        cmp "$root/control/adapter.sha256" "$run/adapter.sha256"
+        if [[ $model == qwen4 ]]; then cmp "$root/control/state.sha256" "$run/state.sha256"; fi
+    fi
+}
+
+run_job "$baseline" control 0
+run_job "$candidate" candidate 0
+if [[ $model == qwen4 ]]; then run_job "$candidate" resumed 16; fi
+echo "$model head updates, scores and exports matched"

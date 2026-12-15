@@ -134,7 +134,7 @@ const DecoderLayer = struct {
         const dxk = try f.inputGrad(try f.reshape(try l.rms(k, knw, dk, d), n, kd), kw, n, h, kd);
         return f.add(try f.add(dx, dxk), try f.inputGrad(dv, vw, n, h, kd));
     }
-    fn mixer(l: DecoderLayer, x: CT, dy: ?CT) !CT {
+    pub fn applyMixer(l: DecoderLayer, x: CT, dy: ?CT) !CT {
         // Reclaim the attention workspace before the MLP or the adjoint.
         var scope = Frame{ .d = l.f.d };
         defer scope.deinit();
@@ -144,24 +144,18 @@ const DecoderLayer = struct {
         return l.f.own(scope.take(result));
     }
     fn apply(l: DecoderLayer, x: CT, dy: ?CT) !CT {
-        const f = l.f;
-        const h = l.config.hidden_size;
-        const k = l.config.intermediate_size;
-        const wi = try l.weight("input_layernorm.weight");
-        const wm = try l.weight("post_attention_layernorm.weight");
-        const u = try l.rms(x, wi, null, h);
-        const res = try f.add(x, try l.mixer(u, null));
-        const y = try l.rms(res, wm, null, h);
-        const gw = try l.weight("mlp.gate_proj.weight");
-        const uw = try l.weight("mlp.up_proj.weight");
-        const dw = try l.weight("mlp.down_proj.weight");
-        const gate = try f.project(y, gw, null, l.n, h, k);
-        const up = try f.project(y, uw, null, l.n, h, k);
-        const dg, const du = try f.activate(.silu, gate, up, if (dy) |g| try f.inputGrad(g, dw, l.n, k, h) else null);
-        if (dy == null) return f.add(res, try f.project(dg, dw, null, l.n, k, h));
-        const dff = try f.add(try f.inputGrad(dg, gw, l.n, h, k), try f.inputGrad(du.?, uw, l.n, h, k));
-        const dr = try f.add(dy.?, try l.rms(res, wm, dff, h));
-        return f.add(dr, try l.rms(x, wi, try l.mixer(u, dr), h));
+        return l.f.gatedBlock(.{
+            .input_norm = try l.weight("input_layernorm.weight"),
+            .post_norm = try l.weight("post_attention_layernorm.weight"),
+            .gate = try l.weight("mlp.gate_proj.weight"),
+            .up = try l.weight("mlp.up_proj.weight"),
+            .down = try l.weight("mlp.down_proj.weight"),
+            .rows = l.n,
+            .hidden = l.config.hidden_size,
+            .intermediate = l.config.intermediate_size,
+            .eps = l.config.norm_eps,
+            .offset = l.config.norm_weight_offset,
+        }, l, x, dy);
     }
 };
 
@@ -257,7 +251,7 @@ const VisionLayer = struct {
     fn norm(l: VisionLayer, x: CT, comptime name: []const u8, dy: ?CT) !CT {
         return l.f.norm(x, try l.weight(name ++ ".weight"), try l.weight(name ++ ".bias"), dy, l.c.vision_hidden_size, 1e-6, 0);
     }
-    fn mlp(l: VisionLayer, x: CT, dy: ?CT, comptime merge: bool) !CT {
+    fn run(l: VisionLayer, x: CT, dy: ?CT, comptime merge: bool) !CT {
         const f = l.f;
         const area: usize = l.c.vision_spatial_merge_size * l.c.vision_spatial_merge_size;
         const h: usize = l.c.vision_hidden_size;
@@ -266,40 +260,72 @@ const VisionLayer = struct {
         const rows = if (merge) l.n / area else l.n;
         const prefix = if (merge) "" else "mlp.";
         const name = if (merge) "norm" else "norm2";
-        const fc1 = try l.projection(prefix ++ "linear_fc1", rows, k, size);
-        const fc2 = try l.projection(prefix ++ "linear_fc2", rows, size, if (merge) l.c.hidden_size else h);
-        const input = try f.reshape(try l.norm(x, name, null), rows, k);
-        const block_ops = DenseBlock{
+        const heads = l.c.vision_num_attention_heads;
+        const p = if (!merge) Frame.Attention{ .n = l.n, .heads = heads, .kv = heads, .dim = h / heads, .rotary = h / heads, .theta = 10000, .height = -1, .width = 0, .pos = l.pos } else undefined;
+        const V = graph.regions.Vision;
+        var reg = std.EnumArray(V, CT).initUndefined();
+        reg.set(.x, x);
+        if (dy) |g| reg.set(.dy, g);
+        const qkv = if (!merge) try l.projection("attn.qkv", l.n, h, h * 3) else undefined;
+        const out = if (!merge) try l.projection("attn.proj", l.n, h, h) else undefined;
+        const dense = DenseBlock{
             .frame = f,
-            .expand = fc1,
-            .project = fc2,
+            .expand = try l.projection(prefix ++ "linear_fc1", rows, k, size),
+            .project = try l.projection(prefix ++ "linear_fc2", rows, size, if (merge) l.c.hidden_size else h),
             .op = if (!merge and l.c.vision_use_gelu_tanh) .gelu_tanh else .gelu,
         };
-        if (dy) |g| {
-            const dx = try graph.FeedForward.run(.backward, block_ops, input, g);
-            const grad = try l.norm(x, name, dx);
-            return if (merge) grad else f.add(g, grad);
+        var saved: ?Frame.Heads = null;
+        const program = &f.d.vision_plans[@intFromBool(merge)][@intFromBool(dy != null)];
+        for (program.steps()) |step| {
+            const a = reg.get(step.args[0]);
+            const b = step.args[1];
+            const value = switch (step.op) {
+                .affine_norm => if (b == .pre) try l.norm(a, "norm1", null) else try f.reshape(try l.norm(a, name, null), rows, k),
+                .affine_norm_vjp => if (b == .pre) try l.norm(a, "norm1", reg.get(step.args[2])) else try l.norm(a, name, reg.get(step.args[2])),
+                .dense => switch (b) {
+                    .expand => try dense.linear(.expand, a),
+                    .project => try dense.linear(.project, a),
+                    .qkv => if (merge) return error.InvalidTrainingGraph else try qkv.forward(f, a),
+                    .output => if (merge) return error.InvalidTrainingGraph else try out.forward(f, a),
+                    else => return error.InvalidTrainingGraph,
+                },
+                .dense_vjp => blk: {
+                    const g = reg.get(step.args[2]);
+                    break :blk switch (b) {
+                        .expand => try dense.linearVjp(.expand, a, g),
+                        .project => try dense.linearVjp(.project, a, g),
+                        .qkv => if (merge) return error.InvalidTrainingGraph else try qkv.backward(f, a, g),
+                        .output => if (merge) return error.InvalidTrainingGraph else try out.backward(f, a, g),
+                        else => return error.InvalidTrainingGraph,
+                    };
+                },
+                .activation => try dense.activation(a),
+                .activation_vjp => try dense.activationVjp(a, reg.get(step.args[2])),
+                .residual => try f.add(a, reg.get(b)),
+                .packed_attention => blk: {
+                    if (merge) return error.InvalidTrainingGraph;
+                    saved = try f.attention(p, try sliced(f, a, 0, h), try sliced(f, a, h, 2 * h), try sliced(f, a, 2 * h, 3 * h));
+                    break :blk try f.attend(p, saved.?);
+                },
+                .packed_attention_vjp => blk: {
+                    if (merge) return error.InvalidTrainingGraph;
+                    const dq, const dk, const dv = try f.attentionGrad(p, saved orelse return error.InvalidTrainingGraph, reg.get(step.args[2]));
+                    break :blk try concat(f, try concat(f, dq, dk, l.n, h, h), dv, l.n, h * 2, h);
+                },
+                else => return error.InvalidTrainingGraph,
+            };
+            reg.set(step.dst, value);
+            for (step.args, step.retire) |arg, last| {
+                if (!last) continue;
+                f.release(reg.get(arg));
+                if (arg == .context) {
+                    const tape = saved orelse return error.InvalidTrainingGraph;
+                    for ([_]CT{ tape.q, tape.k, tape.v, tape.prob }) |item| f.release(item);
+                    saved = null;
+                }
+            }
         }
-        const result = try graph.FeedForward.run(.forward, block_ops, input, {});
-        return if (merge) result else f.add(x, result);
-    }
-    fn block(l: VisionLayer, x: CT, dy: ?CT) !CT {
-        const f = l.f;
-        const h = l.c.vision_hidden_size;
-        const heads = l.c.vision_num_attention_heads;
-        const qkv = try l.projection("attn.qkv", l.n, h, h * 3);
-        const out = try l.projection("attn.proj", l.n, h, h);
-        const u = try l.norm(x, "norm1", null);
-        const z = try qkv.forward(f, u);
-        const p = Frame.Attention{ .n = l.n, .heads = heads, .kv = heads, .dim = h / heads, .rotary = h / heads, .theta = 10000, .height = -1, .width = 0, .pos = l.pos };
-        const attn = try f.attention(p, try sliced(f, z, 0, h), try sliced(f, z, h, h * 2), try sliced(f, z, h * 2, h * 3));
-        const v = try f.attend(p, attn);
-        const r = try f.add(x, try out.forward(f, v));
-        const value = try l.mlp(r, dy, false);
-        if (dy == null) return value;
-        const dq, const dk, const dv = try f.attentionGrad(p, attn, try out.backward(f, v, value));
-        const d = try concat(f, try concat(f, dq, dk, l.n, h, h), dv, l.n, h * 2, h);
-        return f.add(value, try l.norm(x, "norm1", try qkv.backward(f, u, d)));
+        return reg.get(program.steps()[program.len - 1].dst);
     }
 };
 
@@ -341,7 +367,7 @@ const Job = struct {
         const merge = i == j.c.vision_num_hidden_layers;
         var buf: [100]u8 = undefined;
         const l = VisionLayer{ .f = f, .c = j.c, .adapters = j.adapters, .n = image.n, .pos = image.pos, .prefix = if (merge) "model.visual.merger" else try std.fmt.bufPrint(&buf, "model.visual.blocks.{d}", .{i}) };
-        return if (merge) l.mlp(x, dy, true) else l.block(x, dy);
+        return if (merge) l.run(x, dy, true) else l.run(x, dy, false);
     }
     fn row(j: Job, file: []const u8, r: Row, denominator: usize) !train.Metrics {
         var arena = std.heap.ArenaAllocator.init(j.a);

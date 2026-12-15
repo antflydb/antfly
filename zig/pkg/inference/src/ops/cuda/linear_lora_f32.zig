@@ -88,10 +88,7 @@ pub const Adjoint = struct {
     input: Buffer = .{},
 };
 
-/// For Z = X A^T and Y = Z B^T, compute the requested gradients of
-/// Y. Each visit writes its own partials, which the caller can sum into
-/// shared parameter gradients before updating either LoRA factor.
-pub fn backward(ctx: *Context, blas: *Blas, r: Adjoint) !void {
+pub fn validate(r: Adjoint) !graph.LowRank {
     const s = r.shape;
     if (s.rows == 0 or s.input_width == 0 or s.output_width == 0 or s.rank == 0 or
         (r.weights == null and r.input.ptr == 0)) return error.InvalidShape;
@@ -118,6 +115,14 @@ pub fn backward(ctx: *Context, blas: *Blas, r: Adjoint) !void {
     }, .{ 4, 4, 4, 4, 4, 16, 4, 4, 4, 4 }, 5);
 
     const rule = graph.LowRank{ .linear = .{ .rows = s.rows, .inputs = s.input_width, .outputs = s.output_width }, .rank = s.rank };
+    return rule;
+}
+
+/// For Z = X A^T and Y = Z B^T, compute the requested gradients of
+/// Y. Each visit writes its own partials, which the caller can sum into
+/// shared parameter gradients before updating either LoRA factor.
+pub fn backward(ctx: *Context, blas: *Blas, r: Adjoint) !void {
+    const rule = try validate(r);
     try rule.backward(.rank_first, .{
         .x = r.state.input,
         .z = r.state.rank_values,
@@ -131,7 +136,7 @@ pub fn backward(ctx: *Context, blas: *Blas, r: Adjoint) !void {
 }
 
 const graph = @import("ml").graph.training;
-const Lowering = struct {
+pub const Lowering = struct {
     ctx: *Context,
     blas: *Blas,
     workspace: Buffer,

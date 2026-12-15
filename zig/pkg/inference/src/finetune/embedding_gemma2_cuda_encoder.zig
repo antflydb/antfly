@@ -73,7 +73,12 @@ pub const ResidentOutput = struct {
     width: u32 = 768,
 };
 
+const regions = @import("ml").graph.training.regions;
+const LayerProgram = regions.Program(regions.Encoder);
+
 pub const Encoder = struct {
+    forward_plan: LayerProgram,
+    backward_plan: LayerProgram,
     allocator: std.mem.Allocator,
     compute: *CudaCompute,
     config: model.Config,
@@ -103,6 +108,8 @@ pub const Encoder = struct {
             .compute = compute,
             .config = config,
             .training_plan = training_plan,
+            .forward_plan = try regions.encoder(allocator, false),
+            .backward_plan = try regions.encoder(allocator, true),
             .adapters = adapters,
             .limits = limits,
         };
@@ -264,64 +271,96 @@ fn backwardLayer(encoder: *Encoder, forward: *ForwardScratch, backward: *Backwar
     const ffn_input = (try segment.slot(relative, .ffn_norm_input)).buffer;
     const ffn_branch = (try segment.slot(relative, .ffn_residual)).buffer;
     const ple_activation = (try segment.slot(relative, .ple_gate_post_activation)).buffer;
-    const scalar = try encoder.compute.embeddingGemma2Bf16Weight(try arch.layerWeightName(&name, layer, "layer_scalar"));
-    try module.launchScaleDeviceF32Bf16(ctx, backward.g[1], dout, scalar, count);
-
-    // Reconstruct the frozen PLE tail, then propagate its branch and residual.
-    try module.launchTrainingRmsNorm(ctx, forward.a, ffn_branch, try encoder.compute.embeddingGemma2Bf16Weight(try arch.layerWeightName(&name, layer, "post_feedforward_layernorm.weight")), @intCast(rows), 512, encoder.config.rms_norm_eps);
-    try module.launchResidual(ctx, forward.b, ffn_input, forward.a, null, count, 1, 0);
-    const ple_all = try encoder.compute.embeddingGemma2Bf16Weight(arch.WeightNames.ple_projection);
-    const ple_weight = DeviceBuffer{ .ptr = ple_all.ptr + @as(usize, layer) * 512 * 512 * 2, .len = 512 * 512 * 2 };
-    try projection.baseForward(encoder.compute, ple_weight, immutable, forward.a, forward.workspace, rows, 512, 512);
-    try module.launchScale(ctx, forward.a, forward.a, count, 1.0 / @sqrt(@as(f32, 512)));
-    try module.launchTrainingRmsNorm(ctx, forward.c, forward.a, try encoder.compute.embeddingGemma2Bf16Weight(arch.WeightNames.ple_norm), @intCast(rows), 512, encoder.config.rms_norm_eps);
-    const ple_gate_weight = try encoder.compute.embeddingGemma2Bf16Weight(try arch.layerWeightName(&name, layer, "ple_block.per_layer_input_gate.weight"));
-    try projection.baseForward(encoder.compute, ple_gate_weight, forward.b, forward.a, forward.workspace, rows, 512, 512);
-    const ple_proj_weight = try encoder.compute.embeddingGemma2Bf16Weight(try arch.layerWeightName(&name, layer, "ple_block.per_layer_projection.weight"));
-    try projection.baseForward(encoder.compute, ple_proj_weight, ple_activation, forward.d, forward.workspace, rows, 512, 512);
-    try module.launchResidualVjp(ctx, backward.g[2], backward.g[3], backward.g[1], null, count, 1, 0);
-    try module.launchTrainingRmsNormInputVjp(ctx, backward.g[4], backward.g[3], forward.d, try encoder.compute.embeddingGemma2Bf16Weight(try arch.layerWeightName(&name, layer, "ple_block.post_per_layer_input_norm.weight")), @intCast(rows), 512, encoder.config.rms_norm_eps);
-    try projection.baseInputVjp(encoder.compute, ple_proj_weight, backward.g[4], backward.g[5], bf16View(backward.g[6]), forward.workspace, rows, 512, 512);
-    try module.launchGeluMulVjp(ctx, backward.g[6], backward.g[7], backward.g[5], forward.a, forward.c, count);
-    try projection.baseInputVjp(encoder.compute, ple_gate_weight, backward.g[6], backward.g[8], bf16View(backward.g[9]), forward.workspace, rows, 512, 512);
-    try module.launchAccumulateBf16BoundaryF32(ctx, backward.g[2], backward.g[8], count);
-
-    // FFN residual, trained down/gate/up projections, and input norm.
-    try module.launchResidualVjp(ctx, backward.g[3], backward.g[4], backward.g[2], null, count, 1, 0);
-    try module.launchTrainingRmsNormInputVjp(ctx, backward.g[5], backward.g[4], ffn_branch, try encoder.compute.embeddingGemma2Bf16Weight(try arch.layerWeightName(&name, layer, "post_feedforward_layernorm.weight")), @intCast(rows), 512, encoder.config.rms_norm_eps);
-    try module.launchTrainingRmsNorm(ctx, forward.a, ffn_input, try encoder.compute.embeddingGemma2Bf16Weight(try arch.layerWeightName(&name, layer, "pre_feedforward_layernorm.weight")), @intCast(rows), 512, encoder.config.rms_norm_eps);
-    try loraBackward(encoder, forward, backward, layer, .down_proj, (try segment.slot(relative, .gate_post_activation)).buffer, backward.g[5], rows, 2048, 512, 6, .{ 4, 7, 8, 2 }, &name);
-    try module.launchGeluMulVjp(ctx, backward.g[4], backward.g[5], backward.g[6], (try segment.slot(relative, .gate_pre_activation)).buffer, (try segment.slot(relative, .up_projection)).buffer, @intCast(rows * 2048));
-    try loraBackward(encoder, forward, backward, layer, .gate_proj, forward.a, backward.g[4], rows, 512, 2048, 6, .{ 7, 8, 9, 2 }, &name);
-    try loraBackward(encoder, forward, backward, layer, .up_proj, forward.a, backward.g[5], rows, 512, 2048, 7, .{ 8, 9, 2, 4 }, &name);
-    try module.launchAccumulateBf16BoundaryF32(ctx, backward.g[6], backward.g[7], count);
-    try module.launchTrainingRmsNormInputVjp(ctx, backward.g[7], backward.g[6], ffn_input, try encoder.compute.embeddingGemma2Bf16Weight(try arch.layerWeightName(&name, layer, "pre_feedforward_layernorm.weight")), @intCast(rows), 512, encoder.config.rms_norm_eps);
-    try module.launchAccumulateBf16BoundaryF32(ctx, backward.g[3], backward.g[7], count);
-
-    // Attention residual and output projection.
-    const attention_branch = (try segment.slot(relative, .attention_residual)).buffer;
-    try module.launchResidualVjp(ctx, backward.g[8], backward.g[5], backward.g[3], null, count, 1, 0);
-    try module.launchTrainingRmsNormInputVjp(ctx, backward.g[6], backward.g[5], attention_branch, try encoder.compute.embeddingGemma2Bf16Weight(try arch.layerWeightName(&name, layer, "post_attention_layernorm.weight")), @intCast(rows), 512, encoder.config.rms_norm_eps);
-    try loraBackward(encoder, forward, backward, layer, .o_proj, (try segment.slot(relative, .attention_context)).buffer, backward.g[6], rows, qw, 512, 7, .{ 3, 9, 1, 2 }, &name);
     const shape = attention.Shape{ .batch = forward.batch, .sequence = forward.sequence, .kv_heads = geometry.kv_heads, .head_dim = geometry.head_dim, .local_radius = if (geometry.kind == .sliding_attention) 512 else 0 };
-    try attention.backward(encoder.compute, (try segment.slot(relative, .q_post_rope)).buffer, (try segment.slot(relative, .k_post_rope)).buffer, (try segment.slot(relative, .v_post_norm)).buffer, (try segment.slot(relative, .attention_probabilities)).buffer, backward.g[7], shape, .{ .q_packed_f32 = forward.q_packed, .k_packed_f32 = forward.k_packed, .v_packed_f32 = forward.v_packed, .dcontext_packed_f32 = forward.context_packed, .dprobabilities_f32 = forward.scores, .dscores_f32 = backward.score, .dq_packed_f32 = backward.g[1], .dk_packed_f32 = backward.g[2], .dv_packed_f32 = backward.g[3], .dq_f32 = backward.g[4], .dk_f32 = backward.g[5], .dv_f32 = backward.g[6], .workspace = forward.workspace });
-    const layer_config = try encoder.config.layer(layer);
-    try module.launchTrainingRopeVjp(ctx, backward.g[1], backward.g[2], backward.g[4], backward.g[5], forward.mask, .{ .batch = shape.batch, .seq = shape.sequence, .q_heads = 4, .kv_heads = shape.kv_heads, .head_dim = shape.head_dim, .local_radius = shape.local_radius }, layer_config.rope_theta, 1);
-    try module.launchTrainingRmsNormInputVjp(ctx, backward.g[3], backward.g[1], (try segment.slot(relative, .q_pre_norm)).buffer, try encoder.compute.embeddingGemma2Bf16Weight(try arch.layerWeightName(&name, layer, "self_attn.q_norm.weight")), @intCast(rows * 4), geometry.head_dim, encoder.config.rms_norm_eps);
-    try module.launchTrainingRmsNormInputVjp(ctx, backward.g[4], backward.g[2], (try segment.slot(relative, .k_pre_norm)).buffer, try encoder.compute.embeddingGemma2Bf16Weight(try arch.layerWeightName(&name, layer, "self_attn.k_norm.weight")), @intCast(rows * geometry.kv_heads), geometry.head_dim, encoder.config.rms_norm_eps);
-    try loraForward(encoder, forward, layer, .v_proj, normed, forward.d, rows, 512, kvw, &name);
-    try module.launchTrainingRmsNormInputVjp(ctx, backward.g[5], backward.g[6], forward.d, null, @intCast(rows * geometry.kv_heads), geometry.head_dim, encoder.config.rms_norm_eps);
-    try loraBackward(encoder, forward, backward, layer, .q_proj, normed, backward.g[3], rows, 512, qw, 6, .{ 1, 2, 7, 9 }, &name);
-    try loraBackward(encoder, forward, backward, layer, .k_proj, normed, backward.g[4], rows, 512, kvw, 7, .{ 1, 2, 9, 3 }, &name);
-    try loraBackward(encoder, forward, backward, layer, .v_proj, normed, backward.g[5], rows, 512, kvw, 9, .{ 1, 2, 3, 4 }, &name);
-    // Eager autograd schedules the shared Q/K/V projection input in reverse
-    // forward order: V, K, then Q. BF16 addition is non-associative, so retain
-    // the measured `(V + K) + Q` grouping rather than `(Q + K) + V`.
-    try module.launchAccumulateBf16BoundaryF32(ctx, backward.g[7], backward.g[9], count);
-    try module.launchAccumulateBf16BoundaryF32(ctx, backward.g[6], backward.g[7], count);
-    try module.launchTrainingRmsNormInputVjp(ctx, backward.g[7], backward.g[6], layer_input, try encoder.compute.embeddingGemma2Bf16Weight(try arch.layerWeightName(&name, layer, "input_layernorm.weight")), @intCast(rows), 512, encoder.config.rms_norm_eps);
-    try module.launchAccumulateBf16BoundaryF32(ctx, backward.g[8], backward.g[7], count);
-    if (dout.ptr != backward.g[8].ptr) try dout.copyFromDevice(ctx, backward.g[8], try checkedBytes(rows, 512, @sizeOf(f32)));
+    // The workspace fixes the temporary views of each fused VJP.
+    // Different projection visits write disjoint parameter gradients.
+    for (encoder.backward_plan.steps()) |step| switch (step.op) {
+        .layer_scale_vjp => {
+            const scalar = try encoder.compute.embeddingGemma2Bf16Weight(try arch.layerWeightName(&name, layer, "layer_scalar"));
+            try module.launchScaleDeviceF32Bf16(ctx, backward.g[1], dout, scalar, count);
+        },
+        .conditioned_residual_vjp => {
+            // Reconstruct the frozen PLE tail, then propagate its branch and residual.
+            try module.launchTrainingRmsNorm(ctx, forward.a, ffn_branch, try encoder.compute.embeddingGemma2Bf16Weight(try arch.layerWeightName(&name, layer, "post_feedforward_layernorm.weight")), @intCast(rows), 512, encoder.config.rms_norm_eps);
+            try module.launchResidual(ctx, forward.b, ffn_input, forward.a, null, count, 1, 0);
+            const ple_all = try encoder.compute.embeddingGemma2Bf16Weight(arch.WeightNames.ple_projection);
+            const ple_weight = DeviceBuffer{ .ptr = ple_all.ptr + @as(usize, layer) * 512 * 512 * 2, .len = 512 * 512 * 2 };
+            try projection.baseForward(encoder.compute, ple_weight, immutable, forward.a, forward.workspace, rows, 512, 512);
+            try module.launchScale(ctx, forward.a, forward.a, count, 1.0 / @sqrt(@as(f32, 512)));
+            try module.launchTrainingRmsNorm(ctx, forward.c, forward.a, try encoder.compute.embeddingGemma2Bf16Weight(arch.WeightNames.ple_norm), @intCast(rows), 512, encoder.config.rms_norm_eps);
+            const ple_gate_weight = try encoder.compute.embeddingGemma2Bf16Weight(try arch.layerWeightName(&name, layer, "ple_block.per_layer_input_gate.weight"));
+            try projection.baseForward(encoder.compute, ple_gate_weight, forward.b, forward.a, forward.workspace, rows, 512, 512);
+            const ple_proj_weight = try encoder.compute.embeddingGemma2Bf16Weight(try arch.layerWeightName(&name, layer, "ple_block.per_layer_projection.weight"));
+            try projection.baseForward(encoder.compute, ple_proj_weight, ple_activation, forward.d, forward.workspace, rows, 512, 512);
+            try module.launchResidualVjp(ctx, backward.g[2], backward.g[3], backward.g[1], null, count, 1, 0);
+            try module.launchTrainingRmsNormInputVjp(ctx, backward.g[4], backward.g[3], forward.d, try encoder.compute.embeddingGemma2Bf16Weight(try arch.layerWeightName(&name, layer, "ple_block.post_per_layer_input_norm.weight")), @intCast(rows), 512, encoder.config.rms_norm_eps);
+            try projection.baseInputVjp(encoder.compute, ple_proj_weight, backward.g[4], backward.g[5], bf16View(backward.g[6]), forward.workspace, rows, 512, 512);
+            try module.launchGeluMulVjp(ctx, backward.g[6], backward.g[7], backward.g[5], forward.a, forward.c, count);
+            try projection.baseInputVjp(encoder.compute, ple_gate_weight, backward.g[6], backward.g[8], bf16View(backward.g[9]), forward.workspace, rows, 512, 512);
+            try module.launchAccumulateBf16BoundaryF32(ctx, backward.g[2], backward.g[8], count);
+        },
+        .adapter_down_vjp => {
+            // FFN residual, trained down/gate/up projections, and input norm.
+            try module.launchResidualVjp(ctx, backward.g[3], backward.g[4], backward.g[2], null, count, 1, 0);
+            try module.launchTrainingRmsNormInputVjp(ctx, backward.g[5], backward.g[4], ffn_branch, try encoder.compute.embeddingGemma2Bf16Weight(try arch.layerWeightName(&name, layer, "post_feedforward_layernorm.weight")), @intCast(rows), 512, encoder.config.rms_norm_eps);
+            try module.launchTrainingRmsNorm(ctx, forward.a, ffn_input, try encoder.compute.embeddingGemma2Bf16Weight(try arch.layerWeightName(&name, layer, "pre_feedforward_layernorm.weight")), @intCast(rows), 512, encoder.config.rms_norm_eps);
+            try loraBackward(encoder, forward, backward, layer, .down_proj, (try segment.slot(relative, .gate_post_activation)).buffer, backward.g[5], rows, 2048, 512, 6, .{ 4, 7, 8, 2 }, &name);
+        },
+        .gelu_product_vjp => {
+            try module.launchGeluMulVjp(ctx, backward.g[4], backward.g[5], backward.g[6], (try segment.slot(relative, .gate_pre_activation)).buffer, (try segment.slot(relative, .up_projection)).buffer, @intCast(rows * 2048));
+        },
+        .adapter_projection_vjp => switch (step.args[2]) {
+            .gate_weight => try loraBackward(encoder, forward, backward, layer, .gate_proj, forward.a, backward.g[4], rows, 512, 2048, 6, .{ 7, 8, 9, 2 }, &name),
+            .up_weight => try loraBackward(encoder, forward, backward, layer, .up_proj, forward.a, backward.g[5], rows, 512, 2048, 7, .{ 8, 9, 2, 4 }, &name),
+            .o_weight => try loraBackward(encoder, forward, backward, layer, .o_proj, (try segment.slot(relative, .attention_context)).buffer, backward.g[6], rows, qw, 512, 7, .{ 3, 9, 1, 2 }, &name),
+            .q_weight => try loraBackward(encoder, forward, backward, layer, .q_proj, normed, backward.g[3], rows, 512, qw, 6, .{ 1, 2, 7, 9 }, &name),
+            .k_weight => try loraBackward(encoder, forward, backward, layer, .k_proj, normed, backward.g[4], rows, 512, kvw, 7, .{ 1, 2, 9, 3 }, &name),
+            .v_weight => try loraBackward(encoder, forward, backward, layer, .v_proj, normed, backward.g[5], rows, 512, kvw, 9, .{ 1, 2, 3, 4 }, &name),
+            else => unreachable,
+        },
+        .rounded_sum => try module.launchAccumulateBf16BoundaryF32(ctx, backward.g[sumSlot(step.args[0])], backward.g[sumSlot(step.args[1])], count),
+        .pre_norm_add_vjp => switch (step.dst) {
+            .mlp => {
+                try module.launchTrainingRmsNormInputVjp(ctx, backward.g[7], backward.g[6], ffn_input, try encoder.compute.embeddingGemma2Bf16Weight(try arch.layerWeightName(&name, layer, "pre_feedforward_layernorm.weight")), @intCast(rows), 512, encoder.config.rms_norm_eps);
+                try module.launchAccumulateBf16BoundaryF32(ctx, backward.g[3], backward.g[7], count);
+            },
+            .dx => {
+                try module.launchTrainingRmsNormInputVjp(ctx, backward.g[7], backward.g[6], layer_input, try encoder.compute.embeddingGemma2Bf16Weight(try arch.layerWeightName(&name, layer, "input_layernorm.weight")), @intCast(rows), 512, encoder.config.rms_norm_eps);
+                try module.launchAccumulateBf16BoundaryF32(ctx, backward.g[8], backward.g[7], count);
+                if (dout.ptr != backward.g[8].ptr) try dout.copyFromDevice(ctx, backward.g[8], try checkedBytes(rows, 512, @sizeOf(f32)));
+            },
+            else => unreachable,
+        },
+        .post_norm_add_vjp => {
+            // Attention residual and output projection.
+            const attention_branch = (try segment.slot(relative, .attention_residual)).buffer;
+            try module.launchResidualVjp(ctx, backward.g[8], backward.g[5], backward.g[3], null, count, 1, 0);
+            try module.launchTrainingRmsNormInputVjp(ctx, backward.g[6], backward.g[5], attention_branch, try encoder.compute.embeddingGemma2Bf16Weight(try arch.layerWeightName(&name, layer, "post_attention_layernorm.weight")), @intCast(rows), 512, encoder.config.rms_norm_eps);
+        },
+        .masked_attention_vjp => {
+            try attention.backward(encoder.compute, (try segment.slot(relative, .q_post_rope)).buffer, (try segment.slot(relative, .k_post_rope)).buffer, (try segment.slot(relative, .v_post_norm)).buffer, (try segment.slot(relative, .attention_probabilities)).buffer, backward.g[7], shape, .{ .q_packed_f32 = forward.q_packed, .k_packed_f32 = forward.k_packed, .v_packed_f32 = forward.v_packed, .dcontext_packed_f32 = forward.context_packed, .dprobabilities_f32 = forward.scores, .dscores_f32 = backward.score, .dq_packed_f32 = backward.g[1], .dk_packed_f32 = backward.g[2], .dv_packed_f32 = backward.g[3], .dq_f32 = backward.g[4], .dk_f32 = backward.g[5], .dv_f32 = backward.g[6], .workspace = forward.workspace });
+        },
+        .normalized_heads_vjp => {
+            const layer_config = try encoder.config.layer(layer);
+            try module.launchTrainingRopeVjp(ctx, backward.g[1], backward.g[2], backward.g[4], backward.g[5], forward.mask, .{ .batch = shape.batch, .seq = shape.sequence, .q_heads = 4, .kv_heads = shape.kv_heads, .head_dim = shape.head_dim, .local_radius = shape.local_radius }, layer_config.rope_theta, 1);
+            try module.launchTrainingRmsNormInputVjp(ctx, backward.g[3], backward.g[1], (try segment.slot(relative, .q_pre_norm)).buffer, try encoder.compute.embeddingGemma2Bf16Weight(try arch.layerWeightName(&name, layer, "self_attn.q_norm.weight")), @intCast(rows * 4), geometry.head_dim, encoder.config.rms_norm_eps);
+            try module.launchTrainingRmsNormInputVjp(ctx, backward.g[4], backward.g[2], (try segment.slot(relative, .k_pre_norm)).buffer, try encoder.compute.embeddingGemma2Bf16Weight(try arch.layerWeightName(&name, layer, "self_attn.k_norm.weight")), @intCast(rows * geometry.kv_heads), geometry.head_dim, encoder.config.rms_norm_eps);
+            try loraForward(encoder, forward, layer, .v_proj, normed, forward.d, rows, 512, kvw, &name);
+            try module.launchTrainingRmsNormInputVjp(ctx, backward.g[5], backward.g[6], forward.d, null, @intCast(rows * geometry.kv_heads), geometry.head_dim, encoder.config.rms_norm_eps);
+        },
+
+        else => unreachable,
+    };
+}
+
+// An in-place BF16-boundary sum inherits its first operand's slot.
+fn sumSlot(value: regions.Encoder) usize {
+    return switch (value) {
+        .gate_input, .dq => 6,
+        .up_input, .dk, .kv => 7,
+        .dv => 9,
+        else => unreachable,
+    };
 }
 
 const ProjectionTemps = [4]usize;
@@ -423,56 +462,99 @@ fn forwardLayer(encoder: *Encoder, scratch: *ForwardScratch, segment: *tape_mod.
     const module = try encoder.compute.encoderMultimodalModule();
     const ctx = encoder.compute.embeddingGemma2TrainingContext();
     const layer_input = (try segment.slot(relative, .layer_input)).buffer;
-    try layer_input.copyFromDevice(ctx, input, try checkedBytes(rows, 512, @sizeOf(u16)));
+    if (layer_input.ptr != input.ptr or layer_input.len != input.len) return error.InvalidEmbeddingGemma2TapeView;
     const normed = (try segment.slot(relative, .attention_norm_input)).buffer;
     var name: [256]u8 = undefined;
-    try module.launchTrainingRmsNorm(ctx, normed, layer_input, try encoder.compute.embeddingGemma2Bf16Weight(try arch.layerWeightName(&name, layer, "input_layernorm.weight")), @intCast(rows), 512, encoder.config.rms_norm_eps);
     const q_pre = (try segment.slot(relative, .q_pre_norm)).buffer;
     const k_pre = (try segment.slot(relative, .k_pre_norm)).buffer;
     const q_rot = (try segment.slot(relative, .q_post_rope)).buffer;
     const k_rot = (try segment.slot(relative, .k_post_rope)).buffer;
     const v_norm = (try segment.slot(relative, .v_post_norm)).buffer;
-    try loraForward(encoder, scratch, layer, .q_proj, normed, q_pre, rows, 512, query_width, &name);
-    try loraForward(encoder, scratch, layer, .k_proj, normed, k_pre, rows, 512, kv_width, &name);
-    try loraForward(encoder, scratch, layer, .v_proj, normed, scratch.a, rows, 512, kv_width, &name);
-    try module.launchTrainingRmsNorm(ctx, q_rot, q_pre, try encoder.compute.embeddingGemma2Bf16Weight(try arch.layerWeightName(&name, layer, "self_attn.q_norm.weight")), @intCast(rows * 4), geometry.head_dim, encoder.config.rms_norm_eps);
-    try module.launchTrainingRmsNorm(ctx, k_rot, k_pre, try encoder.compute.embeddingGemma2Bf16Weight(try arch.layerWeightName(&name, layer, "self_attn.k_norm.weight")), @intCast(rows * geometry.kv_heads), geometry.head_dim, encoder.config.rms_norm_eps);
-    try module.launchTrainingRmsNorm(ctx, v_norm, scratch.a, null, @intCast(rows * geometry.kv_heads), geometry.head_dim, encoder.config.rms_norm_eps);
     const shape = attention.Shape{ .batch = scratch.batch, .sequence = scratch.sequence, .kv_heads = geometry.kv_heads, .head_dim = geometry.head_dim, .local_radius = if (geometry.kind == .sliding_attention) 512 else 0 };
     const layer_config = try encoder.config.layer(layer);
-    try module.launchTrainingRope(ctx, q_rot, k_rot, scratch.mask, .{ .batch = shape.batch, .seq = shape.sequence, .q_heads = 4, .kv_heads = shape.kv_heads, .head_dim = shape.head_dim, .local_radius = shape.local_radius }, layer_config.rope_theta, 1);
     const probabilities = (try segment.slot(relative, .attention_probabilities)).buffer;
     const context = (try segment.slot(relative, .attention_context)).buffer;
-    try attention.forward(encoder.compute, q_rot, k_rot, v_norm, scratch.mask, shape, .{ .q_packed_f32 = scratch.q_packed, .k_packed_f32 = scratch.k_packed, .v_packed_f32 = scratch.v_packed, .scores_f32 = scratch.scores, .probabilities_f32 = probabilities, .context_packed_f32 = scratch.context_packed, .context_bf16 = context, .workspace = scratch.workspace });
     const attention_branch = (try segment.slot(relative, .attention_residual)).buffer;
-    try loraForward(encoder, scratch, layer, .o_proj, context, attention_branch, rows, query_width, 512, &name);
-    try module.launchTrainingRmsNorm(ctx, scratch.a, attention_branch, try encoder.compute.embeddingGemma2Bf16Weight(try arch.layerWeightName(&name, layer, "post_attention_layernorm.weight")), @intCast(rows), 512, encoder.config.rms_norm_eps);
     const ffn_input = (try segment.slot(relative, .ffn_norm_input)).buffer;
-    try module.launchResidual(ctx, ffn_input, layer_input, scratch.a, null, @intCast(rows * 512), 1, 0);
-    try module.launchTrainingRmsNorm(ctx, scratch.a, ffn_input, try encoder.compute.embeddingGemma2Bf16Weight(try arch.layerWeightName(&name, layer, "pre_feedforward_layernorm.weight")), @intCast(rows), 512, encoder.config.rms_norm_eps);
     const gate = (try segment.slot(relative, .gate_pre_activation)).buffer;
     const up = (try segment.slot(relative, .up_projection)).buffer;
-    try loraForward(encoder, scratch, layer, .gate_proj, scratch.a, gate, rows, 512, 2048, &name);
-    try loraForward(encoder, scratch, layer, .up_proj, scratch.a, up, rows, 512, 2048, &name);
     const activated = (try segment.slot(relative, .gate_post_activation)).buffer;
-    try module.launchGeluMul(ctx, activated, gate, up, @intCast(rows * 2048));
     const ffn_branch = (try segment.slot(relative, .ffn_residual)).buffer;
-    try loraForward(encoder, scratch, layer, .down_proj, activated, ffn_branch, rows, 2048, 512, &name);
-    try module.launchTrainingRmsNorm(ctx, scratch.a, ffn_branch, try encoder.compute.embeddingGemma2Bf16Weight(try arch.layerWeightName(&name, layer, "post_feedforward_layernorm.weight")), @intCast(rows), 512, encoder.config.rms_norm_eps);
-    try module.launchResidual(ctx, scratch.b, ffn_input, scratch.a, null, @intCast(rows * 512), 1, 0);
-    const ple_all = try encoder.compute.embeddingGemma2Bf16Weight(arch.WeightNames.ple_projection);
-    const ple_weight = DeviceBuffer{ .ptr = ple_all.ptr + @as(usize, layer) * 512 * 512 * 2, .len = 512 * 512 * 2 };
-    try projection.baseForward(encoder.compute, ple_weight, immutable, scratch.a, scratch.workspace, rows, 512, 512);
-    try module.launchScale(ctx, scratch.a, scratch.a, @intCast(rows * 512), 1.0 / @sqrt(@as(f32, 512)));
-    try module.launchTrainingRmsNorm(ctx, scratch.c, scratch.a, try encoder.compute.embeddingGemma2Bf16Weight(arch.WeightNames.ple_norm), @intCast(rows), 512, encoder.config.rms_norm_eps);
-    try projection.baseForward(encoder.compute, try encoder.compute.embeddingGemma2Bf16Weight(try arch.layerWeightName(&name, layer, "ple_block.per_layer_input_gate.weight")), scratch.b, scratch.a, scratch.workspace, rows, 512, 512);
-    const ple_activation = (try segment.slot(relative, .ple_gate_post_activation)).buffer;
-    try module.launchGeluPle(ctx, ple_activation, scratch.a, scratch.c, @intCast(rows * 512));
-    try projection.baseForward(encoder.compute, try encoder.compute.embeddingGemma2Bf16Weight(try arch.layerWeightName(&name, layer, "ple_block.per_layer_projection.weight")), ple_activation, scratch.a, scratch.workspace, rows, 512, 512);
-    try module.launchTrainingRmsNorm(ctx, scratch.c, scratch.a, try encoder.compute.embeddingGemma2Bf16Weight(try arch.layerWeightName(&name, layer, "ple_block.post_per_layer_input_norm.weight")), @intCast(rows), 512, encoder.config.rms_norm_eps);
     const output = (try segment.slot(relative, .layer_output_after_scalar)).buffer;
-    try module.launchResidual(ctx, output, scratch.b, scratch.c, null, @intCast(rows * 512), 1, 0);
-    try module.launchScaleDevice(ctx, output, output, try encoder.compute.embeddingGemma2Bf16Weight(try arch.layerWeightName(&name, layer, "layer_scalar")), @intCast(rows * 512));
+    // Tape slots and ephemeral scratch are bindings of the optimized
+    // program. Only the layer entry and exit cross a checkpoint boundary.
+    var reg = std.EnumArray(regions.Encoder, DeviceBuffer).initFill(.{});
+    reg.set(.x, layer_input);
+    reg.set(.normed, normed);
+    reg.set(.q, q_pre);
+    reg.set(.k, k_pre);
+    reg.set(.v, scratch.a);
+    reg.set(.context, context);
+    reg.set(.projected, attention_branch);
+    reg.set(.mixed, ffn_input);
+    reg.set(.hidden, scratch.a);
+    reg.set(.gate, gate);
+    reg.set(.up, up);
+    reg.set(.active, activated);
+    reg.set(.down, ffn_branch);
+    reg.set(.branch, scratch.b);
+    reg.set(.conditioned, output);
+    reg.set(.output, output);
+    for (encoder.forward_plan.steps()) |step| {
+        const dst = reg.get(step.dst);
+        const src = reg.get(step.args[0]);
+        switch (step.op) {
+            .rms => {
+                const key: []const u8 = if (step.dst == .normed) "input_layernorm.weight" else "pre_feedforward_layernorm.weight";
+                try module.launchTrainingRmsNorm(ctx, dst, src, try encoder.compute.embeddingGemma2Bf16Weight(try arch.layerWeightName(&name, layer, key)), @intCast(rows), 512, encoder.config.rms_norm_eps);
+            },
+            .adapter_projection => {
+                const target: training.Target, const inner: usize, const outer: usize = switch (step.args[1]) {
+                    .q_weight => .{ .q_proj, 512, query_width },
+                    .k_weight => .{ .k_proj, 512, kv_width },
+                    .v_weight => .{ .v_proj, 512, kv_width },
+                    .o_weight => .{ .o_proj, query_width, 512 },
+                    .gate_weight => .{ .gate_proj, 512, 2048 },
+                    .up_weight => .{ .up_proj, 512, 2048 },
+                    .down_weight => .{ .down_proj, 2048, 512 },
+                    else => unreachable,
+                };
+                try loraForward(encoder, scratch, layer, target, src, dst, rows, inner, outer, &name);
+            },
+            .post_norm_add => {
+                const key: []const u8 = if (step.dst == .mixed) "post_attention_layernorm.weight" else "post_feedforward_layernorm.weight";
+                try module.launchTrainingRmsNorm(ctx, scratch.a, reg.get(step.args[1]), try encoder.compute.embeddingGemma2Bf16Weight(try arch.layerWeightName(&name, layer, key)), @intCast(rows), 512, encoder.config.rms_norm_eps);
+                try module.launchResidual(ctx, dst, src, scratch.a, null, @intCast(rows * 512), 1, 0);
+            },
+            .gelu_product => try module.launchGeluMul(ctx, dst, src, reg.get(step.args[1]), @intCast(rows * 2048)),
+            .normalized_heads => {
+                try module.launchTrainingRmsNorm(ctx, q_rot, q_pre, try encoder.compute.embeddingGemma2Bf16Weight(try arch.layerWeightName(&name, layer, "self_attn.q_norm.weight")), @intCast(rows * 4), geometry.head_dim, encoder.config.rms_norm_eps);
+                try module.launchTrainingRmsNorm(ctx, k_rot, k_pre, try encoder.compute.embeddingGemma2Bf16Weight(try arch.layerWeightName(&name, layer, "self_attn.k_norm.weight")), @intCast(rows * geometry.kv_heads), geometry.head_dim, encoder.config.rms_norm_eps);
+                try module.launchTrainingRmsNorm(ctx, v_norm, scratch.a, null, @intCast(rows * geometry.kv_heads), geometry.head_dim, encoder.config.rms_norm_eps);
+            },
+            .masked_attention => {
+                try module.launchTrainingRope(ctx, q_rot, k_rot, scratch.mask, .{ .batch = shape.batch, .seq = shape.sequence, .q_heads = 4, .kv_heads = shape.kv_heads, .head_dim = shape.head_dim, .local_radius = shape.local_radius }, layer_config.rope_theta, 1);
+                try attention.forward(encoder.compute, q_rot, k_rot, v_norm, scratch.mask, shape, .{ .q_packed_f32 = scratch.q_packed, .k_packed_f32 = scratch.k_packed, .v_packed_f32 = scratch.v_packed, .scores_f32 = scratch.scores, .probabilities_f32 = probabilities, .context_packed_f32 = scratch.context_packed, .context_bf16 = context, .workspace = scratch.workspace });
+            },
+            .conditioned_residual => {
+                const ple_all = try encoder.compute.embeddingGemma2Bf16Weight(arch.WeightNames.ple_projection);
+                const ple_weight = DeviceBuffer{ .ptr = ple_all.ptr + @as(usize, layer) * 512 * 512 * 2, .len = 512 * 512 * 2 };
+                try projection.baseForward(encoder.compute, ple_weight, immutable, scratch.a, scratch.workspace, rows, 512, 512);
+                try module.launchScale(ctx, scratch.a, scratch.a, @intCast(rows * 512), 1.0 / @sqrt(@as(f32, 512)));
+                try module.launchTrainingRmsNorm(ctx, scratch.c, scratch.a, try encoder.compute.embeddingGemma2Bf16Weight(arch.WeightNames.ple_norm), @intCast(rows), 512, encoder.config.rms_norm_eps);
+                try projection.baseForward(encoder.compute, try encoder.compute.embeddingGemma2Bf16Weight(try arch.layerWeightName(&name, layer, "ple_block.per_layer_input_gate.weight")), scratch.b, scratch.a, scratch.workspace, rows, 512, 512);
+                const ple_activation = (try segment.slot(relative, .ple_gate_post_activation)).buffer;
+                try module.launchGeluPle(ctx, ple_activation, scratch.a, scratch.c, @intCast(rows * 512));
+                try projection.baseForward(encoder.compute, try encoder.compute.embeddingGemma2Bf16Weight(try arch.layerWeightName(&name, layer, "ple_block.per_layer_projection.weight")), ple_activation, scratch.a, scratch.workspace, rows, 512, 512);
+                try module.launchTrainingRmsNorm(ctx, scratch.c, scratch.a, try encoder.compute.embeddingGemma2Bf16Weight(try arch.layerWeightName(&name, layer, "ple_block.post_per_layer_input_norm.weight")), @intCast(rows), 512, encoder.config.rms_norm_eps);
+                try module.launchResidual(ctx, output, scratch.b, scratch.c, null, @intCast(rows * 512), 1, 0);
+            },
+            .layer_scale => {
+                try module.launchScaleDevice(ctx, output, output, try encoder.compute.embeddingGemma2Bf16Weight(try arch.layerWeightName(&name, layer, "layer_scalar")), @intCast(rows * 512));
+            },
+            else => unreachable,
+        }
+    }
 }
 
 fn loraForward(encoder: *Encoder, scratch: *ForwardScratch, layer: u32, target: training.Target, input: DeviceBuffer, output: DeviceBuffer, rows: usize, input_dim: usize, output_dim: usize, name_buffer: []u8) !void {

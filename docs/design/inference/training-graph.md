@@ -18,6 +18,22 @@ optional model-owned guides, forward and trainable parameter names to
 inputs from differentiation. See the two-binding regression in
 `src/graph/training.zig`.
 
+Three entry points use the same recorder.
+
+* A scalar model supplies `forwardLoss` to `CompiledTrainSession.initRecorded`.
+* A model with an external objective calls
+  `TracingCompute.captureTraining(..., .forward)`. GLiDE records the residual,
+  MLP, normalization and readout, injects LoRA by weight name and supplies
+  the decision cotangent through the resident seeded session.
+* A model with an explicit ML graph calls `TracingCompute.appendTraining`
+  with producer IDs and a region implementing `forward(cb, operands)`.
+  The region borrows those operands. Its result is an ordinary node in
+  the original graph. This preserves outer outputs, tied parameters and
+  differentiation through earlier layers. Discard a partially constructed
+  graph on error as with a builder. The Qwen2 and Qwen3.5 graph builders
+  and the GLiDE decoder share `training.GatedMlp`. The GLiDE encoder
+  selects its packed GEGLU layout.
+
 The generated plan vtable records operations and lowers each segment through
 the trace backend into the ML graph. Host slices and requests are consumed
 before their storage identity can change. Otherwise an embedding ID or
@@ -29,6 +45,13 @@ after compilation. Rebind inputs by their original IDs on each execution.
 Reuse the session for its model and input shape. Scope guides to the same
 semantics, shape and backend capabilities. Inference model and GPT captures
 use this same recorder on cache misses.
+
+Scalar compiled sessions and seeded sessions share repeated pure adjoint
+expressions after reverse mode. The pass redirects uses of arithmetic,
+shape operations, reductions and contractions inside the backward graph.
+It leaves forward IDs, gradient output IDs and device operations intact.
+The scalar compiler skips this pass for checkpointed graphs to preserve
+intentional recomputation. Reachability and liveness run after rewriting.
 
 The Metal graph executor uses its planned primitive command frames when
 explicitly enabled. Existing CUDA resident and partition executors continue
@@ -44,11 +67,11 @@ and leave device buffer ownership and kernel selection with the lowering.
 
 | Path | Shared work | Device-specific work retained |
 | --- | --- | --- |
-| EmbeddingGemma2 | `ml.graph.checkpoint.Segments`, `training.jointVjp`, `Linear`, `LowRank` and `Attention` | BF16 packing, F32 softmax VJP, fused retrieval loss and transactional state |
-| Inkling 2 | Checkpoint visit order, `training.TiedVjp`, `training.Update`, CUDA grouped attention products, route grouping, packed expert and streaming attention graphs | Expansion kernels, router derivatives, streaming kernel geometry, residual adjoints, Metal tape and CUDA replay buffers |
-| Frozen vocabulary heads for Inkling 2, Qwen4 and Gemma 4 | `training.Update.single`, `LowRank` and gradient norm reduction | Feature staging, projection arithmetic and optimizer kernels |
-| GLiDE decision adapters | Seeded ML graph, resident program and seeded trainer | CUDA projection and reduction policies |
-| GLiDE vision | Rotary attention and recurrent graphs, `FeedForward`, dense weight gradients and resident optimizer transaction | Rotary and striped scan kernels, activation and norm primitives, frame ownership |
+| EmbeddingGemma2 | Encoder forward and reverse programs, `ml.graph.checkpoint.Segments`, `training.jointVjp`, `Linear`, `LowRank` and `Attention` | BF16 packing, F32 softmax VJP, fused retrieval loss and transactional state |
+| Inkling 2 | CUDA visit programs, checkpoint visit order, `training.ResidualPlan`, `training.TiedVjp`, `training.Update`, CUDA grouped attention products, route grouping, packed expert and streaming attention graphs | Expansion kernels, router derivatives, streaming kernel geometry, residual adjoints, Metal tape and CUDA replay buffers |
+| Frozen vocabulary heads for Inkling 2, Qwen4 and Gemma 4 | Shared readout programs, `training.Update.single`, `LowRank` and gradient norm reduction | Feature staging, projection arithmetic and optimizer kernels |
+| GLiDE decision adapters | PlanCompute forward, seeded ML graph, resident program and seeded trainer | CUDA projection and reduction policies |
+| GLiDE vision | Image block and patch merger, pre-norm decoder block, rotary attention and recurrent graphs, `FeedForward`, dense weight gradients and resident optimizer transaction | Rotary and striped scan kernels, activation and norm primitives, frame ownership |
 | GLiNER 2.5 boundary | Immutable graph, seeded, staged or recomputed training in `gliner/boundary_train_step.zig` | Backend setup, bounded cache and resident weights |
 | Laya | Explicit ML graph and seeded trainer in `laya/training.zig` | Frozen weight binding and Metal buffer residency |
 | Real-autodiff trainers including GLiNER and Gemma | ML builder, autodiff, interpreter or compiled session | Architecture binders and separately selected optimized routes |
@@ -68,6 +91,15 @@ program contains no device addresses. An expert workspace, attention
 module or vision device reuses it across executions. Only the first
 streaming fallback compiles its program lazily.
 
+* A frozen pre-norm decoder block records the mixer, residual connections,
+  both normalizations and the full gated MLP with their input adjoints.
+  Choosing the input adjoint drops the final product, down projection
+  and output residual. Choosing the forward drops the reverse path.
+  The mixer dispatches a nested rotary or recurrent region.
+  The block and rotary lowerings retire temporaries at their last read.
+  Borrowed parameters and saved outputs stay live. Destructive operations
+  transfer ownership to the result. Both halves of the gate derivative
+  remain live until the last projection reads them.
 * A packed expert binding identifies a bank slice with its format, scales,
   pair layout and expert index. Record the forward and input adjoint
   independently with the same binding. The optimizer merges four expansion
@@ -91,9 +123,61 @@ participate in training node identity. Distinct binding IDs prevent reuse
 across layouts or packed banks. Dynamic dimensions resolve at dispatch.
 A fused bundle has a single lifetime. Allocation of its individual fields,
 precision boundaries and kernel internals remain local to the device.
-Other typed schedules, including the retrieval tape and grouped K8
-contractions, still execute directly. Cross-region optimization and
-higher derivatives are outside this path.
+The optimizer sees the operations inside each recorded graph. It cannot
+rewrite through a nested mixer's private workspace or differentiate a
+post-autodiff region again.
+
+### Resident CUDA programs
+
+These trainers build small programs once at initialization. The same
+program runs with different layer weights, token counts and tape views.
+The training loop still owns minibatches, communication and checkpoints.
+The ML graph optimizer works inside each region. CUDA Graph replay is a
+separate mechanism for reducing launch overhead.
+
+* `regions.vision` compiles the image transformer block and patch merger
+  separately. The forward exports a residual or a projected embedding.
+  The reverse keeps the operands needed for all trainable projections
+  and drops the final forward projection. The packed attention value owns
+  the saved heads and probabilities until their last read.
+* `regions.routedVisit` specializes Inkling's visit by requested outputs.
+  The first weight layer needs adapter partials only. Later layers also
+  propagate into the residual stack, and revisits propagate into the
+  controller bank. The tape's versioned stack and tied-gradient schedule
+  supply the bindings. Grouped attention and packed expert kernels still
+  run inside those operations.
+* `regions.encoder` compiles a replay program and a reverse program for
+  EmbeddingGemma2. The tape bridges them across two-layer checkpoint
+  segments. Each projection has a distinct binding. The reverse program
+  preserves the two BF16 rounding boundaries in `Q + (K + V)`. Workspace
+  order checks protect input gradients that share scratch with later
+  projections.
+* `regions.readout` covers scoring, head gradients, feature gradients and
+  joint training. The same LowRank rule records the contractions and
+  resolves dimensions at execution. Qwen4 uses uncapped F32 logits.
+  Gemma 4 supplies cached logits so the optimizer removes the frozen
+  projection. Inkling can additionally seed the decoder through the
+  frozen BF16 and F32 adapter branches. The loss consumes the additive
+  logits in place. The optimizer checks last use before that transfer.
+
+### Tied residuals and device replay
+
+CUDA and Metal use the same logical residual plan for Inkling 2 Mini.
+Each visit records its stack inputs, the source of the previous pass's
+two messages and the version of the prefix before and after publication.
+CUDA checks actual stack depths against this plan. Its reference VJP
+allocates one gradient plane per version and slot. Metal uses the plan
+to retain and split published gradients during rematerialization. Device
+storage and precision policies remain specific to each backend.
+
+Set `ANTFLY_CUDA_TRAIN_NORM_REPLAY=1` to capture just the vocabulary
+head gradient norm reductions, including the attention gradient when
+present. This is an opt-in experiment. Each trainer owns one executable.
+Changing a gradient address, length, count or workspace rebuilds it.
+Gradient values can change between launches. Collectives, loss readback,
+gradient clipping and parameter updates stay outside this CUDA Graph.
+Run `test-cuda-frozen-head-training` on a CUDA device to check changed
+values, changed views and a switch between two and three inputs.
 
 Independent conversations use a local mean followed by rank averaging,
 norm, optional clipping and update. The joint retrieval objective first
@@ -196,6 +280,8 @@ rank four and seed seven. Use identical paths to all immutable inputs.
 scripts/compare_training_graph.sh embeddinggemma2 "$BASE_EG" "$NEW_EG" "$JOB" .zig-cache/eg-pair
 scripts/compare_training_graph.sh inkling2 "$BASE_INK" "$NEW_INK" "$CHATS" .zig-cache/ink-pair
 scripts/compare_training_graph.sh inkling2-head "$BASE_INK" "$NEW_INK" "$CHATS" .zig-cache/head-pair
+ANTFLY_QWEN4_MODEL_DIR="$QWEN4" scripts/compare_frozen_heads.sh qwen4 "$BASE_QWEN" "$NEW_QWEN" "$CHATS" .zig-cache/qwen-head
+scripts/compare_frozen_heads.sh gemma4 "$BASE_GEMMA" "$NEW_GEMMA" "$GEMMA_JOB" .zig-cache/gemma-head
 ```
 
 Use an image-only vision LoRA job with at least eight equal-work updates.
@@ -509,3 +595,153 @@ window. The measurements cover a single pair on a shared host. They do
 not establish a change in load time or sustained throughput. This run
 covers single-device CUDA only. It leaves Metal and distributed execution
 of these programs unqualified.
+
+### Plan capture and residual scheduling on 2026-12-15
+
+The local controls were the previous single-device GB10 executables
+(`d178a7b433c9057e` for GLiDE and `d0e850f5a0c25bad` for Inkling).
+The candidates used Nix Zig 0.17.0 ReleaseFast and CUDA 13.0. Binary
+identifiers are SHA-256 prefixes. The physical two-A6000 results at
+`701697c54b` predate these changes.
+
+The GLiDE-27B last-block and merger experiment used all six projections.
+All ten snapshots with dense and factor gradients, initial weights,
+exported adapter and report matched exactly. With the decoder block and
+rotary liveness changes (`7164357fa14c1554`), the median of seven
+intervals between snapshots was 3.219 s against 3.262 s for the control.
+These intervals include copies and filesystem writes. Sampled peaks were
+51,044 and 51,869 MiB respectively. A separate CUDA test ran during the
+control's model load. This single pair cannot establish a speedup.
+
+The GLiDE-27B decision comparison used four training and two evaluation
+rows, global batch two, rank four and two updates. The final build
+(`21d9076d9c719653`) matched feature storage, initial factors, both
+gradient snapshots, adapter and report byte for byte. The comparison
+covered the recorded decoder, adapter injection and seeded training.
+Host graph tests cover the packed encoder layout.
+
+The Inkling 2 Mini comparison used all 97 targets, rank four, seed
+seven and the same two short chats as the previous comparison. With
+`ANTFLY_CUDA_TRAIN_NORM_REPLAY=1` on the candidate
+(`6843f22faee7d1b2`), the 16-update comparison failed the strict
+timing check. The mean of the two warmed medians was 774.44 ms against
+763.57 ms for the control. Every loss matched, both exports were
+byte-identical and tracked peak memory stayed at 19,105,447,600 bytes.
+The short comparison overlapped host compilation and did not isolate
+the effect of replay.
+
+The 64-update comparison used the default settings with norm replay
+disabled. A read-only mapping held the original packed checkpoint across
+the four launches in each order. Each number below averages the two run
+medians after excluding three warm-up updates per launch. The reversed
+comparison swapped executable arguments to `compare_training_graph.sh`.
+The table always identifies the binaries by their actual roles.
+
+| Launch order | Control ms | Updated ms |
+| --- | ---: | ---: |
+| Control, updated, updated, control | 732.90 | 742.28 |
+| Updated, control, control, updated | 739.36 | 736.61 |
+| Both orders | 736.13 | 739.44 |
+
+All eight trajectories, adapter files and optimizer states matched
+exactly. All reload checks passed and the tracked peak stayed at
+19,105,447,600 bytes. The first order missed the timing gate. Across
+both orders the updated executable was 0.45% slower. The direction changed
+with order. This leaves strict performance parity open. The different
+run lengths and mapping policies also preclude attributing a speed
+difference to CUDA Graph replay.
+
+With replay enabled on the updated executable, both fast and GB10
+reference arithmetic restored the control's step-two state and reproduced
+all four losses and both files exactly at rank eight, two microbatches
+and a clipping threshold of 0.2. A final GLiDE vision rerun using
+`21d9076d9c719653` also matched all ten snapshots and both endpoints,
+including the report.
+
+The ML graph suite passed 286 tests and the host training suite passed
+123. The CUDA suites passed 57 GLiDE and nine vocabulary-head tests.
+The Metal trainer passed Zig semantic analysis for arm64 macOS with
+the Objective-C sources and framework linking excluded. Apple hardware
+execution and distributed testing of this revision remain outstanding.
+
+### Resident program comparisons on 2026-12-15
+
+These are local comparisons on a single GB10 using the original device
+kernels, the Nix Zig 0.17.0 toolchain and CUDA 13.0. The controls are
+previous native executables. The comparisons check changes in execution
+order, lifetime, precision and state. A match against the previous CUDA
+executable cannot independently verify a derivative common to both.
+
+* GLiDE-27B ran the last vision block and patch merger on one image per
+  split. Rank four, alpha eight, learning rate 0.001 and ten updates
+  exercised QKV, attention output, both MLP projections and both merger
+  projections. The initial factors, all ten gradient snapshots, final
+  adapter and full report matched byte for byte. Median snapshot intervals
+  were 3.369 s and 3.220 s. These include host transfers and writes.
+* Qwen4-35B-A3B-NVFP4 used two chats, six supervised tokens and a batch
+  of three tokens. The control created the feature cache. The new trainer
+  read that cache, trained from initialization and separately continued
+  the control's step-16 checkpoint to 32. Every printed update, feature
+  digest, final NLL, adapter and state file matched. Train NLL changed
+  from 0.515415 to 0.000975.
+* Gemma 4 E4B used Q4_0 GGUF weights and two supervised token positions.
+  The two runs matched all 32 printed losses and norms, both final scores
+  and the adapter file. This tests the cached-logit projection route.
+  The Gemma qualification CLI exports an adapter only. These head tests
+  make no timing or full decoder training claim.
+
+The alternating comparisons ran control, candidate, candidate and control.
+For each launch, exclude three updates and take the median of the rest.
+The table averages the two medians for each binary. The peak column gives the highest tracked device bytes for the candidate.
+
+| Workload | Updates per launch | Control ms | Candidate ms | Peak bytes |
+| --- | ---: | ---: | ---: | ---: |
+| Inkling 2 Mini, 97 targets | 64 | 747.858 | 736.136 | 19,105,447,600 |
+| Inkling 2 Mini, head | 256 | 7.400 | 7.400 | 20,682,817,088 |
+| EmbeddingGemma2, rank eight | 16 | 232.761 | 231.855 | 680,309,589 |
+
+The all-target run matched every loss and both SafeTensors files. Head
+training matched every printed loss, both endpoint NLLs and the adapter.
+Its step timer prints to 0.1 ms. The first all-target control failed
+during CUDA context initialization. A separate preliminary head series
+shared the device with another process. The reported Inkling timings
+come from fresh series with only the compared trainers visible in the
+GPU samples. Host compilation overlapped parts of the comparisons.
+These short measurements check regressions on the fixtures.
+
+Inkling also continued a step-two control checkpoint through step four
+in both fast and GB10 reference arithmetic. Both used rank eight, two
+microbatches, clipping at 0.2 and opt-in norm replay on the candidate.
+The loss sequence and final adapter and optimizer files matched exactly.
+
+The first EmbeddingGemma2 graph implementation kept a redundant device
+copy of every layer input. Across both launch orders it took 232.600 ms
+per update against 232.049 ms for the control. The final implementation
+borrows each segment's initial checkpoint and preceding layer output,
+reducing the maximum two-layer arena from 78 to 76 MiB at batch two and
+sequence length 512. At the shorter test lengths, training peak fell from
+680,338,261 to 680,309,589 bytes. Restore peak fell from 784,519,081 to
+784,461,737 bytes.
+
+The final encoder row averages **both** launch orders. Control and
+candidate took 233.455 and 231.914 ms when the control launched first,
+then 232.067 and 231.797 ms when the candidate launched first. The
+reversed run swapped the two executable arguments, so its raw script
+verdict compares the old executable against the new one. Both orders
+matched all 16 losses, checkpoint tensors and metadata. Continuing from
+step two to step four also reproduced the uninterrupted result.
+
+| Program | Control SHA-256 prefix | Candidate SHA-256 prefix |
+| --- | --- | --- |
+| GLiDE vision | `21d9076d9c719653` | `dca13bc3d549723d` |
+| Inkling | `6843f22faee7d1b2` | `99b6cb38675784db` |
+| EmbeddingGemma2 | `d3a29c2e539bf9bf` | `0429735141c5e215` |
+| Qwen4 | `996a5302536a9796` | `b294d28a162740ba` |
+| Gemma 4 | `cdc5d00f512edd09` | `a98a3796fa1bb96c` |
+
+The final heads also matched their intermediate builds after the
+workspace-order checks were added. The ML suite passed 290 tests and the
+host training suite passed 125. Focused CUDA suites passed 57 GLiDE,
+five Inkling backward and nine vocabulary-head tests. The earlier two-GPU
+qualification predates this migration. Multi-rank execution of these
+programs and Apple hardware qualification remain open.

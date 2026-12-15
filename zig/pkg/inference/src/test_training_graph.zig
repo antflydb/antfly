@@ -19,6 +19,10 @@ const tracing = @import("graph/tracing_compute.zig");
 
 test {
     _ = @import("graph/training.zig");
+    _ = @import("graph/seeded_training_test.zig");
+    _ = @import("graph/recomputed_training_test.zig");
+    _ = @import("finetune/glide_adapters.zig");
+    _ = @import("architectures/qwen2_graph.zig");
     _ = @import("graph/execution.zig");
     _ = @import("execution/capture.zig");
     _ = @import("execution/buffer_plan.zig");
@@ -145,4 +149,98 @@ test "plan compute general optimizer shares a resident expansion across two dist
     defer a.free(last);
     try std.testing.expectEqual(plan.id_map[dx], last[weight]);
     try std.testing.expectError(error.NoVjpRule, ml.autodiff.gradient(a, &g, loss, &.{dy}));
+}
+
+test "plan compute recorded training region preserves outer roots, shared inputs and their gradients" {
+    const ops = @import("ops/ops.zig");
+    const Region = struct {
+        pub fn forward(_: @This(), cb: *const ops.ComputeBackend, args: []const ops.CT) !ops.CT {
+            return cb.multiply(args[0], args[1]);
+        }
+    };
+    const a = std.testing.allocator;
+    var g = ml.Graph.init(a);
+    defer g.deinit();
+    var b = ml.Builder.init(&g);
+    const x = try b.parameter("x", ml.Shape.init(.f32, &.{2}));
+    try g.markOutput(x);
+    try std.testing.expectError(error.InvalidProgramBinding, tracing.TracingCompute.appendTraining(&g, &.{ml.null_node}, Region{}));
+    const y = try tracing.TracingCompute.appendTraining(&g, &.{ x, x }, Region{});
+    const z = try tracing.TracingCompute.appendTraining(&g, &.{ y, x }, Region{});
+    try std.testing.expectEqualSlices(ml.NodeId, &.{x}, g.outputs.items);
+    try std.testing.expectEqual(1, g.parameters.items.len);
+    const loss = try b.reduceSum(z, &.{0});
+    try g.markOutput(loss);
+    var grad = try ml.autodiff.gradient(a, &g, loss, &.{x});
+    defer grad.deinit();
+    try std.testing.expect(grad.param_grads[0] != ml.null_node);
+}
+
+test "plan compute recorded gated region matches native scalar loss and analytical VJP" {
+    const training = @import("graph/training.zig");
+    const native = @import("ops/native_compute.zig");
+    const ops = @import("ops/ops.zig");
+    const a = std.testing.allocator;
+    var ws = native.WeightStore{ .allocator = a, .resident_weights = .{}, .lazy_weights = .{} };
+    var compute = native.NativeCompute.init(a, &ws, null);
+    defer compute.deinit();
+    const cb = compute.computeBackend();
+
+    var g = ml.Graph.init(a);
+    defer g.deinit();
+    var b = ml.Builder.init(&g);
+    const shape = ml.Shape.init(.f32, &.{ 1, 1 });
+    var args: [4]ml.NodeId = undefined;
+    const names = [_][]const u8{ "x", "gate", "up", "down" };
+    var rt = std.AutoHashMapUnmanaged(ml.NodeId, ops.CT){};
+    defer {
+        var it = rt.valueIterator();
+        while (it.next()) |tensor| cb.free(tensor.*);
+        rt.deinit(a);
+    }
+    for (names, &args, [_]f32{ 1, 0.5, 2, 3 }) |name, *id, value| {
+        id.* = try b.parameter(name, shape);
+        const t = try cb.fromFloat32Shape(&.{value}, &.{ 1, 1 });
+        errdefer cb.free(t);
+        try rt.put(a, id.*, t);
+    }
+    const y = try tracing.TracingCompute.appendTraining(&g, &args, training.GatedMlp{ .rows = 1, .hidden = 1, .intermediate = 1 });
+    const loss = try b.reduceSum(y, &.{ 0, 1 });
+    try g.markOutput(loss);
+    var session = try training.CompiledTrainSession.init(a, &g, loss, .{ .trainable_params = &names });
+    defer session.deinit();
+    var result = try session.execute(&cb, rt);
+    defer result.deinit();
+    const sigmoid: f32 = 1 / (1 + @exp(@as(f32, -0.5)));
+    const silu = 0.5 * sigmoid;
+    const dsilu = sigmoid + silu * (1 - sigmoid);
+    try std.testing.expectApproxEqAbs(6 * silu, result.loss, 1e-5);
+    for (names, [_]f32{ 3 * dsilu + 6 * silu, 6 * dsilu, 3 * silu, 2 * silu }) |name, expected| {
+        try std.testing.expectApproxEqAbs(expected, result.gradients.get(name).?[0], 1e-5);
+    }
+}
+
+test "plan compute resident vocabulary plans reuse LoRA products across decoder geometries" {
+    const regions = ml.training.regions;
+    const a = std.testing.allocator;
+    const small = ml.training.LowRank{ .linear = .{ .rows = 1, .inputs = 32, .outputs = 128 }, .rank = 4 };
+    const wide = ml.training.LowRank{ .linear = .{ .rows = 17, .inputs = 2048, .outputs = 131072 }, .rank = 8 };
+    const projected = try regions.readout(a, .weights, true, small);
+    const native = try regions.readout(a, .weights, false, wide);
+    // A cached readout bypasses the base projection. Only the loss input
+    // changes. Both routes must retain the exact same LoRA contractions.
+    try std.testing.expectEqual(regions.Readout.base, native.steps()[0].dst);
+    try std.testing.expectEqual(native.len - 1, projected.len);
+    for (native.steps()[1..], projected.steps()) |live, cached| {
+        var expected = live;
+        if (live.dst == .seed) {
+            try std.testing.expectEqual(regions.Readout.base, live.args[1]);
+            try std.testing.expect(live.retire[1]);
+            expected.args[1] = .cached;
+            expected.retire[1] = false;
+        }
+        try std.testing.expectEqualDeep(expected, cached);
+    }
+    try std.testing.expect(small.product(.da).k != wide.product(.da).k);
+    try std.testing.expect(small.product(.db).m != wide.product(.db).m);
 }

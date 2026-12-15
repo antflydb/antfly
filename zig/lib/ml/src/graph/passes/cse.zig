@@ -52,6 +52,66 @@ pub const CseResult = struct {
     }
 };
 
+/// Share pure reverse-mode expressions without renumbering forward cut
+/// points or returning aliased gradient handles. Rewrite only consumer
+/// edges. Ordinary reachability analysis skips the unused producers.
+/// Invoke before planning scratch and never across checkpoint replays.
+pub fn shareAdjoints(a: std.mem.Allocator, graph: *Graph, first: NodeId) !void {
+    if (first > graph.nodeCount()) return error.InvalidTrainingGraph;
+    const redirects = try a.alloc(NodeId, graph.nodeCount() - first);
+    defer a.free(redirects);
+    var seen = std.AutoHashMapUnmanaged(u64, NodeId).empty;
+    defer seen.deinit(a);
+    for (graph.nodes.items[first..], first..) |*n, i| {
+        const id: NodeId = @intCast(i);
+        redirects[i - first] = id;
+        for (n.inputs[0..n.num_inputs]) |*src| {
+            if (src.* == null_node or src.* < first) continue;
+            if (src.* >= id) return error.InvalidTrainingGraph;
+            src.* = redirects[src.* - first];
+        }
+        if (n.vjp_alternate != null_node) continue;
+        // Only operations with fully typed, deterministic attributes.
+        // Explicit parameter, seed and device-specific nodes stay distinct.
+        switch (n.op) {
+            inline .neg,
+            .sqrt,
+            .rsqrt,
+            .exp,
+            .log,
+            .tanh,
+            .add,
+            .sub,
+            .mul,
+            .div,
+            .reduce_sum,
+            .reduce_mean,
+            .transpose,
+            .reshape,
+            .broadcast_in_dim,
+            .dot_general,
+            => |attrs, tag| {
+                var hash = std.hash.Wyhash.init(0xa7b3c1d9);
+                std.hash.autoHash(&hash, tag);
+                if (@TypeOf(attrs) != void) std.hash.autoHash(&hash, attrs);
+                std.hash.autoHash(&hash, n.output_shape);
+                hash.update(std.mem.sliceAsBytes(n.getInputs()));
+                const entry = try seen.getOrPut(a, hash.final());
+                if (!entry.found_existing) {
+                    entry.value_ptr.* = id;
+                    continue;
+                }
+                const previous = graph.node(entry.value_ptr.*);
+                if (previous.op != tag or !std.meta.eql(previous.output_shape, n.output_shape) or
+                    !std.mem.eql(NodeId, previous.getInputs(), n.getInputs())) continue;
+                if (@TypeOf(attrs) != void and !std.meta.eql(@field(previous.op, @tagName(tag)), attrs)) continue;
+                redirects[i - first] = entry.value_ptr.*;
+            },
+            else => {},
+        }
+    }
+}
+
 /// Apply CSE to the graph.
 /// Returns a new graph with duplicate subexpressions eliminated.
 pub fn eliminate(allocator: std.mem.Allocator, graph: *const Graph) !CseResult {
@@ -380,4 +440,28 @@ test "empty graph" {
     g.deinit();
 
     try std.testing.expectEqual(@as(u32, 0), result.num_eliminated);
+}
+
+test "adjoint sharing preserves cut points and gradient output identity" {
+    const a = std.testing.allocator;
+    var g = Graph.init(a);
+    defer g.deinit();
+    var b = @import("../builder.zig").Builder.init(&g);
+    const x = try b.parameter("x", Shape.init(.f32, &.{ 2, 2 }));
+    const y = try b.mul(x, x);
+    const first = g.nodeCount();
+    const left = try b.mul(x, x);
+    const right = try b.mul(x, x);
+    const p = try b.reduceSum(left, &.{0});
+    const q = try b.reduceSum(right, &.{0});
+    const r = try b.reduceSum(right, &.{1});
+    const sum = try b.add(q, r);
+    try g.markOutput(p);
+    try g.markOutput(q);
+    try g.markOutput(sum);
+    try shareAdjoints(a, &g, first);
+    try std.testing.expectEqualSlices(NodeId, &.{ p, q, sum }, g.outputs.items);
+    try std.testing.expectEqualSlices(NodeId, &.{ p, r }, g.node(sum).getInputs());
+    try std.testing.expectEqual(left, g.node(q).inputs[0]);
+    try std.testing.expect(left != y);
 }

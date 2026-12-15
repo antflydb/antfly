@@ -141,6 +141,7 @@ fn maxSegmentBytes(config: model.Config, rows: usize, sequence: usize) !usize {
         for (start..@min(start + checkpoint_layers, layer_count)) |layer| {
             const geometry = try config.layer(layer);
             for (training.layer_tape_order) |slot| {
+                if (slot == .layer_input) continue; // Borrowed from checkpoint or preceding output.
                 const elements = if (slot == .attention_probabilities)
                     try mul(try mul(rows, @as(usize, geometry.num_attention_heads)), sequence)
                 else

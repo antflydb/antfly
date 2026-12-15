@@ -108,7 +108,18 @@ fn checkGradients(softcap: bool) !void {
     try extra.copyFromHost(&ctx, std.mem.sliceAsBytes(extra_values));
     try trainer.a.gradient.copyFromHost(&ctx, std.mem.sliceAsBytes(extra_values)[0..trainer.a.gradient.len]);
     try trainer.b.gradient.copyFromHost(&ctx, std.mem.sliceAsBytes(extra_values)[0..trainer.b.gradient.len]);
+    trainer.norm_plan.enabled = false;
     const initial_norms = try trainer.gradientNorms(extra);
+    trainer.norm_plan.enabled = true;
+    try std.testing.expectEqualDeep(initial_norms, try trainer.gradientNorms(extra));
+    extra_values[0] = 0;
+    try extra.copyFromHost(&ctx, std.mem.sliceAsBytes(extra_values));
+    try std.testing.expectEqual(@as(f64, 4), (try trainer.gradientNorms(extra)).extra);
+    try std.testing.expectEqual(1, trainer.norm_plan.replays);
+    try std.testing.expectEqual(@as(f64, 0), (try trainer.gradientNorms(try extra.borrowRange(0, 4))).extra);
+    try std.testing.expectEqual(@as(f64, 4), (try trainer.gradientNorms(try extra.borrowRange(65536 * 4, 4))).extra);
+    try std.testing.expectEqual(1, trainer.norm_plan.replays);
+    try std.testing.expectError(error.InvalidShape, trainer.gradientNorms(try extra.borrowRange(0, 3)));
     try std.testing.expectApproxEqAbs(@sqrt(@as(f64, 18)), initial_norms.head, 1e-6);
     try std.testing.expectApproxEqAbs(@as(f64, 5), initial_norms.extra, 1e-6);
     try std.testing.expectEqual(initial_norms.head, try trainer.gradientNorm());

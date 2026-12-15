@@ -276,6 +276,7 @@ pub fn run(model: *decoder.Decoder, p: *const Parameters, tokens: []const u32, t
         state.stack[0] = frozen(try checkpoints.cast(input, .f32));
         try finish(rt);
     }
+    const plan = try checkpoint.trainingPlan(&model.schedule, c);
     var prelude: Inputs = undefined;
     var records: [checkpoint.visit_count]struct {
         before: Inputs,
@@ -285,11 +286,12 @@ pub fn run(model: *decoder.Decoder, p: *const Parameters, tokens: []const u32, t
     if (training) try metal.beginFrame(rt);
     errdefer if (training and metal.hasActiveFrame(rt)) metal.cancelFrame(rt) catch {};
     if (need_residual) for (model.schedule, 0..) |op, i| {
-        switch (op.preludeAction(c.loop_config.core_start)) {
+        const step = plan.steps[i];
+        switch (step.action) {
             .none => {},
             .save => prelude = state,
             .restore => {
-                const messages = [2]V{ state.stack[prelude.depth + 1], state.current() };
+                const messages = [2]V{ state.stack[step.bank_slot], state.current() };
                 state = prelude;
                 state.bank = messages;
             },
@@ -309,7 +311,7 @@ pub fn run(model: *decoder.Decoder, p: *const Parameters, tokens: []const u32, t
             break :blk value;
         };
         records[i] = .{ .before = state, .out = y, .published = null };
-        if (op.weight_layer % c.n_layers_per_attn_res_block == 0) {
+        if (step.publishes()) {
             if (training) {
                 // The outer block concatenation is one BF16 autograd node.
                 // All later reads of this version accumulate before it splits

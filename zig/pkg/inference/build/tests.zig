@@ -410,7 +410,7 @@ pub fn addDefault(ctx: Context, suite: Suite, checks: Checks) *std.Build.Step {
     while (training_graph_imports.next()) |entry| training_graph_root.addImport(entry.key_ptr.*, entry.value_ptr.*);
     const training_graph_tests = b.addTest(.{
         .root_module = training_graph_root,
-        .filters = &.{ "plan compute", "decoder graph cache", "cached decoder graph preparation", "model program capture", "TracingCompute", "arena placement", "buffer plan", "EmbeddingGemma2 CUDA tape", "EmbeddingGemma2 projection", "EmbeddingGemma2 objective", "EmbeddingGemma2 checkpoint", "EmbeddingGemma2 SplitMix", "EmbeddingGemma2 optimizer", "EmbeddingGemma2 resident adapter", "CUDA command workspace", "layout planner" },
+        .filters = &.{ "plan compute", "CompiledTrainSession", "seeded training", "recomputed training", "buildForwardGraph:", "qwen3_5", "decoder graph cache", "cached decoder graph preparation", "model program capture", "TracingCompute", "arena placement", "buffer plan", "EmbeddingGemma2 CUDA tape", "EmbeddingGemma2 projection", "EmbeddingGemma2 objective", "EmbeddingGemma2 checkpoint", "EmbeddingGemma2 SplitMix", "EmbeddingGemma2 optimizer", "EmbeddingGemma2 resident adapter", "CUDA command workspace", "layout planner" },
     });
     ctx.step("test-training-graph", "Check semantic plan capture, autodiff, buffer reuse and checkpoint layouts").dependOn(&ctx.addRunArtifact(training_graph_tests).step);
     const lifecycle_root = b.createModule(.{ .root_source_file = ctx.path("src/test_cuda_allocation_lifecycle.zig"), .target = ctx.target, .optimize = ctx.optimize });

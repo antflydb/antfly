@@ -32,6 +32,9 @@ pub const Device = struct {
     cb: *ops.ComputeBackend,
     compute: *cuda.CudaCompute,
     program: Program = .{},
+    vision_plans: [2][2]regions.Program(regions.Vision),
+    block_forward: regions.Program(regions.Block),
+    block_backward: regions.Program(regions.Block),
     heads_forward: regions.Program(regions.Heads),
     heads_backward: regions.Program(regions.Heads),
     delta_forward: regions.Program(regions.Delta),
@@ -43,6 +46,12 @@ pub const Device = struct {
         var d = Device{
             .cb = cb,
             .compute = compute,
+            .vision_plans = .{
+                .{ try regions.vision(compute.allocator, false, false), try regions.vision(compute.allocator, false, true) },
+                .{ try regions.vision(compute.allocator, true, false), try regions.vision(compute.allocator, true, true) },
+            },
+            .block_forward = try regions.gatedBlock(compute.allocator, false),
+            .block_backward = try regions.gatedBlock(compute.allocator, true),
             .heads_forward = try regions.heads(compute.allocator, false),
             .heads_backward = try regions.heads(compute.allocator, true),
             .delta_forward = try regions.delta(compute.allocator, false),
@@ -90,6 +99,9 @@ pub const Frame = struct {
     pub fn take(f: *Frame, x: CT) CT {
         const i = std.mem.indexOfScalar(CT, f.owned.items, x) orelse unreachable;
         return f.owned.swapRemove(i);
+    }
+    pub fn release(f: *Frame, x: CT) void {
+        f.d.cb.free(f.take(x));
     }
     pub fn alloc(f: *Frame, r: usize, c: usize) !CT {
         _ = try size(try std.math.mul(usize, r, c));
@@ -169,6 +181,7 @@ pub const Frame = struct {
         switch (weight.dtype) {
             .f16 => {
                 const tmp = try f.alloc(m, (n + 1) / 2);
+                defer f.release(tmp);
                 try cuda.convertF16ActivationForCublasLt(c, tensor(dy), tensor(tmp).buffer, m, n);
                 try lt.matmulF16WeightInputGradientF32Out(&c.ctx, tensor(out).buffer, tensor(tmp).buffer, weight.buffer, cuda.cublasLtWorkspace(c), m, k, n);
             },
@@ -203,6 +216,61 @@ pub const Frame = struct {
         const other = if (dy != null and y != null) try f.alloc(rows, n / rows) else null;
         try f.launch(.activation_product_f32_vjp, blocks(n), 256, .{ ptr(x), ptr(y), ptr(dy), ptr(out), ptr(other), try size(n), @backingInt(op) });
         return .{ out, other };
+    }
+
+    pub const BlockWeights = struct {
+        input_norm: CT,
+        post_norm: CT,
+        gate: CT,
+        up: CT,
+        down: CT,
+        rows: usize,
+        hidden: usize,
+        intermediate: usize,
+        eps: f32,
+        offset: f32,
+    };
+
+    /// Mixer outputs join this frame. Its private replay workspace is
+    /// released by the mixer before the next scheduled operation.
+    pub fn gatedBlock(f: *Frame, w: BlockWeights, mixer: anytype, x: CT, dy: ?CT) !CT {
+        const program = if (dy == null) &f.d.block_forward else &f.d.block_backward;
+        var reg = std.EnumArray(regions.Block, CT).initUndefined();
+        reg.set(.x, x);
+        if (dy) |g| reg.set(.dy, g);
+        reg.set(.input_norm, w.input_norm);
+        reg.set(.post_norm, w.post_norm);
+        reg.set(.gate_weight, w.gate);
+        reg.set(.up_weight, w.up);
+        reg.set(.down_weight, w.down);
+        const h = w.hidden;
+        const k = w.intermediate;
+        var other: ?CT = null;
+        for (program.steps()) |step| {
+            const a = reg.get(step.args[0]);
+            const b = step.args[1];
+            const out = switch (step.op) {
+                .rms, .rms_vjp => try f.norm(a, reg.get(b), null, if (step.op == .rms_vjp) reg.get(step.args[2]) else null, h, w.eps, w.offset),
+                .mixer, .mixer_vjp => try mixer.applyMixer(a, if (step.op == .mixer_vjp) reg.get(step.args[2]) else null),
+                .residual => try f.add(a, reg.get(b)),
+                .linear => if (b == .down_weight) try f.project(a, reg.get(b), null, w.rows, k, h) else try f.project(a, reg.get(b), null, w.rows, h, k),
+                .linear_input_vjp => try f.inputGrad(a, reg.get(b), w.rows, k, h),
+                .gate_input_vjp => try f.inputGrad(a, reg.get(b), w.rows, h, k),
+                .up_input_vjp => try f.inputGrad(other orelse return error.InvalidTrainingGraph, reg.get(b), w.rows, h, k),
+                .silu_product, .silu_product_vjp => blk: {
+                    const first, other = try f.activate(.silu, a, reg.get(b), if (step.op == .silu_product_vjp) reg.get(step.args[2]) else null);
+                    break :blk first;
+                },
+                else => return error.InvalidTrainingGraph,
+            };
+            reg.set(step.dst, out);
+            for (step.args, step.retire) |arg, retire| {
+                if (!retire) continue;
+                f.release(reg.get(arg));
+                if (arg == .branches) f.release(other.?);
+            }
+        }
+        return reg.get(if (dy == null) .output else .dx);
     }
 
     pub const Attention = struct {
@@ -270,6 +338,7 @@ pub const Frame = struct {
                 else => return error.InvalidTrainingGraph,
             };
             reg.set(step.dst, y);
+            for (step.args, step.retire) |arg, retire| if (retire) f.release(reg.get(arg));
         }
     }
     fn softmax(f: *Frame, p: Attention, x: CT, prob: ?CT) !void {

@@ -19,6 +19,7 @@
 const std = @import("std");
 const ml = @import("ml").graph;
 const ops = @import("../ops/ops.zig");
+const tracing = @import("../graph/tracing_compute.zig");
 const seeded = @import("../graph/seeded_training.zig");
 const Input = @import("../graph/interpreter.zig").RuntimeInput;
 const controller = @import("seeded_gradient_trainer.zig");
@@ -90,41 +91,75 @@ const Tail = struct {
         return .{ s.hidden, if (self.encoder) 2 * s.intermediate else s.intermediate };
     }
 
-    fn linear(self: Tail, b: *ml.Builder, x: ml.NodeId, rows: u32, i: usize) !ml.NodeId {
-        const dim = self.dimensions(i);
-        const w = try b.parameter(self.projections[i], ml.Shape.init(.f32, &.{ dim[1], dim[0] }));
-        return b.linearNoBias(x, w, rows, dim[0], dim[1]);
-    }
+    const Decision = struct {
+        tail: *const Tail,
+        rows: u32,
 
-    fn norm(self: Tail, b: *ml.Builder, x: ml.NodeId, name: []const u8) !ml.NodeId {
-        const w = try b.parameter(name, ml.Shape.init(.f32, &.{self.shape.hidden}));
-        if (self.encoder) return b.layerNorm(x, w, try b.scalarConst(.f32, 0), self.shape.hidden, self.shape.eps);
-        return b.rmsNorm(x, w, self.shape.hidden, self.shape.eps);
-    }
+        fn norm(d: Decision, cb: *const ops.ComputeBackend, x: CT, name: []const u8) !CT {
+            const w = try cb.getWeight(name);
+            defer cb.free(w);
+            const shape = d.tail.shape;
+            if (!d.tail.encoder) return cb.rmsNorm(x, w, shape.hidden, shape.eps);
+            const zero = try cb.fromFloat32Shape(&.{0}, &.{});
+            defer cb.free(zero);
+            return cb.layerNorm(x, w, zero, shape.hidden, shape.eps);
+        }
+
+        pub fn forward(d: Decision, cb: *const ops.ComputeBackend) !CT {
+            const t = d.tail;
+            const x = try tracing.TracingCompute.namedRuntimeInput(cb, "residual", ml.Shape.init(.f32, &.{ d.rows, t.shape.hidden }));
+            defer cb.free(x);
+            const normed = try d.norm(cb, x, t.pre_norm);
+            defer cb.free(normed);
+            var args: [4]CT = undefined;
+            args[0] = normed;
+            var bound: usize = 1;
+            defer for (args[1..bound]) |w| cb.free(w);
+            for (t.projections) |name| {
+                args[bound] = try cb.getWeight(name);
+                bound += 1;
+            }
+            const mlp = @import("../graph/training.zig").GatedMlp{
+                .rows = d.rows,
+                .hidden = t.shape.hidden,
+                .intermediate = t.shape.intermediate,
+                .layout = if (t.encoder) .packed_geglu else .swiglu,
+            };
+            const down = try mlp.forward(cb, args[0..bound]);
+            defer cb.free(down);
+            const sum = try cb.add(x, down);
+            defer cb.free(sum);
+            const hidden = try d.norm(cb, sum, t.final_norm);
+            defer cb.free(hidden);
+            const readout = try cb.getWeight("readout");
+            defer cb.free(readout);
+            return cb.linearNoBias(hidden, readout, d.rows, t.shape.hidden, t.options);
+        }
+    };
 
     fn graph(self: Tail, a: A, rows: u32, cfg: train.Config) !ml.lora.LoRAResult {
-        var graph_ = ml.Graph.init(a);
-        defer graph_.deinit();
-        var b = ml.Builder.init(&graph_);
-        const x = try b.parameter("residual", ml.Shape.init(.f32, &.{ rows, self.shape.hidden }));
-        const normed = try self.norm(&b, x, self.pre_norm);
-        const first = try self.linear(&b, normed, rows, 0);
-        const gated = if (self.encoder) blk: {
-            const gate = try b.sliceLastDim(first, 0, self.shape.intermediate);
-            const value = try b.sliceLastDim(first, self.shape.intermediate, 2 * self.shape.intermediate);
-            break :blk try b.mul(try b.geluExact(gate), value);
-        } else try b.mul(try b.silu(first), try self.linear(&b, normed, rows, 1));
-        const down = try self.linear(&b, gated, rows, self.projections.len - 1);
-        const hidden = try self.norm(&b, try b.add(x, down), self.final_norm);
-        const readout = try b.parameter("readout", ml.Shape.init(.f32, &.{ self.options, self.shape.hidden }));
-        try graph_.markOutput(try b.linearNoBias(hidden, readout, rows, self.shape.hidden, self.options));
+        var weights: [6]tracing.WeightShape = undefined;
+        if (self.projections.len != @as(usize, if (self.encoder) 2 else 3)) return error.InvalidShape;
+        for (self.projections, 0..) |name, i| {
+            const dim = self.dimensions(i);
+            weights[i] = .{ .name = name, .shape = ml.Shape.init(.f32, &.{ dim[1], dim[0] }) };
+        }
+        const offset = self.projections.len;
+        weights[offset] = .{ .name = self.pre_norm, .shape = ml.Shape.init(.f32, &.{self.shape.hidden}) };
+        weights[offset + 1] = .{ .name = self.final_norm, .shape = ml.Shape.init(.f32, &.{self.shape.hidden}) };
+        weights[offset + 2] = .{ .name = "readout", .shape = ml.Shape.init(.f32, &.{ self.options, self.shape.hidden }) };
+        var tracer = try tracing.TracingCompute.initWithWeights(a, weights[0 .. offset + 3]);
+        defer tracer.deinit();
+        _ = try tracer.bindRuntimeInputShape("residual", ml.Shape.init(.f32, &.{ rows, self.shape.hidden }));
+        _ = try tracer.captureTraining(rows, null, Decision{ .tail = &self, .rows = rows }, .forward);
+        const graph_ = tracer.getGraphMut();
         // Preserve the CUDA training module's forward and backward
         // activation kernels through graph lowering.
         for (graph_.nodes.items) |*node| switch (node.op) {
             .fused_gelu_exact, .fused_silu => node.vjp_alternate = ml.null_node,
             else => {},
         };
-        return ml.lora.injectLoRA(a, &graph_, .{ .target_patterns = self.projections, .strict_target_patterns = true, .rank = cfg.rank, .alpha = cfg.alpha });
+        return ml.lora.injectLoRA(a, graph_, .{ .target_patterns = self.projections, .strict_target_patterns = true, .rank = cfg.rank, .alpha = cfg.alpha });
     }
 };
 
@@ -322,4 +357,30 @@ pub fn trainAdapters(a: A, io: std.Io, cfg: train.Config, collective: ?*@import(
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = try std.fs.path.join(tmp, &.{ stage.path, "report.json" }), .data = report });
     try stage.publish(cfg.output_dir);
     std.debug.print("GLiDE CUDA {s}, {d} updates, train NLL {d:.5} -> {d:.5}, eval NLL {d:.5} -> {d:.5}\n", .{ @tagName(cfg.method), losses.items.len, initial_train.nll, final_train.nll, initial_eval.nll, final_eval.nll });
+}
+
+test "plan compute decision capture retains seeded CUDA gradients for encoder and gated decoder" {
+    const a = std.testing.allocator;
+    for ([_]bool{ true, false }) |encoder| {
+        var tail = Tail{
+            .shape = .{ .layer = 1, .hidden = 16, .intermediate = 32, .eps = 1e-5 },
+            .encoder = encoder,
+            .projections = if (encoder) &.{ "mlp.Wi.weight", "mlp.Wo.weight" } else &.{ "mlp.gate_proj.weight", "mlp.up_proj.weight", "mlp.down_proj.weight" },
+            .pre_norm = "pre.weight",
+            .final_norm = "final.weight",
+            .options = 3,
+            .reduction = .{ .multiprocessors = 84, .max_threads_per_multiprocessor = 1536 },
+            .frozen = std.StringHashMap(CT).init(a),
+        };
+        defer tail.frozen.deinit();
+        const cfg = train.Config{ .model_dir = "", .output_dir = "", .train_file = "", .eval_file = "", .method = .lora, .rank = 4 };
+        for ([_]u32{ 1, 4 }) |rows| {
+            var plan = try BatchPlan.init(a, tail, cfg, rows);
+            defer plan.deinit();
+            try std.testing.expectEqual(tail.projections.len * 2, plan.session.gradient_parameters.len);
+            const g = &plan.adapted.graph;
+            try std.testing.expect(g.node(g.outputs.items[0]).output_shape.eq(ml.Shape.init(.f32, &.{ rows, 3 })));
+            try std.testing.expect(plan.session.resident != null);
+        }
+    }
 }

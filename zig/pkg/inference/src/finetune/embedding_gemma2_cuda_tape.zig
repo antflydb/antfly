@@ -40,6 +40,7 @@ pub const DType = enum {
 };
 
 pub const SlotLayout = struct {
+    storage: enum { arena, checkpoint } = .arena,
     slot: training.TapeSlot,
     dtype: DType,
     elements: usize,
@@ -73,6 +74,23 @@ pub const SegmentLayout = struct {
             }
             const geometry = try training.officialLayerGeometry(start_layer + @as(u32, @intCast(relative)));
             for (training.layer_tape_order, 0..) |tape_slot, slot_index| {
+                // A layer input lives through the entire reverse sweep. Borrow
+                // its segment checkpoint or the preceding replay output.
+                if (tape_slot == .layer_input) {
+                    const elements = try slotElements(tape_slot, batch, sequence, geometry);
+                    var input = if (relative == 0) SlotLayout{
+                        .storage = .checkpoint,
+                        .slot = .layer_input,
+                        .dtype = .bf16,
+                        .elements = elements,
+                        .byte_offset = 0,
+                        .byte_len = elements * @sizeOf(u16),
+                    } else try result.slot(@intCast(relative - 1), .layer_output_after_scalar);
+                    if (input.dtype != .bf16 or input.elements != elements) return error.InvalidEmbeddingGemma2TapeView;
+                    input.slot = .layer_input;
+                    result.layers[relative][slot_index] = input;
+                    continue;
+                }
                 // Autocast persists BF16 activations except for softmax's F32
                 // result.  The explicit BF16 cast feeds PV, while autograd
                 // retains the pre-cast F32 probabilities for softmax VJP.
@@ -110,13 +128,18 @@ pub const TypedView = struct {
 pub const SegmentView = struct {
     layout: SegmentLayout,
     arena: DeviceBuffer,
+    checkpoint: DeviceBuffer,
 
     pub fn slot(self: *const SegmentView, relative_layer: u32, tape_slot: training.TapeSlot) !TypedView {
         const planned = try self.layout.slot(relative_layer, tape_slot);
-        if (planned.byte_offset > self.arena.len or planned.byte_len > self.arena.len - planned.byte_offset)
+        const storage = switch (planned.storage) {
+            .arena => self.arena,
+            .checkpoint => self.checkpoint,
+        };
+        if (planned.byte_offset > storage.len or planned.byte_len > storage.len - planned.byte_offset)
             return error.InvalidEmbeddingGemma2TapeView;
         return .{
-            .buffer = try self.arena.borrowRange(planned.byte_offset, planned.byte_len),
+            .buffer = try storage.borrowRange(planned.byte_offset, planned.byte_len),
             .dtype = planned.dtype,
             .elements = planned.elements,
         };
@@ -179,6 +202,7 @@ pub const ResidentTape = struct {
         self.current_start_layer = start_layer;
         return .{
             .layout = layout,
+            .checkpoint = (try self.layerCheckpoint(start_layer / segment_layers)).buffer,
             .arena = try self.segment_buffer.borrowRange(0, layout.total_bytes),
         };
     }
@@ -238,10 +262,10 @@ test "EmbeddingGemma2 CUDA tape admission covers all checkpoint boundaries" {
     try std.testing.expectEqual(@as(u32, 13), checkpoint_count);
     // The largest segment contains one local and one global layer. Softmax's
     // pre-cast F32 probabilities add 4 MiB per layer at B2/S512.
-    try std.testing.expectEqual(@as(usize, 78 * 1024 * 1024), plan.max_segment_bytes);
+    try std.testing.expectEqual(@as(usize, 76 * 1024 * 1024), plan.max_segment_bytes);
     try std.testing.expectEqual(@as(usize, 2 * 512 * 512 * 2), plan.checkpoint_stride_bytes);
     try std.testing.expectEqual(plan.checkpoint_stride_bytes * 13, plan.checkpoint_bytes);
-    try std.testing.expectEqual(@as(usize, 91 * 1024 * 1024), try plan.totalBytes());
+    try std.testing.expectEqual(@as(usize, 89 * 1024 * 1024), try plan.totalBytes());
 }
 
 test "EmbeddingGemma2 CUDA tape rejects invalid shapes and offsets" {
@@ -250,4 +274,26 @@ test "EmbeddingGemma2 CUDA tape rejects invalid shapes and offsets" {
     try std.testing.expectError(error.InvalidEmbeddingGemma2TapeShape, SegmentLayout.init(1, 8, 1));
     try std.testing.expectError(error.InvalidEmbeddingGemma2TapeLayer, (try SegmentLayout.init(1, 8, 22)).slot(2, .layer_input));
     try std.testing.expectError(error.EmbeddingGemma2TapeOverflow, alignForward(std.math.maxInt(usize), alignment));
+}
+
+test "EmbeddingGemma2 CUDA tape borrows the correct immutable inputs across segment rewinds" {
+    for ([_]u32{ 1, 2 }) |batch| for ([_]u32{ 1, 7, 32, 512 }) |sequence| {
+        const plan = try ArenaPlan.init(batch, sequence);
+        var tape = ResidentTape{
+            .plan = plan,
+            .segment_buffer = .{ .ptr = 0x10000000, .len = plan.max_segment_bytes },
+            .checkpoint_buffer = .{ .ptr = 0x20000000, .len = plan.checkpoint_bytes },
+        };
+        for (0..checkpoint_count - 1) |index| {
+            const view = try tape.rewind(@intCast(index * segment_layers));
+            const first = try view.slot(0, .layer_input);
+            const second = try view.slot(1, .layer_input);
+            try std.testing.expectEqualDeep(try tape.layerCheckpoint(@intCast(index)), first);
+            try std.testing.expectEqualDeep(try view.slot(0, .layer_output_after_scalar), second);
+            try std.testing.expect(second.buffer.ptr != (try view.slot(1, .layer_output_after_scalar)).buffer.ptr);
+            var invalid = view;
+            invalid.checkpoint.len -= 1;
+            try std.testing.expectError(error.InvalidEmbeddingGemma2TapeView, invalid.slot(0, .layer_input));
+        }
+    };
 }
