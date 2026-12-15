@@ -5143,6 +5143,8 @@ test "controlled data replica requires catalog and physical authority for both d
     try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, group_dir ++ "/directory.key", .{}));
     try tmp.dir.rename(group_dir, tmp.dir, "rejected-projection", io);
     try tmp.dir.rename("preserved-projection", tmp.dir, group_dir, io);
+    const partial = apply_root ++ "/snapshot-spool/group-31-9.sealed-partial";
+    try tmp.dir.writeFile(io, .{ .sub_path = partial, .data = "interrupted" });
     const spool_entry = apply_root ++ "/snapshot-spool/unclassified";
     try tmp.dir.writeFile(io, .{ .sub_path = spool_entry, .data = "pending-transfer" });
     try std.testing.expectError(error.ManagedApplySnapshotProtectionRequired, config.openControlledReplica(a, io, authority, &cut, 31));
@@ -5150,6 +5152,14 @@ test "controlled data replica requires catalog and physical authority for both d
     defer a.free(retained);
     try std.testing.expectEqualStrings("pending-transfer", retained);
     try tmp.dir.rename(spool_entry, tmp.dir, "preserved-transfer", io);
+    for ([_][]const u8{ "group-32-9.sealed-partial", "group-31-09.sealed-partial", "group-31-9.snap" }) |name| {
+        const other = try std.fs.path.join(a, &.{ apply_root, "snapshot-spool", name });
+        defer a.free(other);
+        try tmp.dir.writeFile(io, .{ .sub_path = other, .data = "unknown" });
+        try std.testing.expectError(error.ManagedApplySnapshotProtectionRequired, config.openControlledReplica(a, io, authority, &cut, 31));
+        _ = try tmp.dir.statFile(io, partial, .{});
+        try tmp.dir.deleteFile(io, other);
+    }
     {
         var reopened = try config.openControlledReplica(a, io, authority, &cut, 31);
         defer reopened.deinit();
@@ -5157,6 +5167,7 @@ test "controlled data replica requires catalog and physical authority for both d
         try std.testing.expectEqual(@as(u64, 1), reopened.wal.completedAppliedIndex());
         try std.testing.expectEqual(@as(u64, 1), (try reopened.projection.latestBatch(31)).?.commit_index);
     }
+    try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, partial, .{}));
     try std.testing.expectError(error.ManagedPrimaryKeyPolicyUnavailable, config.openControlledRaftHost(a, io, authority, &cut, 31));
     intents[0].serving_state = .planned;
     const committed_marker = "put:hosted=controlled-committed-private-marker";

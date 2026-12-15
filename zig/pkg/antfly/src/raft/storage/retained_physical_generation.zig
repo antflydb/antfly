@@ -51,6 +51,25 @@ pub const SnapshotMember = struct {
     cut: CutIdentity,
 };
 
+/// Old checkpoint sequences are no longer in the live descriptor. A pin
+/// selects the key derivation input only. Paths are matched against the
+/// trusted walk and are never opened from this inventory.
+pub const HistoricalCheckpoint = struct {
+    path: []const u8,
+    sequence: u64,
+};
+
+fn writeDescriptor(desc: anytype, writer: anytype) !void {
+    try writer.beginObject();
+    inline for (@typeInfo(@TypeOf(desc)).@"struct".field_names) |field| {
+        if (!std.mem.eql(u8, field, "historical_checkpoints") or desc.historical_checkpoints.len != 0) {
+            try writer.objectField(field);
+            try writer.write(@field(desc, field));
+        }
+    }
+    try writer.endObject();
+}
+
 pub const Descriptor = struct {
     group: u64,
     wal_owner: []const u8,
@@ -62,6 +81,11 @@ pub const Descriptor = struct {
     scope: []const u8,
     base_cut: CutIdentity,
     snapshots: []const SnapshotMember,
+    historical_checkpoints: []const HistoricalCheckpoint = &.{},
+
+    pub fn jsonStringify(self: @This(), writer: anytype) !void {
+        try writeDescriptor(self, writer);
+    }
 };
 
 pub const OrdinaryDescriptor = struct {
@@ -71,6 +95,11 @@ pub const OrdinaryDescriptor = struct {
     cohort: ?[]const u8 = null,
     scope: ?[]const u8 = null,
     snapshots: []const SnapshotMember,
+    historical_checkpoints: []const HistoricalCheckpoint = &.{},
+
+    pub fn jsonStringify(self: @This(), writer: anytype) !void {
+        try writeDescriptor(self, writer);
+    }
 };
 
 pub const OrdinaryInput = struct {
@@ -155,6 +184,27 @@ const Wrapper = struct {
     role: []const u8,
     wrapping_key_id: []const u8,
     path: []const u8,
+    cipher: []const u8,
+    envelope_cipher: ?[]const u8 = null,
+    scope_cipher: ?[]const u8 = null,
+    value_cipher: ?[]const u8 = null,
+
+    fn authenticatedRecord(role: []const u8, path: []const u8, encoded: []const u8) !Wrapper {
+        const view = try record.decode(encoded);
+        return .{ .role = role, .path = path, .wrapping_key_id = view.key_id, .cipher = view.cipher.name() };
+    }
+
+    pub fn jsonStringify(self: Wrapper, writer: anytype) !void {
+        try writer.beginObject();
+        inline for (@typeInfo(Wrapper).@"struct".field_names) |field| {
+            const value = @field(self, field);
+            if (@typeInfo(@TypeOf(value)) != .optional or value != null) {
+                try writer.objectField(field);
+                try writer.write(value);
+            }
+        }
+        try writer.endObject();
+    }
 };
 
 const Member = struct {
@@ -178,6 +228,9 @@ const ManifestCipherEvidence = struct {
     journals: usize = 0,
     checkpoints: usize = 0,
     sealed_manifests: usize = 0,
+    // Standalone sealed manifests use the WAL suite. Journal edits and
+    // paged checkpoints use the run suite with a shorter ChaCha nonce.
+    xchacha20_poly1305_frames: u64 = 0,
     unverified_checkpoints: usize = 0,
     links: usize = 0,
     aes256_gcm_frames: u64 = 0,
@@ -245,10 +298,11 @@ pub fn verify(alloc: A, io: std.Io, input: Input) ![]u8 {
         },
         .remaining = input.max_bytes,
         .wal_ciphers = if (input.audit_wal_ciphers) .{} else null,
-        .manifest_ciphers = if (input.audit_manifest_ciphers) .{} else null,
+        .manifest_ciphers = if (input.audit_manifest_ciphers or desc.historical_checkpoints.len != 0) .{} else null,
         .run_ciphers = if (input.audit_run_ciphers) .{} else null,
     };
     defer scan.deinit();
+    try scan.pinHistoricalCheckpoints(desc.historical_checkpoints);
     try scan.auditOwnerDirectories(root, desc.group, desc.wal_owner, apply_scope, directories.provider());
     try scan.auditManifest(root, desc.base_cut.cut(desc.group, cohort_digest), .{ .scope = transfer_scope, .provider = transfer.provider() });
     try scan.walk(root, "");
@@ -265,8 +319,21 @@ pub fn verify(alloc: A, io: std.Io, input: Input) ![]u8 {
     });
     defer primary.deinit(a);
     try scan.wrappers.appendSlice(a, &.{
-        .{ .role = "primary_file", .wrapping_key_id = primary.file_key, .path = primary_member.path },
-        .{ .role = "primary_field", .wrapping_key_id = primary.field_key, .path = primary_member.path },
+        .{
+            .role = "primary_file",
+            .wrapping_key_id = primary.file_key,
+            .path = primary_member.path,
+            .cipher = primary.file_cipher.name(),
+            .envelope_cipher = primary.file_envelope_cipher.name(),
+            .scope_cipher = primary.file_scope_cipher.name(),
+        },
+        .{
+            .role = "primary_field",
+            .wrapping_key_id = primary.field_key,
+            .path = primary_member.path,
+            .cipher = primary.field_cipher.name(),
+            .value_cipher = primary.field_value_cipher.name(),
+        },
     });
 
     const digest = try scan.finishDigest(root, before, "antfly/raft/retained-physical-generation/v1\x00");
@@ -317,11 +384,12 @@ pub fn verifyOrdinary(alloc: A, io: std.Io, input: OrdinaryInput) ![]u8 {
         .snapshot_keys = snapshot_keys,
         .remaining = input.max_bytes,
         .wal_ciphers = if (input.audit_wal_ciphers) .{} else null,
-        .manifest_ciphers = if (input.audit_manifest_ciphers) .{} else null,
+        .manifest_ciphers = if (input.audit_manifest_ciphers or desc.historical_checkpoints.len != 0) .{} else null,
         .run_ciphers = if (input.audit_run_ciphers) .{} else null,
     };
     defer scan.deinit();
-    const inspect_members = input.audit_wal_ciphers or input.audit_manifest_ciphers or input.audit_run_ciphers;
+    try scan.pinHistoricalCheckpoints(desc.historical_checkpoints);
+    const inspect_members = input.audit_wal_ciphers or scan.manifest_ciphers != null or input.audit_run_ciphers;
     if (inspect_members) try scan.auditOwnerDirectories(root, desc.group, desc.wal_owner, apply_scope, directories.provider());
     // Walk these paths relative to the retained node directory. Anything
     // under the scoped trees that lacks a known format fails the scan.
@@ -379,12 +447,22 @@ const Scan = struct {
     members: std.ArrayList(Member) = .empty,
     directories: std.ArrayList(struct { path: []const u8, stat: std.Io.Dir.Stat }) = .empty,
     visited: usize = 0,
+    historical: std.StringHashMapUnmanaged(u64) = .{},
     wal_ciphers: ?WalCipherEvidence = null,
     manifest_ciphers: ?ManifestCipherEvidence = null,
     run_ciphers: ?RunCipherEvidence = null,
     run_buffer: ?[]u8 = null,
     owner_keys: [3]?lsm_wal.Protection = @splat(null),
     manifest_owners: [3]ManifestOwner = @splat(.{}),
+
+    fn pinHistoricalCheckpoints(self: *Scan, pins: []const HistoricalCheckpoint) !void {
+        if (pins.len > member_limit) return error.InvalidManifest;
+        for (pins) |pin| {
+            const entry = try self.historical.getOrPut(self.a, pin.path);
+            if (entry.found_existing) return error.InvalidManifest;
+            entry.value_ptr.* = pin.sequence;
+        }
+    }
 
     fn deinit(self: *Scan) void {
         if (self.run_buffer) |buffer| self.scratch.free(buffer);
@@ -417,8 +495,8 @@ const Scan = struct {
                     const counts = &self.manifest_ciphers.?;
                     counts.sealed_manifests += 1;
                     switch (suite) {
-                        .aes_256_gcm => counts.aes256_gcm_frames += 1,
-                        .chacha20_poly1305 => counts.chacha20_poly1305_frames += 1,
+                        .aes256_gcm => counts.aes256_gcm_frames += 1,
+                        .xchacha20_poly1305 => counts.xchacha20_poly1305_frames += 1,
                     }
                 }
             }
@@ -427,6 +505,7 @@ const Scan = struct {
 
     fn finishDigest(self: *Scan, root: std.Io.Dir, before: std.Io.Dir.Stat, domain: []const u8) ![32]u8 {
         if (self.expected_snapshots.count() != 0) return error.InvalidSnapshot;
+        if (self.historical.count() != 0) return error.InvalidManifest;
         if (self.manifest_ciphers != null) for (self.manifest_owners) |owner| {
             if (!owner.sealed and (!owner.saw_checkpoint or !owner.saw_first_journal)) return error.InvalidManifest;
         };
@@ -463,13 +542,13 @@ const Scan = struct {
         if (material.index_format != .primary) return error.UnsupportedSnapshotFormat;
         if (self.wal_ciphers != null or self.manifest_ciphers != null or self.run_ciphers != null)
             owner_key.* = lsm_wal.Protection.initForManaged(self.io, &material);
-        try self.wrappers.append(self.a, .{ .role = role, .wrapping_key_id = (try record.decode(encoded)).key_id, .path = member });
+        try self.wrappers.append(self.a, try Wrapper.authenticatedRecord(role, member, encoded));
     }
 
     fn auditManifest(self: *Scan, root: std.Io.Dir, cut: checkpoint.CohortCut, transfer: checkpoint.Authority) !void {
         const encoded = try self.readMember(self.a, root, Paths.manifest, @import("snapshot_payload_store.zig").max_application_manifest_bytes);
         _ = try transfer.openCohortManifest(self.a, cut, encoded);
-        try self.wrappers.append(self.a, .{ .role = "cohort_manifest", .wrapping_key_id = (try record.decode(encoded)).key_id, .path = Paths.manifest });
+        try self.wrappers.append(self.a, try Wrapper.authenticatedRecord("cohort_manifest", Paths.manifest, encoded));
     }
 
     fn beginMember(self: *Scan, file: std.Io.File) !std.Io.File.Stat {
@@ -559,7 +638,7 @@ const Scan = struct {
         else if (wal_member != null and self.wal_ciphers != null)
             try self.auditWal(file, stat.size, wal_member.?)
         else if (manifest_member != null and self.manifest_ciphers != null)
-            try self.auditLsmManifest(file, stat.size, manifest_member.?)
+            try self.auditLsmManifest(file, path, stat.size, manifest_member.?)
         else if (run_member) |run|
             try self.auditRun(file, stat.size, run)
         else
@@ -595,7 +674,7 @@ const Scan = struct {
         return evidence.sha256;
     }
 
-    fn auditLsmManifest(self: *Scan, file: std.Io.File, size: u64, member: ManifestMember) ![32]u8 {
+    fn auditLsmManifest(self: *Scan, file: std.Io.File, path: []const u8, size: u64, member: ManifestMember) ![32]u8 {
         const key = if (self.owner_keys[member.owner]) |*protection| protection else return error.InvalidManagedApplyIdentity;
         const owner = &self.manifest_owners[member.owner];
         const descriptor = owner.descriptor orelse return error.InvalidManifest;
@@ -613,15 +692,15 @@ const Scan = struct {
                 return counts.add(evidence);
             },
             .checkpoint => {
-                // A historical checkpoint's sequence isn't in its filename.
-                if (member.id != descriptor.checkpoint) {
+                const current = member.id == descriptor.checkpoint;
+                const sequence = if (current) descriptor.sequence else if (self.historical.fetchRemove(path)) |pin| pin.value else {
                     counts.unverified_checkpoints += 1;
                     return hashFile(self.io, file, size);
-                }
-                if (owner.saw_checkpoint) return error.InvalidManifest;
+                };
+                if (current and owner.saw_checkpoint) return error.InvalidManifest;
                 const source = local.segment_source.Source.borrowedFileReader(&input, size);
-                const evidence = try manifest_set.verifyCheckpointCiphertext(self.scratch, source, key, member.id, descriptor.sequence);
-                owner.saw_checkpoint = true;
+                const evidence = try manifest_set.verifyCheckpointCiphertext(self.scratch, source, key, member.id, sequence);
+                if (current) owner.saw_checkpoint = true;
                 counts.checkpoints += 1;
                 return counts.add(evidence);
             },
@@ -652,7 +731,7 @@ const Scan = struct {
             .max_bytes = size,
         });
         defer self.scratch.free(report);
-        const Dependency = struct { wrapping_key_id: []const u8 };
+        const Dependency = struct { wrapping_key_id: []const u8, cipher: []const u8 };
         const Evidence = struct {
             sha256: []const u8,
             snapshot: Dependency,
@@ -667,6 +746,7 @@ const Scan = struct {
             try self.wrappers.append(self.a, .{
                 .role = role,
                 .wrapping_key_id = try self.a.dupe(u8, @field(verified, role).wrapping_key_id),
+                .cipher = try self.a.dupe(u8, @field(verified, role).cipher),
                 .path = path,
             });
         }
@@ -854,7 +934,10 @@ test "retained ordinary Raft state audits all three owners and rejects unlisted 
     try std.testing.expectEqualStrings("raft_ordinary_state", parsed.value.format);
     try std.testing.expectEqual(@as(usize, 6), parsed.value.files);
     try std.testing.expectEqual(@as(usize, 3), parsed.value.wrappers.len);
-    for (parsed.value.wrappers, owners) |wrapper, owner| try std.testing.expectEqualStrings(owner.key, wrapper.wrapping_key_id);
+    for (parsed.value.wrappers, owners) |wrapper, owner| {
+        try std.testing.expectEqualStrings(owner.key, wrapper.wrapping_key_id);
+        try std.testing.expectEqualStrings("xchacha20-poly1305", wrapper.cipher);
+    }
 
     var memory = local.storage_lsm_backend_storage_io.MemoryStorage.init(a);
     defer memory.deinit();
@@ -961,6 +1044,29 @@ test "retained ordinary Raft state audits all three owners and rejects unlisted 
     try tmp.dir.deleteFile(io, run_dir ++ "/3.tbl");
 
     const manifest = local.storage_lsm_manifest;
+    const ManifestReport = struct { sha256: []const u8, manifest_ciphers: ManifestCipherEvidence };
+    {
+        const plain = try manifest.encodeAlloc(a, .{ .next_run_id = 1, .runs = &.{} });
+        defer a.free(plain);
+        for (owners, 0..) |owner, i| {
+            wal_key.setWriteSuite(if (i == 0) .xchacha20_poly1305 else .aes256_gcm);
+            const sealed = try local.storage_lsm_backend.checkpoint_format.seal(a, &wal_key, plain);
+            defer a.free(sealed);
+            var dir = try tmp.dir.openDir(io, owner.dir, .{});
+            defer dir.close(io);
+            try dir.writeFile(io, .{ .sub_path = "manifest.bin", .data = sealed });
+        }
+        audit_input.audit_manifest_ciphers = true;
+        const standalone = try verifyOrdinary(a, io, audit_input);
+        defer a.free(standalone);
+        const result = try std.json.parseFromSlice(ManifestReport, a, standalone, .{ .ignore_unknown_fields = true });
+        defer result.deinit();
+        try std.testing.expectEqual(ManifestCipherEvidence{
+            .sealed_manifests = 3,
+            .aes256_gcm_frames = 2,
+            .xchacha20_poly1305_frames = 1,
+        }, result.value.manifest_ciphers);
+    }
     const checkpoint_bytes = try manifest.encodeJournalFrameAlloc(a, 5, true, &.{}, &.{}, .{ .next_run_id = 1, .runs = &.{} });
     defer a.free(checkpoint_bytes);
     _ = try manifest_set.writeEncodedCheckpoint(a, storage, memory_root ++ "/manifest-4.checkpoint", 4, 5, checkpoint_bytes, &wal_key);
@@ -984,7 +1090,6 @@ test "retained ordinary Raft state audits all three owners and rejects unlisted 
     audit_input.audit_manifest_ciphers = true;
     const manifest_report = try verifyOrdinary(a, io, audit_input);
     defer a.free(manifest_report);
-    const ManifestReport = struct { sha256: []const u8, manifest_ciphers: ManifestCipherEvidence };
     const parsed_manifest = try std.json.parseFromSlice(ManifestReport, a, manifest_report, .{ .ignore_unknown_fields = true });
     defer parsed_manifest.deinit();
     try std.testing.expectEqual(ManifestCipherEvidence{
@@ -999,6 +1104,32 @@ test "retained ordinary Raft state audits all three owners and rejects unlisted 
     const parsed_pinned = try std.json.parseFromSlice(EvidenceReport, a, pinned_manifests, .{ .ignore_unknown_fields = true });
     defer parsed_pinned.deinit();
     try std.testing.expectEqualStrings(parsed_pinned.value.sha256, parsed_manifest.value.sha256);
+    {
+        var pinned = audit_input;
+        var pins: [3]HistoricalCheckpoint = undefined;
+        const paths = try Paths.init(a, group);
+        defer a.free(paths.apply_group);
+        for (paths.owners(), &pins) |base, *pin| {
+            pin.* = .{ .path = try std.fs.path.join(a, &.{ base, "manifest-7.checkpoint" }), .sequence = 5 };
+        }
+        defer for (pins) |pin| a.free(pin.path);
+        pinned.descriptor.historical_checkpoints = &pins;
+        const qualified = try verifyOrdinary(a, io, pinned);
+        defer a.free(qualified);
+        const verified = try std.json.parseFromSlice(ManifestReport, a, qualified, .{ .ignore_unknown_fields = true });
+        defer verified.deinit();
+        try std.testing.expectEqualStrings(parsed_pinned.value.sha256, verified.value.sha256);
+        try std.testing.expectEqual(@as(usize, 6), verified.value.manifest_ciphers.checkpoints);
+        try std.testing.expectEqual(@as(usize, 0), verified.value.manifest_ciphers.unverified_checkpoints);
+        try std.testing.expectEqual(@as(u64, 6), verified.value.manifest_ciphers.aes256_gcm_frames);
+        pins[0].sequence += 1;
+        try std.testing.expectError(error.AuthenticationFailed, verifyOrdinary(a, io, pinned));
+        pins[0].sequence -= 1;
+        pinned.descriptor.historical_checkpoints = &.{ pins[0], pins[0] };
+        try std.testing.expectError(error.InvalidManifest, verifyOrdinary(a, io, pinned));
+        pinned.descriptor.historical_checkpoints = &.{.{ .path = "raft-log/state-wal/manifest-4.checkpoint", .sequence = 5 }};
+        try std.testing.expectError(error.InvalidManifest, verifyOrdinary(a, io, pinned));
+    }
     const damaged_link = try storage.readFileAlloc(a, memory_root ++ "/manifest-5.next", 4096);
     defer a.free(damaged_link);
     damaged_link[damaged_link.len - 1] ^= 1;

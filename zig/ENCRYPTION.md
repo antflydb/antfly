@@ -4,13 +4,36 @@
 
 The choice depends on who may read the data. Volume encryption protects an offline disk. Portable backup encryption protects an archive after someone copies it out of the backup account. Table encryption lets an authorized engine query the data normally. Field encryption can give a role permission to read the rest of a row while withholding a sensitive value. An administrator who controls a running process can observe plaintext that process decrypts. Applications that must exclude the database operator need to encrypt those values before sending them to Antfly.
 
+## Adding a storage path
+
+Start with the owner of the data. For example, a Lite index builder can
+ask the pinned [native file](pkg/antfly-embedded/src/storage/lite/native.zig)
+for `requiresArtifactProtection()`. Preserve that decision through staging,
+publication and export. A missing key for a protected owner must stop the
+operation. The engine integrations still have different APIs, so check
+every durable copy when introducing a new backend.
+
+| Decision | Implementation |
+|---|---|
+| Where can an operator write temporary bytes? | Use the [SQL spill manager](pkg/antfly-embedded/src/sql/spill.zig) for queries and [platform scratch](lib/platform/src/scratch.zig) for disposable streams and rewritable blocks. Include tags and page metadata in the budget. |
+| When should a provider resolve a key? | For Lite and portable backup keys, construct [`KeyEnvelope`](pkg/antfly-embedded/src/common/secret_record.zig) from the trusted owner and revision. Unlock once at open. Keep the encoded envelope alive while using its borrowed dependency descriptor. |
+| Which keys and ciphers must survive rotation? | Report wrapper and payload dependencies separately. [Retained inventory](../scripts/verify_retained_backup_keys.py) collects them and [fleet verification](../scripts/verify_key_retirement_evidence.py) reconciles copies. An incomplete inventory cannot clear retirement. |
+| Who can read the result? | Check row and field grants before releasing values or derived results. Storage keys confer no SQL privileges. Keep pgcrypto inputs, transport identities and signing keys separate from storage keys. |
+
+Extend the [storage source checks](../scripts/ci/test_zig_scratch_policy.py)
+and test the bytes on disk, including abandoned staging files. For durable
+formats, reopen after restart, reject a wrong key and a modified file, and
+verify recovery from a retained copy after rotation.
+
+## Consensus backend coverage
+
 The upstream QuePaxa backend is opt-in. Raft remains the production
 default. Each backend has its own table encryption enrollment and
 qualification below. The merge preserves the upstream QuePaxa command
 and capability IDs and assigns new IDs to conflicting commands from
 the encryption draft.
-Replaying a pre-merge encryption draft metadata WAL requires separate
-upgrade evidence. The [QuePaxa storage settings](#quepaxa-replica-storage)
+The upgrade path covers released plaintext stores. Intermediate encrypted
+formats from PR builds are outside that path. The [QuePaxa storage settings](#quepaxa-replica-storage)
 protect consensus records, metadata and data apply projections, and enrolled
 group table primaries and change journals. Separate artifact stores, transfer
 staging, peer transport, and cross-backend recovery require their own
@@ -6466,8 +6489,30 @@ Standalone managed primary checks use the same five cipher dependencies
 as the SDK. The verifier authenticates the scoped file key and field key
 against the operator's trusted binding, file ID and table kind. The fleet
 audit compares each component across copies with identical ciphertext
-digests. A missing component prevents cipher clearance. Complete physical
-and ordinary Raft directories still require independent coverage.
+digests. A missing component prevents cipher clearance.
+
+Retained ordinary and physical Raft directories combine the wrapper
+inventory with authenticated WAL records, manifest frames and sorted
+runs in one directory walk. Physical generations include both primary
+wrappers and the managed field codec. Sealed manifests can require
+XChaCha20-Poly1305 even if all paged checkpoints use ChaCha20-Poly1305.
+Supply the historical manifest checkpoint path and sequence from the
+retention inventory to authenticate older generations. Missing sequences
+leave the scan incomplete for clearance. A known dependency still blocks
+retirement. This scan does not replay the WAL or verify row contents.
+
+On macOS, stripped Debug CLI `322be4b20fb5` passed the strict
+post-quantum relational AES drill. It wrote 4,160 rows for compaction,
+recovered a lagging voter with an interrupted spool file, transferred
+the checkpoint, audited the ordinary Raft directory and reopened the
+cluster. The test also required a committed update receipt with one voter
+offline. Two runs before the spool fix failed at distinct points. One
+timed out waiting for that receipt and the other failed to elect a donor
+while a replica reported `ManagedApplySnapshotProtectionRequired`.
+The successful run does not establish the cause of the receipt timeout.
+The same binary passed the six-process rotation drill with 257 additional
+protected documents and cipher checks for ordinary and physical Raft
+directories.
 
 On macOS, stripped Debug CLI `5c740c97ad0a` passed the six-process
 rotation drill with 4,097 additional protected documents. The drill
@@ -8594,6 +8639,14 @@ candidate. A group can continue
 serving after its keyring goes offline and needs the keyring on cold reopen.
 The basic managed apply regression passed on macOS and Linux ARM64, and all
 31 macOS apply-store cases passed. [Raft apply store](pkg/antfly/src/data/storage/raft_apply_store.zig)
+
+A controlled replica reserves `snapshot-spool/group-<group>-<nonce>.sealed-partial`
+for unpublished encrypted snapshot output. On writable reopen it checks
+the whole spool before removing abandoned files. Every entry must be a
+regular file with the local group and a canonical positive decimal nonce.
+An unknown file, directory, symlink or other group's output blocks startup
+and leaves the spool intact. Published snapshots have a separate location
+and remain part of the retention inventory.
 
 With a trusted transfer key, a managed sender encrypts the projection and
 native checkpoint directly into its spool. The recipient checks the expected

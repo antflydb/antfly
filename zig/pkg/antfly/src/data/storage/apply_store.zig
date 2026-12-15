@@ -47,6 +47,34 @@ var snapshot_spool_nonce = std.atomic.Value(u64).init(1);
 var test_block_snapshot_staging = std.atomic.Value(bool).init(false);
 var test_snapshot_staging_started = std.atomic.Value(bool).init(false);
 
+// A managed checkpoint is published under snapshots/, never from this
+// scratch name. A process can die before the first encrypted byte lands.
+const managed_spool_name = "group-{d}-{d}.sealed-partial";
+
+fn recoverManagedSpool(alloc: std.mem.Allocator, io: std.Io, path: []const u8, group: u64) !void {
+    const dir = try std.Io.Dir.cwd().openDir(io, path, .{ .iterate = true, .follow_symlinks = false });
+    defer dir.close(io);
+    var pending: std.ArrayList(u64) = .empty;
+    defer pending.deinit(alloc);
+    var files = dir.iterate();
+    var buf: [80]u8 = undefined;
+    while (try files.next(io)) |entry| {
+        const invalid = error.ManagedApplySnapshotProtectionRequired;
+        if (entry.kind != .file) return invalid;
+        const dot = std.mem.lastIndexOfScalar(u8, entry.name, '.') orelse return invalid;
+        const dash = std.mem.lastIndexOfScalar(u8, entry.name[0..dot], '-') orelse return invalid;
+        if (dot <= dash + 1) return invalid;
+        const nonce = std.fmt.parseInt(u64, entry.name[dash + 1 .. dot], 10) catch return invalid;
+        const expected = try std.fmt.bufPrint(&buf, managed_spool_name, .{ group, nonce });
+        if (nonce == 0 or !std.mem.eql(u8, entry.name, expected)) return invalid;
+        try pending.append(alloc, nonce);
+    }
+    // Leave the whole spool untouched if any member is unclassified.
+    for (pending.items) |nonce| {
+        try dir.deleteFile(io, try std.fmt.bufPrint(&buf, managed_spool_name, .{ group, nonce }));
+    }
+}
+
 pub const AppliedDataBatch = struct {
     commit_index: u64,
     entry_count: usize,
@@ -398,13 +426,7 @@ pub const ApplyStore = struct {
             defer alloc.free(spool_dir);
             if (controlled_group == null) try std.Io.Dir.cwd().deleteTree(io, spool_dir);
             try fs_paths.createDirPathPortable(io, spool_dir);
-            if (controlled_group != null) {
-                // The controlled boot cannot classify a predecessor's retained transfer.
-                const dir = try std.Io.Dir.cwd().openDir(io, spool_dir, .{ .iterate = true });
-                defer dir.close(io);
-                var files = dir.iterate();
-                if (try files.next(io) != null) return error.ManagedApplySnapshotProtectionRequired;
-            }
+            if (controlled_group) |group| try recoverManagedSpool(alloc, io, spool_dir, group);
         }
 
         return .{
@@ -2283,11 +2305,11 @@ pub const ApplyStore = struct {
             const spool_dir = try std.fmt.allocPrint(alloc, "{s}/snapshot-spool", .{self.owner.root_dir});
             defer alloc.free(spool_dir);
             try fs_paths.createDirPathPortable(io, spool_dir);
-            const path = try std.fmt.allocPrint(alloc, "{s}/group-{d}-{d}.snap", .{
-                spool_dir,
-                self.group_id,
-                snapshot_spool_nonce.fetchAdd(1, .monotonic),
-            });
+            const nonce = snapshot_spool_nonce.fetchAdd(1, .monotonic);
+            const path = if (self.owner.controlled_group) |group| managed: {
+                if (group != self.group_id or self.owner.snapshot_authority == null) return error.ManagedApplySnapshotProtectionRequired;
+                break :managed try std.fmt.allocPrint(alloc, "{s}/" ++ managed_spool_name, .{ spool_dir, group, nonce });
+            } else try std.fmt.allocPrint(alloc, "{s}/group-{d}-{d}.snap", .{ spool_dir, self.group_id, nonce });
             errdefer alloc.free(path);
             var created = false;
             errdefer if (created) std.Io.Dir.cwd().deleteFile(io, path) catch {};

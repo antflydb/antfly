@@ -72,6 +72,7 @@ from verify_retained_backup_keys import (
     PLAIN_AFE_PAYLOADS,
     RAFT_ARTIFACT_FIELDS,
     RAFT_DIRECTORY_FORMATS,
+    RAFT_DIRECTORY_SCANS,
     RAFT_SNAPSHOT_OWNER,
     RAFT_TRANSFER_FIELDS,
     RAFT_WRAPPER_ROLES as RAFT_WRAPPER_ROLES,
@@ -397,6 +398,11 @@ def raft_binding(copy):
             **descriptor,
             "snapshots": {s["path"]: s for s in descriptor["snapshots"]},
         }
+        if "historical_checkpoints" in descriptor:
+            identity["historical_checkpoints"] = {
+                pin["path"]: pin["sequence"]
+                for pin in descriptor["historical_checkpoints"]
+            }
         wrappers = {
             (w["role"], w["path"]): w["wrapping_key_id"] for w in copy["wrappers"]
         }
@@ -629,11 +635,19 @@ def retained_bindings(entry, report, scan):
         if local and (fmt in RAFT_ARTIFACT_FIELDS or fmt in RAFT_DIRECTORY_FORMATS):
             digest = copy["expected_sha256"]
             yield digest, raft_binding(copy)
-            if fmt == MANAGED_PRIMARY_FORMAT:
+            if fmt in RAFT_DIRECTORY_FORMATS:
+                for name in (*RAFT_DIRECTORY_SCANS, "files"):
+                    if name in copy:
+                        yield (name, digest), copy[name]
+            if fmt == MANAGED_PRIMARY_FORMAT or fmt in RAFT_DIRECTORY_FORMATS:
                 for wrapper in copy["wrappers"]:
-                    for field, component in PRIMARY_CIPHERS[wrapper["role"]].items():
+                    role = wrapper["role"]
+                    for field in PRIMARY_CIPHERS.get(role, ("cipher",)):
                         if field in wrapper:
-                            yield (component, digest), wrapper[field]
+                            yield (
+                                (field, digest, role, wrapper.get("path")),
+                                wrapper[field],
+                            )
             continue
         if fmt not in ("afe", "aflite", "managed_afe", NATIVE_PRIMARY_AFE_FORMAT):
             continue

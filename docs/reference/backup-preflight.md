@@ -815,21 +815,40 @@ protected reads. Pass `--audit-wal-ciphers` to either Raft generation
 verifier to authenticate each retained WAL record in the consensus, apply
 sentinel, and apply-group directories. The `wal_ciphers` report counts
 segments and records encrypted with AES-256-GCM or XChaCha20-Poly1305.
-A damaged or incomplete WAL frame fails that scan. Whole-generation
-cipher retirement still requires inspection of the other retained
-artifacts.
+A damaged or incomplete WAL frame fails that scan. When you select
+`--retiring-archive-cipher`, the inventory tool requests all three scans
+together and combines their results with each authenticated wrapper's
+cipher. The physical generation also includes all five managed primary
+requirements. The aggregate file counters span all three owners.
 
 Pass `--audit-manifest-ciphers` to authenticate the live manifest pointer,
 its current checkpoint and first journal, and every retained journal and
 rollover link under those owners. When the owner still has the
 standalone manifest from a sealed transfer, the audit authenticates its
-envelope and counts it under `sealed_manifests`. The `manifest_ciphers` report counts
-authenticated journal edits by cipher and counts each authenticated
-checkpoint once under its file cipher. A historical checkpoint whose
-sequence is absent from the current pointer is included in the generation
-digest and counted under `unverified_checkpoints`. To authenticate that
-checkpoint separately, use `verify-directory-manifest` with its trusted
-sequence from the retention inventory.
+envelope and counts it under `sealed_manifests`. The `manifest_ciphers`
+report distinguishes AES-256-GCM, ChaCha20-Poly1305 journal and checkpoint
+frames, and XChaCha20-Poly1305 sealed manifests. Each verified checkpoint
+counts once. Regenerate older reports that combined the ChaCha variants.
+
+For either Raft descriptor, supply historical checkpoint sequences from
+your retention inventory when the current pointer no longer names them.
+For example, merge this object into the descriptor.
+
+```json
+{
+  "historical_checkpoints": [
+    {"path": "raft-log/state-wal/manifest-7.checkpoint", "sequence": 5}
+  ]
+}
+```
+
+Paths are relative to the retained directory and must match a historical
+checkpoint in one of its three storage owners. The scan authenticates the
+file with the supplied sequence. Duplicate paths, unused entries and wrong
+sequences fail verification. Omit the member if no sequences are available.
+An unlisted historical checkpoint stays in the digest and increments
+`unverified_checkpoints`. The audit reports `cipher_scope_complete: false`
+and cannot clear an unmatched cipher. A verified match still blocks retirement.
 
 Pass `--audit-run-ciphers` to authenticate the footer and every protected
 page of each retained sorted run in the three owners' `runs/` directories.
@@ -885,9 +904,10 @@ even when its contents match another snapshot. The wrapping-key audit
 reports the snapshot, manifest, projection and primary wrappers for
 each path. Exit status 1 means a verified copy still uses a retiring
 wrapping key. Exit status 2 means the inventory is incomplete or a copy
-could not be verified. A cipher-retirement audit containing an ordinary
-Raft state entry returns exit status 2 until per-frame cipher verification
-is available for that format.
+could not be verified. Ordinary Raft directories support the same combined
+cipher scan as physical generations. With a cipher selected, exit status 1
+also identifies a matching suite. Check `matched_archive_ciphers` for the
+exact matches. A key-only audit omits the file counters.
 
 The original primary, selection records, captured transfers, and
 installed cohort generations each require their own inventory entries.

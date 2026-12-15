@@ -261,7 +261,7 @@ pub fn verifyRetainedLink(raw: []const u8, scope: *const Protection, id: u64) !v
     if (id == 0 or try decodeHeader(raw, link_magic, protected_link_magic, id, scope) <= id) return error.InvalidManifest;
 }
 
-pub fn verifySealedManifestCipher(allocator: Allocator, scope: *const Protection, bytes: []const u8) !@import("run_cipher.zig").Suite {
+pub fn verifySealedManifestCipher(allocator: Allocator, scope: *const Protection, bytes: []const u8) !@import("wal_cipher.zig").Suite {
     const encoding = sealed_manifest.version(bytes);
     if (!sealed_manifest.isManagedVersion(encoding) or bytes.len > max_sealed_manifest_bytes) return error.InvalidManifest;
     const plain = try sealed_manifest.open(allocator, scope, bytes);
@@ -270,7 +270,7 @@ pub fn verifySealedManifestCipher(allocator: Allocator, scope: *const Protection
         allocator.free(plain);
     }
     if (!std.mem.startsWith(u8, plain, manifest.magic)) return error.InvalidManifest;
-    return if (sealed_manifest.isAesVersion(encoding)) .aes_256_gcm else .chacha20_poly1305;
+    return if (sealed_manifest.isAesVersion(encoding)) .aes256_gcm else .xchacha20_poly1305;
 }
 
 fn writeHeader(allocator: Allocator, storage: Storage, path: []const u8, comptime plain_magic: *const [8]u8, comptime keyed_magic: *const [8]u8, id: u64, sequence: u64, protection: ?*const Protection) !void {

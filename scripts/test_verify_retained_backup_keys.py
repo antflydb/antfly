@@ -2508,7 +2508,6 @@ def test_raft_rotation_control_audit_checks_wrapper_and_retained_identity(
         ("missing", 2, "incomplete_scan"),
         ("duplicate", 2, "incomplete_scan"),
         ("changed", 2, "source_changed"),
-        ("cipher", 2, "archive_cipher_unverified"),
     ],
 )
 def test_physical_generation_requires_complete_stable_wrapper_inventory(
@@ -2560,8 +2559,6 @@ def test_physical_generation_requires_complete_stable_wrapper_inventory(
             wrappers.pop()
         if scenario == "duplicate":
             wrappers.append(wrappers[0])
-        if scenario == "cipher":
-            pytest.fail("cipher retirement must remain unverified")
         return subprocess.CompletedProcess(
             command,
             0,
@@ -2588,11 +2585,264 @@ def test_physical_generation_requires_complete_stable_wrapper_inventory(
         "--retiring-key",
         "old",
     ]
-    if scenario == "cipher":
-        args.extend(("--retiring-archive-cipher", "aes256-gcm"))
     assert retention.main(args) == exit_code
     result = json.loads(capsys.readouterr().out)["copies"][0]
     assert result.get("reason", result["status"]) == expected
+
+
+@pytest.mark.parametrize("fmt", ["raft_ordinary_state", "raft_physical_generation"])
+@pytest.mark.parametrize(
+    ("scenario", "exit_code"),
+    [
+        ("clear", 0),
+        ("wal", 1),
+        ("manifest", 1),
+        ("sealed", 1),
+        ("run", 1),
+        ("snapshot", 1),
+        ("checkpoint_unknown", 2),
+        ("checkpoint_unknown_with_match", 1),
+        ("pinned_history", 0),
+        ("missing_pinned_history", 2),
+        ("missing_wrapper", 2),
+        ("missing_cipher", 2),
+        ("missing_wal", 2),
+        ("missing_manifest", 2),
+        ("missing_run", 2),
+        ("missing_counter", 2),
+        ("missing_sealed_counter", 2),
+        ("missing_manifest_owner", 2),
+        ("missing_journal", 2),
+        ("missing_frames", 2),
+        ("extra_xchacha", 2),
+        ("missing_sealed_frames", 2),
+        ("missing_checkpoint_frames", 2),
+        ("insufficient_files", 2),
+        ("records_without_segments", 2),
+        ("negative_count", 2),
+        ("boolean_count", 2),
+        ("unknown_counter", 2),
+    ],
+)
+def test_raft_directory_cipher_retirement(
+    tmp_path, monkeypatch, capsys, fmt, scenario, exit_code
+):
+    ordinary = fmt == "raft_ordinary_state"
+    source = tmp_path / "replica"
+    source.mkdir()
+    for tree in ("raft-log", "managed-apply", "snapshots"):
+        (source / tree).mkdir()
+    keyring = tmp_path / "keys.json"
+    keyring.write_text("{}")
+    cut = dict(index=27, term=2, donor=4)
+    descriptor = dict(
+        group=17,
+        wal_owner="wal",
+        apply_scope="ab" * 16,
+        cohort="cd" * 32,
+        scope="ef" * 16,
+        snapshots=[dict(path="snapshots/state-27-2.snap", cut=cut)],
+    )
+    if not ordinary:
+        descriptor.update(
+            kind="document", primary_binding="cc" * 32, file_id="dd" * 16, base_cut=cut
+        )
+    if scenario in ("pinned_history", "missing_pinned_history"):
+        descriptor["historical_checkpoints"] = [
+            dict(path="raft-log/state-wal/manifest-7.checkpoint", sequence=5)
+        ]
+    digest = "01" * 32
+    copy = dict(
+        ref="copy", format=fmt, path=source.name, sha256=digest, descriptor=descriptor
+    )
+    inventory = tmp_path / "inventory.json"
+    inventory.write_text(json.dumps(dict(version=1, copies=[copy])))
+    target = (
+        "aes256-gcm"
+        if scenario in ("wal", "snapshot", "sealed")
+        else "chacha20-poly1305"
+    )
+    other = "xchacha20-poly1305" if target == "aes256-gcm" else "aes256-gcm"
+    wrappers = [
+        dict(role=role, path=path, wrapping_key_id="new", cipher=other)
+        for role, path in sorted(
+            retention.physical_wrapper_locations(descriptor, ordinary=ordinary)
+        )
+    ]
+    roles = {w["role"]: w for w in wrappers}
+    if not ordinary:
+        roles["primary_file"].update(envelope_cipher=other, scope_cipher=other)
+        roles["primary_field"]["value_cipher"] = "xchacha20-poly1305"
+    unknown = scenario.startswith("checkpoint_unknown")
+    counters = dict(
+        wal_ciphers=dict(
+            segments=2,
+            aes256_gcm_records=int(scenario == "wal"),
+            xchacha20_poly1305_records=4,
+        ),
+        manifest_ciphers=dict(
+            journals=3,
+            checkpoints=3,
+            sealed_manifests=0,
+            unverified_checkpoints=int(unknown),
+            links=3,
+            aes256_gcm_frames=3,
+            xchacha20_poly1305_frames=0,
+            chacha20_poly1305_frames=int(scenario == "manifest"),
+        ),
+        run_ciphers=dict(
+            aes256_gcm_files=2,
+            chacha20_poly1305_files=int(
+                scenario in ("run", "checkpoint_unknown_with_match")
+            ),
+        ),
+    )
+    manifest = counters["manifest_ciphers"]
+    if scenario == "pinned_history":
+        manifest.update(checkpoints=4, aes256_gcm_frames=4)
+    if target == "aes256-gcm":
+        # Keep AES isolated to the selected wrapper, WAL, or sealed manifest.
+        manifest.update(
+            journals=0,
+            checkpoints=0,
+            links=0,
+            sealed_manifests=3,
+            aes256_gcm_frames=int(scenario == "sealed"),
+            xchacha20_poly1305_frames=3 - int(scenario == "sealed"),
+        )
+        counters["run_ciphers"]["aes256_gcm_files"] = 0
+    if scenario == "snapshot":
+        roles["snapshot"]["cipher"] = target
+    elif scenario == "missing_wrapper":
+        wrappers.remove(roles["apply_group"])
+    elif scenario == "missing_cipher":
+        del roles["projection"]["cipher"]
+    elif scenario in ("missing_wal", "missing_manifest", "missing_run"):
+        del counters[scenario.removeprefix("missing_") + "_ciphers"]
+    elif scenario == "missing_counter":
+        del counters["manifest_ciphers"]["unverified_checkpoints"]
+    elif scenario == "missing_sealed_counter":
+        del manifest["xchacha20_poly1305_frames"]
+    elif scenario == "missing_manifest_owner":
+        manifest["checkpoints"] = 2
+    elif scenario == "missing_journal":
+        manifest["journals"] = 2
+    elif scenario == "missing_frames":
+        manifest.update(checkpoints=2, sealed_manifests=1, aes256_gcm_frames=2)
+    elif scenario == "extra_xchacha":
+        manifest["xchacha20_poly1305_frames"] = 1
+    elif scenario == "missing_sealed_frames":
+        manifest.update(
+            checkpoints=1,
+            sealed_manifests=2,
+            aes256_gcm_frames=1,
+            chacha20_poly1305_frames=2,
+        )
+    elif scenario == "missing_checkpoint_frames":
+        manifest.update(
+            checkpoints=2,
+            sealed_manifests=1,
+            aes256_gcm_frames=1,
+            xchacha20_poly1305_frames=2,
+        )
+    elif scenario == "records_without_segments":
+        counters["wal_ciphers"]["segments"] = 0
+    elif scenario == "negative_count":
+        counters["wal_ciphers"]["segments"] = -1
+    elif scenario == "boolean_count":
+        counters["run_ciphers"]["aes256_gcm_files"] = True
+    elif scenario == "unknown_counter":
+        counters["manifest_ciphers"]["future_frames"] = 3
+
+    # 3 keys, 1 snapshot, 3 manifests, 9 links/journals/checkpoints,
+    # 2 runs and 2 WAL segments, plus the physical primary and cohort.
+    minimum_files = 20 if ordinary else 22
+    files = {"clear": minimum_files, "insufficient_files": minimum_files - 1}.get(
+        scenario, 36
+    )
+
+    def scan(command, **kwargs):
+        assert command[:4] == [
+            "antfly",
+            "storage",
+            "verify-" + fmt.replace("_", "-"),
+            source,
+        ]
+        assert command[4:-3] == [str(keyring)] * (2 if ordinary else 3)
+        assert sorted(command[-3:]) == [
+            "--audit-manifest-ciphers",
+            "--audit-run-ciphers",
+            "--audit-wal-ciphers",
+        ]
+        assert json.loads(kwargs["input"]) == descriptor
+        report = dict(
+            format=fmt,
+            sha256=digest,
+            descriptor=descriptor,
+            files=files,
+            wrappers=wrappers,
+            **counters,
+        )
+        return subprocess.CompletedProcess(command, 0, stdout=json.dumps(report))
+
+    monkeypatch.setattr(retention.subprocess, "run", scan)
+    args = [
+        str(inventory),
+        "--directory-keyring",
+        str(keyring),
+        "--snapshot-transfer-keyring",
+        str(keyring),
+        "--retiring-archive-cipher",
+        target,
+    ]
+    if not ordinary:
+        args.extend(("--field-keyring", str(keyring)))
+    assert retention.main(args) == exit_code
+    result = json.loads(capsys.readouterr().out)["copies"][0]
+    assert (
+        result["status"]
+        == ("verified", "uses_retiring_archive_cipher", "unverified")[exit_code]
+    )
+    if exit_code == 2 and not unknown:
+        return
+    assert result["matched_archive_ciphers"] == ([target] if exit_code == 1 else [])
+    assert result["cipher_scope_complete"] is not unknown
+    assert {name: result[name] for name in counters} == counters
+    assert fleet.local_dependencies(result, True)[2] is not unknown
+    if scenario == "pinned_history":
+        (pin,) = descriptor["historical_checkpoints"]
+        for pins in (
+            [],
+            [pin, pin],
+            [dict(pin, sequence=True)],
+            [dict(pin, sequence=-1)],
+            [
+                dict(
+                    pin,
+                    path="managed-apply/data-apply-groups/group-18/manifest-7.checkpoint",
+                )
+            ],
+            [dict(pin, path="raft-log/state-wal/../manifest-7.checkpoint")],
+        ):
+            with pytest.raises(ValueError):
+                retention.physical_wrapper_locations(
+                    dict(descriptor, historical_checkpoints=pins), ordinary=ordinary
+                )
+    if not ordinary and scenario == "clear":
+        by_role = {w["role"]: w for w in result["wrappers"]}
+        for role, field in (
+            ("primary_file", "envelope_cipher"),
+            ("primary_file", "scope_cipher"),
+            ("primary_field", "value_cipher"),
+        ):
+            wrapper = by_role[role]
+            value = wrapper.pop(field)
+            with pytest.raises(ValueError):
+                fleet.local_dependencies(result, True)
+            wrapper[field] = value
+    result["cipher_scope_complete"] = unknown
+    with pytest.raises(ValueError):
+        fleet.local_dependencies(result, True)
 
 
 PRIMARY_SUITES = {

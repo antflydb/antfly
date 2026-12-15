@@ -2210,6 +2210,13 @@ def test_same_lite_file_requires_one_key_and_identity(inventories, tmp_path, fie
         ("raft_managed_primary", "scope_cipher"),
         ("raft_managed_primary", "value_cipher"),
         ("raft_physical_generation", "path"),
+        ("raft_physical_generation", "scope_cipher"),
+        ("raft_physical_generation", "envelope_cipher"),
+        ("raft_physical_generation", "value_cipher"),
+        ("raft_physical_generation", "run_ciphers"),
+        ("raft_ordinary_state", "cipher"),
+        ("raft_ordinary_state", "wal_ciphers"),
+        ("raft_ordinary_state", "manifest_ciphers"),
         ("raft_ordinary_state", "dependency"),
     ],
 )
@@ -2245,7 +2252,12 @@ def test_raft_mirrors_bind_the_same_wrappers(inventories, tmp_path, fmt, change)
         fields = dict(descriptor=descriptor)
         locations = evidence.physical_wrapper_locations(descriptor, ordinary=ordinary)
         wrappers = [
-            dict(role=role, path=path, wrapping_key_id=f"{role}-{path}")
+            dict(
+                role=role,
+                path=path,
+                wrapping_key_id=f"{role}-{path}",
+                cipher="aes256-gcm",
+            )
             for role, path in sorted(locations)
         ]
     else:
@@ -2264,12 +2276,12 @@ def test_raft_mirrors_bind_the_same_wrappers(inventories, tmp_path, fmt, change)
             dict(role=role, wrapping_key_id=role, cipher="aes256-gcm")
             for role in sorted(evidence.RAFT_WRAPPER_ROLES[fmt])
         ]
-        if fmt == "raft_managed_primary":
-            by_role = {w["role"]: w for w in wrappers}
-            by_role["primary_file"].update(
-                envelope_cipher="aes256-gcm", scope_cipher="aes256-gcm"
-            )
-            by_role["primary_field"]["value_cipher"] = "xchacha20-poly1305"
+    if fmt in ("raft_managed_primary", "raft_physical_generation"):
+        by_role = {w["role"]: w for w in wrappers}
+        by_role["primary_file"].update(
+            envelope_cipher="aes256-gcm", scope_cipher="aes256-gcm"
+        )
+        by_role["primary_field"]["value_cipher"] = "xchacha20-poly1305"
 
     def add(entry):
         report = reports[entry["id"]]
@@ -2289,6 +2301,24 @@ def test_raft_mirrors_bind_the_same_wrappers(inventories, tmp_path, fmt, change)
         )
         if fmt == "raft_cohort_selection":
             row["phase"] = "selected"
+        if fmt in evidence.RAFT_DIRECTORY_FORMATS and change.endswith("_ciphers"):
+            row.update(
+                files=32,
+                wal_ciphers=dict(
+                    segments=1, aes256_gcm_records=1, xchacha20_poly1305_records=0
+                ),
+                manifest_ciphers=dict(
+                    journals=3,
+                    checkpoints=3,
+                    sealed_manifests=0,
+                    unverified_checkpoints=0,
+                    links=3,
+                    aes256_gcm_frames=3,
+                    chacha20_poly1305_frames=0,
+                    xchacha20_poly1305_frames=0,
+                ),
+                run_ciphers=dict(aes256_gcm_files=1, chacha20_poly1305_files=0),
+            )
         doc["copies"].append(item)
         report["copies"].append(row)
 
@@ -2315,6 +2345,13 @@ def test_raft_mirrors_bind_the_same_wrappers(inventories, tmp_path, fmt, change)
         wrapper[change] = (
             "aes256-gcm" if change == "value_cipher" else "xchacha20-poly1305"
         )
+    elif change.endswith("_ciphers"):
+        counter = {
+            "wal_ciphers": "aes256_gcm_records",
+            "manifest_ciphers": "aes256_gcm_frames",
+            "run_ciphers": "aes256_gcm_files",
+        }[change]
+        row[change][counter] += 1
     elif change == "phase":
         row["phase"] = "fenced"
     elif change == "sequence":

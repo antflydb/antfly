@@ -938,6 +938,14 @@ class ManagedEnrollmentCluster(ThreeByThreeBackupCluster):
             proc.wait(timeout=10)
         replica.rename(replica.with_name(f"after-compaction-{replica.name}"))
         saved.rename(replica)
+        # Simulate a crash after exclusive creation but before the first
+        # protected frame. Recovery must reclaim the unpublished file.
+        partial = (
+            replica
+            / f"group-{group}/node-{voter}/managed-apply/snapshot-spool"
+            / f"group-{group}-18446744073709551615.sealed-partial"
+        )
+        partial.touch(exist_ok=False)
         spare = next(node for node in range(4, 7) if node not in (donor, voter))
         self.restart_crashed_node(metadata=False, index=donor - 4)
         self.restart_crashed_node(metadata=False, index=voter - 4)
@@ -951,6 +959,7 @@ class ManagedEnrollmentCluster(ThreeByThreeBackupCluster):
         finally:
             self.restart_crashed_node(metadata=False, index=spare - 4)
 
+        assert not partial.exists(), partial
         trigger = "checkpoint-after-restore"
         write_row(trigger)
         selection = replica / f"group-{group}/node-{voter}/cohort-selection.afse"
@@ -3824,6 +3833,66 @@ def _retained_tree_pin(root, members, domain):
     return len(files), digest.hexdigest()
 
 
+_RAFT_CIPHER_FLAGS = (
+    "--audit-wal-ciphers",
+    "--audit-manifest-ciphers",
+    "--audit-run-ciphers",
+)
+
+
+def _assert_raft_cipher_retirement(observed, audit_retirement):
+    wal = observed["wal_ciphers"]
+    manifests = observed["manifest_ciphers"]
+    runs = observed["run_ciphers"]
+    suites = set()
+    if (
+        wal["aes256_gcm_records"]
+        or manifests["aes256_gcm_frames"]
+        or runs["aes256_gcm_files"]
+    ):
+        suites.add("aes256-gcm")
+    if wal["xchacha20_poly1305_records"] or manifests["xchacha20_poly1305_frames"]:
+        suites.add("xchacha20-poly1305")
+    if manifests["chacha20_poly1305_frames"] or runs["chacha20_poly1305_files"]:
+        suites.add("chacha20-poly1305")
+    for wrapper in observed["wrappers"]:
+        suites.add(wrapper["cipher"])
+        if wrapper["role"] == "primary_file":
+            suites.update((wrapper["envelope_cipher"], wrapper["scope_cipher"]))
+        elif wrapper["role"] == "primary_field":
+            assert wrapper["value_cipher"] == "xchacha20-poly1305"
+            suites.add(wrapper["value_cipher"])
+    supported = ("aes256-gcm", "chacha20-poly1305", "xchacha20-poly1305")
+    assert suites <= set(supported)
+    complete = manifests["unverified_checkpoints"] == 0
+    for cipher in supported:
+        # Known dependencies still block retirement when an older checkpoint
+        # prevents the audit from proving clearance for other suites.
+        if cipher in suites:
+            status, code = "uses_retiring_archive_cipher", 1
+        elif complete:
+            status, code = "verified", 0
+        else:
+            status, code = "unverified", 2
+        result = audit_retirement("--retiring-archive-cipher", cipher, code)
+        assert result["status"] == status, result
+        if status == "unverified":
+            assert result["reason"] == "archive_cipher_unverified"
+        assert result["cipher_scope_complete"] is complete
+        assert result["matched_archive_ciphers"] == (
+            [cipher] if cipher in suites else []
+        )
+        assert result["expected_sha256"] == observed["sha256"]
+        for name in (
+            "files",
+            "wrappers",
+            "wal_ciphers",
+            "manifest_ciphers",
+            "run_ciphers",
+        ):
+            assert result[name] == observed[name]
+
+
 def _audit_ordinary_checkpoint(cluster, route, artifact, donor, *, retain_copy=False):
     replica = artifact.parent.parent
     retained = cluster.root / "retained-ordinary-compaction"
@@ -3890,9 +3959,9 @@ def _audit_ordinary_checkpoint(cluster, route, artifact, donor, *, retain_copy=F
         transfer_keys,
     ]
 
-    def verify(expected):
+    def verify(expected, *flags):
         return subprocess.run(
-            command,
+            [*command, *flags],
             input=json.dumps(expected).encode(),
             capture_output=True,
             timeout=30,
@@ -3970,11 +4039,9 @@ def _audit_ordinary_checkpoint(cluster, route, artifact, donor, *, retain_copy=F
         assert blocked["wrappers"] == observed["wrappers"]
         clear = audit_retirement("--retiring-key", "unrelated-key", 0)
         assert clear["status"] == "verified_other_key"
-        cipher = audit_retirement("--retiring-archive-cipher", "aes256-gcm", 2)
-        assert (cipher["status"], cipher["reason"]) == (
-            "unverified",
-            "archive_cipher_unverified",
-        )
+        audited = verify(descriptor, *_RAFT_CIPHER_FLAGS)
+        assert audited.returncode == 0, audited.stderr.decode(errors="replace")
+        _assert_raft_cipher_retirement(json.loads(audited.stdout), audit_retirement)
     omitted = descriptor["snapshots"][:-1]
     incomplete = {**descriptor, "snapshots": omitted}
     if not omitted:
@@ -4150,9 +4217,7 @@ def _audit_retained_rotation(cluster, replica, group, target, policy):
     )
     physical_audit = verify(
         *command,
-        "--audit-wal-ciphers",
-        "--audit-manifest-ciphers",
-        "--audit-run-ciphers",
+        *_RAFT_CIPHER_FLAGS,
         descriptor=descriptor,
     )
     assert_retained_wal(physical_audit, physical, generation.rglob("*.log"))
@@ -4269,9 +4334,7 @@ def _audit_retained_rotation(cluster, replica, group, target, policy):
     }
     ordinary_audit = verify(
         *ordinary_command,
-        "--audit-wal-ciphers",
-        "--audit-manifest-ciphers",
-        "--audit-run-ciphers",
+        *_RAFT_CIPHER_FLAGS,
         descriptor=ordinary_descriptor,
     )
     assert_retained_wal(
@@ -4372,8 +4435,24 @@ def _audit_retained_rotation(cluster, replica, group, target, policy):
         assert audit.returncode == exit_code, (audit.stdout, audit.stderr)
         return json.loads(audit.stdout)["copies"]
 
-    # Audit the primary separately because the full Raft directories in
-    # the key inventory have components with incomplete cipher coverage.
+    # Isolate each directory so incomplete coverage cannot mask the other
+    # directory's exit status.
+    copies = {
+        item["ref"]: item for item in json.loads(inventory.read_bytes())["copies"]
+    }
+    for ref, observed in (
+        ("ordinary-state", ordinary_audit),
+        ("physical", physical_audit),
+    ):
+        directory = cluster.root / f"rotation-{ref}-audit-{target}.json"
+        directory.write_text(json.dumps({"version": 1, "copies": [copies[ref]]}))
+
+        def audit_directory(option, value, code, path=directory):
+            (result,) = audit_retirement(path, option, value, code)
+            return result
+
+        _assert_raft_cipher_retirement(observed, audit_directory)
+
     standalone = cluster.root / f"rotation-primary-audit-{target}.json"
     standalone.write_text(json.dumps({"version": 1, "copies": [primary_copy]}))
     for cipher in ("aes256-gcm", "xchacha20-poly1305"):
@@ -5273,7 +5352,11 @@ def _verified_managed_update(writer, statement, params):
     """Require a durable one-row receipt even if pgwire loses the completion tag."""
     psycopg = pytest.importorskip("psycopg")
 
+    attempts = {"PREPARE": 0, "EXECUTE": 0, "OBSERVE": 0}
+    retryable = ambiguous = unknown = 0
+
     def command(prefix):
+        attempts[prefix.split()[0]] += 1
         return writer.execute(
             f"MANAGED WRITE {prefix} {statement}", params, prepare=True
         )
@@ -5285,6 +5368,7 @@ def _verified_managed_update(writer, statement, params):
         return json.loads(row[0])
 
     def available(fn):
+        nonlocal retryable
         try:
             return fn()
         except psycopg.errors.TooManyConnections as error:
@@ -5293,6 +5377,7 @@ def _verified_managed_update(writer, statement, params):
                 is not True
             ):
                 raise
+            retryable += 1
             return None
 
     prepared = wait_until(
@@ -5304,19 +5389,20 @@ def _verified_managed_update(writer, statement, params):
     observe_first = False
 
     def resolve():
-        nonlocal acknowledged, observe_first
+        nonlocal acknowledged, observe_first, ambiguous, unknown
         if not observe_first:
             try:
                 assert command(f"EXECUTE '{ticket}'").statusmessage == "UPDATE 1"
             except psycopg.errors.StatementCompletionUnknown:
                 # Observe before resubmitting. Never mint a fresh ticket or
                 # replay the bare UPDATE after an ambiguous completion.
-                pass
+                ambiguous += 1
             else:
                 acknowledged = True
             observe_first = True
         result = receipt(f"OBSERVE '{ticket}'")
         if result["state"] == "unknown":
+            unknown += 1
             observe_first = acknowledged
             return None
         assert result["state"] == "committed" and result["outcome"] == "applied", result
@@ -5324,7 +5410,10 @@ def _verified_managed_update(writer, statement, params):
         return int(result["index"])
 
     index = wait_until(lambda: available(resolve), timeout_s=30, interval_s=0.25)
-    assert index is not None, "managed update did not yield a committed receipt"
+    assert index is not None, (
+        f"managed update did not yield a committed receipt {attempts=} "
+        f"{retryable=} {ambiguous=} {acknowledged=} {unknown=}"
+    )
     return index
 
 

@@ -103,6 +103,11 @@ RAFT_RETENTION_ARTIFACTS = (
 PHYSICAL_FORMAT = "raft_physical_generation"
 ORDINARY_STATE_FORMAT = "raft_ordinary_state"
 RAFT_DIRECTORY_FORMATS = (PHYSICAL_FORMAT, ORDINARY_STATE_FORMAT)
+RAFT_DIRECTORY_SCANS = {
+    "wal_ciphers": "--audit-wal-ciphers",
+    "manifest_ciphers": "--audit-manifest-ciphers",
+    "run_ciphers": "--audit-run-ciphers",
+}
 ORDINARY_STATE_TREES = ("raft-log", "managed-apply", "snapshots")
 MANAGED_PRIMARY_FORMAT = "raft_managed_primary"
 RAFT_STATE_LOCAL_ROLES = {
@@ -777,6 +782,9 @@ class RetainedDependencies:
     # None means the audit selected keys only. Partial evidence can establish
     # presence of a retiring cipher but cannot clear an unobserved one.
     cipher_scope_complete: bool | None
+    # Aggregate directory counts span three owners and cannot be attributed
+    # to any single wrapping key.
+    directory_ciphers: frozenset[str] = frozenset()
 
     @property
     def keys(self):
@@ -784,7 +792,9 @@ class RetainedDependencies:
 
     @property
     def ciphers(self):
-        return {cipher for component in self.components for cipher in component.ciphers}
+        return {
+            cipher for component in self.components for cipher in component.ciphers
+        } | self.directory_ciphers
 
 
 def evidence_rows(rows):
@@ -836,12 +846,87 @@ def managed_suites(row, role, check_ciphers, *, flat=False):
     return suites
 
 
+def raft_directory_ciphers(copy):
+    """Check all three owner scans before clearing a retained generation."""
+    suites = set()
+
+    def counters(name, fields, extra=()):
+        row = copy[name]
+        if (
+            not isinstance(row, dict)
+            or set(row) != set(fields).union(extra)
+            or any(type(n) is not int or n < 0 for n in row.values())
+        ):
+            raise ValueError("invalid Raft directory counters")
+        suites.update(cipher for key, cipher in fields.items() if row[key])
+        return row
+
+    wal = counters("wal_ciphers", WAL_CIPHERS, ("segments",))
+    runs = counters(
+        "run_ciphers",
+        {
+            "aes256_gcm_files": "aes256-gcm",
+            "chacha20_poly1305_files": "chacha20-poly1305",
+        },
+    )
+    manifest = counters(
+        "manifest_ciphers",
+        {
+            **MANIFEST_CIPHERS,
+            "xchacha20_poly1305_frames": "xchacha20-poly1305",
+        },
+        (
+            "checkpoints",
+            "sealed_manifests",
+            "journals",
+            "links",
+            "unverified_checkpoints",
+        ),
+    )
+    # Each of the consensus, apply sentinel and apply group owners has a
+    # sealed manifest or a descriptor with a current checkpoint and journal.
+    sealed = manifest["sealed_manifests"]
+    pinned = len(copy["descriptor"].get("historical_checkpoints", ()))
+    current = manifest["checkpoints"] - pinned
+    historical = manifest["unverified_checkpoints"] + pinned
+    aes = manifest["aes256_gcm_frames"]
+    xchacha = manifest["xchacha20_poly1305_frames"]
+    chacha = manifest["chacha20_poly1305_frames"]
+    if (
+        current < 0
+        or sealed + current != 3
+        or manifest["journals"] < current
+        or xchacha > sealed
+        or aes + xchacha < sealed
+        or aes + xchacha + chacha < 3 + pinned
+        or (not wal["segments"] and any(wal.values()))
+    ):
+        raise ValueError("inconsistent Raft directory cipher coverage")
+    # Count each snapshot once despite its four wrapper roles. A physical
+    # generation also has a cohort manifest and a managed primary.
+    minimum = (
+        6
+        + len(copy["descriptor"]["snapshots"])
+        + (2 if copy["format"] == PHYSICAL_FORMAT else 0)
+        + current
+        + historical
+        + manifest["journals"]
+        + manifest["links"]
+        + wal["segments"]
+        + sum(runs.values())
+    )
+    if type(copy["files"]) is not int or not minimum <= copy["files"] <= 65_536:
+        raise ValueError("inconsistent Raft member count")
+    return frozenset(suites), manifest["unverified_checkpoints"] == 0
+
+
 def retained_dependencies(copy, check_ciphers):
     """Decode the authenticated components, never a reported retirement verdict."""
     fmt = copy["format"]
     if "lsm_scope" in copy and not valid_lsm_scope(copy):
         raise ValueError("invalid index LSM scope")
     components = []
+    directory_ciphers = frozenset()
     complete = True if check_ciphers else None
 
     def add(role, key, member=None, suites=()):
@@ -885,7 +970,6 @@ def retained_dependencies(copy, check_ciphers):
     if check_ciphers and fmt in (
         "directory_key",
         "raft_snapshot",
-        *RAFT_DIRECTORY_FORMATS,
     ):
         raise ValueError("local artifact cannot establish cipher coverage")
     if wrapped:
@@ -899,8 +983,16 @@ def retained_dependencies(copy, check_ciphers):
             actual = {(row["role"], row["path"]) for row in wrappers}
             if actual != expected or len(actual) != len(wrappers):
                 raise ValueError("incomplete Raft generation evidence")
+            if check_ciphers:
+                directory_ciphers, complete = raft_directory_ciphers(copy)
             for row in wrappers:
-                add(row["role"], row["wrapping_key_id"], row["path"])
+                role = row["role"]
+                suites = (
+                    managed_suites(row, role, check_ciphers)
+                    if role in PRIMARY_CIPHERS
+                    else suite(row.get("cipher"))
+                )
+                add(role, row["wrapping_key_id"], row["path"], suites)
         elif fmt == "native_repository":
             if type(copy["verified_object_count"]) is not int or copy[
                 "verified_object_count"
@@ -1010,14 +1102,14 @@ def retained_dependencies(copy, check_ciphers):
         if copy.get("lsm_scope") == "change_journal":
             role = "change_journal"
         add(role, copy["wrapping_key_id"], copy.get("index_name"), suites)
-    return RetainedDependencies(tuple(components), complete)
+    return RetainedDependencies(tuple(components), complete, directory_ciphers)
 
 
 def local_dependencies(copy, check_ciphers):
     dependencies = retained_dependencies(copy, check_ciphers)
     if (
         check_ciphers
-        and copy["format"] == NATIVE_PRIMARY_AFE_FORMAT
+        and copy["format"] in (NATIVE_PRIMARY_AFE_FORMAT, *RAFT_DIRECTORY_FORMATS)
         and copy["cipher_scope_complete"] is not dependencies.cipher_scope_complete
     ):
         raise ValueError("inconsistent native cipher coverage")
@@ -1076,7 +1168,7 @@ def retirement_result(args, copy, evidence):
     result = {**evidence, "status": status}
     if retiring_ciphers:
         result["matched_archive_ciphers"] = matches
-        if copy["format"] == NATIVE_PRIMARY_AFE_FORMAT:
+        if copy["format"] in (NATIVE_PRIMARY_AFE_FORMAT, *RAFT_DIRECTORY_FORMATS):
             result["cipher_scope_complete"] = dependencies.cipher_scope_complete
     if status == "unverified":
         result["reason"] = "archive_cipher_unverified"
@@ -2039,6 +2131,27 @@ def physical_wrapper_locations(descriptor, *, ordinary=False):
         if not isinstance(path, str) or not path or path in paths:
             raise ValueError("invalid physical snapshot path")
         paths.add(path)
+    if "historical_checkpoints" in descriptor:
+        pins = evidence_rows(descriptor["historical_checkpoints"])
+        if not pins or len(pins) > 65_536:
+            raise ValueError("invalid historical checkpoint inventory")
+        checkpoint_paths = set()
+        for pin in pins:
+            path = pin.get("path")
+            sequence = pin.get("sequence")
+            if (
+                set(pin) != {"path", "sequence"}
+                or type(sequence) is not int
+                or not 0 <= sequence < 2**64
+                or not isinstance(path, str)
+                or path in checkpoint_paths
+                or not re.fullmatch(
+                    rf"(raft-log/state-wal|managed-apply/data-apply-store|managed-apply/data-apply-groups/group-{group})/manifest-[0-9]+\.checkpoint",
+                    path,
+                )
+            ):
+                raise ValueError("invalid historical checkpoint identity")
+            checkpoint_paths.add(path)
     local_roles = RAFT_STATE_LOCAL_ROLES if ordinary else PHYSICAL_LOCAL_ROLES
     return {
         *local_roles.items(),
@@ -2116,6 +2229,9 @@ def verify_physical_generation(
         command.append("-")
     if args.max_input_bytes is not None:
         command.extend(("--max-input-bytes", str(args.max_input_bytes)))
+    wants_cipher = bool(getattr(args, "retiring_archive_ciphers", ()))
+    if wants_cipher:
+        command.extend(RAFT_DIRECTORY_SCANS.values())
     try:
         observed = physical_generations(source, ordinary=ordinary)
         observed.extend(recovery_generation(path) for path in recovery_paths)
@@ -2137,7 +2253,12 @@ def verify_physical_generation(
         if report["sha256"] != copy["sha256"]:
             return {"status": "unverified", "reason": "digest_mismatch"}
         locations = physical_wrapper_locations(descriptor, ordinary=ordinary)
-        wrappers = report["wrappers"]
+        scans = (
+            {name: report[name] for name in RAFT_DIRECTORY_SCANS}
+            if wants_cipher
+            else {}
+        )
+        wrappers = evidence_rows(report["wrappers"])
         for item in wrappers:
             candidate = (item["role"], item["path"])
             key = item["wrapping_key_id"]
@@ -2156,6 +2277,7 @@ def verify_physical_generation(
             "descriptor": descriptor,
             "files": report["files"],
             "wrappers": wrappers,
+            **scans,
         },
     )
 
@@ -2516,10 +2638,7 @@ def verify(copy, args, verified_sources, blob_reports=None):
         )
     managed = fmt == "managed_afe"
     wants_cipher = bool(getattr(args, "retiring_archive_ciphers", ()))
-    if wants_cipher and fmt in (
-        "directory_key",
-        *RAFT_DIRECTORY_FORMATS,
-    ):
+    if wants_cipher and fmt == "directory_key":
         return {"status": "unverified", "reason": "archive_cipher_unverified"}
     profile_name = copy.get("recovery_profile")
     profile_generation = None
