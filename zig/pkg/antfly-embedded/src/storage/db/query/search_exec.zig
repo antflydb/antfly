@@ -224,6 +224,7 @@ pub const NativeTieOrder = struct {
 pub const LogicalSourceOpener = *const fn (?*anyopaque, Allocator) anyerror!?LogicalSourceReader;
 
 pub const SearchTextQueryExecutor = struct {
+    owned_range: types.ByteRange = .{ .start = "", .end = "" },
     worker_stop: ?*const std.atomic.Value(bool) = null,
     open_logical_sources: ?LogicalSourceOpener = null,
     load_many_stored_values: ?*const fn (?*anyopaque, Allocator, []const []const u8) anyerror![]?[]u8 = null,
@@ -17702,19 +17703,42 @@ pub fn searchTextQuery(
     try convertNativeDocIdsToTextDocNumsAlloc(alloc, effective_req, snapshot, &native_constraints);
     try normalizeNativeDocNumConstraintsAlloc(alloc, &native_constraints);
     const convert_constraints_ns = if (bench_query_profile) platform_time.monotonicNs() - convert_start_ns else 0;
+    // Replicated splits can retain source postings after ownership moves.
+    // Exclude them before scoring and paging, alongside any caller policy.
     const CandidatePredicate = struct {
         snapshot: @TypeOf(snapshot),
-        predicate: types.NativeKeyPredicate,
+        predicate: ?types.NativeKeyPredicate,
+        range: types.ByteRange,
+        members: bool,
+
         fn allows(ptr: *anyopaque, doc: u32) !bool {
             const self: *@This() = @ptrCast(@alignCast(ptr));
-            var scratch = std.heap.ArenaAllocator.init(std.heap.page_allocator);
-            defer scratch.deinit();
-            const key = (try self.snapshot.storedIdScoped(scratch.allocator(), doc)) orelse return false;
-            return self.predicate.allows(self.predicate.ptr, key);
+            // Collectors may run concurrently. Give each probe its own scratch
+            // and avoid mapping a page per ordinary document ID.
+            var buffer: [512]u8 = undefined;
+            var local = std.heap.FixedBufferAllocator.init(&buffer);
+            var fallback = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+            defer fallback.deinit();
+            const key = (self.snapshot.storedIdScoped(local.allocator(), doc) catch |err| switch (err) {
+                error.OutOfMemory => try self.snapshot.storedIdScoped(fallback.allocator(), doc),
+                else => return err,
+            }) orelse return false;
+            if (self.range.start.len != 0 or self.range.end.len != 0) {
+                const owner = if (self.members and (internal_keys.isChunkArtifactRecordKey(key) or internal_keys.isDocumentUnitArtifactRecordKey(key) or internal_keys.isAssetArtifactKey(key)))
+                    (try internal_keys.decodeDocumentComponentAlloc(fallback.allocator(), key)) orelse return error.InvalidSegment
+                else
+                    key;
+                if (!self.range.contains(owner)) return false;
+            }
+            if (self.predicate) |policy| return policy.allows(policy.ptr, key);
+            return true;
         }
     };
-    var candidate_predicate: CandidatePredicate = .{ .snapshot = snapshot, .predicate = effective_req.native_key_predicate orelse undefined };
-    const doc_predicate: ?search_mod.DocNumPredicate = if (effective_req.native_key_predicate != null) .{ .ptr = &candidate_predicate, .allows = CandidatePredicate.allows } else null;
+    var candidate_predicate: CandidatePredicate = .{ .snapshot = snapshot, .predicate = effective_req.native_key_predicate, .range = executor.owned_range, .members = chunk_backed };
+    const doc_predicate: ?search_mod.DocNumPredicate = if (effective_req.native_key_predicate != null or executor.owned_range.start.len != 0 or executor.owned_range.end.len != 0)
+        .{ .ptr = &candidate_predicate, .allows = CandidatePredicate.allows }
+    else
+        null;
     const unresolved_stored_filters =
         (effective_req.filter_query_json.len > 0 and !native_constraints.filter_query_json_resolved) or
         (effective_req.exclusion_query_json.len > 0 and !native_constraints.exclusion_query_json_resolved);

@@ -60279,6 +60279,7 @@ pub const DB = struct {
         const start_ns = platform_time.monotonicNs();
         errdefer observeSearchFailureMetric(metric_name, .search, platform_time.monotonicNs() -| start_ns);
         const result = try db_query_search.searchTextQuery(alloc, execution_req, text_query, .{
+            .owned_range = self.core.byteRange(),
             .worker_stop = worker_stop,
             // Native artifact IDs are binary storage keys. Public sort/cursor
             // identity must be projected before comparing and selecting a page.

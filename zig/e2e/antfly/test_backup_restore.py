@@ -3493,6 +3493,72 @@ def _assert_markers_absent(root, markers):
                 tail = window[-overlap:]
 
 
+def _assert_protected_text_segments(primary):
+    index = primary / "indexes" / "full_text_index_v0"
+    segments = list((index / "segments").glob("*.seg"))
+    assert segments, index
+    for segment in segments:
+        with segment.open("rb") as stream:
+            stream.seek(-84, os.SEEK_END)
+            assert stream.read(5) == b"AFSR\x01", segment
+
+
+def _assert_table_protection(cluster, groups, markers, *, full_text=False):
+    if cluster.backend == "quepaxa":
+        return _assert_quepaxa_table_protection(
+            cluster, groups, markers, full_text=full_text
+        )
+    assert cluster.backend == "raft"
+    # Raft always requires host volume protection. Check both ranges on
+    # every disk, including the voter that missed the replacement.
+    volume = cluster.root.parent
+    assert volume.is_mount()
+    assert cluster.process_env["TMPDIR"] == str(volume)
+    ring = cluster.process_env.get("ANTFLY_RAFT_PRIMARY_KEYRING")
+    projection_ring = cluster.process_env.get("ANTFLY_RAFT_DATA_KEYRING")
+    if full_text or projection_ring:
+        assert ring
+    observed = {}
+    for node in cluster.data_node_ids:
+        replica = cluster.root / f"data-{node}-replicas"
+        if ring:
+            identity = (replica / "root_identity.checkpoint").read_bytes()
+            assert identity.startswith(b"AFROOTI1") and len(identity) == 32
+        if projection_ring:
+            for path, owner in _raft_apply_directories(replica, groups, identity):
+                report = _verify_directory_key(
+                    cluster.cli_binary, path, owner, projection_ring, "test"
+                )
+                assert owner not in observed
+                observed[owner] = report["store_id"]
+                _assert_markers_absent(path, markers)
+        for group in groups:
+            primary = replica / f"group-{group}" / "table-db"
+            assert primary.stat().st_dev == volume.stat().st_dev
+            if not ring:
+                continue
+            for path, owner in _table_directory_stores(
+                replica, group, identity, "raft"
+            ):
+                report = _verify_directory_key(
+                    cluster.cli_binary, path, owner, ring, "test"
+                )
+                assert owner not in observed
+                observed[owner] = report["store_id"]
+            _assert_markers_absent(primary, markers)
+            if full_text:
+                _assert_protected_text_segments(primary)
+    if not ring:
+        return {}
+    assert (
+        len(observed)
+        == len(set(observed.values()))
+        == len(cluster.data_node_ids)
+        * (2 * len(groups) + (1 + len(groups) if projection_ring else 0))
+    )
+    return observed
+
+
 def _assert_quepaxa_table_protection(cluster, groups, markers, *, full_text=False):
     keyring = Path(cluster.process_env["ANTFLY_QUEPAXA_PRIMARY_KEYRING"])
     key_id = json.loads(keyring.read_text())["active"]
@@ -3528,13 +3594,7 @@ def _assert_quepaxa_table_protection(cluster, groups, markers, *, full_text=Fals
             for path, owner in table_stores:
                 verify_store(path, owner, keyring, key_id)
             if full_text:
-                index = table_stores[0][0] / "indexes" / "full_text_index_v0"
-                segments = list((index / "segments").glob("*.seg"))
-                assert segments, index
-                for segment in segments:
-                    with segment.open("rb") as stream:
-                        stream.seek(-84, os.SEEK_END)
-                        assert stream.read(5) == b"AFSR\x01", segment
+                _assert_protected_text_segments(table_stores[0][0])
             journal = root / f"group-{group}" / f"node-{node}" / "wal"
             assert (journal / "wal.protection").is_file()
             # These drills keep the original membership at epoch one. Bind
@@ -3587,6 +3647,51 @@ def test_encrypted_five_voter_merge_recovers_full_text(three_by_three_backup_clu
     _exercise_encrypted_document_merge(three_by_three_backup_cluster)
 
 
+def _document_term_matches(session, api_url, table, term, expected, observations):
+    response = session.post(
+        f"{api_url}/tables/{table}/query",
+        json={
+            "full_text_search": {"match": {"field": "title", "text": term}},
+            "limit": 8,
+        },
+        timeout=5,
+    )
+    if response.status_code in (404, 409, 503):
+        status = f"HTTP {response.status_code}"
+    else:
+        replies = _check_response(response)["responses"]
+        assert len(replies) == 1
+        ids = [hit["_id"] for hit in replies[0]["hits"]["hits"]]
+        total = replies[0]["hits"]["total"]["value"]
+        if ids == expected and total == len(expected):
+            return True
+        status = f"expected {expected}, got {ids} with total {total}"
+    observations[status] = observations.get(status, 0) + 1
+    return False
+
+
+def _assert_document_terms(cluster, session, table, voters, terms, documents):
+    for index in voters:
+        api_url = cluster.data_api_urls[index]
+        for term in terms:
+            expected = [key for key, row in documents.items() if row["title"] == term]
+            observations = {}
+            assert wait_until(
+                partial(
+                    _document_term_matches,
+                    session,
+                    api_url,
+                    table,
+                    term,
+                    expected,
+                    observations,
+                ),
+                timeout_s=30,
+            ), (
+                f"voter {index}, expected {len(expected)} hits, {observations}\n{cluster.debug_logs()}"
+            )
+
+
 def _exercise_encrypted_document_merge(cluster):
     terms = [secrets.token_hex(24) for _ in range(4)]
     documents = {
@@ -3611,7 +3716,7 @@ def _exercise_encrypted_document_merge(cluster):
     def audit():
         nonlocal stores
         markers = [term.encode() for term in terms]
-        observed = _assert_quepaxa_table_protection(
+        observed = _assert_table_protection(
             cluster,
             merged[1],
             markers + [base64.b64encode(marker) for marker in markers],
@@ -3629,33 +3734,8 @@ def _exercise_encrypted_document_merge(cluster):
         _assert_group_local_rows(cluster, merged, documents, voters=voters)
         verify_index(voters)
 
-    def indexed(api_url, term, expected):
-        response = session.post(
-            f"{api_url}/tables/{table}/query",
-            json={
-                "full_text_search": {"match": {"field": "title", "text": term}},
-                "limit": 8,
-            },
-            timeout=5,
-        )
-        if response.status_code in (404, 409, 503):
-            return False
-        replies = _check_response(response)["responses"]
-        return (
-            len(replies) == 1
-            and [hit["_id"] for hit in replies[0]["hits"]["hits"]] == expected
-        )
-
     def verify_index(voters):
-        for index in voters:
-            api_url = cluster.data_api_urls[index]
-            for term in terms:
-                expected = [
-                    key for key, row in documents.items() if row["title"] == term
-                ]
-                assert wait_until(
-                    lambda: indexed(api_url, term, expected), timeout_s=30
-                ), cluster.debug_logs()
+        _assert_document_terms(cluster, session, table, voters, terms, documents)
 
     with requests.Session() as session:
         verify_index(all_voters)
@@ -3876,6 +3956,9 @@ def _exercise_cold_split_writes(
             }
             for index in range(96)
         }
+        if rotate_quorum:
+            for row in rows.values():
+                row["title"] = secrets.token_hex(24)
         _batch_cluster_docs_when_writable(cluster, session, table, inserts=rows)
         split = wait_until(
             lambda: cluster.fully_replicated_topology(table, shard_count=2),
@@ -3933,28 +4016,34 @@ def _exercise_cold_split_writes(
         # Reopen both split ranges on a cold data majority. In the
         # first-write scenario, also reopen the catalog on a cold majority
         # whose original node is offline.
-        if cold_catalog:
-            cluster.restart_cold_majority(metadata=True)
         data_count = len(cluster.data_node_ids)
         quorum = data_count // 2 + 1
 
         if rotate_quorum:
+            terms = [rows[key]["title"] for key in update_keys + deletes]
             for row in changes.values():
-                row["marker"] = secrets.token_hex(24)
+                row["title"] = secrets.token_hex(24)
+            terms.extend(row["title"] for row in changes.values())
+            _assert_document_terms(
+                cluster, session, table, range(data_count), terms, rows
+            )
+        if cold_catalog:
+            cluster.restart_cold_majority(metadata=True)
         store_ids = None
 
         def inspect_stopped():
             nonlocal store_ids
-            if verify_protection and cluster.backend == "quepaxa":
+            if verify_protection and (cluster.backend == "quepaxa" or rotate_quorum):
                 sentinels = [
                     rows[key]["payload"][:48].encode() for key in ("doc:000", "doc:095")
                 ]
                 if rotate_quorum:
-                    sentinels.extend(row["marker"].encode() for row in changes.values())
-                observed = _assert_quepaxa_table_protection(
+                    sentinels.extend(term.encode() for term in terms)
+                observed = _assert_table_protection(
                     cluster,
                     split[1],
                     sentinels + [base64.b64encode(value) for value in sentinels],
+                    full_text=rotate_quorum,
                 )
                 if store_ids is None:
                     store_ids = observed
@@ -4083,7 +4172,15 @@ def _exercise_cold_split_writes(
                 for key in deletes:
                     check_row(cluster.data_api_urls[voter], key, None)
             # Routed reads alone could all hit the overlapping voter.
-            _assert_group_local_rows(cluster, split, changes, voters=next_quorum)
+            _assert_local_rows_at(
+                cluster,
+                snapshot,
+                cluster.data_urls,
+                split,
+                changes | dict.fromkeys(deletes),
+                voters=next_quorum,
+            )
+            _assert_document_terms(cluster, session, table, next_quorum, terms, changes)
             for voter in next_quorum:
                 cluster.data_procs[voter].kill()
             for voter in next_quorum:
@@ -4264,53 +4361,7 @@ def _verify_cold_index_transition(cluster, session, table, version, topology, ro
 
     def audit():
         nonlocal stores
-        if cluster.backend == "raft":
-            # Raft always requires host volume protection. Check both ranges on
-            # every disk, including the voter that missed the replacement.
-            volume = cluster.root.parent
-            assert volume.is_mount()
-            assert cluster.process_env["TMPDIR"] == str(volume)
-            ring = cluster.process_env.get("ANTFLY_RAFT_PRIMARY_KEYRING")
-            projection_ring = cluster.process_env.get("ANTFLY_RAFT_DATA_KEYRING")
-            observed = {}
-            for node in cluster.data_node_ids:
-                replica = cluster.root / f"data-{node}-replicas"
-                if ring:
-                    identity = (replica / "root_identity.checkpoint").read_bytes()
-                    assert identity.startswith(b"AFROOTI1") and len(identity) == 32
-                if projection_ring:
-                    for path, owner in _raft_apply_directories(
-                        replica, topology[1], identity
-                    ):
-                        report = _verify_directory_key(
-                            cluster.cli_binary, path, owner, projection_ring, "test"
-                        )
-                        assert owner not in observed
-                        observed[owner] = report["store_id"]
-                        _assert_markers_absent(path, markers)
-                for group in topology[1]:
-                    primary = replica / f"group-{group}" / "table-db"
-                    assert primary.stat().st_dev == volume.stat().st_dev
-                    if not ring:
-                        continue
-                    for path, owner in _table_directory_stores(
-                        replica, group, identity, "raft"
-                    ):
-                        report = _verify_directory_key(
-                            cluster.cli_binary, path, owner, ring, "test"
-                        )
-                        assert owner not in observed
-                        observed[owner] = report["store_id"]
-                    _assert_markers_absent(primary, markers)
-            if not ring:
-                return
-            assert (
-                len(observed)
-                == len(set(observed.values()))
-                == len(cluster.data_node_ids) * (7 if projection_ring else 4)
-            )
-        else:
-            observed = _assert_quepaxa_table_protection(cluster, topology[1], markers)
+        observed = _assert_table_protection(cluster, topology[1], markers)
         if stores is None:
             stores = observed
         else:
@@ -4813,6 +4864,38 @@ def test_raft_encrypted_checkpoint_catches_up_offline_voter(monkeypatch, data_vo
             assert all(
                 counter(i, "directory_checkpoint_installs") == 0 for i in laggards
             )
+        finally:
+            cluster.stop()
+
+
+@e2e_resource("antfly_process")
+@pytest.mark.parametrize("transition", ["split", "merge"])
+def test_encrypted_raft_document_cold_majorities(monkeypatch, transition):
+    from encrypted_volumes import encrypted_image
+
+    binary = resolve_binary_path(os.environ.get("ANTFLY_BIN", str(DEFAULT_ANTFLY_BIN)))
+    with encrypted_image(f"raft-doc-{transition}") as work:
+        monkeypatch.setenv("TMPDIR", str(work))
+        cluster = ThreeByThreeBackupCluster(
+            binary,
+            backend="raft",
+            root_parent=work,
+            protect_primary=True,
+            protect_raft_transfer=True,
+            data_voters=5,
+            automatic_split_bytes=32 * 1024 if transition == "split" else None,
+        )
+        try:
+            if transition == "split":
+                _exercise_cold_split_writes(
+                    cluster,
+                    write_before_restart=False,
+                    cold_catalog=True,
+                    verify_protection=True,
+                    rotate_quorum=True,
+                )
+            else:
+                _exercise_encrypted_document_merge(cluster)
         finally:
             cluster.stop()
 

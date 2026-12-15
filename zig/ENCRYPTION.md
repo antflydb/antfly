@@ -167,6 +167,22 @@ split, a second cold majority recovered updates and deletions with just
 one voter in common with the committing majority. Direct local reads
 checked the updated rows on both formerly lagging voters. These tests
 use different majorities of the same membership.
+
+Replicated splits can retain old full-text postings on the source.
+Native text search now checks candidate ownership against the shard’s
+half-open range before selecting the page and counting hits. An existing
+key policy must also admit the candidate. On encrypted APFS, stripped
+Debug CLI `bee133257881` passed five-voter Raft and QuePaxa split drills.
+The tests check exact IDs and totals at the split boundary, update and
+delete documents on both sides, then verify direct reads and routed
+searches on a second cold majority. They authenticate the directory
+keys and check protected segment footers while the voters are stopped.
+The same build passed both five-voter document merge drills and the
+Raft indexed relational split and merge drills with protected transfer.
+Corpus statistics used for distributed relevance scoring can still
+include retained postings. The drills do not establish score parity
+with a freshly rebuilt index.
+
 On encrypted APFS, stripped Debug CLI `c50c411ebe38` passed the
 three- and five-voter relational split and merge drills. In both
 five-voter cases, the first cold majority replaced indexed values in
