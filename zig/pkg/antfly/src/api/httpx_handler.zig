@@ -14843,15 +14843,17 @@ pub const RecoveryDocumentProbe = struct {
         self.auth.store.deinit();
     }
 
-    pub fn checkStorageBusy(self: *@This()) !void {
+    pub fn checkStorageBusy(self: *@This(), id: []const u8, query: []const u8) !void {
         const alloc = std.testing.allocator;
         var handler = AntflyApiHandler{ .api_server = &self.server };
-        var request = try httpx.Request.init(alloc, .GET, "http://127.0.0.1/db/v1/tables/docs/documents/last");
+        const url = try std.fmt.allocPrint(alloc, "http://127.0.0.1/db/v1/tables/docs/documents/{s}{s}", .{ id, query });
+        defer alloc.free(url);
+        var request = try httpx.Request.init(alloc, .GET, url);
         defer request.deinit();
         try request.headers.append("authorization", self.headers[0].?);
         var ctx = httpx.Context.init(alloc, undefined, &request);
         defer ctx.deinit();
-        var result = try handler.lookupKey(&ctx, "docs", "last", .{});
+        var result = try handler.lookupKey(&ctx, "docs", id, .{});
         defer result.deinit();
         try std.testing.expectEqual(@as(u16, 503), result.status.code);
         try std.testing.expectEqualStrings(public_table_http.storage_read_temporarily_unavailable_body, result.body.?);
