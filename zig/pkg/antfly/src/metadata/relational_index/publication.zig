@@ -415,7 +415,7 @@ pub const SignedReceipt = struct {
         // Grants carry only a reference checked against the metadata commitment.
         // ACK admission and StoredProof.decode verify the detached signature.
         if (self.mldsa87) |binding| {
-            if (self.proof.authority != .raft or std.mem.allEqual(u8, &binding.key_id, 0) or std.mem.allEqual(u8, &binding.evidence, 0)) return error.InvalidIndexOwnerReceipt;
+            if (std.mem.allEqual(u8, &binding.key_id, 0) or std.mem.allEqual(u8, &binding.evidence, 0)) return error.InvalidIndexOwnerReceipt;
         }
     }
 
@@ -782,7 +782,7 @@ pub const Ack = struct {
     }
 
     pub fn countersign(self: *Ack, a: Allocator, pq: *const signing_keys.PqIdentity) !void {
-        if (self.signed.mldsa87 != null or self.signed.proof.authority != .raft or
+        if (self.signed.mldsa87 != null or
             self.signed.proof.identity.root_incarnation != pq.root_incarnation) return error.InvalidIndexOwnerReceipt;
         try self.validate();
         const canonical = try StoredProof.encodeCanonical(self.signed, self.validation, self.installation, self.cancellation, self.terminal);
@@ -3409,7 +3409,7 @@ test "relational index publication signatures bind owner authority position and 
         const encoded = try signed.encode();
         try std.testing.expectEqual(@as(usize, 512), encoded.len);
         try std.testing.expectEqualDeep(signed, try SignedReceipt.decode(&encoded));
-        if (authority == .raft) {
+        {
             const pq_seed: [32]u8 = @splat(91);
             const public = (try signing_keys.MLDSA87.KeyPair.generateDeterministic(pq_seed)).public_key.toBytes();
             const pq: signing_keys.PqIdentity = .{ .seed = pq_seed, .root_incarnation = root.root_incarnation, .key_id = signing_keys.pqKeyId(&public) };

@@ -166,12 +166,15 @@ pub const NativeView = struct {
     binding_digest: [32]u8,
     native_pin: ?@import("antfly_local_sources").common_topology_records.RelationPersistence.PhysicalPin = null,
 
+    /// Set only for publication ACKs. Other proof families use their own policy.
+    ack_pq_key_id: ?[32]u8 = null,
+
     pub fn nativeJsonSkipField(self: @This(), comptime name: []const u8) bool {
-        return std.mem.eql(u8, name, "native_pin") and self.native_pin == null;
+        return (std.mem.eql(u8, name, "native_pin") and self.native_pin == null) or
+            (std.mem.eql(u8, name, "ack_pq_key_id") and self.ack_pq_key_id == null);
     }
-    pub fn jsonStringify(self: @This(), writer: anytype) !void {
-        if (self.native_pin) |pin| return writer.write(.{ .identity = self.identity, .reporter_incarnation = self.reporter_incarnation, .binding_digest = self.binding_digest, .native_pin = pin });
-        return writer.write(.{ .identity = self.identity, .reporter_incarnation = self.reporter_incarnation, .binding_digest = self.binding_digest });
+    pub fn jsonStringify(self: @This(), writer: anytype) @TypeOf(writer.*).Error!void {
+        try enrollment.writeFields(self, writer);
     }
 
     pub fn validate(self: @This(), metadata_incarnation: @import("antfly_local_sources").metadata_incarnation.MetadataClusterIncarnation) !void {

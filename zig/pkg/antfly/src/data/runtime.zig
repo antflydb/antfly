@@ -21855,7 +21855,7 @@ pub const DataServer = struct {
         // proposals. Never dispatch them through an unconfigured authority.
         const owners = try self.ensureKernelOwnerSource();
         var result = try antfly.public_api.relational_index_owner_execution.claimStep(alloc, owners, &self.status_source, table_name, request, context);
-        if (result.needsSigning()) self.signNativeIndexOwnerResult(alloc, &result);
+        if (result.needsSigning()) self.signNativeIndexOwnerResult(alloc, request, &result);
         return result;
     }
 
@@ -22005,7 +22005,7 @@ pub const DataServer = struct {
         var result = try antfly.public_api.relational_index_owner_execution.step(alloc, owners, &self.status_source, table_name, request, context);
         // The effect may already be committed. A missing/replaced signing key
         // must not turn that progress into an apparent failed mutation.
-        if (result.needsSigning()) self.signNativeIndexOwnerResult(alloc, &result);
+        if (result.needsSigning()) self.signNativeIndexOwnerResult(alloc, request, &result);
         return result;
     }
 
@@ -22541,7 +22541,7 @@ pub const DataServer = struct {
         return .{ .group_id = group_id, .namespace = namespace, .reporter = .{ .node_id = registration.node_id, .store_id = registration.store_id }, .reporter_incarnation = reporter, .replica_id = record.replica_id, .replica_catalog_revision = point.token.revision, .root_generation = root_generation, .leader_term = proof.term, .completed_index = proof.applied_index };
     }
 
-    fn signNativeIndexOwnerResult(self: *DataServer, alloc: std.mem.Allocator, result: anytype) void {
+    fn signNativeIndexOwnerResult(self: *DataServer, alloc: std.mem.Allocator, request: anytype, result: anytype) void {
         const registration = self.store_registration orelse {
             result.signingFailed(.identity_unavailable);
             return;
@@ -22564,6 +22564,20 @@ pub const DataServer = struct {
             result.signingFailed(.identity_unavailable);
             return;
         };
+        if (comptime @hasDecl(@TypeOf(result.*), "nativeAckView")) {
+            if (result.nativeAckView()) |view| if (view.ack_pq_key_id != null) {
+                const signing = @import("antfly_local_sources").storage_db_root_signing_identity;
+                var pq = (signing.loadPqIdentity(alloc, io, self.write_source.replica_root_dir, view.identity.root_incarnation) catch null) orelse {
+                    result.signingFailed(.identity_unavailable);
+                    return;
+                };
+                defer std.crypto.secureZero(u8, &pq.seed);
+                result.signNativeHybrid(request, root, registration.node_id, registration.store_id, reporter, &pq) catch |err| {
+                    result.signingFailed(if (err == error.IndexOwnerReceiptChanged or err == error.InvalidGenerationPublication) .authority_changed else .signing_failed);
+                };
+                return;
+            };
+        }
         result.signNative(root, registration.node_id, registration.store_id, reporter) catch |err| {
             result.signingFailed(if (err == error.IndexOwnerReceiptChanged or err == error.InvalidGenerationPublication) .authority_changed else .signing_failed);
         };

@@ -4864,7 +4864,7 @@ test "relational index publication admission requires its own coordinated decode
         "{\"signed\":",
     }) |bytes| {
         const hybrid: metadata_storage.TransitionCommand = .{ .ack_relational_index_publication = bytes };
-        try std.testing.expectEqual(metadata_topology_protocol.raft_index_ack_pq_version, try transitionRequiredCoordinatedDecoderVersion(std.testing.allocator, hybrid));
+        try std.testing.expectEqual(metadata_topology_protocol.index_ack_pq_version, try transitionRequiredCoordinatedDecoderVersion(std.testing.allocator, hybrid));
     }
     const delivery: metadata_storage.TransitionCommand = .{ .accept_relational_index_delivery = "{}" };
     try std.testing.expectEqual(metadata_topology_protocol.index_delivery_version, (try transitionRequiredCoordinatedDecoderVersion(std.heap.page_allocator, delivery)));

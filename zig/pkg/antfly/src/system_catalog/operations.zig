@@ -982,7 +982,7 @@ pub fn mutateSqlView(svc: anytype, alloc: std.mem.Allocator, context: operation.
 // rolling upgrade. Only a decoder incompatibility permits an older policy.
 fn activateStoreRootProofDecoders(svc: anytype, context: operation.RequestContext) !void {
     const service = @import("../metadata/service.zig");
-    for ([_]u16{ protocol.raft_index_ack_pq_version, protocol.sql_binding_pq_version, protocol.initial_fk_retirement_pq_version }) |version| {
+    for ([_]u16{ protocol.index_ack_pq_version, protocol.sql_binding_pq_version, protocol.initial_fk_retirement_pq_version }) |version| {
         service.ensureDurableDecoderActivation(svc, context, version) catch |err| switch (err) {
             error.TableTopologyProtocolUpgradeRequired => continue,
             else => return err,
@@ -1005,7 +1005,7 @@ test "store root enrollment activates the newest supported proof policy" {
             if (required > self.ceiling) return error.TableTopologyProtocolUpgradeRequired;
         }
     };
-    const versions = [_]u16{ protocol.raft_index_ack_pq_version, protocol.sql_binding_pq_version, protocol.initial_fk_retirement_pq_version, protocol.native_restore_mldsa87_version };
+    const versions = [_]u16{ protocol.index_ack_pq_version, protocol.sql_binding_pq_version, protocol.initial_fk_retirement_pq_version, protocol.native_restore_mldsa87_version };
     const context: operation.RequestContext = .{ .deadline_ns = 1 };
     for (versions, 1..) |ceiling, expected| {
         var probe: Probe = .{ .ceiling = ceiling };
@@ -1737,7 +1737,7 @@ pub fn acknowledgeRelationalIndexOwner(svc: anytype, alloc: std.mem.Allocator, c
     if (!context.index_publication_authority) return error.Forbidden;
     try context.ensureActive();
     try request.validate();
-    const required = if (request.signed.mldsa87 != null or request.owner_mldsa87 != null) protocol.raft_index_ack_pq_version else protocol.index_publication_head_version;
+    const required = if (request.signed.mldsa87 != null or request.owner_mldsa87 != null) protocol.index_ack_pq_version else protocol.index_publication_head_version;
     const readiness = try svc.ensureTableTopologyProtocolReadyWithContext(context, required);
     try svc.ensureLinearizableReadWithContext(context);
     svc.lockCatalogMutation();
