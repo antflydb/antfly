@@ -66,3 +66,24 @@ pub fn FrameWriter(comptime Owner: type, comptime mode: Framing, comptime emit: 
         }
     };
 }
+
+/// Independent, bounded records. The caller supplies a domain-specific key
+/// and a trusted record identity. The nonce and tag never alias the payload.
+/// A fresh random nonce permits replacement without a durable counter.
+pub const DetachedFrame = struct {
+    const Aead = std.crypto.aead.chacha_poly.XChaCha20Poly1305;
+    pub const Key = [Aead.key_length]u8;
+    pub const Header = [Aead.nonce_length + Aead.tag_length]u8;
+
+    pub fn seal(io: std.Io, key: *const Key, identity: []const u8, bytes: []u8) !Header {
+        var header: Header = undefined;
+        try io.randomSecure(header[0..Aead.nonce_length]);
+        Aead.encrypt(bytes, header[Aead.nonce_length..], bytes, identity, header[0..Aead.nonce_length].*, key.*);
+        return header;
+    }
+
+    pub fn open(key: *const Key, identity: []const u8, header: Header, bytes: []u8) !void {
+        errdefer std.crypto.secureZero(u8, bytes);
+        try Aead.decrypt(bytes, bytes, header[Aead.nonce_length..].*, identity, header[0..Aead.nonce_length].*, key.*);
+    }
+};

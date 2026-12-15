@@ -4924,11 +4924,7 @@ pub const ApiHttpServer = struct {
                 .max_seekable_bytes = if (cfg.node_config) |config| config.lake_indexes.text_cache.max_seekable_artifact_bytes else 64 * 1024 * 1024 * 1024,
                 .heap_budget = .{ .backing = platform.allocator.processAllocator(std.heap.smp_allocator), .limit = if (cfg.node_config) |config| config.lake_indexes.text_cache.max_heap_bytes else 256 * 1024 * 1024 },
             },
-            .lake_read_cache = @import("antfly_local_sources").serverless_query_lake_serving_cache.Cache.initWithPersistence(
-                owner_alloc,
-                if (cfg.node_config) |config| config.lake_cache.max_memory_bytes else 64 * 1024 * 1024,
-                if (common_config.Config.allowsPlaintextLakeCache(cfg.node_config)) .plaintext else .memory_only,
-            ),
+            .lake_read_cache = @import("antfly_local_sources").serverless_query_lake_serving_cache.Cache.initForNode(owner_alloc, cfg.node_config),
             .embedding_provider_runtime = managed_embedder.ProviderRuntime.init(owner_alloc, api_io),
             .mcp_sessions = mcp.InMemorySessionStore.initWithOptions(owner_alloc, api_io, .{
                 .now_ns_fn = protocolStoreNowNs,

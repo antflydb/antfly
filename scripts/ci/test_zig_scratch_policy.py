@@ -67,10 +67,12 @@ REVIEWED = [
     ("antfly/src/api/lake_execution_qualification_support.zig", "set", "writeFile"),
     # Cursor.openFile selects an ordered tree range by file number.
     *[("antfly/src/api/lake_index_public_order.zig", "next", "openFile")] * 3,
+    ("antfly-embedded/src/common/lake_cache_key.zig", "mount", "createFileAtomic"),
+    ("antfly-embedded/src/common/lake_cache_key.zig", "mount", "writeStreamingAll"),
     # The runtime probe inherits the same node policy as the HTTP server.
     (
-        "antfly/src/api/lake_execution_runtime_probe.zig",
-        "runParquet",
+        "antfly-embedded/src/serverless/query/lake_serving_cache.zig",
+        "initForNode",
         "initWithPersistence",
     ),
     (
@@ -78,8 +80,8 @@ REVIEWED = [
         "initializePersistent",
         "initWithPolicyAndResources",
     ),
-    # This persistent cache relies on volume protection. Its checksum and
-    # eviction priority do not encrypt data. Keep new direct I/O reviewable.
+    # Only plaintext owners can map entries. Both formats share the bounded
+    # positional reader and atomic publication path.
     (RANGE_CACHE, "readMapped", "openFile"),
     (RANGE_CACHE, "readMapped", "mmap"),
     (RANGE_CACHE, "initializeInventory", "createFile"),
@@ -183,6 +185,11 @@ class StorageKeyPolicy(unittest.TestCase):
         path = ROOT / "antfly-embedded/src/common/directory_key.zig"
         production = path.read_text().split('\ntest "', 1)[0]
         self.assertEqual(list(record_operations(production)), ["KeyEnvelopeSet"])
+
+    def test_lake_cache_keys_use_fixed_size_envelopes(self):
+        path = ROOT / "antfly-embedded/src/common/lake_cache_key.zig"
+        production = path.read_text().split('\ntest "', 1)[0]
+        self.assertEqual(list(record_operations(production)), ["KeyEnvelope"])
 
     def test_direct_and_aliased_record_operations(self):
         source = """

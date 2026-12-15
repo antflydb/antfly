@@ -1726,6 +1726,11 @@ components:
           type: string
           minLength: 1
           description: Defaults to cache/lake-ranges beneath local storage, or the Lite file directory.
+        keyring_path:
+          type: string
+          minLength: 1
+          maxLength: 4096
+          description: Absolute path to a dedicated wrapping keyring for encrypted disk entries. Protected nodes without this setting use memory and source reads only.
         max_memory_bytes:
           type: integer
           format: int64

@@ -3292,17 +3292,6 @@ source files, local database directories, downloads, disposable read
 caches, path names, upload inventories and file sizes need separate
 protection. Continue to encrypt the underlying volumes.
 
-The [lake serving cache](pkg/antfly-embedded/src/serverless/query/lake_serving_cache.zig)
-shares ranges across tables. Nodes configured with artifact protection,
-primary, snapshot or Lite keys, managed field or grant settings, or a
-keyed replication spool use memory and source reads only. A server without
-node configuration also takes this path. The cache reports
-`LakeCacheEncryptionRequired` and leaves existing disk entries unopened,
-even with an explicit cache directory. On upgrade, retire old plaintext
-cache directories separately after stopping their owners. Unprotected
-nodes with disk caching enabled can still map files directly.
-[Cache startup and cold-read tests](pkg/antfly/src/api/lake_sql_integration_test.zig)
-
 Raft and QuePaxa use the same catalog handlers for source ownership,
 reader leases and retained generation cleanup. Lifecycle writes require
 the internal administrative grant and an exact revision. QuePaxa retries
@@ -3318,6 +3307,62 @@ rekeyed copy published a newer revision with the same five ranked IDs.
 The last restart recovered that revision with the predecessor directory
 and keyring offline. The external Parquet source stayed online. Multi-host
 filesystem durability and locking still require separate qualification.
+
+#### Encrypted lake range cache
+
+The [serving cache](pkg/antfly-embedded/src/serverless/query/lake_serving_cache.zig)
+shares object ranges across tables. To retain ranges across restarts,
+configure an absolute path to a dedicated wrapping keyring on each node.
+
+```json
+{
+  "lake_cache": {
+    "root": "/var/lib/antfly/cache/lake-ranges",
+    "keyring_path": "/run/antfly/keys/lake-cache.json"
+  }
+}
+```
+
+The cache creates a private `encrypted-v1` subdirectory. It acquires
+the owner lock there and opens [one envelope](pkg/antfly-embedded/src/common/lake_cache_key.zig)
+bound to the canonical path. The mounted key supplies separate keys for
+filenames, payloads and the restart inventory. The worker seals each
+queued range in place with XChaCha20-Poly1305 before opening a temporary
+file. Each range costs 48 bytes above its payload. The authenticated
+identity includes the full cache key. The filenames expose eviction
+priority and equality within this owner. File sizes, counts and timing
+remain visible. Keep the volume encrypted.
+
+A cold hit authenticates one bounded range into memory and checks the
+provider digest when available. Encrypted ranges never use direct file
+mappings. A failed integrity check evicts the range. A failed key mount
+leaves the disk tier unavailable and queries use memory and source reads.
+Check `antfly_lake_cache_disk_hits_total` and
+`antfly_lake_cache_disk_init_failures_total` after startup.
+
+Without a cache keyring, a node configured for artifact protection,
+primary, snapshot or Lite keys, managed fields or grants, or a keyed
+replication spool reports `LakeCacheEncryptionRequired` and uses memory
+and source reads only. Servers without node configuration behave the
+same way. Unprotected nodes can still map plaintext entries directly.
+Enrollment leaves earlier plaintext files untouched. Retire those files
+separately after stopping their owners.
+
+The cache is disposable. Exclude it from backups. Changing the active
+wrapping key alone leaves an existing envelope dependent on its former
+key. To retire that key or move a cache, stop the owner, discard just
+the encrypted cache directory and let the node rebuild from source.
+Stopping the owner also clears its mounted keys. Revoking provider
+access alone does not invalidate a running cache.
+[Cache startup and cold-read tests](pkg/antfly/src/api/lake_sql_integration_test.zig)
+
+Stripped Debug CLI `6e52e44ecebe` passed all six
+[lake recovery cases](e2e/antfly/test_lake_sql.py) on macOS arm64.
+The standalone `encrypted-cache` case inspected the stopped cache files
+after a crash and observed a disk hit with zero mapping hits on restart
+after the artifact key was rewrapped. The Raft, QuePaxa and v0.3.10
+upgrade cases exercised artifact recovery without a disk cache keyring.
+They do not establish encrypted disk reuse on every clustered reader.
 
 #### Diagnosing a failed artifact mount
 

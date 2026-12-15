@@ -297,6 +297,8 @@ pub const PersistentObjectRangeCacheEnqueueResult = enum {
 const CacheDropReason = enum { policy, queue, memory, capacity, allocation, closing };
 
 pub const PersistentObjectRangeCacheResources = struct {
+    /// Borrowed during initialization only. Unwrap once under the root lock.
+    keyring_path: ?[]const u8 = null,
     /// Called without the disk-cache mutex when eviction is blocked by pins.
     /// Release one idle consumer lease and return true only on progress.
     /// The callback owner must outlive the write worker.
@@ -348,7 +350,11 @@ pub const PersistentObjectRangeCache = struct {
         const internal_alloc = cacheAllocator();
         const state = try internal_alloc.create(PersistentObjectRangeCacheState);
         errdefer internal_alloc.destroy(state);
-        const owned_root = try internal_alloc.dupe(u8, root_dir);
+        // Never admit or overwrite a legacy plaintext inventory on enrollment.
+        const owned_root = if (resources.keyring_path != null)
+            try std.fs.path.join(internal_alloc, &.{ root_dir, "encrypted-v1" })
+        else
+            try internal_alloc.dupe(u8, root_dir);
         errdefer internal_alloc.free(owned_root);
         state.* = .{
             .alloc = internal_alloc,
@@ -359,7 +365,8 @@ pub const PersistentObjectRangeCache = struct {
             .reclaim_idle = resources.reclaim_idle,
         };
         errdefer if (state.owner_lock) |file| file.close(io);
-        try state.initializeInventory();
+        errdefer state.wipeKeys();
+        try state.initializeInventory(resources.keyring_path);
         errdefer state.deinitInventory();
         // Reads and startup inventory do not need a writer. Admit the
         // optional worker lazily on the first queued write so executor
@@ -379,6 +386,7 @@ pub const PersistentObjectRangeCache = struct {
         // hint is consumed before serving; a crash always falls back to scan.
         state.saveInventoryCheckpoint() catch {};
         state.deinitInventory();
+        state.wipeKeys();
         state.pending.deinit(state.alloc);
         state.queue.deinit(state.alloc);
         if (state.owner_lock) |file| file.close(io);
@@ -386,6 +394,10 @@ pub const PersistentObjectRangeCache = struct {
         const internal_alloc = state.alloc;
         internal_alloc.destroy(state);
         self.* = undefined;
+    }
+
+    pub fn isEncrypted(self: *const PersistentObjectRangeCache) bool {
+        return self.state.keys != null;
     }
 
     pub fn configuredPolicy(self: *const PersistentObjectRangeCache) PersistentObjectRangeCachePolicy {
@@ -449,6 +461,7 @@ pub const PersistentObjectRangeCache = struct {
             path,
             cache_key,
             expected_len,
+            if (state.keys) |*keys| keys else null,
         ) catch |err| switch (err) {
             error.OutOfMemory => return err,
             error.FileNotFound, error.InvalidPersistentObjectRangeCache => {
@@ -462,8 +475,15 @@ pub const PersistentObjectRangeCache = struct {
             },
         };
         errdefer alloc.free(payload.bytes);
+        // The AEAD already authenticates ranges without a provider digest.
+        // A supplied content digest remains an independent integrity check.
+        if (payload.digest == null and expected_digest == null) {
+            try context.ensureActive();
+            state.recordReadHit();
+            return payload.bytes;
+        }
         const actual = try context.sha256(payload.bytes);
-        if (!std.crypto.timing_safe.eql([32]u8, payload.digest, actual) or
+        if ((payload.digest != null and !std.crypto.timing_safe.eql([32]u8, payload.digest.?, actual)) or
             (expected_digest != null and !std.mem.eql(u8, &actual, &expected_digest.?)))
         {
             alloc.free(payload.bytes);
@@ -509,6 +529,7 @@ pub const PersistentObjectRangeCache = struct {
         }
     };
     pub fn readMapped(self: *PersistentObjectRangeCache, alloc: Allocator, cache_key: []const u8, expected_len: usize, expected_digest: [32]u8, context: @import("lake_read_context.zig").Context) !?MappedEntry {
+        if (self.isEncrypted()) return null;
         if (comptime @import("builtin").os.tag == .freestanding or @import("builtin").os.tag == .wasi or @import("builtin").os.tag == .windows) return null;
         try context.ensureActive();
         if (expected_len > range_io.max_physical_range_read_bytes) return error.InvalidLakeRangeRead;
@@ -552,7 +573,7 @@ pub const PersistentObjectRangeCache = struct {
     }
 
     fn cachePathAlloc(self: *const PersistentObjectRangeCache, alloc: Allocator, cache_key: []const u8) ![]u8 {
-        const filename = try objectRangeCacheKeyDigestHexAlloc(alloc, cache_key);
+        const filename = try self.state.filenameAlloc(alloc, cache_key);
         defer alloc.free(filename);
         return try std.fs.path.join(alloc, &.{ self.state.root_dir, filename });
     }
@@ -596,7 +617,29 @@ fn persistentObjectRangeEntryAgeOrder(
     return if (std.mem.lessThan(u8, lhs.filename, rhs.filename)) .lt else .gt;
 }
 
+const RangeFrame = @import("antfly_platform").authenticated_stream.DetachedFrame;
+const encrypted_range_magic = "AFORC03\n";
+const encrypted_range_overhead = encrypted_range_magic.len + @sizeOf(RangeFrame.Header);
+
+const RangeKeys = struct {
+    payload: RangeFrame.Key,
+    names: [32]u8,
+    inventory: RangeFrame.Key,
+
+    fn mount(a: Allocator, io: std.Io, root: []const u8, path: []const u8, out: *RangeKeys) !void {
+        var master: [32]u8 = undefined;
+        defer std.crypto.secureZero(u8, &master);
+        try @import("../../common/lake_cache_key.zig").mount(a, io, root, path, &master);
+        const Hmac = std.crypto.auth.hmac.sha2.HmacSha256;
+        Hmac.create(&out.payload, "antfly/lake-cache/range/v1", &master);
+        Hmac.create(&out.inventory, "antfly/lake-cache/inventory/v1", &master);
+        Hmac.create(&out.names, "antfly/lake-cache/filename/v1", &master);
+    }
+};
+
 const PersistentObjectRangeCacheState = struct {
+    keys: ?RangeKeys = null,
+
     alloc: Allocator,
     root_dir: []u8,
     policy: PersistentObjectRangeCachePolicy,
@@ -617,7 +660,22 @@ const PersistentObjectRangeCacheState = struct {
     lru: std.DoublyLinkedList = .{},
     stats: PersistentObjectRangeCacheStats = .{},
 
-    fn initializeInventory(self: *PersistentObjectRangeCacheState) !void {
+    fn wipeKeys(self: *@This()) void {
+        if (self.keys) |*keys| std.crypto.secureZero(u8, std.mem.asBytes(keys));
+        self.keys = null;
+    }
+
+    fn filenameAlloc(self: *const @This(), a: Allocator, cache_key: []const u8) ![]u8 {
+        const keys = if (self.keys) |*keys| keys else return objectRangeCacheKeyDigestHexAlloc(a, cache_key);
+        var digest: [32]u8 = undefined;
+        std.crypto.auth.hmac.sha2.HmacSha256.create(&digest, cache_key, &keys.names);
+        // One public eviction-priority bit lets crash recovery rebuild the
+        // inventory without opening every range. It never grants access.
+        digest[0] = (digest[0] & 0x7f) | (if (cacheKeyProtected(cache_key)) @as(u8, 0x80) else 0);
+        return a.dupe(u8, &std.fmt.bytesToHex(digest, .lower));
+    }
+
+    fn initializeInventory(self: *PersistentObjectRangeCacheState, keyring_path: ?[]const u8) !void {
         const io = self.io;
         // Create a private leaf without changing permissions on an existing
         // configured directory (which can belong to other local tooling).
@@ -650,6 +708,10 @@ const PersistentObjectRangeCacheState = struct {
             .permissions = @fromBackingInt(@intCast(0o600)),
         });
 
+        if (keyring_path) |path| {
+            self.keys = RangeKeys{ .payload = undefined, .names = undefined, .inventory = undefined };
+            try RangeKeys.mount(self.alloc, io, self.root_dir, path, &self.keys.?);
+        }
         if (try self.restoreInventoryCheckpoint(dir)) return;
 
         var discovered = std.PriorityQueue(
@@ -707,7 +769,7 @@ const PersistentObjectRangeCacheState = struct {
                 }
                 continue;
             }
-            const protected = persistentCachedKeyProtected(io, self.alloc, dir, entry.name, self.policy.max_cache_key_bytes) catch |err| switch (err) {
+            const protected = if (self.keys != null) entry.name[0] >= '8' else persistentCachedKeyProtected(io, self.alloc, dir, entry.name, self.policy.max_cache_key_bytes) catch |err| switch (err) {
                 error.Canceled => return err,
                 else => false,
             };
@@ -771,7 +833,9 @@ const PersistentObjectRangeCacheState = struct {
     };
     const inventory_checkpoint_name = "INVENTORY.clean";
     const inventory_checkpoint_magic = "AFIC2";
-    const inventory_checkpoint_header = 5 + 8 + 16 + 16 + 32;
+    const inventory_stamp_len = 5 + 8 + 16 + 16;
+    const inventory_checkpoint_header = inventory_stamp_len + 32;
+    const encrypted_inventory_header = inventory_stamp_len + @sizeOf(RangeFrame.Header);
     const inventory_checkpoint_limit = 8 * 1024 * 1024;
 
     /// The cache root is private and held under OWNER.lock. An unchanged
@@ -793,14 +857,20 @@ const PersistentObjectRangeCacheState = struct {
         // Consume first. Failure to invalidate prevents the optional fast path
         // from being enabled; after a crash the full scan remains authoritative.
         try dir.deleteFile(io, inventory_checkpoint_name);
-        if (bytes.len < inventory_checkpoint_header or !std.mem.eql(u8, bytes[0..5], inventory_checkpoint_magic)) return false;
+        const header_len: usize = if (self.keys != null) encrypted_inventory_header else inventory_checkpoint_header;
+        if (bytes.len < header_len or !std.mem.eql(u8, bytes[0..5], inventory_checkpoint_magic)) return false;
         if (std.mem.readInt(u64, bytes[5..13], .little) != @as(u64, @intCast(stamp.inode)) or
             std.mem.readInt(i128, bytes[13..29], .little) != stamp.mtime.toNanoseconds() or
             std.mem.readInt(i128, bytes[29..45], .little) != stamp.ctime.toNanoseconds()) return false;
-        var digest: [32]u8 = undefined;
-        std.crypto.hash.sha2.Sha256.hash(bytes[inventory_checkpoint_header..], &digest, .{});
-        if (!std.mem.eql(u8, &digest, bytes[45..77])) return false;
-        const parsed = std.json.parseFromSlice([]const InventoryRecord, self.alloc, bytes[inventory_checkpoint_header..], .{}) catch return false;
+        const payload = bytes[header_len..];
+        if (self.keys) |*keys| {
+            RangeFrame.open(&keys.inventory, bytes[0..inventory_stamp_len], bytes[inventory_stamp_len..encrypted_inventory_header].*, payload) catch return false;
+        } else {
+            var digest: [32]u8 = undefined;
+            std.crypto.hash.sha2.Sha256.hash(payload, &digest, .{});
+            if (!std.mem.eql(u8, &digest, bytes[45..77])) return false;
+        }
+        const parsed = std.json.parseFromSlice([]const InventoryRecord, self.alloc, payload, .{}) catch return false;
         defer parsed.deinit();
         if (parsed.value.len > self.policy.max_entries or parsed.value.len > 65_536) return false;
         var total: u64 = 0;
@@ -850,7 +920,8 @@ const PersistentObjectRangeCacheState = struct {
         }
         const payload = try std.json.Stringify.valueAlloc(self.alloc, records[0..count], .{});
         defer self.alloc.free(payload);
-        if (payload.len > inventory_checkpoint_limit - inventory_checkpoint_header) return;
+        const header_len: usize = if (self.keys != null) encrypted_inventory_header else inventory_checkpoint_header;
+        if (payload.len > inventory_checkpoint_limit - header_len) return;
         // Creating the file changes directory timestamps. Stamp afterward;
         // writing its contents does not change its parent directory.
         const file = try dir.createFile(io, inventory_checkpoint_name, .{ .truncate = true, .permissions = @fromBackingInt(@intCast(0o600)) });
@@ -862,14 +933,16 @@ const PersistentObjectRangeCacheState = struct {
         // inventory. Unsupported metadata updates disable only this shortcut.
         try dir.setTimestamps(io, ".", .{ .modify_timestamp = .{ .new = std.Io.Timestamp.fromNanoseconds(1) } });
         const stamp = try dir.statFile(io, ".", .{});
-        var header: [inventory_checkpoint_header]u8 = undefined;
+        var header: [encrypted_inventory_header]u8 = undefined;
         header[0..5].* = inventory_checkpoint_magic.*;
         std.mem.writeInt(u64, header[5..13], @intCast(stamp.inode), .little);
         std.mem.writeInt(i128, header[13..29], stamp.mtime.toNanoseconds(), .little);
         std.mem.writeInt(i128, header[29..45], stamp.ctime.toNanoseconds(), .little);
-        std.crypto.hash.sha2.Sha256.hash(payload, header[45..77], .{});
-        try file.writePositionalAll(io, &header, 0);
-        try file.writePositionalAll(io, payload, header.len);
+        if (self.keys) |*keys| {
+            header[inventory_stamp_len..].* = try RangeFrame.seal(io, &keys.inventory, header[0..inventory_stamp_len], payload);
+        } else std.crypto.hash.sha2.Sha256.hash(payload, header[45..77], .{});
+        try file.writePositionalAll(io, header[0..header_len], 0);
+        try file.writePositionalAll(io, payload, header_len);
         if (self.policy.durability == .durable) try file.sync(io);
     }
 
@@ -891,8 +964,11 @@ const PersistentObjectRangeCacheState = struct {
         cache_key: []const u8,
         bytes: []const u8,
     ) PersistentObjectRangeCacheEnqueueResult {
-        const disk_bytes = persistentObjectRangeEncodedLen(cache_key.len, bytes.len) orelse
-            return self.recordDropped(bytes.len, .policy);
+        const disk_bytes = if (self.keys != null)
+            std.math.add(usize, encrypted_range_overhead, bytes.len) catch return self.recordDropped(bytes.len, .policy)
+        else
+            persistentObjectRangeEncodedLen(cache_key.len, bytes.len) orelse
+                return self.recordDropped(bytes.len, .policy);
         if (cache_key.len > self.policy.max_cache_key_bytes or disk_bytes > self.policy.max_total_bytes) {
             return self.recordDropped(bytes.len, .policy);
         }
@@ -1192,7 +1268,7 @@ const PersistentObjectRangeCacheState = struct {
     }
 
     fn writeQueued(self: *PersistentObjectRangeCacheState, task: PersistentObjectRangeCacheWrite) !PersistentObjectRangeCacheWriteOutcome {
-        const filename = try objectRangeCacheKeyDigestHexAlloc(self.alloc, task.cache_key);
+        const filename = try self.filenameAlloc(self.alloc, task.cache_key);
         defer self.alloc.free(filename);
         const io = self.io;
         self.mutex.lockUncancelable(io);
@@ -1231,7 +1307,11 @@ const PersistentObjectRangeCacheState = struct {
             return err;
         };
         self.mutex.unlock(io);
-        try persistentObjectRangeWriteEntryAtomicallyWithIo(
+        if (self.keys) |*keys| {
+            // The worker owns this copy. Seal before even opening the temp file.
+            const frame = try RangeFrame.seal(io, &keys.payload, task.cache_key, task.bytes);
+            try persistentObjectRangeWriteFilePartsAtomicallyWithIo(io, path, &.{ encrypted_range_magic, &frame, task.bytes }, self.policy.durability);
+        } else try persistentObjectRangeWriteEntryAtomicallyWithIo(
             io,
             path,
             task.cache_key,
@@ -1304,6 +1384,10 @@ fn persistentObjectRangeWorkerMain(state: *PersistentObjectRangeCacheState) void
         }
         state.condition.broadcast(io);
         state.mutex.unlock(io);
+        if (state.keys != null) {
+            std.crypto.secureZero(u8, task.cache_key);
+            if (outcome != .written) std.crypto.secureZero(u8, task.bytes);
+        }
         state.alloc.free(task.cache_key);
         state.alloc.free(task.bytes);
         releaseMemoryReservation(&task.memory_reservation);
@@ -1574,11 +1658,12 @@ fn persistentObjectRangeReadEntryWithIoAlloc(
     path: []const u8,
     cache_key: []const u8,
     expected_len: usize,
-) !struct { bytes: []u8, digest: [32]u8 } {
+    keys: ?*const RangeKeys,
+) !struct { bytes: []u8, digest: ?[32]u8 } {
     const digest_len = std.crypto.hash.sha2.Sha256.digest_length;
     const key_len_field = 4;
     const fixed_header_len = persistent_object_range_cache_magic.len + key_len_field + digest_len;
-    const header_len = std.math.add(usize, fixed_header_len, cache_key.len) catch
+    const header_len = if (keys != null) encrypted_range_overhead else std.math.add(usize, fixed_header_len, cache_key.len) catch
         return error.InvalidPersistentObjectRangeCache;
     const exact_len = std.math.add(usize, header_len, expected_len) catch
         return error.InvalidPersistentObjectRangeCache;
@@ -1592,6 +1677,19 @@ fn persistentObjectRangeReadEntryWithIoAlloc(
     defer file.close(io);
     if (try file.length(io) != exact_len_u64) return error.InvalidPersistentObjectRangeCache;
 
+    if (keys) |mounted| {
+        var header: [encrypted_range_overhead]u8 = undefined;
+        if (try file.readPositionalAll(io, &header, 0) != header.len or
+            !std.mem.eql(u8, header[0..encrypted_range_magic.len], encrypted_range_magic))
+            return error.InvalidPersistentObjectRangeCache;
+        const bytes = try alloc.alloc(u8, expected_len);
+        errdefer alloc.free(bytes);
+        if (try file.readPositionalAll(io, bytes, header.len) != expected_len or try file.length(io) != exact_len_u64)
+            return error.InvalidPersistentObjectRangeCache;
+        RangeFrame.open(&mounted.payload, cache_key, header[encrypted_range_magic.len..].*, bytes) catch
+            return error.InvalidPersistentObjectRangeCache;
+        return .{ .bytes = bytes, .digest = null };
+    }
     var prefix: [persistent_object_range_cache_magic.len + key_len_field]u8 = undefined;
     if (try file.readPositionalAll(io, &prefix, 0) != prefix.len)
         return error.InvalidPersistentObjectRangeCache;
@@ -11617,4 +11715,63 @@ test "external lake selected hydration reuses complete small chunks without diag
     // No tracing, async prefetch or generic one-MiB window is available. Each
     // whole chunk must still satisfy both header discovery and page payload.
     try std.testing.expectEqual(@as(u64, 2), cache.snapshot().provider_reads);
+}
+
+test "lake persistent encrypted ranges bind identity and length and never stage plaintext" {
+    const a = std.testing.allocator;
+    var threaded = std.Io.Threaded.init(a, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "ring", .data =
+        \\{"active":"one","keys":[{"id":"one","key":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]}
+    });
+    const path = try tmp.dir.realPathFileAlloc(io, "ring", a);
+    defer a.free(path);
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root);
+    const key = "private-source/never-public-12345678";
+    const other = "private-source/never-public-87654321";
+    const bytes = "not for storage in the clear at any point";
+    const resources: PersistentObjectRangeCacheResources = .{ .keyring_path = path };
+    var disk = try PersistentObjectRangeCache.initWithPolicyAndResources(io, root, .{}, resources);
+    defer disk.deinit();
+    const name = try disk.cachePathAlloc(a, key);
+    defer a.free(name);
+    const second = try disk.cachePathAlloc(a, other);
+    defer a.free(second);
+    const plain_name = try objectRangeCacheKeyDigestHexAlloc(a, key);
+    defer a.free(plain_name);
+    try std.testing.expect(!std.mem.eql(u8, std.fs.path.basename(name), plain_name));
+    // Reads and writes on an open owner must not reopen the provider.
+    try tmp.dir.deleteFile(io, "ring");
+    try std.testing.expectEqual(.enqueued, disk.enqueueWrite(key, bytes));
+    try std.testing.expectEqual(.enqueued, disk.enqueueWrite(other, bytes));
+    disk.flush();
+    const size = encrypted_range_overhead + bytes.len;
+    try std.testing.expectEqual(@as(usize, 2 * size), disk.statsSnapshot().stored_bytes);
+    const wire = try std.Io.Dir.cwd().readFileAlloc(io, name, a, .limited(size + 1));
+    defer a.free(wire);
+    try std.testing.expectEqual(size, wire.len);
+    try std.testing.expect(std.mem.indexOf(u8, wire, bytes) == null);
+    try std.testing.expect(std.mem.indexOf(u8, wire, key) == null);
+    try std.testing.expect(try disk.readMapped(a, key, bytes.len, objectRangeCacheDigest(bytes), .{ .io = io }) == null);
+    const first = (try disk.readAlloc(a, key, bytes.len)).?;
+    defer a.free(first);
+    try std.testing.expectEqualStrings(bytes, first);
+    // Even identical payloads cannot be moved to another credential scope.
+    try persistentObjectRangeWriteFileAtomically(io, second, wire, .cache_only);
+    try std.testing.expect(try disk.readAlloc(a, other, bytes.len) == null);
+    wire[wire.len - 1] ^= 1;
+    try persistentObjectRangeWriteFileAtomically(io, name, wire, .cache_only);
+    try std.testing.expect(try disk.readAlloc(a, key, bytes.len) == null);
+    try std.testing.expectEqual(@as(usize, 2), disk.statsSnapshot().corrupt_entries_removed);
+    try std.testing.expectEqual(.enqueued, disk.enqueueWrite(key, bytes));
+    disk.flush();
+    const replacement = try std.Io.Dir.cwd().readFileAlloc(io, name, a, .limited(size + 1));
+    defer a.free(replacement);
+    try std.testing.expect(!std.mem.eql(u8, wire[0..encrypted_range_overhead], replacement[0..encrypted_range_overhead]));
+    try persistentObjectRangeWriteFileAtomically(io, name, replacement[0 .. replacement.len - 1], .cache_only);
+    try std.testing.expect(try disk.readAlloc(a, key, bytes.len) == null);
 }

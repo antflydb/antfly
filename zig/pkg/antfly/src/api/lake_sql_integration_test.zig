@@ -156,6 +156,91 @@ test "external lake persistence owns its executor and reuses immutable bytes aft
     }
 }
 
+test "external lake persistence inherits cache keys across restart and fails closed on key loss" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDir(io, "cache", .default_dir);
+    const root = try tmp.dir.realPathFileAlloc(io, "cache", a);
+    defer a.free(root);
+    const ring =
+        \\{"active":"cache","keys":[{"id":"cache","key":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","cipher":"aes256-gcm"}]}
+    ;
+    try tmp.dir.writeFile(io, .{ .sub_path = "ring", .data = ring });
+    const path = try tmp.dir.realPathFileAlloc(io, "ring", a);
+    defer a.free(path);
+    const config_json = try std.json.Stringify.valueAlloc(a, .{
+        .storage = .{ .engine = "local", .local = .{ .primary_keyring_dir = "/run/antfly/keyrings" } },
+        .lake_cache = .{ .root = root, .keyring_path = path },
+    }, .{});
+    defer a.free(config_json);
+    var node = try @import("antfly_local_sources").common_config.Config.parseFromSlice(a, config_json);
+    defer node.deinit();
+    const cfg: server_mod.ApiHttpServerConfig = .{ .node_config = &node };
+    var token: u8 = 0;
+    const status: server_mod.StatusSource = .{ .ptr = &token, .vtable = &.{ .status = undefined } };
+    const bytes = "encrypted sidecar";
+    const Provider = struct {
+        calls: usize = 0,
+        fn load(raw: *anyopaque, alloc: std.mem.Allocator) ![]u8 {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.calls += 1;
+            return alloc.dupe(u8, bytes);
+        }
+    };
+    var provider: Provider = .{};
+    const loader: @import("antfly_local_sources").serverless_query_lake_serving_cache.Cache.ImmutableLoader = .{ .ptr = &provider, .load = Provider.load };
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(bytes, &digest, .{});
+    const scope: [32]u8 = @splat(9);
+    const identity = "sealed";
+    const Phase = enum { seed, unavailable, restore, uncached };
+    for ([_]Phase{ .seed, .unavailable, .restore, .uncached }) |phase| {
+        if (phase == .unavailable) try tmp.dir.deleteFile(io, "ring");
+        if (phase == .restore) try tmp.dir.writeFile(io, .{ .sub_path = "ring", .data = ring });
+        var server = server_mod.ApiHttpServer.init(a, cfg, status, null, null);
+        defer server.deinit();
+        try server.prepareLakeCache();
+        const cache = &server.lake_read_cache;
+        try cache.persistent_startup.await(server.lake_cache_io.?.io());
+        try std.testing.expect(cache.persistence == .encrypted);
+        try std.testing.expectEqual(phase != .unavailable, cache.persistentReady());
+        switch (phase) {
+            .seed, .unavailable => {
+                var lease = try cache.readImmutableBlockLease(a, scope, identity, bytes.len, digest, .{ .io = io }, loader);
+                defer lease.deinit();
+                try std.testing.expectEqualStrings(bytes, lease.bytes());
+                if (phase == .unavailable) {
+                    try std.testing.expect(cache.persistent == null);
+                    try std.testing.expect(server.requestStats().lake_range_cache.disk_unavailable != null);
+                }
+            },
+            .restore => {
+                try std.testing.expect(try cache.probeImmutableBlock(a, scope, identity, bytes.len, digest, .{ .io = io }));
+                var lookup = (try cache.lookupImmutableBlockLease(a, scope, identity, bytes.len, digest, .{ .io = io })).?;
+                defer lookup.deinit();
+                var pinned = (try cache.pinImmutableBlock(a, scope, identity, bytes.len, digest, .{ .io = io })).?;
+                defer pinned.deinit();
+                try std.testing.expect(lookup == .shared and pinned == .shared);
+                try std.testing.expectEqualStrings(bytes, pinned.bytes());
+                try std.testing.expectEqual(lookup.bytes().ptr, pinned.bytes().ptr);
+            },
+            .uncached => {
+                cache.max_bytes = 0;
+                var lease = (try cache.pinImmutableBlock(a, scope, identity, bytes.len, digest, .{ .io = io })).?;
+                defer lease.deinit();
+                try std.testing.expect(lease == .heap);
+                try std.testing.expectEqualStrings(bytes, lease.bytes());
+            },
+        }
+        try std.testing.expectEqual(@as(usize, 0), cache.mapped_bytes);
+        try std.testing.expectEqual(@as(usize, if (phase == .seed) 1 else 2), provider.calls);
+        const hits: u64 = if (phase == .restore or phase == .uncached) 1 else 0;
+        try std.testing.expectEqual(hits, server.requestStats().lake_range_cache.disk_hits);
+    }
+}
+
 const Fixture = struct {
     lake_schema: []const u8,
     native_opened: usize = 0,

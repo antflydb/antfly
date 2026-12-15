@@ -51,6 +51,8 @@ pub const Cache = struct {
     stats: Stats = .{},
     tick: u64 = 0,
     persistence: Persistence = .memory_only,
+    /// Borrowed from the node until the cache has drained and closed.
+    keyring_path: ?[]const u8 = null,
     persistent: ?parquet.PersistentObjectRangeCache = null,
     persistent_mutex: std.Io.Mutex = .init,
     persistent_retry_after_ns: i96 = 0,
@@ -58,7 +60,7 @@ pub const Cache = struct {
     persistent_startup: std.Io.Group = .init,
     persistent_startup_io: ?std.Io = null,
 
-    pub const Persistence = enum { memory_only, plaintext };
+    pub const Persistence = enum { memory_only, plaintext, encrypted };
 
     const Mapping = struct {
         cache: *Cache,
@@ -137,7 +139,12 @@ pub const Cache = struct {
         while (!self.mutex.tryLock()) std.atomic.spinLoopHint();
         self.stats.disk_init_attempts +|= 1;
         self.mutex.unlock();
+        if (resources.keyring_path != null or self.persistence == .memory_only or (self.persistence == .encrypted) != (self.keyring_path != null)) {
+            self.recordDiskUnavailable(error.LakeCacheEncryptionRequired);
+            return;
+        }
         var coordinated = resources;
+        coordinated.keyring_path = self.keyring_path;
         coordinated.reclaim_idle = .{ .ptr = self, .reclaim_one = reclaimIdleMapping };
         const disk = parquet.PersistentObjectRangeCache.initWithPolicyAndResources(io, root, policy, coordinated) catch |err| {
             if (err == error.Canceled) return error.Canceled;
@@ -308,9 +315,18 @@ pub const Cache = struct {
     pub fn init(alloc: Allocator) Cache {
         return initWithMemoryLimit(alloc, 64 * 1024 * 1024);
     }
-    /// Disk ranges permit direct mappings of source bytes. Until the disk
-    /// format supports encrypted entries, a protected owner must never
-    /// restore a prior inventory or enqueue writes, even with a custom root.
+    /// Resolve the shared disk policy once. A cache root alone never
+    /// authorizes plaintext persistence for an unconfigured or protected node.
+    pub fn initForNode(alloc: Allocator, node: anytype) Cache {
+        const persistence: Persistence = if (node) |config|
+            if (config.lake_cache.keyring_path != null) .encrypted else if (config.allowsPlaintextLakeCache()) .plaintext else .memory_only
+        else
+            .memory_only;
+        var cache = Cache.initWithPersistence(alloc, if (node) |config| config.lake_cache.max_memory_bytes else null, persistence);
+        if (node) |config| cache.keyring_path = config.lake_cache.keyring_path;
+        return cache;
+    }
+
     pub fn initWithPersistence(alloc: Allocator, maximum: ?usize, persistence: Persistence) Cache {
         var cache = initWithMemoryLimit(alloc, maximum orelse 64 * 1024 * 1024);
         cache.persistence = persistence;
@@ -430,7 +446,7 @@ pub const Cache = struct {
     /// Large contiguous segment callers retain readImmutableLease's disk-first
     /// policy so they can discard clean mapped pages under memory pressure.
     /// Lookup only: never fetch the provider. A persisted broad pack can serve
-    /// sparse reads after restart through one verified, bounded disk mapping.
+    /// sparse reads after restart through a verified mapping or decrypted lease.
     pub fn pinImmutableBlock(self: *Cache, a: Allocator, scope: [32]u8, identity: []const u8, length: usize, digest: [32]u8, context: Context) !?ImmutableLease {
         try context.ensureActive();
         const key = try immutableKey(a, scope, identity, length, digest);
@@ -447,12 +463,30 @@ pub const Cache = struct {
             if (context.trace) |trace| trace.add("ram_hits", 1);
             return .{ .mapping = mapping };
         }
-        if (comptime @import("builtin").os.tag != .freestanding) if (self.persistentCache()) |disk| if (try disk.readMapped(a, key, length, digest, context)) |mapped| {
-            self.recordRead(true, mapped.bytes.len);
-            if (context.trace) |trace| trace.add("disk_hits", 1);
-            return self.admitMapping(key, mapped);
-        };
-        return null;
+        return self.pinPersistentBlock(a, key, length, digest, context);
+    }
+
+    /// Physical pack planning cannot join a unit flight. Resolve both disk
+    /// formats here without starting a flight or contacting the provider.
+    fn pinPersistentBlock(self: *Cache, a: Allocator, key: []const u8, length: usize, digest: [32]u8, context: Context) !?ImmutableLease {
+        if (comptime @import("builtin").os.tag == .freestanding) return null;
+        const disk = self.persistentCache() orelse return null;
+        var lease: ImmutableLease = if (disk.isEncrypted()) decrypted: {
+            const bytes = try disk.readAllocFor(a, key, length, digest, context) orelse return null;
+            // Charge reusable plaintext to RAM, never to the mapping budget.
+            // A denied admission still leaves this reader a verified lease.
+            self.store(key, bytes) catch {};
+            if (self.pin(key)) |pinned| {
+                a.free(bytes);
+                break :decrypted .{ .shared = pinned };
+            }
+            break :decrypted .{ .heap = .{ .alloc = a, .bytes = bytes } };
+        } else self.admitMapping(key, try disk.readMapped(a, key, length, digest, context) orelse return null);
+        errdefer lease.deinit();
+        try context.ensureActive();
+        self.recordRead(true, length);
+        if (context.trace) |trace| trace.add("disk_hits", 1);
+        return lease;
     }
 
     pub fn readImmutableBlockLease(self: *Cache, a: Allocator, scope: [32]u8, identity: []const u8, length: usize, digest: [32]u8, context: Context, loader: ImmutableLoader) !ImmutableLease {
@@ -498,29 +532,7 @@ pub const Cache = struct {
     /// Look up authenticated unit residency without starting a unit flight.
     /// Pack loaders coordinate misses with their own shared physical flight.
     pub fn lookupImmutableBlockLease(self: *Cache, a: Allocator, scope: [32]u8, identity: []const u8, length: usize, digest: [32]u8, context: Context) !?ImmutableLease {
-        try context.ensureActive();
-        const key = try immutableKey(a, scope, identity, length, digest);
-        defer a.free(key);
-        if (self.pin(key)) |value| {
-            errdefer value.release();
-            try context.ensureActive();
-            if (context.trace) |trace| trace.add("ram_hits", 1);
-            return .{ .shared = value };
-        }
-        if (self.pinMapping(key)) |value| {
-            errdefer value.release();
-            try context.ensureActive();
-            if (context.trace) |trace| trace.add("ram_hits", 1);
-            return .{ .mapping = value };
-        }
-        if (comptime @import("builtin").os.tag != .freestanding) if (self.persistentCache()) |disk| if (try disk.readMapped(a, key, length, digest, context)) |value| {
-            self.recordRead(true, length);
-            var lease = self.admitMapping(key, value);
-            errdefer lease.deinit();
-            try context.ensureActive();
-            return lease;
-        };
-        return null;
+        return self.pinImmutableBlock(a, scope, identity, length, digest, context);
     }
     /// Consume a verified slice lease. Admission copies a unit once into its
     /// independently evictable RAM entry; denied admission returns the original
@@ -558,12 +570,9 @@ pub const Cache = struct {
         const resident = self.entries.contains(key) or self.mappings.contains(key);
         self.mutex.unlock();
         if (resident) return true;
-        if (comptime @import("builtin").os.tag != .freestanding) if (self.persistentCache()) |disk| if (try disk.readMapped(a, key, length, digest, context)) |value| {
-            var lease = self.admitMapping(key, value);
-            lease.deinit();
-            return true;
-        };
-        return false;
+        var lease = try self.pinPersistentBlock(a, key, length, digest, context) orelse return false;
+        lease.deinit();
+        return true;
     }
     fn pinMapping(self: *Cache, key: []const u8) ?*Mapping {
         while (!self.mutex.tryLock()) std.atomic.spinLoopHint();

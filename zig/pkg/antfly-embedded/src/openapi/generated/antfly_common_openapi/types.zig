@@ -1863,6 +1863,8 @@ pub const LakeCacheConfig = struct {
     enabled: ?bool = null,
     /// Defaults to cache/lake-ranges beneath local storage, or the Lite file directory.
     root: ?[]const u8 = null,
+    /// Absolute path to a dedicated wrapping keyring for encrypted disk entries. Protected nodes without this setting use memory and source reads only.
+    keyring_path: ?[]const u8 = null,
     max_memory_bytes: ?i64 = null,
     max_disk_bytes: ?i64 = null,
     max_entries: ?i64 = null,
@@ -1875,6 +1877,7 @@ pub const LakeCacheConfig = struct {
     pub const openApiFieldMetadata = .{
         .{ "enabled", "enabled", true },
         .{ "root", "root", true },
+        .{ "keyring_path", "keyring_path", true },
         .{ "max_memory_bytes", "max_memory_bytes", true },
         .{ "max_disk_bytes", "max_disk_bytes", true },
         .{ "max_entries", "max_entries", true },
@@ -1899,6 +1902,10 @@ pub const LakeCacheConfig = struct {
         }
         if (self.root) |value| {
             try jw.objectField("root");
+            try jw.write(value);
+        }
+        if (self.keyring_path) |value| {
+            try jw.objectField("keyring_path");
             try jw.write(value);
         }
         if (self.max_memory_bytes) |value| {

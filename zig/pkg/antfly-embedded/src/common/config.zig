@@ -207,6 +207,7 @@ pub const Config = struct {
     pub const LakeCacheConfig = struct {
         enabled: bool = true,
         root: ?[]u8 = null,
+        keyring_path: ?[]u8 = null,
         max_memory_bytes: usize = 64 * 1024 * 1024,
         max_disk_bytes: usize = 10 * 1024 * 1024 * 1024,
         max_entries: usize = 16_384,
@@ -302,7 +303,7 @@ pub const Config = struct {
                 errdefer a.free(bucket);
                 const prefix = try requiredStringFieldDup(a, raw.object, "prefix");
                 errdefer a.free(prefix);
-                const path = try parsePath(a, raw.object);
+                const path = try parseKeyringPath(a, raw.object);
                 errdefer a.free(path);
                 return .{ .connection = connection, .bucket = bucket, .prefix = prefix, .keyring_path = path, .namespace = try requiredStringFieldDup(a, raw.object, "namespace") };
             }
@@ -324,16 +325,9 @@ pub const Config = struct {
             return id;
         }
 
-        fn parsePath(a: std.mem.Allocator, object: std.json.ObjectMap) ![]u8 {
-            const path = try requiredStringFieldDup(a, object, "keyring_path");
-            errdefer a.free(path);
-            if (!std.fs.path.isAbsolute(path) or path.len > 4096 or std.mem.indexOfScalar(u8, path, 0) != null) return error.InvalidConfig;
-            return path;
-        }
-
         fn parse(a: std.mem.Allocator, raw: std.json.Value) !ArtifactProtection {
             if (raw != .object or !objectContainsOnly(raw.object, &.{ "keyring_path", "namespace", "retained", "collect_plaintext_root" })) return error.InvalidConfig;
-            const path = try parsePath(a, raw.object);
+            const path = try parseKeyringPath(a, raw.object);
             errdefer a.free(path);
             const namespace = try requiredStringFieldDup(a, raw.object, "namespace");
             errdefer a.free(namespace);
@@ -369,8 +363,8 @@ pub const Config = struct {
 
     /// A single serving cache can mix decrypted ranges from every table
     /// and object store. Resolve at node scope before opening any files.
-    pub fn allowsPlaintextLakeCache(node: ?*const Config) bool {
-        const config = node orelse return false;
+    pub fn allowsPlaintextLakeCache(config: *const Config) bool {
+        if (config.lake_cache.keyring_path != null) return false;
         if (config.pgwire) |pg| if (pg.replication_spool) |spool| {
             if (spool.keyring_path != null) return false;
         };
@@ -1098,8 +1092,9 @@ pub const Config = struct {
         const deployment_mode = try deploymentModeFromObject(root, expected_deployment);
         try validateStorageFromOpenApi(deployment_mode, root, validated.value.storage);
         const lake_cache = try parseLakeCacheConfig(alloc, root.get("lake_cache"));
-        const lake_indexes = try parseLakeIndexConfig(alloc, root.get("lake_indexes"));
         errdefer if (lake_cache.root) |path| alloc.free(path);
+        errdefer if (lake_cache.keyring_path) |path| alloc.free(path);
+        const lake_indexes = try parseLakeIndexConfig(alloc, root.get("lake_indexes"));
         var storage_config = try storageFromOpenApi(alloc, validated.value.storage, root.get("storage"));
         errdefer storage_config.deinit(alloc);
         var connections = try parseConnectionsConfig(alloc, root.get("connections"));
@@ -1550,6 +1545,7 @@ pub const Config = struct {
         self.metadata.deinit(self.registry.allocator);
         self.storage.deinit(self.registry.allocator);
         if (self.lake_cache.root) |path| self.registry.allocator.free(path);
+        if (self.lake_cache.keyring_path) |path| self.registry.allocator.free(path);
         self.inference.deinit(self.registry.allocator);
         if (self.ha) |*ha| ha.deinit(self.registry.allocator);
         self.transcribers.deinit();
@@ -4876,6 +4872,13 @@ test "common config bootstraps named secret sources before resolving credentials
     try std.testing.expectError(error.InvalidConfig, Config.parseFromSlice(alloc, "{\"secrets\":{\"environment\":\"false\"}}"));
 }
 
+fn parseKeyringPath(a: std.mem.Allocator, object: std.json.ObjectMap) ![]u8 {
+    const path = try requiredStringFieldDup(a, object, "keyring_path");
+    errdefer a.free(path);
+    if (!std.fs.path.isAbsolute(path) or path.len > 4096 or std.mem.indexOfScalar(u8, path, 0) != null) return error.InvalidConfig;
+    return path;
+}
+
 fn parseLakeCacheConfig(a: std.mem.Allocator, value: ?std.json.Value) !Config.LakeCacheConfig {
     var config: Config.LakeCacheConfig = .{};
     const input = value orelse return config;
@@ -4897,6 +4900,7 @@ fn parseLakeCacheConfig(a: std.mem.Allocator, value: ?std.json.Value) !Config.La
     config.root = try optionalStringFieldDup(a, input.object, "root");
     errdefer if (config.root) |path| a.free(path);
     if (config.root) |path| if (path.len == 0) return error.InvalidConfig;
+    if (input.object.contains("keyring_path")) config.keyring_path = try parseKeyringPath(a, input.object);
     return config;
 }
 
@@ -4964,11 +4968,20 @@ test "common config persistent lake cache defaults overrides and bounds" {
     try std.testing.expectEqualStrings("/tmp/lake-cache", configured.lake_cache.root.?);
     try std.testing.expectEqual(@as(usize, 256), configured.lake_cache.max_entries);
     try std.testing.expectEqual(@as(usize, 0), configured.lake_cache.protected_bytes);
+    var keyed = try Config.parseFromSlice(a,
+        \\{"lake_cache":{"root":"/cache","keyring_path":"/keys/cache"}}
+    );
+    defer keyed.deinit();
+    try std.testing.expectEqualStrings("/keys/cache", keyed.lake_cache.keyring_path.?);
+    try std.testing.expect(!keyed.allowsPlaintextLakeCache());
     for ([_][]const u8{
         "{\"lake_cache\":{\"max_disk_bytes\":0}}",
         "{\"lake_cache\":{\"max_entries\":-1}}",
         "{\"lake_cache\":{\"root\":\"\"}}",
         "{\"lake_cache\":{\"unknown\":1}}",
+        "{\"lake_cache\":{\"keyring_path\":\"relative\"}}",
+        "{\"lake_cache\":{\"keyring_path\":null}}",
+        "{\"lake_cache\":{\"root\":\"/cache\",\"keyring_path\":\"/keys/cache\"},\"lake_indexes\":false}",
     }) |invalid| try std.testing.expectError(error.InvalidConfig, Config.parseFromSlice(a, invalid));
 }
 

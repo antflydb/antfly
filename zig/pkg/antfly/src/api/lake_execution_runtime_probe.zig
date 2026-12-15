@@ -349,7 +349,7 @@ fn runParquet(io: std.Io, uri: []const u8) !void {
     // Match pooled serving readers: immutable authenticated chunks have a
     // bounded memory cache plus an owned persistent disk tier. This is outside
     // construction timing and never changes the built publication.
-    var serving_cache = local.serverless_query_lake_serving_cache.Cache.initWithPersistence(a, null, if (local.common_config.Config.allowsPlaintextLakeCache(node_config)) .plaintext else .memory_only);
+    var serving_cache = local.serverless_query_lake_serving_cache.Cache.initForNode(a, node_config);
     defer serving_cache.deinit();
     if (node_config != null) {
         const cache_path = try std.fmt.allocPrint(a, "{s}/serving-cache", .{path});

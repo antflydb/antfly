@@ -7086,6 +7086,7 @@ def _protected_lake_cluster(binary, backend, config):
     "mode",
     [
         "protected",
+        "encrypted-cache",
         "raft",
         pytest.param(
             "quepaxa",
@@ -7196,6 +7197,36 @@ def _exercise_lake_recovery(tmp_path, mode, kms=None):
             }
         )
     )
+    if mode == "encrypted-cache":
+        cache_ring = tmp_path / "cache-key.json"
+        cache_ring.touch(mode=0o600)
+        cache_ring.write_text(
+            json.dumps(
+                {
+                    "active": "cache",
+                    "keys": [{"id": "cache", "key": os.urandom(32).hex()}],
+                }
+            )
+        )
+        cache_root = tmp_path / "range-cache"
+        settings = json.loads(config.read_text())
+        settings["lake_cache"] = {
+            "root": str(cache_root),
+            "keyring_path": str(cache_ring),
+        }
+        config.write_text(json.dumps(settings))
+
+        def cache_metrics():
+            response = requests.get(server.health_url + "/metrics", timeout=10)
+            assert response.ok
+            return {
+                key: float(value)
+                for line in response.text.splitlines()
+                if line.startswith(("antfly_lake_cache_", "antfly_lake_disk_cache_"))
+                for key, value in [line.split()]
+                if "{" not in key
+            }
+
     protected_settings = json.loads(config.read_text())
     if plaintext_upgrade:
         config.write_text(json.dumps({"storage": {"engine": "local", "local": {}}}))
@@ -7206,7 +7237,13 @@ def _exercise_lake_recovery(tmp_path, mode, kms=None):
     server = (
         _protected_lake_cluster(binary, mode, config)
         if mode in ("raft", "quepaxa")
-        else StandaloneAntflyServer(writer, "127.0.0.1", 0, config_path=config)
+        else StandaloneAntflyServer(
+            writer,
+            "127.0.0.1",
+            0,
+            config_path=config,
+            metrics=mode == "encrypted-cache",
+        )
     )
     failed = True
     try:
@@ -7268,6 +7305,15 @@ def _exercise_lake_recovery(tmp_path, mode, kms=None):
             return status["published_revision"], [hit["_id"] for hit in hits]
 
         before = search()
+        if mode == "encrypted-cache":
+            deadline = time.monotonic() + 15
+            while not (metrics := cache_metrics()).get(
+                "antfly_lake_disk_cache_writes_completed_total"
+            ):
+                assert time.monotonic() < deadline, (metrics, server.debug_logs())
+                time.sleep(0.1)
+                assert search() == before
+
         if kms:
             # Each query rechecks index readiness and opens independent
             # readers. They share one authenticated mount for this owner.
@@ -7392,6 +7438,16 @@ def _exercise_lake_recovery(tmp_path, mode, kms=None):
             failed = False
             return
         server.pause(crash=True)
+        if mode == "encrypted-cache":
+            entries = [
+                p for p in (cache_root / "encrypted-v1").iterdir() if len(p.name) == 64
+            ]
+            assert entries
+            for entry in entries:
+                wire = entry.read_bytes()
+                assert wire.startswith(b"AFORC03\n")
+                assert b"prefix-" not in wire and b"encrypted-labels" not in wire
+                assert source.as_uri().encode() not in wire
         if plaintext_upgrade:
             original = server.root / "artifacts"
             bucket = "native-lake-indexes"
@@ -7501,6 +7557,16 @@ def _exercise_lake_recovery(tmp_path, mode, kms=None):
         assert new["sha256"] != old["sha256"]
         server.resume()
         assert search() == before
+        if mode == "encrypted-cache":
+            # Health metrics refresh asynchronously. Observe the first cold
+            # query without sending more reads that could hide a cache miss.
+            deadline = time.monotonic() + 15
+            while not (metrics := cache_metrics()).get(
+                "antfly_lake_cache_disk_hits_total"
+            ):
+                assert time.monotonic() < deadline, json.dumps(metrics)
+                time.sleep(0.2)
+            assert metrics.get("antfly_lake_cache_mapping_hits_total") == 0, metrics
 
         # Switch authority without editing the persisted catalog. Readiness
         # must republish against the new identity, using a new upload domain.
