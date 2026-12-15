@@ -3441,9 +3441,14 @@ still require qualification.
 Use [retained root verification](../docs/reference/backup-preflight.md#filesystem-artifact-and-logical-replication-roots)
 for both filesystem artifact stores and replication spools. The read-only
 commands authenticate the configured namespace and report the concrete
-wrapping key, envelope cipher and observed page ciphers. The local and
-fleet retirement tools reconcile those dependencies against independently
-pinned inventories. Use the [artifact recovery check](../docs/reference/s3-storage.md#recovering-filesystem-artifacts-and-replication-spools)
+wrapping key, root data-key ID, envelope cipher and observed page ciphers.
+The local and fleet retirement tools reconcile those dependencies against
+independently pinned inventories. Use the complete `artifact-data:v1:`
+identifier from `data_key_id` to trace the underlying root key through
+envelope rotation. The verifier rejects conflicting data-key IDs for
+one namespace even when both the tree and envelope digests have changed.
+
+Use the [artifact recovery check](../docs/reference/s3-storage.md#recovering-filesystem-artifacts-and-replication-spools)
 to require a fresh authenticated scan of every restored root. Run
 [`verify_artifact_recovery.py`](../scripts/verify_artifact_recovery.py)
 with an independent inventory digest, a separate restored directory per
@@ -3457,14 +3462,16 @@ Versions 3 through 6 accept it independently. The operator still needs
 to account for every live owner, retained copy and cloud snapshot.
 
 The [packaged recovery cases](e2e/antfly/retained_root.py) used stripped
-Debug CLI `9afa9cf28320` to reopen separate historical and current
-copies of lake roots and a PostgreSQL 18.7 logical replication spool.
-For both formats the drill rejected a hard-linked historical envelope,
-then accepted an independent copy with identical bytes.
-The version 3 fleet check verified both copies and still blocked the
-old key on the historical copy alone. These local drills used separate
-keyring files under the same OS identity. Production recovery permissions
-and remote restore provenance require independent verification.
+Debug CLI `5abc0b4a8f5b` to reopen historical and rewrapped copies
+of lake roots and a PostgreSQL 18.7 logical replication spool. For both
+formats the drill rejected a hard-linked historical envelope, then
+accepted an independent copy with identical bytes. The version 3 fleet
+check found the old wrapping key on the historical copy alone. Both
+copies still required the original data key. The lake drill also restored
+a fully rekeyed third root, which required neither old key. These local
+drills used separate keyring files under the same OS identity. Production
+recovery permissions and remote restore provenance require independent
+verification.
 
 #### Replication spools
 
@@ -9617,7 +9624,7 @@ confidentiality after download, require Antfly archive encryption for the
 downloadable payload and demonstrate a restore independently of the bucket.
 [Colony managed backup lifecycle](https://github.com/antflydb/colony/blob/336e380b2/docs/cloud/managed-backup-gcs.md)
 
-For fleet retirement use a version 3 through 6 plan with independent inventory files
+For fleet retirement use a version 3 through 7 plan with independent inventory files
 for local, EBS, AWS Backup, S3 and GCS scopes. The verifier hashes each
 inventory and reconciles its retained resources against the report within
 the audit window. An omitted copy fails reconciliation even when the report
@@ -9627,9 +9634,9 @@ and reported archive and table ciphers must agree. The verifier compares
 stream IDs and reported ciphers for shared native repository blobs across
 different manifests and independently audited archive copies. Rerun older
 S3 audits that lack the authenticated stream ID in `object_id` before
-using them in version 3 through 6 plans. Local native primary archives must
+using them in version 3 through 7 plans. Local native primary archives must
 also agree on each group's wrapping key. Identical retained Lite files must report the same file
-ID and wrapping key. In versions 3 through 6, AWS Backup inventories
+ID and wrapping key. In versions 3 through 7, AWS Backup inventories
 must agree on the key for each shared recovery point ARN. For EC2 snapshots
 the primary key must also agree with the EBS inventory for the same region,
 account and snapshot ID. When the ARN omits the account, the verifier uses
@@ -9722,7 +9729,7 @@ Lite inspection for each requested recovery. It also rejects conflicting
 owners for the same physical directory store ID across retained copies
 and voter inventories, including copies with rewrapped keys.
 
-For dedicated portable AFE prefixes, version 3 through 6 fleet plans can
+For dedicated portable AFE prefixes, version 3 through 7 fleet plans can
 pin a restore report for every GCS generation. Reconciliation checks
 provider metadata, the known document digest and the authenticated
 archive key against the fleet targets. Missing reports and soft-deleted
@@ -9732,7 +9739,7 @@ simulated GCS responses. The fleet verifier cleared an unrelated Cloud
 KMS version and blocked the archive wrapping key. Production recovery
 identity and mixed native repository prefixes need separate evidence.
 
-For fleet plans 3–6, inventory audits of the same bucket must agree
+For fleet plans 3–7, inventory audits of the same bucket must agree
 on the S3 owner, region and default key or the GCS project and default
 key. GCS reports must also agree on the bucket creation time and
 metageneration. Historical metadata-only reports without either revision

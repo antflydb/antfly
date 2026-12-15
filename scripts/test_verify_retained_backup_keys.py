@@ -3531,6 +3531,7 @@ def test_retained_root_reconciliation(tmp_path, monkeypatch, fmt):
     report = dict(
         copy,
         wrapping_key_id="old",
+        data_key_id="artifact-data:v1:" + "a1" * 32,
         envelope_cipher="aes256-gcm",
         object_cipher_counts={"aes256-gcm": 0, "chacha20-poly1305": 1},
         verified_object_count=1,
@@ -3579,10 +3580,42 @@ def test_retained_root_reconciliation(tmp_path, monkeypatch, fmt):
     assert bindings[copy["envelope_sha256"]] == (
         fmt,
         copy["namespace"],
+        report["data_key_id"],
         "old",
         "aes256-gcm",
     )
     assert bindings[copy["sha256"]][1]["verified_object_count"] == 1
+    # Rewrapping changes both inventory digests. Independent scopes must
+    # still agree on the data key behind the same authenticated namespace.
+    rewrapped = dict(
+        row,
+        wrapping_key_id="new",
+        envelope_sha256="ae" * 32,
+        expected_sha256="bb" * 32,
+    )
+    reports = {
+        name: (
+            {"audit": fleet.LOCAL, "inventory": name},
+            {"copies": [item]},
+            fleet.FleetEvidence({"unrelated"}),
+        )
+        for name, item in (("before", row), ("after", rewrapped))
+    }
+    results = {name: {"status": fleet.CLEAR} for name in reports}
+    assert (
+        fleet.fleet_status({"unrelated"}, reports, results)["unverified_scopes"] == []
+    )
+    rewrapped["data_key_id"] = "artifact-data:v1:" + "de" * 32
+    verdict = fleet.fleet_status({"unrelated"}, reports, results)
+    assert set(verdict["unverified_scopes"]) == set(reports)
+    assert verdict["keys"][0]["status"] == fleet.UNVERIFIED
+    deps = retention.retained_dependencies(row, True)
+    assert {dep.role: dep.ciphers for dep in deps.components} == {
+        "root_envelope": {"aes256-gcm"},
+        "root_data": {"chacha20-poly1305"},
+    }
+    args.retiring_keys = {report["data_key_id"]}
+    assert retention.verify(copy, args, {})["status"] == "requires_key"
     args.retiring_keys = {"other"}
     assert retention.verify(copy, args, {})["status"] == "uses_retiring_archive_cipher"
     args.retiring_archive_ciphers = []
@@ -3590,6 +3623,10 @@ def test_retained_root_reconciliation(tmp_path, monkeypatch, fmt):
     for field, value in (
         ("verified_object_count", True),
         ("object_cipher_counts", {"aes256-gcm": 1}),
+        ("data_key_id", None),
+        ("data_key_id", "artifact-data:v1:" + "00" * 32),
+        ("data_key_id", "artifact-data:v1:" + "AA" * 32),
+        ("data_key_id", "artifact-data:v1:1234"),
         ("file_count", 5),
         ("physical_bytes", 29),
         ("sha256", "ff" * 32),

@@ -41,6 +41,7 @@ def drill(tmp_path, monkeypatch):
         proofs[name] = dict(
             **pin,
             wrapping_key_id=name,
+            data_key_id="artifact-data:v1:" + "a2" * 32,
             file_count=4,
             logical_bytes=1,
             physical_bytes=16,
@@ -153,6 +154,7 @@ def test_earlier_input_changes_invalidate_entire_drill(
     "change",
     [
         dict(verified_object_count=True),
+        dict(data_key_id="wrong"),
         dict(sha256="aa" * 32),
         dict(namespace="cc" * 32),
         dict(envelope_sha256="dd" * 32),

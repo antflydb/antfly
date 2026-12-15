@@ -113,6 +113,7 @@ ARTIFACT_ROOTS = {
 }
 ROOT_EVIDENCE = (
     "namespace",
+    "data_key_id",
     "envelope_sha256",
     "wrapping_key_id",
     "envelope_cipher",
@@ -904,7 +905,13 @@ def retained_dependencies(copy, check_ciphers):
             "root_envelope",
             copy["wrapping_key_id"],
             copy["namespace"],
-            {copy["envelope_cipher"]} | counts("object_cipher_counts", RUN_CIPHERS),
+            {copy["envelope_cipher"]},
+        )
+        add(
+            "root_data",
+            copy["data_key_id"],
+            copy["namespace"],
+            counts("object_cipher_counts", RUN_CIPHERS),
         )
     elif fmt == "raft_snapshot":
         add("wal", copy["wrapping_key_id"], suites=suite(copy.get("cipher")))
@@ -2317,6 +2324,9 @@ def validate_root_evidence(row):
             or not int(row[field], 16)
             for field in ("namespace", "envelope_sha256")
         )
+        or not isinstance(row.get("data_key_id"), str)
+        or not re.fullmatch(r"artifact-data:v1:[0-9a-f]{64}", row["data_key_id"])
+        or not int(row["data_key_id"][-64:], 16)
         or row.get("envelope_cipher") not in ARCHIVE_CIPHERS
     ):
         raise ValueError("invalid authenticated root envelope")
@@ -3131,7 +3141,7 @@ def main(argv=None):
         dest="retiring_keys",
         action="append",
         default=[],
-        help="exact wrapping key ID or KMS key ARN (repeat for each retiring ID)",
+        help="exact wrapping key ID, KMS key ARN or artifact data_key_id (repeat per ID)",
     )
     parser.add_argument(
         "--retiring-archive-cipher",

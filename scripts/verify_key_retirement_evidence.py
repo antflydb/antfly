@@ -515,6 +515,11 @@ def retained_bindings(entry, report, scan):
                     yield (field, copy["expected_sha256"]), copy[field]
             continue
         if local and fmt in ARTIFACT_ROOTS:
+            # Rewraps can change every envelope byte without changing the
+            # root key. A spool key can also bind different inventory IDs.
+            yield ("root_namespace", copy["namespace"]), (fmt, copy["data_key_id"])
+            if fmt == "artifact_root":
+                yield ("artifact_data", copy["data_key_id"]), copy["namespace"]
             # An envelope may span many generations. Only a complete tree
             # digest pins the payload counts and observed page ciphers.
             yield (
@@ -522,6 +527,7 @@ def retained_bindings(entry, report, scan):
                 (
                     fmt,
                     copy["namespace"],
+                    copy["data_key_id"],
                     copy["wrapping_key_id"],
                     copy["envelope_cipher"],
                 ),

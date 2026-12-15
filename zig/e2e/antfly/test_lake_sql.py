@@ -7468,6 +7468,7 @@ def _exercise_lake_recovery(tmp_path, mode, kms=None):
             storage("rekey-artifacts", namespace, current, copied_root, active)
         )
         assert copied["namespace"] != namespace
+        assert copied["data_key_id"] != old["data_key_id"]
         assert copied["wrapping_key_id"] == "active"
         for field in ("file_count", "verified_object_count", "logical_bytes"):
             assert copied[field] == old[field]
@@ -7487,8 +7488,16 @@ def _exercise_lake_recovery(tmp_path, mode, kms=None):
         assert envelope.read_bytes() != old_envelope
         assert all(path.read_bytes() == data for path, data in sealed.items())
         successor.replace(current)
-        new = check_retained_root(binary, directory, namespace, current, "next")
+        new = check_retained_root(
+            binary,
+            directory,
+            namespace,
+            current,
+            "next",
+            rekeyed=(copied_root, copied, active),
+        )
         assert new["object_cipher_counts"] == old["object_cipher_counts"]
+        assert new["data_key_id"] == old["data_key_id"]
         assert new["sha256"] != old["sha256"]
         server.resume()
         assert search() == before
@@ -7628,6 +7637,7 @@ def test_offline_artifact_encryption_and_data_key_replacement(tmp_path):
     second = run(*rekey)
     assert second["wrapping_key_id"] == "next"
     assert second["namespace"] != first["namespace"]
+    assert second["data_key_id"] != first["data_key_id"]
     assert (replacement / relative).read_bytes() != ciphertext
     assert first == run("verify-artifacts", destination, first["namespace"], current)
     current.unlink()

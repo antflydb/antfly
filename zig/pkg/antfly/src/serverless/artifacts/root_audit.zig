@@ -186,7 +186,13 @@ pub fn run(a: Allocator, io: std.Io, directory: []const u8, namespace: Digest, k
     var tree = Sha.init(.{});
     tree.update("antfly/artifact-inventory/v1\x00");
     tree.update(std.mem.sliceAsBytes(leaves.items));
+    // The spool namespace also depends on the inventory incarnation.
+    // Identify the actual root key across rewraps and retained copies.
+    var data_key_id: Digest = undefined;
+    std.crypto.auth.hmac.sha2.HmacSha256.create(&data_key_id, "antfly/artifact-data-key-id/v1", &fs.mount.?.key);
+    const data_key_label = "artifact-data:v1:" ++ std.fmt.bytesToHex(&data_key_id, .lower);
     return std.json.Stringify.valueAlloc(a, .{
+        .data_key_id = &data_key_label,
         .format = if (spool) @as([]const u8, "pgwire_spool") else "artifact_root",
         .namespace = &std.fmt.bytesToHex(&namespace, .lower),
         .sha256 = &std.fmt.bytesToHex(tree.finalResult(), .lower),

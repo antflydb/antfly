@@ -268,6 +268,22 @@ python3 scripts/verify_retained_backup_keys.py /retained/inventory.json \
   --retiring-key "$OLD_KEY_ID"
 ```
 
+To retire a root data key, copy the entire `data_key_id` from the
+verification report into `--retiring-key`. You can repeat the option with
+the old `wrapping_key_id` to check both targets. Include both exact strings
+in the scope's `retiring_keys` and the fleet's `fleet_retiring_keys` for
+a combined plan. Inspect each key's dependencies in `fleet.keys`.
+
+The data-key ID starts with `artifact-data:v1:` followed by the lowercase
+hex HMAC-SHA-256 of the ASCII string `antfly/artifact-data-key-id/v1`
+under the root key. This lets operators correlate copies without exporting
+the key. Rewrapping preserves this ID. A fully rekeyed artifact root has a
+different ID. A changed spool namespace alone cannot establish a key
+change because the namespace also incorporates the inventory incarnation.
+Rerun older root audits and recovery drills that lack `data_key_id` before
+using them in retirement plans. The on-disk format and inventory pins
+are unchanged.
+
 The verifier authenticates the envelope, checks its namespace, reads every
 object through authenticated pages and compares its logical SHA-256 to
 the stored ETag or spool identity. It hashes all regular files, including

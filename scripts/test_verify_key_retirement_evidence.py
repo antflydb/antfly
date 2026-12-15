@@ -3664,6 +3664,7 @@ def test_fleet_rejects_invalid_raft_transfer_pins(voter_plan, pins):
     [
         dict(namespace="ac" * 32),
         dict(envelope_sha256="ab" * 32),
+        dict(data_key_id="artifact-data:v1:" + "ad" * 32),
         dict(wrapping_key_id="other"),
         dict(envelope_cipher="xchacha20-poly1305"),
         dict(object_cipher_counts={"aes256-gcm": 0, "chacha20-poly1305": 1}),
@@ -3687,6 +3688,7 @@ def test_retained_artifact_mirrors_agree(inventories, tmp_path, fmt, change):
                 status="verified_other_key",
                 wrapping_key_id="active",
                 envelope_cipher="aes256-gcm",
+                data_key_id="artifact-data:v1:" + "be" * 32,
                 object_cipher_counts={"aes256-gcm": 1, "chacha20-poly1305": 0},
                 verified_object_count=1,
                 file_count=4,
@@ -3727,6 +3729,7 @@ def artifact_plan(snapshot_plan, tmp_path):
         proof = dict(
             wrapping_key_id="previous",
             envelope_cipher="aes256-gcm",
+            data_key_id="artifact-data:v1:" + tag * 32,
             object_cipher_counts={"aes256-gcm": 1, "chacha20-poly1305": 0},
             verified_object_count=1,
             file_count=4,
@@ -3808,6 +3811,10 @@ def test_artifact_recovery_preserves_every_dependency(artifact_plan):
             envelope_cipher="xchacha20-poly1305"
         ),
         lambda r: r["copies"][0]["verification"].update(format="pgwire_spool"),
+        lambda r: r["copies"][0]["verification"].update(
+            data_key_id="artifact-data:v1:" + "fe" * 32
+        ),
+        lambda r: r["copies"][0]["verification"].pop("data_key_id"),
         lambda r: r["copies"][0]["verification"].update(
             object_cipher_counts={"aes256-gcm": 0, "chacha20-poly1305": 1}
         ),

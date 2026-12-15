@@ -24,7 +24,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 
-def _verify_fleet_recovery(binary, inventory, audit, keyring):
+def _verify_fleet_recovery(binary, inventory, audit, rings):
     """Reopen independent restored copies with the correct generation's keyring."""
     base = inventory.parent
     report = base / "roots.audit.json"
@@ -34,8 +34,7 @@ def _verify_fleet_recovery(binary, inventory, audit, keyring):
     for copy in json.loads(inventory.read_bytes())["copies"]:
         ref = copy["ref"]
         restored = shutil.copytree(base / copy["path"], base / f"restored-{ref}")
-        ring = base / "historical.keys" if ref == "historical" else keyring
-        roots[ref] = dict(path=restored.name, keyring=str(ring))
+        roots[ref] = dict(path=restored.name, keyring=str(rings[ref]))
     inputs = base / "mounts.json"
     inputs.write_text(
         json.dumps(
@@ -78,6 +77,7 @@ def _verify_fleet_recovery(binary, inventory, audit, keyring):
     marker.unlink()
     shutil.copy2(source, marker)
     drill.write_bytes(subprocess.check_output(command, timeout=60))
+    targets = audit["retiring_keys"]
     plan = base / "retirement.json"
     plan.write_text(
         json.dumps(
@@ -87,7 +87,7 @@ def _verify_fleet_recovery(binary, inventory, audit, keyring):
                 valid_until=(
                     datetime.now(timezone.utc) + timedelta(minutes=5)
                 ).strftime("%Y-%m-%dT%H:%M:%SZ"),
-                fleet_retiring_keys=["first"],
+                fleet_retiring_keys=targets,
                 artifact_recovery=dict(
                     path=drill.name,
                     recovery_identity="test",
@@ -101,7 +101,7 @@ def _verify_fleet_recovery(binary, inventory, audit, keyring):
                         inventory=inventory.name,
                         inventory_sha256=digest,
                         report=report.name,
-                        retiring_keys=["first"],
+                        retiring_keys=targets,
                         retiring_archive_ciphers=[],
                     )
                 ],
@@ -118,11 +118,21 @@ def _verify_fleet_recovery(binary, inventory, audit, keyring):
     assert result.returncode == 1, (result.stdout, result.stderr)
     fleet = json.loads(result.stdout)["fleet"]
     assert fleet["artifact_recovery"]["status"] == "verified"
-    assert fleet["artifact_recovery"]["copy_count"] == 2
-    assert [row["ref"] for row in fleet["keys"][0]["dependencies"]] == ["historical"]
+    assert fleet["artifact_recovery"]["copy_count"] == len(rings)
+    dependencies = {
+        row["key"]: {item["ref"] for item in row["dependencies"]}
+        for row in fleet["keys"]
+    }
+    current = next(c for c in audit["copies"] if c["ref"] == "current")
+    assert dependencies == {
+        "first": {"historical"},
+        current["data_key_id"]: {"current", "historical"},
+    }
 
 
-def check_retained_root(binary, root, namespace, keyring, active_key, *, spool=False):
+def check_retained_root(
+    binary, root, namespace, keyring, active_key, *, spool=False, rekeyed=None
+):
     staged = root.parent / f"retained-{active_key}"
     root = shutil.copytree(root, staged)
     command, option, fmt = (
@@ -237,21 +247,48 @@ def check_retained_root(binary, root, namespace, keyring, active_key, *, spool=F
         ][0]
         historical.update(ref="historical", recovery_profile="historical")
         profiles = root.parent / "profiles.json"
-        profiles.write_text(json.dumps({"historical": {"keyring": "historical.keys"}}))
-        inventory.write_text(
+        copies = [historical, dict(copy, ref="current", path=root.name)]
+        rings = {"current": keyring, "historical": root.parent / "historical.keys"}
+        if rekeyed:
+            replacement, proof, replacement_ring = rekeyed
+            rings["replacement"] = replacement_ring
+            copies.append(
+                dict(
+                    {field: proof[field] for field in copy},
+                    ref="replacement",
+                    path=replacement.name,
+                    recovery_profile="replacement",
+                )
+            )
+        profiles.write_text(
             json.dumps(
                 {
-                    "version": 1,
-                    "copies": [historical, dict(copy, ref="current", path=root.name)],
+                    ref: {"keyring": str(path)}
+                    for ref, path in rings.items()
+                    if ref != "current"
                 }
             )
         )
+        inventory.write_text(json.dumps({"version": 1, "copies": copies}))
         evidence = check(
             "first", 1, "retirement_dependency", "--keyring-profiles", profiles
         )
-        _verify_fleet_recovery(binary, inventory, evidence, keyring)
-        assert {item["ref"]: item["status"] for item in evidence["copies"]} == {
-            "historical": "requires_key",
-            "current": "verified_other_key",
-        }
+        assert {
+            item["ref"]
+            for item in evidence["copies"]
+            if item["status"] == "requires_key"
+        } == {"historical"}
+        both = check(
+            "first",
+            1,
+            "retirement_dependency",
+            "--keyring-profiles",
+            profiles,
+            "--retiring-key",
+            report["data_key_id"],
+        )
+        assert {
+            item["ref"] for item in both["copies"] if item["status"] == "requires_key"
+        } == {"historical", "current"}
+        _verify_fleet_recovery(binary, inventory, both, rings)
     return report
