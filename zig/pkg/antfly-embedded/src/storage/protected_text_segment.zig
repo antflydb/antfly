@@ -21,7 +21,7 @@ const Allocator = std.mem.Allocator;
 const sources = @import("../segment_source.zig");
 const cipher = @import("lsm_backend/run_cipher.zig");
 const storage_io = @import("lsm_backend/storage_io.zig");
-const RunFile = @import("artifact_spool.zig").RunFile;
+const ArtifactFile = @import("artifact_spool.zig").ArtifactFile;
 pub const Protection = cipher.Protection;
 const DirectoryProtection = @import("lsm_backend/wal_cipher.zig").Protection;
 
@@ -107,7 +107,7 @@ const Builder = struct {
     cleanup_path: ?[]const u8,
     file: std.Io.File,
     permit: storage_io.ProcessNativeFdPermit,
-    spool: *RunFile,
+    spool: *ArtifactFile,
     length: usize = 0,
 
     fn from(raw: *anyopaque) *Builder {
@@ -216,7 +216,7 @@ pub fn begin(allocator: Allocator, source_allocator: Allocator, storage: storage
     errdefer allocator.destroy(builder);
     const target = try allocator.dupe(u8, path);
     errdefer allocator.free(target);
-    const spool = try RunFile.create(allocator, scope.io);
+    const spool = try ArtifactFile.create(allocator, scope.io);
     errdefer spool.destroy(allocator);
     var nonce: [16]u8 = undefined;
     try scope.io.randomSecure(&nonce);

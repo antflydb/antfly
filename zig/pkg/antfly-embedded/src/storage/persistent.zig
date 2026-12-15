@@ -1313,7 +1313,6 @@ pub const PersistentIndex = struct {
             .io = runtime,
             .directory = directory,
             .resource_manager = self.writer.resource_manager,
-            .encrypted_runs = self.scratch_requires_encryption,
         };
     }
 
@@ -11610,7 +11609,7 @@ test "protected directory text sorted compaction retains encrypted remaps across
         const prepared = try index.prepareMergedSegmentToFileWithSourceMap(a, a, snapshot, &.{ 0, 1 }, null, &map);
         const ids = [_]u64{ snapshot.segments[0].id, snapshot.segments[1].id };
         try std.testing.expect(try index.replaceSegmentsIfActiveManyPrepared(&ids, prepared));
-        try std.testing.expect(map.file != null and map.file.?.mapping.cipher != null);
+        try std.testing.expect(map.file != null);
         for ([_]u32{ 0, 16383, 16384, count - 1 }) |doc| {
             for (0..2) |parity| try std.testing.expectEqual(2 * doc + parity, (try map.lookupRead(parity, doc)).?.doc);
         }
@@ -11647,7 +11646,6 @@ test "protected directory text compaction retains its read source after the buil
         defer index.close();
         try std.testing.expect(index.privateScratchDirectory("untrusted") == null);
         const scratch = index.mergeScratch().?;
-        try std.testing.expect(scratch.encrypted_runs);
         try std.testing.expectEqualStrings(index.segment_files.?.root_dir, scratch.directory);
         const Builder = struct {
             bytes: []const u8,

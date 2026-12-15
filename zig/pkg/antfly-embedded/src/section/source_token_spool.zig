@@ -469,7 +469,7 @@ pub const Spool = struct {
 test "highlight source token spool crosses its memory bound and refunds failures" {
     const Check = struct {
         fn run(a: A, disk: bool) !void {
-            var spool = Spool.init(a, if (disk) std.testing.io else null, .{ .directory = ".", .encrypted = false }, null);
+            var spool = Spool.init(a, if (disk) std.testing.io else null, .{ .directory = "." }, null);
             defer spool.deinit();
             spool.max_memory_bytes = 128;
             var word: [32]u8 = undefined;
@@ -500,7 +500,7 @@ test "highlight normalized grouping preserves exact offsets and stable source or
     const offsets = @import("source_offsets.zig");
     const Check = struct {
         fn run(a: A, disk: bool, skew: bool) !void {
-            var spool = Spool.init(a, if (disk) std.testing.io else null, .{ .directory = ".", .encrypted = false }, null);
+            var spool = Spool.init(a, if (disk) std.testing.io else null, .{ .directory = "." }, null);
             defer spool.deinit();
             spool.max_memory_bytes = 16;
             spool.group_memory_records = 4;
@@ -551,7 +551,7 @@ test "highlight normalized disk grouping bounds workspace and physical reads for
     var budget: @import("../sql/memory_budget.zig") = .{ .backing = std.testing.allocator, .limit = 8 << 20 };
     defer std.debug.assert(budget.live == 0);
     const a = budget.allocator();
-    var spool = Spool.init(a, std.testing.io, .{ .directory = ".", .encrypted = false }, null);
+    var spool = Spool.init(a, std.testing.io, .{ .directory = "." }, null);
     defer spool.deinit();
     spool.max_memory_bytes = 128;
     const total = 32769;
@@ -589,7 +589,7 @@ test "highlight normalized disk grouping bounds workspace and physical reads for
 test "highlight normalized group reader reuses one bounded buffer across partial leases and backward seeks under faults" {
     const Check = struct {
         fn run(a: A) !void {
-            var spool = Spool.init(a, std.testing.io, .{ .directory = ".", .encrypted = false }, null);
+            var spool = Spool.init(a, std.testing.io, .{ .directory = "." }, null);
             defer spool.deinit();
             spool.max_memory_bytes = 16;
             spool.group_memory_records = 4;
@@ -635,7 +635,7 @@ test "highlight normalized group reader reuses one bounded buffer across partial
 
 test "highlight normalized group reader resets a failed read before a new lease without dropping records" {
     const a = std.testing.allocator;
-    var spool = Spool.init(a, std.testing.io, .{ .directory = ".", .encrypted = false }, null);
+    var spool = Spool.init(a, std.testing.io, .{ .directory = "." }, null);
     defer spool.deinit();
     spool.max_memory_bytes = 16;
     for (0..5001) |i| try spool.append(.{ .term = if (i == 5000) "z" else "alpha", .start_byte = @intCast(i * 8), .end_byte = @intCast(i * 8 + 4), .position = @intCast(i) });

@@ -3166,8 +3166,7 @@ pub const MergeSourceMap = struct {
         var bytes = self.rows.len * @sizeOf(Row) + self.output_ends.capacity * 4;
         if (comptime @import("builtin").os.tag != .freestanding) if (self.file) |file| {
             bytes += @sizeOf(FileMappings) + file.contexts.len * @sizeOf(FileSortedPlan.MapContext);
-            bytes += file.mapping.buffer.capacity + file.mapping.read_buffer.len;
-            if (file.mapping.cipher) |cipher| bytes += @sizeOf(@TypeOf(cipher.*));
+            bytes += file.mapping.residentBytes();
             for (file.contexts) |*context| bytes += context.cache.retainedBytes();
         };
         for (self.rows) |row| bytes += row.spans.capacity * @sizeOf(Span) + if (row.dense) |dense| dense.len * 4 else @as(usize, 0);
@@ -3300,10 +3299,8 @@ pub const MergeSourceMap = struct {
 
 pub const MergeScratchOptions = struct {
     io: std.Io,
+    /// All nested encrypted runs share this directory.
     directory: []const u8,
-    /// All nested runs share this policy, including sort keys, inverse
-    /// mappings retained for publication and non-monotonic postings.
-    encrypted_runs: bool = false,
     /// Small plans stay in memory within this fixed coordinate budget.
     in_memory_plan_bytes: usize = 256 * 1024,
     resource_manager: ?*@import("storage/resource_manager.zig").ResourceManager = null,
@@ -3312,7 +3309,7 @@ pub const MergeScratchOptions = struct {
     external_sort_fan_in: usize = 4,
 
     fn spillOptions(self: @This()) @import("spill_sort.zig").Options {
-        return .{ .io = self.io, .directory = self.directory, .resource_manager = self.resource_manager, .encrypted_runs = self.encrypted_runs };
+        return .{ .io = self.io, .directory = self.directory, .resource_manager = self.resource_manager };
     }
 };
 
@@ -5681,7 +5678,7 @@ fn buildStreamingSortedMergePlanWithScratch(alloc: Allocator, inputs: []const Me
         // A zero threshold explicitly forces files for tests and callers.
         // Account for the two independent authenticated page buffers and
         // partial tails before electing to spill a protected coordinate plan.
-        const cipher_bytes: u64 = if (options.encrypted_runs) 2 * @sizeOf(@import("storage/artifact_spool.zig").RunFile) else 0;
+        const cipher_bytes: u64 = 2 * @sizeOf(@import("storage/artifact_spool.zig").RunFile);
         const file_overhead = try std.math.add(u64, 128 * 1024 + cipher_bytes, try std.math.mul(u64, inputs.len, 68 * 1024));
         const crossover = if (options.in_memory_plan_bytes == 0) 0 else @max(options.in_memory_plan_bytes, try std.math.mul(u64, file_overhead, 2));
         break :blk if (coordinate_bytes > crossover) try FileSortedPlan.create(alloc, inputs, options) else null;
@@ -10773,7 +10770,7 @@ test "encrypted sorted merge authenticates coordinates and protects all nested r
     defer tmp.cleanup();
     const directory = try tmp.dir.realPathFileAlloc(io, ".", a);
     defer a.free(directory);
-    const scratch = MergeScratchOptions{ .io = io, .directory = directory, .encrypted_runs = true, .in_memory_plan_bytes = 0 };
+    const scratch = MergeScratchOptions{ .io = io, .directory = directory, .in_memory_plan_bytes = 0 };
     // Two full coordinate blocks and one inverse-map block must reach disk.
     const count = 16 * 1024;
     const fields = [_]SegmentIndexSortField{.{ .field = "_id", .desc = false }};
@@ -10792,13 +10789,12 @@ test "encrypted sorted merge authenticates coordinates and protects all nested r
     var plan = try buildSortedMergePlanWithScratch(a, &inputs, &fields, scratch);
     defer plan.deinit(a);
     const file = plan.file.?;
-    try std.testing.expect(file.records.cipher != null);
-    try std.testing.expect(file.mapping.cipher != null);
-    try std.testing.expect(file.maps[0].scratch.?.encrypted_runs);
+    try std.testing.expect(!std.mem.eql(u8, &file.records.cipher.spool.state.key.bytes, &file.mapping.cipher.spool.state.key.bytes));
+    try std.testing.expectEqualStrings(directory, file.maps[0].scratch.?.directory);
     const prepared = try SortedPreparation.init(a, plan.ordered(), &inputs);
     plan.statistics = prepared.statistics;
     plan.spans = prepared.spans;
-    try std.testing.expect(plan.spans.?.run.?.cipher != null);
+    try std.testing.expect(plan.spans.?.run != null);
     // This mapping has not been read yet. A changed page must fail before
     // publication can use a retained inverse-map coordinate.
     var raw: [16]u8 = undefined;
@@ -11010,7 +11006,7 @@ test "external sorted merge preserves artifact bytes and cleans allocation failu
     defer a.free(expected);
     const encrypted = try mergeSegmentInputsWithOptions(a, &.{input}, .{
         .index_sort = &.{.{ .field = "rank", .desc = false }},
-        .scratch = .{ .io = std.testing.io, .directory = directory, .encrypted_runs = true, .in_memory_plan_bytes = 0, .external_sort_chunk_documents = 3 },
+        .scratch = .{ .io = std.testing.io, .directory = directory, .in_memory_plan_bytes = 0, .external_sort_chunk_documents = 3 },
     });
     defer a.free(encrypted);
     try std.testing.expectEqualSlices(u8, expected, encrypted);

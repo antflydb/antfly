@@ -7849,7 +7849,6 @@ pub const IndexManager = struct {
         defer self.alloc.free(zpath);
         entry.index = try sparse_mod.SparseIndex.open(self.alloc, zpath, .{
             .directory_index = self.sparseDirectoryOptions(index_name),
-            .scratch_requires_encryption = self.protection.protectScratch(),
             .no_sync = self.relaxed_split_durability,
             .no_meta_sync = self.relaxed_split_durability,
             .backend = self.sparse_backend,
@@ -22220,7 +22219,6 @@ pub const IndexManager = struct {
                     .doc_scratch_retained_bytes = doc_scratch_retained_bytes,
                     .postings_run_io = if (textBuildSpoolDirectory(entry) != null) entry.io else null,
                     .postings_run_directory = textBuildSpoolDirectory(entry) orelse ".",
-                    .encrypted_postings_runs = entry.persistent.scratch_requires_encryption,
                     .profile_timings = false,
                     .profile_working_set = false,
                     // A versioned index resolves liveness by stored id.
@@ -22684,7 +22682,6 @@ pub const IndexManager = struct {
                         .contribution_cache = self.analysisContributionCache(projection_batch.docs),
                         .postings_run_io = if (textBuildSpoolDirectory(entry) != null) entry.io else null,
                         .postings_run_directory = textBuildSpoolDirectory(entry) orelse ".",
-                        .encrypted_postings_runs = entry.persistent.scratch_requires_encryption,
                         .target_segment_bytes = @max(@as(usize, 1), textSegmentBuildTargetBytes()),
                         .target_build_memory_bytes = @max(@as(usize, 1), textBuildMemoryTargetBytes()),
                         .doc_scratch_retained_bytes = textDocScratchRetainedBytes(),
@@ -23117,7 +23114,7 @@ pub const IndexManager = struct {
             self.base_path
         else
             fallback;
-        return .{ .io = io, .directory = directory, .encrypted_runs = encrypted, .resource_manager = self.resource_manager };
+        return .{ .io = io, .directory = directory, .resource_manager = self.resource_manager };
     }
 
     pub fn beginSparseCompactionTask(self: *IndexManager) !?SparseCompactionTask {
@@ -26277,7 +26274,6 @@ pub const IndexManager = struct {
 
                 var index = try sparse_mod.SparseIndex.open(self.alloc, zpath, .{
                     .directory_index = self.sparseDirectoryOptions(cfg.name),
-                    .scratch_requires_encryption = self.protection.protectScratch(),
                     .no_sync = self.relaxed_split_durability,
                     .no_meta_sync = self.relaxed_split_durability,
                     .backend = self.sparse_backend,
@@ -30989,7 +30985,6 @@ pub const IndexManager = struct {
                         .build_memory_target_bytes = target_build_memory_bytes,
                         .postings_run_io = if (textBuildSpoolDirectory(entry) != null) entry.io else null,
                         .postings_run_directory = textBuildSpoolDirectory(entry) orelse ".",
-                        .encrypted_postings_runs = entry.persistent.scratch_requires_encryption,
                         .doc_scratch_retained_bytes = doc_scratch_retained_bytes,
                         .profile_timings = metrics_enabled,
                         .profile_working_set = detailed_profile_enabled,

@@ -595,7 +595,6 @@ pub const BuildTextOptions = struct {
     /// runs; memory-only hosts retain the existing segment splitting policy.
     postings_run_io: ?std.Io = null,
     postings_run_directory: []const u8 = ".",
-    encrypted_postings_runs: bool = false,
     postings_run_target_bytes: usize = 8 * 1024 * 1024,
     doc_scratch_retained_bytes: usize = default_doc_scratch_retained_bytes,
     profile_timings: bool = true,
@@ -611,7 +610,7 @@ pub const BuildTextOptions = struct {
     store_source_columns: bool = false,
 
     fn postingsLocation(self: BuildTextOptions) RunLocation {
-        return .{ .directory = self.postings_run_directory, .encrypted = self.encrypted_postings_runs };
+        return .{ .directory = self.postings_run_directory };
     }
 };
 
@@ -5316,7 +5315,7 @@ test "introducer.substring stream admits only nonempty field contributions" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    var capture = SourceCapture.init(a, false, null, .{ .directory = ".", .encrypted = false }, null);
+    var capture = SourceCapture.init(a, false, null, .{ .directory = "." }, null);
     defer capture.deinit();
     var reuse = AnalysisReuse.init(std.testing.allocator);
     defer reuse.deinit();

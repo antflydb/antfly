@@ -898,8 +898,10 @@ arm64.
 Encrypted Lite full-text builds may spill postings, typed column values and
 source-offset records into a private temporary file in the database file's
 directory. Each run generates a disposable key. It encrypts and authenticates
-complete 64 KiB blocks and keeps the partial tail in memory. Random reads
-and compaction use the same authenticated block offsets. Root and named
+complete 8 KiB blocks and keeps the partial tail in memory. This leaves
+space for four 16 KiB read-cache pages in the 96 KiB test budget. Atomic
+artifacts use a separate 64 KiB specialization of the same block spool.
+Random reads and compaction use the same authenticated block offsets. Root and named
 Lite tables use this path. Native-catalog segment merges use the
 resource-managed heap path. [Full-text scratch owner](pkg/antfly-embedded/src/postings_run.zig)
 
@@ -922,8 +924,8 @@ reopened index. A separate test rejected a damaged scratch block.
 [Sorted merge](pkg/antfly-embedded/src/segment.zig) ·
 [Directory compaction](pkg/antfly-embedded/src/storage/persistent.zig)
 
-On macOS ARM64, a fast-mode microbenchmark appended and read 16 MiB in
-64 KiB blocks on the same temporary volume. Five measured runs after one
+Before the switch to 8 KiB pages, a macOS ARM64 fast-mode microbenchmark
+appended and read 16 MiB in 64 KiB blocks on the same temporary volume. Five measured runs after one
 warm-up gave median encrypted write/read times of 71.6/66.6 ms (223/240
 MiB/s), compared with 5.3/3.4 ms for plaintext scratch. The measurements
 cover the private run file and the OS page cache. Production-scale indexing
@@ -935,13 +937,13 @@ mounted Lite file. An encrypted directory primary uses its local index root
 for sorting, posting pages, term directories and per-document verification
 records. Lite persists the resulting sparse index inside its encrypted file.
 Embedded directory enrollments persist it under an independent index key.
-The sparse index retains its owner's scratch encryption requirement at
-open and rebuild. Passing default scratch options for a query or
-compaction cannot turn off encryption. A stripped Debug test inspected
+The private run owner always encrypts scratch, including for an index
+without a durable key. Query and compaction callers can select the
+location and budget. A stripped Debug test inspected
 a live document-map run before cleanup. The marker was readable through
 the authenticated reader and absent from the file bytes. Changing one
 byte caused authentication to fail. The same test checked that posting
-pages, term directories and verification runs had ciphers. Cold reopen
+pages, term directories and verification runs used distinct keys. Cold reopen
 tests covered an encrypted directory and root and named Lite indexes.
 [Sparse compaction](pkg/antfly-embedded/src/sparse/sparse.zig)
 
@@ -2943,14 +2945,11 @@ Index repair and shadow managers reuse the resolved options. The context
 borrows the open primary's key for its lifetime. These checks require no
 provider calls during index reads or writes.
 
-A protected primary requires encrypted text and sparse scratch even if
-its durable enrollment only covers the primary. A standalone WAL key
-also protects scratch without authorizing durable index key derivation.
-This leaves the durable enrollment unchanged. For Lite, the native
-catalog sink derives the scratch requirement from the mounted file.
-A new native catalog sink defaults to encrypted scratch. A single
-protected sink requires protected scratch across the index manager.
-An explicit plaintext sink cannot weaken the mounted primary's policy.
+Text and sparse runs always use disposable keys. The mounted primary,
+standalone WAL and native catalog sinks still constrain scratch placement.
+A protected sink prevents fallback to an untrusted directory across the
+index manager. Scratch protection does not authorize durable index key
+derivation or change the durable enrollment.
 
 Stripped Debug tests opened and reopened all 12 directory enrollment
 levels with a different owner's context in the supplied options. They
@@ -3003,7 +3002,8 @@ on-disk bytes.
 A [CI source check](../scripts/ci/test_zig_scratch_policy.py) flags new
 direct file writers and caller-controlled `protect_pages` settings in
 the covered SQL and lake operators. It also checks bulk vector builders
-for direct file reads and writes. It counts reviewed operations by file
+for direct file reads and writes and checks private index runs, spill sort
+and source capture for raw I/O. It counts reviewed operations by file
 and function. It cannot follow arbitrary helper calls or prove
 what reached disk. Physical spill tests check the stored bytes.
 

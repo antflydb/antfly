@@ -202,7 +202,7 @@ test "highlight compact analysis replay leases preserve alias tokens and retire 
             const key: Cache.Key = .{ .field = "body", .text = text, .signature = @splat(7) };
             for (0..3) |_| try cache.note(key);
             for (0..3) |index| {
-                const held = (try cache.acquireReplay(key, &analysis.default_analyzer, if (disk) std.testing.io else null, .{ .directory = ".", .encrypted = disk }, null)).?;
+                const held = (try cache.acquireReplay(key, &analysis.default_analyzer, if (disk) std.testing.io else null, .{ .directory = "." }, null)).?;
                 defer held.release();
                 if (index == 0) held.entry.replay.?.max_memory_bytes = 16;
                 var consumer: Consumer = .{ .expected = expected };

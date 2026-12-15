@@ -24,7 +24,6 @@ pub const Options = struct {
     io: std.Io,
     cancellation: ?@import("antfly_cancellation").CancellationToken = null,
     directory: []const u8,
-    encrypted_runs: bool = false,
     resource_manager: ?*@import("storage/resource_manager.zig").ResourceManager = null,
     max_input_bytes: usize = std.math.maxInt(usize),
     chunk_bytes: usize = 256 * 1024,
@@ -38,7 +37,7 @@ pub const Options = struct {
     fallible_cancellation: bool = false,
 
     pub fn openRun(self: Options, alloc: std.mem.Allocator) !*Run {
-        const location = @import("postings_run.zig").Location{ .directory = self.directory, .encrypted = self.encrypted_runs };
+        const location = @import("postings_run.zig").Location{ .directory = self.directory };
         return location.open(alloc, self.io, self.resource_manager);
     }
 };

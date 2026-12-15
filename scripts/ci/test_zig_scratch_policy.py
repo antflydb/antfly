@@ -103,6 +103,32 @@ class ScratchPolicy(unittest.TestCase):
             with self.subTest(path=path.name):
                 self.assertEqual(list(operations(path.read_text(), methods)), [])
 
+    def test_private_index_runs_have_no_raw_io_fallback(self):
+        embedded = ROOT / "antfly-embedded/src"
+        methods = WRITERS | {
+            "writePositionalAll",
+            "readPositionalAll",
+            "setLength",
+            "writeStreamingAll",
+        }
+        for name in (
+            "postings_run",
+            "spill_sort",
+            "section/source_token_spool",
+            "section/source_capture",
+            "section/analysis_reuse",
+            "sparse/compaction_proofs",
+            "sparse/posting_pages",
+        ):
+            source = (embedded / f"{name}.zig").read_text()
+            with self.subTest(name=name):
+                expected = (
+                    [("createWithResources", "createFile")]
+                    if name == "postings_run"
+                    else []
+                )
+                self.assertEqual(list(operations(source, methods)), expected)
+
     def test_operator_examples(self):
         source = """
         // dir.writeFile()

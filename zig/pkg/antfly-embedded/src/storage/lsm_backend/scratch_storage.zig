@@ -264,7 +264,7 @@ const Writer = struct {
     path: []const u8,
     temp: []const u8,
     file: std.Io.File,
-    run: *artifact.RunFile,
+    run: *artifact.ArtifactFile,
     length: usize = 0,
     published: bool = false,
     failed: bool = false,
@@ -278,7 +278,7 @@ const Writer = struct {
         try owner.io.randomSecure(&random);
         const temp = try std.fmt.allocPrint(a, "{s}.scratch-{s}", .{ path, std.fmt.bytesToHex(random, .lower) });
         errdefer a.free(temp);
-        const run = try artifact.RunFile.create(a, owner.io);
+        const run = try artifact.ArtifactFile.create(a, owner.io);
         errdefer run.destroy(a);
         // The rewrite counters move to the namespace on publication.
         run.spool.allocator = owner.a;

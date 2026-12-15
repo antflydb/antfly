@@ -2212,7 +2212,6 @@ test "encrypted sparse scratch compacts and cold reopens directory and named Lit
             try std.testing.expect(text.scratch_requires_encryption);
             try std.testing.expect(text.privateScratchDirectory("untrusted fallback") == null);
             const scratch = text.mergeScratch() orelse return error.MissingProtectedScratch;
-            try std.testing.expect(scratch.encrypted_runs);
             try std.testing.expectEqualStrings(text.segment_files.?.root_dir, scratch.directory);
             try exerciseSparseScratch(&db, io, reopened, null);
         }
@@ -2234,7 +2233,6 @@ fn exerciseSparseScratch(db: *db_mod.DB, io: std.Io, reopened: bool, lite_direct
     const manager = db.core.index_manager;
     if (lite_directory != null) try std.testing.expect(manager.protection == .scratch_only);
     const score = manager.sparseScratchOptions(io, "/unused-sparse-fallback").?;
-    try std.testing.expect(score.encrypted_runs);
     try std.testing.expectEqualStrings(lite_directory orelse manager.base_path, score.directory);
     if (!reopened) {
         var ids: [32][32]u8 = undefined;
@@ -2246,7 +2244,6 @@ fn exerciseSparseScratch(db: *db_mod.DB, io: std.Io, reopened: bool, lite_direct
         try db.addIndex(.{ .name = "terms", .kind = .sparse_vector, .config_json = "{\"field\":\"weights\"}" });
     }
     const index = &manager.sparseIndex("terms").?.index;
-    try std.testing.expect(index.scratch_requires_encryption);
     if (!reopened) {
         // Each independent bulk batch creates an immutable source for the real
         // scheduler. Thirty-two sources reach its ordinary compaction threshold.
@@ -2257,13 +2254,13 @@ fn exerciseSparseScratch(db: *db_mod.DB, io: std.Io, reopened: bool, lite_direct
         }
         var task = (try manager.beginSparseCompactionTask()) orelse return error.TestExpectedEqual;
         defer task.deinit(a);
-        try std.testing.expect(task.task.scratch.?.encrypted_runs);
+        try std.testing.expectEqualStrings(score.directory, task.task.scratch.?.directory);
         var result = try @TypeOf(manager.*).executeSparseCompactionTask(a, &task);
         defer result.deinit(a);
-        try std.testing.expect(result.pages.?.cipher != null);
-        try std.testing.expect(result.directory_run.?.cipher != null);
-        try std.testing.expect(result.proofs.?.run.cipher != null);
-        try std.testing.expect(result.map_sort.?.run.cipher != null);
+        try std.testing.expect(result.pages != null);
+        try std.testing.expect(result.directory_run != null);
+        try std.testing.expect(result.proofs != null);
+        try std.testing.expect(result.map_sort != null);
         try std.testing.expect(try manager.finishSparseCompactionTask(&task, &result));
     }
     const query = sparse.SparseVector{ .indices = &.{1}, .values = &.{1} };

@@ -155,7 +155,7 @@ test "highlight indexing capture shares analyzer identity spills and outlives pr
             var writer = try column.Writer.init(alloc, &sink);
             defer writer.deinit();
             {
-                var capture = Capture.init(alloc, true, if (spill) std.testing.io else null, .{ .directory = ".", .encrypted = false }, null);
+                var capture = Capture.init(alloc, true, if (spill) std.testing.io else null, .{ .directory = "." }, null);
                 defer capture.deinit();
                 const analyzer = &analysis.html_analyzer;
                 const request = (try capture.wants(9, "body", text, .{ .object = root }, analyzer)).?;
@@ -199,7 +199,7 @@ test "highlight small offset admission rejects diverse metadata before spilling 
     var root: std.json.ObjectMap = .empty;
     defer root.deinit(a);
     try root.put(a, "body", .{ .string = body.items });
-    var capture = Capture.init(a, true, std.testing.io, .{ .directory = ".", .encrypted = false }, null);
+    var capture = Capture.init(a, true, std.testing.io, .{ .directory = "." }, null);
     defer capture.deinit();
     const request = (try capture.wants(0, "body", body.items, .{ .object = root }, &analysis.simple_analyzer)).?;
     var arena = std.heap.ArenaAllocator.init(a);
@@ -231,9 +231,9 @@ test "highlight streaming capture matches the materialized codec and refunds fau
             }
             const analyzer = &analysis.simple_analyzer;
             const request: Capture.Request = .{ .key = .{ .doc = 0, .field = "body" }, .signature = try column.fingerprint(a, analyzer), .text_bytes = text.len };
-            var legacy = Capture.init(a, true, if (disk) std.testing.io else null, .{ .directory = ".", .encrypted = false }, null);
+            var legacy = Capture.init(a, true, if (disk) std.testing.io else null, .{ .directory = "." }, null);
             defer legacy.deinit();
-            var streamed = Capture.init(a, true, if (disk) std.testing.io else null, .{ .directory = ".", .encrypted = false }, null);
+            var streamed = Capture.init(a, true, if (disk) std.testing.io else null, .{ .directory = "." }, null);
             defer streamed.deinit();
             var reference = std.heap.ArenaAllocator.init(a);
             defer reference.deinit();
