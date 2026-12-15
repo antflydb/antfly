@@ -1557,6 +1557,9 @@ the in-memory WAL and checks every archived request and fingerprint with
 zero WAL reads. The dense representation reduced retained heap from
 26,749,968 bytes to 20,623,472 bytes on macOS arm64. The exact-only control
 retained 18,099,184 bytes on both builds.
+Cold bootstrap, repeated replacement, live compaction, and mixed data
+builds also passed the exact retry checks.
+[Heap measurements and hosted recovery results](results/hosted-dense-receipt-fingerprints-2026-12-15-macos-arm64.jsonl)
 
 Use `--repeated-compacted-voter-replacement` to replace a compacted voter.
 Two catalog voters concurrently submit competing plans for the second
