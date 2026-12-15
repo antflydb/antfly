@@ -159,6 +159,49 @@ def record_operations(source):
 
 
 class StorageKeyPolicy(unittest.TestCase):
+    def test_mounted_indexes_inherit_child_storage(self):
+        db = ROOT / "antfly-embedded/src/storage/db"
+        # Only the mounted owner can open production managers. Options
+        # received from a split parent can contain a foreign key.
+        for name in ("core.zig", "db.zig"):
+            source = (db / name).read_text()
+            self.assertIn(".storageMount().openIndexes(", source)
+            if name == "db.zig":
+                self.assertIn(
+                    "opened_dest_store.owner.storageMount().openIndexes(", source
+                )
+            self.assertNotIn(
+                "IndexManager.initWithOptions(", source.split('\ntest "')[0]
+            )
+        manager = (db / "catalog/index_manager.zig").read_text()
+        self.assertIn("self.protection.openIndex(kind, cfg.name)", manager)
+        self.assertIn("self.protection.bindRebuild(", manager)
+        # Check new catalog modules and repair paths too.
+        methods = {
+            "directory_text",
+            "directory_index",
+            "directory_parent",
+            "posting_scope",
+            "scratch_requires_encryption",
+        }
+        actual = []
+        for path in (db / "catalog").rglob("*.zig"):
+            source = path.read_text()
+            self.assertNotIn(".protection.owner(", source)
+            for function, method in operations(source, methods):
+                if method in methods:
+                    actual.append((path.name, function, method))
+        expected = [
+            *(("openDetachedKind", m) for m in methods),
+            ("openDetachedKind", "directory_index"),  # sparse and LEANN
+            ("resetSparseIndexForArtifactRebuild", "directory_index"),
+            ("reopenDenseIndexStorage", "posting_scope"),
+            ("textBuildSpoolDirectory", "scratch_requires_encryption"),
+        ]
+        self.assertCountEqual(
+            actual, [("index_manager.zig", f, m) for f, m in expected]
+        )
+
     def test_lite_and_archive_keys_use_fixed_size_envelopes(self):
         storage = ROOT / "antfly-embedded/src/storage"
         paths = [storage / "encrypted_backup.zig", *(storage / "lite").rglob("*.zig")]

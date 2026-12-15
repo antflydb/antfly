@@ -311,26 +311,7 @@ pub const sparse_lsm_options_default = graph_reverse_lsm_options_default;
 /// remains closed until every possible shard owner advertises support.
 pub const DenseNativeMigrationPolicySource = @import("runtime_callbacks.zig").DenseNativeMigrationPolicySource;
 
-/// Resolved once per mount. A WAL-only key protects no durable index
-/// domain. It still requires disposable encrypted scratch. Directory
-/// enrollment comes exclusively from the authenticated mounted root.
-pub const IndexProtection = union(enum) {
-    plaintext,
-    scratch_only,
-    directory: *const lsm_backend_mod.WalProtection,
-
-    pub fn owner(self: IndexProtection, minimum: @import("../../common/directory_key.zig").IndexFormat) ?*const lsm_backend_mod.WalProtection {
-        const parent = switch (self) {
-            .plaintext, .scratch_only => return null,
-            .directory => |parent| parent,
-        };
-        return if (parent.index_format.includes(minimum)) parent else null;
-    }
-
-    pub fn protectScratch(self: IndexProtection) bool {
-        return self != .plaintext;
-    }
-};
+pub const IndexProtection = @import("protection.zig").IndexProtection;
 
 pub const IndexBackendOptions = struct {
     /// Scratch can mix inputs across indexes. Resolve the strongest
@@ -338,10 +319,10 @@ pub const IndexBackendOptions = struct {
     pub fn resolveProtection(self: *const IndexBackendOptions, mounted: IndexProtection) IndexProtection {
         if (mounted != .plaintext) return mounted;
         const Sink = persistent_mod.NativeCatalogSink;
-        if (Sink.protectScratch(self.text_main_native_catalog_sink) or
-            Sink.protectScratch(self.sparse_main_native_catalog_sink) or
-            Sink.protectScratch(self.dense_main_native_catalog_sink) or
-            Sink.protectScratch(self.graph_native_catalog_sink)) return .scratch_only;
+        // New native catalog sinks participate automatically.
+        inline for (@typeInfo(IndexBackendOptions).@"struct".field_names) |field| {
+            if (@FieldType(IndexBackendOptions, field) == ?Sink and Sink.protectScratch(@field(self, field))) return .scratch_only;
+        }
         return .plaintext;
     }
 

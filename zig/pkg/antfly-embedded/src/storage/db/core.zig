@@ -377,31 +377,14 @@ pub const PrimaryStoreOwner = union(enum) {
         };
     }
 
-    pub fn walProtection(self: *PrimaryStoreOwner) ?*const lsm_backend_mod.WalProtection {
-        const backend = self.lsmBackend() orelse return null;
-        return backend.options.wal_protection;
-    }
-
-    pub fn indexProtection(self: *PrimaryStoreOwner) db_config.IndexProtection {
-        const backend = self.lsmBackend() orelse return .plaintext;
-        if (backend.owned_directory_protection) |parent| return .{ .directory = parent };
-        return if (backend.options.wal_protection != null) .scratch_only else .plaintext;
+    pub fn storageMount(self: *PrimaryStoreOwner) @import("protection.zig").Mount {
+        return .{ .primary = self.lsmBackend() };
     }
 
     /// Reopen an immutable native cut with the credentials its format requires.
     /// Managed cuts retain the wrapped DEK that was current when the cut was pinned.
     pub fn openSealedPrimary(self: *PrimaryStoreOwner, alloc: Allocator, io: std.Io, path: []const u8, artifact_version: u32) !lsm_backend_mod.Backend {
-        var opts = lsm_backend_mod.Options{
-            .backend = .{ .read_only = true, .create_if_missing = false },
-            .read_runtime = lsm_backend_mod.storage_io.ReadRuntime.init(io),
-        };
-        if (@import("../lsm_backend/wal_checkpoint.zig").isManagedVersion(artifact_version)) {
-            const owner = self.lsmBackend() orelse return error.LsmDirectoryKeyRequired;
-            opts.directory_key = owner.directoryKeyForRead() orelse return error.LsmDirectoryKeyRequired;
-        } else if (artifact_version >= 2) {
-            const owner = self.lsmBackend() orelse return error.LsmWalKeyRequired;
-            opts.wal_protection = owner.options.wal_protection orelse return error.LsmWalKeyRequired;
-        }
+        const opts = try self.storageMount().checkpoint(io, artifact_version);
         return lsm_backend_mod.Backend.open(alloc, path, opts);
     }
 
@@ -3702,7 +3685,7 @@ pub fn openCoreResourcesFromPrimaryStore(
         journal_options.lsm_options.directory_key = directory_key;
         journal_options.lsm_options.backend.create_if_missing = create_managed_storage;
     }
-    try change_journal_mod.openForPrimary(change_journal, alloc, path, journal_options, owned_primary_store_owner.walProtection(), row_wal_enabled);
+    try change_journal_mod.openForPrimary(change_journal, alloc, path, journal_options, owned_primary_store_owner.storageMount().journal(), row_wal_enabled);
     errdefer {
         change_journal.close();
     }
@@ -3718,7 +3701,7 @@ pub fn openCoreResourcesFromPrimaryStore(
     );
     const artifact_cleanup_maybe = try loadArtifactCleanupMaybe(alloc, store);
 
-    index_manager.* = try index_manager_mod.IndexManager.initWithOptions(
+    index_manager.* = try owned_primary_store_owner.storageMount().openIndexes(
         alloc,
         index_base_path,
         index_backends,

@@ -4622,7 +4622,7 @@ pub const DB = struct {
             var opened_primary = try openPrimaryStore(alloc, path, core_opts);
             // Child and shadow owners must take the key of their own mounted
             // primary. Input options can have originated on another table.
-            resolved_config.index_backends.protection = resolved_config.index_backends.resolveProtection(opened_primary.owner.indexProtection());
+            resolved_config.index_backends.protection = resolved_config.index_backends.resolveProtection(opened_primary.owner.storageMount().indexes());
             var opened_primary_owned = true;
             errdefer if (opened_primary_owned) {
                 var failed_primary = opened_primary;
@@ -5991,7 +5991,7 @@ pub const DB = struct {
         const source = try self.alloc.create(vector_payload_store_mod.Store);
         errdefer self.alloc.destroy(source);
         var source_policy = vector_payload_store_mod.Store.OpenPolicy.fromEnvironment();
-        source_policy.directory_parent = self.core.index_manager.protection.owner(.vector_wal);
+        source_policy.directory_parent = self.core.index_manager.protection.vectors();
         source_policy.inventory_read_only = self.open_mode != .query_readonly;
         source_policy.managed_checkpoint = !builtin.single_threaded and builtin.os.tag != .freestanding and
             self.start_index_workers and self.start_independent_maintenance;
@@ -24364,7 +24364,7 @@ pub const DB = struct {
         };
         defer alloc.free(source_projection.range.start);
         defer alloc.free(source_projection.range.end);
-        var shadow_manager = try index_manager_mod.IndexManager.initWithOptions(
+        var shadow_manager = try self.core.primary_store_owner.storageMount().openIndexes(
             self.core.index_manager.alloc,
             shadow_base,
             shadow_backends,
@@ -27581,7 +27581,7 @@ pub const DB = struct {
 
         const shadow_manager = try self.alloc.create(index_manager_mod.IndexManager);
         errdefer self.alloc.destroy(shadow_manager);
-        shadow_manager.* = try index_manager_mod.IndexManager.initWithOptions(
+        shadow_manager.* = try self.core.primary_store_owner.storageMount().openIndexes(
             self.alloc,
             base_path,
             self.index_backends,
@@ -28012,7 +28012,7 @@ pub const DB = struct {
             defer self.alloc.free(vector_current);
             if (try snapshotPathExists(io, vector_current)) {
                 var source_policy = vector_payload_store_mod.Store.OpenPolicy.fromEnvironment();
-                source_policy.directory_parent = self.core.index_manager.protection.owner(.vector_wal);
+                source_policy.directory_parent = self.core.index_manager.protection.vectors();
                 vector_source = try vector_payload_store_mod.Store.openManagedWithPolicy(self.alloc, null, vector_storage.storage(), vector_root, true, source_policy);
                 store.configurePayloadPolicy(vector_source.?.interface(), false, null);
             }
@@ -30181,7 +30181,7 @@ pub const DB = struct {
         // read-only validation. Replica restores provision explicit journal
         // envelopes separately when they rebind the primary.
         if (physical_primary and opts.change_journal_directory_key == null) {
-            if (opened_primary.owner.walProtection()) |parent| {
+            if (opened_primary.owner.storageMount().journal()) |parent| {
                 const journal_opts = db_core.changeJournalOpenOptionsForPrimaryKind(
                     opts.map_size,
                     opts.no_sync,
@@ -43252,7 +43252,7 @@ pub const DB = struct {
         if (self.graph_replacement_manager == null) {
             const manager = try self.alloc.create(index_manager_mod.IndexManager);
             errdefer self.alloc.destroy(manager);
-            manager.* = try index_manager_mod.IndexManager.initWithOptions(self.core.index_manager.alloc, self.core.index_manager.base_path, self.index_backends);
+            manager.* = try self.core.primary_store_owner.storageMount().openIndexes(self.core.index_manager.alloc, self.core.index_manager.base_path, self.index_backends);
             errdefer manager.deinit();
             // Repeated bounded pages revisit the same checkpoint runs. Use
             // the backend's existing bounded cache rather than publishing a
@@ -77379,7 +77379,7 @@ fn prepareSplitDestination(self: *DB, byte_range: types.ByteRange, dest_dir: []c
     defer opened_dest_store.close(self.alloc);
     const dest_store = &opened_dest_store.store;
     if (page_split_built) try dest_store.rebuildGraphDirectories();
-    var dest_indexes = try index_manager_mod.IndexManager.initWithOptions(
+    var dest_indexes = try opened_dest_store.owner.storageMount().openIndexes(
         self.alloc,
         dest_dir,
         self.index_backends,
@@ -106232,6 +106232,23 @@ test "db directory encryption binds index protection to the mounted primary acro
             const mounted = db.core.primary_store_owner.lsmBackend().?.owned_directory_protection.?;
             const protection = db.core.index_manager.protection;
             try std.testing.expect(protection.protectScratch());
+            const text_scope = protection.openIndex(.full_text, "docs");
+            const dense_scope = protection.openIndex(.dense_vector, "embeddings");
+            const sparse_scope = protection.openIndex(.sparse_vector, "tokens");
+            const graph_scope = protection.openIndex(.graph, "links");
+            protection.openIndex(.algebraic, "scalar");
+            try std.testing.expect(text_scope.protected_scratch);
+            try std.testing.expectEqualStrings("mounted", protection.scratchDirectory("mounted", "fallback", null).?);
+            try std.testing.expectEqual(format.includes(.text), text_scope.directory != null);
+            if (text_scope.directory) |scope| {
+                try std.testing.expect(scope.parent == mounted);
+                try std.testing.expectEqualStrings("docs", scope.index_name);
+            }
+            try std.testing.expectEqual(format.includes(.leann), dense_scope.leann != null);
+            try std.testing.expectEqual(format.includes(.posting_segments), dense_scope.posting != null);
+            try std.testing.expectEqual(format.includes(.sparse), sparse_scope.directory != null);
+            try std.testing.expectEqual(format.includes(.graph), graph_scope.parent != null);
+            try std.testing.expectEqual(format.includes(.vector_wal), protection.vectors() != null);
             for (std.enums.values(Format)) |minimum| {
                 const expected = if (format.includes(minimum)) mounted else null;
                 try std.testing.expect(protection.owner(minimum) == expected);
@@ -106568,8 +106585,8 @@ test "db managed directory key splits with a durable independent child identity"
     const keyring_path = try keys.dir.realPathFileAlloc(io, "keys.json", a);
     defer a.free(keyring_path);
     var ring = @import("../../common/secret_keyring.zig").Keyring{ .alloc = a, .io = io, .path = keyring_path };
-    const parent_key: lsm_backend_mod.DirectoryKey = .{ .io = io, .provider = ring.provider(), .owner = "test-parent" };
-    const child_key: lsm_backend_mod.DirectoryKey = .{ .io = io, .provider = ring.provider(), .owner = "test-child" };
+    const parent_key: lsm_backend_mod.DirectoryKey = .{ .io = io, .provider = ring.provider(), .owner = "test-parent", .index_format = .text };
+    const child_key: lsm_backend_mod.DirectoryKey = .{ .io = io, .provider = ring.provider(), .owner = "test-child", .index_format = .text };
     var source = try TestDirectory.init("parent");
     defer source.cleanup();
     var destination = try TestDirectory.init("child");
@@ -106579,10 +106596,12 @@ test "db managed directory key splits with a durable independent child identity"
     {
         var parent = try DB.open(a, source.path(), options);
         defer parent.close();
+        try parent.addIndex(.{ .name = "sides", .kind = .full_text, .config_json = "{\"field\":\"side\"}" });
         try parent.batch(.{ .writes = &.{
             .{ .key = "doc:a", .value = "{\"side\":\"left\"}" },
             .{ .key = "doc:z", .value = "{\"side\":\"right\"}" },
         } });
+        try parent.runUntilIdle();
         const range = parent.getRange();
         try std.testing.expectError(error.LsmSplitRequiresDistinctStore, parent.splitWithOptions(range, "doc:m", "", destination.path(), .{ .destination_directory_key = parent_key }));
         try std.testing.expect((try parent.getSplitState(a)) == null);
