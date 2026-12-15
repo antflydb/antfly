@@ -2055,8 +2055,14 @@ pub fn requireArtifactTraversal(req: db_mod.types.SearchRequest) !void {
                     if (query.include_documents and (query.include_all_fields or query.fields.len == 0 or
                         (query.defer_document_projection and (!req.evaluation_graph or req.evaluation_json.len == 0))))
                         return error.UnsupportedQueryRequest;
-                    try requireArtifactPatternNodes(pattern.nodes, pattern);
-                    for (pattern.optional) |optional| try requireArtifactPatternNodes(optional.nodes, null);
+                    try requireArtifactPatternNodes(pattern.anchor_alias, .{
+                        .nodes = pattern.nodes,
+                        .edges = pattern.edges,
+                        .predicates = pattern.predicates,
+                    }, pattern.optional);
+                    for (pattern.optional, 0..) |branch, i| {
+                        try requireArtifactPatternNodes(pattern.anchor_alias, branch, pattern.optional[i + 1 ..]);
+                    }
                 } else {
                     for (query.pattern) |step| if (step.node_filter.filter_query_json != null)
                         return error.UnsupportedQueryRequest;
@@ -2069,22 +2075,25 @@ pub fn requireArtifactTraversal(req: db_mod.types.SearchRequest) !void {
 
 // A terminal target can use independent table, row and producer admission.
 // It cannot introduce another graph index or authorize further expansion.
-fn requireArtifactPatternNodes(nodes: []const graph_pattern_mod.MatchNode, required: ?graph_pattern_mod.ConjunctivePattern) !void {
-    for (nodes) |node| {
+fn requireArtifactPatternNodes(
+    anchor_alias: ?[]const u8,
+    group: graph_pattern_mod.OptionalPattern,
+    later: []const graph_pattern_mod.OptionalPattern,
+) !void {
+    for (group.nodes) |node| {
         if (node.filter.filter_query_json != null) return error.UnsupportedQueryRequest;
         if (node.table == null) continue;
-        const pattern = required orelse return error.UnsupportedQueryRequest;
-        const anchor = pattern.anchor_alias orelse return error.UnsupportedQueryRequest;
+        const anchor = anchor_alias orelse return error.UnsupportedQueryRequest;
         if (std.mem.eql(u8, node.alias, anchor)) return error.UnsupportedQueryRequest;
         var terminal = false;
-        for (pattern.edges) |edge| {
+        for (group.edges) |edge| {
             if (!try artifactTerminalStep(node.alias, edge)) continue;
             if (terminal) return error.UnsupportedQueryRequest;
             terminal = true;
         }
         if (!terminal) return error.UnsupportedQueryRequest;
-        try requireArtifactPredicates(node.alias, pattern.predicates);
-        for (pattern.optional) |branch| {
+        try requireArtifactPredicates(node.alias, group.predicates);
+        for (later) |branch| {
             // Optional expansion may start at either bound endpoint. Leave
             // the qualified alias terminal even in later optional groups.
             for (branch.edges) |edge| {
@@ -15207,10 +15216,29 @@ test "artifact graph expansion scopes every named traversal before fanout" {
     var hits = [_]db_mod.types.SearchHit{.{ .id = @constCast("b") }};
     const anchors = db_mod.types.SearchResult{ .alloc = alloc, .hits = &hits, .total_hits = 1 };
     const pattern = &queries[1].query.match_pattern.?;
-    pattern.optional = &.{.{
+    const remote = graph_pattern_mod.OptionalPattern{
         .nodes = &.{.{ .alias = "foreign", .table = "outside" }},
         .edges = &.{.{ .from = "origin", .to = "foreign" }},
-    }};
+    };
+    pattern.optional = &.{remote};
+    try requireArtifactTraversal(request);
+    // An optional binding grants no permission to use the remote graph,
+    // even in a negative predicate on a later group.
+    const remote_probe = graph_pattern_mod.MatchEdge{ .from = "foreign", .to = "origin" };
+    var invalid_remote = remote;
+    invalid_remote.predicates = &.{.{ .not_exists = &.{remote_probe} }};
+    pattern.optional = &.{invalid_remote};
+    try std.testing.expectError(error.UnsupportedQueryRequest, requireArtifactTraversal(request));
+    pattern.optional = &.{ remote, .{
+        .nodes = &.{.{ .alias = "next" }},
+        .edges = &.{.{ .from = "origin", .to = "next" }},
+        .predicates = invalid_remote.predicates,
+    } };
+    try std.testing.expectError(error.UnsupportedQueryRequest, requireArtifactTraversal(request));
+    pattern.optional = &.{ remote, .{
+        .nodes = &.{.{ .alias = "next" }},
+        .edges = &.{.{ .from = "foreign", .to = "next" }},
+    } };
     try std.testing.expectError(error.UnsupportedQueryRequest, executeCrossRange(alloc, H.FakeCatalog.iface(), paged_worker, "docs", request, anchors, .read_index));
     try std.testing.expect(!probe.seen[0] and !probe.seen[1]);
     pattern.optional = &.{};

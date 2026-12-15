@@ -2667,6 +2667,33 @@ def test_graph_target_rechecks_its_own_artifact_sources(
         else:
             assert result.status_code == 403, result.text
             assert marker not in result.text
+        # Reverse the roles. The required match is local, and only the
+        # optional branch requests the protected remote publication.
+        query = _manual_match(mode="return", target_table=None)
+        matches = query["graph_queries"]["matches"]
+        matches["match"]["edges"][0]["types"] = ["notes"]
+        matches["match"]["optional"] = [
+            {
+                "nodes": {"remote": {"table": "targets"}},
+                "edges": [{"from": "a", "to": "remote", "types": ["records"]}],
+            },
+            {
+                "nodes": {"absent": {"table": "targets"}},
+                "edges": [{"from": "a", "to": "absent", "types": ["blocks"]}],
+            },
+        ]
+        matches["return"]["bindings"].extend(["remote", "absent"])
+        result = api.request_raw("POST", "/tables/links/query", json=query)
+        if allowed:
+            assert result.status_code == 200, result.text
+            (row,) = result.json()["responses"][0]["graph_results"]["matches"]["rows"]
+            assert row["b"]["key"] == row["remote"]["key"] == "destination"
+            assert row["b"]["document"] == {"body": "wrong table"}
+            assert row["absent"] is None
+            assert marker in str(row["remote"]["document"]["_artifacts"]["brief"])
+        else:
+            assert result.status_code == 403, result.text
+            assert marker not in result.text
         for projection in ("_artifacts.brief", "_artifacts"):
             response = walk(["body", projection])
             if allowed:
