@@ -53850,9 +53850,11 @@ pub const ApplyStore = struct {
                     if (source.kind != .native or boot.identity.store_id != store.store_id or boot.node_id != store.node_id or boot.reporter_incarnation != store.reporter_incarnation) return error.SqlRelationOwnerChanged;
                 } else if (source.kind != .raft) return error.CatalogPublicationProofPending;
                 for (guards) |guard| {
+                    // The catalog binding proves the index exists. This
+                    // replica's report can still predate that binding.
                     const observed = for (runtime.indexes) |index| {
                         if (std.mem.eql(u8, index.name, guard.name)) break index;
-                    } else return error.IndexNotFound;
+                    } else return error.CatalogPublicationProofPending;
                     if (!std.mem.eql(u8, observed.kind, "full_text") or observed.coverage_generation != guard.incarnation or observed.coverage_config_hash != guard.config_hash) return error.CatalogGenerationChanged;
                     if (observed.load_error != null or !observed.coverage_identity_ready or !observed.serving_snapshot_ready or observed.backfill_active or observed.replay_catch_up_required or observed.replay_applied_sequence < observed.replay_target_sequence) return error.CatalogPublicationProofPending;
                 }

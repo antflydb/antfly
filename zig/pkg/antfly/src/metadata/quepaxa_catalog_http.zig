@@ -389,6 +389,11 @@ fn AdapterFor(comptime Group: type) type {
                 };
             }
 
+            pub fn preflightTableRecordWithContext(self: *@This(), request: operation.RequestContext, table: manager.TableRecord) !void {
+                if (Catalog.isGuardedDocumentViewTable(table))
+                    try self.ensureSubmissionDecoder(request, topology_protocol.sql_document_view_indexes_version);
+            }
+
             pub fn ensureSqlSequenceDecoderReadyWithContext(self: *@This(), request: operation.RequestContext) !void {
                 const version = if (request.sql_command_fence == null) topology_protocol.sql_sequence_catalog_version else topology_protocol.sql_command_fence_version;
                 return self.ensureCatalogDecoderActivation(request, version);
@@ -491,6 +496,7 @@ fn AdapterFor(comptime Group: type) type {
                     required_version != topology_protocol.native_initial_fk_forward_recovery_version and
                     required_version != topology_protocol.native_initial_fk_image_replacement_version and
                     required_version != topology_protocol.store_root_replacement_version and
+                    required_version != topology_protocol.sql_document_view_indexes_version and
                     required_version != topology_protocol.sql_partition_membership_version and
                     required_version != topology_protocol.quepaxa_schema_prefix_version and
                     required_version != topology_protocol.quepaxa_schema_replay_version)
@@ -526,6 +532,7 @@ fn AdapterFor(comptime Group: type) type {
                 const graph_receipt_admission = command == .apply_sql_prepared_transaction and
                     (required == Catalog.graph_receipt_topology_version or required == topology_protocol.graph_unadmitted_abort_version);
                 const graph_definition = command == .apply_system_catalog and required == topology_protocol.graph_definition_version;
+                const guarded_document_view = required == topology_protocol.sql_document_view_indexes_version and Catalog.isGuardedDocumentViewCommand(command);
                 const partition_membership = (command == .apply_fk_initial_create or command == .apply_schema_validation) and
                     required == topology_protocol.sql_partition_membership_version;
                 const schema_prefix = command == .apply_schema_validation and
@@ -538,7 +545,7 @@ fn AdapterFor(comptime Group: type) type {
                     (command == .apply_fk_initial_create and
                         (required == topology_protocol.fenced_initial_create_version or required == topology_protocol.native_initial_fk_receipt_version or required == topology_protocol.native_initial_fk_cancel_version or required == topology_protocol.native_initial_fk_adoption_version or required == topology_protocol.native_initial_fk_provision_recovery_version or required == topology_protocol.native_initial_fk_forward_recovery_version or required == topology_protocol.native_initial_fk_image_replacement_version or required == topology_protocol.store_root_replacement_version));
                 const root_replacement = command == .apply_store_root_enrollment and required == topology_protocol.store_root_replacement_version;
-                if ((required > limit and !graph_receipt_admission and !graph_definition and !partition_membership and !schema_prefix and !index_delivery and !index_receipt and !fenced_fk_publication and !root_replacement) or
+                if ((required > limit and !graph_receipt_admission and !graph_definition and !guarded_document_view and !partition_membership and !schema_prefix and !index_delivery and !index_receipt and !fenced_fk_publication and !root_replacement) or
                     (activation != null and Catalog.topologyActivationDecoder(activation.?.version) == null)) return error.TableTopologyProtocolUpgradeRequired;
                 const entropy: std.Random.IoSource = .{ .io = self.group.peer.io };
                 const id = entropy.interface().int(u128) | 1;
@@ -862,15 +869,16 @@ fn AdapterFor(comptime Group: type) type {
             if (relation_action) |action| return view == null and mutation.kind == .table and mutation.action == action;
             if (mutation.kind == .graph or mutation.kind == .query_source) return false;
             if (mutation.kind != .view) return supportsOrdinaryCatalogMutation(mutation);
-            const change = (view orelse return false).operation;
-            return switch (change) {
-                .publish => |publish| publish.definition.requiredFormat() < 3 or
-                    Catalog.table_topology_version >= topology_protocol.sql_document_view_indexes_version,
-                .rename => true,
-                // The prepared reducer retires backing owners with the
-                // verified dependency closure.
-                .drop => true,
-            };
+            return view != null;
+        }
+
+        fn submitPreparedSqlCatalog(session: *CatalogMutation, a: std.mem.Allocator, request: operation.RequestContext, command: storage.raft_apply_store.SystemCatalogCommand) ![]u8 {
+            if (!request.setting_admin) return error.Forbidden;
+            if (command.sql_view) |view| {
+                if (view.operation == .publish and view.operation.publish.definition.requiredFormat() >= 3)
+                    try session.ensureSubmissionDecoder(request, topology_protocol.sql_document_view_indexes_version);
+            }
+            return @import("../system_catalog/operations.zig").mutateSqlCatalog(session, a, request, command);
         }
 
         fn submitRelationalIndex(session: *CatalogMutation, a: std.mem.Allocator, request: operation.RequestContext, input: @import("../system_catalog/server_call.zig").Call) ![]u8 {
@@ -1287,7 +1295,7 @@ fn AdapterFor(comptime Group: type) type {
                 },
                 .sql_catalog_mutate => |command| {
                     if (!supportsPreparedCatalogMutation(command.mutation, command.sql_view, if (command.sql_relation) |relation| relation.action() else null)) return error.UnsupportedOperation;
-                    return retryUnapplied(&session, request, operations.mutateSqlCatalog, .{ a, request, command });
+                    return retryUnapplied(&session, request, submitPreparedSqlCatalog, .{ a, request, command });
                 },
                 .sql_extension_mutate,
                 .sql_extension_snapshot,
@@ -1548,7 +1556,7 @@ fn AdapterFor(comptime Group: type) type {
 
         fn mutateIndex(raw: *anyopaque, a: std.mem.Allocator, request: operation.RequestContext, table_name: []const u8, index_name: []const u8, definition: ?[]const u8) !void {
             var session = CatalogMutation.init(@ptrCast(@alignCast(raw)), request);
-            return http.AdminSource.mutateIndexOnService(&session, a, table_name, index_name, definition);
+            return retryUnapplied(&session, request, http.AdminSource.mutateIndexOnService, .{ a, table_name, index_name, definition });
         }
 
         fn storeDecoderReadiness(comptime required_version: u16) *const fn (*anyopaque, operation.RequestContext) anyerror!api.StoreDecoderReadiness {

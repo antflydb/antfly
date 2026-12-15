@@ -5855,6 +5855,7 @@ pub const GroupLeadershipSource = struct {
 const IndexRepairOwnershipFence = struct {
     leadership_source: ?GroupLeadershipSource,
     replica_host: ?*@import("quepaxa_shards.zig").Host = null,
+    raft_replica_membership: ?GroupMembershipSource = null,
     write_source: *antfly.public_api.table_writes.ProvisionedTableWriteSource,
     group_id: u64,
     root_generation: u64,
@@ -5875,6 +5876,10 @@ const IndexRepairOwnershipFence = struct {
         if (self.write_source.visibleRootGenerationForRepair(self.group_id) != self.root_generation) return false;
         if (self.currentOwnerEpoch() != self.owner_epoch) return false;
         if (self.replica_host != null) return self.owner_epoch != 0;
+        if (self.raft_replica_membership) |source| {
+            const membership = source.membership(self.group_id);
+            return knownRaftIndexRepairReplica(membership) and membership.raft_term == self.owner_epoch;
+        }
         const source = self.leadership_source orelse return true;
         // Activation is intentionally stricter than discovery. Snapshot
         // placement can admit inspection while leadership is converging, but
@@ -5882,6 +5887,10 @@ const IndexRepairOwnershipFence = struct {
         return source.isLocalLeader(self.group_id);
     }
 };
+
+fn knownRaftIndexRepairReplica(membership: GroupMembership) bool {
+    return membership.voter_set_known and membership.local_voter and !membership.joint_consensus and membership.raft_term != 0;
+}
 
 const SchemaRepairFence = struct {
     server: *DataServer,
@@ -6973,6 +6982,7 @@ pub const DataServer = struct {
         if (leadership.isLocalLeader(group_id)) return .attempt;
         const membership = if (membership_source) |source| source.membership(group_id) else return .retry_unknown;
         if (!membership.voter_set_known) return .retry_unknown;
+        if (knownRaftIndexRepairReplica(membership)) return .attempt;
         return if (membership.local_voter) .retry_unknown else .skip_nonlocal;
     }
 
@@ -35366,8 +35376,7 @@ pub const DataServer = struct {
                         .unavailable => break :inspect false,
                         .raft => {},
                     };
-                    const source = self.group_leadership_source orelse break :inspect true;
-                    break :inspect source.isLocalLeader(group_id);
+                    break :inspect queuedRepairLiveOwnershipDisposition(self.group_leadership_source, self.group_membership_source, group_id) == .attempt;
                 };
                 if (!may_inspect) {
                     if (!fallback_prefix_blocked) fallback_consumed_prefix = distance + 1;
@@ -35413,6 +35422,20 @@ pub const DataServer = struct {
                 },
                 .raft => null,
             } else null;
+            const raft_replica_membership = follower: {
+                if (replica_host != null) break :follower null;
+                const source = self.group_leadership_source orelse break :follower null;
+                if (source.isLocalLeader(group_id)) break :follower null;
+                const membership_source = self.group_membership_source orelse {
+                    found_pending = true;
+                    continue;
+                };
+                if (!knownRaftIndexRepairReplica(membership_source.membership(group_id))) {
+                    found_pending = true;
+                    continue;
+                }
+                break :follower membership_source;
+            };
 
             // A structural activation owns this group's control-plane lease.
             // Do not open the resident writer merely to discover cancellation
@@ -35445,6 +35468,7 @@ pub const DataServer = struct {
             var ownership_fence = IndexRepairOwnershipFence{
                 .leadership_source = self.group_leadership_source,
                 .replica_host = replica_host,
+                .raft_replica_membership = raft_replica_membership,
                 .write_source = self.liveRuntimeWriteSource(),
                 .group_id = group_id,
                 .root_generation = self.liveRuntimeWriteSource().visibleRootGenerationForRepair(group_id),
@@ -35487,7 +35511,9 @@ pub const DataServer = struct {
                     .estimated_candidate_bytes = candidate.estimated_bytes,
                     .capacity_domain_id = registration.store_id,
                     .owner_epoch = ownership_fence.owner_epoch,
-                    .replica_local_only = replica_host != null,
+                    // A follower can activate its own derived files. The
+                    // storage repair lane rejects source or shared effects.
+                    .replica_local_only = replica_host != null or raft_replica_membership != null,
                     .max_activation_gap_sequences = self.provisioned_index_repair_max_activation_gap_sequences,
                     .max_convergence_rounds = self.provisioned_index_repair_max_convergence_rounds,
                     .max_activation_pause_ms = self.provisioned_index_repair_max_activation_pause_ms,
@@ -52421,6 +52447,16 @@ fn consumerTests() type {
                 DataServer.queuedRepairLiveOwnershipDisposition(ownership.leadership(), ownership.memberships(), 7),
             );
             ownership.membership = .{ .voter_set_known = true, .local_voter = true };
+            try std.testing.expectEqual(
+                DataServer.StartupCatchUpGroupDisposition.retry_unknown,
+                DataServer.queuedRepairLiveOwnershipDisposition(ownership.leadership(), ownership.memberships(), 7),
+            );
+            ownership.membership.raft_term = 5;
+            try std.testing.expectEqual(
+                DataServer.StartupCatchUpGroupDisposition.attempt,
+                DataServer.queuedRepairLiveOwnershipDisposition(ownership.leadership(), ownership.memberships(), 7),
+            );
+            ownership.membership.joint_consensus = true;
             try std.testing.expectEqual(
                 DataServer.StartupCatchUpGroupDisposition.retry_unknown,
                 DataServer.queuedRepairLiveOwnershipDisposition(ownership.leadership(), ownership.memberships(), 7),

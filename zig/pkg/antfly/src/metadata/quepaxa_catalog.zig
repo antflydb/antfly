@@ -44,6 +44,26 @@ pub fn isRelationalIndexDelivery(command: storage.TransitionCommand) bool {
     };
 }
 
+pub fn isGuardedDocumentViewTable(table: @import("table_manager.zig").TableRecord) bool {
+    const requirements = table.schema_reader_requirements orelse return false;
+    return requirements.semantic_version >= @import("antfly_local_sources").common_schema_readers.sql_view_index_semantic_version;
+}
+
+pub fn isGuardedDocumentViewCommand(command: storage.TransitionCommand) bool {
+    return switch (command) {
+        .apply_system_catalog => |bytes| blk: {
+            const wire = @import("schema_reader_wire.zig");
+            break :blk wire.requiresSqlViewIndexProofs(bytes) or wire.requiresSqlDocumentViewReaders(bytes);
+        },
+        .apply_table_topology => |topology| switch (topology) {
+            .create => |create| isGuardedDocumentViewTable(create.table),
+            else => false,
+        },
+        .compare_and_replace_table => |change| isGuardedDocumentViewTable(change.expected) or isGuardedDocumentViewTable(change.replacement),
+        else => false,
+    };
+}
+
 pub fn topologyActivationDecoder(version: u16) ?u16 {
     return if (version <= table_topology_version)
         0
@@ -885,6 +905,11 @@ pub fn Group(comptime Peer: type) type {
                     if (prefix == null or !std.meta.eql(activation, self.topologyActivation(activation.version))) return error.WrongCatalogCut;
                     try self.peer.requireDecoderVersion(decoder);
                 }
+            }
+            if (isGuardedDocumentViewCommand(command)) {
+                if (prefix == null) return error.WrongCatalogCut;
+                const active = (try self.store.topologyActivation(cfg.group)) orelse return error.ApplicationDecoderUnavailable;
+                if (!active.satisfies(self.topologyActivation(topology_protocol.sql_document_view_indexes_version))) return error.ApplicationDecoderUnavailable;
             }
             const index_wire = @import("schema_reader_wire.zig");
             const index_decoder: u16 = switch (command) {

@@ -15191,8 +15191,8 @@ pub const ProvisionedTableWriteSource = struct {
             // that phase once for seeding, but must stop counting as broad
             // debt afterwards or the repair lane can never consume the intent.
             const generated_coverage_handoff = try managedDbNeedsGeneratedCoverageReplay(alloc, db);
-            live_broad_recovery = generated_coverage_handoff or
-                try managedDbHasNonRepairCatchUpDebt(alloc, db, .live_writer);
+            live_broad_recovery = !metadata.index_repair_options.replica_local_only and
+                (generated_coverage_handoff or try managedDbHasNonRepairCatchUpDebt(alloc, db, .live_writer));
             if (live_broad_recovery) {
                 // Broad recovery must exclude readers, but the live repair
                 // admission above deliberately allows them. Drop that guard
@@ -15223,7 +15223,7 @@ pub const ProvisionedTableWriteSource = struct {
             if (managed_owner_is_live_writer) .live_writer else .isolated,
             if (live_broad_recovery)
                 .broad_debt_only
-            else if (repair_uses_live_writer)
+            else if (repair_uses_live_writer or metadata.index_repair_options.replica_local_only)
                 .index_repair_only
             else
                 .all_debt,
@@ -32843,7 +32843,8 @@ fn catchUpManagedDb(
     // quantum while retaining fair yield points for foreground work.
     const max_restore_repair_steps_per_pass: usize = 8;
     const restore_repair_pass_budget_ns: u64 = 250 * std.time.ns_per_ms;
-    const runs_broad_debt = mode == .all_debt or mode == .broad_debt_only;
+    const replica_local_only = index_repair_options.replica_local_only;
+    const runs_broad_debt = !replica_local_only and (mode == .all_debt or mode == .broad_debt_only);
     var cancellation_adapter: ?ManagedCatchUpCancellation = if (index_repair_options.cancel_check) |check|
         .{ .check = check }
     else
@@ -32972,7 +32973,7 @@ fn catchUpManagedDb(
         if (!initial_index_repair_debt) {
             return .{};
         }
-        if (had_debt or restore_repair_needed or needs_dense_artifact_maintenance) {
+        if (!replica_local_only and (had_debt or restore_repair_needed or needs_dense_artifact_maintenance)) {
             // Full startup/restore catch-up owns these mutations under its
             // exclusive lifecycle fence. Retain the exact index-repair queue
             // entry, but do not let a live, cooperatively admitted repair pass
@@ -33215,7 +33216,7 @@ fn catchUpManagedDb(
     // lanes. Repair may have supplied the last missing artifact after the
     // earlier broad pass; retry the nonblocking handoff before auditing debt.
     // A newly started posting builder remains pending for the next round.
-    if (try db.finalizeDenseProjectionLifecycleForIdle()) made_progress = true;
+    if (!replica_local_only and try db.finalizeDenseProjectionLifecycleForIdle()) made_progress = true;
 
     if (mode == .all_debt and !initial_repair_debt and !repaired_restore_runtime and !repaired_dense_artifacts) {
         return .{};
@@ -33234,7 +33235,7 @@ fn catchUpManagedDb(
         };
     }
 
-    if (initial_index_load_failure) {
+    if (!replica_local_only and initial_index_load_failure) {
         const discovery = try db.discoverRecoverableStartupIndexFailures(alloc, 1);
         made_progress = made_progress or discovery.discovered != 0;
         automatic_discovery_pending = discovery.automaticDiscoveryPending();
@@ -33282,7 +33283,7 @@ fn catchUpManagedDb(
     // is already durable, and acceleration must not drain/rebuild unrelated
     // indexes while holding the foreground write fence. If source traffic
     // wins publication, the recurring lane still owns the pending boundary.
-    if (repaired_indexes != 0 and db.nativeVectorProjectionMaintenanceNeeded()) {
+    if (!replica_local_only and repaired_indexes != 0 and db.nativeVectorProjectionMaintenanceNeeded()) {
         progress_ctx.phase = .artifact_rebuild;
         try finishManagedMaintenanceStatusPublication(source, table_name, publishRuntimeStatusSnapshotWithStartupPhase(source, alloc, table_name, group_id, .artifact_rebuild, db));
         const published = if (owner == .live_writer)

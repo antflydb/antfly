@@ -43,8 +43,10 @@ from test_backup_restore import (
 )
 from test_backup_restore import three_by_three_backup_cluster as _cluster_fixture
 from test_online_merge_recovery import wait_for_constraint_activation
+from test_relational_integrity_recovery import policy_credentials as _policy_credentials
 
 three_by_three_backup_cluster = _cluster_fixture
+policy_credentials = _policy_credentials
 
 
 def _committed_sql_catalog_receipt(cluster, session, origin, token):
@@ -1720,6 +1722,134 @@ def test_distributed_sql_view_cascade_survives_cold_majority(
         sql(origin, "CREATE VIEW view_leaf AS SELECT id FROM view_source")
         sql(origin, "DROP VIEW view_root RESTRICT")
         assert sql(origin, "SELECT label FROM view_source")["rows"] == [["preserved"]]
+
+
+@_replication_backends(auth_enabled=True)
+@pytest.mark.usefixtures("policy_credentials")
+def test_distributed_guarded_document_view_survives_cold_majority(
+    three_by_three_backup_cluster,
+):
+    cluster = three_by_three_backup_cluster
+    cluster._enroll_store_roots()
+    writer = cluster.data_api_urls[0]
+    table = "view_docs"
+    path = f"/databases/default/namespaces/public/tables/{table}"
+    index_path = path + "/indexes/support_fts"
+    survivors = (1, 2)
+    create_view = (
+        "CREATE VIEW support_view WITH(security_invoker=true) AS "
+        "SELECT _id,plan FROM view_docs"
+    )
+    query = "SELECT _id, plan FROM support_view WHERE plan = 'pro' LIMIT 10"
+    with requests.Session() as session:
+        session.auth = ("admin", AUTH_BOOTSTRAP_PASSWORD)
+
+        def post(relative_path, body):
+            response = session.post(writer + relative_path, json=body, timeout=20)
+            assert response.ok, (
+                f"{relative_path}: {response.status_code} {response.text}\n"
+                f"{cluster.debug_logs()}"
+            )
+            return response.json()
+
+        created = post(
+            path,
+            {
+                "schema": {
+                    "storage_mode": "document",
+                    "default_type": "doc",
+                    "document_schemas": {
+                        "doc": {
+                            "schema": {
+                                "type": "object",
+                                "properties": {"metadata": {}},
+                                "additionalProperties": True,
+                            }
+                        }
+                    },
+                    "document_sql_columns": [
+                        {
+                            "name": "plan",
+                            "path": ["metadata", "plan"],
+                            "type": "keyword",
+                        }
+                    ],
+                    "sql_view_requirements": [
+                        {
+                            "view_name": "support_view",
+                            "required_indexes": ["support_fts"],
+                        }
+                    ],
+                }
+            },
+        )
+
+        def observed_table():
+            response = session.get(writer + path, timeout=5)
+            if response.status_code in (404, 503, 504):
+                return None
+            response.raise_for_status()
+            return response.json()
+
+        observed = wait_until(observed_table, timeout_s=30)
+        assert observed, (created, cluster.debug_logs())
+        assert observed["schema"]["sql_view_requirements"] == [
+            {"view_name": "support_view", "required_indexes": ["support_fts"]}
+        ]
+        cluster.table_ids[table] = int(observed["table_id"])
+        topology = wait_until(
+            lambda: cluster.fully_replicated_topology(table, shard_count=1),
+            timeout_s=90,
+        )
+        assert topology, cluster.debug_logs()
+        if cluster.backend == "raft":
+            for group in sorted(topology[1]):
+                cluster.wait_for_group_leader(group)
+        post(
+            path + "/batch",
+            {
+                "inserts": {
+                    "doc:a": {"title": "alpha", "metadata": {"plan": "pro"}},
+                    "doc:b": {"title": "17", "metadata": {"plan": "free"}},
+                },
+                "sync_level": "full_text",
+            },
+        )
+
+        missing_index = session.post(
+            writer + "/sql", json={"statement": create_view}, timeout=20
+        )
+        assert missing_index.json().get("code") == "42704", missing_index.text
+
+        post(index_path, {"name": "support_fts", "type": "full_text"})
+
+        def completed_index():
+            response = session.get(writer + index_path, timeout=5)
+            if response.status_code in (404, 409, 503, 504):
+                return False
+            response.raise_for_status()
+            status = response.json().get("status") or {}
+            return (status.get("milestones") or {}).get("complete", {}).get("reached")
+
+        assert wait_until(completed_index, timeout_s=60), cluster.debug_logs()
+        committed = _execute_distributed_sql(cluster, session, writer, create_view)
+        receipt = committed["catalog_receipt"]
+        assert receipt["state"] == "committed", receipt
+        assert _execute_distributed_sql(
+            cluster, session, writer, query, restart_read_snapshot=True
+        )["rows"] == [["doc:a", "pro"]]
+
+        cluster.restart_cold_majority(metadata=True, voters=survivors)
+        cluster.restart_cold_majority(metadata=False, voters=survivors)
+        for voter in survivors:
+            origin = cluster.data_api_urls[voter]
+            recovered = _committed_sql_catalog_receipt(
+                cluster, session, origin, receipt["recovery_token"]
+            )
+            assert recovered["catalog_revision"] == receipt["catalog_revision"]
+            assert _execute_distributed_sql(
+                cluster, session, origin, query, restart_read_snapshot=True
+            )["rows"] == [["doc:a", "pro"]]
 
 
 @pytest.mark.parametrize(

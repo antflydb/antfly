@@ -339,6 +339,12 @@ pub fn prepareView(alloc: A, store: anytype, group: u64, request: Preparation) !
     if (!try matchesIntent(alloc, command.mutation, request.request.mutation)) return error.InvalidCatalogMutation;
     command.sql_catalog_admission = .{ .request = .{ .nonce = request.nonce, .head = cut.meta.sequence_outcome_head orelse 0, .command_fence = request.command_fence }, .incarnation = cut.incarnation };
     try validate(command);
+    if (view.mutation.operation == .publish and view.mutation.operation.publish.definition.requiredFormat() >= 3) {
+        // The caller can safely retry a missing owner proof at preparation.
+        // The reducer rechecks the proof before changing catalog state.
+        const preview = try store.prepareSystemCatalogResult(alloc, group, command);
+        alloc.free(preview);
+    }
     const bytes = try std.json.Stringify.valueAlloc(alloc, command, .{});
     errdefer alloc.free(bytes);
     if (bytes.len > @import("antfly_local_sources").system_catalog_domain.max_command_bytes) return error.CatalogCommandTooLarge;
