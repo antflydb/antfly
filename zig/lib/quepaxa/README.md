@@ -835,8 +835,11 @@ and rejects a new cycle.
 
 The DAG authority handoff storage protocol seals a quiescent donor domain
 against its catalog incarnation, transition, owner epoch, and accepted
-revision. Checkpoint pages carry the adjacency, membership, contributor
-state, terminal receipts, and archived votes. Transaction cleanup preserves
+revision. The ordered donor command requires a published snapshot, an
+acknowledged final merge cut, and the exact domain roster from the donor's
+catalog. It commits the domain seals and a receipt for that command in the
+same transaction. Checkpoint pages carry the adjacency, membership,
+contributor state, terminal receipts, and archived votes. Transaction cleanup preserves
 votes in the sealed donor and the staging receiver. A cursor can resume
 against the same sealed donor after restart, even when cleanup removed an
 unrelated vote at the cursor position. The receiver persists page progress

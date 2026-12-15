@@ -1124,6 +1124,11 @@ pub const AuthorityHandoff = struct {
             return prefix.* ++ self.domain;
         }
 
+        pub fn digest(self: Cut) !Digest {
+            const encoded = try self.encode();
+            return encoded[payload_size..].*;
+        }
+
         pub fn successorEpoch(self: Cut) !u64 {
             _ = try self.encode();
             return self.owner_epoch + 1;
@@ -1226,8 +1231,7 @@ pub const AuthorityHandoff = struct {
         if (limits.scanned == 0 or limits.scanned > 4096 or limits.bytes == 0 or
             limits.bytes > TransactionParticipant.max_accepted_bytes + 1024 * 1024) return error.GraphConstraintCapacity;
         const certificate = try requireSealed(txn, cut);
-        const encoded = try cut.encode();
-        const cut_digest = encoded[Cut.payload_size..].*;
+        const cut_digest = try cut.digest();
         if (after) |position| {
             if (position.after.len == 0 or position.after.len > TransactionParticipant.max_accepted_bytes or
                 !std.meta.eql(position.digest, Cursor.checksum(cut_digest, position.after)))

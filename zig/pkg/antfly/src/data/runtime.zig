@@ -21190,6 +21190,8 @@ pub const DataServer = struct {
         const forwarding = @import("../api/internal_batch_forwarding.zig");
         var required = try baseRequiredRaftBatchProtocolVersion(alloc, req);
         if (req.online_source) |command| {
+            if (command == .seal_dag_handoff)
+                required = @max(required, @import("../common/data_raft_protocol.zig").batch_dag_authority_seal_protocol_version);
             if (command == .admit) if (command.admit.dag_enrollment) |enrollment| {
                 required = @max(required, dagMergeBatchProtocolVersion(enrollment, command.admit.scope.receiver_namespace));
             };
@@ -23077,6 +23079,10 @@ pub const DataServer = struct {
         } else if (route.publication_capture_context != null) return error.InvalidLogicalCaptureControl;
         if (route.index_owner_work != null) return error.InvalidGenerationPublication;
         try validateIndexOwnerProposal(alloc, group_id, table_name, req, route);
+        // This irreversible control requires an authenticated catalog
+        // cutover admission. The generic batch route carries no such proof.
+        if (req.online_source) |command| if (command == .seal_dag_handoff)
+            return error.InvalidOnlineMergeCommand;
         // Do not allow a private/direct batch route to bypass the metadata
         // admission policy. This happens before a protocol barrier or a data
         // entry can be appended, so rejection is never an ambiguous outcome.

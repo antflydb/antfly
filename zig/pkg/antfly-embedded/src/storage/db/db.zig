@@ -36685,6 +36685,8 @@ pub const DB = struct {
     fn applyOnlineSourceBatch(self: *DB, req: types.BatchRequest, opts: BatchExecutionOptions) !void {
         try @import("online_source_contract.zig").validateRequest(req);
         const command = req.online_source orelse return error.InvalidOnlineSourceCommand;
+        if (command == .seal_dag_handoff and opts.ordered_apply_receipt == null and
+            (opts.replication_applied_lsn_marker == null or opts.online_source_applied_index == null)) return error.OrderedApplyRequired;
         if (openModeRequiresReadOnlyBackends(self.open_mode)) return error.ReadOnly;
         // A committed admission retry must not need a later Raft GC command to
         // free its slot. Try the bounded local cleanup catalog without waiting
@@ -36797,7 +36799,7 @@ pub const DB = struct {
             } else if (try source_authority.load(&txn) != null) {
                 _ = try source_authority.require(&txn, .raft, command.scope().namespace());
             }
-            if (command == .final_fence) {
+            if (command == .final_fence or command == .seal_dag_handoff) {
                 var manager = try self.core.initTxnManager();
                 defer manager.deinit();
                 try @import("relational/integrity/topology.zig").requireDrained(&txn, &manager, command.scope().fence);

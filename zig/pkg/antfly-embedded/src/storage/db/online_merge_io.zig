@@ -1216,7 +1216,8 @@ test "relational index system DAG authority handoff resumes on reopened LSM root
     const authority = @import("../../graph/dag_authority.zig");
     const handoff = authority.AuthorityHandoff;
     const transactions = @import("../transactions.zig");
-    const namespaceBytes = @import("online_source_contract.zig").namespaceBytes;
+    const source_contract = @import("online_source_contract.zig");
+    const namespaceBytes = source_contract.namespaceBytes;
     const Namespace = @import("doc_identity_namespace.zig").Namespace;
     const donor_ns: Namespace = .{ .table_id = 1, .shard_id = 2, .range_id = 3 };
     const receiver_ns: Namespace = .{ .table_id = 1, .shard_id = 4, .range_id = 5 };
@@ -1264,15 +1265,30 @@ test "relational index system DAG authority handoff resumes on reopened LSM root
             try @import("doc_identity.zig").writeNamespaceTxn(txn, namespace);
             try txn.put(inventory.index_key, indexes);
             const fence: authority.SourceFence = .{ .activation = @splat(7), .snapshot = @splat(8) };
-            try fence.acquire(txn);
+            const local_authority = std.meta.eql(encoded, donor);
             const binding: @import("artifact_publication.zig").LocalDagBinding = .{
                 .table_identity = @splat(1),
                 .edge_types = &.{"links"},
                 .fields = &.{.{ .edge_type = "links", .field_name = "neighbors" }},
-                .authority_namespace = donor,
+                .authority_namespace = if (local_authority) null else donor,
             };
-            try binding.stageRemoteSource(a, txn, encoded, "network", 1, fence);
-            try fence.release(txn);
+            if (local_authority) {
+                try binding.stage(a, txn, .{
+                    .producer_kind = .graph,
+                    .namespace = encoded,
+                    .authority_epoch = 1,
+                    .catalog_digest = @splat(1),
+                    .producer_name = "network",
+                    .producer_generation = 1,
+                    .sources = &.{},
+                    .mutations = &.{},
+                    .publication_digest = @splat(0),
+                });
+            } else {
+                try fence.acquire(txn);
+                try binding.stageRemoteSource(a, txn, encoded, "network", 1, fence);
+                try fence.release(txn);
+            }
             const observed = try inventory.status(a, txn, encoded);
             const command = try inventory.desiredCommand(a, txn, encoded, try inventory.catalogs(txn), observed, 16);
             try inventory.stageOrdered(a, txn, command, 1);
@@ -1303,9 +1319,20 @@ test "relational index system DAG authority handoff resumes on reopened LSM root
     defer a.free(source_path);
     const receiver_path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/dag-incoming", .{tmp.sub_path});
     defer a.free(receiver_path);
+    var donor_scope: source_contract.Scope = undefined;
+    var donor_seal_receipt: authority.Digest = undefined;
     {
         var donor = try DB.open(a, source_path, .{ .identity_namespace = donor_ns, .start_index_workers = false, .start_optional_runtimes = false });
         defer donor.close();
+        try donor.setSchemaJson(a, "{}");
+        const owner = try donor.relationalTopologyIdentity();
+        const scope: source_contract.Scope = .{
+            .fence = .{ .admission_epoch = owner.next_epoch, .transition_id = cut.transition, .attempt = 1, .peer_group_id = receiver_ns.shard_id, .owner_group_id = donor_ns.shard_id, .role = .merge_source, .namespace = donor_ns, .catalog_digest = owner.catalog_digest },
+            .receiver_namespace = receiver_ns,
+            .consumer_epoch = 1,
+            .copy_attempt = .{ .donor_term = 1, .sequence = 1 },
+        };
+        donor_scope = scope;
         var manager = try transactions.TxnManager.init(a, donor.core.store);
         defer manager.deinit();
         const extra: transactions.MutationExtraBatch = .{ .external_decision_owner = decision_owner };
@@ -1324,12 +1351,46 @@ test "relational index system DAG authority handoff resumes on reopened LSM root
         try authority.TransactionParticipant.prepare(a, &write, token, versions, replacements, &budget, &witness);
         _ = try authority.TransactionParticipant.resolveRetainingVote(a, &write, id, cut.owner_epoch, attempt, .accepted);
         try write.put(&foreign_archive_key, "other domain");
-        try handoff.seal(&write, cut);
+        _ = try Enroll.seed(&write, donor_ns, cut.donor);
+        const donor_catalog = (try inventory.status(a, &write, cut.donor)).ordered.?;
+        try source.stage(&write, .{ .admit = .{ .scope = scope, .artifact_catalog = donor_catalog } }, 1);
+        try source.stagePinned(&write, scope, @splat(12));
+        try source.stageCertificate(&write, scope, .{
+            .cut = .{ .namespace = donor_ns, .applied_index = 1, .retained_start = 0 },
+            .objects = 1,
+            .content_bytes = 64,
+            .schema_manifest_digest = @splat(13),
+            .ordered_content_digest = @splat(14),
+            .provenance_required = true,
+        });
+        try topology.stageBegin(&write, scope.fence);
+        const final_cut_digest = source_contract.finalCutDigest(scope, 0, 2);
+        const seal: source_contract.SealDagHandoff = .{ .scope = scope, .final_cut_digest = final_cut_digest, .cuts = &.{cut} };
+        try std.testing.expectError(error.SourceSnapshotCutMismatch, source.stage(&write, .{ .seal_dag_handoff = seal }, 3));
+        try source.stage(&write, .{ .final_fence = .{ .scope = scope, .expected_sequence = 0 } }, 2);
         try write.commit();
+
+        var stale = cut;
+        stale.revision += 1;
+        var changed = seal;
+        changed.cuts = &.{stale};
+        try std.testing.expectError(error.GraphConstraintRevisionChanged, apply(&donor, .{ .online_source = .{ .seal_dag_handoff = changed } }, .{ .term = 1, .index = 3 }));
+        changed = seal;
+        changed.final_cut_digest[0] ^= 1;
+        try std.testing.expectError(error.SourceSnapshotCutMismatch, apply(&donor, .{ .online_source = .{ .seal_dag_handoff = changed } }, .{ .term = 1, .index = 3 }));
+        const request: types.BatchRequest = .{ .online_source = .{ .seal_dag_handoff = seal } };
+        try apply(&donor, request, .{ .term = 1, .index = 3 });
+        try apply(&donor, request, .{ .term = 1, .index = 4 });
+        donor_seal_receipt = try seal.receipt();
+        try std.testing.expectEqual(donor_seal_receipt, (try donor.onlineSourceStatus(scope)).dag_handoff_seal.?);
+        changed = seal;
+        changed.cuts = &.{stale};
+        try std.testing.expectError(error.GraphConstraintAttemptConflict, apply(&donor, .{ .online_source = .{ .seal_dag_handoff = changed } }, .{ .term = 1, .index = 5 }));
     }
 
     var donor = try DB.open(a, source_path, .{ .identity_namespace = donor_ns, .start_index_workers = false, .start_optional_runtimes = false });
     defer donor.close();
+    try std.testing.expectEqual(donor_seal_receipt, (try donor.onlineSourceStatus(donor_scope)).dag_handoff_seal.?);
     var before_cleanup = blk: {
         var scan = try donor.core.store.beginReadTxn();
         defer scan.abort();

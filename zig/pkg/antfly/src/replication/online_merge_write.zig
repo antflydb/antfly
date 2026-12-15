@@ -75,6 +75,7 @@ pub const Rewrite = struct {
                 .acknowledge => .acknowledge,
                 .reclaim => .reclaim,
                 .final_fence => .final_fence,
+                .seal_dag_handoff => return error.InvalidOnlineMergeCommand,
                 .release => .release,
             };
         } else if (req.relational_topology) |command| {
@@ -154,6 +155,12 @@ pub fn validate(req: types.BatchRequest, state: online.State, group: u64) !void 
                 .admit => |admit| if (state.phase != .admit or !std.meta.eql(admit.artifact_catalog, state.artifact_catalog) or !std.meta.eql(admit.dag_enrollment, state.dag_enrollment)) return error.InvalidOnlineMergeCommand,
                 .publish_certificate => if (state.phase != .publish) return error.InvalidOnlineMergeCommand,
                 .final_fence => if (state.phase != .freeze) return error.InvalidOnlineMergeCommand,
+                .seal_dag_handoff => |seal| {
+                    const enrollment = state.dag_enrollment orelse return error.InvalidOnlineMergeCommand;
+                    if (state.phase != .cutover or !enrollment.authority().eql(scope.fence.namespace) or
+                        seal.cuts.len != enrollment.domain_count or !std.meta.eql(seal.final_cut_digest, state.final_cut_digest))
+                        return error.InvalidOnlineMergeCommand;
+                },
                 .acknowledge => if (state.phase != .tail and state.phase != .final_tail) return error.InvalidOnlineMergeCommand,
                 .reclaim => if (state.phase != .tail and state.phase != .final_tail and state.phase != .release and state.phase != .cancel_release) return error.InvalidOnlineMergeCommand,
                 .release => if (state.phase != .release and state.phase != .cancel_release) return error.InvalidOnlineMergeCommand,

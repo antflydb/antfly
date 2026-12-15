@@ -142,11 +142,47 @@ pub const Admit = struct {
     }
 };
 
+pub const SealDagHandoff = struct {
+    const Handoff = @import("../../graph/dag_authority.zig").AuthorityHandoff;
+
+    scope: Scope,
+    final_cut_digest: [32]u8,
+    cuts: []const Handoff.Cut,
+
+    fn validate(self: SealDagHandoff) !void {
+        if (self.scope.authority != .raft or self.scope.fence.role != .merge_source or
+            self.cuts.len == 0 or self.cuts.len > 64 or std.mem.allEqual(u8, &self.final_cut_digest, 0))
+            return error.InvalidOnlineSourceCommand;
+        const donor = self.scope.namespace();
+        const receiver = namespaceBytes(self.scope.receiver_namespace);
+        for (self.cuts, 0..) |cut, i| {
+            _ = try cut.digest();
+            if (cut.transition != self.scope.fence.transition_id or
+                !std.meta.eql(cut.donor, donor) or !std.meta.eql(cut.receiver, receiver) or
+                !std.meta.eql(cut.catalog_incarnation, self.cuts[0].catalog_incarnation) or
+                (i != 0 and std.mem.order(u8, &self.cuts[i - 1].domain, &cut.domain) != .lt))
+                return error.InvalidOnlineSourceCommand;
+        }
+    }
+
+    pub fn receipt(self: SealDagHandoff) ![32]u8 {
+        try self.scope.validate();
+        try self.validate();
+        var hash = std.crypto.hash.sha2.Sha256.init(.{});
+        hash.update("antfly/online-merge-dag-seal/v1");
+        hash.update(&self.scope.pin());
+        hash.update(&self.final_cut_digest);
+        for (self.cuts) |cut| hash.update(&try cut.digest());
+        return hash.finalResult();
+    }
+};
+
 pub const Command = union(enum) {
     admit: Admit,
     acknowledge: struct { scope: Scope, previous: u64, next: u64 },
     release: Scope,
     final_fence: struct { scope: Scope, expected_sequence: u64 },
+    seal_dag_handoff: SealDagHandoff,
     publish_certificate: struct { scope: Scope, certificate: @import("../source_snapshot.zig").Certificate },
     /// Explicit bounded maintenance; never reclaim an unacknowledged frame.
     reclaim: struct { scope: Scope, frame_limit: u8 = 16, byte_limit: u32 = 1024 * 1024 },
@@ -170,6 +206,7 @@ pub const Command = union(enum) {
                         return error.InvalidOnlineSourceCommand;
                 }
             },
+            .seal_dag_handoff => |value| try value.validate(),
             .acknowledge => |value| if (value.next < value.previous) return error.InvalidOnlineSourceCommand,
             .reclaim => |value| if (value.frame_limit == 0 or value.frame_limit > 128 or value.byte_limit == 0 or value.byte_limit > 16 * 1024 * 1024) return error.InvalidOnlineSourceCommand,
             .publish_certificate => |value| {

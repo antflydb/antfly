@@ -56,11 +56,13 @@ pub const Progress = struct {
     local_cleanup_complete: bool = false,
     artifact_catalog: ?@import("artifact_inventory.zig").Binding = null,
     dag_enrollment: ?contract.DagEnrollment = null,
+    dag_handoff_seal: ?[32]u8 = null,
 
     pub fn jsonStringify(self: Progress, stream: anytype) @TypeOf(stream.*).Error!void {
         try stream.beginObject();
         inline for (@typeInfo(Progress).@"struct".field_names) |name| {
-            if ((comptime !std.mem.eql(u8, name, "dag_enrollment")) or self.dag_enrollment != null) {
+            const optional_proof = comptime std.mem.eql(u8, name, "dag_enrollment") or std.mem.eql(u8, name, "dag_handoff_seal");
+            if (!optional_proof or @field(self, name) != null) {
                 try stream.objectField(name);
                 try stream.write(@field(self, name));
             }
@@ -96,7 +98,8 @@ fn encode(value: Progress) [encoded_size]u8 {
     @memcpy(bytes[141..173], &value.snapshot_certificate);
     bytes[173] = @backingInt(value.snapshot_phase);
     @memcpy(bytes[174..206], &value.local_seal_digest);
-    bytes[206] = @as(u8, @intFromBool(value.local_cleanup_complete)) | (@as(u8, @intFromBool(value.dag_enrollment != null)) << 1);
+    bytes[206] = @as(u8, @intFromBool(value.local_cleanup_complete)) | (@as(u8, @intFromBool(value.dag_enrollment != null)) << 1) |
+        (@as(u8, @intFromBool(value.dag_handoff_seal != null)) << 2);
     @memset(bytes[certificate_offset..checksum_offset], 0);
     if (value.published_certificate) |certificate| {
         const encoded = certificate.encode() catch unreachable; // Validated before atomic publication.
@@ -122,7 +125,7 @@ fn decode(bytes: []const u8) !Progress {
         @memcpy(upgraded[checksum_offset..], &digest(upgraded[0..checksum_offset]));
         return decode(&upgraded);
     }
-    if (bytes.len != encoded_size or !std.mem.eql(u8, bytes[0..4], "AOS6") or bytes[206] > 3 or
+    if (bytes.len != encoded_size or !std.mem.eql(u8, bytes[0..4], "AOS6") or bytes[206] > 7 or
         !std.mem.eql(u8, bytes[checksum_offset..encoded_size], &digest(bytes[0..checksum_offset]))) return error.OnlineSourceCorrupt;
     const result: Progress = .{
         .namespace = bytes[4..28].*,
@@ -157,6 +160,11 @@ fn decode(bytes: []const u8) !Progress {
 }
 const dag_prefix = prefix ++ "dag:";
 const dag_record_size = 32 + 24 + 1 + 32 + 32;
+const dag_seal_prefix = prefix ++ "dag-seal:";
+
+fn dagSealKey(slot: usize) [dag_seal_prefix.len + 1]u8 {
+    return dag_seal_prefix.* ++ @as([1]u8, .{@intCast(slot)});
+}
 
 fn dagKey(slot: usize) [dag_prefix.len + 1]u8 {
     var result: [dag_prefix.len + 1]u8 = undefined;
@@ -189,14 +197,20 @@ fn load(txn: anytype, slot: usize) !?Progress {
         else => return err,
     };
     var progress = try decode(bytes);
-    if (bytes.len != encoded_size or (bytes[206] & 2) == 0) return progress;
-    const enrollment = txn.get(&dagKey(slot)) catch |err| switch (err) {
-        error.NotFound => return error.OnlineSourceCorrupt,
-        else => return err,
-    };
-    progress.dag_enrollment = try decodeDagEnrollment(enrollment, progress.pin);
-    if (progress.artifact_catalog == null or !progress.artifact_catalog.?.supportsProducerWitnesses())
-        return error.OnlineSourceCorrupt;
+    const flags = if (bytes.len == encoded_size) bytes[206] else 0;
+    if (flags & 2 != 0) {
+        const enrollment = txn.get(&dagKey(slot)) catch |err| if (err == error.NotFound) return error.OnlineSourceCorrupt else return err;
+        progress.dag_enrollment = try decodeDagEnrollment(enrollment, progress.pin);
+        if (progress.artifact_catalog == null or !progress.artifact_catalog.?.supportsProducerWitnesses())
+            return error.OnlineSourceCorrupt;
+    }
+    if (flags & 4 != 0) {
+        const seal = txn.get(&dagSealKey(slot)) catch |err| if (err == error.NotFound) return error.OnlineSourceCorrupt else return err;
+        if (seal.len != 96 or !std.mem.eql(u8, seal[0..32], &progress.pin) or
+            !std.mem.eql(u8, seal[64..96], &digest(seal[0..64])) or progress.phase == .retaining)
+            return error.OnlineSourceCorrupt;
+        progress.dag_handoff_seal = seal[32..64].*;
+    }
     return progress;
 }
 
@@ -449,6 +463,42 @@ fn directVectorMode(txn: anytype, binding: ?@import("artifact_inventory.zig").Bi
     return @import("online_vector_artifacts.zig").isEnabled();
 }
 
+fn stageDagHandoffSeal(txn: anytype, command: contract.SealDagHandoff, slot: usize) !void {
+    const scope = command.scope;
+    var progress = try status(txn, scope);
+    if (progress.phase != .fenced or progress.snapshot_phase != .published or
+        progress.acknowledged != progress.through_sequence or !std.meta.eql(progress.cut_digest, command.final_cut_digest))
+        return error.SourceSnapshotCutMismatch;
+    const active = try topology.current(txn) orelse return error.IntegrityTopologyChanged;
+    if (!active.eql(scope.fence)) return error.IntegrityTopologyChanged;
+    const receipt = try command.receipt();
+    if (progress.dag_handoff_seal) |previous| {
+        if (!std.meta.eql(previous, receipt)) return error.GraphConstraintAttemptConflict;
+        return;
+    }
+
+    const inventory = @import("artifact_inventory.zig");
+    const binding = progress.artifact_catalog orelse return error.ArtifactCatalogDrift;
+    const alloc = std.heap.page_allocator;
+    const namespace = scope.namespace();
+    try inventory.requireReady(alloc, txn, namespace, binding);
+    const domains = try inventory.boundDagDomains(alloc, txn, namespace);
+    defer if (domains.len != 0) alloc.free(domains);
+    if (domains.len != command.cuts.len) return error.GraphConstraintOwnerChanged;
+    for (domains, command.cuts) |domain, cut| {
+        if (!std.meta.eql(domain.authority_namespace, namespace) or !std.meta.eql(domain.id, cut.domain))
+            return error.GraphConstraintOwnerChanged;
+    }
+    // A failed seal aborts the surrounding writer, including any earlier
+    // domain seals and the replicated apply receipt.
+    const handoff = @import("../../graph/dag_authority.zig").AuthorityHandoff;
+    for (command.cuts) |cut| try handoff.seal(txn, cut);
+    const raw = progress.pin ++ receipt;
+    try txn.put(&dagSealKey(slot), &(raw ++ digest(&raw)));
+    progress.dag_handoff_seal = receipt;
+    try txn.put(&key(slot), &encode(progress));
+}
+
 pub fn stage(txn: anytype, command: Command, applied_index: u64) !void {
     return stageWithCatalogCheck(txn, command, applied_index, .materialized);
 }
@@ -457,7 +507,7 @@ pub fn stageWithCatalogCheck(txn: anytype, command: Command, applied_index: u64,
     try command.validate();
     // Snapshot certificates bind the source's explicit authority clock: Raft
     // index or atomically allocated native sequence, never a caller's guess.
-    if ((command == .admit or command == .final_fence) and applied_index == 0) return error.InvalidOnlineSourceCommand;
+    if ((command == .admit or command == .final_fence or command == .seal_dag_handoff) and applied_index == 0) return error.InvalidOnlineSourceCommand;
     const scope = command.scope();
     const existing = try find(txn, scope);
     if (command == .admit) {
@@ -490,6 +540,7 @@ pub fn stageWithCatalogCheck(txn: anytype, command: Command, applied_index: u64,
             } else if (prior) |old| {
                 if (old.dag_enrollment != null) try txn.delete(&dagKey(slot));
             }
+            if (prior) |old| if (old.dag_handoff_seal != null) try txn.delete(&dagSealKey(slot));
             try txn.put(&key(slot), &encode(.{
                 .namespace = scope.namespace(),
                 .consumer_epoch = scope.consumer_epoch,
@@ -511,6 +562,7 @@ pub fn stageWithCatalogCheck(txn: anytype, command: Command, applied_index: u64,
     if (progress.phase == .released and command != .release and command != .reclaim) return error.OnlineSourceScopeChanged;
     switch (command) {
         .admit => unreachable,
+        .seal_dag_handoff => |value| return stageDagHandoffSeal(txn, value, found.slot),
         .publish_certificate => |value| return stageCertificate(txn, scope, value.certificate),
         .acknowledge => |value| {
             if (progress.phase == .fenced and value.next > progress.through_sequence) return error.RetainedEffectsCursorMismatch;

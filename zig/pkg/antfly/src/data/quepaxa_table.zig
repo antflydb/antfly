@@ -2022,6 +2022,9 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                         if (self.split_authority == null or self.binding.restore_binding != null)
                             return error.UnsupportedTableCommand;
                         try merge_write.validate(req, merge.state, group);
+                        if (req.online_source) |command| if (command == .seal_dag_handoff and
+                            !std.meta.eql(command.seal_dag_handoff.cuts[0].catalog_incarnation, self.binding.metadata_incarnation))
+                            return error.TopologyChanged;
                     },
                     .rewrite => |rewrite| {
                         const donor = rewrite.input.rewrite_donor orelse return error.InvalidOnlineMergeCommand;
