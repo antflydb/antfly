@@ -85,6 +85,14 @@ pub const DecodeAttention = struct {
     /// 2048 keys, where 2048-key chunks were 1.2 to 4.9 times slower.
     chunk_keys: u32 = 128,
     threads: u32 = 256,
+    /// Most chunks the combine joins (its per-chunk weights live in
+    /// workgroup memory): with 128-key chunks, 131072 keys.
+    max_chunks: u32 = 1024,
+    /// Query heads one workgroup may take (see `Params.group_heads`).
+    max_group_heads: u32 = 1,
+    /// Bound on `group_heads * head_dim`: the group's queries live in
+    /// workgroup memory, which WebGPU limits to 16 KiB.
+    max_group_floats: u32 = 512,
     /// Widest head the kernel serves; a power of two.
     max_head_dim: u32 = 512,
 
@@ -113,6 +121,12 @@ pub const Params = extern struct {
     scale: f32,
     /// Nonzero: the length is `steps[2]`.
     device_len: u32 = 0,
+    /// Query heads one workgroup takes (a divisor of `heads / kv_heads`,
+    /// at most `max_group_heads`, with `group_heads * head_dim` at most
+    /// `max_group_floats`); the grid has `heads / group_heads` rows. The
+    /// result does not depend on it.
+    group_heads: u32 = 1,
+    reserved: [3]u32 = .{ 0, 0, 0 },
 };
 
 pub const Lang = enum { metal, cuda, wgsl };
@@ -425,6 +439,7 @@ fn paramsSource(comptime d: D) []const u8 {
         \\    kv_len: u32, heads: u32, kv_heads: u32, head_dim: u32,
         \\    key_row: u32, value_row: u32, page_size: u32, page_unit: u32,
         \\    window: u32, chunks: u32, scale: f32, device_len: u32,
+        \\    group_heads: u32, reserved0: u32, reserved1: u32, reserved2: u32,
         \\}
         \\
         ,
@@ -435,61 +450,149 @@ fn paramsSource(comptime d: D) []const u8 {
         \\    unsigned int window, chunks;
         \\    float scale;
         \\    unsigned int device_len;
+        \\    unsigned int group_heads, reserved0, reserved1, reserved2;
         \\};
         \\
         ,
     };
 }
 
-/// Metal and CUDA issue four keys' value loads before their `fma`s (the
-/// same order of additions), leaving `value_slot` where the tail starts.
-fn valueQuads(comptime d: D, comptime value: Storage) []const u8 {
-    if (d.lang == .wgsl) return "";
-    var loads: []const u8 = "";
-    var fmas: []const u8 = "";
-    for (0..4) |u| {
-        const us = fmt("{d}", .{u});
-        loads = loads ++ fmt("            {s} {s}\n", .{ d.let(d.uint(), "vb" ++ us, fmt("kr[value_slot + {d}u * groups] * p.value_row + g * hd + e0", .{u})), load4(d, value, "v", "vb" ++ us, "v4_" ++ us) });
-        loads = loads ++ fmt("            {s}\n", .{d.let(d.float(), "w" ++ us, fmt("sp[value_slot + {d}u * groups]", .{u}))});
-        for ([_][]const u8{ "x", "y", "z", "w" }, 0..) |c, i| fmas = fmas ++ fmt("            acc{d} = {s};\n", .{ i, d.fma("w" ++ us, "v4_" ++ us ++ "." ++ c, fmt("acc{d}", .{i})) });
+/// Step 4 for a group of heads: each thread's four components of one block,
+/// for every head of the group, from value rows loaded once. Metal and CUDA
+/// issue four keys' loads before their `fma`s; a head's additions keep the
+/// single-head order. The `groups` partials of a block join in an xor
+/// butterfly (WGSL builds the same tree from workgroup memory).
+fn valueGroup(comptime d: D, comptime value: Storage, comptime T: u32, comptime C: u32, comptime MG: u32) []const u8 {
+    const u = d.uint();
+    const f = d.float();
+    const c_like = d.lang != .wgsl;
+    var head_fmas: [4][]const u8 = undefined;
+    for (0..4) |k| {
+        const ks = fmt("{d}", .{k});
+        var s: []const u8 = fmt("            {s}\n", .{d.let(f, "w" ++ ks, fmt("sp[hh * {d}u + value_slot + {d}u * groups]", .{ C, k }))});
+        for ([_][]const u8{ "x", "y", "z", "w" }, 0..) |c, i| s = s ++ fmt("            acc[hh * 4u + {d}u] = {s};\n", .{ i, d.fma("w" ++ ks, "v4_" ++ ks ++ "." ++ c, fmt("acc[hh * 4u + {d}u]", .{i})) });
+        head_fmas[k] = s;
     }
-    return fmt("    unsigned int value_slot = grp;\n    for (; value_slot + 3u * groups < n; value_slot += 4u * groups) {{\n{s}{s}    }}\n", .{ loads, fmas });
-}
-
-/// Joins the `groups` partials of each output block (adjacent threads) in
-/// an xor butterfly, offsets `groups / 2` down to 1, so `grp == 0` holds the
-/// block's sums. WGSL builds the same tree from workgroup memory.
-fn valueFold(comptime d: D) []const u8 {
-    return switch (d.lang) {
+    var loads: []const u8 = "";
+    for (0..4) |k| {
+        const ks = fmt("{d}", .{k});
+        loads = loads ++ fmt("        {s} {s}\n", .{ d.let(u, "vb" ++ ks, fmt("kr[value_slot + {d}u * groups] * p.value_row + g * hd + e0", .{k})), load4(d, value, "v", "vb" ++ ks, "v4_" ++ ks) });
+    }
+    const hh = switch (d.lang) {
+        .wgsl => "for (var hh: u32 = 0u; hh < hg; hh = hh + 1u) {",
+        else => "for (unsigned int hh = 0u; hh < hg; ++hh) {",
+    };
+    const unrolled = if (c_like) fmt(
+        \\    unsigned int value_slot = grp;
+        \\    for (; value_slot + 3u * groups < n; value_slot += 4u * groups) {{
+        \\{[loads]s}        {[hh]s}
+        \\{[f0]s}{[f1]s}{[f2]s}{[f3]s}        }}
+        \\    }}
+        \\
+    , .{ .loads = loads, .hh = hh, .f0 = head_fmas[0], .f1 = head_fmas[1], .f2 = head_fmas[2], .f3 = head_fmas[3] }) else "    let value_slot = grp;\n";
+    var tail_fmas: []const u8 = "";
+    for ([_][]const u8{ "x", "y", "z", "w" }, 0..) |c, i| tail_fmas = tail_fmas ++ fmt("            acc[hh * 4u + {d}u] = {s};\n", .{ i, d.fma("w", "v4." ++ c, fmt("acc[hh * 4u + {d}u]", .{i})) });
+    const tail = fmt(
+        \\    {[loop]s}
+        \\        {[vb]s}
+        \\        {[v4]s}
+        \\        {[hh]s}
+        \\            {[w]s}
+        \\{[fmas]s}        }}
+        \\    }}
+        \\
+    , .{
+        .loop = switch (d.lang) {
+            .wgsl => "for (var slot: u32 = value_slot; slot < n; slot = slot + groups) {",
+            else => "for (unsigned int slot = value_slot; slot < n; slot += groups) {",
+        },
+        .vb = d.let(u, "vb", "kr[slot] * p.value_row + g * hd + e0"),
+        .v4 = load4(d, value, "v", "vb", "v4"),
+        .hh = hh,
+        .w = d.let(f, "w", fmt("sp[hh * {d}u + slot]", .{C})),
+        .fmas = tail_fmas,
+    });
+    const fold = switch (d.lang) {
         .metal, .cuda => blk: {
             const sh = d.pick("simd_shuffle_xor({s}, off)", "__shfl_xor_sync(0xffffffffu, {s}, off)", "");
             var body: []const u8 = "";
-            for ([_][]const u8{ "acc0", "acc1", "acc2", "acc3" }) |name| body = body ++ fmt(" {s} = {s};", .{ name, d.add(name, fmt(sh, .{name})) });
-            break :blk fmt("    for (unsigned int off = groups >> 1; off > 0u; off >>= 1) {{{s} }}\n", .{body});
+            for (0..4) |i| {
+                const a = fmt("acc[hh * 4u + {d}u]", .{i});
+                body = body ++ fmt(" {s} = {s};", .{ a, d.add(a, fmt(sh, .{a})) });
+            }
+            break :blk fmt("    {s} for (unsigned int off = groups >> 1; off > 0u; off >>= 1) {{{s} }} }}\n", .{ hh, body });
         },
         .wgsl => fmt(
-            \\    red[tid * 4u] = acc0;
-            \\    red[tid * 4u + 1u] = acc1;
-            \\    red[tid * 4u + 2u] = acc2;
-            \\    red[tid * 4u + 3u] = acc3;
-            \\    workgroupBarrier();
-            \\    if (grp == 0u) {{
-            \\        var t: array<f32, 32>;
-            \\        for (var c: u32 = 0u; c < 4u; c = c + 1u) {{
-            \\            for (var x: u32 = 0u; x < groups; x = x + 1u) {{ t[x] = red[(tid + x) * 4u + c]; }}
-            \\            for (var width: u32 = groups >> 1u; width > 0u; width = width >> 1u) {{
-            \\                for (var x: u32 = 0u; x < width; x = x + 1u) {{ t[x] = {s}; }}
+            \\    for (var hh: u32 = 0u; hh < hg; hh = hh + 1u) {{
+            \\        for (var c: u32 = 0u; c < 4u; c = c + 1u) {{ red[tid * 4u + c] = acc[hh * 4u + c]; }}
+            \\        workgroupBarrier();
+            \\        if (grp == 0u) {{
+            \\            var t: array<f32, 32>;
+            \\            for (var c: u32 = 0u; c < 4u; c = c + 1u) {{
+            \\                for (var x: u32 = 0u; x < groups; x = x + 1u) {{ t[x] = red[(tid + x) * 4u + c]; }}
+            \\                for (var width: u32 = groups >> 1u; width > 0u; width = width >> 1u) {{
+            \\                    for (var x: u32 = 0u; x < width; x = x + 1u) {{ t[x] = {s}; }}
+            \\                }}
+            \\                acc[hh * 4u + c] = t[0];
             \\            }}
-            \\            red[tid * 4u + c] = t[0];
             \\        }}
-            \\        acc0 = red[tid * 4u];
-            \\        acc1 = red[tid * 4u + 1u];
-            \\        acc2 = red[tid * 4u + 2u];
-            \\        acc3 = red[tid * 4u + 3u];
+            \\        workgroupBarrier();
             \\    }}
             \\
         , .{d.add("t[x]", "t[x + width]")}),
     };
+    var outs: []const u8 = "";
+    var saves: []const u8 = "";
+    for (0..4) |i| {
+        outs = outs ++ fmt("                out[h * hd + e0 + {d}u] = {s};\n", .{ i, d.div(fmt("acc[hh * 4u + {d}u]", .{i}), "csm[hh]") });
+        saves = saves ++ fmt("                scratch[sb + {d}u] = acc[hh * 4u + {d}u];\n", .{ i, i });
+    }
+    return fmt(
+        \\    {[blocks]s}
+        \\    {[groups]s}
+        \\    {[blk]s}
+        \\    {[grp]s}
+        \\    {[e0]s}
+        \\    {[acc]s}
+        \\{[zero]s}
+        \\{[unrolled]s}{[tail]s}{[fold]s}    if (grp == 0u) {{
+        \\        {[hh]s}
+        \\            {[h]s}
+        \\            if (p.chunks <= 1u) {{
+        \\{[outs]s}            }} else {{
+        \\                {[sb]s}
+        \\{[saves]s}            }}
+        \\        }}
+        \\    }}
+        \\    if (tid == 0u && p.chunks > 1u) {{
+        \\        {[hh]s}
+        \\            {[h]s}
+        \\            scratch[(h * p.chunks + chunk) * (hd + 2u) + hd] = cmx[hh];
+        \\            scratch[(h * p.chunks + chunk) * (hd + 2u) + hd + 1u] = csm[hh];
+        \\        }}
+        \\    }}
+        \\}}
+        \\
+    , .{
+        .blocks = d.let(u, "blocks", "hd / 4u"),
+        .groups = d.let(u, "groups", fmt("{d}u / blocks", .{T})),
+        .blk = d.let(u, "blk", "tid / groups"),
+        .grp = d.let(u, "grp", "tid % groups"),
+        .e0 = d.let(u, "e0", "blk * 4u"),
+        .acc = switch (d.lang) {
+            .wgsl => fmt("var acc: array<f32, {d}>;", .{MG * 4}),
+            else => fmt("float acc[{d}];", .{MG * 4}),
+        },
+        .zero = if (c_like) fmt("    for (unsigned int i = 0u; i < {d}u; ++i) acc[i] = 0.0f;", .{MG * 4}) else "",
+        .unrolled = unrolled,
+        .tail = tail,
+        .fold = fold,
+        .hh = hh,
+        .h = d.let(u, "h", "h0 + hh"),
+        .outs = outs,
+        .sb = d.let(u, "sb", "(h * p.chunks + chunk) * (hd + 2u) + e0"),
+        .saves = saves,
+    });
 }
 
 /// Elements `index` to `index + 3` of a cache stored as `storage`, as a
@@ -633,114 +736,33 @@ fn renderParts(comptime desc: DecodeAttention, comptime lang: Lang, comptime bef
         }
     }.source;
 
-    // Step 1: a 32-lane group per key; lane partials joined in the xor
-    // butterfly's tree.
-    const scores = struct {
-        fn source(comptime dd: D, comptime key: Storage, comptime rcall: []const u8, comptime threads: u32) []const u8 {
-            const groups = threads / 32;
-            const kb = dd.let(dd.uint(), "kr_row", fmt(rcall, .{"begin + slot"})) ++ " " ++ dd.let(dd.uint(), "kb", "kr_row * p.key_row + g * hd");
-            const quad_body = load4(dd, key, "k", "kb + e", "k4") ++ " s = " ++ dd.fma("sq[e]", "k4.x", "s") ++ "; s = " ++ dd.fma("sq[e + 1u]", "k4.y", "s") ++ "; s = " ++ dd.fma("sq[e + 2u]", "k4.z", "s") ++ "; s = " ++ dd.fma("sq[e + 3u]", "k4.w", "s") ++ ";";
-            const partial_dot = switch (dd.lang) {
-                .wgsl => fmt("for (var quad: u32 = sl; quad < hd / 4u; quad = quad + kl) {{ let e = quad * 4u; {s} }}", .{quad_body}),
-                else => fmt("for (unsigned int quad = sl; quad < hd / 4u; quad += kl) {{ const unsigned int e = quad * 4u; {s} }}", .{quad_body}),
-            };
-            switch (dd.lang) {
-                .metal, .cuda => {
-                    const shuffled = dd.pick("simd_shuffle_xor(s, off)", "__shfl_xor_sync(0xffffffffu, s, off)", "");
-                    return fmt(
-                        \\    {{ {[lane]s} {[warp]s}
-                        \\      {[kl]s} {[sub]s} {[sl]s} {[per]s}
-                        \\      for (unsigned int first = warp * per; first < n; first += {[g]d}u * per) {{
-                        \\        {[slot]s}
-                        \\        {[f]s} s = 0.0f;
-                        \\        {[u]s} kr_keep = 0u;
-                        \\        if (slot < n) {{
-                        \\          {[kb]s}
-                        \\          kr_keep = kr_row;
-                        \\          {[dot]s}
-                        \\        }}
-                        \\        for (unsigned int off = kl >> 1; off > 0u; off >>= 1) s = {[join]s};
-                        \\        if (sl == 0u && slot < n) {{ sp[slot] = {[scale]s}; kr[slot] = kr_keep; }}
-                        \\      }}
-                        \\    }}
-                        \\
-                    , .{
-                        .lane = dd.let(dd.uint(), "lane", "tid & 31u"),
-                        .warp = dd.let(dd.uint(), "warp", "tid >> 5"),
-                        .kl = dd.let(dd.uint(), "kl", "min(32u, max(2u, hd / 64u))"),
-                        .sub = dd.let(dd.uint(), "key_sub", "lane / kl"),
-                        .sl = dd.let(dd.uint(), "sl", "lane % kl"),
-                        .per = dd.let(dd.uint(), "per", "32u / kl"),
-                        .g = groups,
-                        .slot = dd.let(dd.uint(), "slot", "first + key_sub"),
-                        .f = dd.float(),
-                        .u = dd.uint(),
-                        .kb = kb,
-                        .dot = partial_dot,
-                        .join = dd.add("s", shuffled),
-                        .scale = dd.mul("s", "p.scale"),
-                    });
-                },
-                .wgsl => {
-                    return fmt(
-                        \\    let lane = tid & 31u;
-                        \\    let warp = tid >> 5u;
-                        \\    let kl = min(32u, max(2u, hd / 64u));
-                        \\    let key_sub = lane / kl;
-                        \\    let sl = lane % kl;
-                        \\    let per = 32u / kl;
-                        \\    let score_rounds = (n + {[g]d}u * per - 1u) / ({[g]d}u * per);
-                        \\    for (var r: u32 = 0u; r < score_rounds; r = r + 1u) {{
-                        \\        let slot = (r * {[g]d}u + warp) * per + key_sub;
-                        \\        var s: f32 = 0.0;
-                        \\        var kr_keep: u32 = 0u;
-                        \\        if (slot < n) {{
-                        \\            {[kb]s}
-                        \\            kr_keep = kr_row;
-                        \\            {[dot]s}
-                        \\        }}
-                        \\        red[tid] = s;
-                        \\        workgroupBarrier();
-                        \\        if (sl == 0u && slot < n) {{
-                        \\            var t: array<f32, 32>;
-                        \\            for (var l: u32 = 0u; l < kl; l = l + 1u) {{ t[l] = red[tid + l]; }}
-                        \\            for (var width: u32 = kl >> 1u; width > 0u; width = width >> 1u) {{
-                        \\                for (var l: u32 = 0u; l < width; l = l + 1u) {{ t[l] = {[join]s}; }}
-                        \\            }}
-                        \\            sp[slot] = t[0] * p.scale;
-                        \\            kr[slot] = kr_keep;
-                        \\        }}
-                        \\        workgroupBarrier();
-                        \\    }}
-                        \\
-                    , .{ .g = groups, .kb = kb, .dot = partial_dot, .join = dd.add("t[l]", "t[l + width]") });
-                },
-            }
-        }
-    }.source;
-
+    // Up to `max_group_heads` query heads of one key/value head share a
+    // workgroup, so each key and value row is read once for all of them.
+    // A head's arithmetic is the single-head schedule's, in the same order.
+    const MG = desc.max_group_heads;
+    const SQ = desc.max_group_floats;
     const sig_partial = switch (lang) {
         .metal => fmt(
             \\kernel void {[n]s}_partial(device const float *q [[buffer(0)]], device const {[kt]s} *k [[buffer(1)]], device const {[vt]s} *v [[buffer(2)]],
             \\    device const uint *pages [[buffer(3)]], device float *out [[buffer(4)]], device float *scratch [[buffer(5)]],
             \\    device const uint *steps [[buffer(6)]], constant AntflyDecodeParams &p [[buffer(7)]], uint3 group [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {{
-            \\    threadgroup float sq[{[hd]d}];
-            \\    threadgroup float sp[{[c]d}];
+            \\    threadgroup float sq[{[sq]d}];
+            \\    threadgroup float sp[{[sp]d}];
             \\    threadgroup uint kr[{[c]d}];
             \\    threadgroup float lanes[{[w]d}];
-            \\    const uint chunk = group.x, h = group.y;
+            \\    const uint chunk = group.x, h0 = group.y * p.group_heads;
             \\
-        , .{ .n = desc.name, .kt = kt, .vt = vt, .hd = HD, .c = C, .w = T / 32 }),
+        , .{ .n = desc.name, .kt = kt, .vt = vt, .sq = SQ, .sp = MG * C, .c = C, .w = T / 32 }),
         .cuda => fmt(
             \\extern "C" __global__ void __launch_bounds__({[t]d}) {[n]s}_partial(const float *__restrict__ q, const {[kt]s} *__restrict__ k, const {[vt]s} *__restrict__ v,
             \\    const unsigned int *__restrict__ pages, float *out, float *scratch, const unsigned int *__restrict__ steps, AntflyDecodeParams p) {{
-            \\    __shared__ float sq[{[hd]d}];
-            \\    __shared__ float sp[{[c]d}];
+            \\    __shared__ float sq[{[sq]d}];
+            \\    __shared__ float sp[{[sp]d}];
             \\    __shared__ unsigned int kr[{[c]d}];
             \\    __shared__ float lanes[{[w]d}];
-            \\    const unsigned int chunk = blockIdx.x, h = blockIdx.y, tid = threadIdx.x;
+            \\    const unsigned int chunk = blockIdx.x, h0 = blockIdx.y * p.group_heads, tid = threadIdx.x;
             \\
-        , .{ .n = desc.name, .kt = kt, .vt = vt, .hd = HD, .c = C, .w = T / 32, .t = T }),
+        , .{ .n = desc.name, .kt = kt, .vt = vt, .sq = SQ, .sp = MG * C, .c = C, .w = T / 32, .t = T }),
         .wgsl => fmt(
             \\@group(0) @binding(0) var<storage, read> q: array<f32>;
             \\@group(0) @binding(1) var<storage, read> k: array<{[kt]s}>;
@@ -750,8 +772,8 @@ fn renderParts(comptime desc: DecodeAttention, comptime lang: Lang, comptime bef
             \\@group(0) @binding(5) var<storage, read_write> scratch: array<f32>;
             \\@group(0) @binding(6) var<storage, read> steps: array<u32>;
             \\@group(0) @binding(7) var<uniform> p: Params;
-            \\var<workgroup> sq: array<f32, {[hd]d}>;
-            \\var<workgroup> sp: array<f32, {[c]d}>;
+            \\var<workgroup> sq: array<f32, {[sq]d}>;
+            \\var<workgroup> sp: array<f32, {[sp]d}>;
             \\var<workgroup> kr: array<u32, {[c]d}>;
             \\var<workgroup> lanes: array<f32, {[w]d}>;
             \\var<workgroup> red: array<f32, {[t4]d}>;
@@ -759,9 +781,9 @@ fn renderParts(comptime desc: DecodeAttention, comptime lang: Lang, comptime bef
             \\@compute @workgroup_size({[t]d})
             \\fn {[n]s}_partial(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_index) tid: u32) {{
             \\    let chunk = group.x;
-            \\    let h = group.y;
+            \\    let h0 = group.y * p.group_heads;
             \\
-        , .{ .n = desc.name, .kt = kt, .vt = vt, .hd = HD, .c = C, .w = T / 32, .t = T, .t4 = T * 4 }),
+        , .{ .n = desc.name, .kt = kt, .vt = vt, .sq = SQ, .sp = MG * C, .c = C, .w = T / 32, .t = T, .t4 = T * 4 }),
     };
 
     const loop_slot = struct {
@@ -772,151 +794,224 @@ fn renderParts(comptime desc: DecodeAttention, comptime lang: Lang, comptime bef
             };
         }
     }.open;
+    const for_u = struct {
+        fn open(comptime dd: D, comptime name: []const u8, comptime start: []const u8, comptime bound: []const u8) []const u8 {
+            return switch (dd.lang) {
+                .wgsl => fmt("for (var {[n]s}: u32 = {[s]s}; {[n]s} < {[b]s}; {[n]s} = {[n]s} + 1u) {{", .{ .n = name, .s = start, .b = bound }),
+                else => fmt("for (unsigned int {[n]s} = {[s]s}; {[n]s} < {[b]s}; ++{[n]s}) {{", .{ .n = name, .s = start, .b = bound }),
+            };
+        }
+    }.open;
+    const farr = struct {
+        fn decl(comptime dd: D, comptime name: []const u8, comptime len: u32) []const u8 {
+            return switch (dd.lang) {
+                .wgsl => fmt("var {s}: array<f32, {d}>;", .{ name, len }),
+                else => fmt("float {s}[{d}];", .{ name, len }),
+            };
+        }
+    }.decl;
+
+    // Step 1: keys scored by `kl` lanes, each key's quads loaded once for
+    // every head of the group.
+    const kquad = load4(d, desc.key, "k", "kb + e", "k4");
+    const head_dot = fmt("{s} {s} s[hh] = {s}; s[hh] = {s}; s[hh] = {s}; s[hh] = {s}; }}", .{
+        for_u(d, "hh", "0u", "hg"),            d.let(u, "qe", "hh * hd + e"),
+        d.fma("sq[qe]", "k4.x", "s[hh]"),      d.fma("sq[qe + 1u]", "k4.y", "s[hh]"),
+        d.fma("sq[qe + 2u]", "k4.z", "s[hh]"), d.fma("sq[qe + 3u]", "k4.w", "s[hh]"),
+    });
+    const quad_loop = switch (lang) {
+        .wgsl => fmt("for (var quad: u32 = sl; quad < hd / 4u; quad = quad + kl) {{ let e = quad * 4u; {s} {s} }}", .{ kquad, head_dot }),
+        else => fmt("for (unsigned int quad = sl; quad < hd / 4u; quad += kl) {{ const unsigned int e = quad * 4u; {s} {s} }}", .{ kquad, head_dot }),
+    };
+    const zero_s = fmt("{s} {s} s[hh] = {s}; }}", .{ for_u(d, "hh", "0u", fmt("{d}u", .{MG})), "", d.pick("0.0f", "0.0f", "0.0") });
+    const scores_src = switch (lang) {
+        .metal, .cuda => fmt(
+            \\    {{ {[lane]s} {[warp]s}
+            \\      {[kl]s} {[sub]s} {[sl]s} {[per]s}
+            \\      for (unsigned int first = warp * per; first < n; first += {[g]d}u * per) {{
+            \\        {[slot]s}
+            \\        {[sdecl]s} {[zero]s}
+            \\        {[u]s} kr_keep = 0u;
+            \\        if (slot < n) {{
+            \\          {[row]s} {[kb]s}
+            \\          kr_keep = kr_row;
+            \\          {[dot]s}
+            \\        }}
+            \\        {[hh_loop]s}
+            \\          for (unsigned int off = kl >> 1; off > 0u; off >>= 1) s[hh] = {[join]s};
+            \\          if (sl == 0u && slot < n) sp[hh * {[c]d}u + slot] = {[scale]s};
+            \\        }}
+            \\        if (sl == 0u && slot < n) kr[slot] = kr_keep;
+            \\      }}
+            \\    }}
+            \\
+        , .{
+            .lane = d.let(u, "lane", "tid & 31u"),
+            .warp = d.let(u, "warp", "tid >> 5"),
+            .kl = d.let(u, "kl", "min(32u, max(2u, hd / 64u))"),
+            .sub = d.let(u, "key_sub", "lane / kl"),
+            .sl = d.let(u, "sl", "lane % kl"),
+            .per = d.let(u, "per", "32u / kl"),
+            .g = T / 32,
+            .slot = d.let(u, "slot", "first + key_sub"),
+            .sdecl = farr(d, "s", MG),
+            .zero = zero_s,
+            .u = u,
+            .row = d.let(u, "kr_row", fmt(row_call, .{"begin + slot"})),
+            .kb = d.let(u, "kb", "kr_row * p.key_row + g * hd"),
+            .dot = quad_loop,
+            .hh_loop = for_u(d, "hh", "0u", "hg"),
+            .join = d.add("s[hh]", d.pick("simd_shuffle_xor(s[hh], off)", "__shfl_xor_sync(0xffffffffu, s[hh], off)", "")),
+            .c = C,
+            .scale = d.mul("s[hh]", "p.scale"),
+        }),
+        .wgsl => fmt(
+            \\    let lane = tid & 31u;
+            \\    let warp = tid >> 5u;
+            \\    let kl = min(32u, max(2u, hd / 64u));
+            \\    let key_sub = lane / kl;
+            \\    let sl = lane % kl;
+            \\    let per = 32u / kl;
+            \\    let score_rounds = (n + {[g]d}u * per - 1u) / ({[g]d}u * per);
+            \\    for (var r: u32 = 0u; r < score_rounds; r = r + 1u) {{
+            \\        let slot = (r * {[g]d}u + warp) * per + key_sub;
+            \\        {[sdecl]s}
+            \\        var kr_keep: u32 = 0u;
+            \\        if (slot < n) {{
+            \\            {[row]s} {[kb]s}
+            \\            kr_keep = kr_row;
+            \\            {[dot]s}
+            \\        }}
+            \\        for (var hh: u32 = 0u; hh < hg; hh = hh + 1u) {{
+            \\            red[tid] = s[hh];
+            \\            workgroupBarrier();
+            \\            if (sl == 0u && slot < n) {{
+            \\                var t: array<f32, 32>;
+            \\                for (var l: u32 = 0u; l < kl; l = l + 1u) {{ t[l] = red[tid + l]; }}
+            \\                for (var width: u32 = kl >> 1u; width > 0u; width = width >> 1u) {{
+            \\                    for (var l: u32 = 0u; l < width; l = l + 1u) {{ t[l] = {[join]s}; }}
+            \\                }}
+            \\                sp[hh * {[c]d}u + slot] = t[0] * p.scale;
+            \\                if (hh == 0u) {{ kr[slot] = kr_keep; }}
+            \\            }}
+            \\            workgroupBarrier();
+            \\        }}
+            \\    }}
+            \\
+        , .{ .g = T / 32, .sdecl = farr(d, "s", MG), .row = d.let(u, "kr_row", fmt(row_call, .{"begin + slot"})), .kb = d.let(u, "kb", "kr_row * p.key_row + g * hd"), .dot = quad_loop, .join = d.add("t[l]", "t[l + width]"), .c = C }),
+    };
+
+    // Steps 2 and 3, one head at a time.
+    const softmax_src = fmt(
+        \\    {[cmx]s}
+        \\    {[csm]s}
+        \\    {[hh_loop]s}
+        \\    {[lmax]s}
+        \\    {[score_loop]s}        local_max = {[lmax_join]s};
+        \\    }}
+        \\{[reduce_max]s}
+        \\    cmx[hh] = chunk_max;
+        \\    {[lsum]s}
+        \\    {[exp_loop]s}        {[pe]s}
+        \\        sp[hh * {[c]d}u + slot] = pe;
+        \\        local_sum = {[sum_join]s};
+        \\    }}
+        \\{[reduce_sum]s}
+        \\    csm[hh] = chunk_sum;
+        \\    }}
+        \\
+    , .{
+        .cmx = farr(d, "cmx", MG),
+        .csm = farr(d, "csm", MG),
+        .hh_loop = for_u(d, "hh", "0u", "hg"),
+        .lmax = d.variable(f, "local_max", d.lowest()),
+        .score_loop = loop_slot(d, "tid", fmt("{d}u", .{T})),
+        .lmax_join = d.max("local_max", fmt("sp[hh * {d}u + slot]", .{C})),
+        .reduce_max = reduce(d, "max", "local_max", "chunk_max", T),
+        .lsum = d.variable(f, "local_sum", d.pick("0.0f", "0.0f", "0.0")),
+        .exp_loop = loop_slot(d, "tid", fmt("{d}u", .{T})),
+        .pe = d.let(f, "pe", "antfly_dw_exp(" ++ d.sub(fmt("sp[hh * {d}u + slot]", .{C}), "chunk_max") ++ ")"),
+        .c = C,
+        .sum_join = d.add("local_sum", "pe"),
+        .reduce_sum = reduce(d, "add", "local_sum", "chunk_sum", T),
+    });
 
     const body = fmt(
         \\    {[hd_let]s}
+        \\    {[hg_let]s}
         \\    {[g_let]s}
         \\    {[lo_let]s}
         \\    {[begin_let]s}
         \\    {[end_let]s}
         \\    {[n_let]s}
-        \\    {[qi]s}sq[e] = q[h * hd + e]; }}
+        \\    {[qi]s}sq[e] = q[h0 * hd + e]; }}
         \\    {[bar]s}
         \\{[scores]s}
         \\    {[bar]s}
-        \\    {[lmax]s}
-        \\    {[score_loop]s}        local_max = {[lmax_join]s};
-        \\    }}
-        \\{[reduce_max]s}
-        \\    {[lsum]s}
-        \\    {[exp_loop]s}        {[pe]s}
-        \\        sp[slot] = pe;
-        \\        local_sum = {[sum_join]s};
-        \\    }}
-        \\{[reduce_sum]s}
+        \\{[softmax]s}
     , .{
         .hd_let = d.let(u, "hd", "p.head_dim"),
-        .g_let = d.let(u, "g", "h / (p.heads / p.kv_heads)") ++ " " ++ d.let(u, "kv_len", d.pick("p.device_len != 0u ? steps[2] : p.kv_len", "p.device_len != 0u ? steps[2] : p.kv_len", "select(p.kv_len, steps[2], p.device_len != 0u)")),
+        .hg_let = d.let(u, "hg", "p.group_heads"),
+        .g_let = d.let(u, "g", "h0 / (p.heads / p.kv_heads)") ++ " " ++ d.let(u, "kv_len", d.pick("p.device_len != 0u ? steps[2] : p.kv_len", "p.device_len != 0u ? steps[2] : p.kv_len", "select(p.kv_len, steps[2], p.device_len != 0u)")),
         .lo_let = d.let(u, "lo", d.pick("(p.window != 0u && kv_len > p.window) ? kv_len - p.window : 0u", "(p.window != 0u && kv_len > p.window) ? kv_len - p.window : 0u", "select(0u, kv_len - p.window, p.window != 0u && kv_len > p.window)")),
         .begin_let = d.let(u, "begin", fmt("max(chunk * {d}u, lo)", .{C})),
         .end_let = d.let(u, "end", fmt("min((chunk + 1u) * {d}u, kv_len)", .{C})),
         .n_let = d.let(u, "n", d.pick("end > begin ? end - begin : 0u", "end > begin ? end - begin : 0u", "select(0u, end - begin, end > begin)")),
         .qi = switch (lang) {
-            .wgsl => fmt("for (var e: u32 = tid; e < hd; e = e + {d}u) {{ ", .{T}),
-            else => fmt("for (unsigned int e = tid; e < hd; e += {d}u) {{ ", .{T}),
+            .wgsl => fmt("for (var e: u32 = tid; e < hg * hd; e = e + {d}u) {{ ", .{T}),
+            else => fmt("for (unsigned int e = tid; e < hg * hd; e += {d}u) {{ ", .{T}),
         },
         .bar = d.barrier(),
-        .lmax = d.variable(f, "local_max", d.lowest()),
-        .score_loop = loop_slot(d, "tid", fmt("{d}u", .{T})),
-        .scores = scores(d, desc.key, row_call, T),
-        .lmax_join = d.max("local_max", "sp[slot]"),
-        .reduce_max = reduce(d, "max", "local_max", "chunk_max", T),
-        .lsum = d.variable(f, "local_sum", d.pick("0.0f", "0.0f", "0.0")),
-        .exp_loop = loop_slot(d, "tid", fmt("{d}u", .{T})),
-        .pe = d.let(f, "pe", "antfly_dw_exp(" ++ d.sub("sp[slot]", "chunk_max") ++ ")"),
-        .sum_join = d.add("local_sum", "pe"),
-        .reduce_sum = reduce(d, "add", "local_sum", "chunk_sum", T),
-    }) ++ fmt(
-        \\    {[blocks_let]s}
-        \\    {[groups_let]s}
-        \\    {[blk_let]s}
-        \\    {[grp_let]s}
-        \\    {[e0_let]s}
-        \\    {[acc0]s}
-        \\    {[acc1]s}
-        \\    {[acc2]s}
-        \\    {[acc3]s}
-        \\{[unrolled]s}    {[value_loop]s}        {[vb]s}
-        \\        {[w_let]s}
-        \\        {[v4]s}
-        \\        acc0 = {[vfma0]s};
-        \\        acc1 = {[vfma1]s};
-        \\        acc2 = {[vfma2]s};
-        \\        acc3 = {[vfma3]s};
-        \\    }}
-        \\{[fold]s}    if (grp == 0u) {{
-        \\        if (p.chunks <= 1u) {{
-        \\            out[h * hd + e0] = {[n0]s};
-        \\            out[h * hd + e0 + 1u] = {[n1]s};
-        \\            out[h * hd + e0 + 2u] = {[n2]s};
-        \\            out[h * hd + e0 + 3u] = {[n3]s};
-        \\        }} else {{
-        \\            {[sb]s}
-        \\            scratch[sb] = acc0;
-        \\            scratch[sb + 1u] = acc1;
-        \\            scratch[sb + 2u] = acc2;
-        \\            scratch[sb + 3u] = acc3;
-        \\        }}
-        \\    }}
-        \\    if (tid == 0u && p.chunks > 1u) {{
-        \\        scratch[(h * p.chunks + chunk) * (hd + 2u) + hd] = chunk_max;
-        \\        scratch[(h * p.chunks + chunk) * (hd + 2u) + hd + 1u] = chunk_sum;
-        \\    }}
-        \\}}
-        \\
-    , .{
-        .blocks_let = d.let(u, "blocks", "hd / 4u"),
-        .groups_let = d.let(u, "groups", fmt("{d}u / blocks", .{T})),
-        .blk_let = d.let(u, "blk", "tid / groups"),
-        .grp_let = d.let(u, "grp", "tid % groups"),
-        .e0_let = d.let(u, "e0", "blk * 4u"),
-        .acc0 = d.variable(f, "acc0", d.pick("0.0f", "0.0f", "0.0")),
-        .acc1 = d.variable(f, "acc1", d.pick("0.0f", "0.0f", "0.0")),
-        .acc2 = d.variable(f, "acc2", d.pick("0.0f", "0.0f", "0.0")),
-        .acc3 = d.variable(f, "acc3", d.pick("0.0f", "0.0f", "0.0")),
-        .unrolled = valueQuads(d, desc.value),
-        .value_loop = switch (lang) {
-            .wgsl => loop_slot(d, "grp", "groups"),
-            else => "for (unsigned int slot = value_slot; slot < n; slot += groups) {\n",
-        },
-        .vb = d.let(u, "vb", "kr[slot] * p.value_row + g * hd + e0"),
-        .w_let = d.let(f, "w", "sp[slot]"),
-        .v4 = load4(d, desc.value, "v", "vb", "v4"),
-        .vfma0 = d.fma("w", "v4.x", "acc0"),
-        .vfma1 = d.fma("w", "v4.y", "acc1"),
-        .vfma2 = d.fma("w", "v4.z", "acc2"),
-        .vfma3 = d.fma("w", "v4.w", "acc3"),
-        .fold = valueFold(d),
-        .n0 = d.div("acc0", "chunk_sum"),
-        .n1 = d.div("acc1", "chunk_sum"),
-        .n2 = d.div("acc2", "chunk_sum"),
-        .n3 = d.div("acc3", "chunk_sum"),
-        .sb = d.let(u, "sb", "(h * p.chunks + chunk) * (hd + 2u) + e0"),
-    });
+        .scores = scores_src,
+        .softmax = softmax_src,
+    }) ++ valueGroup(d, desc.value, T, C, MG);
 
     const sig_combine = switch (lang) {
         .metal => fmt(
             \\kernel void {[n]s}_combine(device const float *scratch [[buffer(0)]], device float *out [[buffer(1)]],
             \\    constant AntflyDecodeParams &p [[buffer(2)]], uint3 group [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {{
+            \\    threadgroup float cm[{[mc]d}];
+            \\    threadgroup float cs[{[mc]d}];
             \\    const uint h = group.y;
             \\
-        , .{ .n = desc.name }),
+        , .{ .n = desc.name, .mc = desc.max_chunks }),
         .cuda => fmt(
             \\extern "C" __global__ void __launch_bounds__({[t]d}) {[n]s}_combine(const float *__restrict__ scratch, float *out, AntflyDecodeParams p) {{
+            \\    __shared__ float cm[{[mc]d}];
+            \\    __shared__ float cs[{[mc]d}];
             \\    const unsigned int h = blockIdx.y, tid = threadIdx.x;
             \\
-        , .{ .n = desc.name, .t = T }),
+        , .{ .n = desc.name, .t = T, .mc = desc.max_chunks }),
         .wgsl => fmt(
             \\@group(0) @binding(0) var<storage, read> partials: array<f32>;
             \\@group(0) @binding(1) var<storage, read_write> combined: array<f32>;
             \\@group(0) @binding(2) var<uniform> cp: Params;
+            \\var<workgroup> cm: array<f32, {[mc]d}>;
+            \\var<workgroup> cs: array<f32, {[mc]d}>;
             \\
             \\@compute @workgroup_size({[t]d})
             \\fn {[n]s}_combine(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_index) tid: u32) {{
             \\    let h = group.y;
             \\
-        , .{ .n = desc.name, .t = T }),
+        , .{ .n = desc.name, .t = T, .mc = desc.max_chunks }),
     };
     // WGSL keeps the combine's bindings apart from the partial's (one
     // module, two entry points).
     const sc = if (lang == .wgsl) "partials" else "scratch";
     const oc = if (lang == .wgsl) "combined" else "out";
     const pc = if (lang == .wgsl) "cp" else "p";
+    // Each chunk's weight `exp(max_c - big)` once, in workgroup memory;
+    // the sums keep the chunk order.
     const combine = fmt(
         \\    {[hd_let]s}
         \\    {[stride_let]s}
+        \\    {[fill_loop]s} cm[c] = {[sc]s}[base + c * (hd + 2u) + hd]; cs[c] = {[sc]s}[base + c * (hd + 2u) + hd + 1u]; }}
+        \\    {[bar]s}
         \\    {[big0]s}
         \\    {[c_loop]s} big = {[big_join]s}; }}
+        \\    {[bar]s}
+        \\    {[fill_loop]s} cm[c] = antfly_dw_exp({[gap]s}); }}
+        \\    {[bar]s}
         \\    {[total0]s}
         \\    {[c_loop]s} total = {[total_fma]s}; }}
         \\    {[e_loop]s}
@@ -929,20 +1024,27 @@ fn renderParts(comptime desc: DecodeAttention, comptime lang: Lang, comptime bef
     , .{
         .hd_let = d.let(u, "hd", pc ++ ".head_dim"),
         .stride_let = d.let(u, "base", fmt("h * {s}.chunks * ({s}.head_dim + 2u)", .{ pc, pc })),
+        .fill_loop = switch (lang) {
+            .wgsl => fmt("for (var c: u32 = tid; c < {s}.chunks; c = c + {d}u) {{", .{ pc, T }),
+            else => fmt("for (unsigned int c = tid; c < {s}.chunks; c += {d}u) {{", .{ pc, T }),
+        },
+        .sc = sc,
+        .bar = d.barrier(),
         .big0 = d.variable(f, "big", d.lowest()),
         .c_loop = switch (lang) {
             .wgsl => fmt("for (var c: u32 = 0u; c < {s}.chunks; c = c + 1u) {{", .{pc}),
             else => fmt("for (unsigned int c = 0u; c < {s}.chunks; ++c) {{", .{pc}),
         },
-        .big_join = d.max("big", fmt("{s}[base + c * (hd + 2u) + hd]", .{sc})),
+        .big_join = d.max("big", "cm[c]"),
+        .gap = d.sub("cm[c]", "big"),
         .total0 = d.variable(f, "total", d.pick("0.0f", "0.0f", "0.0")),
-        .total_fma = d.fma(fmt("{s}[base + c * (hd + 2u) + hd + 1u]", .{sc}), "antfly_dw_exp(" ++ d.sub(fmt("{s}[base + c * (hd + 2u) + hd]", .{sc}), "big") ++ ")", "total"),
+        .total_fma = d.fma("cs[c]", "cm[c]", "total"),
         .e_loop = switch (lang) {
             .wgsl => fmt("for (var e: u32 = tid; e < hd; e = e + {d}u) {{", .{T}),
             else => fmt("for (unsigned int e = tid; e < hd; e += {d}u) {{", .{T}),
         },
         .value0 = d.variable(f, "value", d.pick("0.0f", "0.0f", "0.0")),
-        .value_fma = d.fma(fmt("{s}[base + c * (hd + 2u) + e]", .{sc}), "antfly_dw_exp(" ++ d.sub(fmt("{s}[base + c * (hd + 2u) + hd]", .{sc}), "big") ++ ")", "value"),
+        .value_fma = d.fma(fmt("{s}[base + c * (hd + 2u) + e]", .{sc}), "cm[c]", "value"),
         .oc = oc,
         .norm = d.div("value", "total"),
     });

@@ -3565,6 +3565,13 @@ pub const NativeGenerationPipeline = struct {
             std.debug.print("native_work_incomplete: pipeline={d}\n", .{@intFromPtr(self)});
         };
         if (native_checkpoint) try decoder_checkpoint.validateAppendCapacity(seq_len, max_tokens);
+        // Qwen3 text prompts take Metal's chunked flash prefill: release runs
+        // at 3.6k and 14.4k tokens gave the ordered kernels' tokens 2.6x and
+        // 5.7x faster.
+        if (comptime build_options.enable_metal) {
+            if (self.gpt_config.family == .qwen3 and @import("../ops/metal_compute.zig").MetalCompute.owns(&self.cb))
+                _ = @import("../ops/metal_compute.zig").MetalCompute.setPrefillSgAttention(&self.cb, true);
+        }
         debugGenerationStage(
             "starting prefill prompt_token_count={d} seq_len={d} multimodal={}",
             .{ prompt_token_count, seq_len, prepared_multimodal_prompt != null or prepared_qwen3vl_prompt != null },

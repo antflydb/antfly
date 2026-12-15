@@ -119,6 +119,8 @@ const GQA_CACHED_ATTN_MAX_KV = 2048;
 const FLASH_ATTENTION_MAX_HEAD_DIM = 256;
 // Keys per chunk of the shared decode attention (DecodeAttention.chunk_keys).
 const SHARED_DECODE_CHUNK_KEYS = 128;
+// Chunks its combine joins (DecodeAttention.max_chunks).
+const SHARED_DECODE_MAX_CHUNKS = 1024;
 
 function toJsIndex(value, label) {
   if (typeof value === 'bigint') {
@@ -1305,7 +1307,7 @@ export class WebGPUOps {
     if (mask !== 0 && maskBuf.size < batch * kvLen * Uint32Array.BYTES_PER_ELEMENT) {
       throw new RangeError(`attention mask requires ${batch * kvLen} u32 entries`);
     }
-    if (qLen === 1 && batch === 1 && mask === 0 && kvLen > 0 && headDim >= 32 && (headDim & (headDim - 1)) === 0) {
+    if (qLen === 1 && batch === 1 && mask === 0 && kvLen > 0 && kvLen <= SHARED_DECODE_CHUNK_KEYS * SHARED_DECODE_MAX_CHUNKS && headDim >= 32 && (headDim & (headDim - 1)) === 0) {
       this._dispatchSharedDecode(qBuf, kBuf, vBuf, outBuf, kvLen, heads, kvHeads, headDim, window);
       return;
     }
@@ -1340,9 +1342,9 @@ export class WebGPUOps {
       // both bindings take this small buffer.
       this._sharedDecodeUnused ??= this.device.createBuffer({ size: 16, usage: GPUBufferUsage.STORAGE });
     }
-    const paramsAB = new ArrayBuffer(48);
+    const paramsAB = new ArrayBuffer(64);
     const row = kvHeads * headDim;
-    new Uint32Array(paramsAB).set([kvLen, heads, kvHeads, headDim, row, row, 0, 0, window, chunks, 0, 0]);
+    new Uint32Array(paramsAB).set([kvLen, heads, kvHeads, headDim, row, row, 0, 0, window, chunks, 0, 0, 1, 0, 0, 0]);
     new Float32Array(paramsAB)[10] = 1.0 / Math.sqrt(headDim);
     const params = this._uniform(paramsAB);
     const scratch = this._sharedDecodeScratch;

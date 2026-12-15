@@ -3598,6 +3598,14 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
     pub fn owns(cb: *const ops.ComputeBackend) bool {
         return cb.vtable == &vtable_impl or cb.vtable == &owned_vtable_impl;
     }
+    /// The chunked flash prefill for this model's paged prompts (scoped to
+    /// the model's runtime rather than the process-wide opt-in).
+    pub fn setPrefillSgAttention(cb: *const ops.ComputeBackend, enabled: bool) bool {
+        if (!owns(cb)) return false;
+        const self: *MetalCompute = @ptrCast(@alignCast(cb.ptr));
+        return metal_runtime_mod.antfly_metal_configure_prefill_sg(self.provider_impl.raw_decode_runtime, @intFromBool(enabled)) == 0;
+    }
+
     pub fn setGroupedFlashPrefill(cb: *const ops.ComputeBackend, enabled: bool) bool {
         if (!acceptsEmbeddingStage(cb)) return false;
         const self: *MetalCompute = @ptrCast(@alignCast(cb.ptr));

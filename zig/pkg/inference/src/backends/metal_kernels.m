@@ -2185,6 +2185,10 @@ typedef struct antfly_metal_decode_runtime {
     BOOL a4b_dag_scheduler_requested;
     BOOL a4b_dag_scheduler_enabled;
     BOOL grouped_flash_prefill;
+    /// A loaded model whose release evidence covers the chunked flash
+    /// prefill (`antfly_metal_configure_prefill_sg`) takes it without the
+    /// process-wide opt-in.
+    BOOL prefill_sg_model_enabled;
     BOOL paired_q4_prefill_schedule;
     BOOL separate_prefill_encoders;
     BOOL a4b_concurrent_hazard_requested;
@@ -23738,6 +23742,7 @@ static NSString *antfly_metal_shader_source(void) {
            "    unsigned int window, chunks;\n"
            "    float scale;\n"
            "    unsigned int device_len;\n"
+           "    unsigned int group_heads, reserved0, reserved1, reserved2;\n"
            "};\n"
            "inline float antfly_dw_exp(float x) {\n"
            "    if (x < -87.3f) { return 0.0f; }\n"
@@ -23767,35 +23772,42 @@ static NSString *antfly_metal_shader_source(void) {
            "    threadgroup float sp[128];\n"
            "    threadgroup uint kr[128];\n"
            "    threadgroup float lanes[8];\n"
-           "    const uint chunk = group.x, h = group.y;\n"
+           "    const uint chunk = group.x, h0 = group.y * p.group_heads;\n"
            "    const uint hd = p.head_dim;\n"
-           "    const uint g = h / (p.heads / p.kv_heads); const uint kv_len = p.device_len != 0u ? steps[2] : p.kv_len;\n"
+           "    const uint hg = p.group_heads;\n"
+           "    const uint g = h0 / (p.heads / p.kv_heads); const uint kv_len = p.device_len != 0u ? steps[2] : p.kv_len;\n"
            "    const uint lo = (p.window != 0u && kv_len > p.window) ? kv_len - p.window : 0u;\n"
            "    const uint begin = max(chunk * 128u, lo);\n"
            "    const uint end = min((chunk + 1u) * 128u, kv_len);\n"
            "    const uint n = end > begin ? end - begin : 0u;\n"
-           "    for (unsigned int e = tid; e < hd; e += 256u) { sq[e] = q[h * hd + e]; }\n"
+           "    for (unsigned int e = tid; e < hg * hd; e += 256u) { sq[e] = q[h0 * hd + e]; }\n"
            "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
            "    { const uint lane = tid & 31u; const uint warp = tid >> 5;\n"
            "      const uint kl = min(32u, max(2u, hd / 64u)); const uint key_sub = lane / kl; const uint sl = lane % kl; const uint per = 32u / kl;\n"
            "      for (unsigned int first = warp * per; first < n; first += 8u * per) {\n"
            "        const uint slot = first + key_sub;\n"
-           "        float s = 0.0f;\n"
+           "        float s[1]; for (unsigned int hh = 0u; hh < 1u; ++hh) {  s[hh] = 0.0f; }\n"
            "        uint kr_keep = 0u;\n"
            "        if (slot < n) {\n"
            "          const uint kr_row = antfly_dw_row(pages, p, begin + slot); const uint kb = kr_row * p.key_row + g * hd;\n"
            "          kr_keep = kr_row;\n"
-           "          for (unsigned int quad = sl; quad < hd / 4u; quad += kl) { const unsigned int e = quad * 4u; const float4 k4 = float4(*reinterpret_cast<device const packed_half4 *>(k + kb + e)); s = fma(sq[e], k4.x, s); s = fma(sq[e + 1u], k4.y, s); s = fma(sq[e + 2u], k4.z, s); s = fma(sq[e + 3u], k4.w, s); }\n"
+           "          for (unsigned int quad = sl; quad < hd / 4u; quad += kl) { const unsigned int e = quad * 4u; const float4 k4 = float4(*reinterpret_cast<device const packed_half4 *>(k + kb + e)); for (unsigned int hh = 0u; hh < hg; ++hh) { const uint qe = hh * hd + e; s[hh] = fma(sq[qe], k4.x, s[hh]); s[hh] = fma(sq[qe + 1u], k4.y, s[hh]); s[hh] = fma(sq[qe + 2u], k4.z, s[hh]); s[hh] = fma(sq[qe + 3u], k4.w, s[hh]); } }\n"
            "        }\n"
-           "        for (unsigned int off = kl >> 1; off > 0u; off >>= 1) s = (s + simd_shuffle_xor(s, off));\n"
-           "        if (sl == 0u && slot < n) { sp[slot] = (s * p.scale); kr[slot] = kr_keep; }\n"
+           "        for (unsigned int hh = 0u; hh < hg; ++hh) {\n"
+           "          for (unsigned int off = kl >> 1; off > 0u; off >>= 1) s[hh] = (s[hh] + simd_shuffle_xor(s[hh], off));\n"
+           "          if (sl == 0u && slot < n) sp[hh * 128u + slot] = (s[hh] * p.scale);\n"
+           "        }\n"
+           "        if (sl == 0u && slot < n) kr[slot] = kr_keep;\n"
            "      }\n"
            "    }\n"
            "\n"
            "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+           "    float cmx[1];\n"
+           "    float csm[1];\n"
+           "    for (unsigned int hh = 0u; hh < hg; ++hh) {\n"
            "    float local_max = (-0x1.fffffep+127f);\n"
            "    for (unsigned int slot = tid; slot < n; slot += 256u) {\n"
-           "        local_max = max(local_max, sp[slot]);\n"
+           "        local_max = max(local_max, sp[hh * 128u + slot]);\n"
            "    }\n"
            "    { float v = local_max;\n"
            "      v = max(v, simd_shuffle_xor(v, 16u));\n"
@@ -23809,10 +23821,11 @@ static NSString *antfly_metal_shader_source(void) {
            "    for (unsigned int w = 1u; w < 8u; ++w) { chunk_max = max(chunk_max, lanes[w]); }\n"
            "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
            "\n"
+           "    cmx[hh] = chunk_max;\n"
            "    float local_sum = 0.0f;\n"
            "    for (unsigned int slot = tid; slot < n; slot += 256u) {\n"
-           "        const float pe = antfly_dw_exp((sp[slot] - chunk_max));\n"
-           "        sp[slot] = pe;\n"
+           "        const float pe = antfly_dw_exp((sp[hh * 128u + slot] - chunk_max));\n"
+           "        sp[hh * 128u + slot] = pe;\n"
            "        local_sum = (local_sum + pe);\n"
            "    }\n"
            "    { float v = local_sum;\n"
@@ -23826,85 +23839,103 @@ static NSString *antfly_metal_shader_source(void) {
            "    float chunk_sum = lanes[0];\n"
            "    for (unsigned int w = 1u; w < 8u; ++w) { chunk_sum = (chunk_sum + lanes[w]); }\n"
            "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+           "\n"
+           "    csm[hh] = chunk_sum;\n"
+           "    }\n"
            "    const uint blocks = hd / 4u;\n"
            "    const uint groups = 256u / blocks;\n"
            "    const uint blk = tid / groups;\n"
            "    const uint grp = tid % groups;\n"
            "    const uint e0 = blk * 4u;\n"
-           "    float acc0 = 0.0f;\n"
-           "    float acc1 = 0.0f;\n"
-           "    float acc2 = 0.0f;\n"
-           "    float acc3 = 0.0f;\n"
+           "    float acc[4];\n"
+           "    for (unsigned int i = 0u; i < 4u; ++i) acc[i] = 0.0f;\n"
            "    unsigned int value_slot = grp;\n"
            "    for (; value_slot + 3u * groups < n; value_slot += 4u * groups) {\n"
-           "            const uint vb0 = kr[value_slot + 0u * groups] * p.value_row + g * hd + e0; const float4 v4_0 = float4(*reinterpret_cast<device const packed_half4 *>(v + vb0));\n"
-           "            const float w0 = sp[value_slot + 0u * groups];\n"
-           "            const uint vb1 = kr[value_slot + 1u * groups] * p.value_row + g * hd + e0; const float4 v4_1 = float4(*reinterpret_cast<device const packed_half4 *>(v + vb1));\n"
-           "            const float w1 = sp[value_slot + 1u * groups];\n"
-           "            const uint vb2 = kr[value_slot + 2u * groups] * p.value_row + g * hd + e0; const float4 v4_2 = float4(*reinterpret_cast<device const packed_half4 *>(v + vb2));\n"
-           "            const float w2 = sp[value_slot + 2u * groups];\n"
-           "            const uint vb3 = kr[value_slot + 3u * groups] * p.value_row + g * hd + e0; const float4 v4_3 = float4(*reinterpret_cast<device const packed_half4 *>(v + vb3));\n"
-           "            const float w3 = sp[value_slot + 3u * groups];\n"
-           "            acc0 = fma(w0, v4_0.x, acc0);\n"
-           "            acc1 = fma(w0, v4_0.y, acc1);\n"
-           "            acc2 = fma(w0, v4_0.z, acc2);\n"
-           "            acc3 = fma(w0, v4_0.w, acc3);\n"
-           "            acc0 = fma(w1, v4_1.x, acc0);\n"
-           "            acc1 = fma(w1, v4_1.y, acc1);\n"
-           "            acc2 = fma(w1, v4_1.z, acc2);\n"
-           "            acc3 = fma(w1, v4_1.w, acc3);\n"
-           "            acc0 = fma(w2, v4_2.x, acc0);\n"
-           "            acc1 = fma(w2, v4_2.y, acc1);\n"
-           "            acc2 = fma(w2, v4_2.z, acc2);\n"
-           "            acc3 = fma(w2, v4_2.w, acc3);\n"
-           "            acc0 = fma(w3, v4_3.x, acc0);\n"
-           "            acc1 = fma(w3, v4_3.y, acc1);\n"
-           "            acc2 = fma(w3, v4_3.z, acc2);\n"
-           "            acc3 = fma(w3, v4_3.w, acc3);\n"
+           "        const uint vb0 = kr[value_slot + 0u * groups] * p.value_row + g * hd + e0; const float4 v4_0 = float4(*reinterpret_cast<device const packed_half4 *>(v + vb0));\n"
+           "        const uint vb1 = kr[value_slot + 1u * groups] * p.value_row + g * hd + e0; const float4 v4_1 = float4(*reinterpret_cast<device const packed_half4 *>(v + vb1));\n"
+           "        const uint vb2 = kr[value_slot + 2u * groups] * p.value_row + g * hd + e0; const float4 v4_2 = float4(*reinterpret_cast<device const packed_half4 *>(v + vb2));\n"
+           "        const uint vb3 = kr[value_slot + 3u * groups] * p.value_row + g * hd + e0; const float4 v4_3 = float4(*reinterpret_cast<device const packed_half4 *>(v + vb3));\n"
+           "        for (unsigned int hh = 0u; hh < hg; ++hh) {\n"
+           "            const float w0 = sp[hh * 128u + value_slot + 0u * groups];\n"
+           "            acc[hh * 4u + 0u] = fma(w0, v4_0.x, acc[hh * 4u + 0u]);\n"
+           "            acc[hh * 4u + 1u] = fma(w0, v4_0.y, acc[hh * 4u + 1u]);\n"
+           "            acc[hh * 4u + 2u] = fma(w0, v4_0.z, acc[hh * 4u + 2u]);\n"
+           "            acc[hh * 4u + 3u] = fma(w0, v4_0.w, acc[hh * 4u + 3u]);\n"
+           "            const float w1 = sp[hh * 128u + value_slot + 1u * groups];\n"
+           "            acc[hh * 4u + 0u] = fma(w1, v4_1.x, acc[hh * 4u + 0u]);\n"
+           "            acc[hh * 4u + 1u] = fma(w1, v4_1.y, acc[hh * 4u + 1u]);\n"
+           "            acc[hh * 4u + 2u] = fma(w1, v4_1.z, acc[hh * 4u + 2u]);\n"
+           "            acc[hh * 4u + 3u] = fma(w1, v4_1.w, acc[hh * 4u + 3u]);\n"
+           "            const float w2 = sp[hh * 128u + value_slot + 2u * groups];\n"
+           "            acc[hh * 4u + 0u] = fma(w2, v4_2.x, acc[hh * 4u + 0u]);\n"
+           "            acc[hh * 4u + 1u] = fma(w2, v4_2.y, acc[hh * 4u + 1u]);\n"
+           "            acc[hh * 4u + 2u] = fma(w2, v4_2.z, acc[hh * 4u + 2u]);\n"
+           "            acc[hh * 4u + 3u] = fma(w2, v4_2.w, acc[hh * 4u + 3u]);\n"
+           "            const float w3 = sp[hh * 128u + value_slot + 3u * groups];\n"
+           "            acc[hh * 4u + 0u] = fma(w3, v4_3.x, acc[hh * 4u + 0u]);\n"
+           "            acc[hh * 4u + 1u] = fma(w3, v4_3.y, acc[hh * 4u + 1u]);\n"
+           "            acc[hh * 4u + 2u] = fma(w3, v4_3.z, acc[hh * 4u + 2u]);\n"
+           "            acc[hh * 4u + 3u] = fma(w3, v4_3.w, acc[hh * 4u + 3u]);\n"
+           "        }\n"
            "    }\n"
            "    for (unsigned int slot = value_slot; slot < n; slot += groups) {\n"
            "        const uint vb = kr[slot] * p.value_row + g * hd + e0;\n"
-           "        const float w = sp[slot];\n"
            "        const float4 v4 = float4(*reinterpret_cast<device const packed_half4 *>(v + vb));\n"
-           "        acc0 = fma(w, v4.x, acc0);\n"
-           "        acc1 = fma(w, v4.y, acc1);\n"
-           "        acc2 = fma(w, v4.z, acc2);\n"
-           "        acc3 = fma(w, v4.w, acc3);\n"
+           "        for (unsigned int hh = 0u; hh < hg; ++hh) {\n"
+           "            const float w = sp[hh * 128u + slot];\n"
+           "            acc[hh * 4u + 0u] = fma(w, v4.x, acc[hh * 4u + 0u]);\n"
+           "            acc[hh * 4u + 1u] = fma(w, v4.y, acc[hh * 4u + 1u]);\n"
+           "            acc[hh * 4u + 2u] = fma(w, v4.z, acc[hh * 4u + 2u]);\n"
+           "            acc[hh * 4u + 3u] = fma(w, v4.w, acc[hh * 4u + 3u]);\n"
+           "        }\n"
            "    }\n"
-           "    for (unsigned int off = groups >> 1; off > 0u; off >>= 1) { acc0 = (acc0 + simd_shuffle_xor(acc0, off)); acc1 = (acc1 + simd_shuffle_xor(acc1, off)); acc2 = (acc2 + simd_shuffle_xor(acc2, off)); acc3 = (acc3 + simd_shuffle_xor(acc3, off)); }\n"
+           "    for (unsigned int hh = 0u; hh < hg; ++hh) { for (unsigned int off = groups >> 1; off > 0u; off >>= 1) { acc[hh * 4u + 0u] = (acc[hh * 4u + 0u] + simd_shuffle_xor(acc[hh * 4u + 0u], off)); acc[hh * 4u + 1u] = (acc[hh * 4u + 1u] + simd_shuffle_xor(acc[hh * 4u + 1u], off)); acc[hh * 4u + 2u] = (acc[hh * 4u + 2u] + simd_shuffle_xor(acc[hh * 4u + 2u], off)); acc[hh * 4u + 3u] = (acc[hh * 4u + 3u] + simd_shuffle_xor(acc[hh * 4u + 3u], off)); } }\n"
            "    if (grp == 0u) {\n"
-           "        if (p.chunks <= 1u) {\n"
-           "            out[h * hd + e0] = (acc0 / chunk_sum);\n"
-           "            out[h * hd + e0 + 1u] = (acc1 / chunk_sum);\n"
-           "            out[h * hd + e0 + 2u] = (acc2 / chunk_sum);\n"
-           "            out[h * hd + e0 + 3u] = (acc3 / chunk_sum);\n"
-           "        } else {\n"
-           "            const uint sb = (h * p.chunks + chunk) * (hd + 2u) + e0;\n"
-           "            scratch[sb] = acc0;\n"
-           "            scratch[sb + 1u] = acc1;\n"
-           "            scratch[sb + 2u] = acc2;\n"
-           "            scratch[sb + 3u] = acc3;\n"
+           "        for (unsigned int hh = 0u; hh < hg; ++hh) {\n"
+           "            const uint h = h0 + hh;\n"
+           "            if (p.chunks <= 1u) {\n"
+           "                out[h * hd + e0 + 0u] = (acc[hh * 4u + 0u] / csm[hh]);\n"
+           "                out[h * hd + e0 + 1u] = (acc[hh * 4u + 1u] / csm[hh]);\n"
+           "                out[h * hd + e0 + 2u] = (acc[hh * 4u + 2u] / csm[hh]);\n"
+           "                out[h * hd + e0 + 3u] = (acc[hh * 4u + 3u] / csm[hh]);\n"
+           "            } else {\n"
+           "                const uint sb = (h * p.chunks + chunk) * (hd + 2u) + e0;\n"
+           "                scratch[sb + 0u] = acc[hh * 4u + 0u];\n"
+           "                scratch[sb + 1u] = acc[hh * 4u + 1u];\n"
+           "                scratch[sb + 2u] = acc[hh * 4u + 2u];\n"
+           "                scratch[sb + 3u] = acc[hh * 4u + 3u];\n"
+           "            }\n"
            "        }\n"
            "    }\n"
            "    if (tid == 0u && p.chunks > 1u) {\n"
-           "        scratch[(h * p.chunks + chunk) * (hd + 2u) + hd] = chunk_max;\n"
-           "        scratch[(h * p.chunks + chunk) * (hd + 2u) + hd + 1u] = chunk_sum;\n"
+           "        for (unsigned int hh = 0u; hh < hg; ++hh) {\n"
+           "            const uint h = h0 + hh;\n"
+           "            scratch[(h * p.chunks + chunk) * (hd + 2u) + hd] = cmx[hh];\n"
+           "            scratch[(h * p.chunks + chunk) * (hd + 2u) + hd + 1u] = csm[hh];\n"
+           "        }\n"
            "    }\n"
            "}\n"
            // tile-codegen:end attention.decode_shared.0 family
            // tile-codegen:begin attention.decode_shared.1 family (do not edit; run: zig build tile-kernel-codegen -- --write)
            "kernel void antfly_decode_attention_f16_combine(device const float *scratch [[buffer(0)]], device float *out [[buffer(1)]],\n"
            "    constant AntflyDecodeParams &p [[buffer(2)]], uint3 group [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {\n"
+           "    threadgroup float cm[1024];\n"
+           "    threadgroup float cs[1024];\n"
            "    const uint h = group.y;\n"
            "    const uint hd = p.head_dim;\n"
            "    const uint base = h * p.chunks * (p.head_dim + 2u);\n"
+           "    for (unsigned int c = tid; c < p.chunks; c += 256u) { cm[c] = scratch[base + c * (hd + 2u) + hd]; cs[c] = scratch[base + c * (hd + 2u) + hd + 1u]; }\n"
+           "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
            "    float big = (-0x1.fffffep+127f);\n"
-           "    for (unsigned int c = 0u; c < p.chunks; ++c) { big = max(big, scratch[base + c * (hd + 2u) + hd]); }\n"
+           "    for (unsigned int c = 0u; c < p.chunks; ++c) { big = max(big, cm[c]); }\n"
+           "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+           "    for (unsigned int c = tid; c < p.chunks; c += 256u) { cm[c] = antfly_dw_exp((cm[c] - big)); }\n"
+           "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
            "    float total = 0.0f;\n"
-           "    for (unsigned int c = 0u; c < p.chunks; ++c) { total = fma(scratch[base + c * (hd + 2u) + hd + 1u], antfly_dw_exp((scratch[base + c * (hd + 2u) + hd] - big)), total); }\n"
+           "    for (unsigned int c = 0u; c < p.chunks; ++c) { total = fma(cs[c], cm[c], total); }\n"
            "    for (unsigned int e = tid; e < hd; e += 256u) {\n"
            "        float value = 0.0f;\n"
-           "        for (unsigned int c = 0u; c < p.chunks; ++c) { value = fma(scratch[base + c * (hd + 2u) + e], antfly_dw_exp((scratch[base + c * (hd + 2u) + hd] - big)), value); }\n"
+           "        for (unsigned int c = 0u; c < p.chunks; ++c) { value = fma(scratch[base + c * (hd + 2u) + e], cm[c], value); }\n"
            "        out[h * hd + e] = (value / total);\n"
            "    }\n"
            "}\n"
@@ -26589,6 +26620,16 @@ static void antfly_metal_prepare_grouped_q4_projection(antfly_metal_decode_runti
                 runtime->device, runtime->library, @"q4_0_f32_grouped_projection_32x64");
         }
     }
+}
+
+int antfly_metal_configure_prefill_sg(antfly_metal_decode_runtime *runtime, int enable) {
+    if (runtime == NULL) return -1;
+    if (enable && runtime->attention_paged_prefill_sg_pipeline == nil) {
+        runtime->attention_paged_prefill_sg_pipeline = antfly_metal_make_pipeline(runtime->device, runtime->precise_library, @"antfly_paged_attention_kv_prefill_sg");
+        if (runtime->attention_paged_prefill_sg_pipeline == nil) return -1;
+    }
+    runtime->prefill_sg_model_enabled = enable != 0;
+    return 0;
 }
 
 int antfly_metal_configure_grouped_flash_prefill(antfly_metal_decode_runtime *runtime, int enable) {
@@ -35510,7 +35551,9 @@ static bool antfly_metal_handwritten_flash_prefill_eligible(
         antfly_metal_env_flag_enabled(getenv("ANTFLY_METAL_ENABLE_QWEN3VL_PREFILL_SG_ATTENTION")) &&
         !antfly_metal_env_flag_enabled(getenv("ANTFLY_METAL_DISABLE_QWEN3VL_PREFILL_SG_ATTENTION")) &&
         num_heads == 16u && num_kv_heads == 8u && head_dim == 128u && sliding_window == 0u;
-    return (generic_enabled || qwen3vl_enabled) &&
+    const bool model_enabled = runtime->prefill_sg_model_enabled &&
+        !antfly_metal_env_flag_enabled(getenv("ANTFLY_METAL_DISABLE_PREFILL_SG_ATTENTION"));
+    return (generic_enabled || qwen3vl_enabled || model_enabled) &&
         runtime->attention_paged_prefill_sg_pipeline != nil &&
         format == 3u &&
         sinks == NULL &&
@@ -36351,10 +36394,12 @@ typedef struct {
     uint32_t window, chunks;
     float scale;
     uint32_t device_len;
+    uint32_t group_heads, reserved0, reserved1, reserved2;
 } antfly_metal_shared_decode_params;
-_Static_assert(sizeof(antfly_metal_shared_decode_params) == 48, "shared decode params ABI drift");
+_Static_assert(sizeof(antfly_metal_shared_decode_params) == 64, "shared decode params ABI drift");
 
 #define ANTFLY_METAL_SHARED_DECODE_CHUNK_KEYS 128u
+#define ANTFLY_METAL_SHARED_DECODE_MAX_CHUNKS 1024u
 #define ANTFLY_METAL_SHARED_DECODE_THREADS 256u
 
 // One query over an F16 paged cache through the shared decode schedule, for
@@ -36378,8 +36423,7 @@ static int antfly_metal_encode_shared_decode(
         params->num_heads % params->num_kv_heads != 0u || params->head_dim < 32u || params->head_dim > 512u ||
         (params->head_dim & (params->head_dim - 1u)) != 0u || params->kv_tokens == 0u || params->page_size == 0u ||
         params->kv_position_offset != 0u || params->query_position_offset + 1u != params->kv_tokens ||
-        params->key_row_bytes != params->num_kv_heads * params->head_dim * 2u ||
-        (block_table_bytes > 4096u && block_table_buffer == nil)) return -1;
+        params->key_row_bytes != params->num_kv_heads * params->head_dim * 2u) return -1;
     if (!runtime->shared_decode_initialization_attempted) {
         runtime->shared_decode_initialization_attempted = true;
         runtime->shared_decode_partial_pipeline = antfly_metal_make_pipeline(runtime->device, runtime->precise_library, @"antfly_decode_attention_f16_partial");
@@ -36391,6 +36435,8 @@ static int antfly_metal_encode_shared_decode(
         partial.maxTotalThreadsPerThreadgroup < ANTFLY_METAL_SHARED_DECODE_THREADS ||
         combine.maxTotalThreadsPerThreadgroup < ANTFLY_METAL_SHARED_DECODE_THREADS) return -1;
     const uint32_t chunks = (params->kv_tokens + ANTFLY_METAL_SHARED_DECODE_CHUNK_KEYS - 1u) / ANTFLY_METAL_SHARED_DECODE_CHUNK_KEYS;
+    // The combine keeps one weight per chunk in threadgroup memory.
+    if (chunks > ANTFLY_METAL_SHARED_DECODE_MAX_CHUNKS) return -1;
     const size_t scratch_bytes = chunks > 1u ? (size_t)params->num_heads * chunks * (params->head_dim + 2u) * sizeof(float) : 16u;
     id<MTLBuffer> scratch = frame_runtime->shared_decode_scratch;
     if (scratch == nil || scratch.length < scratch_bytes) {
@@ -36405,7 +36451,7 @@ static int antfly_metal_encode_shared_decode(
         .kv_len = params->kv_tokens, .heads = params->num_heads, .kv_heads = params->num_kv_heads, .head_dim = params->head_dim,
         .key_row = params->num_kv_heads * params->head_dim, .value_row = params->v_row_stride,
         .page_size = params->page_size, .page_unit = 1u, .window = params->sliding_window, .chunks = chunks,
-        .scale = 1.0f / sqrtf((float)params->head_dim), .device_len = 0u,
+        .scale = 1.0f / sqrtf((float)params->head_dim), .device_len = 0u, .group_heads = 1u,
     };
     static const uint32_t no_steps[4] = {0u, 0u, 0u, 0u};
     if (chunks > 1u) {
@@ -36418,7 +36464,12 @@ static int antfly_metal_encode_shared_decode(
     [encoder setBuffer:key_buffer offset:0 atIndex:1];
     [encoder setBuffer:value_buffer offset:0 atIndex:2];
     if (block_table_buffer != nil) [encoder setBuffer:block_table_buffer offset:0 atIndex:3];
-    else [encoder setBytes:block_table length:(block_table_bytes == 0u ? sizeof(no_steps) : block_table_bytes) atIndex:3];
+    else if (block_table_bytes > 4096u) {
+        // A long cache's table outgrows setBytes, as in the ordered kernels.
+        id<MTLBuffer> table = antfly_observe_metal_buffer([runtime->device newBufferWithBytes:block_table length:block_table_bytes options:MTLResourceStorageModeShared], ANTFLY_BUFFER_INITIALIZED);
+        if (table == nil) return failure_code;
+        [encoder setBuffer:table offset:0 atIndex:3];
+    } else [encoder setBytes:block_table length:(block_table_bytes == 0u ? sizeof(no_steps) : block_table_bytes) atIndex:3];
     [encoder setBuffer:output_buffer offset:output_offset atIndex:4];
     [encoder setBuffer:scratch offset:0 atIndex:5];
     [encoder setBytes:no_steps length:sizeof(no_steps) atIndex:6];

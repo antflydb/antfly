@@ -10543,6 +10543,7 @@ pub const KernelModule = struct {
     }
 
     pub const shared_decode_chunk_keys: usize = 128;
+    pub const shared_decode_max_chunks: usize = 1024;
     pub const shared_decode_threads: c_uint = 256;
 
     /// Scratch the shared decode attention needs for `heads` over a cache
@@ -10569,8 +10570,10 @@ pub const KernelModule = struct {
         if (!device_len and (r.kv_seq_len == 0 or r.query_position_offset + 1 != r.kv_seq_len)) return false;
         const longest = if (device_len) r.physical_token_capacity else r.kv_seq_len;
         const chunks = @max(1, (longest + shared_decode_chunk_keys - 1) / shared_decode_chunk_keys);
+        // The combine keeps one weight per chunk in shared memory.
+        if (chunks > shared_decode_max_chunks) return false;
         if (r.shared_scratch.len < sharedDecodeScratchBytes(r.num_heads, r.head_dim, longest)) return false;
-        const Params = extern struct { kv_len: u32, heads: u32, kv_heads: u32, head_dim: u32, key_row: u32, value_row: u32, page_size: u32, page_unit: u32, window: u32, chunks: u32, scale: f32, device_len: u32 };
+        const Params = extern struct { kv_len: u32, heads: u32, kv_heads: u32, head_dim: u32, key_row: u32, value_row: u32, page_size: u32, page_unit: u32, window: u32, chunks: u32, scale: f32, device_len: u32, group_heads: u32 = 1, reserved: [3]u32 = .{ 0, 0, 0 } };
         var params: Params = .{
             .kv_len = try toU32(if (device_len) 0 else r.kv_seq_len),
             .heads = try toU32(r.num_heads),
