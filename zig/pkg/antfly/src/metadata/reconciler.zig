@@ -1188,6 +1188,14 @@ pub const Reconciler = struct {
                     continue;
                 }
                 if (status.disk_bytes <= self.config.max_shard_size_bytes) continue;
+                // QuePaxa source preparation and destination bootstrap both
+                // reject coordinated integrity handoff. An admitted transition
+                // would fence the table without a voter able to prepare it.
+                if (self.config.automatic_split_backend == .quepaxa) {
+                    const integrity = @import("relational_topology_admission.zig");
+                    if (try integrity.coordinated(self.alloc, table.schema_json) or
+                        try integrity.coordinated(self.alloc, table.read_schema_json)) break;
+                }
                 const lookup = self.config.median_key_lookup orelse {
                     if (require_conclusive_scan) planning_conclusive = false;
                     continue;
@@ -7007,7 +7015,7 @@ test "metadata reconciler requires fresh matching QuePaxa voters for automatic s
 
 fn checkQuePaxaSplitPlacementEvidence(comptime count: usize) !void {
     const a = std.testing.allocator;
-    const tables = [_]table_manager.TableRecord{.{ .table_id = 40, .name = "docs" }};
+    var tables = [_]table_manager.TableRecord{.{ .table_id = 40, .name = "docs" }};
     const ranges = [_]table_manager.RangeRecord{.{ .group_id = 4001, .table_id = 40, .start_key = "doc:a", .end_key = "doc:z" }};
     var nodes: [count]u64 = undefined;
     for (&nodes, 1..) |*node, i| node.* = i;
@@ -7040,8 +7048,19 @@ fn checkQuePaxaSplitPlacementEvidence(comptime count: usize) !void {
 
     const original_report = reports[count - 1];
     var lookup = TestMedianKeyLookup{ .median_key = "doc:m" };
-    const Case = enum { stale, wrong_roster, original, replacement, unversioned };
-    for ([_]Case{ .stale, .wrong_roster, .original, .replacement, .unversioned }) |case| {
+    // Even a full roster with the Raft handoff decoder cannot perform
+    // coordinated integrity handoff through QuePaxa's split commands.
+    for (&voters) |*store| {
+        store.reporter_incarnation = 1;
+        store.relational_topology_protocol_version = table_manager.relational_topology_protocol_version;
+    }
+    const Case = enum { stale, wrong_roster, original, replacement, unversioned, unique, foreign };
+    for ([_]Case{ .stale, .wrong_roster, .original, .replacement, .unversioned, .unique, .foreign }) |case| {
+        tables[0].schema_json = switch (case) {
+            .unique => "{\"unique_constraints\":[{\"name\":\"pk\"}]}",
+            .foreign => "{\"foreign_keys\":[{\"name\":\"fk\"}]}",
+            else => "",
+        };
         reports[count - 1] = original_report;
         for (&placements, 0..) |*intent, index| {
             intent.record.metadata_version = switch (case) {
@@ -7054,7 +7073,7 @@ fn checkQuePaxaSplitPlacementEvidence(comptime count: usize) !void {
         switch (case) {
             .stale => reports[count - 1].updated_at_millis = now_ms -| 120_000,
             .wrong_roster => reports[count - 1].voter_set_fingerprint = table_manager.voterSetFingerprint(&wrong_roster, null),
-            .original, .replacement, .unversioned => {},
+            .original, .replacement, .unversioned, .unique, .foreign => {},
         }
         var manager = table_manager.TableManager.init(a);
         defer manager.deinit();

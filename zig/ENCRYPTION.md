@@ -3546,8 +3546,21 @@ The original owner recovered the same confirmed LSN, read the first row
 and received the next transaction once without replay of the first.
 A scan of the stopped voter's replica directory found no raw or
 base64-encoded copy of the first row's content. This drill retained the
-original membership and filesystem. QuePaxa split and merge during
-streaming, voter replacement and loss of the shared mount remain unverified.
+original membership and filesystem.
+
+A separate PostgreSQL 18.7 drill on stripped Debug CLI `c06e3e18cecd`
+resumed the stream on a second QuePaxa node and triggered a size-based
+split. The reader received all 48 seed rows and subsequent writes on
+both sides exactly once. The test inspected both groups on all three
+stopped data replicas, scanned for selected raw and base64 row markers
+and counted 52 rows after cold restart.
+
+This split used full replica identity without coordinated constraints.
+Automatic QuePaxa splitting skips tables that require coordinated
+integrity handoff because the source and destination cannot prepare it.
+The online merge contract requires distinct physical namespaces, which
+split siblings do not have. QuePaxa merge during streaming, voter
+replacement and loss of the shared mount remain unverified.
 
 ## Proposed native protection
 

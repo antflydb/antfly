@@ -33,6 +33,7 @@ from port_reservations import find_free_port
 from test_backup_restore import (
     PgwireBackupCluster,
     _assert_markers_absent,
+    _assert_table_protection,
     _retained_row_markers,
     _wait_for_constraints_enforced,
 )
@@ -372,6 +373,7 @@ def test_quepaxa_protected_spool_cold_mount(tmp_path, rekey):
         (False, False, True, False, True),
         (False, False, True, True, True),
         (False, False, True, False, "quepaxa"),
+        (False, False, True, True, "quepaxa"),
     ],
     ids=[
         "stream-only",
@@ -386,6 +388,7 @@ def test_quepaxa_protected_spool_cold_mount(tmp_path, rekey):
         "protected-cross-node",
         "protected-split-merge",
         "protected-quepaxa-cross-node",
+        "protected-quepaxa-split",
     ],
 )
 def test_pg_recvlogical_resume_after_restart(
@@ -415,6 +418,7 @@ def test_pg_recvlogical_resume_after_restart(
     spool = tmp_path / "spool"
     provision = [binary, "storage", "provision-pgwire-spool", str(spool)]
     quepaxa = protected_spool == "quepaxa"
+    split_by_size = quepaxa and topology
     migrating = protected_spool in ("encrypt", "rekey")
     starts_encrypted = protected_spool and protected_spool != "encrypt"
     if starts_encrypted:
@@ -619,6 +623,7 @@ def test_pg_recvlogical_resume_after_restart(
             {"replication_publication": "changes", "replication_spool": spool_config},
             backend="quepaxa" if quepaxa else "raft",
             protect_quepaxa_replica=quepaxa,
+            automatic_split_bytes=32 * 1024 if split_by_size else None,
         )
         connection[3] = str(server.pgwire_ports[0])
         connection[5] = "__antfly_trusted_principal__"
@@ -765,15 +770,18 @@ def test_pg_recvlogical_resume_after_restart(
     try:
         if not cross_node:
             check_catalog_discovery()
+        # QuePaxa currently splits tables without coordinated constraints.
+        # Keep the primary key in the independent node-loss drill.
+        id_constraint = "NOT NULL" if split_by_size else "PRIMARY KEY"
         sql(
-            "CREATE TABLE smoke (id BIGINT PRIMARY KEY, content TEXT, "
+            f"CREATE TABLE smoke (id BIGINT {id_constraint}, content TEXT, "
             "computed BIGINT GENERATED ALWAYS AS (id + 314159265) STORED)",
             wait_for_catalog=True,
         )
         if multi_table:
             sql("CREATE TABLE smoke_other (id BIGINT PRIMARY KEY, content TEXT)")
-        if export_snapshot:
-            sql("ALTER TABLE smoke REPLICA IDENTITY FULL")
+        if export_snapshot or split_by_size:
+            sql("ALTER TABLE smoke REPLICA IDENTITY FULL", wait_for_catalog=True)
         replica_identity = subprocess.check_output(
             [
                 psql,
@@ -790,7 +798,9 @@ def test_pg_recvlogical_resume_after_restart(
             text=True,
             timeout=40,
         )
-        assert replica_identity.strip() == ("f" if export_snapshot else "d")
+        assert replica_identity.strip() == (
+            "f" if export_snapshot or split_by_size else "d"
+        )
         names = subprocess.check_output(
             [
                 psql,
@@ -1295,9 +1305,15 @@ def test_pg_recvlogical_resume_after_restart(
                     smoke_table_id = ids[0]
 
                     def topology_snapshot():
-                        leader = server.metadata_stable_leader_id(timeout_s=30)
-                        assert leader is not None
-                        snapshot = server.metadata_snapshot(leader - 1)
+                        if quepaxa:
+                            # Any voter can serve a linearizable catalog cut.
+                            leader = server.quepaxa_metadata_work_owner_once() or 1
+                        else:
+                            leader = server.metadata_stable_leader_id(timeout_s=30)
+                            assert leader is not None
+                        snapshot = server.metadata_snapshot(
+                            leader - 1, request_timeout_s=5
+                        )
                         table = next(
                             table
                             for table in snapshot["tables"]
@@ -1358,13 +1374,37 @@ def test_pg_recvlogical_resume_after_restart(
 
                     floor = lsn_value(recovered[4])
                     floor = expect_markers([b"after-node-failover"], floor)
-                    # This internal endpoint takes a physical document key.
-                    request_topology("split", {"split_key": "doc:m"})
+                    if quepaxa:
+                        # Drive the size-based planner with one committed batch.
+                        assert has_range_count(1)
+                        seeds = [
+                            f"split-seed-{i:03d}-"
+                            + hashlib.shake_256(str(i).encode()).hexdigest(768)
+                            for i in range(48)
+                        ]
+                        values = ", ".join(
+                            f"('m-{i:03d}', {1000 + i}, '{seed}')"
+                            for i, seed in enumerate(seeds)
+                        )
+                        sql(
+                            "INSERT INTO smoke (_id, id, content) VALUES " + values,
+                            retry_uncommitted=True,
+                        )
+                        floor = expect_markers([seed.encode() for seed in seeds], floor)
+                    else:
+                        # This internal endpoint takes a physical document key.
+                        request_topology("split", {"split_key": "doc:m"})
                     assert wait_until(
                         lambda: has_range_count(2),
                         timeout_s=180,
                         interval_s=0.5,
                     ), server.debug_logs()
+                    if quepaxa:
+                        _, _, (lower, upper) = topology_snapshot()
+                        assert "a-left" < upper["start_key"] <= "z-right", (
+                            lower,
+                            upper,
+                        )
                     sql(
                         "INSERT INTO smoke (_id, id, content) VALUES ('a-left', 102, 'after-split-left')",
                         retry_uncommitted=True,
@@ -1378,25 +1418,40 @@ def test_pg_recvlogical_resume_after_restart(
                     )
                     slot("--create-slot", "--plugin=pgoutput", name="post_split")
                     slot("--drop-slot", name="post_split")
-                    _, _, (left, right) = topology_snapshot()
-                    request_topology(
-                        "merge",
-                        {
-                            "donor_group_id": int(right["group_id"]),
-                            "receiver_group_id": int(left["group_id"]),
-                        },
-                    )
-                    assert wait_until(
-                        lambda: has_range_count(1),
-                        timeout_s=180,
-                        interval_s=0.5,
-                    ), server.debug_logs()
-                    sql(
-                        "INSERT INTO smoke (_id, id, content) VALUES ('z-merged', 104, 'after-merge')",
-                        retry_uncommitted=True,
-                    )
-                    expect_markers([b"after-merge"], floor)
-                    assert all(marker not in resumed.read_bytes() for marker in markers)
+                    # Split siblings share a physical namespace. QuePaxa's
+                    # online merge requires distinct source and target namespaces.
+                    if not quepaxa:
+                        _, _, (left, right) = topology_snapshot()
+                        request_topology(
+                            "merge",
+                            {
+                                "donor_group_id": int(right["group_id"]),
+                                "receiver_group_id": int(left["group_id"]),
+                                "allow_doc_identity_reassignment": False,
+                            },
+                        )
+                        assert wait_until(
+                            lambda: has_range_count(1),
+                            timeout_s=180,
+                            interval_s=0.5,
+                        ), server.debug_logs()
+                        sql(
+                            "INSERT INTO smoke (_id, id, content) VALUES ('z-merged', 104, 'after-merge')",
+                            retry_uncommitted=True,
+                        )
+                        expect_markers([b"after-merge"], floor)
+                    delivered = resumed.read_bytes()
+                    assert all(marker not in delivered for marker in markers)
+                    if split_by_size:
+                        assert all(
+                            delivered.count(seed.encode()) == 1 for seed in seeds
+                        )
+                        for marker in (
+                            b"after-node-failover",
+                            b"after-split-left",
+                            b"after-split-right",
+                        ):
+                            assert delivered.count(marker) == 1
         if not export_snapshot and not multi_table and not cross_node:
             (previous_slot,) = catalog_slot()
             previous_lsn = previous_slot[4]
@@ -1600,6 +1655,27 @@ def test_pg_recvlogical_resume_after_restart(
         assert catalog_slot() == []
         sql("DROP PUBLICATION changes", publication_owner=True)
         assert catalog_publication() == []
+        if split_by_size:
+            # Include both sides of the split boundary in the physical scan.
+            samples = _retained_row_markers(
+                {"first": content, "left": seeds[0], "right": seeds[-1]},
+                prefix_length=48,
+            )
+            samples.extend([b"after-split-left", b"after-split-right"])
+            server.restart_cold_majority(
+                metadata=False,
+                voters=(0, 1, 2),
+                inspect_stopped=lambda: _assert_table_protection(
+                    server,
+                    [int(group["group_id"]) for group in (lower, upper)],
+                    samples,
+                ),
+            )
+            assert wait_until(
+                lambda: row_matches("SELECT count(*) FROM smoke", str(len(seeds) + 4)),
+                timeout_s=30,
+                interval_s=0.5,
+            )
     except Exception:
         print(server.debug_logs())
         raise

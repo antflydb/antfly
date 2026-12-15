@@ -26673,7 +26673,7 @@ pub const DataServer = struct {
         fence.admission_cancellation = context.cancellation;
         const group = fence.route.group_id;
         const quepaxa_history = switch (kind) {
-            .control, .page, .bootstrap_page, .grant, .owner, .decision, .resolution, .publication => true,
+            .control, .page, .bootstrap_page, .grant, .owner, .decision, .resolution, .publication, .split_cut, .merge_cut => true,
             else => false,
         };
         const observed = try self.observeHistoryRouteOwner(group, quepaxa_history, context);

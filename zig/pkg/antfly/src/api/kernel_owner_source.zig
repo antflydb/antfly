@@ -4311,10 +4311,14 @@ pub const ProvisionedKernelOwnerSource = struct {
         }
         if (proof.quepaxa != null) {
             switch (kind) {
-                .page, .bootstrap, .outcome, .grant, .admission, .decision, .resolution, .publication => {},
+                .page, .bootstrap, .outcome, .grant, .admission, .decision, .resolution, .publication, .split_cut, .merge_cut => {},
                 else => return error.ChangefeedCapabilityUnsupported,
             }
         } else if (proof.incarnation == 0 or proof.term == 0) return error.ReadUnavailable;
+        // The persisted topology cut carries the ordered entry's term.
+        // QuePaxa stores the configuration epoch there and keeps the Raft
+        // fields of its independently validated prefix proof at zero.
+        const ordered_term = if (proof.quepaxa) |cut| cut.configuration else proof.term;
         if (comptime kind == .outcome) {
             if (request.entry.term == 0 or request.entry.index == 0) return error.InvalidOrderedApplyReceipt;
             if (request.minimum_applied_index < request.entry.index) return error.InvalidHistoryAdmission;
@@ -4338,13 +4342,13 @@ pub const ProvisionedKernelOwnerSource = struct {
             .split_cut => blk: {
                 if (request.root_generation != lease.entry.generation) return error.HistoryResynchronizationRequired;
                 const cut = try lease.owner().splitHistoryCut(alloc, table_name, request, 1);
-                if (cut) |value| if (value.index > proof.applied_index or value.term > proof.term) return error.StorageReadTemporarilyUnavailable;
+                if (cut) |value| if (value.index > proof.applied_index or value.term > ordered_term) return error.StorageReadTemporarilyUnavailable;
                 break :blk cut;
             },
             .merge_cut => blk: {
                 if (request.root_generation != lease.entry.generation) return error.HistoryResynchronizationRequired;
                 const cut = try lease.owner().mergeHistoryCut(alloc, table_name, request, 1);
-                if (cut) |value| if (value.index > proof.applied_index or value.term > proof.term) return error.StorageReadTemporarilyUnavailable;
+                if (cut) |value| if (value.index > proof.applied_index or value.term > ordered_term) return error.StorageReadTemporarilyUnavailable;
                 break :blk cut;
             },
             .artifact_history => blk: {
