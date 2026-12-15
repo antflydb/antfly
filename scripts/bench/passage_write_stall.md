@@ -7415,3 +7415,41 @@ the prior 16-chunk, 25%-removed and 30-second pressure limits. The
 hard WAL and row limits remain unchanged. This separation lets small
 changes share a checkpoint during ingestion. The cold split suite covers
 deletes, replacement, concurrent publication, repacking and reopen.
+
+### Sustained four-bit ingestion and serving
+
+Use a single verified executable and two fresh, direct volumes, one at a
+time. Leave the control environment unmodified. Set only
+`ANTFLY_EXPERIMENT_POSTING_ROW_DELTAS=1` for the second volume. Check
+the image environment, actual row chunks, persisted four-bit precision
+and disk headroom independently. The opt-in can change how long the
+quantization origin remains stable. Compare search quality separately
+if rankings change.
+
+Use the original prefix ending before the first timed insertion.
+Insert 290,936 pages (A) and 1,095,680 passages (B) in batches of 128,
+with supplied embeddings, API keys and write acknowledgement. Serve
+the frozen 408 scoped searches cyclically on A at two arrivals per
+second with an eight-request limit throughout B insertion and dense
+catch-up. Record skips. Time acknowledgement and dense application
+from the same starting point. Both rates include input decoding.
+Application requires the indexed count and matching target and applied
+sequences. Check filtered visibility separately. Measure device bytes
+per input row using the dedicated Docker device's cgroup counters,
+including concurrent maintenance. Do not interpret that as WAL bytes.
+
+Use `passage_throughput.wave` separately on each table for closed-loop
+search at widths 8, 1, 8, 8, 1 with all 408 queries per wave. The first
+wave primes the table. Compare mean throughput and the worse p95 at
+each width over the remaining repeats. Responses must contain 100
+distinct scoped IDs with matching projections. For B, build private
+membership keys from the input tenant, passage ID and projected page.
+Several passages share a page. Never derive a passage ID from its page.
+After restart, repeat an eight-client wave and compare ordered digests.
+Keep inputs, membership keys and per-query receipts on the private host.
+
+Run `python3 scripts/bench/passage_throughput.py CONTROL_DIR ROWS_DIR`
+on the private host. Ratios are incremental divided by control. Repeat
+with reversed arm order before attributing small changes to the setting.
+Keep the capped open-loop qualification separate from these throughput
+tests. These comparisons alone cannot qualify a new default.
