@@ -377,6 +377,7 @@ class OwnerLinkFault:
                                 artifact.get("epoch"),
                                 artifact.get("effect_protocol"),
                                 artifact.get("semantic_digest"),
+                                value.get("dag_enrollment") is not None,
                             )
                         )
                     except ValueError:
@@ -2563,7 +2564,10 @@ def test_online_merge_moves_active_graph_index(
     def write_after_snapshot(cluster, _table_id, donor, receiver, table, seeded):
         nonlocal surviving_group
         surviving_group = receiver
-        assert wait_until(owner_link_fault.observed, timeout_s=90), cluster.debug_logs()
+        assert wait_until(owner_link_fault.observed, timeout_s=90), (
+            f"admission={list(owner_link_fault.merge_admission_facts)} "
+            f"owner_failures={owner_link_fault.failed_responses()}\n{cluster.debug_logs()}"
+        )
 
         def donor_retained_head():
             with owner_link_fault.lock:

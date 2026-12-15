@@ -883,12 +883,15 @@ const GraphFootprintProof = struct {
 
 fn discoverDagEnrollment(alloc: Allocator, txn: anytype, namespace: @import("doc_identity_namespace.zig").Namespace, scope: source.Scope) !?@import("artifact_inventory.zig").DagMergeEnrollment {
     return @import("artifact_inventory.zig").dagMergeEnrollment(alloc, txn, @import("online_source_contract.zig").namespaceBytes(namespace), scope, .materialized) catch |err| switch (err) {
+        // The catalog treats a negative eligibility answer as terminal.
+        // Keep the intent queued while an activation or local repair progresses.
         error.GraphConstraintBusy,
         error.GraphConstraintNotReady,
+        error.ArtifactCatalogDrift,
+        => error.StorageReadTemporarilyUnavailable,
         error.GraphConstraintOwnerChanged,
         error.GraphConstraintRevisionChanged,
         error.InvalidArtifactCatalogCommand,
-        error.ArtifactCatalogDrift,
         => null,
         else => return err,
     };
@@ -1173,6 +1176,7 @@ test "relational index system online merge verifies a DAG enrollment on both roo
         try txn.put(inventory.resolver_key, "[ ]");
         try pages.requireDagCheckpoint(a, &txn, finalize, decoded.value, receiver_ns, .ordered);
         try std.testing.expectError(error.ArtifactCatalogDrift, pages.requireDagCheckpoint(a, &txn, finalize, decoded.value, receiver_ns, .materialized));
+        try std.testing.expectError(error.StorageReadTemporarilyUnavailable, discoverDagEnrollment(a, &txn, receiver_ns, scope));
     }
 
     const held: authority.SourceFence = .{ .activation = @splat(12), .snapshot = @splat(13) };
@@ -1185,6 +1189,7 @@ test "relational index system online merge verifies a DAG enrollment on both roo
     try std.testing.expectError(error.GraphConstraintBusy, Enroll.evidence(&survivor, receiver_ns, scope));
     var txn = try survivor.core.store.beginReadTxn();
     defer txn.abort();
+    try std.testing.expectError(error.StorageReadTemporarilyUnavailable, discoverDagEnrollment(a, &txn, receiver_ns, scope));
     try std.testing.expectError(error.OnlineSourceScopeChanged, pages.requireDagCheckpoint(a, &txn, finalize, decoded.value, receiver_ns, .materialized));
     finalize.copy_attempt.sequence -= 1;
     try pages.requireDagCheckpoint(a, &txn, finalize, decoded.value, receiver_ns, .materialized);
