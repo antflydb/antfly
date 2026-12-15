@@ -8656,7 +8656,10 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
 
     const deferred_check_validation_tests = b.addTest(.{
         .root_module = parser_source,
-        .filters = &.{"relational index system NOT VALID CHECK enforces writes without historical coverage"},
+        .filters = &.{
+            "relational index system NOT VALID CHECK enforces writes without historical coverage",
+            "relational index system deferred CHECK reader preserves the v31 and v32 schema frames",
+        },
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
     });
     const deferred_check_validation_run = addFilteredTestRunArtifact(b, deferred_check_validation_tests);
