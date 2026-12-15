@@ -77,9 +77,11 @@ from verify_retained_backup_keys import (
     load_destruction_records,
     managed_table_inventory,
     match_history_pin,
+    match_raft_snapshot,
     native_primary_ciphers,
     native_primary_owner_groups,
     physical_wrapper_locations,
+    raft_snapshot_members,
     reconcile_index_control_members,
     recovery_generation,
     unique_fields,
@@ -444,11 +446,12 @@ def local_dependencies(copy, check_ciphers):
             suite(copy.get("control_cipher"), WAL_CIPHERS.values())
         elif fmt == "directory_index_artifact":
             suite(copy.get("index_cipher"), RUN_CIPHERS.values())
-        elif fmt != "directory_key":
+        elif fmt not in ("directory_key", "raft_snapshot"):
             raise ValueError("unknown local artifact format")
 
     if check_ciphers and fmt in (
         "directory_key",
+        "raft_snapshot",
         MANAGED_PRIMARY_FORMAT,
         *RAFT_DIRECTORY_FORMATS,
     ):
@@ -614,6 +617,29 @@ def retained_bindings(entry, report, scan):
             for field in ("manifest_cipher", "run_cipher_counts"):
                 if field in copy:
                     yield (field, copy["expected_sha256"]), copy[field]
+            continue
+        if local and fmt == "raft_snapshot":
+            identity = (
+                fmt,
+                copy["owner"],
+                copy["index"],
+                copy["term"],
+                copy["digest"],
+                copy["cipher"],
+            )
+            yield (
+                copy["expected_sha256"],
+                (
+                    *identity,
+                    copy["ciphertext_digest"],
+                    copy["wrapping_key_id"],
+                    copy["size_bytes"],
+                ),
+            )
+            # A header-only rewrap may change the wrapping key and total
+            # length but it preserves the encrypted frames and logical cut.
+            if copy["ciphertext_digest"] != EMPTY_SHA256:
+                yield ("raft_snapshot_payload", copy["ciphertext_digest"]), identity
             continue
         if local and fmt.startswith("directory_") and fmt != "directory_key":
             # Rewrapping changes the envelope and wrapping key, not the
@@ -1056,6 +1082,9 @@ def match_local_artifact(item, row):
     """Compare authenticated identifiers without coercing boolean or float IDs."""
     fmt = item["format"]
     match_history_pin(item, row)
+    if fmt == "raft_snapshot":
+        match_raft_snapshot(item, row)
+        return
     if fmt == "native_repository":
         wrappers = row["wrappers"]
         paths = string_set([w["path"] for w in wrappers])
@@ -1274,6 +1303,17 @@ def match_local_inventory(raw, report, directory_paths=None, *, inventory_dir=No
             if row["descriptor"] != descriptor:
                 raise ValueError("Raft generation differs from inventory")
 
+    if inventory_dir is not None:
+        for coverage in report.get("directory_envelope_coverage", []):
+            voters, payloads = raft_snapshot_members(
+                Path(coverage["path"]), expected, inventory_dir
+            )
+            # Older directory-only audits cannot attest even an empty
+            # snapshot set for a protected ordinary voter.
+            if (voters or payloads or "raft_snapshot_refs" in coverage) and string_set(
+                coverage.get("raft_snapshot_refs")
+            ) != {item["ref"] for item in payloads.values()}:
+                raise ValueError("Raft snapshot coverage differs from inventory")
     if coverage := report.get("repository_coverage"):
         if inventory_dir is None:
             raise ValueError("missing native repository inventory location")
@@ -1797,6 +1837,12 @@ def match_snapshot_recovery(recovery, raw, reports, retained, now):
         # copies. Mount paths and local reference names can differ. Fleet
         # reconciliation already binds each digest to owner, store and key.
         envelopes = Counter(store["expected_sha256"] for store in stores.values())
+        envelopes.update(
+            copy["expected_sha256"]
+            for copy in local_audit["copies"]
+            if copy["format"] == "raft_snapshot"
+            and copy["status"] != "destruction_confirmed"
+        )
         for provider_id in snapshot_identities(audit, source):
             if restored_envelopes.setdefault(provider_id, envelopes) != envelopes:
                 raise ValueError("conflicting envelope coverage for one snapshot")

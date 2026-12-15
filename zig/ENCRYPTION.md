@@ -6618,6 +6618,62 @@ another checkpoint install. Document split and merge on five voters
 and indexed relational split and merge on three and five voters also
 passed with replica-wide plaintext marker scans.
 
+#### Rotating ordinary Raft snapshot wrapping keys
+
+Stop one voter and keep its old and replacement keyrings available until
+the entire voter recovers. Use a distinct active key ID in the new ring.
+Start from a trusted inventory of the group, node, physical root, snapshot
+index and term. The WAL owner is
+`antfly/data-raft/wal/v1/<root-hex>/<group>/<node>`, where the root is
+the 16 little-endian incarnation bytes encoded in lowercase hex. The
+snapshot and its WAL use that same owner.
+
+For each `snapshots/state-<index>-<term>.snap` and each
+`snapshots/retained/<reference>.snap`, pass the original Raft index
+before the term. A retained reference can refer to an older cut.
+
+```sh
+antfly storage verify-raft-snapshot "$snapshot" "$owner" "$old" "$index" "$term"
+antfly storage rewrap-raft-snapshot "$snapshot" "$owner" "$old" "$new" "$index" "$term"
+antfly storage verify-raft-snapshot "$snapshot" "$owner" "$new" "$index" "$term"
+```
+
+The rewrap command takes the voter lock. It authenticates the source,
+streams ciphertext into a private staging file and reseals the receipt
+under a fresh nonce. It verifies the staged file with the replacement
+keyring before syncing and atomically replacing the selected name.
+The logical `digest` and frame `ciphertext_digest` must remain unchanged.
+Update the inventory with the new file `sha256` and `wrapping_key_id`.
+A retry authenticates the complete replacement and reports
+`changed=false`. Both commands accept a trailing `--max-input-bytes N`.
+
+Rewrap `raft-log/state-wal` with `storage rewrap-directory-primary`
+separately. Replacing one name leaves other hard links on their original
+key. If interrupted, check every name and finish the rotation before
+restarting with only the new key. Confirm a cold local read and quorum
+health before proceeding to another voter.
+
+In a version 1 local retirement inventory, list every snapshot as
+`format: raft_snapshot` with a unique `ref`, `path`, `owner`, `index`,
+`term` and `sha256`. Use `recovery_profile` per copy when keys differ.
+Pass the voter directory or a covering ancestor to
+`--directory-envelope-root`. Include the WAL's `directory.key` in the
+same inventory. The audit checks each filename separately, including
+retained links. The outer envelope check does not qualify transfer-key
+retirement, payload cipher migration or catalog-managed cohort rotation.
+
+Stripped Debug CLI `a825065b8893` passed the three- and five-voter
+[checkpoint recovery drills](e2e/antfly/test_backup_restore.py) on
+encrypted APFS. Live rewrap, over-limit inputs, damaged payloads, an
+incorrect owner and a reused key ID with different key material were
+rejected. After rotating the active snapshot and WAL, the local audit
+rejected an inventory omitting the retained hard link. Including the link
+showed the remaining dependency in both local and fleet audits. Rewrapping
+the link cleared that dependency. The voters restarted with the replacement
+WAL key alone and served local reads without installing a second checkpoint.
+These cases exercise retries and partial rotation across files. They do
+not simulate power loss during the atomic replacement.
+
 #### Replacing an encrypted QuePaxa data voter
 
 Provision the incoming voter with its local journal, data apply, and table

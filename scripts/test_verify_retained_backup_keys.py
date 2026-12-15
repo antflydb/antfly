@@ -3043,3 +3043,160 @@ def test_history_needs_replay_and_stable_journal(sealed_history, monkeypatch, fa
     assert result["quepaxa_history"] == pin
     (wal / "run.tbl").write_bytes(b"later change")
     assert not retention.current_generations(sources["sealed"])
+
+
+@pytest.mark.parametrize(
+    ("change", "exit_code"),
+    [
+        ("rewrapped", 0),
+        ("historical", 1),
+        ("omitted", 2),
+        ("omitted_retained", 2),
+        ("omitted_normalized", 2),
+        ("duplicate", 2),
+        ("different_owner", 2),
+        ("wrong_term", 2),
+        ("different_size", 2),
+        ("invalid_digest", 2),
+        ("replaced_during_scan", 2),
+        ("staged", 2),
+        ("unexpected_directory", 2),
+        ("unexpected_retained_directory", 2),
+        ("narrow_root", 2),
+    ],
+)
+def test_raft_snapshot_audit_includes_current_and_retained_paths(
+    tmp_path, monkeypatch, capsys, change, exit_code
+):
+    node = tmp_path / "group-17" / "node-4"
+    wal = node / "raft-log" / "state-wal"
+    wal.mkdir(parents=True)
+    (wal / "wal.protection").touch()
+    envelope = wal / "directory.key"
+    envelope.write_bytes(b"envelope")
+    current = node / "snapshots" / "state-27-2.snap"
+    current.parent.mkdir()
+    current.write_bytes(b"snapshot")
+    retained = current.parent / "retained" / ("af" * 32 + ".snap")
+    retained.parent.mkdir()
+    retained.hardlink_to(current)
+    keys = tmp_path / "keys"
+    keys.touch()
+    owner = f"antfly/data-raft/wal/v1/{'ab' * 16}/17/4"
+    copies = [
+        {
+            "ref": "wal",
+            "path": str(envelope),
+            "format": "directory_key",
+            "owner": owner,
+            "sha256": hashlib.sha256(envelope.read_bytes()).hexdigest(),
+        }
+    ]
+    for ref, path in (("current", current), ("retained", retained)):
+        copies.append(
+            {
+                "ref": ref,
+                "path": str(path),
+                "format": "raft_snapshot",
+                "owner": owner,
+                "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+                "index": 27,
+                "term": 2,
+            }
+        )
+    if change == "omitted":
+        copies.pop(1)
+    if change in ("omitted_retained", "omitted_normalized"):
+        copies.pop()
+    if change == "omitted_normalized":
+        copies[0]["path"] = str(wal / ".." / "state-wal" / "directory.key")
+    if change == "duplicate":
+        copies.append({**copies[-1], "ref": "alias"})
+    if change == "different_owner":
+        copies[-1]["owner"] = owner[:-1] + "5"
+    if change == "staged":
+        current.with_suffix(".snap.tmp-1").touch()
+    if change in ("unexpected_directory", "unexpected_retained_directory"):
+        parent = (
+            retained.parent
+            if change == "unexpected_retained_directory"
+            else current.parent
+        )
+        (parent / "nested").mkdir()
+        (parent / "nested" / current.name).hardlink_to(current)
+
+    def verify(command, timeout):
+        assert timeout > 0
+        path = command[3]
+        report = {
+            "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+            "wrapping_key_id": "old"
+            if change == "historical" and path == retained
+            else "current",
+        }
+        if path.name == "directory.key":
+            return dict(**report, format="directory_key", store_id="ff" * 16)
+        assert command[1:3] == ["storage", "verify-raft-snapshot"]
+        assert command[5:] == [str(keys), "27", "2", "--max-input-bytes", "100"]
+        if change == "replaced_during_scan" and path == retained:
+            retained.unlink()
+            retained.write_bytes(b"replacement")
+        return dict(
+            **report,
+            format="raft_snapshot",
+            owner=command[4],
+            term=True if change == "wrong_term" else 2,
+            index=27,
+            digest="11" * 32,
+            ciphertext_digest="bad" if change == "invalid_digest" else "22" * 32,
+            changed=False,
+            cipher="aes256-gcm",
+            size_bytes=9 if change == "different_size" else 8,
+        )
+
+    monkeypatch.setattr(retention, "native_report", verify)
+    inventory = tmp_path / "inventory.json"
+    inventory.write_text(json.dumps({"version": 1, "copies": copies}))
+    assert (
+        retention.main(
+            [
+                str(inventory),
+                "--retiring-key",
+                "old",
+                "--directory-keyring",
+                str(keys),
+                "--directory-envelope-root",
+                str(wal if change == "narrow_root" else node),
+                "--max-input-bytes",
+                "100",
+            ]
+        )
+        == exit_code
+    )
+    report = json.loads(capsys.readouterr().out)
+    (coverage,) = report["directory_envelope_coverage"]
+    if exit_code == 2:
+        assert coverage["status"] == "unverified"
+    else:
+        assert coverage["status"] == "verified"
+        assert coverage["raft_snapshot_refs"] == ["current", "retained"]
+        assert coverage["envelope_count"] == 1
+        fleet.match_local_inventory(
+            inventory.read_bytes(), report, inventory_dir=tmp_path
+        )
+        scan = fleet.FleetEvidence({"old"})
+        assert (
+            fleet.local_status(
+                report,
+                {"repository_roots": [], "directory_envelope_roots": [str(node)]},
+                {"old"},
+                set(),
+                scan,
+            )
+            == report["status"]
+        )
+        assert [r["ref"] for _, r in scan.matches] == (
+            ["retained"] if change == "historical" else []
+        )
+        with pytest.raises(ValueError):
+            fleet.local_dependencies(report["copies"][-1], True)

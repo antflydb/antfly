@@ -30,6 +30,7 @@ test "raft snapshot storage tests are reachable" {
     std.testing.refAllDecls(file_snapshot_store);
     std.testing.refAllDecls(native_snapshot);
     std.testing.refAllDecls(snapshot_payload_store);
+    std.testing.refAllDecls(@import("raft/storage/snapshot_payload_encryption.zig"));
     std.testing.refAllDecls(snapshot_metadata);
     std.testing.refAllDecls(replica_state);
     std.testing.refAllDecls(wal_replica_state);

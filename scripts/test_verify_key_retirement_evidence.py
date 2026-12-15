@@ -3381,3 +3381,94 @@ def test_missing_snapshot_audit_preserves_known_dependencies(snapshot_plan):
     key = next(row for row in result["fleet"]["keys"] if row["key"] == "old")
     assert key["status"] == evidence.UNVERIFIED
     assert any(d["scope_id"] == "restored-vaults" for d in key["dependencies"])
+
+
+@pytest.mark.parametrize(
+    ("change", "status"),
+    [
+        ("hidden_dependency", evidence.DEPENDENCY),
+        ("rewrapped", evidence.CLEAR),
+        ("changed_cut", evidence.UNVERIFIED),
+        ("changed_payload", evidence.UNVERIFIED),
+        ("empty_payload", evidence.CLEAR),
+        ("wrong_owner", evidence.UNVERIFIED),
+        ("missing_link", evidence.UNVERIFIED),
+        ("legacy_receipt", evidence.UNVERIFIED),
+        ("legacy_empty", evidence.UNVERIFIED),
+    ],
+)
+def test_raft_snapshot_evidence_cross_checks_retained_voter_copies(
+    voter_plan, change, status
+):
+    plan, reports, receipts, path, publish, now = voter_plan
+    scope = next(s for s in plan["scopes"] if s["id"] == "local")
+    inventory = path.parent / scope["inventory"]
+    document = json.loads(inventory.read_bytes())
+    node = "replica/group-17/node-1"
+    owner = f"antfly/data-raft/wal/v1/{'ef' * 16}/17/1"
+    document["copies"][1].update(
+        path=f"{node}/raft-log/state-wal/directory.key", owner=owner
+    )
+    local = reports["local"]
+    coverage = local["directory_envelope_coverage"][0]
+    if not change.startswith("legacy"):
+        coverage["raft_snapshot_refs"] = (
+            ["active", "link"] if change != "missing_link" else ["active"]
+        )
+    if change != "legacy_empty":
+        for ref, relative in (
+            ("active", "state-27-2.snap"),
+            ("link", "retained/" + "ee" * 32 + ".snap"),
+        ):
+            link = ref == "link"
+            sha = ("ba" if link else "bb") * 32
+            identity = {
+                "ref": ref,
+                "format": "raft_snapshot",
+                "owner": owner,
+                "index": 27,
+                "term": 2,
+            }
+            document["copies"].append(
+                dict(**identity, path=f"{node}/snapshots/{relative}", sha256=sha)
+            )
+            local["copies"].append(
+                dict(
+                    **identity,
+                    expected_sha256=sha,
+                    status="verified_other_key",
+                    wrapping_key_id="previous"
+                    if link and change == "hidden_dependency"
+                    else "new",
+                    digest=(
+                        "f0"
+                        if link and change in ("changed_payload", "empty_payload")
+                        else "f1"
+                    )
+                    * 32,
+                    ciphertext_digest=evidence.EMPTY_SHA256
+                    if change == "empty_payload"
+                    else "ec" * 32,
+                    cipher="aes256-gcm",
+                    size_bytes=777 if link else 762,
+                )
+            )
+        if change == "wrong_owner":
+            local["copies"][-1]["owner"] = owner[:-1] + "2"
+        if change == "changed_cut":
+            local["copies"][-1]["index"] = 28
+    inventory.write_text(json.dumps(document))
+    scope["inventory_sha256"] = local["inventory_sha256"] = hashlib.sha256(
+        inventory.read_bytes()
+    ).hexdigest()
+    for row in receipts:
+        row["inventory_sha256"] = scope["inventory_sha256"]
+    outcome = evidence.reconcile(publish(), lambda: now)
+    assert outcome["status"] == status, outcome
+    if status != evidence.UNVERIFIED:
+        assert outcome["fleet"]["voter_recovery"]["store_count"] == 3
+    if change == "hidden_dependency":
+        previous = next(k for k in outcome["fleet"]["keys"] if k["key"] == "previous")
+        assert previous["dependencies"] == [
+            {"scope_id": "local", "ref": "link", "format": "raft_snapshot"}
+        ]

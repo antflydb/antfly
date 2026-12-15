@@ -4219,6 +4219,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         "raft.storage.file_snapshot_store.",
         "raft.storage.native_snapshot.",
         "raft.storage.snapshot_payload_store.",
+        "raft.storage.snapshot_payload_encryption.",
     });
     const raft_storage_tests = b.addTest(.{
         .root_module = raft_storage_test_mod,
@@ -4231,7 +4232,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         },
     });
     const run_raft_storage_tests = addFilteredTestRunArtifactWithRuntimeFilters(b, raft_storage_tests, raft_storage_runtime_filters);
-    const snapshot_publication_filters = &.{ "raft.storage.replica_state.", "raft.storage.wal_replica_state.", "raft.storage.snapshot_payload_store.", "raft.storage.snapshot_metadata." };
+    const snapshot_publication_filters = &.{ "raft.storage.replica_state.", "raft.storage.wal_replica_state.", "raft.storage.snapshot_payload_store.", "raft.storage.snapshot_payload_encryption.", "raft.storage.snapshot_metadata." };
     const snapshot_publication_tests = b.addTest(.{
         .root_module = raft_storage_test_mod,
         .filters = compileFiltersWithAnchors(b, &.{"raft snapshot storage tests are reachable"}, snapshot_publication_filters),

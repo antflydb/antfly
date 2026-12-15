@@ -65,6 +65,9 @@ CONTROL_SEGMENT_KINDS = {
     "hbc_posting": "hbc_posting_segment",
 }
 SOURCE_CONTROL_NAMES = ("SOURCE_CHECKPOINT", "SOURCE_DIRECTORY", "GC_DEADLINE")
+RAFT_SNAPSHOT_OWNER = re.compile(
+    r"antfly/data-raft/wal/v1/([0-9a-f]{32})/([1-9][0-9]*)/([1-9][0-9]*)"
+)
 RAFT_COHORT_IDS = ("group", "term", "index", "donor")
 RAFT_COHORT_ROLES = ("snapshot", "manifest", "projection", "primary")
 RAFT_RETENTION_ARTIFACTS = (
@@ -250,6 +253,7 @@ def inventory(raw):
             "aflite",
             "afe",
             "directory_key",
+            "raft_snapshot",
             "directory_primary_checkpoint",
             "directory_index_checkpoint",
             "directory_wal_segment",
@@ -316,6 +320,7 @@ def inventory(raw):
             raise ValueError(f"invalid recovery profile at index {i}")
         required = {
             "directory_key": ("owner",),
+            "raft_snapshot": ("owner",),
             "directory_primary_checkpoint": ("owner",),
             "directory_index_checkpoint": (
                 "owner",
@@ -341,6 +346,18 @@ def inventory(raw):
         for field in required.get(fmt, ()):
             if not isinstance(copy.get(field), str) or not copy[field].strip():
                 raise ValueError(f"{fmt} requires {field} at index {i}")
+        if fmt == "raft_snapshot":
+            owner = RAFT_SNAPSHOT_OWNER.fullmatch(copy["owner"])
+            if (
+                not owner
+                or int(owner[1], 16) == 0
+                or any(int(owner[i]) >= 2**64 for i in (2, 3))
+                or any(
+                    type(copy.get(field)) is not int or not 0 < copy[field] < 2**64
+                    for field in ("index", "term")
+                )
+            ):
+                raise ValueError(f"invalid Raft snapshot identity at index {i}")
         if fmt == "directory_key":
             if copy["owner"].startswith("quepaxa-history-archive/"):
                 require_history_pin(copy)
@@ -1821,6 +1838,27 @@ def verify_native_primary_archive(copy, args, source, verified_sources):
     }
 
 
+def match_raft_snapshot(item, receipt):
+    """Pin the authenticated WAL owner and Raft cut, including retained hard links."""
+    if (
+        any(
+            type(receipt.get(field)) is not type(item[field])
+            or receipt[field] != item[field]
+            for field in ("owner", "index", "term")
+        )
+        or receipt.get("cipher") not in ARCHIVE_CIPHERS
+        or type(receipt.get("size_bytes")) is not int
+        or receipt["size_bytes"] <= 0
+        or any(
+            not re.fullmatch("[0-9a-f]{64}", receipt[field])
+            for field in ("digest", "ciphertext_digest")
+        )
+        or not isinstance(receipt.get("wrapping_key_id"), str)
+        or not receipt["wrapping_key_id"].strip()
+    ):
+        raise ValueError("invalid Raft snapshot evidence")
+
+
 def verify(copy, args, verified_sources, blob_reports=None):
     fmt = copy["format"]
     source_path = args.inventory.parent / copy["path"]
@@ -1864,6 +1902,7 @@ def verify(copy, args, verified_sources, blob_reports=None):
         keyring = {
             "aflite": args.file_keyring,
             "directory_key": args.directory_keyring,
+            "raft_snapshot": args.directory_keyring,
             "directory_primary_checkpoint": args.directory_keyring,
             "directory_index_checkpoint": args.directory_keyring,
             "directory_wal_segment": args.directory_keyring,
@@ -1908,7 +1947,21 @@ def verify(copy, args, verified_sources, blob_reports=None):
             copy, args, source_path, keyring, profile_generation, verified_sources
         )
     command = [args.antfly]
-    if fmt == "directory_key":
+    if fmt == "raft_snapshot":
+        command.extend(
+            (
+                "storage",
+                "verify-raft-snapshot",
+                source_path,
+                copy["owner"],
+                keyring,
+                str(copy["index"]),
+                str(copy["term"]),
+            )
+        )
+        if args.max_input_bytes is not None:
+            command.extend(("--max-input-bytes", str(args.max_input_bytes)))
+    elif fmt == "directory_key":
         command.extend(
             (
                 "storage",
@@ -1953,7 +2006,7 @@ def verify(copy, args, verified_sources, blob_reports=None):
         history = copy.get("quepaxa_history")
         if history is not None:
             root = source_path.parent.parent.absolute()
-            envelopes, _, generations = directory_envelope_members(
+            envelopes, _, generations, _ = directory_envelope_members(
                 root, track_payloads=True
             )
             if envelopes != {source_path.absolute()}:
@@ -1994,6 +2047,38 @@ def verify(copy, args, verified_sources, blob_reports=None):
             )
         if not current_generations(observed):
             return {"status": "unverified", "reason": "source_changed"}
+        if fmt == "raft_snapshot":
+            if report["sha256"] != copy["sha256"]:
+                return {"status": "unverified", "reason": "digest_mismatch"}
+            if (
+                report["format"] != fmt
+                or report["changed"] is not False
+                or report["size_bytes"] != initial.st_size
+            ):
+                return {"status": "unverified", "reason": "invalid_snapshot_receipt"}
+            match_raft_snapshot(copy, report)
+            key = report["wrapping_key_id"]
+            # This is the local frame suite. The nested checkpoint and
+            # transfer keys have separate evidence requirements.
+            if wants_cipher:
+                return {"status": "unverified", "reason": "archive_cipher_unverified"}
+            verified_sources[copy["ref"]] = observed
+            return {
+                **retirement_result(args, [key], []),
+                **{
+                    field: report[field]
+                    for field in (
+                        "owner",
+                        "index",
+                        "term",
+                        "digest",
+                        "ciphertext_digest",
+                        "size_bytes",
+                        "wrapping_key_id",
+                        "cipher",
+                    )
+                },
+            }
         if fmt == "directory_key":
             if report["format"] != fmt:
                 return {"status": "unverified", "reason": "unexpected_format"}
@@ -2193,6 +2278,7 @@ def directory_envelope_members(root, *, track_payloads=False):
         raise ValueError("expected a physical directory envelope root")
     directories = [root]
     generations = {}
+    snapshot_files = set()
     envelopes = set()
     required = set()
     while directories:
@@ -2204,6 +2290,19 @@ def directory_envelope_members(root, *, track_payloads=False):
         with os.scandir(directory) as members:
             for item in members:
                 member = directory / item.name
+                # Account for every name under a voter snapshot root. Only
+                # retained/ can contain children. An unexpected subdirectory
+                # cannot be satisfied by a regular-file verification receipt.
+                snapshot_entry = directory.name == "snapshots" or (
+                    directory.name == "retained"
+                    and directory.parent.name == "snapshots"
+                )
+                if snapshot_entry and not (
+                    directory.name == "snapshots"
+                    and item.name == "retained"
+                    and item.is_dir(follow_symlinks=False)
+                ):
+                    snapshot_files.add(member)
                 protected_wal = item.name == "wal.protection" and (
                     (
                         directory.name == "state-wal"
@@ -2240,11 +2339,54 @@ def directory_envelope_members(root, *, track_payloads=False):
                     directories.append(member)
                 elif not item.is_file(follow_symlinks=False):
                     raise ValueError("unexpected directory envelope root member")
-                elif track_payloads:
+                elif snapshot_entry or track_payloads:
                     generations[member] = file_generation(
                         item.stat(follow_symlinks=False)
                     )
-    return envelopes, required, generations
+    return envelopes, required, generations, snapshot_files
+
+
+def raft_snapshot_members(root, copies, inventory_dir):
+    """Bind physical snapshot paths to the ordinary voter WAL owner."""
+    root = Path(os.path.abspath(root))
+    voters = {}
+    declared = {}
+    for item in copies:
+        if (
+            item["format"] not in ("raft_snapshot", "directory_key")
+            or "disposition" in item
+        ):
+            continue
+        path = Path(os.path.abspath(inventory_dir / item["path"]))
+        if not path.is_relative_to(root):
+            continue
+        if item["format"] == "directory_key":
+            if path.parts[-3:] == (
+                "raft-log",
+                "state-wal",
+                "directory.key",
+            ) and RAFT_SNAPSHOT_OWNER.fullmatch(item["owner"]):
+                snapshots = path.parents[2] / "snapshots"
+                if not snapshots.is_relative_to(root):
+                    raise ValueError("Raft WAL audit root excludes sibling snapshots")
+                voters[snapshots] = item["owner"]
+        else:
+            if path in declared or ".." in Path(item["path"]).parts:
+                raise ValueError("duplicate or ambiguous Raft snapshot path")
+            declared[path] = item
+    for path, item in declared.items():
+        retained = path.parent.name == "retained"
+        directory = path.parent.parent if retained else path.parent
+        if directory not in voters:
+            continue
+        valid_name = (
+            re.fullmatch("[0-9a-fA-F]{64}[.]snap", path.name)
+            if retained
+            else path.name == f"state-{item['index']}-{item['term']}.snap"
+        )
+        if not valid_name or voters[directory] != item["owner"]:
+            raise ValueError("Raft snapshot differs from voter directory")
+    return voters, declared
 
 
 def reconcile_directory_envelopes(snapshots, copies, results, inventory_dir):
@@ -2272,7 +2414,31 @@ def reconcile_directory_envelopes(snapshots, copies, results, inventory_dir):
                 status="unverified", reason="directory_envelope_contents_changed"
             )
             continue
-        envelopes, required, _ = snapshot
+        envelopes, required, _, snapshot_files = snapshot
+        try:
+            voters, payloads = raft_snapshot_members(root, copies, inventory_dir)
+            # Each retained name needs its own receipt even if it is still
+            # hard-linked to the current file. Rewrap can split those links.
+            required_files = {
+                p
+                for p in snapshot_files
+                if p.parent in voters or p.parent.parent in voters
+            }
+            if not required_files <= payloads.keys() or any(
+                p.resolve(strict=True) != p for p in payloads
+            ):
+                raise ValueError("missing Raft snapshot receipt")
+        except (ValueError, OSError, RuntimeError):
+            report.update(status="unverified", reason="incomplete_raft_snapshots")
+            continue
+        if voters or payloads:
+            refs = {item["ref"] for item in payloads.values()}
+            report["raft_snapshot_refs"] = sorted(refs)
+            if any(
+                row["status"] == "unverified" and row["ref"] in refs for row in results
+            ):
+                report.update(status="unverified", reason="unverified_raft_snapshot")
+                continue
         report["envelope_count"] = len(envelopes)
         listed = {path for path in declared if path.is_relative_to(root)}
         duplicates = {path for path in listed if len(declared[path]) != 1}
@@ -2483,7 +2649,7 @@ def main(argv=None):
         type=Path,
         action="append",
         default=[],
-        help="require evidence for every directory.key in a stopped or immutable root",
+        help="require evidence for each directory.key and ordinary encrypted Raft voter snapshot in a stopped or immutable root",
     )
     args = parser.parse_args(argv)
     if any(

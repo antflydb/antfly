@@ -4827,6 +4827,232 @@ def test_encrypted_raft_replacement_voter(monkeypatch, outage, shards):
             cluster.stop()
 
 
+def _raft_snapshot_command(
+    binary, path, owner, old, new=None, *, reject=False, limit=None
+):
+    with path.open("rb") as payload:
+        header = payload.read(32)
+    assert header[:12] == b"AFRSPAY\0" + (3).to_bytes(4, "little")
+    index = int.from_bytes(header[16:24], "little")
+    term = int.from_bytes(header[24:32], "little")
+    if path.name.startswith("state-"):
+        assert path.name == f"state-{index}-{term}.snap"
+    operation = "verify-raft-snapshot" if new is None else "rewrap-raft-snapshot"
+    keys = [old] if new is None else [old, new]
+    command = [binary, "storage", operation, path, owner, *keys, str(index), str(term)]
+    if limit is not None:
+        command.extend(["--max-input-bytes", str(limit)])
+    result = subprocess.run(
+        command,
+        timeout=15,
+        capture_output=True,
+        check=False,
+    )
+    if reject:
+        assert result.returncode > 0, (operation, path, result.stderr)
+        return None
+    assert result.returncode == 0, (operation, path, result.stderr)
+    report = json.loads(result.stdout)
+    with path.open("rb") as payload:
+        assert report["sha256"] == hashlib.file_digest(payload, "sha256").hexdigest()
+    assert report["size_bytes"] == path.stat().st_size
+    assert report["index"] == index and report["term"] == term
+    assert report["owner"] == owner
+    return report
+
+
+def _raft_snapshot_frames(path):
+    with path.open("rb") as payload:
+        payload.seek(12)
+        offset = int.from_bytes(payload.read(4), "little")
+        assert 0 < offset < path.stat().st_size
+        payload.seek(offset)
+        return hashlib.file_digest(payload, "sha256").digest()
+
+
+def _audit_snapshot_keys(binary, wal, owner, old, new, reference, *, rotated):
+    root = wal.parent.parent
+    copies = []
+    paths = [wal / "directory.key", *sorted((root / "snapshots").rglob("*.snap"))]
+    for path in paths:
+        with path.open("rb") as payload:
+            sha256 = hashlib.file_digest(payload, "sha256").hexdigest()
+        copy = {
+            "ref": str(path.relative_to(root)),
+            "path": str(path),
+            "owner": owner,
+            "sha256": sha256,
+            "recovery_profile": "old" if path == reference and not rotated else "new",
+            "format": "directory_key",
+        }
+        if path.suffix == ".snap":
+            with path.open("rb") as payload:
+                payload.seek(16)
+                copy.update(
+                    format="raft_snapshot",
+                    index=int.from_bytes(payload.read(8), "little"),
+                    term=int.from_bytes(payload.read(8), "little"),
+                )
+        copies.append(copy)
+    inventory = new.parent / "snapshot-inventory.json"
+    profiles = new.parent / "snapshot-profiles.json"
+    profiles.write_text(
+        json.dumps({"old": {"keyring": str(old)}, "new": {"keyring": str(new)}})
+    )
+
+    def audit(selected, expected):
+        inventory.write_text(json.dumps({"version": 1, "copies": selected}))
+        result = subprocess.run(
+            [
+                sys.executable,
+                "-B",
+                REPO_ROOT.parent / "scripts/verify_retained_backup_keys.py",
+                inventory,
+                "--antfly",
+                binary,
+                "--keyring-profiles",
+                profiles,
+                "--directory-envelope-root",
+                root,
+                "--retiring-key",
+                "test",
+            ],
+            check=False,
+            capture_output=True,
+            timeout=45,
+        )
+        assert result.returncode == expected, (result.stderr, result.stdout)
+        return json.loads(result.stdout)
+
+    if not rotated:
+        incomplete = audit([c for c in copies if c["path"] != str(reference)], 2)
+        assert incomplete["directory_envelope_coverage"][0]["status"] == "unverified"
+    report = audit(copies, 0 if rotated else 1)
+    assert report["directory_envelope_coverage"][0]["status"] == "verified"
+    required = [c["ref"] for c in report["copies"] if c["status"] == "requires_key"]
+    assert required == ([] if rotated else [str(reference.relative_to(root))])
+
+    # Verify that the independently pinned inventory and receipt set yield
+    # the same retirement decision when consumed by the fleet verifier.
+    audit_file = new.parent / "snapshot-audit.json"
+    audit_file.write_text(json.dumps(report))
+    plan = new.parent / "snapshot-plan.json"
+    plan.write_text(
+        json.dumps(
+            {
+                "version": 3,
+                "not_before": report["started_at"],
+                "valid_until": (datetime.now(UTC) + timedelta(minutes=5)).strftime(
+                    "%Y-%m-%dT%H:%M:%SZ"
+                ),
+                "fleet_retiring_keys": ["test"],
+                "scopes": [
+                    {
+                        "id": "voter",
+                        "audit": "retained-backup-keys",
+                        "scope": {
+                            "repository_roots": [],
+                            "directory_envelope_roots": [str(root)],
+                        },
+                        "inventory": inventory.name,
+                        "inventory_sha256": hashlib.sha256(
+                            inventory.read_bytes()
+                        ).hexdigest(),
+                        "report": audit_file.name,
+                        "retiring_keys": ["test"],
+                        "retiring_archive_ciphers": [],
+                    }
+                ],
+            }
+        )
+    )
+    fleet = subprocess.run(
+        [
+            sys.executable,
+            "-B",
+            REPO_ROOT.parent / "scripts/verify_key_retirement_evidence.py",
+            plan,
+        ],
+        check=False,
+        capture_output=True,
+        timeout=30,
+    )
+    assert fleet.returncode == (0 if rotated else 1), (fleet.stderr, fleet.stdout)
+
+
+def _rotate_raft_snapshots(binary, directory, owner, old, new, next_id):
+    active = sorted(directory.glob("state-*.snap"))
+    assert active
+    retained = directory / "retained"
+    retained.mkdir(exist_ok=True)
+    for target in (None, new):
+        _raft_snapshot_command(
+            binary,
+            active[0],
+            owner,
+            old,
+            target,
+            reject=True,
+            limit=active[0].stat().st_size - 1,
+        )
+    # A body failure must not result in a new authenticated header, even
+    # when the existing header itself authenticates with the correct key.
+    corrupt = retained / f"{secrets.token_hex(32)}.snap"
+    shutil.copyfile(active[0], corrupt)
+    with corrupt.open("r+b") as file:
+        file.seek(-1, os.SEEK_END)
+        changed = file.read(1)[0] ^ 1
+        file.seek(-1, os.SEEK_END)
+        file.write(bytes([changed]))
+        file.seek(0)
+        damaged = hashlib.file_digest(file, "sha256").digest()
+    _raft_snapshot_command(binary, corrupt, owner, old, new, reject=True)
+    with corrupt.open("rb") as file:
+        assert hashlib.file_digest(file, "sha256").digest() == damaged
+    corrupt.unlink()
+
+    # Retention takes a hard link. Replacing the current path must leave
+    # that reference independently readable until its own key is rotated.
+    reference = retained / f"{secrets.token_hex(32)}.snap"
+    reference.hardlink_to(active[0])
+    wrong = new.parent / "wrong-wal.json"
+    wrong.touch(mode=0o600)
+    wrong.write_text(
+        json.dumps(
+            {"active": next_id, "keys": [{"id": next_id, "key": secrets.token_hex(32)}]}
+        )
+    )
+    for path in [*active, *sorted(set(retained.glob("*.snap")) - {reference})]:
+        before = _raft_snapshot_command(
+            binary, path, owner, old, limit=path.stat().st_size
+        )
+        assert before["wrapping_key_id"] == "test"
+        frames = _raft_snapshot_frames(path)
+        _raft_snapshot_command(binary, path, owner + "0", old, new, reject=True)
+        assert _raft_snapshot_command(binary, path, owner, old, new)["changed"]
+        after = _raft_snapshot_command(binary, path, owner, new)
+        assert after["wrapping_key_id"] == next_id
+        assert after["digest"] == before["digest"]
+        assert after["sha256"] != before["sha256"]
+        assert _raft_snapshot_frames(path) == frames
+        assert after["ciphertext_digest"] == before["ciphertext_digest"] == frames.hex()
+        _raft_snapshot_command(binary, path, owner, old, reject=True)
+        # A reused key ID alone cannot authorize an idempotent retry.
+        _raft_snapshot_command(binary, path, owner, old, wrong, reject=True)
+        assert not _raft_snapshot_command(binary, path, owner, old, new)["changed"]
+        assert (
+            _raft_snapshot_command(binary, path, owner, new)["sha256"]
+            == after["sha256"]
+        )
+        if path == active[0]:
+            assert (
+                _raft_snapshot_command(binary, reference, owner, old)["sha256"]
+                == before["sha256"]
+            )
+            _raft_snapshot_command(binary, reference, owner, new, reject=True)
+    return reference
+
+
 @e2e_resource("antfly_process")
 @pytest.mark.parametrize("data_voters", [3, 5])
 def test_raft_encrypted_checkpoint_catches_up_offline_voter(monkeypatch, data_voters):
@@ -4836,6 +5062,8 @@ def test_raft_encrypted_checkpoint_catches_up_offline_voter(monkeypatch, data_vo
     with encrypted_image("raft-checkpoint") as work, requests.Session() as session:
         monkeypatch.setenv("TMPDIR", str(work))
         monkeypatch.setenv("ANTFLY_RAFT_CHECKPOINT_ENTRIES", "12")
+        setting = "ANTFLY_RAFT_WAL_KEYRING"
+        monkeypatch.delenv(setting, raising=False)
         cluster = ThreeByThreeBackupCluster(
             binary,
             backend="raft",
@@ -4911,6 +5139,32 @@ def test_raft_encrypted_checkpoint_catches_up_offline_voter(monkeypatch, data_vo
                 timeout_s=90,
             ), cluster.debug_logs()
             _assert_group_local_rows(cluster, topology, docs, voters=laggards)
+            old = Path(cluster.process_env[setting])
+            new = work / "next-wal.json"
+            next_id = "replacement-checkpoint-key"
+            new.touch(mode=0o600)
+            new.write_text(
+                json.dumps(
+                    {
+                        "active": next_id,
+                        "keys": [{"id": next_id, "key": secrets.token_hex(32)}],
+                    }
+                )
+            )
+
+            def voter_paths(i):
+                node = cluster.data_node_ids[i]
+                replica = cluster.root / f"data-{node}-replicas"
+                identity = (replica / "root_identity.checkpoint").read_bytes()
+                ((wal, owner),) = _raft_wal_directories(
+                    replica, node, (group,), identity
+                )
+                return replica, wal, owner, wal.parent.parent / "snapshots"
+
+            # The live replica owns the root lock until it exits.
+            _, _, live_owner, live_snapshots = voter_paths(laggards[0])
+            live = next(live_snapshots.glob("state-*.snap"))
+            _raft_snapshot_command(binary, live, live_owner, old, new, reject=True)
             # Reopen the newly installed generation after an unclean stop.
             # A second transfer would mask a failure to persist the cut.
             for i in laggards:
@@ -4923,28 +5177,45 @@ def test_raft_encrypted_checkpoint_catches_up_offline_voter(monkeypatch, data_vo
             assert len(markers) == 41
             markers += [base64.b64encode(marker) for marker in markers]
             for i in laggards:
-                node = cluster.data_node_ids[i]
-                replica = cluster.root / f"data-{node}-replicas"
-                identity = (replica / "root_identity.checkpoint").read_bytes()
-                ((wal, owner),) = _raft_wal_directories(
-                    replica, node, (group,), identity
+                replica, wal, owner, snapshots = voter_paths(i)
+                before = _verify_directory_key(binary, wal, owner, old, "test")
+                reference = _rotate_raft_snapshots(
+                    binary, snapshots, owner, old, new, next_id
                 )
-                _verify_directory_key(
-                    binary,
-                    wal,
-                    owner,
-                    cluster.process_env["ANTFLY_RAFT_WAL_KEYRING"],
-                    "test",
+                # Snapshot payloads and the WAL directory have separate
+                # envelopes even though both use the same wrapping keyring.
+                assert _verify_directory_key(binary, wal, owner, old, "test") == before
+                subprocess.run(
+                    [
+                        binary,
+                        "storage",
+                        "rewrap-directory-primary",
+                        wal,
+                        owner,
+                        old,
+                        new,
+                    ],
+                    timeout=15,
+                    capture_output=True,
+                    check=True,
                 )
-                snapshots = list((wal.parent.parent / "snapshots").glob("state-*.snap"))
-                assert snapshots
-                for snapshot in snapshots:
-                    with snapshot.open("rb") as payload:
-                        assert payload.read(12) == b"AFRSPAY\0" + (3).to_bytes(
-                            4, "little"
-                        )
+                after = _verify_directory_key(binary, wal, owner, new, next_id)
+                assert after["store_id"] == before["store_id"]
+                _verify_directory_key(binary, wal, owner, old, None)
+                _audit_snapshot_keys(
+                    binary, wal, owner, old, new, reference, rotated=False
+                )
+                assert _raft_snapshot_command(binary, reference, owner, old, new)[
+                    "changed"
+                ]
+                _raft_snapshot_command(binary, reference, owner, old, reject=True)
+                _audit_snapshot_keys(
+                    binary, wal, owner, old, new, reference, rotated=True
+                )
                 _assert_markers_absent(replica, markers)
-                cluster.restart_crashed_node(metadata=False, index=i)
+            with monkeypatch.context() as keys:
+                keys.setitem(cluster.process_env, setting, str(new))
+                cluster.restart_crashed_nodes(metadata=False, indices=laggards)
             _assert_group_local_rows(cluster, topology, docs, voters=laggards)
             assert all(
                 counter(i, "directory_checkpoint_installs") == 0 for i in laggards

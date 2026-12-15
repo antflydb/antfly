@@ -34,6 +34,26 @@ pub fn runFromIterator(init: std.process.Init, iterator: *std.process.Args.Itera
         printUsage();
         return;
     }
+    const rewrap_snapshot = std.mem.eql(u8, kind, "rewrap-raft-snapshot");
+    if (rewrap_snapshot or std.mem.eql(u8, kind, "verify-raft-snapshot")) {
+        const path = iterator.next() orelse return error.InvalidArguments;
+        const owner = iterator.next() orelse return error.InvalidArguments;
+        const keyring = iterator.next() orelse return error.InvalidArguments;
+        const replacement = if (rewrap_snapshot) iterator.next() orelse return error.InvalidArguments else null;
+        const index = try readPositiveId(iterator);
+        const term = try readPositiveId(iterator);
+        const report = try @import("../raft/storage/snapshot_rotation.zig").run(init.gpa, init.io, .{
+            .path = path,
+            .owner = owner,
+            .keyring = keyring,
+            .replacement = replacement,
+            .index = index,
+            .term = term,
+            .max_bytes = try parseInputLimit(iterator),
+        });
+        defer init.gpa.free(report);
+        return printVerification(init.io, report);
+    }
     if (std.mem.eql(u8, kind, "verify-quepaxa-history")) {
         const path = iterator.next() orelse return error.InvalidArguments;
         const ring = iterator.next() orelse return error.InvalidArguments;
@@ -678,6 +698,8 @@ fn parseArtifactOptions(iterator: *std.process.Args.Iterator) !ArtifactOptions {
 }
 
 fn printUsage() void {
+    std.debug.print("Usage: antfly storage verify-raft-snapshot <snapshot> <owner> <keyring> <index> <term> [--max-input-bytes N]\n", .{});
+    std.debug.print("Usage: antfly storage rewrap-raft-snapshot <snapshot> <owner> <current-keyring> <new-keyring> <index> <term> [--max-input-bytes N]\n", .{});
     std.debug.print("Usage: antfly storage verify-quepaxa-history <archive-directory> <wal-keyring> <manifest-sha256> < ready-cut.json\n", .{});
     std.debug.print("Usage: antfly storage verify-raft-cohort-selection <record> <keyring> <group> <enrollment-hex> <cohort-hex> <file-id-hex> [--max-input-bytes N]\n", .{});
     std.debug.print("Usage: antfly storage verify-raft-rotation-capture <capture-dir> <transfer-keyring> <group> <term> <index> <donor> <cohort-hex> <scope-hex> <sequence> [--max-input-bytes N]\n", .{});

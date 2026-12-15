@@ -104,8 +104,21 @@ const local = @import("antfly_local_sources");
 /// A sequential verifier owns this accumulator for the entire file read.
 pub const CiphertextAudit = struct {
     hasher: Sha = .init(.{}),
+    frames: ?Sha = null,
+    staged: ?File = null,
+    staged_offset: u64 = 0,
+
     key_id: [local.common_secret_contract.max_identity_bytes]u8 = undefined,
     key_id_len: usize = 0,
+
+    fn frame(self: *CiphertextAudit, io: std.Io, sealed: []const u8) !void {
+        self.hasher.update(sealed);
+        if (self.frames) |*hash| hash.update(sealed);
+        if (self.staged) |dest| {
+            try dest.writePositionalAll(io, sealed, self.staged_offset);
+            self.staged_offset += sealed.len;
+        }
+    }
 
     pub fn keyId(self: *const CiphertextAudit) []const u8 {
         return self.key_id[0..self.key_id_len];
@@ -124,13 +137,19 @@ pub const Open = struct {
     }
 
     pub fn initAudited(a: A, file: File, io: std.Io, index: u64, term: u64, config: Config, audit: ?*CiphertextAudit) !Open {
-        var h = try peek(file, io, index, term);
+        const h = try peek(file, io, index, term);
         const wrapped = try a.alloc(u8, h.wrapped_len);
         defer a.free(wrapped);
         if (try file.readPositionalAll(io, wrapped, fixed) != wrapped.len) return error.InvalidSnapshotPayloadHeader;
-        var cipher = try crypto.unlock(a, io, config, index, term, wrapped);
+        return initWrapped(a, file, io, config, h, wrapped, audit);
+    }
+
+    fn initWrapped(a: A, file: File, io: std.Io, config: Config, header: Header, wrapped: []const u8, audit: ?*CiphertextAudit) !Open {
+        var h = header;
+        var cipher = try crypto.unlock(a, io, config, h.receipt.identity.index, h.receipt.identity.term, wrapped);
         errdefer cipher.deinit();
         var digests: [64]u8 = undefined;
+        defer std.crypto.secureZero(u8, &digests);
         try cipher.openAt(crypto.header_domain, 0, &commitment(&h.encode(), wrapped), &h.sealed_receipt, &digests);
         h.receipt.digest = digests[0..32].*;
         h.receipt.manifest_digest = digests[32..64].*;
@@ -164,7 +183,7 @@ pub const Open = struct {
         defer a.free(sealed);
         if (try self.file.readPositionalAll(self.io, sealed, self.h.bodyOffset()) != sealed.len) return error.SnapshotPayloadSizeMismatch;
         try self.cipher.openAt(crypto.manifest_domain, 0, &[0]u8{}, sealed, plain);
-        if (self.audit) |state| state.hasher.update(sealed);
+        if (self.audit) |state| try state.frame(self.io, sealed);
         var digest: [32]u8 = undefined;
         Sha.hash(plain, &digest, .{});
         if (!std.crypto.timing_safe.eql([32]u8, digest, self.h.receipt.manifest_digest)) return error.SnapshotPayloadChecksumMismatch;
@@ -177,7 +196,7 @@ pub const Open = struct {
         const sealed = scratch[0 .. n + crypto.Cipher.overhead];
         const position = self.h.payloadOffset() + offset + (offset / crypto.block_bytes) * crypto.Cipher.overhead;
         if (try self.file.readPositionalAll(self.io, sealed, position) != sealed.len) return error.SnapshotPayloadSizeMismatch;
-        if (self.audit) |state| state.hasher.update(sealed);
+        if (self.audit) |state| try state.frame(self.io, sealed);
         const block = if (dest) |output| output[0..n] else scratch[0..n];
         try self.cipher.openAt(crypto.body_domain, offset, &[0]u8{}, sealed, block);
         return block;
@@ -191,7 +210,10 @@ pub const Open = struct {
         try context.ensureActive();
         const r = self.h.receipt;
         const app = try self.manifest(a);
-        errdefer a.free(app);
+        errdefer {
+            std.crypto.secureZero(u8, app);
+            a.free(app);
+        }
         var logical = store.logicalHasher(r.identity.index, r.identity.term, r.payload_len, app);
         var scratch: [crypto.block_bytes + crypto.Cipher.overhead]u8 = undefined;
         defer std.crypto.secureZero(u8, &scratch);
@@ -331,11 +353,177 @@ pub fn writeFile(a: A, io: std.Io, file: File, config: Config, index: u64, term:
     if (try file.length(io) != header.fileSize()) return error.SnapshotArtifactSizeMismatch;
     header.receipt.digest = logical.hasher.finalResult();
     header.ciphertext_digest = physical.hasher.finalResult();
+    try sealReceipt(io, &cipher, &header, wrapped);
+    try file.writePositionalAll(io, &header.encode(), 0);
+    return header.receipt;
+}
+
+fn sealReceipt(io: std.Io, cipher: *const crypto.Cipher, header: *Header, wrapped: []const u8) !void {
     const binding = commitment(&header.encode(), wrapped);
     var digests: [64]u8 = undefined;
+    defer std.crypto.secureZero(u8, &digests);
     digests[0..32].* = header.receipt.digest;
     digests[32..64].* = header.receipt.manifest_digest;
     try cipher.sealAt(io, crypto.header_domain, 0, &binding, &digests, &header.sealed_receipt);
-    try file.writePositionalAll(io, &header.encode(), 0);
-    return header.receipt;
+}
+
+pub const Verification = struct {
+    receipt: Receipt,
+    sha256: [32]u8,
+    ciphertext_digest: [32]u8,
+    cipher: []const u8,
+    changed: bool = false,
+    key_id: [local.common_secret_contract.max_identity_bytes]u8,
+    key_id_len: usize,
+
+    pub fn keyId(self: *const Verification) []const u8 {
+        return self.key_id[0..self.key_id_len];
+    }
+};
+
+fn verifyFrames(a: A, opened: *Open) !Verification {
+    const audit = opened.audit.?;
+    audit.frames = Sha.init(.{});
+    const app = try opened.body(a, null, local.api_operation.RequestContext{});
+    defer {
+        std.crypto.secureZero(u8, app);
+        a.free(app);
+    }
+    if (!std.crypto.timing_safe.eql([32]u8, audit.frames.?.finalResult(), opened.h.ciphertext_digest))
+        return error.SnapshotPayloadChecksumMismatch;
+    if (try opened.file.length(opened.io) != opened.h.fileSize()) return error.SnapshotPayloadSizeMismatch;
+    return .{
+        .receipt = opened.h.receipt,
+        .sha256 = audit.hasher.finalResult(),
+        .cipher = opened.cipher.suite.name(),
+        .ciphertext_digest = opened.h.ciphertext_digest,
+        .key_id = audit.key_id,
+        .key_id_len = audit.key_id_len,
+    };
+}
+
+/// Authenticate the complete outer envelope, manifest and logical payload.
+/// Application-specific commitments inside the snapshot require their own audit.
+pub fn verify(a: A, io: std.Io, file: File, index: u64, term: u64, config: Config) !Verification {
+    var audit: CiphertextAudit = .{};
+    var opened = try Open.initAudited(a, file, io, index, term, config, &audit);
+    defer opened.deinit();
+    return verifyFrames(a, &opened);
+}
+
+/// The caller exclusively owns the stopped source and a fresh read/write
+/// staging file. Publish the synced staging file only on a changed result.
+pub fn rewrap(a: A, io: std.Io, source: File, staged: File, index: u64, term: u64, current: Config, replacement: Config) !Verification {
+    if (!std.mem.eql(u8, current.owner, replacement.owner) or try staged.length(io) != 0)
+        return error.InvalidSnapshotRetention;
+    var ring: local.common_secret_keyring.Keyring = .{ .alloc = a, .io = io, .path = replacement.keyring_path };
+    const target = try ring.activeIdAlloc(a);
+    defer a.free(target);
+    if (replacement.wrapping_key_id) |id| if (!std.mem.eql(u8, id, target)) return error.InvalidSnapshotRetention;
+
+    const h = try peek(source, io, index, term);
+    const original = try a.alloc(u8, h.wrapped_len);
+    defer a.free(original);
+    if (try source.readPositionalAll(io, original, fixed) != original.len) return error.InvalidSnapshotPayloadHeader;
+    // Route by ID, then authenticate even on retry. A changed key under a
+    // reused ID must never silently fall back to the previous keyring.
+    const retry = std.mem.eql(u8, (try local.common_secret_record.decode(original)).key_id, target);
+    var audit: CiphertextAudit = .{};
+    var opened = try Open.initWrapped(a, source, io, if (retry) replacement else current, h, original, &audit);
+    defer opened.deinit();
+    if (retry) return verifyFrames(a, &opened);
+
+    const wrapped = try crypto.wrap(a, io, replacement, index, term, &opened.cipher);
+    defer a.free(wrapped);
+    if (!std.mem.eql(u8, (try local.common_secret_record.decode(wrapped)).key_id, target))
+        return error.InvalidSnapshotRetention;
+    var next = opened.h;
+    next.wrapped_len = @intCast(wrapped.len);
+    // Copy ciphertext before each in-place decryption. No usable header or
+    // key reaches staging until every source frame and digest passes.
+    audit.staged = staged;
+    audit.staged_offset = next.bodyOffset();
+    const before = try verifyFrames(a, &opened);
+    if (audit.staged_offset != next.fileSize()) return error.SnapshotPayloadSizeMismatch;
+    try sealReceipt(io, &opened.cipher, &next, wrapped);
+    try staged.writePositionalAll(io, wrapped, fixed);
+    try staged.writePositionalAll(io, &next.encode(), 0);
+    var after = try verify(a, io, staged, index, term, replacement);
+    if (!std.meta.eql(before.receipt, after.receipt) or
+        !std.mem.eql(u8, &before.ciphertext_digest, &after.ciphertext_digest) or
+        !std.mem.eql(u8, target, after.keyId())) return error.SnapshotPayloadIdentityConflict;
+    after.changed = true;
+    return after;
+}
+
+test "raft snapshot rewrap authenticates source and retry without rewriting frames" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "old", .data =
+        \\{"active":"a","keys":[{"id":"a","key":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]}
+    });
+    try tmp.dir.writeFile(io, .{ .sub_path = "new", .data =
+        \\{"active":"replacement","keys":[{"id":"replacement","key":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}]}
+    });
+    const old_path = try tmp.dir.realPathFileAlloc(io, "old", a);
+    defer a.free(old_path);
+    const next_path = try tmp.dir.realPathFileAlloc(io, "new", a);
+    defer a.free(next_path);
+    const old: Config = .{ .owner = "voter-3", .keyring_path = old_path };
+    const next: Config = .{ .owner = old.owner, .keyring_path = next_path };
+
+    const source = try tmp.dir.createFile(io, "source", .{ .read = true });
+    defer source.close(io);
+    const staged = try tmp.dir.createFile(io, "staged", .{ .read = true });
+    defer staged.close(io);
+    const retry = try tmp.dir.createFile(io, "retry", .{ .read = true });
+    defer retry.close(io);
+    const body = struct {
+        pub fn len(_: @This()) u64 {
+            return 2 * crypto.block_bytes + 1;
+        }
+        pub fn writeTo(self: @This(), writer: *std.Io.Writer) !void {
+            try writer.splatByteAll(42, @intCast(self.len()));
+        }
+    }{};
+    const receipt = try writeFile(a, io, source, old, 72, 4, body, "manifest");
+    const before = try verify(a, io, source, 72, 4, old);
+    const after = try rewrap(a, io, source, staged, 72, 4, old, next);
+    try std.testing.expect(after.changed);
+    try std.testing.expectEqualDeep(receipt, after.receipt);
+    try std.testing.expectEqualStrings("replacement", after.keyId());
+    try std.testing.expect(!std.mem.eql(u8, &before.sha256, &after.sha256));
+    const original = try tmp.dir.readFileAlloc(io, "source", a, .limited(1 << 20));
+    defer a.free(original);
+    const copy = try tmp.dir.readFileAlloc(io, "staged", a, .limited(1 << 20));
+    defer a.free(copy);
+    const offset = (try peek(source, io, 72, 4)).bodyOffset();
+    const new_offset = (try peek(staged, io, 72, 4)).bodyOffset();
+    try std.testing.expect(offset != new_offset);
+    try std.testing.expectEqualSlices(u8, original[@intCast(offset)..], copy[@intCast(new_offset)..]);
+    var digest: [32]u8 = undefined;
+    Sha.hash(copy, &digest, .{});
+    try std.testing.expectEqual(digest, after.sha256);
+    Sha.hash(copy[@intCast(new_offset)..], &digest, .{});
+    try std.testing.expectEqual(digest, after.ciphertext_digest);
+    try std.testing.expectError(error.Unavailable, verify(a, io, staged, 72, 4, old));
+    try std.testing.expectError(error.SnapshotPayloadIdentityMismatch, rewrap(a, io, source, retry, 72, 5, old, next));
+    try std.testing.expectError(error.CorruptInput, verify(a, io, source, 72, 4, .{ .owner = "voter-4", .keyring_path = old.keyring_path }));
+
+    const repeated = try rewrap(a, io, staged, retry, 72, 4, old, next);
+    try std.testing.expect(!repeated.changed);
+    try std.testing.expectEqual(after.sha256, repeated.sha256);
+    try std.testing.expectEqual(0, try retry.length(io));
+
+    // Even a valid target header cannot authorize a damaged manifest or tail.
+    for ([_]usize{ @intCast(new_offset), copy.len - 1 }) |pos| {
+        try staged.writePositionalAll(io, &.{copy[pos] ^ 1}, pos);
+        try std.testing.expectError(error.AuthenticationFailed, rewrap(a, io, staged, retry, 72, 4, old, next));
+        try staged.writePositionalAll(io, copy[pos..][0..1], pos);
+    }
+    try source.writePositionalAll(io, &.{original[original.len - 1] ^ 1}, original.len - 1);
+    try std.testing.expectError(error.AuthenticationFailed, rewrap(a, io, source, retry, 72, 4, old, next));
+    try std.testing.expectError(error.InvalidSnapshotPayloadHeader, peek(retry, io, 72, 4));
 }
