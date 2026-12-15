@@ -6954,12 +6954,23 @@ def test_prefix_compressed_repeated_predicates_without_statistics_survive_restar
 
 
 @pytest.mark.parametrize(
-    "plaintext_upgrade", [False, True], ids=["protected", "plaintext-upgrade"]
+    "mode",
+    [
+        "protected",
+        "plaintext-upgrade",
+        pytest.param(
+            "released-upgrade",
+            marks=pytest.mark.skipif(
+                not os.environ.get("ANTFLY_RELEASED_LAKE_BIN"),
+                reason="set ANTFLY_RELEASED_LAKE_BIN to a released plaintext lake CLI",
+            ),
+        ),
+    ],
 )
-def test_protected_lake_index_survives_rewrap_and_cold_restart(
-    tmp_path, plaintext_upgrade
-):
+def test_protected_lake_index_survives_rewrap_and_cold_restart(tmp_path, mode):
     from retained_root import check_retained_root
+
+    plaintext_upgrade = mode != "protected"
 
     binary = resolve_binary_path(os.environ.get("ANTFLY_BIN", str(DEFAULT_ANTFLY_BIN)))
     fixture = (
@@ -7031,7 +7042,11 @@ def test_protected_lake_index_survives_rewrap_and_cold_restart(
     protected_settings = json.loads(config.read_text())
     if plaintext_upgrade:
         config.write_text(json.dumps({"storage": {"engine": "local", "local": {}}}))
-    server = StandaloneAntflyServer(binary, "127.0.0.1", 0, config_path=config)
+    writer = binary
+    if mode == "released-upgrade":
+        writer = resolve_binary_path(os.environ["ANTFLY_RELEASED_LAKE_BIN"])
+        assert not os.path.samefile(writer, binary)
+    server = StandaloneAntflyServer(writer, "127.0.0.1", 0, config_path=config)
     failed = True
     try:
 
@@ -7064,15 +7079,16 @@ def test_protected_lake_index_survives_rewrap_and_cold_restart(
             deadline = time.monotonic() + 60
             while True:
                 status = call("GET", "/tables/events/indexes/labels")["status"]
-                if (
-                    status.get("readiness_state") == "ready"
-                    and (status.get("published_revision") or 0) > after
-                ):
+                state = status.get("readiness_state")
+                if server.binary != binary:
+                    # v0.3.10 exposed readiness as a nested object.
+                    state = status.get("readiness", {}).get("state", state)
+                if state == "ready" and (status.get("published_revision") or 0) > after:
                     break
-                assert (
-                    status.get("readiness_state") != "failed"
-                    and time.monotonic() < deadline
-                ), (status, server.debug_logs())
+                assert state != "failed" and time.monotonic() < deadline, (
+                    status,
+                    server.debug_logs(),
+                )
                 time.sleep(0.1)
             result = call(
                 "POST",
@@ -7123,6 +7139,7 @@ def test_protected_lake_index_survives_rewrap_and_cold_restart(
             )
             protected_settings["lake_indexes"] = {"artifact_gc": {"interval_ms": 1000}}
             config.write_text(json.dumps(protected_settings))
+            server.binary = binary
             server.resume()
             upgraded = search(after=before[0])
             assert upgraded[1] == before[1]
@@ -7140,9 +7157,16 @@ def test_protected_lake_index_survives_rewrap_and_cold_restart(
             server.resume()
             assert search() == upgraded
             assert not original.exists()
-            failed = False
-            return
-        object_dir = directory / "buckets" / "indexes" / "objects"
+            server.pause(crash=True)
+            before = upgraded
+            namespace = report["namespace"]
+            # Revoke collection before rotating the protected mount.
+            del protected_settings["storage"]["artifact_protection"][
+                "collect_plaintext_root"
+            ]
+            config.write_text(json.dumps(protected_settings))
+        bucket = protected_settings["storage"]["artifacts"]["bucket"]
+        object_dir = directory / "buckets" / bucket / "objects"
         sealed = {
             path: path.read_bytes() for path in object_dir.rglob("*") if path.is_file()
         }
@@ -7200,7 +7224,7 @@ def test_protected_lake_index_survives_rewrap_and_cold_restart(
             "retained": [prior],
         }
         config.write_text(json.dumps(settings))
-        graph = copied_root / "buckets" / "indexes" / "objects" / "graph"
+        graph = copied_root / "buckets" / bucket / "objects" / "graph"
         previous_domains = set(graph.iterdir())
         server.resume()
         migrated = search(after=before[0])
@@ -7213,6 +7237,8 @@ def test_protected_lake_index_survives_rewrap_and_cold_restart(
         current.rename(tmp_path / "old-offline.json")
         server.resume()
         assert search() == migrated
+        if plaintext_upgrade:
+            assert not original.exists()
         failed = False
     finally:
         server.stop(test_failed=failed)

@@ -3286,12 +3286,22 @@ decommissioning their volumes. The collector does not erase the original
 directory. This option never enables plaintext query serving, publication
 or distributed mounts.
 
-The stripped Debug standalone test builds a plaintext `AFOBJ001` fixture
-with the current executable, migrates it and verifies that a newer full-text
-revision returns the same five IDs in rank order. It checks for encrypted
-cleanup checkpoints and repeats the query after a cold restart with the
-original directory offline. Testing with a historical release binary
-remains outstanding.
+The macOS arm64 standalone upgrade test passed with a plaintext
+`AFOBJ001` index created and queried by the released v0.3.10 CLI
+(SHA-256 prefix `158465942293`). The stripped Debug CLI `d18931fb6903`
+migrated the store and published a newer full-text revision with the
+same five IDs in rank order. The test checked encrypted cleanup
+checkpoints and cold recovery with the plaintext directory offline.
+It then removed collection authority, rewrapped the original data key,
+switched to a separately rekeyed copy and recovered the same results
+with both predecessor directories and the prior keyring offline.
+The external Parquet source remained available throughout.
+
+Set `ANTFLY_RELEASED_LAKE_BIN` to the released CLI and `ANTFLY_BIN` to
+the candidate CLI to run the `released-upgrade` case of
+[`test_protected_lake_index_survives_rewrap_and_cold_restart`](e2e/antfly/test_lake_sql.py).
+Without a released CLI the suite still exercises migration using a
+plaintext fixture created by the candidate.
 
 #### Switching protected lake publication roots
 
