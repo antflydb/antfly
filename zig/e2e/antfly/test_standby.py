@@ -2594,6 +2594,46 @@ def test_standby_promotion_preserves_artifact_source_access(
 
     walks = [traversal(key) for key in ("current", "stale", "denied")]
 
+    # Only the second stage reads the protected graph. Exercise a reverse
+    # expansion from a public ranked page and a count without returned rows.
+    public_anchor = {
+        "full_text_search": {"field": "body", "match": "seeded"},
+        "fields": ["body"],
+        "limit": 10,
+    }
+    incoming = {
+        **public_anchor,
+        "graph_queries": {
+            "back": {
+                "index": "relations",
+                "traverse": {
+                    "start": {"result_ref": "$query_results", "limit": 1},
+                    "direction": "in",
+                    "edge_types": ["cites"],
+                    "max_depth": 1,
+                },
+            }
+        },
+    }
+    reachable_count = {
+        "query": {
+            "bool": {
+                "filter": [
+                    {
+                        "reachable": {
+                            "index": "relations",
+                            "start": {"keys": ["current"]},
+                            "edge_types": ["cites"],
+                            "max_depth": 1,
+                        }
+                    }
+                ]
+            }
+        },
+        "count": True,
+        "limit": 0,
+    }
+
     def graph_match(*, compute):
         # Even when the projection only names public fields, a generated
         # edge and an evaluation-only input each require source access.
@@ -2677,6 +2717,13 @@ def test_standby_promotion_preserves_artifact_source_access(
             walk = response.json()["responses"][0]["graph_results"]["walk"]
             if {node["key"] for node in walk["nodes"]} != {"seeded"}:
                 return False
+        result = client.post("/tables/outputs/query", incoming)["responses"][0]
+        assert [hit["_id"] for hit in result["hits"]["hits"]] == ["seeded"], result
+        reverse = result["graph_results"]["back"]["nodes"]
+        assert sorted(node["key"] for node in reverse) == sorted(documents[1:]), result
+        counts = client.post("/tables/outputs/query", reachable_count)["responses"][0]
+        assert counts["hits"]["total"]["value"] == 1, counts
+        assert not counts["hits"].get("hits"), counts
         for query in (projected, evaluated):
             response = client.request_raw("POST", "/tables/outputs/query", json=query)
             if response.status_code == 503:
@@ -2701,11 +2748,26 @@ def test_standby_promotion_preserves_artifact_source_access(
         return True
 
     def denied_derived(client):
-        for query in (ranked, refreshed, projected, evaluated, *walks):
+        public = client.post("/tables/outputs/query", public_anchor)["responses"][0]
+        assert [hit["_id"] for hit in public["hits"]["hits"]] == ["seeded"], public
+        assert "protected title" not in json.dumps(public)
+        for query in (
+            ranked,
+            refreshed,
+            projected,
+            evaluated,
+            incoming,
+            reachable_count,
+            *walks,
+        ):
             response = client.request_raw("POST", "/tables/outputs/query", json=query)
             assert response.status_code == 403, response.text
             assert "protected" not in response.text and '"seeded"' not in response.text
             assert '"rows"' not in response.text and '"computed"' not in response.text
+            assert (
+                '"total"' not in response.text
+                and '"graph_results"' not in response.text
+            )
 
     def verify(client):
         _as(client, "admin", AUTH_BOOTSTRAP_PASSWORD)

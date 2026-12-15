@@ -3165,6 +3165,15 @@ out of the public document projection. Readers with a source filter or
 only the output table grant received HTTP 403 without rows or computed
 results.
 
+Stripped Debug CLI `ae6c7afebada` passed the same standby drill on
+ordinary storage and encrypted APFS with a public ranked result as the
+starting point for reverse traversal. Authorized readers recovered three
+incoming edges and a separate count-only query found one reachable row.
+Both restricted readers could still run the public search. Adding the
+reverse traversal or counting reachable rows returned HTTP 403 before
+and after fenced promotion. This verifies denial of the entire derived
+query. It does not qualify returning a filtered subset of the graph.
+
 Context publication now journals the text document key in the same
 commit as the accepted artifact, source evidence and standby delivery
 record. The index reads the stored artifact on replay. This avoids
