@@ -1512,7 +1512,10 @@ pub const MetadataHttpClient = struct {
             else
                 error.CatalogGenerationChanged,
             413 => error.CatalogCommandTooLarge,
-            426 => error.TableTopologyProtocolUpgradeRequired,
+            // A definite refusal shares the upgrade status. Reads and command
+            // preparation have no durable effect, so report it rather than
+            // waiting for a protocol upgrade that will never arrive.
+            426 => if (std.mem.eql(u8, response.body, "RowPolicyUnsupported")) error.RowPolicyUnsupported else error.TableTopologyProtocolUpgradeRequired,
             503 => if (std.mem.eql(u8, response.body, "CatalogPublicationProofPending"))
                 error.CatalogPublicationProofPending
             else if (std.mem.eql(u8, response.body, @errorName(error.UnsupportedOperation)))

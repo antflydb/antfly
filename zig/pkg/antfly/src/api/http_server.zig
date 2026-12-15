@@ -6924,7 +6924,13 @@ pub const ApiHttpServer = struct {
         const table = for (snapshot.tables) |entry| {
             if (entry.table_id == owner_range.table_id) break entry.name;
         } else return;
-        const control = (try reader.lookup(a, table, "control", .{}, .read_index)) orelse return;
+        // Upkeep probes each table for a memory space without a principal.
+        // A row-policy table refuses that read; it is not a space this
+        // probe can maintain, so skip it rather than fail the job each pass.
+        const control = (reader.lookup(a, table, "control", .{}, .read_index) catch |err| switch (err) {
+            error.RowPolicyAuthenticationRequired, error.RowPolicyDenied => return,
+            else => return err,
+        }) orelse return;
         const control_json = module.engine.decodeRow(a, control.json) catch return;
         const state = std.json.parseFromSliceLeaky(module.memory.types.State, a, control_json, .{}) catch return;
         if (state.space.len == 0) return;
