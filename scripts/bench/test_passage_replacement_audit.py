@@ -14,7 +14,7 @@
 # limitations under the License.
 
 import unittest
-from passage_replacement_audit import audit
+from passage_replacement_audit import audit, compare_matching
 
 
 def trial():
@@ -22,6 +22,8 @@ def trial():
     return f"""passage_replacement_quantization role=active bits=4
 passage_replacement_quantization role=replacement bits=4
 passage_replacement_schedule maintenance=true batch_size=128 batches=128
+passage_reader_source replacement_seed
+passage_scheduled_maintenance repair_turns=1 max_turn_ns=5
 split_reuse members=10 decoded=8 exact_suffix=2
 split_matching members=10 guarded=true groups=4 prefix=8 requested=3
 split_diagnostic matching_rows
@@ -69,9 +71,63 @@ class AuditTest(unittest.TestCase):
             with self.subTest(mode=mode), self.assertRaises(ValueError):
                 audit(fallback, mode)
 
+    def test_deadline_controls_still_fail_release_audit(self):
+        sample = trial()
+        control = sample.replace(
+            "split_matching members=10 guarded=true groups=4 prefix=8 requested=3",
+            "split_exact_routing members=10",
+        ).replace("split_diagnostic matching_rows", "")
+        for t in ("108", "110", "113"):
+            control = control.replace(t, "90000000" + t)
+        control = control.replace("reads=123", "reads=245")
+        control = (
+            control.rstrip().rsplit("\n", 1)[0]
+            + "\nFAIL (ReplacementObservationExceededDeadline)\n0 passed; 0 skipped; 1 failed; 0 leaked.\n"
+        )
+        controls = [control, control.replace("reads=245", "reads=246")]
+        repeat = sample.replace("reads=123", "reads=124")
+        with self.assertRaises(ValueError):
+            audit(control, "default")
+        checks = compare_matching(controls, [sample, repeat])
+        self.assertFalse(checks["failed_controls"][0]["deadline_passed"])
+        for bad in (
+            sample,
+            repeat.replace("reads=124", "reads=245"),
+            repeat.replace("22", "23"),
+            repeat.replace("guarded=true groups=4", "guarded=false groups=10").replace(
+                "requested=3", "requested=0"
+            ),
+        ):
+            with self.assertRaises(ValueError):
+                compare_matching(controls, [sample, bad])
+        with self.assertRaises(ValueError):
+            compare_matching(
+                [control, control.replace("ExceededDeadline", "Other")],
+                [sample, repeat],
+            )
+
+    def test_validate_primary_cut_when_present(self):
+        sample = trial()
+        cuts = "passage_replay_cuts pre_dispatch=20 ack=21 after_resume=22\n"
+        self.assertIsNone(audit(sample, "matching_rows")["primary_cuts"])
+        self.assertEqual(
+            audit(sample + cuts, "matching_rows")["primary_cuts"]["ack"], 21
+        )
+        for bad in (
+            cuts + cuts,
+            cuts.replace("=20", "=19"),
+            cuts.replace("=21", "=20"),
+            cuts.replace("=21", "=23"),
+            cuts.replace("=22", "=21"),
+        ):
+            with self.assertRaises(ValueError):
+                audit(sample + bad, "matching_rows")
+
     def test_fail_closed(self):
         for before, after in [
             ("last=22", "last=21"),
+            ("replacement_seed", "other"),
+            ("repair_turns=1", "repair_turns=0"),
             ("applied=22", "applied=20"),
             ("overlapping_reads=3", "overlapping_reads=0"),
             ("active_reads_to_last_advance=4", "active_reads_to_last_advance=0"),

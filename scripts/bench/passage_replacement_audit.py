@@ -25,6 +25,10 @@ from passage_split_quality import guarded_routing, matching_budget, route_budget
 
 
 def audit(text, mode):
+    return _verify(text, mode, late_control=False)
+
+
+def _verify(text, mode, *, late_control):
     def require(ok, message):
         if not ok:
             raise ValueError(message)
@@ -43,12 +47,22 @@ def audit(text, mode):
         mode in ("default", "unguarded_route", "matching_rows", "all_groups"),
         "unknown route",
     )
-    require(
-        "FAIL (" not in text
-        and re.findall(r"^\d+ passed; .*leaked\.$", text, re.M)
-        == ["1 passed; 0 skipped; 0 failed; 0 leaked."] * 2,
-        "parent or restarted child failed",
-    )
+    success = "1 passed; 0 skipped; 0 failed; 0 leaked."
+    failure = "0 passed; 0 skipped; 1 failed; 0 leaked."
+    summaries = re.findall(r"^\d+ passed; .*leaked\.$", text, re.M)
+    if late_control:
+        require(
+            mode == "default"
+            and summaries == [success, failure]
+            and text.count("FAIL (") == 1
+            and "FAIL (ReplacementObservationExceededDeadline)" in text,
+            "expected only the historical deadline failure",
+        )
+    else:
+        require(
+            "FAIL (" not in text and summaries == [success, success],
+            "parent or restarted child failed",
+        )
     require(
         sorted(re.findall(r"^passage_replacement_quantization (.*)$", text, re.M))
         == ["role=active bits=4", "role=replacement bits=4"],
@@ -58,6 +72,14 @@ def audit(text, mode):
         record("passage_replacement_schedule")
         == dict(maintenance="true", batch_size=128, batches=128),
         "schedule",
+    )
+    require(
+        re.findall(r"^passage_reader_source (.*)$", text, re.M) == ["replacement_seed"],
+        "missing scoped replacement reader",
+    )
+    require(
+        record("passage_scheduled_maintenance")["repair_turns"] > 0,
+        "maintenance never ran",
     )
     run = record("PASSAGE_REPLACEMENT")
     require(
@@ -69,6 +91,17 @@ def audit(text, mode):
         and run["frozen_shard"] == "true",
         "fixture",
     )
+    cuts = None
+    if "passage_replay_cuts" in text:
+        cuts = record("passage_replay_cuts")
+        require(
+            run["applied_at_ack"]
+            <= cuts["pre_dispatch"]
+            < cuts["ack"]
+            <= cuts["after_resume"]
+            == run["target"],
+            "inconsistent write and resume boundaries",
+        )
     acks = record("passage_write_acks")
     samples = sorted(json.loads(acks["batch_ns"]))
     require(
@@ -102,10 +135,14 @@ def audit(text, mode):
     ):
         probe = record("passage_freshness_probe kind=" + kind)
         require(
-            probe["attempts"] > 0
-            and 0 < probe["first_match_ns"] == run[key] <= 90_000_000_000,
+            probe["attempts"] > 0 and 0 < probe["first_match_ns"] == run[key],
             "late or missing " + kind,
         )
+    late = (
+        max(run[k] for k in ("targeted_ns", "catch_up_ns", "broad_rank_one_ns"))
+        > 90_000_000_000
+    )
+    require(late == late_control, "unexpected replacement deadline result")
     reader = record("passage_active_reader")
     require(
         reader["error"] == "none"
@@ -149,6 +186,10 @@ def audit(text, mode):
         else guarded_routing(text)
     )
     return dict(
+        deadline_passed=not late,
+        applied_at_ack=run["applied_at_ack"],
+        target=run["target"],
+        primary_cuts=cuts,
         route=mode,
         splits=count,
         budget=budget,
@@ -163,9 +204,55 @@ def audit(text, mode):
     )
 
 
+def compare_matching(controls, candidates):
+    """Only compare diagnostic repeats against reproduced deadline failures."""
+    if (
+        len(controls) != 2
+        or len(candidates) != 2
+        or len(set(controls + candidates)) != 4
+    ):
+        raise ValueError("need two distinct runs per arm")
+    old = [_verify(log, "default", late_control=True) for log in controls]
+    new = [audit(log, "matching_rows") for log in candidates]
+    if any(r["primary_cuts"] != old[0]["primary_cuts"] for r in old + new):
+        raise ValueError("primary replay boundaries differ")
+    for key in ("applied_at_ack", "target", "splits"):
+        if len({r[key] for r in old + new}) != 1:
+            raise ValueError(f"replacement observations differ at {key}")
+    if len({r["budget"]["prefix"] for r in old + new}) != 1:
+        raise ValueError("different prefix population")
+    guarded = {r["budget"]["guarded"] for r in old}
+    activated = {r["budget"]["activated"] for r in new}
+    if guarded != activated or len(guarded) != 1 or 0 in guarded:
+        raise ValueError("guard activity differs")
+    for key in ("reads", "catch_up_ns", "targeted_ns", "rank_one_ns"):
+        if max(r[key] for r in new) >= min(r[key] for r in old):
+            raise ValueError("overlapping " + key)
+    if max(r["budget"]["requested"] for r in new) >= min(
+        r["budget"]["requested"] for r in old
+    ):
+        raise ValueError("no representative savings")
+    return dict(failed_controls=old, diagnostics=new)
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("receipt", type=Path)
+    parser.add_argument("receipt", type=Path, nargs="?")
+    parser.add_argument(
+        "--compare-matching",
+        nargs=4,
+        type=Path,
+        metavar=("LATE_A", "LATE_B", "MATCH_A", "MATCH_B"),
+        help="require two deadline-only negative controls and two faster diagnostics",
+    )
     parser.add_argument("--mode", default="default")
     args = parser.parse_args()
-    print(json.dumps(audit(args.receipt.read_text(), args.mode)))
+    if args.compare_matching:
+        if args.receipt or args.mode != "default":
+            parser.error("comparison requires only the four ordered receipts")
+        logs = [path.read_text() for path in args.compare_matching]
+        print(json.dumps(compare_matching(logs[:2], logs[2:])))
+    elif args.receipt:
+        print(json.dumps(audit(args.receipt.read_text(), args.mode)))
+    else:
+        parser.error("supply a receipt or --compare-matching")
