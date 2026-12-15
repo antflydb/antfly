@@ -89,7 +89,7 @@ const Validation = struct {
         const requests_view = try candidate.distributedTables(alloc);
         defer requests_view.deinit();
         const requests = requests_view.tables;
-        const selected = (try self.server.selectIntegritySnapshot(alloc, requests, request_context)) orelse return error.IntegrityCatalogUnavailable;
+        const selected = (try self.server.selectIntegritySnapshot(alloc, requests, null, request_context)) orelse return error.IntegrityCatalogUnavailable;
         var snapshot = selected.snapshot;
         defer self.server.source.freeAdminSnapshot(&snapshot);
         if (!selected.coordinated) return;

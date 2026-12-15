@@ -16989,7 +16989,7 @@ pub const ApiHttpServer = struct {
         defer if (raw) |owner| owner.deinit();
         const incoming = if (raw) |owner| owner.tables else tables;
         if (raw) |owner| preparation_request = owner.context;
-        const selected = (self.selectIntegritySnapshot(alloc, incoming, request) catch |err| return raw_api.captureFailure(.select_integrity, err)) orelse {
+        const selected = (self.selectIntegritySnapshot(alloc, incoming, raw, request) catch |err| return raw_api.captureFailure(.select_integrity, err)) orelse {
             if (hasRowPolicyWritePrincipal(request)) return error.RowPolicyCatalogChanged;
             var prepared: integrity.Prepared = .{ .arena = std.heap.ArenaAllocator.init(alloc), .tables = incoming };
             errdefer prepared.deinit();
@@ -17144,7 +17144,7 @@ pub const ApiHttpServer = struct {
         coordinated: bool,
     };
 
-    pub fn selectIntegritySnapshot(self: *ApiHttpServer, alloc: std.mem.Allocator, tables: []const distributed_txn.TableCommitRequest, request: api_operation.RequestContext) !?IntegritySnapshotSelection {
+    pub fn selectIntegritySnapshot(self: *ApiHttpServer, alloc: std.mem.Allocator, tables: []const distributed_txn.TableCommitRequest, triggers: ?*const @import("sql/triggers/raw.zig").Owner, request: api_operation.RequestContext) !?IntegritySnapshotSelection {
         const integrity = @import("antfly_local_sources").api_relational_integrity_commit;
         var snapshot_opt = try self.source.cachedAdminSnapshot();
         if (snapshot_opt == null) snapshot_opt = try self.source.adminSnapshot();
@@ -17155,6 +17155,13 @@ pub const ApiHttpServer = struct {
             return null;
         };
         errdefer self.source.freeAdminSnapshot(&snapshot);
+        if (triggers) |owner| if (!owner.capturedIn(snapshot.tables)) {
+            // Trigger effects cannot rebind after a PreparedGenerationChanged
+            // preparation, so prepare them against the captured generation.
+            const authoritative = try self.authoritativeIntegritySnapshot(request);
+            self.source.freeAdminSnapshot(&snapshot);
+            snapshot = authoritative;
+        };
         var coordinated = integrity.metadataRequiresCoordination(alloc, snapshot.tables, tables) catch |err| blk: {
             if (err != error.PreparedGenerationChanged) return err;
             const authoritative = try self.authoritativeIntegritySnapshot(request);
@@ -17247,7 +17254,7 @@ pub const ApiHttpServer = struct {
         defer if (raw) |owner| owner.deinit();
         const incoming = if (raw) |owner| owner.tables else tables;
         if (raw) |owner| preparation_request = owner.context;
-        const selected = (self.selectIntegritySnapshot(alloc, incoming, request) catch |err| return raw_api.captureFailure(.select_integrity, err)) orelse {
+        const selected = (self.selectIntegritySnapshot(alloc, incoming, raw, request) catch |err| return raw_api.captureFailure(.select_integrity, err)) orelse {
             if (raw != null) {
                 retained_preparation.* = .{ .arena = std.heap.ArenaAllocator.init(alloc), .tables = incoming };
                 raw_api.finishPreparation(&raw, &retained_preparation.*.?) catch |err| return raw_api.captureFailure(.finish, err);
