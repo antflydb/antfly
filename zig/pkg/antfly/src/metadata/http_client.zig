@@ -1472,6 +1472,8 @@ pub const MetadataHttpClient = struct {
                 if (response.status == system_catalog.httpStatus(err) and std.mem.eql(u8, response.body, @errorName(err))) return err;
             }
         }
+        if (input == .fk_initial_create_prepare and response.status == system_catalog.httpStatus(error.UnsupportedSqlShape) and
+            std.mem.eql(u8, response.body, @errorName(error.UnsupportedSqlShape))) return error.UnsupportedSqlShape;
         if ((input == .sql_catalog_prepare or input == .table_retirement_prepare or input == .fk_initial_create_prepare or input == .query_population_prepare or input == .constraint_name_prepare or input == .constraint_name_check) and response.status != 200) {
             if (system_catalog.definiteNamingError(response.status, response.body)) |err| return err;
             if (response.status == 405 and std.mem.eql(u8, response.body, "ExtensionOwnedObject")) return error.ExtensionOwnedObject;

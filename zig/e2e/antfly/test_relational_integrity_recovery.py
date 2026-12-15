@@ -888,6 +888,156 @@ def test_initial_fk_publishes_sql_identity_counter(
         assert sql(insert)["rows"] == [["2", "7"]]
 
 
+def _submit_partition_ddl(session, base, statement):
+    def submit():
+        response = session.post(
+            f"{base}/sql", json={"statement": statement}, timeout=30
+        )
+        if response.status_code == 503:
+            diagnostic = response.json()
+            if diagnostic.get(
+                "code"
+            ) == "53300" and "No schema change was admitted." in diagnostic.get(
+                "message", ""
+            ):
+                return None
+        return response
+
+    return wait_until(
+        submit, timeout_s=45, ready_when=lambda response: response is not None
+    )
+
+
+@backups._replication_backends(auth_enabled=True)
+@pytest.mark.usefixtures("policy_credentials")
+def test_initial_fk_is_enforced_through_a_new_partition(
+    three_by_three_backup_cluster,
+):
+    cluster = three_by_three_backup_cluster
+    if cluster.backend == "quepaxa":
+        cluster._enroll_store_roots()
+    target, parent, child = (
+        "partition_fk_target",
+        "partition_fk_parent",
+        "partition_fk_child",
+    )
+    base = cluster.data_api_urls[0]
+    with requests.Session() as session:
+        session.auth = ("admin", backups.AUTH_BOOTSTRAP_PASSWORD)
+
+        def sql(statement):
+            return session.post(
+                f"{base}/sql", json={"statement": statement}, timeout=30
+            )
+
+        def create(statement, name):
+            response = _submit_partition_ddl(session, base, statement)
+            assert response is not None and response.status_code in (200, 202), (
+                statement,
+                response.text if response is not None else None,
+                cluster.debug_logs(),
+            )
+            assert wait_until(
+                lambda: (
+                    session.get(f"{base}/tables/{name}", timeout=5).status_code == 200
+                ),
+                timeout_s=90,
+            ), cluster.debug_logs()
+
+        create(f"CREATE TABLE {target} (id bigint PRIMARY KEY)", target)
+        assert backups._wait_for_constraints_enforced(session, base, target), (
+            cluster.debug_logs()
+        )
+        create(
+            f"CREATE TABLE {parent} (id bigint REFERENCES {target} (id), "
+            "created_at timestamptz, PRIMARY KEY (id, created_at)) PARTITION BY RANGE (created_at)",
+            parent,
+        )
+        create(
+            f"CREATE TABLE {child} PARTITION OF {parent} "
+            "FOR VALUES FROM ('2026-01-01') TO ('2027-01-01')",
+            child,
+        )
+        assert backups._wait_for_constraints_enforced(session, base, child), (
+            cluster.debug_logs()
+        )
+        for statement in (
+            f"INSERT INTO {target} VALUES (17)",
+            f"INSERT INTO {target} VALUES (18)",
+            f"INSERT INTO {child} VALUES (17, '2026-06-01')",
+        ):
+            response = sql(statement)
+            assert response.status_code == 200, (
+                statement,
+                response.text,
+                cluster.debug_logs(),
+            )
+
+        cluster.restart_cold_majority(metadata=True)
+        cluster.restart_cold_majority(metadata=False)
+        base = cluster.data_api_urls[1]
+        assert backups._wait_for_constraints_enforced(session, base, child), (
+            cluster.debug_logs()
+        )
+
+        def sql_after_reopen(statement):
+            def execute():
+                response = sql(statement)
+                if response.status_code == 503:
+                    error = response.json()
+                    if (
+                        error.get("code") == "53300"
+                        and error.get("retryable") is True
+                        and "A consistent SQL statement read is temporarily unavailable."
+                        in error.get("message", "")
+                    ):
+                        return None
+                return response
+
+            result = wait_until(
+                execute, timeout_s=30, ready_when=lambda response: response is not None
+            )
+            assert result is not None, (statement, cluster.debug_logs())
+            return result
+
+        response = sql_after_reopen(f"INSERT INTO {child} VALUES (99, '2026-06-01')")
+        assert response.status_code >= 400 and response.json()["code"] == "23503", (
+            response.text,
+            cluster.debug_logs(),
+        )
+        response = sql_after_reopen(f"INSERT INTO {child} VALUES (18, '2026-06-01')")
+        assert response.status_code == 200, (response.text, cluster.debug_logs())
+        response = sql_after_reopen(f"SELECT id FROM {parent} ORDER BY id")
+        assert response.status_code == 200, (response.text, cluster.debug_logs())
+        assert response.json()["rows"] == [["17"], ["18"]]
+
+
+@backups._replication_backends(auth_enabled=True)
+def test_partition_create_reports_unsupported_key(
+    three_by_three_backup_cluster,
+):
+    cluster = three_by_three_backup_cluster
+    if cluster.backend == "quepaxa":
+        cluster._enroll_store_roots()
+    base = cluster.data_api_urls[0]
+    with requests.Session() as session:
+        session.auth = ("admin", backups.AUTH_BOOTSTRAP_PASSWORD)
+        response = _submit_partition_ddl(
+            session,
+            base,
+            "CREATE TABLE invalid_partition_key (id bigint PRIMARY KEY) PARTITION BY RANGE (id)",
+        )
+        assert response is not None, cluster.debug_logs()
+        assert response.status_code >= 400 and response.json()["code"] == "0A000", (
+            response.text,
+            cluster.debug_logs(),
+        )
+        assert (
+            session.get(f"{base}/tables/invalid_partition_key", timeout=5).status_code
+            == 404
+        )
+
+
 @backups._replication_backends(auth_enabled=True)
 @pytest.mark.parametrize("ingress", ["rest", "sql"])
 def test_publish_not_valid_fk_with_existing_rows(

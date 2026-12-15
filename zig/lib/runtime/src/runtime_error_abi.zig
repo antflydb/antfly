@@ -1345,6 +1345,7 @@ pub const Detail = enum(c_int) {
     upstream_response_truncated = 1238,
     identified_graph_required = 1239,
     foreign_key_generation_publication_required = 1240,
+    unsupported_sql_shape = 1241,
 };
 
 test "SQL relation persistence callback failures preserve exact identity and behavior" {
@@ -1425,6 +1426,7 @@ pub fn statusFromError(err: anyerror) Status {
         error.CatalogChanged => status(.conflict, .catalog_changed),
         error.SqlStatementReadUnavailable => status(.retryable, .sql_statement_read_unavailable),
         error.UnsupportedSqlExecution => status(.unsupported, .unsupported_sql_execution),
+        error.UnsupportedSqlShape => status(.unsupported, .unsupported_sql_shape),
         error.ConflictingPrivacyProducerOptions => status(.invalid_argument, .conflicting_privacy_producer_options),
         error.ConflictingPrivacyProducerSchema => status(.invalid_argument, .conflicting_privacy_producer_schema),
         error.InvalidPrivacyCatalog => status(.corrupt, .invalid_privacy_catalog),
@@ -3848,6 +3850,7 @@ fn detailErrorName(comptime detail: Detail) []const u8 {
         .index_rebuilding => "IndexRebuilding",
         .sql_statement_read_unavailable => "SqlStatementReadUnavailable",
         .unsupported_sql_execution => "UnsupportedSqlExecution",
+        .unsupported_sql_shape => "UnsupportedSqlShape",
         .conflicting_privacy_producer_options => "ConflictingPrivacyProducerOptions",
         .conflicting_privacy_producer_schema => "ConflictingPrivacyProducerSchema",
         .invalid_privacy_catalog => "InvalidPrivacyCatalog",
@@ -4948,4 +4951,11 @@ test "schema mutation callback preserves the foreign key publication preflight r
     try std.testing.expectEqual(@as(c_int, 1240), wire.detail);
     try std.testing.expectEqual(err, errorFromStatus(wire));
     try std.testing.expectEqual(err, errorFromStableName(@errorName(err)).?);
+}
+
+test "SQL shape rejection retains a definite unsupported error across runtime callbacks" {
+    const encoded = statusFromError(error.UnsupportedSqlShape);
+    try std.testing.expectEqual(@backingInt(Code.unsupported), encoded.code);
+    try std.testing.expectEqual(@as(c_int, 1241), encoded.detail);
+    try std.testing.expectEqual(error.UnsupportedSqlShape, errorFromStatus(encoded));
 }
