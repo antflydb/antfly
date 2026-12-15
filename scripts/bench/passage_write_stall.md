@@ -7453,3 +7453,22 @@ on the private host. Ratios are incremental divided by control. Repeat
 with reversed arm order before attributing small changes to the setting.
 Keep the capped open-loop qualification separate from these throughput
 tests. These comparisons alone cannot qualify a new default.
+
+### Check the backing store before starting a matched VM
+
+A failed ingestion control showed about 17 GiB available in the guest
+while the encrypted image hosting its two disks reached 38 MiB free.
+The guest reported I/O errors and the run was excluded. Check every
+layer before each arm. For example, with the cloned OS disk on internal
+storage and the data disk on an external encrypted image, run
+
+```sh
+python3 scripts/bench/passage_disk_gate.py --reserve-gib 4 \
+  --clone "$BOOT_DISK" --disk "$DATA_DISK" /Volumes/T9
+```
+
+Pass the directory containing the enclosing image after each disk
+backed by it. The host check adds remaining sparse growth per filesystem
+and charges clones at full size to allow for copy-on-write. Use it with
+the guest free-space check, exclusive timing slot and live monitoring.
+Space consumed by unrelated tasks can change after preflight.
