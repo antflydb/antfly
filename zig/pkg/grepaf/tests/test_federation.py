@@ -95,7 +95,7 @@ class FederationTests(unittest.TestCase):
                             dict(
                                 source_id="b",
                                 status="throttled" if owner.partial else "ok",
-                                truncated=True,
+                                truncated=owner.partial,
                             ),
                         ],
                         partial=owner.partial,
@@ -134,7 +134,7 @@ class FederationTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("Decision", result.stdout)
         self.assertNotIn("\x1b", result.stdout)
-        self.assertIn("truncated", result.stderr)
+        self.assertIn("Combined ranked results truncated", result.stderr)
         self.assertEqual(
             self.requests[-1],
             dict(sources=["a", "b"], revision="rev1", text="why?", allow_live=True),

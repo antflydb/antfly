@@ -21,10 +21,10 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-
-	"github.com/antflydb/antfly/go/pkg/sources/management"
 	"time"
 	"unicode/utf8"
+
+	"github.com/antflydb/antfly/go/pkg/sources/management"
 )
 
 func (b localManagement) Federation() management.RankedService {

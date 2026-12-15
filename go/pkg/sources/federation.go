@@ -243,7 +243,9 @@ func (f Federation) RankedSearch(ctx context.Context, r management.RankedRequest
 		}
 		return out, management.Failure(503, "all_sources_failed")
 	}
-	out.Hits = mergeRanks(pages, r.Limit)
+	hits := mergeRanks(pages)
+	out.Truncated = out.Truncated || len(hits) > r.Limit
+	out.Hits = hits[:min(r.Limit, len(hits))]
 	return out, nil
 }
 func compareID(t SearchTarget, id string) int { return strings.Compare(t.Source.Id, id) }
@@ -287,7 +289,7 @@ func runRanked(ctx context.Context, t SearchTarget, q RankedQuery) (RankedPage, 
 
 // Only IDs in the same source share an authority boundary. A duplicate within
 // one list contributes once, regardless of its number of matching passages.
-func mergeRanks(pages []RankedPage, limit int) []management.RankedHit {
+func mergeRanks(pages []RankedPage) []management.RankedHit {
 	type key struct{ source, item string }
 	scores := map[key]float64{}
 	hits := []management.RankedHit{}
@@ -316,5 +318,5 @@ func mergeRanks(pages []RankedPage, limit int) []management.RankedHit {
 		}
 		return a.ItemId < b.ItemId
 	})
-	return hits[:min(limit, len(hits))]
+	return hits
 }

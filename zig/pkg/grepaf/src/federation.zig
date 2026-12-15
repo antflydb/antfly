@@ -187,11 +187,15 @@ pub fn run(a: A, io: std.Io, env: *const std.process.Environ.Map, profile: conne
             try writer.print("{d}. {s} [{s}] {s}\n", .{ i, try clean(a, h.title), try clean(a, try label(rows, h.source_id)), try clean(a, h.uri) });
             if (h.snippet.len != 0) try writer.print("   {s}\n", .{try clean(a, h.snippet)});
         }
+        var source_truncated = false;
         for (response.outcomes) |s| {
+            source_truncated = source_truncated or s.truncated;
             if (s.retry_after > 0) std.debug.print("Retry {s} in {d}s\n", .{ try clean(a, try label(rows, s.source_id)), s.retry_after });
             if (!eq(s.status, "ok") or s.truncated or eq(s.method, "keyword")) std.debug.print("{s}: {s} {s}{s}\n", .{ try clean(a, try label(rows, s.source_id)), try clean(a, s.status), try clean(a, s.method), if (s.truncated) " (truncated)" else "" });
         }
+        if (response.truncated and !source_truncated) std.debug.print("Combined ranked results truncated.\n", .{});
     }
+    if (output.written().len > o.max_output_bytes) return error.OutputLimitExceeded;
     try stdout.writeStreamingAll(io, output.written());
     return if (response.partial) 2 else if (response.hits.len == 0) 1 else 0;
 }

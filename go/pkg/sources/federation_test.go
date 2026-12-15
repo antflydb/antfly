@@ -147,6 +147,27 @@ func TestFederationRecheckAndPartial(t *testing.T) {
 	require.NotContains(t, string(encoded), "secret")
 }
 
+func TestFederationCombinedWindow(t *testing.T) {
+	provider := liveFixture(func(context.Context, RankedQuery) (RankedPage, error) {
+		return RankedPage{Hits: []management.RankedHit{{ItemId: "same"}}}, nil
+	})
+	f := Federation{Scope: "user", Resolve: func(context.Context) ([]SearchTarget, error) {
+		return []SearchTarget{fixtureTarget("a", provider), fixtureTarget("b", provider)}, nil
+	}}
+	pg, err := f.RankedCatalog(t.Context(), 100, "")
+	require.NoError(t, err)
+	for _, limit := range []int{1, 2} {
+		out, err := f.RankedSearch(t.Context(), management.RankedRequest{Sources: []string{"b", "a"}, Revision: pg.Revision, Text: "test", AllowLive: true, Limit: limit})
+		require.NoError(t, err)
+		require.Len(t, out.Hits, limit)
+		require.Equal(t, "a", out.Hits[0].SourceId)
+		require.Equal(t, limit == 1, out.Truncated)
+		for _, o := range out.Outcomes {
+			require.False(t, o.Truncated)
+		}
+	}
+}
+
 func TestFederationBoundedAndCanceled(t *testing.T) {
 	var active, peak atomic.Int32
 	ctx, stop := context.WithCancel(t.Context())
@@ -189,7 +210,7 @@ func TestFederationNativeProjectionAndFusion(t *testing.T) {
 	b := management.RankedHit{ItemId: "1", SourceId: "b"}
 	c := management.RankedHit{ItemId: "2", SourceId: "a"}
 	for _, pages := range [][]RankedPage{{{Hits: []management.RankedHit{b, b}}, {Hits: []management.RankedHit{a, c}}}, {{Hits: []management.RankedHit{a, c}}, {Hits: []management.RankedHit{b, b}}}} {
-		require.Equal(t, []management.RankedHit{a, b, c}, mergeRanks(pages, 10))
+		require.Equal(t, []management.RankedHit{a, b, c}, mergeRanks(pages))
 	}
 }
 
