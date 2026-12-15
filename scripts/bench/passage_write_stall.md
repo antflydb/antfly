@@ -6584,3 +6584,21 @@ projection or sharing treatments invalidate the comparison. Zero
 ordered calls means the planner was bypassed. Compare whole-device
 reads and bytes, wave and slowest-caller time, warm p95 and peak RSS
 to check for regressions. No speedup is expected on this path.
+
+### Check replacement sequence continuity
+
+A scheduled lifecycle trial tracks one replacement in one process. Its
+summary returns `initial_target`, `highest_target`, `last_applied` and
+`sequence_regressions`. Inspect the sequence events alongside the
+targeted and broad probes. After the final row is visible, catch-up
+requires the applied sequence to equal the highest target observed
+and that target to exceed the pre-write value.
+
+A decrease in either counter invalidates freshness even if the
+replacement later recovers. A flat backlog may still pass. The
+negative controls inject 2/4 followed by 3/3 or 1/4 and then 4/4.
+The first two transitions respectively lower the target and the
+applied sequence. The positive control repeats 2/4 before 4/4.
+These checks can detect a discontinuity in sampled progress. Also
+verify the server process identity across the trial because a restart
+can restore monotonic counters.
