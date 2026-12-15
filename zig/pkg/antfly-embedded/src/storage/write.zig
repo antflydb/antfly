@@ -2561,17 +2561,9 @@ pub fn exportPortableBackupFileWithSource(alloc: std.mem.Allocator, store: *db_m
     var file = try fs_paths.createFilePortable(io, tmp_path, .{ .truncate = true });
     var file_open = true;
     defer if (file_open) file.close(io);
-    const spool_path = try std.fmt.allocPrint(alloc, "{s}.spool", .{tmp_path});
-    defer alloc.free(spool_path);
-    defer if (std.fs.path.isAbsolute(spool_path))
-        std.Io.Dir.deleteFileAbsolute(io, spool_path) catch {}
-    else
-        std.Io.Dir.cwd().deleteFile(io, spool_path) catch {};
-    var spool_file = try fs_paths.createFilePortable(io, spool_path, .{ .read = true, .truncate = true });
-    defer spool_file.close(io);
     var buf: [64 * 1024]u8 = undefined;
     var writer = file.writer(io, &buf);
-    const options: portable_backup.ExportOptions = .{ .spool = .{ .io = io, .file = spool_file }, .source_generation_summary_output = if (summary_output) |output| .{ .alloc = alloc, .output = output } else null };
+    const options: portable_backup.ExportOptions = .{ .spool = .{ .io = io, .directory = std.fs.path.dirname(path) orelse "." }, .source_generation_summary_output = if (summary_output) |output| .{ .alloc = alloc, .output = output } else null };
     if (sealed) |source|
         try source.db.exportBackupCohortPortable(source.handle, &writer.interface, options, source.cancellation)
     else

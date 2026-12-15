@@ -13961,7 +13961,7 @@ fn splitRepresentatives(alloc: Allocator, vectors: *const vec.Set, slots: []u64,
     for (reps, 0..) |*rep, i| {
         const v = vectors.atConst(i);
         const fingerprint = [4]f32{ v[0], v[v.len / 3], v[v.len / 2], v[v.len - 1] };
-        const slot = &slots[std.hash.Wyhash.hash(0, std.mem.asBytes(&fingerprint)) % count];
+        const slot = &slots[@intCast(std.hash.Wyhash.hash(0, std.mem.asBytes(&fingerprint)) % count)];
         rep.* = @intCast(i);
         if (slot.* != 0) {
             const j: usize = @intCast(slot.* - 1);

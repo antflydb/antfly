@@ -22,6 +22,7 @@ const local = @import("antfly_local_sources");
 const staging = local.storage_lite_restore_staging;
 const portable = local.storage_portable_backup;
 const codec = local.storage_backup_codec;
+const Scratch = codec.ArchiveScratch;
 const backend_mod = local.storage_lite_backend;
 const connection = local.storage_lite_connection;
 const metadata = @import("../metadata/storage/apply_store.zig");
@@ -150,6 +151,7 @@ pub fn syncJsonAlloc(a: Allocator, input: []const u8, output: []const u8, select
         defer output_indexes.deinit();
         var table_options = options;
         table_options.max_documents -= documents;
+        table_options.max_expanded_bytes = remaining_expanded;
         const table = projection.tables[logical_tables.get(table_name) orelse return error.TableNotFound];
         try table.storage.requireServerPrimaryAvailable();
         if (table.storage.engine != .local or table.storage_migration != null or table.lake_index_catalog_json.len != 0) return error.UnsupportedLiteInspectionLayout;
@@ -174,29 +176,22 @@ pub fn syncJsonAlloc(a: Allocator, input: []const u8, output: []const u8, select
         };
         try verifySourceNamespace(&backend, namespace, &store, expected_identity);
 
-        const archive_path = try std.fmt.allocPrint(a, "{s}.afb", .{temporary});
-        defer a.free(archive_path);
-        var archive = try std.Io.Dir.cwd().createFile(io, archive_path, .{ .read = true, .exclusive = true, .permissions = .fromMode(0o600) });
-        defer std.Io.Dir.cwd().deleteFile(io, archive_path) catch {};
-        defer archive.close(io);
-        const spool_path = try std.fmt.allocPrint(a, "{s}.spool", .{temporary});
-        defer a.free(spool_path);
-        const spool = try std.Io.Dir.cwd().createFile(io, spool_path, .{ .read = true, .exclusive = true, .permissions = .fromMode(0o600) });
-        defer std.Io.Dir.cwd().deleteFile(io, spool_path) catch {};
-        defer spool.close(io);
+        // The portable inspector seeks through the archive. Keep its bytes in
+        // a separate authenticated stream from the spans replayed into Lite.
+        var archive = try Scratch.create(a, io, scratch);
+        defer archive.deinit();
         var buffer: [64 * 1024]u8 = undefined;
-        var writer = archive.writer(io, &buffer);
-        var limited = staging.LimitedWriter.init(&writer.interface, remaining_expanded);
+        defer std.crypto.secureZero(u8, &buffer);
+        var writer = archive.writer(&buffer);
+        var limited = staging.LimitedWriter.init(&writer.interface, Scratch.maxLogicalLength(remaining_expanded));
         portable.exportPortableToWriterWithOptions(a, &store, &limited.interface, .{
-            .spool = .{ .io = io, .file = spool, .max_bytes = remaining_expanded },
+            .spool = .{ .io = io, .directory = scratch, .max_bytes = remaining_expanded },
         }) catch |err| {
             if (limited.exceeded) return error.BackupExpansionLimitExceeded;
+            if (writer.failure) |failure| return failure;
             return err;
         };
         try writer.end();
-        try spool.setLength(io, 0);
-        var spool_buffer: [64 * 1024]u8 = undefined;
-        var spool_writer = spool.writer(io, &spool_buffer);
         var expanded_bytes: u64 = 0;
 
         {
@@ -217,12 +212,12 @@ pub fn syncJsonAlloc(a: Allocator, input: []const u8, output: []const u8, select
             }
             var arena = std.heap.ArenaAllocator.init(a);
             defer arena.deinit();
+            var spool = try Scratch.create(a, io, scratch);
+            defer spool.deinit();
             var copy: Copy = .{
                 .a = a,
                 .directory = arena.allocator(),
-                .io = io,
-                .spool = spool,
-                .spool_writer = &spool_writer.interface,
+                .spool = &spool,
                 .target = &target,
                 .definition = definition,
                 .options = table_options,
@@ -230,14 +225,14 @@ pub fn syncJsonAlloc(a: Allocator, input: []const u8, output: []const u8, select
             defer copy.decoder.deinit(a);
             // The exporter writes metadata first. Validate the file once and
             // stage the data in one replay, even when vectors precede their rows.
-            const inspection = try portable.inspectPortableFileBlocks(a, io, archive, .{
+            var reader = codec.FileReader.initScratch(io, &archive);
+            const inspection = try portable.inspectPortableReader(a, &reader, .{
                 .max_input_bytes = remaining_expanded,
                 .max_logical_bytes = remaining_expanded,
                 .max_metadata_bytes = 16 * 1024 * 1024,
                 .max_document_bytes = options.max_document_bytes,
             }, &copy, Copy.visit);
             expanded_bytes = @max(inspection.size_bytes, inspection.logical_bytes);
-            try spool_writer.end();
             try copy.restoreDocuments();
             try target.db.runUntilIdle();
             try target.db.sync(true);
@@ -397,14 +392,13 @@ fn validateDefinition(definition: Definition) !void {
 
 const Copy = struct {
     const Span = struct {
-        offset: u64,
+        offset: usize,
         len: usize,
 
-        fn read(self: Span, comptime T: type, a: Allocator, io: std.Io, file: std.Io.File) ![]T {
+        fn read(self: Span, comptime T: type, a: Allocator, spool: *Scratch) ![]T {
             const values = try a.alloc(T, @divExact(self.len, @sizeOf(T)));
             errdefer a.free(values);
-            if (try file.readPositionalAll(io, std.mem.sliceAsBytes(values), self.offset) != self.len)
-                return error.UnexpectedEndOfFile;
+            try spool.read(self.offset, std.mem.sliceAsBytes(values));
             return values;
         }
     };
@@ -427,24 +421,22 @@ const Copy = struct {
 
     a: Allocator,
     directory: Allocator,
-    io: std.Io,
-    spool: std.Io.File,
-    spool_writer: *std.Io.Writer,
+    spool: *Scratch,
     target: *connection.Connection,
     definition: Definition,
     options: Options,
     decoder: portable.InspectionDocumentDecoder = .{},
     document_blocks: std.ArrayList(Span) = .empty,
     pending_vectors: std.StringHashMapUnmanaged(VectorGroup) = .empty,
-    spool_size: u64 = 0,
     documents: u64 = 0,
     vectors: u64 = 0,
     version_floor: u64 = 0,
 
     fn stage(self: *Copy, bytes: []const u8) !Span {
-        const offset = self.spool_size;
-        self.spool_size = std.math.add(u64, offset, bytes.len) catch return error.BackupExpansionLimitExceeded;
-        try self.spool_writer.writeAll(bytes);
+        const offset = self.spool.length;
+        const end = std.math.add(usize, offset, bytes.len) catch return error.BackupExpansionLimitExceeded;
+        if (end > Scratch.maxLogicalLength(self.options.max_expanded_bytes)) return error.BackupExpansionLimitExceeded;
+        try self.spool.append(bytes);
         return .{ .offset = offset, .len = bytes.len };
     }
 
@@ -523,7 +515,7 @@ const Copy = struct {
         var batch = RestoreBatch.init(self.a);
         defer batch.deinit();
         for (self.document_blocks.items) |span| {
-            const payload = try span.read(u8, self.a, self.io, self.spool);
+            const payload = try span.read(u8, self.a, self.spool);
             defer self.a.free(payload);
             const entries = try codec.decodeDocumentBatchBorrowed(self.a, payload);
             defer self.a.free(entries);
@@ -600,7 +592,7 @@ const Copy = struct {
             var next = group.value.first;
             while (next) |vector| : (next = vector.next) {
                 if (embeddings.object.contains(vector.name)) return error.InvalidBackupRequest;
-                const values = try vector.values.read(f32, a, self.io, self.spool);
+                const values = try vector.values.read(f32, a, self.spool);
                 var array: Value = .{ .array = std.json.Array.init(a) };
                 try array.array.ensureTotalCapacity(values.len);
                 for (values) |v| array.array.appendAssumeCapacity(.{ .float = @floatCast(v) });
@@ -1005,14 +997,52 @@ test "data sync restores across bounded batch boundaries" {
     try std.testing.expectEqual(@as(?i128, -42), try local.storage_ttl.readSourceTimestamp(result.db.core.store, a, "one"));
 }
 
+test "data sync archive replay authenticates seeks across scratch pages" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const directory = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(directory);
+    var archive = try Scratch.create(a, io, directory);
+    defer archive.deinit();
+
+    const page = 64 * 1024;
+    const payload = try a.alloc(u8, 2 * page + 17);
+    defer a.free(payload);
+    for (payload, 0..) |*byte, i| byte.* = @truncate(i);
+    var buffer: [127]u8 = undefined;
+    var writer = archive.writer(&buffer);
+    try writer.interface.writeAll(payload[0..113]);
+    try writer.interface.writeAll(payload[113..]);
+    try writer.end();
+
+    const file = archive.fileForTest();
+    try std.testing.expectEqual(Scratch.diskLength(payload.len), (try file.stat(io)).size);
+    var bytes: [64]u8 = undefined;
+    try std.testing.expectEqual(bytes.len, try file.readPositionalAll(io, &bytes, 0));
+    try std.testing.expect(!std.mem.eql(u8, &bytes, payload[0..bytes.len]));
+    const first = bytes[0];
+    const reader = codec.FileReader.initScratch(io, &archive);
+    for ([_]usize{ payload.len - bytes.len, page - 7 }) |offset| {
+        try std.testing.expectEqual(bytes.len, try reader.readAt(&bytes, offset));
+        try std.testing.expectEqualSlices(u8, payload[offset..][0..bytes.len], &bytes);
+    }
+    // The most recent read left the second page cached. Seeking back to
+    // the first page must authenticate its bytes again.
+    try file.writePositionalAll(io, &.{first ^ 1}, 0);
+    try std.testing.expectError(error.AuthenticationFailed, reader.readAt(&bytes, 0));
+}
+
 test "data sync bounds grouped vectors before building a document mutation" {
     const a = std.testing.allocator;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const spool = try tmp.dir.createFile(io, "vectors", .{ .read = true });
-    defer spool.close(io);
-    var writer = spool.writer(io, &.{});
+    const directory = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(directory);
+    var spool = try Scratch.create(a, io, directory);
+    defer spool.deinit();
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
     const dimensions = 65535;
@@ -1026,9 +1056,7 @@ test "data sync bounds grouped vectors before building a document mutation" {
     var copy: Copy = .{
         .a = a,
         .directory = scratch,
-        .io = io,
-        .spool = spool,
-        .spool_writer = &writer.interface,
+        .spool = &spool,
         .target = undefined,
         .definition = .{ .schema = .null, .indexes = indexes },
         .options = .{},
@@ -1036,9 +1064,27 @@ test "data sync bounds grouped vectors before building a document mutation" {
     const values = try a.alloc(f32, dimensions);
     defer a.free(values);
     @memset(values, 1);
+    // One full block fits before tag accounting. Failure must leave no bytes.
+    const block = std.mem.sliceAsBytes(values)[0 .. 64 * 1024];
+    const budget = copy.options.max_expanded_bytes;
+    copy.options.max_expanded_bytes = block.len;
+    try std.testing.expectError(error.BackupExpansionLimitExceeded, copy.stage(block));
+    try std.testing.expectEqual(0, spool.length);
+    try std.testing.expectEqual(0, (try spool.fileForTest().stat(io)).size);
+    copy.options.max_expanded_bytes = budget;
     for ([_][]const u8{ "a", "b", "c", "d" }) |name| try copy.stageVector(name, "one", values);
     try std.testing.expectError(error.SyncMutationLimitExceeded, copy.stageVector("e", "one", values));
     try std.testing.expectEqual(@as(u64, 4), copy.vectors);
+
+    const file = spool.fileForTest();
+    try std.testing.expectEqual(Scratch.diskLength(spool.length), (try file.stat(io)).size);
+    var wire: [128]u8 = undefined;
+    try std.testing.expectEqual(wire.len, try file.readPositionalAll(io, &wire, 0));
+    try std.testing.expect(std.mem.indexOf(u8, &wire, std.mem.sliceAsBytes(values[0..16])) == null);
+    wire[0] ^= 1;
+    try file.writePositionalAll(io, wire[0..1], 0);
+    const first: Copy.Span = .{ .offset = 0, .len = std.mem.sliceAsBytes(values).len };
+    try std.testing.expectError(error.AuthenticationFailed, first.read(f32, a, &spool));
 }
 
 test "data sync requires an initialized physical identity and rejects schema migration" {

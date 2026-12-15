@@ -3052,9 +3052,49 @@ by access pattern. None of these interfaces accepts a plaintext switch.
 |---|---|---|
 | Sequential vector partitions | `Files` | Caller buffers include the 16-byte tag. Only a finished file can be opened. |
 | Rewritable index blocks | `BlockSpool` | Reserve `wireLength` bytes on disk. Rewriting a block allocates generation counters through that block. |
-| Private index runs | `TemporaryFile` | Use `diskLength` for complete frames and `residentBytes` for buffers, counters and retained paths. |
+| Append-only schema history | `RecordFile` | Each record adds one 16-byte tag. Keep offsets and lengths in memory. |
+| Private index runs, portable exports and data sync | `TemporaryFile` | Use `diskLength` for complete frames and `residentBytes` for buffers, counters and retained paths. |
 | Buffered artifacts with externally managed files | `BufferedFile` | Budget a partial tail in addition to the block buffer. Truncation preserves generation counters. |
 | SQL spills with fixed offsets | `ProtectedPages` | Keep counters and tags in memory. Charge `residentBytes` separately from file bytes. |
+
+[Portable schema validation](pkg/antfly-embedded/src/storage/schema_spool.zig)
+uses a fresh scratch key for each host file. Each record consumes its
+offset before I/O so a failed write cannot reuse the same nonce on retry.
+A read authenticates the expected offset and length and decrypts in place.
+The freestanding build keeps schema history in memory.
+
+[Single-pass portable export](pkg/antfly-embedded/src/storage/portable_backup.zig)
+takes a directory and a byte limit. The storage owner seals complete
+64 KiB pages and keeps the partial page in memory. Block types, lengths
+and SHA-256 digests stay in the original inventory. Replay authenticates
+the payloads and uses one reusable buffer sized to the largest block.
+The shared storage descriptor advances to version 97 to carry placement
+and the limit across native modules. Callers without scratch placement
+retain the two-pass export from the pinned snapshot.
+
+[Standalone data sync](pkg/antfly/src/standalone/data_sync.zig) uses
+independent scratch files for the intermediate portable archive and the
+document and vector spans. The portable reader performs authenticated
+seeks, including across the last disk page and the in-memory tail.
+The byte limit accounts for tags on full pages. Scratch keys are private
+to the operation. Destination files and the final export retain their
+own policy. Use AFE for an encrypted archive and protect the volume
+holding any plaintext destination or unpublished generation.
+
+The stripped Debug portable backup suite compared single-pass and
+two-pass output byte for byte and rejected a modified inventory page.
+The data-sync suite verified cross-page archive reads, detected changed
+vector bytes and refused a spill whose final tag exceeded the budget.
+Both shared storage linkage probes checked that the caller's one-byte
+limit reaches the owner. Five platform scratch tests also passed with
+`-Dstrip=true` in Debug and with `-fstrip` in ReleaseFast. These are
+correctness checks. They do not measure backup throughput.
+
+The stripped WebAssembly build and Node smoke test passed after gating
+host-only text staging and vector WAL file access, matching sparse index
+option types and fixing 32-bit vector slot indexing. The smoke test
+covers in-memory index operations. Browser persistence and encrypted
+recovery need separate tests.
 
 The [index adapter](pkg/antfly-embedded/src/storage/artifact_spool.zig)
 chooses 8 KiB run pages and 64 KiB artifact pages. Postings builders

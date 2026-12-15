@@ -42,7 +42,7 @@ pub const PortableRestoreImportOptions = @import("portable_backup.zig").RestoreI
 pub const WriterBorrow = @import("native_writer.zig").Borrow;
 pub const PortableExportOptions = struct {
     value: @import("portable_backup.zig").ExportOptions,
-    spool: ?struct { io: native.IoBorrow, file: std.Io.File },
+    spool: ?struct { io: native.IoBorrow, directory: []const u8, max_bytes: u64 },
 };
 
 const PublicationCapture = @import("../system_catalog/logical_replication_capture.zig");
@@ -700,7 +700,8 @@ pub fn fieldsFor(comptime T: type) []const FieldLayout {
 /// Version 94 adds optional, combined LSM status sampling.
 /// Version 95 adds the stored write-version option to retained relational reads.
 /// Version 96 carries a recorded producer audience on graph edge reads.
-pub const descriptor_version: u32 = 96;
+/// Version 97 carries placement and limits for private portable export scratch.
+pub const descriptor_version: u32 = 97;
 pub const Descriptor = extern struct {
     version: u32 = descriptor_version,
     table_layout: native.TypeContract,
@@ -879,7 +880,7 @@ pub fn call(comptime name: []const u8, args: anytype) Result(name) {
             WriterBorrow.init(value)
         else if (comptime T == PortableExportOptions and @TypeOf(value) != PortableExportOptions) blk: {
             var plan = value;
-            const spool: @FieldType(PortableExportOptions, "spool") = if (plan.spool) |entry| .{ .io = native.IoBorrow.init(&entry.io), .file = entry.file } else null;
+            const spool: @FieldType(PortableExportOptions, "spool") = if (plan.spool) |entry| .{ .io = native.IoBorrow.init(&entry.io), .directory = entry.directory, .max_bytes = entry.max_bytes } else null;
             plan.spool = null;
             break :blk PortableExportOptions{ .value = plan, .spool = spool };
         } else if (comptime T == BackupPlan and @TypeOf(value) != BackupPlan) blk: {

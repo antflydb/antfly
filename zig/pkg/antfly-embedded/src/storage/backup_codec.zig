@@ -340,6 +340,8 @@ pub const SliceReader = struct {
     }
 };
 
+pub const ArchiveScratch = @import("antfly_platform").scratch.TemporaryFile(64 * 1024);
+
 /// Positional portable reader for bounded-memory server restores. The file is
 /// borrowed and may be shared by multiple sequential passes because reads do
 /// not mutate its descriptor offset.
@@ -365,6 +367,26 @@ pub const FileReader = struct {
 
     pub fn init(io: std.Io, file: std.Io.File, size: u64) FileReader {
         return .{ .io = io, .file = file, .size = size };
+    }
+
+    /// Borrow an immutable scratch generation for the entire inspection.
+    pub fn initScratch(io: std.Io, source: *ArchiveScratch) FileReader {
+        const Adapter = struct {
+            fn read(ctx: *anyopaque, out: []u8, offset: u64) !usize {
+                const scratch: *ArchiveScratch = @ptrCast(@alignCast(ctx));
+                if (offset >= scratch.length) return 0;
+                const pos: usize = @intCast(offset);
+                const n = @min(out.len, scratch.length - pos);
+                try scratch.read(pos, out[0..n]);
+                return n;
+            }
+        };
+        return .{
+            .io = io,
+            .file = source.backing.file,
+            .size = source.length,
+            .view = .{ .context = source, .read = Adapter.read },
+        };
     }
 
     pub fn initEncrypted(source: *@import("encrypted_backup.zig").IndexedFile) FileReader {

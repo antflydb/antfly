@@ -212,6 +212,7 @@ const Builder = struct {
 };
 
 pub fn begin(allocator: Allocator, source_allocator: Allocator, storage: storage_io.Storage, path: []const u8, scope: *const Protection, id: u64) !storage_io.AtomicWriteSink {
+    if (comptime @import("builtin").os.tag == .freestanding) return error.UnsupportedPlatform;
     const builder = try allocator.create(Builder);
     errdefer allocator.destroy(builder);
     const target = try allocator.dupe(u8, path);

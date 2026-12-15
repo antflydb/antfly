@@ -23,7 +23,7 @@ fn portableExportToWriterWithOptions(alloc: Allocator, store: *@import("docstore
     var receiving_writer = writer.receive();
     var spool_receiver: ?@import("antfly_runtime_abi").io_abi.Receiver = if (options.spool) |spool| spool.io.receive() catch |err| return .{ .failure = .init(@errorName(err)) } else null;
     var received_options = options.value;
-    if (spool_receiver) |*receiver| received_options.spool = .{ .io = receiver.io(), .file = options.spool.?.file };
+    if (spool_receiver) |*receiver| received_options.spool = .{ .io = receiver.io(), .directory = options.spool.?.directory, .max_bytes = options.spool.?.max_bytes };
     @import("portable_backup.zig").exportPortableToWriterWithOptions(alloc, store, receiving_writer.writer(), received_options) catch |err| return .{ .failure = .init(@errorName(err)) };
     receiving_writer.finish() catch |err| return .{ .failure = .init(@errorName(err)) };
     return .{ .value = {} };
@@ -1185,7 +1185,7 @@ fn exportBackupCohortPortable(self: *DB, handle: @import("db/native_backup_seal.
     var receiving_writer = writer.receive();
     var spool_receiver: ?@import("antfly_runtime_abi").io_abi.Receiver = if (options.spool) |spool| spool.io.receive() catch |err| return .{ .failure = .init(@errorName(err)) } else null;
     var received_options = options.value;
-    if (spool_receiver) |*receiver| received_options.spool = .{ .io = receiver.io(), .file = options.spool.?.file };
+    if (spool_receiver) |*receiver| received_options.spool = .{ .io = receiver.io(), .directory = options.spool.?.directory, .max_bytes = options.spool.?.max_bytes };
     self.exportBackupCohortPortable(handle, receiving_writer.writer(), received_options, cancellation) catch |err| return .{ .failure = .init(@errorName(err)) };
     receiving_writer.finish() catch |err| return .{ .failure = .init(@errorName(err)) };
     return .{ .value = {} };

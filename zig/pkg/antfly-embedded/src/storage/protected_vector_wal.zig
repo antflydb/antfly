@@ -93,6 +93,7 @@ const Backing = union(enum) {
 };
 
 pub fn readScoped(a: Allocator, scope: *const cipher.Protection, path: []const u8, generation: u64, mode: ReadMode, collect: bool, comptime magic: *const [4]u8) !ReadResult {
+    if (comptime @import("builtin").os.tag == .freestanding) return error.UnsupportedPlatform;
     const file = try std.Io.Dir.cwd().openFile(scope.io, path, .{ .follow_symlinks = false, .allow_directory = false });
     defer file.close(scope.io);
     const stat = try file.stat(scope.io);

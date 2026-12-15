@@ -216,6 +216,12 @@ The manifest preserves range boundaries, shard IDs and artifact digests. A
 single-range portable export keeps its existing AFB payload and companion.
 Use `antfly restore --input` to restore the file bundle to a server table.
 
+When a portable file export stages blocks for a single snapshot scan,
+the storage owner uses [authenticated scratch](ENCRYPTION.md#shared-storage-protection)
+with a disposable key. The temporary bytes cannot resume an interrupted
+export. Retry from the pinned source. A final AFB file remains plaintext.
+Choose an AFE export when the retained file needs encryption.
+
 Lite CLI `restore` and `import` authenticate the AFE terminator and physical EOF,
 then read the AFB directly from the original ciphertext. A sparse offset index
 lets AFB2 seek to its footer and lets older AFB1 archives rewind. Each cache

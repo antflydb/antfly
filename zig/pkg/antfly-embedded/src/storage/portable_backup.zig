@@ -32,6 +32,7 @@ const relational_index_plans = @import("db/relational/indexes/plan.zig");
 const relational_index_keys = @import("db/relational/indexes/keys.zig");
 const schema_registry = @import("db/schema_registry.zig");
 const storage_schema = @import("schema.zig");
+const ExportScratch = backup_codec.ArchiveScratch;
 const SchemaSpool = @import("schema_spool.zig").Spool;
 const public_table_schema = @import("../schema/mod.zig");
 const source_snapshot = @import("source_snapshot.zig");
@@ -299,10 +300,7 @@ const PortableOutputMode = union(enum) {
         included: []const bool,
         emitted: []bool,
         footer: *std.ArrayListUnmanaged(backup_bundle.FooterIndexEntry),
-        /// The private file-backed spool is the exact byte stream replayed by
-        /// bundle emission. Per-block CRC still detects accidental spool
-        /// corruption, and the inventory SHA-256 is embedded for strict restore
-        /// verification, so hashing the same private bytes twice is redundant.
+        /// Only authenticated replay may reuse the pinned inventory hash.
         trust_inventory_digest: bool,
     },
 };
@@ -312,6 +310,7 @@ const PortableOutput = struct {
     alloc: Allocator,
     writer: ?*std.Io.Writer = null,
     mode: PortableOutputMode,
+    scratch: ?*ExportScratch = null,
     bytes_written: u64 = 0,
     max_bytes: u64 = std.math.maxInt(u64),
     min_reader_version: u32 = 2,
@@ -359,8 +358,13 @@ const PortableOutput = struct {
                 };
                 const path = try std.fmt.bufPrint(&object.path_buffer, "portable/{d:0>8}.block", .{objects.items.len});
                 object.path_len = @intCast(path.len);
-                try objects.append(self.alloc, object);
-                if (self.writer) |writer| try backup_codec.writeBlockTo(writer, block_type, payload);
+                try objects.ensureUnusedCapacity(self.alloc, 1);
+                if (self.scratch) |scratch| {
+                    const next = std.math.add(usize, scratch.length, payload.len) catch return error.BackupExpansionLimitExceeded;
+                    if (next > ExportScratch.maxLogicalLength(self.max_bytes)) return error.BackupExpansionLimitExceeded;
+                    try scratch.append(payload);
+                } else if (self.writer) |writer| try backup_codec.writeBlockTo(writer, block_type, payload);
+                objects.appendAssumeCapacity(object);
             },
             .bundle => |state| {
                 if (state.next_ordinal.* >= state.expected.len) return error.NonDeterministicBackupCapture;
@@ -514,11 +518,10 @@ pub const ExportOptions = struct {
     table_name: []const u8 = "",
     created_at_unix_ns: i64 = 0,
     capture: backup_bundle.CaptureMode = .full,
-    /// Optional bounded-disk staging stream. Production file exports provide
-    /// this so the immutable store snapshot is classified and encoded once;
-    /// callers without filesystem authority retain the deterministic two-pass
-    /// compatibility path.
-    spool: ?struct { io: std.Io, file: std.Io.File, max_bytes: u64 = std.math.maxInt(u64) } = null,
+    /// Permit one snapshot scan by supplying placement for authenticated
+    /// scratch. The limit applies to both logical bytes and sealed disk bytes.
+    /// Without placement the exporter scans the same pinned snapshot twice.
+    spool: ?struct { io: std.Io, directory: []const u8, max_bytes: u64 = std.math.maxInt(u64) } = null,
 };
 
 /// An ordered primary export must match the caller's exact namespace and
@@ -645,23 +648,24 @@ fn exportPortableFrom(
     defer objects.deinit(alloc);
     var inventory_out: PortableOutput = .{ .alloc = alloc, .mode = .{ .inventory = &objects }, .stats = options.stats, .cancellation = options.cancellation };
     if (certificate_builder) |*builder| inventory_out.source_certificate = builder;
+    // Only payloads need staging. Block types, lengths and digests stay in
+    // the trusted inventory, and never need to be parsed from scratch.
+    var scratch: ?ExportScratch = null;
+    defer if (scratch) |*file| file.deinit();
     if (options.spool) |spool| {
-        var spool_buffer: [64 * 1024]u8 = undefined;
-        var spool_writer = spool.file.writer(spool.io, &spool_buffer);
-        inventory_out.writer = &spool_writer.interface;
+        scratch = try ExportScratch.create(alloc, spool.io, spool.directory);
+        inventory_out.scratch = &scratch.?;
         inventory_out.max_bytes = spool.max_bytes;
-        try exportPortableSnapshot(alloc, scan, &inventory_out, options.cohort, options.source_copy);
-        try spool_writer.end();
-        inventory_out.writer = null;
-    } else {
-        try exportPortableSnapshot(alloc, scan, &inventory_out, options.cohort, options.source_copy);
     }
+    try exportPortableSnapshot(alloc, scan, &inventory_out, options.cohort, options.source_copy);
 
     const descriptors = try alloc.alloc(backup_bundle.ObjectDescriptor, objects.items.len);
     defer alloc.free(descriptors);
     var digest_strings = try alloc.alloc([std.crypto.hash.sha2.Sha256.digest_length * 2]u8, objects.items.len);
     defer alloc.free(digest_strings);
+    var largest_payload: usize = 0;
     for (objects.items, 0..) |*object, index| {
+        largest_payload = @max(largest_payload, @as(usize, @intCast(object.size_bytes)));
         digest_strings[index] = std.fmt.bytesToHex(object.sha256, .lower);
         descriptors[index] = .{
             .logical_path = object.logicalPath(),
@@ -766,15 +770,22 @@ fn exportPortableFrom(
         .stats = options.stats,
         .source_generation_admission_count = if (options.spool != null) inventory_out.source_generation_admission_count else 0,
     };
-    if (options.spool) |spool| {
-        var spool_reader = backup_codec.FileReader.init(spool.io, spool.file, inventory_out.bytes_written);
-        _ = try spool_reader.readHeader();
-        while (spool_reader.hasRemaining()) {
-            const block = try spool_reader.readBlock(alloc);
-            defer alloc.free(block.payload);
-            try bundle_out.writeBlock(block.block_type, block.payload);
+    if (scratch) |*file| {
+        var offset: usize = 0;
+        const buffer = try alloc.alloc(u8, largest_payload);
+        defer {
+            std.crypto.secureZero(u8, buffer);
+            alloc.free(buffer);
         }
-        _ = try spool_reader.verifiedFingerprint();
+        for (objects.items) |object| {
+            try options.cancellation.check();
+            const length: usize = @intCast(object.size_bytes);
+            const payload = buffer[0..length];
+            try file.read(offset, payload);
+            try bundle_out.writeBlock(object.block_type, payload);
+            offset += length;
+        }
+        if (offset != file.length) return error.NonDeterministicBackupCapture;
     } else {
         try exportPortableSnapshot(alloc, scan, &bundle_out, options.cohort, options.source_copy);
         if (bundle_out.source_generation_admission_count != inventory_out.source_generation_admission_count)
@@ -5362,17 +5373,13 @@ test "relational index system source snapshot certificate survives transfer rest
         db_open = false;
         db = try DB.open(alloc, directory.path(), .{ .identity_namespace = cut.namespace, .start_optional_runtimes = false });
         db_open = true;
-        const spool_path = try std.fmt.allocPrint(alloc, "{s}.spool", .{directory.path()});
-        defer alloc.free(spool_path);
-        const spool = try std.Io.Dir.cwd().createFile(io, spool_path, .{ .read = true });
-        defer spool.close(io);
         var output = std.Io.Writer.Allocating.init(alloc);
         defer output.deinit();
         var certificate: ?source_snapshot.Certificate = null;
         var stats: ExportStats = .{};
         try exportPortableToWriterWithOptions(alloc, db.core.store, &output.writer, .{
             .source_certificate = .{ .cut = cut, .output = &certificate },
-            .spool = .{ .io = io, .file = spool },
+            .spool = .{ .io = io, .directory = directory.path() },
             .stats = &stats,
         });
         try std.testing.expectEqual(@as(u64, 1), stats.snapshot_passes);
@@ -6495,6 +6502,40 @@ fn freeAllocatedKVPairs(alloc: Allocator, pairs: *std.ArrayListUnmanaged(KVPair)
     pairs.deinit(alloc);
 }
 
+test "portable export inventory seals physical blocks and bounds tag overhead" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    defer a.free(path);
+    var spool = try ExportScratch.create(a, io, path);
+    defer spool.deinit();
+    var objects: std.ArrayList(PortableObject) = .empty;
+    defer objects.deinit(a);
+    var output: PortableOutput = .{ .alloc = a, .mode = .{ .inventory = &objects }, .scratch = &spool };
+    const payload = try a.alloc(u8, 2 * 64 * 1024);
+    defer a.free(payload);
+    @memset(payload, 's');
+    const wire_size = ExportScratch.diskLength(payload.len);
+    output.max_bytes = wire_size - 1;
+    try std.testing.expectError(error.BackupExpansionLimitExceeded, output.writeBlock(.metadata_batch, payload));
+    try std.testing.expectEqual(0, spool.length);
+    try std.testing.expectEqual(0, objects.items.len);
+    output.max_bytes = wire_size;
+    output.bytes_written = 0;
+    try output.writeBlock(.metadata_batch, payload);
+    const file = spool.fileForTest();
+    try std.testing.expectEqual(wire_size, (try file.stat(io)).size);
+    const bytes = try a.alloc(u8, wire_size);
+    defer a.free(bytes);
+    try std.testing.expectEqual(wire_size, try file.readPositionalAll(io, bytes, 0));
+    try std.testing.expect(std.mem.indexOf(u8, bytes, payload[0..64]) == null);
+    bytes[0] ^= 1;
+    try file.writePositionalAll(io, bytes[0..1], 0);
+    try std.testing.expectError(error.AuthenticationFailed, spool.read(0, bytes[0..payload.len]));
+}
+
 test "portable backup round trips relational rows and schema metadata" {
     const alloc = std.testing.allocator;
 
@@ -6556,20 +6597,18 @@ test "portable backup round trips relational rows and schema metadata" {
 
     // The production file path stages encoded logical blocks on bounded disk,
     // avoiding a second store scan while preserving byte-for-byte output.
-    const spool_path = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/portable.spool", .{tmp_src.sub_path});
+    const spool_path = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}", .{tmp_src.sub_path});
     defer alloc.free(spool_path);
     var spool_io_impl = std.Io.Threaded.init(alloc, .{});
     defer spool_io_impl.deinit();
     const spool_io = spool_io_impl.io();
-    var spool_file = try std.Io.Dir.cwd().createFile(spool_io, spool_path, .{ .read = true, .truncate = true });
-    defer spool_file.close(spool_io);
     var spooled: ArrayList(u8) = .empty;
     defer spooled.deinit(alloc);
     var spooled_writer = std.Io.Writer.Allocating.fromArrayList(alloc, &spooled);
     defer spooled = spooled_writer.toArrayList();
     var spooled_stats: ExportStats = .{};
     try exportPortableToWriterWithOptions(alloc, &src, &spooled_writer.writer, .{
-        .spool = .{ .io = spool_io, .file = spool_file },
+        .spool = .{ .io = spool_io, .directory = spool_path },
         .stats = &spooled_stats,
     });
     try std.testing.expectEqualSlices(u8, portable.items, spooled_writer.written());

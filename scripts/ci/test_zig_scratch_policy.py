@@ -208,6 +208,44 @@ class StorageKeyPolicy(unittest.TestCase):
 
 
 class ScratchPolicy(unittest.TestCase):
+    def test_portable_schema_history_uses_authenticated_records(self):
+        source = (ROOT / "antfly-embedded/src/storage/schema_spool.zig").read_text()
+        methods = OPERATOR_IO | {
+            "readPositionalAll",
+            "readStreaming",
+            "sealAt",
+            "openAt",
+            "FileCipher",
+            "RecordFile",
+            "fileForTest",
+        }
+        self.assertEqual(list(operations(source, methods)), [(None, "RecordFile")])
+
+    def test_portable_export_and_data_sync_use_authenticated_scratch(self):
+        methods = OPERATOR_IO | {
+            "ArchiveScratch",
+            "readPositionalAll",
+            "initScratch",
+            "fileForTest",
+        }
+        export = ROOT / "antfly-embedded/src/storage/portable_backup.zig"
+        self.assertEqual(
+            list(operations(export.read_text(), methods)), [(None, "ArchiveScratch")]
+        )
+        sync = ROOT / "antfly/src/standalone/data_sync.zig"
+        self.assertCountEqual(
+            operations(sync.read_text(), methods),
+            [
+                (None, "ArchiveScratch"),
+                ("syncJsonAlloc", "writer"),  # temporary archive stream
+                ("syncJsonAlloc", "initScratch"),
+                ("syncJsonAlloc", "openFile"),
+                ("syncJsonAlloc", "openFile"),
+                ("syncJsonAlloc", "openFile"),
+                ("fileDigest", "readPositionalAll"),
+            ],
+        )
+
     def test_new_operator_writes_require_review(self):
         paths = {
             path
