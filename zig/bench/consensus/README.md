@@ -544,6 +544,16 @@ during each timed data run. Both cold data voters verified every counter
 and deletion, and all 256 catalog receipts survived cold metadata restart.
 [Per-trial results and executable digests](results/hosted-stack-indexed-catalog-scaling-2026-12-13-macos-arm64.jsonl)
 
+Two interleaved pairs at `1b1ec9dfa6` used both complete stacks with
+`-Dstrip=true`. The run used `--mixed-rows 16 24 --mixed-default-full-text
+--mixed-row-lifecycle --mixed-catalog-creates 8 --mixed-catalog-concurrency 2
+--mixed-write-admission-limit 32 --mixed-read-concurrency 8 --mixed-read-voters 2`.
+Median data throughput was 378 ops/s on Raft and 424 ops/s on QuePaxa.
+Each engine led one pair. Median catalog throughput was 65 creates/s
+on Raft and 28 creates/s on QuePaxa. All four trials recovered the counters,
+deletions, and exact catalog receipts on cold quorums.
+[Per-trial results and executable digests](results/hosted-stack-direct-receipts-2026-12-15-macos-arm64.jsonl)
+
 The same 64-client profile also exercised a temporary 25 ms wait for a
 buffered HTTP/1 request to obtain a handler permit. The experiment set
 `h1_request_admission_wait_ms` in the public data listener and kept its 32
