@@ -11663,42 +11663,60 @@ pub const DataServer = struct {
     fn commitRelationalTtlWork(ptr: *anyopaque, a: std.mem.Allocator, tables: []const antfly.public_api.distributed_txn.TableCommitRequest, key: []const u8, context: antfly.public_api.operation.RequestContext) !?antfly.public_api.distributed_txn.CommitOutcome {
         const job: *RelationalTtlJob = @ptrCast(@alignCast(ptr));
         const request = job.observation.?.request;
-        return job.server.write_source.commitWithOwnedPrepare(a, tables, &.{
+        var sender: FencedPrepare = .{
+            .server = job.server,
+            .group = request.group_id,
+            .table_id = request.table_id,
+            .work = job.authority orelse return error.NotLeader,
+        };
+        return job.server.write_source.commitWithOwnedPrepare(a, tables, .write, &.{
             .group = request.group_id,
             .table_id = request.table_id,
             .key = key,
-            .writer = .{ .ptr = job, .write_fn = prepareRelationalTtlWork },
+            .writer = sender.writer(),
             .context = context,
         });
     }
 
-    fn prepareRelationalTtlWork(ptr: *anyopaque, a: std.mem.Allocator, authority: antfly.public_api.internal_group_operations.RoutedBatchAuthority, group: u64, table: []const u8, req: antfly.db.types.BatchRequest, _: antfly.public_api.internal_batch_forwarding.Context, context: antfly.public_api.operation.RequestContext) !?void {
-        const job: *RelationalTtlJob = @ptrCast(@alignCast(ptr));
-        const observation = job.observation orelse return error.NotLeader;
-        if (group != observation.request.group_id or authority != .catalog or
-            authority.catalog.table_id != observation.request.table_id or authority.catalog.route.group_id != group or
-            authority.catalog.route.execution != .replicated) return error.TopologyChanged;
-        if (req.transaction == null or req.transaction.? != .prepare) return error.InvalidBatchRequest;
-        try context.ensureActive();
-        const server = job.server;
-        const fence = authority.catalog;
-        switch (job.authority orelse return error.NotLeader) {
-            .standalone => return error.NotLeader,
-            .raft => |work| try server.proposeRoutedRaftBatch(a, fence, table, req, context.cancellation, work),
-            .quepaxa => |work| {
-                const host = server.quepaxa_shards orelse return error.NotLeader;
-                const mount = switch (host.route(group)) {
-                    .mounted => |value| value,
-                    .unavailable, .raft => return error.NotLeader,
-                };
-                if (@import("antfly_local_sources").api_internal_batch.requiresCompletionProtocol(req))
-                    try server.submitQuePaxaCompletion(mount, a, fence, table, req, context, work)
-                else
-                    try mount.batchOwned(a, fence, table, req, context.cancellation, work);
-            },
+    const FencedPrepare = struct {
+        server: *DataServer,
+        group: u64,
+        table_id: u64,
+        work: ShardWork,
+
+        fn writer(self: *@This()) antfly.public_api.internal_group_operations.RoutedRaftBatchWriter {
+            return .{ .ptr = self, .write_fn = submit };
         }
-        return {};
-    }
+
+        fn submit(ptr: *anyopaque, a: std.mem.Allocator, authority: antfly.public_api.internal_group_operations.RoutedBatchAuthority, group: u64, table: []const u8, req: antfly.db.types.BatchRequest, _: antfly.public_api.internal_batch_forwarding.Context, context: antfly.public_api.operation.RequestContext) !?void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            if (group != self.group or authority != .catalog or
+                authority.catalog.table_id != self.table_id or authority.catalog.route.group_id != group or
+                authority.catalog.route.execution != .replicated) return error.TopologyChanged;
+            if (req.transaction == null or req.transaction.? != .prepare) return error.InvalidBatchRequest;
+            try context.ensureActive();
+            const server = self.server;
+            if (server.background_jobs_shutdown.load(.acquire)) return error.Canceled;
+            if (server.hotStandbyWriteGate()) |gate| try gate.check();
+            const fence = authority.catalog;
+            switch (self.work) {
+                .standalone => return error.NotLeader,
+                .raft => |work| try server.proposeRoutedRaftBatch(a, fence, table, req, context.cancellation, work),
+                .quepaxa => |work| {
+                    const host = server.quepaxa_shards orelse return error.NotLeader;
+                    const mount = switch (host.route(group)) {
+                        .mounted => |value| value,
+                        .unavailable, .raft => return error.NotLeader,
+                    };
+                    if (@import("antfly_local_sources").api_internal_batch.requiresCompletionProtocol(req))
+                        try server.submitQuePaxaCompletion(mount, a, fence, table, req, context, work)
+                    else
+                        try mount.batchOwned(a, fence, table, req, context.cancellation, work);
+                },
+            }
+            return {};
+        }
+    };
 
     fn deinitRelationalTtlJob(ptr: *anyopaque) void {
         const job: *RelationalTtlJob = @ptrCast(@alignCast(ptr));
@@ -18629,6 +18647,8 @@ pub const DataServer = struct {
             .ptr = self,
             .vtable = &.{
                 .replicated_work = acquireReplicatedWork,
+                .transaction_work = captureTransactionWork,
+                .commit_control_update = commitOwnedControlUpdate,
                 .publish_generation_gc = publishOwnedGenerationGc,
                 .is_local_leader = struct {
                     fn isLocalLeader(ptr: *anyopaque, group_id: u64) bool {
@@ -18652,6 +18672,43 @@ pub const DataServer = struct {
                 }.owns,
             },
         };
+    }
+
+    fn captureTransactionWork(ptr: *anyopaque, group: u64, context: antfly.public_api.operation.RequestContext) !@import("../api/group_work_ownership.zig").ReplicatedWork {
+        try context.ensureActive();
+        const token = acquireArtifactWork(ptr, group) catch |err| switch (err) {
+            error.NotLeader => return .unavailable,
+            else => return err,
+        };
+        try context.ensureActive();
+        return if (token) |owned| .{ .owned = owned } else .fallback;
+    }
+
+    fn commitOwnedControlUpdate(
+        ptr: *anyopaque,
+        a: std.mem.Allocator,
+        owner: @import("../api/group_work_ownership.zig").OwnedTransaction,
+        tables: []const antfly.public_api.distributed_txn.TableCommitRequest,
+        sync_level: antfly.db.types.SyncLevel,
+        context: antfly.public_api.operation.RequestContext,
+    ) !?antfly.public_api.distributed_txn.CommitOutcome {
+        const self: *DataServer = @ptrCast(@alignCast(ptr));
+        try context.ensureActive();
+        if (self.background_jobs_shutdown.load(.acquire)) return error.Canceled;
+        const work: ShardWork = switch (if (self.quepaxa_shards) |host| host.route(owner.group_id) else .raft) {
+            .raft => .{ .raft = try decodeArtifactRaftWork(owner.group_id, owner.token) },
+            .mounted => .{ .quepaxa = @import("quepaxa_table.zig").WorkToken.decode(owner.token) },
+            .unavailable => return error.NotLeader,
+        };
+        var sender: FencedPrepare = .{ .server = self, .group = owner.group_id, .table_id = owner.table_id, .work = work };
+        return self.write_source.commitWithOwnedPrepare(a, tables, sync_level, &.{
+            .group = owner.group_id,
+            .table_id = owner.table_id,
+            .key = "control",
+            .requirement = .compare,
+            .writer = sender.writer(),
+            .context = context,
+        });
     }
 
     fn acquireReplicatedWork(ptr: *anyopaque, group: u64, context: antfly.public_api.operation.RequestContext) !@import("../api/group_work_ownership.zig").ReplicatedWork {

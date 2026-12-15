@@ -133,12 +133,20 @@ pub const IndexCatalog = struct {
     drop: *const fn (*anyopaque, A, []const u8, []const u8) anyerror!void,
 };
 
+pub const TransactionCommitter = struct {
+    ptr: *anyopaque,
+    commit: *const fn (*anyopaque, A, []const transaction.TableCommitRequest, db_types.SyncLevel, @import("../api/operation.zig").RequestContext) anyerror!?transaction.CommitOutcome,
+};
+
+const transaction = @import("../api/transaction_contract.zig");
+
 pub const Routed = struct {
     table: []const u8,
     reads: reads_mod.TableReadSource,
     writes: writes_mod.TableWriteSource,
     /// Server-owned tables publish index DDL through their authoritative catalog.
     index_catalog: ?IndexCatalog = null,
+    transaction_committer: ?TransactionCommitter = null,
     context: service.Context,
     resource_ptr: ?*anyopaque = null,
     resource_fn: ?*const fn (*anyopaque, A, service.types.provenance.Resource) anyerror!service.types.provenance.Snapshot = null,
@@ -266,7 +274,18 @@ pub const Routed = struct {
         try self.context.check();
         try validateCursor(prefix, cursor);
         const end = try prefixEnd(a, prefix);
-        const response = (try self.reads.scan(a, self.table, cursor orelse prefix, end, .{ .execution_deadline_ns = self.request.deadline_ns, .cancellation = self.request.cancellation, .include_documents = true, .fields = if (brief) service.assertion_metadata_fields else &.{}, .include_all_fields = !brief, .inclusive_from = cursor == null, .exclusive_to = true, .limit = limit + 1 }, .read_index)) orelse return error.MemorySpaceNotFound;
+        // Peer scans request their document projection using explicit fields.
+        const fields_to_read: []const []const u8 = if (brief) service.assertion_metadata_fields else &.{ "memory_record_version", "value" };
+        const response = (try self.reads.scan(a, self.table, cursor orelse prefix, end, .{
+            .execution_deadline_ns = self.request.deadline_ns,
+            .cancellation = self.request.cancellation,
+            .include_documents = true,
+            .fields = fields_to_read,
+            .include_all_fields = false,
+            .inclusive_from = cursor == null,
+            .exclusive_to = true,
+            .limit = limit + 1,
+        }, .read_index)) orelse return error.MemorySpaceNotFound;
         var rows: std.ArrayList(service.Row) = .empty;
         var lines = std.mem.tokenizeScalar(u8, response.ndjson, '\n');
         while (lines.next()) |line| {
@@ -287,7 +306,22 @@ pub const Routed = struct {
         for (changes) |change| {
             if (change.json) |json| try writes.append(a, .{ .key = change.key, .value = try encodeChange(a, change.key, json) }) else try deletes.append(a, change.key);
         }
-        const result = (try self.writes.commitTransactionWithCancellation(a, &.{.{ .table_name = self.table, .writes = writes.items, .deletes = deletes.items, .predicates = &.{.{ .key = "control", .expected_version = if (expected) |row| row.version else 0, .expected_content_digest = if (expected) |row| row.digest else null, .unique_absence = expected == null }} }}, if (hasProjection(changes)) .full_index else .write, self.request.cancellation)) orelse return error.MemoryCapabilityUnavailable;
+        const tables = [_]transaction.TableCommitRequest{.{
+            .table_name = self.table,
+            .writes = writes.items,
+            .deletes = deletes.items,
+            .predicates = &.{.{
+                .key = "control",
+                .expected_version = if (expected) |row| row.version else 0,
+                .expected_content_digest = if (expected) |row| row.digest else null,
+                .unique_absence = expected == null,
+            }},
+        }};
+        const sync_level: db_types.SyncLevel = if (hasProjection(changes)) .full_index else .write;
+        const result = (if (self.transaction_committer) |committer|
+            try committer.commit(committer.ptr, a, &tables, sync_level, self.request)
+        else
+            try self.writes.commitTransactionWithCancellation(a, &tables, sync_level, self.request.cancellation)) orelse return error.MemoryCapabilityUnavailable;
         switch (result) {
             .conflict => return error.MemoryRevisionConflict,
             .committed => |committed| if (committed.propagation_pending or committed.visibility_pending) return error.MemoryCommitPending,

@@ -3032,15 +3032,22 @@ fn executeMultiTableCommitOnce(
 
     if (worker.owned_prepare) |scope| {
         try scope.context.ensureActive();
-        // A topology change can route the expiration elsewhere after planning.
-        // Require the conditional root delete to enlist the captured shard.
+        // Require the maintenance root to enlist the shard whose authority
+        // was captured during planning.
         const root = for (participants.items) |participant| {
             if (participant.group_id == scope.group and participant.route_fence != null and
                 participant.route_fence.?.table_id == scope.table_id) break participant;
         } else return error.TopologyChanged;
-        for (root.deletes.items) |key| {
-            if (std.mem.eql(u8, key, scope.key)) break;
-        } else return error.TopologyChanged;
+        switch (scope.requirement) {
+            .delete => for (root.deletes.items) |key| {
+                if (std.mem.eql(u8, key, scope.key)) break;
+            } else return error.TopologyChanged,
+            // Memory index intents may modify other rows while observing
+            // the control row without changing its version.
+            .compare => for (root.predicates.items) |predicate| {
+                if (std.mem.eql(u8, predicate.key, scope.key)) break;
+            } else return error.TopologyChanged,
+        }
     }
 
     // Native-local row stores cannot durably own the first-participant
@@ -8731,12 +8738,16 @@ fn consumerTests() type {
             {
                 const Owner = struct {
                     calls: usize = 0,
+                    compare: bool = false,
                     fn prepare(raw: *anyopaque, _: std.mem.Allocator, authority: @import("internal_group_operations.zig").RoutedBatchAuthority, group: u64, _: []const u8, batch: db_mod.types.BatchRequest, forward: @import("internal_batch_forwarding.zig").Context, _: @import("antfly_local_sources").api_operation.RequestContext) !?void {
                         const self: *@This() = @ptrCast(@alignCast(raw));
                         self.calls += 1;
                         try std.testing.expectEqual(@as(u64, 7001), group);
                         try std.testing.expectEqual(@as(u64, 7), authority.catalog.table_id);
-                        try std.testing.expectEqualStrings("doc:a", batch.deletes[0]);
+                        if (self.compare) {
+                            try std.testing.expectEqual(@as(usize, 0), batch.writes.len);
+                            try std.testing.expectEqual(@as(usize, 0), batch.deletes.len);
+                        } else try std.testing.expectEqualStrings("doc:a", batch.deletes[0]);
                         try std.testing.expectEqual(@as(u64, 1), batch.predicates[0].expected_version);
                         try std.testing.expectEqual(@as(u8, 0), forward.forwards_remaining);
                         return error.GroupLeaderUnavailable;
@@ -8762,6 +8773,25 @@ fn consumerTests() type {
                 try std.testing.expectError(error.GroupLeaderUnavailable, executeMultiTableCommitWithOptions(std.testing.allocator, compact_source, worker, @splat(36), 10, 11, &expiry, .write, null, .{}));
                 try std.testing.expectEqual(@as(usize, 1), owner_writer.calls);
                 try std.testing.expectEqual(@as(usize, 2), owned_worker.resolves.items.len);
+                for (owned_worker.resolves.items) |decision| try std.testing.expectEqual(.aborted, decision.status);
+                compact.checks = 0;
+                scope.requirement = .compare;
+                const begins = owned_worker.begins.items.len;
+                const unfenced = [_]TableCommitRequest{
+                    .{ .table_name = "docs", .writes = &.{.{ .key = "doc:a", .value = "{}" }} },
+                    .{ .table_name = "audit", .deletes = &.{"child"} },
+                };
+                try std.testing.expectError(error.TopologyChanged, executeMultiTableCommitWithOptions(std.testing.allocator, compact_source, worker, @splat(37), 10, 11, &unfenced, .write, null, .{}));
+                try std.testing.expectEqual(begins, owned_worker.begins.items.len);
+
+                compact.checks = 0;
+                owner_writer.compare = true;
+                const fenced = [_]TableCommitRequest{
+                    .{ .table_name = "docs", .predicates = &.{.{ .key = "doc:a", .expected_version = 1 }} },
+                    .{ .table_name = "audit", .deletes = &.{"child"} },
+                };
+                try std.testing.expectError(error.GroupLeaderUnavailable, executeMultiTableCommitWithOptions(std.testing.allocator, compact_source, worker, @splat(38), 10, 11, &fenced, .write, null, .{}));
+                try std.testing.expectEqual(@as(usize, 2), owner_writer.calls);
                 for (owned_worker.resolves.items) |decision| try std.testing.expectEqual(.aborted, decision.status);
             }
             compact.supports_batch = false;

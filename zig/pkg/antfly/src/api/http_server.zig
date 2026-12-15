@@ -6672,7 +6672,7 @@ pub const ApiHttpServer = struct {
             else => std.log.warn("backup cohort recovery deferred err={s}", .{@errorName(err)}),
         };
         self.scheduleMemoryOnce() catch |err| switch (err) {
-            error.UnsupportedOperation, error.MemoryRevisionConflict, error.MemoryCommitPending, error.MemoryRetryNotReady, error.StoredDestinationAuthorizationRevoked, error.StoredDestinationCredentialUnsupported, error.GroupLeaderUnavailable, error.TableNotFound => {},
+            error.UnsupportedOperation, error.MemoryRevisionConflict, error.MemoryCommitPending, error.MemoryRetryNotReady, error.StoredDestinationAuthorizationRevoked, error.StoredDestinationCredentialUnsupported, error.GroupLeaderUnavailable, error.NotLeader, error.ShardWorkChanged, error.TableNotFound => {},
             else => std.log.warn("native memory maintenance deferred err={s}", .{@errorName(err)}),
         };
         self.advanceRelationalActivationOnce() catch |err| switch (err) {
@@ -6953,26 +6953,64 @@ pub const ApiHttpServer = struct {
         defer self.source.freeAdminSnapshot(&snapshot);
         if (snapshot.ranges.len == 0) return;
         const owner_range = snapshot.ranges[self.memory_range_cursor.fetchAdd(1, .monotonic) % snapshot.ranges.len];
-        if (self.cfg.relational_maintenance_leadership) |leadership| {
-            if (!leadership.isLocalLeader(owner_range.group_id)) return;
-        } else if (self.cfg.deployment_mode != .standalone) return;
+        // The control row serializes all memory mutations. A split must
+        // leave scheduling with the shard that actually owns that key.
+        if (std.mem.lessThan(u8, "control", owner_range.start_key) or
+            (owner_range.end_key != null and !std.mem.lessThan(u8, "control", owner_range.end_key.?))) return;
         var arena = std.heap.ArenaAllocator.init(self.alloc);
         defer arena.deinit();
         const a = arena.allocator();
         const table = for (snapshot.tables) |entry| {
-            if (entry.table_id == owner_range.table_id) break entry.name;
+            if (entry.table_id == owner_range.table_id) break entry;
         } else return;
-        const control = (try reader.lookup(a, table, "control", .{}, .read_index)) orelse return;
+        var deadline: MemoryWorkDeadline = .{
+            .server = self,
+            .group_id = owner_range.group_id,
+            .end = platform_time.monotonicNs() +| MemoryWorkDeadline.finalization_ns,
+        };
+        // A local hint avoids quorum admission and work claims for ordinary
+        // tables. Only the authoritative read below can supply a work revision.
+        var hint = (try reader.lookupGroupLocal(a, owner_range.group_id, table.name, "control", .{ .execution_deadline_ns = deadline.end }, .stale)) orelse return;
+        defer hint.deinit(a);
+        const hint_json = module.engine.decodeRow(a, hint.json) catch return;
+        const observed = std.json.parseFromSliceLeaky(module.memory.types.State, a, hint_json, .{}) catch return;
+        if (observed.space.len == 0) return;
+        const work_context: api_operation.RequestContext = .{ .deadline_ns = deadline.end, .native_service = .memory };
+        if (self.source.vtable.system_catalog != null) {
+            const target: system_catalog.Target = .{
+                .database = observed.database,
+                .namespace = observed.namespace,
+                .table = try std.fmt.allocPrint(a, "memory_{s}", .{observed.space}),
+            };
+            target.validate() catch return;
+            const binding_bytes = try self.source.systemCatalog(a, work_context, .{ .resolve = target });
+            const binding = (try std.json.parseFromSliceLeaky(?system_catalog.ResolvedTable, a, binding_bytes, .{ .ignore_unknown_fields = true })) orelse return;
+            if (binding.native_service != .memory or binding.table_id != table.table_id or !std.mem.eql(u8, binding.name, table.name)) return;
+        } else if (self.cfg.deployment_mode != .standalone) return;
+        if (self.cfg.relational_maintenance_leadership) |leadership| {
+            if (leadership.vtable.transaction_work) |capture| {
+                switch (try capture(leadership.ptr, owner_range.group_id, work_context)) {
+                    .unavailable => return,
+                    .owned => |token| deadline.authority = .{ .table_id = table.table_id, .group_id = owner_range.group_id, .token = token },
+                    .fallback => {},
+                }
+            }
+        }
+        deadline.checkAt(platform_time.monotonicNs()) catch |err| switch (err) {
+            error.NotLeader => return,
+            else => return err,
+        };
+        var control = (try reader.lookup(a, table.name, "control", .{ .execution_deadline_ns = deadline.end }, .read_index)) orelse return;
+        defer control.deinit(a);
         const control_json = module.engine.decodeRow(a, control.json) catch return;
         const state = std.json.parseFromSliceLeaky(module.memory.types.State, a, control_json, .{}) catch return;
-        if (state.space.len == 0) return;
-        var deadline: MemoryWorkDeadline = .{ .server = self, .group_id = owner_range.group_id, .end = platform_time.monotonicNs() +| MemoryWorkDeadline.finalization_ns };
+        if (state.space.len == 0 or (state.table_id != 0 and state.table_id != table.table_id)) return;
         const context: module.memory.Context = .{ .check_ptr = &deadline, .check_fn = MemoryWorkDeadline.check, .principal = state.owner, .admin = false, .now_ms = @intCast(platform_time.realtimeNs() / std.time.ns_per_ms) };
-        var adapter: module.engine.Routed = .{ .table = table, .reads = reader, .writes = writer, .index_catalog = self.memoryIndexCatalog(), .context = context };
+        var adapter: module.engine.Routed = .{ .table = table.name, .reads = reader, .writes = writer, .index_catalog = self.memoryIndexCatalog(), .context = context, .transaction_committer = deadline.committer() };
         adapter.request = .{ .deadline_ns = deadline.end };
         const entry = try self.memory_work_cursors.getOrPut(self.alloc, owner_range.table_id);
         if (!entry.found_existing) entry.value_ptr.* = .{};
-        var work: MemoryWorkExecution = .{ .server = self, .alloc = a, .table = table, .state = state, .context = context, .deadline = &deadline };
+        var work: MemoryWorkExecution = .{ .server = self, .alloc = a, .table = table.name, .state = state, .context = context, .deadline = &deadline };
         try @import("antfly_local_sources").memory_scheduling.advance(adapter.backend(), a, context.now_ms, state, entry.value_ptr, .{ .ptr = &work, .execute = MemoryWorkExecution.execute });
     }
     fn memoryClockMs() i64 {
@@ -6986,6 +7024,17 @@ pub const ApiHttpServer = struct {
         server: *ApiHttpServer,
         group_id: u64,
         end: u64,
+        authority: ?@import("group_work_ownership.zig").OwnedTransaction = null,
+        fn committer(self: *@This()) ?@import("memory.zig").engine.TransactionCommitter {
+            return if (self.authority != null) .{ .ptr = self, .commit = commit } else null;
+        }
+        fn commit(ptr: *anyopaque, a: std.mem.Allocator, tables: []const @import("distributed_txn.zig").TableCommitRequest, sync_level: db_mod.types.SyncLevel, context: api_operation.RequestContext) !?@import("distributed_txn.zig").CommitOutcome {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            try self.checkAt(platform_time.monotonicNs());
+            const source = self.server.cfg.relational_maintenance_leadership orelse return error.NotLeader;
+            const publish = source.vtable.commit_control_update orelse return error.NotLeader;
+            return publish(source.ptr, a, self.authority orelse return error.NotLeader, tables, sync_level, context);
+        }
         fn beginProcessing(self: *@This(), now: u64) u64 {
             const inference_end = now +| inference_ns;
             self.end = inference_end +| finalization_ns;
@@ -7005,9 +7054,11 @@ pub const ApiHttpServer = struct {
             try self.checkAt(platform_time.monotonicNs());
         }
         fn checkAt(self: *@This(), now: u64) !void {
-            if (self.server.cfg.relational_maintenance_leadership) |leadership| {
-                if (!leadership.isLocalLeader(self.group_id)) return error.NotLeader;
-            } else if (self.server.cfg.deployment_mode != .standalone) return error.NotLeader;
+            if (self.authority == null) {
+                if (self.server.cfg.relational_maintenance_leadership) |leadership| {
+                    if (!leadership.isLocalLeader(self.group_id)) return error.NotLeader;
+                } else if (self.server.cfg.deployment_mode != .standalone) return error.NotLeader;
+            }
             if (now >= self.end) return error.DeadlineExceeded;
         }
     };
@@ -7030,7 +7081,7 @@ pub const ApiHttpServer = struct {
             context.now_ms = @intCast(platform_time.realtimeNs() / std.time.ns_per_ms);
             context.clock_ms_fn = memoryClockMs;
             try context.check();
-            var adapter: module.engine.Routed = .{ .table = table, .reads = server.table_reads.?, .writes = server.table_writes.?, .index_catalog = server.memoryIndexCatalog(), .context = context };
+            var adapter: module.engine.Routed = .{ .table = table, .reads = server.table_reads.?, .writes = server.table_writes.?, .index_catalog = server.memoryIndexCatalog(), .context = context, .transaction_committer = work.deadline.committer() };
             adapter.request = .{ .deadline_ns = work.deadline.end };
             const inference_deadline = try work.deadline.beginExecution(adapter.backend(), a, platform_time.monotonicNs(), context.now_ms, state, pending);
             const executor = if (pending) |item| item.execution_principal else state.execution_principal;
@@ -27387,11 +27438,24 @@ pub const ApiHttpServer = struct {
         context.native_service = .memory;
         const body = try tables_api.encodeStoredCreateTableRequestAlloc(alloc, create);
         defer alloc.free(body);
-        const result = try self.source.systemCatalog(alloc, context, .{ .native_memory_create = .{
+        const result = self.source.systemCatalog(alloc, context, .{ .native_memory_create = .{
             .mutation = .{ .action = .create, .kind = .table, .database = target.database, .namespace = target.namespace, .name = target.table },
             .physical_name = physical,
             .create_table_json = body,
-        } });
+        } }) catch |err| switch (err) {
+            error.MetadataMutationOutcomeUnknown => {
+                // Provision the control row only after a fresh catalog read
+                // identifies the service-owned binding for this attempt.
+                const observed = self.source.systemCatalog(alloc, context, .{ .resolve = target }) catch return err;
+                defer alloc.free(observed);
+                var resolved = try std.json.parseFromSlice(?system_catalog.ResolvedTable, alloc, observed, .{ .ignore_unknown_fields = true });
+                defer resolved.deinit();
+                const bound = resolved.value orelse return err;
+                if (bound.native_service != .memory or !std.mem.eql(u8, bound.name, physical)) return err;
+                return;
+            },
+            else => return err,
+        };
         alloc.free(result);
     }
 

@@ -1272,6 +1272,7 @@ fn AdapterFor(comptime Group: type) type {
                 .restore_coordinator_apply,
                 .restore_coordinator_ack,
                 => return retryUnapplied(&session, request, submitBackupRestore, .{ a, request, input }),
+                .native_memory_create => |create| return retryUnapplied(&session, request, operations.createNativeMemory, .{ a, request, create }),
                 .mutate => |mutation| {
                     if (!supportsOrdinaryCatalogMutation(mutation.mutation)) return error.UnsupportedOperation;
                     return retryUnapplied(&session, request, mutateOrdinaryCatalog, .{ a, request, mutation });

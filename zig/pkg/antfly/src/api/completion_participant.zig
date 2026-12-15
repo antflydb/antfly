@@ -44,6 +44,7 @@ pub const OwnedPrepare = struct {
     group: u64,
     table_id: u64,
     key: []const u8,
+    requirement: enum { delete, compare } = .delete,
     writer: group_ops.RoutedRaftBatchWriter,
     context: operation.RequestContext,
 };

@@ -18,6 +18,7 @@
 import hashlib
 import json
 import os
+import shutil
 import signal
 import subprocess
 import tempfile
@@ -25,7 +26,7 @@ import threading
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from urllib.parse import quote
+from urllib.parse import quote, urljoin
 
 import pytest
 import requests
@@ -1643,6 +1644,157 @@ def test_distributed_materialized_view_lifecycle(three_by_three_backup_cluster):
             timeout=15,
         )
         assert not_found.json().get("code") == "42P01", not_found.text
+
+
+@_replication_backends(auth_enabled=True)
+def test_distributed_memory_worker_recovers_on_cold_data_majority(
+    three_by_three_backup_cluster,
+):
+    cluster = three_by_three_backup_cluster
+    space = "worker_recovery"
+    collection = "/memory/v1/spaces"
+    path = f"{collection}/{space}"
+    survivors = (1, 2)
+    # Each process bootstraps its own salted verifier. Seed a common synthetic
+    # credential so the durable grants can be checked after changing workers.
+    for proc in cluster.data_procs:
+        proc.kill()
+    for proc in cluster.data_procs:
+        proc.wait(timeout=10)
+    auth_roots = [
+        cluster.root / f"data-{node_id}" / "metadata" / "auth"
+        for node_id in cluster.data_node_ids
+    ]
+    source, *destinations = auth_roots
+    for destination in destinations:
+        shutil.rmtree(destination)
+        shutil.copytree(source, destination, ignore=shutil.ignore_patterns("*.lock"))
+    with ThreadPoolExecutor(max_workers=len(auth_roots)) as pool:
+        restarts = [
+            pool.submit(cluster.restart_crashed_node, metadata=False, index=index)
+            for index in range(len(auth_roots))
+        ]
+        for restart in restarts:
+            restart.result()
+
+    with requests.Session() as session:
+        session.auth = ("admin", AUTH_BOOTSTRAP_PASSWORD)
+
+        def create():
+            # Provisioning the table and writing its control row can span
+            # placement readiness. Retry with the identical operation key.
+            response = session.post(
+                cluster.data_urls[0] + collection,
+                json={"space": space},
+                headers={"Idempotency-Key": "create-memory-space"},
+                timeout=15,
+            )
+            if response.status_code in (503, 504):
+                return None
+            assert response.ok, (
+                response.status_code,
+                response.text,
+                cluster.debug_logs(),
+            )
+            return response.json()
+
+        created = wait_until(create, timeout_s=45)
+        assert created, cluster.debug_logs()
+
+        def state(voter):
+            response = session.get(cluster.data_urls[voter] + path, timeout=10)
+            if response.status_code in (503, 504) or (
+                response.status_code == 409
+                and response.json().get("code") == "MemoryRevisionConflict"
+            ):
+                return None
+            assert response.ok, (
+                response.status_code,
+                response.text,
+                cluster.debug_logs(),
+            )
+            return response.json()["state"]
+
+        def advanced(voter, after):
+            observed = state(voter)
+            return observed if observed and observed["revision"] > after else None
+
+        def schedule_retention(voter, retention_ms):
+            revision = None
+
+            def attempt():
+                nonlocal revision
+                if revision is None:
+                    observed = state(voter)
+                    if not observed:
+                        return None
+                    revision = observed["revision"]
+                response = session.patch(
+                    cluster.data_urls[voter] + path,
+                    json={
+                        "expected_revision": revision,
+                        "config": {"retention_ms": retention_ms},
+                    },
+                    headers={"Idempotency-Key": f"memory-retention-{revision}"},
+                    timeout=15,
+                )
+                if response.status_code in (503, 504):
+                    return None
+                if (
+                    response.status_code == 409
+                    and response.json().get("code") == "MemoryRevisionConflict"
+                ):
+                    revision = None
+                    return None
+                assert response.ok, (
+                    response.status_code,
+                    response.text,
+                    cluster.debug_logs(),
+                )
+                return response.json()
+
+            return wait_until(attempt, timeout_s=30)
+
+        initial_config = schedule_retention(0, 90000)
+        assert initial_config, cluster.debug_logs()
+        assert initial_config["revision"] > created["revision"]
+        warmed = wait_until(
+            lambda: advanced(0, initial_config["revision"]), timeout_s=45
+        )
+        assert warmed, cluster.debug_logs()
+
+        # Exercise a real peer scan from a server that has no replica yet.
+        with cluster.additional_data_frontend() as (frontend, log, _):
+
+            def read_changes():
+                response = session.get(
+                    urljoin(frontend, f"{path}/changes"),
+                    params={"start": "beginning", "limit": 16},
+                    timeout=10,
+                )
+                if response.status_code in (503, 504):
+                    return None
+                assert response.ok, (response.status_code, response.text, log)
+                return response.json()
+
+            feed = wait_until(read_changes, timeout_s=30)
+            assert feed, cluster.debug_logs()
+            assert any(
+                event["kind"] == "configuration_changed"
+                and event["revision"] == initial_config["revision"]
+                for event in feed["items"]
+            ), feed
+
+        cluster.restart_cold_majority(metadata=False, voters=survivors)
+        configured = schedule_retention(survivors[0], 60000)
+        assert configured, cluster.debug_logs()
+        for voter in survivors:
+            progressed = wait_until(
+                lambda: advanced(voter, configured["revision"]), timeout_s=45
+            )
+            assert progressed, cluster.debug_logs()
+            assert progressed["table_id"] == warmed["table_id"]
+            assert progressed["config"]["retention_ms"] == 60000
 
 
 @_replication_backends(auth_enabled=True)

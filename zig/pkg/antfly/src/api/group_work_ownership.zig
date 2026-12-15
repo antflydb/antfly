@@ -38,6 +38,15 @@ pub const ReplicatedWork = union(enum) {
 
 pub const GenerationGc = @import("antfly_local_sources").storage_db_relational_integrity_generation_retirement.GcCommand;
 
+const transaction = @import("antfly_local_sources").api_local_transaction_contract;
+const SyncLevel = @import("antfly_local_sources").storage_db_types.SyncLevel;
+
+pub const OwnedTransaction = struct {
+    table_id: u64,
+    group_id: u64,
+    token: WorkToken,
+};
+
 pub const Source = struct {
     ptr: *anyopaque,
     vtable: *const VTable,
@@ -45,6 +54,8 @@ pub const Source = struct {
     pub const VTable = struct {
         is_local_leader: *const fn (ptr: *anyopaque, group_id: u64) bool,
         native_local: ?*const fn (*anyopaque, std.mem.Allocator, NativeSelection, RequestContext) anyerror!bool = null,
+        transaction_work: ?*const fn (*anyopaque, u64, RequestContext) anyerror!ReplicatedWork = null,
+        commit_control_update: ?*const fn (*anyopaque, std.mem.Allocator, OwnedTransaction, []const transaction.TableCommitRequest, SyncLevel, RequestContext) anyerror!?transaction.CommitOutcome = null,
         replicated_work: ?*const fn (*anyopaque, u64, RequestContext) anyerror!ReplicatedWork = null,
         publish_generation_gc: ?*const fn (*anyopaque, std.mem.Allocator, []const u8, GenerationGc, WorkToken, RequestContext) anyerror!void = null,
     };

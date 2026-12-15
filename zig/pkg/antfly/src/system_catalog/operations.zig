@@ -1127,6 +1127,15 @@ test "system catalog table create preparation owns one validated request across 
     try std.testing.expectError(error.InvalidCreateTableRequest, prepareCreateRequest(alloc, .{ .mutation = .{ .kind = .table, .action = .create, .name = "items" }, .create_table_json = "{\"num_shards\":0}" }));
 }
 
+pub fn createNativeMemory(svc: anytype, alloc: std.mem.Allocator, context: operation.RequestContext, request: Request) ![]u8 {
+    if (!context.setting_admin or request.mutation.kind != .table or request.mutation.action != .create) return error.Forbidden;
+    var admitted = context;
+    admitted.native_service = .memory;
+    var owned = request;
+    owned.mutation.native_service = .memory;
+    return mutate(svc, alloc, admitted, owned);
+}
+
 pub fn mutate(svc: anytype, alloc: std.mem.Allocator, context: operation.RequestContext, request: Request) ![]u8 {
     return mutateOrPrepare(svc, alloc, context, request, null);
 }
@@ -3684,14 +3693,7 @@ pub fn call(svc: anytype, alloc: std.mem.Allocator, context: operation.RequestCo
         .sql_sequence_counter_mutate,
         .sql_sequence_counter_outcome,
         => callSqlSequence(svc, alloc, context, input),
-        .native_memory_create => |request| blk: {
-            if (!context.setting_admin) return error.Forbidden;
-            var admitted = context;
-            admitted.native_service = .memory;
-            var owned = request;
-            owned.mutation.native_service = .memory;
-            break :blk mutate(svc, alloc, admitted, owned);
-        },
+        .native_memory_create => |request| createNativeMemory(svc, alloc, context, request),
         .mutate => |request| mutate(svc, alloc, context, request),
     };
 }

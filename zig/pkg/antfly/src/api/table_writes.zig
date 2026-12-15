@@ -23281,9 +23281,9 @@ pub const ProvisionedTableWriteSource = struct {
         }
     };
 
-    pub fn commitWithOwnedPrepare(self: *ProvisionedTableWriteSource, alloc: std.mem.Allocator, tables: []const distributed_txn.TableCommitRequest, scope: *const distributed_txn.OwnedPrepare) !?distributed_txn.CommitOutcome {
+    pub fn commitWithOwnedPrepare(self: *ProvisionedTableWriteSource, alloc: std.mem.Allocator, tables: []const distributed_txn.TableCommitRequest, sync_level: db_mod.types.SyncLevel, scope: *const distributed_txn.OwnedPrepare) !?distributed_txn.CommitOutcome {
         const io = if (self.backend_runtime) |runtime| runtime.io() else null;
-        return self.commitTransactionInCatalog(self.catalog, alloc, nextTxnId(io), nextTxnTimestamp(io), tables, .write, .ephemeral, scope.context.cancellation, scope);
+        return self.commitTransactionInCatalog(self.catalog, alloc, nextTxnId(io), nextTxnTimestamp(io), tables, sync_level, .ephemeral, scope.context.cancellation, scope);
     }
 
     fn commitTransactionInCatalog(
