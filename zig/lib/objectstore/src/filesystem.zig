@@ -60,20 +60,62 @@ pub const FilesystemClient = struct {
 
     /// Offline inspection must not create buckets or clean staging files.
     /// Read the complete payload through the same pinned reader as serving.
-    pub const ProtectedVerifier = struct {
+    pub const ProtectedObjects = struct {
         allocator: Allocator,
         codec: *sealed.Codec,
 
-        pub fn init(alloc: Allocator, comptime pages: type, root_key: *const [32]u8) !ProtectedVerifier {
+        pub fn init(alloc: Allocator, comptime pages: type, root_key: *const [32]u8) !ProtectedObjects {
             return .{ .allocator = alloc, .codec = try sealed.Codec.create(alloc, pages, object_header_len, encodeObjectHeader, root_key) };
         }
 
-        pub fn deinit(self: *ProtectedVerifier) void {
+        pub fn deinit(self: *ProtectedObjects) void {
             self.codec.destroy(self.allocator);
             self.* = undefined;
         }
 
-        pub fn verify(self: *const ProtectedVerifier, io: std.Io, file: std.Io.File, bucket: []const u8, key: []const u8, scratch: []u8) !struct { length: u64, aes256_gcm: bool } {
+        /// Stream one committed object into an unpublished destination.
+        /// Plaintext is accepted only when the caller selects the released
+        /// format explicitly. An encrypted read has no downgrade path.
+        pub const Origin = union(enum) {
+            plaintext,
+            protected: *const ProtectedObjects,
+        };
+
+        pub fn copy(self: *const ProtectedObjects, io: std.Io, origin: Origin, file: std.Io.File, output: std.Io.File, bucket: []const u8, key: []const u8) !void {
+            try validateBucket(bucket);
+            try validateKey(key);
+            const binding = sealed.Binding{ .bucket = bucket, .key = key };
+            const codec = switch (origin) {
+                .plaintext => null,
+                .protected => |source| source.codec,
+            };
+            var header = try readObjectHeader(self.allocator, io, file, try file.length(io), codec, binding, null, null);
+            defer {
+                std.crypto.secureZero(u8, header.content_type);
+                header.deinit(self.allocator);
+            }
+            const Payload = struct {
+                io: std.Io,
+                header: *const ObjectHeader,
+                fn read(ptr: *anyopaque, offset: u64, out: []u8) !usize {
+                    const p: *@This() = @ptrCast(@alignCast(ptr));
+                    // Encrypted metadata follows the logical EOF.
+                    if (offset >= p.header.content_length) return 0;
+                    const n = @min(out.len, p.header.content_length - offset);
+                    return p.header.reader.readPositionalAll(p.io, out[0..n], p.header.data_offset + offset);
+                }
+                fn validate(_: *anyopaque) !void {}
+            };
+            var payload = Payload{ .io = io, .header = &header };
+            const input: sealed.Input = .{ .source = .{ .size = header.content_length, .ptr = &payload, .read_at = Payload.read, .validate = Payload.validate } };
+            var buffer: [64 * 1024]u8 = undefined;
+            var writer = output.writer(io, &buffer);
+            const digest = try self.codec.write(self.allocator, io, &self.codec.key, binding, &writer.interface, input, header.content_type, null);
+            if (!std.meta.eql(digest, header.etag)) return error.ChecksumMismatch;
+            try writer.end();
+        }
+
+        pub fn verify(self: *const ProtectedObjects, io: std.Io, file: std.Io.File, bucket: []const u8, key: []const u8, scratch: []u8) !struct { length: u64, aes256_gcm: bool } {
             try validateBucket(bucket);
             try validateKey(key);
             if (scratch.len == 0) return error.InvalidArgument;

@@ -3199,8 +3199,48 @@ Install the successor keyring on every owner before restarting. Rewrap
 keeps the namespace and existing object bytes stable. Keep the envelope
 and lock with each retained copy. Older copies may require the previous
 keyring. This policy rejects S3 and GCS placement. Existing plaintext
-migration, root data-key replacement, remote object encryption and fleet
-inventory remain separate work.
+objects and data-key replacement use the offline copy procedure below.
+Remote object encryption and fleet coverage require separate qualification.
+
+#### Copying a filesystem artifact root
+
+Use an immutable snapshot or stop all writers, collection and envelope
+rotation for the whole operation. Drain retained hard-linked query
+generations before migrating. Resolve pending uploads and check the
+catalog against the source inventory. Keep both volumes encrypted, with
+enough space for a complete second copy. Use absolute paths and a new
+destination outside the source tree, with an existing parent directory.
+
+```sh
+antfly storage encrypt-artifacts /snapshots/plain /srv/objects/private /keys/first.json
+antfly storage rekey-artifacts /srv/objects/private "$NAMESPACE" /keys/first.json /srv/objects/replacement /keys/next.json
+```
+
+The first command accepts released `AFOBJ001` filesystem objects. The
+second authenticates a protected source using its namespace and keyring.
+Set `NAMESPACE` from the first report when running the commands in sequence.
+Each creates a fresh data key and namespace, streams committed objects,
+checks logical SHA-256 ETags and preserves their content types. Operational
+inventory, locks and upload floors retain their filesystem representation.
+The commands reject symbolic links, unfinished uploads and files under
+`native-query-links`. The optional `--max-input-bytes N` bounds source
+file bytes, including metadata, and defaults to 64 GiB.
+
+The copier reopens the staged root, runs the complete artifact audit,
+checks source file generations again and publishes by atomic rename
+without replacing an existing destination. Save the JSON result as
+[retirement evidence](../docs/reference/backup-preflight.md#filesystem-artifact-and-logical-replication-roots).
+After an interruption, inspect any published destination before retrying.
+An unpublished `.antfly-object-copy-*` directory is incomplete and must
+never be mounted. Retry from the unchanged source with a fresh destination.
+
+This operation copies storage only. It leaves the source and catalog
+untouched. Existing lake locators pin both location and namespace and
+cannot follow the copy automatically. Retain the old root and its keys
+until dependent generations expire or are rebuilt and republished for
+the new location. Verify recovery and account for both copies before
+retiring keys. Replication spools use a separate identity and are outside
+these commands.
 
 The stripped Debug [packaged test](e2e/antfly/test_lake_sql.py)
 publishes a full-text index over Parquet, checks the physical object

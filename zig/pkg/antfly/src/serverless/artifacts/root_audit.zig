@@ -93,21 +93,39 @@ fn spoolPayload(fs: *const Fs, io: std.Io, file: std.Io.File, path: []const u8, 
     try counts.record(reader.length, reader.suite == .aes_256_gcm);
 }
 
-const Verifier = @import("objectstore").FilesystemClient.ProtectedVerifier;
+const Verifier = @import("objectstore").FilesystemClient.ProtectedObjects;
 
-fn objectPayload(verifier: *const Verifier, io: std.Io, file: std.Io.File, path: []const u8, counts: *Counts, scratch: []u8) !void {
+pub const ObjectBinding = struct { bucket: []const u8, key: []const u8 };
+
+/// Null denotes operational metadata, never an unrecognized payload.
+pub fn objectBinding(io: std.Io, file: std.Io.File, path: []const u8) !?ObjectBinding {
     var parts = std.mem.splitScalar(u8, path, '/');
     if (!std.mem.eql(u8, parts.next().?, "buckets")) return error.InvalidArtifactId;
     const bucket = parts.next() orelse return error.InvalidArtifactId;
     const kind = parts.next() orelse return error.InvalidArtifactId;
     const key = parts.rest();
-    if (std.mem.eql(u8, kind, "artifact-inventory")) return;
-    if ((std.mem.eql(u8, kind, "locks") or (std.mem.eql(u8, kind, "objects") and std.mem.startsWith(u8, key, ".upload-fences-v1/locks/"))) and try file.length(io) == 0) return;
-    if (std.mem.eql(u8, kind, "objects") and std.mem.startsWith(u8, key, floor_prefix)) return verifyFloor(io, file, key[floor_prefix.len..]);
+    if (bucket.len == 0 or key.len == 0) return error.InvalidArtifactId;
+    if (std.mem.eql(u8, kind, "artifact-inventory")) {
+        var segments = std.mem.splitScalar(u8, key, '/');
+        while (segments.next()) |segment| {
+            if (std.mem.eql(u8, segment, "native-query-links")) return error.LinkedGenerationRequiresDrain;
+        }
+        return null;
+    }
+    if ((std.mem.eql(u8, kind, "locks") or (std.mem.eql(u8, kind, "objects") and std.mem.startsWith(u8, key, ".upload-fences-v1/locks/"))) and try file.length(io) == 0) return null;
+    if (std.mem.eql(u8, kind, "objects") and std.mem.startsWith(u8, key, floor_prefix)) {
+        try verifyFloor(io, file, key[floor_prefix.len..]);
+        return null;
+    }
     // A leftover staging file has no committed object binding. Do not accept
     // it as evidence of a fully authenticated copy.
     if (!std.mem.eql(u8, kind, "objects")) return error.InvalidArtifactId;
-    const result = try verifier.verify(io, file, bucket, key, scratch);
+    return .{ .bucket = bucket, .key = key };
+}
+
+fn objectPayload(verifier: *const Verifier, io: std.Io, file: std.Io.File, path: []const u8, counts: *Counts, scratch: []u8) !void {
+    const binding = try objectBinding(io, file, path) orelse return;
+    const result = try verifier.verify(io, file, binding.bucket, binding.key, scratch);
     try counts.record(result.length, result.aes256_gcm);
 }
 

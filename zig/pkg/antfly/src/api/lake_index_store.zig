@@ -378,3 +378,65 @@ test "external lake native protected filesystem objects stream, rewrap and authe
     try std.testing.expectError(error.AuthenticationFailed, retained.opened.client.getObject("test-bucket", "second", .{ .range = .{ .offset = 100, .length = 1 } }));
     try std.testing.expectError(error.ArtifactKeyRequired, local.serverless_object_store_support.OpenedObjectStore.initFileRoot(a, root, "test-bucket", "", .{}, null));
 }
+
+test "external lake native released filesystem objects migrate and replace data keys without losing logical metadata" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    const Fs = @import("../serverless/artifacts/fs_store.zig").FsStore;
+    const copy = @import("../serverless/artifacts/root_copy.zig");
+    const Client = @import("objectstore").FilesystemClient;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const paths = arena.allocator();
+    const base = try tmp.dir.realPathFileAlloc(io, ".", paths);
+    const source = try std.fs.path.join(paths, &.{ base, "plain" });
+    const first = try std.fs.path.join(paths, &.{ base, "first" });
+    const second = try std.fs.path.join(paths, &.{ base, "second" });
+    const ring = try std.fs.path.join(paths, &.{ base, "ring" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "ring", .data =
+        \\{"active":"a","keys":[{"id":"a","key":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]}
+    });
+    const bytes = try a.alloc(u8, 2 * 1024 * 1024 + 17);
+    defer a.free(bytes);
+    io.random(bytes);
+    const mime = "application/private-index";
+    var expected: [64]u8 = undefined;
+    {
+        var plain = try Client.initWithIo(a, source, io);
+        defer plain.deinit();
+        var client = plain.client();
+        try client.makeBucket("indexes");
+        var result = try client.putObject("indexes", "nested/full", bytes, .{ .content_type = mime });
+        defer result.deinit(a);
+        @memcpy(&expected, result.etag.?);
+        var empty = try client.putObject("indexes", "empty", "", .{});
+        defer empty.deinit(a);
+    }
+    var previous: [32]u8 = @splat(0);
+    for ([_][]const u8{ first, second }, 0..) |root, i| {
+        const report = try copy.run(a, io, if (i == 0) source else first, if (i == 0) .plaintext else .{ .protected = .{ .namespace = previous, .keyring = ring } }, root, ring, 1 << 24);
+        defer a.free(report);
+        const result = try std.json.parseFromSlice(struct { namespace: []const u8, verified_object_count: u64, logical_bytes: u64 }, a, report, .{ .ignore_unknown_fields = true });
+        defer result.deinit();
+        try std.testing.expectEqual(@as(u64, 2), result.value.verified_object_count);
+        try std.testing.expectEqual(@as(u64, bytes.len), result.value.logical_bytes);
+        var namespace: [32]u8 = undefined;
+        _ = try std.fmt.hexToBytes(&namespace, result.value.namespace);
+        try std.testing.expect(!std.meta.eql(previous, namespace));
+        previous = namespace;
+        var mounted = try Fs.openArtifacts(a, root, ring, namespace);
+        defer mounted.deinit();
+        var protected = try Client.initProtected(a, root, local.common_authenticated_pages, &mounted.mount.?.key);
+        defer protected.deinit();
+        var client = protected.client();
+        var full = try client.getObject("indexes", "nested/full", .{ .if_match_etag = &expected });
+        defer full.deinit(a);
+        try std.testing.expectEqualSlices(u8, bytes, full.body);
+        try std.testing.expectEqualStrings(mime, full.metadata.content_type.?);
+        var empty = try client.getObject("indexes", "empty", .{});
+        defer empty.deinit(a);
+        try std.testing.expectEqual(@as(usize, 0), empty.body.len);
+    }
+}

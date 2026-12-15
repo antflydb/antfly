@@ -7092,6 +7092,22 @@ def test_protected_lake_index_survives_rewrap_and_cold_restart(tmp_path):
             assert b"prefix-00001" not in data and b"AFOBJ001" not in data
         old = check_retained_root(binary, directory, namespace, current, "first")
         assert old["verified_object_count"] > 0
+        # A data-key replacement rewrites every sealed generation. The live
+        # catalog stays pinned to the original mount during this offline copy.
+        copied_root = tmp_path / "rekeyed"
+        copied = json.loads(
+            storage("rekey-artifacts", namespace, current, copied_root, successor)
+        )
+        assert copied["namespace"] != namespace
+        assert copied["wrapping_key_id"] == "next"
+        for field in ("file_count", "verified_object_count", "logical_bytes"):
+            assert copied[field] == old[field]
+        for path, data in sealed.items():
+            replacement = (copied_root / path.relative_to(directory)).read_bytes()
+            if data:
+                assert replacement != data and replacement[-84:-80] == b"AFSR"
+            else:
+                assert not replacement
         envelope = directory / "artifact.key"
         old_envelope = envelope.read_bytes()
         wrong_namespace = bytes(b ^ 1 for b in bytes.fromhex(namespace)).hex()
@@ -7110,3 +7126,110 @@ def test_protected_lake_index_survives_rewrap_and_cold_restart(tmp_path):
         failed = False
     finally:
         server.stop(test_failed=failed)
+
+
+def test_offline_artifact_encryption_and_data_key_replacement(tmp_path):
+    binary = resolve_binary_path(os.environ.get("ANTFLY_BIN", str(DEFAULT_ANTFLY_BIN)))
+    source = tmp_path / "released"
+    destination = tmp_path / "protected"
+    replacement = tmp_path / "replacement"
+    current = tmp_path / "current.json"
+    successor = tmp_path / "successor.json"
+    for ring, name in ((current, "first"), (successor, "next")):
+        ring.touch(mode=0o600)
+        ring.write_text(
+            json.dumps(
+                {"active": name, "keys": [{"id": name, "key": os.urandom(32).hex()}]}
+            )
+        )
+    relative = Path("buckets/docs/objects/segments/body")
+    obj = source / relative
+    obj.parent.mkdir(parents=True)
+    payload = os.urandom(600001)
+    mime = b"application/private-index"
+    plain = (
+        b"AFOBJ001"
+        + struct.pack("<QI", len(payload), len(mime))
+        + hashlib.sha256(payload).hexdigest().encode()
+        + mime
+        + payload
+    )
+    obj.write_bytes(plain)
+    inventory = Path("buckets/docs/artifact-inventory")
+    fence = source / "buckets/docs/objects/.upload-fences-v1/floors" / ("ab" * 32)
+    fence.parent.mkdir(parents=True)
+    record = b"ASF1" + bytes.fromhex(fence.name) + struct.pack(">Q", 5)
+    record += hashlib.sha256(record).digest()
+    fence.write_bytes(record)
+
+    def run(*args, ok=True):
+        result = subprocess.run(
+            [binary, "storage", *args], capture_output=True, timeout=30
+        )
+        assert (result.returncode == 0) == ok, (args, result.stderr)
+        assert not list(tmp_path.glob(".antfly-object-copy-*"))
+        if ok:
+            return json.loads(result.stdout)
+
+    encrypt = ("encrypt-artifacts", source, destination, current)
+    run(*encrypt, "--max-input-bytes", str(len(plain)), ok=False)
+    run("encrypt-artifacts", source, source / "nested", current, ok=False)
+    assert not (source / "nested").exists()
+    obj.write_bytes(plain[:-1] + bytes([plain[-1] ^ 1]))
+    run(*encrypt, ok=False)
+    obj.write_bytes(plain)
+    for path in (
+        source / inventory / "native-query-links/old/file.sst",
+        source / "buckets/docs/staging/object.tmp",
+    ):
+        path.parent.mkdir(parents=True)
+        path.write_bytes(b"pending")
+        run(*encrypt, ok=False)
+        path.unlink()
+    link = source / "buckets/docs/objects/alias"
+    link.symlink_to(obj)
+    run(*encrypt, ok=False)
+    link.unlink()
+    assert not destination.exists()
+    first = run(*encrypt)
+    assert first["verified_object_count"] == 1 and first["logical_bytes"] == len(
+        payload
+    )
+    assert first["wrapping_key_id"] == "first"
+    assert first == run("verify-artifacts", destination, first["namespace"], current)
+    assert (destination / fence.relative_to(source)).read_bytes() == record
+    assert obj.read_bytes() == plain
+    run(*encrypt, ok=False)
+    run("encrypt-artifacts", destination, replacement, successor, ok=False)
+    run(
+        "rekey-artifacts",
+        destination,
+        "00" * 32,
+        current,
+        replacement,
+        successor,
+        ok=False,
+    )
+    rekey = (
+        "rekey-artifacts",
+        destination,
+        first["namespace"],
+        current,
+        replacement,
+        successor,
+    )
+    ciphertext = (destination / relative).read_bytes()
+    assert payload[:64] not in ciphertext and mime not in ciphertext
+    (destination / relative).write_bytes(bytes([ciphertext[0] ^ 1]) + ciphertext[1:])
+    run(*rekey, ok=False)
+    assert not replacement.exists()
+    (destination / relative).write_bytes(ciphertext)
+    second = run(*rekey)
+    assert second["wrapping_key_id"] == "next"
+    assert second["namespace"] != first["namespace"]
+    assert (replacement / relative).read_bytes() != ciphertext
+    assert first == run("verify-artifacts", destination, first["namespace"], current)
+    current.unlink()
+    assert second == run(
+        "verify-artifacts", replacement, second["namespace"], successor
+    )
