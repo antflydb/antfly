@@ -23,6 +23,7 @@ from passage_layout import (
     crossover,
     fixture,
     layout,
+    posting_costs,
     replay,
     vector_io,
 )
@@ -90,6 +91,16 @@ class LayoutTest(unittest.TestCase):
                     self.assertNotEqual(choice, "broad")
         with self.assertRaises(ValueError):
             replay(data, 8, "auto", offsets[::-1])
+
+    def test_gather_charges_each_distinct_directory_page(self):
+        # 220 scattered leaves need at least 220 CRCs alongside 3520
+        # membership bytes. Contiguous leaves share their payload pages.
+        for stride, metadata_pages in ((16, 2), (1, 1)):
+            query = dict(spans=[[i * stride, 1] for i in range(220)])
+            reads, pages, intervals = posting_costs(query, [0], 8, "gather")["gather"]
+            self.assertEqual(
+                (reads, pages, intervals), (2, metadata_pages + 1, [[0, 1]])
+            )
 
     def test_scattered_exact_cost(self):
         self.assertEqual(vector_io([]), (0, 0))

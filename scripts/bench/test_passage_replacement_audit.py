@@ -130,6 +130,33 @@ class AuditTest(unittest.TestCase):
                 "matching_rows",
             )
 
+    def test_incomplete_split_population_cannot_qualify(self):
+        for mode in ("matching_rows", "all_groups"):
+            log = (
+                trial()
+                .replace("matching_rows", mode)
+                .replace(
+                    "split_matching members=10 guarded=true",
+                    "split_route_budget members=10"
+                    if mode == "all_groups"
+                    else "split_matching members=10 guarded=true",
+                )
+            )
+            audit(log, mode)
+            truncated = f"split_reuse members=10 decoded=8\nsplit_diagnostic {mode}\n"
+            with self.assertRaises(ValueError):
+                audit(log + truncated, mode)
+
+    def test_matrix_diagnostics_cannot_qualify(self):
+        for marker in (
+            "passage_split_proof disabled=true",
+            "antfly_bench_split_member index=vec load=1 row=0",
+        ):
+            with self.assertRaises(ValueError):
+                audit(trial() + marker + "\n", "matching_rows")
+            with self.assertRaises(ValueError):
+                compare_images([images(True)], [images(False) + marker + "\n"])
+
     def test_inventory_probe_cannot_qualify(self):
         with self.assertRaisesRegex(ValueError, "journal inventory"):
             audit(trial() + "passage_replay_inventory foreground=2\n", "matching_rows")

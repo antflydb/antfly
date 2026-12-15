@@ -237,9 +237,15 @@ def posting_costs(query, selected, group, policy="auto", seek_pages=64):
         if route != "broad":
             membership = members * 4 + 12 * len(query["spans"])
             # Group CRCs or one CRC per payload page for gathering.
-            checksums = (
-                groups if route == "group" else (members * CODE + PAGE - 1) // PAGE
-            )
+            checksums = groups
+            if route == "gather":
+                # Directory entries cover all visited leaves, even empty ones.
+                # Count shared boundary pages once and skip unvisited gaps.
+                checksums = end = 0
+                for start, n in sorted(query["spans"]):
+                    first = max(end, start * CODE // PAGE)
+                    end = ((start + n) * CODE + PAGE - 1) // PAGE
+                    checksums += end - first
             metadata = membership + 4 * ((membership + PAGE - 1) // PAGE + checksums)
             reads += (metadata + SPAN - 1) // SPAN
             transferred += (metadata + PAGE - 1) // PAGE

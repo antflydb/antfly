@@ -385,6 +385,7 @@ class LifecycleProbes:
         ack_time,
         deadline,
         before_write_target=None,
+        before_write_applied=0,
     ):
         """Report first observed matching targeted hit and broad rank one separately."""
         self.record("ack", ack_seconds=ack_time - self.start)
@@ -393,7 +394,7 @@ class LifecycleProbes:
 
         def sample_catch_up():
             highest_target = before_write_target
-            highest_applied = 0
+            highest_applied = before_write_applied
             # On this single-writer replacement, observing the unique final row
             # proves the sequence sample that follows is from after its replay.
             while time.monotonic() < deadline:
@@ -526,11 +527,21 @@ def qualify(
                 "replacement preflight requires a successful empty result"
             )
         before_write_target = None
+        before_write_applied = 0
         if probes.scheduled or expected_initial_target is not None:
-            before_write_target = index_status()["dense_replay_target_sequence"]
+            initial = index_status()
+            before_write_target = initial["dense_replay_target_sequence"]
             if type(before_write_target) is not int or before_write_target < 0:
                 raise ValueError("invalid pre-write replacement target")
-            probes.record("sequence_preflight", target=before_write_target)
+            # Older preflight responses expose only the target.
+            before_write_applied = initial.get("dense_replay_applied_sequence", 0)
+            if type(before_write_applied) is not int or before_write_applied < 0:
+                raise ValueError("invalid pre-write applied sequence")
+            probes.record(
+                "sequence_preflight",
+                target=before_write_target,
+                applied=initial.get("dense_replay_applied_sequence"),
+            )
             if expected_initial_target is not None and (
                 type(expected_initial_target) is not int
                 or before_write_target != expected_initial_target
@@ -557,6 +568,7 @@ def qualify(
             ack_time=ack,
             deadline=ack + timeout,
             before_write_target=before_write_target,
+            before_write_applied=before_write_applied,
         )
     skipped = overlapping = completed_during_write = sequence_samples = 0
     replacement_errors = {"targeted": 0, "broad": 0, "status": 0}
