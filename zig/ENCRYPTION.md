@@ -4345,7 +4345,7 @@ column’s ciphertext is never an equality key.
 
 Managed reads and equijoins can group by direct columns and use
 `count(*)` or a built-in `count`, `sum`, `min`, `max` or `avg` on a
-single column of a supported SQL type. A protected grouping key or
+single supported scalar expression. A protected grouping key or
 aggregate argument requires its own decrypt grant even when the result
 contains only counts. Group keys resolve input names before output
 aliases. Buffered results recheck those grants before delivery.
@@ -4355,6 +4355,25 @@ can also use the supported aggregates. Every protected input requires
 its own decrypt grant even if the client sees only public IDs or a
 count. Nested aggregates, user-defined functions and subqueries in
 these predicates are outside this managed plaintext path.
+
+Managed SQL accepts searched `CASE`, `IN` and `NOT IN` in projections,
+filters, join conditions, grouping, ordering and supported aggregate
+arguments. An equijoin still needs a direct equality. Authorization
+checks all branches and list elements before opening a scan, including
+branches that SQL evaluation would skip. A list containing NULL
+produces unknown for an unmatched non-null value, even with `NOT IN`.
+
+Stripped Debug CLI `75c9944c34b5` passed the prepared cluster test
+on encrypted APFS. It checked conditional bytea projections across
+a left join, hidden inputs in conditional aggregates, mixed native
+and protected scans, grant changes and leader replacement. The client
+limits its cache to 56 prepared statements to leave room under the
+server's 64-statement limit. A second run added 256 protected 60 KiB
+values to each table. A conditional aggregate found the one matching
+pair, and `NOT IN` with a NULL list element contributed zero rows.
+The fixture observed spill during a wide join, verified cleanup and
+repeated the aggregate after leader replacement. Revocation on either
+side denied the statement.
 
 Direct reads and joins can return comparisons, Boolean combinations
 and null checks in the select list. Each protected operand requires a

@@ -5359,7 +5359,7 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
     ]
 
     def connect(auth):
-        return psycopg.connect(
+        connection = psycopg.connect(
             host=cluster.host,
             port=cluster.pgwire_ports[origin - 1],
             user=auth[0],
@@ -5368,6 +5368,10 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
             autocommit=True,
             connect_timeout=10,
         )
+        # Exercise more SQL shapes than the server's 64 named statements.
+        # Let psycopg retire old plans before preparing the next one.
+        connection.prepared_max = 56
+        return connection
 
     api = cluster.metadata_public_urls[origin - 1]
     tablespace = "managed_ranges"
@@ -5718,6 +5722,49 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
                 prepare=True,
             ).fetchall()
 
+        def conditional_projection():
+            # The protected result can originate on either side. A missing
+            # label and an unmatched NOT IN with a NULL entry stay distinct.
+            return reads.execute(
+                "SELECT r._id, CASE WHEN l.notes IS NULL THEN r.notes "
+                "WHEN l.visits = 13 THEN l.notes ELSE r.notes END, "
+                "l.notes IN (%s, r.notes), l.notes NOT IN (%s, NULL) "
+                "FROM range_records r LEFT JOIN range_labels l ON r._id = l._id "
+                "WHERE r.visits > 0 ORDER BY r.visits",
+                (label_marker, label_marker),
+                binary=True,
+                prepare=True,
+            ).fetchall()
+
+        def conditional_unreachable():
+            # Even with a matching first entry and a public true condition,
+            # the final list item and the ELSE branch require both grants.
+            return reads.execute(
+                "SELECT CASE WHEN r.visits > 0 THEN r.visits IN (r.visits, "
+                "CASE WHEN l.notes IS NULL THEN 0 ELSE 1 END) "
+                "ELSE r.notes IS NULL END " + joined + " WHERE r.visits > 0",
+                prepare=True,
+            ).fetchall()
+
+        def conditional_aggregate():
+            return reads.execute(
+                "SELECT sum(CASE WHEN l.notes IN (r.notes, %s) THEN l.visits ELSE 0 END), "
+                "count(CASE WHEN r.notes NOT IN (l.notes, %s) THEN r.notes END) "
+                + joined
+                + " WHERE r.visits > 0",
+                (label_marker, rows[0][2]),
+                prepare=True,
+            ).fetchone()
+
+        def mixed_conditional():
+            return reads.execute(
+                "SELECT n.score, l.visits FROM range_native n LEFT JOIN range_labels l "
+                "ON n.id = l._id AND l.notes IN (n.notes, %s) "
+                "ORDER BY CASE WHEN l.notes IS NULL THEN 0 ELSE 1 END",
+                (label_marker,),
+                prepare=True,
+            ).fetchall()
+
         def projected_truth_tests():
             # Both operands need grants even when the result reveals only
             # whether the right side matched an outer join.
@@ -5978,6 +6025,14 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
                 (split_key, None, None),
                 ("z-upper", False, False),
             ]
+            assert conditional_projection() == [
+                ("0-lower", label_marker, True, False),
+                (split_key, rows[1][2], None, None),
+                ("z-upper", rows[-1][2], False, None),
+            ]
+            assert conditional_unreachable() == [(True,), (True,)]
+            assert conditional_aggregate() == (13, 1)
+            assert mixed_conditional() == [(11, None), (9, 13)]
             assert projected_truth_tests() == [
                 (True, False, False, True, False, True),
                 (False, True, False, True, True, False),
@@ -6150,6 +6205,10 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
             filtered_count,
             filtered_join,
             projected_comparisons,
+            conditional_projection,
+            conditional_unreachable,
+            conditional_aggregate,
+            mixed_conditional,
             projected_truth_tests,
             projected_branch,
             projected_label,
@@ -6251,6 +6310,10 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
             filtered_count,
             filtered_join,
             projected_comparisons,
+            conditional_projection,
+            conditional_unreachable,
+            conditional_aggregate,
+            mixed_conditional,
             projected_truth_tests,
             projected_branch,
             projected_label,
@@ -6660,12 +6723,25 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
                         ).fetchall()
                     )
 
+                def wide_conditional():
+                    return reads.execute(
+                        "SELECT sum(CASE WHEN r.notes IN (l.notes, NULL) THEN 1 ELSE 0 END), "
+                        "count(CASE WHEN r.notes NOT IN (l.notes, NULL) THEN 1 END) "
+                        "FROM range_records r JOIN range_labels l ON r.visits = l.visits "
+                        "WHERE r.visits < 0",
+                        prepare=True,
+                    ).fetchone()
+
+                # A nonmatch against a list containing NULL is unknown, so
+                # the second expression contributes no rows even in sparse runs.
+                expected_conditional = (load_rows if dense_join else 1, 0)
                 expected_partition = (
                     [(load_rows, -1)]
                     if dense_join
                     else [(1, -load_rows), (load_rows - 1, -1)]
                 )
                 assert wide_partition() == expected_partition
+                assert wide_conditional() == expected_conditional
                 assert not list(spill_root.iterdir())
                 expected_groups = [(1, -i) for i in range(load_rows, 0, -1)]
                 assert sorted(wide_groups()) == expected_groups
@@ -6722,6 +6798,8 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
                     wide_groups()
                 with pytest.raises(psycopg.errors.InsufficientPrivilege):
                     wide_partition()
+                with pytest.raises(psycopg.errors.InsufficientPrivilege):
+                    wide_conditional()
                 assert not list(spill_root.iterdir())
 
             load_marker = payload[:33]
@@ -6786,6 +6864,7 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
             assert wide_outer() == expected_outer
             assert sorted(wide_groups()) == expected_groups
             assert wide_partition() == expected_partition
+            assert wide_conditional() == expected_conditional
         change_grant(f"REVOKE {role_names[2]} FROM {reader[0]}")
         with pytest.raises(psycopg.errors.InsufficientPrivilege):
             matched_ids()
@@ -6793,6 +6872,14 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
             both_residual()
         with pytest.raises(psycopg.errors.InsufficientPrivilege):
             projected_comparisons()
+        for query in (
+            conditional_projection,
+            conditional_unreachable,
+            conditional_aggregate,
+        ):
+            with pytest.raises(psycopg.errors.InsufficientPrivilege):
+                query()
+        assert mixed_after_election(mixed_conditional) == [(11, None), (9, 13)]
         with pytest.raises(psycopg.errors.InsufficientPrivilege):
             projected_truth_tests()
         with pytest.raises(psycopg.errors.InsufficientPrivilege):
@@ -6807,6 +6894,8 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
         if wide_join:
             with pytest.raises(psycopg.errors.InsufficientPrivilege):
                 wide_partition()
+            with pytest.raises(psycopg.errors.InsufficientPrivilege):
+                wide_conditional()
         for query in (grouped_predicate, distinct_predicate, ordered_predicate):
             with pytest.raises(psycopg.errors.InsufficientPrivilege):
                 query()

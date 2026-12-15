@@ -58,7 +58,7 @@ fn directKeys(keys: []const *const local.sql_ast.Scalar) bool {
     for (keys) |key| switch (key.*) {
         .column => {},
         .literal => |value| if (value != .integer) return false,
-        .binary, .unary => ScalarInputs.visit(null, key, false, 32) catch return false,
+        .binary, .unary, .case_when, .in_list => ScalarInputs.visit(null, key, false, 32) catch return false,
         else => return false,
     };
     return true;
@@ -96,7 +96,7 @@ const ScalarInputs = struct {
     fn visitProjection(inputs: ?ScalarInputs, expr: *const local.sql_ast.Scalar) error{Forbidden}!void {
         switch (expr.*) {
             .call => try visit(inputs, expr, true, 32),
-            .binary, .unary => try visit(inputs, expr, false, 32),
+            .binary, .unary, .case_when, .in_list => try visit(inputs, expr, false, 32),
             else => return error.Forbidden,
         }
     }
@@ -128,6 +128,19 @@ const ScalarInputs = struct {
                 => try visit(inputs, term.operand, allow_aggregate, depth - 1),
                 else => return error.Forbidden,
             },
+            // Bind every branch before opening a scan. A public condition
+            // or an earlier matching list entry cannot waive a decrypt grant.
+            .case_when => |choice| {
+                for (choice.branches) |branch| {
+                    try visit(inputs, branch.condition, allow_aggregate, depth - 1);
+                    try visit(inputs, branch.value, allow_aggregate, depth - 1);
+                }
+                if (choice.otherwise) |other| try visit(inputs, other, allow_aggregate, depth - 1);
+            },
+            .in_list => |list| {
+                try visit(inputs, list.operand, allow_aggregate, depth - 1);
+                for (list.values) |value| try visit(inputs, value, allow_aggregate, depth - 1);
+            },
             .call => |call| {
                 if (!allow_aggregate or call.operator or call.aggregate != null or call.window != null or
                     call.subquery != null or call.within_group != null) return error.Forbidden;
@@ -135,17 +148,11 @@ const ScalarInputs = struct {
                     if (call.distinct or call.args.len != 0 or !std.mem.eql(u8, call.name, "count")) return error.Forbidden;
                 } else {
                     if (call.args.len != 1) return error.Forbidden;
-                    // COUNT(expr) observes nullability and COUNT(DISTINCT expr)
-                    // also discloses how many different truth values occurred.
-                    // Bind every operand even for a public numeric result.
-                    const accepts_predicate = std.mem.eql(u8, call.name, "count") or
-                        std.mem.eql(u8, call.name, "bool_and") or std.mem.eql(u8, call.name, "bool_or");
-                    if (!accepts_predicate) {
-                        if (call.args[0].* != .column) return error.Forbidden;
-                        for ([_][]const u8{ "sum", "min", "max", "avg" }) |name| {
-                            if (std.mem.eql(u8, call.name, name)) break;
-                        } else return error.Forbidden;
-                    }
+                    // Even numeric outputs can disclose private conditions,
+                    // for example SUM(CASE WHEN notes = $1 THEN 1 ELSE 0 END).
+                    for ([_][]const u8{ "count", "bool_and", "bool_or", "sum", "min", "max", "avg" }) |name| {
+                        if (std.mem.eql(u8, call.name, name)) break;
+                    } else return error.Forbidden;
                     try visit(inputs, call.args[0], false, depth - 1);
                 }
                 if (call.filter) |filter| try visit(inputs, filter, false, depth - 1);

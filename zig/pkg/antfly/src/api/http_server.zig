@@ -45390,6 +45390,9 @@ test "HTTP managed table principal issues live document and typed SQL point gran
                 "SELECT l._id FROM research.records l JOIN research.records r ON l._id = r._id ORDER BY l.notes = r.notes, l._id",
                 "SELECT count(*) FROM research.records l JOIN research.records r ON l._id = r._id GROUP BY l.notes = r.notes AND r.visits = 5",
                 "SELECT DISTINCT ON (l.notes = r.notes AND r.visits = 5) l._id FROM research.records l JOIN research.records r ON l._id = r._id",
+                "SELECT CASE WHEN l.visits > 0 THEN l.notes ELSE r.notes END FROM research.records l JOIN research.records r ON l._id = r._id",
+                "SELECT l._id FROM research.records l JOIN research.records r ON l._id = r._id AND l.notes IN (l.notes, r.notes)",
+                "SELECT count(*) FROM research.records l JOIN research.records r ON l._id = r._id GROUP BY CASE WHEN l.notes = r.notes THEN l.visits ELSE 0 END",
             }, 0..) |statement, index| {
                 request.statement = statement;
                 self.route.sql_authority.?.roles = initial_roles;
@@ -45457,6 +45460,9 @@ test "HTTP managed table principal issues live document and typed SQL point gran
                 "SELECT visits FROM research.records WHERE notes IS NOT NULL",
                 "SELECT visits AS notes FROM research.records WHERE notes IS NOT NULL",
                 "SELECT visits AS notes FROM research.records WHERE visits = 5 OR NOT (notes IS NULL OR visits < 0)",
+                "SELECT visits FROM research.records WHERE CASE WHEN visits > 0 THEN TRUE ELSE notes IS NULL END",
+                "SELECT visits FROM research.records WHERE visits IN (visits, CASE WHEN notes IS NULL THEN 1 ELSE 2 END)",
+                "SELECT sum(CASE WHEN notes IS NOT NULL THEN 1 ELSE 0 END) FROM research.records GROUP BY visits",
                 "SELECT count(*), sum(visits) FROM research.records WHERE visits > 0 GROUP BY notes",
                 "SELECT notes, count(*) FROM research.records GROUP BY notes",
                 "SELECT count(*) FROM research.records GROUP BY notes",
@@ -45485,6 +45491,8 @@ test "HTTP managed table principal issues live document and typed SQL point gran
             // delivery even when the only output is a public integer.
             for ([_][]const u8{
                 "SELECT visits AS notes FROM research.records WHERE visits > 0 ORDER BY notes IS NULL, visits",
+                "SELECT visits FROM research.records ORDER BY CASE WHEN notes IS NULL THEN 1 ELSE 2 END, visits",
+                "SELECT count(*) FROM research.records GROUP BY CASE WHEN notes IS NOT NULL THEN visits ELSE 0 END",
                 "SELECT count(*) FROM research.records GROUP BY notes IS NOT NULL AND visits = 5",
                 "SELECT DISTINCT ON (notes IS NOT NULL AND visits = 5) visits FROM research.records WHERE visits > 0",
                 "SELECT DISTINCT ON (notes) visits FROM research.records WHERE visits > 0 ORDER BY notes, visits DESC",
