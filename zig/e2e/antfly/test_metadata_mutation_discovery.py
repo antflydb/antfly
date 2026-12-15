@@ -504,6 +504,73 @@ def test_dag_abort_recovers_lost_metadata_reply(
                     assert observed.json() == expected, observed.text
 
 
+@pytest.mark.parametrize(
+    "three_by_three_backup_cluster", [backups._quepaxa_backend()], indirect=True
+)
+def test_sequence_prepare_reuses_durable_decoder_without_a_metadata_quorum(
+    three_by_three_backup_cluster,
+):
+    cluster = three_by_three_backup_cluster
+    with requests.Session() as session:
+        _execute_distributed_sql(
+            cluster, session, cluster.data_api_urls[0], "CREATE SEQUENCE warmup"
+        )
+
+        def catalog(voter, operation, payload=None):
+            body = json.dumps({operation: payload or {}}).encode()
+            return session.post(
+                cluster.metadata_admin_urls[voter] + "/internal/v1/system-catalog",
+                data=body,
+                headers={
+                    **internal_service_headers(),
+                    **setting_authority_header(body, "admin"),
+                    "Content-Type": "application/json",
+                    "X-Antfly-Raft-Mutation-Remaining-Ms": "4000",
+                    "X-Antfly-Raft-Mutation-Forwards-Remaining": "0",
+                    "X-Antfly-Raft-Mutation-Campaign-Allowed": "false",
+                },
+                timeout=6,
+            )
+
+        prepare = "sql_sequence_prepare"
+        snapshot = "sql_sequence_snapshot"
+        pending = {"targets": [{"table": "without_quorum"}]}
+        prepared = catalog(0, prepare)
+        assert prepared.ok and prepared.json() is None, prepared.text
+        before = catalog(0, snapshot, pending)
+        before.raise_for_status()
+        cut = before.json()
+        entry = cut["entries"][0]
+        assert entry["value"] == {"absent": {}}
+        mutation = {
+            "admission": {"nonce": "isolated-create!", "head": cut["head"]},
+            "target": entry["target"],
+            "namespace_id": entry["namespace_id"],
+            "incarnation": cut["incarnation"],
+            "operation": {"create": {"options": {}}},
+        }
+
+        for process in cluster.metadata_procs[1:]:
+            process.kill()
+        for process in cluster.metadata_procs[1:]:
+            process.wait(timeout=10)
+
+        prepared = catalog(0, prepare)
+        assert prepared.ok and prepared.json() is None, prepared.text
+        unavailable = catalog(0, "sql_sequence_mutate", mutation)
+        assert unavailable.status_code in (503, 504), unavailable.text
+        catalog_unavailable = catalog(0, snapshot, pending)
+        assert catalog_unavailable.status_code in (503, 504), catalog_unavailable.text
+
+        cluster.restart_crashed_node(metadata=True, index=1)
+        after = catalog(0, snapshot, pending)
+        after.raise_for_status()
+        assert after.json()["entries"][0]["value"] == {"absent": {}}
+        admitted = catalog(0, "sql_sequence_mutate", mutation)
+        admitted.raise_for_status()
+        assert admitted.json()["success"]["identity"]["id"] > 0
+
+
 @backups.both_replication_backends
 @pytest.mark.parametrize("metadata_transport_fault", ["sequence_reply"], indirect=True)
 def test_sequence_receipt_recovers_lost_reply_on_cold_metadata_quorum(

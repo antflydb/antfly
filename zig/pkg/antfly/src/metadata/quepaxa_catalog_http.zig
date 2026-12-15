@@ -395,7 +395,16 @@ fn AdapterFor(comptime Group: type) type {
             }
 
             pub fn ensureSqlSequenceDecoderReadyWithContext(self: *@This(), request: operation.RequestContext) !void {
+                try request.ensureActive();
                 const version = if (request.sql_command_fence == null) topology_protocol.sql_sequence_catalog_version else topology_protocol.sql_command_fence_version;
+                // A durable activation proves decoder readiness for this
+                // membership. Mutations still acquire a fresh applied cut
+                // before previewing and proposing the user's command.
+                if (try self.group.store.topologyActivation(self.metadata_group_id)) |active| {
+                    if (Catalog.topologyActivationDecoder(active.version) != null and active.satisfies(self.group.topologyActivation(version))) {
+                        return request.ensureActive();
+                    }
+                }
                 return self.ensureCatalogDecoderActivation(request, version);
             }
 
