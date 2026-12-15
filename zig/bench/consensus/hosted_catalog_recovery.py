@@ -136,6 +136,46 @@ def json_response(uri, method, body=None, *, headers=None, timeout=8):
         return err.code, err.read(), err.headers
 
 
+def start_dropped_http_reply(pool, resources, release, payload, dispatch):
+    """Forward one request, expose the upstream result, and withhold the reply."""
+    upstream = []
+    completed = Event()
+
+    class DropResponse(BaseHTTPRequestHandler):
+        def log_message(self, *_):
+            pass
+
+        def do_POST(self):
+            try:
+                body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                upstream.append(dispatch(body))
+            finally:
+                completed.set()
+            release.wait(timeout=30)
+            self.close_connection = True
+
+    proxy = ThreadingHTTPServer(("127.0.0.1", 0), DropResponse)
+    thread = Thread(target=proxy.serve_forever, daemon=True)
+    thread.start()
+    resources.callback(thread.join)
+    resources.callback(proxy.server_close)
+    resources.callback(proxy.shutdown)
+
+    def client():
+        start = time.monotonic_ns()
+        try:
+            json_request(
+                f"http://127.0.0.1:{proxy.server_port}/", "POST", payload, timeout=35
+            )
+        except http.client.RemoteDisconnected:
+            return start, time.monotonic_ns()
+        raise AssertionError("reply reached the client")
+
+    task = pool.submit(client)
+    assert completed.wait(15) and upstream, "proxy did not receive an upstream reply"
+    return task, upstream[0]
+
+
 def quepaxa_applied_index(checkpoint, *, allow_pending=False):
     encoded = checkpoint.read_bytes()
     if allow_pending and len(encoded) == 132 and encoded[:4] in (b"QPR1", b"QPR2"):
@@ -1476,6 +1516,7 @@ def start_catalog_voter(
     placement_backend,
     *,
     binary=None,
+    initial_placement=True,
     five_voter_shards=False,
     reconcile_successors=False,
     repair_placements=False,
@@ -1488,7 +1529,7 @@ def start_catalog_voter(
             mode,
             binary=binary,
             catalog=True,
-            initial_placement=True,
+            initial_placement=initial_placement,
             placement_backend=placement_backend,
             five_voter_shards=five_voter_shards,
             reconcile_successors=reconcile_successors,
@@ -1501,13 +1542,24 @@ def start_catalog_voter(
 
 
 def restart_catalog_majority(
-    cluster, placement_backend="quepaxa", *, metadata_backend="quepaxa", voters=(2, 3)
+    cluster,
+    placement_backend="quepaxa",
+    *,
+    metadata_backend="quepaxa",
+    voters=(2, 3),
+    initial_placement=True,
 ):
     for voter in voters:
-        cluster.stop(voter)
+        if voter in cluster.processes:
+            cluster.stop(voter)
     for voter in voters:
         start_catalog_voter(
-            cluster, voter, metadata_backend, "recover", placement_backend
+            cluster,
+            voter,
+            metadata_backend,
+            "recover",
+            placement_backend,
+            initial_placement=initial_placement,
         )
     await_ready(cluster, voters)
     if metadata_backend == "raft":
@@ -4975,71 +5027,25 @@ def assert_initial_placement(
         isolated_write_not_dispatched = False
 
         def drop_reply(pool, voter, version, release, *, marker=False):
-            upstream = []
             payload = write_payload(version)
             if marker:
                 payload["inserts"] = {"lost-reply-marker": {"count": version}}
-            completed = Event()
             api_url = stores[voter]["api_url"]
 
-            class DropResponse(BaseHTTPRequestHandler):
-                def log_message(self, *_):
-                    pass
+            def dispatch(body):
+                return json_request(
+                    api_url + batch_path,
+                    "POST",
+                    body,
+                    headers=deadline_header,
+                    timeout=8,
+                )
 
-                def do_POST(self):
-                    try:
-                        body = json.loads(
-                            self.rfile.read(int(self.headers["Content-Length"]))
-                        )
-                        upstream.append(
-                            json_request(
-                                api_url + batch_path,
-                                "POST",
-                                body,
-                                headers=deadline_header,
-                                timeout=8,
-                            )
-                        )
-                    finally:
-                        completed.set()
-                    release.wait(timeout=20)
-                    self.close_connection = True
-
-            proxy = ThreadingHTTPServer(("127.0.0.1", 0), DropResponse)
-            thread = Thread(target=proxy.serve_forever, daemon=True)
-            thread.start()
-            fault_resources.callback(thread.join)
-            fault_resources.callback(proxy.server_close)
-            fault_resources.callback(proxy.shutdown)
-
-            def client():
-                start = time.monotonic_ns()
-                try:
-                    json_request(
-                        f"http://127.0.0.1:{proxy.server_port}" + batch_path,
-                        "POST",
-                        payload,
-                        timeout=24,
-                    )
-                except http.client.RemoteDisconnected:
-                    operations.append(
-                        dict(
-                            kind="write",
-                            voter=voter,
-                            version=version,
-                            start=start,
-                            end=time.monotonic_ns(),
-                            outcome="unknown",
-                        )
-                    )
-                    return
-                raise AssertionError(("reply reached the client", voter, version))
-
-            task = pool.submit(client)
-            assert completed.wait(10) and upstream, (voter, version)
-            status, body = upstream[0]
+            task, (status, body) = start_dropped_http_reply(
+                pool, fault_resources, release, payload, dispatch
+            )
             lost_replies[version] = status
-            return task, status, body
+            return (task, voter, version), status, body
 
         with ThreadPoolExecutor(max_workers=len(ids) + 2) as pool:
             release_replies = Event()
@@ -5082,8 +5088,18 @@ def assert_initial_placement(
                 processes[initial_writer].wait(timeout=15)
             finally:
                 release_replies.set()
-            for task in dropped:
-                task.result()
+            for task, voter, version in dropped:
+                start, end = task.result()
+                operations.append(
+                    dict(
+                        kind="write",
+                        voter=voter,
+                        version=version,
+                        start=start,
+                        end=end,
+                        outcome="unknown",
+                    )
+                )
         consensus_link_cut.cut.clear()
         partition_end = time.monotonic_ns()
 
@@ -9332,6 +9348,259 @@ def exercise(
         assert status == 503, (status, body)
 
 
+class SqlCatalogFixture:
+    def __init__(self, cluster):
+        self.cluster = cluster
+
+    def prepare(self, voter, name, description):
+        return self.read_sql_catalog(
+            voter,
+            {
+                "sql_catalog_prepare": {
+                    "request": {
+                        "mutation": {
+                            "kind": "table",
+                            "action": "create",
+                            "name": name,
+                        },
+                        "physical_name": f"table:{name}",
+                        "create_table_json": json.dumps({"description": description}),
+                    },
+                    "nonce": list(os.urandom(16)),
+                },
+            },
+            retry_errors=(
+                b"CatalogOccupancyNotReady",
+                b"CatalogPublicationProofPending",
+            ),
+        )
+
+    def observe(self, voter, command):
+        mutation = command["mutation"]
+        digest = hashlib.sha256(
+            b"antfly:sql-catalog-command:v1"
+            + json.dumps(command, separators=(",", ":")).encode()
+        ).digest()
+        return self.read_sql_catalog(
+            voter,
+            {
+                "sql_catalog_outcome": {
+                    "admission": command["sql_catalog_admission"],
+                    "target": {
+                        key: mutation[key]
+                        for key in (
+                            "kind",
+                            "action",
+                            "database",
+                            "namespace",
+                            "name",
+                            "table_id",
+                        )
+                    },
+                    "expected_revision": command["expected_revision"],
+                    "digest": list(digest),
+                },
+            },
+        )
+
+    def sql_catalog(self, voter, query):
+        endpoint = self.cluster.cluster[str(voter)]["orchestration_url"]
+        return json_response(
+            endpoint + "/internal/v1/system-catalog",
+            "POST",
+            query,
+            headers={
+                "X-Antfly-Trusted-Principal": service_token(self.cluster.credentials),
+                "X-Antfly-Setting-Grant": setting_grant(
+                    self.cluster.credentials, query, "admin"
+                ),
+                "X-Antfly-Raft-Mutation-Remaining-Ms": "5000",
+                "X-Antfly-Raft-Mutation-Forwards-Remaining": "0",
+                "X-Antfly-Raft-Mutation-Campaign-Allowed": "false",
+            },
+            timeout=12,
+        )
+
+    def read_sql_catalog(self, voter, query, *, retry_errors=()):
+        deadline = time.monotonic() + 15
+        while True:
+            status, body, _ = self.sql_catalog(voter, query)
+            if status == 200:
+                return json.loads(body)
+            assert (
+                status == 503 and body in retry_errors and time.monotonic() < deadline
+            ), (
+                voter,
+                status,
+                body[:300],
+            )
+            time.sleep(0.1)
+
+    def submit(self, voter, command):
+        deadline = time.monotonic() + 30
+        while True:
+            status, body, headers = self.sql_catalog(
+                voter, {"sql_catalog_mutate": command}
+            )
+            if (status, headers.get("X-Antfly-Raft-Mutation-Outcome")) != (
+                503,
+                "not-applied-v1",
+            ):
+                return status, body, headers
+            assert time.monotonic() < deadline, (voter, status, body)
+            time.sleep(0.05)
+
+
+def exercise_catalog_lost_reply(binary, root, metadata_backend):
+    with (
+        ExitStack() as resources,
+        MetadataCluster(str(binary), root, log_dir=root) as cluster,
+    ):
+        cluster.credentials.update(
+            ANTFLY_INTERNAL_SERVICE_ROLLOUT_MODE="enforce",
+            ANTFLY_SETTING_AUTHORITY_SECRET=secrets.token_hex(32),
+            ANTFLY_SETTING_AUTHORITY_ISSUER="catalog-lost-reply-qualification",
+        )
+        placement_backend = metadata_backend
+        voters = (1, 2, 3)
+        for voter in voters:
+            start_catalog_voter(
+                cluster,
+                voter,
+                metadata_backend,
+                "provision",
+                placement_backend,
+                initial_placement=False,
+            )
+        await_ready(cluster, voters)
+        catalog = SqlCatalogFixture(cluster)
+        writer = (
+            await_raft_metadata_leader(cluster) if metadata_backend == "raft" else 1
+        )
+        survivors = tuple(voter for voter in voters if voter != writer)
+
+        committed_description = "committed before the response disconnected"
+        committed = catalog.prepare(writer, "lost_catalog_reply", committed_description)
+        assert catalog.observe(writer, committed) is None
+        release = Event()
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            try:
+                task, (status, body, _) = start_dropped_http_reply(
+                    pool,
+                    resources,
+                    release,
+                    committed,
+                    lambda command: catalog.submit(writer, command),
+                )
+                assert status == 200 and json.loads(body) is not None, (status, body)
+                receipt = json.loads(body)
+                pending_description = (
+                    "submitted while only one metadata voter was reachable"
+                )
+                pending = catalog.prepare(
+                    writer, "catalog_quorum_loss", pending_description
+                )
+                assert not task.done(), (
+                    "the reply disconnected before the writer was killed"
+                )
+                cluster.stop(writer)
+            finally:
+                release.set()
+            task.result()
+
+        solo, offline = survivors
+        cluster.stop(offline)
+        snapshot_path = "/internal/v1/catalog/linearizable-snapshot"
+        snapshot_status, body = request(cluster, solo, "POST", snapshot_path, {})
+        assert snapshot_status in (503, 504), (snapshot_status, body[:300])
+        status, body, headers = catalog.sql_catalog(
+            solo, {"sql_catalog_mutate": pending}
+        )
+        assert status in (503, 504), (status, body[:300])
+        isolated_outcome = headers.get("X-Antfly-Raft-Mutation-Outcome")
+
+        restart_catalog_majority(
+            cluster,
+            placement_backend,
+            metadata_backend=metadata_backend,
+            voters=survivors,
+            initial_placement=False,
+        )
+        current = (
+            await_raft_metadata_leader(cluster) if metadata_backend == "raft" else solo
+        )
+        assert catalog.observe(current, committed) == receipt
+        status, body, _ = catalog.submit(current, committed)
+        assert status == 200 and json.loads(body) == receipt, (status, body)
+        pending_receipt = catalog.observe(current, pending)
+        if isolated_outcome in ("not-proposed-v1", "not-applied-v1"):
+            assert pending_receipt is None, pending_receipt
+        status, body, _ = catalog.submit(current, pending)
+        assert status == 200 and json.loads(body) is not None, (status, body)
+        retried = json.loads(body)
+        assert pending_receipt is None or pending_receipt == retried
+        assert catalog.observe(current, pending) == retried
+
+        def verify_tables(voter):
+            status, body = request(cluster, voter, "POST", snapshot_path, {})
+            assert status == 200, (voter, status, body[:300])
+            tables = {row["name"]: row for row in json.loads(body)["tables"]}
+            for command, description in (
+                (committed, committed_description),
+                (pending, pending_description),
+            ):
+                target = command["mutation"]
+                row = tables[target["storage_name"]]
+                assert (
+                    row["table_id"] == target["table_id"]
+                    and row["description"] == description
+                ), row
+
+        verify_tables(current)
+        restart_catalog_majority(
+            cluster,
+            placement_backend,
+            metadata_backend=metadata_backend,
+            voters=survivors,
+            initial_placement=False,
+        )
+        for voter in survivors:
+            verify_tables(voter)
+        # Raft's signed system-catalog route uses the leader preflight.
+        receipt_voters = (
+            (await_raft_metadata_leader(cluster),)
+            if metadata_backend == "raft"
+            else survivors
+        )
+        for voter in receipt_voters:
+            assert catalog.observe(voter, committed) == receipt
+            assert catalog.observe(voter, pending) == retried
+        print(
+            json.dumps(
+                {
+                    "phase": "metadata_catalog_lost_reply",
+                    "backend": metadata_backend,
+                    "stopped_writer": writer,
+                    "cold_voters": survivors,
+                    "lost_reply_upstream_status": 200,
+                    "isolated_read_status": snapshot_status,
+                    "isolated_mutation_outcome": isolated_outcome,
+                    "isolated_mutation_recovered_before_retry": pending_receipt
+                    is not None,
+                    "recovered_receipts": 2,
+                    "receipt_voters": receipt_voters,
+                    "table_snapshot_voters": survivors,
+                    "table_ids": [
+                        committed["mutation"]["table_id"],
+                        pending["mutation"]["table_id"],
+                    ],
+                    "receipts": [receipt, retried],
+                }
+            ),
+            flush=True,
+        )
+
+
 def exercise_catalog_disk_full(
     binary, root, *, compacted=False, projection_only=False, isolate_wal=False
 ):
@@ -9346,7 +9615,6 @@ def exercise_catalog_disk_full(
     elif isolate_wal:
         pressure_volume = home / "metadata" / "replicas" / "wal"
     snapshot_path = "/internal/v1/catalog/linearizable-snapshot"
-    catalog_path = "/internal/v1/system-catalog"
     outcome_header = "X-Antfly-Raft-Mutation-Outcome"
     with (
         ExitStack() as pressure,
@@ -9372,88 +9640,8 @@ def exercise_catalog_disk_full(
                     ),
                 )
 
-        def prepare(voter, name, description):
-            return read_sql_catalog(
-                voter,
-                {
-                    "sql_catalog_prepare": {
-                        "request": {
-                            "mutation": {
-                                "kind": "table",
-                                "action": "create",
-                                "name": name,
-                            },
-                            "physical_name": f"table:{name}",
-                            "create_table_json": json.dumps(
-                                {"description": description}
-                            ),
-                        },
-                        "nonce": list(os.urandom(16)),
-                    },
-                },
-            )
-
-        def observe(voter, command):
-            mutation = command["mutation"]
-            digest = hashlib.sha256(
-                b"antfly:sql-catalog-command:v1"
-                + json.dumps(command, separators=(",", ":")).encode()
-            ).digest()
-            return read_sql_catalog(
-                voter,
-                {
-                    "sql_catalog_outcome": {
-                        "admission": command["sql_catalog_admission"],
-                        "target": {
-                            key: mutation[key]
-                            for key in (
-                                "kind",
-                                "action",
-                                "database",
-                                "namespace",
-                                "name",
-                                "table_id",
-                            )
-                        },
-                        "expected_revision": command["expected_revision"],
-                        "digest": list(digest),
-                    },
-                },
-            )
-
-        def sql_catalog(voter, query):
-            endpoint = cluster.cluster[str(voter)]["orchestration_url"]
-            return json_response(
-                endpoint + catalog_path,
-                "POST",
-                query,
-                headers={
-                    "X-Antfly-Trusted-Principal": service_token(cluster.credentials),
-                    "X-Antfly-Setting-Grant": setting_grant(
-                        cluster.credentials, query, "admin"
-                    ),
-                    "X-Antfly-Raft-Mutation-Remaining-Ms": "5000",
-                    "X-Antfly-Raft-Mutation-Forwards-Remaining": "0",
-                    "X-Antfly-Raft-Mutation-Campaign-Allowed": "false",
-                },
-                timeout=12,
-            )
-
-        def read_sql_catalog(voter, query):
-            status, body, _ = sql_catalog(voter, query)
-            assert status == 200, (voter, status, body[:300])
-            return json.loads(body)
-
-        def submit(voter, command):
-            deadline = time.monotonic() + 30
-            while True:
-                status, body, headers = sql_catalog(
-                    voter, {"sql_catalog_mutate": command}
-                )
-                if (status, headers.get(outcome_header)) != (503, "not-applied-v1"):
-                    return status, body, headers
-                assert time.monotonic() < deadline, (voter, status, body)
-                time.sleep(0.05)
+        catalog = SqlCatalogFixture(cluster)
+        prepare, observe, submit = catalog.prepare, catalog.observe, catalog.submit
 
         def tables(voter):
             status, body = request(cluster, voter, "POST", snapshot_path, {})
@@ -10746,6 +10934,11 @@ if __name__ == "__main__":
         action="store_true",
         help="Lose a committed reply and an isolated write reply while cutting consensus links.",
     )
+    qualification.add_argument(
+        "--metadata-catalog-lost-reply",
+        action="store_true",
+        help="Recover exact catalog receipts after a lost response and a cold metadata restart.",
+    )
     parser.add_argument(
         "--quepaxa-catalog-disk-full",
         action="store_true",
@@ -10914,6 +11107,14 @@ if __name__ == "__main__":
         or args.voter_replacement
         or args.public_read_history
     )
+    if args.metadata_catalog_lost_reply and (
+        args.data_binary is not None
+        or args.five_voter_catalog
+        or args.quepaxa_catalog_disk_full
+    ):
+        parser.error(
+            "--metadata-catalog-lost-reply is a dedicated three-voter metadata workload"
+        )
     if args.quepaxa_catalog_disk_full and (
         sys.platform != "darwin"
         or args.root is None
@@ -10964,7 +11165,10 @@ if __name__ == "__main__":
         )
     if args.metadata_backend == "raft":
         if not (
-            args.mixed_rows or matching_backend_scenario or args.restore_coordinator
+            args.mixed_rows
+            or matching_backend_scenario
+            or args.restore_coordinator
+            or args.metadata_catalog_lost_reply
         ):
             parser.error(
                 "--metadata-backend raft requires a shared qualification scenario"
@@ -11077,6 +11281,11 @@ if __name__ == "__main__":
         if args.root is not None
         else tempfile.TemporaryDirectory(prefix="quepaxa-catalog-")
     ) as root:
+        if args.metadata_catalog_lost_reply:
+            exercise_catalog_lost_reply(
+                args.binary.resolve(), Path(root), args.metadata_backend
+            )
+            raise SystemExit(0)
         if args.quepaxa_catalog_disk_full:
             for compacted, name in ((False, "original-wal"), (True, "compacted-wal")):
                 exercise_catalog_disk_full(

@@ -728,10 +728,9 @@ the checker's ordering decision.
 
 The matched macOS 27.0.1 runs each checked 25 acknowledged writes, 63
 strong reads, and two writes with lost replies. Both cold majorities
-recovered the committed batch's marker and register value. In an earlier
-QuePaxa trial, recovery exposed the value sent during the partition.
-The fixture now allows either value and checks the committed batch's
-marker independently.
+recovered the committed batch's marker and register value. In a repeat
+QuePaxa run, the cold majority also recovered the value sent during
+the partition. The committed batch's separate marker survived.
 [Lost-reply histories and executable digests](results/hosted-public-register-lost-replies-2026-12-15-macos-arm64.jsonl)
 
 #### Indexed inserts during a data writer crash
@@ -849,6 +848,28 @@ submitted write with an uncertain outcome. The full voter returned HTTP
 503 for its own write request, which failed before admission. Both cold
 majorities recovered the exact identified receipt and row contents. A
 fresh update succeeded with the formerly full voter in the majority.
+
+#### Metadata catalog replies after writer loss
+
+Run from `zig/` with a metadata executable built using `-Dstrip=true`.
+Set `engine` to `raft` or `quepaxa` and use a fresh root.
+
+```sh
+python3 -u bench/consensus/hosted_catalog_recovery.py zig-out/bin/antfly-metadata \
+  --metadata-backend "$engine" --metadata-catalog-lost-reply \
+  --root ".zig-cache/catalog-lost-reply-$engine"
+```
+
+The fixture sends a signed, prepared table creation and drops the
+response after the server commits it. It kills the writer and leaves
+one voter reachable. In the matched runs, that voter returned HTTP 503
+for a strong catalog read and reported `not-proposed-v1` for the next
+prepared creation. A cold majority returned the exact original receipt
+on replay and committed the second creation. After a second cold
+restart, both survivors agreed on the table IDs and descriptions.
+The signed receipt route returned both original outcomes through the
+Raft leader and through both QuePaxa survivors.
+[Catalog results and executable digest](results/hosted-metadata-catalog-lost-replies-2026-12-15-macos-arm64.jsonl)
 
 #### A full disk on a QuePaxa metadata voter
 
