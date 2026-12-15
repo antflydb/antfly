@@ -65,10 +65,19 @@ pub fn dividerWidth(line: []const u8) ?usize {
     return if (n == 0) null else n;
 }
 
+pub fn tableOpening(bytes: []const u8) ?usize {
+    var pos: usize = 0;
+    while (std.ascii.findIgnoreCase(bytes[pos..], "<table")) |offset| {
+        pos += offset + "<table".len;
+        if (pos == bytes.len or bytes[pos] == '>' or bytes[pos] == '/' or std.ascii.isWhitespace(bytes[pos])) return pos - "<table".len;
+    }
+    return null;
+}
+
 // A pipe-less line is a one-cell body row until a new block begins.
 pub fn endsMarkdownTable(line: []const u8) bool {
     if (line.len == 0 or line[0] == '>' or Grounding.parse(line) != null) return true;
-    if (std.ascii.findIgnoreCase(line, "<table") != null or std.mem.startsWith(u8, line, "\x60\x60\x60") or std.mem.startsWith(u8, line, "~~~")) return true;
+    if (tableOpening(line) != null or std.mem.startsWith(u8, line, "\x60\x60\x60") or std.mem.startsWith(u8, line, "~~~")) return true;
     if (line[0] == '#') {
         const tail = std.mem.trimStart(u8, line, "#");
         if (line.len - tail.len <= 6 and (tail.len == 0 or std.ascii.isWhitespace(tail[0]))) return true;

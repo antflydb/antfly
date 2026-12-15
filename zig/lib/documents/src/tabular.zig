@@ -254,7 +254,7 @@ fn htmlTable(a: A, raw: []const u8, id: usize, origin: types.Origin, comptime va
             if (validate_only) {
                 if (!std.unicode.utf8ValidateSlice(s)) return error.InvalidDocumentTable;
             } else try appendHtmlText(a, &content, s);
-        },
+        } else if (in_row and !emptyTranscript(s)) return error.InvalidDocumentTable,
         .tag => |tag| {
             const name = tag.local();
             if (std.ascii.eqlIgnoreCase(name, "tr")) {
@@ -348,14 +348,7 @@ fn appendRow(a: A, cells: *std.ArrayList(Cell), fields: []const []const u8, widt
 
 const Grounding = markdown.Grounding;
 
-fn tableOpening(bytes: []const u8) ?usize {
-    var pos: usize = 0;
-    while (std.ascii.findIgnoreCase(bytes[pos..], "<table")) |offset| {
-        pos += offset + "<table".len;
-        if (pos == bytes.len or bytes[pos] == '>' or bytes[pos] == '/' or std.ascii.isWhitespace(bytes[pos])) return pos - "<table".len;
-    }
-    return null;
-}
+const tableOpening = markdown.tableOpening;
 
 /// Check OCR before a candidate can replace the accepted text. Avoid
 /// materializing blocks on the common path without table markup.
@@ -648,6 +641,9 @@ test "OCR validation bounds span work and does not materialize Markdown cells" {
     try std.testing.expect(try hasInvalidTable(a, "<table><tr><td colspan>A</td></tr></table>"));
     try std.testing.expect(try hasInvalidTable(a, "<table><tr><td colspan=65536 rowspan=16>A</td></tr>" ++ "<tr></tr><tr></tr><tr></tr><tr></tr><tr></tr><tr></tr><tr></tr><tr></tr><tr></tr><tr></tr><tr></tr><tr></tr><tr></tr><tr></tr><tr></tr>" ++ "</table>"));
     try std.testing.expect(try hasInvalidTable(a, "Caption <table"));
+    try std.testing.expect(try hasInvalidTable(a, "<table><tr><td>A</td>orphan</tr></table>"));
+    try std.testing.expect(try hasInvalidTable(a, "A|B\n---|---\n|<tableau>|"));
+    try std.testing.expect(!try hasInvalidTable(a, "A|B\n---|---\n|<tableau>|ok|"));
     try std.testing.expect(!try hasInvalidTable(std.testing.failing_allocator, "x|y\n---|---\n" ++ "1|2\n3|4\n"));
     try std.testing.expect(try unresolvedOcr(a, "\u{feff}\u{00a0}\u{3000}\u{200b}"));
     try std.testing.expect(!try unresolvedOcr(a, "\u{3000}文"));
