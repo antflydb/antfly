@@ -2874,9 +2874,9 @@ defaults unchanged.
 
 #### Wider ordered posting reads and memory during dispatch
 
-On Linux with ordered posting reads enabled, set
-`ANTFLY_BENCH_WIDE_POSTINGS=1` in the test binary to raise the per-read
-limit from 256 KiB to 1 MiB. The four-worker directory and eight-buffer
+On Linux with ordered posting reads enabled, the default maximum is
+1 MiB. Set `ANTFLY_BENCH_WIDE_POSTINGS=0` in the test binary to
+reproduce the previous 256 KiB control. The four-worker directory and eight-buffer
 process limits still apply. At most 8 MiB of temporary read buffers
 can be active in the wide arm. The planner still stops at an unselected
 slot and authenticates each selected entry. Run the standalone check
@@ -6517,8 +6517,8 @@ wave and physical read ranges overlap the control. No arm reached
 ### Comparing contiguous posting reads
 
 Run the standalone four-bit fixture at widths one and eight in
-control, candidate, candidate, control order. Use 256 KiB as the
-control and set `ANTFLY_BENCH_WIDE_POSTINGS=1` for 1 MiB. Keep
+control, candidate, candidate, control order. Use `ANTFLY_BENCH_WIDE_POSTINGS=0` for the 256 KiB
+control and `ANTFLY_BENCH_WIDE_POSTINGS=1` for 1 MiB. Keep
 the frozen schedule and the same generation inputs. Collect ten
 sustained warm rounds after each cold and warm wave.
 
@@ -6602,3 +6602,47 @@ applied sequence. The positive control repeats 2/4 before 4/4.
 These checks can detect a discontinuity in sampled progress. Also
 verify the server process identity across the trial because a restart
 can restore monotonic counters.
+
+### Linux ordered posting span decision
+
+On the matched four-vCPU, 8 GiB VM at 300 read IOPS, the standalone
+DB fixture rebuilt 290,936 rows with four-bit HBC for each invocation.
+The binary came from `7385046dfd`, before changing the default. Both
+spans ran in the same binary. Rebuilds took 170.40–184.38 s outside
+the query window. Primary pages were evicted. Recovery ran separately
+and had no independent I/O meter here. Each row below is a separate
+process. The order within each width is control, candidate, candidate,
+control. Device MB uses decimal units.
+
+| Callers | KiB | Ordered calls | Device reads | Device MB | Slowest s | Wave s | Warm p95 ms |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 256 | 636 | 1,140 | 141.75 | 3.799 | 3.799 | 29.32 |
+| 1 | 1,024 | 176 | 636 | 140.41 | 2.102 | 2.102 | 31.82 |
+| 1 | 1,024 | 176 | 660 | 140.41 | 2.203 | 2.203 | 31.86 |
+| 1 | 256 | 636 | 1,162 | 141.75 | 3.808 | 3.808 | 31.35 |
+| 8 | 256 | 734 | 3,220 | 168.92 | 10.322 | 10.699 | 37.35 |
+| 8 | 1,024 | 220 | 2,644 | 168.53 | 7.907 | 8.818 | 33.94 |
+| 8 | 1,024 | 224 | 2,685 | 169.99 | 8.397 | 8.916 | 33.90 |
+| 8 | 256 | 729 | 3,203 | 169.22 | 10.603 | 10.712 | 37.92 |
+
+Ordered bytes stayed at 108,039,424 for one caller and 112,586,176
+for eight. Peak RSS including rebuild ranged from 2.76 to 3.14 GiB.
+Both wide runs beat both controls on device reads, slowest caller and
+wave time at both widths. Single-caller warm p95 increased. The ten
+samples per single-caller run give a noisy upper percentile. Keep that
+metric visible in release qualification.
+
+The sparse control capped selection at 96 leaves. No caller entered
+ordered reads. One caller issued 516–531 reads and took 1.703–1.712 s.
+Eight callers issued 2,450–2,522 reads for 64.91–65.24 MB and finished
+in 8.214–9.363 s. Warm p95 stayed below 29 ms. These differences
+measure variability on the bypass path. Across both workloads the
+72 cold and 72 warm results matched their respective scoped oracles.
+
+Use the 1 MiB maximum on Linux for adjacent selected cold ranges.
+The buffer starts at 256 KiB for short ranges and is released before
+growth. Eight simultaneous buffers bound process scratch to 8 MiB.
+Sparse and already verified slots retain their existing paths.
+`ANTFLY_EXPERIMENT_ORDERED_POSTING_READS=0` disables ordered reads.
+The DB comparison establishes neither concurrent recovery latency nor
+HTTP availability. Keep those as separate gates.
