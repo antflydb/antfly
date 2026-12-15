@@ -176,7 +176,7 @@ pub fn run(a: A, io: std.Io, env: *const std.process.Environ.Map, profile: conne
     };
     if (live and !o.allow_live) return error.LiveSearchRequiresAllowLive;
     if (ids.items.len > 16) return error.TooManyRankedSources;
-    const body = try std.json.Stringify.valueAlloc(a, .{ .sources = ids.items, .revision = rev, .text = query, .allow_live = o.allow_live, .task = o.source_task, .threshold = if (o.source_task != null) @as(?f64, o.threshold) else null }, .{ .emit_null_optional_fields = false });
+    const body = try std.json.Stringify.valueAlloc(a, .{ .sources = ids.items, .revision = rev, .text = query, .allow_live = o.allow_live, .task = o.source_task, .decider = o.source_decider, .generator = o.source_generator, .threshold = if (o.explicit_threshold) @as(?f64, o.threshold) else null }, .{ .emit_null_optional_fields = false });
     const url = try std.mem.concat(a, u8, &.{ base, "/search" });
     const raw_response = try request(a, &http, &session, url, o.timeout_ms, body);
     const response = try std.json.parseFromSliceLeaky(Response, a, raw_response, .{ .ignore_unknown_fields = true });
@@ -196,7 +196,7 @@ pub fn run(a: A, io: std.Io, env: *const std.process.Environ.Map, profile: conne
     for (response.hits) |hit| {
         if (o.source_task != null and !eq(response.answer_status, "decision_unavailable")) {
             const p = hit.probability orelse return error.InvalidSourceResponse;
-            if (!std.math.isFinite(p) or p < o.threshold or p > 1) return error.InvalidSourceResponse;
+            if (!std.math.isFinite(p) or p < (if (o.explicit_threshold) o.threshold else @as(f64, 0)) or p > 1) return error.InvalidSourceResponse;
         }
         for (response.outcomes) |item| {
             if (eq(item.source_id, hit.source_id) and eq(item.status, "ok")) break;

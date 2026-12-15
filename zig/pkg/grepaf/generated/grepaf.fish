@@ -35,6 +35,7 @@ complete -c grepaf -l count
 complete -c grepaf -l count-matches
 complete -c grepaf -l crlf
 complete -c grepaf -l debug
+complete -c grepaf -l decider -r
 complete -c grepaf -l decision-batch-wait-ms -r
 complete -c grepaf -l decision-concurrency -r
 complete -c grepaf -l decision-context -r -f -a 'legacy shared-v1'
@@ -57,6 +58,7 @@ complete -c grepaf -l filter -r
 complete -c grepaf -l fixed-strings
 complete -c grepaf -l follow
 complete -c grepaf -l generate -r -f -a 'man complete-bash complete-zsh complete-fish complete-powershell'
+complete -c grepaf -l generator -r
 complete -c grepaf -l glob -r
 complete -c grepaf -l glob-case-insensitive
 complete -c grepaf -l global

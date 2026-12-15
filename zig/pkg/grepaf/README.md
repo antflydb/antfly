@@ -98,7 +98,14 @@ With `--allow-live`, source `--ask` judges the ranked window using the
 The service returns evidence and probabilities. Local and ordinary indexed
 `--ask` searches keep their existing model, region and cache options.
 `--answer` requests a generated answer with numbered evidence. Live destinations
-still need explicit consent. Both operations use a default threshold of 0.5.
+still need explicit consent. Both operations inherit the configured decision threshold, falling back to 0.5.
+Use --threshold to override it. The [named model settings](../../../go/pkg/sources/README.md#named-models-and-instance-defaults)
+also supply the decider and generator. To choose other registered names, run
+
+    grepaf --source docs --answer 'How do replicas recover?' --decider relevance --generator reasoning
+
+The generator override applies only to --answer. The decider override applies
+to --answer and federated --ask. Provider keys stay on the server.
 Insufficient evidence exits 1. If inference fails, an answer request can still
 show available excerpts and exits 2. Inspect `answer_status` in JSON output.
 

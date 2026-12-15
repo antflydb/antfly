@@ -35,6 +35,7 @@ _arguments -s \
  '--count-matches[count-matches]' \
  '--crlf[crlf]' \
  '--debug[debug]' \
+ '--decider[decider]:value:' \
  '--decision-batch-wait-ms[decision-batch-wait-ms]:value:' \
  '--decision-concurrency[decision-concurrency]:value:' \
  '--decision-context[decision-context]:value:(legacy shared-v1)' \
@@ -57,6 +58,7 @@ _arguments -s \
  '--fixed-strings[fixed-strings]' \
  '--follow[follow]' \
  '--generate[generate]:value:(man complete-bash complete-zsh complete-fish complete-powershell)' \
+ '--generator[generator]:value:' \
  '--glob[glob]:value:' \
  '--glob-case-insensitive[glob-case-insensitive]' \
  '--global[global]' \

@@ -169,6 +169,27 @@ class FederationTests(unittest.TestCase):
         self.assertEqual(result.returncode, 2, result.stderr)
         self.assertTrue(json.loads(result.stdout)["partial"])
 
+    def test_named_inference(self):
+        r = self.cli(
+            "--source",
+            "all",
+            "--allow-live",
+            "--answer",
+            "why?",
+            "--decider",
+            "triage",
+            "--generator",
+            "fast",
+        )
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertNotIn("threshold", self.requests[-1])
+        self.assertEqual(self.requests[-1]["decider"], "triage")
+        self.assertEqual(self.requests[-1]["generator"], "fast")
+        r = self.cli(
+            "--source", "all", "--allow-live", "--search", "why?", "--generator", "fast"
+        )
+        self.assertEqual(r.returncode, 2)
+
     def test_decisions_and_answers(self):
         for task in ("ask", "answer"):
             r = self.cli(

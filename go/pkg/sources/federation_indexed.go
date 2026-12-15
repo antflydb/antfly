@@ -30,7 +30,7 @@ import (
 )
 
 func (b localManagement) Federation() management.RankedService {
-	return Federation{Inference: SourceInferenceFromEnv(), Scope: "standalone-admin", Resolve: b.rankedTargets}
+	return Federation{Models: b.sourceModels, Scope: "standalone-admin", Resolve: b.rankedTargets}
 }
 
 func (b localManagement) rankedTargets(ctx context.Context) ([]SearchTarget, error) {

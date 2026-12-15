@@ -97,6 +97,8 @@ const help =
     \\
     \\      --ask QUESTION        Judge source regions using Antfly decisions
     \\      --ask Q --allow-live  Judge ranked source results at the source service
+    \\      --decider NAME       Named source decision model
+    \\      --generator NAME     Named source answer generator
     \\      --answer QUESTION     Generate a cited answer from ranked source evidence
     \\      --decision-context shared-v1  Share context with supporting Decision APIs
     \\      --backend local       In-process native libantfly inference

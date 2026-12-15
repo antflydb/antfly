@@ -285,7 +285,59 @@ or `answer` for filtering followed by grounded generation. Omit it for retrieval
 alone. Optional `threshold` is inclusive and defaults to 0.5. This judges a
 bounded ranked window. No score or generation is cached by the source service.
 
-Configure these variables on the source service. Use HTTPS or a loopback
+### Named models and instance defaults
+
+Use the same source service profile as grepaf. Set `ANTFLY_PROFILE` or pass
+`--profile demo` after a subcommand. Alternatively set both
+`ANTFLY_SOURCES_URL` (ending in /sources/v1) and `ANTFLY_SOURCES_TOKEN`.
+The service credential and the database credential have different audiences.
+
+    antfly deciders create relevance --provider antfly --model deciders/triage
+    antfly generators create fast --provider antfly --model your-generator
+    antfly sources configure --decider relevance --generator fast --threshold 0.7
+    antfly sources settings
+    grepaf --source docs --answer 'How do replicas recover?'
+
+Choose IDs available on your inference deployment. These names belong to the
+source service and leave the database's static SQL configuration intact.
+Standalone uses the profile database and data-plane credential for its
+decisions API and retrieval agent. Enable the authenticated inference API on
+that database and configure its model providers. Named deciders can refer
+to existing database selectors such as deciders/triage. A generator supplies
+the provider and model used for the agent request.
+
+To use an external generator, pipe a single key into the write-only command.
+Use a trusted secret manager or a protected file. Never pass a key in argv.
+
+    antfly secrets set openai.api_key < /run/secrets/openai-key
+    antfly generators create reasoning --provider openai --model gpt-4.1 --api-key-ref openai.api_key
+    grepaf --source docs --answer 'Why was this chosen?' --generator reasoning
+
+For openai, anthropic, gemini and openrouter, the reference must be the
+provider name followed by .api_key. Standalone sends the key to the native
+database secret store, which must be writable. On read-only mounts provision
+the reference through the operator. The agent gets a secret reference.
+Cloud uses encrypted instance credentials and managed connections.
+
+List settings with generators list or deciders list. Both return the complete
+settings document. Use set to replace a binding or delete to remove it.
+Detach a default first with sources configure --generator - or --decider -.
+A threshold set on the command line takes precedence over the instance default.
+Live inference requires both operator approval and an instance opt-in via
+sources configure --allow-live-inference true. Each live query additionally
+requires user consent. Turning off the instance option keeps retrieval enabled.
+
+GET /inference reads settings. POST /inference applies one change using the
+InferenceChange schema. Create rejects existing names. Supported actions are
+create_generator, create_decider, set_generator, set_decider,
+delete_generator, delete_decider, configure and set_secret. Secrets are never
+included in responses. Search requests accept decider and generator names
+only. Configuration changes during inference invalidate the result.
+
+### Compatibility with standalone environment settings
+
+Until a standalone service saves named settings, it can use the original
+deployment-owned routes. Configure these variables on the source service. Use HTTPS or a loopback
 HTTP listener. Credentials are independent and never derived from a catalog.
 
 ```sh

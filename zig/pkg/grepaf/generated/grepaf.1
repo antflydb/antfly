@@ -84,6 +84,8 @@ Use '-' for stdin; '--' ends option parsing.
 
       --ask QUESTION        Judge source regions using Antfly decisions
       --ask Q --allow-live  Judge ranked source results at the source service
+      --decider NAME       Named source decision model
+      --generator NAME     Named source answer generator
       --answer QUESTION     Generate a cited answer from ranked source evidence
       --decision-context shared-v1  Share context with supporting Decision APIs
       --backend local       In-process native libantfly inference
@@ -230,6 +232,9 @@ See grepaf --help and the package README for semantics.
 .B --debug
 See grepaf --help and the package README for semantics.
 .TP
+.B --decider
+See grepaf --help and the package README for semantics.
+.TP
 .B --decision-batch-wait-ms
 See grepaf --help and the package README for semantics.
 .TP
@@ -294,6 +299,9 @@ See grepaf --help and the package README for semantics.
 See grepaf --help and the package README for semantics.
 .TP
 .B --generate
+See grepaf --help and the package README for semantics.
+.TP
+.B --generator
 See grepaf --help and the package README for semantics.
 .TP
 .B --glob

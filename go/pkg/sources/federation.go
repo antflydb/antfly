@@ -37,6 +37,7 @@ import (
 // after the last provider returns. Scope binds catalog cursors to the principal.
 type Federation struct {
 	Inference *SourceInference
+	Models    func(context.Context, management.RankedRequest) (*SourceInference, error)
 	Scope     string
 	Resolve   func(context.Context) ([]SearchTarget, error)
 }
@@ -195,6 +196,16 @@ func (f Federation) RankedSearch(ctx context.Context, r management.RankedRequest
 			return out, management.Failure(400, "unsupported_method")
 		}
 		selected = append(selected, t)
+	}
+	if r.Task != "" {
+		if f.Models != nil {
+			f.Inference, err = f.Models(ctx, r)
+			if err != nil {
+				return out, err
+			}
+		} else if r.Decider != "" || r.Generator != "" {
+			return out, management.Failure(400, "model_selection_unavailable")
+		}
 	}
 	q := RankedQuery{Text: r.Text, Limit: r.Limit, Method: r.Method, Filters: r.Filters, RequireSnapshot: r.RequireSnapshot}
 	pages := make([]RankedPage, len(selected))

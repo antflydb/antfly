@@ -644,6 +644,68 @@
           }
         }
       }
+    },
+    "/inference": {
+      "get": {
+        "operationId": "getSourceInference",
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/InferenceSettings"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "operationId": "postSourceInference",
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/InferenceSettings"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/InferenceChange"
+              }
+            }
+          }
+        }
+      }
     }
   },
   "components": {
@@ -1949,6 +2011,12 @@
             "minimum": 0,
             "maximum": 1,
             "x-go-type-skip-optional-pointer": false
+          },
+          "decider": {
+            "type": "string"
+          },
+          "generator": {
+            "type": "string"
           }
         }
       },
@@ -2052,6 +2120,109 @@
             "type": "string"
           }
         }
+      },
+      "SourceModel": {
+        "type": "object",
+        "properties": {
+          "provider": {
+            "type": "string"
+          },
+          "model": {
+            "type": "string"
+          },
+          "api_key_ref": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "provider",
+          "model"
+        ],
+        "additionalProperties": false
+      },
+      "InferenceSettings": {
+        "type": "object",
+        "properties": {
+          "generators": {
+            "type": "object",
+            "additionalProperties": {
+              "$ref": "#/components/schemas/SourceModel"
+            }
+          },
+          "deciders": {
+            "type": "object",
+            "additionalProperties": {
+              "$ref": "#/components/schemas/SourceModel"
+            }
+          },
+          "decider": {
+            "type": "string"
+          },
+          "generator": {
+            "type": "string"
+          },
+          "threshold": {
+            "type": "number",
+            "format": "double",
+            "minimum": 0,
+            "maximum": 1,
+            "x-go-type-skip-optional-pointer": false
+          },
+          "allow_live_inference": {
+            "type": "boolean",
+            "x-go-type-skip-optional-pointer": false
+          }
+        },
+        "required": [
+          "generators",
+          "deciders"
+        ],
+        "additionalProperties": false
+      },
+      "InferenceChange": {
+        "type": "object",
+        "properties": {
+          "action": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "provider": {
+            "type": "string"
+          },
+          "model": {
+            "type": "string"
+          },
+          "api_key_ref": {
+            "type": "string"
+          },
+          "decider": {
+            "type": "string"
+          },
+          "generator": {
+            "type": "string"
+          },
+          "threshold": {
+            "type": "number",
+            "format": "double",
+            "minimum": 0,
+            "maximum": 1,
+            "x-go-type-skip-optional-pointer": false
+          },
+          "allow_live_inference": {
+            "type": "boolean",
+            "x-go-type-skip-optional-pointer": false
+          },
+          "value": {
+            "type": "string",
+            "writeOnly": true
+          }
+        },
+        "required": [
+          "action"
+        ],
+        "additionalProperties": false
       }
     }
   }

@@ -36,6 +36,9 @@ pub const Options = struct {
     // Borrowed from the invocation arena after source-service discovery.
     source_ids: ?[]const []const u8 = null,
     source_task: ?[]const u8 = null,
+    source_decider: ?[]const u8 = null,
+    source_generator: ?[]const u8 = null,
+    explicit_threshold: bool = false,
     doctor: bool = false,
     source_catalog: ?[]const u8 = null,
     source_endpoint: ?[]const u8 = null,
@@ -608,7 +611,12 @@ pub const Options = struct {
                 }
                 if (negative_handled) continue;
                 const value = inline_value orelse try next(args, &i);
-                if (std.mem.eql(u8, name, "--search") or std.mem.eql(u8, name, "--answer")) {
+                if (std.mem.eql(u8, name, "--decider") or std.mem.eql(u8, name, "--generator")) {
+                    if (value.len == 0 or value.len > 128) return error.InvalidArguments;
+                    const ref = if (std.mem.eql(u8, name, "--decider")) &self.source_decider else &self.source_generator;
+                    if (ref.* != null) return error.ConflictingFlags;
+                    ref.* = value;
+                } else if (std.mem.eql(u8, name, "--search") or std.mem.eql(u8, name, "--answer")) {
                     if (std.mem.eql(u8, name, "--answer")) self.source_task = "answer";
                     if (self.search != null or value.len == 0 or value.len > 4096) return error.InvalidRankedQuery;
                     self.search = value;
@@ -879,6 +887,7 @@ pub const Options = struct {
             self.search = self.ask;
             self.ask = null;
         }
+        if ((self.source_decider != null and self.source_task == null) or (self.source_generator != null and !std.mem.eql(u8, self.source_task orelse "", "answer"))) return error.ConflictingFlags;
         if (self.allow_live and self.search == null) return error.ConflictingFlags;
         if (self.search != null) {
             if (self.sources.items.len == 0) return error.SourceSelectionRequired;
@@ -886,7 +895,8 @@ pub const Options = struct {
             while (j < args.len) : (j += 1) {
                 const flag = std.mem.sliceTo(args[j], '=');
                 if (std.mem.eql(u8, flag, "--allow-live") or std.mem.eql(u8, flag, "--json") or std.mem.eql(u8, flag, "--no-config")) continue;
-                const task_flag = if (self.source_task) |task| std.mem.eql(u8, flag, "--threshold") or (std.mem.eql(u8, flag, "--ask") and std.mem.eql(u8, task, "ask")) or (std.mem.eql(u8, flag, "--answer") and std.mem.eql(u8, task, "answer")) else false;
+                if (std.mem.eql(u8, flag, "--threshold")) self.explicit_threshold = true;
+                const task_flag = if (self.source_task) |task| std.mem.eql(u8, flag, "--decider") or std.mem.eql(u8, flag, "--generator") or std.mem.eql(u8, flag, "--threshold") or (std.mem.eql(u8, flag, "--ask") and std.mem.eql(u8, task, "ask")) or (std.mem.eql(u8, flag, "--answer") and std.mem.eql(u8, task, "answer")) else false;
                 if (!task_flag and !std.mem.eql(u8, flag, "--search") and !std.mem.eql(u8, flag, "--source") and !std.mem.eql(u8, flag, "--profile") and !std.mem.eql(u8, flag, "--timeout-ms")) return error.ConflictingFlags;
                 if (flag.len == args[j].len) j += 1;
             }

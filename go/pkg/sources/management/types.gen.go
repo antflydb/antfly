@@ -600,6 +600,30 @@ type GraphTemporalBindingHistory string
 // GraphTemporalBindingMapping defines model for GraphTemporalBinding.Mapping.
 type GraphTemporalBindingMapping string
 
+// InferenceChange defines model for InferenceChange.
+type InferenceChange struct {
+	Action             string   `json:"action"`
+	AllowLiveInference *bool    `json:"allow_live_inference,omitempty"`
+	ApiKeyRef          string   `json:"api_key_ref,omitempty,omitzero"`
+	Decider            string   `json:"decider,omitempty,omitzero"`
+	Generator          string   `json:"generator,omitempty,omitzero"`
+	Model              string   `json:"model,omitempty,omitzero"`
+	Name               string   `json:"name,omitempty,omitzero"`
+	Provider           string   `json:"provider,omitempty,omitzero"`
+	Threshold          *float64 `json:"threshold,omitempty"`
+	Value              string   `json:"value,omitempty,omitzero"`
+}
+
+// InferenceSettings defines model for InferenceSettings.
+type InferenceSettings struct {
+	AllowLiveInference *bool                  `json:"allow_live_inference,omitempty"`
+	Decider            string                 `json:"decider,omitempty,omitzero"`
+	Deciders           map[string]SourceModel `json:"deciders"`
+	Generator          string                 `json:"generator,omitempty,omitzero"`
+	Generators         map[string]SourceModel `json:"generators"`
+	Threshold          *float64               `json:"threshold,omitempty"`
+}
+
 // KnowledgeDeclaration defines model for KnowledgeDeclaration.
 type KnowledgeDeclaration struct {
 	// Audience Opaque runtime-controlled audience identity; all participating inputs, entities, curation and graph outputs must share this audience.
@@ -738,7 +762,9 @@ type RankedOutcome struct {
 // RankedRequest defines model for RankedRequest.
 type RankedRequest struct {
 	AllowLive       bool              `json:"allow_live,omitempty,omitzero"`
+	Decider         string            `json:"decider,omitempty,omitzero"`
 	Filters         map[string]string `json:"filters,omitempty,omitzero"`
+	Generator       string            `json:"generator,omitempty,omitzero"`
 	Limit           int               `json:"limit,omitempty,omitzero"`
 	Method          string            `json:"method,omitempty,omitzero"`
 	RequireSnapshot bool              `json:"require_snapshot,omitempty,omitzero"`
@@ -933,6 +959,13 @@ type SourceIdentity struct {
 	Namespace string `json:"namespace,omitempty,omitzero"`
 }
 
+// SourceModel defines model for SourceModel.
+type SourceModel struct {
+	ApiKeyRef string `json:"api_key_ref,omitempty,omitzero"`
+	Model     string `json:"model"`
+	Provider  string `json:"provider"`
+}
+
 // SourcePage defines model for SourcePage.
 type SourcePage struct {
 	Data       []Source `json:"data"`
@@ -1017,6 +1050,9 @@ type ListSourceRunsParams struct {
 type StartSourceRunParams struct {
 	IdempotencyKey string `json:"Idempotency-Key"`
 }
+
+// PostSourceInferenceJSONRequestBody defines body for PostSourceInference for application/json ContentType.
+type PostSourceInferenceJSONRequestBody = InferenceChange
 
 // RankedSearchJSONRequestBody defines body for RankedSearch for application/json ContentType.
 type RankedSearchJSONRequestBody = RankedRequest

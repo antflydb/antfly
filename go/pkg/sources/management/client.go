@@ -217,3 +217,12 @@ func (c *Client) QueryKnowledge(ctx context.Context, id string, input KnowledgeR
 	err := c.call(ctx, http.MethodPost, "/sources/"+id+"/knowledge-query", "", input, &out)
 	return out, err
 }
+
+func (c *Client) ManageInference(ctx context.Context, change *InferenceChange) (out InferenceSettings, err error) {
+	if change == nil {
+		err = c.call(ctx, "GET", "/inference", "", nil, &out)
+	} else {
+		err = c.call(ctx, "POST", "/inference", "", change, &out)
+	}
+	return
+}
