@@ -212,6 +212,28 @@ def fresh_search_requests(source):
 
 
 class QueryAuthorizationPolicy(unittest.TestCase):
+    def test_graph_attempt_rechecks_foreign_grants_before_returning_results(self):
+        source = (ROOT / "antfly/src/api/distributed_graph.zig").read_text()
+        ts = tokens(source)
+        pairs = delimiter_pairs(ts)
+        values = [token.value for token in ts]
+        start = next(
+            i
+            for i, name in enumerate(values)
+            if name == "executeCrossRangeOnce" and values[i - 1] == "fn"
+        )
+        body = values.index("{", pairs[start + 1] + 1)
+        attempt = "".join(values[body + 1 : pairs[body]])
+        self.assertIn(
+            "scoped.graph_table_read_authorizer=grants.authorizer();", attempt
+        )
+        self.assertIn(
+            "executeSingleCrossRange(alloc,catalog,query_worker,table_name,scoped,",
+            attempt,
+        )
+        self.assertEqual(attempt.count("returnresults"), 1)
+        self.assertTrue(attempt.endswith("trygrants.revalidate(alloc);returnresults;"))
+
     def test_new_distributed_requests_require_authorization_review(self):
         api = ROOT / "antfly/src/api"
         actual = [

@@ -4178,6 +4178,24 @@ and relation aggregation. Identity scans use the authorized row set.
 Candidate retrieval retains the composite query predicate. A foreign
 table still requires separate admission.
 
+The distributed graph coordinator keeps the admitted logical and physical
+target names, document admission requirement, row filter and projected
+artifact audiences for the duration of one attempt. The graph retained
+memory budget covers these copies. Before returning the named results,
+it rechecks each admitted target and projection. A changed binding,
+predicate or producer audience discards the assembled results. For local
+database users and API keys with a bound user instance, target and
+producer checks compare the request predicate to the current credential's
+resolved row policy, including metadata references. A change requires a
+fresh query. This check runs at the graph result boundary. It does not
+establish an atomic policy snapshot through later response delivery.
+
+Stripped Debug CLI `c0fe1b824af7` passed 18 [authorization cases](e2e/antfly/test_context_sources_auth.py)
+on directories and encrypted APFS, including one- and three-shard graph
+traversal, ranked retrieval, bound source images and vector search.
+Native tests separately change grants, predicates, user metadata and
+borrowed audiences between admission and the final check.
+
 Anchor reads retain the authorized producer audience. A qualified
 terminal evaluates the predicate on its own authorized row. Generated
 and reserved paths remain unsupported as node predicates, including

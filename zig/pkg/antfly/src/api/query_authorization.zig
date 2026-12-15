@@ -13,11 +13,13 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Same-table coordinator reads borrow authority from the admitted request.
-//! Never use this across a table boundary. A foreign target needs its own
-//! authorization and publication audience from the graph authorizer.
+//! Coordinator reads borrow authority only within the admitted table.
+//! Foreign targets use independent grants and publication audiences.
+//! Recheck them before releasing any result from a graph attempt.
 
-const Request = @import("antfly_local_sources").storage_db_types.SearchRequest;
+const std = @import("std");
+const types = @import("antfly_local_sources").storage_db_types;
+const Request = types.SearchRequest;
 
 pub const Membership = enum {
     /// Candidate membership and final hydration use the admitted retrieval
@@ -82,7 +84,6 @@ pub fn derive(parent: Request, comptime scope: Membership, operation: Request) R
 }
 
 test "artifact graph expansion never borrows stale parsed membership for row policy" {
-    const std = @import("std");
     const predicates = @import("antfly_local_sources").storage_db_query_predicate;
     const stale = try predicates.parseOwned(std.testing.allocator,
         \\{"doc_id":["stale"]}
@@ -108,4 +109,180 @@ test "artifact graph expansion never borrows stale parsed membership for row pol
     try std.testing.expect(derive(parent, .retrieval, .{}).parsed_filter == null);
     parent.filter_query_json = stale.source;
     try std.testing.expect(derive(parent, .retrieval, .{}).parsed_filter == stale);
+}
+
+/// Synchronous coordinator adapter. The original callback may run in a
+/// different compilation unit, so always invoke it via its own dispatcher.
+/// Keep only successful grants. Denied nodes never supply result data.
+pub const ForeignReads = struct {
+    arena: std.heap.ArenaAllocator,
+    original: ?types.GraphTableReadAuthorizer,
+    tables: std.StringArrayHashMapUnmanaged(Table) = .empty,
+    projections: std.ArrayList(Projection) = .empty,
+
+    const Table = struct {
+        physical: []const u8,
+        requires_document: bool,
+        filter: ?[]const u8,
+
+        fn check(self: Table, logical: []const u8, current: types.GraphTableReadAuthorization) !void {
+            if (!current.allowed or self.requires_document != current.requires_document_admission) return error.Forbidden;
+            if (!std.mem.eql(u8, self.physical, current.physical_table_name orelse logical)) return error.CatalogGenerationChanged;
+            if ((self.filter == null) != (current.filter_query_json == null)) return error.Forbidden;
+            if (self.filter) |filter| if (!std.mem.eql(u8, filter, current.filter_query_json.?)) return error.Forbidden;
+        }
+    };
+
+    const Projection = struct {
+        physical: []const u8,
+        fields: []const []const u8,
+        audience: types.RecordedContextAudience,
+    };
+
+    pub fn init(alloc: std.mem.Allocator, original: ?types.GraphTableReadAuthorizer) ForeignReads {
+        return .{ .arena = .init(alloc), .original = original };
+    }
+
+    pub fn deinit(self: *ForeignReads) void {
+        self.arena.deinit();
+    }
+
+    pub fn authorizer(self: *ForeignReads) ?types.GraphTableReadAuthorizer {
+        const original = self.original orelse return null;
+        return .{
+            .ctx = self,
+            .authorize_table = authorize,
+            .authorize_projection = if (original.authorize_projection != null) project else null,
+            .response_names = original.response_names,
+        };
+    }
+
+    fn authorize(ctx: ?*const anyopaque, alloc: std.mem.Allocator, logical: []const u8) anyerror!types.GraphTableReadAuthorization {
+        const self: *ForeignReads = @ptrCast(@alignCast(@constCast(ctx.?)));
+        var result = try self.original.?.authorize(alloc, logical);
+        errdefer result.deinit(alloc);
+        if (self.tables.get(logical)) |prior| {
+            try prior.check(logical, result);
+        } else if (result.allowed) {
+            const a = self.arena.allocator();
+            const key = try a.dupe(u8, logical);
+            try self.tables.put(a, key, .{
+                .physical = if (result.physical_table_name) |name| try a.dupe(u8, name) else key,
+                .requires_document = result.requires_document_admission,
+                .filter = if (result.filter_query_json) |filter| try a.dupe(u8, filter) else null,
+            });
+        }
+        return result;
+    }
+
+    fn strings(a: std.mem.Allocator, values: []const []const u8) ![]const []const u8 {
+        const copy = try a.alloc([]const u8, values.len);
+        for (copy, values) |*dest, value| dest.* = try a.dupe(u8, value);
+        return copy;
+    }
+
+    fn project(ctx: ?*const anyopaque, physical: []const u8, fields: []const []const u8) anyerror!types.RecordedContextAudience {
+        const self: *ForeignReads = @ptrCast(@alignCast(@constCast(ctx.?)));
+        const audience = try self.original.?.authorizeProjection(physical, fields);
+        // Both the requested field slice and the callback's borrowed audience
+        // can expire as soon as this operation finishes hydration.
+        const a = self.arena.allocator();
+        try self.projections.append(a, .{
+            .physical = try a.dupe(u8, physical),
+            .fields = try strings(a, fields),
+            .audience = .{
+                .all_artifacts = audience.all_artifacts,
+                .artifacts = try strings(a, audience.artifacts),
+                .allowed_source_ids = try strings(a, audience.allowed_source_ids),
+            },
+        });
+        return audience;
+    }
+
+    fn same(lhs: []const []const u8, rhs: []const []const u8) bool {
+        if (lhs.len != rhs.len) return false;
+        for (lhs, rhs) |left, right| if (!std.mem.eql(u8, left, right)) return false;
+        return true;
+    }
+
+    pub fn revalidate(self: *const ForeignReads, alloc: std.mem.Allocator) !void {
+        const original = self.original orelse return;
+        for (self.tables.keys(), self.tables.values()) |logical, prior| {
+            var current = try original.authorize(alloc, logical);
+            defer current.deinit(alloc);
+            try prior.check(logical, current);
+        }
+        for (self.projections.items) |prior| {
+            const current = try original.authorizeProjection(prior.physical, prior.fields);
+            if (current.all_artifacts != prior.audience.all_artifacts or
+                !same(current.artifacts, prior.audience.artifacts) or
+                !same(current.allowed_source_ids, prior.audience.allowed_source_ids)) return error.Forbidden;
+        }
+    }
+};
+
+test "artifact graph expansion rechecks foreign ownership rows and borrowed audiences before release" {
+    const Fixture = struct {
+        allowed: bool = true,
+        physical: []const u8 = "table:4",
+        filter: ?[]const u8 = "tenant-a",
+        document: bool = true,
+        source: [3]u8 = "t:1".*,
+        sources: [1][]const u8 = undefined,
+        calls: usize = 0,
+
+        fn grant(ctx: ?*const anyopaque, a: std.mem.Allocator, name: []const u8) !types.GraphTableReadAuthorization {
+            const self: *@This() = @ptrCast(@alignCast(@constCast(ctx.?)));
+            try std.testing.expectEqualStrings("targets", name);
+            self.calls += 1;
+            if (!self.allowed) return .{ .allowed = false };
+            const physical = try a.dupe(u8, self.physical);
+            errdefer a.free(physical);
+            return .{
+                .allowed = true,
+                .requires_document_admission = self.document,
+                .physical_table_name = physical,
+                .filter_query_json = if (self.filter) |value| try a.dupe(u8, value) else null,
+            };
+        }
+
+        fn projection(ctx: ?*const anyopaque, name: []const u8, fields: []const []const u8) !types.RecordedContextAudience {
+            const self: *@This() = @ptrCast(@alignCast(@constCast(ctx.?)));
+            try std.testing.expectEqualStrings("table:4", name);
+            try std.testing.expectEqualStrings("brief", fields[0]);
+            self.sources[0] = &self.source;
+            return .{ .artifacts = &.{"brief"}, .allowed_source_ids = &self.sources };
+        }
+    };
+    const a = std.testing.allocator;
+    var fixture = Fixture{};
+    var reads = ForeignReads.init(a, .{ .ctx = &fixture, .authorize_table = Fixture.grant, .authorize_projection = Fixture.projection });
+    defer reads.deinit();
+    const scoped = reads.authorizer().?;
+    for (0..2) |_| {
+        var grant = try scoped.authorize(a, "targets");
+        defer grant.deinit(a);
+        try std.testing.expect(grant.allowed);
+    }
+    var fields = [_][]const u8{"brief"};
+    _ = try scoped.authorizeProjection("table:4", &fields);
+    fields[0] = "changed";
+    try reads.revalidate(a);
+    try std.testing.expectEqual(@as(usize, 3), fixture.calls);
+    fixture.source[2] = '2';
+    try std.testing.expectError(error.Forbidden, reads.revalidate(a));
+    fixture.source[2] = '1';
+    fixture.physical = "table:5";
+    try std.testing.expectError(error.CatalogGenerationChanged, reads.revalidate(a));
+    fixture.physical = "table:4";
+    fixture.filter = "tenant-b";
+    try std.testing.expectError(error.Forbidden, scoped.authorize(a, "targets"));
+    fixture.filter = null;
+    try std.testing.expectError(error.Forbidden, reads.revalidate(a));
+    fixture.filter = "tenant-a";
+    fixture.document = false;
+    try std.testing.expectError(error.Forbidden, reads.revalidate(a));
+    fixture.document = true;
+    fixture.allowed = false;
+    try std.testing.expectError(error.Forbidden, reads.revalidate(a));
 }

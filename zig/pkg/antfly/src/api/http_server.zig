@@ -20033,10 +20033,11 @@ pub const ApiHttpServer = struct {
         const logical = try self.logicalTableNamesInArena(a, request, lineage.sources.keys());
         for (logical) |source_table| {
             try request.ensureActive();
-            if (!try tablePermissionCurrentlyAllowed(caller, source_table, .read)) return error.Forbidden;
             // Corpus scoring and counts have no per-candidate lineage
             // admission. A filtered reader has no unrestricted audience.
-            if (try resolveEffectiveRowFilterJson(a, caller, source_table) != null) return error.Forbidden;
+            var grant = try authorizeDerivedRead(a, caller, source_table);
+            defer grant.deinit(a);
+            if (!grant.allowed or grant.filter_query_json != null) return error.Forbidden;
         }
         // Current declarations already have admission, even if a shard has
         // yet to publish their first historical membership.
@@ -20316,7 +20317,9 @@ pub const ApiHttpServer = struct {
             const logical = self.resolver.logical_names.get(name).?;
             const target = try system_catalog.Target.parse(logical orelse name);
             const key = try target.resourceNameAlloc(a);
-            if (!try tablePermissionCurrentlyAllowed(self.identity, key, .read)) return .{ .allowed = false };
+            var grant = try authorizeDerivedRead(alloc, self.identity, key);
+            defer grant.deinit(alloc);
+            if (!grant.allowed) return .{ .allowed = false };
             const resolved = try self.server.resolveQueryCatalog(self.resolver, self.context, &.{target}, false);
             const table = resolved.tables[0] orelse return .{ .allowed = false };
             if (logical != null and !std.mem.eql(u8, table.name, name)) return error.CatalogGenerationChanged;
@@ -20324,12 +20327,13 @@ pub const ApiHttpServer = struct {
             // display name would select a literal table in default.public.
             try self.resolver.graph_response_names.put(a, table.name, if (target.isDefault()) try a.dupe(u8, target.table) else key);
             const physical = try alloc.dupe(u8, table.name);
-            errdefer alloc.free(physical);
+            const filter = grant.filter_query_json;
+            grant.filter_query_json = null;
             return .{
                 .allowed = true,
                 .physical_table_name = physical,
                 .requires_document_admission = self.identity != null,
-                .filter_query_json = try resolveEffectiveRowFilterJson(alloc, self.identity, key),
+                .filter_query_json = filter,
             };
         }
     };
@@ -20352,12 +20356,7 @@ pub const ApiHttpServer = struct {
         const identity: *const AuthenticatedIdentity = @ptrCast(@alignCast(ctx orelse {
             return .{ .allowed = false };
         }));
-        if (!try tablePermissionCurrentlyAllowed(identity.*, table_name, .read))
-            return .{ .allowed = false };
-        return .{
-            .allowed = true,
-            .filter_query_json = try resolveEffectiveRowFilterJson(alloc, identity.*, table_name),
-        };
+        return authorizeDerivedRead(alloc, identity.*, table_name);
     }
 
     const CatalogIndexUse = enum {
@@ -38985,6 +38984,38 @@ pub fn authSubjectsToResponse(
 pub fn hasEffectiveRowFilter(identity: ?AuthenticatedIdentity, table_name: []const u8) bool {
     const active_identity = identity orelse return false;
     return usermgr.hasRowFilterForTable(active_identity.row_filter, active_identity.logicalTableName(table_name));
+}
+
+/// A derived read must be covered by both the admitted and current policy.
+/// Compare resolved predicates so metadata references and API-key restrictions
+/// participate in revocation. Never replace the predicate on a partial result.
+fn authorizeDerivedRead(alloc: std.mem.Allocator, identity: ?AuthenticatedIdentity, name: []const u8) !db_mod.types.GraphTableReadAuthorization {
+    const admitted = identity orelse return .{ .allowed = true, .requires_document_admission = false };
+    if (!permissionsAllow(admitted.permissions, .table, name, .read)) return .{ .allowed = false };
+    if (admitted.live_user_manager) |manager| {
+        if (admitted.user_instance_id) |instance| {
+            var current = manager.delegatedCredentialSnapshot(admitted.username, instance, admitted.credential_principal) catch |err| switch (err) {
+                error.StoredDestinationAuthorizationRevoked, error.ApiKeyExpired, error.ApiKeyNotFound, error.UserNotFound => return .{ .allowed = false },
+                else => return err,
+            };
+            defer current.deinit(manager.alloc);
+            const logical = admitted.logicalTableName(name);
+            if (!permissionsAllow(current.permissions, .table, logical, .read)) return .{ .allowed = false };
+            const live = try resolveEffectiveRowFilterJson(alloc, .{
+                .username = current.username,
+                .row_filter = current.row_filter,
+                .metadata_json = current.metadata_json,
+                .roles = current.roles,
+            }, logical);
+            defer if (live) |filter| alloc.free(filter);
+            const prior = try resolveEffectiveRowFilterJson(alloc, admitted, name);
+            errdefer if (prior) |filter| alloc.free(filter);
+            if ((prior == null) != (live == null) or (prior != null and !std.mem.eql(u8, prior.?, live.?))) return error.Forbidden;
+            return .{ .allowed = true, .filter_query_json = prior };
+        }
+        if (!try tablePermissionCurrentlyAllowed(admitted, name, .read)) return .{ .allowed = false };
+    }
+    return .{ .allowed = true, .filter_query_json = try resolveEffectiveRowFilterJson(alloc, admitted, name) };
 }
 
 pub fn resolveEffectiveRowFilterJson(
@@ -74894,4 +74925,53 @@ test "native backup repository publishes only complete current encrypted capture
     try corrupted.writePositionalAll(io, "!", 0);
     corrupted.close(io);
     try std.testing.expectError(error.BackupArtifactIntegrityMismatch, server.prepareNativeBackupRecovery(&location, "daily", assigned_keys, .{}));
+}
+
+test "artifact graph expansion rejects changed live row policy for users and restricted API keys" {
+    const a = std.testing.allocator;
+    var auth = try initTestAuthManager(a);
+    try bindTestAuthManager(a, &auth);
+    defer auth.manager.deinit();
+    defer auth.policy_store.deinit();
+    defer auth.store.deinit();
+    var permission = try usermgr.Permission.initOwned(a, .table, "targets", .read);
+    defer permission.deinit(a);
+    const metadata = "{\"tenant\":\"a\"}";
+    var user = try auth.manager.createUserWithMetadata("reader", "password", &.{permission}, metadata);
+    defer user.deinit(a);
+    const policy = "{\"term\":{\"tenant\":{\"$auth\":\"metadata.tenant\"}}}";
+    var restriction = try usermgr.RowFilterEntry.initOwned(a, "targets", policy);
+    defer restriction.deinit(a);
+    var key = try auth.manager.createApiKey("reader", "restricted", &.{permission}, &.{restriction}, null);
+    defer key.deinit(a);
+    const principal = try std.fmt.allocPrint(a, "api-key:{s}", .{key.key.key_id});
+    defer a.free(principal);
+    var permissions = [_]usermgr.Permission{permission};
+    var filters = [_]usermgr.RowFilterEntry{restriction};
+    var identity = AuthenticatedIdentity{
+        .username = user.username,
+        .credential_principal = @constCast("basic:reader"),
+        .permissions = &permissions,
+        .metadata_json = @constCast(metadata),
+        .user_instance_id = user.instance_id,
+        .live_user_manager = &auth.manager,
+    };
+    var reads = @import("query_authorization.zig").ForeignReads.init(a, .{ .ctx = &identity, .authorize_table = ApiHttpServer.authorizeGraphTargetTableRead });
+    defer reads.deinit();
+    var first = try reads.authorizer().?.authorize(a, "targets");
+    defer first.deinit(a);
+    try std.testing.expect(first.allowed and first.filter_query_json == null);
+    try auth.manager.setRowFilter("reader", "targets", policy);
+    try std.testing.expectError(error.Forbidden, reads.revalidate(a));
+    try auth.manager.removeRowFilter("reader", "targets");
+    try reads.revalidate(a);
+
+    identity.credential_principal = principal;
+    try std.testing.expectError(error.Forbidden, authorizeDerivedRead(a, identity, "targets"));
+    identity.row_filter = &filters;
+    var restricted = try authorizeDerivedRead(a, identity, "targets");
+    defer restricted.deinit(a);
+    try std.testing.expectEqualStrings("{\"term\":{\"tenant\":\"a\"}}", restricted.filter_query_json.?);
+    identity.metadata_json = @constCast("{\"tenant\":\"b\"}");
+    try std.testing.expectError(error.Forbidden, authorizeDerivedRead(a, identity, "targets"));
 }

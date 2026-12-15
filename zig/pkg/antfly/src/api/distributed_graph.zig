@@ -2307,6 +2307,14 @@ fn executeCrossRangeOnce(
         alloc.free(results);
     }
 
+    // One authorization lifetime spans all named queries, including MATCH
+    // predicate contexts and results consumed by later graph operations.
+    var retained = graph_work_budget.RetainedAllocator{ .backing = alloc, .budget = &request_work_budget };
+    var grants = query_authorization.ForeignReads.init(retained.allocator(), req.graph_table_read_authorizer);
+    defer grants.deinit();
+    var scoped = req;
+    scoped.graph_table_read_authorizer = grants.authorizer();
+
     for (sorted_query_indexes, 0..) |query_index, i| {
         const graph_query = req.graph_queries[query_index];
         var query_worker = worker;
@@ -2317,7 +2325,7 @@ fn executeCrossRangeOnce(
             catalog,
             query_worker,
             table_name,
-            req,
+            scoped,
             base_result,
             match_anchor_source,
             results[0..initialized],
@@ -2325,7 +2333,8 @@ fn executeCrossRangeOnce(
             consistency,
             &request_work_budget,
             &request_distinct_budget,
-        ) catch |err| {
+        ) catch |failure| {
+            const err = if (failure == error.OutOfMemory and retained.denied) error.GraphWorkBudgetExceeded else failure;
             if (graph_path_weight_diagnostic.isDomainError(err)) {
                 graph_path_weight_diagnostic.record(graph_query.name, graph_query.query, err);
             }
@@ -2348,6 +2357,7 @@ fn executeCrossRangeOnce(
         };
         initialized += 1;
     }
+    try grants.revalidate(alloc);
     return results;
 }
 
