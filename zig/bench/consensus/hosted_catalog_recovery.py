@@ -4337,15 +4337,30 @@ def check_register_history(operations):
     """Find a write order consistent with reads and the recorded real-time edges."""
     writes = [op["version"] for op in operations if op["kind"] == "write"]
     assert len(set(writes)) == len(writes), "a write value was reused"
-    predecessors = {version: set() for version in writes}
     for op in operations:
         assert op["kind"] in ("read", "write"), op
-        assert op["start"] <= op["end"] and op["version"] in predecessors, op
+        assert op.get("outcome") in (None, "unknown"), op
+        assert op.get("outcome") != "unknown" or op["kind"] == "write", op
+        assert op["start"] <= op["end"] and op["version"] in writes, op
+
+    # Complete an unknown write if a read observed it. Unobserved pending
+    # writes can be discarded: removing them leaves every read unchanged.
+    observed = {op["version"] for op in operations if op["kind"] == "read"}
+    operations = [
+        op
+        for op in operations
+        if op.get("outcome") != "unknown" or op["version"] in observed
+    ]
+    predecessors = {op["version"]: set() for op in operations if op["kind"] == "write"}
 
     # A write and all reads of its unique value form one block in any
     # linearization. Put the write first and respect real-time edges between
     # reads within the block. Edges crossing blocks order the writes.
     for i, before in enumerate(operations):
+        # Losing the response gives no upper bound on when the write
+        # linearized. Its invocation still constrains incoming edges.
+        if before.get("outcome") == "unknown":
+            continue
         for j, after in enumerate(operations):
             if i == j or before["end"] > after["start"]:
                 continue
@@ -4390,6 +4405,7 @@ def assert_initial_placement(
     mixed_profile="custom_schema",
     mixed_voter_crash=False,
     public_read_history_writers=0,
+    public_read_history_lost_replies=False,
     wal_disk_full=False,
     wal_disk_full_scope="wal",
     mixed_row_lifecycle=False,
@@ -4855,6 +4871,19 @@ def assert_initial_placement(
             )
             return version
 
+        def write_payload(version):
+            return {
+                "transforms": [
+                    {
+                        "key": "first",
+                        "operations": [
+                            {"op": "$set", "path": "count", "value": version}
+                        ],
+                    }
+                ],
+                "sync_level": "write",
+            }
+
         def traffic(preferred, readers, versions):
             first_operation = len(operations)
             writers = tuple(dict.fromkeys((preferred, *readers)))[
@@ -4874,21 +4903,7 @@ def assert_initial_placement(
                     status, body = json_request(
                         stores[writer]["api_url"] + batch_path,
                         "POST",
-                        {
-                            "transforms": [
-                                {
-                                    "key": "first",
-                                    "operations": [
-                                        {
-                                            "op": "$set",
-                                            "path": "count",
-                                            "value": version,
-                                        }
-                                    ],
-                                }
-                            ],
-                            "sync_level": "write",
-                        },
+                        write_payload(version),
                         timeout=12,
                     )
                     end = time.monotonic_ns()
@@ -4955,25 +4970,149 @@ def assert_initial_placement(
         survivors = tuple(voter for voter in ids if voter != initial_writer)
         before_partition = traffic(initial_writer, survivors, range(2, 10))
 
-        consensus_link_cut.cut.set()
-        partition_start = time.monotonic_ns()
-        with ThreadPoolExecutor(max_workers=len(ids)) as pool:
-            blocked_read_statuses = list(
-                pool.map(lambda voter: observe(voter, unavailable=True), ids)
-            )
-        assert consensus_link_cut.blocked.is_set(), (
-            "no consensus traffic reached the partition"
-        )
-        processes[initial_writer].kill()
-        processes[initial_writer].wait(timeout=15)
+        lost_replies = {}
+        lost_reply_recovered_value = None
+        isolated_write_not_dispatched = False
+
+        def drop_reply(pool, voter, version, release, *, marker=False):
+            upstream = []
+            payload = write_payload(version)
+            if marker:
+                payload["inserts"] = {"lost-reply-marker": {"count": version}}
+            completed = Event()
+            api_url = stores[voter]["api_url"]
+
+            class DropResponse(BaseHTTPRequestHandler):
+                def log_message(self, *_):
+                    pass
+
+                def do_POST(self):
+                    try:
+                        body = json.loads(
+                            self.rfile.read(int(self.headers["Content-Length"]))
+                        )
+                        upstream.append(
+                            json_request(
+                                api_url + batch_path,
+                                "POST",
+                                body,
+                                headers=deadline_header,
+                                timeout=8,
+                            )
+                        )
+                    finally:
+                        completed.set()
+                    release.wait(timeout=20)
+                    self.close_connection = True
+
+            proxy = ThreadingHTTPServer(("127.0.0.1", 0), DropResponse)
+            thread = Thread(target=proxy.serve_forever, daemon=True)
+            thread.start()
+            fault_resources.callback(thread.join)
+            fault_resources.callback(proxy.server_close)
+            fault_resources.callback(proxy.shutdown)
+
+            def client():
+                start = time.monotonic_ns()
+                try:
+                    json_request(
+                        f"http://127.0.0.1:{proxy.server_port}" + batch_path,
+                        "POST",
+                        payload,
+                        timeout=24,
+                    )
+                except http.client.RemoteDisconnected:
+                    operations.append(
+                        dict(
+                            kind="write",
+                            voter=voter,
+                            version=version,
+                            start=start,
+                            end=time.monotonic_ns(),
+                            outcome="unknown",
+                        )
+                    )
+                    return
+                raise AssertionError(("reply reached the client", voter, version))
+
+            task = pool.submit(client)
+            assert completed.wait(10) and upstream, (voter, version)
+            status, body = upstream[0]
+            lost_replies[version] = status
+            return task, status, body
+
+        with ThreadPoolExecutor(max_workers=len(ids) + 2) as pool:
+            release_replies = Event()
+            dropped = []
+            try:
+                if public_read_history_lost_replies:
+                    task, status, body = drop_reply(
+                        pool, initial_writer, 26, release_replies, marker=True
+                    )
+                    dropped.append(task)
+                    assert (
+                        status == 201 and json.loads(body)["status"] == "committed"
+                    ), (
+                        status,
+                        body[:300],
+                    )
+                    before_partition = 26
+                    for voter in survivors:
+                        assert observe(voter) == before_partition
+
+                consensus_link_cut.cut.set()
+                partition_start = time.monotonic_ns()
+                if public_read_history_lost_replies:
+                    task, status, body = drop_reply(
+                        pool, survivors[0], 27, release_replies
+                    )
+                    dropped.append(task)
+                    assert status in (409, 503, 504), (status, body[:300])
+                    isolated_write_not_dispatched = status == 503 and body in (
+                        REQUEST_DISPATCH_UNAVAILABLE,
+                        b"write unavailable",
+                    )
+                blocked_read_statuses = list(
+                    pool.map(lambda voter: observe(voter, unavailable=True), ids)
+                )
+                assert consensus_link_cut.blocked.is_set(), (
+                    "no consensus traffic reached the partition"
+                )
+                processes[initial_writer].kill()
+                processes[initial_writer].wait(timeout=15)
+            finally:
+                release_replies.set()
+            for task in dropped:
+                task.result()
         consensus_link_cut.cut.clear()
         partition_end = time.monotonic_ns()
 
-        # The survivor read must get a fresh quorum before running traffic
-        # after the loss of the initial writer.
-        assert_mixed_document(
-            stores[survivors[0]]["api_url"], "first", before_partition, False, cold=True
-        )
+        # Reopen the survivors before sending any more writes. A recorder
+        # can leave a recoverable vote even when its proposer lost quorum.
+        # Verify the committed batch's other row even if that vote wins.
+        if public_read_history_lost_replies:
+            stores = cold_open_data_majority(
+                stores, survivors, read_path, expected_count=None
+            )
+            recovered = [observe(voter) for voter in survivors]
+            lost_reply_recovered_value = recovered[0]
+            possible_values = (26,) if isolated_write_not_dispatched else (26, 27)
+            assert lost_reply_recovered_value in possible_values, recovered
+            assert all(
+                version == lost_reply_recovered_value for version in recovered
+            ), recovered
+            for voter in survivors:
+                assert_mixed_document(
+                    stores[voter]["api_url"], "lost-reply-marker", 26, False, cold=True
+                )
+        else:
+            assert_mixed_document(
+                stores[survivors[0]]["api_url"],
+                "first",
+                before_partition,
+                False,
+                cold=True,
+            )
         before_restart = traffic(survivors[0], survivors, range(10, 18))
 
         start_data(initial_writer)
@@ -4990,7 +5129,11 @@ def assert_initial_placement(
         final_version = traffic(survivors[1], survivors, range(18, 26))
 
         write_order = check_register_history(operations)
-        writes = [op for op in operations if op["kind"] == "write"]
+        writes = [
+            op
+            for op in operations
+            if op["kind"] == "write" and op.get("outcome") != "unknown"
+        ]
         reads = [op for op in operations if op["kind"] == "read"]
         overlapping_reads = sum(
             any(
@@ -5012,6 +5155,10 @@ def assert_initial_placement(
                     "writers_per_phase": public_read_history_writers,
                     "overlapping_write_pairs_by_phase": write_overlap_by_phase,
                     "write_order": write_order,
+                    "dropped_upstream_statuses": lost_replies,
+                    "lost_reply_recovered_value": lost_reply_recovered_value,
+                    "lost_reply_marker_value": 26 if lost_replies else None,
+                    "isolated_write_not_dispatched": isolated_write_not_dispatched,
                     "before_cold_restart": before_restart,
                     "final_version": final_version,
                     "reads": len(reads),
@@ -10595,6 +10742,11 @@ if __name__ == "__main__":
         help="Number of public register writers per phase (default: 1).",
     )
     parser.add_argument(
+        "--public-read-history-lost-replies",
+        action="store_true",
+        help="Lose a committed reply and an isolated write reply while cutting consensus links.",
+    )
+    parser.add_argument(
         "--quepaxa-catalog-disk-full",
         action="store_true",
         help="Exhaust isolated macOS filesystems for a QuePaxa metadata voter and its application store.",
@@ -10748,8 +10900,10 @@ if __name__ == "__main__":
         parser.error(
             "--sql-fk-partition-owner-loss requires --sql-fk-partition with QuePaxa metadata and data"
         )
-    if args.public_read_history_writers and not args.public_read_history:
-        parser.error("--public-read-history-writers requires --public-read-history")
+    if (
+        args.public_read_history_writers or args.public_read_history_lost_replies
+    ) and not args.public_read_history:
+        parser.error("Public register options require --public-read-history")
     matching_backend_scenario = bool(
         args.grouped_source
         or args.sql_ddl
@@ -11033,6 +11187,7 @@ if __name__ == "__main__":
                 mixed_voter_crash=args.mixed_voter_crash,
                 public_read_history_writers=args.public_read_history_writers
                 or int(args.public_read_history),
+                public_read_history_lost_replies=args.public_read_history_lost_replies,
                 wal_disk_full=args.quepaxa_wal_disk_full,
                 wal_disk_full_scope=args.quepaxa_wal_disk_full_scope or "wal",
                 previous_replacement_metadata_binary=args.replacement_previous_metadata_binary.resolve()

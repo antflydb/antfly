@@ -710,6 +710,30 @@ Both histories ended at value 24 after overlapping writes of values
 24 and 25.
 [Two-writer histories and executable digests](results/hosted-public-concurrent-register-2026-12-15-macos-arm64.jsonl)
 
+Add `--public-read-history-lost-replies` to drop two public write replies.
+The proxy swallows the first reply after the server commits the write.
+It submits the second write while consensus traffic is blocked and
+drops that reply too. The fixture kills the original writer and cold
+restarts the surviving majority. The survivors must agree on the
+register value and recover a separate marker row from the first batch.
+The second write can still take effect during recovery if a voter
+retained it before losing quorum.
+
+The history checker treats both requests as pending writes. A read that
+observes a pending write requires it to be included in the order.
+An unobserved pending write can be omitted. A closed client connection
+places no upper bound on when its write could have taken effect. The
+upstream status codes are recorded for diagnosis and are independent of
+the checker's ordering decision.
+
+The matched macOS 27.0.1 runs each checked 25 acknowledged writes, 63
+strong reads, and two writes with lost replies. Both cold majorities
+recovered the committed batch's marker and register value. In an earlier
+QuePaxa trial, recovery exposed the value sent during the partition.
+The fixture now allows either value and checks the committed batch's
+marker independently.
+[Lost-reply histories and executable digests](results/hosted-public-register-lost-replies-2026-12-15-macos-arm64.jsonl)
+
 #### Indexed inserts during a data writer crash
 
 Run the same public API workload against either full stack by setting

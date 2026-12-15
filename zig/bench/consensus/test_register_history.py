@@ -44,6 +44,32 @@ class RegisterHistoryTest(unittest.TestCase):
         with self.assertRaises(AssertionError):
             check_register_history([write(1, 0, 1), read(2, 2, 3)])
 
+    def test_lost_reply_does_not_end_the_write(self):
+        history = [
+            write(1, 0, 1),
+            {**write(2, 2, 3), "outcome": "unknown"},
+            write(3, 4, 5),
+            read(3, 6, 7),
+            read(2, 8, 9),
+        ]
+        self.assertEqual(check_register_history(history), [1, 3, 2])
+
+    def test_unobserved_write_with_a_lost_reply_can_be_omitted(self):
+        history = [
+            write(1, 0, 1),
+            {**write(2, 2, 3), "outcome": "unknown"},
+            read(1, 4, 5),
+        ]
+        self.assertEqual(check_register_history(history), [1])
+
+    def test_lost_reply_does_not_let_a_read_precede_the_write_invocation(self):
+        history = [
+            read(1, 0, 1),
+            {**write(1, 2, 3), "outcome": "unknown"},
+        ]
+        with self.assertRaisesRegex(AssertionError, "read before its write"):
+            check_register_history(history)
+
 
 if __name__ == "__main__":
     unittest.main()
