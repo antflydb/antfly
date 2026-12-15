@@ -846,9 +846,11 @@ unrelated vote at the cursor position. The donor can reopen its published
 graph projection under the merge fence while the sealed ledger denies new
 cycle reservations. Private export reads verify the exact ordered seal
 receipt. They page the ledger and return oversized row values in bounded
-chunks. The receiver persists page progress with the data and activates
-at the next owner epoch only after matching
-the authenticated manifest. The old epoch still serves historical
+chunks. The receiver verifies its completed row-copy cut before accepting
+ordered ledger pages. It can resume an unfinished row at its durable byte
+offset after restart. It commits each completed row with its manifest
+progress and activates at the next owner epoch only after matching the
+authenticated manifest. The old epoch still serves historical
 receipts. Ordered data publication activates
 the receiver ledger, redirects each fenced producer to the new authority,
 and rebuilds its field-write plan before releasing the fence. Its receipt

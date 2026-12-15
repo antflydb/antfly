@@ -825,6 +825,26 @@ pub fn stageRemoteDagCatalog(scratch: std.mem.Allocator, txn: anytype, namespace
     try stageOrdered(scratch, txn, desired, applied);
 }
 
+const DagHandoff = @import("../../graph/dag_authority.zig").AuthorityHandoff;
+
+fn requireDagHandoffCatalog(scratch: std.mem.Allocator, txn: anytype, catalog: Command, namespace: [24]u8, publication: DagHandoff.Publication) !void {
+    const cut = publication.manifests[0].cut;
+    if (!std.meta.eql(catalog.namespace, namespace) or
+        !std.meta.eql(catalog.binding.semantic_digest, publication.catalog_semantics))
+        return error.GraphConstraintRevisionChanged;
+    try checkDagCatalog(scratch, txn, catalog, &.{}, false);
+
+    const domains = try boundDagDomains(scratch, txn, namespace);
+    var next: usize = 0;
+    for (domains) |domain| {
+        if (!std.meta.eql(domain.authority_namespace, cut.donor)) continue;
+        if (next == publication.manifests.len or !std.meta.eql(domain.id, publication.manifests[next].cut.domain))
+            return error.GraphConstraintOwnerChanged;
+        next += 1;
+    }
+    if (next != publication.manifests.len) return error.GraphConstraintOwnerChanged;
+}
+
 /// Publish new authority bindings and the field-write projection in the
 /// same replica transaction. The receiver also activates its staged ledgers.
 pub fn stageDagAuthorityPublication(alloc: std.mem.Allocator, txn: anytype, command: @import("../../graph/dag_authority.zig").SourceFenceCommand) !void {
@@ -842,20 +862,7 @@ pub fn stageDagAuthorityPublication(alloc: std.mem.Allocator, txn: anytype, comm
     const ordered = (try load(scratch, txn)) orelse return error.GraphConstraintNotReady;
     defer ordered.deinit();
     const catalog = ordered.value.command;
-    if (!std.meta.eql(catalog.namespace, command.namespace) or
-        !std.meta.eql(catalog.binding.semantic_digest, publication.catalog_semantics))
-        return error.GraphConstraintRevisionChanged;
-    try checkDagCatalog(scratch, txn, catalog, &.{}, false);
-
-    const domains = try boundDagDomains(scratch, txn, command.namespace);
-    var next: usize = 0;
-    for (domains) |domain| {
-        if (!std.meta.eql(domain.authority_namespace, cut.donor)) continue;
-        if (next == publication.manifests.len or !std.meta.eql(domain.id, publication.manifests[next].cut.domain))
-            return error.GraphConstraintOwnerChanged;
-        next += 1;
-    }
-    if (next != publication.manifests.len) return error.GraphConstraintOwnerChanged;
+    try requireDagHandoffCatalog(scratch, txn, catalog, command.namespace, publication);
 
     if (std.meta.eql(command.namespace, cut.receiver)) {
         for (publication.manifests) |manifest| try dag.AuthorityHandoff.Receiver.activate(scratch, txn, manifest);
@@ -872,6 +879,60 @@ pub fn stageDagAuthorityPublication(alloc: std.mem.Allocator, txn: anytype, comm
     }
     try @import("dag_graph_effects.zig").stageFieldPlan(scratch, txn, command.namespace, catalog.catalogs.indexes);
     try command.stageRelease(txn);
+}
+
+pub fn stageDagHandoffImport(alloc: std.mem.Allocator, txn: anytype, command: @import("../../graph/dag_authority.zig").SourceFenceCommand) !void {
+    const dag = @import("../../graph/dag_authority.zig");
+    const import = command.handoff_import orelse return error.InvalidDagAuthority;
+    if (try command.alreadyReleased(txn)) return;
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    try requireDagHandoffReceiverCut(scratch, txn, import);
+    const ordered = (try load(scratch, txn)) orelse return error.GraphConstraintNotReady;
+    defer ordered.deinit();
+    try requireDagHandoffCatalog(scratch, txn, ordered.value.command, command.namespace, import.publication);
+    switch (import.step) {
+        .begin => {
+            try @import("../transactions.zig").TxnManager.stageDagSourceFence(txn, command.fence);
+            for (import.publication.manifests) |manifest| _ = try DagHandoff.Receiver.begin(scratch, txn, manifest);
+        },
+        .page => |page| {
+            const fence = (try dag.SourceFence.read(txn)) orelse return error.GraphConstraintNotReady;
+            if (!std.meta.eql(fence, command.fence)) return error.GraphConstraintAttemptConflict;
+            _ = try DagHandoff.Receiver.stage(scratch, txn, import.publication.manifests[page.domain_index], page.expected, page.rows);
+        },
+        .fragment => |fragment| {
+            const fence = (try dag.SourceFence.read(txn)) orelse return error.GraphConstraintNotReady;
+            if (!std.meta.eql(fence, command.fence)) return error.GraphConstraintAttemptConflict;
+            try DagHandoff.Receiver.stageChunk(scratch, txn, import.publication.manifests[fragment.domain_index], fragment.expected, fragment.chunk);
+        },
+    }
+}
+
+pub fn requireDagHandoffReceiverCut(scratch: std.mem.Allocator, txn: anytype, import: DagHandoff.Import) !void {
+    const pages = @import("merge_page_contract.zig");
+    const merge = @import("merge_state.zig");
+    const cut = import.publication.manifests[0].cut;
+    const raw = txn.get(pages.key) catch |err| if (err == error.NotFound) return error.GraphConstraintNotReady else return err;
+    const parsed = try pages.decode(scratch, raw);
+    defer parsed.deinit();
+    const progress = parsed.value;
+    const namespaceBytes = @import("online_source_contract.zig").namespaceBytes;
+    const catalog = progress.source.artifact_catalog orelse return error.GraphConstraintRevisionChanged;
+    if (progress.phase != .complete or progress.transition_id != cut.transition or
+        !std.meta.eql(namespaceBytes(progress.source.namespace), cut.donor) or
+        !std.meta.eql(namespaceBytes(progress.receiver_namespace), cut.receiver) or
+        !std.meta.eql(progress.final_cut_digest, import.final_cut_digest) or
+        !std.meta.eql(catalog.semantic_digest, import.publication.catalog_semantics))
+        return error.GraphConstraintRevisionChanged;
+    const state_raw = txn.get(merge.key) catch |err| if (err == error.NotFound) return error.GraphConstraintNotReady else return err;
+    var state = try merge.decodeAlloc(scratch, state_raw);
+    defer state.deinit(scratch);
+    if (state.phase != .finalized or !state.bootstrap_complete or state.transition_id != progress.transition_id or
+        state.donor_group_id != progress.donor_group_id or state.receiver_group_id != progress.receiver_group_id or
+        state.bootstrap_applied_index != progress.final_applied_index or !std.meta.eql(state.copy_attempt, progress.attempt))
+        return error.GraphConstraintRevisionChanged;
 }
 
 pub const ActiveDagDomain = struct {

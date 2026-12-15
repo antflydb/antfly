@@ -72,6 +72,7 @@ pub const Request = struct {
         artifact_catalog: Side,
         source_catalog: void,
         dag_handoff_export: DagHandoffExport,
+        dag_handoff_import_status: struct { publication: DagHandoff.Publication, final_cut_digest: [32]u8 },
         status: Side,
         tail: pages.Progress,
         snapshot: SnapshotRequest,
@@ -89,7 +90,7 @@ pub const Request = struct {
         return switch (self.operation) {
             .admission, .artifact_catalog, .status => |side| if (side == .donor) self.scope.fence.owner_group_id else self.scope.fence.peer_group_id,
             .tail, .snapshot, .integrity, .publication, .artifact, .revoke, .rewrite_tail, .source_catalog, .dag_handoff_export => self.scope.fence.owner_group_id,
-            .cleanup, .checkpoint, .proof_adoption => self.scope.fence.peer_group_id,
+            .cleanup, .checkpoint, .proof_adoption, .dag_handoff_import_status => self.scope.fence.peer_group_id,
         };
     }
     pub fn validate(self: Request) !void {
@@ -120,6 +121,15 @@ pub const Request = struct {
         }
         try self.scope.validate();
         if (self.operation == .dag_handoff_export) try self.operation.dag_handoff_export.validate(self.scope);
+        if (self.operation == .dag_handoff_import_status) {
+            const status = self.operation.dag_handoff_import_status;
+            _ = try status.publication.fence();
+            const cut = status.publication.manifests[0].cut;
+            if (self.scope.authority != .raft or cut.transition != self.scope.fence.transition_id or
+                !std.meta.eql(cut.donor, self.scope.namespace()) or
+                !std.meta.eql(cut.receiver, source.namespaceBytes(self.scope.receiver_namespace)) or
+                std.mem.allEqual(u8, &status.final_cut_digest, 0)) return error.OnlineSourceScopeChanged;
+        }
         if (self.operation == .artifact and !std.meta.eql(self.scope, self.operation.artifact.scope())) return error.OnlineSourceScopeChanged;
         if (self.operation == .checkpoint) {
             const checkpoint = self.operation.checkpoint;

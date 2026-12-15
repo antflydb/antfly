@@ -15732,8 +15732,14 @@ pub const DataServer = struct {
         const mounted = host.workRoutingMount(group, assignment.placement, token) orelse return error.ShardWorkChanged;
         const source = self.kernel_owner_source orelse return error.StorageKernelOwnerUnavailable;
         const contract = @import("../api/online_merge_io.zig").contract;
-        if (request.operation == .dag_handoff_export) {
-            const export_request = request.operation.dag_handoff_export;
+        if (request.operation == .dag_handoff_export or request.operation == .dag_handoff_import_status) {
+            const authority = if (request.operation == .dag_handoff_export) scope: {
+                const seal = request.operation.dag_handoff_export.seal;
+                break :scope .{ .cut = seal.cuts[0], .count = seal.cuts.len, .final_cut_digest = seal.final_cut_digest };
+            } else scope: {
+                const query = request.operation.dag_handoff_import_status;
+                break :scope .{ .cut = query.publication.manifests[0].cut, .count = query.publication.manifests.len, .final_cut_digest = query.final_cut_digest };
+            };
             var snapshot = (try self.status_source.linearizableSnapshot(context)) orelse return error.ReadUnavailable;
             defer self.status_source.freeAdminSnapshot(&snapshot);
             const record = try @import("../replication/online_merge_write.zig").catalogRecord(&snapshot, assignment.placement, group, request.scope.fence.transition_id);
@@ -15741,9 +15747,9 @@ pub const DataServer = struct {
             const enrollment = state.dag_enrollment orelse return error.OnlineSourceScopeChanged;
             try state.validateRecord(record);
             if (state.phase != .cutover or record.rollback_reason != null or !std.meta.eql(state.scope, request.scope) or
-                !std.meta.eql(state.final_cut_digest, export_request.seal.final_cut_digest) or
-                !enrollment.authority().eql(request.scope.fence.namespace) or enrollment.domain_count != export_request.seal.cuts.len or
-                !std.meta.eql(assignment.placement.metadata_incarnation, export_request.seal.cuts[0].catalog_incarnation) or
+                !std.meta.eql(state.final_cut_digest, authority.final_cut_digest) or
+                !enrollment.authority().eql(request.scope.fence.namespace) or enrollment.domain_count != authority.count or
+                !std.meta.eql(assignment.placement.metadata_incarnation, authority.cut.catalog_incarnation) or
                 !std.mem.eql(u8, record.table_contract.table_name, table)) return error.OnlineSourceScopeChanged;
         }
         if (assignment.placement.retained_merge) |transition| {
@@ -18895,7 +18901,7 @@ pub const DataServer = struct {
 
     fn authorizeDagSourceFence(self: *DataServer, a: std.mem.Allocator, table: []const u8, fence: antfly.metadata_api.CatalogRouteFence, command: DagAuthority.SourceFenceCommand, context: antfly.public_api.operation.RequestContext) !DagSourceFenceAdmission {
         // Activation participants cannot authorize a topology handoff.
-        if (command.authority_handoff != null) return error.InvalidBatchRequest;
+        if (command.authority_handoff != null or command.handoff_import != null) return error.InvalidBatchRequest;
         try context.ensureActive();
         const catalog = self.write_source.catalog;
         const table_catalog = antfly.public_api.table_catalog;
@@ -18950,7 +18956,7 @@ pub const DataServer = struct {
         const authorized = switch (command.action) {
             .acquire => progress.phase == .acquire,
             .release => progress.phase == .release or progress.phase == .abandon_cycle or progress.phase == .abandon_catalog,
-            .scan, .activation_job => false,
+            .scan, .activation_job, .handoff_import => false,
         };
         if (!authorized) return error.GraphConstraintRevisionChanged;
     }
@@ -21236,9 +21242,12 @@ pub const DataServer = struct {
         if (forwarding.retirementControlProtocol(req)) |version| required = @max(required, version);
         if (req.relational_index_owner_control != null) required = @max(required, data_raft_batch.index_owner_control_protocol_version);
         if (batchRequiresDagConstraintProtocol(req)) required = @max(required, @import("../common/data_raft_protocol.zig").batch_dag_constraint_protocol_version);
-        if (req.dag_source_fence) |command| if (command.authority_handoff != null) {
-            required = @max(required, @import("../common/data_raft_protocol.zig").batch_dag_authority_publication_protocol_version);
-        };
+        if (req.dag_source_fence) |command| {
+            if (command.authority_handoff != null)
+                required = @max(required, @import("../common/data_raft_protocol.zig").batch_dag_authority_publication_protocol_version);
+            if (command.handoff_import != null)
+                required = @max(required, @import("../common/data_raft_protocol.zig").batch_dag_authority_import_protocol_version);
+        }
         return required;
     }
 
@@ -23096,6 +23105,8 @@ pub const DataServer = struct {
         // This irreversible control requires an authenticated catalog
         // cutover admission. The generic batch route carries no such proof.
         if (req.online_source) |command| if (command == .seal_dag_handoff)
+            return error.InvalidOnlineMergeCommand;
+        if (req.dag_source_fence) |command| if (command.handoff_import != null)
             return error.InvalidOnlineMergeCommand;
         // Do not allow a private/direct batch route to bypass the metadata
         // admission policy. This happens before a protocol barrier or a data

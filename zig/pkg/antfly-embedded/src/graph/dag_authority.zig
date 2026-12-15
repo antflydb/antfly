@@ -340,19 +340,20 @@ pub const ActivationJobUpdate = struct {
 
 pub const SourceFenceCommand = struct {
     namespace: [24]u8,
-    action: enum { acquire, release, scan, activation_job },
+    action: enum { acquire, release, scan, activation_job, handoff_import },
     fence: SourceFence,
     scan: ?Scan = null,
     activation_job: ?ActivationJobUpdate = null,
 
     bindings: ?RemoteBindings = null,
     authority_handoff: ?AuthorityHandoff.Publication = null,
+    handoff_import: ?AuthorityHandoff.Import = null,
 
     pub fn jsonStringify(self: SourceFenceCommand, stream: anytype) @TypeOf(stream.*).Error!void {
         try stream.beginObject();
         inline for (comptime std.meta.fieldNames(SourceFenceCommand)) |name| {
             const value = @field(self, name);
-            const skip_null = std.mem.eql(u8, name, "authority_handoff") or !stream.options.emit_null_optional_fields;
+            const skip_null = std.mem.eql(u8, name, "authority_handoff") or std.mem.eql(u8, name, "handoff_import") or !stream.options.emit_null_optional_fields;
             const emit = if (comptime @typeInfo(@TypeOf(value)) == .optional) value != null or !skip_null else true;
             if (emit) {
                 try stream.objectField(name);
@@ -478,7 +479,9 @@ pub const SourceFenceCommand = struct {
     pub fn validateRequest(req: anytype) !void {
         const command = req.dag_source_fence orelse return;
         if ((command.action == .scan) != (command.scan != null) or
-            (command.action == .activation_job) != (command.activation_job != null)) return error.InvalidBatchRequest;
+            (command.action == .activation_job) != (command.activation_job != null) or
+            (command.action == .handoff_import) != (command.handoff_import != null)) return error.InvalidBatchRequest;
+        if (command.handoff_import) |import| try import.validate(command.namespace, command.fence);
         if (command.bindings) |bindings| {
             if (command.action != .release or bindings.producers.len == 0 or bindings.producers.len > 64 or
                 std.mem.eql(u8, &command.namespace, &bindings.authority_namespace))
@@ -1465,6 +1468,38 @@ pub const AuthorityHandoff = struct {
         }
     };
 
+    pub const Import = struct {
+        pub const max_page_bytes = 512 * 1024;
+
+        publication: Publication,
+        final_cut_digest: Digest,
+        step: union(enum) {
+            begin: void,
+            page: struct { domain_index: u8, expected: Progress, rows: []const Page.Row },
+            fragment: struct { domain_index: u8, expected: Progress, chunk: Receiver.Chunk },
+        },
+
+        fn validate(self: Import, namespace: [24]u8, fence: SourceFence) !void {
+            try self.publication.validateSource(namespace, fence);
+            if (!std.meta.eql(namespace, self.publication.manifests[0].cut.receiver) or std.mem.allEqual(u8, &self.final_cut_digest, 0))
+                return error.InvalidDagAuthority;
+            switch (self.step) {
+                .begin => {},
+                .page => |page| {
+                    if (page.domain_index >= self.publication.manifests.len or page.rows.len == 0 or page.rows.len > 128)
+                        return error.GraphConstraintCapacity;
+                    var bytes: usize = 0;
+                    for (page.rows) |row| bytes +|= row.key.len +| row.value.len;
+                    if (bytes > max_page_bytes) return error.GraphConstraintCapacity;
+                },
+                .fragment => |fragment| {
+                    if (fragment.domain_index >= self.publication.manifests.len) return error.InvalidDagAuthority;
+                    try fragment.chunk.validate();
+                },
+            }
+        }
+    };
+
     pub const Receiver = struct {
         const progress_prefix = "\x00\x00__metadata__:dag-handoff-receive:";
         const header_size = 77;
@@ -1548,6 +1583,7 @@ pub const AuthorityHandoff = struct {
         /// the last page after a lost reply returns the same receipt.
         pub fn stage(alloc: A, txn: anytype, manifest: Manifest, expected: Progress, rows: []const Page.Row) !Progress {
             const tag = try manifest.tag();
+            if (try partial(txn, manifest) != null) return error.GraphConstraintBusy;
             const saved = try decode(try txn.get(&key(manifest)), tag);
             if (rows.len == 0) {
                 if (!std.meta.eql(saved.progress, expected)) return error.GraphConstraintRevisionChanged;
@@ -1593,6 +1629,135 @@ pub const AuthorityHandoff = struct {
             try txn.put(&Contributions.activationCertificateKey(manifest.cut.domain), &manifest.activation_certificate);
             state.phase = .active;
             try Storage.save(txn, state);
+        }
+
+        pub const Chunk = struct {
+            pub const capacity = 512 * 1024;
+
+            key: []const u8,
+            total: u32,
+            offset: u32,
+            bytes: []const u8,
+
+            fn validate(self: Chunk) !void {
+                if (self.key.len == 0 or self.key.len > capacity or
+                    self.key.len +| self.total > TransactionParticipant.max_accepted_bytes + 1024 * 1024 or
+                    self.offset >= self.total or self.offset % capacity != 0 or
+                    self.bytes.len != @min(capacity, self.total - self.offset))
+                    return error.GraphConstraintCapacity;
+            }
+        };
+
+        const fragment_prefix = "\x00\x00__metadata__:dag-handoff-chunks:";
+
+        pub const Partial = struct {
+            key_digest: Digest,
+            total: u32,
+            received: u32,
+
+            fn encode(self: Partial) [72]u8 {
+                var bytes: [72]u8 = undefined;
+                bytes[0..32].* = self.key_digest;
+                std.mem.writeInt(u32, bytes[32..36], self.total, .little);
+                std.mem.writeInt(u32, bytes[36..40], self.received, .little);
+                Hash.hash(bytes[0..40], bytes[40..72], .{});
+                return bytes;
+            }
+        };
+
+        pub const Status = struct {
+            progress: Progress,
+            activated: bool,
+            partial: ?Partial,
+        };
+
+        fn partialKey(manifest: Manifest) [fragment_prefix.len + 32]u8 {
+            return fragment_prefix.* ++ manifest.cut.domain;
+        }
+
+        fn chunkKey(manifest: Manifest, offset: u32) [fragment_prefix.len + 36]u8 {
+            var ordinal: [4]u8 = undefined;
+            std.mem.writeInt(u32, &ordinal, offset, .big);
+            return partialKey(manifest) ++ ordinal;
+        }
+
+        fn partial(txn: anytype, manifest: Manifest) !?Partial {
+            const raw = txn.get(&partialKey(manifest)) catch |err| if (err == error.NotFound) return null else return err;
+            if (raw.len != 72) return error.InvalidDagAuthority;
+            var checksum: Digest = undefined;
+            Hash.hash(raw[0..40], &checksum, .{});
+            if (!std.mem.eql(u8, &checksum, raw[40..72])) return error.InvalidDagAuthority;
+            const result: Partial = .{
+                .key_digest = raw[0..32].*,
+                .total = std.mem.readInt(u32, raw[32..36], .little),
+                .received = std.mem.readInt(u32, raw[36..40], .little),
+            };
+            if (result.received == 0 or result.received >= result.total or result.received % Chunk.capacity != 0 or
+                result.total > TransactionParticipant.max_accepted_bytes + 1024 * 1024)
+                return error.InvalidDagAuthority;
+            return result;
+        }
+
+        pub fn status(txn: anytype, manifest: Manifest) !Status {
+            const tag = try manifest.tag();
+            const record = try decode(try txn.get(&key(manifest)), tag);
+            return .{ .progress = record.progress, .activated = record.activated, .partial = try partial(txn, manifest) };
+        }
+
+        /// Stage contiguous chunks without exposing a partial ledger row.
+        /// The final chunk converts the staged bytes into one ordered row
+        /// and advances the manifest hash in the same writer transaction.
+        pub fn stageChunk(alloc: A, txn: anytype, manifest: Manifest, expected: Progress, chunk: Chunk) !void {
+            try chunk.validate();
+            if (!try ownsLedgerKey(manifest.cut.domain, chunk.key)) return error.InvalidDagAuthority;
+            const tag = try manifest.tag();
+            const saved = try decode(try txn.get(&key(manifest)), tag);
+            const order = std.mem.order(u8, saved.after, chunk.key);
+            if (order == .eq and saved.progress.rows == expected.rows +| 1) {
+                const value = try txn.get(chunk.key);
+                if (value.len != chunk.total or
+                    !std.meta.eql(saved.progress, try expected.advance(&.{.{ .key = chunk.key, .value = value }})) or
+                    !std.mem.eql(u8, value[chunk.offset..][0..chunk.bytes.len], chunk.bytes))
+                    return error.GraphConstraintAttemptConflict;
+                return;
+            }
+            if (saved.activated or !std.meta.eql(saved.progress, expected) or order != .lt or expected.rows >= manifest.final.rows)
+                return error.GraphConstraintRevisionChanged;
+            _ = try installedState(txn, manifest);
+            var key_digest: Digest = undefined;
+            Hash.hash(chunk.key, &key_digest, .{});
+            var progress = (try partial(txn, manifest)) orelse Partial{ .key_digest = key_digest, .total = chunk.total, .received = 0 };
+            if (!std.meta.eql(progress.key_digest, key_digest) or progress.total != chunk.total or chunk.offset > progress.received)
+                return error.GraphConstraintAttemptConflict;
+            const piece_key = chunkKey(manifest, chunk.offset);
+            if (chunk.offset < progress.received) {
+                if (!std.mem.eql(u8, try txn.get(&piece_key), chunk.bytes)) return error.GraphConstraintAttemptConflict;
+                return;
+            }
+            const end = chunk.offset + @as(u32, @intCast(chunk.bytes.len));
+            if (end < chunk.total) {
+                progress.received = end;
+                try txn.put(&piece_key, chunk.bytes);
+                try txn.put(&partialKey(manifest), &progress.encode());
+                return;
+            }
+            if (chunk.offset == 0) {
+                _ = try stage(alloc, txn, manifest, expected, &.{.{ .key = chunk.key, .value = chunk.bytes }});
+                return;
+            }
+            const value = try alloc.alloc(u8, chunk.total);
+            defer alloc.free(value);
+            var offset: u32 = 0;
+            while (offset < chunk.offset) : (offset += Chunk.capacity) {
+                const staged_key = chunkKey(manifest, offset);
+                const bytes = try txn.get(&staged_key);
+                if (bytes.len != Chunk.capacity) return error.InvalidDagAuthority;
+                @memcpy(value[offset..][0..Chunk.capacity], bytes);
+                try txn.delete(&staged_key);
+            }
+            @memcpy(value[chunk.offset..], chunk.bytes);
+            try txn.delete(&partialKey(manifest));
+            _ = try stage(alloc, txn, manifest, expected, &.{.{ .key = chunk.key, .value = value }});
         }
 
         fn ownsLedgerKey(domain_id: Digest, raw: []const u8) !bool {
@@ -3220,4 +3385,50 @@ test "DAG authority handoff seals a quiescent ledger and pages its exact outcome
     try std.testing.expectError(error.GraphCycle, TransactionParticipant.prepare(alloc, &restored, fresh_token, versions, reverse, &budget, &witness));
     try Receiver.activate(alloc, &restored, manifest);
     try std.testing.expectEqualDeep(fresh_token, (try (try Storage.load(&restored, id)).recoveryToken(new_epoch)).?);
+}
+
+test "DAG handoff receiver resumes a bounded row assembly without exposing partial data" {
+    const alloc = std.testing.allocator;
+    const handoff = AuthorityHandoff;
+    const receiver = handoff.Receiver;
+    const domain_id: Digest = @splat(4);
+    const cut: handoff.Cut = .{
+        .domain = domain_id,
+        .transition = 7,
+        .donor = @as([8]u8, @splat(1)) ++ @as([8]u8, @splat(2)) ++ @as([8]u8, @splat(3)),
+        .receiver = @as([8]u8, @splat(1)) ++ @as([8]u8, @splat(4)) ++ @as([8]u8, @splat(5)),
+        .catalog_incarnation = @splat(9),
+        .owner_epoch = 1,
+        .revision = 0,
+    };
+    var txn: LedgerTestTxn = .{ .rows = .init(alloc) };
+    defer txn.deinit();
+    const key = TransactionParticipant.acceptedKey(@splat(3), domain_id);
+    const bytes = try alloc.alloc(u8, receiver.Chunk.capacity + 3);
+    defer alloc.free(bytes);
+    @memset(bytes, 12);
+    const start = try handoff.Progress.start(cut, @splat(0));
+    const row: handoff.Page.Row = .{ .key = &key, .value = bytes };
+    const manifest: handoff.Manifest = .{ .cut = cut, .activation_certificate = @splat(0), .final = try start.advance(&.{row}) };
+    try std.testing.expectEqualDeep(start, try receiver.begin(alloc, &txn, manifest));
+
+    const first: receiver.Chunk = .{ .key = &key, .total = @intCast(bytes.len), .offset = 0, .bytes = bytes[0..receiver.Chunk.capacity] };
+    const last: receiver.Chunk = .{ .key = &key, .total = @intCast(bytes.len), .offset = receiver.Chunk.capacity, .bytes = bytes[receiver.Chunk.capacity..] };
+    try std.testing.expectError(error.GraphConstraintAttemptConflict, receiver.stageChunk(alloc, &txn, manifest, start, last));
+    try receiver.stageChunk(alloc, &txn, manifest, start, first);
+    try receiver.stageChunk(alloc, &txn, manifest, start, first);
+    try std.testing.expectError(error.NotFound, txn.get(&key));
+    const status = try receiver.status(&txn, manifest);
+    try std.testing.expectEqualDeep(start, status.progress);
+    try std.testing.expectEqual(@as(u32, receiver.Chunk.capacity), status.partial.?.received);
+    try std.testing.expectError(error.GraphConstraintBusy, receiver.stage(alloc, &txn, manifest, start, &.{row}));
+    try std.testing.expectError(error.GraphConstraintNotReady, receiver.activate(alloc, &txn, manifest));
+
+    try receiver.stageChunk(alloc, &txn, manifest, start, last);
+    try receiver.stageChunk(alloc, &txn, manifest, start, last);
+    const complete = try receiver.status(&txn, manifest);
+    try std.testing.expectEqualDeep(manifest.final, complete.progress);
+    try std.testing.expect(complete.partial == null);
+    try std.testing.expectEqualSlices(u8, bytes, try txn.get(&key));
+    try std.testing.expectError(error.NotFound, txn.get(&receiver.chunkKey(manifest, 0)));
 }

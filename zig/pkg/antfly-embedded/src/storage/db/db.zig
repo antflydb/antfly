@@ -38408,6 +38408,7 @@ pub const DB = struct {
             },
             .scan => try command.stageScan(self.alloc, &txn),
             .activation_job => try command.activation_job.?.stage(self.alloc, &txn, command.fence),
+            .handoff_import => try @import("artifact_inventory.zig").stageDagHandoffImport(self.alloc, &txn, command),
         }
         for (opts.extra_store_writes) |write| try txn.put(write.key, write.value);
         for (opts.extra_store_deletes) |key| try txn.delete(key);

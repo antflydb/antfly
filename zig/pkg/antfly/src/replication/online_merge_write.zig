@@ -189,6 +189,19 @@ pub fn validate(req: types.BatchRequest, state: online.State, group: u64) !void 
 
     const qualifies_release = state.phase == .release and req.merge_checkpoint != null and req.merge_checkpoint.?.kind == .qualify_cutover;
     if (group != scope.fence.peer_group_id or (!state.needsReceiver() and !qualifies_release)) return error.InvalidOnlineMergeCommand;
+    if (req.dag_source_fence) |command| {
+        const import = command.handoff_import orelse return error.InvalidOnlineMergeCommand;
+        try @TypeOf(command).validateRequest(req);
+        const enrollment = state.dag_enrollment orelse return error.InvalidOnlineMergeCommand;
+        const namespaces = local.storage_db_online_source_contract;
+        const cut = import.publication.manifests[0].cut;
+        if (state.phase != .cutover or !enrollment.authority().eql(scope.fence.namespace) or
+            cut.transition != scope.fence.transition_id or !std.meta.eql(cut.donor, scope.namespace()) or
+            !std.meta.eql(cut.receiver, namespaces.namespaceBytes(scope.receiver_namespace)) or
+            import.publication.manifests.len != enrollment.domain_count or
+            !std.meta.eql(import.final_cut_digest, state.final_cut_digest)) return error.InvalidOnlineMergeCommand;
+        return;
+    }
     if (req.merge_proof_adoption != null) return validateProofAdoption(req, state);
     const transfer = req.merge_replication orelse return error.InvalidOnlineMergeCommand;
     if (transfer.transition_id != scope.fence.transition_id or transfer.donor_group_id != scope.fence.owner_group_id or

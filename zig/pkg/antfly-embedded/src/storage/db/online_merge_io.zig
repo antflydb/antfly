@@ -73,6 +73,25 @@ pub fn executeJson(db: *DB, alloc: Allocator, request: wire.Request, cancellatio
             break :blk try std.json.Stringify.valueAlloc(alloc, command, .{});
         },
         .dag_handoff_export => |export_request| dagHandoffExportJson(db, alloc, export_request, cancellation),
+        .dag_handoff_import_status => |query| blk: {
+            const handoff = @import("../../graph/dag_authority.zig").AuthorityHandoff;
+            var read = try db.core.store.beginReadTxn();
+            defer read.abort();
+            var arena = std.heap.ArenaAllocator.init(alloc);
+            defer arena.deinit();
+            try @import("artifact_inventory.zig").requireDagHandoffReceiverCut(arena.allocator(), &read, .{
+                .publication = query.publication,
+                .final_cut_digest = query.final_cut_digest,
+                .step = .begin,
+            });
+            const manifests = query.publication.manifests;
+            const receipts = try arena.allocator().alloc(?handoff.Receiver.Status, manifests.len);
+            for (receipts, manifests) |*receipt, manifest| {
+                receipt.* = handoff.Receiver.status(&read, manifest) catch |err| if (err == error.NotFound) null else return err;
+            }
+            try cancellation.check();
+            break :blk try std.json.Stringify.valueAlloc(alloc, receipts, .{ .emit_strings_as_arrays = true });
+        },
         .source_catalog => blk: {
             const progress = try db.onlineSourceStatus(request.scope);
             if (progress.phase == .released or progress.snapshot_phase != .published) return error.OnlineSourceScopeChanged;
@@ -1532,18 +1551,84 @@ test "relational index system DAG authority handoff resumes on reopened LSM root
     try std.testing.expect(second.next == null);
 
     var publication: handoff.Publication = .{ .catalog_semantics = undefined, .manifests = &.{manifest} };
-    const first_result = blk: {
+    const donor_progress = try donor.onlineSourceStatus(donor_scope);
+    const final_cut_digest = donor_progress.cut_digest;
+    var import_request: types.BatchRequest = undefined;
+    const first_result = try initial.advance(first.rows);
+    {
         var receiver = try DB.open(a, receiver_path, .{ .identity_namespace = receiver_ns, .start_index_workers = false, .start_optional_runtimes = false });
         defer receiver.close();
-        var write = try receiver.core.store.beginWriteTxn();
-        errdefer write.abort();
-        publication.catalog_semantics = try Enroll.seed(&write, receiver_ns, cut.donor);
-        try @import("../transactions.zig").TxnManager.stageDagSourceFence(&write, try publication.fence());
-        try std.testing.expectEqualDeep(initial, try handoff.Receiver.begin(a, &write, manifest));
-        const progress = try handoff.Receiver.stage(a, &write, manifest, initial, first.rows);
-        try write.commit();
-        break :blk progress;
-    };
+        {
+            var write = try receiver.core.store.beginWriteTxn();
+            errdefer write.abort();
+            publication.catalog_semantics = try Enroll.seed(&write, receiver_ns, cut.donor);
+            try write.commit();
+        }
+        import_request = .{ .dag_source_fence = .{
+            .namespace = cut.receiver,
+            .action = .handoff_import,
+            .fence = try publication.fence(),
+            .handoff_import = .{ .publication = publication, .final_cut_digest = final_cut_digest, .step = .begin },
+        } };
+        try std.testing.expectError(error.GraphConstraintNotReady, apply(&receiver, import_request, .{ .term = 1, .index = 1 }));
+        {
+            var write = try receiver.core.store.beginWriteTxn();
+            errdefer write.abort();
+            const merge = @import("merge_state.zig");
+            var state: std.ArrayList(u8) = .empty;
+            defer state.deinit(a);
+            try merge.encode(&state, a, .{
+                .phase = .finalized,
+                .transition_id = cut.transition,
+                .donor_group_id = donor_ns.shard_id,
+                .receiver_group_id = receiver_ns.shard_id,
+                .receiver_base_range = .{ .start = "m", .end = "z" },
+                .merged_range = .{ .start = "a", .end = "z" },
+                .bootstrap_complete = true,
+                .bootstrap_applied_index = donor_progress.applied_index,
+                .copy_attempt = donor_scope.copy_attempt,
+            });
+            try write.put(merge.key, state.items);
+            const progress = try pages.encode(a, .{
+                .version = 2,
+                .transition_id = cut.transition,
+                .donor_group_id = donor_ns.shard_id,
+                .receiver_group_id = receiver_ns.shard_id,
+                .receiver_namespace = receiver_ns,
+                .attempt = donor_scope.copy_attempt,
+                .source = .{
+                    .namespace = donor_ns,
+                    .pin_digest = donor_progress.snapshot_certificate,
+                    .applied_index = donor_progress.admitted_applied_index,
+                    .retention = .{ .epoch = donor_scope.consumer_epoch, .after_sequence = donor_progress.start },
+                    .artifact_catalog = donor_progress.artifact_catalog,
+                },
+                .phase = .complete,
+                .tail_sequence = donor_progress.through_sequence,
+                .final_applied_index = donor_progress.applied_index,
+                .final_cut_digest = final_cut_digest,
+            });
+            defer a.free(progress);
+            try write.put(pages.key, progress);
+            try write.commit();
+        }
+        var wrong_cut = import_request;
+        wrong_cut.dag_source_fence.?.handoff_import.?.final_cut_digest[0] ^= 1;
+        try std.testing.expectError(error.GraphConstraintRevisionChanged, apply(&receiver, wrong_cut, .{ .term = 1, .index = 1 }));
+        try apply(&receiver, import_request, .{ .term = 1, .index = 1 });
+        const first_row = first.rows[0];
+        var fragment = import_request;
+        fragment.dag_source_fence.?.handoff_import.?.step = .{ .fragment = .{
+            .domain_index = 0,
+            .expected = initial,
+            .chunk = .{ .key = first_row.key, .total = @intCast(first_row.value.len), .offset = 0, .bytes = first_row.value },
+        } };
+        try apply(&receiver, fragment, .{ .term = 1, .index = 2 });
+        try apply(&receiver, fragment, .{ .term = 1, .index = 3 });
+        var page = import_request;
+        page.dag_source_fence.?.handoff_import.?.step = .{ .page = .{ .domain_index = 0, .expected = try initial.advance(first.rows[0..1]), .rows = first.rows[1..] } };
+        try apply(&receiver, page, .{ .term = 1, .index = 4 });
+    }
 
     const receiver_release: types.BatchRequest = .{ .dag_source_fence = .{
         .namespace = cut.receiver,
@@ -1554,26 +1639,38 @@ test "relational index system DAG authority handoff resumes on reopened LSM root
     {
         var receiver = try DB.open(a, receiver_path, .{ .identity_namespace = receiver_ns, .start_index_workers = false, .start_optional_runtimes = false });
         defer receiver.close();
-        try std.testing.expectError(error.GraphConstraintNotReady, apply(&receiver, receiver_release, .{ .term = 1, .index = 1 }));
+        const status_query: wire.Request = .{
+            .scope = donor_scope,
+            .operation = .{ .dag_handoff_import_status = .{ .publication = publication, .final_cut_digest = final_cut_digest } },
+        };
+        const raw_status = try executeJson(&receiver, a, status_query, .none);
+        defer a.free(raw_status);
+        const parsed_status = try std.json.parseFromSlice([]const ?handoff.Receiver.Status, a, raw_status, .{});
+        defer parsed_status.deinit();
+        try std.testing.expectEqual(@as(usize, 1), parsed_status.value.len);
+        try std.testing.expectEqualDeep(first_result, parsed_status.value[0].?.progress);
+        try std.testing.expect(!parsed_status.value[0].?.activated);
+        try std.testing.expectError(error.GraphConstraintNotReady, apply(&receiver, receiver_release, .{ .term = 1, .index = 5 }));
+        var page = import_request;
+        page.dag_source_fence.?.handoff_import.?.step = .{ .page = .{ .domain_index = 0, .expected = first_result, .rows = second.rows } };
+        try apply(&receiver, page, .{ .term = 1, .index = 5 });
+        try apply(&receiver, page, .{ .term = 1, .index = 6 });
         {
-            var write = try receiver.core.store.beginWriteTxn();
-            errdefer write.abort();
-            try std.testing.expectEqualDeep(first_result, try handoff.Receiver.begin(a, &write, manifest));
-            try std.testing.expectEqualDeep(first_result, try handoff.Receiver.stage(a, &write, manifest, initial, first.rows));
-            try std.testing.expectEqualDeep(manifest.final, try handoff.Receiver.stage(a, &write, manifest, first_result, second.rows));
-            try std.testing.expectError(error.GraphConstraintNotReady, authority.Storage.requireAccepted(&write, id, 0, attempt));
-            try Enroll.check(&write, receiver_ns, id, cut.donor);
-            try write.commit();
+            var pending = try receiver.core.store.beginReadTxn();
+            defer pending.abort();
+            try std.testing.expectEqualDeep(manifest.final, (try handoff.Receiver.status(&pending, manifest)).progress);
+            try std.testing.expectError(error.GraphConstraintNotReady, authority.Storage.requireAccepted(&pending, id, 0, attempt));
+            try Enroll.check(&pending, receiver_ns, id, cut.donor);
         }
-        try apply(&receiver, receiver_release, .{ .term = 1, .index = 1 });
-        try apply(&receiver, receiver_release, .{ .term = 1, .index = 2 });
+        try apply(&receiver, receiver_release, .{ .term = 1, .index = 7 });
+        try apply(&receiver, receiver_release, .{ .term = 1, .index = 8 });
 
         var changed = publication;
         changed.catalog_semantics[0] ^= 1;
         var conflicting = receiver_release;
         conflicting.dag_source_fence.?.authority_handoff = changed;
         conflicting.dag_source_fence.?.fence = try changed.fence();
-        try std.testing.expectError(error.GraphConstraintAttemptConflict, apply(&receiver, conflicting, .{ .term = 1, .index = 3 }));
+        try std.testing.expectError(error.GraphConstraintAttemptConflict, apply(&receiver, conflicting, .{ .term = 1, .index = 9 }));
     }
 
     var receiver = try DB.open(a, receiver_path, .{ .identity_namespace = receiver_ns, .start_index_workers = false, .start_optional_runtimes = false });

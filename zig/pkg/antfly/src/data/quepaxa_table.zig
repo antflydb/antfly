@@ -2025,6 +2025,10 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                         if (req.online_source) |command| if (command == .seal_dag_handoff and
                             !std.meta.eql(command.seal_dag_handoff.cuts[0].catalog_incarnation, self.binding.metadata_incarnation))
                             return error.TopologyChanged;
+                        if (req.dag_source_fence) |command| if (command.handoff_import) |import| {
+                            if (!std.meta.eql(import.publication.manifests[0].cut.catalog_incarnation, self.binding.metadata_incarnation))
+                                return error.TopologyChanged;
+                        };
                     },
                     .rewrite => |rewrite| {
                         const donor = rewrite.input.rewrite_donor orelse return error.InvalidOnlineMergeCommand;
